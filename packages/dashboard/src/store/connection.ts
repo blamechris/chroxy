@@ -3109,6 +3109,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (_retryCount === 0 && isDifferentDaemonUrl(currentUrl, url)) {
       get().forgetSession();
       clearMessageQueue();
+      // #8207 — `forgetSession()` leaves the connection-scoped roster, the replay
+      // cursors and the module trackers alone, and a direct connect to another URL
+      // (Tauri `server_ready`, the reconnect scheduler, the health-check retry)
+      // reaches it without `retargetToServer`, which only fires when the server
+      // ids differ. In-memory only: this runs no `clearPersistedState()` beyond
+      // forgetSession's own, so what a switch keeps on disk is unchanged. wsUrl and
+      // apiToken are re-recorded at `auth_ok`, after this.
+      get()._resetSessionMemory();
     }
     if (_retryCount === 0 && get().activeServerId !== ownedServerId) {
       retargetToServer(set, get, ownedServerId);
@@ -3835,9 +3843,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       ...createEmptyInFlightMarkers(),
       // #8411 / #7588 — the object-shaped transient readings and the active-session
       // panels, the same pair `disconnect()` and `_resetSessionMemory` spread. A
-      // direct `connect()` to another URL reaches this action alone (#8207), and an
-      // open references modal or a pending file-open from the old daemon is as wrong
-      // there as after a switch.
+      // direct `connect()` to another URL runs this action and then
+      // `_resetSessionMemory()` (#8207), so an open references modal or a pending
+      // file-open from the old daemon is cleared there as after a switch.
       ...createEmptyConnectionReadings(),
       ...createEmptySessionPanels(),
       // #7555 — `messages` and `terminalRawBuffer` used to be spelled out here.
@@ -3976,7 +3984,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `scheduledTasks`, `credentialsStatus`, `byokCredentialsStatus`, their
       // selections and error) whose satellites are cleared just above, and the
       // Control Room survey readings. Without it a different-daemon `connect()`
-      // (this action is all it reaches, #8207) showed server A's run list and
+      // (before #8207 this action was all it reached) showed server A's run list and
       // A's masked key previews beside B's empty satellites. Spread rather than
       // spelled out so this site and `_resetSessionMemory` cannot drift. NOT in
       // `disconnect()` and NOT in `auth_ok`'s non-reconnect branch — each member

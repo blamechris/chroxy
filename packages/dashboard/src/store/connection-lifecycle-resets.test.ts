@@ -1298,3 +1298,114 @@ describe('#7570 connectToServer to the SAME daemon still reconnects in place', (
     expect(useConnectionStore.getState().activeServerId).toBe('srv_gone')
   })
 })
+
+describe('#8207 a DIRECT connect() to a different daemon resets connection-scoped session memory', () => {
+  // The REAL `connect()`, network edge cut (`fetch` never settles, fake timers),
+  // so only the synchronous self-clear at its top is observed. No `connectToServer`
+  // and no `retargetToServer`: this is the route Tauri `server_ready`, the
+  // reconnect scheduler and the health-check retry take, which used to reach
+  // `forgetSession()` alone and leave A's roster, replay cursors and module
+  // trackers alive for B.
+  const realActions = {
+    connect: useConnectionStore.getState().connect,
+    forgetSession: useConnectionStore.getState().forgetSession,
+    _resetSessionMemory: useConnectionStore.getState()._resetSessionMemory,
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
+    seedServerA({
+      wsUrl: SERVER_A_URL,
+      connectionPhase: 'disconnected',
+      socket: null,
+    } as unknown as Partial<State>)
+  })
+
+  afterEach(() => {
+    useConnectionStore.getState().disconnect()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    useConnectionStore.setState({ ...realActions } as unknown as Partial<State>)
+    clearMessageQueue()
+    resetReplayReconcile({ clearCursors: true })
+    resetTranscriptFetchTracking()
+    setServerScope(null)
+  })
+
+  it('control: the fixture is real — wsUrl is A and the roster is populated', () => {
+    expect(useConnectionStore.getState().wsUrl).toBe(SERVER_A_URL)
+    expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => !populated(f))).toEqual([])
+  })
+
+  it("clears A's roster, replay cursors and module trackers when connect(B) is entered", () => {
+    resetReplayReconcile({ clearCursors: true })
+    recordHistorySeq('sess-a', 42)
+    clearMessageQueue()
+    enqueueMessage('input', { type: 'input', content: 'prompt meant for server A' })
+    beginTranscriptFetch('conv-a')
+    expect(getHistoryCursors(), 'control: cursor recorded first').toEqual({ 'sess-a': 42 })
+    expect(_testQueueInternals.getQueue(), 'control: queued first').toHaveLength(1)
+
+    useConnectionStore.getState().connect(SERVER_B_URL, 'tok-b')
+
+    const survivors = CONNECTION_SCOPED_RESET_FIELDS.filter((f) => populated(f))
+    expect(survivors, "server A's roster survived a direct connect to server B").toEqual([])
+    expect(getHistoryCursors(), "A's replay cursors would ride out in B's auth").toEqual({})
+    expect(_testQueueInternals.getQueue()).toEqual([])
+    expect(
+      Object.prototype.hasOwnProperty.call(getHistoryCursors(), 'sess-a'),
+      'cursor for an A session id survived',
+    ).toBe(false)
+  })
+
+  it('touches persisted storage exactly as forgetSession() alone did (item 4 is not decided here)', () => {
+    // `forgetSession()` already runs `clearPersistedState()` on this route today;
+    // the added reset must put nothing more on disk and take nothing more off it.
+    // Pinned as equality of the storage traffic: connect(B) vs `forgetSession()`
+    // alone, from the same seed. Whether this route SHOULD keep a per-server
+    // cache is the owner's call and is not changed here.
+    const seedPersistedCache = () => {
+      persistSessionList([{
+        sessionId: 'sess-cached', name: 'cached', cwd: '/a', type: 'cli', hasTerminal: false,
+        model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null,
+      }])
+      flushPendingWrites()
+    }
+    const traffic = () => ({
+      removed: localStorageMock.removeItem.mock.calls.map((c) => c[0] as string).sort(),
+      written: localStorageMock.setItem.mock.calls.map((c) => c[0] as string).sort(),
+    })
+    seedPersistedCache()
+    localStorageMock.removeItem.mockClear()
+    localStorageMock.setItem.mockClear()
+    realActions.forgetSession()
+    flushPendingWrites()
+    const forgetOnly = traffic()
+
+    seedServerA({ wsUrl: SERVER_A_URL, connectionPhase: 'disconnected', socket: null } as unknown as Partial<State>)
+    seedPersistedCache()
+    localStorageMock.removeItem.mockClear()
+    localStorageMock.setItem.mockClear()
+    useConnectionStore.getState().connect(SERVER_B_URL, 'tok-b')
+    flushPendingWrites()
+    const viaConnect = traffic()
+
+    expect(forgetOnly.removed.length, 'control: forgetSession() does wipe persisted keys today').toBeGreaterThan(0)
+    expect(viaConnect.removed, 'connect(B) removed persisted keys beyond forgetSession()').toEqual(forgetOnly.removed)
+    expect(viaConnect.written, 'connect(B) wrote persisted keys beyond forgetSession()').toEqual(forgetOnly.written)
+  })
+
+  it('a connect to the SAME url runs neither forgetSession nor the reset', () => {
+    const resetSpy = vi.fn(realActions._resetSessionMemory)
+    const forgetSpy = vi.fn(realActions.forgetSession)
+    useConnectionStore.setState({ _resetSessionMemory: resetSpy, forgetSession: forgetSpy } as unknown as Partial<State>)
+    resetReplayReconcile({ clearCursors: true })
+    recordHistorySeq('sess-a', 42)
+    useConnectionStore.getState().connect(SERVER_A_URL, 'tok-a')
+    expect(forgetSpy).not.toHaveBeenCalled()
+    expect(resetSpy).not.toHaveBeenCalled()
+    expect(getHistoryCursors()).toEqual({ 'sess-a': 42 })
+    expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => !populated(f))).toEqual([])
+  })
+})
