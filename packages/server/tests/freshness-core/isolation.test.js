@@ -119,8 +119,19 @@ export function scannerGaps(text) {
   return { unseen: missing, phantom: extra }
 }
 
+/**
+ * The files a scan covers: every entry of `dir`. An entry that is not a regular `.js` file (a subdirectory, a
+ * symlink, an `.mjs` or `.cjs` module) would otherwise be silently never scanned, so it fails loudly instead.
+ */
+export function scannedFiles(dir) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true })
+  const bad = entries.filter((e) => !(e.isFile() && e.name.endsWith('.js'))).map((e) => e.name)
+  assert.deepEqual(bad, [], `${dir} holds entries the scan would not read: ${bad.join(', ')}`)
+  return entries.map((e) => path.join(dir, e.name)).sort()
+}
+
 function shippedFiles() {
-  return fs.readdirSync(FRESHNESS_DIR).filter((f) => f.endsWith('.js')).map((f) => path.join(FRESHNESS_DIR, f))
+  return scannedFiles(FRESHNESS_DIR)
 }
 
 proves(
@@ -159,7 +170,7 @@ for (const [label, line] of Object.entries(INJECTED)) {
 const SOURCE_FILES = ['claude-transcript-adapter.js', 'codex-transcript-adapter.js', 'index.js']
 
 function sourcesFiles() {
-  return fs.readdirSync(SOURCES_DIR).filter((f) => f.endsWith('.js')).sort().map((f) => path.join(SOURCES_DIR, f))
+  return scannedFiles(SOURCES_DIR)
 }
 
 proves(
@@ -200,10 +211,30 @@ proves('static: the freshness-sources allow-list is not the core allow-list (the
   assert.notDeepEqual(scanSource(file, "import { x } from '../transcript-sources.js'\n", CORE_RULES), [])
 })
 
+// The listing itself, shown to fail on what it would otherwise skip.
+proves('static: a scanned directory holds only regular .js files, and the listing says so loudly', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'freshness-scan-listing-'))
+  try {
+    fs.writeFileSync(path.join(dir, 'a.js'), '')
+    assert.deepEqual(scannedFiles(dir).map((f) => path.basename(f)), ['a.js'])
+    fs.writeFileSync(path.join(dir, 'x.mjs'), '')
+    assert.throws(() => scannedFiles(dir), (e) => e instanceof assert.AssertionError && /x\.mjs/.test(e.message))
+    fs.rmSync(path.join(dir, 'x.mjs'))
+    fs.mkdirSync(path.join(dir, 'sub'))
+    fs.writeFileSync(path.join(dir, 'sub', 'y.js'), '')
+    assert.throws(() => scannedFiles(dir), (e) => e instanceof assert.AssertionError && /sub/.test(e.message))
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+
 // ── an oracle for the scanner ──────────────────────────────────────────
 // The scanner reads imports with regexes over comment-stripped text, so a string holding `/*` can blank real
 // imports and the scan passes over them. A parser is the oracle: for every file the scan covers, the scanner
-// must see exactly the specifiers the parsed file names.
+// must see exactly the specifiers the parsed file names. It covers `import`, `export ... from`, `import()` and an
+// Identifier `require(...)` only; member-call forms (`module.require`, `createRequire(...)(...)`, `process.binding`)
+// are outside both the scanner and the oracle.
 const gapsOf = (f) => scannerGaps(fs.readFileSync(f, 'utf8'))
 
 proves('static: the scanner sees exactly the import specifiers a parser finds, in every file it covers', () => {
