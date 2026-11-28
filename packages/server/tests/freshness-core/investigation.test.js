@@ -13,7 +13,7 @@ import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { FIXTURE_CAPS, HOUR, MIN, REAL, SRC, T0, cleanupTmp, cleanupVariants, mustKill, rig } from './helpers/harness.js'
+import { FIXTURE_CAPS, HOUR, MIN, REAL, SRC, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, entry, must, mustKill, rig } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -526,6 +526,42 @@ proves(
   },
 )
 
+proves(
+  'read-only: a delivery the core path yields with no exchange configured is refused, and nothing reaches an outbox',
+  (M) => {
+    // No exchange is configured, so no planner yields a send and the guard is never asked. To
+    // put one in front of it, the exchange appears only AFTER `tick` has chosen its delivery
+    // (the first read of `ctx.exchange` is that choice; the second is the core's own test of
+    // whether to run the owner queue), so the owner queue yields a send to a core with the
+    // refusing delivery.
+    const r = rig(M)
+    const exchangeDir = path.join(r.root, 'exchange')
+    r.writeState([entry('s1', { state: 'blocked', blockedOn: 'the deploy', decision: 'pick one', updatedAt: T0 - MIN })])
+    const rec = r.open({ now: T0 })
+    try {
+      const exchange = M.createExchange({ dir: exchangeDir })
+      let reads = 0
+      Object.defineProperty(rec.ctx, 'exchange', { configurable: true, get: () => (reads++ === 0 ? undefined : exchange) })
+      assert.throws(
+        () => rec.tick({ source: STATE_SOURCE, slotStart: T0, now: T0 }),
+        (e) => !(e instanceof assert.AssertionError) && /cannot deliver/.test(e.message),
+        'a yielded send is refused by the core',
+      )
+      assert.ok(reads >= 2, 'the owner queue ran against the core')
+    } finally {
+      rec.close()
+    }
+    assert.equal(fs.existsSync(path.join(exchangeDir, 'outbox.jsonl')), false, 'nothing was delivered')
+  },
+  {
+    'the refusing delivery accepts the send': [edit('core.js', ': refuseDelivery })', ": () => 'delivered' })")],
+    'the send is yielded and the guard is gone': [
+      edit('core.js', ': refuseDelivery })', ": () => 'delivered' })"),
+      edit('investigation.js', "yield put({ kind: 'investigation', id: investigationKey(invId, 'open'), session: env, refs: { tick: tickId }, body: openBody }, now)", "yield { op: 'send', effect: { text: 'status?' } }\n  yield put({ kind: 'investigation', id: investigationKey(invId, 'open'), session: env, refs: { tick: tickId }, body: openBody }, now)"),
+    ],
+  },
+)
+
 // ───────────────────────────── the bounds ─────────────────────────────
 
 const perTick = (res) => {
@@ -621,4 +657,121 @@ proves(
     }
   },
   { 'each session is investigated too': [edit('investigation.js', "if (trigger === 'repeated_error' && srcHeld) return", '')] },
+)
+
+proves(
+  'bounds: a session with two candidates in one tick is investigated once, by the higher-priority trigger',
+  (M) => {
+    // Tick 1: both sessions are stale and working, so each closes a first cycle. Tick 2: `a` drops
+    // out of the listing (a dropped_from_list candidate) while its closed `working_unreported`
+    // investigation of the same report still makes it due for a recheck: two candidates for `a`.
+    const w = makeWorld({ a: { report: running(), native: { turn_in_flight: true } }, b: { report: running(), native: { turn_in_flight: true } } })
+    const res = drive(M, {
+      caps: NATIVE,
+      w,
+      times: [at(2), at(3), at(4)],
+      hook: (i, time, world) => {
+        if (i === 1) world.s.a.listed = false
+      },
+    })
+    const tick2 = res.ticks[1].tickId
+    const ofA = res.closes.filter((c) => c.session.native_id === 'a' && c.refs.tick === tick2)
+    assert.deepEqual(ofA.map((c) => [c.body.trigger, c.body.classification]), [['dropped_from_list', 'gone']], 'one investigation of the session in the tick, the higher-priority trigger')
+    const perSession = new Map()
+    for (const c of res.closes) perSession.set(`${c.session.native_id}|${c.refs.tick}`, (perSession.get(`${c.session.native_id}|${c.refs.tick}`) ?? 0) + 1)
+    assert.ok([...perSession.values()].every((n) => n === 1), 'never two in one tick')
+    assert.deepEqual(res.closes.filter((c) => c.session.native_id === 'b' && c.refs.tick === tick2).map((c) => c.body.trigger), ['recheck'], 'the other session is unaffected')
+  },
+  {
+    'no dedupe, every candidate runs': [edit('policy.js', 'if (!cur || c.priority < cur.priority) best.set(c.key, c)', 'best.set(`${c.key}|${c.priority}`, c)')],
+    'the lower-priority candidate wins': [edit('policy.js', 'if (!cur || c.priority < cur.priority) best.set(c.key, c)', 'if (!cur || c.priority > cur.priority) best.set(c.key, c)')],
+  },
+)
+
+proves(
+  'bounds: rechecks whose source carries native state in its read take no budget, and add two investigation records and no read per session per tick',
+  (M) => {
+    const N = 10
+    const RECHECK_BUDGET = 2
+    // A free recheck reuses the tick's own read, so it writes exactly an open and a close record
+    // of its investigation and no check of its own: this is the ledger growth per working
+    // session per tick, once its first cycle is done.
+    const FREE_RECHECK_RECORDS = 2
+    const ids = Array.from({ length: N }, (_, i) => `f${String(i).padStart(2, '0')}`)
+    const w = makeWorld(Object.fromEntries(ids.map((id) => [id, { report: running(), native: { turn_in_flight: true } }])))
+    const times = Array.from({ length: 10 }, (_, i) => at(i + 2))
+    const res = drive(M, { caps: NATIVE, w, times, config: { investigation_budget_per_tick: 3, recheck_budget_per_tick: RECHECK_BUDGET } })
+
+    assert.ok(N > RECHECK_BUDGET, 'more working sessions than the recheck budget')
+    const last = res.ticks[res.ticks.length - 1].tickId
+    const lastBodies = perTick(res).get(last) ?? []
+    assert.equal(lastBodies.length, N, 'every working session is rechecked at the tick, beyond the budget')
+    assert.ok(lastBodies.every((b) => b.trigger === 'recheck' && b.rungs[0].outcome === 'tick_read'), 'each on the tick read')
+    const inLast = res.r.records().filter((x) => x.refs?.tick === last)
+    assert.equal(inLast.filter((x) => x.kind === 'investigation').length, FREE_RECHECK_RECORDS * N, 'two investigation records per working session')
+    assert.equal(inLast.filter((x) => x.kind === 'check' && x.body.trigger === 'investigation').length, 0, 'no read of their own')
+    assert.equal(readsOf(w, 'f00', times[times.length - 1]), 1, 'the tick read alone')
+    assert.ok([...perTick(res).values()].some((b) => b.filter((x) => x.trigger === 'recheck').length > RECHECK_BUDGET), 'more rechecks in one tick than the budget')
+  },
+  {
+    'a source with native state in its read is not free': [edit('investigation.js', 'needsRead: !caps.native_in_read, lastInvestigatedAt: last.at', 'needsRead: true, lastInvestigatedAt: last.at')],
+    'free rechecks draw on the recheck budget': [edit('policy.js', 'return [...cycles, ...free, ...paid]', 'return [...cycles, ...free.slice(0, recheckBudget), ...paid]')],
+  },
+)
+
+proves(
+  'replay: a tick slot run again reuses the recorded investigation, opens no other and reads nothing new',
+  (M) => {
+    const slot = at(2)
+    const config = () => M.coreConfig({ sources: { [SOURCE]: PLAIN } })
+    const make = () => {
+      const w = makeWorld({ a: { report: running() } })
+      return { w, r: rig(M), adapter: makeAdapter(w) }
+    }
+    const open = (x, now) => x.r.open({ now, adapters: [x.adapter], config: config() })
+    // A clean run, to name the cut points: the appends of the slot's tick, by record.
+    const clean = make()
+    const crec = open(clean, slot)
+    const before = clean.r.records().length
+    crec.tick({ source: SOURCE, slotStart: slot, now: slot })
+    crec.close()
+    const tickRecords = clean.r.records().slice(before)
+    const cuts = {
+      'before the investigation closes': tickRecords.findIndex((x) => x.kind === 'investigation' && x.body.phase === 'close'),
+      'before the tick closes': tickRecords.findIndex((x) => x.kind === 'tick' && x.body.phase === 'close'),
+    }
+    assert.ok(Object.values(cuts).every((c) => c > 0), 'both cut points exist')
+    assert.ok(cuts['before the investigation closes'] < cuts['before the tick closes'])
+    for (const [label, cut] of Object.entries(cuts)) {
+      const x = make()
+      const rec = open(x, slot)
+      const real = rec.handle.append
+      let n = 0
+      rec.handle.append = (d, a) => {
+        if (n++ >= cut) throw new Error('crash')
+        return real(d, a)
+      }
+      assert.throws(() => rec.tick({ source: SOURCE, slotStart: slot, now: slot }), /crash/, label)
+      rec.close()
+      const recorded = x.r.kinds('investigation').map((r) => r.id)
+      const readsBefore = x.w.log.filter((l) => l.call === 'read').length
+      must(() => {
+        const again = open(x, slot)
+        again.tick({ source: SOURCE, slotStart: slot, now: slot })
+        again.close()
+      }, `the replay ${label}`)
+      const opens = x.r.kinds('investigation', (r) => r.body.phase === 'open')
+      const closes = x.r.kinds('investigation', (r) => r.body.phase === 'close')
+      assert.equal(opens.length, 1, `${label}: one investigation opened`)
+      assert.equal(closes.length, 1, `${label}: one investigation closed`)
+      assert.ok(recorded.every((id) => x.r.kinds('investigation').some((r) => r.id === id)), `${label}: the recorded investigation is kept`)
+      assert.equal(opens[0].id, clean.r.kinds('investigation', (r) => r.body.phase === 'open')[0].id, `${label}: the same investigation`)
+      assert.equal(x.w.log.filter((l) => l.call === 'read').length, readsBefore, `${label}: no new read`)
+      assert.equal(x.r.records().length, clean.r.records().length, `${label}: the replay leaves the clean run's records`)
+    }
+  },
+  {
+    'a recorded investigation read is made again': [edit('investigation.js', "const recorded = ctx.policy.reuseRecorded(ctx.state.index, key, 'check')", 'const recorded = null')],
+    'the investigation of this tick is not resumed': [edit('investigation.js', 'if (inv.sk === s.sk && inv.tickId === tickId) {', 'if (false) {')],
+  },
 )

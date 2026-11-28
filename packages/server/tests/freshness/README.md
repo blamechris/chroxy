@@ -400,7 +400,8 @@ with the check it read (`read`) and the evidence classes that read supplied
 the latest successful read of the cycle, the re-read or, if the re-read
 failed, its retry, and from the tick's own read only when neither
 succeeded; else a separate read) and `classify`. A recheck runs only
-`activity_read` and `classify`.
+`activity_read` and `classify`, and its close record always ends with the
+`classify` rung (on a source with no native state at all it is the only rung).
 
 Classifications and their effect: `working_unreported` and
 `waiting_on_background` are rechecked (the second is surfaced once the report
