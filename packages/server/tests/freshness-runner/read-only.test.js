@@ -233,7 +233,7 @@ proves(
     'the state file is written': [edit(R, 'const sources = []', "fs.appendFileSync(paths.stateFile, ' ')\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
     'a file is written beside the ledger': [edit(R, 'const sources = []', "fs.writeFileSync(path.join(path.dirname(ledger), 'outbox.json'), '{}')\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
     // A read-only open is not write intent and an fd metadata call carries no path: only the snapshot sees these.
-    'the state file metadata is changed through a descriptor': [edit(R, 'const sources = []', "const fd = fs.openSync(paths.stateFile, 'r'); fs.futimesSync(fd, 1, 1); fs.fchmodSync(fd, 0o600); fs.closeSync(fd)\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
+    'the state file metadata is changed through a descriptor': [edit(R, 'const sources = []', "const fd = fs.openSync(paths.stateFile, 'r'); try { fs.futimesSync(fd, 1, 1) } catch {} try { fs.fchmodSync(fd, 0o444) } catch {} fs.closeSync(fd)\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
     // Each of these writes to a path under a directory that does not exist, so the real call fails (caught) and only the trap's record of the operand can fail the check.
     'a file is renamed out of the ledger directory': [edit(R, 'const sources = []', "try { fs.renameSync(path.join(ledger, 'ledger.jsonl.none'), path.join(path.dirname(ledger), 'nodir', 'moved')) } catch {}\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
     'a file is copied out of the ledger directory': [edit(R, 'const sources = []', "try { fs.cpSync(path.join(ledger, 'ledger.jsonl.none'), path.join(path.dirname(ledger), 'nodir', 'copy')) } catch {}\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
@@ -405,7 +405,7 @@ describe('the before/after compare sees directories as well as file bytes', () =
     const again = snapshot(root)
     const file = path.join(root, 'keep', 'f.txt')
     const mode = fs.statSync(file).mode & 0o7777
-    fs.chmodSync(file, mode ^ 0o100)
+    fs.chmodSync(file, mode ^ 0o200) // the owner write bit: POSIX sees it, and Windows maps it to the read-only attribute (it ignores the execute bit)
     assert.notDeepEqual(snapshot(root), again, 'a mode change')
     fs.chmodSync(file, mode)
     assert.deepEqual(snapshot(root), again)

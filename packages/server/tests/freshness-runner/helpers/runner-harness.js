@@ -140,7 +140,7 @@ export function runMain(M, argv, { packageRoot, now = T0 } = {}) {
 
 /**
  * Every file under `dir` with its mode, modification time and bytes, and every directory under it (keyed with a
- * trailing separator, holding its mode and modification time), for before/after comparison. A new or removed empty
+ * trailing `/`; every key uses `/` on every platform, holding its mode and modification time), for before/after comparison. A new or removed empty
  * directory, a chmod and a utimes are differences. This is what sees the effect of a file-descriptor metadata call
  * (`fchmod`, `fchown`, `futimes` on a descriptor opened read-only), which the trap cannot: it carries no path.
  */
@@ -150,13 +150,14 @@ export function snapshot(dir) {
     const st = fs.lstatSync(p)
     return `mode=${(st.mode & 0o7777).toString(8)} mtimeMs=${st.mtimeMs}`
   }
+  const key = (p) => path.relative(dir, p).split(path.sep).join('/') // POSIX keys on every platform
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const p = path.join(d, e.name)
       if (e.isDirectory()) {
-        out[path.relative(dir, p) + path.sep] = `<directory> ${meta(p)}`
+        out[`${key(p)}/`] = `<directory> ${meta(p)}`
         walk(p)
-      } else out[path.relative(dir, p)] = `${meta(p)}\n${fs.readFileSync(p, 'utf8')}`
+      } else out[key(p)] = `${meta(p)}\n${fs.readFileSync(p, 'utf8')}`
     }
   }
   walk(dir)
