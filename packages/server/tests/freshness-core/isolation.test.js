@@ -19,7 +19,7 @@ import http from 'node:http'
 import https from 'node:https'
 import dgram from 'node:dgram'
 import childProcess from 'node:child_process'
-import { parse as acornParse } from 'acorn'
+import { parsedSpecifiers, scanSource, scannedFiles, scannerGaps } from './helpers/import-scan.js'
 import { FIXTURE_CAPS, MIN, REAL, SRC, T0, cleanupTmp, cleanupVariants, entry, fixtureAdapter, fixtureSession, loadVariant, rig, mustKill, xrig } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
@@ -48,6 +48,7 @@ const CORE_RULES = {
   files: [path.join(SRC, 'declared-status.js')],
   builtins: new Set(['node:fs', 'node:os', 'node:path', 'node:crypto']),
   packages: new Set(['@chroxy/protocol']),
+  words: FORBIDDEN_WORDS,
 }
 // The live transcript readers add the daemon's transcript locator and nothing else; no os, crypto or package.
 const SOURCES_RULES = {
@@ -55,80 +56,11 @@ const SOURCES_RULES = {
   files: [path.join(SRC, 'transcript-sources.js')],
   builtins: new Set(['node:fs', 'node:path']),
   packages: new Set(),
+  words: FORBIDDEN_WORDS,
 }
 
-function stripComments(text) {
-  return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
-}
-
-/** The import specifiers the scanner sees in a source text (regexes over the comment-stripped text). */
-export function importSpecifiers(text) {
-  const code = stripComments(text)
-  return [...code.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g), ...code.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g), ...code.matchAll(/\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g), ...code.matchAll(/^\s*import\s+['"]([^'"]+)['"]/gm)].map((m) => m[1])
-}
-
-/** What a source text imports, and every forbidden name it uses. */
-export function scanSource(file, text, rules = CORE_RULES) {
-  const code = stripComments(text)
-  const violations = []
-  for (const spec of importSpecifiers(text)) {
-    if (spec.startsWith('.')) {
-      const target = path.resolve(path.dirname(file), spec)
-      const inside = rules.dirs.includes(path.dirname(target)) || rules.files.includes(target)
-      if (!inside) violations.push(`imports ${spec}`)
-    } else if (!rules.packages.has(spec) && !rules.builtins.has(spec)) {
-      violations.push(`imports ${spec}`)
-    }
-  }
-  const word = FORBIDDEN_WORDS.exec(code)
-  if (word) violations.push(`uses ${word[0]}`)
-  return violations
-}
-
-/** Every module specifier a parsed file names: static imports, re-exports, and import()/require() calls. A call whose argument is not a literal is `<non-literal>`. */
-export function parsedSpecifiers(text) {
-  const out = []
-  const ast = acornParse(text, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true })
-  const literal = (n) => (n && n.type === 'Literal' && typeof n.value === 'string' ? n.value : '<non-literal>')
-  const walk = (n) => {
-    if (!n || typeof n.type !== 'string') return
-    if (n.type === 'ImportDeclaration' || n.type === 'ExportAllDeclaration' || (n.type === 'ExportNamedDeclaration' && n.source)) out.push(literal(n.source))
-    else if (n.type === 'ImportExpression') out.push(literal(n.source))
-    else if (n.type === 'CallExpression' && n.callee.type === 'Identifier' && n.callee.name === 'require') out.push(literal(n.arguments[0]))
-    for (const v of Object.values(n)) {
-      if (Array.isArray(v)) v.forEach(walk)
-      else if (v && typeof v === 'object') walk(v)
-    }
-  }
-  walk(ast)
-  return out
-}
-
-/** The specifiers the parser finds that the scanner does not, and the reverse; both empty when the scanner sees every import. */
-export function scannerGaps(text) {
-  const sorted = (a) => [...a].sort()
-  const scanned = sorted(importSpecifiers(text))
-  const parsed = sorted(parsedSpecifiers(text))
-  const missing = [...parsed]
-  const extra = []
-  for (const s of scanned) {
-    const i = missing.indexOf(s)
-    if (i < 0) extra.push(s)
-    else missing.splice(i, 1)
-  }
-  return { unseen: missing, phantom: extra }
-}
-
-/**
- * The files a scan covers: every entry of `dir`. An entry that is not a regular `.js` file (a subdirectory, a
- * symlink, an `.mjs` or `.cjs` module) would otherwise be silently never scanned, so it fails loudly instead.
- */
-export function scannedFiles(dir) {
-  const entries = fs.readdirSync(dir, { withFileTypes: true })
-  const bad = entries.filter((e) => !(e.isFile() && e.name.endsWith('.js'))).map((e) => e.name)
-  assert.deepEqual(bad, [], `${dir} holds entries the scan would not read: ${bad.join(', ')}`)
-  return entries.map((e) => path.join(dir, e.name)).sort()
-}
+/** `scanSource` with the core's rules unless others are given. */
+const scan = (file, text, rules = CORE_RULES) => scanSource(file, text, rules)
 
 function shippedFiles() {
   return scannedFiles(FRESHNESS_DIR)
@@ -139,7 +71,7 @@ proves(
   () => {
     const files = shippedFiles()
     assert.ok(files.length >= 10, 'the scan covers the module')
-    for (const f of files) assert.deepEqual(scanSource(f, fs.readFileSync(f, 'utf8')), [], path.basename(f))
+    for (const f of files) assert.deepEqual(scan(f, fs.readFileSync(f, 'utf8')), [], path.basename(f))
   },
 )
 
@@ -160,7 +92,7 @@ for (const [label, line] of Object.entries(INJECTED)) {
   proves(`static: the scan flags ${label}`, () => {
     const file = path.join(FRESHNESS_DIR, 'core.js')
     const text = fs.readFileSync(file, 'utf8') + '\n' + line + '\n'
-    assert.notDeepEqual(scanSource(file, text), [])
+    assert.notDeepEqual(scan(file, text), [])
   })
 }
 
@@ -179,7 +111,7 @@ proves(
     const files = sourcesFiles()
     const names = files.map((f) => path.basename(f))
     for (const n of SOURCE_FILES) assert.ok(names.includes(n), `the listing contains ${n}`)
-    for (const f of files) assert.deepEqual(scanSource(f, fs.readFileSync(f, 'utf8'), SOURCES_RULES), [], path.basename(f))
+    for (const f of files) assert.deepEqual(scan(f, fs.readFileSync(f, 'utf8'), SOURCES_RULES), [], path.basename(f))
   },
 )
 
@@ -199,16 +131,16 @@ for (const [label, [name, line]] of Object.entries(SOURCES_INJECTED)) {
   proves(`static: the freshness-sources scan flags ${label}`, () => {
     const file = path.join(SOURCES_DIR, name)
     const text = fs.readFileSync(file, 'utf8') + '\n' + line + '\n'
-    assert.notDeepEqual(scanSource(file, text, SOURCES_RULES), [])
+    assert.notDeepEqual(scan(file, text, SOURCES_RULES), [])
   })
 }
 
 proves('static: the freshness-sources allow-list is not the core allow-list (the core may use os; a daemon module is flagged for both)', () => {
   const file = path.join(SOURCES_DIR, 'index.js')
-  assert.deepEqual(scanSource(file, "import os from 'node:os'\n", CORE_RULES), [])
-  assert.notDeepEqual(scanSource(file, "import os from 'node:os'\n", SOURCES_RULES), [])
-  assert.deepEqual(scanSource(file, "import { x } from '../transcript-sources.js'\n", SOURCES_RULES), [])
-  assert.notDeepEqual(scanSource(file, "import { x } from '../transcript-sources.js'\n", CORE_RULES), [])
+  assert.deepEqual(scan(file, "import os from 'node:os'\n", CORE_RULES), [])
+  assert.notDeepEqual(scan(file, "import os from 'node:os'\n", SOURCES_RULES), [])
+  assert.deepEqual(scan(file, "import { x } from '../transcript-sources.js'\n", SOURCES_RULES), [])
+  assert.notDeepEqual(scan(file, "import { x } from '../transcript-sources.js'\n", CORE_RULES), [])
 })
 
 // The listing itself, shown to fail on what it would otherwise skip.
