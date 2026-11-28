@@ -12,7 +12,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { REAL_TREE, SRC, cleanupTmp, cleanupVariants, mustKillTree, rig } from '../freshness-core/helpers/harness.js'
+import { SRC, cleanupTmp, cleanupVariants, mustKillTree, rig } from '../freshness-core/helpers/harness.js'
+import { REAL_TREE } from './helpers/real-tree.js'
 import { MIN, SRC_NAME, T0, assistant, assistantBlocks, block, iso, jsonl, store, toolResult, user } from './helpers/transcripts.js'
 
 afterEach(() => cleanupTmp())
