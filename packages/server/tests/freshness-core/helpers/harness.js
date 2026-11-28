@@ -23,9 +23,6 @@ export const STATE_SOURCE = 'chroxy-state-file'
 
 export const REAL = await import(pathToFileURL(path.join(SRC, 'freshness/index.js')).href)
 
-/** The real core and the real transcript sources, merged, as `loadTreeVariant` returns for no edits. */
-export const REAL_TREE = { ...REAL, ...(await import(pathToFileURL(path.join(SRC, 'freshness-sources/index.js')).href)) }
-
 function repoNodeModules() {
   let dir = SRC
   for (let i = 0; i < 6; i++) {

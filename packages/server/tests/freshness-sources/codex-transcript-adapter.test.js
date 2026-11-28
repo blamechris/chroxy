@@ -7,7 +7,8 @@ import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { REAL_TREE, SRC, cleanupTmp, cleanupVariants, mustKillTree, rig } from '../freshness-core/helpers/harness.js'
+import { SRC, cleanupTmp, cleanupVariants, mustKillTree, rig } from '../freshness-core/helpers/harness.js'
+import { REAL_TREE } from './helpers/real-tree.js'
 import { T0 } from './helpers/transcripts.js'
 
 afterEach(() => cleanupTmp())
