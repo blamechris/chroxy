@@ -22,7 +22,7 @@ import fs, { writeFileSync as namedWriteFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import path from 'node:path'
 import { cleanupTmp, tmp } from '../freshness-core/helpers/harness.js'
-import { relativeClosure, scanParsed, scanSource, scannedFiles, scannerGaps } from '../freshness-core/helpers/import-scan.js'
+import { relativeClosure, scanParsed, scanSource, scannedFiles, scannerGaps, stripComments, stripCommentsParsed } from '../freshness-core/helpers/import-scan.js'
 import { FS_HOOKS, REAL_RUNNER, RUNNER_DIR, SRC, T0, cleanupVariants, install, ledgerRecords, must, mustKillRunner, runMain, snapshot, tickArgs, trapped, withEnv, world } from './helpers/runner-harness.js'
 
 afterEach(() => cleanupTmp())
@@ -160,6 +160,7 @@ const CLOSURE_INJECTED = {
   'a bare fetch in the ledger': ['freshness/file-ledger.js', "const f = () => fetch('http://example.invalid')"],
   'an import that pulls the daemon in': ['freshness/index.js', "import '../session-manager.js'"],
   'an import of a file that does not exist': ['freshness/index.js', "import '../no-such-module.js'"],
+  'a bare fetch hidden between strings holding a comment opener and closer': ['freshness/index.js', "const a = '/*'\nfetch('http://example.invalid')\nconst b = '*/'"],
   'a socket import hidden by a string holding a comment opener': ['freshness/index.js', "const a = '/*'\nimport net from 'node:net'\nconst b = '*/'"],
 }
 for (const [label, [name, line]] of Object.entries(CLOSURE_INJECTED)) {
@@ -170,6 +171,15 @@ for (const [label, [name, line]] of Object.entries(CLOSURE_INJECTED)) {
     assert.notDeepEqual(scanClosure(read).violations, [])
   })
 }
+
+proves('static: comments are found by the parser, so a string holding a comment opener hides no word', () => {
+  const text = "const a = '/*'\nfetch('http://x')\nconst b = '*/'\n// fetch in a comment\n/* fetch in a block */\n"
+  assert.ok(!stripComments(text).includes('fetch'), 'the regex strip eats the code between the strings')
+  assert.ok(stripCommentsParsed(text).includes("fetch('http://x')"), 'the parser strip keeps it')
+  assert.equal(stripCommentsParsed(text).split('fetch').length - 1, 1, 'and blanks the real comments')
+  assert.deepEqual(scanParsed('x.js', text, CLOSURE_RULES), ['uses fetch'])
+  assert.deepEqual(scanSource('x.js', text, CLOSURE_RULES), ['uses fetch'])
+})
 
 proves('static: the closure walk follows every form of relative import and reports what it cannot follow', () => {
   const dir = fs.realpathSync.native(tmp())
@@ -222,6 +232,8 @@ proves(
     'a process is spawned': [edit(R, 'const sources = []', "try { cp.execFileSync('true') } catch {}\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport cp from 'node:child_process'")],
     'the state file is written': [edit(R, 'const sources = []', "fs.appendFileSync(paths.stateFile, ' ')\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
     'a file is written beside the ledger': [edit(R, 'const sources = []', "fs.writeFileSync(path.join(path.dirname(ledger), 'outbox.json'), '{}')\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
+    // A read-only open is not write intent and an fd metadata call carries no path: only the snapshot sees these.
+    'the state file metadata is changed through a descriptor': [edit(R, 'const sources = []', "const fd = fs.openSync(paths.stateFile, 'r'); fs.futimesSync(fd, 1, 1); fs.fchmodSync(fd, 0o600); fs.closeSync(fd)\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
     // Each of these writes to a path under a directory that does not exist, so the real call fails (caught) and only the trap's record of the operand can fail the check.
     'a file is renamed out of the ledger directory': [edit(R, 'const sources = []', "try { fs.renameSync(path.join(ledger, 'ledger.jsonl.none'), path.join(path.dirname(ledger), 'nodir', 'moved')) } catch {}\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
     'a file is copied out of the ledger directory': [edit(R, 'const sources = []', "try { fs.cpSync(path.join(ledger, 'ledger.jsonl.none'), path.join(path.dirname(ledger), 'nodir', 'copy')) } catch {}\n  const sources = []"), edit(R, "import path from 'node:path'", "import path from 'node:path'\nimport fs from 'node:fs'")],
@@ -321,7 +333,7 @@ describe('the trap records every path operand of every write entry point', () =>
       assert.deepEqual([...new Set(writes)], operands.slice(0, hook.paths), `${hook.host}.${hook.name}`) // a hook can reach another (appendFileSync calls writeFileSync), so compare the distinct paths
       seen.push(`${hook.host}.${hook.name}`)
     }
-    for (const must of ['fs.renameSync', 'fs.copyFileSync', 'fs.linkSync', 'fs.symlinkSync', 'fs.cpSync', 'fs.rmdirSync', 'fs.mkdtempSync', 'fs.chmodSync', 'fs.openSync', 'fs.open', 'fs.createWriteStream', 'fs.writeFile', 'promises.writeFile', 'promises.appendFile', 'promises.rename', 'promises.rm', 'promises.mkdir', 'promises.open', 'promises.cp', 'promises.copyFile', 'promises.unlink', 'promises.link', 'promises.symlink', 'promises.chmod', 'promises.truncate', 'promises.utimes']) assert.ok(seen.includes(must), `${must} is hooked`)
+    for (const hooked of ['fs.renameSync', 'fs.copyFileSync', 'fs.linkSync', 'fs.symlinkSync', 'fs.cpSync', 'fs.rmdirSync', 'fs.mkdtempSync', 'fs.chmodSync', 'fs.openSync', 'fs.open', 'fs.createWriteStream', 'fs.writeFile', 'promises.writeFile', 'promises.appendFile', 'promises.rename', 'promises.rm', 'promises.mkdir', 'promises.open', 'promises.cp', 'promises.copyFile', 'promises.unlink', 'promises.link', 'promises.symlink', 'promises.chmod', 'promises.truncate', 'promises.utimes']) assert.ok(seen.includes(hooked), `${hooked} is hooked`)
   })
 
   it('records a write-flag open, a numeric write flag, a Buffer path and a URL path, and not a read open or a descriptor', () => {
@@ -386,8 +398,22 @@ describe('the before/after compare sees directories as well as file bytes', () =
     fs.rmdirSync(path.join(root, 'gone'))
     assert.notDeepEqual(snapshot(root), base)
     fs.mkdirSync(path.join(root, 'gone'))
-    assert.deepEqual(snapshot(root), base)
+    assert.deepEqual(Object.keys(snapshot(root)), Object.keys(base), 'the same names')
     fs.writeFileSync(path.join(root, 'keep', 'f.txt'), 'two')
     assert.notDeepEqual(snapshot(root), base)
+    fs.writeFileSync(path.join(root, 'keep', 'f.txt'), 'one')
+    const again = snapshot(root)
+    const file = path.join(root, 'keep', 'f.txt')
+    const mode = fs.statSync(file).mode & 0o7777
+    fs.chmodSync(file, mode ^ 0o100)
+    assert.notDeepEqual(snapshot(root), again, 'a mode change')
+    fs.chmodSync(file, mode)
+    assert.deepEqual(snapshot(root), again)
+    fs.utimesSync(file, 1, 1)
+    assert.notDeepEqual(snapshot(root), again, 'a modification time change')
+    fs.utimesSync(path.join(root, 'keep'), 1, 1)
+    const dirBase = snapshot(root)
+    fs.utimesSync(path.join(root, 'keep'), 2, 2)
+    assert.notDeepEqual(snapshot(root), dirBase, 'a directory modification time change')
   })
 })

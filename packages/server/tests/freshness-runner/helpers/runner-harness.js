@@ -1,6 +1,7 @@
 /**
  * Fixtures, the mutation loader and the outward-call trap for the freshness
- * runner. Everything is invented data in temp directories; no real state file,
+ * runner. Residual: `fchmod`, `fchown` and `futimes` on a read-only descriptor carry no path and are not trapped
+ * (the sandbox lists them as `fd-metadata-known-residual`); `snapshot` is what catches their effect on watched files. Everything is invented data in temp directories; no real state file,
  * registry or transcript is read. Registers no tests.
  *
  * A mutant is the real `src` tree with ONE edit applied to a copy, loaded as
@@ -138,18 +139,24 @@ export function runMain(M, argv, { packageRoot, now = T0 } = {}) {
 }
 
 /**
- * Every file under `dir` with its bytes, and every directory under it (keyed with a trailing separator and
- * holding `<directory>`), for before/after comparison. A new or removed empty directory is a difference.
+ * Every file under `dir` with its mode, modification time and bytes, and every directory under it (keyed with a
+ * trailing separator, holding its mode and modification time), for before/after comparison. A new or removed empty
+ * directory, a chmod and a utimes are differences. This is what sees the effect of a file-descriptor metadata call
+ * (`fchmod`, `fchown`, `futimes` on a descriptor opened read-only), which the trap cannot: it carries no path.
  */
 export function snapshot(dir) {
   const out = {}
+  const meta = (p) => {
+    const st = fs.lstatSync(p)
+    return `mode=${(st.mode & 0o7777).toString(8)} mtimeMs=${st.mtimeMs}`
+  }
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const p = path.join(d, e.name)
       if (e.isDirectory()) {
-        out[path.relative(dir, p) + path.sep] = '<directory>'
+        out[path.relative(dir, p) + path.sep] = `<directory> ${meta(p)}`
         walk(p)
-      } else out[path.relative(dir, p)] = fs.readFileSync(p, 'utf8')
+      } else out[path.relative(dir, p)] = `${meta(p)}\n${fs.readFileSync(p, 'utf8')}`
     }
   }
   walk(dir)
@@ -243,8 +250,8 @@ export function trapped(fn) {
       return real.apply(this, args)
     })
   }
-  syncBuiltinESMExports()
   try {
+    syncBuiltinESMExports()
     const result = fn()
     return { result, hits, writes }
   } finally {

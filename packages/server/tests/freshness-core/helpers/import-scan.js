@@ -24,6 +24,22 @@ export function stripComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
 }
 
+/**
+ * `text` with every comment blanked (newlines kept), the comments found by the parser rather than by regexes: a
+ * string holding `/*` or `//` is never taken for one, so the code after it is still read. Throws when `text` does not parse.
+ */
+export function stripCommentsParsed(text) {
+  const ranges = []
+  acornParse(text, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true, onComment: (_block, _t, start, end) => ranges.push([start, end]) })
+  let out = ''
+  let at = 0
+  for (const [start, end] of ranges) {
+    out += text.slice(at, start) + text.slice(start, end).replace(/[^\n]/g, ' ')
+    at = end
+  }
+  return out + text.slice(at)
+}
+
 /** The import specifiers the scanner sees in a source text (regexes over the comment-stripped text). */
 export function importSpecifiers(text) {
   const code = stripComments(text)
@@ -103,7 +119,7 @@ export function scanSource(file, text, rules) {
     const v = checkSpecifier(file, spec, rules)
     if (v) violations.push(v)
   }
-  const word = forbiddenWord(stripComments(text), rules)
+  const word = forbiddenWord(stripCommentsParsed(text), rules)
   if (word) violations.push(`uses ${word}`)
   return violations
 }
@@ -115,7 +131,7 @@ export function scanParsed(file, text, rules) {
     const v = checkSpecifier(file, spec, rules)
     if (v) violations.push(v)
   }
-  const word = forbiddenWord(stripComments(text), rules)
+  const word = forbiddenWord(stripCommentsParsed(text), rules)
   if (word) violations.push(`uses ${word}`)
   return violations
 }
