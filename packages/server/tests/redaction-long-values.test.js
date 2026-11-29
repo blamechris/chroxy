@@ -74,9 +74,9 @@ describe('a quoted value is redacted up to its closing quote, whatever its lengt
   })
 
   it('a value that holds escaped quotes is read to its real closing quote', () => {
-    const out = redactValue(`password="${'ab \\" cd '.repeat(300)}" kept`)
-    assert.ok(!out.includes('cd \\"'), out.slice(0, 60))
-    assert.ok(out.endsWith(' kept'))
+    // The input holds an escaped quote every 8 characters: a reader that stopped at the first of
+    // them would leave `cd \\" ab` in the output. The exact output is the assertion.
+    assert.equal(redactValue(`password="${'ab \\" cd '.repeat(300)}" kept`), 'password= [REDACTED] kept')
   })
 
   it('a value with no closing quote at the end of the input is redacted to the end', () => {
@@ -84,6 +84,16 @@ describe('a quoted value is redacted up to its closing quote, whatever its lengt
       const out = redactValue(`${open}${SPACED}`)
       assertNoBody(out, SPACED_LINES)
       assert.ok(out.endsWith('[REDACTED]'), `${open}: ${out.slice(-30)}`)
+    }
+  })
+
+  it('a lone backslash at the end of the input does not defeat the end-of-input rule', () => {
+    for (const open of ['password="', "password='", "password=$'", 'password=\\"']) {
+      const out = redactValue(`${open}${'qz '.repeat(500)}\\`)
+      assert.ok(!out.includes('qz'), `${open}: ${out.slice(0, 40)}`)
+      assert.ok(out.endsWith('[REDACTED]'), `${open}: ${out.slice(-30)}`)
+      const kept = redactSensitivePreservingEscapes(`${open}${'qz '.repeat(500)}\\`)
+      assert.ok(!kept.includes('qz'), `logger, ${open}: ${kept.slice(0, 40)}`)
     }
   })
 
@@ -138,6 +148,31 @@ describe('a PEM private-key block is redacted (#9396)', () => {
     assertNoBody(out)
     assert.ok(!out.includes('DEK-Info') && !out.includes('AES-128-CBC'), out)
     assert.ok(out.endsWith('\nok'))
+  })
+
+  it('bare: a PGP armor header that holds two dashes does not end the body', () => {
+    const out = redactValue(`${BEGIN('PGP PRIVATE KEY BLOCK')}\nComment: backup -- keep private\n\n${BODY_LINES.join('\n')}\n${END('PGP PRIVATE KEY BLOCK')}\nok`)
+    assertNoBody(out)
+    assert.ok(!out.includes('keep private'), out)
+    assert.ok(out.endsWith('\nok'))
+  })
+
+  it('bare: runs of one to four dashes inside the headers or the body do not end it', () => {
+    for (let n = 1; n <= 4; n++) {
+      const run = '-'.repeat(n)
+      const out = redactValue(`${BEGIN('RSA PRIVATE KEY')}\nDEK-Info: AES ${run} CBC\n\n${BODY_LINES.slice(0, 13).join('\n')}\nxy${run}z\n${BODY_LINES.slice(13).join('\n')}\n${END('RSA PRIVATE KEY')}\nok`)
+      assertNoBody(out)
+      assert.ok(!out.includes('CBC'), `${n} dashes: ${out}`)
+      assert.ok(out.endsWith('\nok'), `${n} dashes: ${out.slice(-20)}`)
+    }
+  })
+
+  it('bare: two dashes inside a PKCS#8 or RSA block headers, after a key name too', () => {
+    for (const label of ['PRIVATE KEY', 'RSA PRIVATE KEY']) {
+      const text = `${BEGIN(label)}\nX-Note: a -- b\n\n${BODY_LINES.join('\n')}\n${END(label)}\nok`
+      assertNoBody(redactValue(text))
+      assertNoBody(redactValue(`private_key: ${text}`))
+    }
   })
 
   it('bare: a block with no END line is redacted to where it stops', () => {

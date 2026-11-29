@@ -17,14 +17,15 @@
 // PEM private-key block (#9396): `-----BEGIN [label ]PRIVATE KEY-----`, a body, and the
 // `-----END …-----` line, which is optional so a truncated block is redacted too. Real
 // newlines and the JSON-escaped `\n` form both match: the body is any run of characters
-// that holds no two dashes in a row (base64 and the legacy `Proc-Type:` / `DEK-Info:` headers
-// hold single dashes at most), so the scan from one BEGIN stops at the first `--`: the END line,
+// that holds no run of five dashes, the PEM boundary (base64, the legacy `Proc-Type:` /
+// `DEK-Info:` headers and an armor `Comment: a -- b` line hold shorter runs), so the scan from
+// one BEGIN stops at the first `-----`: the END line,
 // the next BEGIN, or the end of the input.
 // Linear: the label run is at most 40 characters, so a start costs a constant; the body is an
-// unrolled loop whose two branches begin with different characters (`[^-]` and `-(?!-)`), so there
+// unrolled loop whose two branches begin with different characters (`[^-]` and `-(?!----)`, a lookahead of four characters), so there
 // is one way to read it and no backtracking; it cannot fail, so it is never re-read, and a later
-// start lies beyond the `--` that ended it.
-const PEM_PRIVATE_KEY_SOURCE = String.raw `-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[^-]*(?:-(?!-)[^-]*)*(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----)?`;
+// start lies beyond the `-----` that ended it.
+const PEM_PRIVATE_KEY_SOURCE = String.raw `-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[^-]*(?:-(?!----)[^-]*)*(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----)?`;
 // Sensitive patterns to redact from strings.
 //
 // The key-name pattern below redacts the value after a secret-sounding key name. The key may be
@@ -43,7 +44,9 @@ const PEM_PRIVATE_KEY_SOURCE = String.raw `-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?:
 // the hostile shapes.
 //
 // A value that reaches the END OF THE INPUT with no closing quote is redacted to the end (`$`
-// without the `m` flag). That is fail-safe, and it is what keeps the scan-window cut safe
+// without the `m` flag), and so is one whose last character is a lone backslash (`\\?$`: an
+// escape pair needs a second character, and the cut can fall right after the backslash).
+// That is fail-safe, and it is what keeps the scan-window cut safe
 // (REDACT_SCAN_MARGIN): the cut can land inside a quoted value that holds a space, and the
 // fragment left in front of the cut is then redacted whole, however long it is. A value cut by
 // a line break instead of the end of the input is not redacted past the break (the single-line
@@ -59,9 +62,9 @@ const SENSITIVE_PATTERNS = [
     // AWS secret environment assignment (#8416). The new alias has a word
     // boundary so a longer identifier ending in that name is not newly matched.
     new RegExp(String.raw `(?:token|password|secret|apiKey|api_key|authorization|credential|private_key|aws_secret_access_key|x-api-key)(?:\\?["'])?\s*[:=]\s*(?:` +
-        String.raw `"(?:[^"\\\r\n]|\\.)[^"\\\r\n]*(?:\\.[^"\\\r\n]*)*(?:"|$)` +
-        String.raw `|\$'(?:[^'\\\r\n]|\\.)[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*(?:'|$)` +
-        String.raw `|'(?:[^'\\\r\n]|\\.)[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*(?:'|$)` +
+        String.raw `"(?:[^"\\\r\n]|\\.)[^"\\\r\n]*(?:\\.[^"\\\r\n]*)*(?:"|\\?$)` +
+        String.raw `|\$'(?:[^'\\\r\n]|\\.)[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*(?:'|\\?$)` +
+        String.raw `|'(?:[^'\\\r\n]|\\.)[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*(?:'|\\?$)` +
         String.raw `|\\"(?:[^\\\r\n]|\\(?!"))[^\\\r\n]*(?:\\(?!")[^\\\r\n]*)*(?:\\"|$)` +
         String.raw `|(?:\\?["'])?` + PEM_PRIVATE_KEY_SOURCE +
         String.raw `|(?:\\?["'])?[A-Za-z0-9_\-./+=]{8,}(?:\\?["'])?)`, 'gi'),

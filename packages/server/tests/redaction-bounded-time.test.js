@@ -76,6 +76,7 @@ const GRAMMAR = [
     'token=\\"' + dashes('BEGIN PRIVATE KEY') + '\\n' + 'A'.repeat(64), "token='" + dashes('BEGIN ') + ' '.repeat(60),
     'token=-----BEGIN ' + 'A'.repeat(60), 'token=' + dashes('BEGIN PRIVATE KEY') + 'a-b-c-',
     'password=-----BEGIN -----BEGIN -----BEGIN ',
+    'token=' + dashes('BEGIN PRIVATE KEY') + 'a-b--c---d----e', 'token="a\\', "token='a b\\", "token=$'a b\\", 'token="a b \\"a b \\',
   ]],
   [API_KEY_PATTERNS[0], ['sk-ant-' + 'a'.repeat(39) + ' ', 'sk-ant-api03-' + 'a'.repeat(39) + ' ', 'sk-ant-', ' sk-ant-' + 'a-'.repeat(19)]],
   [API_KEY_PATTERNS[1], ['sk-proj-' + 'a'.repeat(39) + ' ', 'sk-proj-', ' sk-proj-' + 'a-'.repeat(19)]],
@@ -103,6 +104,9 @@ const GRAMMAR = [
     dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY') + '\n',
     dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY').slice(0, 20),
     dashes('BEGIN PRIVATE KEY') + dashes('END PRIVATE KEY') + dashes('BEGIN PRIVATE KEY'),
+    dashes('BEGIN PRIVATE KEY') + 'A-', dashes('BEGIN PRIVATE KEY') + 'A--', dashes('BEGIN PRIVATE KEY') + 'A---',
+    dashes('BEGIN PRIVATE KEY') + 'A----', dashes('BEGIN PRIVATE KEY') + 'A-----', dashes('BEGIN PRIVATE KEY') + 'a-b--c---d----e',
+    dashes('BEGIN PRIVATE KEY') + '----A', '----', '-----', '------',
     '-----BEGIN ', '-----BEGIN ' + 'A'.repeat(40), '-----BEGIN ' + 'A'.repeat(300), '-----BEGIN ' + ' '.repeat(300),
     '-----BEGIN ' + 'A'.repeat(39) + ' PRIVATE KEY', '-----BEGIN ' + 'A'.repeat(41) + ' PRIVATE KEY-----',
     '-----BEGIN -----BEGIN ', '-----BEGIN PRIVATE KEY BLOCK', '-----BEGIN PRIVATE KEY BLOCK-----',
@@ -580,14 +584,46 @@ describe('a fragment at a cut is never shown', () => {
     })
   }
 
-  it('a long quoted value cut by the admission ceiling does not show, in tool input, the logger and error text', () => {
-    const text = `${straddleHead(40_000)} password="${LONG_BODY}" trailing`
-    // Cut by the output budget as well: these callers keep the start, so the value is in the dropped part.
-    // The callers that keep the whole redacted window are the ones above; these assert nothing is shown.
-    assert.ok(!String(shown(sanitizeToolInput({ command: text }))).includes('qz'))
-    assert.ok(!logged(text).includes('qz'))
-    assert.ok(!redactAndClip(text, ERROR_TEXT_MAX, '\n[truncated]').includes('qz'))
+  it('a long quoted value in the kept part of a text past the admission ceiling does not show, in tool input, the logger and error text', () => {
+    // The secret is at the start, inside every caller's budget (10 KiB, 16 KiB, 64 KiB, less the margin);
+    // the padding after it takes the text past the ceiling, so admission clipping runs for each caller.
+    const text = `password="${LONG_BODY}" ${'x '.repeat(REDACT_ADMISSION_MAX / 2)}trailing`
+    assert.ok(text.length > REDACT_ADMISSION_MAX, 'the text is past the admission ceiling')
+    const input = shown(sanitizeToolInput({ command: text }))
+    assert.ok(!String(input).includes('qz'), String(input).slice(0, 60))
+    assert.ok(String(input).includes('[REDACTED]'), 'the kept part shows the marker, so the value was inside it')
+    const line = logged(text)
+    assert.ok(!line.includes('qz'), line.slice(0, 60))
+    assert.ok(line.includes('[REDACTED]'))
+    const err = redactAndClip(text, ERROR_TEXT_MAX, '\n[truncated]')
+    assert.ok(!err.includes('qz'), err.slice(0, 60))
+    assert.ok(err.includes('[REDACTED]'))
   })
+
+  // A lone backslash right where the window is cut: the cut falls at the last space, so a space after the
+  // backslash puts the backslash last in the window. The value has to be in the KEPT part, so it is first.
+  for (const [name, open] of [
+    ['double quotes', 'password="'],
+    ['single quotes', "password='"],
+    ['a $-quoted string', "password=$'"],
+    ['escaped quotes', 'password=\\"'],
+  ]) {
+    it(`a lone backslash at the cut does not defeat the end-of-input rule (${name})`, () => {
+      const M = REDACT_ADMISSION_MAX
+      // The value starts after a 5000-character lead, so it is redacted wherever the output is cut:
+      // unredacted, its body would fill the kept text, which ends 2048 characters before the window does.
+      const lead = `${'x'.repeat(5000)} `
+      const body = 'qz '.repeat(M).slice(0, M - 2 - lead.length - open.length)
+      const raw = `${lead}${open}${body}\\ tail`
+      assert.equal(raw[M - 2], '\\')
+      assert.equal(raw[M - 1], ' ')
+      const out = redactBounded(raw)
+      assert.ok(out.length > 100, 'something is kept')
+      assert.ok(!out.includes('qz'), out.slice(0, 60))
+      // The same text cut by hand, as the other callers see it.
+      assert.ok(!redactValue(raw.slice(0, 20_000).replace(/ [^ ]*$/, '') + '\\').includes('qz'))
+    })
+  }
 
   it('a PEM block with real newlines cut by the admission ceiling does not show', () => {
     const text = `${straddleHead(20_000)}\n${dashed('BEGIN PRIVATE KEY')}\n${PEM_LINES.join('\n')}\n${dashed('END PRIVATE KEY')}\ntrailing`
