@@ -1,6 +1,7 @@
 /**
  * Fixtures, the mutation loader and the outward-call trap for the freshness
- * runner. Everything is invented data in temp directories; no real state file,
+ * runner. Residual: `fchmod`, `fchown` and `futimes` on a read-only descriptor carry no path and are not trapped
+ * (the sandbox lists them as `fd-metadata-known-residual`); `snapshot` is what catches their effect on watched files. Everything is invented data in temp directories; no real state file,
  * registry or transcript is read. Registers no tests.
  *
  * A mutant is the real `src` tree with ONE edit applied to a copy, loaded as
@@ -19,7 +20,9 @@ import http from 'node:http'
 import https from 'node:https'
 import dgram from 'node:dgram'
 import childProcess from 'node:child_process'
-import { pathToFileURL } from 'node:url'
+import { syncBuiltinESMExports } from 'node:module'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { FS_PATH_MUTATORS, FS_STREAM_MUTATORS, isWriteIntent } from '../../../../../scripts/lib/test-fs-sandbox.mjs'
 import { SRC, T0, MIN, tmp, entry } from '../../freshness-core/helpers/harness.js'
 import { store, assistant, block, jsonl } from '../../freshness-sources/helpers/transcripts.js'
 
@@ -135,14 +138,26 @@ export function runMain(M, argv, { packageRoot, now = T0 } = {}) {
   return { code, out: out.join('\n'), err: err.join('\n') }
 }
 
-/** Every file under `dir` with its bytes, for before/after comparison. */
+/**
+ * Every file under `dir` with its mode, modification time and bytes, and every directory under it (keyed with a
+ * trailing `/`; every key uses `/` on every platform, holding its mode and modification time), for before/after comparison. A new or removed empty
+ * directory, a chmod and a utimes are differences. This is what sees the effect of a file-descriptor metadata call
+ * (`fchmod`, `fchown`, `futimes` on a descriptor opened read-only), which the trap cannot: it carries no path.
+ */
 export function snapshot(dir) {
   const out = {}
+  const meta = (p) => {
+    const st = fs.lstatSync(p)
+    return `mode=${(st.mode & 0o7777).toString(8)} mtimeMs=${st.mtimeMs}`
+  }
+  const key = (p) => path.relative(dir, p).split(path.sep).join('/') // POSIX keys on every platform
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const p = path.join(d, e.name)
-      if (e.isDirectory()) walk(p)
-      else out[path.relative(dir, p)] = fs.readFileSync(p, 'utf8')
+      if (e.isDirectory()) {
+        out[`${key(p)}/`] = `<directory> ${meta(p)}`
+        walk(p)
+      } else out[key(p)] = `${meta(p)}\n${fs.readFileSync(p, 'utf8')}`
     }
   }
   walk(dir)
@@ -166,45 +181,83 @@ const TRAPPED = [
   [childProcess, 'execFileSync'],
   [childProcess, 'fork'],
 ]
-const FS_ENTRY_POINTS = ['openSync', 'writeFileSync', 'appendFileSync', 'mkdirSync', 'renameSync', 'unlinkSync', 'utimesSync', 'rmSync', 'copyFileSync', 'truncateSync', 'ftruncateSync', 'linkSync', 'symlinkSync']
-const FS_WRITES = new Set(['writeFileSync', 'appendFileSync', 'mkdirSync', 'renameSync', 'unlinkSync', 'utimesSync', 'rmSync', 'copyFileSync', 'truncateSync', 'linkSync', 'symlinkSync'])
+/**
+ * The fs entry points that write, from the one table the test sandbox uses
+ * (`scripts/lib/test-fs-sandbox.mjs`): each row is a `<base>Sync`, a callback `<base>` and an
+ * `fs.promises.<base>`, with the number of leading path operands (two for rename, cp, copyFile, link and
+ * symlink) and, for open, the argument that decides whether it writes. A method this Node lacks is skipped.
+ * File-descriptor-only calls (`write`, `ftruncate`, `fchmod`, ...) carry no path and are out of scope: the
+ * descriptor can only have come from an `open` that was recorded.
+ */
+export const FS_HOOKS = [
+  ...FS_PATH_MUTATORS.flatMap(({ base, paths, writeIntentArg }) => [
+    { host: 'fs', name: `${base}Sync`, paths, writeIntentArg },
+    { host: 'fs', name: base, paths, writeIntentArg },
+    { host: 'promises', name: base, paths, writeIntentArg },
+  ]),
+  ...FS_STREAM_MUTATORS.map(({ name, paths }) => ({ host: 'fs', name, paths })),
+]
+
+/** The absolute path a path operand names, or null when it is not a path (a descriptor, an options bag). */
+function operandPath(v) {
+  if (v === null || v === undefined || typeof v === 'number') return null
+  try {
+    if (typeof v === 'string') return path.resolve(v)
+    if (v instanceof URL) return fileURLToPath(v)
+    if (v instanceof Uint8Array) return path.resolve(Buffer.from(v).toString('utf8'))
+  } catch {
+    // fall through: a path that cannot be decoded is recorded as unrecognised, which no assertion allows
+  }
+  return `<unrecognised ${typeof v}>`
+}
 
 /**
  * Run `fn` with every network, process and fs-write entry point trapped, and
  * return what it touched: `hits` (network and child-process calls, each of
- * which throws) and `writes` (paths opened for writing or modified, which are
- * allowed through). Entry points reached through the default `fs`, `net`,
- * `http` and `child_process` objects are covered; a named import of one is not.
+ * which throws) and `writes` (every path operand of a call that writes or
+ * modifies, which is allowed through). Each hook wraps whatever is installed
+ * when the trap starts (the test sandbox's guard included) and restores exactly
+ * that. `syncBuiltinESMExports()` after patching and after restoring makes the
+ * traps visible to a named ESM import such as `import { writeFileSync } from
+ * 'node:fs'`, which snapshots the export at link time and would otherwise
+ * bypass them.
  */
 export function trapped(fn) {
   const hits = []
   const writes = []
   const restore = []
-  for (const [obj, name] of TRAPPED) {
+  const patch = (obj, name, wrap) => {
     const real = obj[name]
-    obj[name] = () => {
-      hits.push(`${obj === globalThis ? 'global' : obj.constructor?.name ?? 'module'}.${name}`)
-      throw new Error(`trapped ${name}`)
-    }
+    if (typeof real !== 'function') return
+    obj[name] = wrap(real)
     restore.push(() => {
       obj[name] = real
     })
   }
-  for (const name of FS_ENTRY_POINTS) {
-    const real = fs[name]
-    fs[name] = (...args) => {
-      if (typeof args[0] === 'string' && (FS_WRITES.has(name) || (name === 'openSync' && /[wa+]/.test(String(args[1] ?? 'r'))))) writes.push(path.resolve(args[0]))
-      return real(...args)
-    }
-    restore.push(() => {
-      fs[name] = real
+  for (const [obj, name] of TRAPPED) {
+    patch(obj, name, () => () => {
+      hits.push(`${obj === globalThis ? 'global' : obj.constructor?.name ?? 'module'}.${name}`)
+      throw new Error(`trapped ${name}`)
+    })
+  }
+  for (const { host, name, paths, writeIntentArg } of FS_HOOKS) {
+    patch(host === 'fs' ? fs : fs.promises, name, (real) => function (...args) {
+      if (writeIntentArg === undefined || isWriteIntent(args[writeIntentArg])) {
+        for (let i = 0; i < paths; i++) {
+          const p = operandPath(args[i])
+          if (p !== null) writes.push(p)
+        }
+      }
+      return real.apply(this, args)
     })
   }
   try {
+    syncBuiltinESMExports()
     const result = fn()
     return { result, hits, writes }
   } finally {
     for (const r of restore.reverse()) r()
+    syncBuiltinESMExports()
   }
 }
 
