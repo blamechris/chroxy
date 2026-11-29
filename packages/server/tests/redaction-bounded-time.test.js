@@ -25,8 +25,12 @@ import { redactAndClip, ERROR_TEXT_MAX } from '../src/message-wire.js'
 const SIZES = [8 * 1024, 64 * 1024, 256 * 1024]
 const BUDGET_MS = 200 // for 256 KiB; a linear scan takes a few milliseconds
 // A wall-clock watchdog on purpose: a case stuck in a non-linear match holds the thread and
-// reports nothing, so only elapsed time can tell the parent to kill it.
-const CASE_DEADLINE_MS = 4000
+// reports nothing, so only elapsed time can tell the parent to kill it. It bounds a held
+// thread; it is not a speed check (BUDGET_MS in CPU time is). The gap it times includes node
+// boot and two module imports before the first case, so the margin is for a starved host:
+// #9376 saw a 330x slowdown (10139 ms against 31 ms). A quadratic scan at 256 KiB burns
+// about 20 s of CPU, so this still kills a held child and names the case.
+const CASE_DEADLINE_MS = 15_000
 
 // CPU milliseconds (user + system) spent by this process across fn; see CHILD_SOURCE.
 const cpuMs = (fn) => {
@@ -168,9 +172,9 @@ describe('redaction time is linear in the length of the input', () => {
     assertAllTimed(cases, await timeCases(cases))
   })
 
-  it('a run of dash-joined headers is read once, however long it is', { timeout: 20_000 }, async () => {
+  it('a run of dash-joined headers is read once, however long it is', { timeout: 60_000 }, async () => {
     const cases = [{ label: 'dash-joined', fragment: 'eyJ-' }]
-    assertAllTimed(cases, await timeCases(cases, 3000))
+    assertAllTimed(cases, await timeCases(cases))
   })
 
   it('the harness fails a child that never starts, and one that reports nothing', async () => {
@@ -178,7 +182,7 @@ describe('redaction time is linear in the length of the input', () => {
     const stalled = await timeCases(cases, 400, 'setInterval(() => {}, 1000)')
     assert.ok(typeof stalled.stuck === 'string' && stalled.stuck.startsWith('startup'), `startup stall reported: ${stalled.stuck}`)
     assert.throws(() => assertAllTimed(cases, stalled))
-    const empty = await timeCases(cases, 2000, "process.stdout.write('{\"done\":true}\\n')")
+    const empty = await timeCases(cases, CASE_DEADLINE_MS, "process.stdout.write('{\"done\":true}\\n')")
     assert.equal(empty.results.length, 0)
     assert.throws(() => assertAllTimed(cases, empty), /every case reports a time/)
   })
