@@ -1,4 +1,4 @@
-import { describe, it, afterEach } from 'node:test'
+import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, unlinkSync, rmSync, statSync } from 'node:f
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHttpHandler } from '../src/http-routes.js'
-import { recordContinuation, listContinuations, createContinuationProbe, CONTINUATION_TTL_MS } from '../src/continuations.js'
+import { recordContinuation, listContinuations, createContinuationProbe, CONTINUATION_TTL_MS, BASELINE_MAX_WAIT_MS } from '../src/continuations.js'
 import { PushManager } from '../src/push.js'
 import { WsServer } from '../src/ws-server.js'
 
@@ -60,21 +60,243 @@ it('an established metadata baseline recovers from timeout only when the origina
   assert.equal((await listContinuations(server, ts, async () => ({ [initial.opportunity.id]: 'replacement-file' })))[0].unavailable, 'changed')
 })
 
-it('an announcement excluded from an already-running batch cannot acquire its baseline later', async () => {
+// Fails legibly ('unbounded') instead of hanging when a list request is not bounded.
+async function listWithin(ms, list) {
+  let guard
+  try {
+    return await Promise.race([list(), new Promise((resolve) => { guard = setTimeout(() => resolve('unbounded'), ms) })])
+  } finally { clearTimeout(guard) }
+}
+
+const announce = (seedPath, ts, cwd = '/projects/demo') => ({ source: 'session-seed', type: 'wave_complete', ts, data: { seedPath, cwd } })
+
+it('an announcement excluded from an already-running batch cannot acquire its baseline from that batch, and gets its own probe', async () => {
   const server = {}
   const ts = Date.now()
-  const event = { source: 'session-seed', type: 'wave_complete', ts, data: { seedPath: '/vault/NEXT-one.md', cwd: '/projects/demo' } }
+  const calls = []
   let finish
-  const first = recordContinuation(server, event, ts, () => new Promise((resolve) => { finish = resolve }))
-  const second = recordContinuation(server, { ...event, data: { ...event.data, seedPath: '/vault/NEXT-two.md' } }, ts)
-  assert.equal(second.opportunity.baselineFailed, true)
-  finish({ [first.opportunity.id]: 'first-file' })
+  const probe = (entries, opts) => {
+    calls.push({ ids: entries.map((entry) => entry.id), baseline: opts?.baseline })
+    if (calls.length === 1) return new Promise((resolve) => { finish = resolve })
+    return Promise.resolve({ [entries[0].id]: 'second-original' })
+  }
+  const first = recordContinuation(server, announce('/vault/NEXT-one.md', ts), ts, probe)
+  const second = recordContinuation(server, announce('/vault/NEXT-two.md', ts), ts, probe)
+  assert.notEqual(second.opportunity.baselineFailed, true, 'overlap must not fail the baseline at once')
+  assert.equal(second.opportunity.unavailable, 'checking metadata')
+  finish({ [first.opportunity.id]: 'first-file', [second.opportunity.id]: 'replacement-file' })
   await server._continuationRefresh
-  const result = await listContinuations(server, ts, async (entries) => {
-    assert.deepEqual(entries.map((entry) => entry.id), [first.opportunity.id])
-    return { [first.opportunity.id]: 'first-file', [second.opportunity.id]: 'replacement-file' }
+  assert.deepEqual(calls.map((call) => call.ids), [[first.opportunity.id], [second.opportunity.id]], 'second probe starts after the first resolves')
+  assert.ok(calls.every((call) => call.baseline === true))
+  assert.equal(second.opportunity.fingerprint, 'second-original', 'the replacement fingerprint from the first batch is never adopted')
+  const result = await listContinuations(server, ts, async () => ({ [first.opportunity.id]: 'first-file', [second.opportunity.id]: 'second-original' }))
+  assert.deepEqual(result.map((item) => item.available), [true, true])
+})
+
+it('a list refresh never adopts a baseline for a pending entry', async () => {
+  const server = {}
+  const ts = Date.now()
+  let finish
+  const { opportunity } = recordContinuation(server, announce('/vault/NEXT-pending.md', ts), ts, () => new Promise((resolve) => { finish = resolve }))
+  server._continuationListWaitMs = 20
+  let probed = 0
+  const result = await listWithin(3000, () => listContinuations(server, ts, async (entries) => { probed++; return Object.fromEntries(entries.map((entry) => [entry.id, 'replacement'])) }))
+  assert.notEqual(result, 'unbounded')
+  assert.equal(probed, 0)
+  assert.equal(opportunity.fingerprint, undefined)
+  assert.deepEqual([result[0].available, result[0].unavailable], [false, 'checking metadata'])
+  finish({ [opportunity.id]: 'original' })
+  await server._continuationRefresh
+  assert.equal(opportunity.fingerprint, 'original')
+})
+
+it('a list refresh excludes an entry that has no baseline, even with no baseline work running', async () => {
+  const server = {}
+  const ts = Date.now()
+  server._continuations = new Map([['pending', { id: 'pending', seedPath: '/vault/NEXT-x.md', cwd: '/projects/demo', ts, receivedAt: ts, fingerprint: undefined, unavailable: 'checking metadata' }]])
+  const probed = []
+  const result = await listContinuations(server, ts, async (entries) => { probed.push(...entries.map((entry) => entry.id)); return { pending: 'replacement' } })
+  assert.deepEqual(probed, [], 'a list request must not probe, so it cannot adopt, a baseline-pending entry')
+  assert.equal(server._continuations.get('pending').fingerprint, undefined)
+  assert.equal(result[0].available, false)
+})
+
+it('a queued announcement older than the staleness bound fails closed without a probe', async () => {
+  const server = {}
+  const ts = Date.now()
+  let probes = 0
+  const stale = recordContinuation(server, announce('/vault/NEXT-stale.md', ts), ts - BASELINE_MAX_WAIT_MS - 1000, async () => { probes++; return {} })
+  await server._continuationRefresh
+  assert.equal(probes, 0, 'no probe for an entry past the bound')
+  assert.equal(stale.opportunity.baselineFailed, true)
+  assert.equal(stale.opportunity.unavailable, 'metadata timeout')
+  const fresh = recordContinuation(server, announce('/vault/NEXT-fresh.md', ts), ts, async (entries) => { probes++; return { [entries[0].id]: 'fresh' } })
+  await server._continuationRefresh
+  assert.equal(probes, 1, 'positive control: a young entry is probed')
+  assert.equal(fresh.opportunity.fingerprint, 'fresh')
+})
+
+it('list returns within its bounded wait while a baseline probe is slow, reading checking metadata', async () => {
+  const server = { _continuationListWaitMs: 100 }
+  const ts = Date.now()
+  let finish
+  recordContinuation(server, announce('/vault/NEXT-slow.md', ts), ts, () => new Promise((resolve) => { finish = resolve }))
+  const started = Date.now()
+  const result = await listWithin(3000, () => listContinuations(server, ts))
+  finish(null) // always release the probe, so a failing run cannot hang the process
+  await server._continuationRefresh
+  assert.notEqual(result, 'unbounded', 'list is bounded by its wait, not by the baseline deadline')
+  assert.ok(Date.now() - started < 3000)
+  assert.deepEqual([result[0].available, result[0].unavailable], [false, 'checking metadata'])
+})
+
+it('a partial probe result fails the baseline closed once, without another probe', async () => {
+  const server = {}
+  const ts = Date.now()
+  let calls = 0
+  // Bounded so that a regression ends legibly instead of spinning the loop.
+  const { opportunity } = recordContinuation(server, announce('/vault/NEXT-partial.md', ts), ts, async () => (++calls > 3 ? null : {}))
+  await server._continuationRefresh
+  assert.equal(calls, 1)
+  assert.equal(opportunity.baselineFailed, true)
+  assert.equal(opportunity.unavailable, 'metadata timeout')
+})
+
+it('the baseline budget seam is honoured: a 1 ms budget fails a pending entry closed without a probe', async () => {
+  const server = { _continuationBaselineMaxWaitMs: 1 }
+  const ts = Date.now()
+  let probes = 0
+  const { opportunity } = recordContinuation(server, announce('/vault/NEXT-seam-budget.md', ts), ts, async () => { probes++; return {} })
+  await server._continuationRefresh
+  assert.equal(probes, 0)
+  assert.equal(opportunity.baselineFailed, true)
+  assert.equal(opportunity.unavailable, 'metadata timeout')
+})
+
+it('pins the production 10 s bound with literal ages: 4.9 s old + 5 s deadline is probed, 5.1 s old fails closed', async () => {
+  // Literals on purpose: fixtures derived from BASELINE_MAX_WAIT_MS scale with a
+  // mutated constant and cannot notice it. Plain servers, no budget seam.
+  const T = Date.parse('2026-11-30T00:00:00Z')
+  const clock = mock.method(Date, 'now', () => T)
+  try {
+    const run = async (ageMs) => {
+      const server = {}
+      const calls = []
+      const probe = async (entries) => { calls.push(entries.length); return { [entries[0].id]: 'file' } }
+      probe.baselineTimeoutMs = 5000
+      const { opportunity } = recordContinuation(server, announce(`/vault/NEXT-age-${ageMs}.md`, T), T - ageMs, probe)
+      await server._continuationRefresh
+      return { opportunity, calls }
+    }
+    const young = await run(4900)
+    assert.equal(young.calls.length, 1, '4.9 s + 5 s <= 10 s is probed')
+    assert.equal(young.opportunity.fingerprint, 'file')
+    const old = await run(5100)
+    assert.equal(old.calls.length, 0, '5.1 s + 5 s > 10 s is not probed')
+    assert.equal(old.opportunity.baselineFailed, true)
+    assert.equal(old.opportunity.unavailable, 'metadata timeout')
+  } finally { clock.mock.restore() }
+})
+
+it('an entry whose remaining budget is shorter than the baseline deadline fails closed without a probe', async () => {
+  const server = {}
+  const ts = Date.now()
+  let probes = 0
+  const { opportunity } = recordContinuation(server, announce('/vault/NEXT-late.md', ts), ts - BASELINE_MAX_WAIT_MS + 100, async () => { probes++; return {} })
+  await server._continuationRefresh
+  assert.equal(probes, 0)
+  assert.equal(opportunity.baselineFailed, true)
+  assert.equal(opportunity.unavailable, 'metadata timeout')
+})
+
+it('a list cannot re-verify an established entry while baseline work holds the worker, so it reports checking metadata', async () => {
+  const server = { _continuationListWaitMs: 50 }
+  const ts = Date.now()
+  const a = recordContinuation(server, announce('/vault/NEXT-a.md', ts), ts, async (entries) => ({ [entries[0].id]: 'a-file' }))
+  await server._continuationRefresh
+  let finish
+  recordContinuation(server, announce('/vault/NEXT-b.md', ts), ts, () => new Promise((resolve) => { finish = resolve }))
+  let listProbes = 0
+  const listProbe = async () => { listProbes++; return { [a.opportunity.id]: 'a-file' } }
+  const during = await listWithin(3000, () => listContinuations(server, ts, listProbe))
+  assert.notEqual(during, 'unbounded')
+  const item = during.find((entry) => entry.id === a.opportunity.id)
+  assert.deepEqual([item.available, item.unavailable], [false, 'checking metadata'], 'must not keep reading available')
+  assert.equal(a.opportunity.unavailable, null, 'response only: stored state is untouched')
+  assert.equal(listProbes, 0)
+  finish(null)
+  await server._continuationRefresh
+  assert.equal((await listContinuations(server, ts, listProbe)).find((entry) => entry.id === a.opportunity.id).available, true, 're-verifies normally once the worker is free')
+  assert.equal(listProbes, 1)
+})
+
+it('a probe that never answers fails its batch closed inside the budget, ends the loop, and a later announcement still gets its own baseline', { timeout: 10_000 }, async () => {
+  const server = {}
+  const ts = Date.now()
+  const waits = []
+  let calls = 0
+  const probe = (entries, opts) => {
+    waits.push(opts.waitMs)
+    return ++calls === 1 ? new Promise(() => {}) : Promise.resolve({ [entries[0].id]: 'later-file' })
+  }
+  probe.baselineTimeoutMs = 50
+  const started = Date.now()
+  const stuck = recordContinuation(server, announce('/vault/NEXT-stuck.md', ts), Date.now() - (BASELINE_MAX_WAIT_MS - 50 - 100), probe)
+  await server._continuationRefresh
+  assert.ok(Date.now() - started < 3000, 'loop ended within the batch budget')
+  assert.ok(waits[0] > 0 && waits[0] <= 100, `slot wait is the remaining budget, got ${waits[0]}`)
+  assert.equal(stuck.opportunity.baselineFailed, true)
+  assert.equal(server._continuationRefresh, null, 'the loop no longer holds the refresh slot')
+  const later = recordContinuation(server, announce('/vault/NEXT-later.md', ts), Date.now(), probe)
+  await server._continuationRefresh
+  assert.equal(later.opportunity.fingerprint, 'later-file')
+  assert.equal(later.opportunity.baselineFailed, undefined)
+})
+
+describe('continuation probe deadlines and slot', () => {
+  let dir
+  afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); dir = null })
+  // First run (no marker file) blocks; later runs sleep `sleepMs` then answer.
+  function workerAt(sleepMs) {
+    dir = mkdtempSync(join(tmpdir(), 'continuation-probe-'))
+    const marker = join(dir, 'marker')
+    const worker = join(dir, 'worker.cjs')
+    writeFileSync(worker, `const fs = require('fs')
+process.stdin.resume()
+process.stdin.on('end', () => {
+  const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+  if (!fs.existsSync(${JSON.stringify(marker)})) { fs.writeFileSync(${JSON.stringify(marker)}, '1'); sleep(20000) }
+  sleep(${sleepMs})
+  process.stdout.write('{"x":"y"}')
+})`)
+    return worker
+  }
+  it('baseline calls get the longer deadline; refresh calls get the short one', async () => {
+    const worker = workerAt(600)
+    writeFileSync(join(dir, 'marker'), '1')
+    const probe = createContinuationProbe({ workerPath: worker, timeoutMs: 200, baselineTimeoutMs: 20_000 })
+    assert.equal(await probe([{ id: 'x', seedPath: '/a', cwd: '/b' }]), null, 'refresh deadline expires before the 600 ms worker answers')
+    assert.deepEqual(await probe([{ id: 'x', seedPath: '/a', cwd: '/b' }], { baseline: true }), { x: 'y' }, 'baseline deadline outlasts it')
   })
-  assert.equal(result.find((item) => item.id === second.opportunity.id).available, false)
+  it('a baseline call gives up on a slot that stays held, instead of waiting for the child', { timeout: 10_000 }, async () => {
+    const worker = workerAt(0)
+    const probe = createContinuationProbe({ workerPath: worker, timeoutMs: 1500 })
+    const entries = [{ id: 'x', seedPath: '/a', cwd: '/b' }]
+    const holder = probe(entries) // first child blocks until its 1.5 s deadline kills it
+    const started = Date.now()
+    assert.equal(await probe(entries, { baseline: true, waitMs: 150 }), null)
+    assert.ok(Date.now() - started < 1000, 'returned at its own bound, not when the child closed')
+    assert.equal(await holder, null)
+  })
+  it('after a timeout kill a follow-up baseline call waits for the slot instead of getting null', async () => {
+    const worker = workerAt(0)
+    const probe = createContinuationProbe({ workerPath: worker, timeoutMs: 200 })
+    const entries = [{ id: 'x', seedPath: '/a', cwd: '/b' }]
+    assert.equal(await probe(entries), null, 'first child blocks and is killed at its deadline')
+    assert.equal(await probe(entries), null, 'positive control: a refresh call made while the slot is held still returns null at once')
+    const next = await probe(entries, { baseline: true })
+    assert.deepEqual(next, { x: 'y' })
+  })
 })
 
 describe('seed continuation HTTP flow', () => {
@@ -85,8 +307,9 @@ describe('seed continuation HTTP flow', () => {
     if (root) rmSync(root, { recursive: true, force: true })
   })
   // `probe` is installed through the server's test injection point. Omit it to
-  // keep the real child-process probe, given a load-tolerant deadline.
-  async function setup(probe = createContinuationProbe({ timeoutMs: 30_000 })) {
+  // keep the real child-process probe, given load-tolerant deadlines (the
+  // baseline one must fit inside BASELINE_MAX_WAIT_MS or the entry fails closed).
+  async function setup(probe = createContinuationProbe({ timeoutMs: 30_000, baselineTimeoutMs: 8000 })) {
     root = mkdtempSync(join(tmpdir(), 'continuation-'))
     const seedPath = join(root, 'NEXT-demo.md')
     writeFileSync(seedPath, 'PRIVATE CONTENT MUST NEVER BE RETURNED')
@@ -99,6 +322,10 @@ describe('seed continuation HTTP flow', () => {
       pushManager: { send: (...args) => { sends.push(args); return Promise.resolve(true) } },
       _validatePrimaryBearerAuth: WsServer.prototype._validatePrimaryBearerAuth,
       _continuationProbe: probe,
+      _continuationListWaitMs: 30_000,
+      // Test injection point: a generous queue, so a second announcement on a slow
+      // host cannot hit the production 10 s bound (the cliff behind #9401's flake).
+      _continuationBaselineMaxWaitMs: 30_000,
     }
     http = createServer(createHttpHandler(server))
     http.listen(0, '127.0.0.1')

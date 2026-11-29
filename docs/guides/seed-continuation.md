@@ -53,10 +53,23 @@ separate feature; this dashboard flow always leaves Send to the operator.
 The ingest secret and session-bound tokens cannot list these paths. The dashboard
 refreshes it while connected and visible, every 15 seconds and on focus, and
 checks again before opening the session picker. Metadata checks run in a dedicated
-child with a 1 second deadline and one-child concurrency limit; timeouts offer the
-manual path. A failed initial check requires a fresh announcement before Continue
-can become available; a timeout after an established baseline can recover only
-when the fingerprint still matches. Expired entries skip filesystem probes. Notification muting does not hide
+child with a one-child concurrency limit. The announcement's first check (the
+baseline) gets a 5 second deadline and a queue: an announcement that arrives while
+another check is running waits for it and then gets its own check, rather than
+failing. A baseline is taken only from a check the announcement itself triggered,
+never from a list request, so the window in which a file replaced without an
+announcement could be mistaken for the original is typically tens of milliseconds
+and at most 10 seconds from announcement to baseline (waiting for the worker is
+bounded, and an announcement whose remaining budget cannot fit the 5 second
+deadline fails closed without a check; against about 1.75 seconds before this queue
+existed). The list
+request never waits longer than about 1 second for a pending baseline; a seed still
+being checked, or an established seed that cannot be re-verified while a baseline
+holds the worker, reads `checking metadata` (never a stale `available`), and the
+dashboard shows "Checking the seed…" and looks again up to 3 times. Continuous re-announcement by an ingest-secret holder keeps the baseline loop alive, and while it runs already-established seeds read `checking metadata` (fail-closed); at legitimate announcement rates the loop finishes in about 100 ms. Later re-checks use a 1 second deadline, and timeouts offer
+the manual path. A failed initial check requires a fresh announcement before
+Continue can become available; a timeout after an established baseline can recover
+only when the fingerprint still matches. Expired entries skip filesystem probes. Notification muting does not hide
 the dashboard list.
 
 Opportunities last for the current daemon lifetime, with at most 50 paths retained.
