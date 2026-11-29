@@ -14,19 +14,57 @@
  *   existing redaction behavior, hoisted verbatim).
  * - `SENSITIVE_KEY_NAMES` — the key-NAME set used by the broadcast sanitizer.
  */
+// PEM private-key block (#9396): `-----BEGIN [label ]PRIVATE KEY-----`, a body, and the
+// `-----END …-----` line, which is optional so a truncated block is redacted too. Real
+// newlines and the JSON-escaped `\n` form both match: the body is any run of characters
+// that holds no two dashes in a row (base64 and the legacy `Proc-Type:` / `DEK-Info:` headers
+// hold single dashes at most), so the scan from one BEGIN stops at the first `--`: the END line,
+// the next BEGIN, or the end of the input.
+// Linear: the label run is at most 40 characters, so a start costs a constant; the body is an
+// unrolled loop whose two branches begin with different characters (`[^-]` and `-(?!-)`), so there
+// is one way to read it and no backtracking; it cannot fail, so it is never re-read, and a later
+// start lies beyond the `--` that ended it.
+const PEM_PRIVATE_KEY_SOURCE = String.raw `-----BEGIN [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----[^-]*(?:-(?!-)[^-]*)*(?:-----END [A-Z ]{0,40}PRIVATE KEY(?: BLOCK)?-----)?`;
 // Sensitive patterns to redact from strings.
+//
+// The key-name pattern below redacts the value after a secret-sounding key name. The key may be
+// QUOTED (a JSON property: `{"token":"…"}`, or the same JSON inside a string, where each quote
+// is escaped), and so may the value (#6630, #8416). A quoted value is redacted up to its closing
+// quote, whatever its length and whatever it holds (#9396: a JSON service-account `private_key`
+// is about 1700 characters), as long as it stays on one line: a line break ends the value.
+//
+// There is no length bound, and none is needed for speed. Each form's body excludes its own
+// delimiter (`"`, `'`, or the backslash of `\"`), and every start of that form carries that
+// delimiter right before the body, so a scan that does not find its closing quote stops at the
+// next start, or at a line break, or at the end of the input, and no later start lies inside it.
+// The body is written as an unrolled loop (`plain* (escape plain*)*`) whose branches begin with
+// different characters: one way to read it, no backtracking, and no per-character stack entry,
+// so a 4 MiB value does not exhaust the regex stack. tests/redaction-bounded-time.test.js times
+// the hostile shapes.
+//
+// A value that reaches the END OF THE INPUT with no closing quote is redacted to the end (`$`
+// without the `m` flag). That is fail-safe, and it is what keeps the scan-window cut safe
+// (REDACT_SCAN_MARGIN): the cut can land inside a quoted value that holds a space, and the
+// fragment left in front of the cut is then redacted whole, however long it is. A value cut by
+// a line break instead of the end of the input is not redacted past the break (the single-line
+// rule); it falls through to the unquoted form, which needs 8 token characters.
+//
+// A PEM private-key block right after the key (`private_key: -----BEGIN …`, real newlines) is
+// matched here as well, in front of the unquoted form, which would otherwise take only
+// `-----BEGIN`, and the standalone PEM pattern could no longer find a start.
 const SENSITIVE_PATTERNS = [
     // Bearer tokens in headers
     /Bearer\s+[A-Za-z0-9_\-./+=]{8,}/gi,
     // API tokens (base64url, UUID, hex) after common key names and the explicit
     // AWS secret environment assignment (#8416). The new alias has a word
     // boundary so a longer identifier ending in that name is not newly matched.
-    // The key may be QUOTED (a JSON property: `{"token":"…"}`, or the same JSON inside
-    // a string, where each quote is escaped), and so may the value (#6630, #8416). A
-    // quoted value is redacted up to its closing quote, whatever it holds; it is bounded
-    // (1024 characters, no line break) so the scan stays linear in the input. A value with
-    // no closing quote falls through to the unquoted form, which needs 8 token characters.
-    /(?:token|password|secret|apiKey|api_key|authorization|credential|private_key|aws_secret_access_key|x-api-key)(?:\\?["'])?\s*[:=]\s*(?:"(?:[^"\\\r\n]|\\.){1,1024}"|\$'(?:[^'\\\r\n]|\\.){1,1024}'|'(?:[^'\\\r\n]|\\.){1,1024}'|\\"(?:[^\\\r\n]|\\(?!")){1,1024}\\"|(?:\\?["'])?[A-Za-z0-9_\-./+=]{8,}(?:\\?["'])?)/gi,
+    new RegExp(String.raw `(?:token|password|secret|apiKey|api_key|authorization|credential|private_key|aws_secret_access_key|x-api-key)(?:\\?["'])?\s*[:=]\s*(?:` +
+        String.raw `"(?:[^"\\\r\n]|\\.)[^"\\\r\n]*(?:\\.[^"\\\r\n]*)*(?:"|$)` +
+        String.raw `|\$'(?:[^'\\\r\n]|\\.)[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*(?:'|$)` +
+        String.raw `|'(?:[^'\\\r\n]|\\.)[^'\\\r\n]*(?:\\.[^'\\\r\n]*)*(?:'|$)` +
+        String.raw `|\\"(?:[^\\\r\n]|\\(?!"))[^\\\r\n]*(?:\\(?!")[^\\\r\n]*)*(?:\\"|$)` +
+        String.raw `|(?:\\?["'])?` + PEM_PRIVATE_KEY_SOURCE +
+        String.raw `|(?:\\?["'])?[A-Za-z0-9_\-./+=]{8,}(?:\\?["'])?)`, 'gi'),
 ];
 // JWT shape: `eyJ` + base64url, a dot, base64url, a dot, base64url, each segment at
 // least 8 characters, the `eyJ` starting on a word boundary. This is matched by a scan
@@ -153,6 +191,8 @@ const API_KEY_PATTERNS = [
     // characters. The trailing boundary rejects longer identifiers; there is no leading one, so a
     // token after a word character or a literal backslash-n is still masked.
     /ghp_[A-Za-z0-9]{36}\b/g,
+    // #9396: a PEM private-key block with no key name in front of it (see PEM_PRIVATE_KEY_SOURCE).
+    new RegExp(PEM_PRIVATE_KEY_SOURCE, 'g'),
 ];
 /**
  * Key NAMES whose VALUE is always a secret (the broadcast sanitizer redacts
@@ -363,10 +403,13 @@ export function scanWindow(text, scanMax) {
 }
 /**
  * How much of the end of a clipped, redacted result is not kept. A pattern fragment
- * that straddled a cut (the front of a key, an unterminated quoted value) is at most
- * this far from the end of the kept text: the quoted-value bound is 1024 characters
- * and every other pattern needs far less, and replacements before the fragment only
- * shorten the text ahead of it.
+ * that straddled a cut (the front of a key, the BEGIN line of a PEM block, a token
+ * run shorter than the 8 characters that make it a match) is at most this far from
+ * the end of the kept text, and replacements before the fragment only shorten the
+ * text ahead of it. The margin does NOT depend on the length of a value (#9396): a
+ * quoted value or a PEM body that reaches the cut has no closing quote or END line
+ * in the kept text, and the patterns redact such a value to the end of the input,
+ * however long it is, so no part of its body is a fragment to drop.
  */
 export const REDACT_SCAN_MARGIN = 2048;
 /** `text` without the last {@link REDACT_SCAN_MARGIN} characters. */

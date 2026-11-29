@@ -43,6 +43,8 @@ const cpuMs = (fn) => {
 // Repeated fragments of each pattern's own grammar, built to fail late or to be
 // restarted at every position: runs that nearly match, separators that keep a run
 // going, and the shapes that let one run be read from many starts.
+const dashes = (label) => ['-----', label, '-----'].join('')
+
 const GRAMMAR = [
   [SENSITIVE_PATTERNS[0], ['Bearer ' + ' '.repeat(64), 'Bearer\t', 'Bearer ab', 'Bearer abcdefg ', 'Bearer Bearer ']],
   [SENSITIVE_PATTERNS[1], [
@@ -58,6 +60,22 @@ const GRAMMAR = [
     "AWS_SECRET_ACCESS_KEY=$$$'", 'AWS_SECRET_ACCESS_KEY=AWS_SECRET_ACCESS_KEY=', 'FAKE_AWS_SECRET_ACCESS_KEY=abcdefg ',
     'x-api-key' + ' '.repeat(64), 'x-api-key: ', 'x-api-key="' + 'x'.repeat(1100), "x-api-key='" + 'y'.repeat(1030),
     'x-api-key=\\"' + 'z'.repeat(1030), 'x-api-key=abcdefg ', 'x-api-key-x-api-key-',
+    // #9396: the quoted forms have no length bound, so each must stay linear because its body excludes
+    // its own delimiter. Unterminated values longer than any old bound, with and without spaces.
+    'token="' + 'a b '.repeat(2000), "token='" + 'a b '.repeat(2000), "token=$'" + 'a b '.repeat(2000),
+    'token=\\"' + 'a b '.repeat(2000), 'token="' + 'x'.repeat(5000), 'token="' + 'a\\"'.repeat(2000),
+    "token='" + "a\\'".repeat(2000), 'token=\\"' + 'a\\\\'.repeat(2000), 'token="' + '\\\\'.repeat(2000),
+    // Starts of one form inside the body of another, and runs of starts of one form.
+    'token="token=\'token=$\'token=\\"', "token='token=\"token=$'token=\\\"", "token=$'token='token=\"token=\\\"",
+    'token=\\"token="token=\'', 'token="token="token="', "token='token='token='", "token=$'token=$'token=$'",
+    'token=\\"token=\\"token=\\"', 'token="a\ntoken="a\n', 'token="' + 'a b '.repeat(300) + '\n',
+    'token="a\\\ntoken="a\\\n', 'token=\\"a\\\\"token=\\"a\\\\"',
+    // The PEM alternative after a key: BEGIN lines with and without a body, END lines, many starts.
+    'token=' + dashes('BEGIN PRIVATE KEY'), 'token="' + dashes('BEGIN PRIVATE KEY') + '\n' + 'A'.repeat(64) + '\n',
+    'token=' + dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + dashes('END PRIVATE KEY'),
+    'token=\\"' + dashes('BEGIN PRIVATE KEY') + '\\n' + 'A'.repeat(64), "token='" + dashes('BEGIN ') + ' '.repeat(60),
+    'token=-----BEGIN ' + 'A'.repeat(60), 'token=' + dashes('BEGIN PRIVATE KEY') + 'a-b-c-',
+    'password=-----BEGIN -----BEGIN -----BEGIN ',
   ]],
   [API_KEY_PATTERNS[0], ['sk-ant-' + 'a'.repeat(39) + ' ', 'sk-ant-api03-' + 'a'.repeat(39) + ' ', 'sk-ant-', ' sk-ant-' + 'a-'.repeat(19)]],
   [API_KEY_PATTERNS[1], ['sk-proj-' + 'a'.repeat(39) + ' ', 'sk-proj-', ' sk-proj-' + 'a-'.repeat(19)]],
@@ -76,6 +94,19 @@ const GRAMMAR = [
     'ghp_', 'ghp_' + 'a'.repeat(35) + ' ', 'ghp_' + 'a'.repeat(37),
     'ghp_' + 'a'.repeat(36) + '_', 'xghp_' + 'a'.repeat(36),
     'ghp_' + 'a'.repeat(35) + '-', 'ghp_' + 'a'.repeat(36) + ' ',
+  ]],
+  // #9396: the PEM private-key block. Many BEGIN markers and no END, a label run at and past its
+  // bound, a body that keeps going with single dashes, the newline-escaped form, a truncated END.
+  [API_KEY_PATTERNS[7], [
+    dashes('BEGIN PRIVATE KEY'), dashes('BEGIN PRIVATE KEY') + '\n', dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + '\n',
+    dashes('BEGIN PRIVATE KEY') + '\\n' + 'A'.repeat(64) + '\\n', dashes('BEGIN PRIVATE KEY') + 'a-b-c-', dashes('BEGIN PRIVATE KEY') + '-',
+    dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY') + '\n',
+    dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY').slice(0, 20),
+    dashes('BEGIN PRIVATE KEY') + dashes('END PRIVATE KEY') + dashes('BEGIN PRIVATE KEY'),
+    '-----BEGIN ', '-----BEGIN ' + 'A'.repeat(40), '-----BEGIN ' + 'A'.repeat(300), '-----BEGIN ' + ' '.repeat(300),
+    '-----BEGIN ' + 'A'.repeat(39) + ' PRIVATE KEY', '-----BEGIN ' + 'A'.repeat(41) + ' PRIVATE KEY-----',
+    '-----BEGIN -----BEGIN ', '-----BEGIN PRIVATE KEY BLOCK', '-----BEGIN PRIVATE KEY BLOCK-----',
+    '-----BEGIN PRIVATE PRIVATE KEY', '-----BEGIN PRIVATE KEY PRIVATE KEY', '------BEGIN PRIVATE KEY----',
   ]],
 ]
 
@@ -520,6 +551,63 @@ describe('a fragment at a cut is never shown', () => {
     history.recordHistory('s1', 'permission_outcome', { requestId: 'p', tool: 'Bash', description: OVER_CEILING, outcome: 'allowed' })
     const [entry] = history.getHistory('s1')
     assert.ok(!entry.description.includes('secret'), entry.description.slice(0, 80))
+  })
+
+  // #9396: a value longer than the old 1024-character bound that the ceiling cuts. The kept text of
+  // `redactBounded` ends REDACT_SCAN_MARGIN before the window ends, so a body that is not redacted whole
+  // shows up in it. The fixtures are built here: filler words with spaces (a quoted value may hold
+  // spaces, which is where the ceiling cuts), and base64-ish lines.
+  const LONG_BODY = Array.from({ length: 4000 }, (_, i) => `qz${i.toString(36)}v`).join(' ') // ~24 KB, more than the margin
+  const straddleHead = (before) => 'x'.repeat(REDACT_ADMISSION_MAX - before)
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+  const pemLine = (i) => Array.from({ length: 64 }, (_, j) => alphabet[(i * 7 + j * 13 + (i ^ j)) % 64]).join('')
+  const PEM_LINES = Array.from({ length: 700 }, (_, i) => pemLine(i)) // ~45 KB, more than the margin
+  const dashed = (label) => ['-----', label, '-----'].join('')
+
+  for (const [name, open, close] of [
+    ['double quotes', 'password="', '"'],
+    ['a $-quoted string', "password=$'", "'"],
+    ['single quotes', "password='", "'"],
+    ['escaped quotes', 'password=\\"', '\\"'],
+  ]) {
+    it(`a long quoted value (${name}) cut by the admission ceiling does not show, from redactBounded`, () => {
+      const text = `${straddleHead(3000)} ${open}${LONG_BODY}${close} trailing`
+      const out = redactBounded(text)
+      assert.ok(out.length > REDACT_ADMISSION_MAX - 10_000, 'the cut keeps nearly the whole ceiling')
+      // Unredacted, the value would start 3000 characters before the cut and the kept text would show
+      // its first thousand. Redacted, it is one marker, and the margin drops that marker with the text before it.
+      assert.ok(!out.includes('qz'), out.slice(-80))
+    })
+  }
+
+  it('a long quoted value cut by the admission ceiling does not show, in tool input, the logger and error text', () => {
+    const text = `${straddleHead(40_000)} password="${LONG_BODY}" trailing`
+    // Cut by the output budget as well: these callers keep the start, so the value is in the dropped part.
+    // The callers that keep the whole redacted window are the ones above; these assert nothing is shown.
+    assert.ok(!String(shown(sanitizeToolInput({ command: text }))).includes('qz'))
+    assert.ok(!logged(text).includes('qz'))
+    assert.ok(!redactAndClip(text, ERROR_TEXT_MAX, '\n[truncated]').includes('qz'))
+  })
+
+  it('a PEM block with real newlines cut by the admission ceiling does not show', () => {
+    const text = `${straddleHead(20_000)}\n${dashed('BEGIN PRIVATE KEY')}\n${PEM_LINES.join('\n')}\n${dashed('END PRIVATE KEY')}\ntrailing`
+    const out = redactBounded(text)
+    assert.ok(out.length > REDACT_ADMISSION_MAX - 40_000, 'the cut keeps the text in front of the block')
+    for (const i of [0, 1, 100, 300, 500]) assert.ok(!out.includes(PEM_LINES[i].slice(0, 16)), `line ${i} shows`)
+  })
+
+  it('a PEM block cut by the admission ceiling does not show, after a key name', () => {
+    const text = `${straddleHead(20_000)}\nprivate_key: ${dashed('BEGIN PRIVATE KEY')}\n${PEM_LINES.join('\n')}\n${dashed('END PRIVATE KEY')}\ntrailing`
+    const out = redactBounded(text)
+    for (const i of [0, 1, 100, 300, 500]) assert.ok(!out.includes(PEM_LINES[i].slice(0, 16)), `line ${i} shows`)
+  })
+
+  it('a newline-escaped PEM block (with a space in its body) cut by the admission ceiling does not show', () => {
+    const lines = PEM_LINES.map((l, i) => (i % 50 === 0 ? `${l.slice(0, 32)} ${l.slice(32)}` : l))
+    const text = `${straddleHead(20_000)} "${dashed('BEGIN PRIVATE KEY')}\\n${lines.join('\\n')}\\n${dashed('END PRIVATE KEY')}\\n" trailing`
+    const out = redactBounded(text)
+    assert.ok(out.length > REDACT_ADMISSION_MAX - 30_000, 'the cut keeps the text up to the last space in the body')
+    for (const i of [0, 1, 100, 300, 500]) assert.ok(!out.includes(PEM_LINES[i].slice(0, 16)), `line ${i} shows`)
   })
 
   // The key is glued to the text before it, so the key pattern (which wants a word boundary) does
