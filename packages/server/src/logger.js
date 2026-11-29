@@ -20,7 +20,7 @@ import {
   openSync, readSync, closeSync, writeFileSync, truncateSync,
 } from 'fs'
 import { join } from 'path'
-import { SENSITIVE_PATTERNS, API_KEY_PATTERNS, redactValue, redactWhole, clipRedacted } from './redaction.js'
+import { SENSITIVE_PATTERNS, API_KEY_PATTERNS, redactValue, redactWhole, clipRedacted, noteRedactionFallback } from './redaction.js'
 import { configPath } from './config-dir.js'
 
 function defaultLogDir() {
@@ -147,7 +147,8 @@ export function redactSensitivePreservingEscapes(s, fill = 'X') {
         if (match[0].length === 0) pattern.lastIndex++ // guard against a zero-width match
       }
     }
-  } catch {
+  } catch (err) {
+    noteRedactionFallback(err)
     // Fail closed (see redactValue): a throw out of a pattern (the regex engine's stack is finite)
     // must not reach the caller, and a half-masked line must not be returned. Mask every character
     // of the stripped text; the escape bytes and the length stay, as the contract says.

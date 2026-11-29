@@ -1,4 +1,15 @@
 /**
+ * Say once per process that a redaction fell back to a full mask: a silent fallback would hide a
+ * pattern that now throws on real input. Only the error's NAME goes out, never its message or any
+ * part of the input, and the logger is not called (the logger redacts through here, so a log call
+ * could recurse); the warning goes to the process.
+ *
+ * @param {unknown} err
+ */
+export function noteRedactionFallback(err: unknown): void;
+/** TEST ONLY: allow the next fallback to warn again. */
+export function resetRedactionFallbackWarningForTest(): void;
+/**
  * Redact secret-shaped substrings from a string value. This is the logger's
  * existing redaction behavior, hoisted so the tool-broadcast path reuses the
  * exact same patterns and replacement rules.

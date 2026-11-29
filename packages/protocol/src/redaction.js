@@ -21,10 +21,12 @@
 // by backslashes) made an unbounded `(?:\\.[^"]*)*` throw `RangeError: Maximum call stack size
 // exceeded` out of `String.prototype.replace`. A run of one character class (`[^"\\\r\n]*`) pushes
 // one entry for the whole run, whatever its length, so the RUNS stay unbounded and only the number
-// of ITERATIONS is capped: ESC_MAX escapes in one quoted value, PEM_DASH_ITER_MAX single dashes
-// in one PEM body. At most that many entries are ever live, and a value of any length with up to
-// ESC_MAX escapes is redacted whole. redactValue and the logger's pass catch a throw anyway and
-// mask everything (fail closed), but that is the second line: these bounds are the first.
+// of ITERATIONS is capped: ESC_MAX escapes after the first unit of a quoted value (so ESC_MAX + 1
+// when that first unit is itself an escape, ESC_MAX when it is a plain character),
+// PEM_DASH_ITER_MAX single dashes in one PEM body. At most that many entries are ever live, and a
+// value of any length within the cap is redacted whole. redactValue and the logger's pass catch a
+// throw anyway and mask everything (fail closed), but that is the second line: these bounds are
+// the first.
 const ESC_MAX = 65536
 const PEM_DASH_ITER_MAX = 4096
 
@@ -35,6 +37,8 @@ const PEM_DASH_ITER_MAX = 4096
 // base64, the legacy `Proc-Type:` / `DEK-Info:` headers and an armor `Comment: a ----- b` line hold
 // dashes and do not end it. A six-dash run before END gives its first dash to the body and
 // ends at the second.
+// Accepted limit: a literal `-----END ` or `-----BEGIN ` inside an armor header line ends the body
+// there, and the key body after it is then not redacted. A well-formed block never has one.
 // A body with more than PEM_DASH_ITER_MAX dashes outside a marker (no real key has one) is
 // redacted to the end of the input, never partly: the group after the loop takes the rest.
 // Linear: the label run is at most 40 characters, so a start costs a constant; the body is an
@@ -55,8 +59,9 @@ const PEM_PRIVATE_KEY_SOURCE =
  *
  * First branch: the value ends at its closing delimiter, or at the end of the input, where a lone
  * backslash (which `esc` cannot take: it needs a second character) goes with it. Second branch:
- * a value with more than ESC_MAX escapes is redacted to the end of its line, which is
- * fail-closed: the rest of the line goes with it, closing quote included.
+ * a value with more escapes than the first branch takes (ESC_MAX + 1 when its first unit is an
+ * escape, ESC_MAX otherwise) is redacted to the end of its line, which is fail-closed: the rest
+ * of the line goes with it, closing quote included.
  */
 const quotedForm = (open, plain, esc, close) =>
   String.raw`${open}(?:${plain}|${esc})${plain}*(?:(?:${esc}${plain}*){0,${ESC_MAX}}(?:${close}|\\?$)|(?:${esc}${plain}*){${ESC_MAX}}\\[^\r\n]*)`
@@ -251,6 +256,32 @@ const SENSITIVE_KEY_NAMES = new Set([
   'anthropic_api_key', 'aws_secret_access_key', 'access_token', 'x-api-key',
 ])
 
+let redactionFallbackWarned = false
+
+/**
+ * Say once per process that a redaction fell back to a full mask: a silent fallback would hide a
+ * pattern that now throws on real input. Only the error's NAME goes out, never its message or any
+ * part of the input, and the logger is not called (the logger redacts through here, so a log call
+ * could recurse); the warning goes to the process.
+ *
+ * @param {unknown} err
+ */
+export function noteRedactionFallback(err) {
+  if (redactionFallbackWarned) return
+  redactionFallbackWarned = true
+  try {
+    const name = err && typeof err === 'object' && typeof err.name === 'string' ? err.name : undefined
+    process.emitWarning('redaction fell back to a full mask', { code: 'CHROXY_REDACT_FALLBACK', detail: name })
+  } catch {
+    // A warning must never turn the fallback into a throw.
+  }
+}
+
+/** TEST ONLY: allow the next fallback to warn again. */
+export function resetRedactionFallbackWarningForTest() {
+  redactionFallbackWarned = false
+}
+
 /**
  * Redact secret-shaped substrings from a string value. This is the logger's
  * existing redaction behavior, hoisted so the tool-broadcast path reuses the
@@ -266,10 +297,12 @@ export function redactValue(msg) {
   // Fail closed: if applying a pattern throws (the regex engine's stack is finite, and a future
   // pattern could meet an input that exhausts it), an exception out of here would reach callers that
   // are not guarded (the broadcast sanitizer, the logger's write), so the text is masked whole
-  // instead. The iteration bounds above are what keep this from ever happening.
+  // instead. The iteration bounds above are what keep this from ever happening, and the fallback
+  // says so once (see noteRedactionFallback).
   try {
     return applyRedaction(msg)
-  } catch {
+  } catch (err) {
+    noteRedactionFallback(err)
     return '[REDACTED]'
   }
 }

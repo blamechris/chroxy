@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline'
 import {
   SENSITIVE_PATTERNS, API_KEY_PATTERNS, JWT_PATTERN, redactValue, redactBounded, redactWhole, sanitizeToolInput,
   scanWindow, describeByNamedField, clipRedacted, MAX_INPUT_CHARS, REDACT_ADMISSION_MAX, REDACT_SCAN_MARGIN,
+  resetRedactionFallbackWarningForTest,
 } from '../src/redaction.js'
 import { SessionMessageHistory } from '../src/session-message-history.js'
 import { createLogger, addLogListener, removeLogListener, redactSensitivePreservingEscapes } from '../src/logger.js'
@@ -405,12 +406,14 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
   for (const [name, open] of Object.entries(openers)) {
     it(`a 4 MiB run of backslashes after ${name} returns, with none of the run left (redactValue, redactBounded, sanitizeToolInput)`, () => {
       const text = open + BS.repeat(RUN)
-      // Redacted whole by the pattern, or masked whole by the guard if the regex engine ran out of stack:
-      // either way a marker and none of the run, and no throw.
+      // The exact shape of the BOUNDED path: the key and its separator, then the marker. The guard's
+      // fallback is a bare `[REDACTED]` with no key, so this tells the iteration bound from the guard:
+      // with the bound turned back into `*`, the `\"` form throws in the engine and the guard answers
+      // `[REDACTED]`, which is not this.
       const value = redactValue(text)
-      assert.ok(value.includes('[REDACTED]') && value.length < 100, value.slice(0, 60))
+      assert.equal(value, 'token= [REDACTED]')
       const bounded = redactBounded(text)
-      assert.ok(bounded.includes('[REDACTED]') && bounded.length < 100, bounded.slice(0, 60))
+      assert.equal(bounded, 'token= [REDACTED]')
       const out = sanitizeToolInput({ command: text })
       assert.ok(noBackslashRun(out.command ?? out.summary), 'no run in the broadcast input')
     })
@@ -433,6 +436,17 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
     assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 10)}" tail\nnext`), 'password= [REDACTED]\nnext')
   })
 
+  it('the first branch takes ESC_MAX + 1 escapes when the first unit is an escape, and ESC_MAX when it is not', () => {
+    const ESC_MAX = 65536
+    const esc = BS + 'n'
+    // Escape first: the mandatory first unit is one escape, then ESC_MAX more.
+    assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 1)}" tail`), 'password= [REDACTED] tail')
+    assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 2)}" tail`), 'password= [REDACTED]')
+    // Plain first: ESC_MAX escapes after it.
+    assert.equal(redactValue(`password="a${esc.repeat(ESC_MAX)}" tail`), 'password= [REDACTED] tail')
+    assert.equal(redactValue(`password="a${esc.repeat(ESC_MAX + 1)}" tail`), 'password= [REDACTED]')
+  })
+
   it('a PEM body with more than the dash bound is redacted to the end of the input', () => {
     const text = `${'-----'}BEGIN PRIVATE KEY${'-----'}\n${'a-'.repeat(5000)}\nmore text`
     assert.equal(redactValue(text), '[REDACTED]')
@@ -447,6 +461,59 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
       delete pattern[Symbol.replace]
     }
     assert.equal(redactValue('Bearer abcdefgh12345'), 'Bearer [REDACTED]', 'the pattern works again')
+  })
+
+  it('a fallback says so once: one process warning with a code and the error name only, none for the second', async () => {
+    const warnings = []
+    const onWarning = (w) => warnings.push(w)
+    const pattern = SENSITIVE_PATTERNS[0]
+    const forceThrow = () => {
+      Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('secret-looking message abcdefgh12345') } })
+      try {
+        return redactValue('input holding secret=abcdefgh12345')
+      } finally {
+        delete pattern[Symbol.replace]
+      }
+    }
+    const settle = () => new Promise((resolve) => setImmediate(() => setImmediate(resolve)))
+    // A warning an earlier test caused is delivered on a later tick: let it go by before listening.
+    await settle()
+    resetRedactionFallbackWarningForTest()
+    process.on('warning', onWarning)
+    try {
+      assert.equal(forceThrow(), '[REDACTED]')
+      await settle()
+      const ours = () => warnings.filter((w) => w.code === 'CHROXY_REDACT_FALLBACK')
+      assert.equal(ours().length, 1)
+      assert.equal(ours()[0].detail, 'RangeError')
+      assert.equal(ours()[0].message, 'redaction fell back to a full mask')
+      assert.ok(!JSON.stringify([ours()[0].message, ours()[0].detail, ours()[0].stack]).includes('abcdefgh12345'), 'neither the input nor the error message is in it')
+      assert.equal(forceThrow(), '[REDACTED]')
+      await settle()
+      assert.equal(ours().length, 1, 'the second fallback is silent')
+    } finally {
+      process.off('warning', onWarning)
+      resetRedactionFallbackWarningForTest()
+    }
+  })
+
+  it('the logger pass says so too, through the same once flag', async () => {
+    const warnings = []
+    const onWarning = (w) => warnings.push(w)
+    const pattern = API_KEY_PATTERNS[0]
+    await new Promise((resolve) => setImmediate(() => setImmediate(resolve)))
+    resetRedactionFallbackWarningForTest()
+    process.on('warning', onWarning)
+    Object.defineProperty(pattern, 'exec', { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
+    try {
+      redactSensitivePreservingEscapes('some text')
+      await new Promise((resolve) => setImmediate(() => setImmediate(resolve)))
+      assert.equal(warnings.filter((w) => w.code === 'CHROXY_REDACT_FALLBACK').length, 1)
+    } finally {
+      delete pattern.exec
+      process.off('warning', onWarning)
+      resetRedactionFallbackWarningForTest()
+    }
   })
 
   it('the escape-aware pass masks every character, keeps the escapes and the length, when a pattern throws', () => {
