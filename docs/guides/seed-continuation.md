@@ -59,11 +59,14 @@ another check is running waits for it and then gets its own check, rather than
 failing. A baseline is taken only from a check the announcement itself triggered,
 never from a list request, so the window in which a file replaced without an
 announcement could be mistaken for the original is typically tens of milliseconds
-and is bounded by 10 seconds of queueing plus the 5 second deadline (about 15
-seconds worst case, against about 1.75 seconds before this queue existed). The list
+and at most 10 seconds from announcement to baseline (waiting for the worker is
+bounded, and an announcement whose remaining budget cannot fit the 5 second
+deadline fails closed without a check; against about 1.75 seconds before this queue
+existed). The list
 request never waits longer than about 1 second for a pending baseline; a seed still
-being checked reads `checking metadata` and the dashboard shows "Checking the
-seed…" and looks again. Later re-checks use a 1 second deadline, and timeouts offer
+being checked, or an established seed that cannot be re-verified while a baseline
+holds the worker, reads `checking metadata` (never a stale `available`), and the
+dashboard shows "Checking the seed…" and looks again up to 3 times. Later re-checks use a 1 second deadline, and timeouts offer
 the manual path. A failed initial check requires a fresh announcement before
 Continue can become available; a timeout after an established baseline can recover
 only when the fingerprint still matches. Expired entries skip filesystem probes. Notification muting does not hide

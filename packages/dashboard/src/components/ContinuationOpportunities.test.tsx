@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { ContinuationOpportunities } from './ContinuationOpportunities'
 
 const storeState = { apiToken: 'fixture-primary' as string | null, wsUrl: null }
@@ -40,6 +40,18 @@ describe('ContinuationOpportunities', () => {
     expect(screen.getByRole('button', { name: 'Continue from seed' })).toBeDisabled()
     await waitFor(() => expect(screen.getByRole('button', { name: 'Continue from seed' })).toBeEnabled(), { timeout: 4000 })
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
+  it('re-polls a still-checking seed at most 3 times per episode, then leaves it to the 15 s poll', async () => {
+    vi.useFakeTimers()
+    const fetchMock = vi.fn().mockImplementation(async () => response([{ ...item, available: false, unavailable: 'checking metadata' }]))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    for (let i = 0; i < 6; i++) await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
+    expect(fetchMock).toHaveBeenCalledTimes(5) // the 15 s interval poll at t=15 s
   })
   it('shows unavailable manual paths and refuses a seed replaced after rendering', async () => {
     const fetchMock = vi.fn().mockImplementationOnce(async () => response())

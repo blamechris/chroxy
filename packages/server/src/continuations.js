@@ -6,18 +6,25 @@ import { fileURLToPath } from 'node:url'
 export const CONTINUATION_TTL_MS = 30 * 60_000
 const MAX_CONTINUATIONS = 50
 
-/** Longest a queued announcement may wait for its baseline probe to start. Past
- * this the baseline is not adopted (it fails closed), so the window in which an
- * unannounced replacement could be adopted stays bounded. */
+/** Longest from an announcement to its baseline probe FINISHING. A queued entry
+ * whose remaining budget cannot fit the baseline deadline fails closed without a
+ * probe, so the window in which an unannounced replacement could be adopted is at
+ * most this. */
 export const BASELINE_MAX_WAIT_MS = 10_000
+const DEFAULT_BASELINE_DEADLINE_MS = 5000
+/** Slack past a batch's budget before the loop stops waiting on a probe that
+ * never answers (for example a child stuck in an uninterruptible stat). */
+const BATCH_CAP_GRACE_MS = 250
 /** How long a list request waits for baseline work already in flight. */
 export const LIST_BASELINE_WAIT_MS = 1000
 
 /** One killable worker globally; a stuck syscall cannot fill libuv's pool or
  * create an unbounded process queue. Keep the slot until child close. Refresh
  * calls get `timeoutMs` and return null at once while the slot is held. Baseline
- * calls (`{ baseline: true }`) get the longer `baselineTimeoutMs` and wait for the
- * slot to be released (a killed child frees it on close). The worker path seam
+ * calls (`{ baseline: true, waitMs }`) get the longer `baselineTimeoutMs` and wait
+ * at most `waitMs` for the slot (a killed child frees it on close); a slot that
+ * is not free in time yields null, so a child that cannot be killed cannot park
+ * the caller. The worker path seam
  * is direct-test-only, never populated from HTTP input. */
 export function createContinuationProbe({
   workerPath = fileURLToPath(new URL('./continuation-metadata-worker.js', import.meta.url)),
@@ -32,13 +39,24 @@ export function createContinuationProbe({
     waiters = []
     for (const wake of queued) wake()
   }
-  return async (entries, { baseline = false } = {}) => {
+  const waitForSlot = (ms) => new Promise((resolve) => {
+    const wake = () => { clearTimeout(timer); resolve(true) }
+    const timer = setTimeout(() => { waiters = waiters.filter((w) => w !== wake); resolve(false) }, ms)
+    waiters.push(wake)
+  })
+  const probe = async (entries, { baseline = false, waitMs = baselineTimeoutMs } = {}) => {
     if (entries.length === 0) return null
+    const until = Date.now() + waitMs
     while (active) {
       if (!baseline) return null
-      await new Promise((resolve) => waiters.push(resolve))
+      const left = until - Date.now()
+      if (left <= 0 || !(await waitForSlot(left))) return null
     }
     active = true
+    // A slot is released at most once per spawn: a late 'close' after 'error'
+    // (or the reverse) must never free a slot a newer probe now holds.
+    let released = false
+    const releaseOnce = () => { if (released) return; released = true; release() }
     const deadline = baseline ? baselineTimeoutMs : timeoutMs
     return new Promise((resolve) => {
       let child, timer, settled = false, output = ''
@@ -51,9 +69,9 @@ export function createContinuationProbe({
       try {
         child = spawn(process.execPath, ['--', workerPath], { stdio: ['pipe', 'pipe', 'ignore'] })
         timer = setTimeout(() => { finish(null); child.kill('SIGKILL') }, deadline)
-        child.on('error', () => { release(); finish(null) })
+        child.on('error', () => { releaseOnce(); finish(null) })
         child.on('close', (code) => {
-          release()
+          releaseOnce()
           let result = null
           if (code === 0) {
             try { result = JSON.parse(output) } catch { /* unavailable */ }
@@ -68,11 +86,13 @@ export function createContinuationProbe({
         child.stdin.end(JSON.stringify(entries.map(({ id, seedPath, cwd }) => ({ id, seedPath, cwd }))))
       } catch {
         if (child) child.kill('SIGKILL')
-        else release()
+        else releaseOnce()
         finish(null)
       }
     })
   }
+  probe.baselineTimeoutMs = baselineTimeoutMs
+  return probe
 }
 
 const probeMetadata = createContinuationProbe()
@@ -102,12 +122,22 @@ function startBaselines(server) {
         const now = Date.now()
         const batch = [...(server._continuations?.values() || [])].filter((entry) => pendingBaseline(entry, now))
         if (batch.length === 0) return
-        const waiting = batch.filter((entry) => now - entry.receivedAt > BASELINE_MAX_WAIT_MS)
+        const deadline = probe.baselineTimeoutMs ?? DEFAULT_BASELINE_DEADLINE_MS
+        // A probe that starts must also finish inside the bound.
+        const waiting = batch.filter((entry) => now - entry.receivedAt + deadline > BASELINE_MAX_WAIT_MS)
         for (const entry of waiting) failBaseline(entry)
         const live = batch.filter((entry) => !waiting.includes(entry))
         if (live.length === 0) continue
-        let results = null
-        try { results = await probe(live, { baseline: true }) } catch { /* unavailable */ }
+        const waitMs = Math.min(...live.map((entry) => BASELINE_MAX_WAIT_MS - deadline - (now - entry.receivedAt)))
+        // The probe is raced against the batch budget: a child that never closes
+        // cannot park the loop, and a late answer is never read.
+        let results = null, cap
+        try {
+          results = await Promise.race([
+            probe(live, { baseline: true, waitMs }),
+            new Promise((resolve) => { cap = setTimeout(() => resolve(null), waitMs + deadline + BATCH_CAP_GRACE_MS) }),
+          ])
+        } catch { /* unavailable */ } finally { clearTimeout(cap) }
         for (const entry of live) {
           if (server._continuations?.get(entry.id) !== entry) continue
           if (!results || !Object.hasOwn(results, entry.id)) {
@@ -180,9 +210,14 @@ export async function listContinuations(server, now = Date.now(), probe = server
   if (server._continuationRefresh) await waitBounded(server._continuationRefresh, server._continuationListWaitMs ?? LIST_BASELINE_WAIT_MS)
   // The one probe worker may still be busy with a baseline: do not probe, and do
   // not turn that busy answer into a spurious 'metadata timeout'.
-  if (!server._continuationRefresh) await refreshEstablished(server, now, probe)
+  const busy = Boolean(server._continuationRefresh)
+  if (!busy) await refreshEstablished(server, now, probe)
   return [...(server._continuations?.values() || [])].reverse().map((entry) => {
-    const unavailable = expired(entry, now) ? 'expired' : entry.unavailable
+    // An established entry that could not be re-verified (baseline work holds
+    // the worker) must not keep reading 'available'. Response only: state is
+    // untouched, so it re-verifies normally once the worker is free.
+    const stale = busy && entry.unavailable === null && entry.fingerprint !== undefined && !entry.baselineFailed
+    const unavailable = expired(entry, now) ? 'expired' : stale ? 'checking metadata' : entry.unavailable
     return { id: entry.id, seedPath: entry.seedPath, cwd: entry.cwd, ts: entry.ts, available: unavailable === null, unavailable }
   })
 }

@@ -13,6 +13,7 @@ interface Opportunity {
 }
 
 const CHECKING = 'checking metadata'
+const MAX_CHECKING_REPOLLS = 3
 
 /** A path-only announcement never creates a session until Continue is pressed. */
 export function ContinuationOpportunities({ connected, onContinue }: {
@@ -82,13 +83,19 @@ export function ContinuationOpportunities({ connected, onContinue }: {
   }, [connected, refresh])
 
   // A seed still being fingerprinted is transient: look again soon instead of
-  // waiting for the next 15 s poll.
+  // waiting for the next 15 s poll, at most MAX_CHECKING_REPOLLS times per
+  // checking episode (the normal 15 s poll carries on after that).
   const checking = items.some((item) => item.unavailable === CHECKING)
+  const [repolls, setRepolls] = useState(0)
   useEffect(() => {
-    if (!connected || !checking) return
-    const timer = setTimeout(() => { if (!document.hidden && !continuing.current) void refresh() }, 2000)
+    if (!checking) { setRepolls(0); return }
+    if (!connected || repolls >= MAX_CHECKING_REPOLLS) return
+    const timer = setTimeout(() => {
+      setRepolls((count) => count + 1)
+      if (!document.hidden && !continuing.current) void refresh()
+    }, 2000)
     return () => clearTimeout(timer)
-  }, [connected, checking, items, refresh])
+  }, [connected, checking, repolls, refresh])
 
   const visible = items.filter((item) => dismissed.current.get(item.id) !== item.ts)
   if (!connected || visible.length === 0) return null
