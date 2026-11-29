@@ -124,11 +124,15 @@ function startBaselines(server) {
         if (batch.length === 0) return
         const deadline = probe.baselineTimeoutMs ?? DEFAULT_BASELINE_DEADLINE_MS
         // A probe that starts must also finish inside the bound.
-        const waiting = batch.filter((entry) => now - entry.receivedAt + deadline > BASELINE_MAX_WAIT_MS)
+        // `_continuationBaselineMaxWaitMs` is a test injection point only (like
+        // `_continuationProbe`): nothing in src sets it, so production always uses
+        // BASELINE_MAX_WAIT_MS.
+        const maxWait = server._continuationBaselineMaxWaitMs ?? BASELINE_MAX_WAIT_MS
+        const waiting = batch.filter((entry) => now - entry.receivedAt + deadline > maxWait)
         for (const entry of waiting) failBaseline(entry)
         const live = batch.filter((entry) => !waiting.includes(entry))
         if (live.length === 0) continue
-        const waitMs = Math.min(...live.map((entry) => BASELINE_MAX_WAIT_MS - deadline - (now - entry.receivedAt)))
+        const waitMs = Math.min(...live.map((entry) => maxWait - deadline - (now - entry.receivedAt)))
         // The probe is raced against the batch budget: a child that never closes
         // cannot park the loop, and a late answer is never read.
         let results = null, cap

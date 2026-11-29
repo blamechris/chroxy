@@ -162,6 +162,17 @@ it('a partial probe result fails the baseline closed once, without another probe
   assert.equal(opportunity.unavailable, 'metadata timeout')
 })
 
+it('the baseline budget seam is honoured: a 1 ms budget fails a pending entry closed without a probe', async () => {
+  const server = { _continuationBaselineMaxWaitMs: 1 }
+  const ts = Date.now()
+  let probes = 0
+  const { opportunity } = recordContinuation(server, announce('/vault/NEXT-seam-budget.md', ts), ts, async () => { probes++; return {} })
+  await server._continuationRefresh
+  assert.equal(probes, 0)
+  assert.equal(opportunity.baselineFailed, true)
+  assert.equal(opportunity.unavailable, 'metadata timeout')
+})
+
 it('an entry whose remaining budget is shorter than the baseline deadline fails closed without a probe', async () => {
   const server = {}
   const ts = Date.now()
@@ -287,6 +298,9 @@ describe('seed continuation HTTP flow', () => {
       _validatePrimaryBearerAuth: WsServer.prototype._validatePrimaryBearerAuth,
       _continuationProbe: probe,
       _continuationListWaitMs: 30_000,
+      // Test injection point: a generous queue, so a second announcement on a slow
+      // host cannot hit the production 10 s bound (the cliff behind #9401's flake).
+      _continuationBaselineMaxWaitMs: 30_000,
     }
     http = createServer(createHttpHandler(server))
     http.listen(0, '127.0.0.1')

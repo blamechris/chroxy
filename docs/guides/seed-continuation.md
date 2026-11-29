@@ -66,7 +66,7 @@ existed). The list
 request never waits longer than about 1 second for a pending baseline; a seed still
 being checked, or an established seed that cannot be re-verified while a baseline
 holds the worker, reads `checking metadata` (never a stale `available`), and the
-dashboard shows "Checking the seed…" and looks again up to 3 times. Later re-checks use a 1 second deadline, and timeouts offer
+dashboard shows "Checking the seed…" and looks again up to 3 times. Continuous re-announcement by an ingest-secret holder keeps the baseline loop alive, and while it runs already-established seeds read `checking metadata` (fail-closed); at legitimate announcement rates the loop finishes in about 100 ms. Later re-checks use a 1 second deadline, and timeouts offer
 the manual path. A failed initial check requires a fresh announcement before
 Continue can become available; a timeout after an established baseline can recover
 only when the fingerprint still matches. Expired entries skip filesystem probes. Notification muting does not hide

@@ -53,6 +53,24 @@ describe('ContinuationOpportunities', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(4000) })
     expect(fetchMock).toHaveBeenCalledTimes(5) // the 15 s interval poll at t=15 s
   })
+  it('gives a new checking episode its own 3 re-polls after the seed became available in between', async () => {
+    vi.useFakeTimers()
+    let phase: 'checking' | 'available' = 'checking'
+    const fetchMock = vi.fn().mockImplementation(async () => response([phase === 'checking' ? { ...item, available: false, unavailable: 'checking metadata' } : item]))
+    vi.stubGlobal('fetch', fetchMock)
+    render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    for (let i = 0; i < 4; i++) await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(fetchMock).toHaveBeenCalledTimes(4) // first episode: initial + 3 re-polls
+    phase = 'available'
+    await act(async () => { await vi.advanceTimersByTimeAsync(7000) }) // t=15 s interval poll sees it available
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+    phase = 'checking'
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000) }) // t=30 s poll starts a new episode
+    const before = fetchMock.mock.calls.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    expect(fetchMock.mock.calls.length).toBe(before + 1)
+  })
   it('shows unavailable manual paths and refuses a seed replaced after rendering', async () => {
     const fetchMock = vi.fn().mockImplementationOnce(async () => response())
       .mockImplementation(async () => response([{ ...item, available: false, unavailable: 'changed' }]))
