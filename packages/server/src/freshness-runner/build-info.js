@@ -58,11 +58,24 @@ function readSmallJson(file, what) {
   }
 }
 
-function hasGitAtOrAbove(dir) {
+/** The nearest `.git` entry at or above `dir`, or null when there is none. */
+function findGitAtOrAbove(dir) {
   for (let cur = dir; ; cur = path.dirname(cur)) {
-    if (fs.existsSync(path.join(cur, '.git'))) return true
-    if (path.dirname(cur) === cur) return false
+    const git = path.join(cur, '.git')
+    if (fs.existsSync(git)) return git
+    if (path.dirname(cur) === cur) return null
   }
+}
+
+/** The `.git` entry that makes the package at `packageRoot` a checkout, or null when none does. */
+export function gitAboveInstall(packageRoot) {
+  return findGitAtOrAbove(fs.realpathSync(packageRoot))
+}
+
+/** The `development_checkout` refusal, naming the `.git` that caused it when there is one. */
+export function checkoutRefusal(packageRoot, lead) {
+  const git = gitAboveInstall(packageRoot)
+  return new BuildError('development_checkout', git === null ? lead : `${lead}: the pin is inside a git checkout (${git}); install the pin outside any git tree`)
 }
 
 /**
@@ -74,7 +87,7 @@ export function installKind(packageRoot) {
   const real = fs.realpathSync(packageRoot)
   const tail = real.split(path.sep).slice(-3)
   if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return 'checkout'
-  return hasGitAtOrAbove(real) ? 'checkout' : 'pinned'
+  return findGitAtOrAbove(real) !== null ? 'checkout' : 'pinned'
 }
 
 /**
@@ -92,7 +105,7 @@ export function readBuild(packageRoot, { allowCheckout = false } = {}) {
   if (typeof pkg.version !== 'string' || !VERSION_RE.test(pkg.version)) throw new BuildError('bad_version', 'the installed package has no readable version')
   const install = installKind(packageRoot)
   if (install === 'checkout' && !allowCheckout) {
-    throw new BuildError('development_checkout', 'this is a development checkout, whose files change with the branch; run a pinned install (see docs/guides/freshness-runner.md) or pass --allow-dev-checkout')
+    throw checkoutRefusal(packageRoot, 'this is a development checkout, whose files change with the branch; run a pinned install (see docs/guides/freshness-runner.md) or pass --allow-dev-checkout')
   }
   const info = readSmallJson(path.join(packageRoot, BUILD_INFO_FILE), BUILD_INFO_FILE)
   let commit = null

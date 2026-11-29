@@ -27,6 +27,14 @@ const proves = (name, check, mutants = {}, opts = {}) =>
 const edit = (file, from, to) => ({ file, from, to })
 const B = 'freshness-runner/build-info.js'
 const S = 'freshness-runner/stamp.js'
+const messageOf = (fn) => {
+  try {
+    fn()
+  } catch (e) {
+    return String(e?.message)
+  }
+  return 'no error'
+}
 const codeOf = (fn) => {
   try {
     fn()
@@ -130,8 +138,8 @@ proves(
   },
   {
     'any node_modules segment will do': [edit(B, "if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return 'checkout'", "if (!real.split(path.sep).includes('node_modules')) return 'checkout'")],
-    'a git entry above is ignored': [edit(B, "return hasGitAtOrAbove(real) ? 'checkout' : 'pinned'", "return 'pinned'")],
-    'a git entry is only looked for at the package': [edit(B, 'if (path.dirname(cur) === cur) return false', 'return false')],
+    'a git entry above is ignored': [edit(B, "return findGitAtOrAbove(real) !== null ? 'checkout' : 'pinned'", "return 'pinned'")],
+    'a git entry is only looked for at the package': [edit(B, 'if (path.dirname(cur) === cur) return null', 'return null')],
   },
 )
 
@@ -192,5 +200,71 @@ proves(
     'a checkout is stamped': [edit(S, "if (installKind(packageRoot) !== 'pinned') throw", 'if (false) throw')],
     'any commit is stamped': [edit(S, 'if (!isCommit(commit)) throw', 'if (false) throw')],
     'any package is stamped': [edit(S, 'if (pkg?.name !== DAEMON_PACKAGE_NAME) throw', 'if (false) throw')],
+  },
+)
+
+proves(
+  'a refusal for a pin under a git-managed ancestor names the .git that caused it, from readBuild and from stampBuild',
+  (M) => {
+    const i = install({ stamp: false })
+    const git = path.join(i.root, '.git')
+    fs.mkdirSync(git)
+    for (const msg of [messageOf(() => M.readBuild(i.pkg)), messageOf(() => M.stampBuild(i.pkg, COMMIT))]) {
+      assert.ok(msg.includes(`(${git})`), msg)
+      assert.ok(msg.includes('install the pin outside any git tree'), msg)
+    }
+    assert.equal(codeOf(() => M.readBuild(i.pkg)), 'development_checkout')
+    assert.equal(codeOf(() => M.stampBuild(i.pkg, COMMIT)), 'development_checkout')
+    // Nothing above the package is git: the refusal makes no claim about a .git.
+    assert.ok(!messageOf(() => M.readBuild(install({ stamp: false }).checkout)).includes('.git'))
+  },
+  {
+    'the readBuild refusal does not name it': [edit(B, 'throw checkoutRefusal(packageRoot, ', "throw new BuildError('development_checkout', ")],
+    'the stamp refusal does not name it': [edit(S, 'throw checkoutRefusal(packageRoot, ', "throw new BuildError('development_checkout', ")],
+  },
+)
+
+proves(
+  'a stamp whose rename fails leaves no temp file and reports the rename error',
+  (M) => {
+    const i = install({ stamp: false })
+    const realRename = fs.renameSync
+    const boom = Object.assign(new Error('rename refused'), { code: 'EXDEV' })
+    fs.renameSync = () => {
+      throw boom
+    }
+    let caught
+    try {
+      M.stampBuild(i.pkg, COMMIT)
+    } catch (e) {
+      caught = e
+    } finally {
+      fs.renameSync = realRename
+    }
+    assert.equal(caught, boom, 'the original error is reported')
+    assert.deepEqual(fs.readdirSync(i.pkg), ['package.json'], 'the temp file is gone and no stamp was written')
+    // A temp file that cannot be removed must not mask the rename error.
+    const realUnlink = fs.unlinkSync
+    fs.renameSync = () => {
+      throw boom
+    }
+    fs.unlinkSync = () => {
+      throw new Error('unlink refused')
+    }
+    caught = undefined
+    try {
+      M.stampBuild(i.pkg, COMMIT)
+    } catch (e) {
+      caught = e
+    } finally {
+      fs.renameSync = realRename
+      fs.unlinkSync = realUnlink
+    }
+    assert.equal(caught, boom, 'the rename error survives a failed cleanup')
+    for (const f of fs.readdirSync(i.pkg)) if (f.includes('.tmp-')) fs.unlinkSync(path.join(i.pkg, f))
+  },
+  {
+    'the temp file is left behind': [edit(S, 'fs.unlinkSync(tmp)', 'void tmp')],
+    'a failed cleanup replaces the rename error': [edit(S, '    } catch {\n      // best effort', '    } catch (e) {\n      throw e\n      // best effort')],
   },
 )
