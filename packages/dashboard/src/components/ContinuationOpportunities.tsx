@@ -169,14 +169,14 @@ export function ContinuationOpportunities({ connected, onContinue }: {
     </div>}
     {shownLive.map(renderCard)}
     {(hiddenLive > 0 || (showAllLive && live.length > MAX_LIVE_SHOWN)) && <div className="continuation-controls">
-      <button type="button" className="notification-banner-btn" data-testid="continuation-show-more" onClick={() => setShowAllLive((open) => !open)}>
+      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-show-more" onClick={() => setShowAllLive((open) => !open)}>
         {showAllLive ? 'Show fewer' : `Show ${hiddenLive} more`}
       </button>
     </div>}
     {gone.length > 0 && <div className="continuation-summary" data-testid="continuation-summary">
       <span>{gone.length === 1 ? '1 earlier notice is no longer available' : `${gone.length} earlier notices are no longer available`}</span>
       <div className="continuation-controls">
-        <button type="button" className="notification-banner-btn" data-testid="continuation-toggle-unavailable" aria-expanded={showUnavailable} onClick={() => setShowUnavailable((open) => !open)}>
+        <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-toggle-unavailable" aria-expanded={showUnavailable} onClick={() => setShowUnavailable((open) => !open)}>
           {showUnavailable ? 'Hide' : 'Show'}
         </button>
         <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss-unavailable" onClick={() => dismiss(gone)}>Dismiss these</button>
