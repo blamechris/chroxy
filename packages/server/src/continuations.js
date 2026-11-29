@@ -82,7 +82,10 @@ async function refreshMetadata(server, now, probe) {
   try { await refresh } finally { if (server._continuationRefresh === refresh) server._continuationRefresh = null }
 }
 
-export function recordContinuation(server, event, now = Date.now(), probe = probeMetadata) {
+// `server._continuationProbe` is a test injection point only: nothing on the
+// HTTP path ever sets it, so production always uses the isolated child probe.
+// It serves tests/continuations.test.js, which pins both defaults below.
+export function recordContinuation(server, event, now = Date.now(), probe = server._continuationProbe ?? probeMetadata) {
   const { seedPath, cwd } = event.data
   const id = createHash('sha256').update(JSON.stringify([cwd, seedPath])).digest('hex')
   if (!server._continuations) server._continuations = new Map()
@@ -105,7 +108,7 @@ export function recordContinuation(server, event, now = Date.now(), probe = prob
   return { opportunity, duplicate: false }
 }
 
-export async function listContinuations(server, now = Date.now(), probe = probeMetadata) {
+export async function listContinuations(server, now = Date.now(), probe = server._continuationProbe ?? probeMetadata) {
   await refreshMetadata(server, now, probe)
   return [...(server._continuations?.values() || [])].reverse().map((entry) => {
     const unavailable = expired(entry, now) ? 'expired' : entry.unavailable
