@@ -232,9 +232,38 @@ describe('a PEM private-key block is redacted (#9396)', () => {
     assert.equal(redactValue(quoted), quoted)
   })
 
-  it('a BEGIN marker at the very end of the input has no body, and is left alone', () => {
-    const text = `the file starts with ${BEGIN()}`
-    assert.equal(redactValue(text), text)
+  it('a BEGIN marker at the very end of the input is replaced on its own, and the text before it is kept', () => {
+    // It matches with an empty body: the marker is not a secret, and a body that followed it was discarded
+    // with the tail at a scan-window cut.
+    assert.equal(redactValue(`the file starts with ${BEGIN()}`), 'the file starts with [REDACTED]')
+  })
+
+  it('every separator after the BEGIN marker redacts the body: escaped CRLF, \\u000a, tabs, and the doubly escaped forms', () => {
+    const lines = BODY_LINES
+    const forms = {
+      'real CRLF': '\r\n',
+      'escaped CRLF': '\\r\\n',
+      'doubly escaped CRLF': '\\\\r\\\\n',
+      'escaped LF': '\\n',
+      'doubly escaped LF': '\\\\n',
+      'unicode LF': '\\u000a',
+      'unicode CRLF': '\\u000d\\u000a',
+      'escaped tab': '\\t',
+      'real tab': '\t',
+      'space': ' ',
+    }
+    for (const [name, sep] of Object.entries(forms)) {
+      const out = redactValue(`{"k":"${BEGIN()}${sep}${lines.join(sep)}${sep}${END()}${sep}"} tail`)
+      assertNoBody(out)
+      assert.ok(out.endsWith('} tail') || out.endsWith('tail'), `${name}: ${out.slice(-30)}`)
+    }
+  })
+
+  it('a BEGIN marker followed by a quote or a backtick is left alone, with the text after it', () => {
+    for (const q of ["'", '"', '`']) {
+      const text = `see ${q}${BEGIN()}${q} in the docs, then continue`
+      assert.equal(redactValue(text), text, JSON.stringify(q))
+    }
   })
 
   it('bare: a block with no END line is redacted to where it stops', () => {
