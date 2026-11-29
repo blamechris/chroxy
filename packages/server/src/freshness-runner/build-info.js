@@ -67,15 +67,21 @@ function findGitAtOrAbove(dir) {
   }
 }
 
-/** The `.git` entry that makes the package at `packageRoot` a checkout, or null when none does. */
-export function gitAboveInstall(packageRoot) {
-  return findGitAtOrAbove(fs.realpathSync(packageRoot))
+/** The `development_checkout` refusal; names the `.git` when a pinned install was refused because of one. */
+export function checkoutRefusal(git, lead) {
+  return new BuildError('development_checkout', git === null ? lead : `${lead}: the pinned install sits inside a git checkout (${git}); install it outside any git tree`)
 }
 
-/** The `development_checkout` refusal, naming the `.git` that caused it when there is one. */
-export function checkoutRefusal(packageRoot, lead) {
-  const git = gitAboveInstall(packageRoot)
-  return new BuildError('development_checkout', git === null ? lead : `${lead}: the pin is inside a git checkout (${git}); install the pin outside any git tree`)
+/**
+ * Classify the package at `packageRoot` once: `{ kind, git }`, where `git` is the
+ * `.git` that made a node_modules/@chroxy/server install a checkout, else null.
+ */
+export function classifyInstall(packageRoot) {
+  const real = fs.realpathSync(packageRoot)
+  const tail = real.split(path.sep).slice(-3)
+  if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return { kind: 'checkout', git: null }
+  const git = findGitAtOrAbove(real)
+  return git !== null ? { kind: 'checkout', git } : { kind: 'pinned', git: null }
 }
 
 /**
@@ -84,10 +90,7 @@ export function checkoutRefusal(packageRoot, lead) {
  * link into a checkout resolves out of `node_modules` and so reads `checkout`.
  */
 export function installKind(packageRoot) {
-  const real = fs.realpathSync(packageRoot)
-  const tail = real.split(path.sep).slice(-3)
-  if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return 'checkout'
-  return findGitAtOrAbove(real) !== null ? 'checkout' : 'pinned'
+  return classifyInstall(packageRoot).kind
 }
 
 /**
@@ -103,9 +106,9 @@ export function readBuild(packageRoot, { allowCheckout = false } = {}) {
   const pkg = readSmallJson(path.join(packageRoot, 'package.json'), 'package.json')
   if (!pkg || pkg.name !== DAEMON_PACKAGE_NAME) throw new BuildError('not_daemon_package', `${packageRoot} is not the ${DAEMON_PACKAGE_NAME} package`)
   if (typeof pkg.version !== 'string' || !VERSION_RE.test(pkg.version)) throw new BuildError('bad_version', 'the installed package has no readable version')
-  const install = installKind(packageRoot)
+  const { kind: install, git } = classifyInstall(packageRoot)
   if (install === 'checkout' && !allowCheckout) {
-    throw checkoutRefusal(packageRoot, 'this is a development checkout, whose files change with the branch; run a pinned install (see docs/guides/freshness-runner.md) or pass --allow-dev-checkout')
+    throw checkoutRefusal(git, 'this is a development checkout, whose files change with the branch; run a pinned install (see docs/guides/freshness-runner.md) or pass --allow-dev-checkout')
   }
   const info = readSmallJson(path.join(packageRoot, BUILD_INFO_FILE), BUILD_INFO_FILE)
   let commit = null

@@ -11,7 +11,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { BUILD_INFO_FILE, BuildError, DAEMON_PACKAGE_NAME, checkoutRefusal, installKind, isCommit } from './build-info.js'
+import { BUILD_INFO_FILE, BuildError, DAEMON_PACKAGE_NAME, checkoutRefusal, classifyInstall, isCommit } from './build-info.js'
 
 /**
  * @param {string} packageRoot
@@ -28,7 +28,8 @@ export function stampBuild(packageRoot, commit, { force = false } = {}) {
     throw new BuildError('not_daemon_package', `${packageRoot} has no readable package.json`)
   }
   if (pkg?.name !== DAEMON_PACKAGE_NAME) throw new BuildError('not_daemon_package', `${packageRoot} is not the ${DAEMON_PACKAGE_NAME} package`)
-  if (installKind(packageRoot) !== 'pinned') throw checkoutRefusal(packageRoot, 'refusing to stamp a development checkout; stamp the installed copy under node_modules')
+  const { kind, git } = classifyInstall(packageRoot)
+  if (kind !== 'pinned') throw checkoutRefusal(git, 'refusing to stamp a development checkout; stamp the installed copy under node_modules')
   const file = path.join(packageRoot, BUILD_INFO_FILE)
   if (fs.existsSync(file)) {
     let existing = null
