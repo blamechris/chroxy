@@ -170,8 +170,11 @@ describe('ContinuationOpportunities', () => {
       serve(many(1, over))
       render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
       await screen.findByRole('region', { name: 'Continue from seed' })
-      const toggle = screen.queryByRole('button', { name: 'Show' })
-      if (toggle) fireEvent.click(toggle)
+      if (text.endsWith('ready') || text.endsWith('the seed')) {
+        expect(screen.queryByRole('button', { name: 'Show' })).not.toBeInTheDocument()
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: 'Show' }))
+      }
       expect(screen.getByText(text)).toBeInTheDocument()
     })
     it('bounds live notices to 3 with a Show more / Show fewer control', async () => {
@@ -210,6 +213,51 @@ describe('ContinuationOpportunities', () => {
       expect(screen.queryByTestId('continuation-summary')).not.toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
       expect(cards()).toHaveLength(0)
+    })
+    it('shows a refresh failure once at section level, even while every notice is collapsed', async () => {
+      let fail = false
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => {
+        if (fail) throw new Error('offline')
+        return response(many(2, expired))
+      }))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByTestId('continuation-summary')
+      expect(screen.queryByTestId('continuation-error')).not.toBeInTheDocument()
+      fail = true
+      fireEvent.focus(window)
+      const err = await screen.findByTestId('continuation-error')
+      expect(err.textContent).toContain('Unable to check this seed')
+      expect(cards()).toHaveLength(0)
+      fireEvent.click(screen.getByRole('button', { name: 'Show' }))
+      expect(screen.getAllByText(/Unable to check this seed/)).toHaveLength(1)
+    })
+    it('resets the unavailable expansion once that group empties', async () => {
+      let batch = 'a'
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(many(2, expired, batch))))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByTestId('continuation-toggle-unavailable'))
+      expect(cards()).toHaveLength(2)
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss these' }))
+      expect(screen.queryByTestId('continuation-summary')).not.toBeInTheDocument()
+      batch = 'b'
+      fireEvent.focus(window)
+      const toggle = await screen.findByTestId('continuation-toggle-unavailable')
+      expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      expect(cards()).toHaveLength(0)
+    })
+    it('resets Show fewer once the live group is back within the bound', async () => {
+      let current = many(5, {}, 'a')
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(current)))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Show 2 more' }))
+      expect(cards()).toHaveLength(5)
+      current = many(1, {}, 'b')
+      fireEvent.focus(window)
+      await waitFor(() => expect(cards()).toHaveLength(1))
+      current = many(5, {}, 'c')
+      fireEvent.focus(window)
+      await screen.findByRole('button', { name: 'Show 2 more' })
+      expect(cards()).toHaveLength(3)
     })
   })
 })

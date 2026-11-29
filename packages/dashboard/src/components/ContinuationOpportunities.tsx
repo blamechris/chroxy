@@ -35,7 +35,7 @@ export function ContinuationOpportunities({ connected, onContinue }: {
   const [busy, setBusy] = useState(false)
   const dismissed = useRef(new Map<string, number>())
   // A notice whose own Continue just failed stays a full card so its manual path remains visible.
-  const pinned = useRef(new Map<string, number>())
+  const [pinned, setPinned] = useState<ReadonlyMap<string, number>>(() => new Map())
   const controller = useRef<AbortController | null>(null)
   const continuing = useRef(false)
   const [showAllLive, setShowAllLive] = useState(false)
@@ -80,7 +80,9 @@ export function ContinuationOpportunities({ connected, onContinue }: {
     setItems([])
     setError(null)
     dismissed.current.clear()
-    pinned.current.clear()
+    setPinned(new Map())
+    setShowAllLive(false)
+    setShowUnavailable(false)
     if (!connected) { setItems([]); return }
     const check = () => { if (!document.hidden && !continuing.current) void refresh() }
     check()
@@ -111,24 +113,36 @@ export function ContinuationOpportunities({ connected, onContinue }: {
   }, [connected, checking, repolls, refresh])
 
   const dismiss = (list: Opportunity[]) => {
-    for (const entry of list) { dismissed.current.set(entry.id, entry.ts); pinned.current.delete(entry.id) }
+    for (const entry of list) dismissed.current.set(entry.id, entry.ts)
+    setPinned((current) => {
+      const next = new Map(current)
+      for (const entry of list) next.delete(entry.id)
+      return next
+    })
     setItems((current) => [...current])
   }
   const visible = items.filter((item) => dismissed.current.get(item.id) !== item.ts)
-  if (!connected || visible.length === 0) return null
   // Live = available or still being fingerprinted; the daemon's newest-first order is kept in each group.
-  const isLive = (item: Opportunity) => item.available || item.unavailable === CHECKING || pinned.current.get(item.id) === item.ts
+  const isLive = (item: Opportunity) => item.available || item.unavailable === CHECKING || pinned.get(item.id) === item.ts
   const live = visible.filter(isLive)
   const gone = visible.filter((item) => !isLive(item))
   const shownLive = showAllLive ? live : live.slice(0, MAX_LIVE_SHOWN)
   const hiddenLive = live.length - shownLive.length
+  // An expand toggle must not outlive the group it expands.
+  const liveCount = live.length
+  const goneCount = gone.length
+  useEffect(() => { if (liveCount <= MAX_LIVE_SHOWN) setShowAllLive(false) }, [liveCount])
+  useEffect(() => { if (goneCount === 0) setShowUnavailable(false) }, [goneCount])
+  if (!connected || visible.length === 0) return null
   const renderCard = (item: Opportunity) => <div key={item.id} className="continuation-opportunity" data-testid="continuation-card">
       <strong>{headline(item)}</strong>
       <div className="continuation-path">{item.seedPath}</div>
       <div className="continuation-path">{item.cwd}</div>
-      {(!item.available || error) && <p role="status">{error || (item.unavailable === CHECKING
-        ? 'Checking the seed…'
-        : `Seed unavailable (${item.unavailable || 'unknown'}). Copy the path above and continue manually.`)}</p>}
+      {!item.available && <p role="status">{pinned.get(item.id) === item.ts
+        ? 'Seed unavailable or changed. Copy the path above and continue manually.'
+        : item.unavailable === CHECKING
+          ? 'Checking the seed…'
+          : `Seed unavailable (${item.unavailable || 'unknown'}). Copy the path above and continue manually.`}</p>}
       <button type="button" className="notification-banner-btn continuation-continue" disabled={busy || !item.available} onClick={async () => {
         if (continuing.current) return
         continuing.current = true
@@ -136,8 +150,7 @@ export function ContinuationOpportunities({ connected, onContinue }: {
         try {
           const fresh = (await refresh())?.find((next) => next.id === item.id && next.ts === item.ts)
           if (!fresh?.available) {
-            pinned.current.set(item.id, item.ts)
-            setError('Seed unavailable or changed. Copy the path above and continue manually.')
+            setPinned((current) => new Map(current).set(item.id, item.ts))
             return
           }
           onContinue({ cwd: fresh.cwd, seed: fresh.seedPath })
@@ -150,6 +163,7 @@ export function ContinuationOpportunities({ connected, onContinue }: {
       }}>Dismiss</button>
     </div>
   return <section aria-label="Continue from seed" className="continuation-opportunities">
+    {error && <p role="status" data-testid="continuation-error">{error}</p>}
     {visible.length > 1 && <div className="continuation-controls">
       <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss-all" onClick={() => dismiss(visible)}>Dismiss all</button>
     </div>}
