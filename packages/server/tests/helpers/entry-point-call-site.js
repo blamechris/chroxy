@@ -182,6 +182,17 @@ export function waitForOutput(getText, predicate, opts = {}) {
 }
 
 /**
+ * Default bound for a child's exit. Generous on purpose: the bound exists only to
+ * turn "never exits" into a named 'TIMEOUT' assertion, not to time the shutdown.
+ * A graceful shutdown that is slow because the host is loaded (the full server
+ * suite runs files concurrently, and a workload lease can hold the machine) took
+ * more than the old 10s and failed `'TIMEOUT' !== 0` on a child that was ready,
+ * listening and shutting down correctly (#9392). A child that truly never exits
+ * still goes red, 60s later, and `finally` then reaps it.
+ */
+export const EXIT_BOUND_MS = 60000
+
+/**
  * The child's exit code, or the string `'TIMEOUT'` if it is still running.
  *
  * Every wait on a child's exit in these tests goes through this, and that is
@@ -199,7 +210,7 @@ export function waitForOutput(getText, predicate, opts = {}) {
  * @param {Promise<[number|null, string|null]>} exited from {@link attach}
  * @returns {Promise<number|null|'TIMEOUT'>}
  */
-export async function exitCodeWithin(exited, ms = 10000) {
+export async function exitCodeWithin(exited, ms = EXIT_BOUND_MS) {
   let timer
   const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(['TIMEOUT', null]), ms) })
   try {
