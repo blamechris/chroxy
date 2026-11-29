@@ -897,14 +897,16 @@ describe('the redaction scan is bounded (#6630 round 3)', () => {
   })
 
   // This is a whole-call linearity check of redactValue over quoted-key input. It does NOT
-  // guard the {1,1024} bounds on the quoted alternatives of SENSITIVE_PATTERNS[1] (#9391):
-  // removing every one of them (to `+`) or widening them to {1,6000} leaves it green at the
-  // same few tens of milliseconds, and so does 1 MB of unterminated quotes, escaped-quote
+  // guard a length bound on the quoted alternatives of SENSITIVE_PATTERNS[1] (#9391 measured the
+  // old {1,1024} bounds: removing every one of them (to `+`) or widening them to {1,6000} left it
+  // green at the same few tens of milliseconds, and so did 1 MB of unterminated quotes, escaped-quote
   // runs, long runs ending short of the close, and repeated key starts (measured in CPU ms,
   // bounded vs unbounded, all within a few ms). Each alternative's body classes are disjoint
   // (`[^"\\]` against `\\.`), and every start carries its own delimiter, which closes the
-  // scan of the previous one, so the engine is linear without the bound. The bound limits
-  // how much is redacted, not how long it takes; what it guarantees is pinned below.
+  // scan of the previous one, so the engine is linear without the bound. #9396 removed the length
+  // bound, so a quoted value is redacted whole whatever its length. The escape-iteration bound that
+  // replaced it (ESC_MAX, in redaction.js) is a stack limit, not a time guard: it keeps the engine
+  // from running out of backtrack stack, and the time stays linear either way.
   it('redactValue over 1 MB of hostile quoted-key input is linear: under 500 ms of CPU', async () => {
     const { redactValue } = await import('../src/redaction.js')
     for (const unit of ['token":"', 'password":"a', String.raw`secret\":\"`, `api_key':'`, `token":"${'a'.repeat(900)}`, 'authorization:"\\', 'token"']) {
@@ -915,13 +917,13 @@ describe('the redaction scan is bounded (#6630 round 3)', () => {
   })
 })
 
-describe('a quoted value up to the bound is redacted whole (#9391)', () => {
+describe('a quoted value is redacted whole (#9391, #9396)', () => {
   // SENSITIVE_PATTERNS[1] redacts a quoted value up to its closing quote, whatever it holds
-  // (no line break), for a value of 1 to 1024 characters, in each of its four quoted forms.
-  // That guarantee is what the bound is for; it is not a time guard (see the linearity test
-  // above). Each form is pinned at exactly 1024 characters, so narrowing any one bound goes
-  // red. The values are a key name plus filler built at run time; none of it is
-  // credential-shaped.
+  // (no line break), whatever its length, in each of its four quoted forms (#9396 removed the
+  // 1024-character bound; tests/redaction-long-values.test.js covers the long values). Each form
+  // is pinned here at exactly 1024 characters, the old bound, as one point on the line: bringing
+  // a length bound back below it goes red. The values are a key name plus filler built at run
+  // time; none of it is credential-shaped.
   const BOUND = 1024
   const content = (n) => 'Abcdefgh ' + 'x'.repeat(n - 9)
   const forms = {

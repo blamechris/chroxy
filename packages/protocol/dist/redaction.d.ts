@@ -1,4 +1,15 @@
 /**
+ * Say once per process that a redaction fell back to a full mask: a silent fallback would hide a
+ * pattern that now throws on real input. Only the error's NAME goes out, never its message or any
+ * part of the input, and the logger is not called (the logger redacts through here, so a log call
+ * could recurse); the warning goes to the process.
+ *
+ * @param {unknown} err
+ */
+export function noteRedactionFallback(err: unknown): void;
+/** TEST ONLY: allow the next fallback to warn again. */
+export function resetRedactionFallbackWarningForTest(): void;
+/**
  * Redact secret-shaped substrings from a string value. This is the logger's
  * existing redaction behavior, hoisted so the tool-broadcast path reuses the
  * exact same patterns and replacement rules.
@@ -126,10 +137,13 @@ export const REDACT_KEEP_MAX: 8192;
 export const REDACT_ADMISSION_MAX: number;
 /**
  * How much of the end of a clipped, redacted result is not kept. A pattern fragment
- * that straddled a cut (the front of a key, an unterminated quoted value) is at most
- * this far from the end of the kept text: the quoted-value bound is 1024 characters
- * and every other pattern needs far less, and replacements before the fragment only
- * shorten the text ahead of it.
+ * that straddled a cut (the front of a key, the BEGIN line of a PEM block, a token
+ * run shorter than the 8 characters that make it a match) is at most this far from
+ * the end of the kept text, and replacements before the fragment only shorten the
+ * text ahead of it. The margin does NOT depend on the length of a value (#9396): a
+ * quoted value or a PEM body that reaches the cut has no closing quote or END line
+ * in the kept text, and the patterns redact such a value to the end of the input,
+ * however long it is, so no part of its body is a fragment to drop.
  */
 export const REDACT_SCAN_MARGIN: 2048;
 /**
@@ -138,22 +152,6 @@ export const REDACT_SCAN_MARGIN: 2048;
  * prompt is bounded too), and again by the history layer as it records.
  */
 export const RECORD_DESCRIPTION_MAX: 500;
-/**
- * Shared secret-redaction primitives.
- *
- * Single source of truth for the value-SHAPE patterns (#6029). Previously the
- * tool-broadcast sanitizer (ws-permissions.js) redacted by KEY NAME only, so a
- * secret embedded in a value under a benign key — e.g.
- * `{ command: 'export TOKEN=sk-ant-api03-…' }` or
- * `{ url: 'https://discord.com/api/webhooks/…' }` — was broadcast verbatim to
- * every subscribed client. The value patterns lived only in logger.js; this
- * module hoists them so the broadcast path and the logger share one definition.
- *
- * - `SENSITIVE_PATTERNS` / `API_KEY_PATTERNS` — the value-shape regexes.
- * - `redactValue(str)` — apply both pattern sets to a string (the logger's
- *   existing redaction behavior, hoisted verbatim).
- * - `SENSITIVE_KEY_NAMES` — the key-NAME set used by the broadcast sanitizer.
- */
 export const SENSITIVE_PATTERNS: RegExp[];
 export const API_KEY_PATTERNS: (RegExp | {
     global: boolean;
