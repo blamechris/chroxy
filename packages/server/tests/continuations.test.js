@@ -183,6 +183,20 @@ describe('seed continuation HTTP flow', () => {
   })
 })
 
+it('both entry points default to server._continuationProbe when no probe argument is passed', async () => {
+  const server = {}
+  const ts = Date.now()
+  const calls = []
+  server._continuationProbe = async (entries) => { calls.push(entries.map((entry) => entry.id)); return { [entries[0].id]: 'seam-file' } }
+  const event = { source: 'session-seed', type: 'wave_complete', ts, data: { seedPath: '/vault/NEXT-seam.md', cwd: '/projects/demo' } }
+  const { opportunity } = recordContinuation(server, event)
+  await server._continuationRefresh
+  assert.equal(calls.length, 1, 'recordContinuation must use the injected probe')
+  assert.equal(opportunity.fingerprint, 'seam-file')
+  assert.equal((await listContinuations(server))[0].available, true)
+  assert.equal(calls.length, 2, 'listContinuations must use the injected probe')
+})
+
 it('continuation category can be muted and respects quiet hours by default', async () => {
   const root = mkdtempSync(join(tmpdir(), 'continuation-prefs-'))
   const originalFetch = globalThis.fetch

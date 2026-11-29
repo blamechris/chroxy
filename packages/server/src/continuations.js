@@ -84,6 +84,7 @@ async function refreshMetadata(server, now, probe) {
 
 // `server._continuationProbe` is a test injection point only: nothing on the
 // HTTP path ever sets it, so production always uses the isolated child probe.
+// It serves tests/continuations.test.js, which pins both defaults below.
 export function recordContinuation(server, event, now = Date.now(), probe = server._continuationProbe ?? probeMetadata) {
   const { seedPath, cwd } = event.data
   const id = createHash('sha256').update(JSON.stringify([cwd, seedPath])).digest('hex')
