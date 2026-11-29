@@ -14,7 +14,7 @@ import { CodexAppServerSession } from '../src/codex-app-server-session.js'
 import { MODEL_UNSUPPORTED_CODE } from '../src/codex-model-rejections.js'
 import {
   describeCodexError, formatCodexError, UNREADABLE_CODEX_ERROR,
-  MAX_CODEX_ERROR_DEPTH, MAX_CODEX_ERROR_PARSE, MAX_CODEX_ERROR_TEXT,
+  MAX_CODEX_ERROR_DEPTH, MAX_CODEX_ERROR_PARSE, MAX_CODEX_ERROR_TEXT, MAX_CODEX_ERROR_LOG, rawCodexErrorForLog,
 } from '../src/codex-error-text.js'
 
 // --- Mandatory isolation: tests/_setup.mjs must already be installed ---------
@@ -259,5 +259,89 @@ describe('Codex terminal error text (#8610)', () => {
       assert.deepEqual(errors, [{ message: 'Codex error: The request was rejected by the backend. (status 400, invalid_request_error)' }])
       assert.equal(s._activeTurn, null)
     } finally { cleanup() }
+  })
+})
+
+// --- Busy state and the raw payload log ----------------------------------------
+// Credential-shaped values are built at run time so no literal secret is in the file.
+const tok = () => ['sk', 'ant', 'api03'].join('-') + '-' + 'Zq9'.repeat(14)
+
+function captureLog(s) {
+  const lines = []
+  const rec = (...a) => lines.push(a.join(' '))
+  s._log = { warn: rec, info: rec, debug: rec, error: rec }
+  return lines
+}
+
+describe('Codex terminal error ends the busy state (#8610)', () => {
+  it('emits stream_end then error, and the session is not busy by the time the turn-end session_list reads it', async () => {
+    const { s, cleanup } = mkSession()
+    try {
+      openTurn(s)
+      s._activeTurn.didStreamStart = true
+      const seen = []
+      for (const ev of ['stream_end', 'error', 'result', 'stopped']) s.on(ev, () => seen.push(ev))
+      s._onNotification(errorNote('turn-1', ISSUE_ENVELOPE(), { willRetry: false }))
+      // ws-forwarding queues the session_list on `error` as a microtask (turn-end-session-list.test.js).
+      await Promise.resolve()
+      assert.deepEqual(seen, ['stream_end', 'error'])
+      assert.equal(s._isBusy, false)
+      assert.equal(s.isRunning, false)
+      assert.equal(s._activeTurn, null)
+    } finally { cleanup() }
+  })
+})
+
+describe('Codex terminal error raw payload log (#8610)', () => {
+  it('logs one redacted line for an ending error and keeps the card readable', () => {
+    const { s, errors, cleanup } = mkSession()
+    try {
+      const lines = captureLog(s)
+      openTurn(s)
+      const secret = tok()
+      s._onNotification(errorNote('turn-1', { message: ISSUE_ENVELOPE().message, extra: `Bearer ${secret}` }, { willRetry: false }))
+      const raw = lines.filter((l) => l.includes('terminal error payload'))
+      assert.equal(raw.length, 1)
+      assert.ok(raw[0].includes('invalid_request_error'), 'the raw payload is in the log')
+      assert.ok(!raw[0].includes(secret.slice(-20)), 'the credential is masked')
+      assert.equal(errors.length, 1)
+      assert.ok(!errors[0].message.includes('extra'), 'the card never shows the raw payload')
+    } finally { cleanup() }
+  })
+
+  it('logs for an error with no turn open and for a failed turn/completed', () => {
+    const { s, cleanup } = mkSession()
+    try {
+      const lines = captureLog(s)
+      s._onNotification(errorNote('turn-x', ISSUE_ENVELOPE(), { willRetry: false }))
+      s._onNotification({ method: 'turn/completed', params: { threadId: THREAD, turn: { id: 'turn-y', status: 'failed', error: { message: 'boom failed turn' } } } })
+      const raw = lines.filter((l) => l.includes('terminal error payload'))
+      assert.equal(raw.length, 2)
+      assert.ok(raw[1].includes('boom failed turn'))
+    } finally { cleanup() }
+  })
+
+  it('does not log a retried (willRetry) error as terminal', () => {
+    const { s, cleanup } = mkSession()
+    try {
+      const lines = captureLog(s)
+      openTurn(s)
+      s._onNotification(errorNote('turn-1', ISSUE_ENVELOPE(), { willRetry: true }))
+      assert.equal(lines.filter((l) => l.includes('terminal error payload')).length, 0)
+    } finally { cleanup() }
+  })
+
+  it('bounds the payload, marks the cut, and masks a credential that straddles it', () => {
+    const secret = tok()
+    const pad = 'a'.repeat(MAX_CODEX_ERROR_LOG - 20)
+    const out = rawCodexErrorForLog({ message: `${pad} ${secret} tail`.padEnd(MAX_CODEX_ERROR_LOG * 3, 'b') })
+    assert.ok(out.endsWith('... [truncated]'))
+    assert.equal(out.length, MAX_CODEX_ERROR_LOG + '... [truncated]'.length)
+    assert.ok(!out.includes(secret.slice(0, 16)), 'no fragment of the straddling credential')
+    // A short payload is kept whole, with no marker.
+    assert.equal(rawCodexErrorForLog({ a: 1 }), '{"a":1}')
+    assert.equal(rawCodexErrorForLog(undefined), '[no payload]')
+    const cyc = {}; cyc.self = cyc
+    assert.equal(rawCodexErrorForLog(cyc), '[unserializable payload]')
   })
 })

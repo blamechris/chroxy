@@ -16,7 +16,7 @@ import {
   MODEL_UNSUPPORTED_CODE, detectModelRejection, codexClientKey, recordModelRejection,
   rejectedDefaultFor, rejectedModelsFor, suggestFallbackModel,
 } from './codex-model-rejections.js'
-import { describeCodexError, formatCodexError, UNREADABLE_CODEX_ERROR } from './codex-error-text.js'
+import { describeCodexError, formatCodexError, rawCodexErrorForLog, UNREADABLE_CODEX_ERROR } from './codex-error-text.js'
 import { PermissionManager, wirePermissionManager } from './permission-manager.js'
 import { materializeAttachments, buildAttachmentsPromptSuffix } from './claude-tui-attachments.js'
 import { buildSpawnEnv } from './utils/spawn-env.js'
@@ -1452,6 +1452,7 @@ export class CodexAppServerSession extends BaseSession {
         // #8710 — codex has ended this turn: its `turn/completed` follows.
         this._noteNativeTurnEnded(turnId ?? t.turnId)
         const { message, code } = this._terminalErrorPayload(err, params)
+        this._logRawTerminalError(params)
         this._failTurn(message, { code })
         break
       }
@@ -1515,6 +1516,7 @@ export class CodexAppServerSession extends BaseSession {
       }
       this._noteNativeTurnEnded(turnId)
       const payload = this._terminalErrorPayload(err, params)
+      this._logRawTerminalError(params)
       tlog.warn(`codex app-server error with no turn open (turn=${turnId}): ${payload.message}`)
       this.emit('error', payload)
       return false
@@ -1524,6 +1526,7 @@ export class CodexAppServerSession extends BaseSession {
       const turn = params?.turn
       if (turn?.status === 'failed') {
         const payload = this._terminalErrorPayload(turn.error, turn.error)
+        this._logRawTerminalError(turn.error)
         tlog.warn(`codex app-server turn ${turnId} failed with no turn open: ${payload.message}`)
         this.emit('error', payload)
       } else {
@@ -1567,6 +1570,14 @@ export class CodexAppServerSession extends BaseSession {
     if (raw == null) return { message: 'Codex turn failed' }
     const readable = describeCodexError(err ?? raw)
     return { message: readable ? formatCodexError(readable) : UNREADABLE_CODEX_ERROR }
+  }
+
+  /**
+   * #8610 — the chat card shows only the readable message, so the full raw payload
+   * goes to the server log: one line, redacted, cut at a fixed length (codex-error-text.js).
+   */
+  _logRawTerminalError(raw) {
+    ;(this._log || log).warn(`codex app-server terminal error payload: ${rawCodexErrorForLog(raw)}`)
   }
 
   /**
@@ -2044,6 +2055,7 @@ export class CodexAppServerSession extends BaseSession {
     // `turn/completed` never gets here.
     if (turn?.status === 'failed') {
       const payload = this._terminalErrorPayload(turn.error, turn.error)
+      this._logRawTerminalError(turn.error)
       ;(this._log || log).warn(`codex app-server turn failed: ${payload.message}`)
       this.emit('error', payload)
     }
