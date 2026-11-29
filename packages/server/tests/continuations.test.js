@@ -1,4 +1,4 @@
-import { describe, it, afterEach } from 'node:test'
+import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
@@ -171,6 +171,31 @@ it('the baseline budget seam is honoured: a 1 ms budget fails a pending entry cl
   assert.equal(probes, 0)
   assert.equal(opportunity.baselineFailed, true)
   assert.equal(opportunity.unavailable, 'metadata timeout')
+})
+
+it('pins the production 10 s bound with literal ages: 4.9 s old + 5 s deadline is probed, 5.1 s old fails closed', async () => {
+  // Literals on purpose: fixtures derived from BASELINE_MAX_WAIT_MS scale with a
+  // mutated constant and cannot notice it. Plain servers, no budget seam.
+  const T = Date.parse('2026-11-30T00:00:00Z')
+  const clock = mock.method(Date, 'now', () => T)
+  try {
+    const run = async (ageMs) => {
+      const server = {}
+      const calls = []
+      const probe = async (entries) => { calls.push(entries.length); return { [entries[0].id]: 'file' } }
+      probe.baselineTimeoutMs = 5000
+      const { opportunity } = recordContinuation(server, announce(`/vault/NEXT-age-${ageMs}.md`, T), T - ageMs, probe)
+      await server._continuationRefresh
+      return { opportunity, calls }
+    }
+    const young = await run(4900)
+    assert.equal(young.calls.length, 1, '4.9 s + 5 s <= 10 s is probed')
+    assert.equal(young.opportunity.fingerprint, 'file')
+    const old = await run(5100)
+    assert.equal(old.calls.length, 0, '5.1 s + 5 s > 10 s is not probed')
+    assert.equal(old.opportunity.baselineFailed, true)
+    assert.equal(old.opportunity.unavailable, 'metadata timeout')
+  } finally { clock.mock.restore() }
 })
 
 it('an entry whose remaining budget is shorter than the baseline deadline fails closed without a probe', async () => {
