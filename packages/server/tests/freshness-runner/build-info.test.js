@@ -27,6 +27,14 @@ const proves = (name, check, mutants = {}, opts = {}) =>
 const edit = (file, from, to) => ({ file, from, to })
 const B = 'freshness-runner/build-info.js'
 const S = 'freshness-runner/stamp.js'
+const messageOf = (fn) => {
+  try {
+    fn()
+  } catch (e) {
+    return String(e?.message)
+  }
+  return 'no error'
+}
 const codeOf = (fn) => {
   try {
     fn()
@@ -61,7 +69,7 @@ proves(
   },
   {
     'a checkout is accepted': [edit(B, "if (install === 'checkout' && !allowCheckout) {", 'if (false) {')],
-    'a checkout is told from an install by its name': [edit(B, "if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return 'checkout'", '')],
+    'a checkout is told from an install by its name': [edit(B, "if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return { kind: 'checkout', git: null }", '')],
   },
 )
 
@@ -129,9 +137,9 @@ proves(
     assert.equal(must(() => M.readBuild(i.pkg, { allowCheckout: true })).install, 'checkout')
   },
   {
-    'any node_modules segment will do': [edit(B, "if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return 'checkout'", "if (!real.split(path.sep).includes('node_modules')) return 'checkout'")],
-    'a git entry above is ignored': [edit(B, "return hasGitAtOrAbove(real) ? 'checkout' : 'pinned'", "return 'pinned'")],
-    'a git entry is only looked for at the package': [edit(B, 'if (path.dirname(cur) === cur) return false', 'return false')],
+    'any node_modules segment will do': [edit(B, "if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return { kind: 'checkout', git: null }", "if (!real.split(path.sep).includes('node_modules')) return { kind: 'checkout', git: null }")],
+    'a git entry above is ignored': [edit(B, "return git !== null ? { kind: 'checkout', git } : { kind: 'pinned', git: null }", "return { kind: 'pinned', git: null }")],
+    'a git entry is only looked for at the package': [edit(B, 'if (path.dirname(cur) === cur) return null', 'return null')],
   },
 )
 
@@ -189,8 +197,109 @@ proves(
     assert.equal(codeOf(() => M.stampBuild(install({ name: 'x' }).pkg, COMMIT)), 'not_daemon_package')
   },
   {
-    'a checkout is stamped': [edit(S, "if (installKind(packageRoot) !== 'pinned') throw", 'if (false) throw')],
+    'a checkout is stamped': [edit(S, "if (kind !== 'pinned') throw", 'if (false) throw')],
     'any commit is stamped': [edit(S, 'if (!isCommit(commit)) throw', 'if (false) throw')],
     'any package is stamped': [edit(S, 'if (pkg?.name !== DAEMON_PACKAGE_NAME) throw', 'if (false) throw')],
   },
+)
+
+proves(
+  'a refusal for a pin under a git-managed ancestor names the .git that caused it, from readBuild and from stampBuild',
+  (M) => {
+    const i = install({ stamp: false })
+    const git = path.join(i.root, '.git')
+    fs.mkdirSync(git)
+    for (const msg of [messageOf(() => M.readBuild(i.pkg)), messageOf(() => M.stampBuild(i.pkg, COMMIT))]) {
+      assert.ok(msg.includes(`(${git})`), msg)
+      assert.ok(msg.includes('install it outside any git tree'), msg)
+    }
+    assert.equal(codeOf(() => M.readBuild(i.pkg)), 'development_checkout')
+    assert.equal(codeOf(() => M.stampBuild(i.pkg, COMMIT)), 'development_checkout')
+    // Nothing above the package is git: the refusal makes no claim about a .git.
+    assert.ok(!messageOf(() => M.readBuild(install({ stamp: false }).checkout)).includes('.git'))
+  },
+  {
+    'the readBuild refusal does not name it': [edit(B, 'throw checkoutRefusal(git, ', "throw new BuildError('development_checkout', ")],
+    'the stamp refusal does not name it': [edit(S, 'throw checkoutRefusal(git, ', "throw new BuildError('development_checkout', ")],
+  },
+)
+
+proves(
+  'a stamp whose rename fails leaves no temp file and reports the rename error',
+  (M) => {
+    const i = install({ stamp: false })
+    const realRename = fs.renameSync
+    const boom = Object.assign(new Error('rename refused'), { code: 'EXDEV' })
+    fs.renameSync = () => {
+      throw boom
+    }
+    let caught
+    try {
+      M.stampBuild(i.pkg, COMMIT)
+    } catch (e) {
+      caught = e
+    } finally {
+      fs.renameSync = realRename
+    }
+    assert.equal(caught, boom, 'the original error is reported')
+    assert.deepEqual(fs.readdirSync(i.pkg), ['package.json'], 'the temp file is gone and no stamp was written')
+    // A temp file that cannot be removed must not mask the rename error.
+    const realUnlink = fs.unlinkSync
+    fs.renameSync = () => {
+      throw boom
+    }
+    fs.unlinkSync = () => {
+      throw new Error('unlink refused')
+    }
+    caught = undefined
+    try {
+      M.stampBuild(i.pkg, COMMIT)
+    } catch (e) {
+      caught = e
+    } finally {
+      fs.renameSync = realRename
+      fs.unlinkSync = realUnlink
+    }
+    assert.equal(caught, boom, 'the rename error survives a failed cleanup')
+    for (const f of fs.readdirSync(i.pkg)) if (f.includes('.tmp-')) fs.unlinkSync(path.join(i.pkg, f))
+  },
+  {
+    'the temp file is left behind': [edit(S, 'fs.unlinkSync(tmp)', 'void tmp')],
+    'a failed cleanup replaces the rename error': [edit(S, '    } catch {\n      // best effort', '    } catch (e) {\n      throw e\n      // best effort')],
+  },
+)
+
+proves(
+  'a plain development checkout under a git tree gets the generic refusal, with no .git named',
+  (M) => {
+    const i = install({ stamp: false })
+    fs.mkdirSync(path.join(i.root, '.git'))
+    const generic = 'run a pinned install (see docs/guides/freshness-runner.md)'
+    const read = messageOf(() => M.readBuild(i.checkout))
+    const stamped = messageOf(() => M.stampBuild(i.checkout, COMMIT))
+    assert.ok(read.includes(generic), read)
+    assert.ok(stamped.includes('refusing to stamp a development checkout'), stamped)
+    for (const msg of [read, stamped]) {
+      assert.ok(!msg.includes('.git'), msg)
+      assert.ok(!msg.includes('pinned install sits inside'), msg)
+    }
+    assert.equal(codeOf(() => M.readBuild(i.checkout)), 'development_checkout')
+  },
+  { 'a checkout is told it holds a pin': [edit(B, "if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return { kind: 'checkout', git: null }", "if (tail.join('/') !== `node_modules/${DAEMON_PACKAGE_NAME}`) return { kind: 'checkout', git: findGitAtOrAbove(real) }")] },
+)
+
+proves(
+  'the .git named is found from the real path of a linked pin, not the path passed',
+  (M) => {
+    const i = install({ stamp: false })
+    const git = path.join(i.root, '.git')
+    fs.mkdirSync(git)
+    const outside = path.join(fs.realpathSync.native(tmp()), 'link')
+    fs.symlinkSync(i.pkg, outside, 'dir')
+    const msg = messageOf(() => M.readBuild(outside))
+    assert.ok(msg.includes(`(${git})`), msg)
+    assert.ok(messageOf(() => M.stampBuild(outside, COMMIT)).includes(`(${git})`))
+  },
+  { 'the unresolved path is walked': [edit(B, 'const git = findGitAtOrAbove(real)', 'const git = findGitAtOrAbove(packageRoot)')] },
+  { skip: SKIP_NO_SYMLINK },
 )

@@ -11,7 +11,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { BUILD_INFO_FILE, BuildError, DAEMON_PACKAGE_NAME, installKind, isCommit } from './build-info.js'
+import { BUILD_INFO_FILE, BuildError, DAEMON_PACKAGE_NAME, checkoutRefusal, classifyInstall, isCommit } from './build-info.js'
 
 /**
  * @param {string} packageRoot
@@ -28,7 +28,8 @@ export function stampBuild(packageRoot, commit, { force = false } = {}) {
     throw new BuildError('not_daemon_package', `${packageRoot} has no readable package.json`)
   }
   if (pkg?.name !== DAEMON_PACKAGE_NAME) throw new BuildError('not_daemon_package', `${packageRoot} is not the ${DAEMON_PACKAGE_NAME} package`)
-  if (installKind(packageRoot) !== 'pinned') throw new BuildError('development_checkout', 'refusing to stamp a development checkout; stamp the installed copy under node_modules')
+  const { kind, git } = classifyInstall(packageRoot)
+  if (kind !== 'pinned') throw checkoutRefusal(git, 'refusing to stamp a development checkout; stamp the installed copy under node_modules')
   const file = path.join(packageRoot, BUILD_INFO_FILE)
   if (fs.existsSync(file)) {
     let existing = null
@@ -42,6 +43,15 @@ export function stampBuild(packageRoot, commit, { force = false } = {}) {
   }
   const tmp = `${file}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`
   fs.writeFileSync(tmp, JSON.stringify({ commit }) + '\n', { mode: 0o644, flag: 'wx' })
-  fs.renameSync(tmp, file)
+  try {
+    fs.renameSync(tmp, file)
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp)
+    } catch {
+      // best effort: the rename's error is the one to report
+    }
+    throw err
+  }
   return file
 }
