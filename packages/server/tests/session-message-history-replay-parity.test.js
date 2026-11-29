@@ -896,7 +896,16 @@ describe('the redaction scan is bounded (#6630 round 3)', () => {
     assert.ok(ERROR_REDACT_SCAN_MAX <= 64 * 1024)
   })
 
-  it('quoted values stay linear: 1 MB of hostile quoted-key input redacts in under 500 ms', async () => {
+  // This is a whole-call linearity check of redactValue over quoted-key input. It does NOT
+  // guard the {1,1024} bounds on the quoted alternatives of SENSITIVE_PATTERNS[1] (#9391):
+  // removing every one of them (to `+`) or widening them to {1,6000} leaves it green at the
+  // same few tens of milliseconds, and so does 1 MB of unterminated quotes, escaped-quote
+  // runs, long runs ending short of the close, and repeated key starts (measured in CPU ms,
+  // bounded vs unbounded, all within a few ms). Each alternative's body classes are disjoint
+  // (`[^"\\]` against `\\.`), and every start carries its own delimiter, which closes the
+  // scan of the previous one, so the engine is linear without the bound. The bound limits
+  // how much is redacted, not how long it takes; what it guarantees is pinned below.
+  it('redactValue over 1 MB of hostile quoted-key input is linear: under 500 ms of CPU', async () => {
     const { redactValue } = await import('../src/redaction.js')
     for (const unit of ['token":"', 'password":"a', String.raw`secret\":\"`, `api_key':'`, `token":"${'a'.repeat(900)}`, 'authorization:"\\', 'token"']) {
       const text = hostile(unit, 1024 * 1024)
@@ -904,4 +913,30 @@ describe('the redaction scan is bounded (#6630 round 3)', () => {
       assert.ok(ms < LIMIT_MS, `${JSON.stringify(unit.slice(0, 20))}: ${ms.toFixed(0)} ms`)
     }
   })
+})
+
+describe('a quoted value up to the bound is redacted whole (#9391)', () => {
+  // SENSITIVE_PATTERNS[1] redacts a quoted value up to its closing quote, whatever it holds
+  // (no line break), for a value of 1 to 1024 characters, in each of its four quoted forms.
+  // That guarantee is what the bound is for; it is not a time guard (see the linearity test
+  // above). Each form is pinned at exactly 1024 characters, so narrowing any one bound goes
+  // red. The values are a key name plus filler built at run time; none of it is
+  // credential-shaped.
+  const BOUND = 1024
+  const content = (n) => 'Abcdefgh ' + 'x'.repeat(n - 9)
+  const forms = {
+    '"..."': (c) => `password:"${c}" tail`,
+    "$'...'": (c) => `password=$'${c}' tail`,
+    "'...'": (c) => `password='${c}' tail`,
+    '\\"...\\"': (c) => String.raw`password\":\"${c}\" tail`,
+  }
+  for (const [label, wrap] of Object.entries(forms)) {
+    it(`${label}: a value of exactly ${BOUND} characters is redacted whole`, async () => {
+      const { redactValue } = await import('../src/redaction.js')
+      const out = redactValue(wrap(content(BOUND)))
+      assert.ok(!out.includes('xxxx'), `${out.length} chars left`)
+      assert.ok(out.includes('[REDACTED]'))
+      assert.ok(out.endsWith(' tail'))
+    })
+  }
 })
