@@ -46,8 +46,10 @@ beforeEach(() => {
   process.env.CHROXY_CONFIG_DIR = join(tmp('setting-sources-chroxy-'), 'chroxy')
   process.env.CLAUDE_CONFIG_DIR = tmp('setting-sources-claude-')
   invalidateFolderTrustCache()
+  useGenerousScanTimeout() // every step below that is not about the timeout runs on the real worker, unhurried
 })
 afterEach(() => {
+  setWorkerForTest() // no step leaks a worker seam into the next
   if (savedChroxy === undefined) delete process.env.CHROXY_CONFIG_DIR
   else process.env.CHROXY_CONFIG_DIR = savedChroxy
   if (savedClaude === undefined) delete process.env.CLAUDE_CONFIG_DIR
@@ -61,6 +63,14 @@ function projectWithMcp(prefix) {
   writeFileSync(join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { s: { command: 'x' } } }))
   return dir
 }
+
+// The real worker, with a scan budget no loaded host reaches. The default (5 s) is a
+// fail-closed bound: a slow runner that outruns it gets `false`, which is safe but is
+// not the decision a step asserting an ALLOW (or an edit being seen) is about. Every
+// step starts on this; the steps about the timeout set their own, and a step that swaps
+// the worker script back to the real one passes it again, never the bare default.
+const GENEROUS_SCAN_TIMEOUT_MS = 120_000
+const useGenerousScanTimeout = () => setWorkerForTest({ timeoutMs: GENEROUS_SCAN_TIMEOUT_MS })
 
 const hangOnly = (ms) => (cwd) => (cwd.includes('hang') ? ms : 30_000)
 const CRASH_WORKER = new URL('./fixtures/folder-trust-crash-worker.mjs', import.meta.url)
@@ -168,7 +178,9 @@ describe('claude-setting-sources helper', () => {
         const inThread = scanCountForTest()
         assert.equal(await projectSettingsAllowedAsync(dir), false, `${name}: not allowed`)
         assert.equal(scanCountForTest(), inThread, `${name}: not scanned in this thread`)
-        setWorkerForTest()
+        // The real default worker again, with a budget a loaded host cannot outrun: the
+        // answer must be a decision (true), not a timeout (false).
+        useGenerousScanTimeout()
         assert.equal(await projectSettingsAllowedAsync(dir), true, 'a fresh worker decides the next request')
       } finally {
         setWorkerForTest()
@@ -203,7 +215,7 @@ describe('claude-setting-sources helper', () => {
     const dir = projectWithMcp('setting-sources-noload-')
     await trustReviewed(dir)
     try {
-      setWorkerForTest({ url: new URL('./fixtures/does-not-exist-worker.mjs', import.meta.url) })
+      setWorkerForTest({ url: new URL('./fixtures/does-not-exist-worker.mjs', import.meta.url), timeoutMs: GENEROUS_SCAN_TIMEOUT_MS })
       assert.equal(await projectSettingsAllowedAsync(dir), true)
     } finally {
       setWorkerForTest()
