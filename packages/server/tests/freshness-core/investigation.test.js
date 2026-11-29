@@ -13,6 +13,7 @@ import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
+import { parsedSpecifiers, stripCommentsParsed } from './helpers/import-scan.js'
 import { FIXTURE_CAPS, HOUR, MIN, REAL, SRC, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, entry, must, mustKill, rig } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
@@ -454,14 +455,11 @@ proves(
 
 const SEND_NAMES = /\b(send|deliver|notify|post|publish|emit|reply|spawn|exec|fetch|socket|write|append|unlink|rename|rm|mkdir)/i
 
-function stripComments(text) {
-  return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
-}
-
 /** What a source text of the scheduler imports, and every name in it that sends or writes. */
 function scanScheduler(text) {
-  const code = stripComments(text)
-  const specs = [...code.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)].map((m) => m[1]).sort()
+  // Both read off the parse tree: a string holding `/*` must not hide code from the scan (#9386).
+  const code = stripCommentsParsed(text)
+  const specs = parsedSpecifiers(text).sort()
   return { specs, names: code.match(new RegExp(SEND_NAMES.source, 'gi')) ?? [] }
 }
 const SCHEDULER_FILE = path.join(SRC, 'freshness/investigation.js')
@@ -474,6 +472,8 @@ describe('read-only: the investigation scheduler imports only the pure rule modu
   })
   // The scan itself, shown to fail on each thing added to the real file.
   const real = fs.readFileSync(SCHEDULER_FILE, 'utf8')
+  const SPEC_OF = { 'an adapter module': './adapter.js', 'a file ledger module': './file-ledger.js', 'a node module': 'node:fs' }
+  const NAME_OF = { 'a send helper': 'send', 'a reply helper': 'reply', 'a file write': 'write' }
   for (const [label, line] of Object.entries({
     'an adapter module': "import { sealAdapter } from './adapter.js'",
     'a file ledger module': "import { openFileLedger } from './file-ledger.js'",
@@ -484,9 +484,19 @@ describe('read-only: the investigation scheduler imports only the pure rule modu
   })) {
     it(`the scan flags ${label}`, () => {
       const { specs, names } = scanScheduler(`${line}\n${real}`)
-      assert.ok(specs.length !== 6 || names.length > 0)
+      assert.ok(specs.includes(SPEC_OF[label]) || names.some((n) => n.toLowerCase() === NAME_OF[label]), `the scan finds ${label}`)
     })
   }
+  // A string holding `/*` and another holding `*/` must not make the code between them look like a comment.
+  const HIDE = (code) => `const a = '/*'\n${code}\nconst b = '*/'\n${real}`
+  it('the scan flags a send name hidden between a string holding /* and one holding */', () => {
+    const { names } = scanScheduler(HIDE('const g = () => fetch("x")'))
+    assert.ok(names.some((n) => n.toLowerCase() === 'fetch'), 'fetch between the two strings is still seen')
+  })
+  it('the scan flags an import hidden between a string holding /* and one holding */', () => {
+    const { specs } = scanScheduler(HIDE("import { sealAdapter } from './adapter.js'"))
+    assert.ok(specs.includes('./adapter.js'), 'the import between the two strings is still seen')
+  })
 })
 
 proves(
