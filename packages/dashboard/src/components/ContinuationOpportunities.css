@@ -5,3 +5,10 @@
 .continuation-opportunity button { min-height: 44px; min-width: 44px; margin: 8px 8px 0 0; padding: 8px 12px; }
 .continuation-continue { background: var(--accent-blue-light); color: var(--accent-blue); border: 1px solid var(--accent-blue-border-strong); }
 .continuation-opportunity button:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
+.continuation-controls { display: flex; flex-wrap: wrap; gap: 8px; }
+.continuation-controls button { min-height: 44px; min-width: 44px; padding: 8px 12px; }
+.continuation-controls button:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
+.continuation-controls { margin-top: 8px; }
+.continuation-summary { margin-top: 8px; padding: 8px; border: 1px solid var(--border-primary); border-radius: 6px; color: var(--text-secondary); }
+.continuation-summary .continuation-controls { margin-top: 4px; }
+.continuation-unavailable-list { margin-top: 8px; max-height: 40vh; overflow-y: auto; }

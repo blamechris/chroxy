@@ -78,6 +78,9 @@ describe('ContinuationOpportunities', () => {
     const onContinue = vi.fn()
     render(<ContinuationOpportunities connected onContinue={onContinue} />)
     fireEvent.click(await screen.findByRole('button', { name: 'Continue from seed' }))
+    await screen.findByText(/no longer available/)
+    // A lone unavailable notice is collapsed into the summary row; expand it to reach the manual path.
+    fireEvent.click(screen.getByRole('button', { name: 'Show' }))
     await screen.findByRole('status')
     expect(screen.getByText(item.seedPath)).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Continue from seed' })).toBeDisabled()
@@ -112,5 +115,90 @@ describe('ContinuationOpportunities', () => {
     render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
     await new Promise(r => setTimeout(r, 20))
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+  describe('notice list (#9407)', () => {
+    const many = (n: number, over: Partial<typeof item> = {}, prefix = 'n') =>
+      Array.from({ length: n }, (_, i) => ({ ...item, id: `${prefix}-${i}`, seedPath: `/vault/${prefix}-${i}.md`, ...over }))
+    const expired = { available: false, unavailable: 'expired' as string | null }
+    const serve = (items: ReturnType<typeof many>) =>
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(items)))
+    const cards = () => screen.queryAllByTestId('continuation-card')
+
+    it('collapses 50 expired notices into one summary row, with bulk dismiss', async () => {
+      serve(many(50, expired))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      const row = await screen.findByTestId('continuation-summary')
+      expect(row.textContent).toContain('50 earlier notices are no longer available')
+      expect(screen.getAllByTestId('continuation-summary')).toHaveLength(1)
+      expect(cards()).toHaveLength(0)
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss these' }))
+      expect(screen.queryByTestId('continuation-summary')).not.toBeInTheDocument()
+      expect(cards()).toHaveLength(0)
+    })
+    it('expands the collapsed notices into a bounded scroll region with per-card Dismiss', async () => {
+      serve(many(4, expired))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      const toggle = await screen.findByTestId('continuation-toggle-unavailable')
+      expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      fireEvent.click(toggle)
+      expect(toggle).toHaveAttribute('aria-expanded', 'true')
+      expect(cards()).toHaveLength(4)
+      expect(screen.getByTestId('continuation-unavailable-list')).toBeInTheDocument()
+      fireEvent.click(screen.getAllByRole('button', { name: 'Dismiss' })[0]!)
+      expect(cards()).toHaveLength(3)
+      expect(screen.getByTestId('continuation-summary').textContent).toContain('3 earlier notices')
+    })
+    it('Dismiss all clears 50 expired notices', async () => {
+      serve(many(50, expired))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss all' }))
+      expect(screen.queryByRole('region', { name: 'Continue from seed' })).not.toBeInTheDocument()
+      expect(screen.queryByTestId('continuation-summary')).not.toBeInTheDocument()
+    })
+    it('keeps one available notice as a full card among 49 expired', async () => {
+      serve([...many(1, {}, 'live'), ...many(49, expired)])
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByTestId('continuation-summary')
+      expect(cards()).toHaveLength(1)
+      expect(screen.getByText('Wave complete — next session ready')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Continue from seed' })).toBeEnabled()
+      expect(screen.getByTestId('continuation-summary').textContent).toContain('49 earlier notices')
+    })
+    it.each([
+      ['available', {}, 'Wave complete — next session ready'],
+      ['checking', { available: false, unavailable: 'checking metadata' }, 'Wave complete — checking the seed'],
+      ['expired', expired, 'Wave complete — seed expired'],
+      ['other reason', { available: false, unavailable: 'changed' }, 'Wave complete — seed unavailable'],
+    ])('headline for %s', async (_name, over, text) => {
+      serve(many(1, over))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByRole('region', { name: 'Continue from seed' })
+      const toggle = screen.queryByRole('button', { name: 'Show' })
+      if (toggle) fireEvent.click(toggle)
+      expect(screen.getByText(text)).toBeInTheDocument()
+    })
+    it('bounds live notices to 3 with a Show more / Show fewer control', async () => {
+      serve(many(5))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByRole('button', { name: 'Show 2 more' })
+      expect(cards()).toHaveLength(3)
+      expect(screen.getByText('/vault/n-0.md')).toBeInTheDocument()
+      expect(screen.queryByText('/vault/n-3.md')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Show 2 more' }))
+      expect(cards()).toHaveLength(5)
+      fireEvent.click(screen.getByRole('button', { name: 'Show fewer' }))
+      expect(cards()).toHaveLength(3)
+    })
+    it('offers Dismiss all only when more than one notice is visible', async () => {
+      serve(many(1))
+      const { unmount } = render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByTestId('continuation-card')
+      expect(screen.queryByRole('button', { name: 'Dismiss all' })).not.toBeInTheDocument()
+      unmount()
+      serve(many(2))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss all' }))
+      expect(cards()).toHaveLength(0)
+    })
   })
 })
