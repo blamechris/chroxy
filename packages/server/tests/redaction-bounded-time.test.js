@@ -24,7 +24,21 @@ import { redactAndClip, ERROR_TEXT_MAX } from '../src/message-wire.js'
 
 const SIZES = [8 * 1024, 64 * 1024, 256 * 1024]
 const BUDGET_MS = 200 // for 256 KiB; a linear scan takes a few milliseconds
-const CASE_DEADLINE_MS = 4000
+// A wall-clock watchdog on purpose: a case stuck in a non-linear match holds the thread and
+// reports nothing, so only elapsed time can tell the parent to kill it. It bounds a held
+// thread; it is not a speed check (BUDGET_MS in CPU time is). The gap it times includes node
+// boot and two module imports before the first case, so the margin is for a starved host:
+// #9376 saw a 330x slowdown (10139 ms against 31 ms). A quadratic scan at 256 KiB burns
+// about 20 s of CPU, so this still kills a held child and names the case.
+const CASE_DEADLINE_MS = 15_000
+
+// CPU milliseconds (user + system) spent by this process across fn; see CHILD_SOURCE.
+const cpuMs = (fn) => {
+  const started = process.cpuUsage()
+  const value = fn()
+  const cpu = process.cpuUsage(started)
+  return { value, ms: (cpu.user + cpu.system) / 1e3 }
+}
 
 // Repeated fragments of each pattern's own grammar, built to fail late or to be
 // restarted at every position: runs that nearly match, separators that keep a run
@@ -77,9 +91,13 @@ const CHILD_SOURCE = `
     for (const size of sizes) {
       const text = fragment.repeat(Math.ceil(size / fragment.length)).slice(0, size)
       say({ begin: label, size })
-      const started = process.hrtime.bigint()
+      // CPU time (user + system), not wall clock: a host that does not schedule the child
+      // inflates the wall time of a linear scan 20x (#9376), but not the CPU it burns. The
+      // child runs one case at a time, so the delta covers only run(text).
+      const started = process.cpuUsage()
       run(text)
-      say({ label, size, ms: Number(process.hrtime.bigint() - started) / 1e6 })
+      const cpu = process.cpuUsage(started)
+      say({ label, size, ms: (cpu.user + cpu.system) / 1e3 })
     }
   }
   say({ done: true })
@@ -154,9 +172,9 @@ describe('redaction time is linear in the length of the input', () => {
     assertAllTimed(cases, await timeCases(cases))
   })
 
-  it('a run of dash-joined headers is read once, however long it is', { timeout: 20_000 }, async () => {
+  it('a run of dash-joined headers is read once, however long it is', { timeout: 60_000 }, async () => {
     const cases = [{ label: 'dash-joined', fragment: 'eyJ-' }]
-    assertAllTimed(cases, await timeCases(cases, 3000))
+    assertAllTimed(cases, await timeCases(cases))
   })
 
   it('the harness fails a child that never starts, and one that reports nothing', async () => {
@@ -164,7 +182,7 @@ describe('redaction time is linear in the length of the input', () => {
     const stalled = await timeCases(cases, 400, 'setInterval(() => {}, 1000)')
     assert.ok(typeof stalled.stuck === 'string' && stalled.stuck.startsWith('startup'), `startup stall reported: ${stalled.stuck}`)
     assert.throws(() => assertAllTimed(cases, stalled))
-    const empty = await timeCases(cases, 2000, "process.stdout.write('{\"done\":true}\\n')")
+    const empty = await timeCases(cases, CASE_DEADLINE_MS, "process.stdout.write('{\"done\":true}\\n')")
     assert.equal(empty.results.length, 0)
     assert.throws(() => assertAllTimed(cases, empty), /every case reports a time/)
   })
@@ -289,9 +307,8 @@ describe('the cut follows redaction, never precedes it', () => {
   const shown = (out) => out.command ?? out.summary
 
   it('a long value is cut to the broadcast cap and marked, in bounded time', () => {
-    const started = process.hrtime.bigint()
-    const out = sanitizeToolInput({ command: 'word '.repeat(1_600_000) })
-    const ms = Number(process.hrtime.bigint() - started) / 1e6
+    const input = { command: 'word '.repeat(1_600_000) }
+    const { value: out, ms } = cpuMs(() => sanitizeToolInput(input))
     // The cut value no longer fits the broadcast cap once serialized, so the whole input is summarized.
     assert.equal(out._truncated, true)
     assert.ok(out.summary.endsWith('... [truncated]'), 'marked as cut')
@@ -416,9 +433,8 @@ describe('the logger redacts the whole line, then cuts it', () => {
   const LIMIT = 64 * 1024
 
   it('a long line is cut to the line limit and marked, in bounded time', () => {
-    const started = process.hrtime.bigint()
-    const out = capture(`before ${'word '.repeat(400_000)} after`)
-    const ms = Number(process.hrtime.bigint() - started) / 1e6
+    const line = `before ${'word '.repeat(400_000)} after`
+    const { value: out, ms } = cpuMs(() => capture(line))
     assert.ok(out.startsWith('before word word'), 'the start of the line is kept')
     assert.ok(out.endsWith('... [truncated]'), 'marked as cut')
     assert.equal(out.length, LIMIT - REDACT_SCAN_MARGIN + '... [truncated]'.length)
