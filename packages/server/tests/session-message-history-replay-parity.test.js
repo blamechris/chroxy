@@ -858,13 +858,21 @@ describe('the redaction scan is bounded (#6630 round 3)', () => {
   // Units whose repetition is the slowest to redact: cost grows faster than length.
   const HOSTILE_UNITS = ['eyJ-', '-eyJ', '--eyJ', 'eyJa', 'a-eyJ', 'eyJsk-', '-sk-eyJ']
   const hostile = (unit, n) => unit.repeat(Math.ceil(n / unit.length)).slice(0, n)
+  // CPU time (user + system) the process burned across the call, not wall clock. A run
+  // starved of CPU by a busy host takes seconds of wall clock for the same few tens of
+  // milliseconds of work (#9376: 10139 ms against ~31 ms alone), while a scan that went
+  // quadratic burns the CPU it takes. user + system is the right sum: both are time this
+  // process spent executing, and neither grows while it is descheduled. cpuUsage() is
+  // process-wide, so it also counts GC threads, which is fair: that is cost the scan caused.
+  // Tests in a file run one at a time and the call is synchronous, so the delta is the call.
   const time = (fn) => {
-    const start = process.hrtime.bigint()
+    const start = process.cpuUsage()
     fn()
-    return Number(process.hrtime.bigint() - start) / 1e6
+    const { user, system } = process.cpuUsage(start)
+    return (user + system) / 1e3
   }
 
-  // Generous: the bounded scan costs tens of milliseconds here, and an unbounded one
+  // Generous (of CPU time): the bounded scan costs tens of milliseconds here, and an unbounded one
   // of this size costs seconds, so the margin keeps the test steady on a slow runner.
   const LIMIT_MS = 500
 
