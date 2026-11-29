@@ -208,6 +208,35 @@ describe('a PEM private-key block is redacted (#9396)', () => {
     }
   })
 
+  it('bare: a block flattened onto one line with spaces (an env var) is redacted', () => {
+    const flat = BODY_LINES.join(' ')
+    const out = redactValue(`export KEY="${BEGIN()} ${flat} ${END()}" after`)
+    assertNoBody(out)
+    const bare = redactValue(`${BEGIN()} ${flat} ${END()} after`)
+    assertNoBody(bare)
+    assert.ok(bare.endsWith(' after'), bare.slice(-20))
+    assertNoBody(redactValue(`private_key=${BEGIN()} ${flat} ${END()}\nnext`))
+  })
+
+  it('bare: a block with a doubly escaped newline after BEGIN, and a truncated block, are redacted', () => {
+    assertNoBody(redactValue(`${BEGIN()}\\\\n${BODY_LINES.join('\\\\n')}\\\\n${END()}`))
+    assertNoBody(redactValue(`${BEGIN()}\n${BODY_LINES.slice(0, 3).join('\n')}`), BODY_LINES.slice(0, 3))
+  })
+
+  it('a BEGIN marker quoted in code or docs is left alone, with the text after it', () => {
+    const code = `if (k.includes('${BEGIN()}')) { return skip(k) }`
+    assert.equal(redactValue(code), code)
+    const markdown = `Start a key with \`${BEGIN()}\` and end it with \`${END()}\`, then continue.`
+    assert.equal(redactValue(markdown), markdown)
+    const quoted = `grep "${BEGIN()}" keys.txt && echo done`
+    assert.equal(redactValue(quoted), quoted)
+  })
+
+  it('a BEGIN marker at the very end of the input has no body, and is left alone', () => {
+    const text = `the file starts with ${BEGIN()}`
+    assert.equal(redactValue(text), text)
+  })
+
   it('bare: a block with no END line is redacted to where it stops', () => {
     const out = redactValue(`${pem('\n', { end: false })}\n`)
     assertNoBody(out)

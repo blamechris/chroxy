@@ -35,6 +35,13 @@ const PEM_DASH_ITER_MAX = 4096;
 // base64, the legacy `Proc-Type:` / `DEK-Info:` headers and an armor `Comment: a ----- b` line hold
 // dashes and do not end it. A six-dash run before END gives its first dash to the body and
 // ends at the second.
+// The BEGIN marker counts only when whitespace or an escaped newline (`\n`, or `\\n` in doubly
+// escaped JSON) follows it, as it always does in a real block: a real newline, a `\n` in JSON, or a
+// space when a key is flattened onto one line. A marker quoted in code or docs
+// (`k.includes('-----BEGIN PRIVATE KEY-----')`) is followed by a quote or a backtick, and is left
+// alone with the text after it. The lookahead is a constant number of characters. A marker at the
+// very end of the input is not matched either: nothing follows it, so there is no body to redact
+// (the scan-window cut leaves such a marker, and discards its body with the tail).
 // Accepted limit: a literal `-----END ` or `-----BEGIN ` inside an armor header line ends the body
 // there, and the key body after it is then not redacted. A well-formed block never has one.
 // A body with more than PEM_DASH_ITER_MAX dashes outside a marker (no real key has one) is
@@ -45,7 +52,7 @@ const PEM_DASH_ITER_MAX = 4096;
 // is never re-read; a later start lies beyond the marker that ended it, or inside the rest that
 // the swallow group took.
 const PEM_MARKER = String.raw `----(?:END|BEGIN) `;
-const PEM_PRIVATE_KEY_SOURCE = String.raw `-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----[^-]*(?:-(?!${PEM_MARKER})[^-]*){0,${PEM_DASH_ITER_MAX}}(?:-(?!${PEM_MARKER})[\s\S]*)?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)?`;
+const PEM_PRIVATE_KEY_SOURCE = String.raw `-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----(?=\s|\\{1,2}n)[^-]*(?:-(?!${PEM_MARKER})[^-]*){0,${PEM_DASH_ITER_MAX}}(?:-(?!${PEM_MARKER})[\s\S]*)?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY(?: BLOCK)?-----)?`;
 /**
  * The source of one quoted form of the value alternative. `plain` is one character the body takes
  * without ceremony (it excludes the delimiter, the backslash and a line break), `esc` is an
@@ -284,6 +291,9 @@ export function redactValue(msg) {
     // are not guarded (the broadcast sanitizer, the logger's write), so the text is masked whole
     // instead. The iteration bounds above are what keep this from ever happening, and the fallback
     // says so once (see noteRedactionFallback).
+    // Not a string: there is nothing to scan, and the one warning is kept for a real engine failure.
+    if (typeof msg !== 'string')
+        return '[REDACTED]';
     try {
         return applyRedaction(msg);
     }

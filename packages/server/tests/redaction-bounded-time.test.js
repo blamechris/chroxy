@@ -72,16 +72,16 @@ const GRAMMAR = [
     'token=\\"token=\\"token=\\"', 'token="a\ntoken="a\n', 'token="' + 'a b '.repeat(300) + '\n',
     'token="a\\\ntoken="a\\\n', 'token=\\"a\\\\"token=\\"a\\\\"',
     // The PEM alternative after a key: BEGIN lines with and without a body, END lines, many starts.
-    'token=' + dashes('BEGIN PRIVATE KEY'), 'token="' + dashes('BEGIN PRIVATE KEY') + '\n' + 'A'.repeat(64) + '\n',
-    'token=' + dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + dashes('END PRIVATE KEY'),
-    'token=\\"' + dashes('BEGIN PRIVATE KEY') + '\\n' + 'A'.repeat(64), "token='" + dashes('BEGIN ') + ' '.repeat(60),
-    'token=-----BEGIN ' + 'A'.repeat(60), 'token=' + dashes('BEGIN PRIVATE KEY') + 'a-b-c-',
+    'token=' + dashes('BEGIN PRIVATE KEY'), 'token="' + dashes('BEGIN PRIVATE KEY') + ' ' + '\n' + 'A'.repeat(64) + '\n',
+    'token=' + dashes('BEGIN PRIVATE KEY') + ' ' + 'A'.repeat(64) + dashes('END PRIVATE KEY'),
+    'token=\\"' + dashes('BEGIN PRIVATE KEY') + ' ' + '\\n' + 'A'.repeat(64), "token='" + dashes('BEGIN ') + ' '.repeat(60),
+    'token=-----BEGIN ' + 'A'.repeat(60), 'token=' + dashes('BEGIN PRIVATE KEY') + ' ' + 'a-b-c-',
     'password=-----BEGIN -----BEGIN -----BEGIN ',
     // More escapes in one value than the loop bound (ESC_MAX), so one fragment holds the whole exhausted scan.
     'token="' + 'a\\n'.repeat(70_000) + '\n', "token='" + '\\a'.repeat(70_000) + ' ', "token=$'" + '\\a'.repeat(70_000),
     'token=\\"' + 'a\\\\'.repeat(70_000), 'token="' + '\\'.repeat(140_000),
-    'token=' + dashes('BEGIN PRIVATE KEY') + 'a-'.repeat(5000), 'token=' + dashes('BEGIN PRIVATE KEY') + 'a----- b ' + dashes('END ') + ' ',
-    'token=' + dashes('BEGIN PRIVATE KEY') + 'a-b--c---d----e', 'token="a\\', "token='a b\\", "token=$'a b\\", 'token="a b \\"a b \\',
+    'token=' + dashes('BEGIN PRIVATE KEY') + ' ' + 'a-'.repeat(5000), 'token=' + dashes('BEGIN PRIVATE KEY') + ' ' + 'a----- b ' + dashes('END ') + ' ',
+    'token=' + dashes('BEGIN PRIVATE KEY') + ' ' + 'a-b--c---d----e', 'token="a\\', "token='a b\\", "token=$'a b\\", 'token="a b \\"a b \\',
   ]],
   [API_KEY_PATTERNS[0], ['sk-ant-' + 'a'.repeat(39) + ' ', 'sk-ant-api03-' + 'a'.repeat(39) + ' ', 'sk-ant-', ' sk-ant-' + 'a-'.repeat(19)]],
   [API_KEY_PATTERNS[1], ['sk-proj-' + 'a'.repeat(39) + ' ', 'sk-proj-', ' sk-proj-' + 'a-'.repeat(19)]],
@@ -104,18 +104,19 @@ const GRAMMAR = [
   // #9396: the PEM private-key block. Many BEGIN markers and no END, a label run at and past its
   // bound, a body that keeps going with single dashes, the newline-escaped form, a truncated END.
   [API_KEY_PATTERNS[7], [
-    dashes('BEGIN PRIVATE KEY'), dashes('BEGIN PRIVATE KEY') + '\n', dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + '\n',
-    dashes('BEGIN PRIVATE KEY') + '\\n' + 'A'.repeat(64) + '\\n', dashes('BEGIN PRIVATE KEY') + 'a-b-c-', dashes('BEGIN PRIVATE KEY') + '-',
-    dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY') + '\n',
-    dashes('BEGIN PRIVATE KEY') + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY').slice(0, 20),
+    dashes('BEGIN PRIVATE KEY'), dashes('BEGIN PRIVATE KEY') + ' ' + '\n', dashes('BEGIN PRIVATE KEY') + ' ' + 'A'.repeat(64) + '\n',
+    dashes('BEGIN PRIVATE KEY') + ' ' + '\\n' + 'A'.repeat(64) + '\\n', dashes('BEGIN PRIVATE KEY') + ' ' + 'a-b-c-', dashes('BEGIN PRIVATE KEY') + ' ' + '-',
+    dashes('BEGIN PRIVATE KEY') + ' ' + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY') + '\n',
+    dashes('BEGIN PRIVATE KEY') + ' ' + 'A'.repeat(64) + '\n' + dashes('END PRIVATE KEY').slice(0, 20),
     dashes('BEGIN PRIVATE KEY') + dashes('END PRIVATE KEY') + dashes('BEGIN PRIVATE KEY'),
-    dashes('BEGIN PRIVATE KEY') + 'A-', dashes('BEGIN PRIVATE KEY') + 'A--', dashes('BEGIN PRIVATE KEY') + 'A---',
-    dashes('BEGIN PRIVATE KEY') + 'A----', dashes('BEGIN PRIVATE KEY') + 'A-----', dashes('BEGIN PRIVATE KEY') + 'a-b--c---d----e',
-    dashes('BEGIN PRIVATE KEY') + '----A', '----', '-----', '------',
-    dashes('BEGIN PRIVATE KEY') + 'a-'.repeat(5000), dashes('BEGIN PRIVATE KEY') + 'a----'.repeat(2000),
-    dashes('BEGIN PRIVATE KEY') + 'a----- b\n', dashes('BEGIN PRIVATE KEY') + 'a------END ', dashes('BEGIN PRIVATE KEY') + '-----END ',
-    dashes('BEGIN PRIVATE KEY') + '-----BEGIN ', dashes('BEGIN PRIVATE KEY') + '-----ENDX',
+    dashes('BEGIN PRIVATE KEY') + ' ' + 'A-', dashes('BEGIN PRIVATE KEY') + ' ' + 'A--', dashes('BEGIN PRIVATE KEY') + ' ' + 'A---',
+    dashes('BEGIN PRIVATE KEY') + ' ' + 'A----', dashes('BEGIN PRIVATE KEY') + ' ' + 'A-----', dashes('BEGIN PRIVATE KEY') + ' ' + 'a-b--c---d----e',
+    dashes('BEGIN PRIVATE KEY') + ' ' + '----A', '----', '-----', '------',
+    dashes('BEGIN PRIVATE KEY') + ' ' + 'a-'.repeat(5000), dashes('BEGIN PRIVATE KEY') + ' ' + 'a----'.repeat(2000),
+    dashes('BEGIN PRIVATE KEY') + ' ' + 'a----- b\n', dashes('BEGIN PRIVATE KEY') + ' ' + 'a------END ', dashes('BEGIN PRIVATE KEY') + ' ' + '-----END ',
+    dashes('BEGIN PRIVATE KEY') + ' ' + '-----BEGIN ', dashes('BEGIN PRIVATE KEY') + ' ' + '-----ENDX',
     '-----BEGIN ' + 'A1'.repeat(20), '-----BEGIN ' + '1'.repeat(300), '-----BEGIN ' + 'A1 '.repeat(100), '-----BEGIN ' + '1'.repeat(39) + ' PRIVATE KEY',
+    "if (k.includes('" + dashes('BEGIN PRIVATE KEY') + "')) { return 1 }\n", '`' + dashes('BEGIN PRIVATE KEY') + '` and ', dashes('BEGIN PRIVATE KEY') + '\\' + 'n' + 'A'.repeat(70),
     '-----BEGIN ', '-----BEGIN ' + 'A'.repeat(40), '-----BEGIN ' + 'A'.repeat(300), '-----BEGIN ' + ' '.repeat(300),
     '-----BEGIN ' + 'A'.repeat(39) + ' PRIVATE KEY', '-----BEGIN ' + 'A'.repeat(41) + ' PRIVATE KEY-----',
     '-----BEGIN -----BEGIN ', '-----BEGIN PRIVATE KEY BLOCK', '-----BEGIN PRIVATE KEY BLOCK-----',
@@ -403,53 +404,113 @@ describe('no input throws out of redaction, and a huge run is masked (#9396)', (
     'a $-quoted string': "token=$'",
     'escaped quotes': 'token=\\"',
   }
+  // Runs fn and fails if the guard, rather than the pattern, produced its result: the guard says so, once, with
+  // a process warning. A warning an earlier test caused is delivered on a later tick, so let it go by first.
+  const settle = () => new Promise((resolve) => setImmediate(() => setImmediate(resolve)))
+  const noFallback = async (fn) => {
+    await settle()
+    resetRedactionFallbackWarningForTest()
+    const seen = []
+    const onWarning = (w) => { if (w.code === 'CHROXY_REDACT_FALLBACK') seen.push(w) }
+    process.on('warning', onWarning)
+    try {
+      fn()
+      await settle()
+    } finally {
+      process.off('warning', onWarning)
+      resetRedactionFallbackWarningForTest()
+    }
+    assert.equal(seen.length, 0, 'the guard answered, not the pattern: the iteration bound did not hold')
+  }
+
   for (const [name, open] of Object.entries(openers)) {
-    it(`a 4 MiB run of backslashes after ${name} returns, with none of the run left (redactValue, redactBounded, sanitizeToolInput)`, () => {
+    it(`a 4 MiB run of backslashes after ${name} returns, with none of the run left (redactValue, redactBounded, sanitizeToolInput)`, async () => {
       const text = open + BS.repeat(RUN)
-      // The exact shape of the BOUNDED path: the key and its separator, then the marker. The guard's
-      // fallback is a bare `[REDACTED]` with no key, so this tells the iteration bound from the guard:
-      // with the bound turned back into `*`, the `\"` form throws in the engine and the guard answers
-      // `[REDACTED]`, which is not this.
-      const value = redactValue(text)
-      assert.equal(value, 'token= [REDACTED]')
-      const bounded = redactBounded(text)
-      assert.equal(bounded, 'token= [REDACTED]')
-      const out = sanitizeToolInput({ command: text })
-      assert.ok(noBackslashRun(out.command ?? out.summary), 'no run in the broadcast input')
+      await noFallback(() => {
+        // The exact shape of the BOUNDED path: the key and its separator, then the marker. The guard's
+        // fallback is a bare `[REDACTED]` with no key, and it also warns, which noFallback checks.
+        assert.equal(redactValue(text), 'token= [REDACTED]')
+        assert.equal(redactBounded(text), 'token= [REDACTED]')
+        const out = sanitizeToolInput({ command: text })
+        assert.ok(noBackslashRun(out.command ?? out.summary), 'no run in the broadcast input')
+      })
     })
   }
 
-  it('a 4 MiB PEM body with a dash every fifth character returns, redacted whole', () => {
+  it('a 4 MiB PEM body with a dash every fifth character returns, redacted whole', async () => {
     const text = `${'-----'}BEGIN PRIVATE KEY${'-----'}\n${'a----'.repeat(Math.floor(RUN / 5))}`
-    assert.equal(redactValue(text), '[REDACTED]')
-    assert.equal(redactBounded(text), '[REDACTED]')
-    const out = sanitizeToolInput({ command: text })
-    assert.ok(!String(out.command ?? out.summary).includes('a----a----'))
+    await noFallback(() => {
+      assert.equal(redactValue(text), '[REDACTED]')
+      assert.equal(redactBounded(text), '[REDACTED]')
+      const out = sanitizeToolInput({ command: text })
+      assert.ok(!String(out.command ?? out.summary).includes('a----a----'))
+    })
   })
 
-  it('a value with ESC_MAX escapes is redacted whole; one with ten more goes to the end of its line', () => {
-    const ESC_MAX = 65536
-    const esc = BS + 'n'
-    assert.equal(redactValue(`password="${esc.repeat(ESC_MAX)}" tail`), 'password= [REDACTED] tail')
-    // Past the bound the value cannot be told from its end: the rest of the line is redacted with it,
-    // closing quote and ' tail' included, and the next line is untouched.
-    assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 10)}" tail\nnext`), 'password= [REDACTED]\nnext')
+  it('a 4 MiB PEM body of nothing but dashes returns, redacted whole, without the guard', async () => {
+    // One dash per loop iteration: the densest body, and the one that exhausts the engine's stack if the
+    // dash loop is not bounded (the redacted output is the same marker either way; only the warning differs).
+    const text = `${'-----'}BEGIN PRIVATE KEY${'-----'}\n${'-'.repeat(RUN)}`
+    await noFallback(() => {
+      assert.equal(redactValue(text), '[REDACTED]')
+      assert.equal(redactBounded(text), '[REDACTED]')
+      const out = sanitizeToolInput({ command: text })
+      assert.ok(!String(out.command ?? out.summary).includes('-----------'))
+    })
   })
 
-  it('the first branch takes ESC_MAX + 1 escapes when the first unit is an escape, and ESC_MAX when it is not', () => {
+  it('a value with ESC_MAX escapes is redacted whole; one with ten more goes to the end of its line', async () => {
     const ESC_MAX = 65536
     const esc = BS + 'n'
-    // Escape first: the mandatory first unit is one escape, then ESC_MAX more.
-    assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 1)}" tail`), 'password= [REDACTED] tail')
-    assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 2)}" tail`), 'password= [REDACTED]')
-    // Plain first: ESC_MAX escapes after it.
-    assert.equal(redactValue(`password="a${esc.repeat(ESC_MAX)}" tail`), 'password= [REDACTED] tail')
-    assert.equal(redactValue(`password="a${esc.repeat(ESC_MAX + 1)}" tail`), 'password= [REDACTED]')
+    await noFallback(() => {
+      assert.equal(redactValue(`password="${esc.repeat(ESC_MAX)}" tail`), 'password= [REDACTED] tail')
+      // Past the bound the value cannot be told from its end: the rest of the line is redacted with it,
+      // closing quote and ' tail' included, and the next line is untouched.
+      assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 10)}" tail\nnext`), 'password= [REDACTED]\nnext')
+    })
+  })
+
+  it('the first branch takes ESC_MAX + 1 escapes when the first unit is an escape, and ESC_MAX when it is not', async () => {
+    const ESC_MAX = 65536
+    const esc = BS + 'n'
+    await noFallback(() => {
+      // Escape first: the mandatory first unit is one escape, then ESC_MAX more.
+      assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 1)}" tail`), 'password= [REDACTED] tail')
+      assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 2)}" tail`), 'password= [REDACTED]')
+      // Plain first: ESC_MAX escapes after it.
+      assert.equal(redactValue(`password="a${esc.repeat(ESC_MAX)}" tail`), 'password= [REDACTED] tail')
+      assert.equal(redactValue(`password="a${esc.repeat(ESC_MAX + 1)}" tail`), 'password= [REDACTED]')
+    })
   })
 
   it('a PEM body with more than the dash bound is redacted to the end of the input', () => {
     const text = `${'-----'}BEGIN PRIVATE KEY${'-----'}\n${'a-'.repeat(5000)}\nmore text`
     assert.equal(redactValue(text), '[REDACTED]')
+  })
+
+  it('a non-string is masked without using the one warning a real failure needs', async () => {
+    const pattern = SENSITIVE_PATTERNS[0]
+    await settle()
+    resetRedactionFallbackWarningForTest()
+    const seen = []
+    const onWarning = (w) => { if (w.code === 'CHROXY_REDACT_FALLBACK') seen.push(w) }
+    process.on('warning', onWarning)
+    try {
+      for (const value of [undefined, null, 42, {}]) assert.equal(redactValue(value), '[REDACTED]')
+      await settle()
+      assert.equal(seen.length, 0, 'a non-string is not a failure of the regex engine')
+      Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
+      try {
+        assert.equal(redactValue('anything at all'), '[REDACTED]')
+      } finally {
+        delete pattern[Symbol.replace]
+      }
+      await settle()
+      assert.equal(seen.length, 1, 'a real throw afterwards still warns')
+    } finally {
+      process.off('warning', onWarning)
+      resetRedactionFallbackWarningForTest()
+    }
   })
 
   it('redactValue masks everything when a pattern throws', () => {
