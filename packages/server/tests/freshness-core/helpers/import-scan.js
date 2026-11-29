@@ -20,6 +20,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { parse as acornParse } from 'acorn'
 
+/**
+ * Regex comment strip, for IMPORT EXTRACTION ONLY (`importSpecifiers`, whose output the acorn oracle `scannerGaps` checks).
+ * Never use it for a word or name scan: it takes the code between a string holding `/*` and a later string holding `*`+`/`
+ * for a comment, so a `fetch` or an import placed there is blanked and the scan passes over it (#9386). Use
+ * `stripCommentsParsed` for any name scan and `parsedSpecifiers` for specifiers.
+ */
 export function stripComments(text) {
   return text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
 }
