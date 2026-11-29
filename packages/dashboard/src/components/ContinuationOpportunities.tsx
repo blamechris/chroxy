@@ -34,6 +34,8 @@ export function ContinuationOpportunities({ connected, onContinue }: {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const dismissed = useRef(new Map<string, number>())
+  // A notice whose own Continue just failed stays a full card so its manual path remains visible.
+  const pinned = useRef(new Map<string, number>())
   const controller = useRef<AbortController | null>(null)
   const continuing = useRef(false)
   const [showAllLive, setShowAllLive] = useState(false)
@@ -78,6 +80,7 @@ export function ContinuationOpportunities({ connected, onContinue }: {
     setItems([])
     setError(null)
     dismissed.current.clear()
+    pinned.current.clear()
     if (!connected) { setItems([]); return }
     const check = () => { if (!document.hidden && !continuing.current) void refresh() }
     check()
@@ -108,14 +111,15 @@ export function ContinuationOpportunities({ connected, onContinue }: {
   }, [connected, checking, repolls, refresh])
 
   const dismiss = (list: Opportunity[]) => {
-    for (const entry of list) dismissed.current.set(entry.id, entry.ts)
+    for (const entry of list) { dismissed.current.set(entry.id, entry.ts); pinned.current.delete(entry.id) }
     setItems((current) => [...current])
   }
   const visible = items.filter((item) => dismissed.current.get(item.id) !== item.ts)
   if (!connected || visible.length === 0) return null
   // Live = available or still being fingerprinted; the daemon's newest-first order is kept in each group.
-  const live = visible.filter((item) => item.available || item.unavailable === CHECKING)
-  const gone = visible.filter((item) => !(item.available || item.unavailable === CHECKING))
+  const isLive = (item: Opportunity) => item.available || item.unavailable === CHECKING || pinned.current.get(item.id) === item.ts
+  const live = visible.filter(isLive)
+  const gone = visible.filter((item) => !isLive(item))
   const shownLive = showAllLive ? live : live.slice(0, MAX_LIVE_SHOWN)
   const hiddenLive = live.length - shownLive.length
   const renderCard = (item: Opportunity) => <div key={item.id} className="continuation-opportunity" data-testid="continuation-card">
@@ -132,6 +136,7 @@ export function ContinuationOpportunities({ connected, onContinue }: {
         try {
           const fresh = (await refresh())?.find((next) => next.id === item.id && next.ts === item.ts)
           if (!fresh?.available) {
+            pinned.current.set(item.id, item.ts)
             setError('Seed unavailable or changed. Copy the path above and continue manually.')
             return
           }
