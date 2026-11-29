@@ -76,6 +76,10 @@ const GRAMMAR = [
     'token=\\"' + dashes('BEGIN PRIVATE KEY') + '\\n' + 'A'.repeat(64), "token='" + dashes('BEGIN ') + ' '.repeat(60),
     'token=-----BEGIN ' + 'A'.repeat(60), 'token=' + dashes('BEGIN PRIVATE KEY') + 'a-b-c-',
     'password=-----BEGIN -----BEGIN -----BEGIN ',
+    // More escapes in one value than the loop bound (ESC_MAX), so one fragment holds the whole exhausted scan.
+    'token="' + 'a\\n'.repeat(70_000) + '\n', "token='" + '\\a'.repeat(70_000) + ' ', "token=$'" + '\\a'.repeat(70_000),
+    'token=\\"' + 'a\\\\'.repeat(70_000), 'token="' + '\\'.repeat(140_000),
+    'token=' + dashes('BEGIN PRIVATE KEY') + 'a-'.repeat(5000), 'token=' + dashes('BEGIN PRIVATE KEY') + 'a----- b ' + dashes('END ') + ' ',
     'token=' + dashes('BEGIN PRIVATE KEY') + 'a-b--c---d----e', 'token="a\\', "token='a b\\", "token=$'a b\\", 'token="a b \\"a b \\',
   ]],
   [API_KEY_PATTERNS[0], ['sk-ant-' + 'a'.repeat(39) + ' ', 'sk-ant-api03-' + 'a'.repeat(39) + ' ', 'sk-ant-', ' sk-ant-' + 'a-'.repeat(19)]],
@@ -107,6 +111,10 @@ const GRAMMAR = [
     dashes('BEGIN PRIVATE KEY') + 'A-', dashes('BEGIN PRIVATE KEY') + 'A--', dashes('BEGIN PRIVATE KEY') + 'A---',
     dashes('BEGIN PRIVATE KEY') + 'A----', dashes('BEGIN PRIVATE KEY') + 'A-----', dashes('BEGIN PRIVATE KEY') + 'a-b--c---d----e',
     dashes('BEGIN PRIVATE KEY') + '----A', '----', '-----', '------',
+    dashes('BEGIN PRIVATE KEY') + 'a-'.repeat(5000), dashes('BEGIN PRIVATE KEY') + 'a----'.repeat(2000),
+    dashes('BEGIN PRIVATE KEY') + 'a----- b\n', dashes('BEGIN PRIVATE KEY') + 'a------END ', dashes('BEGIN PRIVATE KEY') + '-----END ',
+    dashes('BEGIN PRIVATE KEY') + '-----BEGIN ', dashes('BEGIN PRIVATE KEY') + '-----ENDX',
+    '-----BEGIN ' + 'A1'.repeat(20), '-----BEGIN ' + '1'.repeat(300), '-----BEGIN ' + 'A1 '.repeat(100), '-----BEGIN ' + '1'.repeat(39) + ' PRIVATE KEY',
     '-----BEGIN ', '-----BEGIN ' + 'A'.repeat(40), '-----BEGIN ' + 'A'.repeat(300), '-----BEGIN ' + ' '.repeat(300),
     '-----BEGIN ' + 'A'.repeat(39) + ' PRIVATE KEY', '-----BEGIN ' + 'A'.repeat(41) + ' PRIVATE KEY-----',
     '-----BEGIN -----BEGIN ', '-----BEGIN PRIVATE KEY BLOCK', '-----BEGIN PRIVATE KEY BLOCK-----',
@@ -380,6 +388,81 @@ describe('the cut follows redaction, never precedes it', () => {
   it('text past the admission ceiling is the one case that loses its tail first, and says so', () => {
     const out = sanitizeToolInput({ command: `sk-ant-api03-${'A'.repeat(REDACT_ADMISSION_MAX + 10)}` })
     assert.equal(out.command, '... [truncated]')
+  })
+})
+
+describe('no input throws out of redaction, and a huge run is masked (#9396)', () => {
+  const BS = '\\'
+  // Just under the admission ceiling, so the whole text is scanned (no cut to whitespace first).
+  const RUN = REDACT_ADMISSION_MAX - 64
+  const noBackslashRun = (out) => !String(out).includes(BS.repeat(16))
+  const openers = {
+    'double quotes': 'token="',
+    'single quotes': "token='",
+    'a $-quoted string': "token=$'",
+    'escaped quotes': 'token=\\"',
+  }
+  for (const [name, open] of Object.entries(openers)) {
+    it(`a 4 MiB run of backslashes after ${name} returns, with none of the run left (redactValue, redactBounded, sanitizeToolInput)`, () => {
+      const text = open + BS.repeat(RUN)
+      // Redacted whole by the pattern, or masked whole by the guard if the regex engine ran out of stack:
+      // either way a marker and none of the run, and no throw.
+      const value = redactValue(text)
+      assert.ok(value.includes('[REDACTED]') && value.length < 100, value.slice(0, 60))
+      const bounded = redactBounded(text)
+      assert.ok(bounded.includes('[REDACTED]') && bounded.length < 100, bounded.slice(0, 60))
+      const out = sanitizeToolInput({ command: text })
+      assert.ok(noBackslashRun(out.command ?? out.summary), 'no run in the broadcast input')
+    })
+  }
+
+  it('a 4 MiB PEM body with a dash every fifth character returns, redacted whole', () => {
+    const text = `${'-----'}BEGIN PRIVATE KEY${'-----'}\n${'a----'.repeat(Math.floor(RUN / 5))}`
+    assert.equal(redactValue(text), '[REDACTED]')
+    assert.equal(redactBounded(text), '[REDACTED]')
+    const out = sanitizeToolInput({ command: text })
+    assert.ok(!String(out.command ?? out.summary).includes('a----a----'))
+  })
+
+  it('a value with ESC_MAX escapes is redacted whole; one with ten more goes to the end of its line', () => {
+    const ESC_MAX = 65536
+    const esc = BS + 'n'
+    assert.equal(redactValue(`password="${esc.repeat(ESC_MAX)}" tail`), 'password= [REDACTED] tail')
+    // Past the bound the value cannot be told from its end: the rest of the line is redacted with it,
+    // closing quote and ' tail' included, and the next line is untouched.
+    assert.equal(redactValue(`password="${esc.repeat(ESC_MAX + 10)}" tail\nnext`), 'password= [REDACTED]\nnext')
+  })
+
+  it('a PEM body with more than the dash bound is redacted to the end of the input', () => {
+    const text = `${'-----'}BEGIN PRIVATE KEY${'-----'}\n${'a-'.repeat(5000)}\nmore text`
+    assert.equal(redactValue(text), '[REDACTED]')
+  })
+
+  it('redactValue masks everything when a pattern throws', () => {
+    const pattern = SENSITIVE_PATTERNS[0]
+    Object.defineProperty(pattern, Symbol.replace, { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
+    try {
+      assert.equal(redactValue('anything at all'), '[REDACTED]')
+    } finally {
+      delete pattern[Symbol.replace]
+    }
+    assert.equal(redactValue('Bearer abcdefgh12345'), 'Bearer [REDACTED]', 'the pattern works again')
+  })
+
+  it('the escape-aware pass masks every character, keeps the escapes and the length, when a pattern throws', () => {
+    const pattern = API_KEY_PATTERNS[0]
+    const input = 'ab\x1b[0mcd ef'
+    Object.defineProperty(pattern, 'exec', { configurable: true, value() { throw new RangeError('Maximum call stack size exceeded') } })
+    let out
+    try {
+      out = redactSensitivePreservingEscapes(input)
+    } finally {
+      delete pattern.exec
+    }
+    assert.equal(out.length, input.length)
+    assert.ok(out.includes('\x1b[0m'), 'the escape bytes stay')
+    assert.ok(!/[a-f]/.test(out.replace('\x1b[0m', '')), 'every other character is masked')
+    assert.equal(redactSensitivePreservingEscapes('token=abcdefgh12345'), 'XXXXXXXXXXXXXXXXXXX', 'the pass works again')
   })
 })
 

@@ -175,6 +175,39 @@ describe('a PEM private-key block is redacted (#9396)', () => {
     }
   })
 
+  it('bare: a run of five or six dashes inside an armor header does not end the body', () => {
+    for (const run of ['-----', '------', '--------']) {
+      const out = redactValue(`${BEGIN('PGP PRIVATE KEY BLOCK')}\nComment: backup ${run} keep private\n\n${BODY_LINES.join('\n')}\n${END('PGP PRIVATE KEY BLOCK')}\nok`)
+      assertNoBody(out)
+      assert.ok(!out.includes('keep private'), `${run}: ${out}`)
+      assert.ok(out.endsWith('\nok'), `${run}: ${out.slice(-20)}`)
+    }
+  })
+
+  it('bare: a six-dash run before END gives its first dash to the body and ends at the second', () => {
+    const out = redactValue(`${BEGIN()}\n${BODY_LINES.join('\n')}\n-${END()}\nok`)
+    assertNoBody(out)
+    assert.ok(out.endsWith('\nok'), out.slice(-20))
+    assert.ok(!out.includes('END PRIVATE'), out)
+  })
+
+  it('bare: an END line of another label ends the match, and what follows it is kept', () => {
+    const certLines = filler(3, 64, 777)
+    const cert = `${BEGIN('CERTIFICATE')}\n${certLines.join('\n')}\n${END('CERTIFICATE')}`
+    const out = redactValue(`${BEGIN()}\n${BODY_LINES.join('\n')}\n${cert}\nok`)
+    assertNoBody(out)
+    assert.ok(out.endsWith(`${END('CERTIFICATE')}\nok`), out.slice(-60))
+    assert.ok(out.includes(certLines[0]), 'what follows the key is not swallowed')
+  })
+
+  it('bare: a label with digits (SSH2, SM2) is a private-key label', () => {
+    for (const label of ['SSH2 ENCRYPTED PRIVATE KEY', 'SM2 PRIVATE KEY']) {
+      const out = redactValue(`${pem('\n', { label })}done`)
+      assertNoBody(out)
+      assert.ok(out.endsWith('\ndone'), `${label}: ${out.slice(-20)}`)
+    }
+  })
+
   it('bare: a block with no END line is redacted to where it stops', () => {
     const out = redactValue(`${pem('\n', { end: false })}\n`)
     assertNoBody(out)
