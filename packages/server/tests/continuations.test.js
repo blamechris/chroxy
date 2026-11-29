@@ -2,7 +2,7 @@ import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, writeFileSync, unlinkSync, rmSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, unlinkSync, rmSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHttpHandler } from '../src/http-routes.js'
@@ -12,6 +12,21 @@ import { WsServer } from '../src/ws-server.js'
 
 const INGEST = 'fixture-ingest-credential'
 const PRIMARY = 'fixture-primary-credential'
+
+// Same fingerprint the isolated worker computes, but in-process, so state
+// transitions do not depend on a child spawn finishing inside the 1 s production
+// deadline (it can miss it on a loaded runner, reading as 'metadata timeout').
+const inProcessProbe = async (entries) => {
+  const results = {}
+  for (const { id, seedPath, cwd } of entries) {
+    try {
+      const seed = statSync(seedPath)
+      results[id] = seed.isFile() && statSync(cwd).isDirectory()
+        ? `${seed.dev}:${seed.ino}:${seed.size}:${seed.mtimeMs}:${seed.ctimeMs}` : null
+    } catch { results[id] = null }
+  }
+  return results
+}
 
 it('initial metadata failure stays unavailable across replacement and replay until a newer announcement', async () => {
   const server = {}
@@ -69,7 +84,9 @@ describe('seed continuation HTTP flow', () => {
     if (http) await new Promise((resolve) => http.close(resolve))
     if (root) rmSync(root, { recursive: true, force: true })
   })
-  async function setup() {
+  // `probe` is installed through the server's test injection point. Omit it to
+  // keep the real child-process probe, given a load-tolerant deadline.
+  async function setup(probe = createContinuationProbe({ timeoutMs: 30_000 })) {
     root = mkdtempSync(join(tmpdir(), 'continuation-'))
     const seedPath = join(root, 'NEXT-demo.md')
     writeFileSync(seedPath, 'PRIVATE CONTENT MUST NEVER BE RETURNED')
@@ -81,6 +98,7 @@ describe('seed continuation HTTP flow', () => {
       _pairingManager: { isSessionTokenValid: (token) => token === 'fixture-session-bound' },
       pushManager: { send: (...args) => { sends.push(args); return Promise.resolve(true) } },
       _validatePrimaryBearerAuth: WsServer.prototype._validatePrimaryBearerAuth,
+      _continuationProbe: probe,
     }
     http = createServer(createHttpHandler(server))
     http.listen(0, '127.0.0.1')
@@ -123,7 +141,7 @@ describe('seed continuation HTTP flow', () => {
     assert.equal(sends.length, 0)
   })
   it('marks changed/deleted/expired seeds unavailable; retries never adopt replacements', async () => {
-    const { event, post, get } = await setup()
+    const { event, post, get } = await setup(inProcessProbe)
     await post()
     await (await get()).json()
     writeFileSync(event.data.seedPath, 'replacement content with different size')
