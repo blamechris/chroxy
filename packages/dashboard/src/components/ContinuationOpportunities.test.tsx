@@ -30,6 +30,17 @@ describe('ContinuationOpportunities', () => {
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(3))
     expect(screen.queryByRole('button', { name: 'Continue from seed' })).not.toBeInTheDocument()
   })
+  it('reads a seed still being checked as transient, and looks again soon', async () => {
+    const fetchMock = vi.fn().mockImplementationOnce(async () => response([{ ...item, available: false, unavailable: 'checking metadata' }]))
+      .mockImplementation(async () => response())
+    vi.stubGlobal('fetch', fetchMock)
+    render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+    expect((await screen.findByRole('status')).textContent).toBe('Checking the seed…')
+    expect(screen.queryByText(/continue manually/)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Continue from seed' })).toBeDisabled()
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Continue from seed' })).toBeEnabled(), { timeout: 4000 })
+    expect(screen.queryByRole('status')).not.toBeInTheDocument()
+  })
   it('shows unavailable manual paths and refuses a seed replaced after rendering', async () => {
     const fetchMock = vi.fn().mockImplementationOnce(async () => response())
       .mockImplementation(async () => response([{ ...item, available: false, unavailable: 'changed' }]))

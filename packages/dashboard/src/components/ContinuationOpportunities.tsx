@@ -12,6 +12,8 @@ interface Opportunity {
   unavailable: string | null
 }
 
+const CHECKING = 'checking metadata'
+
 /** A path-only announcement never creates a session until Continue is pressed. */
 export function ContinuationOpportunities({ connected, onContinue }: {
   connected: boolean
@@ -79,6 +81,15 @@ export function ContinuationOpportunities({ connected, onContinue }: {
     }
   }, [connected, refresh])
 
+  // A seed still being fingerprinted is transient: look again soon instead of
+  // waiting for the next 15 s poll.
+  const checking = items.some((item) => item.unavailable === CHECKING)
+  useEffect(() => {
+    if (!connected || !checking) return
+    const timer = setTimeout(() => { if (!document.hidden && !continuing.current) void refresh() }, 2000)
+    return () => clearTimeout(timer)
+  }, [connected, checking, items, refresh])
+
   const visible = items.filter((item) => dismissed.current.get(item.id) !== item.ts)
   if (!connected || visible.length === 0) return null
   return <section aria-label="Continue from seed" className="continuation-opportunities">
@@ -86,7 +97,9 @@ export function ContinuationOpportunities({ connected, onContinue }: {
       <strong>Wave complete — next session ready</strong>
       <div className="continuation-path">{item.seedPath}</div>
       <div className="continuation-path">{item.cwd}</div>
-      {(!item.available || error) && <p role="status">{error || `Seed unavailable (${item.unavailable || 'unknown'}). Copy the path above and continue manually.`}</p>}
+      {(!item.available || error) && <p role="status">{error || (item.unavailable === CHECKING
+        ? 'Checking the seed…'
+        : `Seed unavailable (${item.unavailable || 'unknown'}). Copy the path above and continue manually.`)}</p>}
       <button type="button" className="notification-banner-btn continuation-continue" disabled={busy || !item.available} onClick={async () => {
         if (continuing.current) return
         continuing.current = true
