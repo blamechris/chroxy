@@ -7558,9 +7558,11 @@ button.sidebar-token-view-session-row:hover {
 .footer-right { flex: 0 1 auto; overflow: hidden; }
 .footer-right > .footer-qr-btn { flex-shrink: 0; }
 
-/* #9425: the connection status is the one thing the footer exists to show, so it keeps its
-   size (the dot has flex-shrink: 0 above; a nowrap label's automatic minimum is its text).
-   What gives way is the cwd and the model chip, both ending in an ellipsis. */
+/* #9425: the connection status is the one thing the footer exists to show. Above 600px
+   it keeps its size (the dot has flex-shrink: 0 above; a nowrap label's automatic minimum
+   is its text). At phone width the label is capped and ends in an ellipsis, its full text
+   in its title (see the max-width rule in the max-width: 600px block); the cwd and the
+   model chip give way first, both ending in an ellipsis. */
 .footer-status-label { white-space: nowrap; }
 
 .footer-version {
