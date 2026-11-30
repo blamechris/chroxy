@@ -122,6 +122,23 @@ describe('GeminiByokSession (gemini-byok)', () => {
       process.env.GEMINI_API_KEY = 'gemini-env-key'
       assert.equal(resolveGeminiApiKey().key, 'gemini-env-key')
       assert.equal(resolveGeminiApiKey().envVar, 'GEMINI_API_KEY')
+
+      // Custom env parameter does NOT leak ambient process.env.GEMINI_API_KEY
+      const isolated = resolveGeminiApiKey({ GOOGLE_API_KEY: 'custom-google-only' })
+      assert.equal(isolated.key, 'custom-google-only')
+      assert.equal(isolated.envVar, 'GOOGLE_API_KEY')
+    })
+
+    it('invalidates resolveAuth cache when switching between GEMINI_API_KEY and GOOGLE_API_KEY with same value', () => {
+      process.env.GEMINI_API_KEY = 'same-key-value'
+      _resetCredsCacheForTest()
+      const first = listProviders().find((p) => p.name === 'gemini-byok').auth
+      assert.equal(first.envVar, 'GEMINI_API_KEY')
+
+      delete process.env.GEMINI_API_KEY
+      process.env.GOOGLE_API_KEY = 'same-key-value'
+      const second = listProviders().find((p) => p.name === 'gemini-byok').auth
+      assert.equal(second.envVar, 'GOOGLE_API_KEY')
     })
 
     it('reads canonical GEMINI_API_KEY stored in credentials.json', () => {
@@ -230,6 +247,40 @@ describe('GeminiByokSession (gemini-byok)', () => {
       assert.equal(calls, 1)
     })
 
+    it('does not latch negative TTL cache when unauthenticated and follows pagination', async () => {
+      let calls = 0
+      const fetchFn = async (url) => {
+        calls++
+        if (!url.includes('pageToken=')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              models: [{ name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', inputTokenLimit: 1_048_576, supportedGenerationMethods: ['generateContent'] }],
+              nextPageToken: 'page-2',
+            }),
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            models: [{ name: 'models/gemini-4-neon', displayName: 'Gemini 4 Neon', inputTokenLimit: 2_000_000, supportedGenerationMethods: ['generateContent'] }],
+          }),
+        }
+      }
+
+      // Unauthenticated call returns null without latching TTL
+      const unauth = await refreshGeminiModels({ providerName: 'gemini-byok', env: {}, fetchFn })
+      assert.equal(unauth, null)
+      assert.equal(calls, 0)
+
+      // Immediate authenticated call succeeds and fetches both pages
+      const authed = await refreshGeminiModels({ providerName: 'gemini-byok', apiKey: 'AIza-new', fetchFn })
+      assert.equal(calls, 2)
+      assert.deepEqual(authed.map((m) => m.fullId).sort(), ['gemini-2.5-pro', 'gemini-4-neon'])
+    })
+
     it('resolves base URL overrides', () => {
       assert.equal(resolveGeminiApiBaseUrl({}), 'https://generativelanguage.googleapis.com/v1beta')
       assert.equal(resolveGeminiApiBaseUrl({ GEMINI_API_BASE_URL: 'https://proxy.example/v1beta/' }), 'https://proxy.example/v1beta')
@@ -325,10 +376,16 @@ describe('GeminiByokSession (gemini-byok)', () => {
         const longCtxCost = computePromptCostUsd({ input_tokens: 1_000_000, output_tokens: 1_000_000 }, proRates)
         assert.equal(longCtxCost, 17.5)
 
-        // setThinkingLevel updates subsequent turns
+        // setThinkingLevel updates subsequent turns and resets on model switch
         session.setThinkingLevel('low')
         assert.equal(session.thinkingLevel, 'low')
         assert.deepEqual(session._buildStreamParams({ model: 'gemini-4-neon' }).thinking, { thinkingLevel: 'low' })
+
+        const levelChanges = []
+        session.on('thinking_level_changed', (ev) => levelChanges.push(ev))
+        session.setModel('gemini-2.0-flash')
+        assert.equal(session.thinkingLevel, null)
+        assert.deepEqual(levelChanges, [{ level: null }])
       } finally {
         session.destroy()
         rmSync(workDir, { recursive: true, force: true })

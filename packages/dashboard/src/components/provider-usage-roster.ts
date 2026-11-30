@@ -32,6 +32,7 @@ export const PROVIDER_REPORTS_USAGE: Readonly<Record<string, boolean>> = {
   'deepseek': true,
   'ollama': true,
   'gemini': true,
+  'gemini-byok': true,
   'codex': true,
   'codex-appserver': true,
   // A user shell runs no model, so a tracked zero is accurate. Classifying it

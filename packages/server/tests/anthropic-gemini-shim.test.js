@@ -91,4 +91,75 @@ describe('anthropic-gemini-shim', () => {
       return true
     })
   })
+
+  it('throws on mid-stream HTTP 200 SSE error payloads and rethrows from finalMessage()', async () => {
+    const fetchFn = async () => ({
+      ok: true,
+      status: 200,
+      body: sseStreamFromChunks([
+        'data: {"error":{"code":500,"message":"Internal backend fault","status":"INTERNAL"}}\n\n',
+      ]),
+    })
+
+    const client = createAnthropicGeminiShimClient({ apiKey: 'AIza-key', fetchFn })
+    const stream = client.messages.stream({
+      model: 'gemini-4-neon',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+
+    await assert.rejects(async () => {
+      for await (const _ev of stream) { /* consume */ }
+    }, (err) => {
+      assert.equal(err.status, 500)
+      assert.ok(err.message.includes('Internal backend fault'))
+      return true
+    })
+    await assert.rejects(() => stream.finalMessage(), /Internal backend fault/)
+  })
+
+  it('throws when promptFeedback.blockReason arrives with zero candidates', async () => {
+    const fetchFn = async () => ({
+      ok: true,
+      status: 200,
+      body: sseStreamFromChunks([
+        'data: {"promptFeedback":{"blockReason":"SAFETY"}}\n\n',
+      ]),
+    })
+
+    const client = createAnthropicGeminiShimClient({ apiKey: 'AIza-key', fetchFn })
+    const stream = client.messages.stream({
+      model: 'gemini-4-neon',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+
+    await assert.rejects(async () => {
+      for await (const _ev of stream) { /* consume */ }
+    }, /prompt blocked \(SAFETY\)/)
+  })
+
+  it('cancels the response body on abort and rejects invalid base URLs', async () => {
+    let cancelled = false
+    const ac = new AbortController()
+    const body = {
+      async cancel() { cancelled = true },
+      async *[Symbol.asyncIterator]() {
+        yield new TextEncoder().encode('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial"}]}}]}\n\n')
+        ac.abort()
+        yield new TextEncoder().encode('data: {"candidates":[{"content":{"role":"model","parts":[{"text":"more"}]}}]}\n\n')
+      },
+    }
+    const fetchFn = async () => ({ ok: true, status: 200, body })
+    const client = createAnthropicGeminiShimClient({ apiKey: 'AIza-key', fetchFn })
+    const stream = client.messages.stream(
+      { model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hi' }] },
+      { signal: ac.signal },
+    )
+    await assert.rejects(async () => {
+      for await (const _ev of stream) { /* consume */ }
+    }, (err) => err.name === 'AbortError')
+    assert.equal(cancelled, true)
+
+    assert.throws(() => buildGeminiStreamUrl('https://user:pass@proxy.invalid/v1beta', 'gemini-4-neon'), /embedded credentials/)
+    assert.throws(() => buildGeminiStreamUrl('file:///etc/passwd', 'gemini-4-neon'), /scheme/)
+  })
 })

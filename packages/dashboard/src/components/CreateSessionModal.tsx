@@ -204,6 +204,7 @@ function providerBillingFallback(provider: string): string | undefined {
     'docker-byok': 'Direct Anthropic API (your ANTHROPIC_API_KEY) — tool execution sandboxed in a Docker container. Same billing as claude-byok, isolated filesystem.',
     'codex': 'Uses OpenAI API credits',
     'gemini': 'Uses Google API credits',
+    'gemini-byok': 'Direct Google Gemini API — per-token billing with your own GEMINI_API_KEY. No gemini binary required.',
   }
   return STATIC[provider]
 }

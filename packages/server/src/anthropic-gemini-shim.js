@@ -13,6 +13,7 @@
  */
 
 import { anthropicRequestToGemini, createGeminiStreamTranslator } from './anthropic-gemini-translate.js'
+import { redactValue } from './redaction.js'
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 
@@ -29,6 +30,36 @@ export function normalizeGeminiModelPathId(model) {
 }
 
 /**
+ * Validate and normalize a Gemini API base URL. Rejects non-http(s) schemes,
+ * embedded credentials (`user:pass@`), and query strings/fragments so an env
+ * override cannot smuggle secrets or redirect to arbitrary schemes.
+ *
+ * @param {string} [baseURL]
+ * @returns {string}
+ */
+export function normalizeGeminiBaseUrl(baseURL) {
+  const raw = typeof baseURL === 'string' && baseURL.trim().length > 0
+    ? baseURL.trim()
+    : DEFAULT_GEMINI_API_BASE_URL
+  let parsed
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new Error('Invalid Gemini API base URL')
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Invalid Gemini API base URL scheme: ${parsed.protocol}`)
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Gemini API base URL must not contain embedded credentials')
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error('Gemini API base URL must not contain a query string or fragment')
+  }
+  return raw.replace(/\/+$/, '')
+}
+
+/**
  * Build the streaming endpoint URL for a Gemini model.
  *
  * @param {string} baseURL
@@ -36,10 +67,7 @@ export function normalizeGeminiModelPathId(model) {
  * @returns {string}
  */
 export function buildGeminiStreamUrl(baseURL, model) {
-  const root = (typeof baseURL === 'string' && baseURL.trim().length > 0
-    ? baseURL.trim()
-    : DEFAULT_GEMINI_API_BASE_URL
-  ).replace(/\/+$/, '')
+  const root = normalizeGeminiBaseUrl(baseURL)
   const modelId = normalizeGeminiModelPathId(model)
   if (!modelId) {
     throw new Error('Gemini API request requires a non-empty model id')
@@ -51,10 +79,11 @@ export function buildGeminiStreamUrl(baseURL, model) {
  * Parse a `ReadableStream<Uint8Array>` (or async iterable of chunks) carrying
  * Server-Sent Events into JSON-parsed `data:` payloads.
  *
- * Supports multi-line `data:` blocks terminated by a blank line (`\n\n` or
- * `\r\n\r\n`) as well as single-line payloads flushed on EOF.
+ * Follows the SSE spec: strips at most ONE leading space after `data:`,
+ * checks `signal?.aborted`, and cancels the underlying stream in `finally`
+ * on abort or early exit so connections do not leak.
  */
-async function* readSseJsonEvents(body) {
+async function* readSseJsonEvents(body, signal) {
   const decoder = new TextDecoder()
   let buffer = ''
   let dataLines = []
@@ -67,36 +96,70 @@ async function* readSseJsonEvents(body) {
     return JSON.parse(raw)
   }
 
-  for await (const chunk of body) {
-    buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
-    const lines = buffer.split(/\r?\n/)
-    buffer = lines.pop() ?? ''
-
-    for (const line of lines) {
-      if (line === '') {
-        const parsed = flushEvent()
-        if (parsed !== null) yield parsed
-      } else if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart())
-      }
-    }
+  function extractDataLine(line) {
+    // SSE spec: remove a single leading U+0020 SPACE after `data:`, if present.
+    return line.startsWith('data: ') ? line.slice(6) : line.slice(5)
   }
 
-  // Flush decoder remainder and any trailing event without a final blank line.
-  buffer += decoder.decode()
-  if (buffer.length > 0) {
-    for (const line of buffer.split(/\r?\n/)) {
-      if (line.startsWith('data:')) {
-        dataLines.push(line.slice(5).trimStart())
+  try {
+    for await (const chunk of body) {
+      if (signal?.aborted) {
+        const abortErr = new Error('The operation was aborted')
+        abortErr.name = 'AbortError'
+        throw abortErr
+      }
+      buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true })
+      const lines = buffer.split(/\r?\n/)
+      buffer = lines.pop() ?? ''
+
+      for (const line of lines) {
+        if (line === '') {
+          const parsed = flushEvent()
+          if (parsed !== null) yield parsed
+        } else if (line.startsWith('data:')) {
+          dataLines.push(extractDataLine(line))
+        }
       }
     }
+
+    buffer += decoder.decode()
+    if (buffer.length > 0) {
+      for (const line of buffer.split(/\r?\n/)) {
+        if (line.startsWith('data:')) {
+          dataLines.push(extractDataLine(line))
+        }
+      }
+    }
+    const trailing = flushEvent()
+    if (trailing !== null) yield trailing
+  } finally {
+    if (typeof body?.cancel === 'function') {
+      await body.cancel().catch(() => {})
+    }
   }
-  const trailing = flushEvent()
-  if (trailing !== null) yield trailing
 }
 
 /**
- * Extract a concise, safe error message from a non-2xx Gemini API response.
+ * Build a structured upstream error from a mid-stream Gemini `{ error }` frame.
+ */
+function buildMidStreamGeminiError(errorObj) {
+  const rawMsg = typeof errorObj?.message === 'string' && errorObj.message.length > 0
+    ? errorObj.message
+    : 'Gemini stream error'
+  const safeMsg = redactValue(rawMsg).slice(0, 300)
+  const code = Number.isInteger(errorObj?.code) ? errorObj.code : null
+  const err = new Error(code ? `Gemini API error (HTTP ${code}): ${safeMsg}` : `Gemini API error: ${safeMsg}`)
+  if (code) err.status = code
+  err.error = {
+    code: code ?? undefined,
+    status: typeof errorObj?.status === 'string' ? errorObj.status : undefined,
+    message: safeMsg,
+  }
+  return err
+}
+
+/**
+ * Extract a concise, redacted error message from a non-2xx Gemini API response.
  */
 async function buildGeminiHttpError(res) {
   let detail = ''
@@ -114,8 +177,9 @@ async function buildGeminiHttpError(res) {
   } catch {
     // Ignore body read failures; status code alone is still actionable.
   }
+  const safeDetail = detail ? redactValue(detail).slice(0, 300) : ''
   const status = res?.status ?? 'unknown'
-  const err = new Error(detail ? `Gemini API error (HTTP ${status}): ${detail}` : `Gemini API error (HTTP ${status})`)
+  const err = new Error(safeDetail ? `Gemini API error (HTTP ${status}): ${safeDetail}` : `Gemini API error (HTTP ${status})`)
   err.status = res?.status
   return err
 }
@@ -141,35 +205,60 @@ function createGeminiShimStream(cfg, params, opts) {
   const model = normalizeGeminiModelPathId(params?.model || '')
   const translator = createGeminiStreamTranslator({ model })
   let finalMessage = null
+  let streamError = null
 
   async function* iterate() {
-    const url = buildGeminiStreamUrl(cfg.baseURL, params?.model)
-    const body = anthropicRequestToGemini(params)
+    try {
+      const url = buildGeminiStreamUrl(cfg.baseURL, params?.model)
+      const body = anthropicRequestToGemini(params)
 
-    const res = await cfg.fetchFn(url, {
-      method: 'POST',
-      signal,
-      headers: {
-        'content-type': 'application/json',
-        'accept': 'text/event-stream',
-        'x-goog-api-key': cfg.apiKey,
-      },
-      body: JSON.stringify(body),
-    })
+      const res = await cfg.fetchFn(url, {
+        method: 'POST',
+        signal,
+        headers: {
+          'content-type': 'application/json',
+          'accept': 'text/event-stream',
+          'x-goog-api-key': cfg.apiKey,
+        },
+        body: JSON.stringify(body),
+      })
 
-    if (!res?.ok) {
-      throw await buildGeminiHttpError(res)
-    }
-
-    if (res.body) {
-      for await (const chunk of readSseJsonEvents(res.body)) {
-        for (const event of translator.push(chunk)) yield event
+      if (!res?.ok) {
+        throw await buildGeminiHttpError(res)
       }
-    }
 
-    const { events, finalMessage: assembled } = translator.finish()
-    finalMessage = assembled
-    for (const event of events) yield event
+      let sawCandidate = false
+      let blockReason = null
+
+      if (res.body) {
+        for await (const chunk of readSseJsonEvents(res.body, signal)) {
+          if (chunk?.error && typeof chunk.error === 'object') {
+            throw buildMidStreamGeminiError(chunk.error)
+          }
+          if (Array.isArray(chunk?.candidates) && chunk.candidates.length > 0) {
+            sawCandidate = true
+          }
+          if (typeof chunk?.promptFeedback?.blockReason === 'string' && chunk.promptFeedback.blockReason.length > 0) {
+            blockReason = chunk.promptFeedback.blockReason
+          }
+          for (const event of translator.push(chunk)) yield event
+        }
+      }
+
+      if (!sawCandidate && blockReason) {
+        const err = new Error(`Gemini prompt blocked (${blockReason})`)
+        err.status = 400
+        err.error = { code: 400, status: blockReason, message: err.message }
+        throw err
+      }
+
+      const { events, finalMessage: assembled } = translator.finish()
+      finalMessage = assembled
+      for (const event of events) yield event
+    } catch (err) {
+      streamError = err
+      throw err
+    }
   }
 
   const iterable = iterate()
@@ -179,9 +268,11 @@ function createGeminiShimStream(cfg, params, opts) {
       return iterable
     },
     async finalMessage() {
+      if (streamError) throw streamError
       if (finalMessage === null) {
         for await (const _event of iterable) { /* drain */ }
       }
+      if (streamError) throw streamError
       return finalMessage
     },
   }

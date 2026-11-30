@@ -1,7 +1,6 @@
 /**
  * Gemini API model catalog, pricing table, base URL resolution, and live
- * `GET /v1beta/models` discovery for `gemini-byok` (and optionally shared
- * with other Gemini surfaces).
+ * `GET /v1beta/models` discovery for `gemini-byok`.
  *
  * Design constraints (mirroring `ollama-tags.js` and `model-discovery.js`):
  *   - ADVISORY discovery, UNRESTRICTED validation on `gemini-byok`: Google
@@ -13,18 +12,20 @@
  *     `contextWindow: null` (unless returned by `/v1beta/models`) and `null`
  *     pricing (unless overridden in `~/.chroxy/models.json`).
  *   - GRACEFUL FAILURE & NO RETRY STORM: bounded timeout, debug-level failure
- *     logging, 5-minute TTL cache, single-flight dedupe.
+ *     logging, 5-minute TTL cache (not latched when unauthenticated), and
+ *     single-flight dedupe.
  */
 
 import { getRegistryForProvider } from './models.js'
 import { createLogger } from './logger.js'
-import { DEFAULT_GEMINI_API_BASE_URL } from './anthropic-gemini-shim.js'
+import { DEFAULT_GEMINI_API_BASE_URL, normalizeGeminiBaseUrl } from './anthropic-gemini-shim.js'
 import { resolveGeminiApiKey } from './gemini-credentials.js'
 
 const log = createLogger('gemini-models')
 
 export const GEMINI_MODELS_TIMEOUT_MS = 4000
 export const GEMINI_MODELS_CACHE_TTL_MS = 5 * 60_000
+const MAX_MODEL_PAGES = 5
 
 // Curated seed catalog used before live `/v1beta/models` discovery completes
 // (or when offline / unauthenticated). Per #7730, no reasoning-level roster is
@@ -70,9 +71,9 @@ export const GEMINI_PRICING_USD_PER_MTOK = Object.freeze({
     }),
   }),
   'gemini-2.5-flash': Object.freeze({
-    input: 0.15,
-    output: 0.60,
-    cacheRead: 0.0375,
+    input: 0.30,
+    output: 2.50,
+    cacheRead: 0.03,
     cacheWrite: 0,
   }),
   'gemini-2.0-flash': Object.freeze({
@@ -84,7 +85,7 @@ export const GEMINI_PRICING_USD_PER_MTOK = Object.freeze({
 })
 
 /**
- * Resolve the Gemini API base URL.
+ * Resolve and validate the Gemini API base URL.
  *
  * Resolution order:
  *   1. CHROXY_GEMINI_BASE_URL
@@ -97,24 +98,26 @@ export const GEMINI_PRICING_USD_PER_MTOK = Object.freeze({
 export function resolveGeminiApiBaseUrl(env = process.env) {
   for (const key of ['CHROXY_GEMINI_BASE_URL', 'GEMINI_API_BASE_URL']) {
     if (typeof env[key] === 'string' && env[key].trim().length > 0) {
-      return env[key].trim().replace(/\/+$/, '')
+      return normalizeGeminiBaseUrl(env[key])
     }
   }
   return DEFAULT_GEMINI_API_BASE_URL
 }
 
 /**
- * Build the `GET /v1beta/models` URL from a resolved base URL.
+ * Build the `GET /v1beta/models` URL from a resolved base URL, with optional
+ * pagination token.
  *
  * @param {string} baseUrl
+ * @param {string|null} [pageToken]
  * @returns {string}
  */
-export function buildGeminiModelsUrl(baseUrl) {
-  const root = (typeof baseUrl === 'string' && baseUrl.trim().length > 0
-    ? baseUrl.trim()
-    : DEFAULT_GEMINI_API_BASE_URL
-  ).replace(/\/+$/, '')
-  return `${root}/models?pageSize=200`
+export function buildGeminiModelsUrl(baseUrl, pageToken = null) {
+  const root = normalizeGeminiBaseUrl(baseUrl)
+  const qs = pageToken
+    ? `pageSize=200&pageToken=${encodeURIComponent(pageToken)}`
+    : 'pageSize=200'
+  return `${root}/models?${qs}`
 }
 
 /**
@@ -125,7 +128,7 @@ export function buildGeminiModelsUrl(baseUrl) {
  * imagen, aqa, and tts-only entries that cannot serve chat turns).
  *
  * @param {*} body
- * @returns {Array<{id:string, label:string, fullId:string, contextWindow:number|null, reasoningLevels?:readonly string[], defaultReasoningLevel?:string}>|null}
+ * @returns {Array<{id:string, label:string, fullId:string, contextWindow:number|null}>|null}
  */
 export function parseGeminiModelsResponse(body) {
   const list = Array.isArray(body?.models) ? body.models : null
@@ -150,16 +153,16 @@ export function parseGeminiModelsResponse(body) {
       ? m.inputTokenLimit
       : null
 
-    const entry = { id, label, fullId: id, contextWindow }
-    models.push(entry)
+    models.push({ id, label, fullId: id, contextWindow })
   }
 
   return models.length > 0 ? models : null
 }
 
 /**
- * Fetch the live Gemini model list via `GET /v1beta/models` using the
- * `x-goog-api-key` header. Returns normalized rows or `null` on any failure.
+ * Fetch the live Gemini model list via `GET /v1beta/models` (following up to
+ * `MAX_MODEL_PAGES` pagination pages) using the `x-goog-api-key` header.
+ * Returns normalized rows or `null` on any failure.
  */
 export async function fetchGeminiModels({
   apiKey,
@@ -173,29 +176,52 @@ export async function fetchGeminiModels({
     : resolveGeminiApiKey(env).key
   if (!key) return null
 
-  const url = buildGeminiModelsUrl(baseUrl || resolveGeminiApiBaseUrl(env))
+  let resolvedBase
+  try {
+    resolvedBase = baseUrl ? normalizeGeminiBaseUrl(baseUrl) : resolveGeminiApiBaseUrl(env)
+  } catch (err) {
+    log.debug(`gemini models probe skipped: ${err?.message || err}`)
+    return null
+  }
+
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
-    const res = await fetchFn(url, {
-      method: 'GET',
-      signal: controller.signal,
-      headers: {
-        accept: 'application/json',
-        'x-goog-api-key': key,
-      },
-    })
-    if (!res?.ok) {
-      log.debug(`gemini models probe: ${url} answered ${res?.status ?? 'no response'}`)
-      return null
+    const seen = new Set()
+    const combined = []
+    let pageToken = null
+
+    for (let page = 0; page < MAX_MODEL_PAGES; page++) {
+      const url = buildGeminiModelsUrl(resolvedBase, pageToken)
+      const res = await fetchFn(url, {
+        method: 'GET',
+        signal: controller.signal,
+        headers: {
+          accept: 'application/json',
+          'x-goog-api-key': key,
+        },
+      })
+      if (!res?.ok) {
+        log.debug(`gemini models probe answered HTTP ${res?.status ?? 'no response'}`)
+        return combined.length > 0 ? combined : null
+      }
+      const body = await res.json()
+      const parsed = parseGeminiModelsResponse(body)
+      if (parsed) {
+        for (const m of parsed) {
+          if (seen.has(m.id)) continue
+          seen.add(m.id)
+          combined.push(m)
+        }
+      }
+      const next = typeof body?.nextPageToken === 'string' && body.nextPageToken.trim().length > 0
+        ? body.nextPageToken.trim()
+        : null
+      if (!next || next === pageToken) break
+      pageToken = next
     }
-    const body = await res.json()
-    const parsed = parseGeminiModelsResponse(body)
-    if (!parsed) {
-      log.debug(`gemini models probe: ${url} returned unexpected shape`)
-      return null
-    }
-    return parsed
+
+    return combined.length > 0 ? combined : null
   } catch (err) {
     log.debug(`gemini models probe failed (${err?.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : err?.message || err})`)
     return null
@@ -222,7 +248,9 @@ function slotFor(providerName) {
  * Google's `/v1beta/models` endpoint.
  *
  * Returns the updated model list when the registry changed, or `null` when
- * unchanged, TTL-cached, unauthenticated, or unreachable. Never throws.
+ * unchanged, TTL-cached, unauthenticated, or unreachable. Does NOT latch the
+ * 5-minute negative cache when no API key is configured, so saving a key in
+ * Settings enables immediate discovery on the next probe. Never throws.
  */
 export async function refreshGeminiModels({
   providerName = 'gemini-byok',
@@ -234,6 +262,11 @@ export async function refreshGeminiModels({
   force = false,
   now = Date.now,
 } = {}) {
+  const key = typeof apiKey === 'string' && apiKey.length > 0
+    ? apiKey
+    : resolveGeminiApiKey(env).key
+  if (!key) return null
+
   const slot = slotFor(providerName)
   if (slot.inflight) return slot.inflight
   if (!force && now() - slot.lastProbeAt < GEMINI_MODELS_CACHE_TTL_MS) {
@@ -242,14 +275,14 @@ export async function refreshGeminiModels({
 
   const run = (async () => {
     try {
-      const discovered = await fetchGeminiModels({ apiKey, baseUrl, env, fetchFn, timeoutMs })
+      const discovered = await fetchGeminiModels({ apiKey: key, baseUrl, env, fetchFn, timeoutMs })
       slot.lastProbeAt = now()
       if (!discovered || discovered.length === 0) return null
 
-      const key = discovered
-        .map((m) => `${m.id}:${m.contextWindow ?? ''}:${m.reasoningLevels ? 't' : ''}`)
+      const appliedKey = discovered
+        .map((m) => `${m.id}:${m.label}:${m.contextWindow ?? ''}`)
         .join('|')
-      if (key === slot.lastAppliedKey) return null
+      if (appliedKey === slot.lastAppliedKey) return null
 
       const registry = getRegistryForProvider(providerName)
       registry.updateModels(
@@ -257,13 +290,12 @@ export async function refreshGeminiModels({
           value: m.id,
           displayName: m.label,
           contextWindow: m.contextWindow,
-          ...(m.reasoningLevels ? {
-            reasoningLevels: m.reasoningLevels,
-            defaultReasoningLevel: m.defaultReasoningLevel,
-          } : {}),
         })),
       )
-      slot.lastAppliedKey = key
+      if (typeof registry.saveCache === 'function') {
+        try { registry.saveCache() } catch { /* best-effort cache persist */ }
+      }
+      slot.lastAppliedKey = appliedKey
       return registry.getModels()
     } catch (err) {
       log.debug(`refreshGeminiModels(${providerName}) failed: ${err?.message || err}`)

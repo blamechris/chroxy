@@ -19,8 +19,8 @@
  *     Gemini 4 Neon) work immediately with real `inputTokenLimit` context windows.
  *   - Preserves Gemini `thoughtSignature` across multi-turn function calls and
  *     streams `thought: true` parts as live `thinking` bubbles.
- *   - Supports programmatic `thinkingLevel` forwarding to
- *     `generationConfig.thinkingConfig.thinkingLevel` when configured.
+ *   - Supports programmatic `thinkingLevel` forwarding (model-aware: `thinkingBudget`
+ *     for Gemini 2.5, `thinkingLevel` for Gemini 3+/4+, omitted on legacy 1.5/2.0).
  */
 
 import { ClaudeByokSession } from './byok-session.js'
@@ -83,12 +83,28 @@ export class GeminiByokSession extends ClaudeByokSession {
     const credSpec = this.preflight.credentials
     const envVars = credSpec.envVars
     const hint = credSpec.hint
-    const envValue = (typeof env?.GEMINI_API_KEY === 'string' && env.GEMINI_API_KEY.trim())
-      || (typeof env?.GOOGLE_API_KEY === 'string' && env.GOOGLE_API_KEY.trim())
-      || undefined
+    const safeEnv = env && typeof env === 'object' ? env : {}
+    let matchedVar = null
+    let matchedVal = null
+    for (const v of envVars) {
+      if (typeof safeEnv[v] === 'string' && safeEnv[v].trim().length > 0) {
+        matchedVar = v
+        matchedVal = safeEnv[v].trim()
+        break
+      }
+    }
+    // Include the matched env var name in the cache key so switching between
+    // GEMINI_API_KEY and GOOGLE_API_KEY with the same key value never returns
+    // a stale `envVar` field.
+    const cacheKey = matchedVar ? `${matchedVar}:${matchedVal}` : undefined
     const resolved = typeof helpers?.cachedResolveCredentialFile === 'function'
-      ? helpers.cachedResolveCredentialFile('gemini-byok', envValue, () => resolveGeminiApiKey(env), 'GEMINI_API_KEY')
-      : resolveGeminiApiKey(env)
+      ? helpers.cachedResolveCredentialFile(
+        'gemini-byok',
+        cacheKey,
+        () => resolveGeminiApiKey(safeEnv),
+        'GEMINI_API_KEY / GOOGLE_API_KEY',
+      )
+      : resolveGeminiApiKey(safeEnv)
 
     if (resolved?.key) {
       const sourceLabel = resolved.source === 'env'
@@ -146,10 +162,6 @@ export class GeminiByokSession extends ClaudeByokSession {
         label: hit.label,
         fullId: hit.fullId,
         contextWindow: hit.contextWindow,
-        ...(hit.reasoningLevels ? {
-          reasoningLevels: hit.reasoningLevels,
-          defaultReasoningLevel: hit.defaultReasoningLevel,
-        } : {}),
       }
     }
     // Never fabricate a context window for an unknown model id; live
@@ -187,11 +199,23 @@ export class GeminiByokSession extends ClaudeByokSession {
     this._thinkingLevel = typeof level === 'string' && level.length > 0 ? level : null
   }
 
+  /**
+   * Reset active `thinkingLevel` when switching models so a level configured
+   * for a thinking-capable model does not leak onto a non-thinking model.
+   */
+  _onModelChanged() {
+    if (this._thinkingLevel !== null) {
+      this._thinkingLevel = null
+      this.emit('thinking_level_changed', { level: null })
+    }
+  }
+
   async start() {
     await super.start()
+    if (!this._processReady || this._destroying) return
     refreshGeminiModels({ providerName: 'gemini-byok' })
       .then((models) => {
-        if (Array.isArray(models) && models.length > 0) {
+        if (!this._destroying && Array.isArray(models) && models.length > 0) {
           this.emit('models_updated', { models })
         }
       })

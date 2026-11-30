@@ -18,72 +18,84 @@
  *     preserved on assembled `finalMessage.content` blocks and round-tripped
  *     back into `contents` on subsequent tool rounds (required by Gemini
  *     thinking models during multi-turn tool use).
- *   - `thinking` / `thinkingLevel` maps onto `generationConfig.thinkingConfig`.
+ *   - Model-aware `thinkingConfig`: Gemini 2.5 uses integer `thinkingBudget`,
+ *     Gemini 3+/4+ uses `thinkingLevel`, and non-thinking Gemini 1.5/2.0 models
+ *     omit `thinkingConfig` to avoid HTTP 400 rejections.
  *   - `usageMetadata.cachedContentTokenCount` maps onto
  *     `cache_read_input_tokens` and is subtracted from `input_tokens` so
  *     `computePromptCostUsd` never double-bills cached prompt tokens.
  */
 
-// JSON Schema keywords Gemini's OpenAPI-subset Schema proto rejects.
-const UNSUPPORTED_SCHEMA_KEYS = new Set([
-  '$schema',
-  '$id',
-  '$defs',
-  'definitions',
-  'additionalProperties',
-  'examples',
-  'default',
-  'readOnly',
-  'writeOnly',
-  'deprecated',
-  'title',
-  'exclusiveMinimum',
-  'exclusiveMaximum',
-  'patternProperties',
-  'propertyNames',
-  'dependencies',
-  'dependentRequired',
-  'dependentSchemas',
-  'unevaluatedProperties',
-  'unevaluatedItems',
-  'contentEncoding',
-  'contentMediaType',
+import { randomUUID } from 'node:crypto'
+
+// Strict allowlist of OpenAPI 3.0 Schema fields accepted by Gemini `v1beta`
+// `FunctionDeclaration.parameters` protobuf JSON parsing.
+const ALLOWED_SCALAR_SCHEMA_KEYS = new Set([
+  'description',
+  'minItems',
+  'maxItems',
+  'minimum',
+  'maximum',
+  'minLength',
+  'maxLength',
+  'pattern',
+  'propertyOrdering',
+])
+
+const ALLOWED_GEMINI_FORMATS = new Set([
+  'float',
+  'double',
+  'int32',
+  'int64',
+  'enum',
+  'date-time',
+])
+
+const ALLOWED_GEMINI_TYPES = new Set([
+  'string',
+  'number',
+  'integer',
+  'boolean',
+  'array',
+  'object',
 ])
 
 /**
  * Normalize a JSON Schema (e.g. an Anthropic `input_schema` from built-in or
- * MCP tools) into the OpenAPI 3.0 subset accepted by Gemini `functionDeclarations`.
- * Pure and recursive; never mutates the input.
+ * MCP tools) into the strict OpenAPI 3.0 subset accepted by Gemini
+ * `functionDeclarations`. Pure and recursive; never mutates the input.
+ *
+ * Unlike a blacklist, an allowlist prevents unknown JSON Schema keywords
+ * (`$ref`, `allOf`, `additionalProperties`, `not`, `if`/`then`, unsupported
+ * `format` values) from causing Gemini HTTP 400 `Unknown name` rejections.
  *
  * @param {*} schema
  * @returns {object}
  */
 export function sanitizeSchemaForGemini(schema) {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
-    return { type: 'object', properties: {} }
+    return { type: 'object' }
   }
 
   const out = {}
   let nullable = Boolean(schema.nullable)
 
-  // Handle `const` → single-element `enum`.
+  // Handle `const` → single-element string `enum` (Gemini Schema.enum requires
+  // `type: 'string'` and string elements).
   if (Object.prototype.hasOwnProperty.call(schema, 'const')) {
-    out.enum = [schema.const]
-    if (!schema.type) {
-      const inferred = typeof schema.const
-      if (inferred === 'string' || inferred === 'number' || inferred === 'boolean') {
-        out.type = inferred
-      }
-    }
+    out.type = 'string'
+    out.enum = [String(schema.const)]
   }
 
   // Handle `type: ['string', 'null']` → `type: 'string', nullable: true`.
-  if (Array.isArray(schema.type)) {
-    const nonNull = schema.type.filter((t) => t !== 'null')
-    if (schema.type.includes('null')) nullable = true
-    if (nonNull.length > 0) out.type = nonNull[0]
-  } else if (typeof schema.type === 'string') {
-    out.type = schema.type
+  if (!out.type) {
+    if (Array.isArray(schema.type)) {
+      const nonNull = schema.type.filter((t) => t !== 'null' && ALLOWED_GEMINI_TYPES.has(t))
+      if (schema.type.includes('null')) nullable = true
+      if (nonNull.length > 0) out.type = nonNull[0]
+    } else if (typeof schema.type === 'string' && ALLOWED_GEMINI_TYPES.has(schema.type)) {
+      out.type = schema.type
+    }
   }
 
   // Handle simple `anyOf` / `oneOf` nullable unions (`[{ type: 'string' }, { type: 'null' }]`).
@@ -98,35 +110,48 @@ export function sanitizeSchemaForGemini(schema) {
     }
   }
 
-  for (const [key, value] of Object.entries(schema)) {
-    if (UNSUPPORTED_SCHEMA_KEYS.has(key)) continue
-    if (key === 'type' || key === 'const' || key === 'nullable' || key === 'anyOf' || key === 'oneOf') continue
+  if (typeof schema.format === 'string' && ALLOWED_GEMINI_FORMATS.has(schema.format)) {
+    out.format = schema.format
+  }
 
-    if (key === 'properties' && value && typeof value === 'object' && !Array.isArray(value)) {
-      const props = {}
-      for (const [propName, propSchema] of Object.entries(value)) {
-        props[propName] = sanitizeSchemaForGemini(propSchema)
-      }
+  for (const key of ALLOWED_SCALAR_SCHEMA_KEYS) {
+    if (!Object.prototype.hasOwnProperty.call(schema, key)) continue
+    const val = schema[key]
+    if (val === undefined || val === null) continue
+    out[key] = val
+  }
+
+  if (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties)) {
+    const props = {}
+    for (const [propName, propSchema] of Object.entries(schema.properties)) {
+      props[propName] = sanitizeSchemaForGemini(propSchema)
+    }
+    if (Object.keys(props).length > 0) {
       out.properties = props
-    } else if (key === 'items' && value && typeof value === 'object') {
-      out.items = Array.isArray(value)
-        ? sanitizeSchemaForGemini(value[0])
-        : sanitizeSchemaForGemini(value)
-    } else if (key === 'required' && Array.isArray(value)) {
-      const req = value.filter((k) => typeof k === 'string')
-      if (req.length > 0) out.required = req
-    } else if (key === 'enum' && Array.isArray(value)) {
-      out.enum = value.map((v) => (typeof v === 'string' ? v : String(v)))
-      if (!out.type) out.type = 'string'
-    } else {
-      out[key] = value
+      if (!out.type) out.type = 'object'
     }
   }
 
-  if (nullable) out.nullable = true
-  if (out.type === 'object' && !out.properties) {
-    out.properties = {}
+  if (schema.items && typeof schema.items === 'object') {
+    out.items = Array.isArray(schema.items)
+      ? sanitizeSchemaForGemini(schema.items[0])
+      : sanitizeSchemaForGemini(schema.items)
+    if (!out.type) out.type = 'array'
   }
+
+  if (Array.isArray(schema.required) && out.properties) {
+    const propKeys = new Set(Object.keys(out.properties))
+    const req = schema.required.filter((k) => typeof k === 'string' && propKeys.has(k))
+    if (req.length > 0) out.required = req
+  }
+
+  if (Array.isArray(schema.enum) && schema.enum.length > 0) {
+    // Gemini `Schema.enum` requires `type: 'string'` and string elements.
+    out.type = 'string'
+    out.enum = schema.enum.map((v) => String(v))
+  }
+
+  if (nullable) out.nullable = true
   return out
 }
 
@@ -264,20 +289,61 @@ function mapToolChoice(tc) {
 }
 
 /**
- * Translate Anthropic/Chroxy `thinking` config onto Gemini `thinkingConfig`.
+ * Map a symbolic thinking effort token to an integer token budget for Gemini
+ * 2.5 models (which accept `thinkingBudget` and reject `thinkingLevel`).
+ */
+function thinkingLevelToGemini25Budget(level) {
+  const normalized = level.toLowerCase()
+  switch (normalized) {
+    case 'none':
+      return 0
+    case 'minimal':
+      return 1024
+    case 'low':
+      return 2048
+    case 'medium':
+      return 8192
+    case 'high':
+      return 24576
+    case 'max':
+      return 32768
+    default:
+      return 8192
+  }
+}
+
+/**
+ * Translate Anthropic/Chroxy `thinking` config onto Gemini `thinkingConfig`,
+ * accounting for model-generation API differences:
+ *   - Gemini 1.5 / 2.0 (non-thinking) → omit `thinkingConfig` (prevents HTTP 400)
+ *   - Gemini 2.5 → translate effort levels to integer `thinkingBudget`
+ *   - Gemini 3+ / 4+ / preview → send `thinkingLevel` directly
  *
  * Accepts:
- *   - `{ thinkingLevel: string }` (model-defined effort token, forwarded uppercased)
+ *   - `{ thinkingLevel: string }` (model-defined effort token)
  *   - `{ type: 'enabled', budget_tokens: number }`
  *   - `{ type: 'disabled' }`
  */
-function mapThinkingConfig(thinking) {
+function mapThinkingConfig(thinking, model) {
   if (!thinking || typeof thinking !== 'object') return undefined
+
+  const modelId = typeof model === 'string' ? model.trim().replace(/^models\//, '') : ''
+  // Legacy Gemini 1.5 and 2.0 (non-thinking) models reject thinkingConfig.
+  if (/^gemini-(?:1\.5|2\.0)(?:-|$)/i.test(modelId) && !/thinking/i.test(modelId)) {
+    return undefined
+  }
+
   if (thinking.type === 'disabled') {
     return { thinkingBudget: 0 }
   }
+
   const cfg = { includeThoughts: true }
   if (typeof thinking.thinkingLevel === 'string' && thinking.thinkingLevel.length > 0) {
+    // Gemini 2.5 uses integer `thinkingBudget` rather than `thinkingLevel`.
+    if (/^gemini-2\.5(?:-|$)/i.test(modelId)) {
+      cfg.thinkingBudget = thinkingLevelToGemini25Budget(thinking.thinkingLevel)
+      return cfg
+    }
     cfg.thinkingLevel = thinking.thinkingLevel.toUpperCase()
     return cfg
   }
@@ -327,7 +393,14 @@ export function anthropicRequestToGemini(params = {}) {
             description: t.description || '',
           }
           if (t.input_schema) {
-            decl.parameters = sanitizeSchemaForGemini(t.input_schema)
+            const sanitized = sanitizeSchemaForGemini(t.input_schema)
+            // Gemini `v1beta` rejects `OBJECT` parameter schemas with zero
+            // properties; omit `parameters` altogether for parameterless tools.
+            const isEmptyObject = sanitized.type === 'object'
+              && (!sanitized.properties || Object.keys(sanitized.properties).length === 0)
+            if (!isEmptyObject) {
+              decl.parameters = sanitized
+            }
           }
           return decl
         }),
@@ -345,7 +418,7 @@ export function anthropicRequestToGemini(params = {}) {
   if (typeof params.temperature === 'number' && Number.isFinite(params.temperature)) {
     generationConfig.temperature = params.temperature
   }
-  const thinkingConfig = mapThinkingConfig(params.thinking)
+  const thinkingConfig = mapThinkingConfig(params.thinking, params.model)
   if (thinkingConfig) {
     generationConfig.thinkingConfig = thinkingConfig
   }
@@ -380,6 +453,11 @@ export function mapGeminiFinishReason(reason) {
   }
 }
 
+function finiteNonNeg(value) {
+  const n = Number(value)
+  return Number.isFinite(n) && n > 0 ? n : 0
+}
+
 /**
  * Map Gemini `usageMetadata` onto Anthropic's usage shape.
  *
@@ -397,14 +475,14 @@ export function mapGeminiUsage(usageMetadata) {
       cache_creation_input_tokens: 0,
     }
   }
-  const promptTokens = Number(usageMetadata.promptTokenCount) || 0
-  const cachedTokens = Number(usageMetadata.cachedContentTokenCount) || 0
-  const candidateTokens = Number(usageMetadata.candidatesTokenCount) || 0
-  const thoughtTokens = Number(usageMetadata.thoughtsTokenCount) || 0
+  const promptTokens = finiteNonNeg(usageMetadata.promptTokenCount)
+  const cachedTokens = finiteNonNeg(usageMetadata.cachedContentTokenCount)
+  const candidateTokens = finiteNonNeg(usageMetadata.candidatesTokenCount)
+  const thoughtTokens = finiteNonNeg(usageMetadata.thoughtsTokenCount)
   return {
     input_tokens: Math.max(0, promptTokens - cachedTokens),
-    output_tokens: Math.max(0, candidateTokens + thoughtTokens),
-    cache_read_input_tokens: Math.max(0, cachedTokens),
+    output_tokens: candidateTokens + thoughtTokens,
+    cache_read_input_tokens: cachedTokens,
     cache_creation_input_tokens: 0,
   }
 }
@@ -414,20 +492,23 @@ export function mapGeminiUsage(usageMetadata) {
  * into the Anthropic SDK event sequence consumed by `ClaudeByokSession`, plus
  * the assembled `finalMessage`.
  *
- * @param {{ model?: string }} [opts]
+ * @param {{ model?: string, makeToolCallId?: () => string }} [opts]
  */
 export function createGeminiStreamTranslator(opts = {}) {
   let started = false
   let nextBlockIndex = 0
-  let toolCallSeq = 0
   let activeTextBlock = null // { index, text, thoughtSignature }
   let activeThinkingBlock = null // { index, thinking, signature }
+  let pendingLeadingSignature = null
   const blocks = [] // assembled content blocks in emission order
   let hasToolCalls = false
   let finishReason = null
   let usageMetadata = null
   let model = opts.model ?? null
   let responseId = null
+  const makeToolCallId = typeof opts.makeToolCallId === 'function'
+    ? opts.makeToolCallId
+    : () => `gemini-call-${randomUUID()}`
 
   function ensureStarted(chunk) {
     if (started) return []
@@ -438,7 +519,7 @@ export function createGeminiStreamTranslator(opts = {}) {
     if (typeof chunk?.responseId === 'string' && chunk.responseId.length > 0) {
       responseId = chunk.responseId
     } else {
-      responseId = 'gemini-msg'
+      responseId = `gemini-msg-${randomUUID()}`
     }
     return [
       {
@@ -475,7 +556,7 @@ export function createGeminiStreamTranslator(opts = {}) {
     events.push(...ensureStarted(chunk))
 
     if (chunk.usageMetadata && typeof chunk.usageMetadata === 'object') {
-      usageMetadata = chunk.usageMetadata
+      usageMetadata = usageMetadata ? { ...usageMetadata, ...chunk.usageMetadata } : { ...chunk.usageMetadata }
     }
 
     const candidate = Array.isArray(chunk.candidates) ? chunk.candidates[0] : undefined
@@ -490,7 +571,12 @@ export function createGeminiStreamTranslator(opts = {}) {
         events.push(...closeTextBlock())
         const deltaText = typeof part.text === 'string' ? part.text : ''
         if (!activeThinkingBlock) {
-          activeThinkingBlock = { index: nextBlockIndex++, thinking: '', signature: null }
+          activeThinkingBlock = {
+            index: nextBlockIndex++,
+            thinking: '',
+            signature: pendingLeadingSignature,
+          }
+          pendingLeadingSignature = null
           blocks.push({ type: 'thinking', ref: activeThinkingBlock })
           events.push({
             type: 'content_block_start',
@@ -520,16 +606,20 @@ export function createGeminiStreamTranslator(opts = {}) {
         const fc = part.functionCall
         const id = typeof fc.id === 'string' && fc.id.length > 0
           ? fc.id
-          : `gemini-call-${++toolCallSeq}`
+          : makeToolCallId()
         const name = typeof fc.name === 'string' && fc.name.length > 0 ? fc.name : 'unknown'
         const input = fc.args && typeof fc.args === 'object' && !Array.isArray(fc.args) ? fc.args : {}
         const blockIndex = nextBlockIndex++
+        const sig = typeof part.thoughtSignature === 'string' && part.thoughtSignature.length > 0
+          ? part.thoughtSignature
+          : pendingLeadingSignature
+        pendingLeadingSignature = null
         const toolEntry = {
           index: blockIndex,
           id,
           name,
           input,
-          thoughtSignature: typeof part.thoughtSignature === 'string' ? part.thoughtSignature : null,
+          thoughtSignature: sig || null,
         }
         blocks.push({ type: 'tool_use', ref: toolEntry })
         events.push({
@@ -549,13 +639,18 @@ export function createGeminiStreamTranslator(opts = {}) {
         continue
       }
 
-      // 3. Regular assistant text part (or signature-only trailing part)
+      // 3. Regular assistant text part (or signature-only part)
       if (typeof part.text === 'string' || typeof part.thoughtSignature === 'string') {
         events.push(...closeThinkingBlock())
         const deltaText = typeof part.text === 'string' ? part.text : ''
         if (deltaText.length > 0) {
           if (!activeTextBlock) {
-            activeTextBlock = { index: nextBlockIndex++, text: '', thoughtSignature: null }
+            activeTextBlock = {
+              index: nextBlockIndex++,
+              text: '',
+              thoughtSignature: pendingLeadingSignature,
+            }
+            pendingLeadingSignature = null
             blocks.push({ type: 'text', ref: activeTextBlock })
             events.push({
               type: 'content_block_start',
@@ -574,11 +669,11 @@ export function createGeminiStreamTranslator(opts = {}) {
           if (activeTextBlock) {
             activeTextBlock.thoughtSignature = part.thoughtSignature
           } else if (blocks.length > 0) {
-            // Attach trailing signature to the immediately preceding block if
-            // Gemini emitted a signature-only part after a thinking/tool block.
             const last = blocks[blocks.length - 1]
             if (last.type === 'thinking') last.ref.signature = part.thoughtSignature
             else last.ref.thoughtSignature = part.thoughtSignature
+          } else {
+            pendingLeadingSignature = part.thoughtSignature
           }
         }
       }

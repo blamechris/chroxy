@@ -2,20 +2,19 @@
  * Credential sourcing for the native Gemini API provider (`gemini-byok`).
  *
  * Resolution order:
- *   1. process.env.GEMINI_API_KEY
- *   2. process.env.GOOGLE_API_KEY
- *   3. Credential store (`GEMINI_API_KEY` via `resolveCredential`, which supports
- *      encrypted-at-rest keychain storage as well as plaintext mode-0600
- *      `~/.chroxy/credentials.json`)
- *   4. Legacy camelCase field `geminiApiKey` in `~/.chroxy/credentials.json`
- *      (mode 0600 enforced, matching `byok-credentials.js` / `deepseek-credentials.js`)
+ *   1. env.GEMINI_API_KEY
+ *   2. env.GOOGLE_API_KEY
+ *   3. Canonical cipher-aware credential store (`credential-store.js`,
+ *      `~/.chroxy/credentials.json` mode 0600, O_NOFOLLOW-hardened):
+ *      - `GEMINI_API_KEY` via `resolveStoredCredentialWithMeta`
+ *      - legacy camelCase `geminiApiKey` via `readStoredField`
  *
+ * Respects a caller-supplied `env` without falling back to ambient `process.env`.
  * Keys are never logged.
  */
 
 import { maskApiKey } from './byok-credentials.js'
-import { readCredentialJsonField } from './credentials-file.js'
-import { resolveCredential } from './credential-store.js'
+import { resolveStoredCredentialWithMeta, readStoredField } from './credential-store.js'
 import { configPath } from './config-dir.js'
 
 function credentialsFilePath() {
@@ -29,37 +28,39 @@ function credentialsFilePath() {
  * @returns {{ key: string, source: 'env' | 'store' | 'file', envVar?: string } | { key: null, source: 'none', reason: string }}
  */
 export function resolveGeminiApiKey(env = process.env) {
+  const safeEnv = env && typeof env === 'object' ? env : {}
   for (const envVar of ['GEMINI_API_KEY', 'GOOGLE_API_KEY']) {
-    const val = env[envVar]
+    const val = safeEnv[envVar]
     if (typeof val === 'string' && val.trim().length > 0) {
       return { key: val.trim(), source: 'env', envVar }
     }
   }
 
-  // Check the canonical credential store (`GEMINI_API_KEY`, supporting OS
-  // keychain encryption when enabled as well as mode-0600 credentials.json).
-  try {
-    const stored = resolveCredential('GEMINI_API_KEY', { env })
-    if (stored?.value) {
-      return {
-        key: stored.value,
-        source: stored.source === 'env' ? 'env' : 'store',
-        ...(stored.source === 'env' ? { envVar: 'GEMINI_API_KEY' } : {}),
-      }
+  // Canonical encryption-aware + O_NOFOLLOW credential store lookup.
+  const stored = resolveStoredCredentialWithMeta('GEMINI_API_KEY')
+  if (stored.value) {
+    return { key: stored.value, source: 'store' }
+  }
+  if (stored.error) {
+    return { key: null, source: 'none', reason: stored.error }
+  }
+
+  // Only inspect the legacy camelCase alias when the store read cleanly without
+  // finding `GEMINI_API_KEY`.
+  if (stored.fileExists) {
+    const legacy = readStoredField('geminiApiKey')
+    if (legacy.value) {
+      return { key: legacy.value, source: 'file' }
     }
-  } catch {
-    // Fall through to legacy credentials.json camelCase check below.
+    if (legacy.error) {
+      return { key: null, source: 'none', reason: legacy.error }
+    }
   }
 
   const credPath = credentialsFilePath()
-  const camelResult = readCredentialJsonField(credPath, 'geminiApiKey')
-  if (camelResult.key !== null) {
-    return { key: camelResult.key, source: 'file' }
-  }
-
-  const reason = camelResult.code === 'enoent'
+  const reason = !stored.fileExists
     ? `GEMINI_API_KEY / GOOGLE_API_KEY not set and ${credPath} does not exist`
-    : camelResult.reason
+    : `GEMINI_API_KEY / GOOGLE_API_KEY not set and no Gemini credential is stored in ${credPath}`
   return { key: null, source: 'none', reason }
 }
 

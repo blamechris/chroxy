@@ -40,6 +40,42 @@ describe('anthropic-gemini-translate', () => {
       assert.equal(out.properties.nested.items.additionalProperties, undefined)
       assert.deepEqual(out.required, ['path'])
     })
+
+    it('drops arbitrary unknown JSON Schema keywords and unsupported formats via strict allowlist', () => {
+      const out = sanitizeSchemaForGemini({
+        type: 'object',
+        $ref: '#/defs/Foo',
+        allOf: [{ type: 'object' }],
+        not: { type: 'null' },
+        properties: {
+          url: { type: 'string', format: 'uri', minLength: 1 },
+          createdAt: { type: 'string', format: 'date-time' },
+          priority: { type: 'integer', enum: [1, 2, 3] },
+        },
+        required: ['url', 'nonexistent'],
+      })
+
+      assert.equal(out.$ref, undefined)
+      assert.equal(out.allOf, undefined)
+      assert.equal(out.not, undefined)
+      assert.equal(out.properties.url.format, undefined)
+      assert.equal(out.properties.url.minLength, 1)
+      assert.equal(out.properties.createdAt.format, 'date-time')
+      // Gemini Schema.enum requires string type and string elements
+      assert.deepEqual(out.properties.priority, { type: 'string', enum: ['1', '2', '3'] })
+      // Required filters out keys absent from properties
+      assert.deepEqual(out.required, ['url'])
+    })
+
+    it('omits parameters on parameterless object tools so Gemini v1beta does not reject empty properties', () => {
+      const out = anthropicRequestToGemini({
+        model: 'gemini-4-neon',
+        tools: [{ name: 'GetTime', description: 'Return current time', input_schema: { type: 'object', properties: {} } }],
+        messages: [{ role: 'user', content: 'What time is it?' }],
+      })
+      assert.equal(out.tools[0].functionDeclarations[0].name, 'GetTime')
+      assert.equal(Object.prototype.hasOwnProperty.call(out.tools[0].functionDeclarations[0], 'parameters'), false)
+    })
   })
 
   describe('anthropicRequestToGemini', () => {
@@ -140,14 +176,16 @@ describe('anthropic-gemini-translate', () => {
       })
     })
 
-    it('maps disabled and budget_tokens thinking configs', () => {
+    it('maps thinkingConfig by model generation (2.5 uses thinkingBudget, 3+/4+ uses thinkingLevel, 2.0 omits)', () => {
       const disabled = anthropicRequestToGemini({
+        model: 'gemini-2.5-pro',
         messages: [{ role: 'user', content: 'hi' }],
         thinking: { type: 'disabled' },
       })
       assert.deepEqual(disabled.generationConfig.thinkingConfig, { thinkingBudget: 0 })
 
       const budgeted = anthropicRequestToGemini({
+        model: 'gemini-2.5-pro',
         messages: [{ role: 'user', content: 'hi' }],
         thinking: { type: 'enabled', budget_tokens: 8192 },
       })
@@ -155,6 +193,23 @@ describe('anthropic-gemini-translate', () => {
         includeThoughts: true,
         thinkingBudget: 8192,
       })
+
+      const v25Level = anthropicRequestToGemini({
+        model: 'gemini-2.5-pro',
+        messages: [{ role: 'user', content: 'hi' }],
+        thinking: { thinkingLevel: 'high' },
+      })
+      assert.deepEqual(v25Level.generationConfig.thinkingConfig, {
+        includeThoughts: true,
+        thinkingBudget: 24576,
+      })
+
+      const v20Omit = anthropicRequestToGemini({
+        model: 'gemini-2.0-flash',
+        messages: [{ role: 'user', content: 'hi' }],
+        thinking: { thinkingLevel: 'high' },
+      })
+      assert.equal(v20Omit.generationConfig, undefined)
     })
   })
 
@@ -262,6 +317,20 @@ describe('anthropic-gemini-translate', () => {
       assert.equal(events[events.length - 1].type, 'message_stop')
       assert.equal(finalMessage.stop_reason, 'end_turn')
       assert.deepEqual(finalMessage.content, [])
+    })
+
+    it('generates collision-free synthetic tool call IDs across separate streams when functionCall.id is omitted', () => {
+      const tr1 = createGeminiStreamTranslator({ model: 'gemini-4-neon' })
+      tr1.push({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'Read', args: { file_path: 'a.txt' } } }] }, finishReason: 'STOP' }] })
+      const m1 = tr1.finish().finalMessage
+
+      const tr2 = createGeminiStreamTranslator({ model: 'gemini-4-neon' })
+      tr2.push({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'Grep', args: { pattern: 'foo' } } }] }, finishReason: 'STOP' }] })
+      const m2 = tr2.finish().finalMessage
+
+      assert.notEqual(m1.content[0].id, m2.content[0].id)
+      assert.ok(m1.content[0].id.startsWith('gemini-call-'))
+      assert.ok(m2.content[0].id.startsWith('gemini-call-'))
     })
   })
 })
