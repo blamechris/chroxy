@@ -226,21 +226,6 @@ const GEMINI_FN_NAME_MAX = 64
 const GEMINI_FN_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$/
 const ALIAS_HASH_LEN = 8
 
-// alias → original, remembered process-wide (bounded) so a stream translator
-// created without an explicit map can still restore the original tool name.
-// Aliases embed a hash of the original, so the same original always yields the
-// same alias and an entry never goes stale.
-const ALIAS_REGISTRY_MAX = 2048
-const aliasRegistry = new Map()
-
-function rememberAlias(alias, original) {
-  if (aliasRegistry.has(alias)) aliasRegistry.delete(alias)
-  aliasRegistry.set(alias, original)
-  if (aliasRegistry.size > ALIAS_REGISTRY_MAX) {
-    aliasRegistry.delete(aliasRegistry.keys().next().value)
-  }
-}
-
 function hashSuffix(original, salt) {
   return createHash('sha256').update(salt ? `${salt}\0${original}` : original).digest('hex').slice(0, ALIAS_HASH_LEN)
 }
@@ -278,7 +263,6 @@ function createToolNameAliaser(names) {
     forward.set(n, candidate)
     reverse.set(candidate, n)
     used.add(candidate)
-    rememberAlias(candidate, n)
   }
   return {
     alias: (name) => (typeof name === 'string' && forward.has(name) ? forward.get(name) : name),
@@ -670,7 +654,7 @@ export function createGeminiStreamTranslator(opts = {}) {
   let model = opts.model ?? null
   let responseId = null
   const toolNameMap = opts.toolNameMap instanceof Map ? opts.toolNameMap : null
-  const restoreToolName = (n) => toolNameMap?.get(n) ?? aliasRegistry.get(n) ?? n
+  const restoreToolName = (n) => toolNameMap?.get(n) ?? n
   const makeToolCallId = typeof opts.makeToolCallId === 'function'
     ? opts.makeToolCallId
     : () => `gemini-call-${randomUUID()}`

@@ -207,7 +207,6 @@ export function createAnthropicGeminiShimClient({ baseURL = DEFAULT_GEMINI_API_B
 function createGeminiShimStream(cfg, params, opts) {
   const signal = opts?.signal
   const model = normalizeGeminiModelPathId(params?.model || '')
-  const translator = createGeminiStreamTranslator({ model })
   let finalMessage = null
   let streamError = null
 
@@ -218,6 +217,9 @@ function createGeminiShimStream(cfg, params, opts) {
       assertHeaderSafeGeminiKey(cfg.apiKey)
       const url = buildGeminiStreamUrl(cfg.baseURL, params?.model)
       const body = anthropicRequestToGemini(params)
+      // The alias map travels with this request: calls come back under the
+      // original tool names without any shared state.
+      const translator = createGeminiStreamTranslator({ model, toolNameMap: body.toolNameAliases })
 
       const res = await cfg.fetchFn(url, {
         method: 'POST',

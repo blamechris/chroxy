@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { createAnthropicGeminiShimClient } from '../src/anthropic-gemini-shim.js'
 import {
   sanitizeSchemaForGemini,
   anthropicRequestToGemini,
@@ -125,13 +126,14 @@ describe('gemini translate fidelity (#9417)', () => {
       assert.equal(JSON.stringify(body).includes('toolNameAliases'), false)
     })
 
-    it('maps a returned alias back to the original name, via an explicit map or the default registry', () => {
+    it('maps a returned alias back to the original name only through the map it is given', () => {
       const body = anthropicRequestToGemini({ model: 'gemini-3-pro', tools, messages })
       const alias = body.tools[0].functionDeclarations[0].name
       assert.notEqual(alias, long)
       const parts = [[{ functionCall: { id: 'c', name: alias, args: {} } }]]
       assert.equal(stream(parts, { toolNameMap: body.toolNameAliases }).content[0].name, long)
-      assert.equal(stream(parts).content[0].name, long)
+      // no shared state: without the request's map the alias is left alone
+      assert.equal(stream(parts).content[0].name, alias)
     })
   })
 
@@ -243,6 +245,56 @@ describe('gemini translate fidelity (#9417)', () => {
       const msg = stream([original])
       const body = anthropicRequestToGemini({ model: 'gemini-3-pro', messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: msg.content }] })
       assert.deepEqual(body.contents[1].parts, original)
+    })
+  })
+
+  describe('alias map travels with the request', () => {
+    it('two translators with different maps do not bleed into each other', () => {
+      const long = `mcp__${'q'.repeat(80)}`
+      const req = anthropicRequestToGemini({
+        model: 'gemini-3-pro',
+        tools: [{ name: long, description: 'd', input_schema: { type: 'object', properties: { a: { type: 'string' } } } }],
+        messages: [{ role: 'user', content: 'x' }],
+      })
+      const alias = req.tools[0].functionDeclarations[0].name
+      const parts = [[{ functionCall: { id: 'c', name: alias, args: {} } }]]
+      const a = stream(parts, { toolNameMap: req.toolNameAliases })
+      const b = stream(parts, { toolNameMap: new Map([[alias, 'other_original']]) })
+      const c = stream(parts)
+      assert.equal(a.content[0].name, long)
+      assert.equal(b.content[0].name, 'other_original')
+      assert.equal(c.content[0].name, alias)
+    })
+
+    it('shim sends the alias on the wire and streams the tool_use back under the original name', async () => {
+      const long = `mcp__${'srv'.repeat(12)}__${'tool'.repeat(8)}`
+      const enc = new TextEncoder()
+      let sent = null
+      const fetchFn = async (_url, init) => {
+        sent = JSON.parse(init.body)
+        const alias = sent.tools[0].functionDeclarations[0].name
+        const chunk = { candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'c1', name: alias, args: {} } }] }, finishReason: 'STOP' }] }
+        return { ok: true, status: 200, body: { async *[Symbol.asyncIterator]() { yield enc.encode(`data: ${JSON.stringify(chunk)}\n\n`) } } }
+      }
+      const client = createAnthropicGeminiShimClient({ apiKey: 'unit-test-key', fetchFn })
+      const run = async (name) => {
+        const st = client.messages.stream({
+          model: 'gemini-3-pro',
+          messages: [{ role: 'user', content: 'go' }],
+          tools: [{ name, description: 'd', input_schema: { type: 'object', properties: { a: { type: 'string' } } } }],
+        })
+        const events = []
+        for await (const e of st) events.push(e)
+        return { final: await st.finalMessage(), events }
+      }
+      const { final, events } = await run(long)
+      assert.ok(GEMINI_NAME_RE.test(sent.tools[0].functionDeclarations[0].name))
+      assert.notEqual(sent.tools[0].functionDeclarations[0].name, long)
+      assert.equal(final.content[0].name, long)
+      assert.ok(events.some((e) => e.type === 'content_block_start' && e.content_block.name === long))
+      // a second, different request through the same client is independent
+      const other = await run('bad name!')
+      assert.equal(other.final.content[0].name, 'bad name!')
     })
   })
 })
