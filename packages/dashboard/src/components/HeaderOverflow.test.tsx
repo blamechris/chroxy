@@ -204,8 +204,10 @@ describe('Header overflow prevention (#2297, #3705 follow-up)', () => {
     expect(block![0]).toMatch(/flex-shrink:\s*0/)
   })
 
-  it('.header-overflow-menu is an absolutely-positioned popover anchored to the trigger (#4974)', () => {
-    const block = css.match(/\.header-overflow-menu\s*\{[^}]*\}/s)
+  it('.header-overflow-popover is an absolutely-positioned popover anchored to the trigger (#4974, #8629)', () => {
+    // #8629: the surface moved from the menu <ul> to a wrapper, so the controls
+    // group can sit beside the list rather than inside the role=menu.
+    const block = css.match(/\.header-overflow-popover\s*\{[^}]*\}/s)
     expect(block).toBeTruthy()
     expect(block![0]).toMatch(/position:\s*absolute/)
     // Right-aligned so the menu hangs off the trigger toward the

@@ -379,8 +379,33 @@ describe('HeaderOverflowMenu controls section (#8629)', () => {
     fireEvent.click(screen.getByTestId('header-overflow-trigger'))
     const group = screen.getByRole('group', { name: 'Moved controls' })
     expect(group.querySelector('select')).not.toBeNull()
+    // An ARIA menu holds only menuitems: the group is a sibling of the list inside
+    // the popover, never a descendant of the role=menu element.
+    const menu = screen.getByRole('menu')
+    expect(menu.contains(group)).toBe(false)
+    expect(menu.parentElement).toBe(group.parentElement)
     expect(screen.getAllByRole('menuitem')).toHaveLength(1)
     expect(document.activeElement).toBe(screen.getByTestId('header-overflow-item-skills'))
+  })
+
+  it('names the group "More header controls" by default', () => {
+    render(<HeaderOverflowMenu items={items} hasControls controls={() => <button type="button">moved</button>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(screen.getByRole('group', { name: 'More header controls' })).toBeInTheDocument()
+  })
+
+  it('a mousedown inside the controls group does not dismiss the menu', () => {
+    render(<HeaderOverflowMenu items={items} hasControls controls={() => <button type="button">moved</button>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    fireEvent.mouseDown(screen.getByText('moved'))
+    expect(screen.getByTestId('header-overflow-menu')).toBeInTheDocument()
+  })
+
+  it('arrow keys still move through the items with a controls group present', () => {
+    render(<HeaderOverflowMenu items={[{ id: 'a', label: 'A', onClick: vi.fn() }, { id: 'b', label: 'B', onClick: vi.fn() }]} hasControls controls={() => <button type="button">moved</button>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    fireEvent.keyDown(screen.getByTestId('header-overflow-item-a'), { key: 'ArrowDown' })
+    expect(document.activeElement).toBe(screen.getByTestId('header-overflow-item-b'))
   })
 
   it('keeps the trigger when every action is gated off but a control moved here', () => {

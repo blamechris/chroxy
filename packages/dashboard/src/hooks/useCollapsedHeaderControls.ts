@@ -36,7 +36,7 @@ export function useCollapsedHeaderControls(centerRef: RefObject<HTMLElement | nu
       const kinds = collapsedHeaderControls(
         kids.map(el => ({ kind: el.dataset.kind as string, width: el.getBoundingClientRect().width })),
         gap,
-        center.clientWidth,
+        center.getBoundingClientRect().width,
       )
       const next = new Set(kinds)
       if (sameKinds(latest.current, next)) return

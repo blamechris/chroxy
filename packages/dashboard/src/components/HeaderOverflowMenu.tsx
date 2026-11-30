@@ -74,7 +74,7 @@ export interface HeaderOverflowMenuProps {
 export function HeaderOverflowMenu({
   items,
   controls,
-  controlsLabel = 'Header controls',
+  controlsLabel = 'More header controls',
   hasControls = false,
   triggerLabel = 'More actions',
 }: HeaderOverflowMenuProps) {
@@ -84,6 +84,9 @@ export function HeaderOverflowMenu({
   const [focusedIndex, setFocusedIndex] = useState(0)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLUListElement>(null)
+  // #8629: the popover holds the menu AND the sibling controls group; "inside"
+  // for dismissal and focus restore means inside the popover, not just the list.
+  const popoverRef = useRef<HTMLDivElement>(null)
   // #4980 — item refs for imperative focus; mirrors SessionContextMenu.
   // Using a ref array instead of querySelector keeps the API independent
   // of the data-testid contract and avoids DOM lookups on every focus shift.
@@ -100,7 +103,7 @@ export function HeaderOverflowMenu({
     // pattern used by SessionContextMenu.
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node
-      if (menuRef.current && menuRef.current.contains(target)) return
+      if (popoverRef.current && popoverRef.current.contains(target)) return
       if (triggerRef.current && triggerRef.current.contains(target)) return
       // #4980 — focus restoration is handled centrally by the cleanup
       // effect below; just flip `open` and let all dismiss paths
@@ -157,7 +160,7 @@ export function HeaderOverflowMenu({
     // interaction, fall back to the trigger — that's the conventional
     // anchor a keyboard user expects to land back on.
     const previouslyFocused =
-      active && active !== document.body && !menuRef.current?.contains(active)
+      active && active !== document.body && !popoverRef.current?.contains(active)
         ? active
         : triggerRef.current
     return () => {
@@ -225,6 +228,7 @@ export function HeaderOverflowMenu({
         &#x22EF;
       </button>
       {open && (
+        <div ref={popoverRef} className="header-overflow-popover" data-testid="header-overflow-popover">
         <ul
           ref={menuRef}
           id={menuId}
@@ -297,17 +301,15 @@ export function HeaderOverflowMenu({
               <span className="header-overflow-menu-label">{item.label}</span>
             </li>
           ))}
-          {hasControls && controls && (
-            // role="none" keeps the list valid; the group is the menu's one
-            // non-item child. Keys pressed inside a control do not reach the
-            // item handlers above (they live on the <li> items, not the <ul>).
-            <li role="none" className="header-overflow-controls">
-              <div role="group" aria-label={controlsLabel}>
-                {controls({ close: () => setOpen(false) })}
-              </div>
-            </li>
-          )}
         </ul>
+        {hasControls && controls && (
+          // A sibling of the menu list, not a child: an ARIA menu holds only
+          // menuitems. Tab reaches these controls; the arrow keys stay on the items.
+          <div role="group" aria-label={controlsLabel} className="header-overflow-controls" data-testid="header-overflow-controls">
+            {controls({ close: () => setOpen(false) })}
+          </div>
+        )}
+        </div>
       )}
     </div>
   )

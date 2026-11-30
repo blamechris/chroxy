@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { DevPreviewRequest } from './DevPreviewRequest'
 import type { DevPreviewRequestState } from '@chroxy/store-core'
 import type { ComponentProps } from 'react'
@@ -159,6 +159,9 @@ export function AppHeader(props: AppHeaderProps) {
   // The model modal is owned by the inline ChatSettingsDropdown; the model
   // button may render in the overflow menu's instance, so the open state lives here.
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
+  // The menu-to-modal hand-off below is deferred one tick; drop it if the header unmounts first.
+  const pickerTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (pickerTimer.current !== null) clearTimeout(pickerTimer.current) }, [])
   // Every prop the two instances share. The inline one measures; the menu one
   // renders only what the inline one hid.
   const settingsProps = {
@@ -413,7 +416,6 @@ export function AppHeader(props: AppHeaderProps) {
             <HeaderOverflowMenu
               items={overflowItems}
               hasControls={collapsedKinds.size > 0}
-              controlsLabel="Header controls that did not fit"
               controls={({ close }) => (
                 <ChatSettingsDropdown
                   {...settingsProps}
@@ -426,7 +428,8 @@ export function AppHeader(props: AppHeaderProps) {
                     // focus-restore on close would otherwise run after the
                     // modal took focus and pull it back to the trigger.
                     close()
-                    setTimeout(() => setModelPickerOpen(true), 0)
+                    if (pickerTimer.current !== null) clearTimeout(pickerTimer.current)
+                    pickerTimer.current = setTimeout(() => { pickerTimer.current = null; setModelPickerOpen(true) }, 0)
                   }}
                 />
               )}
