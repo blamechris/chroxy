@@ -13,4 +13,6 @@
 .continuation-summary { margin-top: 8px; padding: 8px; border: 1px solid var(--border-primary); border-radius: 6px; color: var(--text-secondary); }
 .continuation-summary .continuation-controls { margin-top: 4px; }
 .continuation-unavailable-list { margin-top: 8px; }
-.continuation-controls--sticky { position: sticky; top: 0; z-index: 1; margin-top: 0; padding: 8px 4px; background: var(--bg-secondary); }
+/* top: -8px cancels the section's 8px padding-top so the row pins to its top edge. The row is 60px tall
+   (44px button + 8px padding twice), which is what the section's scroll-padding-top reserves. */
+.continuation-controls--sticky { position: sticky; top: -8px; z-index: 1; margin-top: 0; padding: 8px 4px; background: var(--bg-secondary); }
