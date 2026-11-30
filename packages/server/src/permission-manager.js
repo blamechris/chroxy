@@ -387,7 +387,17 @@ function _collectTargets(toolName, input) {
   if (toolName === 'Glob' || toolName === 'Grep') {
     if (toolName === 'Glob' && _globPatternLeavesRoot(input.pattern)) return null
     const root = effectiveSearchRoot(input)
-    return root === null ? null : [root]
+    if (root === null) return null
+    if (input.changes !== undefined) {
+      // #7320 — multi-location ACP search calls carry every target path in
+      // `input.changes`. Fail closed if `changes` is incomplete, otherwise
+      // inspect the union of `root` and every `changes` target.
+      const { complete, paths } = collectChangeTargets(input.changes)
+      if (!complete) return null
+      if (!paths.includes(root)) paths.push(root)
+      return paths.length > 0 ? paths : null
+    }
+    return [root]
   }
   const field = SCOPED_RULE_PATH_FIELD[toolName]
   if (field === undefined) return null

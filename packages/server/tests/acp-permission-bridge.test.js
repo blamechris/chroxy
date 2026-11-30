@@ -58,11 +58,19 @@ describe('acp-permission-bridge (#7320)', () => {
       assert.equal(edit.toolName, 'Edit')
       assert.equal(edit.input.file_path, 'README.md')
       assert.deepEqual(edit.input.changes, [
-        { path: 'README.md' },
-        { path: '.env' },
-        { path: '.git/hooks/pre-commit' },
+        { path: 'README.md', kind: 'update' },
+        { path: '.env', kind: 'update' },
+        { path: '.git/hooks/pre-commit', kind: 'update' },
       ])
       assert.equal(edit.input.description, 'Update files')
+
+      const del = mapAcpToolCallToPermissionInput({ kind: 'delete', locations: [{ path: 'old.js' }] })
+      assert.deepEqual(del.input.changes, [{ path: 'old.js', kind: 'delete' }])
+
+      const search = mapAcpToolCallToPermissionInput({ kind: 'search', locations: [{ path: 'src/' }] })
+      assert.equal(search.toolName, 'Grep')
+      assert.equal(search.input.path, 'src/')
+      assert.deepEqual(search.input.changes, [{ path: 'src/', kind: 'update' }])
 
       assert.equal(mapAcpToolCallToPermissionInput({ kind: 'read', locations: [{ path: 'a.js' }] }).toolName, 'Read')
       assert.equal(mapAcpToolCallToPermissionInput({ kind: 'execute', rawInput: { command: 'ls' } }).toolName, 'Bash')
@@ -195,11 +203,37 @@ describe('acp-permission-bridge (#7320)', () => {
       assert.deepEqual(await permP, { outcome: { outcome: 'selected', optionId: 'opt-reject-once' } })
     })
 
-    it('blocks path-scoped allow Edit rule when a second ACP location escapes the allowed scope', async () => {
-      pm.setRules([{ tool: 'Edit', decision: 'allow', path: 'src/' }])
+    it('honours path-scoped allow and deny Edit rules accurately across multi-location calls (positive + negative controls)', async () => {
+      pm.setRules([
+        { tool: 'Edit', decision: 'deny', path: 'secrets/' },
+        { tool: 'Edit', decision: 'allow', path: 'src/' },
+      ])
+
+      // Positive control: all locations inside src/ MUST auto-approve (proves complete === true, not a #7273 vacuous pass)
+      // and must NOT be falsely denied by the unrelated `secrets/` deny rule.
+      let promptedInScope = false
+      pm.on('permission_request', () => { promptedInScope = true })
+      const inScope = await bridgeAcpPermissionRequest({
+        params: {
+          toolCall: {
+            toolCallId: 'tc-in-scope',
+            title: 'In-scope multi edit',
+            kind: 'edit',
+            locations: [{ path: 'src/a.js' }, { path: 'src/b.js' }],
+          },
+          options: STD_OPTIONS,
+        },
+        permissionManager: pm,
+        permissionMode: 'approve',
+      })
+      assert.equal(promptedInScope, false, 'all-in-scope multi-location Edit must auto-approve without prompting')
+      assert.deepEqual(inScope, { outcome: { outcome: 'selected', optionId: 'opt-allow-once' } })
+
+      // Negative control 1: second location escaping src/ MUST prompt.
       const requests = []
+      pm.removeAllListeners('permission_request')
       pm.on('permission_request', (r) => requests.push(r))
-      const permP = bridgeAcpPermissionRequest({
+      const escapeP = bridgeAcpPermissionRequest({
         params: {
           toolCall: {
             toolCallId: 'tc-scope-escape',
@@ -215,7 +249,131 @@ describe('acp-permission-bridge (#7320)', () => {
       await new Promise((r) => setImmediate(r))
       assert.equal(requests.length, 1, 'second location outside src/ must prevent scoped allow rule match')
       pm.respondToPermission(requests[0].requestId, 'deny')
-      assert.deepEqual(await permP, { outcome: { outcome: 'selected', optionId: 'opt-reject-once' } })
+      assert.deepEqual(await escapeP, { outcome: { outcome: 'selected', optionId: 'opt-reject-once' } })
+
+      // Negative control 2: rawInput.path escaping src/ alongside an in-scope location MUST prompt.
+      const rawPathP = bridgeAcpPermissionRequest({
+        params: {
+          toolCall: {
+            toolCallId: 'tc-raw-path-escape',
+            title: 'Raw path edit',
+            kind: 'edit',
+            rawInput: { path: 'outside/target.js' },
+            locations: [{ path: 'src/a.js' }],
+          },
+          options: STD_OPTIONS,
+        },
+        permissionManager: pm,
+        permissionMode: 'approve',
+      })
+      await new Promise((r) => setImmediate(r))
+      assert.equal(requests.length, 2, 'rawInput.path outside src/ must prevent scoped allow rule match')
+      pm.respondToPermission(requests[1].requestId, 'deny')
+      assert.deepEqual(await rawPathP, { outcome: { outcome: 'selected', optionId: 'opt-reject-once' } })
+
+      // Negative control 3a: with a scoped deny rule present, non-array rawInput.changes fails closed to deny.
+      const malformedDenied = await bridgeAcpPermissionRequest({
+        params: {
+          toolCall: {
+            toolCallId: 'tc-malformed-changes-deny',
+            title: 'Malformed changes under deny rule',
+            kind: 'edit',
+            rawInput: { changes: 'unparsed-diff-blob' },
+            locations: [{ path: 'src/a.js' }],
+          },
+          options: STD_OPTIONS,
+        },
+        permissionManager: pm,
+        permissionMode: 'approve',
+      })
+      assert.deepEqual(malformedDenied, { outcome: { outcome: 'selected', optionId: 'opt-reject-once' } })
+
+      // Negative control 3b: with only a scoped allow rule, non-array rawInput.changes fails closed (prompts, never auto-approves).
+      pm.setRules([{ tool: 'Edit', decision: 'allow', path: 'src/' }])
+      const malformedP = bridgeAcpPermissionRequest({
+        params: {
+          toolCall: {
+            toolCallId: 'tc-malformed-changes-allow',
+            title: 'Malformed changes under allow rule',
+            kind: 'edit',
+            rawInput: { changes: 'unparsed-diff-blob' },
+            locations: [{ path: 'src/a.js' }],
+          },
+          options: STD_OPTIONS,
+        },
+        permissionManager: pm,
+        permissionMode: 'approve',
+      })
+      await new Promise((r) => setImmediate(r))
+      assert.equal(requests.length, 3, 'non-array rawInput.changes must fail closed for scoped allow rules')
+      pm.respondToPermission(requests[2].requestId, 'deny')
+      assert.deepEqual(await malformedP, { outcome: { outcome: 'selected', optionId: 'opt-reject-once' } })
+    })
+
+    it('honours path-scoped allow Grep rules across multi-location search calls (positive + negative controls)', async () => {
+      pm.setRules([{ tool: 'Grep', decision: 'allow', path: 'src/' }])
+
+      // Positive control: search scoped inside src/ auto-approves.
+      let prompted = false
+      pm.on('permission_request', () => { prompted = true })
+      const okRes = await bridgeAcpPermissionRequest({
+        params: {
+          toolCall: {
+            toolCallId: 'tc-grep-ok',
+            title: 'Search src',
+            kind: 'search',
+            locations: [{ path: 'src/' }],
+          },
+          options: STD_OPTIONS,
+        },
+        permissionManager: pm,
+        permissionMode: 'approve',
+      })
+      assert.equal(prompted, false)
+      assert.deepEqual(okRes, { outcome: { outcome: 'selected', optionId: 'opt-allow-once' } })
+
+      // Negative control 1: second location outside src/ must prompt.
+      const requests = []
+      pm.removeAllListeners('permission_request')
+      pm.on('permission_request', (r) => requests.push(r))
+      const escapeP = bridgeAcpPermissionRequest({
+        params: {
+          toolCall: {
+            toolCallId: 'tc-grep-escape',
+            title: 'Search src and outside',
+            kind: 'search',
+            rawInput: { path: 'src/' },
+            locations: [{ path: 'src/' }, { path: 'outside/' }],
+          },
+          options: STD_OPTIONS,
+        },
+        permissionManager: pm,
+        permissionMode: 'approve',
+      })
+      await new Promise((r) => setImmediate(r))
+      assert.equal(requests.length, 1, 'second Grep location outside src/ must prompt')
+      pm.respondToPermission(requests[0].requestId, 'deny')
+      assert.deepEqual(await escapeP, { outcome: { outcome: 'selected', optionId: 'opt-reject-once' } })
+
+      // Negative control 2: empty rawInput + outside location must set input.path (not default to ".") and prompt.
+      pm.setRules([{ tool: 'Grep', decision: 'allow', path: 'src/' }])
+      const outsideOnlyP = bridgeAcpPermissionRequest({
+        params: {
+          toolCall: {
+            toolCallId: 'tc-grep-outside',
+            title: 'Search outside',
+            kind: 'search',
+            locations: [{ path: 'outside/' }],
+          },
+          options: STD_OPTIONS,
+        },
+        permissionManager: pm,
+        permissionMode: 'approve',
+      })
+      await new Promise((r) => setImmediate(r))
+      assert.equal(requests.length, 2, 'Grep with only outside location must prompt')
+      pm.respondToPermission(requests[1].requestId, 'deny')
+      assert.deepEqual(await outsideOnlyP, { outcome: { outcome: 'selected', optionId: 'opt-reject-once' } })
     })
 
     it('forces a real pending prompt for .env even with a broad allow Edit session rule, and never promotes to allow_always', async () => {

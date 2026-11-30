@@ -90,6 +90,16 @@ export function mapAcpToolCallToPermissionInput(toolCall) {
     : {}
 
   const targetPaths = extractToolCallTargetPaths(tc)
+  const rawPathFields = []
+  for (const key of ['file_path', 'path', 'notebook_path']) {
+    if (typeof rawInput[key] === 'string' && rawInput[key].trim().length > 0) {
+      rawPathFields.push(rawInput[key].trim())
+    }
+  }
+  const allPaths = []
+  for (const p of [...targetPaths, ...rawPathFields]) {
+    if (!allPaths.includes(p)) allPaths.push(p)
+  }
 
   // Own-property lookup against a null-prototype table prevents prototype keys
   // (e.g. `toString`, `constructor`) from matching, and unknown/omitted kinds
@@ -100,14 +110,36 @@ export function mapAcpToolCallToPermissionInput(toolCall) {
     : 'acp_tool'
 
   const input = { ...rawInput }
+  const hasNonEmptyString = (v) => typeof v === 'string' && v.trim().length > 0
   if (targetPaths.length > 0) {
-    if (typeof input.file_path !== 'string' && typeof input.path !== 'string') {
+    if (toolName === 'Grep') {
+      if (!hasNonEmptyString(input.path)) {
+        input.path = targetPaths[0]
+      }
+    } else if (!hasNonEmptyString(input.file_path) && !hasNonEmptyString(input.path)) {
       input.file_path = targetPaths[0]
     }
-    const existingChanges = Array.isArray(input.changes) ? input.changes : []
-    input.changes = [...existingChanges, ...targetPaths.map((p) => ({ path: p }))]
   }
-  if (typeof input.description !== 'string' && typeof tc.title === 'string' && tc.title.trim().length > 0) {
+
+  // Every synthetic change carries a valid PATCH_CHANGE_KINDS `kind` so
+  // `collectChangeTargets()` returns `complete: true` for well-formed ACP
+  // calls (enabling path-scoped rules in PermissionManager without false
+  // denials or false safety guards) while still failing closed if `rawInput.changes`
+  // contained a malformed or non-array value.
+  const changeKind = kind === 'delete' ? 'delete' : 'update'
+  const mappedChanges = allPaths.map((p) => ({ path: p, kind: changeKind }))
+  if (Array.isArray(input.changes)) {
+    input.changes = [...input.changes, ...mappedChanges]
+  } else if (input.changes !== undefined) {
+    // Preserve non-array rawInput.changes as an invalid entry so
+    // `collectChangeTargets()` marks `complete: false` (fail closed for scoped
+    // allow rules) while still inspecting every mapped target path for the floor.
+    input.changes = [input.changes, ...mappedChanges]
+  } else if (mappedChanges.length > 0) {
+    input.changes = mappedChanges
+  }
+
+  if (!hasNonEmptyString(input.description) && hasNonEmptyString(tc.title)) {
     input.description = tc.title.trim()
   }
 

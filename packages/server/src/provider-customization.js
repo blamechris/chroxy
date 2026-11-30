@@ -141,7 +141,7 @@ export const ACP_CUSTOMIZATION = freezeDescriptor({
   ],
   nativeSkills: 'unknown',
   runtimeToggles: false,
-  toolConstraints: 'chroxy-runtime',
+  toolConstraints: 'provider-runtime',
   policyDecisions: true,
   memoryProjection: 'provider-native',
   mcp: { discovery: false, toolCalls: false },
