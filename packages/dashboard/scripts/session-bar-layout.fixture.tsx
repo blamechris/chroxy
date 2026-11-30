@@ -1,0 +1,111 @@
+import { createRoot } from 'react-dom/client'
+import '../src/theme/theme.css'
+import '../src/theme/global.css'
+import '../src/theme/components.css'
+import { Sidebar, type RepoNode } from '../src/components/Sidebar'
+import { SessionBar, type SessionTabData } from '../src/components/SessionBar'
+import { ViewSwitcher } from '../src/components/ViewSwitcher'
+import { FooterBar } from '../src/components/FooterBar'
+
+// #9422: the real shell of the dashboard around the session tab bar, with the
+// production styles: the `#app.with-sidebar` grid, the real Sidebar at the
+// width App.tsx gives it by default (240px), and `.main-wrapper` holding the real
+// SessionBar and ViewSwitcher. session-bar-layout.test.mjs measures whether the
+// PAGE scrolls sideways at a phone width, and what the active tab does with a
+// long name. The `<header>` is a stand-in (header-layout.test.mjs owns the real one).
+//
+// ?name=<text> is the active session's name; ?sessions=2 adds a second session, which
+// is also what makes the bar show a close control (a lone session has none).
+const params = new URLSearchParams(window.location.search)
+const NAME = params.get('name') ?? 'A long session name that cannot fit a phone'
+
+const repos: RepoNode[] = [{
+  path: '/work/api',
+  name: 'api',
+  source: 'auto',
+  exists: true,
+  activeSessions: [{ sessionId: 's1', name: NAME, isBusy: false }],
+  resumableSessions: [],
+}]
+
+const noop = () => {}
+// The tab's close control reports here, so the test can prove a click on it lands.
+const closed: string[] = []
+;(window as unknown as { __closed: string[] }).__closed = closed
+const sessions: SessionTabData[] = [{
+  sessionId: 's1',
+  name: NAME,
+  isBusy: false,
+  isActive: true,
+  cwd: '/work/api-service-with-a-long-name',
+  model: 'claude-sonnet-4-5',
+  provider: 'claude-sdk',
+}]
+// Two sessions when asked: the second is a plain tab beside the active one.
+if (params.get('sessions') === '2') {
+  sessions.push({ sessionId: 's2', name: 'Second', isBusy: false, isActive: false, provider: 'codex' })
+}
+
+function Fixture() {
+  return (
+    <div id="app" className="with-sidebar">
+      <header style={{ height: 56, boxSizing: 'border-box' }} />
+      <Sidebar
+        repos={repos}
+        activeSessionId="s1"
+        isOpen
+        width={240}
+        filter=""
+        serverStatus="connected"
+        tunnelUrl={null}
+        connectedClients={[]}
+        activePrimaryClientId={null}
+        onFilterChange={noop}
+        onSessionClick={noop}
+        onResumeSession={noop}
+        onNewSession={noop}
+        onToggle={noop}
+        onContextMenu={noop}
+      />
+      <div className="main-wrapper">
+        <SessionBar
+          sessions={sessions}
+          onSwitch={noop}
+          onClose={id => { closed.push(id) }}
+          onRename={noop}
+          onNewSession={noop}
+          onReorder={noop}
+        />
+        <ViewSwitcher
+          viewMode="chat"
+          setViewMode={noop}
+          splitMode={null}
+          setSplitMode={noop}
+          persistSplitMode={noop}
+          showChatTab
+          showTerminalTab
+          showConsoleTab
+          unreadSystemCount={0}
+          checkpointsOpen={false}
+          setCheckpointsOpen={noop}
+        />
+        <div style={{ flex: 1 }} />
+      </div>
+      {/* The real footer: a grid item spanning both tracks, with a long cwd, model and cost. */}
+      <FooterBar
+        connectionPhase="connected"
+        serverVersion="0.11.10"
+        cwd="/Users/someone/Projects/a-repository-with-a-very-long-working-directory-name/packages/server"
+        model="claude-sonnet-4-5-20250929"
+        modelLabel="Claude Sonnet 4.5 (1M context)"
+        cost={123.4567}
+        isBusy={false}
+        agentCount={0}
+        onShowQr={noop}
+        onShareSession={noop}
+      />
+    </div>
+  )
+}
+
+createRoot(document.getElementById('root')!).render(<Fixture />)

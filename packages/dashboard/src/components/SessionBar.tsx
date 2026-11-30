@@ -436,7 +436,8 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
             // so the SR announcement matches the implementation. The
             // tooltip stays in lockstep so mouse + SR users see the
             // same ladder.
-            title={reorderDisabled ? undefined : 'Space (or Shift+Space) to reorder (Arrow Left/Right to move, Enter/Escape to commit/cancel)'}
+            // #9422 — the name is also here in full: a narrow strip shortens it with an ellipsis.
+            title={reorderDisabled ? session.name : `${session.name} — Space (or Shift+Space) to reorder (Arrow Left/Right to move, Enter/Escape to commit/cancel)`}
             aria-keyshortcuts={reorderDisabled ? undefined : 'Space Shift+Space ArrowLeft ArrowRight Enter Escape'}
             // #4831 — native HTML5 DnD attributes. `draggable` is only enabled
             // when a reorder callback is wired (so consumers that don't opt

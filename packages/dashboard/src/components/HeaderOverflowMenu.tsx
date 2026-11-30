@@ -97,11 +97,30 @@ export function HeaderOverflowMenu({
       const trigger = triggerRef.current
       if (!trigger) return
       // 6px below the trigger (the popover's `top`) and 8px of air at the bottom edge.
-      setMaxHeight(Math.max(120, Math.floor(window.innerHeight - trigger.getBoundingClientRect().bottom - 6 - 8)))
+      // No floor (#9420): a floor taller than the room put the bottom of the menu
+      // past the window edge, and the menu scrolls inside whatever height it gets.
+      // With the trigger within 14px of the window's bottom this is `max-height: 0`: a menu
+      // with no room at all, and nothing better is possible there.
+      setMaxHeight(Math.max(0, Math.floor(window.innerHeight - trigger.getBoundingClientRect().bottom - 6 - 8)))
     }
     fit()
     window.addEventListener('resize', fit)
-    return () => window.removeEventListener('resize', fit)
+    // #9420: the trigger also moves with no window resize while the menu is open, e.g.
+    // the header's right group wraps when the CI chip's text changes. The header row
+    // changes size when that happens, so observe it. No ResizeObserver (a test DOM, an
+    // old WebView): the window `resize` above is all there is.
+    let rowObserver: ResizeObserver | undefined
+    if (typeof ResizeObserver !== 'undefined') {
+      const row = triggerRef.current?.closest('.header-main, header')
+      if (row) {
+        rowObserver = new ResizeObserver(fit)
+        rowObserver.observe(row)
+      }
+    }
+    return () => {
+      window.removeEventListener('resize', fit)
+      rowObserver?.disconnect()
+    }
   }, [open])
   // #4980 — item refs for imperative focus; mirrors SessionContextMenu.
   // Using a ref array instead of querySelector keeps the API independent
