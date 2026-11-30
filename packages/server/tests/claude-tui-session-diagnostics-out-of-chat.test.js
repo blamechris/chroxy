@@ -89,7 +89,7 @@ describe('claude-tui diagnostics stay out of the chat (#8252)', () => {
       onWrite(session)
       return true
     }
-    session._term = { write: () => {}, kill: () => {}, pid: 4242 }
+    session._term = { write: () => {}, kill: () => {}, pid: undefined }
     return session
   }
 

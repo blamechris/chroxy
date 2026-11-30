@@ -9,6 +9,7 @@ import { ClaudeTuiSession, SINK_BASE_UNTRUSTED_CODE, buildNativeRouteCheckHook, 
 import { AUTH_FAILURE_PATTERNS, AUTH_FAILURE_COMPACT_PATTERNS } from '../src/claude-tui/pty-driver.js'
 import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 import { recordTimerArms, withParentClaudeSessionEnv, assertParentMarkersStripped } from './test-helpers.js'
+import { mockPtyPidBackstop } from './helpers/mock-pty-pid-backstop.js'
 import { pinTmpDaemonBase } from './helpers/pin-tmp-daemon-base.js'
 import { RespawnRateLimiter } from '../src/utils/respawn-rate-limiter.js'
 import { trustReviewed } from './helpers/trust-folder.js'
@@ -130,6 +131,24 @@ after(() => {
   for (const d of projectDirs) rmSync(d, { recursive: true, force: true })
 })
 
+// #9429 — the PTY handle these tests hand to `_ptyModOverride.spawn` has NO pid.
+// destroy() arms a real SIGKILL-escalation timer only for a positive integer pid
+// (`Number.isInteger(pid) && pid > 0`), and that timer probes `process.kill(pid, 0)`
+// and then signals `-pid`. A numeric mock (`pid: 123`) therefore points the timer at
+// whatever live process owns that number on a busy host. An undefined pid arms nothing.
+// Build every mock spawn handle that a test may later destroy through this factory.
+function mockPtyHandle(overrides = {}) {
+  return {
+    pid: undefined,
+    write: () => {},
+    kill: () => {},
+    onData: () => {},
+    onExit: () => {},
+    on: () => {},
+    ...overrides,
+  }
+}
+
 describe('ClaudeTuiSession', () => {
   let emptySkillsDir
   let session
@@ -138,13 +157,15 @@ describe('ClaudeTuiSession', () => {
     emptySkillsDir = mkdtempSync(join(tmpdir(), 'chroxy-tui-skills-'))
   })
 
-  afterEach(async () => {
+  afterEach(async (t) => {
+    const backstop = mockPtyPidBackstop(session, t.name) // #9429
     if (session) {
       try { await session.destroy() } catch { /* ignore */ }
       session = null
     }
     if (emptySkillsDir) rmSync(emptySkillsDir, { recursive: true, force: true })
     emptySkillsDir = null
+    if (backstop) assert.fail(backstop)
   })
 
   describe('static metadata', () => {
@@ -785,14 +806,7 @@ describe('ClaudeTuiSession', () => {
         assert.deepEqual(rawWrites, [])
         return true
       }
-      const term = {
-        pid: 123,
-        write: (data) => rawWrites.push(data),
-        kill: () => {},
-        onData: () => {},
-        onExit: () => {},
-        on: () => {},
-      }
+      const term = mockPtyHandle({ write: (data) => rawWrites.push(data) })
       let spawnedArgs
       candidate._ptyModOverride = {
         spawn: (_binary, args) => {
@@ -861,7 +875,7 @@ describe('ClaudeTuiSession', () => {
           spawn: () => {
             const settings = JSON.parse(readFileSync(candidate._settingsPath, 'utf8'))
             holder.nonce = settings.hooks.SessionStart[0].hooks[0].args[2]
-            return { pid: 123, kill: () => { holder.killed = true }, onData: () => {}, onExit: () => {}, on: () => {} }
+            return mockPtyHandle({ kill: () => { holder.killed = true } })
           },
         }
         return { candidate, holder }
@@ -1182,13 +1196,7 @@ describe('ClaudeTuiSession', () => {
           candidate._nativeRouteVerifiedForSpawn = true
           candidate._waitForPrompt = async () => true
           candidate._ptyModOverride = {
-            spawn: () => ({
-              pid: 123,
-              kill: () => { killed = true },
-              onData: () => {},
-              onExit: () => {},
-              on: () => {},
-            }),
+            spawn: () => mockPtyHandle({ kill: () => { killed = true } }),
           }
           await assert.rejects(
             origSpawnPty.call(candidate, false),
@@ -1261,14 +1269,7 @@ describe('ClaudeTuiSession', () => {
             firstPartyEndpoint: true,
             blockedKeys: [],
           }))
-          return {
-            pid: 123,
-            write: () => {},
-            kill: () => {},
-            onData: () => {},
-            onExit: () => {},
-            on: () => {},
-          }
+          return mockPtyHandle()
         },
       }
 
@@ -3484,9 +3485,11 @@ describe('ClaudeTuiSession', () => {
       origHome = process.env.HOME
       process.env.HOME = fakeHome
       process.env.CHROXY_CONFIG_DIR = join(fakeHome, '.chroxy')
-      // node-pty assigns pids as kernel pids; for tests any positive
-      // integer suffices, the probe only uses it to build the file path.
-      fakePid = 9999
+      // The probe only uses the pid to build the session-file path, but destroy()
+      // arms a REAL kill timer for any positive integer pid (probe, then
+      // process.kill(-pid, 'SIGKILL')). 2 ** 30 exceeds pid_max on macOS (99999)
+      // and Linux (4194304 default), so that probe gets ESRCH and signals nothing (#9429).
+      fakePid = 2 ** 30
     })
 
     afterEach(() => {
@@ -3923,7 +3926,7 @@ describe('ClaudeTuiSession', () => {
       it('names the no-matching-file cause when no session file for this sessionId resolved (#6578)', () => {
         session = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
         session._lastProbeSawStatus = false
-        session._term = { pid: 4242 }
+        session._term = { pid: 2 ** 30 } // #9429: names no process
         session._sessionId = 'uuid-gone'
         ClaudeTuiSession.resolveSessionFile = () => null // nothing resolved
         const suffix = session._degradedProbeSuffix()
@@ -3937,7 +3940,7 @@ describe('ClaudeTuiSession', () => {
         // is NOT degraded — the suffix must be empty, not the wrapper-shim note.
         session = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
         session._lastProbeSawStatus = true // resolved a matching file
-        session._term = { pid: 4242 }
+        session._term = { pid: 2 ** 30 } // #9429: names no process
         session._sessionId = 'uuid-found'
         assert.equal(session._degradedProbeSuffix(), '',
           'a resolved matching file is not a degraded probe')
@@ -4183,7 +4186,7 @@ describe('ClaudeTuiSession', () => {
       origHome = process.env.HOME
       process.env.HOME = fakeHome
       process.env.CHROXY_CONFIG_DIR = join(fakeHome, '.chroxy')
-      fakePid = 8765
+      fakePid = 2 ** 30 // names no process; see the #9429 note on the other fakePid
     })
 
     afterEach(() => {
@@ -5542,6 +5545,42 @@ describe('ClaudeTuiSession', () => {
 
       assert.equal(existsSync(sinkDir), false, 'sink dir removed on destroy')
       assert.equal(session._sinkDir, null, 'reference cleared')
+    })
+
+    // #9429 — a destroyed session whose mock PTY handle comes from mockPtyHandle()
+    // must never reach a process signal, even when every pid reports alive.
+    // process.kill is stubbed (recording only), so nothing real is ever signalled.
+    describe('mock PTY handles never reach the kill timer (#9429)', () => {
+      beforeEach(() => { mock.timers.enable({ apis: ['setTimeout'] }) })
+      afterEach(() => { mock.timers.reset(); mock.restoreAll() })
+
+      it('destroying a session whose PTY handle has no pid arms no kill timer and calls process.kill never, even though the stub reports every pid alive', async () => {
+        const calls = []
+        mock.method(process, 'kill', (pid, sig) => { calls.push([pid, sig]) }) // every pid "alive"; records only
+        const s = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
+        s.on('error', () => {})
+        s._processReady = true
+        s._term = mockPtyHandle()
+        await s.destroy()
+        assert.equal(s._killTimer, null, 'no SIGKILL escalation timer armed for a handle with no pid')
+        mock.timers.tick(ClaudeTuiSession.DESTROY_GRACE_MS * 3)
+        const kills = calls.filter(([pid, sig]) => pid < 0 || sig === 'SIGKILL' || sig === 0)
+        assert.deepEqual(kills, [], 'no negative-pid, SIGKILL or liveness-probe call was made')
+        assert.deepEqual(calls, [], 'process.kill was never called at all')
+      })
+
+      it('the guard is real: a numeric pid on the same handle DOES arm the timer and probe it (the hazard this prevents)', async () => {
+        const calls = []
+        mock.method(process, 'kill', (pid, sig) => { calls.push([pid, sig]) })
+        const s = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
+        s.on('error', () => {})
+        s._processReady = true
+        s._term = mockPtyHandle({ pid: 123 })
+        await s.destroy()
+        mock.timers.tick(ClaudeTuiSession.DESTROY_GRACE_MS)
+        assert.deepEqual(calls[0], [123, 0], 'a numeric mock pid is probed')
+        assert.deepEqual(calls[1], [-123, 'SIGKILL'], 'and its whole process group is signalled (stubbed here)')
+      })
     })
 
     // #5317 (WP-2.3) — SIGTERM alone leaves a hung claude (and its tool

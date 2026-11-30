@@ -5,6 +5,7 @@ import { dirname, join } from 'path'
 import { tmpdir } from 'os'
 import { ClaudeTuiSession } from '../src/claude-tui-session.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
+import { mockPtyPidBackstop } from './helpers/mock-pty-pid-backstop.js'
 import { pinTmpDaemonBase } from './helpers/pin-tmp-daemon-base.js'
 
 /**
@@ -77,7 +78,8 @@ describe('ClaudeTuiSession background-agent tracking (#7396)', () => {
     Object.defineProperty(ClaudeTuiSession, 'AGENT_BLIND_TICKS_MAX', { value: 3, configurable: true })
   })
 
-  afterEach(async () => {
+  afterEach(async (t) => {
+    const backstop = mockPtyPidBackstop(session, t.name) // #9429
     if (session) { try { await session.destroy() } catch { /* ignore */ } }
     session = null
     if (origHome !== undefined) process.env.HOME = origHome
@@ -94,6 +96,7 @@ describe('ClaudeTuiSession background-agent tracking (#7396)', () => {
     }
     if (unpinSinkBase) unpinSinkBase()
     unpinSinkBase = null
+    if (backstop) assert.fail(backstop)
   })
 
   // ---- fixtures ------------------------------------------------------------
