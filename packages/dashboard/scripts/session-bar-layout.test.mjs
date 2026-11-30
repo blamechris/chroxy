@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict'
+import { before, after, describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { createServer } from 'vite'
+import { chromium } from 'playwright'
+
+// #9422: at a 390px window the session tab bar pushed the main column past the
+// screen: the active tab did not shrink, so its name, provider badge and close
+// control ran off the edge, and the sidebar (240px at any viewport) left the
+// whole main column 150px. The real SessionBar and ViewSwitcher, with the real
+// Sidebar in the dashboard's own grid shell and the production stylesheet, are
+// measured here in a real browser: the page must not scroll sideways, the
+// active tab must shorten its name with an ellipsis (the full name stays in its
+// tooltip and in the DOM text, which is its accessible name) and keep a 44px
+// close control that takes a click, and the view tabs must scroll inside their
+// own strip. jsdom lays nothing out, so this cannot live in vitest. Runs in the
+// Dashboard Smoke job beside header-layout.test.mjs.
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+let browser
+let vite
+let url
+
+const LONG_NAME = 'A long session name that cannot fit a phone'
+
+async function openPage(width, query = '', height = 800) {
+  const page = await browser.newPage({ viewport: { width, height } })
+  page.setDefaultTimeout(10000)
+  await page.goto(url + query)
+  await page.locator('.session-tab.active').waitFor({ state: 'attached' })
+  await page.waitForFunction(() => document.fonts.status === 'loaded')
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  return page
+}
+
+describe('session tab bar layout at phone width (#9422)', () => {
+  before(async () => {
+    vite = await createServer({
+      root,
+      base: '/',
+      logLevel: 'error',
+      server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
+      plugins: [{
+        name: 'session-bar-layout-fixture',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (!req.url.startsWith('/__session-bar-layout')) return next()
+            try {
+              const html = await server.transformIndexHtml(req.url, '<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/scripts/session-bar-layout.fixture.tsx"></script></body></html>')
+              res.setHeader('Content-Type', 'text/html')
+              res.end(html)
+            } catch (error) {
+              next(error)
+            }
+          })
+        },
+      }],
+    })
+    await vite.listen()
+    url = `http://127.0.0.1:${vite.httpServer.address().port}/__session-bar-layout`
+    browser = await chromium.launch({ headless: true })
+    const probe = await browser.newPage()
+    try {
+      await probe.goto(url)
+      await probe.locator('.session-tab.active').waitFor({ state: 'attached', timeout: 10000 })
+    } finally {
+      await probe.close()
+    }
+  })
+
+  after(async () => {
+    try { await browser?.close() } finally { await vite?.close() }
+  })
+
+  for (const width of [390, 320]) {
+    test(`${width}px: the page does not scroll sideways, with one session and with two`, async () => {
+      for (const query of ['', '?sessions=2']) {
+        const page = await openPage(width, query)
+        try {
+          const m = await page.evaluate(() => ({ scrollWidth: document.documentElement.scrollWidth, vw: innerWidth, main: document.querySelector('.main-wrapper').getBoundingClientRect().right }))
+          assert.ok(m.scrollWidth <= m.vw, `${query || 'one session'}: the page is ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+          assert.ok(m.main <= m.vw + 0.5, `${query || 'one session'}: the main column ends at ${m.main.toFixed(1)} of ${m.vw}`)
+        } finally {
+          await page.close()
+        }
+      }
+    })
+  }
+
+  test('390px: the active tab stays inside its strip and shortens its name, keeping the whole name', async () => {
+    const page = await openPage(390, '?sessions=2')
+    try {
+      const m = await page.evaluate(() => {
+        const strip = document.querySelector('.session-tabs').getBoundingClientRect()
+        const tab = document.querySelector('.session-tab.active')
+        const t = tab.getBoundingClientRect()
+        const name = tab.querySelector('.tab-name')
+        const cs = getComputedStyle(name)
+        return {
+          strip: { left: strip.left, right: strip.right },
+          tab: { left: t.left, right: t.right },
+          name: { overflow: cs.overflow, textOverflow: cs.textOverflow, scrollWidth: name.scrollWidth, clientWidth: name.clientWidth, text: name.textContent },
+          title: tab.getAttribute('title'),
+          provider: (() => { const r = tab.querySelector('.tab-provider').getBoundingClientRect(); return { left: r.left, right: r.right } })(),
+        }
+      })
+      assert.ok(m.tab.left >= m.strip.left - 0.5 && m.tab.right <= m.strip.right + 0.5, `the tab spans ${m.tab.left.toFixed(1)}..${m.tab.right.toFixed(1)} in a strip of ${m.strip.left.toFixed(1)}..${m.strip.right.toFixed(1)}`)
+      assert.ok(m.provider.right <= m.tab.right + 0.5, 'the provider badge is inside the tab')
+      assert.equal(m.name.overflow, 'hidden')
+      assert.equal(m.name.textOverflow, 'ellipsis')
+      assert.ok(m.name.scrollWidth > m.name.clientWidth, `the name is shortened (${m.name.clientWidth}px of ${m.name.scrollWidth}px)`)
+      assert.equal(m.name.text, LONG_NAME, 'the full name is still the tab\'s text, and so its accessible name')
+      assert.ok(m.title.startsWith(LONG_NAME), `the tooltip carries the full name (${m.title})`)
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('1660px: a name that fits is not shortened (the ellipsis is for a narrow strip only)', async () => {
+    const page = await openPage(1660, '?sessions=2')
+    try {
+      const m = await page.evaluate(() => {
+        const name = document.querySelector('.session-tab.active .tab-name')
+        return { scrollWidth: name.scrollWidth, clientWidth: name.clientWidth, cwd: getComputedStyle(document.querySelector('.session-tab.active .tab-cwd')).display }
+      })
+      assert.ok(m.scrollWidth <= m.clientWidth, `the name is cut at ${m.clientWidth}px of ${m.scrollWidth}px with room to spare`)
+      assert.notEqual(m.cwd, 'none', 'the working-directory chip stays on a wide window')
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('390px: the close control is 44px, inside the screen, on top, and takes a click', async () => {
+    const page = await openPage(390, '?sessions=2')
+    try {
+      const m = await page.evaluate(() => {
+        const close = document.querySelector('.session-tab.active .tab-close')
+        const r = close.getBoundingClientRect()
+        const inset = 2
+        const points = [[r.left + inset, r.top + inset], [r.right - inset, r.top + inset], [r.left + inset, r.bottom - inset], [r.right - inset, r.bottom - inset], [(r.left + r.right) / 2, (r.top + r.bottom) / 2]]
+        return {
+          box: { left: r.left, right: r.right, width: r.width, height: r.height },
+          vw: innerWidth,
+          opacity: getComputedStyle(close).opacity,
+          topmost: points.map(([x, y]) => { const el = document.elementFromPoint(x, y); return el === close || close.contains(el) }),
+        }
+      })
+      assert.ok(m.box.width >= 44 - 0.5 && m.box.height >= 44 - 0.5, `the close control is ${m.box.width.toFixed(1)}x${m.box.height.toFixed(1)}`)
+      assert.ok(m.box.left >= -0.5 && m.box.right <= m.vw + 0.5, `it is on screen (${m.box.left.toFixed(1)}..${m.box.right.toFixed(1)} of ${m.vw})`)
+      assert.equal(m.opacity, '1', 'it is visible without a hover (a touch screen has none)')
+      assert.deepEqual(m.topmost, [true, true, true, true, true], 'every part of the 44px box is the control, not a neighbour or a clip')
+      await page.locator('.session-tab.active .tab-close').click({ timeout: 3000 })
+      assert.deepEqual(await page.evaluate(() => window.__closed), ['s1'], 'a click on it closes the session')
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('390px: the new-session button is 44px and on screen', async () => {
+    const page = await openPage(390)
+    try {
+      const m = await page.evaluate(() => {
+        const r = document.querySelector('[data-testid="new-session-btn"]').getBoundingClientRect()
+        const el = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+        return { left: r.left, right: r.right, width: r.width, height: r.height, vw: innerWidth, topmost: el?.getAttribute('data-testid') }
+      })
+      assert.ok(m.width >= 44 - 0.5 && m.height >= 44 - 0.5, `the button is ${m.width.toFixed(1)}x${m.height.toFixed(1)}`)
+      assert.ok(m.left >= -0.5 && m.right <= m.vw + 0.5, `it is on screen (${m.left.toFixed(1)}..${m.right.toFixed(1)} of ${m.vw})`)
+      assert.equal(m.topmost, 'new-session-btn')
+    } finally {
+      await page.close()
+    }
+  })
+
+  for (const width of [390, 320]) {
+    test(`${width}px: the view tabs scroll inside their own strip, not the page`, async () => {
+      const page = await openPage(width)
+      try {
+        const m = await page.evaluate(() => {
+          const wrapper = document.querySelector('.view-switch-wrapper').getBoundingClientRect()
+          const strip = document.querySelector('.view-switch')
+          const s = strip.getBoundingClientRect()
+          const tabs = [...strip.querySelectorAll('.view-tab')]
+          return {
+            vw: innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            wrapper: { left: wrapper.left, right: wrapper.right },
+            strip: { left: s.left, right: s.right, scrollWidth: strip.scrollWidth, clientWidth: strip.clientWidth, overflowX: getComputedStyle(strip).overflowX },
+            tabs: tabs.length,
+            first: tabs[0].getBoundingClientRect().left,
+          }
+        })
+        assert.ok(m.tabs >= 6, `the strip holds ${m.tabs} view tabs`)
+        assert.ok(m.wrapper.right <= m.vw + 0.5 && m.strip.right <= m.vw + 0.5, `the strip ends at ${m.strip.right.toFixed(1)} of ${m.vw}`)
+        assert.ok(m.strip.scrollWidth > m.strip.clientWidth, `the tabs need ${m.strip.scrollWidth}px in a ${m.strip.clientWidth}px strip (the case is not vacuous)`)
+        assert.equal(m.strip.overflowX, 'auto', 'so the strip scrolls')
+        assert.ok(m.first >= m.strip.left - 0.5, 'and it starts at its first tab')
+        assert.ok(m.scrollWidth <= m.vw, `while the page is ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+      } finally {
+        await page.close()
+      }
+    })
+  }
+})

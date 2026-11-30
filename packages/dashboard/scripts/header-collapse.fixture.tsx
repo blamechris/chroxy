@@ -26,6 +26,10 @@ if (LEVEL_IDS.length === 0 || !LEVEL_IDS.includes(SELECTED_LEVEL)) {
 // ?sandbox=none drops the codex sandbox badge; ?ci=none drops the CI chip.
 const SANDBOX = params.get('sandbox') === 'none' ? null : 'workspace-write' as const
 const WITH_CI = params.get('ci') !== 'none'
+// ?ciReason=<text> renders the CI chip as "CI unavailable" with that reason (no GitHub
+// remote), whatever the provider: header-layout.test.mjs uses a reason with an unbreakable
+// word, whose minimum width is what decides whether the right-hand group must wrap (#9420).
+const CI_REASON = params.get('ciReason')
 // ?variant=acp is a non-Claude provider with no model switch (the smoke-acp stub):
 // the read-only model badge instead of selects, the widest CI chip state ("CI
 // unavailable" with its reason, no GitHub remote), and nothing else in the center.
@@ -48,7 +52,7 @@ const NO_REMOTE_STATUS = {
   pr: null,
   checks: null,
   merge: null,
-  reason: 'no GitHub remote',
+  reason: CI_REASON ?? 'no GitHub remote',
 } as unknown as AppHeaderProps['sessionPrStatus']
 const CI_STATUS = {
   type: 'session_pr_status',
@@ -65,7 +69,7 @@ const CI_STATUS = {
 
 const props = {
   serverVersion: '0.11.10',
-  clientVersion: '0.11.10',
+  clientVersion: params.get('clientVersion') ?? '0.11.10',
   connectionPhase: 'connected',
   serverPhase: null,
   isConnected: true,
@@ -109,7 +113,7 @@ const props = {
   costBadgeMode: 'provider-model',
   devPreviews: [],
   onCloseDevPreview: noop,
-  sessionPrStatus: WITH_CI ? (ACP ? NO_REMOTE_STATUS : CI_STATUS) : null,
+  sessionPrStatus: WITH_CI ? (ACP || CI_REASON !== null ? NO_REMOTE_STATUS : CI_STATUS) : null,
   // The "Preview HTTP service" disclosure the real header carries beside the chips.
   onOpenDevPreview: () => true,
   onRefreshSessionPrStatus: noop,

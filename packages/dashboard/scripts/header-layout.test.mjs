@@ -18,7 +18,13 @@ import { chromium, webkit } from 'playwright'
 const root = fileURLToPath(new URL('../', import.meta.url))
 // HEADER_LAYOUT_ENGINE=webkit runs the same cases in WebKit, the Tauri shell's engine. CI runs
 // Chromium (the default); WebKit is a local check, and the #8618 gate-off cases are known to differ there.
-const engine = process.env.HEADER_LAYOUT_ENGINE === 'webkit' ? webkit : chromium
+// Anything but empty, `chromium` or `webkit` throws (#9420): a typo ran the Chromium suite and said nothing.
+const ENGINES = { '': chromium, chromium, webkit }
+const engineName = process.env.HEADER_LAYOUT_ENGINE ?? ''
+if (!Object.prototype.hasOwnProperty.call(ENGINES, engineName)) {
+  throw new Error(`HEADER_LAYOUT_ENGINE must be empty, "chromium" or "webkit" (got "${engineName}")`)
+}
+const engine = ENGINES[engineName]
 let browser
 let vite
 let url
@@ -390,6 +396,65 @@ async function measureCollapse(page) {
         const pop = await popover.boundingBox()
         assert.ok(box.y >= pop.y - 0.5 && box.y + box.height <= pop.y + pop.height + 0.5, `${kind} is inside the visible part of the menu after scrolling (${box.y.toFixed(1)}..${(box.y + box.height).toFixed(1)} vs ${pop.y.toFixed(1)}..${(pop.y + pop.height).toFixed(1)})`)
       }
+    } finally {
+      await page.close()
+    }
+  })
+
+  // #9420: the menu is bounded by the room under the trigger, measured, with no floor of its own.
+  // 320 is the case the issue names; 280 is short enough that the old 120px floor put the bottom
+  // of the menu past the window edge (315 in a 280px window).
+  for (const height of [320, 280]) {
+    test(`390x${height}: the open menu ends inside the window`, async () => {
+      const page = await openCollapsePage(390, '', height)
+      try {
+        await page.getByTestId('header-overflow-trigger').click()
+        const m = await page.getByTestId('header-overflow-popover').evaluate(el => ({ bottom: el.getBoundingClientRect().bottom, vh: innerHeight, scrolls: el.scrollHeight > el.clientHeight }))
+        assert.ok(m.bottom <= m.vh + 0.5, `the menu ends at ${m.bottom.toFixed(1)} in a ${m.vh}px window`)
+        assert.equal(m.scrolls, true, 'and it scrolls inside that bound (the case is not vacuous)')
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  test('the menu is re-fitted when its trigger moves with no window resize', async () => {
+    const page = await openCollapsePage(640, '', 340)
+    try {
+      await page.getByTestId('header-overflow-trigger').click()
+      const popover = page.getByTestId('header-overflow-popover')
+      const before = await popover.evaluate(el => ({ bottom: el.getBoundingClientRect().bottom, scrolls: el.scrollHeight > el.clientHeight }))
+      assert.equal(before.scrolls, true, 'the menu fills the room it was given (the case is not vacuous)')
+      // Push the trigger down the way a longer CI chip does when the right group takes another row:
+      // the header row grows and the trigger sits lower. The window did not resize.
+      await page.addStyleTag({ content: '.header-right { padding-top: 60px; }' })
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      const after = await popover.evaluate(el => ({ top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom, vh: innerHeight, trigger: document.querySelector('[data-testid="header-overflow-trigger"]').getBoundingClientRect().bottom }))
+      assert.ok(after.trigger > 0 && Math.abs(after.top - (after.trigger + 6)) < 1, `the trigger moved and the menu followed it (trigger bottom ${after.trigger.toFixed(1)}, menu top ${after.top.toFixed(1)})`)
+      assert.ok(after.bottom <= after.vh + 0.5, `the menu ends at ${after.bottom.toFixed(1)} in a ${after.vh}px window after the trigger moved (it ended at ${before.bottom.toFixed(1)} before)`)
+    } finally {
+      await page.close()
+    }
+  })
+
+  // #9420: pinned at 640 as well as 390. The CI chip cannot force the row wider on its own (its reason wraps
+  // anywhere and the chip shrinks by design), so a "CI unavailable" chip with a wordy reason is paired with
+  // the other width the left zone really takes: the "app v0.11.9" badge of a server and a dashboard that
+  // differ (#8268). Without `flex-wrap: wrap` the group stays on one row and crushes the chip.
+  test('640px: a wide CI chip with a version badge: the right-hand group wraps rather than crushing the chip', async () => {
+    const reason = Array.from({ length: 10 }, () => 'word').join('+')
+    const page = await openCollapsePage(640, `&clientVersion=0.11.9&ciReason=${reason}`)
+    try {
+      const m = await page.evaluate(() => {
+        const group = document.querySelector('.header-right')
+        const kids = [...group.children].map(el => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, width: r.width } })
+        const chip = document.querySelector('[data-testid="session-ci-chip"]').getBoundingClientRect()
+        return { vw: innerWidth, scrollWidth: document.documentElement.scrollWidth, rows: new Set(kids.map(k => Math.round(k.top / 4))).size, chipWidth: chip.width, offscreen: kids.filter(k => k.left < -0.5 || k.right > innerWidth + 0.5).length }
+      })
+      assert.ok(m.rows >= 2, `the group is on ${m.rows} row(s) (a state that needs a wrap must wrap)`)
+      assert.ok(m.chipWidth >= 200, `the CI chip is ${m.chipWidth.toFixed(1)}px wide (crushed to share a row)`)
+      assert.equal(m.offscreen, 0, 'every control of the group is on screen')
+      assert.ok(m.scrollWidth <= m.vw, `the page is ${m.scrollWidth}px wide on a ${m.vw}px screen`)
     } finally {
       await page.close()
     }

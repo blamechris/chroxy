@@ -426,3 +426,92 @@ describe('HeaderOverflowMenu controls section (#8629)', () => {
     expect(screen.queryByTestId('header-overflow-menu')).not.toBeInTheDocument()
   })
 })
+
+// #9420: the measured max-height follows the trigger when it moves with no window resize.
+describe('HeaderOverflowMenu popover bound (#9420)', () => {
+  const items = [{ id: 'skills', label: 'Skills', onClick: vi.fn() }]
+  const realObserver = globalThis.ResizeObserver
+  const realHeight = window.innerHeight
+
+  class FakeResizeObserver {
+    static instances: FakeResizeObserver[] = []
+    observed: Element[] = []
+    disconnected = false
+    constructor(public callback: () => void) { FakeResizeObserver.instances.push(this) }
+    observe(el: Element) { this.observed.push(el) }
+    unobserve() {}
+    disconnect() { this.disconnected = true }
+  }
+
+  function installFake() {
+    FakeResizeObserver.instances = []
+    globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver
+  }
+  function setTriggerBottom(bottom: number) {
+    const trigger = screen.getByTestId('header-overflow-trigger')
+    trigger.getBoundingClientRect = () => ({ bottom, top: bottom - 30, left: 0, right: 30, width: 30, height: 30, x: 0, y: bottom - 30, toJSON: () => ({}) })
+  }
+  const inHeader = () => (
+    <header>
+      <div className="header-main"><HeaderOverflowMenu items={items} /></div>
+    </header>
+  )
+
+  afterEach(() => {
+    globalThis.ResizeObserver = realObserver
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: realHeight })
+  })
+
+  it('bounds the menu to the room under the trigger, with no floor taller than that room', () => {
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 300 })
+    render(inHeader())
+    setTriggerBottom(250)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    // 300 - 250 - 6 (gap) - 8 (air) = 36: a floor of 120 would end the menu past the window edge.
+    expect(screen.getByTestId('header-overflow-popover').style.maxHeight).toBe('36px')
+  })
+
+  it('re-measures when the header row changes size, and follows the trigger', () => {
+    installFake()
+    Object.defineProperty(window, 'innerHeight', { configurable: true, value: 800 })
+    render(inHeader())
+    setTriggerBottom(60)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(screen.getByTestId('header-overflow-popover').style.maxHeight).toBe('726px')
+    const observer = FakeResizeObserver.instances[0]!
+    expect(observer.observed).toEqual([document.querySelector('.header-main')])
+    // The right group wraps: the trigger lands lower; the window is still 800px tall.
+    setTriggerBottom(200)
+    act(() => observer.callback())
+    expect(screen.getByTestId('header-overflow-popover').style.maxHeight).toBe('586px')
+  })
+
+  it('stops observing when the menu closes and when it unmounts open', () => {
+    installFake()
+    const { unmount } = render(inHeader())
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    const first = FakeResizeObserver.instances[0]!
+    expect(first.disconnected).toBe(false)
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(first.disconnected).toBe(true)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    const second = FakeResizeObserver.instances[1]!
+    expect(second.disconnected).toBe(false)
+    unmount()
+    expect(second.disconnected).toBe(true)
+  })
+
+  it('observes nothing, and still opens, with no header row around it or no ResizeObserver', () => {
+    installFake()
+    const { unmount } = render(<HeaderOverflowMenu items={items} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(FakeResizeObserver.instances).toHaveLength(0)
+    expect(screen.getByTestId('header-overflow-menu')).toBeInTheDocument()
+    unmount()
+    // @ts-expect-error no layout engine at all
+    delete globalThis.ResizeObserver
+    render(inHeader())
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(screen.getByTestId('header-overflow-menu')).toBeInTheDocument()
+  })
+})

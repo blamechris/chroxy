@@ -2606,6 +2606,13 @@ button.sidebar-token-view-session-row:hover {
   display: flex;
   align-items: center;
   gap: 6px;
+  /* #9422: never wider than the strip it sits in. A tab keeps its width in a strip
+     that scrolls (flex-shrink: 0), up to the strip's own width; past that its name
+     gives way (`.tab-name` below) instead of the tab running off the screen with
+     its provider badge and close control. */
+  flex-shrink: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   padding: 4px 12px;
   border-radius: 6px;
   background: var(--bg-secondary);
@@ -2682,6 +2689,11 @@ button.sidebar-token-view-session-row:hover {
 
 .tab-name {
   pointer-events: none;
+  /* #9422: the name is the part of a tab that can be shortened; the full name is the
+     tab's title and its accessible name (the text is still in the DOM). */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tab-busy-dot,
@@ -2829,6 +2841,7 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .tab-close {
+  flex-shrink: 0;
   background: none;
   border: none;
   color: var(--text-dim);
@@ -8741,6 +8754,23 @@ button.sidebar-token-view-session-row:hover {
   .header-right { gap: 4px; }
   .status-bar { gap: 6px; padding: 4px 6px; }
   .session-bar { padding: 4px 10px; }
+  /* #9422: the session tab strip on a phone. App.tsx gives the sidebar 240px at any
+     viewport, which at 390px leaves the whole main column 150px, a strip of about 80px
+     once the new-session button is out of it: nothing a tab holds fits. The sidebar
+     takes at most 40% of the window here (156px at 390px), and the strip gets the rest. */
+  #app.with-sidebar > .sidebar { max-width: 40vw; }
+  /* Every control in a tab is at least 44px (AGENTS.md tap targets), grown rather than
+     given a hit slop: the strip clips whatever sticks out of it. The cwd and model chips
+     are secondary (their full text stays in the sidebar row and the header); dropping
+     them leaves the name, the provider badge and the close control. */
+  .session-tab,
+  .session-tab:hover,
+  .session-tab:focus-within { min-height: 44px; padding: 0 8px 0 10px; gap: 4px; }
+  .session-tab .tab-cwd,
+  .session-tab .tab-model { display: none; }
+  /* There is no hover on a touch screen to reveal the close control (#5205). */
+  .tab-close { opacity: 1; min-width: 44px; min-height: 44px; margin-right: -8px; }
+  .btn-new-session { width: 44px; height: 44px; }
   .chat-messages { padding: 10px; gap: 8px; }
   .msg, .msg-row, .tool-bubble, .permission-prompt, .question-prompt { max-width: 92%; font-size: var(--text-base); }
   /* The dropped record's own rule (0,2,0) outranks the line above (0,1,0). */
@@ -9417,8 +9447,12 @@ button.sidebar-token-view-session-row:hover {
   min-width: 200px;
   /* #8629: with every center control moved in, the popover is over 400px tall.
      Bound it to the room under the header and scroll inside it, so a short
-     window (or a phone with the keyboard up) can still reach the last control. */
-  max-height: min(70vh, calc(100vh - 140px));
+     window (or a phone with the keyboard up) can still reach the last control.
+     HeaderOverflowMenu measures the real room under its trigger and sets an inline
+     max-height; this is only the bound when nothing could be measured. The reserve
+     is what the header takes when its right group wraps at phone width: the
+     trigger's bottom is then 189px, plus the 6px gap and 8px of air (#9420). */
+  max-height: min(70vh, calc(100vh - 210px));
   overflow-y: auto;
   font-size: var(--text-sm);
   color: var(--text-primary);
@@ -9469,8 +9503,6 @@ button.sidebar-token-view-session-row:hover {
   padding: 8px 12px 8px;
   border-top: 1px solid var(--border-primary);
   cursor: default;
-}
-.header-overflow-controls {
   display: flex;
   flex-direction: column;
   gap: 10px;

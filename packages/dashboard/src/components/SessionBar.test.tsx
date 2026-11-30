@@ -1085,6 +1085,22 @@ describe('SessionBar', () => {
         expect(ks).toMatch(/Escape/)
       })
 
+      // #9422 — a narrow strip shortens a long name with an ellipsis; the tab's tooltip keeps it whole.
+      it('carries the full session name in the tab tooltip, with and without reorder', () => {
+        const long = 'A very long session name that a phone-width strip has to shorten'
+        const sessions: SessionTabData[] = [{ sessionId: 'a', name: long, isBusy: false, isActive: true }]
+        const { rerender } = render(
+          <SessionBar sessions={sessions} onSwitch={vi.fn()} onClose={vi.fn()} onRename={vi.fn()} onNewSession={vi.fn()} />
+        )
+        expect(screen.getByTestId('session-tab-a').getAttribute('title')).toBe(long)
+        rerender(
+          <SessionBar sessions={sessions} onSwitch={vi.fn()} onClose={vi.fn()} onRename={vi.fn()} onNewSession={vi.fn()} onReorder={vi.fn()} />
+        )
+        const title = screen.getByTestId('session-tab-a').getAttribute('title') ?? ''
+        expect(title.startsWith(long)).toBe(true)
+        expect(title).toMatch(/reorder/i)
+      })
+
       it('does NOT advertise a reorder shortcut when onReorder is absent', () => {
         // No onReorder => no reorder capability => no misleading
         // tooltip / aria-keyshortcuts pointing at a no-op shortcut.
