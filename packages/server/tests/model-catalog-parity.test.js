@@ -133,6 +133,7 @@ const {
 } = await import('../src/codex-model-catalog.js')
 const { createAnthropicCompatibleSessionClass } = await import('../src/anthropic-compatible-session.js')
 const { _resetModelDiscoveryStateForTests } = await import('../src/model-discovery.js')
+const { _resetGeminiModelsCacheForTest, GEMINI_REASONING_LEVELS } = await import('../src/gemini-models.js')
 const { createSpy, createMockSession, nsCtx } = await import('./test-helpers.js')
 
 after(() => {
@@ -239,6 +240,27 @@ const COMPAT_PRODUCER_BODY = Object.freeze({
 })
 function compatFetch() {
   return Promise.resolve({ ok: true, status: 200, json: async () => COMPAT_PRODUCER_BODY })
+}
+
+// Stubbed Google Generative Language `/v1beta/models` producer for `gemini-byok`:
+// exercises live discovery, thinking-level propagation (`thinking: true`), and
+// real `inputTokenLimit` context windows for the priced GA models.
+const GEMINI_BYOK_PRODUCER_BODY = Object.freeze({
+  models: [
+    { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', inputTokenLimit: 1_048_576, supportedGenerationMethods: ['generateContent'], thinking: true },
+    { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', inputTokenLimit: 1_048_576, supportedGenerationMethods: ['generateContent'], thinking: true },
+    { name: 'models/gemini-2.0-flash', displayName: 'Gemini 2.0 Flash', inputTokenLimit: 1_048_576, supportedGenerationMethods: ['generateContent'] },
+  ],
+})
+const GEMINI_BYOK_PRODUCER_EFFORTS = Object.freeze(
+  Object.fromEntries(
+    GEMINI_BYOK_PRODUCER_BODY.models
+      .filter((m) => m.thinking === true)
+      .map((m) => [m.name.replace(/^models\//, ''), [...GEMINI_REASONING_LEVELS]]),
+  ),
+)
+function geminiByokFetch() {
+  return Promise.resolve({ ok: true, status: 200, json: async () => GEMINI_BYOK_PRODUCER_BODY })
 }
 
 // --- the derived census ------------------------------------------------------
@@ -499,6 +521,7 @@ function resetCatalogs() {
   PUBLISHED_CATALOGS.clear()
   _resetCodexCatalogForTests()
   _resetModelDiscoveryStateForTests()
+  _resetGeminiModelsCacheForTest()
   _resetProviderRegistryCacheForTests()
 }
 
@@ -508,6 +531,13 @@ async function publishStubbedCatalogs() {
     windows: new Map([['gpt-5.5', 272_000]]),
   })
   PUBLISHED_CATALOGS.set('codex', new Set(CODEX_PRODUCER_MODEL_LIST.data.map((m) => m.model)))
+
+  await getProvider('gemini-byok').refreshModels({
+    apiKey: 'test-gemini-key',
+    fetchFn: geminiByokFetch,
+    force: true,
+  })
+  PUBLISHED_CATALOGS.set('gemini-byok', new Set(GEMINI_BYOK_PRODUCER_BODY.models.map((m) => m.name.replace(/^models\//, ''))))
 
   await CompatSession.refreshModels({ fetchFn: compatFetch, registry: getRegistryForProvider(COMPAT_PROVIDER) })
   PUBLISHED_CATALOGS.set(COMPAT_PROVIDER, new Set(COMPAT_PRODUCER_BODY.data.map((m) => m.id)))
@@ -591,7 +621,7 @@ describe('#7731 the reverse-direction skip list is DERIVED, not written down', (
     // Recorded, not asserted as a permanent truth: codex, and the configured
     // compat endpoint. gemini/deepseek/claude-* declare no `refreshModels`;
     // ollama's seed is declared a recommendation list.
-    assert.deepEqual(eligible, ['codex', COMPAT_PROVIDER].sort(),
+    assert.deepEqual(eligible, ['codex', 'gemini-byok', COMPAT_PROVIDER].sort(),
       'a registry gained or lost a catalog source — add a stubbed producer to PUBLISHED_CATALOGS and a deprecatedSeedModelIds roster to its provider class, or record here why it is exempt')
   })
 
@@ -980,10 +1010,11 @@ describe('#7731 FORWARD: every emitted id resolves to metadata, pricing and a wo
     // advertised efforts and the 31 efforts across them. A catalog that drops a
     // level on its way to the wire goes red HERE rather than quietly narrowing
     // what this loop validates.
-    assert.equal(rowsWithLevels, Object.keys(CODEX_PRODUCER_EFFORTS).length,
-      'the rows carrying reasoningLevels are no longer exactly the stubbed codex producer rows')
-    assert.equal(levelsChecked, Object.values(CODEX_PRODUCER_EFFORTS).reduce((n, l) => n + l.length, 0),
-      'the levels reaching the wire are no longer exactly the efforts the stubbed producer advertised')
+    const expectedEffortsByModel = { ...CODEX_PRODUCER_EFFORTS, ...GEMINI_BYOK_PRODUCER_EFFORTS }
+    assert.equal(rowsWithLevels, Object.keys(expectedEffortsByModel).length,
+      'the rows carrying reasoningLevels are no longer exactly the stubbed codex + gemini-byok producer rows')
+    assert.equal(levelsChecked, Object.values(expectedEffortsByModel).reduce((n, l) => n + l.length, 0),
+      'the levels reaching the wire are no longer exactly the efforts the stubbed producers advertised')
   })
 
   it('a level NO model advertises is still refused (the accept-everything control)', async () => {

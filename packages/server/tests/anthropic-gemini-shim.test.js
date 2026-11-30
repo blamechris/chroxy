@@ -1,0 +1,94 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  buildGeminiStreamUrl,
+  normalizeGeminiModelPathId,
+  createAnthropicGeminiShimClient,
+} from '../src/anthropic-gemini-shim.js'
+
+function sseStreamFromChunks(chunks) {
+  const encoder = new TextEncoder()
+  return {
+    async *[Symbol.asyncIterator]() {
+      for (const c of chunks) {
+        yield encoder.encode(c)
+      }
+    },
+  }
+}
+
+describe('anthropic-gemini-shim', () => {
+  it('normalizes model paths and builds stream URL without leaking api keys in query string', () => {
+    assert.equal(normalizeGeminiModelPathId('models/gemini-4-neon'), 'gemini-4-neon')
+    assert.equal(normalizeGeminiModelPathId('gemini-2.5-pro'), 'gemini-2.5-pro')
+    const url = buildGeminiStreamUrl('https://generativelanguage.googleapis.com/v1beta/', 'models/gemini-4-neon')
+    assert.equal(url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse')
+    assert.throws(() => buildGeminiStreamUrl('https://example.com/v1beta', ''), /non-empty model id/)
+  })
+
+  it('streams SSE chunks into Anthropic SDK events and assembles finalMessage', async () => {
+    let capturedUrl = null
+    let capturedInit = null
+    const fetchFn = async (url, init) => {
+      capturedUrl = url
+      capturedInit = init
+      return {
+        ok: true,
+        status: 200,
+        body: sseStreamFromChunks([
+          'data: {"responseId":"r1","modelVersion":"gemini-4-neon","candidates":[{"content":{"role":"model","parts":[{"text":"Hello "}]}}]}\n\n',
+          'data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Neon!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":5}}\n\n',
+        ]),
+      }
+    }
+
+    const client = createAnthropicGeminiShimClient({
+      apiKey: 'AIza-secret-test-key',
+      fetchFn,
+    })
+
+    const stream = client.messages.stream({
+      model: 'gemini-4-neon',
+      max_tokens: 1024,
+      messages: [{ role: 'user', content: 'Say hi' }],
+    })
+
+    const received = []
+    for await (const ev of stream) {
+      received.push(ev)
+    }
+    const final = await stream.finalMessage()
+
+    assert.equal(capturedUrl, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse')
+    assert.equal(capturedInit.headers['x-goog-api-key'], 'AIza-secret-test-key')
+    assert.equal(capturedUrl.includes('AIza'), false, 'API key must never appear in request URL')
+    assert.ok(received.some((e) => e.type === 'content_block_delta' && e.delta.text === 'Hello '))
+    assert.ok(received.some((e) => e.type === 'content_block_delta' && e.delta.text === 'Neon!'))
+    assert.equal(final.stop_reason, 'end_turn')
+    assert.deepEqual(final.content, [{ type: 'text', text: 'Hello Neon!' }])
+    assert.equal(final.usage.input_tokens, 12)
+    assert.equal(final.usage.output_tokens, 5)
+  })
+
+  it('surfaces Gemini HTTP error detail with status code', async () => {
+    const fetchFn = async () => ({
+      ok: false,
+      status: 401,
+      text: async () => JSON.stringify({ error: { message: 'API key not valid.' } }),
+    })
+
+    const client = createAnthropicGeminiShimClient({ apiKey: 'bad-key', fetchFn })
+    const stream = client.messages.stream({
+      model: 'gemini-2.5-pro',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+
+    await assert.rejects(async () => {
+      for await (const _ev of stream) { /* consume */ }
+    }, (err) => {
+      assert.equal(err.status, 401)
+      assert.ok(err.message.includes('API key not valid.'))
+      return true
+    })
+  })
+})

@@ -619,6 +619,10 @@ export class ClaudeByokSession extends BaseSession {
     return getModelPricing(model)
   }
 
+  _buildStreamParams(params) {
+    return params
+  }
+
   /**
    * #7012: lazily construct + start the MCP fleet from whatever is currently in
    * `_mcpServerConfigs`, exactly once. Extracted out of `start()` (which was the
@@ -1305,7 +1309,7 @@ export class ClaudeByokSession extends BaseSession {
         let stream
         try {
           stream = this._client.messages.stream(
-            {
+            this._buildStreamParams({
               model: this.model || this._defaultModel,
               max_tokens: DEFAULT_MAX_TOKENS,
               ...(systemPrompt ? { system: systemPrompt } : {}),
@@ -1315,7 +1319,7 @@ export class ClaudeByokSession extends BaseSession {
               // turn without anything to invalidate.
               tools: this._buildTools(),
               messages: this._history,
-            },
+            }),
             { signal: this._abortController.signal },
           )
         } catch (err) {
@@ -1654,7 +1658,7 @@ export class ClaudeByokSession extends BaseSession {
           let summaryStream
           try {
             summaryStream = this._client.messages.stream(
-              {
+              this._buildStreamParams({
                 model: this.model || this._defaultModel,
                 max_tokens: DEFAULT_MAX_TOKENS,
                 ...(systemPrompt ? { system: systemPrompt } : {}),
@@ -1662,7 +1666,7 @@ export class ClaudeByokSession extends BaseSession {
                 // tried to tool_use, the API would reject (no tools to
                 // dispatch to). Cleaner to just omit.
                 messages: this._history,
-              },
+              }),
               { signal: this._abortController.signal },
             )
           } catch (err) {
