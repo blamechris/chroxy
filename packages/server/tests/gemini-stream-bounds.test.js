@@ -476,3 +476,47 @@ describe('stall reporting, line endings and idle timing (#9416 review)', () => {
     })
   })
 })
+
+describe('stream pins (#9427)', () => {
+  const callPart = (id, name, args) => ({ functionCall: { id, name, args } })
+  const partsFrame = (parts, extra = {}) => frame({ candidates: [{ content: { role: 'model', parts }, ...extra }] })
+
+  it('releases held tool events in order: per index start, then delta, then stop, indexes matching the final content', async () => {
+    const chunks = [
+      partsFrame([{ text: 'one' }]),
+      partsFrame([callPart('a', 'Read', { p: 'A' })]),
+      partsFrame([{ text: 'two' }]),
+      partsFrame([callPart('b', 'Read', { p: 'B' })], { finishReason: 'STOP' }),
+    ]
+    const { events, final } = await run(clientFor(okResponse(bodyOf(chunks))))
+    assert.equal(final.stop_reason, 'tool_use')
+    const kinds = (index) => events.filter((e) => e.index === index).map((e) => e.type)
+    const toolIdx = final.content.flatMap((b, i) => (b.type === 'tool_use' ? [i] : []))
+    assert.equal(toolIdx.length, 2)
+    for (const i of toolIdx) {
+      assert.deepEqual(kinds(i), ['content_block_start', 'content_block_delta', 'content_block_stop'], `block ${i}`)
+      const start = events.find((e) => e.index === i && e.type === 'content_block_start')
+      assert.equal(start.content_block.id, final.content[i].id)
+      const delta = events.find((e) => e.index === i && e.type === 'content_block_delta')
+      assert.deepEqual(JSON.parse(delta.delta.partial_json), final.content[i].input)
+    }
+    // the two calls are released one after the other, in the order they were made
+    const pos = (i) => events.findIndex((e) => e.index === i && e.type === 'content_block_start')
+    assert.ok(pos(toolIdx[0]) < pos(toolIdx[1]))
+    assert.deepEqual(final.content.map((b) => b.type), ['text', 'tool_use', 'text', 'tool_use'])
+  })
+
+  it('a final data line with no newline is read without its trailing CR, at the event-size limit', async () => {
+    const json = JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'x' }] }, finishReason: 'STOP' }] })
+    // dataChars counts the value plus one; the CR would be one more and cross the limit.
+    const { final } = await run(clientFor(okResponse(bodyOf([`data: ${json}\r`])), { streamLimits: { maxEventChars: json.length + 1 } }))
+    assert.equal(final.content[0].text, 'x')
+  })
+
+  it('a MAX_TOKENS turn with an empty (signature-only) text part and a call gets the token-limit notice', async () => {
+    const chunks = [partsFrame([{ text: '', thoughtSignature: 'sig' }, callPart('c1', 'Read', {})], { finishReason: 'MAX_TOKENS' })]
+    const { final } = await run(clientFor(okResponse(bodyOf(chunks))))
+    assert.equal(final.stop_reason, 'max_tokens')
+    assert.ok(final.content.some((b) => b.type === 'text' && b.text.includes('Response cut off at the token limit.')), JSON.stringify(final.content))
+  })
+})
