@@ -7,24 +7,24 @@
  * ONE RULE MATTERS MOST:
  *   Never implement a second permission floor here. Protected-path / secret-read
  *   classification belongs solely to `permission-floor.js` (reached through
- *   `PermissionManager.handlePermission` and consulted directly via
- *   `isFlooredTarget` only to prevent promoting an `allowAlways` decision onto
- *   an ACP `allow_always` option for a floored target).
+ *   `PermissionManager.handlePermission`).
  *
  * Option-selection safety:
  *   ACP permissions are option-based — the agent proposes the option list.
- *   - One-shot `allow` NEVER selects `allow_always`. If the agent offered no
- *     `allow_once` option, we fail closed (`{ outcome: { outcome: 'cancelled' } }`)
- *     rather than silently widening a single approval into a standing grant.
- *   - `allowAlways` selects `allow_always` ONLY when the tool is eligible for
- *     durable rules (`isPersistableTool`) AND the target is NOT floored
- *     (`!isFlooredTarget`); otherwise it narrows to `allow_once`.
+ *   - We NEVER send `allow_always` to the external ACP agent. Even when the
+ *     user chooses `allowAlways` in Chroxy, `PermissionManager` +
+ *     `PermissionRuleStore` own the standing grant and silently auto-approve
+ *     subsequent benign calls with `allow_once`. Granting `allow_always` on the
+ *     ACP wire would make the external agent stop sending
+ *     `session/request_permission` for future calls — bypassing Chroxy's
+ *     protected-path floor (`.env`, `.git/hooks/*`, `.claude/settings.json`),
+ *     path-scoped rule boundaries, and live rule revocation.
+ *   - If the agent offers no `allow_once` option, we fail closed
+ *     (`{ outcome: { outcome: 'cancelled' } }`) rather than silently widening a
+ *     single approval into an agent-side standing grant.
  */
 
-import { isFlooredTarget } from './permission-floor.js'
-import { isPersistableTool } from './permission-rule-store.js'
-
-const ACP_KIND_TO_CHROXY_TOOL = Object.freeze({
+const ACP_KIND_TO_CHROXY_TOOL = Object.freeze(Object.assign(Object.create(null), {
   read: 'Read',
   edit: 'Edit',
   delete: 'Edit',
@@ -32,20 +32,29 @@ const ACP_KIND_TO_CHROXY_TOOL = Object.freeze({
   search: 'Grep',
   execute: 'Bash',
   fetch: 'WebFetch',
-})
+}))
 
 /**
- * Extract normalized target paths from ACP `toolCall.locations`.
+ * Extract normalized target paths from ACP `toolCall.locations` and
+ * `toolCall.content` diff entries (`{ type: 'diff', path }`).
  *
- * @param {Array<{ path?: string }>|null|undefined} locations
+ * @param {object} tc
  * @returns {string[]}
  */
-function extractLocationPaths(locations) {
-  if (!Array.isArray(locations)) return []
+function extractToolCallTargetPaths(tc) {
   const paths = []
-  for (const loc of locations) {
-    if (loc && typeof loc === 'object' && typeof loc.path === 'string' && loc.path.trim().length > 0) {
-      paths.push(loc.path.trim())
+  if (Array.isArray(tc.locations)) {
+    for (const loc of tc.locations) {
+      if (loc && typeof loc === 'object' && typeof loc.path === 'string' && loc.path.trim().length > 0) {
+        paths.push(loc.path.trim())
+      }
+    }
+  }
+  if (Array.isArray(tc.content)) {
+    for (const item of tc.content) {
+      if (item && typeof item === 'object' && item.type === 'diff' && typeof item.path === 'string' && item.path.trim().length > 0) {
+        paths.push(item.path.trim())
+      }
     }
   }
   return paths
@@ -56,10 +65,15 @@ function extractLocationPaths(locations) {
  * pair that `PermissionManager.handlePermission` and `permission-floor.js`
  * expect.
  *
- * Every path in `toolCall.locations` is forwarded into `input.changes` (and the
- * first into `input.file_path` when no path field was already supplied on
- * `rawInput`), so `isFlooredTarget` inspects ALL target paths — never just the
- * first location.
+ * Every path in `toolCall.locations` and `toolCall.content` diff blocks is
+ * merged into `input.changes` (even if `rawInput.changes` is already an array)
+ * and the first is populated onto `input.file_path` when no path field was
+ * supplied on `rawInput`, so both `isFlooredTarget` and path-scoped rules
+ * (`#6803`) inspect ALL target paths — never just the first location.
+ *
+ * Unknown or missing ACP kinds always map to `'acp_tool'` (fail closed:
+ * ineligible for `acceptEdits` / durable auto-allow rules, while still subject
+ * to the full protected-path write floor when any path is attached).
  *
  * @param {object|null|undefined} toolCall
  * @returns {{ toolName: string, input: object, toolCallId: string|undefined, kind: string|null }}
@@ -75,26 +89,23 @@ export function mapAcpToolCallToPermissionInput(toolCall) {
     ? { ...tc.rawInput }
     : {}
 
-  const locationPaths = extractLocationPaths(tc.locations)
-  const hasAnyPath = locationPaths.length > 0
-    || typeof rawInput.file_path === 'string'
-    || typeof rawInput.path === 'string'
-    || typeof rawInput.notebook_path === 'string'
+  const targetPaths = extractToolCallTargetPaths(tc)
 
-  // Unknown kinds carrying a path fail closed to 'Edit' (full write floor);
-  // unknown pathless kinds map to 'acp_tool' (also non-read, so full floor if
-  // any path is later present, and NOT in ELIGIBLE_TOOLS/ACCEPT_EDITS_TOOLS).
-  const toolName = (kind && ACP_KIND_TO_CHROXY_TOOL[kind])
-    || (hasAnyPath ? 'Edit' : 'acp_tool')
+  // Own-property lookup against a null-prototype table prevents prototype keys
+  // (e.g. `toString`, `constructor`) from matching, and unknown/omitted kinds
+  // always fail closed to `'acp_tool'` (never `'Edit'`, which is in
+  // ACCEPT_EDITS_TOOLS and ELIGIBLE_TOOLS).
+  const toolName = (kind && Object.hasOwn(ACP_KIND_TO_CHROXY_TOOL, kind))
+    ? ACP_KIND_TO_CHROXY_TOOL[kind]
+    : 'acp_tool'
 
   const input = { ...rawInput }
-  if (locationPaths.length > 0) {
+  if (targetPaths.length > 0) {
     if (typeof input.file_path !== 'string' && typeof input.path !== 'string') {
-      input.file_path = locationPaths[0]
+      input.file_path = targetPaths[0]
     }
-    if (!Array.isArray(input.changes)) {
-      input.changes = locationPaths.map((p) => ({ path: p }))
-    }
+    const existingChanges = Array.isArray(input.changes) ? input.changes : []
+    input.changes = [...existingChanges, ...targetPaths.map((p) => ({ path: p }))]
   }
   if (typeof input.description !== 'string' && typeof tc.title === 'string' && tc.title.trim().length > 0) {
     input.description = tc.title.trim()
@@ -107,21 +118,17 @@ export function mapAcpToolCallToPermissionInput(toolCall) {
  * Select the ACP `RequestPermissionOutcome` for a resolved `PermissionManager`
  * result.
  *
+ * Always selects `allow_once` on allow (never `allow_always`) so Chroxy's
+ * `PermissionManager` + `permission-floor.js` remain in the loop for every
+ * future tool call and respect live rule revocations.
+ *
  * @param {object} opts
  * @param {'allow'|'deny'|string} opts.behavior
- * @param {boolean} opts.allowAlways
- * @param {string} opts.toolName
- * @param {object} opts.input
- * @param {string|null|undefined} opts.cwd
  * @param {Array<{ optionId?: string, kind?: string }>} opts.options
  * @returns {{ outcome: { outcome: 'selected', optionId: string } | { outcome: 'cancelled' } }}
  */
 export function selectAcpPermissionOption({
   behavior,
-  allowAlways = false,
-  toolName,
-  input,
-  cwd,
   options,
 }) {
   const list = Array.isArray(options)
@@ -129,20 +136,10 @@ export function selectAcpPermissionOption({
     : []
 
   if (behavior === 'allow') {
-    const canGrantStanding = allowAlways === true
-      && isPersistableTool(toolName)
-      && !isFlooredTarget(toolName, input, cwd)
-
-    if (canGrantStanding) {
-      const alwaysOpt = list.find((o) => o.kind === 'allow_always')
-      if (alwaysOpt) return { outcome: { outcome: 'selected', optionId: alwaysOpt.optionId } }
-    }
-
     const onceOpt = list.find((o) => o.kind === 'allow_once')
     if (onceOpt) return { outcome: { outcome: 'selected', optionId: onceOpt.optionId } }
 
-    // Never silently promote a one-shot allow (or ineligible/floored grant)
-    // onto `allow_always`. Fail closed with `cancelled`.
+    // Never widen an approval onto agent-side `allow_always`. Fail closed.
     return { outcome: { outcome: 'cancelled' } }
   }
 
@@ -166,7 +163,6 @@ export function selectAcpPermissionOption({
  * @param {import('./permission-manager.js').PermissionManager} opts.permissionManager
  * @param {string} [opts.permissionMode='approve']
  * @param {AbortSignal|null} [opts.signal=null]
- * @param {string|null} [opts.cwd] - Defaults to `permissionManager._cwd`
  * @returns {Promise<{ outcome: { outcome: 'selected', optionId: string } | { outcome: 'cancelled' } }>}
  */
 export async function bridgeAcpPermissionRequest({
@@ -174,21 +170,19 @@ export async function bridgeAcpPermissionRequest({
   permissionManager,
   permissionMode = 'approve',
   signal = null,
-  cwd,
 }) {
+  if (signal?.aborted) {
+    return { outcome: { outcome: 'cancelled' } }
+  }
+
   if (!permissionManager || typeof permissionManager.handlePermission !== 'function') {
     return selectAcpPermissionOption({
       behavior: 'deny',
-      allowAlways: false,
-      toolName: 'acp_tool',
-      input: {},
-      cwd: null,
       options: params?.options,
     })
   }
 
   const { toolName, input, toolCallId, kind } = mapAcpToolCallToPermissionInput(params?.toolCall)
-  const effectiveCwd = cwd !== undefined ? cwd : permissionManager._cwd
 
   // Sentinel suggestion so `PermissionManager.respondToPermission(..., 'allowAlways')`
   // attaches `updatedPermissions` on the resolved decision. Never persisted as an
@@ -213,13 +207,8 @@ export async function bridgeAcpPermissionRequest({
     return { outcome: { outcome: 'cancelled' } }
   }
 
-  const allowAlways = result?.behavior === 'allow' && Array.isArray(result.updatedPermissions) && result.updatedPermissions.length > 0
   return selectAcpPermissionOption({
     behavior: result?.behavior,
-    allowAlways,
-    toolName,
-    input,
-    cwd: effectiveCwd,
     options: params?.options,
   })
 }

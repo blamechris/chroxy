@@ -1049,7 +1049,7 @@ chroxy start --provider lm-studio-oai
 
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP) is Zed's open protocol for driving a coding agent as a subprocess over stdio JSON-RPC — one client implementation talks to any conformant agent instead of a bespoke integration per agent. Declare one under `providers.acp` in `~/.chroxy/config.json` and it registers as a first-class provider at startup: `AcpSession` spawns the configured `command` **once** and holds the connection open for the session's lifetime (`initialize` + `session/new` happen once; every `sendMessage` is a `session/prompt` on the same persistent connection — not a new process per turn).
 
-**Permissions are denied by default (#7319).** Every `session/request_permission` the agent sends is answered with a rejection — there is no config knob to change that yet, and no in-process permission bridge (`capabilities.permissions` / `inProcessPermissions` are both `false`). An agent that needs to run a command or edit a file will have that request declined. The real permission bridge lands in #7320.
+**Permissions route through Chroxy's in-process `PermissionManager` (#7320).** Every `session/request_permission` the agent sends is translated through `acp-permission-bridge.js` into Chroxy's permission prompts, session/persistent rules, and shared protected-path floor (`permission-floor.js`). Approvals always answer `allow_once` on the ACP wire so Chroxy stays in the loop for future floor hits and rule revocations. Because external ACP agents only route tools for which they emit `session/request_permission`, `capabilities.permissionFloor` stays `false` (`enforcement: 'unknown'`, matching Codex app-server) while `capabilities.autoPermissionMode` is `true`.
 
 ### Entry shape
 
@@ -1090,7 +1090,7 @@ chroxy start --provider my-agent
 - **No conversation continuity signal beyond the persistent connection itself** — Chroxy has no visibility into the agent's own context management.
 - **No model switching** — the agent picks its own model; `modelSwitch` is `false`.
 - **No plan mode, no resume, no thinking-level control, no `fs/*` / `terminal/*` bridging yet** (#7306 follow-up).
-- **Permissions denied by default** (see above) — every tool call the agent wants to make is declined until #7320 lands.
+- **Permissions bridged via `PermissionManager` (#7320)** — `session/request_permission` requests respect Chroxy's permission modes, session/persistent rules, and protected-path floor; tools the external agent executes without emitting `session/request_permission` remain outside Chroxy's visibility (`permissionFloor: false`, `autoPermissionMode: true`).
 - Translation onto Chroxy's outbound events covers `agent_message_chunk`, `agent_thought_chunk`, `tool_call` / `tool_call_update`, and `StopReason`. `plan`, `available_commands_update`, and `current_mode_update` are **not** translated (no matching existing wire event) and are silently dropped.
 
 ## Serving a new model without a release (`providers.allowAnyModel`)
@@ -1299,7 +1299,7 @@ Legacy `codex exec` driver only (`CHROXY_CODEX_APPSERVER=0`):
 
 ### *(config-driven)* ACP agents
 
-- **Permissions are denied by default** (#7319) — no in-process bridge yet (#7320). Every tool call the agent requests is declined.
+- **Permissions route through `PermissionManager` (#7320)** — `session/request_permission` requests honor Chroxy's permission modes, rules, and protected-path floor, answering `allow_once` on the wire so Chroxy retains enforcement across calls. `permissionFloor` stays `false` because external agents only emit RPCs for tools they choose to gate.
 - **No model switching, no plan mode, no resume, no thinking-level control.**
 - **No `fs/*` / `terminal/*` bridging yet** — an agent that needs filesystem or terminal access via those ACP methods will not get it (#7306 follow-up).
 - **No attachments, no agent tracking, no cost reporting.**

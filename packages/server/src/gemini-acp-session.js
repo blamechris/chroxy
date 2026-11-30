@@ -109,7 +109,7 @@ export class GeminiAcpSession extends BaseGeminiAcpSession {
    * (`#7342` argv safety).
    */
   _getSpawnConfig() {
-    const command = this._binaryOverride || this._verifiedBinary || GeminiSession.resolvedBinary
+    const command = this._binaryOverride || this._gatedSpawnBinary('gemini')
     if (this._argsOverride) {
       return { command, args: this._argsOverride }
     }

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url'
 
 import { GeminiSession } from '../src/gemini-session.js'
 import { GeminiAcpSession } from '../src/gemini-acp-session.js'
+import { RESOLVED_BY } from '../src/permission-resolved-by.js'
 import { getProvider, resolveProviderLabel, listProviders } from '../src/providers.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -36,20 +37,79 @@ describe('GeminiAcpSession and CHROXY_GEMINI_ACP opt-in', () => {
       const listed = listProviders().find((p) => p.name === 'gemini')
       assert.equal(listed.capabilities.permissions, true)
       assert.equal(listed.capabilities.inProcessPermissions, true)
-      assert.equal(listed.capabilities.permissionFloor, true)
+      assert.equal(listed.capabilities.permissionFloor, false)
+      assert.equal(listed.capabilities.autoPermissionMode, true)
+      assert.equal(listed.capabilities.denyReason, false)
     }
   })
 
-  it('builds =-joined --model args and delegates auth/dataDir to GeminiSession', () => {
+  it('enforces _spawnPreflight binary provenance gate (#8035), builds =-joined --model args, and delegates auth/dataDir to GeminiSession', () => {
     const sk = mkdtempSync(join(tmpdir(), 'chroxy-gemini-acp-'))
+    let preflightCalls = 0
     try {
-      const session = new GeminiAcpSession({ cwd: tmpdir(), model: 'gemini-4-neon', skillsDir: sk, repoSkillsDir: null })
+      const session = new GeminiAcpSession({
+        cwd: tmpdir(),
+        model: 'gemini-4-neon',
+        skillsDir: sk,
+        repoSkillsDir: null,
+        spawnPreflight: () => {
+          preflightCalls += 1
+          return '/opt/verified/bin/gemini'
+        },
+      })
       const cfg = session._getSpawnConfig()
+      assert.equal(preflightCalls, 1, '_getSpawnConfig must enforce _spawnPreflight via _gatedSpawnBinary')
+      assert.equal(cfg.command, '/opt/verified/bin/gemini')
       assert.deepEqual(cfg.args, ['--acp', '--model=gemini-4-neon'])
       assert.equal(GeminiAcpSession.dataDir, GeminiSession.dataDir)
       assert.equal(GeminiAcpSession.apiKeyEnv, GeminiSession.apiKeyEnv)
+
+      // Exposes persistent permission rule accessors (#6829 parity) and rejects stray between-turn permission RPCs
+      assert.deepEqual(session.getPersistentPermissionRules(), [])
+      session.setPersistentPermissionRules([{ tool: 'Edit', decision: 'allow' }])
+      assert.equal(session.getPersistentPermissionRules().length, 1)
+
       session.destroy()
     } finally {
+      rmSync(sk, { recursive: true, force: true })
+    }
+  })
+
+  it('fails closed on stray between-turn permission RPCs and forwards resolvedBy through respondToPermission', async () => {
+    const sk = mkdtempSync(join(tmpdir(), 'chroxy-gemini-acp-perm-'))
+    const session = new GeminiAcpSession({
+      cwd: tmpdir(),
+      skillsDir: sk,
+      repoSkillsDir: null,
+      resultTimeoutMs: 5000,
+      permissionMode: 'approve',
+      _binaryPath: process.execPath,
+      _acpArgs: [FIXTURE],
+    })
+    try {
+      // Between turns (!this._activeTurn), stray RPCs fail closed immediately.
+      const stray = await session._handlePermissionRequest({
+        params: {
+          toolCall: { toolCallId: 'stray-1', kind: 'edit', locations: [{ path: 'README.md' }] },
+          options: [{ optionId: 'allow-once', kind: 'allow_once' }],
+        },
+      })
+      assert.deepEqual(stray, { outcome: { outcome: 'cancelled' } })
+
+      await session.start()
+      const resolvedEvents = []
+      session.on('permission_resolved', (ev) => resolvedEvents.push(ev))
+      session.on('permission_request', (req) => {
+        session.respondToPermission(req.requestId, 'allow', undefined, undefined, 'session', RESOLVED_BY.user)
+      })
+      const done = new Promise((resolve) => session.once('result', resolve))
+      await session.sendMessage('WITH_PERMISSION', [])
+      await done
+
+      assert.equal(resolvedEvents.length, 1)
+      assert.deepEqual(resolvedEvents[0].resolvedBy, RESOLVED_BY.user)
+    } finally {
+      await session.destroy()
       rmSync(sk, { recursive: true, force: true })
     }
   })

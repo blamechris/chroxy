@@ -482,6 +482,10 @@ export class JsonlSubprocessSession extends BaseSession {
       // Mirrors CliSession._handleChildClose (#4602).
       const wasIntentionalStop = this._consumeIntentionalStop()
       if (this._destroying) return
+      if (ctx.thinkingMessageId) {
+        this.emit('stream_end', { messageId: ctx.thinkingMessageId, thinking: true })
+        ctx.thinkingMessageId = null
+      }
       if (ctx.didStreamStart) {
         this.emit('stream_end', { messageId: ctx.messageId })
         ctx.didStreamStart = false

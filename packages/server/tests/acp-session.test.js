@@ -147,7 +147,9 @@ describe('registerAcpProviders', () => {
     assert.ok(listed, 'registered id should appear in listProviders()')
     assert.equal(listed.capabilities.inProcessPermissions, true)
     assert.equal(listed.capabilities.permissions, true)
-    assert.equal(listed.capabilities.permissionFloor, true)
+    assert.equal(listed.capabilities.permissionFloor, false)
+    assert.equal(listed.capabilities.autoPermissionMode, true)
+    assert.equal(listed.capabilities.denyReason, false)
     assert.equal(listed.capabilities.permissionModeSwitch, true)
 
     const ProviderClass = getProvider(id)

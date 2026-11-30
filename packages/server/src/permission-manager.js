@@ -392,6 +392,18 @@ function _collectTargets(toolName, input) {
   const field = SCOPED_RULE_PATH_FIELD[toolName]
   if (field === undefined) return null
   const value = input[field]
+  if (input.changes !== undefined) {
+    // #7320 — multi-location ACP calls carry every target path in `input.changes`
+    // alongside `input.file_path`. Collect ALL of them (failing closed if
+    // `changes` is incomplete) so a path-scoped allow rule cannot match when a
+    // second location escapes the scope.
+    const { complete, paths } = collectChangeTargets(input.changes)
+    if (!complete) return null
+    if (typeof value === 'string' && value.length > 0 && !paths.includes(value)) {
+      paths.push(value)
+    }
+    return paths.length > 0 ? paths : null
+  }
   return typeof value === 'string' && value.length > 0 ? [value] : null
 }
 

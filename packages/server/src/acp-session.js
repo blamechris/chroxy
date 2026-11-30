@@ -14,12 +14,14 @@
  * `codex-app-server-client.js` there is no need for a hand-rolled transport
  * layer here — this file IS the driving layer.
  *
- * Permissions ship HARDWIRED TO DENY ALL: `capabilities.inProcessPermissions`
- * is false (so `validateProviderClass` does not require
- * `respondToPermission`/`respondToQuestion` — see providers.js), and every
- * `session/request_permission` the agent sends is answered with a rejection
- * option by `_denyAllPermission`. That is a legal, safe, fully-testable
- * intermediate state; #7320 wires the real permission bridge.
+ * Permissions (#7320) route through Chroxy's shared in-process
+ * `PermissionManager` (`acp-permission-bridge.js`) and `permission-floor.js`
+ * (`capabilities.permissions: true`, `capabilities.inProcessPermissions: true`,
+ * `capabilities.autoPermissionMode: true`, `capabilities.permissionFloor: false`
+ * because external ACP agents only route tools for which they emit
+ * `session/request_permission`). Every approved call answers `allow_once` on
+ * the ACP wire so Chroxy retains enforcement of the protected-path floor and
+ * live rule revocation on subsequent tool calls.
  *
  * Translation onto Chroxy's EXISTING outbound session events only (no new
  * `@chroxy/protocol` wire types in this PR — see docs on `_onSessionUpdate`):
@@ -222,9 +224,15 @@ export function createAcpSessionClass(rawEntry) {
       return {
         // #7320 — ACP `session/request_permission` routes through Chroxy's
         // in-process PermissionManager and shared permission-floor.js.
+        // Like CodexAppServerSession (#7825/#8619), ACP only surfaces tools
+        // for which the external agent chooses to emit `session/request_permission`,
+        // so `permissionFloor` stays false (enforcement `unknown`, never `chroxy`)
+        // while `autoPermissionMode: true` advertises Auto mode support.
         permissions: true,
         inProcessPermissions: true,
-        permissionFloor: true,
+        permissionFloor: false,
+        autoPermissionMode: true,
+        denyReason: false,
         // The spawned agent picks its own model; Chroxy has no visibility or
         // control over it in this PR.
         modelSwitch: false,
@@ -312,8 +320,9 @@ export function createAcpSessionClass(rawEntry) {
       })
       wirePermissionManager(this, this._permissions, {
         onRequest: () => this._clearResultTimeout(),
-        onResolved: () => { if (this._activeTurn) this._resetResultTimeout() },
+        onResolved: () => { if (this._activeTurn && !this._permissions.hasPendingPrompt()) this._resetResultTimeout() },
       })
+      this._spawnEntry = null
     }
 
     _getSpawnConfig() {
@@ -330,6 +339,7 @@ export function createAcpSessionClass(rawEntry) {
       const entryRef = this._acpEntry
       const spawnCfg = this._getSpawnConfig()
       const effectiveEntry = { ...entryRef, command: spawnCfg.command, args: spawnCfg.args }
+      this._spawnEntry = effectiveEntry
       let child
       try {
         const spawnSpec = prepareSpawn(spawnCfg.command, spawnCfg.args)
@@ -689,7 +699,11 @@ export function createAcpSessionClass(rawEntry) {
       this._clearResultTimeout()
       this._closeOpenStreams(t)
       this._activeTurn = null
-      this._turnAbort = null
+      if (this._turnAbort) {
+        this._turnAbort.abort()
+        this._turnAbort = null
+      }
+      this._permissions.clearAll()
       const wasIntentional = this._consumeIntentionalStop()
       if (wasIntentional) {
         // #9241: the prompt RESOLVED while the Stop was armed: the requested stop. (The
@@ -725,6 +739,7 @@ export function createAcpSessionClass(rawEntry) {
         this._turnAbort.abort()
         this._turnAbort = null
       }
+      this._permissions.clearAll()
       const wasIntentional = this._consumeIntentionalStop()
       if (wasIntentional) this.emit('stopped', {})
       else this.emit('error', code ? { message, code } : { message })
@@ -770,17 +785,19 @@ export function createAcpSessionClass(rawEntry) {
      * @param {{params: import('@agentclientprotocol/sdk').RequestPermissionRequest}} ctx
      */
     async _handlePermissionRequest(ctx) {
+      if (this._destroying || !this._activeTurn || this._turnAbort?.signal?.aborted) {
+        return { outcome: { outcome: 'cancelled' } }
+      }
       return bridgeAcpPermissionRequest({
         params: ctx?.params,
         permissionManager: this._permissions,
         permissionMode: this.permissionMode,
         signal: this._turnAbort?.signal ?? null,
-        cwd: this.cwd,
       })
     }
 
-    respondToPermission(requestId, decision, opts) {
-      return this._permissions.respondToPermission(requestId, decision, opts)
+    respondToPermission(requestId, decision, editedInput, reason, scope, resolvedBy) {
+      return this._permissions.respondToPermission(requestId, decision, editedInput, reason, scope, resolvedBy)
     }
 
     respondToQuestion(text, answersMap, toolUseId) {
@@ -793,6 +810,19 @@ export function createAcpSessionClass(rawEntry) {
 
     getPermissionRules() {
       return this._permissions.getRules()
+    }
+
+    getPersistentPermissionRules() {
+      if (typeof this._permissions.getPersistentRules === 'function') {
+        return this._permissions.getPersistentRules()
+      }
+      return []
+    }
+
+    setPersistentPermissionRules(rules) {
+      if (typeof this._permissions.setPersistentRules === 'function') {
+        this._permissions.setPersistentRules(rules)
+      }
     }
 
     _onPermissionModeChanged(mode) {
@@ -831,7 +861,7 @@ export function createAcpSessionClass(rawEntry) {
     _onChildError(err) {
       if (this._destroying) return
       // #8035 — same backstop as start()'s sync spawn catch.
-      const labeled = labelAcpSpawnFailure(this._acpEntry, `Failed to run ACP agent "${this._acpEntry.label}"`)
+      const labeled = labelAcpSpawnFailure(this._spawnEntry || this._acpEntry, `Failed to run ACP agent "${this._acpEntry.label}"`)
       this._reportTeardown(labeled
         ? `${labeled} (${err?.code || err?.message})`
         : `Failed to run ACP agent "${this._acpEntry.label}": ${err.message}`)
@@ -888,8 +918,7 @@ export function createAcpSessionClass(rawEntry) {
       if (!this._activeTurn) return
       this.markIntentionalStop()
       if (this._turnAbort) {
-        this._permissions.markUserStopInFlight()
-        try { this._turnAbort.abort() } finally { this._permissions.clearUserStopInFlight() }
+        this._turnAbort.abort()
       }
       if (this._connection && this._sessionId) {
         try { await this._connection.agent.notify(acp.AGENT_METHODS.session_cancel, { sessionId: this._sessionId }) }
