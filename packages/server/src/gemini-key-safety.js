@@ -30,13 +30,36 @@ export const GEMINI_MALFORMED_JSON_MESSAGE = 'Gemini returned malformed JSON'
  * normalized the same way once, and the normalized form is what is validated and sent.
  */
 export function normalizeGeminiKey(key) {
-  return typeof key === 'string' ? key.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '') : key
+  if (typeof key !== 'string') return key
+  // A linear scan from both ends: an anchored-alternation regex retries from every
+  // position of an interior whitespace run (quadratic).
+  const ws = (c) => c === 32 || c === 9 || c === 13 || c === 10
+  let start = 0
+  let end = key.length
+  while (start < end && ws(key.charCodeAt(start))) start++
+  while (end > start && ws(key.charCodeAt(end - 1))) end--
+  return start === 0 && end === key.length ? key : key.slice(start, end)
 }
 
-/** True when `key`, as normalized, can be sent as a header value. */
-export function isHeaderSafeGeminiKey(key) {
+/** Longest key (after normalization) that is sent. Real keys are about 40 characters. */
+export const GEMINI_KEY_MAX_LENGTH = 1024
+
+export const GEMINI_KEY_TOO_LONG_MESSAGE =
+  'The Gemini API key is longer than the supported maximum; re-enter it.'
+
+export const GEMINI_DETAILS_WITHHELD_MESSAGE = 'Gemini request failed; details withheld'
+
+/** Why `key` cannot be used, as an error code, or null when it can. */
+export function geminiKeyProblem(key) {
   const k = normalizeGeminiKey(key)
-  return typeof k === 'string' && k.length > 0 && !HEADER_VALUE_UNSAFE.test(k)
+  if (typeof k !== 'string' || k.length === 0 || HEADER_VALUE_UNSAFE.test(k)) return 'GEMINI_KEY_HEADER_UNSAFE'
+  if (k.length > GEMINI_KEY_MAX_LENGTH) return 'GEMINI_KEY_TOO_LONG'
+  return null
+}
+
+/** True when `key`, as normalized, can be sent: header-safe and within the length cap. */
+export function isHeaderSafeGeminiKey(key) {
+  return geminiKeyProblem(key) === null
 }
 
 /**
@@ -51,40 +74,60 @@ export function withoutParseDiagnostic(err) {
 
 /** Throw the fixed refusal when `key` is not header-safe. Never includes the value. */
 export function assertHeaderSafeGeminiKey(key) {
-  if (!isHeaderSafeGeminiKey(key)) {
-    const err = new Error(GEMINI_KEY_HEADER_UNSAFE_MESSAGE)
-    err.code = 'GEMINI_KEY_HEADER_UNSAFE'
+  const code = geminiKeyProblem(key)
+  if (code) {
+    const err = new Error(code === 'GEMINI_KEY_TOO_LONG' ? GEMINI_KEY_TOO_LONG_MESSAGE : GEMINI_KEY_HEADER_UNSAFE_MESSAGE)
+    err.code = code
     throw err
   }
 }
 
 const escapeRegex = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
-// A form's escape sequences (%XX, \uXXXX) are matched case-insensitively; the
-// key's own literal characters stay case-sensitive.
-function escapeAwarePattern(form, escapeRe) {
-  return form
-    .split(escapeRe)
+// Percent escapes of the key are matched case-insensitively; its own literal
+// characters stay case-sensitive.
+function percentPattern(enc) {
+  return enc
+    .split(/(%[0-9a-fA-F]{2})/)
     .map((part, i) => (i % 2 === 1
-      ? part.replace(/[a-fA-F]/g, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`).replace(/[\\]/g, '\\\\')
+      ? part.replace(/[a-fA-F]/g, (c) => `[${c.toLowerCase()}${c.toUpperCase()}]`)
       : escapeRegex(part)))
     .join('')
 }
 
+// Encoded forms are only worth matching for a key long enough to be distinctive.
+const MIN_ENCODED_LENGTH = 8
+
+/** Literal spellings of the key: raw, trimmed, and base64 / base64url of each. */
+function literalForms(key) {
+  const forms = new Set()
+  for (const k of new Set([key, normalizeGeminiKey(key)])) {
+    if (k.length === 0) continue
+    forms.add(k)
+    for (const enc of ['utf8', 'latin1']) {
+      const b64 = Buffer.from(k, enc).toString('base64')
+      const url = Buffer.from(k, enc).toString('base64url')
+      for (const f of [b64, b64.replace(/=+$/, ''), url]) {
+        if (f.length >= MIN_ENCODED_LENGTH) forms.add(f)
+      }
+    }
+  }
+  return forms
+}
+
 function keyMatchers(key) {
   if (typeof key !== 'string' || key.length === 0) return []
-  const literals = new Set()
+  const literals = literalForms(key)
   const patterns = new Map()
   for (const k of new Set([key, normalizeGeminiKey(key)])) {
     if (k.length === 0) continue
-    literals.add(k)
     // A lone surrogate makes encodeURIComponent throw; the other forms still apply.
     try {
       const enc = encodeURIComponent(k)
-      if (enc !== k) patterns.set(enc, escapeAwarePattern(enc, /(%[0-9a-fA-F]{2})/))
+      if (enc !== k) patterns.set(enc, percentPattern(enc))
     } catch { /* malformed UTF-16: skip the percent-encoded form */ }
     const json = JSON.stringify(k).slice(1, -1)
-    if (json !== k && json.length > 0) patterns.set(json, escapeAwarePattern(json, /(\\u[0-9a-fA-F]{4})/))
+    if (json !== k && json.length > 0) literals.add(json)
   }
   return [
     ...[...literals].map((l) => ({ len: l.length, apply: (t) => t.split(l).join(REDACTED) })),
@@ -95,20 +138,57 @@ function keyMatchers(key) {
   ].sort((x, y) => y.len - x.len)
 }
 
+const percentDecodeOnce = (t) => t.replace(/(?:%[0-9a-fA-F]{2})+/g, (run) => {
+  try { return decodeURIComponent(run) } catch { return run }
+})
+const unicodeDecode = (t) => t.replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) => String.fromCharCode(parseInt(h, 16)))
+const plusToSpace = (t) => t.replace(/\+/g, ' ')
+
+/**
+ * True when a decoded reading of `text` contains the key: one or two passes of
+ * percent-decoding (catches fully-encoded and double-encoded forms), literal \uXXXX
+ * escapes, and `+` read as a space (form encoding), alone and combined. Mapping a
+ * hit back to offsets in the original is error-prone, so a hit withholds the whole
+ * message instead.
+ */
+function decodedCopiesHoldKey(text, key) {
+  const needles = [...literalForms(key)]
+  if (needles.length === 0) return false
+  const pass1 = percentDecodeOnce(text)
+  const pass2 = percentDecodeOnce(pass1)
+  const seen = new Set()
+  for (const base of [text, pass1, pass2]) {
+    for (const v of [base, unicodeDecode(base), plusToSpace(base), plusToSpace(unicodeDecode(base))]) {
+      if (v === text || seen.has(v)) continue
+      seen.add(v)
+      if (needles.some((n) => v.includes(n))) return true
+    }
+  }
+  return false
+}
+
 /**
  * Remove every occurrence of the configured key (raw and fetch-normalized forms, plus
- * the URL-encoded and JSON-escaped forms, escapes matched case-insensitively) from
- * `text`, then apply the shared pattern redaction. Exact removal runs BEFORE any
- * clipping so a cut can never leave a key prefix.
+ * its URL-encoded, JSON-escaped and base64 forms, percent escapes matched
+ * case-insensitively) from `text`, then withhold the whole message if a decoded
+ * reading of what is left still holds the key, then apply the shared pattern
+ * redaction. Exact removal runs BEFORE any clipping so a cut can never leave a key
+ * prefix. Fails closed: if anything here throws (a matcher too large to build, say),
+ * the result is fixed text, never the thrown message, which can quote the key.
  *
  * @param {unknown} text
  * @param {string} key
  * @param {number} [max]
  */
 export function scrubGeminiKey(text, key, max = ERROR_TEXT_MAX) {
-  let s = typeof text === 'string' ? text : String(text ?? '')
-  for (const m of keyMatchers(key)) s = m.apply(s)
-  return redactBounded(s, max)
+  try {
+    let s = typeof text === 'string' ? text : String(text ?? '')
+    for (const m of keyMatchers(key)) s = m.apply(s)
+    if (decodedCopiesHoldKey(s, key)) return GEMINI_DETAILS_WITHHELD_MESSAGE
+    return redactBounded(s, max)
+  } catch {
+    return GEMINI_DETAILS_WITHHELD_MESSAGE
+  }
 }
 
 function hasAbortOnCauseChain(err) {
@@ -124,6 +204,22 @@ function hasAbortOnCauseChain(err) {
  * stack could still hold the key). An abort stays recognisable as one.
  */
 export function sanitizeGeminiError(err, key) {
+  // Our own refusals carry fixed text with no part of the key: pass them through as
+  // they are, so they stay legible even when scrubbing a very large key would fail.
+  const fixed = { GEMINI_KEY_HEADER_UNSAFE: GEMINI_KEY_HEADER_UNSAFE_MESSAGE, GEMINI_KEY_TOO_LONG: GEMINI_KEY_TOO_LONG_MESSAGE }[err?.code]
+  if (fixed !== undefined && err.message === fixed) {
+    const out = new Error(fixed)
+    out.code = err.code
+    return out
+  }
+  try {
+    return sanitizeGeminiErrorUnchecked(err, key)
+  } catch {
+    return new Error(GEMINI_DETAILS_WITHHELD_MESSAGE)
+  }
+}
+
+function sanitizeGeminiErrorUnchecked(err, key) {
   const message = scrubGeminiKey(err?.message ?? err, key)
   const out = new Error(message)
   if (typeof err?.name === 'string' && err.name !== 'Error') out.name = scrubGeminiKey(err.name, key, 100)

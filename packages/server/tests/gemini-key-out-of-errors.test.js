@@ -1,10 +1,15 @@
-import { describe, it } from 'node:test'
+import { describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { createAnthropicGeminiShimClient } from '../src/anthropic-gemini-shim.js'
-import { fetchGeminiModels } from '../src/gemini-models.js'
+import { fetchGeminiModels, refreshGeminiModels, _resetGeminiModelsCacheForTest } from '../src/gemini-models.js'
+import { getRegistryForProvider } from '../src/models.js'
 import {
   GEMINI_KEY_HEADER_UNSAFE_MESSAGE,
   GEMINI_MALFORMED_JSON_MESSAGE,
+  GEMINI_KEY_TOO_LONG_MESSAGE,
+  GEMINI_DETAILS_WITHHELD_MESSAGE,
+  normalizeGeminiKey,
+  scrubGeminiKey,
   sanitizeGeminiError,
 } from '../src/gemini-key-safety.js'
 import { redactValue, redactBounded } from '../src/redaction.js'
@@ -323,5 +328,157 @@ describe('Google key redaction pattern', () => {
     for (const s of ['AIzawa', 'AIzawa' + 'x'.repeat(40), 'AIza' + 'F'.repeat(40)]) {
       assert.equal(redactValue(s), s)
     }
+  })
+})
+
+describe('fail closed and key length cap', () => {
+  // Header-safe, and big enough that a pattern built from it is "too large".
+  const hugeKey = 'AuditSynthetic' + 'qz/'.repeat(7000)
+  const longKey = 'k'.repeat(1025)
+
+  it('refuses a key over 1024 characters with a fixed message, before any request', async () => {
+    for (const key of [hugeKey, longKey]) {
+      let calls = 0
+      const fetchFn = async () => { calls++; return { ok: true, status: 200, body: [] } }
+      const err = await failure(createAnthropicGeminiShimClient({ apiKey: key, fetchFn }))
+      assert.equal(calls, 0)
+      assert.equal(err.code, 'GEMINI_KEY_TOO_LONG')
+      assert.equal(err.message, GEMINI_KEY_TOO_LONG_MESSAGE)
+      assert.ok(!hasKeyRun(everyText(err), key), 'no key material in the error')
+      const logs = await captureLogs(async () => { assert.equal(await fetchGeminiModels({ apiKey: key, fetchFn }), null) })
+      assert.equal(calls, 0)
+      assert.ok(!hasKeyRun(logs, key), 'no key material in the log')
+    }
+  })
+
+  it('accepts a key of exactly 1024 characters', async () => {
+    let sent = null
+    const fetchFn = async (_u, init) => { sent = init.headers['x-goog-api-key']; return { ok: true, status: 200, body: okSse() } }
+    const key = 'k'.repeat(1024)
+    for await (const _ev of createAnthropicGeminiShimClient({ apiKey: key, fetchFn }).messages.stream(params)) { /* consume */ }
+    assert.equal(sent, key)
+  })
+
+  it('scrubGeminiKey returns fixed text, not the thrown message, when a matcher cannot be built', () => {
+    const out = scrubGeminiKey(`transport failed for ${hugeKey}`, hugeKey)
+    assert.equal(out, GEMINI_DETAILS_WITHHELD_MESSAGE)
+  })
+
+  it('sanitizeGeminiError never throws and carries no key-derived text when scrubbing fails', () => {
+    const e = new TypeError(`failed ${hugeKey}`)
+    e.status = 502
+    const out = sanitizeGeminiError(e, hugeKey)
+    assert.ok(!hasKeyRun(everyText(out), hugeKey, 12), 'no key-derived text')
+    assert.ok(everyText(out).length < 2000, 'bounded')
+  })
+
+  it('sanitizeGeminiError returns fixed text when reading the error itself throws', () => {
+    const hostile = { get message() { throw new Error(`reading failed ${oddKey}`) } }
+    let out
+    assert.doesNotThrow(() => { out = sanitizeGeminiError(hostile, oddKey) })
+    assert.equal(out.message, GEMINI_DETAILS_WITHHELD_MESSAGE)
+  })
+
+  it('forced matcher failure yields only fixed text at the client-error boundary', async () => {
+    const orig = Buffer.from
+    const m = mock.method(Buffer, 'from', (...a) => { if (a[1] === 'latin1') throw new Error(`forced ${String(a[0])}`); return orig(...a) })
+    try {
+      const fetchFn = async () => { throw new TypeError(`transport ${oddKey}`) }
+      const err = await failure(createAnthropicGeminiShimClient({ apiKey: oddKey, fetchFn }))
+      assert.equal(err.message, GEMINI_DETAILS_WITHHELD_MESSAGE)
+      assert.ok(!hasKeyRun(everyText(err), oddKey), 'no key material')
+    } finally {
+      m.mock.restore()
+    }
+  })
+
+  it('forced matcher failure yields only fixed text at the logger boundary', async () => {
+    const orig = Buffer.from
+    const m = mock.method(Buffer, 'from', (...a) => { if (a[1] === 'latin1') throw new Error(`forced ${String(a[0])}`); return orig(...a) })
+    try {
+      const fetchFn = async () => { throw new TypeError(`transport ${oddKey}`) }
+      const logs = await captureLogs(async () => { await fetchGeminiModels({ apiKey: oddKey, fetchFn }) })
+      assert.ok(logs.includes(GEMINI_DETAILS_WITHHELD_MESSAGE), 'fixed text logged')
+      assert.ok(!hasKeyRun(logs, oddKey), 'no key material in the log')
+    } finally {
+      m.mock.restore()
+    }
+  })
+
+  it('the refreshGeminiModels catch logs fixed text, never the error message', async () => {
+    _resetGeminiModelsCacheForTest()
+    const registry = getRegistryForProvider('gemini-byok')
+    const realUpdate = registry.updateModels
+    registry.updateModels = () => { const e = new Error(`registry failed ${oddKey}`); e.status = 500; throw e }
+    try {
+      const fetchFn = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ models: [{ name: 'models/gemini-audit-x', displayName: 'Audit X', supportedGenerationMethods: ['generateContent'], inputTokenLimit: 1000 }] }),
+      })
+      const logs = await captureLogs(async () => {
+        await refreshGeminiModels({ apiKey: oddKey, fetchFn, force: true })
+      })
+      assert.ok(logs.includes('refreshGeminiModels(gemini-byok) failed; details withheld'), `catch not reached: ${logs.slice(0, 200)}`)
+      assert.ok(!hasKeyRun(logs, oddKey), 'no key material in the log')
+      assert.ok(logs.includes('(HTTP 500)'), 'safe status kept')
+    } finally {
+      registry.updateModels = realUpdate
+      _resetGeminiModelsCacheForTest()
+    }
+  })
+})
+
+describe('reflected encodings of the key', () => {
+  const reflKey = 'gk' + 'Q'.repeat(12) + ' ' + 'r'.repeat(12) + '#t'
+  const hexAll = (k, upper) => [...Buffer.from(k)].map((b) => '%' + (upper ? b.toString(16).toUpperCase() : b.toString(16)).padStart(2, '0')).join('')
+  const uAll = (k, upper) => [...k].map((c) => '\\u' + (upper ? c.charCodeAt(0).toString(16).toUpperCase() : c.charCodeAt(0).toString(16)).padStart(4, '0')).join('')
+  const forms = {
+    base64: (k) => Buffer.from(k).toString('base64'),
+    base64url: (k) => Buffer.from(k).toString('base64url'),
+    'fully percent-encoded': (k) => hexAll(k, false),
+    'fully percent-encoded (uppercase)': (k) => hexAll(k, true),
+    'double percent-encoded': (k) => encodeURIComponent(hexAll(k, true)),
+    'lowercase \\u escapes': (k) => uAll(k, false),
+    'uppercase \\u escapes': (k) => uAll(k, true),
+    'form-encoded with + for a space': (k) => encodeURIComponent(k).replace(/%20/g, '+'),
+  }
+  const leaks = (text, form) => hasKeyRun(text, reflKey) || hasKeyRun(text, form)
+
+  for (const [label, build] of Object.entries(forms)) {
+    const form = build(reflKey)
+    it(`${label}: removed at the HTTP-error boundary`, async () => {
+      const fetchFn = async () => ({ ok: false, status: 400, text: async () => `rejected ${form} please` })
+      const err = await failure(createAnthropicGeminiShimClient({ apiKey: reflKey, fetchFn }))
+      assert.ok(!leaks(everyText(err), form), `leaked: ${err.message.slice(0, 120)}`)
+    })
+
+    it(`${label}: removed at the discovery logger boundary`, async () => {
+      const fetchFn = async () => { throw new TypeError(`rejected ${form} please`) }
+      const logs = await captureLogs(async () => { await fetchGeminiModels({ apiKey: reflKey, fetchFn }) })
+      assert.ok(logs.includes('probe failed'), 'failure logged')
+      assert.ok(!leaks(logs, form), 'leaked into the log')
+    })
+  }
+
+  it('leaves unrelated text alone', () => {
+    assert.equal(scrubGeminiKey('quota exceeded for model gemini-x', reflKey), 'quota exceeded for model gemini-x')
+  })
+})
+
+describe('key normalization', () => {
+  it('trims without quadratic work on an interior whitespace run', () => {
+    const input = 'A' + ' '.repeat(50000) + 'B'
+    const started = Date.now()
+    assert.equal(normalizeGeminiKey(input), input)
+    assert.ok(Date.now() - started < 1000, 'must be linear')
+    assert.equal(normalizeGeminiKey(' \t\r\n' + 'A B' + '\n\r\t '), 'A B')
+    assert.equal(normalizeGeminiKey(' \r\n '), '')
+  })
+
+  it('scrubs the trimmed form of a whitespace-padded key echoed without the padding', async () => {
+    const fetchFn = async () => ({ ok: false, status: 400, text: async () => `rejected ${oddKey}.` })
+    const err = await failure(createAnthropicGeminiShimClient({ apiKey: '\t' + oddKey + '\n', fetchFn }))
+    assert.ok(!everyText(err).includes(oddKey), 'trimmed key in the error')
   })
 })

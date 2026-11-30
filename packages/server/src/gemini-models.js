@@ -177,7 +177,7 @@ export async function fetchGeminiModels({
     : resolveGeminiApiKey(env).key
   if (!key) return null
   if (!isHeaderSafeGeminiKey(key)) {
-    log.debug('gemini models probe skipped: API key cannot be sent in a request header')
+    log.debug('gemini models probe skipped: API key is not usable (header-unsafe or too long)')
     return null
   }
 
@@ -308,7 +308,11 @@ export async function refreshGeminiModels({
       slot.lastAppliedKey = appliedKey
       return registry.getModels()
     } catch (err) {
-      log.debug(`refreshGeminiModels(${providerName}) failed: ${err?.message || err}`)
+      // Fixed text plus at most a safe status or code: the message can hold anything.
+      const safe = Number.isInteger(err?.status)
+        ? ` (HTTP ${err.status})`
+        : (typeof err?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(err.code) ? ` (${err.code})` : '')
+      log.debug(`refreshGeminiModels(${providerName}) failed; details withheld${safe}`)
       slot.lastProbeAt = now()
       return null
     } finally {
