@@ -25,9 +25,13 @@
 // - When nothing readable is found, callers show UNREADABLE_CODEX_ERROR: no raw
 //   payload, escaped JSON or other metadata is ever shown.
 
+import { redactBounded } from './redaction.js'
+
 export const MAX_CODEX_ERROR_DEPTH = 6
 export const MAX_CODEX_ERROR_PARSE = 16 * 1024
 export const MAX_CODEX_ERROR_TEXT = 2000
+export const MAX_CODEX_ERROR_LOG = 4096
+const LOG_TRUNCATION_MARKER = '... [truncated]'
 export const UNREADABLE_CODEX_ERROR = 'Codex error: the request failed and returned no readable message.'
 
 const PREFIX = 'Codex error: '
@@ -93,4 +97,18 @@ export function formatCodexError({ message, status, type }) {
   const room = MAX_CODEX_ERROR_TEXT - PREFIX.length - suffix.length
   const body = message.length > room ? `${message.slice(0, room - 1)}…` : message
   return `${PREFIX}${body}${suffix}`
+}
+
+/**
+ * The raw payload of a terminal error, for ONE server log line (never the chat card): the
+ * whole payload is serialized and redacted FIRST, then cut at MAX_CODEX_ERROR_LOG
+ * characters with a truncation marker, so a credential straddling the cut is already masked.
+ * A payload that cannot be serialized says so instead of throwing.
+ */
+export function rawCodexErrorForLog(raw) {
+  let text
+  try { text = typeof raw === 'string' ? raw : JSON.stringify(raw) } catch { return '[unserializable payload]' }
+  if (typeof text !== 'string') return '[no payload]'
+  const redacted = redactBounded(text)
+  return redacted.length > MAX_CODEX_ERROR_LOG ? redacted.slice(0, MAX_CODEX_ERROR_LOG) + LOG_TRUNCATION_MARKER : redacted
 }
