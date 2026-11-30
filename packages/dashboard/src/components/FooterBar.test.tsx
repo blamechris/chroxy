@@ -100,6 +100,15 @@ describe('FooterBar', () => {
     expect(screen.getByText('claude-sonnet-4-5')).toBeInTheDocument()
   })
 
+  // #9425: at phone width the cwd chip can be squeezed out, so its full path stays on the visible status label.
+  it('keeps the full cwd on the visible status label, for when the cwd itself is squeezed out', () => {
+    const { container } = render(<FooterBar {...baseProps} cwd="/Users/me/Projects/chroxy" />)
+    const label = container.querySelector('.footer-status-label')!
+    expect(label.getAttribute('title')).toContain('/Users/me/Projects/chroxy')
+    const { container: bare } = render(<FooterBar {...baseProps} cwd={undefined} />)
+    expect(bare.querySelector('.footer-status-label')!.getAttribute('title')).not.toContain('/')
+  })
+
   it('shows cost formatted to 4 decimals', () => {
     render(<FooterBar {...baseProps} cost={0.0123} />)
     expect(screen.getByText('$0.0123')).toBeInTheDocument()

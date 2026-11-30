@@ -223,7 +223,7 @@ export function FooterBar({
             SR announcement next to the dot (which already carries the
             full spoken label via aria-label). Sighted users still see
             the text. */}
-        <span className="footer-status-label" aria-hidden="true">{statusLabel}</span>
+        <span className="footer-status-label" aria-hidden="true" title={cwd ? `${statusFullLabel} \u2014 ${cwd}` : statusFullLabel}>{statusLabel}</span>
         {cwd && (
           <span
             className="footer-cwd"

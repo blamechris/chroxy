@@ -7558,6 +7558,11 @@ button.sidebar-token-view-session-row:hover {
 .footer-right { flex: 0 1 auto; overflow: hidden; }
 .footer-right > .footer-qr-btn { flex-shrink: 0; }
 
+/* #9425: the connection status is the one thing the footer exists to show, so it keeps its
+   size (the dot has flex-shrink: 0 above; a nowrap label's automatic minimum is its text).
+   What gives way is the cwd and the model chip, both ending in an ellipsis. */
+.footer-version, .footer-status-label { white-space: nowrap; }
+
 .footer-version {
   color: var(--text-muted);
   font-family: var(--font-mono);
@@ -7591,6 +7596,10 @@ button.sidebar-token-view-session-row:hover {
 
 .footer-model {
   color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .footer-cost {
@@ -8791,6 +8800,15 @@ button.sidebar-token-view-session-row:hover {
   .btn-new-session { width: 44px; height: 44px; }
   /* The footer's QR and Share buttons are controls too. */
   .footer-qr-btn { min-width: 44px; min-height: 44px; }
+  /* #9425: at phone width the status (dot and label) is fixed and everything else gives way,
+     in this order: the version is dropped (its tooltip is the same text it shows), the model
+     chip shortens, and the cwd takes whatever room is left (a zero-width basis it grows
+     from). The cwd's full path stays on the visible status label's tooltip for when there
+     is none. */
+  .footer-left { flex: 1 0 auto; }
+  .footer-version { display: none; }
+  .footer-cwd { flex: 1 1 0; width: 0; }
+  .footer-model { max-width: 140px; }
   .chat-messages { padding: 10px; gap: 8px; }
   .msg, .msg-row, .tool-bubble, .permission-prompt, .question-prompt { max-width: 92%; font-size: var(--text-base); }
   /* The dropped record's own rule (0,2,0) outranks the line above (0,1,0). */
