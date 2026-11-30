@@ -345,11 +345,14 @@ function anthropicMessageToGemini(msg, toolNames, aliasName) {
   const role = msg.role === 'assistant' ? 'model' : 'user'
   const { content } = msg
 
+  // An assistant turn with nothing in it is not replayed (Gemini rejects an empty
+  // text part, and the turn carries no signal for the model); null drops it.
   if (typeof content === 'string') {
+    if (role === 'model' && content.length === 0) return null
     return { role, parts: [{ text: content }] }
   }
   if (!Array.isArray(content)) {
-    return { role, parts: [{ text: '' }] }
+    return role === 'model' ? null : { role, parts: [{ text: '' }] }
   }
 
   const parts = []
@@ -402,10 +405,23 @@ function anthropicMessageToGemini(msg, toolNames, aliasName) {
     }
   }
 
+  // Only a turn with NO content at all is dropped. An empty text block that carries
+  // a thoughtSignature (#9417) has content: the signature must replay.
+  if (role === 'model' && !parts.some(partHasContent)) return null
   if (parts.length === 0) {
     parts.push({ text: '' })
   }
   return { role, parts }
+}
+
+function partHasContent(part) {
+  return Boolean(
+    part.thoughtSignature
+    || part.functionCall
+    || part.functionResponse
+    || part.inlineData
+    || (typeof part.text === 'string' && part.text.length > 0),
+  )
 }
 
 /**
@@ -519,7 +535,9 @@ export function anthropicRequestToGemini(params = {}) {
   const toolNames = buildToolNameIndex(params.messages)
   const aliaser = createToolNameAliaser(collectToolNames(params))
   const aliasName = aliaser.alias
-  const rawContents = (params.messages || []).map((m) => anthropicMessageToGemini(m, toolNames, aliasName))
+  const rawContents = (params.messages || [])
+    .map((m) => anthropicMessageToGemini(m, toolNames, aliasName))
+    .filter((c) => c !== null)
   const out = {
     contents: mergeAdjacentRoles(rawContents),
   }
@@ -589,24 +607,34 @@ export function anthropicRequestToGemini(params = {}) {
 // Response: Gemini SSE JSON chunks → Anthropic SDK event sequence
 // ---------------------------------------------------------------------------
 
+/** finishReasons where Gemini declined to answer; the turn ends as refused. */
+const GEMINI_REFUSAL_REASONS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII'])
+
+export const GEMINI_STREAM_TRUNCATED = 'GEMINI_STREAM_TRUNCATED'
+export const GEMINI_UNSUCCESSFUL_FINISH = 'GEMINI_UNSUCCESSFUL_FINISH'
+
 /**
  * Map a Gemini `finishReason` onto an Anthropic `stop_reason`.
+ *
+ * `STOP` and `MAX_TOKENS` are the only successful endings. The declined-to-answer
+ * reasons map to `refusal` (which `turn-outcome.js` reads as `refused`). Anything
+ * else (`MALFORMED_FUNCTION_CALL`, `OTHER`, a reason this code has never seen)
+ * returns `null`: it is not a success and is not guessed at.
  */
 export function mapGeminiFinishReason(reason) {
-  switch (reason) {
-    case 'STOP':
-      return 'end_turn'
-    case 'MAX_TOKENS':
-      return 'max_tokens'
-    case 'SAFETY':
-    case 'RECITATION':
-    case 'BLOCKLIST':
-    case 'PROHIBITED_CONTENT':
-    case 'SPII':
-      return 'stop_sequence'
-    default:
-      return reason ? 'end_turn' : null
-  }
+  if (reason === 'STOP') return 'end_turn'
+  if (reason === 'MAX_TOKENS') return 'max_tokens'
+  if (GEMINI_REFUSAL_REASONS.has(reason)) return 'refusal'
+  return null
+}
+
+// finishReason text is upstream-controlled: only a plain enum-shaped value is quoted.
+const safeReasonLabel = (reason) => (typeof reason === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(reason) ? reason : 'an unrecognized reason')
+
+function translatorError(code, message) {
+  const err = new Error(message)
+  err.code = code
+  return err
 }
 
 function finiteNonNeg(value) {
@@ -657,6 +685,10 @@ export function createGeminiStreamTranslator(opts = {}) {
   let activeThinkingBlock = null // { index, thinking, signature }
   const blocks = [] // assembled content blocks in emission order
   let hasToolCalls = false
+  // Tool-call events are held until the terminal reason is known: a call is only
+  // announced to the client (which opens a tool row) if the turn will run it. A call
+  // dropped on MAX_TOKENS or a refusal therefore never opens a row that nothing closes.
+  const heldToolEvents = []
   let finishReason = null
   let usageMetadata = null
   let model = opts.model ?? null
@@ -779,20 +811,20 @@ export function createGeminiStreamTranslator(opts = {}) {
           thoughtSignature: partSig,
         }
         blocks.push({ type: 'tool_use', ref: toolEntry })
-        events.push({
+        heldToolEvents.push({
           type: 'content_block_start',
           index: blockIndex,
           content_block: { type: 'tool_use', id, name, input: {} },
         })
         const partialJson = JSON.stringify(input)
         if (partialJson.length > 0) {
-          events.push({
+          heldToolEvents.push({
             type: 'content_block_delta',
             index: blockIndex,
             delta: { type: 'input_json_delta', partial_json: partialJson },
           })
         }
-        events.push({ type: 'content_block_stop', index: blockIndex })
+        heldToolEvents.push({ type: 'content_block_stop', index: blockIndex })
         continue
       }
 
@@ -833,7 +865,26 @@ export function createGeminiStreamTranslator(opts = {}) {
     return events
   }
 
+  // A visible text block the model did not write (a refusal or cut-off notice).
+  function noticeBlock(text) {
+    const index = nextBlockIndex++
+    blocks.push({ type: 'text', ref: { text } })
+    return [
+      { type: 'content_block_start', index, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index, delta: { type: 'text_delta', text } },
+      { type: 'content_block_stop', index },
+    ]
+  }
+
   function finish() {
+    if (finishReason === null) {
+      // The stream ended with no terminal finishReason: it was cut short, so what
+      // arrived is a partial generation, not a finished one.
+      throw translatorError(GEMINI_STREAM_TRUNCATED, 'Gemini response ended before it finished (no finishReason); the reply is incomplete')
+    }
+    if (mapGeminiFinishReason(finishReason) === null) {
+      throw translatorError(GEMINI_UNSUCCESSFUL_FINISH, `Gemini ended the response unsuccessfully (finishReason: ${safeReasonLabel(finishReason)})`)
+    }
     const events = []
     if (!started) {
       events.push(...ensureStarted({}))
@@ -842,11 +893,26 @@ export function createGeminiStreamTranslator(opts = {}) {
     events.push(...closeTextBlock())
 
     const finalUsage = mapGeminiUsage(usageMetadata)
+    const mapped = mapGeminiFinishReason(finishReason)
+    // Validate the terminal reason BEFORE choosing `tool_use`: a stream cut short, or
+    // one that ended unsuccessfully, must never lead to tool execution.
+    const toolsRunnable = mapped === 'end_turn'
     // Gemini sends finishReason='STOP' even when the turn ends with functionCalls.
     // The BYOK loop decides whether to execute tools from `stop_reason === 'tool_use'`.
-    const effectiveStopReason = hasToolCalls
-      ? 'tool_use'
-      : (mapGeminiFinishReason(finishReason) ?? 'end_turn')
+    const effectiveStopReason = toolsRunnable && hasToolCalls ? 'tool_use' : mapped
+
+    if (effectiveStopReason === 'tool_use') {
+      events.push(...heldToolEvents)
+    } else {
+      // Held calls are dropped, never announced (see heldToolEvents).
+      const hasText = blocks.some((b) => b.type === 'text' && b.ref.text.length > 0)
+      if (mapped === 'refusal') {
+        // Name the reason so the turn does not end as an empty completion.
+        events.push(...noticeBlock(`Gemini declined to answer (finishReason: ${safeReasonLabel(finishReason)}).`))
+      } else if (mapped === 'max_tokens' && !hasText) {
+        events.push(...noticeBlock('Response cut off at the token limit.'))
+      }
+    }
 
     events.push({
       type: 'message_delta',
@@ -855,7 +921,10 @@ export function createGeminiStreamTranslator(opts = {}) {
     })
     events.push({ type: 'message_stop' })
 
-    const content = blocks.map((b) => {
+    // Function calls are kept only when the turn will run them. On max_tokens or a
+    // refusal they are an incomplete generation, and a call with no result would be a
+    // dangling functionCall in the next request.
+    const content = blocks.filter((b) => b.type !== 'tool_use' || effectiveStopReason === 'tool_use').map((b) => {
       if (b.type === 'thinking') {
         return {
           type: 'thinking',

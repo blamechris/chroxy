@@ -235,7 +235,14 @@ describe('anthropic-gemini-translate', () => {
     it('maps finish reasons cleanly', () => {
       assert.equal(mapGeminiFinishReason('STOP'), 'end_turn')
       assert.equal(mapGeminiFinishReason('MAX_TOKENS'), 'max_tokens')
-      assert.equal(mapGeminiFinishReason('SAFETY'), 'stop_sequence')
+      // declined-to-answer reasons are refusals, not a stop sequence (#9416)
+      for (const r of ['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII']) {
+        assert.equal(mapGeminiFinishReason(r), 'refusal', r)
+      }
+      // anything else is not a success and is not guessed at
+      for (const r of ['MALFORMED_FUNCTION_CALL', 'OTHER', 'SOMETHING_NEW']) {
+        assert.equal(mapGeminiFinishReason(r), null, r)
+      }
       assert.equal(mapGeminiFinishReason(undefined), null)
     })
   })
@@ -313,13 +320,10 @@ describe('anthropic-gemini-translate', () => {
       ])
     })
 
-    it('handles an empty stream without throwing', () => {
+    it('treats a stream that ends with no finishReason as truncated, not as a successful end_turn (#9416)', () => {
+      // Was: an empty stream finished as a successful end_turn with empty content.
       const tr = createGeminiStreamTranslator({ model: 'gemini-2.5-pro' })
-      const { events, finalMessage } = tr.finish()
-      assert.equal(events[0].type, 'message_start')
-      assert.equal(events[events.length - 1].type, 'message_stop')
-      assert.equal(finalMessage.stop_reason, 'end_turn')
-      assert.deepEqual(finalMessage.content, [])
+      assert.throws(() => tr.finish(), (err) => err.code === 'GEMINI_STREAM_TRUNCATED')
     })
 
     it('generates collision-free synthetic tool call IDs across separate streams when functionCall.id is omitted', () => {
