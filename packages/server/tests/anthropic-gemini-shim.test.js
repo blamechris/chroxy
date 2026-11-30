@@ -161,5 +161,33 @@ describe('anthropic-gemini-shim', () => {
 
     assert.throws(() => buildGeminiStreamUrl('https://user:pass@proxy.invalid/v1beta', 'gemini-4-neon'), /embedded credentials/)
     assert.throws(() => buildGeminiStreamUrl('file:///etc/passwd', 'gemini-4-neon'), /scheme/)
+    assert.throws(() => buildGeminiStreamUrl('https://proxy.invalid/v1beta?', 'gemini-4-neon'), /query string or fragment/)
+    assert.throws(() => buildGeminiStreamUrl('https://proxy.invalid/v1beta#', 'gemini-4-neon'), /query string or fragment/)
+  })
+
+  it('redacts secrets spanning the 300-char boundary in non-JSON HTTP error bodies', async () => {
+    const padding = 'x'.repeat(285)
+    // Assemble dynamically (matching redaction-credential-boundaries.test.js) so
+    // static secret scanners never flag a contiguous synthetic Google API key literal.
+    const token = 'AIza' + 'T'.repeat(35)
+    const fetchFn = async () => ({
+      ok: false,
+      status: 502,
+      text: async () => `${padding} key=${token} trailing`,
+    })
+
+    const client = createAnthropicGeminiShimClient({ apiKey: 'AIza-key', fetchFn })
+    const stream = client.messages.stream({
+      model: 'gemini-4-neon',
+      messages: [{ role: 'user', content: 'hi' }],
+    })
+
+    await assert.rejects(async () => {
+      for await (const _ev of stream) { /* consume */ }
+    }, (err) => {
+      assert.equal(err.status, 502)
+      assert.equal(err.message.includes('AIzaTTTT'), false, 'partial secret prefix must not leak')
+      return true
+    })
   })
 })

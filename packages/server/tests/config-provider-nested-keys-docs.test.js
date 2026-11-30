@@ -26,6 +26,7 @@ const NON_NESTED = new Map([
       .map(prefix => ['config.js', `${prefix}_SUPPORTED_KEYS`]),
   ].map(([file, name]) => [`${file}:${name}`, 'block/entry roster gated by config-supported-keys-docs.test.js']),
   ['anthropic-compatible-config.js:FORBIDDEN_SECRET_KEYS', 'rejected secrets, not accepted config keys'],
+  ['anthropic-gemini-translate.js:ALLOWED_SCALAR_SCHEMA_KEYS', 'Gemini OpenAPI tool-schema scalar field allowlist, not provider config'],
   ['base-session.js:BASE_SESSION_OPT_KEYS', 'session constructor options'],
   ['byok-mcp-config.js:UNSAFE_MAP_KEYS', 'prototype-pollution denylist'],
   ['byok-session.js:BYOK_SESSION_LOCAL_OPT_KEYS', 'session constructor options'],

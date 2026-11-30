@@ -13,7 +13,7 @@
  */
 
 import { anthropicRequestToGemini, createGeminiStreamTranslator } from './anthropic-gemini-translate.js'
-import { redactValue } from './redaction.js'
+import { redactBounded } from './redaction.js'
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 
@@ -53,7 +53,7 @@ export function normalizeGeminiBaseUrl(baseURL) {
   if (parsed.username || parsed.password) {
     throw new Error('Gemini API base URL must not contain embedded credentials')
   }
-  if (parsed.search || parsed.hash) {
+  if (parsed.search || parsed.hash || raw.includes('?') || raw.includes('#')) {
     throw new Error('Gemini API base URL must not contain a query string or fragment')
   }
   return raw.replace(/\/+$/, '')
@@ -146,7 +146,7 @@ function buildMidStreamGeminiError(errorObj) {
   const rawMsg = typeof errorObj?.message === 'string' && errorObj.message.length > 0
     ? errorObj.message
     : 'Gemini stream error'
-  const safeMsg = redactValue(rawMsg).slice(0, 300)
+  const safeMsg = redactBounded(rawMsg, 300)
   const code = Number.isInteger(errorObj?.code) ? errorObj.code : null
   const err = new Error(code ? `Gemini API error (HTTP ${code}): ${safeMsg}` : `Gemini API error: ${safeMsg}`)
   if (code) err.status = code
@@ -171,13 +171,13 @@ async function buildGeminiHttpError(res) {
         const msg = parsed?.error?.message || parsed?.[0]?.error?.message
         if (typeof msg === 'string' && msg.length > 0) detail = msg
       } catch {
-        detail = text.slice(0, 300)
+        detail = text
       }
     }
   } catch {
     // Ignore body read failures; status code alone is still actionable.
   }
-  const safeDetail = detail ? redactValue(detail).slice(0, 300) : ''
+  const safeDetail = detail ? redactBounded(detail, 300) : ''
   const status = res?.status ?? 'unknown'
   const err = new Error(safeDetail ? `Gemini API error (HTTP ${status}): ${safeDetail}` : `Gemini API error (HTTP ${status})`)
   err.status = res?.status

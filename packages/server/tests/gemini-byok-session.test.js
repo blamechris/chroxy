@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, chmodSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -296,7 +296,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
 
   describe('end-to-end session turn, thinkingLevel, and multi-turn thoughtSignature round-trip', () => {
     it('streams thinking + text + tool loop while preserving thoughtSignature and pricing honestly', async () => {
-      const workDir = mkdtempSync(join(tmpdir(), 'chroxy-gemini-cwd-'))
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-gemini-cwd-')))
       const sampleFile = join(workDir, 'hello.txt')
       writeFileSync(sampleFile, 'hello from neon workspace')
 
@@ -311,7 +311,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
             status: 200,
             body: sseStreamFromChunks([
               'data: {"responseId":"r1","modelVersion":"gemini-4-neon","candidates":[{"content":{"role":"model","parts":[{"thought":true,"text":"Need to read hello.txt","thoughtSignature":"sig-round-1-think"}]}}]}\n\n',
-              `data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call-read-1","name":"Read","args":{"file_path":${JSON.stringify(sampleFile)}}},"thoughtSignature":"sig-round-1-tool"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"thoughtsTokenCount":30}}\n\n`,
+              'data: {"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"call-read-1","name":"Read","args":{"file_path":"hello.txt"}},"thoughtSignature":"sig-round-1-tool"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":20,"thoughtsTokenCount":30}}\n\n',
             ]),
           }
         }
