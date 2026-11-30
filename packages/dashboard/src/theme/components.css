@@ -7561,7 +7561,7 @@ button.sidebar-token-view-session-row:hover {
 /* #9425: the connection status is the one thing the footer exists to show, so it keeps its
    size (the dot has flex-shrink: 0 above; a nowrap label's automatic minimum is its text).
    What gives way is the cwd and the model chip, both ending in an ellipsis. */
-.footer-version, .footer-status-label { white-space: nowrap; }
+.footer-status-label { white-space: nowrap; }
 
 .footer-version {
   color: var(--text-muted);
@@ -7596,7 +7596,6 @@ button.sidebar-token-view-session-row:hover {
 
 .footer-model {
   color: var(--text-secondary);
-  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -8808,7 +8807,9 @@ button.sidebar-token-view-session-row:hover {
   .footer-left { flex: 1 0 auto; }
   .footer-version { display: none; }
   .footer-cwd { flex: 1 1 0; width: 0; }
-  .footer-model { max-width: 140px; }
+  /* The longest label ("Tunnel warming up… (10/10)") would push the cost out of the right group;
+     it ends in an ellipsis instead, and its full text is the label's tooltip. */
+  .footer-status-label { max-width: 80px; overflow: hidden; text-overflow: ellipsis; }
   .chat-messages { padding: 10px; gap: 8px; }
   .msg, .msg-row, .tool-bubble, .permission-prompt, .question-prompt { max-width: 92%; font-size: var(--text-base); }
   /* The dropped record's own rule (0,2,0) outranks the line above (0,1,0). */

@@ -17,6 +17,8 @@ import { FooterBar } from '../src/components/FooterBar'
 // ?name=<text> is the active session's name; ?sessions=2 adds a second session, which
 // is also what makes the bar show a close control (a lone session has none).
 const params = new URLSearchParams(window.location.search)
+// ?tunnel=warming is the footer's longest status label, "Tunnel warming up… (10/10)" (#9425).
+const WARMING = params.get('tunnel') === 'warming'
 const NAME = params.get('name') ?? 'A long session name that cannot fit a phone'
 
 const repos: RepoNode[] = [{
@@ -101,6 +103,8 @@ function Fixture() {
         cost={123.4567}
         isBusy={false}
         agentCount={0}
+        serverPhase={WARMING ? 'tunnel_warming' : undefined}
+        tunnelProgress={WARMING ? { attempt: 10, maxAttempts: 10 } : undefined}
         onShowQr={noop}
         onShareSession={noop}
       />

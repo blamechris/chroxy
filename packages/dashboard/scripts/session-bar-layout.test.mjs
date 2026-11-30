@@ -194,6 +194,46 @@ describe('session tab bar layout at phone width (#9422)', () => {
     })
   }
 
+  // #9425 review: the longest status label must shorten rather than push the cost out of the footer.
+  for (const width of [360, 320]) {
+    test(`${width}px: the longest status label ends in an ellipsis, and the cost, QR and Share stay on screen`, async () => {
+      const page = await openPage(width, '?tunnel=warming')
+      try {
+        const m = await page.evaluate(() => {
+          const label = document.querySelector('.footer-status-label')
+          const box = sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height } }
+          const cs = getComputedStyle(label)
+          return {
+            vw: innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            footer: box('[data-testid="footer-bar"]'),
+            dot: box('.footer-status-dot'),
+            label: { ...box('.footer-status-label'), text: label.textContent, title: label.getAttribute('title'), overflow: cs.overflow, textOverflow: cs.textOverflow, whiteSpace: cs.whiteSpace, scrollWidth: label.scrollWidth, clientWidth: label.clientWidth },
+            cost: box('.footer-cost'),
+            qr: box('[aria-label="Show QR code"]'),
+            share: box('[aria-label="Share this session"]'),
+          }
+        })
+        assert.ok(m.label.text.startsWith('Tunnel warming up'), `the fixture shows the warming label (${m.label.text})`)
+        assert.ok(m.scrollWidth <= m.vw, `the page is ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+        assert.ok(m.footer.height <= 50, `the footer is ${m.footer.height.toFixed(1)}px high, one row`)
+        assert.ok(m.dot.width > 0 && m.dot.right <= m.vw, 'the dot is visible')
+        assert.equal(m.label.whiteSpace, 'nowrap')
+        assert.equal(m.label.textOverflow, 'ellipsis')
+        assert.ok(m.label.height <= 30, `the label is ${m.label.height.toFixed(1)}px high, not wrapped`)
+        assert.ok(m.label.scrollWidth > m.label.clientWidth, `the label is shortened (${m.label.clientWidth}px of ${m.label.scrollWidth}px)`)
+        assert.ok(m.label.title.includes(m.label.text), 'its tooltip carries the full text')
+        assert.ok(m.cost.width > 0 && m.cost.left >= -0.5 && m.cost.right <= m.vw + 0.5 && m.cost.right <= m.footer.right + 0.5, `the cost spans ${m.cost.left.toFixed(1)}..${m.cost.right.toFixed(1)} of ${m.vw}`)
+        for (const name of ['qr', 'share']) {
+          const b = m[name]
+          assert.ok(b.left >= -0.5 && b.right <= m.vw + 0.5 && b.width >= 44 - 0.5 && b.height >= 44 - 0.5, `${name} is ${b.width.toFixed(1)}x${b.height.toFixed(1)} at ${b.left.toFixed(1)}..${b.right.toFixed(1)} of ${m.vw}`)
+        }
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
   test('390px: the working-directory and model chips are hidden on the tab', async () => {
     const page = await openPage(390, '?sessions=2')
     try {
