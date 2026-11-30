@@ -184,7 +184,7 @@ export function buildGeminiModelsUrl(baseUrl, pageToken = null) {
  * @param {*} body
  * @returns {Array<{id:string, label:string, fullId:string, contextWindow:number|null}>|null}
  */
-export function parseGeminiModelsResponse(body, { maxRows = GEMINI_MODELS_LIMITS.maxRows } = {}) {
+export function parseGeminiModelsResponse(body, { maxRows = GEMINI_MODELS_LIMITS.maxRows, alreadySeen = null } = {}) {
   const list = Array.isArray(body?.models) ? body.models : null
   if (!list) return null
 
@@ -198,7 +198,8 @@ export function parseGeminiModelsResponse(body, { maxRows = GEMINI_MODELS_LIMITS
 
     const rawName = typeof m.name === 'string' ? m.name.trim() : ''
     const id = rawName.replace(/^models\//, '')
-    if (!id || id.length > GEMINI_MODELS_LIMITS.maxIdChars || seen.has(id)) continue
+    // An id an earlier page already supplied is not a new row and costs none of this page's allowance.
+    if (!id || id.length > GEMINI_MODELS_LIMITS.maxIdChars || seen.has(id) || alreadySeen?.has(id)) continue
     seen.add(id)
 
     const displayName = typeof m.displayName === 'string' ? m.displayName.trim() : ''
@@ -268,7 +269,7 @@ export async function fetchGeminiModels({
         return combined.length > 0 ? combined : null
       }
       const body = await readBoundedModelsJson(res, GEMINI_MODELS_LIMITS.maxResponseBytes)
-      const parsed = parseGeminiModelsResponse(body, { maxRows: GEMINI_MODELS_LIMITS.maxRows - combined.length })
+      const parsed = parseGeminiModelsResponse(body, { maxRows: GEMINI_MODELS_LIMITS.maxRows - combined.length, alreadySeen: seen })
       if (parsed) {
         for (const m of parsed) {
           if (seen.has(m.id)) continue

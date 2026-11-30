@@ -133,6 +133,48 @@ describe('gemini-byok wiring (#9418)', () => {
       assert.deepEqual(offered('gemini-1.5-pro').levels, [])
     })
 
+    it('Gemini 3.1 Pro offers medium as well; 3 Pro keeps low and high only', () => {
+      const levels = (id) => geminiThinkingRoster(id)?.reasoningLevels
+      assert.deepEqual(levels('gemini-3-pro-preview'), ['default', 'low', 'high'])
+      assert.deepEqual(levels('gemini-3-pro'), ['default', 'low', 'high'])
+      assert.deepEqual(levels('gemini-3.1-pro'), ['default', 'low', 'medium', 'high'])
+      assert.deepEqual(levels('gemini-3.1-pro-preview'), ['default', 'low', 'medium', 'high'])
+      assert.deepEqual(levels('models/gemini-3.2-pro-preview'), ['default', 'low', 'medium', 'high'])
+      // Flash is unaffected by the minor version.
+      assert.deepEqual(levels('gemini-3.1-flash-preview'), ['default', 'minimal', 'low', 'medium', 'high'])
+    })
+
+    it('medium reaches a 3.1 Pro request as thinkingLevel MEDIUM; 3 Pro behaves as before', () => {
+      const cfgFor = (model, level) => anthropicRequestToGemini({ model, messages: [{ role: 'user', content: 'hi' }], thinking: { thinkingLevel: level } }).generationConfig.thinkingConfig
+      assert.deepEqual(cfgFor('gemini-3.1-pro-preview', 'medium'), { includeThoughts: true, thinkingLevel: 'MEDIUM' })
+      assert.deepEqual(cfgFor('gemini-3.1-pro', 'low'), { includeThoughts: true, thinkingLevel: 'LOW' })
+      assert.deepEqual(cfgFor('gemini-3-pro-preview', 'high'), { includeThoughts: true, thinkingLevel: 'HIGH' })
+      // Unchanged: an unoffered level on 3 Pro is still passed through (the gate, not the translator, refuses it).
+      assert.deepEqual(cfgFor('gemini-3-pro-preview', 'medium'), { includeThoughts: true, thinkingLevel: 'MEDIUM' })
+    })
+
+    it('the gate offers 3.1 Pro medium from a discovered row', async () => {
+      const fetchFn = async () => jsonResponse({ models: [row('gemini-3.1-pro-preview'), row('gemini-3-pro-preview')] })
+      await refreshGeminiModels({ providerName: 'gemini-byok', apiKey: fakeKey('three1'), fetchFn, force: true })
+      const offered = (model) => resolveSessionThinkingLevels({ provider: 'gemini-byok', session: { model } }).levels
+      assert.deepEqual(offered('gemini-3.1-pro-preview'), ['default', 'low', 'medium', 'high'])
+      assert.deepEqual(offered('gemini-3-pro-preview'), ['default', 'low', 'high'])
+    })
+
+    it('a catalog reloaded from the persisted cache still carries the roster', async () => {
+      const fetchFn = async () => jsonResponse({ models: [row('gemini-3.1-pro-preview'), row('gemini-2.5-flash'), row('gemini-2.0-flash')] })
+      await refreshGeminiModels({ providerName: 'gemini-byok', apiKey: fakeKey('cache'), fetchFn, force: true })
+      // Drop the in-memory registry; the next lookup rebuilds it from the cache file in the temp config dir.
+      _resetProviderRegistryCacheForTests()
+      const rows = getRegistryForProvider('gemini-byok').getModels()
+      const byId = (id) => rows.find((r) => r.fullId === id)
+      assert.deepEqual(byId('gemini-3.1-pro-preview')?.reasoningLevels, ['default', 'low', 'medium', 'high'])
+      assert.equal(byId('gemini-3.1-pro-preview')?.defaultReasoningLevel, 'default')
+      assert.deepEqual(byId('gemini-2.5-flash')?.reasoningLevels, ['default', 'low', 'medium', 'high'])
+      assert.equal(byId('gemini-2.0-flash')?.reasoningLevels, undefined)
+      assert.deepEqual(resolveSessionThinkingLevels({ provider: 'gemini-byok', session: { model: 'gemini-3.1-pro-preview' } }).levels, ['default', 'low', 'medium', 'high'])
+    })
+
     it('set_thinking_level applies an offered level to a real session, replays it, and reaches the request', async () => {
       const { session, entry, sessions } = liveEntry('gemini-2.5-pro')
       sessions.set('s1', entry)
@@ -303,6 +345,28 @@ describe('gemini-byok wiring (#9418)', () => {
       const rows = await fetchGeminiModels({ apiKey: fakeKey('rows'), fetchFn })
       assert.equal(rows.length, 500)
       assert.equal(calls, 2, 'no third page once 500 rows are held')
+    })
+
+    const idPage = (from, to, token) => ({ models: Array.from({ length: to - from }, (_, i) => row(`gemini-p-${from + i}`)), ...(token ? { nextPageToken: token } : {}) })
+    const pagedFetch = (pages) => {
+      let n = 0
+      return { fetchFn: async () => jsonResponse(pages[Math.min(n++, pages.length - 1)]), calls: () => n }
+    }
+
+    it('overlapping pages are deduped BEFORE the 500 allowance: 500 distinct ids are all kept', async () => {
+      const { fetchFn } = pagedFetch([idPage(0, 200, 'a'), idPage(100, 300, 'b'), idPage(200, 500)])
+      const rows = await fetchGeminiModels({ apiKey: fakeKey('dedupe'), fetchFn })
+      assert.equal(rows.length, 500)
+      assert.equal(new Set(rows.map((r) => r.id)).size, 500)
+      assert.equal(rows[499].id, 'gemini-p-499')
+    })
+
+    it('more than 500 distinct ids over overlapping pages keeps exactly the first 500, in first-seen order', async () => {
+      const { fetchFn, calls } = pagedFetch([idPage(0, 200, 'a'), idPage(100, 400, 'b'), idPage(300, 700, 'c'), idPage(700, 900)])
+      const rows = await fetchGeminiModels({ apiKey: fakeKey('overflow'), fetchFn })
+      assert.equal(rows.length, 500)
+      assert.deepEqual(rows.map((r) => r.id), Array.from({ length: 500 }, (_, i) => `gemini-p-${i}`))
+      assert.equal(calls(), 3, 'no fourth page once 500 are held')
     })
 
     it('a single page of 10,000 rows yields 500, and the persisted catalog is bounded too', async () => {

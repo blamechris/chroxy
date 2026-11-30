@@ -474,6 +474,8 @@ const GEMINI_25_THINKING_BUDGETS = Object.freeze({
 // facts that move with Google's releases.
 const GEMINI_25_OFFERED = Object.freeze({ low: true, medium: true, high: true })
 const GEMINI_3_PRO_OFFERED = Object.freeze({ low: true, high: true })
+// Gemini 3.1 Pro (and later 3.x Pro minors) adds `medium`.
+const GEMINI_3_1_PRO_OFFERED = Object.freeze({ low: true, medium: true, high: true })
 const GEMINI_3_FLASH_OFFERED = Object.freeze({ minimal: true, low: true, medium: true, high: true })
 
 /** Model id without a leading `models/`, lower-cased and trimmed. */
@@ -509,7 +511,9 @@ export function geminiThinkingRoster(model) {
   if (isGemini25(modelId)) {
     offered = GEMINI_25_OFFERED
   } else if ((geminiMajorVersion(modelId) ?? 0) >= 3) {
-    offered = isGeminiFlashFamily(modelId) ? GEMINI_3_FLASH_OFFERED : GEMINI_3_PRO_OFFERED
+    offered = isGeminiFlashFamily(modelId)
+      ? GEMINI_3_FLASH_OFFERED
+      : (/^gemini-3\.[1-9]/.test(modelId) ? GEMINI_3_1_PRO_OFFERED : GEMINI_3_PRO_OFFERED)
   }
   if (!offered) return null
   return {
