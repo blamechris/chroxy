@@ -82,6 +82,7 @@ import { StdinDisabledBanner } from './components/StdinDisabledBanner'
 import { WelcomeScreen } from './components/WelcomeScreen'
 import { NotificationBanners, permissionNotificationStatus } from './components/NotificationBanners'
 import { ContinuationOpportunities } from './components/ContinuationOpportunities'
+import { focusComposer } from './utils/focus-composer'
 import { PendingPairRequests } from './components/PendingPairRequests'
 import { type ToastItem } from './components/Toast'
 import { FileBrowserPanel } from './components/FileBrowserPanel'
@@ -2481,8 +2482,7 @@ export function App() {
 
   const handlePlanFeedback = useCallback(() => {
     // Focus the input bar so the user can type feedback
-    const textarea = document.querySelector<HTMLTextAreaElement>('.input-bar textarea')
-    textarea?.focus()
+    focusComposer()
   }, [])
 
   const handleFileSelect = useCallback((path: string) => {
@@ -3206,7 +3206,7 @@ export function App() {
           isSessionStarting={sessionIsStarting}
           permissionStatus={permissionStatus}
         />
-        <ContinuationOpportunities connected={isConnected} onContinue={continueFromSeed} />
+        <ContinuationOpportunities connected={isConnected} onContinue={continueFromSeed} onEmptied={focusComposer} />
 
         {/* Normal session UI. #5204 — suppressed while the Control Room tab
             is active (the CR view above takes the main content area). */}
