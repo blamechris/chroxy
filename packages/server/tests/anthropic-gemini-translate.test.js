@@ -61,8 +61,9 @@ describe('anthropic-gemini-translate', () => {
       assert.equal(out.properties.url.format, undefined)
       assert.equal(out.properties.url.minLength, 1)
       assert.equal(out.properties.createdAt.format, 'date-time')
-      // Gemini Schema.enum requires string type and string elements
-      assert.deepEqual(out.properties.priority, { type: 'string', enum: ['1', '2', '3'] })
+      // Gemini Schema.enum is string-only: a numeric enum keeps its type and is
+      // described rather than stringified (#9417)
+      assert.deepEqual(out.properties.priority, { type: 'integer', description: 'Allowed values: 1, 2, 3.' })
       // Required filters out keys absent from properties
       assert.deepEqual(out.required, ['url'])
     })
@@ -304,7 +305,9 @@ describe('anthropic-gemini-translate', () => {
         cache_creation_input_tokens: 0,
       })
       assert.deepEqual(finalMessage.content, [
-        { type: 'thinking', thinking: 'Plan: read file', signature: 'sig-t' },
+        // signed and unsigned thought parts keep their own boundaries (#9417)
+        { type: 'thinking', thinking: 'Plan: ', signature: 'sig-t' },
+        { type: 'thinking', thinking: 'read file' },
         { type: 'text', text: 'Let me check.' },
         { type: 'tool_use', id: 'fc-1', name: 'Read', input: { file_path: 'AGENTS.md' }, thoughtSignature: 'sig-fc-1' },
       ])
