@@ -113,4 +113,151 @@ describe('ContinuationOpportunities', () => {
     await new Promise(r => setTimeout(r, 20))
     expect(fetchMock).not.toHaveBeenCalled()
   })
+  describe('notice list (#9407)', () => {
+    const many = (n: number, over: Partial<typeof item> = {}, prefix = 'n') =>
+      Array.from({ length: n }, (_, i) => ({ ...item, id: `${prefix}-${i}`, seedPath: `/vault/${prefix}-${i}.md`, ...over }))
+    const expired = { available: false, unavailable: 'expired' as string | null }
+    const serve = (items: ReturnType<typeof many>) =>
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(items)))
+    const cards = () => screen.queryAllByTestId('continuation-card')
+
+    it('collapses 50 expired notices into one summary row, with bulk dismiss', async () => {
+      serve(many(50, expired))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      const row = await screen.findByTestId('continuation-summary')
+      expect(row.textContent).toContain('50 earlier notices are no longer available')
+      expect(screen.getAllByTestId('continuation-summary')).toHaveLength(1)
+      expect(cards()).toHaveLength(0)
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss these' }))
+      expect(screen.queryByTestId('continuation-summary')).not.toBeInTheDocument()
+      expect(cards()).toHaveLength(0)
+    })
+    it('expands the collapsed notices into a bounded scroll region with per-card Dismiss', async () => {
+      serve(many(4, expired))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      const toggle = await screen.findByTestId('continuation-toggle-unavailable')
+      expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      fireEvent.click(toggle)
+      expect(toggle).toHaveAttribute('aria-expanded', 'true')
+      expect(cards()).toHaveLength(4)
+      expect(screen.getByTestId('continuation-unavailable-list')).toBeInTheDocument()
+      fireEvent.click(screen.getAllByRole('button', { name: 'Dismiss' })[0]!)
+      expect(cards()).toHaveLength(3)
+      expect(screen.getByTestId('continuation-summary').textContent).toContain('3 earlier notices')
+    })
+    it('Dismiss all clears 50 expired notices', async () => {
+      serve(many(50, expired))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss all' }))
+      expect(screen.queryByRole('region', { name: 'Continue from seed' })).not.toBeInTheDocument()
+      expect(screen.queryByTestId('continuation-summary')).not.toBeInTheDocument()
+    })
+    it('keeps one available notice as a full card among 49 expired', async () => {
+      serve([...many(1, {}, 'live'), ...many(49, expired)])
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByTestId('continuation-summary')
+      expect(cards()).toHaveLength(1)
+      expect(screen.getByText('Wave complete — next session ready')).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Continue from seed' })).toBeEnabled()
+      expect(screen.getByTestId('continuation-summary').textContent).toContain('49 earlier notices')
+    })
+    it.each([
+      ['available', {}, 'Wave complete — next session ready'],
+      ['checking', { available: false, unavailable: 'checking metadata' }, 'Wave complete — checking the seed'],
+      ['expired', expired, 'Wave complete — seed expired'],
+      ['other reason', { available: false, unavailable: 'changed' }, 'Wave complete — seed unavailable'],
+    ])('headline for %s', async (_name, over, text) => {
+      serve(many(1, over))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByRole('region', { name: 'Continue from seed' })
+      if (text.endsWith('ready') || text.endsWith('the seed')) {
+        expect(screen.queryByRole('button', { name: 'Show' })).not.toBeInTheDocument()
+      } else {
+        fireEvent.click(screen.getByRole('button', { name: 'Show' }))
+      }
+      expect(screen.getByText(text)).toBeInTheDocument()
+    })
+    it('bounds live notices to 3 with a Show more / Show fewer control', async () => {
+      serve(many(5))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByRole('button', { name: 'Show 2 more' })
+      expect(cards()).toHaveLength(3)
+      expect(screen.getByText('/vault/n-0.md')).toBeInTheDocument()
+      expect(screen.queryByText('/vault/n-3.md')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Show 2 more' }))
+      expect(cards()).toHaveLength(5)
+      fireEvent.click(screen.getByRole('button', { name: 'Show fewer' }))
+      expect(cards()).toHaveLength(3)
+    })
+    it('offers Dismiss all only when more than one notice is visible', async () => {
+      serve(many(1))
+      const { unmount } = render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByTestId('continuation-card')
+      expect(screen.queryByRole('button', { name: 'Dismiss all' })).not.toBeInTheDocument()
+      unmount()
+      serve(many(2))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Dismiss all' }))
+      expect(cards()).toHaveLength(0)
+    })
+    it('keeps a notice whose own Continue just failed as a full card', async () => {
+      const fetchMock = vi.fn().mockImplementationOnce(async () => response())
+        .mockImplementation(async () => response([{ ...item, available: false, unavailable: 'changed' }]))
+      vi.stubGlobal('fetch', fetchMock)
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Continue from seed' }))
+      await screen.findByRole('status')
+      expect(cards()).toHaveLength(1)
+      expect(screen.getByText(item.seedPath)).toBeInTheDocument()
+      expect(screen.getByRole('button', { name: 'Continue from seed' })).toBeDisabled()
+      expect(screen.queryByTestId('continuation-summary')).not.toBeInTheDocument()
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
+      expect(cards()).toHaveLength(0)
+    })
+    it('shows a refresh failure once at section level, even while every notice is collapsed', async () => {
+      let fail = false
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => {
+        if (fail) throw new Error('offline')
+        return response(many(2, expired))
+      }))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByTestId('continuation-summary')
+      expect(screen.queryByTestId('continuation-error')).not.toBeInTheDocument()
+      fail = true
+      fireEvent.focus(window)
+      const err = await screen.findByTestId('continuation-error')
+      expect(err.textContent).toContain('Unable to check this seed')
+      expect(cards()).toHaveLength(0)
+      fireEvent.click(screen.getByRole('button', { name: 'Show' }))
+      expect(screen.getAllByText(/Unable to check this seed/)).toHaveLength(1)
+    })
+    it('resets the unavailable expansion once that group empties', async () => {
+      let batch = 'a'
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(many(2, expired, batch))))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByTestId('continuation-toggle-unavailable'))
+      expect(cards()).toHaveLength(2)
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss these' }))
+      expect(screen.queryByTestId('continuation-summary')).not.toBeInTheDocument()
+      batch = 'b'
+      fireEvent.focus(window)
+      const toggle = await screen.findByTestId('continuation-toggle-unavailable')
+      expect(toggle).toHaveAttribute('aria-expanded', 'false')
+      expect(cards()).toHaveLength(0)
+    })
+    it('resets Show fewer once the live group is back within the bound', async () => {
+      let current = many(5, {}, 'a')
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(current)))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByRole('button', { name: 'Show 2 more' }))
+      expect(cards()).toHaveLength(5)
+      current = many(1, {}, 'b')
+      fireEvent.focus(window)
+      await waitFor(() => expect(cards()).toHaveLength(1))
+      current = many(5, {}, 'c')
+      fireEvent.focus(window)
+      await screen.findByRole('button', { name: 'Show 2 more' })
+      expect(cards()).toHaveLength(3)
+    })
+  })
 })

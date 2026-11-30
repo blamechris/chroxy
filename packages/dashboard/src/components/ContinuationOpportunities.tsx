@@ -14,6 +14,14 @@ interface Opportunity {
 
 const CHECKING = 'checking metadata'
 const MAX_CHECKING_REPOLLS = 3
+const MAX_LIVE_SHOWN = 3
+
+function headline(item: Opportunity): string {
+  if (item.available) return 'Wave complete — next session ready'
+  if (item.unavailable === CHECKING) return 'Wave complete — checking the seed'
+  if (item.unavailable === 'expired') return 'Wave complete — seed expired'
+  return 'Wave complete — seed unavailable'
+}
 
 /** A path-only announcement never creates a session until Continue is pressed. */
 export function ContinuationOpportunities({ connected, onContinue }: {
@@ -26,8 +34,12 @@ export function ContinuationOpportunities({ connected, onContinue }: {
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const dismissed = useRef(new Map<string, number>())
+  // A notice whose own Continue just failed stays a full card so its manual path remains visible.
+  const [pinned, setPinned] = useState<ReadonlyMap<string, number>>(() => new Map())
   const controller = useRef<AbortController | null>(null)
   const continuing = useRef(false)
+  const [showAllLive, setShowAllLive] = useState(false)
+  const [showUnavailable, setShowUnavailable] = useState(false)
 
   const refresh = useCallback(async () => {
     const token = apiToken ?? getLocalConnectionToken()
@@ -68,6 +80,9 @@ export function ContinuationOpportunities({ connected, onContinue }: {
     setItems([])
     setError(null)
     dismissed.current.clear()
+    setPinned(new Map())
+    setShowAllLive(false)
+    setShowUnavailable(false)
     if (!connected) { setItems([]); return }
     const check = () => { if (!document.hidden && !continuing.current) void refresh() }
     check()
@@ -97,16 +112,37 @@ export function ContinuationOpportunities({ connected, onContinue }: {
     return () => clearTimeout(timer)
   }, [connected, checking, repolls, refresh])
 
+  const dismiss = (list: Opportunity[]) => {
+    for (const entry of list) dismissed.current.set(entry.id, entry.ts)
+    setPinned((current) => {
+      const next = new Map(current)
+      for (const entry of list) next.delete(entry.id)
+      return next
+    })
+    setItems((current) => [...current])
+  }
   const visible = items.filter((item) => dismissed.current.get(item.id) !== item.ts)
+  // Live = available or still being fingerprinted; the daemon's newest-first order is kept in each group.
+  const isLive = (item: Opportunity) => item.available || item.unavailable === CHECKING || pinned.get(item.id) === item.ts
+  const live = visible.filter(isLive)
+  const gone = visible.filter((item) => !isLive(item))
+  const shownLive = showAllLive ? live : live.slice(0, MAX_LIVE_SHOWN)
+  const hiddenLive = live.length - shownLive.length
+  // An expand toggle must not outlive the group it expands.
+  const liveCount = live.length
+  const goneCount = gone.length
+  useEffect(() => { if (liveCount <= MAX_LIVE_SHOWN) setShowAllLive(false) }, [liveCount])
+  useEffect(() => { if (goneCount === 0) setShowUnavailable(false) }, [goneCount])
   if (!connected || visible.length === 0) return null
-  return <section aria-label="Continue from seed" className="continuation-opportunities">
-    {visible.map((item) => <div key={item.id} className="continuation-opportunity">
-      <strong>Wave complete — next session ready</strong>
+  const renderCard = (item: Opportunity) => <div key={item.id} className="continuation-opportunity" data-testid="continuation-card">
+      <strong>{headline(item)}</strong>
       <div className="continuation-path">{item.seedPath}</div>
       <div className="continuation-path">{item.cwd}</div>
-      {(!item.available || error) && <p role="status">{error || (item.unavailable === CHECKING
-        ? 'Checking the seed…'
-        : `Seed unavailable (${item.unavailable || 'unknown'}). Copy the path above and continue manually.`)}</p>}
+      {!item.available && <p role="status">{pinned.get(item.id) === item.ts
+        ? 'Seed unavailable or changed. Copy the path above and continue manually.'
+        : item.unavailable === CHECKING
+          ? 'Checking the seed…'
+          : `Seed unavailable (${item.unavailable || 'unknown'}). Copy the path above and continue manually.`}</p>}
       <button type="button" className="notification-banner-btn continuation-continue" disabled={busy || !item.available} onClick={async () => {
         if (continuing.current) return
         continuing.current = true
@@ -114,7 +150,7 @@ export function ContinuationOpportunities({ connected, onContinue }: {
         try {
           const fresh = (await refresh())?.find((next) => next.id === item.id && next.ts === item.ts)
           if (!fresh?.available) {
-            setError('Seed unavailable or changed. Copy the path above and continue manually.')
+            setPinned((current) => new Map(current).set(item.id, item.ts))
             return
           }
           onContinue({ cwd: fresh.cwd, seed: fresh.seedPath })
@@ -123,9 +159,29 @@ export function ContinuationOpportunities({ connected, onContinue }: {
         } finally { continuing.current = false; setBusy(false) }
       }}>Continue from seed</button>
       <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" onClick={() => {
-        dismissed.current.set(item.id, item.ts)
-        setItems((current) => [...current])
+        dismiss([item])
       }}>Dismiss</button>
-    </div>)}
+    </div>
+  return <section aria-label="Continue from seed" className="continuation-opportunities">
+    {error && <p role="status" data-testid="continuation-error">{error}</p>}
+    {visible.length > 1 && <div className="continuation-controls">
+      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss-all" onClick={() => dismiss(visible)}>Dismiss all</button>
+    </div>}
+    {shownLive.map(renderCard)}
+    {(hiddenLive > 0 || (showAllLive && live.length > MAX_LIVE_SHOWN)) && <div className="continuation-controls">
+      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-show-more" onClick={() => setShowAllLive((open) => !open)}>
+        {showAllLive ? 'Show fewer' : `Show ${hiddenLive} more`}
+      </button>
+    </div>}
+    {gone.length > 0 && <div className="continuation-summary" data-testid="continuation-summary">
+      <span>{gone.length === 1 ? '1 earlier notice is no longer available' : `${gone.length} earlier notices are no longer available`}</span>
+      <div className="continuation-controls">
+        <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-toggle-unavailable" aria-expanded={showUnavailable} onClick={() => setShowUnavailable((open) => !open)}>
+          {showUnavailable ? 'Hide' : 'Show'}
+        </button>
+        <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss-unavailable" onClick={() => dismiss(gone)}>Dismiss these</button>
+      </div>
+      {showUnavailable && <div className="continuation-unavailable-list" data-testid="continuation-unavailable-list">{gone.map(renderCard)}</div>}
+    </div>}
   </section>
 }
