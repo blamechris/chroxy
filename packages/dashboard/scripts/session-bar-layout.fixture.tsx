@@ -5,6 +5,7 @@ import '../src/theme/components.css'
 import { Sidebar, type RepoNode } from '../src/components/Sidebar'
 import { SessionBar, type SessionTabData } from '../src/components/SessionBar'
 import { ViewSwitcher } from '../src/components/ViewSwitcher'
+import { FooterBar } from '../src/components/FooterBar'
 
 // #9422: the real shell of the dashboard around the session tab bar, with the
 // production styles: the `#app.with-sidebar` grid, the real Sidebar at the
@@ -90,6 +91,19 @@ function Fixture() {
         />
         <div style={{ flex: 1 }} />
       </div>
+      {/* The real footer: a grid item spanning both tracks, with a long cwd, model and cost. */}
+      <FooterBar
+        connectionPhase="connected"
+        serverVersion="0.11.10"
+        cwd="/Users/someone/Projects/a-repository-with-a-very-long-working-directory-name/packages/server"
+        model="claude-sonnet-4-5-20250929"
+        modelLabel="Claude Sonnet 4.5 (1M context)"
+        cost={123.4567}
+        isBusy={false}
+        agentCount={0}
+        onShowQr={noop}
+        onShareSession={noop}
+      />
     </div>
   )
 }

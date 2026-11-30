@@ -7536,13 +7536,27 @@ button.sidebar-token-view-session-row:hover {
   grid-column: 1 / -1;
   min-height: 22px;
   flex-shrink: 0;
+  /* #9422: the footer spans both grid tracks, and a nowrap row's min-content (version,
+     connection, cwd, model, cost, QR, Share) widened the `1fr` track, so the whole page
+     grew past a phone's width (488px at 390px). `min-width: 0` alone does not stop it;
+     it takes `overflow: hidden` on the bar and `min-width: 0` on both groups. */
+  min-width: 0;
+  overflow: hidden;
 }
 
 .footer-left, .footer-right {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
 }
+
+/* The left group (version, connection, cwd) is the part that gives way: it takes the
+   room the right group leaves, and the cwd inside it ends in an ellipsis. QR and Share
+   keep their size at the head of the right group. */
+.footer-left { flex: 1 1 0; overflow: hidden; }
+.footer-right { flex: 0 1 auto; overflow: hidden; }
+.footer-right > .footer-qr-btn { flex-shrink: 0; }
 
 .footer-version {
   color: var(--text-muted);
@@ -7572,6 +7586,7 @@ button.sidebar-token-view-session-row:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 200px;
+  min-width: 0;
 }
 
 .footer-model {
@@ -8759,6 +8774,9 @@ button.sidebar-token-view-session-row:hover {
      once the new-session button is out of it: nothing a tab holds fits. The sidebar
      takes at most 40% of the window here (156px at 390px), and the strip gets the rest. */
   #app.with-sidebar > .sidebar { max-width: 40vw; }
+  /* Drag-resize is effectively dead at this width (it clamps to a 160px minimum from the
+     stored width), and between 450px and 600px a stored width above 40vw is overridden.
+     That is acceptable at phone width. */
   /* Every control in a tab is at least 44px (AGENTS.md tap targets), grown rather than
      given a hit slop: the strip clips whatever sticks out of it. The cwd and model chips
      are secondary (their full text stays in the sidebar row and the header); dropping
@@ -8771,6 +8789,8 @@ button.sidebar-token-view-session-row:hover {
   /* There is no hover on a touch screen to reveal the close control (#5205). */
   .tab-close { opacity: 1; min-width: 44px; min-height: 44px; margin-right: -8px; }
   .btn-new-session { width: 44px; height: 44px; }
+  /* The footer's QR and Share buttons are controls too. */
+  .footer-qr-btn { min-width: 44px; min-height: 44px; }
   .chat-messages { padding: 10px; gap: 8px; }
   .msg, .msg-row, .tool-bubble, .permission-prompt, .question-prompt { max-width: 92%; font-size: var(--text-base); }
   /* The dropped record's own rule (0,2,0) outranks the line above (0,1,0). */

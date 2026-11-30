@@ -116,6 +116,38 @@ describe('session tab bar layout at phone width (#9422)', () => {
     }
   })
 
+  // The footer spans both grid tracks; its nowrap row used to widen the `1fr` track (488px at 390px).
+  for (const width of [390, 320]) {
+    test(`${width}px: the footer does not widen the page, and QR and Share are fully on screen`, async () => {
+      const page = await openPage(width)
+      try {
+        const m = await page.evaluate(() => {
+          const box = sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height } }
+          return { vw: innerWidth, scrollWidth: document.documentElement.scrollWidth, footer: box('[data-testid="footer-bar"]'), qr: box('[aria-label="Show QR code"]'), share: box('[aria-label="Share this session"]') }
+        })
+        assert.ok(m.scrollWidth <= m.vw, `the page is ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+        assert.ok(m.footer.right <= m.vw + 0.5, `the footer ends at ${m.footer.right.toFixed(1)} of ${m.vw}`)
+        for (const name of ['qr', 'share']) {
+          const b = m[name]
+          assert.ok(b.left >= -0.5 && b.right <= m.vw + 0.5 && b.right <= m.footer.right + 0.5, `${name} spans ${b.left.toFixed(1)}..${b.right.toFixed(1)} of ${m.vw}`)
+          assert.ok(b.width >= 44 - 0.5 && b.height >= 44 - 0.5, `${name} is ${b.width.toFixed(1)}x${b.height.toFixed(1)}`)
+        }
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  test('390px: the working-directory and model chips are hidden on the tab', async () => {
+    const page = await openPage(390, '?sessions=2')
+    try {
+      const m = await page.evaluate(() => ['.tab-cwd', '.tab-model'].map(sel => { const el = document.querySelector(`.session-tab.active ${sel}`); return { sel, found: !!el, display: el && getComputedStyle(el).display } }))
+      assert.deepEqual(m, [{ sel: '.tab-cwd', found: true, display: 'none' }, { sel: '.tab-model', found: true, display: 'none' }])
+    } finally {
+      await page.close()
+    }
+  })
+
   test('1660px: a name that fits is not shortened (the ellipsis is for a narrow strip only)', async () => {
     const page = await openPage(1660, '?sessions=2')
     try {

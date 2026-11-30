@@ -99,6 +99,8 @@ export function HeaderOverflowMenu({
       // 6px below the trigger (the popover's `top`) and 8px of air at the bottom edge.
       // No floor (#9420): a floor taller than the room put the bottom of the menu
       // past the window edge, and the menu scrolls inside whatever height it gets.
+      // With the trigger within 14px of the window's bottom this is `max-height: 0`: a menu
+      // with no room at all, and nothing better is possible there.
       setMaxHeight(Math.max(0, Math.floor(window.innerHeight - trigger.getBoundingClientRect().bottom - 6 - 8)))
     }
     fit()
