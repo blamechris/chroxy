@@ -678,10 +678,10 @@ const FORWARD_SKIPS = Object.freeze({
   // The two PTY/channel drivers: the model is whatever the attached Claude
   // session is already running, so there is no switch to validate.
   noModelSwitch: Object.freeze(['claude-channel', 'claude-tui']),
-  // Only codex advertises per-model `reasoningLevels` today (#7730/#7736).
+  // Only codex and gemini-byok (#9418) advertise per-model `reasoningLevels`.
   noAdvertisedLevels: Object.freeze([
     'claude-byok', 'claude-channel', 'claude-cli', 'claude-sdk', 'claude-tui',
-    'deepseek', 'gemini', 'gemini-byok', 'ollama', COMPAT_PROVIDER,
+    'deepseek', 'gemini', 'ollama', COMPAT_PROVIDER,
   ]),
 })
 
@@ -1003,10 +1003,15 @@ describe('#7731 FORWARD: every emitted id resolves to metadata, pricing and a wo
     // advertised efforts and the 31 efforts across them. A catalog that drops a
     // level on its way to the wire goes red HERE rather than quietly narrowing
     // what this loop validates.
-    assert.equal(rowsWithLevels, Object.keys(CODEX_PRODUCER_EFFORTS).length,
-      'the rows carrying reasoningLevels are no longer exactly the stubbed codex producer rows')
-    assert.equal(levelsChecked, Object.values(CODEX_PRODUCER_EFFORTS).reduce((n, l) => n + l.length, 0),
-      'the levels reaching the wire are no longer exactly the efforts the stubbed producer advertised')
+    // gemini-byok (#9418): the stubbed producer's two Gemini 2.5 rows each offer
+    // `default`, `low`, `medium`, `high`; its 2.0 row takes no thinking control.
+    // Written out by hand, not derived from the roster function under test.
+    const GEMINI_BYOK_ROWS_WITH_LEVELS = 2
+    const GEMINI_BYOK_LEVELS_PER_ROW = 4
+    assert.equal(rowsWithLevels, Object.keys(CODEX_PRODUCER_EFFORTS).length + GEMINI_BYOK_ROWS_WITH_LEVELS,
+      'the rows carrying reasoningLevels are no longer exactly the stubbed codex and gemini-byok producer rows')
+    assert.equal(levelsChecked, Object.values(CODEX_PRODUCER_EFFORTS).reduce((n, l) => n + l.length, 0) + GEMINI_BYOK_ROWS_WITH_LEVELS * GEMINI_BYOK_LEVELS_PER_ROW,
+      'the levels reaching the wire are no longer exactly the efforts the stubbed producers advertised')
   })
 
   it('a level NO model advertises is still refused (the accept-everything control)', async () => {

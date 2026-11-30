@@ -25,6 +25,7 @@
 
 import { ClaudeByokSession } from './byok-session.js'
 import { createAnthropicGeminiShimClient } from './anthropic-gemini-shim.js'
+import { geminiThinkingRoster } from './anthropic-gemini-translate.js'
 import { resolveGeminiApiKey } from './gemini-credentials.js'
 import {
   GEMINI_API_FALLBACK_MODELS,
@@ -34,6 +35,7 @@ import {
 } from './gemini-models.js'
 import { getRegistryForProvider } from './models.js'
 import { BILLING_CLASSES } from './billing-class.js'
+import { LEGACY_DEFAULT_THINKING_LEVEL } from '@chroxy/protocol'
 
 const DEFAULT_GEMINI_API_MODEL = 'gemini-2.5-pro'
 const GEMINI_DEPRECATED_SEED_IDS = Object.freeze(new Set())
@@ -59,7 +61,27 @@ export class GeminiByokSession extends ClaudeByokSession {
   static get capabilities() {
     return {
       ...ClaudeByokSession.capabilities,
+      // The `set_thinking_level` gate takes its roster from each model's registry
+      // row (`getModelMetadata` below), so a model with no thinking control — and
+      // Gemini 1.5 / 2.0 — refuses every level rather than sending one the API
+      // would reject.
+      thinkingLevel: true,
     }
+  }
+
+  /**
+   * Connection readiness must use the SAME resolver, and so the same precedence,
+   * as a direct session: `GEMINI_API_KEY`, then `GOOGLE_API_KEY`, then the stored
+   * key and its legacy alias. The generic resolver knows only the one declared key
+   * name. Never returns or logs the key beyond `value`, which the registry only
+   * tests for presence.
+   *
+   * @returns {{ value: string|null, source: 'env' | 'store' | 'unset' }}
+   */
+  static resolveAgentConnectionCredential() {
+    const resolved = resolveGeminiApiKey()
+    if (!resolved.key) return { value: null, source: 'unset' }
+    return { value: resolved.key, source: resolved.source === 'env' ? 'env' : 'store' }
   }
 
   static get preflight() {
@@ -110,8 +132,11 @@ export class GeminiByokSession extends ClaudeByokSession {
       const sourceLabel = resolved.source === 'env'
         ? `${resolved.envVar || 'GEMINI_API_KEY'} set`
         : resolved.source === 'store'
-          ? 'credential store'
-          : '~/.chroxy/credentials.json'
+          ? 'GEMINI_API_KEY in the credential store'
+          : 'legacy geminiApiKey in ~/.chroxy/credentials.json'
+      // `source` is the closed wire enum ('env' | 'oauth' | 'none'), where 'env'
+      // means "an API key" whichever way it was found. WHERE the key came from is
+      // said by `envVar` (null unless an env var supplied it) and `detail`.
       return {
         ready: true,
         source: 'env',
@@ -155,6 +180,9 @@ export class GeminiByokSession extends ClaudeByokSession {
 
   static getModelMetadata(modelId) {
     if (typeof modelId !== 'string' || modelId.length === 0) return null
+    // The thinking roster is per model family and applies to a discovered id as
+    // much as a seeded one; absent (not empty) for a model with no thinking control.
+    const roster = geminiThinkingRoster(modelId)
     const hit = GEMINI_API_FALLBACK_MODELS.find((m) => m.id === modelId || m.fullId === modelId)
     if (hit) {
       return {
@@ -162,11 +190,12 @@ export class GeminiByokSession extends ClaudeByokSession {
         label: hit.label,
         fullId: hit.fullId,
         contextWindow: hit.contextWindow,
+        ...(roster || {}),
       }
     }
     // Never fabricate a context window for an unknown model id; live
     // `/v1beta/models` discovery supplies the real `inputTokenLimit`.
-    return { id: modelId, label: modelId, fullId: modelId, contextWindow: null }
+    return { id: modelId, label: modelId, fullId: modelId, contextWindow: null, ...(roster || {}) }
   }
 
   /**
@@ -196,7 +225,10 @@ export class GeminiByokSession extends ClaudeByokSession {
    * @param {string|null} level
    */
   setThinkingLevel(level) {
-    this._thinkingLevel = typeof level === 'string' && level.length > 0 ? level : null
+    // `default` is the roster's "model decides" entry: no override of our own.
+    this._thinkingLevel = typeof level === 'string' && level.length > 0 && level !== LEGACY_DEFAULT_THINKING_LEVEL
+      ? level
+      : null
   }
 
   /**

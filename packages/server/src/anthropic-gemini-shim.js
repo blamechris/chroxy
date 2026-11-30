@@ -29,10 +29,13 @@ export function normalizeGeminiModelPathId(model) {
   return model.trim().replace(/^models\//, '')
 }
 
+const GEMINI_LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]'])
+
 /**
  * Validate and normalize a Gemini API base URL. Rejects non-http(s) schemes,
  * embedded credentials (`user:pass@`), and query strings/fragments so an env
- * override cannot smuggle secrets or redirect to arbitrary schemes.
+ * override cannot smuggle secrets or redirect to arbitrary schemes. Plain `http:`
+ * is accepted for loopback hosts only.
  *
  * @param {string} [baseURL]
  * @returns {string}
@@ -49,6 +52,10 @@ export function normalizeGeminiBaseUrl(baseURL) {
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error(`Invalid Gemini API base URL scheme: ${parsed.protocol}`)
+  }
+  // The API key travels in a header: plain http is allowed only to this machine.
+  if (parsed.protocol === 'http:' && !GEMINI_LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new Error('Gemini API base URL must use https unless it points at a loopback host (localhost, 127.0.0.1 or [::1])')
   }
   if (parsed.username || parsed.password) {
     throw new Error('Gemini API base URL must not contain embedded credentials')
@@ -366,6 +373,8 @@ function createGeminiShimStream(cfg, params, opts) {
 
       const res = await withIdleDeadline(Promise.resolve(cfg.fetchFn(url, {
         method: 'POST',
+        // A misconfigured endpoint fails loudly; the key header is never replayed to a redirect target.
+        redirect: 'error',
         signal: requestSignal,
         headers: {
           'content-type': 'application/json',

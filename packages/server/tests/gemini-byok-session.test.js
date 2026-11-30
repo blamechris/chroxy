@@ -37,6 +37,12 @@ function restoreEnv(snap) {
   }
 }
 
+// Credential-shaped fixtures are assembled at run time, never written as one literal.
+const fakeKey = (tag) => ['AI', 'za-', tag].join('')
+
+// A real fetch Response: the models reader needs a body it can read through a reader.
+const jsonResponse = (obj) => new Response(JSON.stringify(obj), { status: 200, headers: { 'content-type': 'application/json' } })
+
 function sseStreamFromChunks(chunks) {
   const encoder = new TextEncoder()
   return {
@@ -87,7 +93,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
       assert.equal(caps.permissionFloor, true)
       assert.equal(caps.modelSwitch, true)
       assert.equal(caps.permissionModeSwitch, true)
-      assert.equal(caps.thinkingLevel, false)
+      assert.equal(caps.thinkingLevel, true)
       assert.equal(caps.streaming, true)
     })
 
@@ -99,6 +105,8 @@ describe('GeminiByokSession (gemini-byok)', () => {
         label: 'gemini-4-neon',
         fullId: 'gemini-4-neon',
         contextWindow: null,
+        reasoningLevels: ['default', 'low', 'high'],
+        defaultReasoningLevel: 'default',
       })
 
       const pro = GeminiByokSession.getModelMetadata('gemini-2.5-pro')
@@ -156,7 +164,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
       assert.ok(unready)
       assert.equal(unready.auth.ready, false)
 
-      process.env.GEMINI_API_KEY = 'AIza-live-test'
+      process.env.GEMINI_API_KEY = fakeKey('live-test')
       _resetCredsCacheForTest()
       const ready = listProviders().find((p) => p.name === 'gemini-byok')
       assert.equal(ready.auth.ready, true)
@@ -164,7 +172,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
     })
 
     it('integrates with AgentConnectionRegistry api route isolation', () => {
-      process.env.GEMINI_API_KEY = 'AIza-route-key'
+      process.env.GEMINI_API_KEY = fakeKey('route-key')
       const reg = new AgentConnectionRegistry({
         definitions: [{
           id: 'gemini-api-main',
@@ -210,26 +218,22 @@ describe('GeminiByokSession (gemini-byok)', () => {
       let calls = 0
       const fetchFn = async () => {
         calls++
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            models: [
-              {
-                name: 'models/gemini-4-neon',
-                displayName: 'Gemini 4 Neon',
-                inputTokenLimit: 2_000_000,
-                supportedGenerationMethods: ['generateContent'],
-                thinking: true,
-              },
-            ],
-          }),
-        }
+        return jsonResponse({
+          models: [
+            {
+              name: 'models/gemini-4-neon',
+              displayName: 'Gemini 4 Neon',
+              inputTokenLimit: 2_000_000,
+              supportedGenerationMethods: ['generateContent'],
+              thinking: true,
+            },
+          ],
+        })
       }
 
       const first = await refreshGeminiModels({
         providerName: 'gemini-byok',
-        apiKey: 'AIza-test',
+        apiKey: fakeKey('test'),
         fetchFn,
       })
       assert.ok(Array.isArray(first))
@@ -240,7 +244,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
       // Second call within TTL is cached (no extra HTTP request).
       const second = await refreshGeminiModels({
         providerName: 'gemini-byok',
-        apiKey: 'AIza-test',
+        apiKey: fakeKey('test'),
         fetchFn,
       })
       assert.equal(second, null)
@@ -252,22 +256,14 @@ describe('GeminiByokSession (gemini-byok)', () => {
       const fetchFn = async (url) => {
         calls++
         if (!url.includes('pageToken=')) {
-          return {
-            ok: true,
-            status: 200,
-            json: async () => ({
-              models: [{ name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', inputTokenLimit: 1_048_576, supportedGenerationMethods: ['generateContent'] }],
-              nextPageToken: 'page-2',
-            }),
-          }
+          return jsonResponse({
+            models: [{ name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', inputTokenLimit: 1_048_576, supportedGenerationMethods: ['generateContent'] }],
+            nextPageToken: 'page-2',
+          })
         }
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            models: [{ name: 'models/gemini-4-neon', displayName: 'Gemini 4 Neon', inputTokenLimit: 2_000_000, supportedGenerationMethods: ['generateContent'] }],
-          }),
-        }
+        return jsonResponse({
+          models: [{ name: 'models/gemini-4-neon', displayName: 'Gemini 4 Neon', inputTokenLimit: 2_000_000, supportedGenerationMethods: ['generateContent'] }],
+        })
       }
 
       // Unauthenticated call returns null without latching TTL
@@ -276,7 +272,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
       assert.equal(calls, 0)
 
       // Immediate authenticated call succeeds and fetches both pages
-      const authed = await refreshGeminiModels({ providerName: 'gemini-byok', apiKey: 'AIza-new', fetchFn })
+      const authed = await refreshGeminiModels({ providerName: 'gemini-byok', apiKey: fakeKey('new'), fetchFn })
       assert.equal(calls, 2)
       assert.deepEqual(authed.map((m) => m.fullId).sort(), ['gemini-2.5-pro', 'gemini-4-neon'])
     })
@@ -331,7 +327,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
         thinkingLevel: 'high',
         loadProjectInstructions: false,
       })
-      session._client = createAnthropicGeminiShimClient({ apiKey: 'AIza-test', fetchFn })
+      session._client = createAnthropicGeminiShimClient({ apiKey: fakeKey('test'), fetchFn })
 
       const events = []
       session.on('stream_start', (d) => events.push({ type: 'stream_start', ...d }))
