@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { bearerHeaders, getLocalConnectionToken } from '../utils/local-auth'
 import { useConnectionStore } from '../store/connection'
 import './ContinuationOpportunities.css'
@@ -24,9 +24,19 @@ function headline(item: Opportunity): string {
 }
 
 /** A path-only announcement never creates a session until Continue is pressed. */
-export function ContinuationOpportunities({ connected, onContinue }: {
+type PendingFocus =
+  | { kind: 'card'; neighborId: string | null }
+  | { kind: 'group' }
+  | { kind: 'all' }
+
+// Focus lands on Dismiss, never Continue: repeated Enter must not activate a notice.
+const DISMISS = '[data-testid="continuation-dismiss"]'
+
+export function ContinuationOpportunities({ connected, onContinue, onEmptied }: {
   connected: boolean
   onContinue: (options: { cwd: string; seed: string }) => void
+  /** Called after a dismiss that held focus emptied the section, which unmounts its own focus target. */
+  onEmptied?: () => void
 }) {
   const apiToken = useConnectionStore((state) => state.apiToken)
   const wsUrl = useConnectionStore((state) => state.wsUrl)
@@ -40,6 +50,9 @@ export function ContinuationOpportunities({ connected, onContinue }: {
   const continuing = useRef(false)
   const [showAllLive, setShowAllLive] = useState(false)
   const [showUnavailable, setShowUnavailable] = useState(false)
+  const sectionRef = useRef<HTMLElement | null>(null)
+  // Set by a Dismiss that held keyboard focus; resolved after React commits the removal.
+  const pendingFocus = useRef<PendingFocus | null>(null)
 
   const refresh = useCallback(async () => {
     const token = apiToken ?? getLocalConnectionToken()
@@ -112,7 +125,13 @@ export function ContinuationOpportunities({ connected, onContinue }: {
     return () => clearTimeout(timer)
   }, [connected, checking, repolls, refresh])
 
-  const dismiss = (list: Opportunity[]) => {
+  const dismiss = (list: Opportunity[], trigger: HTMLElement, pending: (rendered: string[]) => PendingFocus) => {
+    // Only a control that actually holds focus is replaced: mouse users keep their place.
+    if (document.activeElement === trigger) {
+      const rendered = Array.from(sectionRef.current?.querySelectorAll<HTMLElement>('[data-continuation-id]') ?? [])
+        .map((el) => el.dataset.continuationId as string)
+      pendingFocus.current = pending(rendered)
+    }
     for (const entry of list) dismissed.current.set(entry.id, entry.ts)
     setPinned((current) => {
       const next = new Map(current)
@@ -131,10 +150,29 @@ export function ContinuationOpportunities({ connected, onContinue }: {
   // An expand toggle must not outlive the group it expands.
   const liveCount = live.length
   const goneCount = gone.length
+  const visibleCount = visible.length
+  useLayoutEffect(() => {
+    const target = pendingFocus.current
+    if (!target) return
+    pendingFocus.current = null
+    if (!connected || visibleCount === 0) { onEmptied?.(); return }
+    const section = sectionRef.current
+    if (!section) return
+    const candidates: Array<HTMLElement | null> = []
+    if (target.kind === 'card' && target.neighborId !== null) {
+      const cards = Array.from(section.querySelectorAll<HTMLElement>('[data-continuation-id]'))
+      candidates.push(cards.find((el) => el.dataset.continuationId === target.neighborId)?.querySelector<HTMLElement>(DISMISS) ?? null)
+    }
+    if (target.kind === 'group') candidates.push(section.querySelector<HTMLElement>(`[data-testid="continuation-card"] ${DISMISS}`))
+    if (target.kind === 'card') candidates.push(section.querySelector<HTMLElement>('[data-testid="continuation-toggle-unavailable"]'))
+    candidates.push(section.querySelector<HTMLElement>('[data-testid="continuation-dismiss-all"]'))
+    candidates.push(section)
+    candidates.find((el) => el && (el.focus(), document.activeElement === el))
+  })
   useEffect(() => { if (liveCount <= MAX_LIVE_SHOWN) setShowAllLive(false) }, [liveCount])
   useEffect(() => { if (goneCount === 0) setShowUnavailable(false) }, [goneCount])
   if (!connected || visible.length === 0) return null
-  const renderCard = (item: Opportunity) => <div key={item.id} className="continuation-opportunity" data-testid="continuation-card">
+  const renderCard = (item: Opportunity) => <div key={item.id} className="continuation-opportunity" data-testid="continuation-card" data-continuation-id={item.id}>
       <strong>{headline(item)}</strong>
       <div className="continuation-path">{item.seedPath}</div>
       <div className="continuation-path">{item.cwd}</div>
@@ -158,14 +196,17 @@ export function ContinuationOpportunities({ connected, onContinue }: {
           setItems((current) => [...current])
         } finally { continuing.current = false; setBusy(false) }
       }}>Continue from seed</button>
-      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" onClick={() => {
-        dismiss([item])
+      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss" onClick={(event) => {
+        dismiss([item], event.currentTarget, (rendered) => {
+          const at = rendered.indexOf(item.id)
+          return { kind: 'card', neighborId: rendered[at + 1] ?? (at > 0 ? rendered[at - 1]! : null) }
+        })
       }}>Dismiss</button>
     </div>
-  return <section aria-label="Continue from seed" className="continuation-opportunities">
+  return <section ref={sectionRef} tabIndex={-1} aria-label="Continue from seed" className="continuation-opportunities">
     {error && <p role="status" data-testid="continuation-error">{error}</p>}
-    {visible.length > 1 && <div className="continuation-controls">
-      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss-all" onClick={() => dismiss(visible)}>Dismiss all</button>
+    {visible.length > 1 && <div className="continuation-controls continuation-controls--sticky">
+      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss-all" onClick={(event) => dismiss(visible, event.currentTarget, () => ({ kind: 'all' }))}>Dismiss all</button>
     </div>}
     {shownLive.map(renderCard)}
     {(hiddenLive > 0 || (showAllLive && live.length > MAX_LIVE_SHOWN)) && <div className="continuation-controls">
@@ -179,7 +220,7 @@ export function ContinuationOpportunities({ connected, onContinue }: {
         <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-toggle-unavailable" aria-expanded={showUnavailable} onClick={() => setShowUnavailable((open) => !open)}>
           {showUnavailable ? 'Hide' : 'Show'}
         </button>
-        <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss-unavailable" onClick={() => dismiss(gone)}>Dismiss these</button>
+        <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss-unavailable" onClick={(event) => dismiss(gone, event.currentTarget, () => ({ kind: 'group' }))}>Dismiss these</button>
       </div>
       {showUnavailable && <div className="continuation-unavailable-list" data-testid="continuation-unavailable-list">{gone.map(renderCard)}</div>}
     </div>}

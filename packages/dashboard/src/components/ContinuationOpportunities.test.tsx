@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { ContinuationOpportunities } from './ContinuationOpportunities'
 
 const storeState = { apiToken: 'fixture-primary' as string | null, wsUrl: null }
@@ -258,6 +258,110 @@ describe('ContinuationOpportunities', () => {
       fireEvent.focus(window)
       await screen.findByRole('button', { name: 'Show 2 more' })
       expect(cards()).toHaveLength(3)
+    })
+  })
+  describe('keyboard focus after a dismiss (#9408)', () => {
+    const many = (n: number, over: Partial<typeof item> = {}, prefix = 'n') =>
+      Array.from({ length: n }, (_, i) => ({ ...item, id: `${prefix}-${i}`, seedPath: `/vault/${prefix}-${i}.md`, ...over }))
+    const expired = { available: false, unavailable: 'expired' as string | null }
+    const serve = (items: ReturnType<typeof many>) =>
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(items)))
+    const focusAndClick = (button: HTMLElement) => { button.focus(); fireEvent.click(button) }
+    const cardEl = (id: string) => document.querySelector(`[data-continuation-id="${id}"]`) as HTMLElement
+
+    it('per-card Dismiss moves focus to the next card\'s Dismiss, not its Continue', async () => {
+      serve(many(3))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findAllByTestId('continuation-card')
+      focusAndClick(within(cardEl('n-0')).getByRole('button', { name: 'Dismiss' }))
+      expect(document.activeElement).toBe(within(cardEl('n-1')).getByRole('button', { name: 'Dismiss' }))
+      expect(document.activeElement).not.toBe(within(cardEl('n-1')).getByRole('button', { name: 'Continue from seed' }))
+    })
+    it('per-card Dismiss of the last card moves focus to the previous card', async () => {
+      serve(many(3))
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findAllByTestId('continuation-card')
+      focusAndClick(within(cardEl('n-2')).getByRole('button', { name: 'Dismiss' }))
+      expect(document.activeElement).toBe(within(cardEl('n-1')).getByRole('button', { name: 'Dismiss' }))
+      expect(document.activeElement).not.toBe(within(cardEl('n-1')).getByRole('button', { name: 'Continue from seed' }))
+    })
+    it('falls back to the summary toggle when the last live card is dismissed', async () => {
+      serve([...many(1, {}, 'live'), ...many(2, expired, 'old')])
+      const onEmptied = vi.fn()
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} onEmptied={onEmptied} />)
+      await screen.findByTestId('continuation-summary')
+      focusAndClick(screen.getByRole('button', { name: 'Dismiss' }))
+      expect(document.activeElement).toBe(screen.getByTestId('continuation-toggle-unavailable'))
+      expect(onEmptied).not.toHaveBeenCalled()
+    })
+    it('Dismiss these lands focus on the first remaining live card', async () => {
+      serve([...many(2, {}, 'live'), ...many(3, expired, 'old')])
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByTestId('continuation-summary')
+      focusAndClick(screen.getByRole('button', { name: 'Dismiss these' }))
+      expect(document.activeElement).toBe(within(cardEl('live-0')).getByRole('button', { name: 'Dismiss' }))
+    })
+    it('Dismiss these lands on the one remaining live card\'s Dismiss', async () => {
+      serve([...many(1, {}, 'live'), ...many(3, expired, 'old')])
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findByTestId('continuation-summary')
+      focusAndClick(screen.getByRole('button', { name: 'Dismiss these' }))
+      expect(document.activeElement).toBe(within(cardEl('live-0')).getByRole('button', { name: 'Dismiss' }))
+    })
+    it('Dismiss all calls onEmptied exactly once', async () => {
+      serve(many(3))
+      const onEmptied = vi.fn()
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} onEmptied={onEmptied} />)
+      focusAndClick(await screen.findByRole('button', { name: 'Dismiss all' }))
+      expect(screen.queryByRole('region', { name: 'Continue from seed' })).not.toBeInTheDocument()
+      expect(onEmptied).toHaveBeenCalledTimes(1)
+    })
+    it('a per-card Dismiss that empties the section calls onEmptied', async () => {
+      serve(many(1))
+      const onEmptied = vi.fn()
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} onEmptied={onEmptied} />)
+      focusAndClick(await screen.findByRole('button', { name: 'Dismiss' }))
+      expect(screen.queryByTestId('continuation-card')).not.toBeInTheDocument()
+      expect(onEmptied).toHaveBeenCalledTimes(1)
+    })
+    it('a mouse-style dismiss that never held focus does not move focus', async () => {
+      serve(many(3))
+      const onEmptied = vi.fn()
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} onEmptied={onEmptied} />)
+      await screen.findAllByTestId('continuation-card')
+      const elsewhere = document.createElement('input')
+      document.body.appendChild(elsewhere)
+      elsewhere.focus()
+      fireEvent.click(screen.getAllByRole('button', { name: 'Dismiss' })[0]!)
+      expect(screen.getAllByTestId('continuation-card')).toHaveLength(2)
+      expect(document.activeElement).toBe(elsewhere)
+      fireEvent.click(screen.getByRole('button', { name: 'Dismiss all' }))
+      expect(document.activeElement).toBe(elsewhere)
+      expect(onEmptied).not.toHaveBeenCalled()
+      elsewhere.remove()
+    })
+    it('with the unavailable list expanded, dismissing the last live card lands on the first expanded card\'s Dismiss', async () => {
+      serve([...many(1, {}, 'live'), ...many(2, expired, 'old')])
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      fireEvent.click(await screen.findByTestId('continuation-toggle-unavailable'))
+      focusAndClick(within(cardEl('live-0')).getByRole('button', { name: 'Dismiss' }))
+      expect(document.activeElement).toBe(within(cardEl('old-0')).getByRole('button', { name: 'Dismiss' }))
+    })
+    it('a background refresh that empties the section neither calls onEmptied nor moves focus', async () => {
+      let current = many(2)
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(current)))
+      const onEmptied = vi.fn()
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} onEmptied={onEmptied} />)
+      await screen.findAllByTestId('continuation-card')
+      const elsewhere = document.createElement('input')
+      document.body.appendChild(elsewhere)
+      elsewhere.focus()
+      current = []
+      fireEvent.focus(window)
+      await waitFor(() => expect(screen.queryByTestId('continuation-card')).not.toBeInTheDocument())
+      expect(onEmptied).not.toHaveBeenCalled()
+      expect(document.activeElement).toBe(elsewhere)
+      elsewhere.remove()
     })
   })
 })
