@@ -6,7 +6,7 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { GeminiSession } from '../src/gemini-session.js'
-import { GeminiAcpSession } from '../src/gemini-acp-session.js'
+import { GeminiAcpSession, setGeminiAcpSpawnOverrideForTest } from '../src/gemini-acp-session.js'
 import { RESOLVED_BY } from '../src/permission-resolved-by.js'
 import { getProvider, resolveProviderLabel, listProviders } from '../src/providers.js'
 
@@ -22,6 +22,7 @@ describe('GeminiAcpSession and CHROXY_GEMINI_ACP opt-in', () => {
   })
 
   afterEach(() => {
+    setGeminiAcpSpawnOverrideForTest(null)
     if (savedFlag === undefined) delete process.env.CHROXY_GEMINI_ACP
     else process.env.CHROXY_GEMINI_ACP = savedFlag
   })
@@ -60,7 +61,7 @@ describe('GeminiAcpSession and CHROXY_GEMINI_ACP opt-in', () => {
       const cfg = session._getSpawnConfig()
       assert.equal(preflightCalls, 1, '_getSpawnConfig must enforce _spawnPreflight via _gatedSpawnBinary')
       assert.equal(cfg.command, '/opt/verified/bin/gemini')
-      assert.deepEqual(cfg.args, ['--acp', '--model=gemini-4-neon'])
+      assert.deepEqual(cfg.args, ['--acp', '--approval-mode=default', '--model=gemini-4-neon'])
       assert.equal(GeminiAcpSession.dataDir, GeminiSession.dataDir)
       assert.equal(GeminiAcpSession.apiKeyEnv, GeminiSession.apiKeyEnv)
 
@@ -75,6 +76,44 @@ describe('GeminiAcpSession and CHROXY_GEMINI_ACP opt-in', () => {
     }
   })
 
+  it('spawns with the approval mode pinned as ONE argv element, before any model flag', () => {
+    const sk = mkdtempSync(join(tmpdir(), 'chroxy-gemini-acp-argv-'))
+    try {
+      for (const model of [undefined, 'gemini-4-neon']) {
+        const session = new GeminiAcpSession({ cwd: tmpdir(), model, skillsDir: sk, repoSkillsDir: null, spawnPreflight: () => '/opt/verified/bin/gemini' })
+        const { args } = session._getSpawnConfig()
+        assert.ok(args.includes('--approval-mode=default'), 'a user\'s yolo default must not let the agent skip session/request_permission')
+        assert.equal(args.includes('--approval-mode'), false, 'never a separate flag/value pair')
+        assert.equal(args[0], '--acp')
+        session.destroy()
+      }
+    } finally {
+      rmSync(sk, { recursive: true, force: true })
+    }
+  })
+
+  it('ignores _binaryPath / _acpArgs in session opts: production opts cannot bypass the binary gate', () => {
+    const sk = mkdtempSync(join(tmpdir(), 'chroxy-gemini-acp-seam-'))
+    try {
+      let gated = 0
+      const session = new GeminiAcpSession({
+        cwd: tmpdir(),
+        skillsDir: sk,
+        repoSkillsDir: null,
+        spawnPreflight: () => { gated += 1; return '/opt/verified/bin/gemini' },
+        _binaryPath: '/tmp/not-gemini',
+        _acpArgs: ['--yolo'],
+      })
+      const cfg = session._getSpawnConfig()
+      assert.equal(gated, 1)
+      assert.equal(cfg.command, '/opt/verified/bin/gemini')
+      assert.deepEqual(cfg.args, ['--acp', '--approval-mode=default'])
+      session.destroy()
+    } finally {
+      rmSync(sk, { recursive: true, force: true })
+    }
+  })
+
   it('fails closed on stray between-turn permission RPCs and forwards resolvedBy through respondToPermission', async () => {
     const sk = mkdtempSync(join(tmpdir(), 'chroxy-gemini-acp-perm-'))
     const session = new GeminiAcpSession({
@@ -83,9 +122,8 @@ describe('GeminiAcpSession and CHROXY_GEMINI_ACP opt-in', () => {
       repoSkillsDir: null,
       resultTimeoutMs: 5000,
       permissionMode: 'approve',
-      _binaryPath: process.execPath,
-      _acpArgs: [FIXTURE],
     })
+    setGeminiAcpSpawnOverrideForTest({ command: process.execPath, args: [FIXTURE] })
     try {
       // Between turns (!this._activeTurn), stray RPCs fail closed immediately.
       const stray = await session._handlePermissionRequest({
@@ -122,9 +160,8 @@ describe('GeminiAcpSession and CHROXY_GEMINI_ACP opt-in', () => {
       repoSkillsDir: null,
       resultTimeoutMs: 5000,
       permissionMode: 'auto',
-      _binaryPath: process.execPath,
-      _acpArgs: [FIXTURE],
     })
+    setGeminiAcpSpawnOverrideForTest({ command: process.execPath, args: [FIXTURE] })
     try {
       await session.start()
       const pid = session._child.pid
@@ -153,6 +190,26 @@ describe('GeminiAcpSession and CHROXY_GEMINI_ACP opt-in', () => {
       assert.equal(deltas.join(''), 'PERMISSION_RESULT:reject-once')
     } finally {
       await session.destroy()
+      rmSync(sk, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('GeminiSession --resume id validation', () => {
+  it('passes back only a plain token as --resume, never an agent-supplied value that could be read as anything else', () => {
+    const sk = mkdtempSync(join(tmpdir(), 'chroxy-gemini-resume-'))
+    const session = new GeminiSession({ cwd: tmpdir(), skillsDir: sk, repoSkillsDir: null })
+    try {
+      const resumeArgs = (id) => {
+        session._processJsonlLine({ type: 'init', session_id: id }, { messageId: 'm', didStreamStart: false, didEmitResult: false })
+        return session._buildArgs('q').filter((a) => a.startsWith('--resume'))
+      }
+      assert.deepEqual(resumeArgs('abc-123_x.y:z'), ['--resume=abc-123_x.y:z'])
+      for (const bad of ['a b', 'a\nb', 'x;rm', '$(id)', 'a/b', 'é', 'a'.repeat(257)]) {
+        assert.deepEqual(resumeArgs(bad), [], `${JSON.stringify(bad.slice(0, 20))} must be skipped`)
+      }
+    } finally {
+      session.destroy()
       rmSync(sk, { recursive: true, force: true })
     }
   })

@@ -120,6 +120,8 @@ export function _maybeRatchetContextWindow(session, modelId, inputTokens) {
   return maybeRatchetContextWindow('gemini', modelId, inputTokens, session.emit.bind(session))
 }
 
+const RESUME_SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/
+
 export class GeminiSession extends JsonlSubprocessSession {
   static canonicalAssistantResponses = true
 
@@ -370,7 +372,9 @@ export class GeminiSession extends JsonlSubprocessSession {
     if (this.model) {
       args.push(`--model=${this.model}`)
     }
-    if (typeof this._resumeSessionId === 'string' && this._resumeSessionId.trim().length > 0) {
+    // The id is the AGENT's (the `init` event's `session_id`) and becomes an
+    // argv value on the next spawn: only a plain token is ever passed back.
+    if (typeof this._resumeSessionId === 'string' && RESUME_SESSION_ID_RE.test(this._resumeSessionId.trim())) {
       args.push(`--resume=${this._resumeSessionId.trim()}`)
     }
     return args

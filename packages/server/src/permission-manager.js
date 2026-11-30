@@ -568,8 +568,18 @@ function stoppedToolUseField(reason, toolUseId) {
  *   user_question       { toolUseId, questions }
  */
 export class PermissionManager extends EventEmitter {
-  constructor({ timeoutMs, log, maxPendingPermissions, cwd, ruleStore, mcpTrustLookup } = {}) {
+  constructor({ timeoutMs, log, maxPendingPermissions, cwd, ruleStore, mcpTrustLookup, refuseEditedInput = false, persistAllowAlways = true } = {}) {
     super()
+    // #7320 — a provider whose approval carries no way to apply an operator's
+    // edit (an ACP agent only receives an option id) sets this so an edited
+    // approval is REFUSED (the resolver then denies, with the reason shown to
+    // the operator) instead of silently approving the agent's ORIGINAL
+    // operation. Default off: every other provider forwards `updatedInput`.
+    this._refuseEditedInput = refuseEditedInput === true
+    // #7320 — `false` degrades an `allowAlways` to a one-shot allow: no durable
+    // project rule is written (a rule is keyed by project + tool, so it would
+    // also apply to every other provider's session in that cwd). Default on.
+    this._persistAllowAlways = persistAllowAlways !== false
     this._timeoutMs = timeoutMs || DEFAULT_TIMEOUT_MS
     this._log = log || console
     // #6834 — injectable DNS resolver for the MCP-trust prompt's resolved-address
@@ -849,6 +859,11 @@ export class PermissionManager extends EventEmitter {
     }
   }
 
+  /** The session cwd the protected-path floor resolves against (null when unset). */
+  get cwd() {
+    return this._cwd
+  }
+
   /**
    * Handle a permission check from the SDK canUseTool callback.
    *
@@ -869,9 +884,12 @@ export class PermissionManager extends EventEmitter {
    * @param {string} [sourceToolUseId] - #8336: the PROVIDER's id for this
    *   tool call (the SDK's `toolUseID`, BYOK's `block.id`) -- the id its
    *   `tool_start` is recorded under. Only AskUserQuestion reads it.
+   * @param {{ requirePrompt?: boolean }} [opts] #7320: `requirePrompt` makes this
+   *   request always prompt, in every mode and under every allow rule, exactly as a
+   *   floored one does (the caller's own fail-closed verdict, never a floor predicate).
    * @returns {Promise<{behavior: string, updatedInput?: Object, message?: string, updatedPermissions?: Array}>}
    */
-  handlePermission(toolName, input, signal, permissionMode, suggestions = undefined, sourceToolUseId = undefined) {
+  handlePermission(toolName, input, signal, permissionMode, suggestions = undefined, sourceToolUseId = undefined, { requirePrompt = false } = {}) {
     if (toolName === 'dev_preview') return Promise.resolve({ behavior: 'deny', message: 'Preview publication requires a client-bound explicit consent request' })
     if (toolName === 'AskUserQuestion') {
       return this._handleAskUserQuestion(input, signal, sourceToolUseId)
@@ -894,7 +912,11 @@ export class PermissionManager extends EventEmitter {
     // #7004 — that tool-aware choice IS isFlooredTarget (permission-floor.js),
     // the one predicate the HOOK path (`POST /permission-floor`) calls too, so
     // both pipelines cannot drift on which tool gets which floor.
-    const protectedTarget = isFlooredTarget(toolName, input, this._cwd)
+    // #7320 — `requirePrompt` is the caller's own fail-closed verdict (an ACP
+    // request whose targets could not be read, or a delete/move/outside-cwd
+    // call): it is treated exactly as a floored request — no mode and no allow
+    // rule may answer for the operator — without a second floor predicate here.
+    const protectedTarget = requirePrompt === true || isFlooredTarget(toolName, input, this._cwd)
 
     // 'auto' (= SDK bypassPermissions) short-circuit: approve every tool
     // call without consulting rules or emitting a prompt. SdkSession also
@@ -1251,6 +1273,11 @@ export class PermissionManager extends EventEmitter {
     const approvedInput = (decision === 'allow' || decision === 'allowAlways')
       ? mergeEditedInput(pending.input, editedInput, toolName)
       : pending.input
+    // #7320: mergeEditedInput returns the pending input's own REFERENCE when
+    // nothing was edited and a new object whenever an edit was applied.
+    if (this._refuseEditedInput && approvedInput !== pending.input) {
+      throw new EditedInputRefusedError('This agent cannot run an edited request, so it was denied. Approve the request unchanged or deny it.')
+    }
     this._pendingPermissions.delete(requestId)
     this._lastPermissionData.delete(requestId)
     this._clearPermissionTimer(requestId)
@@ -1299,7 +1326,7 @@ export class PermissionManager extends EventEmitter {
       // codex `shell`) degrades to a one-shot allow and is NEVER durably
       // whitelisted. Seed the in-memory persistent set too so the very next tool
       // call in THIS session auto-allows without re-prompting.
-      if (toolName && this._ruleStore && this._cwd) {
+      if (toolName && this._persistAllowAlways && this._ruleStore && this._cwd) {
         const persisted = this._ruleStore.addRule(this._cwd, { tool: toolName, decision: 'allow' })
         if (persisted) {
           // Re-seed the in-memory set so the very next tool call in THIS session

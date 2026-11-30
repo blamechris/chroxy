@@ -62,7 +62,8 @@ describe('acp-permission-bridge (#7320)', () => {
         { path: '.env', kind: 'update' },
         { path: '.git/hooks/pre-commit', kind: 'update' },
       ])
-      assert.equal(edit.input.description, 'Update files')
+      // The headline leads with what is touched; the agent's title follows.
+      assert.equal(edit.input.description, 'edit README.md (+2 more) — Update files')
 
       const del = mapAcpToolCallToPermissionInput({ kind: 'delete', locations: [{ path: 'old.js' }] })
       assert.deepEqual(del.input.changes, [{ path: 'old.js', kind: 'delete' }])
@@ -398,7 +399,7 @@ describe('acp-permission-bridge (#7320)', () => {
   })
 
   describe('allowAlways session rule persistence', () => {
-    it('persists a durable rule in PermissionRuleStore while answering allow_once on the ACP wire so Chroxy retains floor and revocation control', async () => {
+    it('a default PermissionManager (every other provider) still persists a durable rule while the ACP wire answer stays allow_once', async () => {
       const req1P = new Promise((resolve) => pm.once('permission_request', resolve))
       const firstP = bridgeAcpPermissionRequest({
         params: {

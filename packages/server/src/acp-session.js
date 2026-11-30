@@ -55,7 +55,7 @@ import { turnOutcomeField, outcomeFromAcpStopReason } from './turn-outcome.js'
 import { createLogger, loggerForSession } from './logger.js'
 import { ACP_CUSTOMIZATION } from './provider-customization.js'
 import { PermissionManager, wirePermissionManager } from './permission-manager.js'
-import { bridgeAcpPermissionRequest } from './acp-permission-bridge.js'
+import { bridgeAcpPermissionRequest, AcpToolCallMemory } from './acp-permission-bridge.js'
 
 const log = createLogger('acp-session')
 
@@ -317,7 +317,17 @@ export function createAcpSessionClass(rawEntry) {
         log: this._log || log,
         ruleStore: opts.permissionRuleStore || null,
         timeoutMs: opts.permissionTimeoutMs,
+        // An ACP approval is an option id: the agent runs its ORIGINAL operation,
+        // so an operator edit would be silently dropped. Refuse it instead (the
+        // resolver denies with a reason the operator sees).
+        refuseEditedInput: true,
+        // A durable `Edit allow` / `Read allow` rule is project-wide and would
+        // also bind every other provider's session in this cwd.
+        persistAllowAlways: false,
       })
+      // Metadata the agent sent in tool_call / tool_call_update, to hydrate a
+      // permission request that carries only a toolCallId.
+      this._toolCallMemory = new AcpToolCallMemory()
       wirePermissionManager(this, this._permissions, {
         onRequest: () => this._clearResultTimeout(),
         onResolved: () => { if (this._activeTurn && !this._permissions.hasPendingPrompt()) this._resetResultTimeout() },
@@ -548,6 +558,9 @@ export function createAcpSessionClass(rawEntry) {
       this._resetResultTimeout()
       const update = params?.update
       if (!update) return
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        this._toolCallMemory.record(update)
+      }
       switch (update.sessionUpdate) {
         case 'agent_message_chunk':
           this._onAgentMessageChunk(update)
@@ -704,6 +717,7 @@ export function createAcpSessionClass(rawEntry) {
         this._turnAbort = null
       }
       this._permissions.clearAll()
+      this._toolCallMemory.clear()
       const wasIntentional = this._consumeIntentionalStop()
       if (wasIntentional) {
         // #9241: the prompt RESOLVED while the Stop was armed: the requested stop. (The
@@ -740,6 +754,7 @@ export function createAcpSessionClass(rawEntry) {
         this._turnAbort = null
       }
       this._permissions.clearAll()
+      this._toolCallMemory.clear()
       const wasIntentional = this._consumeIntentionalStop()
       if (wasIntentional) this.emit('stopped', {})
       else this.emit('error', code ? { message, code } : { message })
@@ -793,6 +808,8 @@ export function createAcpSessionClass(rawEntry) {
         permissionManager: this._permissions,
         permissionMode: this.permissionMode,
         signal: this._turnAbort?.signal ?? null,
+        cwd: this.cwd,
+        toolCallMemory: this._toolCallMemory,
       })
     }
 
@@ -936,6 +953,7 @@ export function createAcpSessionClass(rawEntry) {
         this._turnAbort = null
       }
       this._permissions.destroy()
+      this._toolCallMemory.clear()
       if (this._connectionClosedGraceTimer) { clearTimeout(this._connectionClosedGraceTimer); this._connectionClosedGraceTimer = null }
       this._activeTurn = null
       if (this._connection) {
