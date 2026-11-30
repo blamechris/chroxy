@@ -70,6 +70,7 @@ const API_KEY_PROVIDERS = new Set([
   'docker-byok',
   'codex',
   'gemini',
+  'gemini-byok',
   'deepseek',
   'ollama',
 ])

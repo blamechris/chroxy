@@ -69,6 +69,12 @@ const KNOWN_PROVIDERS: Record<string, ProviderDisplayInfo> = {
     tooltip: 'Gemini CLI — uses Google API credits',
     type: 'other',
   },
+  'gemini-byok': {
+    short: 'Gemini API',
+    label: 'Gemini (API key — BYOK)',
+    tooltip: 'Direct Google Gemini API (v1beta) — per-token billing with your own GEMINI_API_KEY. Full Chroxy tool/permission loop, no gemini binary required.',
+    type: 'sdk',
+  },
   'codex': {
     short: 'Codex',
     label: 'Codex (CLI)',

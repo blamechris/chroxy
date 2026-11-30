@@ -67,6 +67,7 @@ export const RESERVED_PROVIDER_IDS = Object.freeze([
   'deepseek',
   'ollama',
   'gemini',
+  'gemini-byok',
   'codex',
   'docker',
   'docker-cli',

@@ -22,6 +22,7 @@ import { ClaudeByokSession } from './byok-session.js'
 import { DeepSeekSession } from './deepseek-session.js'
 import { OllamaSession } from './ollama-session.js'
 import { GeminiSession } from './gemini-session.js'
+import { GeminiByokSession } from './gemini-byok-session.js'
 import { CodexSession } from './codex-session.js'
 import { CodexAppServerSession } from './codex-app-server-session.js'
 import { UserShellSession } from './user-shell-session.js'
@@ -67,6 +68,7 @@ const PROVIDERS = {
   // whatever the user has pulled locally. See ollama-session.js.
   'ollama': OllamaSession,
   'gemini': GeminiSession,
+  'gemini-byok': GeminiByokSession,
   'codex': CodexSession,
   // #6605/#6616 — codex via the app-server JSON-RPC protocol (persistent) instead
   // of one-shot `codex exec`. Hidden (not a user-selectable provider): it's the

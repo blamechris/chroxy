@@ -10,7 +10,7 @@ import {
 describe('PROVIDER_LABELS', () => {
   it('contains entries for all known providers', () => {
     const expectedKeys = [
-      'claude-sdk', 'claude-cli', 'claude-tui', 'claude-byok', 'docker-cli', 'docker-sdk', 'docker-byok', 'docker', 'gemini', 'codex',
+      'claude-sdk', 'claude-cli', 'claude-tui', 'claude-byok', 'docker-cli', 'docker-sdk', 'docker-byok', 'docker', 'gemini', 'gemini-byok', 'codex',
     ]
     for (const key of expectedKeys) {
       expect(PROVIDER_LABELS).toHaveProperty(key)
@@ -86,6 +86,12 @@ describe('getProviderInfo', () => {
     expect(geminiInfo.short).toBe('Gemini')
     expect(geminiInfo.type).toBe('other')
     expect(geminiInfo.tooltip).toContain('Google')
+
+    const geminiByokInfo = getProviderInfo('gemini-byok')
+    expect(geminiByokInfo.short).toBe('Gemini API')
+    expect(geminiByokInfo.label).toBe('Gemini (API key — BYOK)')
+    expect(geminiByokInfo.type).toBe('sdk')
+    expect(geminiByokInfo.tooltip).toContain('GEMINI_API_KEY')
 
     const codexInfo = getProviderInfo('codex')
     expect(codexInfo.short).toBe('Codex')

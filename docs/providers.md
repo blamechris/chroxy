@@ -2,7 +2,7 @@
 
 Chroxy runs AI coding sessions through pluggable **providers**. Each provider wraps a different AI backend (Claude Code, the Anthropic API directly, DeepSeek, local Ollama models, Google Gemini, OpenAI Codex) behind the same WebSocket/event contract, so the mobile app and desktop dashboard work identically regardless of which one you pick.
 
-Nine first-party providers ship built-in (one, `claude-channel`, is a research-preview scaffold):
+Ten first-party providers ship built-in (one, `claude-channel`, is a research-preview scaffold):
 
 - `claude-sdk` — **default** (#8266). Claude Code via the `@anthropic-ai/claude-agent-sdk` (in-process). Fastest, most feature-rich (live streaming, model/mode switching, resume, plan mode — #8153); a subscription login bills as the flat subscription (the announced 2026-06-15 programmatic-credit change was paused and never took effect, #7333).
 - `claude-cli` — Legacy `claude -p` subprocess. Use if the SDK is unavailable.
@@ -12,6 +12,7 @@ Nine first-party providers ship built-in (one, `claude-channel`, is a research-p
 - `deepseek` — DeepSeek's Anthropic-compatible API. A subclass of `claude-byok` — same agent loop, DeepSeek credentials/endpoint/pricing.
 - `ollama` — Local models via Ollama's Anthropic-compatible API (v0.14+). Same agent loop, no API key, cost always $0. See [Ollama (local models)](#ollama-local-models).
 - `gemini` — Google Gemini CLI (`gemini --prompt=<text>`).
+- `gemini-byok` — Direct Google Gemini API (`v1beta` `streamGenerateContent`) via Chroxy's BYOK agent loop — no `gemini` binary, full permissions/permission-floor/MCP/history, live `/v1beta/models` discovery, `thinkingLevel` control, and `thoughtSignature` preservation.
 - `codex` — OpenAI Codex CLI (`codex exec`).
 
 Three additional providers register automatically when `environments.enabled=true` and Docker is available: `docker-cli` and `docker-sdk` run their `claude-cli` / `claude-sdk` provider inside the container, while `docker-byok` keeps the `claude-byok` agent loop on the host and redirects only built-in tool execution (Read/Write/Edit/Bash/Glob/Grep) into the container.
@@ -41,6 +42,7 @@ The registry lives in [`packages/server/src/providers.js`](../packages/server/sr
 | `claude-tui` | `claude` (Claude Code CLI, interactive TUI) | `claude` CLI login (rejects `ANTHROPIC_API_KEY` — strips it from spawn env) | Deferred to `claude` TUI | Subscription login only | Persistent PTY, one warmup per session; permission hook via HTTP; deliver-on-complete (no live streaming); bills as interactive subscription. The default from #5819 until #8266. |
 | `claude-channel` *(research preview)* | `claude --channels` (Claude Code CLI, MCP channel transport) | `claude` CLI login (rejects `ANTHROPIC_API_KEY`). Requires `claude` ≥ 2.1.80 + `--dangerously-load-development-channels` | Deferred to `claude` | Subscription login only | **Scaffold — not yet runnable** (`start()` throws; bridge in #3954). Documented MCP contract instead of TUI scrape; live streaming; first-party permission relay; bills as interactive subscription |
 | `gemini` | `gemini` (Gemini CLI) | `GEMINI_API_KEY` / `GOOGLE_API_KEY`, **or** `gemini login` OAuth | `gemini-2.5-pro` | Google AI Studio API key or a `gemini login` session | No permissions, no plan mode, no resume, no attachments |
+| `gemini-byok` | Direct HTTPS (`v1beta` `streamGenerateContent`) | `GEMINI_API_KEY` / `GOOGLE_API_KEY` (or stored in `~/.chroxy/credentials.json`); `CHROXY_GEMINI_BASE_URL` / `GEMINI_API_BASE_URL` (optional) | `gemini-2.5-pro` (overridable via `CHROXY_GEMINI_DEFAULT_MODEL`) | Google AI Studio API key (per-token billing) | Subclass of `claude-byok` — full BYOK agent loop (tools, permissions + permission floor, MCP, `AGENTS.md` projection), live `/v1beta/models` discovery, unrestricted model ids (supports preview/new models such as Gemini 4 Neon), and `thoughtSignature` round-tripping |
 | `codex` | `codex` (OpenAI Codex CLI) | `OPENAI_API_KEY`, **or** `codex login` OAuth | CLI default (`~/.codex/config.toml`) | OpenAI API key or a `codex login` session | **Default (app-server, #6616):** approvals + permission-mode switching + attachments (image vision + document/file references) + intra-session memory; native restart resume on the verified driver contract (see below); no plan mode. Opt out with `CHROXY_CODEX_APPSERVER=0` → legacy `codex exec` (no permissions, no attachments) |
 | `claude-byok` | `@anthropic-ai/sdk` (npm) → Anthropic Messages API | `ANTHROPIC_API_KEY` (or `anthropicApiKey` in `~/.chroxy/credentials.json`) | `claude-opus-4-8` | Anthropic API key (per-token billing) | No `claude` binary — Chroxy's own in-process agent loop (streaming, tools, in-process permissions, MCP); no cross-restart resume (#4047) |
 | `deepseek` | `@anthropic-ai/sdk` → DeepSeek's Anthropic-compatible endpoint | `DEEPSEEK_API_KEY` (or `deepseekApiKey` in `~/.chroxy/credentials.json`); `DEEPSEEK_BASE_URL` (optional endpoint override) | `deepseek-chat` | DeepSeek API key (per-token billing) | Subclass of `claude-byok` — same agent loop with DeepSeek credentials, endpoint, and pricing |
@@ -788,6 +790,24 @@ GEMINI_API_KEY=... chroxy start --provider gemini
 - **`-y` (auto-approve) is always passed**: Chroxy invokes Gemini non-interactively. Permission handling is entirely bypassed — there are no Chroxy permission prompts because Gemini itself isn't asked.
 - **Attachments error out**: sending a message with attachments emits a session-level error (`Gemini provider does not support attachments`).
 - **Event format drift**: the `gemini-session.js` handler maps the most common `assistant` / `tool_result` / `result` events. Newer Gemini CLI releases may emit additional event types that Chroxy currently ignores.
+
+## Gemini API (`gemini-byok`)
+
+Drive Google's Gemini API directly over HTTPS (`v1beta` `streamGenerateContent?alt=sse`) using Chroxy's in-process BYOK agent loop — no `gemini` CLI binary required.
+
+### Auth & configuration
+
+Export `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or save `GEMINI_API_KEY` in Settings → Provider Credentials (`~/.chroxy/credentials.json`, mode `0600` / OS keychain). Optional overrides:
+
+- `CHROXY_GEMINI_BASE_URL` / `GEMINI_API_BASE_URL` — override the default `https://generativelanguage.googleapis.com/v1beta` endpoint.
+- `CHROXY_GEMINI_DEFAULT_MODEL` — override the default model (`gemini-2.5-pro`).
+
+### Models & thinking
+
+- **Live catalog discovery:** on session start and `available_models` refresh, Chroxy queries `GET /v1beta/models` (using the `x-goog-api-key` header) and populates the picker with models supporting `generateContent` and their real `inputTokenLimit` context windows.
+- **Unrestricted model IDs:** `gemini-byok` does not enforce a static allowlist — any Gemini API model ID (including new or preview models such as `gemini-4-neon`) can be selected directly via `--model` or `set_model`.
+- **Thinking & multi-turn tool calls:** `thought: true` parts stream into live Chroxy thinking bubbles, `thoughtSignature` metadata is preserved across multi-turn function calls, and programmatic `thinkingLevel` settings forward to `generationConfig.thinkingConfig.thinkingLevel`.
+- **Pricing:** GA models (`gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.0-flash`) compute per-turn USD cost (including cached prompt tokens and long-context tiers). Unknown or preview models report `null` cost (never a fabricated `$0`) unless overridden in `~/.chroxy/models.json` with `"provider": "gemini-byok"`.
 
 ## Ollama (local models)
 
