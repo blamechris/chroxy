@@ -2364,14 +2364,17 @@ jobs:
         # tab shortens its name and keeps its full name, the close control and the
         # new-session button are 44px and take clicks, and the view tabs scroll in
         # their own strip, and the footer (QR and Share on screen) does not widen the
-        # page. 11 is the exact count (2 page-width cases, 1 tab case, 2 footer cases,
+        # page; #9425 adds the footer's connection status at phone width (dot and label
+        # kept, one row, model chip shortened) and the longest status label shortening.
+        # 15 is the exact count (2 page-width cases, 1 tab case, 2 footer cases,
+        # 2 footer status cases, 2 long-label cases,
         # 1 chip case, 1 wide-window control, 1 close control, 1 new-session button,
         # 2 view-strip cases); the floor catches a run that discovered nothing
         # (#7447's class).
         run: |
           set -o pipefail
           node packages/dashboard/scripts/session-bar-layout.test.mjs | tee /tmp/chroxy-session-bar-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 11 cat /tmp/chroxy-session-bar-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 15 cat /tmp/chroxy-session-bar-layout.tap > /dev/null
 
       - name: Verify sidebar tree layout
         # #8888 — the real Sidebar with 30 sessions, measured in a real browser at
