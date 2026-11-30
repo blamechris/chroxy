@@ -36,7 +36,7 @@
  * Mirrors the SessionContextMenu (#4248) pattern verbatim — both menus
  * now satisfy the same WAI-ARIA acceptance set.
  */
-import { useEffect, useId, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 
 export interface HeaderOverflowItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -53,12 +53,29 @@ export interface HeaderOverflowItem {
 
 export interface HeaderOverflowMenuProps {
   items: HeaderOverflowItem[]
+  /**
+   * #8629 — header controls that did not fit their column and are offered here
+   * instead, as the real controls (selects, buttons), not as actions. Rendered
+   * in a labelled group under the menu items; the menu items keep the whole
+   * WAI-ARIA menu keyboard pattern, and the controls are reached with Tab like
+   * any form control. `close` dismisses the menu (focus returns to the trigger).
+   * Return `null` when there is nothing to offer: the menu then renders as it
+   * always did.
+   */
+  controls?: (api: { close: () => void }) => ReactNode
+  /** Accessible name of the controls group. */
+  controlsLabel?: string
+  /** True when `controls` has something to show; keeps the trigger alive with no menu items. */
+  hasControls?: boolean
   /** Optional override for the trigger's aria-label / title. */
   triggerLabel?: string
 }
 
 export function HeaderOverflowMenu({
   items,
+  controls,
+  controlsLabel = 'Header controls',
+  hasControls = false,
   triggerLabel = 'More actions',
 }: HeaderOverflowMenuProps) {
   const [open, setOpen] = useState(false)
@@ -174,7 +191,7 @@ export function HeaderOverflowMenu({
     }
   }, [visibleItems.length, focusedIndex, open])
 
-  if (visibleItems.length === 0) return null
+  if (visibleItems.length === 0 && !hasControls) return null
 
   const activate = (item: HeaderOverflowItem) => {
     try {
@@ -280,6 +297,16 @@ export function HeaderOverflowMenu({
               <span className="header-overflow-menu-label">{item.label}</span>
             </li>
           ))}
+          {hasControls && controls && (
+            // role="none" keeps the list valid; the group is the menu's one
+            // non-item child. Keys pressed inside a control do not reach the
+            // item handlers above (they live on the <li> items, not the <ul>).
+            <li role="none" className="header-overflow-controls">
+              <div role="group" aria-label={controlsLabel}>
+                {controls({ close: () => setOpen(false) })}
+              </div>
+            </li>
+          )}
         </ul>
       )}
     </div>

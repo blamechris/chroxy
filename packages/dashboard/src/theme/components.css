@@ -279,6 +279,21 @@
   border-color: var(--accent-blue);
 }
 
+/* #8629: in the real header (AppHeader marks its column `data-collapse="managed"`)
+   no control shrinks: each keeps its natural width, so the width AppHeader
+   measures is the width the control needs, and one the column cannot hold in
+   full is moved into the overflow menu instead of being cut or ellipsized at
+   the column edge. A collapsed control keeps its box (`visibility`, not
+   `display`) so that natural width stays measurable and the decision never
+   feeds back into the layout it was made from. The column's `overflow: hidden`
+   remains the backstop for the one render before the first measurement. */
+.header-center[data-collapse="managed"] > * {
+  flex-shrink: 0;
+}
+.header-center [data-collapsed="true"] {
+  visibility: hidden;
+}
+
 /* #6220 — model picker trigger button (replaces the model <select>). Mirrors the
    select chrome + sizing so it sits cleanly in the same header slot. */
 .chat-settings-model-btn {
@@ -8703,6 +8718,16 @@ button.sidebar-token-view-session-row:hover {
   }
   .header-center { gap: 4px; }
   .header-right { gap: 4px; }
+  /* #8629: on a phone the right-hand group (dev-preview / CI chips, bell, More
+     actions) is wider than the column the left zone leaves it, and as an `auto`
+     grid track of unwrappable children it overflowed the SCREEN: More actions
+     sat past the right edge, unreachable. Let it wrap (the chips already wrap
+     their own pieces) and give the chips room to shrink, so the track settles
+     at what is available and every control stays on screen. Bell and More keep
+     their size (`.header-right > *` above). */
+  .header-right { flex-wrap: wrap; justify-content: flex-end; }
+  .header-right > .session-ci-chip,
+  .header-right > .dev-preview-chips { flex-shrink: 1; min-width: 0; }
   .status-bar { gap: 6px; padding: 4px 6px; }
   .session-bar { padding: 4px 10px; }
   .chat-messages { padding: 10px; gap: 8px; }
@@ -9412,6 +9437,69 @@ button.sidebar-token-view-session-row:hover {
 
 .header-overflow-menu-label {
   flex: 1;
+}
+
+/* --- Header controls that did not fit their column (#8629) ---
+   AppHeader measures `.header-center` (useCollapsedHeaderControls). A control
+   its column cannot hold in full is hidden in place (`[data-collapsed]`, rules
+   next to `.header-center`) and offered here instead, as the same working
+   control under a visible caption. Sits inside the menu `<ul>` as a `role=none`
+   row below the actions. Every control is at least 44px tall (AGENTS.md
+   tap-target rule). */
+.header-overflow-controls {
+  list-style: none;
+  margin-top: 4px;
+  padding: 8px 12px 4px;
+  border-top: 1px solid var(--border-primary);
+  cursor: default;
+}
+.header-overflow-controls > [role="group"] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.header-overflow-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.header-overflow-control-label {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.header-overflow-control select,
+.header-overflow-control .chat-settings-model-btn {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  min-height: 44px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid var(--scrollbar-thumb);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: var(--text-base);
+  font-family: inherit;
+  cursor: pointer;
+}
+.header-overflow-control select:focus,
+.header-overflow-control select:focus-visible,
+.header-overflow-control .chat-settings-model-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent-blue);
+}
+/* The read-only badge and the effective-level text are not controls, but they
+   sit in the same list: let their text wrap rather than ellipsize, since the
+   point of showing them here is that all of it can be read. */
+.header-overflow-control .chat-settings-readonly-badge,
+.header-overflow-control .chat-settings-effective {
+  min-width: 0;
+  max-width: none;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
 }
 
 /* --- Settings panel --- */

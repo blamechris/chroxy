@@ -2348,7 +2348,7 @@ jobs:
         run: |
           set -o pipefail
           node packages/dashboard/scripts/header-layout.test.mjs | tee /tmp/chroxy-header-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 15 cat /tmp/chroxy-header-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 25 cat /tmp/chroxy-header-layout.tap > /dev/null
 
       - name: Verify sidebar tree layout
         # #8888 — the real Sidebar with 30 sessions, measured in a real browser at

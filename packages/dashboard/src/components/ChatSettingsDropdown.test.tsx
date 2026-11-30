@@ -733,3 +733,71 @@ it('keeps a named non-Claude producer default label and target', () => {
   expect(screen.getByTestId('chat-settings-trigger').textContent).toBe('Default (Sonnet)')
   expect(screen.getByTestId('chat-settings-trigger').title).toContain('claude-sonnet-4')
 })
+
+// #8629: the header measures its column and moves the controls that do not fit
+// into the overflow menu. Two instances share one set of props: the inline one
+// keeps every control mounted (hiding the collapsed ones in place so their width
+// stays measurable), the menu one renders only the collapsed ones.
+describe('ChatSettingsDropdown collapse placement (#8629)', () => {
+  const sharedProps = {
+    codexSandbox: 'workspace-write' as const,
+    showThinkingLevel: true,
+    thinkingLevel: 'high',
+    thinkingLevelEffective: true,
+    effectiveThinkingLevel: null,
+  }
+
+  it('inline: nothing collapsed renders every control live', () => {
+    const { container } = renderDropdown(sharedProps)
+    expect(container.querySelectorAll('[data-collapsed]')).toHaveLength(0)
+    const kinds = Array.from(container.querySelectorAll('[data-kind]')).map(el => el.getAttribute('data-kind'))
+    expect(kinds).toEqual(expect.arrayContaining(['model', 'permission', 'codex-sandbox', 'thinking', 'thinking-effective']))
+  })
+
+  it('inline: a collapsed control stays mounted (its width is still measurable) but hidden and inert', () => {
+    const { container } = renderDropdown({ ...sharedProps, collapsedKinds: new Set(['thinking', 'thinking-effective', 'codex-sandbox']) })
+    for (const kind of ['thinking', 'thinking-effective', 'codex-sandbox']) {
+      const el = container.querySelector(`[data-kind="${kind}"]`) as HTMLElement
+      expect(el, kind).not.toBeNull()
+      expect(el.getAttribute('data-collapsed'), kind).toBe('true')
+      expect(el.hasAttribute('inert'), kind).toBe(true)
+    }
+    for (const kind of ['model', 'permission']) {
+      const el = container.querySelector(`[data-kind="${kind}"]`) as HTMLElement
+      expect(el.hasAttribute('data-collapsed'), kind).toBe(false)
+      expect(el.hasAttribute('inert'), kind).toBe(false)
+    }
+  })
+
+  it('menu: renders only the collapsed controls, as real controls with their accessible names and a caption', () => {
+    renderDropdown({ ...sharedProps, placement: 'menu', collapsedKinds: new Set(['permission', 'thinking']) })
+    const permission = screen.getByRole('combobox', { name: 'Permission mode' }) as HTMLSelectElement
+    const thinking = screen.getByRole('combobox', { name: 'Thinking level' }) as HTMLSelectElement
+    expect(permission.value).toBe('approve')
+    expect(thinking.value).toBe('high')
+    expect(screen.getByText('Permission mode')).toBeInTheDocument()
+    expect(screen.queryByTestId('chat-settings-trigger')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('codex-sandbox-badge')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('effective-thinking-level')).not.toBeInTheDocument()
+  })
+
+  it('menu: a collapsed select still reports its change', () => {
+    const onThinkingLevelChange = vi.fn()
+    renderDropdown({ ...sharedProps, placement: 'menu', collapsedKinds: new Set(['thinking']), onThinkingLevelChange, thinkingLevels: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }] })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Thinking level' }), { target: { value: 'low' } })
+    expect(onThinkingLevelChange).toHaveBeenCalledWith('low')
+  })
+
+  it('menu: the model button asks the owner to open the picker, and mounts no modal of its own', () => {
+    const onPickerOpenChange = vi.fn()
+    renderDropdown({ placement: 'menu', collapsedKinds: new Set(['model']), pickerOpen: false, onPickerOpenChange })
+    fireEvent.click(screen.getByTestId('chat-settings-trigger'))
+    expect(onPickerOpenChange).toHaveBeenCalledWith(true)
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  })
+
+  it('inline: the picker modal is owned here and opens from the controlled state even when its button is collapsed', () => {
+    renderDropdown({ collapsedKinds: new Set(['model']), pickerOpen: true, onPickerOpenChange: vi.fn() })
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+})

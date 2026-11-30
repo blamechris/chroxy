@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react'
 import { DevPreviewRequest } from './DevPreviewRequest'
 import type { DevPreviewRequestState } from '@chroxy/store-core'
 import type { ComponentProps } from 'react'
@@ -8,6 +9,7 @@ import { StatusBar } from './StatusBar'
 import { DevPreviewChip } from './DevPreviewChip'
 import { SessionCiChip } from './SessionCiChip'
 import { formatShortcutKeys } from '../utils/platform'
+import { useCollapsedHeaderControls } from '../hooks/useCollapsedHeaderControls'
 import type { ChatActivityState } from '@chroxy/store-core'
 import type { DevPreview } from '../store/types'
 import type { ServerSessionPrStatusMessage } from '@chroxy/protocol'
@@ -148,6 +150,45 @@ export interface AppHeaderProps {
 }
 
 export function AppHeader(props: AppHeaderProps) {
+  // #8629: the center column's controls that do not fit it are offered from the
+  // overflow menu instead of being cut at the column edge. Priority is the row's
+  // own order (model, permission, sandbox, thinking, effective): the last in the
+  // row leaves first.
+  const centerRef = useRef<HTMLDivElement>(null)
+  const collapsedKinds = useCollapsedHeaderControls(centerRef)
+  // The model modal is owned by the inline ChatSettingsDropdown; the model
+  // button may render in the overflow menu's instance, so the open state lives here.
+  const [modelPickerOpen, setModelPickerOpen] = useState(false)
+  // Every prop the two instances share. The inline one measures; the menu one
+  // renders only what the inline one hid.
+  const settingsProps = {
+    availableModels: props.showModelPicker ? props.availableModels : [],
+    rejectedModelIds: props.rejectedModelIds,
+    activeModel: props.activeModel,
+    modelTooltipTarget: props.modelTooltipTarget,
+    defaultModelId: props.defaultModelId,
+    onModelChange: props.onModelChange,
+    readOnlyModel: props.readOnlyModel,
+    providerLabel: props.provider,
+    availablePermissionModes: props.availablePermissionModes,
+    permissionMode: props.permissionMode,
+    onPermissionModeChange: props.onPermissionModeChange,
+    showPermissionMode: props.showPermissionMode,
+    autoPermissionModeAllowed: props.autoPermissionModeAllowed,
+    codexSandbox: props.codexSandbox,
+    showThinkingLevel: props.showThinkingLevel,
+    thinkingLevel: props.thinkingLevel,
+    thinkingLevels: props.thinkingLevels,
+    // #7730: the cast this line used to carry — `level as` the
+    // three-level Claude union — was one of the six frozen copies of the
+    // vocabulary, and the one that was purely a lie to the compiler: the
+    // <select> can emit any offered level, and asserting otherwise
+    // type-checked while being false for every codex session.
+    onThinkingLevelChange: (level: string) => props.onThinkingLevelChange(level),
+    onThinkingLevelClear: props.onThinkingLevelClear,
+    thinkingLevelEffective: props.thinkingLevelEffective,
+    effectiveThinkingLevel: props.effectiveThinkingLevel,
+  }
   return (
     <header id="header">
       {/* #5200: two-row header — row 1 (.header-main) is the 3-column main
@@ -238,34 +279,12 @@ export function AppHeader(props: AppHeaderProps) {
           )
         })()}
       </div>
-      <div className="header-center">
+      <div className="header-center" ref={centerRef} data-collapse="managed">
         <ChatSettingsDropdown
-          availableModels={props.showModelPicker ? props.availableModels : []}
-          rejectedModelIds={props.rejectedModelIds}
-          activeModel={props.activeModel}
-          modelTooltipTarget={props.modelTooltipTarget}
-          defaultModelId={props.defaultModelId}
-          onModelChange={props.onModelChange}
-          readOnlyModel={props.readOnlyModel}
-          providerLabel={props.provider}
-          availablePermissionModes={props.availablePermissionModes}
-          permissionMode={props.permissionMode}
-          onPermissionModeChange={props.onPermissionModeChange}
-          showPermissionMode={props.showPermissionMode}
-          autoPermissionModeAllowed={props.autoPermissionModeAllowed}
-          codexSandbox={props.codexSandbox}
-          showThinkingLevel={props.showThinkingLevel}
-          thinkingLevel={props.thinkingLevel}
-          thinkingLevels={props.thinkingLevels}
-          // #7730: the cast this line used to carry — `level as` the
-          // three-level Claude union — was one of the six frozen copies of the
-          // vocabulary, and the one that was purely a lie to the compiler: the
-          // <select> can emit any offered level, and asserting otherwise
-          // type-checked while being false for every codex session.
-          onThinkingLevelChange={level => props.onThinkingLevelChange(level)}
-          onThinkingLevelClear={props.onThinkingLevelClear}
-          thinkingLevelEffective={props.thinkingLevelEffective}
-          effectiveThinkingLevel={props.effectiveThinkingLevel}
+          {...settingsProps}
+          collapsedKinds={collapsedKinds}
+          pickerOpen={modelPickerOpen}
+          onPickerOpenChange={setModelPickerOpen}
         />
       </div>
       <div className="header-right">
@@ -390,7 +409,29 @@ export function AppHeader(props: AppHeaderProps) {
               onClick: props.onRevokeToken,
             },
           ]
-          return <HeaderOverflowMenu items={overflowItems} />
+          return (
+            <HeaderOverflowMenu
+              items={overflowItems}
+              hasControls={collapsedKinds.size > 0}
+              controlsLabel="Header controls that did not fit"
+              controls={({ close }) => (
+                <ChatSettingsDropdown
+                  {...settingsProps}
+                  placement="menu"
+                  collapsedKinds={collapsedKinds}
+                  pickerOpen={modelPickerOpen}
+                  onPickerOpenChange={open => {
+                    if (!open) return setModelPickerOpen(false)
+                    // Dismiss the menu first, then open the modal: the menu's
+                    // focus-restore on close would otherwise run after the
+                    // modal took focus and pull it back to the trigger.
+                    close()
+                    setTimeout(() => setModelPickerOpen(true), 0)
+                  }}
+                />
+              )}
+            />
+          )
         })()}
       </div>
       </div>

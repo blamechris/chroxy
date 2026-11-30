@@ -19,6 +19,7 @@ const root = fileURLToPath(new URL('../', import.meta.url))
 let browser
 let vite
 let url
+let collapseUrl
 
 // The codex binary's own reasoning roster (`supportedReasoningEfforts`, #7730),
 // written by hand here because this is a test (scripts/lint-thinking-level-roster.sh
@@ -92,9 +93,13 @@ describe('header controls layout (#8618)', () => {
         name: 'header-layout-fixture',
         configureServer(server) {
           server.middlewares.use(async (req, res, next) => {
-            if (!req.url.startsWith('/__header-layout')) return next()
+            // Two fixtures: the isolated controls (#8618) and the real AppHeader (#8629).
+            const fixture = req.url.startsWith('/__header-layout') ? 'header-layout'
+              : req.url.startsWith('/__header-collapse') ? 'header-collapse'
+              : null
+            if (!fixture) return next()
             try {
-              const html = await server.transformIndexHtml(req.url, '<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/scripts/header-layout.fixture.tsx"></script></body></html>')
+              const html = await server.transformIndexHtml(req.url, `<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/scripts/${fixture}.fixture.tsx"></script></body></html>`)
               res.setHeader('Content-Type', 'text/html')
               res.end(html)
             } catch (error) {
@@ -106,6 +111,8 @@ describe('header controls layout (#8618)', () => {
     })
     await vite.listen()
     url = `http://127.0.0.1:${vite.httpServer.address().port}/__header-layout?levels=${encodeURIComponent(CODEX_LEVELS.join(','))}&selected=${SELECTED_LEVEL}`
+    const levels = `levels=${encodeURIComponent(CODEX_LEVELS.join(','))}&selected=${SELECTED_LEVEL}`
+    collapseUrl = `http://127.0.0.1:${vite.httpServer.address().port}/__header-collapse?${levels}`
     browser = await chromium.launch({ headless: true })
     const probe = await browser.newPage()
     try {
@@ -176,4 +183,159 @@ describe('header controls layout (#8618)', () => {
       }
     }))
   }
+
+
+// #8629: the real header, every zone, at widths from a roomy desktop down to a
+// phone. The center column cannot always hold the model, permission, sandbox,
+// thinking and effective controls; the contract is that each one is either fully
+// inside the column or offered from the overflow menu (never cut at the column
+// edge, which is what `overflow: hidden` used to do), and that the right-hand
+// group (CI chip, bell, More actions) is on screen at every width.
+const KINDS = ['model', 'permission', 'codex-sandbox', 'thinking', 'thinking-effective']
+const COLLAPSE_WIDTHS = [1660, 1200, 900, 760, 640, 520, 390]
+
+async function openCollapsePage(width, query = '') {
+  const page = await browser.newPage({ viewport: { width, height: 800 } })
+  page.setDefaultTimeout(10000)
+  await page.goto(collapseUrl + query)
+  await page.locator('.header-main select[data-kind="thinking"], .header-main [data-kind="model"]').first().waitFor({ state: 'attached' })
+  // The hook measures in a layout effect and again on the observers' first
+  // callback; wait until the row has settled rather than for a fixed time.
+  await page.waitForFunction(() => document.fonts.status === 'loaded')
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  return page
+}
+
+// What the inline row shows and what the overflow menu offers, with geometry.
+async function measureCollapse(page) {
+  const inline = await page.evaluate(() => {
+    const center = document.querySelector('.header-center')
+    const c = center.getBoundingClientRect()
+    return {
+      column: { left: c.left, right: c.right },
+      controls: [...center.children].filter(el => el.dataset.kind).map(el => {
+        const r = el.getBoundingClientRect()
+        const cs = getComputedStyle(el)
+        return {
+          kind: el.dataset.kind,
+          left: r.left,
+          right: r.right,
+          collapsed: el.dataset.collapsed === 'true',
+          visible: cs.visibility === 'visible',
+          inert: el.inert === true,
+          // the text a control shows is cut when its box is narrower than its text
+          cut: el.scrollWidth > el.clientWidth + 1,
+        }
+      }),
+    }
+  })
+  await page.getByTestId('header-overflow-trigger').click()
+  const menu = await page.evaluate(() => {
+    const vw = innerWidth
+    const group = document.querySelector('[data-testid="header-overflow-menu"] [role="group"]')
+    const items = group ? [...group.querySelectorAll('[data-control]')] : []
+    return {
+      grouped: !!group,
+      controls: items.map(el => {
+        const r = el.getBoundingClientRect()
+        const control = el.querySelector('select, button, [data-kind]')
+        const cr = control.getBoundingClientRect()
+        return { kind: el.dataset.control, left: r.left, right: r.right, vw, height: cr.height, tag: control.tagName, name: control.getAttribute('aria-label') ?? control.textContent, cut: control.scrollWidth > control.clientWidth + 1 }
+      }),
+    }
+  })
+  return { inline, menu }
+}
+
+  describe('header controls collapse into the overflow menu (#8629)', () => {
+  for (const width of COLLAPSE_WIDTHS) {
+    test(`${width}px: every center control is fully inline or in the overflow menu, none cut at the column edge`, async () => {
+      const page = await openCollapsePage(width)
+      try {
+        const { inline, menu } = await measureCollapse(page)
+        assert.deepEqual(inline.controls.map(c => c.kind), KINDS, 'the fixture mounts all five controls in priority order')
+        const inRow = inline.controls.filter(c => !c.collapsed)
+        const cutInRow = inRow.filter(c => c.left < inline.column.left - 0.5 || c.right > inline.column.right + 0.5 || c.cut || !c.visible)
+          .map(c => `${c.kind} ${c.left.toFixed(1)}..${c.right.toFixed(1)} vs column ${inline.column.left.toFixed(1)}..${inline.column.right.toFixed(1)} cut=${c.cut}`)
+        assert.deepEqual(cutInRow, [], 'a control left in the row must fit it entirely')
+        const collapsed = inline.controls.filter(c => c.collapsed)
+        assert.ok(collapsed.every(c => !c.visible && c.inert), 'a collapsed control is hidden and inert in the row (one live copy, in the menu)')
+        assert.deepEqual(menu.controls.map(c => c.kind), collapsed.map(c => c.kind), 'the menu offers exactly the controls the row gave up, in priority order')
+        const firstCollapsed = inline.controls.findIndex(c => c.collapsed)
+        assert.ok(firstCollapsed === -1 || inline.controls.slice(firstCollapsed).every(c => c.collapsed), 'collapsed controls are a suffix of the priority order')
+        for (const c of menu.controls) {
+          assert.ok(c.left >= -0.5 && c.right <= c.vw + 0.5, `${c.kind} in the menu is on screen (${c.left.toFixed(1)}..${c.right.toFixed(1)} of ${c.vw})`)
+          assert.ok(c.height >= 44 - 0.5 || !['SELECT', 'BUTTON'].includes(c.tag), `${c.kind} in the menu has a 44px tap target (${c.height.toFixed(1)})`)
+          assert.ok(!c.cut, `${c.kind} in the menu shows all of its text`)
+        }
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  test('a roomy window collapses nothing and a squeezed one does (the sweep is not vacuous)', async () => {
+    const counts = {}
+    for (const width of [1660, 640]) {
+      const page = await openCollapsePage(width)
+      try {
+        counts[width] = (await measureCollapse(page)).menu.controls.length
+      } finally {
+        await page.close()
+      }
+    }
+    assert.equal(counts[1660], 0, 'at 1660px every control fits the column')
+    assert.ok(counts[640] > 0, 'at 640px the column cannot hold five controls, so some must collapse')
+  })
+
+  test('the controls offered in the menu are the real ones, named and enabled', async () => {
+    const page = await openCollapsePage(520)
+    try {
+      const { menu } = await measureCollapse(page)
+      const thinking = menu.controls.find(c => c.kind === 'thinking')
+      assert.ok(thinking, 'at 520px the thinking level has moved to the menu')
+      assert.equal(thinking.tag, 'SELECT', 'as a real select')
+      assert.equal(thinking.name, 'Thinking level', 'keeping its accessible name')
+      const select = page.locator('[data-testid="header-overflow-menu"] select[aria-label="Thinking level"]')
+      assert.equal(await select.isEnabled(), true)
+      // Playwright only completes this when the select is visible, enabled and
+      // not covered; the fixture's handler is a no-op, so the controlled select
+      // snaps back and its value is not the thing to assert.
+      await select.selectOption('low', { timeout: 3000 })
+      // The menu items keep the keyboard pattern: focus starts on the first item.
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-testid')), 'header-overflow-item-new-session')
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('390px: the CI chip, the bell and More actions are on screen and the page does not scroll sideways', async () => {
+    const page = await openCollapsePage(390)
+    try {
+      const boxes = await page.evaluate(() => {
+        const box = sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width } }
+        return {
+          vw: innerWidth,
+          scrollWidth: document.documentElement.scrollWidth,
+          ci: box('[data-testid="session-ci-chip"]'),
+          bell: box('[data-testid="notifications-widget-trigger"]'),
+          more: box('[data-testid="header-overflow-trigger"]'),
+          left: box('.header-left'),
+        }
+      })
+      for (const name of ['ci', 'bell', 'more']) {
+        const b = boxes[name]
+        assert.ok(b.left >= -0.5 && b.right <= boxes.vw + 0.5, `${name} is at ${b.left.toFixed(1)}..${b.right.toFixed(1)} on a ${boxes.vw}px screen`)
+      }
+      assert.ok(boxes.scrollWidth <= boxes.vw, `the header makes the page ${boxes.scrollWidth}px wide on a ${boxes.vw}px screen`)
+      // Reachable, not merely inside the viewport: the trigger really takes a click.
+      await page.getByTestId('header-overflow-trigger').click()
+      assert.equal(await page.getByTestId('header-overflow-menu').isVisible(), true)
+      const menu = await page.getByTestId('header-overflow-menu').boundingBox()
+      assert.ok(menu.x >= -0.5 && menu.x + menu.width <= boxes.vw + 0.5, `the open menu spans ${menu.x.toFixed(1)}..${(menu.x + menu.width).toFixed(1)} of ${boxes.vw}`)
+    } finally {
+      await page.close()
+    }
+  })
+})
 })

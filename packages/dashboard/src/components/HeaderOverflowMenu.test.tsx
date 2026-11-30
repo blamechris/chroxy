@@ -369,3 +369,35 @@ describe('HeaderOverflowMenu (#4974)', () => {
     })
   })
 })
+
+// #8629: header controls that did not fit their column are offered from the menu.
+describe('HeaderOverflowMenu controls section (#8629)', () => {
+  const items = [{ id: 'skills', label: 'Skills', onClick: vi.fn() }]
+
+  it('renders the controls in a labelled group under the items, and leaves the item keyboard pattern alone', () => {
+    render(<HeaderOverflowMenu items={items} hasControls controlsLabel="Moved controls" controls={() => <select aria-label="Thinking level"><option>Low</option></select>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    const group = screen.getByRole('group', { name: 'Moved controls' })
+    expect(group.querySelector('select')).not.toBeNull()
+    expect(screen.getAllByRole('menuitem')).toHaveLength(1)
+    expect(document.activeElement).toBe(screen.getByTestId('header-overflow-item-skills'))
+  })
+
+  it('keeps the trigger when every action is gated off but a control moved here', () => {
+    render(<HeaderOverflowMenu items={[{ id: 'x', label: 'X' }]} hasControls controls={() => <button type="button">moved</button>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    expect(screen.getByText('moved')).toBeInTheDocument()
+  })
+
+  it('still renders nothing with no actions and no controls', () => {
+    const { container } = render(<HeaderOverflowMenu items={[{ id: 'x', label: 'X' }]} controls={() => <button type="button">moved</button>} />)
+    expect(container.firstChild).toBeNull()
+  })
+
+  it('gives the controls a way to dismiss the menu', () => {
+    render(<HeaderOverflowMenu items={items} hasControls controls={({ close }) => <button type="button" onClick={close}>moved</button>} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    fireEvent.click(screen.getByText('moved'))
+    expect(screen.queryByTestId('header-overflow-menu')).not.toBeInTheDocument()
+  })
+})
