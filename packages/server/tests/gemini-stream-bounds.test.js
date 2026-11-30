@@ -3,9 +3,14 @@
 //
 // Everything is synthetic: a fake fetchFn and in-memory streams. No network, and no
 // credential-shaped literals (the placeholder key is built at run time).
-import { describe, it } from 'node:test'
+import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { ReadableStream } from 'node:stream/web'
+import http from 'node:http'
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { GeminiByokSession } from '../src/gemini-byok-session.js'
 import { createAnthropicGeminiShimClient, GEMINI_STREAM_LIMITS } from '../src/anthropic-gemini-shim.js'
 import { anthropicRequestToGemini } from '../src/anthropic-gemini-translate.js'
 import { outcomeFromAnthropicStopReason } from '../src/turn-outcome.js'
@@ -326,6 +331,148 @@ describe('gemini stream bounds (#9416)', () => {
     it('does not touch an empty USER turn (the API needs one to alternate)', () => {
       const contents = contentsFor([{ role: 'user', content: '' }])
       assert.equal(contents.length, 1)
+    })
+  })
+})
+
+describe('stall reporting, line endings and idle timing (#9416 review)', () => {
+  // A real loopback server on an ephemeral port and the real fetch: aborting a real
+  // request errors its body stream, which a fake body cannot reproduce.
+  const sockets = new Set()
+  const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/prehdr/')) return // never answers
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    res.write(textFrame('first'))
+    // ...then silence: headers and one frame arrived, nothing after.
+  })
+  server.on('connection', (sock) => { sockets.add(sock); sock.on('close', () => sockets.delete(sock)) })
+  const listening = new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  after(async () => {
+    for (const sock of sockets) sock.destroy()
+    await new Promise((resolve) => server.close(resolve))
+  })
+  const clientAt = async (prefix, extra = {}) => {
+    await listening
+    return createAnthropicGeminiShimClient({ apiKey: KEY, baseURL: `http://127.0.0.1:${server.address().port}/${prefix}/v1beta`, ...extra })
+  }
+
+  it('a stall after the headers is reported as a stall, not as an abort', async () => {
+    const err = await failure(await clientAt('mid', { streamIdleTimeoutMs: 150 }))
+    assert.equal(err.code, 'GEMINI_STREAM_STALLED')
+    assert.notEqual(err.name, 'AbortError')
+  })
+
+  it('a stall before the headers is reported as a stall', async () => {
+    const err = await failure(await clientAt('prehdr', { streamIdleTimeoutMs: 150 }))
+    assert.equal(err.code, 'GEMINI_STREAM_STALLED')
+    assert.notEqual(err.name, 'AbortError')
+  })
+
+  it('a user Stop during that same stall is still an abort', async () => {
+    const client = await clientAt('mid', { streamIdleTimeoutMs: 60_000 })
+    const ac = new AbortController()
+    const st = client.messages.stream({ model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hi' }] }, { signal: ac.signal })
+    setTimeout(() => ac.abort(), 100)
+    await assert.rejects(watchdog((async () => { for await (const _e of st) { /* consume */ } })()), (err) => err.name === 'AbortError')
+  })
+
+  it('a user Stop aborts the request itself (the request signal follows the user signal)', async () => {
+    let requestSignal = null
+    const fetchFn = async (_url, init) => { requestSignal = init.signal; return { ok: true, status: 200, body: bodyOf([textFrame('a', { finishReason: 'STOP' })]) } }
+    const ac = new AbortController()
+    const st = createAnthropicGeminiShimClient({ apiKey: KEY, fetchFn }).messages.stream(
+      { model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hi' }] }, { signal: ac.signal })
+    const consume = (async () => { for await (const _e of st) { /* consume */ } })()
+    await consume
+    // the signal handed to fetch was combined with the user's: aborting the user's reaches it
+    ac.abort()
+    assert.equal(requestSignal.aborted, true)
+  })
+
+  it('reads CRLF line endings, including a CR and LF split across chunks', async () => {
+    const a = JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'one ' }] } }] })
+    const b = JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'two' }] }, finishReason: 'STOP' }] })
+    const chunks = [`data: ${a}\r`, '\n\r', '\n', `data: ${b}\r\n\r\n`]
+    const { final } = await run(clientFor(okResponse(bodyOf(chunks))))
+    assert.equal(final.content[0].text, 'one two')
+  })
+
+  it('reads a final data line that ends in a bare CR with no LF', async () => {
+    const b = JSON.stringify({ candidates: [{ content: { role: 'model', parts: [{ text: 'x' }] }, finishReason: 'STOP' }] })
+    const { final } = await run(clientFor(okResponse(bodyOf([`data: ${b}\r`]))))
+    assert.equal(final.content[0].text, 'x')
+  })
+
+  it('keeps a multibyte character that is split across chunks', async () => {
+    const text = 'héllo 😀 wörld 日本'
+    const bytes = enc.encode(textFrame(text, { finishReason: 'STOP' }))
+    const chunks = Array.from(bytes, (byte) => Uint8Array.of(byte)) // one byte per chunk
+    const { final } = await run(clientFor(okResponse(bodyOf(chunks))))
+    assert.equal(final.content[0].text, text)
+  })
+
+  it('the deadline is an IDLE deadline: a stream that keeps delivering for longer than it does not stall', async () => {
+    const frames = []
+    for (let i = 0; i < 12; i++) frames.push(textFrame('.', i === 11 ? { finishReason: 'STOP' } : {}))
+    let i = 0
+    const body = new ReadableStream({
+      async pull(controller) {
+        if (i >= frames.length) { controller.close(); return }
+        await new Promise((r) => setTimeout(r, 40))
+        controller.enqueue(enc.encode(frames[i++]))
+      },
+    })
+    const started = Date.now()
+    const { final } = await run(clientFor(okResponse(body), { streamIdleTimeoutMs: 150 }))
+    assert.ok(Date.now() - started > 150, 'the stream outlived the idle limit')
+    assert.equal(final.content[0].text, '.'.repeat(12))
+  })
+
+  describe('a tool call the turn will not run', () => {
+    const call = (extra) => frame({ candidates: [{ content: { role: 'model', parts: [{ functionCall: { id: 'c1', name: 'Read', args: { p: 1 } } }] }, ...extra }] })
+    const announced = (events) => events.some((e) => e.type === 'content_block_start' && e.content_block.type === 'tool_use')
+
+    it('is never announced on MAX_TOKENS, so no tool row is opened that nothing closes', async () => {
+      const { events, final } = await run(clientFor(okResponse(bodyOf([call({ finishReason: 'MAX_TOKENS' })]))))
+      assert.equal(announced(events), false)
+      assert.equal(final.stop_reason, 'max_tokens')
+    })
+
+    it('is never announced on a refusal', async () => {
+      const { events } = await run(clientFor(okResponse(bodyOf([call({ finishReason: 'SAFETY' })]))))
+      assert.equal(announced(events), false)
+    })
+
+    it('is announced, with its input, when the turn will run it', async () => {
+      const { events } = await run(clientFor(okResponse(bodyOf([call({ finishReason: 'STOP' })]))))
+      assert.equal(announced(events), true)
+      assert.ok(events.some((e) => e.type === 'content_block_delta' && e.delta.type === 'input_json_delta'))
+    })
+
+    it('a MAX_TOKENS turn with no text gets a visible notice; one with text does not', async () => {
+      const none = await run(clientFor(okResponse(bodyOf([call({ finishReason: 'MAX_TOKENS' })]))))
+      assert.ok(none.final.content.some((b) => b.type === 'text' && b.text.includes('token limit')))
+      assert.ok(none.events.some((e) => e.type === 'content_block_delta' && e.delta.text?.includes('token limit')))
+      const some = await run(clientFor(okResponse(bodyOf([textFrame('partial answer', { finishReason: 'MAX_TOKENS' })]))))
+      assert.deepEqual(some.final.content, [{ type: 'text', text: 'partial answer' }])
+    })
+
+    it('a session turn cut off on a call opens no tool row and ends truncated', async () => {
+      const workDir = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-gemini-cwd-')))
+      const session = new GeminiByokSession({ cwd: workDir, model: 'gemini-4-neon', permissionMode: 'auto', loadProjectInstructions: false })
+      session._client = clientFor(okResponse(bodyOf([call({ finishReason: 'MAX_TOKENS' })])))
+      const seen = []
+      for (const name of ['tool_start', 'tool_result', 'result']) session.on(name, (d) => seen.push({ name, ...d }))
+      try {
+        await session.start()
+        await session.sendMessage('go')
+        assert.equal(seen.some((e) => e.name === 'tool_start' || e.name === 'tool_result'), false)
+        assert.equal(seen.find((e) => e.name === 'result').turnOutcome, 'truncated')
+        assert.equal(session._history.some((m) => Array.isArray(m.content) && m.content.some((b) => b.type === 'tool_use')), false)
+      } finally {
+        session.destroy()
+        rmSync(workDir, { recursive: true, force: true })
+      }
     })
   })
 })

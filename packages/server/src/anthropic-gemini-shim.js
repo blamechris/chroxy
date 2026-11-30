@@ -116,7 +116,11 @@ function withIdleDeadline(promise, idleMs, onStall) {
   let timer
   const deadline = new Promise((_resolve, reject) => {
     timer = setTimeout(() => {
-      try { onStall() } finally { reject(stalled()) }
+      // Reject BEFORE aborting: with a real fetch the abort errors the body stream
+      // synchronously, and that AbortError must not win the race (it would read as a
+      // user Stop). The stall flag in the caller backs this up.
+      reject(stalled())
+      onStall()
     }, idleMs)
   })
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer))
@@ -231,6 +235,7 @@ async function* readSseJsonEvents(body, signal, { limits = GEMINI_STREAM_LIMITS,
 
     pending += decoder.decode()
     if (pending.length > limits.maxLineChars) throw tooLarge('line')
+    if (pending.endsWith('\r')) pending = pending.slice(0, -1)
     if (pending.length > 0) processLine(pending)
     const trailing = flushEvent()
     if (trailing !== null) yield trailing
@@ -339,7 +344,11 @@ function createGeminiShimStream(cfg, params, opts) {
   const stallController = new AbortController()
   const signal = userSignal
   const requestSignal = userSignal ? AbortSignal.any([userSignal, stallController.signal]) : stallController.signal
-  const onStall = () => stallController.abort()
+  let didStall = false
+  const onStall = () => {
+    didStall = true
+    stallController.abort()
+  }
   const model = normalizeGeminiModelPathId(params?.model || '')
   let finalMessage = null
   let streamError = null
@@ -399,6 +408,9 @@ function createGeminiShimStream(cfg, params, opts) {
       finalMessage = assembled
       for (const event of events) yield event
     } catch (err) {
+      // Our own idle abort can surface as the request's AbortError (the body stream is
+      // errored by the abort). It was a stall, not a Stop, unless the user also aborted.
+      if (didStall && !userSignal?.aborted) err = stalled()
       // Every error leaving the shim has the configured key removed by value.
       streamError = sanitizeGeminiError(err, cfg.apiKey)
       throw streamError

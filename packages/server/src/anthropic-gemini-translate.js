@@ -685,6 +685,10 @@ export function createGeminiStreamTranslator(opts = {}) {
   let activeThinkingBlock = null // { index, thinking, signature }
   const blocks = [] // assembled content blocks in emission order
   let hasToolCalls = false
+  // Tool-call events are held until the terminal reason is known: a call is only
+  // announced to the client (which opens a tool row) if the turn will run it. A call
+  // dropped on MAX_TOKENS or a refusal therefore never opens a row that nothing closes.
+  const heldToolEvents = []
   let finishReason = null
   let usageMetadata = null
   let model = opts.model ?? null
@@ -807,20 +811,20 @@ export function createGeminiStreamTranslator(opts = {}) {
           thoughtSignature: partSig,
         }
         blocks.push({ type: 'tool_use', ref: toolEntry })
-        events.push({
+        heldToolEvents.push({
           type: 'content_block_start',
           index: blockIndex,
           content_block: { type: 'tool_use', id, name, input: {} },
         })
         const partialJson = JSON.stringify(input)
         if (partialJson.length > 0) {
-          events.push({
+          heldToolEvents.push({
             type: 'content_block_delta',
             index: blockIndex,
             delta: { type: 'input_json_delta', partial_json: partialJson },
           })
         }
-        events.push({ type: 'content_block_stop', index: blockIndex })
+        heldToolEvents.push({ type: 'content_block_stop', index: blockIndex })
         continue
       }
 
@@ -861,6 +865,17 @@ export function createGeminiStreamTranslator(opts = {}) {
     return events
   }
 
+  // A visible text block the model did not write (a refusal or cut-off notice).
+  function noticeBlock(text) {
+    const index = nextBlockIndex++
+    blocks.push({ type: 'text', ref: { text } })
+    return [
+      { type: 'content_block_start', index, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index, delta: { type: 'text_delta', text } },
+      { type: 'content_block_stop', index },
+    ]
+  }
+
   function finish() {
     if (finishReason === null) {
       // The stream ended with no terminal finishReason: it was cut short, so what
@@ -877,18 +892,6 @@ export function createGeminiStreamTranslator(opts = {}) {
     events.push(...closeThinkingBlock())
     events.push(...closeTextBlock())
 
-    if (mapGeminiFinishReason(finishReason) === 'refusal') {
-      // Name the reason so the turn does not end as an empty completion.
-      const text = `Gemini declined to answer (finishReason: ${safeReasonLabel(finishReason)}).`
-      const index = nextBlockIndex++
-      blocks.push({ type: 'text', ref: { text } })
-      events.push(
-        { type: 'content_block_start', index, content_block: { type: 'text', text: '' } },
-        { type: 'content_block_delta', index, delta: { type: 'text_delta', text } },
-        { type: 'content_block_stop', index },
-      )
-    }
-
     const finalUsage = mapGeminiUsage(usageMetadata)
     const mapped = mapGeminiFinishReason(finishReason)
     // Validate the terminal reason BEFORE choosing `tool_use`: a stream cut short, or
@@ -897,6 +900,19 @@ export function createGeminiStreamTranslator(opts = {}) {
     // Gemini sends finishReason='STOP' even when the turn ends with functionCalls.
     // The BYOK loop decides whether to execute tools from `stop_reason === 'tool_use'`.
     const effectiveStopReason = toolsRunnable && hasToolCalls ? 'tool_use' : mapped
+
+    if (effectiveStopReason === 'tool_use') {
+      events.push(...heldToolEvents)
+    } else {
+      // Held calls are dropped, never announced (see heldToolEvents).
+      const hasText = blocks.some((b) => b.type === 'text' && b.ref.text.length > 0)
+      if (mapped === 'refusal') {
+        // Name the reason so the turn does not end as an empty completion.
+        events.push(...noticeBlock(`Gemini declined to answer (finishReason: ${safeReasonLabel(finishReason)}).`))
+      } else if (mapped === 'max_tokens' && !hasText) {
+        events.push(...noticeBlock('Response cut off at the token limit.'))
+      }
+    }
 
     events.push({
       type: 'message_delta',
