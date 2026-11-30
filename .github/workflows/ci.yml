@@ -2342,13 +2342,18 @@ jobs:
 
       - name: Verify header controls layout
         # #8618 — the codex header's thinking select and sandbox badge measured
-        # in a real browser against every option they can show. 15 = 5 cases
-        # (roomy / tight / phone / no-badge / gate-off) × 3 checks; the floor
-        # catches a run that discovered nothing (#7447's class).
+        # in a real browser against every option they can show (5 cases × 3
+        # checks = 15), plus #8629's real-AppHeader cases, mounted in the app's
+        # grid shell: the collapse sweep (7 widths on a codex header, 4 on the
+        # read-only-badge header of a non-Claude provider), the right-hand group
+        # and page width at 5 widths × 2 headers, the badge offered from the
+        # menu, named controls, a short-window menu scroll and the model
+        # hand-off. 41 is the exact Chromium count; the floor catches a run that
+        # discovered nothing (#7447's class).
         run: |
           set -o pipefail
           node packages/dashboard/scripts/header-layout.test.mjs | tee /tmp/chroxy-header-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 15 cat /tmp/chroxy-header-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 41 cat /tmp/chroxy-header-layout.tap > /dev/null
 
       - name: Verify sidebar tree layout
         # #8888 — the real Sidebar with 30 sessions, measured in a real browser at

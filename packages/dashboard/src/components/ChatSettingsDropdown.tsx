@@ -25,6 +25,7 @@ import {
   type ThinkingLevelOption,
 } from '@chroxy/protocol'
 import { ModelPickerModal } from './ModelPickerModal'
+import type { CollapsibleHeaderKind } from '../utils/header-collapse'
 
 /**
  * Compose the hover tooltip for the active-model select (#3888).
@@ -53,6 +54,15 @@ function buildActiveModelTooltip(
     : ''
   return `Active model: ${display}.${win}`
 }
+
+/**
+ * #8629: what a collapsed control carries in the header row. `visibility:hidden`
+ * (via `[data-collapsed]`) keeps its box so the width stays measurable; `inert`
+ * takes it out of the tab order, the accessibility tree and pointer hit-testing,
+ * so the only live copy of the control is the one in the overflow menu.
+ */
+type HiddenControlProps = { 'data-collapsed': 'true'; inert: true }
+const HIDDEN_CONTROL_PROPS: HiddenControlProps = { 'data-collapsed': 'true', inert: true }
 
 /** <option> value of the "Model default" entry (#7786). Never a valid level. */
 const THINKING_LEVEL_CLEAR_VALUE = ''
@@ -137,6 +147,21 @@ export interface ChatSettingsDropdownProps {
   // reported yet (before the first turn starts, right after a model change, or
   // the CLI could not answer).
   effectiveThinkingLevel?: string | null
+  // #8629: where this instance renders. `inline` (the default) is the header
+  // row: every control is mounted there, and one named in `collapsedKinds` stays
+  // in the layout (so its natural width remains measurable) but is hidden and
+  // inert. `menu` is the overflow menu's section: ONLY the controls in
+  // `collapsedKinds`, as the same working controls, each with a visible caption.
+  placement?: 'inline' | 'menu'
+  // #8629: the `data-kind`s of the controls the header column cannot fit
+  // (useCollapsedHeaderControls). Absent = nothing collapsed.
+  collapsedKinds?: ReadonlySet<string>
+  // #8629: the model picker's open state, controlled by the caller when the
+  // model button may render in a SECOND instance (the overflow menu): the modal
+  // lives only in the inline instance, because the menu unmounts when it is
+  // dismissed, taking a modal it owned with it.
+  pickerOpen?: boolean
+  onPickerOpenChange?: (open: boolean) => void
   // promptEvaluator was originally rendered here as a per-session
   // checkbox alongside the model + permission selects. Moved to the
   // SettingsPanel ("Active session" section) — the inline toggle was
@@ -166,19 +191,31 @@ export function ChatSettingsDropdown({
   effectiveThinkingLevel,
   readOnlyModel = null,
   providerLabel = null,
+  placement = 'inline',
+  collapsedKinds,
+  pickerOpen: pickerOpenProp,
+  onPickerOpenChange,
 }: ChatSettingsDropdownProps) {
   // #6220: the model picker is now a button that opens a modal (was a native
   // <select>). The select couldn't comfortably hold the full per-provider model
   // set; the modal gives room for grouping, the default marker, and search.
-  const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerOpenState, setPickerOpenState] = useState(false)
+  const pickerOpen = pickerOpenProp ?? pickerOpenState
+  const setPickerOpen = (open: boolean) => {
+    setPickerOpenState(open)
+    onPickerOpenChange?.(open)
+  }
   // #6237 review: close the picker if the model list empties (a known transient
   // during a provider switch — see readOnlyModel prop docs). The button/modal
   // subtree is gated on `availableModels.length > 0`, so without this the modal
   // unmounts while `pickerOpen` stays true and would silently reopen when models
   // repopulate.
   useEffect(() => {
-    if (availableModels.length === 0) setPickerOpen(false)
-  }, [availableModels.length])
+    if (availableModels.length === 0) {
+      setPickerOpenState(false)
+      onPickerOpenChange?.(false)
+    }
+  }, [availableModels.length]) // eslint-disable-line react-hooks/exhaustive-deps -- the callback's identity is not a reason to close the picker
 
   // #7730: the thinking-level <option> list, and which one is selected.
   //
@@ -246,43 +283,60 @@ export function ChatSettingsDropdown({
     }
   }), [availablePermissionModes, autoPermissionModeAllowed])
 
+  // #8629: inline, every control is rendered and a collapsed one is hidden in
+  // place (its box stays, so its natural width stays measurable); in the menu,
+  // only the collapsed ones render, each under a visible caption.
+  const inMenu = placement === 'menu'
+  const isCollapsed = (kind: CollapsibleHeaderKind) => collapsedKinds?.has(kind) ?? false
+  const shows = (kind: CollapsibleHeaderKind) => (inMenu ? isCollapsed(kind) : true)
+  const hidden = (kind: CollapsibleHeaderKind) => (!inMenu && isCollapsed(kind) ? HIDDEN_CONTROL_PROPS : undefined)
+  const row = (kind: CollapsibleHeaderKind, caption: string | null, node: ReactNode) => (inMenu ? (
+    <div className="header-overflow-control" data-control={kind}>
+      {caption && <span className="header-overflow-control-label" aria-hidden="true">{caption}</span>}
+      {node}
+    </div>
+  ) : node)
+
   return (
     <>
       {/* Model — #6220: a button that opens the modal picker. Reads
           "Default (<label>)" when the active model is the server default, else
           the active model's label. */}
-      {availableModels.length > 0 && (
-        <>
-          <button
-            type="button"
-            data-testid="chat-settings-trigger"
-            data-kind="model"
-            className="chat-settings-model-btn"
-            onClick={() => setPickerOpen(true)}
-            title={modelTitle}
-            aria-label={modelTitle}
-            aria-haspopup="dialog"
-          >
-            {activeLabel}
-          </button>
-          <ModelPickerModal
-            open={pickerOpen}
-            onClose={() => setPickerOpen(false)}
-            availableModels={availableModels}
-            activeModel={activeModel}
-            defaultModelId={defaultModelId}
-            providerLabel={providerLabel}
-            rejectedModelIds={rejectedModelIds}
-            onSelect={onModelChange}
-          />
-        </>
+      {availableModels.length > 0 && shows('model') && row('model', 'Model', (
+        <button
+          type="button"
+          data-testid="chat-settings-trigger"
+          data-kind="model"
+          className="chat-settings-model-btn"
+          onClick={() => setPickerOpen(true)}
+          title={modelTitle}
+          aria-label={modelTitle}
+          aria-haspopup="dialog"
+          {...hidden('model')}
+        >
+          {activeLabel}
+        </button>
+      ))}
+      {/* #8629: the modal belongs to the inline instance only (see `pickerOpen`),
+          and is mounted whether or not the button that opens it is collapsed. */}
+      {availableModels.length > 0 && !inMenu && (
+        <ModelPickerModal
+          open={pickerOpen}
+          onClose={() => setPickerOpen(false)}
+          availableModels={availableModels}
+          activeModel={activeModel}
+          defaultModelId={defaultModelId}
+          providerLabel={providerLabel}
+          rejectedModelIds={rejectedModelIds}
+          onSelect={onModelChange}
+        />
       )}
 
       {/* #4464: read-only badge for providers without modelSwitch (claude TUI).
           Renders ONLY when the picker is hidden (availableModels empty) AND a
           read-only label was explicitly passed — never on the transient
           "models not yet broadcast" window where readOnlyModel stays null. */}
-      {availableModels.length === 0 && readOnlyModel !== null && (
+      {availableModels.length === 0 && readOnlyModel !== null && shows('model-readonly') && row('model-readonly', null, (
         <span
           data-testid="active-model-badge"
           data-kind="model-readonly"
@@ -290,14 +344,15 @@ export function ChatSettingsDropdown({
           title={modelTitle}
           aria-label={modelTitle}
           role="status"
+          {...hidden('model-readonly')}
         >
           {readOnlyModel || 'Provider default'}
         </span>
-      )}
+      ))}
 
       {/* Permission Mode */}
-      {showPermissionMode && availablePermissionModes.length > 0 && (
-        <SelectFit kind="permission" labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)}>
+      {showPermissionMode && availablePermissionModes.length > 0 && shows('permission') && row('permission', 'Permission mode', (
+        <SelectFit kind="permission" fit={!inMenu} rootProps={hidden('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)}>
           <select
             data-kind="permission"
             aria-label="Permission mode"
@@ -317,17 +372,17 @@ export function ChatSettingsDropdown({
             ))}
           </select>
         </SelectFit>
-      )}
+      ))}
 
       {/* #6901: read-only Codex sandbox badge. Codex applies the sandbox once at
           thread start, so it can't be switched mid-session — a change needs a new
           session (docs/design/codex-permission-model.md §5). Present only for
           codex sessions (session_list carries `codexSandbox` for no other
           provider). Label/description single-sourced from CODEX_SANDBOX_MODE_META. */}
-      {codexSandbox && (() => {
+      {codexSandbox && shows('codex-sandbox') && (() => {
         const meta = CODEX_SANDBOX_MODE_META.find(m => m.id === codexSandbox)
         const title = `Codex sandbox: ${meta?.label ?? codexSandbox}. ${meta?.description ?? ''} Changing the sandbox requires a new session — Codex applies it at thread start.`
-        return (
+        return row('codex-sandbox', null, (
           <span
             data-testid="codex-sandbox-badge"
             data-kind="codex-sandbox"
@@ -335,15 +390,16 @@ export function ChatSettingsDropdown({
             title={title.trim()}
             aria-label={title.trim()}
             role="status"
+            {...hidden('codex-sandbox')}
           >
             {`Sandbox: ${meta?.label ?? codexSandbox}`}
           </span>
-        )
+        ))
       })()}
 
       {/* Thinking Level */}
-      {showThinkingLevel && (
-        <SelectFit kind="thinking" labels={[...thinkingLevelChoices.options.map(o => o.label), ...(offersThinkingLevelClear ? ['Model default'] : [])]}>
+      {showThinkingLevel && shows('thinking') && row('thinking', 'Thinking level', (
+        <SelectFit kind="thinking" fit={!inMenu} rootProps={hidden('thinking')} labels={[...thinkingLevelChoices.options.map(o => o.label), ...(offersThinkingLevelClear ? ['Model default'] : [])]}>
           <select
             data-kind="thinking"
             aria-label="Thinking level"
@@ -365,14 +421,14 @@ export function ChatSettingsDropdown({
             )}
           </select>
         </SelectFit>
-      )}
+      ))}
 
       {/* #8700: what the provider REPORTS it applied, beside what was asked for.
           Gated on the capability as well as the picker, so a provider that
           makes no such report never shows an "unknown" it could not resolve. */}
-      {showThinkingLevel && thinkingLevelEffective === true && (
-        <EffectiveThinkingLevel requested={thinkingLevel} effective={effectiveThinkingLevel} />
-      )}
+      {showThinkingLevel && thinkingLevelEffective === true && shows('thinking-effective') && row('thinking-effective', null, (
+        <EffectiveThinkingLevel requested={thinkingLevel} effective={effectiveThinkingLevel} rootProps={hidden('thinking-effective')} />
+      ))}
     </>
   )
 }
@@ -391,7 +447,7 @@ export function ChatSettingsDropdown({
  * it and is not a mismatch. Colour alone is not the signal: the title and
  * aria-label carry the same words, and `data-mismatch` is the test hook.
  */
-function EffectiveThinkingLevel({ requested, effective }: { requested: string | null; effective: string | null | undefined }) {
+function EffectiveThinkingLevel({ requested, effective, rootProps }: { requested: string | null; effective: string | null | undefined; rootProps?: HiddenControlProps }) {
   const known = typeof effective === 'string' && effective.length > 0
   const asked = requested && requested.length > 0 ? requested : LEGACY_DEFAULT_THINKING_LEVEL
   const mismatch = isThinkingLevelMismatch(requested, effective)
@@ -410,6 +466,7 @@ function EffectiveThinkingLevel({ requested, effective }: { requested: string | 
       title={title}
       aria-label={`${text}. ${title}`}
       role="status"
+      {...rootProps}
     >
       {text}
     </span>
@@ -450,9 +507,12 @@ function EffectiveThinkingLevel({ requested, effective }: { requested: string | 
  * mattering only on WebKit (the Tauri shell, where #5197 observed a
  * `width: auto` select collapsing to its floor).
  */
-function SelectFit({ kind, labels, children }: { kind: 'permission' | 'thinking'; labels: string[]; children: ReactNode }) {
+function SelectFit({ kind, labels, children, fit = true, rootProps }: { kind: 'permission' | 'thinking'; labels: string[]; children: ReactNode; fit?: boolean; rootProps?: HiddenControlProps }) {
+  // #8629: in the overflow menu the select fills its row; there is no column
+  // to size a cell against, so it renders bare.
+  if (!fit) return <>{children}</>
   return (
-    <span className="header-select-fit" data-kind={kind} data-testid={`header-select-fit-${kind}`}>
+    <span className="header-select-fit" data-kind={kind} data-testid={`header-select-fit-${kind}`} {...rootProps}>
       {labels.map((label, i) => (
         <span key={`${i}:${label}`} className="header-select-fit-sizer" aria-hidden="true">{label}</span>
       ))}

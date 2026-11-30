@@ -279,6 +279,21 @@
   border-color: var(--accent-blue);
 }
 
+/* #8629: in the real header (AppHeader marks its column `data-collapse="managed"`)
+   no control shrinks: each keeps its natural width, so the width AppHeader
+   measures is the width the control needs, and one the column cannot hold in
+   full is moved into the overflow menu instead of being cut or ellipsized at
+   the column edge. A collapsed control keeps its box (`visibility`, not
+   `display`) so that natural width stays measurable and the decision never
+   feeds back into the layout it was made from. The column's `overflow: hidden`
+   remains the backstop for the one render before the first measurement. */
+.header-center[data-collapse="managed"] > * {
+  flex-shrink: 0;
+}
+.header-center [data-collapsed="true"] {
+  visibility: hidden;
+}
+
 /* #6220 — model picker trigger button (replaces the model <select>). Mirrors the
    select chrome + sizing so it sits cleanly in the same header slot. */
 .chat-settings-model-btn {
@@ -589,6 +604,27 @@
    width — none may shrink and overlap a sibling. */
 .header-right > * {
   flex-shrink: 0;
+}
+
+/* #8629: the right-hand group (dev-preview link, CI chip, bell, More actions) is
+   as wide as its content, and with the wide CI states ("CI unavailable" plus its
+   reason) it can be wider than the room the left zone leaves it — at 640px as
+   much as at 390px — which pushed More actions and the bell past the screen edge
+   with no way to reach them. As an `auto` grid track of unwrappable children its
+   minimum was the SUM of its children, so the track never shrank. Letting it wrap
+   makes its minimum the widest single child: the track takes what is available
+   and the rest of the group drops to a second row, at whatever width that
+   happens, with no breakpoint to be wrong about. The chips may also shrink (they
+   wrap their own pieces) so one wide chip does not force a row of its own. Bell
+   and More keep their size (rule above). */
+.header-right {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.header-right > .session-ci-chip,
+.header-right > .dev-preview-chips {
+  flex-shrink: 1;
+  min-width: 0;
 }
 
 /* #6790 — active dev-server preview tunnel chip(s). One chip per entry in
@@ -9369,21 +9405,29 @@ button.sidebar-token-view-session-row:hover {
   flex-shrink: 0;
 }
 
-.header-overflow-menu {
+.header-overflow-popover {
   position: absolute;
   top: calc(100% + 6px);
   right: 0;
   z-index: 1000;
-  list-style: none;
-  margin: 0;
-  padding: 4px 0;
   background: var(--bg-secondary, var(--bg-card));
   border: 1px solid var(--border-color, rgba(255, 255, 255, 0.08));
   border-radius: 6px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
   min-width: 200px;
+  /* #8629: with every center control moved in, the popover is over 400px tall.
+     Bound it to the room under the header and scroll inside it, so a short
+     window (or a phone with the keyboard up) can still reach the last control. */
+  max-height: min(70vh, calc(100vh - 140px));
+  overflow-y: auto;
   font-size: var(--text-sm);
   color: var(--text-primary);
+}
+
+.header-overflow-menu {
+  list-style: none;
+  margin: 0;
+  padding: 4px 0;
 }
 
 .header-overflow-menu-item {
@@ -9412,6 +9456,69 @@ button.sidebar-token-view-session-row:hover {
 
 .header-overflow-menu-label {
   flex: 1;
+}
+
+/* --- Header controls that did not fit their column (#8629) ---
+   AppHeader measures `.header-center` (useCollapsedHeaderControls). A control
+   its column cannot hold in full is hidden in place (`[data-collapsed]`, rules
+   next to `.header-center`) and offered here instead, as the same working
+   control under a visible caption. A labelled group in the popover, a sibling
+   of the menu `<ul>` (an ARIA menu holds only menuitems). Every control is at least 44px tall (AGENTS.md
+   tap-target rule). */
+.header-overflow-controls {
+  padding: 8px 12px 8px;
+  border-top: 1px solid var(--border-primary);
+  cursor: default;
+}
+.header-overflow-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.header-overflow-control {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.header-overflow-control-label {
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+}
+.header-overflow-control select,
+.header-overflow-control .chat-settings-model-btn {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  /* An explicit height, not min-height: WebKit's native select ignores
+     min-height and renders ~21px (Tauri's engine), below the 44px floor. */
+  height: 44px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid var(--scrollbar-thumb);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: var(--text-base);
+  font-family: inherit;
+  cursor: pointer;
+}
+.header-overflow-control select:focus,
+.header-overflow-control select:focus-visible,
+.header-overflow-control .chat-settings-model-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent-blue);
+}
+/* The read-only badge and the effective-level text are not controls, but they
+   sit in the same list: let their text wrap rather than ellipsize, since the
+   point of showing them here is that all of it can be read. */
+.header-overflow-control .chat-settings-readonly-badge,
+.header-overflow-control .chat-settings-effective {
+  min-width: 0;
+  max-width: none;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
 }
 
 /* --- Settings panel --- */
