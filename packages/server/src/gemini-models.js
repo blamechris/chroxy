@@ -20,7 +20,7 @@ import { getRegistryForProvider } from './models.js'
 import { createLogger } from './logger.js'
 import { DEFAULT_GEMINI_API_BASE_URL, normalizeGeminiBaseUrl } from './anthropic-gemini-shim.js'
 import { resolveGeminiApiKey } from './gemini-credentials.js'
-import { isHeaderSafeGeminiKey, scrubGeminiKey } from './gemini-key-safety.js'
+import { isHeaderSafeGeminiKey, normalizeGeminiKey, scrubGeminiKey, withoutParseDiagnostic } from './gemini-key-safety.js'
 
 const log = createLogger('gemini-models')
 
@@ -203,14 +203,19 @@ export async function fetchGeminiModels({
         signal: controller.signal,
         headers: {
           accept: 'application/json',
-          'x-goog-api-key': key,
+          'x-goog-api-key': normalizeGeminiKey(key),
         },
       })
       if (!res?.ok) {
         log.debug(`gemini models probe answered HTTP ${res?.status ?? 'no response'}`)
         return combined.length > 0 ? combined : null
       }
-      const body = await res.json()
+      let body
+      try {
+        body = await res.json()
+      } catch (err) {
+        throw withoutParseDiagnostic(err)
+      }
       const parsed = parseGeminiModelsResponse(body)
       if (parsed) {
         for (const m of parsed) {

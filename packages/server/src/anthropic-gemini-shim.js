@@ -13,7 +13,7 @@
  */
 
 import { anthropicRequestToGemini, createGeminiStreamTranslator } from './anthropic-gemini-translate.js'
-import { assertHeaderSafeGeminiKey, sanitizeGeminiError, scrubGeminiKey } from './gemini-key-safety.js'
+import { assertHeaderSafeGeminiKey, normalizeGeminiKey, sanitizeGeminiError, scrubGeminiKey, withoutParseDiagnostic } from './gemini-key-safety.js'
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 
@@ -93,7 +93,11 @@ async function* readSseJsonEvents(body, signal) {
     const raw = dataLines.join('\n').trim()
     dataLines = []
     if (!raw || raw === '[DONE]') return null
-    return JSON.parse(raw)
+    try {
+      return JSON.parse(raw)
+    } catch (err) {
+      throw withoutParseDiagnostic(err)
+    }
   }
 
   function extractDataLine(line) {
@@ -221,7 +225,7 @@ function createGeminiShimStream(cfg, params, opts) {
         headers: {
           'content-type': 'application/json',
           'accept': 'text/event-stream',
-          'x-goog-api-key': cfg.apiKey,
+          'x-goog-api-key': normalizeGeminiKey(cfg.apiKey),
         },
         body: JSON.stringify(body),
       })
