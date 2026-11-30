@@ -370,6 +370,9 @@ export class GeminiSession extends JsonlSubprocessSession {
     if (this.model) {
       args.push(`--model=${this.model}`)
     }
+    if (typeof this._resumeSessionId === 'string' && this._resumeSessionId.trim().length > 0) {
+      args.push(`--resume=${this._resumeSessionId.trim()}`)
+    }
     return args
   }
 
@@ -403,6 +406,26 @@ export class GeminiSession extends JsonlSubprocessSession {
     if (!event || !event.type) return
 
     switch (event.type) {
+      case 'init': {
+        if (typeof event.session_id === 'string' && event.session_id.trim().length > 0) {
+          this._resumeSessionId = event.session_id.trim()
+        }
+        break
+      }
+
+      case 'thought': {
+        const thoughtText = typeof event.content === 'string'
+          ? event.content
+          : (typeof event.text === 'string' ? event.text : '')
+        if (!thoughtText) break
+        if (!ctx.thinkingMessageId) {
+          ctx.thinkingMessageId = `${ctx.messageId}-thinking`
+          this.emit('stream_start', { messageId: ctx.thinkingMessageId, thinking: true })
+        }
+        this.emit('stream_delta', { messageId: ctx.thinkingMessageId, delta: thoughtText, thinking: true })
+        break
+      }
+
       case 'error': {
         const terminalWarning = typeof event.message === 'string'
           && /^(?:Loop detected, stopping execution|Maximum session turns exceeded|Agent execution blocked:)/i.test(event.message)
@@ -474,11 +497,15 @@ export class GeminiSession extends JsonlSubprocessSession {
         this._flushAssistantResponse(ctx)
         ctx.didEmitResult = true
         // Close any open stream before emitting result (provider contract)
+        if (ctx.thinkingMessageId) {
+          this.emit('stream_end', { messageId: ctx.thinkingMessageId, thinking: true })
+          ctx.thinkingMessageId = null
+        }
         if (ctx.didStreamStart) {
           this.emit('stream_end', { messageId: ctx.messageId })
           ctx.didStreamStart = false
         }
-        const usage = event.usage || {}
+        const usage = event.usage || event.stats || {}
         const inputTokens = usage.input_tokens || 0
         const outputTokens = usage.output_tokens || 0
         // #4414 learn-loop: same drift pattern as Codex (#3857) — the static
@@ -493,6 +520,10 @@ export class GeminiSession extends JsonlSubprocessSession {
         if (this.model && inputTokens > 0) {
           _maybeRatchetContextWindow(this, this.model, inputTokens)
         }
+        const sessionId = typeof event.session_id === 'string' && event.session_id.trim().length > 0
+          ? event.session_id.trim()
+          : (this._resumeSessionId || null)
+        if (sessionId) this._resumeSessionId = sessionId
         this.emit('result', {
           cost: null,
           duration: null,
@@ -506,7 +537,7 @@ export class GeminiSession extends JsonlSubprocessSession {
             input_tokens: inputTokens,
             output_tokens: outputTokens,
           }),
-          sessionId: null,
+          sessionId,
         })
         break
       }

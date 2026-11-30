@@ -23,6 +23,8 @@ import { DeepSeekSession } from './deepseek-session.js'
 import { OllamaSession } from './ollama-session.js'
 import { GeminiSession } from './gemini-session.js'
 import { GeminiByokSession } from './gemini-byok-session.js'
+import { GeminiAcpSession } from './gemini-acp-session.js'
+import { setAcpProviderRegistrar } from './acp-session.js'
 import { CodexSession } from './codex-session.js'
 import { CodexAppServerSession } from './codex-app-server-session.js'
 import { UserShellSession } from './user-shell-session.js'
@@ -51,6 +53,11 @@ import { cachedNodePtyAvailable } from './utils/node-pty-probe.js'
 // (now-default) app-server path and back to the legacy `codex exec` path.
 const CODEX_EXEC_OPT_OUT = new Set(['0', 'false', 'no', 'off'])
 
+// Opt-in values of CHROXY_GEMINI_ACP that swap the `gemini` provider from
+// one-shot `gemini --prompt=<text>` onto persistent `gemini --acp` (with
+// PermissionManager + permission-floor.js bridging from #7320).
+const GEMINI_ACP_OPT_IN = new Set(['1', 'true', 'yes', 'on'])
+
 const PROVIDERS = {
   'claude-cli': CliSession,
   'claude-sdk': SdkSession,
@@ -69,6 +76,11 @@ const PROVIDERS = {
   'ollama': OllamaSession,
   'gemini': GeminiSession,
   'gemini-byok': GeminiByokSession,
+  // Persistent Gemini CLI driver over ACP (`gemini --acp`). Hidden (not a
+  // separate user-selectable provider): opt-in swap target for the `gemini`
+  // key via `CHROXY_GEMINI_ACP=1`. Registered here so validateProviderClass
+  // runs its contract check at module load.
+  'gemini-acp': GeminiAcpSession,
   'codex': CodexSession,
   // #6605/#6616 — codex via the app-server JSON-RPC protocol (persistent) instead
   // of one-shot `codex exec`. Hidden (not a user-selectable provider): it's the
@@ -119,7 +131,7 @@ export function resolveDaemonDefaultProvider(config) {
 // created via a dedicated shell affordance (#5986/#5987), never the chat
 // provider picker. Hiding it keeps it out of listProviders() so it can't be
 // selected as a (fake-ready) chat backend. getProvider/create still resolve it.
-const HIDDEN = new Set([USER_SHELL_PROVIDER, 'codex-appserver'])
+const HIDDEN = new Set([USER_SHELL_PROVIDER, 'codex-appserver', 'gemini-acp'])
 
 /** Required methods every provider class prototype must expose. */
 const REQUIRED_METHODS = ['sendMessage', 'interrupt', 'setModel', 'setPermissionMode', 'start', 'destroy']
@@ -295,6 +307,8 @@ export function getRegisteredProviderNames() {
   return Object.keys(PROVIDERS)
 }
 
+setAcpProviderRegistrar({ registerProvider, getRegisteredProviderNames })
+
 /**
  * Get a registered provider class by name.
  * @param {string} name - Provider identifier
@@ -313,6 +327,9 @@ export function getProvider(name) {
   // this one branch covers every path.
   if (name === 'codex' && !CODEX_EXEC_OPT_OUT.has((process.env.CHROXY_CODEX_APPSERVER || '').trim().toLowerCase())) {
     return CodexAppServerSession
+  }
+  if (name === 'gemini' && GEMINI_ACP_OPT_IN.has((process.env.CHROXY_GEMINI_ACP || '').trim().toLowerCase())) {
+    return GeminiAcpSession
   }
   const ProviderClass = PROVIDERS[name]
   if (!ProviderClass) {

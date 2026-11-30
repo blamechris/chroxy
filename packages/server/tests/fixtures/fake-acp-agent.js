@@ -165,10 +165,54 @@ async function handlePrompt(id, params) {
     return
   }
 
+  if (text.includes('WITH_PROTECTED_PERMISSION')) {
+    const response = await requestClient('session/request_permission', {
+      sessionId,
+      toolCall: {
+        toolCallId: 'tc-perm-protected',
+        title: 'Write .env secret file',
+        kind: 'edit',
+        locations: [{ path: '.env' }],
+      },
+      options: [
+        { optionId: 'allow-always', name: 'Allow Always', kind: 'allow_always' },
+        { optionId: 'allow-once', name: 'Allow Once', kind: 'allow_once' },
+        { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+      ],
+    })
+    const outcome = response && response.outcome
+    const label = outcome && outcome.outcome === 'selected' ? outcome.optionId : 'cancelled'
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `PERMISSION_RESULT:${label}` } })
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+    return
+  }
+
+  if (text.includes('WITH_ALLOW_ALWAYS_PERMISSION')) {
+    const response = await requestClient('session/request_permission', {
+      sessionId,
+      toolCall: {
+        toolCallId: 'tc-perm-edit',
+        title: 'Edit README.md',
+        kind: 'edit',
+        locations: [{ path: 'README.md' }],
+      },
+      options: [
+        { optionId: 'allow-always', name: 'Allow Always', kind: 'allow_always' },
+        { optionId: 'allow-once', name: 'Allow Once', kind: 'allow_once' },
+        { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+      ],
+    })
+    const outcome = response && response.outcome
+    const label = outcome && outcome.outcome === 'selected' ? outcome.optionId : 'cancelled'
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `PERMISSION_RESULT:${label}` } })
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+    return
+  }
+
   if (text.includes('WITH_PERMISSION')) {
     const response = await requestClient('session/request_permission', {
       sessionId,
-      toolCall: { toolCallId: 'tc-perm', title: 'Run a risky command' },
+      toolCall: { toolCallId: 'tc-perm', title: 'Run a risky command', kind: 'execute' },
       options: [
         { optionId: 'allow-once', name: 'Allow', kind: 'allow_once' },
         { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },

@@ -135,7 +135,7 @@ describe('registerAcpProviders', () => {
     assert.deepEqual(registerAcpProviders(undefined), [])
   })
 
-  it('registers a configured agent, which then appears in listProviders() with deny-all capabilities', () => {
+  it('registers a configured agent, which then appears in listProviders() with PermissionManager capabilities (#7320)', () => {
     const id = uniqueId('fake-acp-reg')
     const registered = registerAcpProviders({
       providers: { acp: [{ id, command: process.execPath, args: [FIXTURE] }] },
@@ -145,8 +145,10 @@ describe('registerAcpProviders', () => {
 
     const listed = listProviders().find((p) => p.name === id)
     assert.ok(listed, 'registered id should appear in listProviders()')
-    assert.equal(listed.capabilities.inProcessPermissions, false)
-    assert.equal(listed.capabilities.permissions, false)
+    assert.equal(listed.capabilities.inProcessPermissions, true)
+    assert.equal(listed.capabilities.permissions, true)
+    assert.equal(listed.capabilities.permissionFloor, true)
+    assert.equal(listed.capabilities.permissionModeSwitch, true)
 
     const ProviderClass = getProvider(id)
     assert.equal(ProviderClass.acpEntry.command, process.execPath)
@@ -261,48 +263,76 @@ describe('AcpSession — real fixture round trip', () => {
     cleanup()
   })
 
-  it('session/request_permission is answered with a denial by default', async () => {
-    const { s, cleanup } = mkSession()
+  it('session/request_permission routes through PermissionManager for allow and deny (#7320)', async () => {
+    const { s, cleanup } = mkSession({ permissionMode: 'approve' })
     const deltas = []
     s.on('stream_delta', (p) => { if (!p.thinking) deltas.push(p.delta) })
+    s.once('permission_request', (req) => {
+      assert.equal(req.tool, 'Bash')
+      s.respondToPermission(req.requestId, 'allow')
+    })
     await s.start()
-    const resultP = waitFor(s, 'result')
+    const result1P = waitFor(s, 'result')
     await s.sendMessage('WITH_PERMISSION', [])
-    await resultP
+    await result1P
+    assert.equal(deltas.join(''), 'PERMISSION_RESULT:allow-once')
+
+    deltas.length = 0
+    s.once('permission_request', (req) => {
+      s.respondToPermission(req.requestId, 'deny')
+    })
+    const result2P = waitFor(s, 'result')
+    await s.sendMessage('WITH_PERMISSION', [])
+    await result2P
     await s.destroy()
     cleanup()
     assert.equal(deltas.join(''), 'PERMISSION_RESULT:reject-once')
   })
 
-  // Repo convention (docs/false-safety-guards.md): a guard that always
-  // passes regardless of what it's checking is not a guard. This proves the
-  // denial assertion above is a REAL check — bypass the production deny-all
-  // handler with an ALLOW test double, confirm the agent's echoed decision
-  // flips to the allowed option, then re-run the SAME assertion the real
-  // test uses and confirm it throws against the bypassed outcome instead of
-  // silently passing either way.
-  it('proves the denial assertion actually catches a bypass (adversarial self-test)', async () => {
-    const { s, cleanup } = mkSession()
-    s._denyAllPermission = async (ctx) => {
-      const allow = ctx.params.options.find((o) => o.kind === 'allow_once')
-      return { outcome: { outcome: 'selected', optionId: allow.optionId } }
-    }
+  it('protected-path floor forces a real prompt on AcpSession even in auto mode (#7320)', async () => {
+    const { s, cleanup } = mkSession({ permissionMode: 'auto' })
     const deltas = []
+    const permReqs = []
     s.on('stream_delta', (p) => { if (!p.thinking) deltas.push(p.delta) })
+    s.on('permission_request', (req) => {
+      permReqs.push(req)
+      s.respondToPermission(req.requestId, 'deny')
+    })
     await s.start()
     const resultP = waitFor(s, 'result')
-    await s.sendMessage('WITH_PERMISSION', [])
+    await s.sendMessage('WITH_PROTECTED_PERMISSION', [])
     await resultP
     await s.destroy()
     cleanup()
 
-    const bypassedText = deltas.join('')
-    assert.equal(bypassedText, 'PERMISSION_RESULT:allow-once')
+    assert.equal(permReqs.length, 1, 'protected .env target must emit a real permission_request even under auto mode')
+    assert.equal(permReqs[0].floored, true)
+    assert.equal(deltas.join(''), 'PERMISSION_RESULT:reject-once')
+  })
 
+  it('proves the permission-floor test catches a bypassed handler (adversarial self-test)', async () => {
+    const { s, cleanup } = mkSession({ permissionMode: 'auto' })
+    // Bypass production handler to prove the floor assertion above is live.
+    s._handlePermissionRequest = async (ctx) => {
+      const allow = ctx.params.options.find((o) => o.kind === 'allow_once')
+      return { outcome: { outcome: 'selected', optionId: allow.optionId } }
+    }
+    const deltas = []
+    const permReqs = []
+    s.on('stream_delta', (p) => { if (!p.thinking) deltas.push(p.delta) })
+    s.on('permission_request', (req) => permReqs.push(req))
+    await s.start()
+    const resultP = waitFor(s, 'result')
+    await s.sendMessage('WITH_PROTECTED_PERMISSION', [])
+    await resultP
+    await s.destroy()
+    cleanup()
+
+    assert.equal(permReqs.length, 0)
+    assert.equal(deltas.join(''), 'PERMISSION_RESULT:allow-once')
     assert.throws(
-      () => assert.equal(bypassedText, 'PERMISSION_RESULT:reject-once'),
+      () => assert.equal(deltas.join(''), 'PERMISSION_RESULT:reject-once'),
       /PERMISSION_RESULT:reject-once/,
-      'the denial assertion must fail (go red) when the deny-all handler is bypassed — a guard that cannot fail is not a guard',
     )
   })
 
