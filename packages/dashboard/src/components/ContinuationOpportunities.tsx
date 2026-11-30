@@ -29,7 +29,8 @@ type PendingFocus =
   | { kind: 'group' }
   | { kind: 'all' }
 
-const FIRST_CONTROL = 'button:not(:disabled)'
+// Focus lands on Dismiss, never Continue: repeated Enter must not activate a notice.
+const DISMISS = '[data-testid="continuation-dismiss"]'
 
 export function ContinuationOpportunities({ connected, onContinue, onEmptied }: {
   connected: boolean
@@ -157,13 +158,12 @@ export function ContinuationOpportunities({ connected, onContinue, onEmptied }: 
     if (!connected || visibleCount === 0) { onEmptied?.(); return }
     const section = sectionRef.current
     if (!section) return
-    const firstOf = (selector: string) => section.querySelector<HTMLElement>(`${selector} ${FIRST_CONTROL}`)
     const candidates: Array<HTMLElement | null> = []
     if (target.kind === 'card' && target.neighborId !== null) {
       const cards = Array.from(section.querySelectorAll<HTMLElement>('[data-continuation-id]'))
-      candidates.push(cards.find((el) => el.dataset.continuationId === target.neighborId)?.querySelector<HTMLElement>(FIRST_CONTROL) ?? null)
+      candidates.push(cards.find((el) => el.dataset.continuationId === target.neighborId)?.querySelector<HTMLElement>(DISMISS) ?? null)
     }
-    if (target.kind === 'group') candidates.push(firstOf('[data-testid="continuation-card"]'))
+    if (target.kind === 'group') candidates.push(section.querySelector<HTMLElement>(`[data-testid="continuation-card"] ${DISMISS}`))
     if (target.kind === 'card') candidates.push(section.querySelector<HTMLElement>('[data-testid="continuation-toggle-unavailable"]'))
     candidates.push(section.querySelector<HTMLElement>('[data-testid="continuation-dismiss-all"]'))
     candidates.push(section)
@@ -196,7 +196,7 @@ export function ContinuationOpportunities({ connected, onContinue, onEmptied }: 
           setItems((current) => [...current])
         } finally { continuing.current = false; setBusy(false) }
       }}>Continue from seed</button>
-      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" onClick={(event) => {
+      <button type="button" className="notification-banner-btn notification-banner-btn--dismiss" data-testid="continuation-dismiss" onClick={(event) => {
         dismiss([item], event.currentTarget, (rendered) => {
           const at = rendered.indexOf(item.id)
           return { kind: 'card', neighborId: rendered[at + 1] ?? (at > 0 ? rendered[at - 1]! : null) }
