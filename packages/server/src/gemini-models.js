@@ -26,29 +26,22 @@ const log = createLogger('gemini-models')
 export const GEMINI_MODELS_TIMEOUT_MS = 4000
 export const GEMINI_MODELS_CACHE_TTL_MS = 5 * 60_000
 
-// Supported thinking levels for Gemini thinking-capable models.
-// Deliberately distinct from Claude's legacy triple (`lint-thinking-level-roster.sh`).
-export const GEMINI_REASONING_LEVELS = Object.freeze(['minimal', 'low', 'medium', 'high'])
-export const GEMINI_DEFAULT_REASONING_LEVEL = 'medium'
-
 // Curated seed catalog used before live `/v1beta/models` discovery completes
-// (or when offline / unauthenticated).
+// (or when offline / unauthenticated). Per #7730, no reasoning-level roster is
+// hardcoded here — Google's `/v1beta/models` exposes only a boolean `thinking`
+// capability flag rather than a per-model enum of effort strings.
 export const GEMINI_API_FALLBACK_MODELS = Object.freeze([
   Object.freeze({
     id: 'gemini-2.5-pro',
     label: 'Gemini 2.5 Pro',
     fullId: 'gemini-2.5-pro',
     contextWindow: 1_048_576,
-    reasoningLevels: GEMINI_REASONING_LEVELS,
-    defaultReasoningLevel: GEMINI_DEFAULT_REASONING_LEVEL,
   }),
   Object.freeze({
     id: 'gemini-2.5-flash',
     label: 'Gemini 2.5 Flash',
     fullId: 'gemini-2.5-flash',
     contextWindow: 1_048_576,
-    reasoningLevels: GEMINI_REASONING_LEVELS,
-    defaultReasoningLevel: GEMINI_DEFAULT_REASONING_LEVEL,
   }),
   Object.freeze({
     id: 'gemini-2.0-flash',
@@ -158,10 +151,6 @@ export function parseGeminiModelsResponse(body) {
       : null
 
     const entry = { id, label, fullId: id, contextWindow }
-    if (m.thinking === true) {
-      entry.reasoningLevels = GEMINI_REASONING_LEVELS
-      entry.defaultReasoningLevel = GEMINI_DEFAULT_REASONING_LEVEL
-    }
     models.push(entry)
   }
 

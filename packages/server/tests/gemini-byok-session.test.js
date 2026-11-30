@@ -11,7 +11,6 @@ import {
   refreshGeminiModels,
   resolveGeminiApiBaseUrl,
   _resetGeminiModelsCacheForTest,
-  GEMINI_REASONING_LEVELS,
 } from '../src/gemini-models.js'
 import { createAnthropicGeminiShimClient } from '../src/anthropic-gemini-shim.js'
 import { getProvider, listProviders, _resetCredsCacheForTest } from '../src/providers.js'
@@ -88,7 +87,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
       assert.equal(caps.permissionFloor, true)
       assert.equal(caps.modelSwitch, true)
       assert.equal(caps.permissionModeSwitch, true)
-      assert.equal(caps.thinkingLevel, true)
+      assert.equal(caps.thinkingLevel, false)
       assert.equal(caps.streaming, true)
     })
 
@@ -104,7 +103,6 @@ describe('GeminiByokSession (gemini-byok)', () => {
 
       const pro = GeminiByokSession.getModelMetadata('gemini-2.5-pro')
       assert.equal(pro.contextWindow, 1_048_576)
-      assert.deepEqual(pro.reasoningLevels, GEMINI_REASONING_LEVELS)
     })
   })
 
@@ -166,7 +164,7 @@ describe('GeminiByokSession (gemini-byok)', () => {
   })
 
   describe('model discovery (/v1beta/models)', () => {
-    it('filters to generateContent models, preserves inputTokenLimit, and tags thinking models', () => {
+    it('filters to generateContent models and preserves real inputTokenLimit', () => {
       const parsed = parseGeminiModelsResponse({
         models: [
           {
@@ -189,7 +187,6 @@ describe('GeminiByokSession (gemini-byok)', () => {
       assert.equal(parsed[0].id, 'gemini-4-neon')
       assert.equal(parsed[0].label, 'Gemini 4 Neon')
       assert.equal(parsed[0].contextWindow, 2_000_000)
-      assert.deepEqual(parsed[0].reasoningLevels, GEMINI_REASONING_LEVELS)
     })
 
     it('populates the gemini-byok registry via refreshGeminiModels and caches per TTL', async () => {

@@ -19,8 +19,8 @@
  *     Gemini 4 Neon) work immediately with real `inputTokenLimit` context windows.
  *   - Preserves Gemini `thoughtSignature` across multi-turn function calls and
  *     streams `thought: true` parts as live `thinking` bubbles.
- *   - Supports `thinkingLevel` (`minimal` / `low` / `medium` / `high`) mapped
- *     to `generationConfig.thinkingConfig.thinkingLevel`.
+ *   - Supports programmatic `thinkingLevel` forwarding to
+ *     `generationConfig.thinkingConfig.thinkingLevel` when configured.
  */
 
 import { ClaudeByokSession } from './byok-session.js'
@@ -59,7 +59,6 @@ export class GeminiByokSession extends ClaudeByokSession {
   static get capabilities() {
     return {
       ...ClaudeByokSession.capabilities,
-      thinkingLevel: true,
     }
   }
 
@@ -179,8 +178,8 @@ export class GeminiByokSession extends ClaudeByokSession {
   }
 
   /**
-   * Set the active thinking level for subsequent turns (`minimal`, `low`,
-   * `medium`, `high`, or `null` to let the model decide).
+   * Set the active thinking level for subsequent turns (model-defined effort
+   * string, or `null` to let the model decide).
    *
    * @param {string|null} level
    */

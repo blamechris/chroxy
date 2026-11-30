@@ -267,7 +267,7 @@ function mapToolChoice(tc) {
  * Translate Anthropic/Chroxy `thinking` config onto Gemini `thinkingConfig`.
  *
  * Accepts:
- *   - `{ thinkingLevel: 'minimal' | 'low' | 'medium' | 'high' }`
+ *   - `{ thinkingLevel: string }` (model-defined effort token, forwarded uppercased)
  *   - `{ type: 'enabled', budget_tokens: number }`
  *   - `{ type: 'disabled' }`
  */
