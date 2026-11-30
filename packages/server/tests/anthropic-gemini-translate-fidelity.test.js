@@ -26,7 +26,12 @@ function validate(schema, value) {
 // Fold a Gemini part stream through the translator.
 function stream(chunksOfParts, opts = {}) {
   const tr = createGeminiStreamTranslator({ model: 'gemini-3-pro', ...opts })
-  for (const parts of chunksOfParts) tr.push({ candidates: [{ content: { role: 'model', parts } }] })
+  // A stream that never reports a terminal finishReason is an error (#9416), so the
+  // last chunk carries one.
+  chunksOfParts.forEach((parts, i) => {
+    const last = i === chunksOfParts.length - 1
+    tr.push({ candidates: [{ content: { role: 'model', parts }, ...(last ? { finishReason: 'STOP' } : {}) }] })
+  })
   return tr.finish().finalMessage
 }
 
