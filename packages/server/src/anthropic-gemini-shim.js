@@ -13,7 +13,7 @@
  */
 
 import { anthropicRequestToGemini, createGeminiStreamTranslator } from './anthropic-gemini-translate.js'
-import { redactBounded } from './redaction.js'
+import { assertHeaderSafeGeminiKey, normalizeGeminiKey, sanitizeGeminiError, scrubGeminiKey, withoutParseDiagnostic } from './gemini-key-safety.js'
 
 export const DEFAULT_GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
 
@@ -93,7 +93,11 @@ async function* readSseJsonEvents(body, signal) {
     const raw = dataLines.join('\n').trim()
     dataLines = []
     if (!raw || raw === '[DONE]') return null
-    return JSON.parse(raw)
+    try {
+      return JSON.parse(raw)
+    } catch (err) {
+      throw withoutParseDiagnostic(err)
+    }
   }
 
   function extractDataLine(line) {
@@ -142,11 +146,11 @@ async function* readSseJsonEvents(body, signal) {
 /**
  * Build a structured upstream error from a mid-stream Gemini `{ error }` frame.
  */
-function buildMidStreamGeminiError(errorObj) {
+function buildMidStreamGeminiError(errorObj, apiKey) {
   const rawMsg = typeof errorObj?.message === 'string' && errorObj.message.length > 0
     ? errorObj.message
     : 'Gemini stream error'
-  const safeMsg = redactBounded(rawMsg, 300)
+  const safeMsg = scrubGeminiKey(rawMsg, apiKey, 300)
   const code = Number.isInteger(errorObj?.code) ? errorObj.code : null
   const err = new Error(code ? `Gemini API error (HTTP ${code}): ${safeMsg}` : `Gemini API error: ${safeMsg}`)
   if (code) err.status = code
@@ -161,7 +165,7 @@ function buildMidStreamGeminiError(errorObj) {
 /**
  * Extract a concise, redacted error message from a non-2xx Gemini API response.
  */
-async function buildGeminiHttpError(res) {
+async function buildGeminiHttpError(res, apiKey) {
   let detail = ''
   try {
     const text = await res.text()
@@ -177,7 +181,7 @@ async function buildGeminiHttpError(res) {
   } catch {
     // Ignore body read failures; status code alone is still actionable.
   }
-  const safeDetail = detail ? redactBounded(detail, 300) : ''
+  const safeDetail = detail ? scrubGeminiKey(detail, apiKey, 300) : ''
   const status = res?.status ?? 'unknown'
   const err = new Error(safeDetail ? `Gemini API error (HTTP ${status}): ${safeDetail}` : `Gemini API error (HTTP ${status})`)
   err.status = res?.status
@@ -209,6 +213,9 @@ function createGeminiShimStream(cfg, params, opts) {
 
   async function* iterate() {
     try {
+      // Refuse a header-unsafe credential before any request: the runtime's own
+      // rejection would quote the whole value.
+      assertHeaderSafeGeminiKey(cfg.apiKey)
       const url = buildGeminiStreamUrl(cfg.baseURL, params?.model)
       const body = anthropicRequestToGemini(params)
 
@@ -218,13 +225,13 @@ function createGeminiShimStream(cfg, params, opts) {
         headers: {
           'content-type': 'application/json',
           'accept': 'text/event-stream',
-          'x-goog-api-key': cfg.apiKey,
+          'x-goog-api-key': normalizeGeminiKey(cfg.apiKey),
         },
         body: JSON.stringify(body),
       })
 
       if (!res?.ok) {
-        throw await buildGeminiHttpError(res)
+        throw await buildGeminiHttpError(res, cfg.apiKey)
       }
 
       let sawCandidate = false
@@ -233,7 +240,7 @@ function createGeminiShimStream(cfg, params, opts) {
       if (res.body) {
         for await (const chunk of readSseJsonEvents(res.body, signal)) {
           if (chunk?.error && typeof chunk.error === 'object') {
-            throw buildMidStreamGeminiError(chunk.error)
+            throw buildMidStreamGeminiError(chunk.error, cfg.apiKey)
           }
           if (Array.isArray(chunk?.candidates) && chunk.candidates.length > 0) {
             sawCandidate = true
@@ -246,7 +253,7 @@ function createGeminiShimStream(cfg, params, opts) {
       }
 
       if (!sawCandidate && blockReason) {
-        const err = new Error(`Gemini prompt blocked (${blockReason})`)
+        const err = new Error(`Gemini prompt blocked (${scrubGeminiKey(blockReason, cfg.apiKey, 100)})`)
         err.status = 400
         err.error = { code: 400, status: blockReason, message: err.message }
         throw err
@@ -256,8 +263,9 @@ function createGeminiShimStream(cfg, params, opts) {
       finalMessage = assembled
       for (const event of events) yield event
     } catch (err) {
-      streamError = err
-      throw err
+      // Every error leaving the shim has the configured key removed by value.
+      streamError = sanitizeGeminiError(err, cfg.apiKey)
+      throw streamError
     }
   }
 

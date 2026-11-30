@@ -20,6 +20,7 @@ import { getRegistryForProvider } from './models.js'
 import { createLogger } from './logger.js'
 import { DEFAULT_GEMINI_API_BASE_URL, normalizeGeminiBaseUrl } from './anthropic-gemini-shim.js'
 import { resolveGeminiApiKey } from './gemini-credentials.js'
+import { isHeaderSafeGeminiKey, normalizeGeminiKey, scrubGeminiKey, withoutParseDiagnostic } from './gemini-key-safety.js'
 
 const log = createLogger('gemini-models')
 
@@ -175,6 +176,10 @@ export async function fetchGeminiModels({
     ? apiKey
     : resolveGeminiApiKey(env).key
   if (!key) return null
+  if (!isHeaderSafeGeminiKey(key)) {
+    log.debug('gemini models probe skipped: API key is not usable (header-unsafe or too long)')
+    return null
+  }
 
   let resolvedBase
   try {
@@ -198,14 +203,19 @@ export async function fetchGeminiModels({
         signal: controller.signal,
         headers: {
           accept: 'application/json',
-          'x-goog-api-key': key,
+          'x-goog-api-key': normalizeGeminiKey(key),
         },
       })
       if (!res?.ok) {
         log.debug(`gemini models probe answered HTTP ${res?.status ?? 'no response'}`)
         return combined.length > 0 ? combined : null
       }
-      const body = await res.json()
+      let body
+      try {
+        body = await res.json()
+      } catch (err) {
+        throw withoutParseDiagnostic(err)
+      }
       const parsed = parseGeminiModelsResponse(body)
       if (parsed) {
         for (const m of parsed) {
@@ -223,7 +233,7 @@ export async function fetchGeminiModels({
 
     return combined.length > 0 ? combined : null
   } catch (err) {
-    log.debug(`gemini models probe failed (${err?.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : err?.message || err})`)
+    log.debug(`gemini models probe failed (${err?.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : scrubGeminiKey(err?.message || err, key)})`)
     return null
   } finally {
     clearTimeout(timer)
@@ -298,7 +308,11 @@ export async function refreshGeminiModels({
       slot.lastAppliedKey = appliedKey
       return registry.getModels()
     } catch (err) {
-      log.debug(`refreshGeminiModels(${providerName}) failed: ${err?.message || err}`)
+      // Fixed text plus at most a safe status or code: the message can hold anything.
+      const safe = Number.isInteger(err?.status)
+        ? ` (HTTP ${err.status})`
+        : (typeof err?.code === 'string' && /^[A-Z0-9_]{1,64}$/.test(err.code) ? ` (${err.code})` : '')
+      log.debug(`refreshGeminiModels(${providerName}) failed; details withheld${safe}`)
       slot.lastProbeAt = now()
       return null
     } finally {

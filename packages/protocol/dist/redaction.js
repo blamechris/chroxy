@@ -219,8 +219,9 @@ const API_KEY_PATTERNS = [
     // readable. A word ending in `sk-` (`task-`, `disk-`, `risk-`) followed by 40+ alphanumerics IS masked,
     // on purpose: conservative, and edited-input refuses an edit of such text (fail-closed).
     // Google API keys: AIza + exactly 35 chars of [A-Za-z0-9_-].
-    // Trailing \b prevents matching into longer alphanumerics (e.g., AIzawa…).
-    /AIza[A-Za-z0-9_-]{35}\b/g,
+    // The lookahead stops a match running into a longer alphanumeric run (e.g., AIzawa…).
+    // It replaces a trailing \b, which cannot hold after a key whose last char is `-`.
+    /AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_])/g,
     // #5358: JWTs (incl. claude/OAuth bearer JWTs printed without a "Bearer"/key
     // marker). header.payload.signature, each base64url; the header always starts
     // `eyJ` (base64 of `{"`), which makes this specific enough to avoid matching
