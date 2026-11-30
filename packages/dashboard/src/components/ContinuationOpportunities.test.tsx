@@ -347,6 +347,27 @@ describe('ContinuationOpportunities', () => {
       focusAndClick(within(cardEl('live-0')).getByRole('button', { name: 'Dismiss' }))
       expect(document.activeElement).toBe(within(cardEl('old-0')).getByRole('button', { name: 'Dismiss' }))
     })
+    it('a later background refresh does not pull focus back from an input the user moved to (#9415)', async () => {
+      const fetchMock = vi.fn().mockImplementation(async () => response(many(3)))
+      vi.stubGlobal('fetch', fetchMock)
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findAllByTestId('continuation-card')
+      focusAndClick(within(cardEl('n-0')).getByRole('button', { name: 'Dismiss' }))
+      // The dismiss resolved its pending target onto the next card; the user then types elsewhere.
+      expect(document.activeElement).toBe(within(cardEl('n-1')).getByRole('button', { name: 'Dismiss' }))
+      const elsewhere = document.createElement('input')
+      document.body.appendChild(elsewhere)
+      elsewhere.focus()
+      const before = fetchMock.mock.calls.length
+      fireEvent.focus(window)
+      await waitFor(() => expect(fetchMock.mock.calls.length).toBe(before + 1))
+      // Let the refresh's setItems commit (and the deps-less layout effect run again).
+      await act(async () => { await Promise.resolve() })
+      await act(async () => { await Promise.resolve() })
+      expect(screen.getAllByTestId('continuation-card')).toHaveLength(2)
+      expect(document.activeElement).toBe(elsewhere)
+      elsewhere.remove()
+    })
     it('a background refresh that empties the section neither calls onEmptied nor moves focus', async () => {
       let current = many(2)
       vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(current)))
