@@ -204,15 +204,18 @@ function hasAbortOnCauseChain(err) {
  * stack could still hold the key). An abort stays recognisable as one.
  */
 export function sanitizeGeminiError(err, key) {
-  // Our own refusals carry fixed text with no part of the key: pass them through as
-  // they are, so they stay legible even when scrubbing a very large key would fail.
-  const fixed = { GEMINI_KEY_HEADER_UNSAFE: GEMINI_KEY_HEADER_UNSAFE_MESSAGE, GEMINI_KEY_TOO_LONG: GEMINI_KEY_TOO_LONG_MESSAGE }[err?.code]
-  if (fixed !== undefined && err.message === fixed) {
-    const out = new Error(fixed)
-    out.code = err.code
-    return out
-  }
+  // Everything here, including reading `code` and `message` off the error, sits inside
+  // the guard: a getter that throws must not escape carrying key-derived text.
   try {
+    // Our own refusals carry fixed text with no part of the key: pass them through as
+    // they are, so they stay legible even when scrubbing a very large key would fail.
+    const code = err?.code
+    const fixed = { GEMINI_KEY_HEADER_UNSAFE: GEMINI_KEY_HEADER_UNSAFE_MESSAGE, GEMINI_KEY_TOO_LONG: GEMINI_KEY_TOO_LONG_MESSAGE }[code]
+    if (fixed !== undefined && err.message === fixed) {
+      const out = new Error(fixed)
+      out.code = code
+      return out
+    }
     return sanitizeGeminiErrorUnchecked(err, key)
   } catch {
     return new Error(GEMINI_DETAILS_WITHHELD_MESSAGE)

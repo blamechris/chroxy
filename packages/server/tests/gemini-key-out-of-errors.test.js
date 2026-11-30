@@ -379,6 +379,21 @@ describe('fail closed and key length cap', () => {
     assert.equal(out.message, GEMINI_DETAILS_WITHHELD_MESSAGE)
   })
 
+  it('sanitizeGeminiError returns fixed text when a code getter throws a key-bearing error', () => {
+    const hostile = { message: 'x', get code() { throw new Error(`leak ${oddKey}`) } }
+    let out
+    assert.doesNotThrow(() => { out = sanitizeGeminiError(hostile, oddKey) })
+    assert.equal(out.message, GEMINI_DETAILS_WITHHELD_MESSAGE)
+    assert.ok(!everyText(out).includes(oddKey), 'no key material')
+  })
+
+  it('a fetch error object with a throwing code getter reaches the caller withheld', async () => {
+    const fetchFn = async () => { throw { message: 'x', get code() { throw new Error(`leak ${oddKey}`) } } } // eslint-disable-line no-throw-literal
+    const err = await failure(createAnthropicGeminiShimClient({ apiKey: oddKey, fetchFn }))
+    assert.equal(err.message, GEMINI_DETAILS_WITHHELD_MESSAGE)
+    assert.ok(!everyText(err).includes(oddKey), 'no key material')
+  })
+
   it('forced matcher failure yields only fixed text at the client-error boundary', async () => {
     const orig = Buffer.from
     const m = mock.method(Buffer, 'from', (...a) => { if (a[1] === 'latin1') throw new Error(`forced ${String(a[0])}`); return orig(...a) })
