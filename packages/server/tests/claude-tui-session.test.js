@@ -9,6 +9,7 @@ import { ClaudeTuiSession, SINK_BASE_UNTRUSTED_CODE, buildNativeRouteCheckHook, 
 import { AUTH_FAILURE_PATTERNS, AUTH_FAILURE_COMPACT_PATTERNS } from '../src/claude-tui/pty-driver.js'
 import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 import { recordTimerArms, withParentClaudeSessionEnv, assertParentMarkersStripped } from './test-helpers.js'
+import { mockPtyPidBackstop } from './helpers/mock-pty-pid-backstop.js'
 import { pinTmpDaemonBase } from './helpers/pin-tmp-daemon-base.js'
 import { RespawnRateLimiter } from '../src/utils/respawn-rate-limiter.js'
 import { trustReviewed } from './helpers/trust-folder.js'
@@ -156,13 +157,15 @@ describe('ClaudeTuiSession', () => {
     emptySkillsDir = mkdtempSync(join(tmpdir(), 'chroxy-tui-skills-'))
   })
 
-  afterEach(async () => {
+  afterEach(async (t) => {
+    const backstop = mockPtyPidBackstop(session, t.name) // #9429
     if (session) {
       try { await session.destroy() } catch { /* ignore */ }
       session = null
     }
     if (emptySkillsDir) rmSync(emptySkillsDir, { recursive: true, force: true })
     emptySkillsDir = null
+    if (backstop) assert.fail(backstop)
   })
 
   describe('static metadata', () => {
@@ -3482,9 +3485,11 @@ describe('ClaudeTuiSession', () => {
       origHome = process.env.HOME
       process.env.HOME = fakeHome
       process.env.CHROXY_CONFIG_DIR = join(fakeHome, '.chroxy')
-      // node-pty assigns pids as kernel pids; for tests any positive
-      // integer suffices, the probe only uses it to build the file path.
-      fakePid = 9999
+      // The probe only uses the pid to build the session-file path, but destroy()
+      // arms a REAL kill timer for any positive integer pid (probe, then
+      // process.kill(-pid, 'SIGKILL')). 2 ** 30 exceeds pid_max on macOS (99999)
+      // and Linux (4194304 default), so that probe gets ESRCH and signals nothing (#9429).
+      fakePid = 2 ** 30
     })
 
     afterEach(() => {
@@ -3921,7 +3926,7 @@ describe('ClaudeTuiSession', () => {
       it('names the no-matching-file cause when no session file for this sessionId resolved (#6578)', () => {
         session = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
         session._lastProbeSawStatus = false
-        session._term = { pid: 4242 }
+        session._term = { pid: 2 ** 30 } // #9429: names no process
         session._sessionId = 'uuid-gone'
         ClaudeTuiSession.resolveSessionFile = () => null // nothing resolved
         const suffix = session._degradedProbeSuffix()
@@ -3935,7 +3940,7 @@ describe('ClaudeTuiSession', () => {
         // is NOT degraded — the suffix must be empty, not the wrapper-shim note.
         session = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
         session._lastProbeSawStatus = true // resolved a matching file
-        session._term = { pid: 4242 }
+        session._term = { pid: 2 ** 30 } // #9429: names no process
         session._sessionId = 'uuid-found'
         assert.equal(session._degradedProbeSuffix(), '',
           'a resolved matching file is not a degraded probe')
@@ -4181,7 +4186,7 @@ describe('ClaudeTuiSession', () => {
       origHome = process.env.HOME
       process.env.HOME = fakeHome
       process.env.CHROXY_CONFIG_DIR = join(fakeHome, '.chroxy')
-      fakePid = 8765
+      fakePid = 2 ** 30 // names no process; see the #9429 note on the other fakePid
     })
 
     afterEach(() => {
@@ -5542,10 +5547,6 @@ describe('ClaudeTuiSession', () => {
       assert.equal(session._sinkDir, null, 'reference cleared')
     })
 
-    // #5317 (WP-2.3) — SIGTERM alone leaves a hung claude (and its tool
-    // children) orphaned. destroy() must escalate to SIGKILL after a grace
-    // window, and reap the whole process group, but NOT fire when the process
-    // exits cleanly in response to SIGTERM.
     // #9429 — a destroyed session whose mock PTY handle comes from mockPtyHandle()
     // must never reach a process signal, even when every pid reports alive.
     // process.kill is stubbed (recording only), so nothing real is ever signalled.
@@ -5553,7 +5554,7 @@ describe('ClaudeTuiSession', () => {
       beforeEach(() => { mock.timers.enable({ apis: ['setTimeout'] }) })
       afterEach(() => { mock.timers.reset(); mock.restoreAll() })
 
-      it('destroying a session with a mockPtyHandle() PTY arms no timer and sends no signal, with pid 123 reporting alive', async () => {
+      it('destroying a session whose PTY handle has no pid arms no kill timer and calls process.kill never, even though the stub reports every pid alive', async () => {
         const calls = []
         mock.method(process, 'kill', (pid, sig) => { calls.push([pid, sig]) }) // every pid "alive"; records only
         const s = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
@@ -5582,6 +5583,10 @@ describe('ClaudeTuiSession', () => {
       })
     })
 
+    // #5317 (WP-2.3) — SIGTERM alone leaves a hung claude (and its tool
+    // children) orphaned. destroy() must escalate to SIGKILL after a grace
+    // window, and reap the whole process group, but NOT fire when the process
+    // exits cleanly in response to SIGTERM.
     describe('SIGKILL escalation (#5317 WP-2.3)', () => {
       beforeEach(() => { mock.timers.enable({ apis: ['setTimeout'] }) })
       afterEach(() => { mock.timers.reset(); mock.restoreAll() })
