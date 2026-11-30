@@ -426,11 +426,7 @@ describe('fail closed and key length cap', () => {
     const realUpdate = registry.updateModels
     registry.updateModels = () => { const e = new Error(`registry failed ${oddKey}`); e.status = 500; throw e }
     try {
-      const fetchFn = async () => ({
-        ok: true,
-        status: 200,
-        json: async () => ({ models: [{ name: 'models/gemini-audit-x', displayName: 'Audit X', supportedGenerationMethods: ['generateContent'], inputTokenLimit: 1000 }] }),
-      })
+      const fetchFn = async () => new Response(JSON.stringify({ models: [{ name: 'models/gemini-audit-x', displayName: 'Audit X', supportedGenerationMethods: ['generateContent'], inputTokenLimit: 1000 }] }), { status: 200 })
       const logs = await captureLogs(async () => {
         await refreshGeminiModels({ apiKey: oddKey, fetchFn, force: true })
       })

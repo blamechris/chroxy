@@ -179,7 +179,7 @@ describe('anthropic-gemini-translate', () => {
 
     it('maps thinkingConfig by model generation (2.5 uses thinkingBudget, 3+/4+ uses thinkingLevel, 2.0 omits)', () => {
       const disabled = anthropicRequestToGemini({
-        model: 'gemini-2.5-pro',
+        model: 'gemini-2.5-flash',
         messages: [{ role: 'user', content: 'hi' }],
         thinking: { type: 'disabled' },
       })

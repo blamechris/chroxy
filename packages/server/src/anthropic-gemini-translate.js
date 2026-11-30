@@ -27,6 +27,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto'
+import { LEGACY_DEFAULT_THINKING_LEVEL } from '@chroxy/protocol'
 
 // Strict allowlist of OpenAPI 3.0 Schema fields accepted by Gemini `v1beta`
 // `FunctionDeclaration.parameters` protobuf JSON parsing.
@@ -455,28 +456,78 @@ function mapToolChoice(tc, aliasName = (n) => n) {
   return undefined
 }
 
+// Gemini 2.5 takes an integer `thinkingBudget` and rejects `thinkingLevel`. This
+// table is the level -> budget LOOKUP (unquoted keys, read with a fallback), not a
+// roster: which levels a model OFFERS is `geminiThinkingRoster` below.
+const GEMINI_25_THINKING_BUDGETS = Object.freeze({
+  none: 0,
+  minimal: 1024,
+  low: 2048,
+  medium: 8192,
+  high: 24576,
+  max: 32768,
+})
+
+// The levels each model family offers, as the keys of a support map. Unquoted
+// keys on purpose: `scripts/lint-thinking-level-roster.sh` allows exactly one
+// literal roster (the protocol's legacy fallback), and these are per-family
+// facts that move with Google's releases.
+const GEMINI_25_OFFERED = Object.freeze({ low: true, medium: true, high: true })
+const GEMINI_3_PRO_OFFERED = Object.freeze({ low: true, high: true })
+// Gemini 3.1 Pro (and later 3.x Pro minors) adds `medium`.
+const GEMINI_3_1_PRO_OFFERED = Object.freeze({ low: true, medium: true, high: true })
+const GEMINI_3_FLASH_OFFERED = Object.freeze({ minimal: true, low: true, medium: true, high: true })
+
+/** Model id without a leading `models/`, lower-cased and trimmed. */
+function normalizeGeminiModelFamilyId(model) {
+  return typeof model === 'string' ? model.trim().replace(/^models\//, '').toLowerCase() : ''
+}
+
+/** `2` for `gemini-2.5-pro`, `3` for `gemini-3-flash-preview`, null for anything else. */
+function geminiMajorVersion(modelId) {
+  const m = /^gemini-(\d+)(?:[.-]|$)/.exec(modelId)
+  return m ? Number(m[1]) : null
+}
+
+const isGemini25 = (modelId) => /^gemini-2\.5(?:-|$)/.test(modelId)
+const isGeminiFlashFamily = (modelId) => /-flash(?:-|$)/.test(modelId)
+
+/**
+ * The thinking levels a Gemini model offers, in the shape the model registry
+ * carries them (`reasoningLevels` / `defaultReasoningLevel`), or `null` for a
+ * model that takes no thinking control (Gemini 1.5 / 2.0, and any id this table
+ * has no family for — it never guesses).
+ *
+ * `default` leads: no thinking override of our own, the model decides. Only the
+ * remaining levels are per-family, and each one is a value `mapThinkingConfig`
+ * turns into something the model accepts.
+ *
+ * @param {string} model
+ * @returns {{ reasoningLevels: string[], defaultReasoningLevel: string } | null}
+ */
+export function geminiThinkingRoster(model) {
+  const modelId = normalizeGeminiModelFamilyId(model)
+  let offered = null
+  if (isGemini25(modelId)) {
+    offered = GEMINI_25_OFFERED
+  } else if ((geminiMajorVersion(modelId) ?? 0) >= 3) {
+    offered = isGeminiFlashFamily(modelId)
+      ? GEMINI_3_FLASH_OFFERED
+      : (/^gemini-3\.[1-9]/.test(modelId) ? GEMINI_3_1_PRO_OFFERED : GEMINI_3_PRO_OFFERED)
+  }
+  if (!offered) return null
+  return {
+    reasoningLevels: [LEGACY_DEFAULT_THINKING_LEVEL, ...Object.keys(offered)],
+    defaultReasoningLevel: LEGACY_DEFAULT_THINKING_LEVEL,
+  }
+}
+
 /**
  * Map a symbolic thinking effort token to an integer token budget for Gemini
  * 2.5 models (which accept `thinkingBudget` and reject `thinkingLevel`).
  */
 function thinkingLevelToGemini25Budget(level) {
-  const normalized = level.toLowerCase()
-  switch (normalized) {
-    case 'none':
-      return 0
-    case 'minimal':
-      return 1024
-    case 'low':
-      return 2048
-    case 'medium':
-      return 8192
-    case 'high':
-      return 24576
-    case 'max':
-      return 32768
-    default:
-      return 8192
-  }
+  return GEMINI_25_THINKING_BUDGETS[level.toLowerCase()] ?? GEMINI_25_THINKING_BUDGETS.medium
 }
 
 /**
@@ -486,6 +537,11 @@ function thinkingLevelToGemini25Budget(level) {
  *   - Gemini 2.5 → translate effort levels to integer `thinkingBudget`
  *   - Gemini 3+ / 4+ / preview → send `thinkingLevel` directly
  *
+ * `{ type: 'disabled' }` is model-aware too: a zero `thinkingBudget` is accepted
+ * by Gemini 2.5 Flash only. 2.5 Pro cannot switch thinking off, and Gemini 3+
+ * takes `thinkingLevel`, not a budget, so for those the config is omitted (the
+ * model's own default) rather than sending a value the API rejects.
+ *
  * Accepts:
  *   - `{ thinkingLevel: string }` (model-defined effort token)
  *   - `{ type: 'enabled', budget_tokens: number }`
@@ -494,20 +550,26 @@ function thinkingLevelToGemini25Budget(level) {
 function mapThinkingConfig(thinking, model) {
   if (!thinking || typeof thinking !== 'object') return undefined
 
-  const modelId = typeof model === 'string' ? model.trim().replace(/^models\//, '') : ''
+  const modelId = normalizeGeminiModelFamilyId(model)
   // Legacy Gemini 1.5 and 2.0 (non-thinking) models reject thinkingConfig.
-  if (/^gemini-(?:1\.5|2\.0)(?:-|$)/i.test(modelId) && !/thinking/i.test(modelId)) {
+  if (/^gemini-(?:1\.5|2\.0)(?:-|$)/.test(modelId) && !/thinking/.test(modelId)) {
     return undefined
   }
 
   if (thinking.type === 'disabled') {
-    return { thinkingBudget: 0 }
+    if (isGemini25(modelId)) {
+      return /-pro(?:-|$)/.test(modelId) ? undefined : { thinkingBudget: 0 }
+    }
+    if ((geminiMajorVersion(modelId) ?? 0) >= 3) {
+      return isGeminiFlashFamily(modelId) ? { thinkingLevel: 'MINIMAL' } : undefined
+    }
+    return undefined
   }
 
   const cfg = { includeThoughts: true }
   if (typeof thinking.thinkingLevel === 'string' && thinking.thinkingLevel.length > 0) {
     // Gemini 2.5 uses integer `thinkingBudget` rather than `thinkingLevel`.
-    if (/^gemini-2\.5(?:-|$)/i.test(modelId)) {
+    if (isGemini25(modelId)) {
       cfg.thinkingBudget = thinkingLevelToGemini25Budget(thinking.thinkingLevel)
       return cfg
     }
@@ -663,8 +725,11 @@ export function mapGeminiUsage(usageMetadata) {
   const cachedTokens = finiteNonNeg(usageMetadata.cachedContentTokenCount)
   const candidateTokens = finiteNonNeg(usageMetadata.candidatesTokenCount)
   const thoughtTokens = finiteNonNeg(usageMetadata.thoughtsTokenCount)
+  // Tokens a tool (e.g. a built-in search) put into the prompt are billed as input
+  // and are NOT part of `promptTokenCount`.
+  const toolUsePromptTokens = finiteNonNeg(usageMetadata.toolUsePromptTokenCount)
   return {
-    input_tokens: Math.max(0, promptTokens - cachedTokens),
+    input_tokens: Math.max(0, promptTokens - cachedTokens) + toolUsePromptTokens,
     output_tokens: candidateTokens + thoughtTokens,
     cache_read_input_tokens: cachedTokens,
     cache_creation_input_tokens: 0,

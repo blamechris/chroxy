@@ -799,14 +799,16 @@ Drive Google's Gemini API directly over HTTPS (`v1beta` `streamGenerateContent?a
 
 Export `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or save `GEMINI_API_KEY` in Settings → Provider Credentials (`~/.chroxy/credentials.json`, mode `0600` / OS keychain). Optional overrides:
 
-- `CHROXY_GEMINI_BASE_URL` / `GEMINI_API_BASE_URL` — override the default `https://generativelanguage.googleapis.com/v1beta` endpoint.
+- `CHROXY_GEMINI_BASE_URL` / `GEMINI_API_BASE_URL` — override the default `https://generativelanguage.googleapis.com/v1beta` endpoint. Plain `http:` is accepted only for loopback hosts (`localhost`, `127.0.0.1`, `[::1]`), and neither the generation nor the model-list request follows a redirect.
+
+An explicit `gemini-byok` agent connection (`authRoute: "api"`) resolves the key exactly as a session does: `GEMINI_API_KEY`, then `GOOGLE_API_KEY`, then the stored `GEMINI_API_KEY`, then the legacy stored `geminiApiKey`.
 - `CHROXY_GEMINI_DEFAULT_MODEL` — override the default model (`gemini-2.5-pro`).
 
 ### Models & thinking
 
-- **Live catalog discovery:** on session start and `available_models` refresh, Chroxy queries `GET /v1beta/models` (using the `x-goog-api-key` header) and populates the picker with models supporting `generateContent` and their real `inputTokenLimit` context windows.
+- **Live catalog discovery:** on session start and `available_models` refresh, Chroxy queries `GET /v1beta/models` (using the `x-goog-api-key` header) and populates the picker with models supporting `generateContent` and their real `inputTokenLimit` context windows. The answer is bounded before it is parsed or saved: 2 MiB per page, 500 models in all, and 256 characters each for an id, a label and a page token.
 - **Unrestricted model IDs:** `gemini-byok` does not enforce a static allowlist — any Gemini API model ID (including new or preview models such as `gemini-4-neon`) can be selected directly via `--model` or `set_model`.
-- **Thinking & multi-turn tool calls:** `thought: true` parts stream into live Chroxy thinking bubbles, `thoughtSignature` metadata is preserved across multi-turn function calls, and programmatic `thinkingLevel` settings forward to `generationConfig.thinkingConfig.thinkingLevel`.
+- **Thinking & multi-turn tool calls:** `thought: true` parts stream into live Chroxy thinking bubbles, `thoughtSignature` metadata is preserved across multi-turn function calls, and the thinking level is settable through the normal `set_thinking_level` path (`thinkingLevel: true`). Each model offers its own family's levels, `default` (the model decides) plus: Gemini 2.5 `low`/`medium`/`high` (sent as a `thinkingBudget`); Gemini 3 Pro `low`/`high`, Gemini 3.1+ Pro (later 3.x Pro minors) `low`/`medium`/`high`, and Gemini 3+ Flash `minimal`/`low`/`medium`/`high` (all sent as `thinkingLevel`). Gemini 1.5 / 2.0 and unrecognised ids offer none and refuse every level. Switching model clears the level.
 - **Pricing:** GA models (`gemini-2.5-pro`, `gemini-2.5-flash`, `gemini-2.0-flash`) compute per-turn USD cost (including cached prompt tokens and long-context tiers). Unknown or preview models report `null` cost (never a fabricated `$0`) unless overridden in `~/.chroxy/models.json` with `"provider": "gemini-byok"`.
 
 ## Ollama (local models)

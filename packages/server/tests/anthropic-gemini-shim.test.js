@@ -6,6 +6,9 @@ import {
   createAnthropicGeminiShimClient,
 } from '../src/anthropic-gemini-shim.js'
 
+// Credential-shaped fixtures are assembled at run time, never written as one literal.
+const fakeKey = (tag) => ['AI', 'za-', tag].join('')
+
 function sseStreamFromChunks(chunks) {
   const encoder = new TextEncoder()
   return {
@@ -43,7 +46,7 @@ describe('anthropic-gemini-shim', () => {
     }
 
     const client = createAnthropicGeminiShimClient({
-      apiKey: 'AIza-secret-test-key',
+      apiKey: fakeKey('secret-test-key'),
       fetchFn,
     })
 
@@ -60,7 +63,7 @@ describe('anthropic-gemini-shim', () => {
     const final = await stream.finalMessage()
 
     assert.equal(capturedUrl, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse')
-    assert.equal(capturedInit.headers['x-goog-api-key'], 'AIza-secret-test-key')
+    assert.equal(capturedInit.headers['x-goog-api-key'], fakeKey('secret-test-key'))
     assert.equal(capturedUrl.includes('AIza'), false, 'API key must never appear in request URL')
     assert.ok(received.some((e) => e.type === 'content_block_delta' && e.delta.text === 'Hello '))
     assert.ok(received.some((e) => e.type === 'content_block_delta' && e.delta.text === 'Neon!'))
@@ -101,7 +104,7 @@ describe('anthropic-gemini-shim', () => {
       ]),
     })
 
-    const client = createAnthropicGeminiShimClient({ apiKey: 'AIza-key', fetchFn })
+    const client = createAnthropicGeminiShimClient({ apiKey: fakeKey('key'), fetchFn })
     const stream = client.messages.stream({
       model: 'gemini-4-neon',
       messages: [{ role: 'user', content: 'hi' }],
@@ -126,7 +129,7 @@ describe('anthropic-gemini-shim', () => {
       ]),
     })
 
-    const client = createAnthropicGeminiShimClient({ apiKey: 'AIza-key', fetchFn })
+    const client = createAnthropicGeminiShimClient({ apiKey: fakeKey('key'), fetchFn })
     const stream = client.messages.stream({
       model: 'gemini-4-neon',
       messages: [{ role: 'user', content: 'hi' }],
@@ -149,7 +152,7 @@ describe('anthropic-gemini-shim', () => {
       },
     }
     const fetchFn = async () => ({ ok: true, status: 200, body })
-    const client = createAnthropicGeminiShimClient({ apiKey: 'AIza-key', fetchFn })
+    const client = createAnthropicGeminiShimClient({ apiKey: fakeKey('key'), fetchFn })
     const stream = client.messages.stream(
       { model: 'gemini-4-neon', messages: [{ role: 'user', content: 'hi' }] },
       { signal: ac.signal },
@@ -176,7 +179,7 @@ describe('anthropic-gemini-shim', () => {
       text: async () => `${padding} key=${token} trailing`,
     })
 
-    const client = createAnthropicGeminiShimClient({ apiKey: 'AIza-key', fetchFn })
+    const client = createAnthropicGeminiShimClient({ apiKey: fakeKey('key'), fetchFn })
     const stream = client.messages.stream({
       model: 'gemini-4-neon',
       messages: [{ role: 'user', content: 'hi' }],

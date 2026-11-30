@@ -106,6 +106,17 @@ function declaredCredentialKey(ProviderClass) {
   return cleanString(ProviderClass.agentConnectionCredentialKey, 128)
 }
 
+// An isolated API route normally resolves its key by name through the generic
+// resolver. A provider whose credential has aliases of its own (Gemini:
+// GOOGLE_API_KEY, a legacy stored field) declares ITS resolver here so a connection
+// is ready exactly when a session of that provider would find a key.
+function declaredCredentialResolver(ProviderClass) {
+  if (!ProviderClass || !Object.prototype.hasOwnProperty.call(ProviderClass, 'resolveAgentConnectionCredential')) return null
+  return typeof ProviderClass.resolveAgentConnectionCredential === 'function'
+    ? (key) => ProviderClass.resolveAgentConnectionCredential(key)
+    : null
+}
+
 function blocked(reasonCode, message, recoveryAction) {
   return { state: 'blocked', reasonCode, message, recoveryAction }
 }
@@ -260,7 +271,7 @@ export class AgentConnectionRegistry {
           `Runtime '${definition.runtime}' cannot apply credential reference '${credentialKey || 'unset'}' to an isolated API route.`,
         )
       } else {
-        const credential = this._deps.resolveCredential(credentialKey)
+        const credential = (declaredCredentialResolver(ProviderClass) || this._deps.resolveCredential)(credentialKey)
         readiness = credential.value
           ? definition.runtime === 'codex'
             ? unknown(
