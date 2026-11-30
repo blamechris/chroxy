@@ -95,6 +95,36 @@ describe('gemini translate fidelity (#9417)', () => {
     })
   })
 
+  describe('root parameters schema stays an object', () => {
+    it('forces an object root for {}, a description-only root and a typeless root with properties', () => {
+      const cases = {
+        empty: {},
+        described: { description: 'x' },
+        props: { properties: { a: { type: 'string' } }, required: ['a'], description: 'd' },
+      }
+      for (const [label, input_schema] of Object.entries(cases)) {
+        const root = sanitizeSchemaForGemini(input_schema)
+        assert.equal(root.type, 'object', label)
+        assert.equal(root.anyOf, undefined, label)
+        const body = anthropicRequestToGemini({
+          model: 'gemini-3-pro',
+          tools: [{ name: 'T', description: 'd', input_schema }],
+          messages: [{ role: 'user', content: 'x' }],
+        })
+        const params = body.tools[0].functionDeclarations[0].parameters
+        // parameterless tools omit `parameters`; any that is sent must be an object
+        assert.ok(params === undefined || params.type === 'object', label)
+      }
+      const withProps = sanitizeSchemaForGemini(cases.props)
+      assert.deepEqual(withProps.properties, { a: { type: 'string' } })
+      assert.deepEqual(withProps.required, ['a'])
+      assert.equal(withProps.description, 'd')
+      assert.equal(sanitizeSchemaForGemini(cases.described).description, 'x')
+      // nested untyped properties keep the anyOf default
+      assert.ok(Array.isArray(sanitizeSchemaForGemini({ type: 'object', properties: { p: {} } }).properties.p.anyOf))
+    })
+  })
+
   describe('tool name aliasing', () => {
     const long = `mcp__${'server'.repeat(8)}__${'tool'.repeat(8)}`
     const tools = [

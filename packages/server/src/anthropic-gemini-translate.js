@@ -105,7 +105,15 @@ export function sanitizeSchemaForGemini(schema) {
   if (!schema || typeof schema !== 'object' || Array.isArray(schema)) {
     return { type: 'object' }
   }
-  return sanitizeNode(schema)
+  const out = sanitizeNode(schema)
+  if (out.type === 'object') return out
+  // A root parameters schema must be an OBJECT. A typeless or non-object root
+  // (`{}`, `{ description }`) keeps only the object-compatible fields.
+  const root = { type: 'object' }
+  for (const key of ['description', 'properties', 'required']) {
+    if (out[key] !== undefined) root[key] = out[key]
+  }
+  return root
 }
 
 function sanitizeChild(schema) {
