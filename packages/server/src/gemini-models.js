@@ -20,6 +20,7 @@ import { getRegistryForProvider } from './models.js'
 import { createLogger } from './logger.js'
 import { DEFAULT_GEMINI_API_BASE_URL, normalizeGeminiBaseUrl } from './anthropic-gemini-shim.js'
 import { resolveGeminiApiKey } from './gemini-credentials.js'
+import { isHeaderSafeGeminiKey, scrubGeminiKey } from './gemini-key-safety.js'
 
 const log = createLogger('gemini-models')
 
@@ -175,6 +176,10 @@ export async function fetchGeminiModels({
     ? apiKey
     : resolveGeminiApiKey(env).key
   if (!key) return null
+  if (!isHeaderSafeGeminiKey(key)) {
+    log.debug('gemini models probe skipped: API key cannot be sent in a request header')
+    return null
+  }
 
   let resolvedBase
   try {
@@ -223,7 +228,7 @@ export async function fetchGeminiModels({
 
     return combined.length > 0 ? combined : null
   } catch (err) {
-    log.debug(`gemini models probe failed (${err?.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : err?.message || err})`)
+    log.debug(`gemini models probe failed (${err?.name === 'AbortError' ? `timeout after ${timeoutMs}ms` : scrubGeminiKey(err?.message || err, key)})`)
     return null
   } finally {
     clearTimeout(timer)
