@@ -196,12 +196,18 @@ describe('header controls layout (#8618)', () => {
 // group (CI chip, bell, More actions) is on screen at every width.
 const KINDS = ['model', 'permission', 'codex-sandbox', 'thinking', 'thinking-effective']
 const COLLAPSE_WIDTHS = [1660, 1200, 900, 760, 640, 520, 390]
+// A non-Claude provider (the smoke-acp stub): the read-only model badge instead of selects, the
+// widest CI chip state (no GitHub remote), a dev-preview link and a v0.11.10 left zone.
+const ACP_QUERY = '&variant=acp'
+const ACP_WIDTHS = [1660, 900, 640, 390]
+// Widths where the right-hand group and the page width are checked, for both fixtures.
+const REACH_WIDTHS = [1660, 900, 640, 520, 390]
 
 async function openCollapsePage(width, query = '', height = 800) {
   const page = await browser.newPage({ viewport: { width, height } })
   page.setDefaultTimeout(10000)
   await page.goto(collapseUrl + query)
-  await page.locator('.header-main select[data-kind="thinking"], .header-main [data-kind="model"]').first().waitFor({ state: 'attached' })
+  await page.locator('.header-center [data-kind]').first().waitFor({ state: 'attached' })
   // The hook measures in a layout effect and again on the observers' first
   // callback; wait until the row has settled rather than for a fixed time.
   await page.waitForFunction(() => document.fonts.status === 'loaded')
@@ -251,12 +257,16 @@ async function measureCollapse(page) {
 }
 
   describe('header controls collapse into the overflow menu (#8629)', () => {
-  for (const width of COLLAPSE_WIDTHS) {
-    test(`${width}px: every center control is fully inline or in the overflow menu, none cut at the column edge`, async () => {
-      const page = await openCollapsePage(width)
+  const CASES_COLLAPSE = [
+    ...COLLAPSE_WIDTHS.map(width => ({ width, query: '', kinds: KINDS, label: '' })),
+    ...ACP_WIDTHS.map(width => ({ width, query: ACP_QUERY, kinds: ['model-readonly'], label: 'acp ' })),
+  ]
+  for (const { width, query, kinds, label } of CASES_COLLAPSE) {
+    test(`${label}${width}px: every center control is fully inline or in the overflow menu, none cut at the column edge`, async () => {
+      const page = await openCollapsePage(width, query)
       try {
         const { inline, menu } = await measureCollapse(page)
-        assert.deepEqual(inline.controls.map(c => c.kind), KINDS, 'the fixture mounts all five controls in priority order')
+        assert.deepEqual(inline.controls.map(c => c.kind), kinds, 'the fixture mounts every control of this provider in priority order')
         const inRow = inline.controls.filter(c => !c.collapsed)
         const cutInRow = inRow.filter(c => c.left < inline.column.left - 0.5 || c.right > inline.column.right + 0.5 || c.cut || !c.visible)
           .map(c => `${c.kind} ${c.left.toFixed(1)}..${c.right.toFixed(1)} vs column ${inline.column.left.toFixed(1)}..${inline.column.right.toFixed(1)} cut=${c.cut}`)
@@ -315,30 +325,48 @@ async function measureCollapse(page) {
     }
   })
 
-  test('390px: the CI chip, the bell and More actions are on screen and the page does not scroll sideways', async () => {
-    const page = await openCollapsePage(390)
-    try {
-      const boxes = await page.evaluate(() => {
-        const box = sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width } }
-        return {
-          vw: innerWidth,
-          scrollWidth: document.documentElement.scrollWidth,
-          ci: box('[data-testid="session-ci-chip"]'),
-          bell: box('[data-testid="notifications-widget-trigger"]'),
-          more: box('[data-testid="header-overflow-trigger"]'),
-          left: box('.header-left'),
+  for (const { query, label } of [{ query: '', label: '' }, { query: ACP_QUERY, label: 'acp ' }]) {
+    for (const width of REACH_WIDTHS) {
+      test(`${label}${width}px: the dev-preview link, CI chip, bell and More actions are on screen and the page does not scroll sideways`, async () => {
+        const page = await openCollapsePage(width, query)
+        try {
+          const boxes = await page.evaluate(() => {
+            const box = sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width } }
+            return {
+              vw: innerWidth,
+              scrollWidth: document.documentElement.scrollWidth,
+              preview: box('.dev-preview-request > summary'),
+              ci: box('[data-testid="session-ci-chip"]'),
+              bell: box('[data-testid="notifications-widget-trigger"]'),
+              more: box('[data-testid="header-overflow-trigger"]'),
+            }
+          })
+          for (const name of ['preview', 'ci', 'bell', 'more']) {
+            const b = boxes[name]
+            assert.ok(b.left >= -0.5 && b.right <= boxes.vw + 0.5, `${name} is at ${b.left.toFixed(1)}..${b.right.toFixed(1)} on a ${boxes.vw}px screen`)
+          }
+          assert.ok(boxes.scrollWidth <= boxes.vw, `the header makes the page ${boxes.scrollWidth}px wide on a ${boxes.vw}px screen`)
+          // Reachable, not merely inside the viewport: the trigger really takes a click.
+          await page.getByTestId('header-overflow-trigger').click()
+          assert.equal(await page.getByTestId('header-overflow-menu').isVisible(), true)
+          const menu = await page.getByTestId('header-overflow-popover').boundingBox()
+          assert.ok(menu.x >= -0.5 && menu.x + menu.width <= boxes.vw + 0.5, `the open menu spans ${menu.x.toFixed(1)}..${(menu.x + menu.width).toFixed(1)} of ${boxes.vw}`)
+        } finally {
+          await page.close()
         }
       })
-      for (const name of ['ci', 'bell', 'more']) {
-        const b = boxes[name]
-        assert.ok(b.left >= -0.5 && b.right <= boxes.vw + 0.5, `${name} is at ${b.left.toFixed(1)}..${b.right.toFixed(1)} on a ${boxes.vw}px screen`)
-      }
-      assert.ok(boxes.scrollWidth <= boxes.vw, `the header makes the page ${boxes.scrollWidth}px wide on a ${boxes.vw}px screen`)
-      // Reachable, not merely inside the viewport: the trigger really takes a click.
-      await page.getByTestId('header-overflow-trigger').click()
-      assert.equal(await page.getByTestId('header-overflow-menu').isVisible(), true)
-      const menu = await page.getByTestId('header-overflow-popover').boundingBox()
-      assert.ok(menu.x >= -0.5 && menu.x + menu.width <= boxes.vw + 0.5, `the open menu spans ${menu.x.toFixed(1)}..${(menu.x + menu.width).toFixed(1)} of ${boxes.vw}`)
+    }
+  }
+
+  test('acp 390px: the read-only model badge is offered from the menu, whole and readable', async () => {
+    const page = await openCollapsePage(390, ACP_QUERY)
+    try {
+      const { inline, menu } = await measureCollapse(page)
+      assert.equal(inline.controls.find(c => c.kind === 'model-readonly')?.collapsed, true, 'it does not fit the column at 390px')
+      const badge = menu.controls.find(c => c.kind === 'model-readonly')
+      assert.ok(badge, 'and so it must be in the menu')
+      const text = await page.locator('[data-testid="header-overflow-controls"] [data-control="model-readonly"]').innerText()
+      assert.ok(text.includes('Provider default'), `the menu shows the badge's text (${text})`)
     } finally {
       await page.close()
     }

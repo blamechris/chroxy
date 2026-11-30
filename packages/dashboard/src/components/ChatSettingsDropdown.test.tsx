@@ -7,6 +7,7 @@ import { render, screen, cleanup, fireEvent } from '@testing-library/react'
 import { ChatSettingsDropdown, type ChatSettingsDropdownProps } from './ChatSettingsDropdown'
 import { modelDisplayTarget } from '@chroxy/store-core'
 import { FooterBar } from './FooterBar'
+import { COLLAPSIBLE_HEADER_KINDS } from '../utils/header-collapse'
 
 afterEach(cleanup)
 
@@ -799,5 +800,36 @@ describe('ChatSettingsDropdown collapse placement (#8629)', () => {
   it('inline: the picker modal is owned here and opens from the controlled state even when its button is collapsed', () => {
     renderDropdown({ collapsedKinds: new Set(['model']), pickerOpen: true, onPickerOpenChange: vi.fn() })
     expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+
+  // The single source of truth: whatever the header can collapse, the menu can render.
+  describe('every collapsible kind', () => {
+    const full = { ...sharedProps, thinkingLevels: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }] }
+    const withModelSwitch = { ...full, readOnlyModel: null }
+    const readOnly = { ...full, availableModels: [], readOnlyModel: 'Provider default' }
+
+    it('is the whole set of root controls the inline row renders', () => {
+      const rootKinds = (props: Partial<ChatSettingsDropdownProps>) => {
+        const { container, unmount } = renderDropdown(props)
+        const kinds = Array.from(container.children).map(el => el.getAttribute('data-kind')).filter(Boolean)
+        unmount()
+        return kinds
+      }
+      const seen = new Set([...rootKinds(withModelSwitch), ...rootKinds(readOnly)])
+      expect([...seen].sort()).toEqual([...COLLAPSIBLE_HEADER_KINDS].sort())
+    })
+
+    it.each([...COLLAPSIBLE_HEADER_KINDS])('%s renders in the menu when collapsed, and not inline-live', kind => {
+      const props = kind === 'model-readonly' ? readOnly : withModelSwitch
+      const menu = renderDropdown({ ...props, placement: 'menu', collapsedKinds: new Set([kind]) })
+      const rows = menu.container.querySelectorAll('[data-control]')
+      expect(Array.from(rows).map(r => r.getAttribute('data-control')), kind).toEqual([kind])
+      expect(rows[0]!.textContent!.length, `${kind} has something to read in the menu`).toBeGreaterThan(0)
+      menu.unmount()
+      // The same set inline hides exactly that control and leaves the others live.
+      const inline = renderDropdown({ ...props, collapsedKinds: new Set([kind]) })
+      const hiddenKinds = Array.from(inline.container.querySelectorAll('[data-collapsed]')).map(el => el.getAttribute('data-kind'))
+      expect(hiddenKinds, kind).toEqual([kind])
+    })
   })
 })

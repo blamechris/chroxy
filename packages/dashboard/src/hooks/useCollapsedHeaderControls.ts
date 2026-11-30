@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
-import { collapsedHeaderControls, sameKinds } from '../utils/header-collapse'
+import { collapsedHeaderControls, isCollapsibleHeaderKind, sameKinds } from '../utils/header-collapse'
 
 const NONE: ReadonlySet<string> = new Set()
 
@@ -28,7 +28,7 @@ export function useCollapsedHeaderControls(centerRef: RefObject<HTMLElement | nu
     const center = centerRef.current
     if (!center) return
     const controls = () => Array.from(center.children).filter(
-      (el): el is HTMLElement => el instanceof HTMLElement && typeof el.dataset.kind === 'string',
+      (el): el is HTMLElement => el instanceof HTMLElement && isCollapsibleHeaderKind(el.dataset.kind),
     )
     const measure = () => {
       const kids = controls()

@@ -606,6 +606,27 @@
   flex-shrink: 0;
 }
 
+/* #8629: the right-hand group (dev-preview link, CI chip, bell, More actions) is
+   as wide as its content, and with the wide CI states ("CI unavailable" plus its
+   reason) it can be wider than the room the left zone leaves it — at 640px as
+   much as at 390px — which pushed More actions and the bell past the screen edge
+   with no way to reach them. As an `auto` grid track of unwrappable children its
+   minimum was the SUM of its children, so the track never shrank. Letting it wrap
+   makes its minimum the widest single child: the track takes what is available
+   and the rest of the group drops to a second row, at whatever width that
+   happens, with no breakpoint to be wrong about. The chips may also shrink (they
+   wrap their own pieces) so one wide chip does not force a row of its own. Bell
+   and More keep their size (rule above). */
+.header-right {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.header-right > .session-ci-chip,
+.header-right > .dev-preview-chips {
+  flex-shrink: 1;
+  min-width: 0;
+}
+
 /* #6790 — active dev-server preview tunnel chip(s). One chip per entry in
    the active session's `devPreviews`; renders nothing when the array is
    empty (DevPreviewChip self-gates). */
@@ -8718,16 +8739,6 @@ button.sidebar-token-view-session-row:hover {
   }
   .header-center { gap: 4px; }
   .header-right { gap: 4px; }
-  /* #8629: on a phone the right-hand group (dev-preview / CI chips, bell, More
-     actions) is wider than the column the left zone leaves it, and as an `auto`
-     grid track of unwrappable children it overflowed the SCREEN: More actions
-     sat past the right edge, unreachable. Let it wrap (the chips already wrap
-     their own pieces) and give the chips room to shrink, so the track settles
-     at what is available and every control stays on screen. Bell and More keep
-     their size (`.header-right > *` above). */
-  .header-right { flex-wrap: wrap; justify-content: flex-end; }
-  .header-right > .session-ci-chip,
-  .header-right > .dev-preview-chips { flex-shrink: 1; min-width: 0; }
   .status-bar { gap: 6px; padding: 4px 6px; }
   .session-bar { padding: 4px 10px; }
   .chat-messages { padding: 10px; gap: 8px; }

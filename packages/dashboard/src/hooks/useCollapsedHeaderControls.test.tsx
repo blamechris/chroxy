@@ -28,7 +28,8 @@ class FakeMutationObserver {
   static live() { return FakeMutationObserver.all.filter(o => !o.disconnected) }
 }
 
-const WIDTHS: Record<string, number> = { model: 100, permission: 100, thinking: 100 }
+// `mystery` is a data-kind the menu has no rendering for (not in COLLAPSIBLE_HEADER_KINDS): the hook must leave it alone.
+const WIDTHS: Record<string, number> = { model: 100, permission: 100, thinking: 100, mystery: 500 }
 let columnWidth = 250
 
 function Probe({ onResult }: { onResult: (s: ReadonlySet<string>) => void }) {
@@ -39,6 +40,7 @@ function Probe({ onResult }: { onResult: (s: ReadonlySet<string>) => void }) {
       <span data-kind="model" />
       <span data-kind="permission" />
       <span data-kind="thinking" />
+      <span data-kind="mystery" />
       <span />
     </div>
   )
@@ -63,7 +65,7 @@ describe('useCollapsedHeaderControls (#8629)', () => {
   it('collapses the controls that do not fit, measured from natural widths and the gap', () => {
     let last: ReadonlySet<string> = new Set()
     render(<Probe onResult={s => { last = s }} />)
-    // 100 + 10 + 100 = 210 fits 250; the third (another 110) does not. Elements without data-kind are ignored.
+    // 100 + 10 + 100 = 210 fits 250; the third (another 110) does not. Elements without a collapsible data-kind (none, or `mystery`) are ignored: collapsing one the menu cannot render would make it vanish.
     expect([...last]).toEqual(['thinking'])
   })
 

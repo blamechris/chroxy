@@ -12,6 +12,30 @@
  * would reorder the row's priorities by accident of width.
  */
 
+/**
+ * Every `data-kind` the header's center column can hand to the overflow menu.
+ *
+ * The ONE list both sides read: the hook (hooks/useCollapsedHeaderControls.ts)
+ * collapses only these, and ChatSettingsDropdown types the kind it renders, hides
+ * and re-renders in the menu with `CollapsibleHeaderKind`, so a control cannot be
+ * collapsible without a menu rendering for it (it would vanish: hidden in the row
+ * and absent from the menu) and a new one is a type error until it is listed.
+ * Order is priority order: the last one leaves first.
+ */
+export const COLLAPSIBLE_HEADER_KINDS = [
+  'model',
+  'model-readonly',
+  'permission',
+  'codex-sandbox',
+  'thinking',
+  'thinking-effective',
+] as const
+export type CollapsibleHeaderKind = (typeof COLLAPSIBLE_HEADER_KINDS)[number]
+
+export function isCollapsibleHeaderKind(kind: string | undefined): kind is CollapsibleHeaderKind {
+  return (COLLAPSIBLE_HEADER_KINDS as readonly string[]).includes(kind ?? '')
+}
+
 /** A control's natural (never-shrunk) width, in layout order = priority order. */
 export interface HeaderControlWidth {
   kind: string

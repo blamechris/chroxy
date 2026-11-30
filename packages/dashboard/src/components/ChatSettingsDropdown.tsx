@@ -25,6 +25,7 @@ import {
   type ThinkingLevelOption,
 } from '@chroxy/protocol'
 import { ModelPickerModal } from './ModelPickerModal'
+import type { CollapsibleHeaderKind } from '../utils/header-collapse'
 
 /**
  * Compose the hover tooltip for the active-model select (#3888).
@@ -286,10 +287,10 @@ export function ChatSettingsDropdown({
   // place (its box stays, so its natural width stays measurable); in the menu,
   // only the collapsed ones render, each under a visible caption.
   const inMenu = placement === 'menu'
-  const isCollapsed = (kind: string) => collapsedKinds?.has(kind) ?? false
-  const shows = (kind: string) => (inMenu ? isCollapsed(kind) : true)
-  const hidden = (kind: string) => (!inMenu && isCollapsed(kind) ? HIDDEN_CONTROL_PROPS : undefined)
-  const row = (kind: string, caption: string | null, node: ReactNode) => (inMenu ? (
+  const isCollapsed = (kind: CollapsibleHeaderKind) => collapsedKinds?.has(kind) ?? false
+  const shows = (kind: CollapsibleHeaderKind) => (inMenu ? isCollapsed(kind) : true)
+  const hidden = (kind: CollapsibleHeaderKind) => (!inMenu && isCollapsed(kind) ? HIDDEN_CONTROL_PROPS : undefined)
+  const row = (kind: CollapsibleHeaderKind, caption: string | null, node: ReactNode) => (inMenu ? (
     <div className="header-overflow-control" data-control={kind}>
       {caption && <span className="header-overflow-control-label" aria-hidden="true">{caption}</span>}
       {node}

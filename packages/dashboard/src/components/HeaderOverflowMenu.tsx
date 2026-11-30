@@ -36,7 +36,7 @@
  * Mirrors the SessionContextMenu (#4248) pattern verbatim — both menus
  * now satisfy the same WAI-ARIA acceptance set.
  */
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 
 export interface HeaderOverflowItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -87,6 +87,22 @@ export function HeaderOverflowMenu({
   // #8629: the popover holds the menu AND the sibling controls group; "inside"
   // for dismissal and focus restore means inside the popover, not just the list.
   const popoverRef = useRef<HTMLDivElement>(null)
+  // #8629: the room under the trigger. The trigger's own height varies (the header's
+  // right group wraps onto a second row on a narrow window), so the bound is measured
+  // from where the trigger actually is rather than assumed from a header height.
+  const [maxHeight, setMaxHeight] = useState<number | undefined>(undefined)
+  useLayoutEffect(() => {
+    if (!open) return
+    const fit = () => {
+      const trigger = triggerRef.current
+      if (!trigger) return
+      // 6px below the trigger (the popover's `top`) and 8px of air at the bottom edge.
+      setMaxHeight(Math.max(120, Math.floor(window.innerHeight - trigger.getBoundingClientRect().bottom - 6 - 8)))
+    }
+    fit()
+    window.addEventListener('resize', fit)
+    return () => window.removeEventListener('resize', fit)
+  }, [open])
   // #4980 — item refs for imperative focus; mirrors SessionContextMenu.
   // Using a ref array instead of querySelector keeps the API independent
   // of the data-testid contract and avoids DOM lookups on every focus shift.
@@ -228,7 +244,7 @@ export function HeaderOverflowMenu({
         &#x22EF;
       </button>
       {open && (
-        <div ref={popoverRef} className="header-overflow-popover" data-testid="header-overflow-popover">
+        <div ref={popoverRef} className="header-overflow-popover" data-testid="header-overflow-popover" style={maxHeight === undefined ? undefined : { maxHeight }}>
         <ul
           ref={menuRef}
           id={menuId}

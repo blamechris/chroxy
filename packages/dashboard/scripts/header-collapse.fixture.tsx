@@ -26,6 +26,10 @@ if (LEVEL_IDS.length === 0 || !LEVEL_IDS.includes(SELECTED_LEVEL)) {
 // ?sandbox=none drops the codex sandbox badge; ?ci=none drops the CI chip.
 const SANDBOX = params.get('sandbox') === 'none' ? null : 'workspace-write' as const
 const WITH_CI = params.get('ci') !== 'none'
+// ?variant=acp is a non-Claude provider with no model switch (the smoke-acp stub):
+// the read-only model badge instead of selects, the widest CI chip state ("CI
+// unavailable" with its reason, no GitHub remote), and nothing else in the center.
+const ACP = params.get('variant') === 'acp'
 
 const noop = () => {}
 const LEVELS = LEVEL_IDS.map(id => ({ id, label: formatThinkingLevelLabel(id) }))
@@ -34,6 +38,18 @@ const MODES = [
   { id: 'acceptEdits', label: 'Accept Edits', description: 'Accept Edits', supported: true, enforcement: 'unknown' as const },
   { id: 'auto', label: 'Auto', description: 'Auto', supported: true, enforcement: 'unknown' as const },
 ]
+const NO_REMOTE_STATUS = {
+  type: 'session_pr_status',
+  requestId: null,
+  sessionId: 's1',
+  generatedAt: '2026-08-27T00:00:00.000Z',
+  branch: null,
+  repo: null,
+  pr: null,
+  checks: null,
+  merge: null,
+  reason: 'no GitHub remote',
+} as unknown as AppHeaderProps['sessionPrStatus']
 const CI_STATUS = {
   type: 'session_pr_status',
   requestId: null,
@@ -48,24 +64,24 @@ const CI_STATUS = {
 } as unknown as AppHeaderProps['sessionPrStatus']
 
 const props = {
-  serverVersion: '0.11.8',
-  clientVersion: '0.11.8',
+  serverVersion: '0.11.10',
+  clientVersion: '0.11.10',
   connectionPhase: 'connected',
   serverPhase: null,
   isConnected: true,
   tunnelReady: true,
-  showModelPicker: true,
-  availableModels: [{ id: 'gpt-5.5', label: 'GPT-5.5', fullId: 'gpt-5.5' }],
+  showModelPicker: !ACP,
+  availableModels: ACP ? [] : [{ id: 'gpt-5.5', label: 'GPT-5.5', fullId: 'gpt-5.5' }],
   activeModel: 'gpt-5.5',
   defaultModelId: 'gpt-5.5',
   onModelChange: noop,
-  readOnlyModel: null,
+  readOnlyModel: ACP ? 'Provider default' : null,
   availablePermissionModes: MODES,
   permissionMode: 'acceptEdits',
   onPermissionModeChange: noop,
-  showPermissionMode: true,
-  codexSandbox: SANDBOX,
-  showThinkingLevel: true,
+  showPermissionMode: !ACP,
+  codexSandbox: ACP ? null : SANDBOX,
+  showThinkingLevel: !ACP,
   thinkingLevel: SELECTED_LEVEL,
   thinkingLevels: LEVELS,
   onThinkingLevelChange: noop,
@@ -89,12 +105,23 @@ const props = {
   contextPercent: null,
   isBusy: false,
   agentCount: 0,
-  provider: 'codex',
+  provider: ACP ? 'smoke-acp' : 'codex',
   costBadgeMode: 'provider-model',
   devPreviews: [],
   onCloseDevPreview: noop,
-  sessionPrStatus: WITH_CI ? CI_STATUS : null,
+  sessionPrStatus: WITH_CI ? (ACP ? NO_REMOTE_STATUS : CI_STATUS) : null,
+  // The "Preview HTTP service" disclosure the real header carries beside the chips.
+  onOpenDevPreview: () => true,
   onRefreshSessionPrStatus: noop,
 } as unknown as AppHeaderProps
 
-createRoot(document.getElementById('root')!).render(<AppHeader {...props} />)
+// The header is a grid item of the real shell (`#app.with-sidebar`): its width and
+// minimum size are decided by the shell's grid, and the default 240px sidebar takes a
+// phone's width before the header does, so the header is mounted in that grid.
+createRoot(document.getElementById('root')!).render(
+  <div id="app" className="with-sidebar">
+    <AppHeader {...props} />
+    <aside className="sidebar" style={{ width: 240 }} />
+    <div className="main-wrapper" />
+  </div>,
+)
