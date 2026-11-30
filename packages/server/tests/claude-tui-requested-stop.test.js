@@ -59,7 +59,7 @@ describe('claude-tui: a requested Stop is a quiet stopped, not an error (#8558)'
       onWrite(session)
       return true
     }
-    session._term = { write: () => {}, kill: () => {}, pid: 4242 }
+    session._term = { write: () => {}, kill: () => {}, pid: undefined }
     for (const name of TURN_EVENTS) session.on(name, (data) => events.push({ name, data }))
     return session
   }
@@ -228,7 +228,7 @@ describe('claude-tui: a requested Stop is a quiet stopped, not an error (#8558)'
         session._term = {
           write: () => { writes += 1; if (writes === 1) onFirstWrite?.(session) },
           kill: () => {},
-          pid: 4242,
+          pid: undefined,
         }
         return session
       }
@@ -327,7 +327,7 @@ describe('claude-tui: a requested Stop is a quiet stopped, not an error (#8558)'
         if (writes === 1) { session._ptyExited = true; session._ptyExitInfo = { exitCode: 143, signal: 'SIGTERM' } }
       },
       kill: () => {},
-      pid: 4242,
+      pid: undefined,
     }
     const err = await driveWithTurnDriver()
     assert.equal(err?.code, 'TURN_ERROR')
