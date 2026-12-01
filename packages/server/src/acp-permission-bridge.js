@@ -100,8 +100,14 @@ const MAX_REMEMBERED_ARRAY = 64
 const MAX_TITLE_REMEMBERED = 200
 const MAX_TITLE_IN_DESCRIPTION = 80
 const MAX_COMMAND_IN_DESCRIPTION = 160
-// Selector probes (each runs the floor's search check) per call: over this, prompt.
-const MAX_SELECTOR_PROBES = 256
+// Selector probes (each runs the floor's search check, roots x selectors) per call: over this, prompt.
+const MAX_SELECTOR_PROBES = 16
+// Identifiers the agent controls are length-limited before anything is stored or shown.
+const MAX_TOOL_CALL_ID_LENGTH = 256
+const MAX_KIND_LENGTH = 64
+const MAX_SELECTOR_LENGTH = 512
+// The most one remembered id may hold on to in total (paths, selectors, strings, kinds).
+const MAX_ENTRY_BYTES = 65536
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/
 
 function isPlainObject(v) {
@@ -192,7 +198,7 @@ function addPath(facts, value, { blankIsMalformed = false } = {}) {
 }
 
 function addSelector(facts, value) {
-  if (typeof value !== 'string' || value.length > FLOOR_MAX_TARGET_BYTES) { facts.selectorsBad = true; return }
+  if (typeof value !== 'string' || value.length > MAX_SELECTOR_LENGTH) { facts.selectorsBad = true; return }
   if (value.length === 0 || facts.selectors.includes(value)) return
   if (facts.selectors.length >= MAX_SELECTORS) { facts.selectorsBad = true; return }
   facts.selectors.push(value)
@@ -220,17 +226,119 @@ function noteDestructiveChange(facts, change) {
   else if (isPlainObject(kind) && (kind.type === 'delete' || (kind.move_path !== undefined && kind.move_path !== null))) facts.destructive = true
 }
 
+// The shapes this module RECOGNISES one level down. A key outside a list that carries a
+// string or an object (for the change list and its kind objects: any key at all) is
+// UNJUDGEABLE: it may name a file in a spelling this module does not know.
+//
+//  - locations[] item:  path (string), line, _meta
+const LOCATION_ITEM_FIELDS = new Set(['path', 'line', '_meta'])
+//  - content[] item, by `type` (exact, case-sensitive; anything else is malformed):
+//      diff      { type, path, oldText, newText, _meta }   path is a target
+//      terminal  { type, terminalId, _meta }
+//      content   { type, content, _meta }                   content is one block:
+//        text           { type, text, annotations, _meta }
+//        image, audio   { type, data, mimeType, uri, annotations, _meta }   uri (if any) is a target
+//        resource_link  { type, uri, name, title, description, mimeType, size, annotations, _meta }  uri is a target
+//        resource       { type, resource: { uri, text, blob, mimeType, _meta }, annotations, _meta }  resource.uri is a target
+const DIFF_ITEM_FIELDS = new Set(['type', 'path', 'oldText', 'newText', '_meta'])
+const TERMINAL_ITEM_FIELDS = new Set(['type', 'terminalId', '_meta'])
+const CONTENT_ITEM_FIELDS = new Set(['type', 'content', '_meta'])
+const TEXT_BLOCK_FIELDS = new Set(['type', 'text', 'annotations', '_meta'])
+const MEDIA_BLOCK_FIELDS = new Set(['type', 'data', 'mimeType', 'uri', 'annotations', '_meta'])
+const RESOURCE_LINK_FIELDS = new Set(['type', 'uri', 'name', 'title', 'description', 'mimeType', 'size', 'annotations', '_meta'])
+const RESOURCE_BLOCK_FIELDS = new Set(['type', 'resource', 'annotations', '_meta'])
+const RESOURCE_FIELDS = new Set(['uri', 'text', 'blob', 'mimeType', '_meta'])
+//  - rawInput.changes[] entry: path, kind.   A kind object: type, move_path.
+const CHANGE_ENTRY_FIELDS = new Set(['path', 'kind'])
+const CHANGE_KIND_FIELDS = new Set(['type', 'move_path'])
+const MAX_SHAPE_ENTRIES = 32
+
+/**
+ * Does `obj` carry a key outside `allowed`? (Counted with an early stop.) With `anyValue`
+ * every foreign key counts; otherwise only one holding a string or an object.
+ */
+function hasForeignKeys(obj, allowed, anyValue = false) {
+  let n = 0
+  for (const key in obj) {
+    if (++n > MAX_SHAPE_ENTRIES) return true
+    if (allowed.has(key)) continue
+    if (anyValue) return true
+    const value = obj[key]
+    if (typeof value === 'string' || (value !== null && typeof value === 'object')) return true
+  }
+  return false
+}
+
+function collectContentBlock(facts, block) {
+  if (!isPlainObject(block)) { facts.malformed = true; return }
+  switch (block.type) {
+    case 'text':
+      if (hasForeignKeys(block, TEXT_BLOCK_FIELDS)) facts.malformed = true
+      return
+    case 'image':
+    case 'audio':
+      if (block.uri !== undefined && block.uri !== null) addPath(facts, block.uri)
+      if (hasForeignKeys(block, MEDIA_BLOCK_FIELDS)) facts.malformed = true
+      return
+    case 'resource_link':
+      addPath(facts, block.uri, { blankIsMalformed: true })
+      if (hasForeignKeys(block, RESOURCE_LINK_FIELDS)) facts.malformed = true
+      return
+    case 'resource':
+      if (isPlainObject(block.resource)) {
+        addPath(facts, block.resource.uri, { blankIsMalformed: true })
+        if (hasForeignKeys(block.resource, RESOURCE_FIELDS)) facts.malformed = true
+      } else {
+        facts.malformed = true
+      }
+      if (hasForeignKeys(block, RESOURCE_BLOCK_FIELDS)) facts.malformed = true
+      return
+    default:
+      facts.malformed = true
+  }
+}
+
+function collectContentItem(facts, item) {
+  if (!isPlainObject(item)) { facts.malformed = true; return }
+  switch (item.type) {
+    case 'diff':
+      addPath(facts, item.path, { blankIsMalformed: true })
+      if (hasForeignKeys(item, DIFF_ITEM_FIELDS)) facts.malformed = true
+      return
+    case 'terminal':
+      if (hasForeignKeys(item, TERMINAL_ITEM_FIELDS)) facts.malformed = true
+      return
+    case 'content':
+      if (hasForeignKeys(item, CONTENT_ITEM_FIELDS)) facts.malformed = true
+      collectContentBlock(facts, item.content)
+      return
+    default:
+      facts.malformed = true
+  }
+}
+
 /**
  * Collect the target paths named by ONE ACP tool-call-shaped object
- * (`locations`, diff `content`, the recognised `rawInput` path keys, path lists and
+ * (`locations`, `content` items, the recognised `rawInput` path keys, path lists and
  * `changes`, plus every selector) into `facts`. Anything that is not a well-formed
- * path marks the call `malformed`; an unrecognised `rawInput` key marks it
+ * path, or a shape this module does not recognise, marks the call `malformed`; an
+ * unrecognised `rawInput` key (or a `rawInput` that is not an object) marks it
  * `unjudgeable`; the caller then requires a prompt.
  */
 function collectPaths(facts, tc) {
+  const hasRaw = tc.rawInput !== undefined && tc.rawInput !== null
   const raw = isPlainObject(tc.rawInput) ? tc.rawInput : null
+  // A rawInput that is not an object (a string, a list, a number...) cannot be read.
+  if (hasRaw && raw === null) facts.unjudgeable = true
+  if (raw) {
+    // Stop counting at the limit: nothing is copied or listed past it.
+    let entries = 0
+    for (const _key in raw) {
+      if (++entries > MAX_RAW_ENTRIES) { facts.oversize = true; return }
+    }
+  }
   // Declared lengths first: nothing is enumerated or copied once any target-bearing
-  // array (locations, diff content, rawInput.changes, a path list) is over the limit.
+  // array (locations, content, rawInput.changes, a path list) is over the limit.
   const arrays = [tc.locations, tc.content]
   if (raw) arrays.push(raw.changes, ...PATH_ARRAY_FIELDS.map((k) => raw[k]))
   for (const arr of arrays) {
@@ -250,6 +358,7 @@ function collectPaths(facts, tc) {
           for (const element of loc.path) addPath(facts, element)
         } else if (isPlainObject(loc)) {
           addPath(facts, loc.path, { blankIsMalformed: true })
+          if (hasForeignKeys(loc, LOCATION_ITEM_FIELDS)) facts.malformed = true
         } else {
           facts.malformed = true
         }
@@ -261,20 +370,16 @@ function collectPaths(facts, tc) {
     if (!Array.isArray(tc.content)) facts.malformed = true
     else {
       for (const item of tc.content) {
-        if (isPlainObject(item) && item.type === 'diff') addPath(facts, item.path, { blankIsMalformed: true })
+        collectContentItem(facts, item)
         if (facts.oversize) return
       }
     }
   }
   if (!raw) return
-  const keys = Object.keys(raw)
-  if (keys.length > MAX_RAW_ENTRIES) facts.unjudgeable = true
-  else {
-    for (const key of keys) {
-      if (RECOGNISED_RAW_FIELDS.has(key)) continue
-      const value = raw[key]
-      if (typeof value === 'string' || (value !== null && typeof value === 'object')) facts.unjudgeable = true
-    }
+  for (const key of Object.keys(raw)) {
+    if (RECOGNISED_RAW_FIELDS.has(key)) continue
+    const value = raw[key]
+    if (typeof value === 'string' || (value !== null && typeof value === 'object')) facts.unjudgeable = true
   }
   for (const key of PATH_STRING_FIELDS) {
     const value = raw[key]
@@ -295,26 +400,47 @@ function collectPaths(facts, tc) {
     else {
       const { complete, paths } = collectChangeTargets(raw.changes)
       if (!complete) facts.malformed = true
-      for (const change of raw.changes) noteDestructiveChange(facts, change)
+      for (const change of raw.changes) {
+        noteDestructiveChange(facts, change)
+        if (!isPlainObject(change)) continue
+        // A key other than path/kind (or other than type/move_path inside a kind object)
+        // may name a file this extraction does not read.
+        if (hasForeignKeys(change, CHANGE_ENTRY_FIELDS, true)) facts.unjudgeable = true
+        if (isPlainObject(change.kind) && hasForeignKeys(change.kind, CHANGE_KIND_FIELDS, true)) facts.unjudgeable = true
+      }
       for (const changePath of paths) addPath(facts, changePath)
     }
   }
   collectSelectors(facts, raw)
 }
 
-/** A remembered `rawInput` value, bounded; `keep: false` when it cannot be kept (the call then prompts). */
+/**
+ * A remembered `rawInput` value, or `keep: false` when it is over its bound or of a
+ * shape that is not kept (the entry then prompts). An over-long string is REJECTED, never
+ * sliced: a V8 slice keeps its whole parent string alive.
+ */
 function boundedRemembered(value) {
-  if (typeof value === 'number' || typeof value === 'boolean') return { keep: true, value, trimmed: false }
+  if (typeof value === 'number' || typeof value === 'boolean') return { keep: true, value }
   if (typeof value === 'string') {
-    return value.length > MAX_REMEMBERED_STRING
-      ? { keep: true, value: value.slice(0, MAX_REMEMBERED_STRING), trimmed: true }
-      : { keep: true, value, trimmed: false }
+    return value.length > MAX_REMEMBERED_STRING ? { keep: false } : { keep: true, value }
   }
-  if (Array.isArray(value) && value.length <= MAX_REMEMBERED_ARRAY && value.every((v) => typeof v === 'string')) {
-    const trimmed = value.some((v) => v.length > MAX_REMEMBERED_STRING)
-    return { keep: true, value: value.map((v) => v.slice(0, MAX_REMEMBERED_STRING)), trimmed }
+  if (Array.isArray(value) && value.length <= MAX_REMEMBERED_ARRAY && value.every((v) => typeof v === 'string' && v.length <= MAX_REMEMBERED_STRING)) {
+    return { keep: true, value: [...value] }
   }
   return { keep: false }
+}
+
+/** Characters one remembered entry is holding on to (paths, selectors, strings, kinds). */
+function storedSize(entry) {
+  let size = entry.bytes
+  for (const sel of entry.selectors) size += sel.length
+  for (const kind of entry.kinds) size += kind.length
+  if (entry.title) size += entry.title.length
+  for (const value of Object.values(entry.rawInput)) {
+    if (typeof value === 'string') size += value.length
+    else if (Array.isArray(value)) for (const v of value) size += v.length
+  }
+  return size
 }
 
 /**
@@ -325,9 +451,11 @@ function boundedRemembered(value) {
  * (union of paths, selectors and kinds, latest title, remembered rawInput) —
  * otherwise a request naming only an id would be judged on an empty input.
  *
- * Every per-id accumulation is bounded at record time (paths and bytes by the
- * floor's caps, kinds by MAX_KINDS_PER_ID, selectors, strings), updates mutate
- * the entry in place, and an entry that went oversize stops accumulating.
+ * Everything is bounded at record time: the id (MAX_TOOL_CALL_ID_LENGTH) and each kind
+ * (MAX_KIND_LENGTH) are length-limited, strings over their bound are rejected rather
+ * than sliced, kinds per id are capped, and one entry may hold at most MAX_ENTRY_BYTES
+ * in total (past which it goes oversize, is emptied and stops accumulating). Updates
+ * mutate the entry in place.
  */
 export class AcpToolCallMemory {
   constructor(max = MAX_REMEMBERED_TOOL_CALLS) {
@@ -337,7 +465,7 @@ export class AcpToolCallMemory {
 
   /** @param {object} update a `tool_call` / `tool_call_update` session update */
   record(update) {
-    if (!isPlainObject(update) || !nonEmptyString(update.toolCallId)) return
+    if (!isPlainObject(update) || !nonEmptyString(update.toolCallId) || update.toolCallId.length > MAX_TOOL_CALL_ID_LENGTH) return
     const id = update.toolCallId
     let entry = this._calls.get(id)
     if (!entry) {
@@ -350,7 +478,10 @@ export class AcpToolCallMemory {
     if (entry.oversize) return
     entry.budget = MAX_DECLARED_ELEMENTS
     collectPaths(entry, update)
-    if (nonEmptyString(update.kind)) {
+    if (entry.oversize) return
+    if (typeof update.kind === 'string' && update.kind.length > MAX_KIND_LENGTH) {
+      entry.malformed = true // an over-long kind is an unknown kind: not stored
+    } else if (nonEmptyString(update.kind)) {
       entry.kind = update.kind
       // Every kind the call has ever carried, not just the latest: a re-label must not
       // drop the checks the earlier kind required. Past the cap the call is simply
@@ -360,14 +491,24 @@ export class AcpToolCallMemory {
         else entry.kinds.add(update.kind)
       }
     }
-    if (nonEmptyString(update.title)) entry.title = update.title.trim().slice(0, MAX_TITLE_REMEMBERED)
+    if (nonEmptyString(update.title)) {
+      if (update.title.length > MAX_TITLE_REMEMBERED) entry.malformed = true
+      else entry.title = update.title.trim()
+    }
     if (isPlainObject(update.rawInput)) {
       for (const key of REMEMBERED_RAW_FIELDS) {
         if (!Object.hasOwn(update.rawInput, key)) continue
         const kept = boundedRemembered(update.rawInput[key])
-        if (!kept.keep || kept.trimmed) entry.malformed = true
         if (kept.keep) entry.rawInput[key] = kept.value
+        else entry.malformed = true
       }
+    }
+    if (storedSize(entry) > MAX_ENTRY_BYTES) {
+      entry.oversize = true
+      entry.paths.clear()
+      entry.selectors.length = 0
+      entry.rawInput = {}
+      entry.title = null
     }
   }
 
@@ -413,13 +554,20 @@ export class AcpToolCallMemory {
  * @param {{ known?: object, cwd?: string }} [opts]
  * @returns {{ toolName: string, input: object, toolCallId: string|undefined, kind: string|null, requirePrompt: boolean, oversize: boolean }}
  */
-export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd, resolveTarget = resolveTargetComponentwiseSync } = {}) {
+export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd, resolveTarget = resolveTargetComponentwiseSync, floorProbe = isFlooredTarget } = {}) {
   const tc = toolCall && typeof toolCall === 'object' ? toolCall : {}
   const toolCallId = typeof tc.toolCallId === 'string' && tc.toolCallId.length > 0
     ? tc.toolCallId
     : undefined
-  const kind = nonEmptyString(tc.kind) ? tc.kind : (known?.kind ?? null)
-  const title = nonEmptyString(tc.title) ? tc.title : (known?.title ?? null)
+  // An over-long id cannot be remembered or judged: refuse. An over-long kind is an
+  // unknown kind (it prompts) and is never shown; an over-long title is not shown.
+  if (typeof tc.toolCallId === 'string' && tc.toolCallId.length > MAX_TOOL_CALL_ID_LENGTH) {
+    return { toolName: 'acp_tool', input: {}, toolCallId: undefined, kind: null, requirePrompt: true, oversize: true }
+  }
+  const kindTooLong = typeof tc.kind === 'string' && tc.kind.length > MAX_KIND_LENGTH
+  const ownKind = nonEmptyString(tc.kind) && !kindTooLong ? tc.kind : null
+  const kind = ownKind ?? (known?.kind ?? null)
+  const title = (nonEmptyString(tc.title) && tc.title.length <= MAX_TITLE_REMEMBERED) ? tc.title : (known?.title ?? null)
   const ownRaw = isPlainObject(tc.rawInput) ? tc.rawInput : {}
 
   // Request first, hydrated paths after: the order the agent most recently named them.
@@ -449,7 +597,7 @@ export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd, resolveT
   // Every kind this call has carried (latest wins for the tool name; the checks below
   // are the UNION of what each kind requires).
   const kinds = new Set(known?.kinds || [])
-  if (nonEmptyString(tc.kind)) kinds.add(tc.kind)
+  if (ownKind !== null) kinds.add(ownKind)
 
   // Own-property lookup against a null-prototype table prevents prototype keys
   // (e.g. `toString`, `constructor`) from matching, and unknown/omitted kinds
@@ -506,7 +654,7 @@ export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd, resolveT
   if (description) input.description = description
   else delete input.description
 
-  let requirePrompt = ordered.malformed || ordered.selectorsBad || known?.kindsOverflow === true
+  let requirePrompt = ordered.malformed || ordered.selectorsBad || known?.kindsOverflow === true || kindTooLong
   // A call that changed kind between updates is not judged by whichever label came
   // last (a re-label must not shed checks): it always prompts.
   if (kinds.size > 1) requirePrompt = true
@@ -547,13 +695,19 @@ export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd, resolveT
         else {
           outer: for (const root of allPaths) {
             for (const sel of probes) {
-              if (isFlooredTarget('Grep', { path: root, ...(sel !== undefined ? { glob: sel } : {}) }, base)) { requirePrompt = true; break outer }
+              if (floorProbe('Grep', { path: root, ...(sel !== undefined ? { glob: sel } : {}) }, base)) { requirePrompt = true; break outer }
             }
           }
         }
       }
     } else if (!NON_PATH_KINDS.has(k)) {
       requirePrompt = true
+    } else if (!requirePrompt) {
+      // A command, fetch or thought that names a path outside the session cwd is not
+      // something a mode may approve silently either.
+      for (const p of allPaths) {
+        if (outsideCwd(p)) { requirePrompt = true; break }
+      }
     }
   }
 

@@ -383,18 +383,21 @@ export class GeminiSession extends JsonlSubprocessSession {
   }
 
   /**
-   * A turn that was spawned with `--resume=<id>` and exited non-zero may have been
-   * refused for that id (an expired or unknown session). Forget it, so the failure
-   * is one turn's error and every later turn spawns without `--resume` instead of
-   * failing the same way forever. (No automatic retry: the failed turn's error and
-   * fallback result have already been, or are about to be, emitted.) A later `init`
-   * event stores a fresh id.
+   * A turn that was spawned with `--resume=<id>` and exited non-zero WITHOUT the CLI
+   * ever answering with an `init` event never accepted that id (an expired or unknown
+   * session): forget it, so the failure is one turn's error and every later turn spawns
+   * without `--resume` instead of failing the same way forever. A turn whose CLI did send
+   * `init` accepted the id, and a later failure (a rate limit, a crash) says nothing about
+   * it, so the conversation is kept. (No automatic retry: the failed turn's error and
+   * fallback result are emitted once, as for any failed turn.) A later `init` event stores
+   * a fresh id.
+   * @param {number} _code
+   * @param {{ sawInit?: boolean }} [ctx]
    */
-  _onTurnFailed(_code) {
-    if (this._lastTurnResumed) {
-      this._resumeSessionId = null
-      this._lastTurnResumed = false
-    }
+  _onTurnFailed(_code, ctx) {
+    const resumed = this._lastTurnResumed
+    this._lastTurnResumed = false
+    if (resumed && !ctx?.sawInit) this._resumeSessionId = null
   }
 
   _buildChildEnv() {
@@ -428,6 +431,7 @@ export class GeminiSession extends JsonlSubprocessSession {
 
     switch (event.type) {
       case 'init': {
+        ctx.sawInit = true
         if (typeof event.session_id === 'string' && event.session_id.trim().length > 0) {
           this._resumeSessionId = event.session_id.trim()
         }

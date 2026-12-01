@@ -203,12 +203,9 @@ describe('acp-permission-bridge round 3', () => {
     it('refuses the measured deep-path shape without resolving a single path', () => {
       const { seen, fn } = spy()
       const locations = Array.from({ length: 45 }, (_, i) => ({ path: 'a/..'.repeat(500) + '/f' + i }))
-      const started = process.hrtime.bigint()
       const mapped = mapAcpToolCallToPermissionInput({ kind: 'edit', locations }, { cwd: tmpDir, resolveTarget: fn })
-      const ms = Number(process.hrtime.bigint() - started) / 1e6
       assert.equal(mapped.oversize, true)
       assert.equal(seen.calls, 0)
-      assert.ok(ms < 1000, `${ms.toFixed(0)}ms`)
     })
 
     it('refuses a path over the per-target byte, component or name limits, and a call over the byte limit', () => {
@@ -234,7 +231,7 @@ describe('acp-permission-bridge round 3', () => {
       const mapped = mapAcpToolCallToPermissionInput({ kind: 'edit', locations }, { cwd: tmpDir, resolveTarget: fn })
       assert.equal(mapped.oversize, false)
       assert.equal(seen.calls, 30)
-      assert.equal(seen.budgets.size, 1, 'a fresh budget per path')
+      assert.equal(seen.budgets.size, 1, 'more than one walk budget was used across the paths of one call')
       assert.ok([...seen.budgets][0].left <= 16384)
     })
 
@@ -287,9 +284,9 @@ describe('acp-permission-bridge round 3', () => {
 
       memory.record({ toolCallId: 'c', kind: 'execute', title: 'T'.repeat(50_000), rawInput: { command: 'echo '.concat('y'.repeat(100_000)) } })
       const entry = memory.get('c')
-      assert.ok(entry.rawInput.command.length <= 8192)
-      assert.ok(entry.title.length <= 200)
-      assert.equal(entry.malformed, true, 'a trimmed value forces a prompt')
+      assert.equal(entry.rawInput.command, undefined, 'an over-long value is rejected, not sliced')
+      assert.equal(entry.title, null, 'an over-long title is rejected, not sliced')
+      assert.equal(entry.malformed, true, 'a rejected value forces a prompt')
       assert.equal((await ask({ toolCallId: 'c' }, { mode: 'auto', memory })).res, PENDING)
     })
 

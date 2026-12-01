@@ -606,7 +606,7 @@ describe('acp-permission-bridge hardening (#7320 review)', () => {
     it('reuses permission-floor.js for the per-root search check instead of re-deriving it', async () => {
       const { readFileSync } = await import('node:fs')
       const src = readFileSync(new URL('../src/acp-permission-bridge.js', import.meta.url), 'utf8')
-      assert.ok(src.includes("from './permission-floor.js'") && src.includes("isFlooredTarget('Grep'"), 'the bridge must ask the floor itself')
+      assert.ok(src.includes("from './permission-floor.js'") && src.includes('floorProbe = isFlooredTarget') && src.includes("floorProbe('Grep'"), 'the bridge must ask the floor itself')
       assert.equal(/PROTECTED_DIR_SEGMENTS|SECRET_FILE_EXACT|id_rsa|\.credentials\.json/.test(src), false)
     })
   })
