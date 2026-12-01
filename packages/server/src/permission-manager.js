@@ -374,6 +374,14 @@ function collectTargetPaths(toolName, input) {
   return targets.some(_startsWithHomeMarker) ? null : targets
 }
 
+// #7320 — BEHAVIOUR PINNED BY tests/permission-manager-scoped-changes.test.js: an
+// `input.changes` list is unioned into the scoped-rule targets of EVERY provider,
+// not only ACP (whose bridge puts every location there). For a non-ACP Edit that
+// merely carries a stray `changes` field this is the safe direction: a path-scoped
+// ALLOW rule must cover every path the call names, so an extra target outside the
+// scope stops the rule matching (the call prompts), and an incomplete `changes`
+// list means no target set at all (no allow rule matches). A path-scoped DENY rule
+// matching any of the paths still denies. It can only remove an auto-allow, never add one.
 function _collectTargets(toolName, input) {
   if (!input || typeof input !== 'object') return null
   if (toolName === 'apply_patch') {

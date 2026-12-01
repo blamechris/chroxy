@@ -206,6 +206,12 @@ export class JsonlSubprocessSession extends BaseSession {
   // ------------------------------------------------------------------
 
   /** @returns {string[]} argv passed to spawn() */
+  /**
+   * Called once when a turn's child exits non-zero (not on a user Stop). Default no-op.
+   * @param {number} _code
+   */
+  _onTurnFailed(_code) {}
+
   _buildArgs(_text) {
     throw new Error(`${this.constructor.name}._buildArgs must be overridden`)
   }
@@ -501,6 +507,8 @@ export class JsonlSubprocessSession extends BaseSession {
         // this turn's one terminal result; the fallback below would be a second.
         if (this._stopMarkerEmitted) ctx.didEmitResult = true
       } else if (code !== 0 && code !== null) {
+        // Hook for a provider that must forget per-turn state a failed turn proves bad.
+        this._onTurnFailed(code)
         // Prefer high-signal stderr; fall back to raw so the user always
         // sees *some* explanation when the child died.
         const sourceBuf = stderrBuf || rawStderrBuf

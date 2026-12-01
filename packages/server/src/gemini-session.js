@@ -374,10 +374,27 @@ export class GeminiSession extends JsonlSubprocessSession {
     }
     // The id is the AGENT's (the `init` event's `session_id`) and becomes an
     // argv value on the next spawn: only a plain token is ever passed back.
+    this._lastTurnResumed = false
     if (typeof this._resumeSessionId === 'string' && RESUME_SESSION_ID_RE.test(this._resumeSessionId.trim())) {
       args.push(`--resume=${this._resumeSessionId.trim()}`)
+      this._lastTurnResumed = true
     }
     return args
+  }
+
+  /**
+   * A turn that was spawned with `--resume=<id>` and exited non-zero may have been
+   * refused for that id (an expired or unknown session). Forget it, so the failure
+   * is one turn's error and every later turn spawns without `--resume` instead of
+   * failing the same way forever. (No automatic retry: the failed turn's error and
+   * fallback result have already been, or are about to be, emitted.) A later `init`
+   * event stores a fresh id.
+   */
+  _onTurnFailed(_code) {
+    if (this._lastTurnResumed) {
+      this._resumeSessionId = null
+      this._lastTurnResumed = false
+    }
   }
 
   _buildChildEnv() {
