@@ -49,8 +49,15 @@ import {
 import { FORWARDED_CLI_EVENTS } from '../src/ws-forwarding.js'
 import { getFolderTrustState } from '../src/folder-trust.js'
 
-// `ready` answers the folder trust state only from a fresh cached scan.
-getFolderTrustState('/tmp/test', { cached: true })
+// `ready` answers the folder trust state only from a fresh cached scan, and that
+// cache expires after a 2 s TTL. Warming it once at module load therefore races
+// the host: under load the fixture can run after expiry (#9435). Warm it
+// immediately before every normalize call instead, so no wall-clock time can
+// pass between the scan and the read.
+function normalizeFresh(normalizer, event, data, ctx) {
+  if (event === 'ready') getFolderTrustState('/tmp/test', { cached: true })
+  return normalizer.normalize(event, data, ctx)
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // #6841 — event-normalizer serialization-boundary drift guard.
@@ -337,7 +344,7 @@ describe('EventNormalizer output → Server*Schema round-trip (#6841)', () => {
     it(`${label || event}: every emitted wire message validates against its Server*Schema`, () => {
       const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
       try {
-        const result = normalizer.normalize(event, data, ctx)
+        const result = normalizeFresh(normalizer, event, data, ctx)
         assert.ok(result, `normalize('${event}') returned null for a known event`)
         const messages = Array.isArray(result.messages) ? result.messages : []
         for (const entry of messages) {
@@ -356,7 +363,7 @@ describe('EventNormalizer output → Server*Schema round-trip (#6841)', () => {
     const hit = new Set()
     try {
       for (const [event, data, ctx] of FIXTURES) {
-        const result = normalizer.normalize(event, data, ctx)
+        const result = normalizeFresh(normalizer, event, data, ctx)
         for (const entry of (result?.messages ?? [])) {
           if (SCHEMA_BY_TYPE[entry.msg.type]) hit.add(entry.msg.type)
         }
@@ -377,7 +384,7 @@ describe('EventNormalizer output → Server*Schema round-trip (#6841)', () => {
     const schemaless = new Set()
     try {
       for (const [event, data, ctx] of FIXTURES) {
-        const result = normalizer.normalize(event, data, ctx)
+        const result = normalizeFresh(normalizer, event, data, ctx)
         for (const entry of (result?.messages ?? [])) {
           if (!SCHEMA_BY_TYPE[entry.msg.type]) schemaless.add(entry.msg.type)
         }
@@ -438,7 +445,7 @@ describe('negative meta-test: the round-trip harness catches real drift (#6892)'
     const [, data, ctx] = fixture
     const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
     try {
-      const result = normalizer.normalize(event, data, ctx)
+      const result = normalizeFresh(normalizer, event, data, ctx)
       const entry = (result?.messages ?? []).find((m) => m.msg?.type === wireType)
       assert.ok(entry, `expected '${event}' to emit a '${wireType}' message`)
       return entry.msg
@@ -534,7 +541,7 @@ describe('#7096 forwarded emitters under the legacy-cli context', () => {
     it(`${label || event}: emits wire-legal messages when sessionId is null`, () => {
       const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
       try {
-        const result = normalizer.normalize(event, data, legacyCtx(ctx))
+        const result = normalizeFresh(normalizer, event, data, legacyCtx(ctx))
         for (const entry of (result?.messages ?? [])) {
           validateMessage(event, entry.msg)
         }
