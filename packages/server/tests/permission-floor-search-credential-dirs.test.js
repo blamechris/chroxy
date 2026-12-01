@@ -142,6 +142,23 @@ describe('root names in other spellings', () => {
   })
 })
 
+describe('a search from a cwd whose own name is an 8.3 short name', () => {
+  it('prompts for a pathless Grep and for path . from such a cwd', () => {
+    for (const dir of ['GIT~1', 'CLAUDE~1', 'CONFIG~1/git']) {
+      const cwd = join(project, dir)
+      assert.equal(isFlooredTarget('Grep', { pattern: 'x' }, cwd), true, `pathless in ${dir}`)
+      assert.equal(isFlooredTarget('Grep', { pattern: 'x', path: '.' }, cwd), true, `path . in ${dir}`)
+    }
+  })
+
+  it('prompts when the cwd is a link resolving to such a directory', { skip: SYMLINK_SUPPORTED ? false : SKIP_NO_SYMLINK }, () => {
+    mkdirSync(join(sandbox, 'GIT~2'), { recursive: true })
+    symlinkSync(join(sandbox, 'GIT~2'), join(project, 'short-link'))
+    assert.equal(isFlooredTarget('Grep', { pattern: 'x' }, join(project, 'short-link')), true, 'pathless via link')
+    assert.equal(isFlooredTarget('Grep', { pattern: 'x', path: '.' }, join(project, 'short-link')), true, 'path . via link')
+  })
+})
+
 describe('an allow rule does not stand in for the prompt', () => {
   function pmWith(cwd, setup) {
     const pm = new PermissionManager({ log: silentLog, cwd })

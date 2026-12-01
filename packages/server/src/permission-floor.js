@@ -1665,8 +1665,9 @@ export const CREDENTIAL_CONFIG_DIRS = Object.freeze([
 /**
  * Is the absolute `resolved` itself one of the {@link CREDENTIAL_CONFIG_DIRS}
  * (its last path names, in the lowercased or canonical spelling)? A name that
- * cannot be canonicalised floors. An 8.3 short name never reaches this check:
- * the read floor's own target scan floors it first.
+ * cannot be canonicalised floors, and so does an 8.3 short name in the last
+ * positions (a root that is the cwd itself has no relative segments for the
+ * read floor's target scan to see).
  * @param {string} resolved
  * @param {object} call
  * @returns {boolean}
@@ -1675,6 +1676,7 @@ function _isCredentialConfigDir(resolved, call) {
   const pieces = resolved.split(/[/\\]+/).filter((s) => s.length > 0 && s !== '..').map(segmentName)
   const longest = Math.max(...CREDENTIAL_CONFIG_DIRS.map((d) => d.length))
   const tail = pieces.slice(-longest)
+  if (tail.some((name) => SHORT_NAME_SEGMENT.test(name))) return true
   const canonical = []
   for (const name of tail) {
     const form = _canonicalNameIn(name, call)
