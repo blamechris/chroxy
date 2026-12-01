@@ -123,7 +123,7 @@ import { glob as fsGlob } from 'node:fs/promises'
 import { mkdtempSync, symlinkSync, rmSync, writeFileSync, globSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
-import { executeBuiltinTool } from '../src/byok-tool-executor.js'
+import { executeBuiltinTool, __setGlobWalkStartHookForTest } from '../src/byok-tool-executor.js'
 import { validateRawPathWithinCwd } from '../src/ws-file-ops/common.js'
 
 // This fixture leans heavily on symlinks (in-workspace, self-referential,
@@ -312,8 +312,32 @@ async function buildFixture() {
   }
 }
 
+// #9343 — what this file measures is MATCH PARITY, not speed. The tool's own
+// 30 s Glob deadline is a timer: when the whole process is frozen for longer
+// than that (a host at load 14-27 running ~600 test files at once), the timer
+// is already expired when the loop resumes, and the timers phase runs before
+// the walk's pending I/O completes. Whichever case happened to be running then
+// reports "Glob timed out after 30000ms" although its walk would have finished
+// in milliseconds (reproduced by blocking the loop inside the walk for longer
+// than the deadline; `empty-dir/*` was only the case running when the host
+// stalled, it takes no different path from its neighbours). So the parity
+// cases run with a deadline wider than any plausible host stall, and a
+// per-case test timeout just past it: a walk that really hangs still fails
+// legibly, it just no longer fails because the machine was busy.
+const GLOB_PARITY_DEADLINE_MS = 120_000
+const GLOB_PARITY_CASE_TIMEOUT_MS = GLOB_PARITY_DEADLINE_MS + 30_000
+let savedGlobTimeout
+let hadGlobTimeout = false
+
 before(buildFixture, { timeout: 30_000 })
+before(() => {
+  hadGlobTimeout = Object.prototype.hasOwnProperty.call(process.env, 'CHROXY_GLOB_TIMEOUT_MS')
+  savedGlobTimeout = process.env.CHROXY_GLOB_TIMEOUT_MS
+  process.env.CHROXY_GLOB_TIMEOUT_MS = String(GLOB_PARITY_DEADLINE_MS)
+})
 after(async () => {
+  if (hadGlobTimeout) process.env.CHROXY_GLOB_TIMEOUT_MS = savedGlobTimeout
+  else delete process.env.CHROXY_GLOB_TIMEOUT_MS
   await rm(ROOT, { recursive: true, force: true })
   await rm(OUTSIDE, { recursive: true, force: true })
 })
@@ -636,8 +660,33 @@ const KNOWN_DIFFERENCE_BUCKETS = [
 if (!FS_GLOB_NOCASE) PATTERNS.push(...KNOWN_DIFFERENCE_7899.patterns)
 
 describe('walkGlob/runGlob vs raw fs.glob — permanent differential parity (#7910 review round 3)', { skip: SYMLINK_SKIP_REASON || false }, () => {
+  it('runs parity cases with a Glob deadline wider than a host stall (#9343)', () => {
+    // The product default is 30 s; a parity case must not inherit it.
+    const deadline = Number(process.env.CHROXY_GLOB_TIMEOUT_MS)
+    assert.ok(deadline >= 60_000, `parity cases need a Glob deadline wider than a host stall, got ${process.env.CHROXY_GLOB_TIMEOUT_MS}`)
+    assert.ok(GLOB_PARITY_CASE_TIMEOUT_MS > deadline, 'the per-case timeout must sit past the Glob deadline')
+  })
+
+  it('a loop stall longer than the deadline is what produces the timeout, and a wide deadline absorbs it (#9343)', async () => {
+    const saved = process.env.CHROXY_GLOB_TIMEOUT_MS
+    const stallMs = 400
+    try {
+      __setGlobWalkStartHookForTest(async () => { const t0 = Date.now(); while (Date.now() - t0 < stallMs); })
+      process.env.CHROXY_GLOB_TIMEOUT_MS = String(stallMs / 2)
+      const narrow = await toolGlobList('empty-dir/*')
+      assert.ok(/^Glob timed out after \d+ms$/.test(String(narrow.error)), `a stall past the deadline must surface as a timeout, got ${narrow.error}`)
+      process.env.CHROXY_GLOB_TIMEOUT_MS = String(stallMs * 20)
+      const wide = await toolGlobList('empty-dir/*')
+      assert.equal(wide.error, undefined, `the same stall under a wide deadline must not fail: ${wide.error}`)
+      assert.deepEqual(wide.list, [])
+    } finally {
+      __setGlobWalkStartHookForTest(null)
+      process.env.CHROXY_GLOB_TIMEOUT_MS = saved
+    }
+  })
+
   for (const pattern of PATTERNS) {
-    it(`agrees with confinement-filtered fs.glob for ${JSON.stringify(pattern)}`, async () => {
+    it(`agrees with confinement-filtered fs.glob for ${JSON.stringify(pattern)}`, { timeout: GLOB_PARITY_CASE_TIMEOUT_MS }, async () => {
       const actual = await toolGlobList(pattern)
       const expected = await confinedRawGlobList(pattern)
       assert.equal(actual.error, undefined, `tool errored for ${JSON.stringify(pattern)}: ${actual.error}`)
@@ -651,7 +700,7 @@ describe('walkGlob/runGlob vs raw fs.glob — permanent differential parity (#79
 
   for (const { issue, patterns, missingShape, missingShapeDesc, allowExtra, exact } of KNOWN_DIFFERENCE_BUCKETS) {
     for (const pattern of patterns) {
-      it(`diverges from fs.glob EXACTLY per the filed ${issue} gap for ${JSON.stringify(pattern)}`, async () => {
+      it(`diverges from fs.glob EXACTLY per the filed ${issue} gap for ${JSON.stringify(pattern)}`, { timeout: GLOB_PARITY_CASE_TIMEOUT_MS }, async () => {
         const actual = await toolGlobList(pattern)
         const expected = await confinedRawGlobList(pattern)
         assert.equal(actual.error, undefined, `tool errored for ${JSON.stringify(pattern)}: ${actual.error}`)
