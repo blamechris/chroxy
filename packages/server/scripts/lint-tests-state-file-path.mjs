@@ -69,6 +69,16 @@
  * `stateFilePath` property is considered (a `/tmp/...` that is merely a `cwd`
  * argument is fine), and a string inside a comment is never matched.
  *
+ * LIMITS of this check (it is a net for the common shapes, not a proof):
+ *   - it sees only a literal `/tmp/` string, a template literal whose head
+ *     starts `/tmp/`, or an identifier bound to one by a same-file const/let;
+ *   - it does NOT catch `join('/tmp', ...)`, string concatenation, `/var/tmp`,
+ *     `/private/tmp`, or `tmpdir()` joined with a fixed (non-unique) name;
+ *   - the const map is file-global, not lexically scoped: two same-named
+ *     variables in different functions share one entry (both sites are
+ *     reported, using the last literal seen);
+ *   - a file with a syntax error cannot be checked and exits 2 (see below).
+ *
  * Exit codes:
  *   0 — every `new SessionManager(...)` in tests passes `stateFilePath`, and
  *       no `stateFilePath` is a literal `/tmp/...` path
@@ -268,6 +278,14 @@ function propName(nameNode) {
 // `stateFilePath` key counts.
 function findTmpLiteralStatePaths(raw, fileName) {
   const sf = ts.createSourceFile(fileName, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+  // createSourceFile never throws: it recovers from a syntax error and returns a
+  // partial tree, which could silently hide a stateFilePath. "Cannot parse" must
+  // not read as "nothing found" (docs/false-safety-guards.md), so fail closed.
+  if (sf.parseDiagnostics?.length > 0) {
+    const d = sf.parseDiagnostics[0]
+    const line = sf.getLineAndCharacterOfPosition(d.start ?? 0).line + 1
+    throw new Error(`syntax error at line ${line}: ${ts.flattenDiagnosticMessageText(d.messageText, ' ')} (a file that cannot be parsed cannot be verified)`)
+  }
   const tmpVars = new Map() // identifier name -> literal text
   const collect = (node) => {
     if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && isTmpLiteral(node.initializer)) {
@@ -303,6 +321,7 @@ if (!statSync(TESTS_DIR).isDirectory()) usageError(`--tests-dir is not a directo
 const offenders = []
 const unparseable = []
 const tmpLiterals = []
+const unchecked = []
 let scanned = 0
 for (const file of walk(TESTS_DIR)) {
   scanned++
@@ -318,8 +337,10 @@ for (const file of walk(TESTS_DIR)) {
   } catch (err) {
     usageError(`cannot pre-process ${file}: ${err.message}`)
   }
-  for (const hit of findTmpLiteralStatePaths(raw, file)) {
-    tmpLiterals.push({ file, ...hit })
+  try {
+    for (const hit of findTmpLiteralStatePaths(raw, file)) tmpLiterals.push({ file, ...hit })
+  } catch (err) {
+    unchecked.push({ file, message: err.message })
   }
   for (const { ctor, requiredOpt } of RULES) {
     // A plain `indexOf('new ${ctor}(')` demanded the `(` IMMEDIATELY after the
@@ -388,6 +409,14 @@ if (tmpLiterals.length) {
   console.error('and rmSync(dir, { recursive: true, force: true }) it in teardown so the `.bak` goes too. A fixed /tmp name is')
   console.error('shared by concurrent suites; a unique one still leaks (#9443).')
   if (exitCode === 0) exitCode = process.env.DRY_RUN === '1' ? 0 : 1
+}
+
+if (unchecked.length) {
+  console.error('')
+  console.error('ERROR: cannot check these files for a literal /tmp/ stateFilePath:')
+  for (const u of unchecked) console.error(`  cannot check ${u.file}: ${u.message}`)
+  console.error('A file the lint cannot parse must NOT be treated as clean (docs/false-safety-guards.md). Fix the syntax error.')
+  exitCode = 2
 }
 
 if (unparseable.length) {

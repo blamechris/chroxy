@@ -413,6 +413,14 @@ const m = new SessionManager({ cwd: '/tmp' })
       assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`)
     })
 
+    test('FAILS CLOSED (exit 2) on a file with a syntax error, naming it', () => {
+      // createSourceFile never throws; without the parseDiagnostics check this
+      // exits 0 over a half-parsed tree that may hide a literal /tmp path.
+      const r = runLint({ 'broken.test.js': "const x = { stateFilePath: '/tmp/a.json'\nconst y = ]\n" })
+      assert.equal(r.status, 2, `${r.stdout}\n${r.stderr}`)
+      assert.ok(/cannot check .*broken\.test\.js: syntax error/.test(r.stderr), r.stderr.slice(0, 500))
+    })
+
     test('POSITIVE CONTROLS: a temp-dir path, a /tmp cwd, and a comment all pass', () => {
       const r = runLint({
         'ok.test.js': SM + "// stateFilePath: '/tmp/in-a-comment.json'\nconst m = new SessionManager({ stateFilePath: join(dir, 'state.json'), cwd: '/tmp/project' })\n",
