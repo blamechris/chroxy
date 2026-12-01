@@ -347,6 +347,29 @@ describe('ContinuationOpportunities', () => {
       focusAndClick(within(cardEl('live-0')).getByRole('button', { name: 'Dismiss' }))
       expect(document.activeElement).toBe(within(cardEl('old-0')).getByRole('button', { name: 'Dismiss' }))
     })
+    it('a later background refresh does not pull focus back from an input the user moved to (#9415)', async () => {
+      let refreshed = false
+      const fetchMock = vi.fn().mockImplementation(async () => response(many(3, refreshed ? { cwd: '/projects/refreshed' } : {})))
+      vi.stubGlobal('fetch', fetchMock)
+      render(<ContinuationOpportunities connected onContinue={vi.fn()} />)
+      await screen.findAllByTestId('continuation-card')
+      focusAndClick(within(cardEl('n-0')).getByRole('button', { name: 'Dismiss' }))
+      // The dismiss resolved its pending target onto the next card; the user then types elsewhere.
+      expect(document.activeElement).toBe(within(cardEl('n-1')).getByRole('button', { name: 'Dismiss' }))
+      const elsewhere = document.createElement('input')
+      document.body.appendChild(elsewhere)
+      try {
+        elsewhere.focus()
+        refreshed = true
+        fireEvent.focus(window)
+        // Only a committed refresh can show the new cwd on the two remaining cards, so the
+        // layout effect has demonstrably re-run by the time focus is checked.
+        await waitFor(() => expect(screen.getAllByText('/projects/refreshed')).toHaveLength(2))
+        expect(document.activeElement).toBe(elsewhere)
+      } finally {
+        elsewhere.remove()
+      }
+    })
     it('a background refresh that empties the section neither calls onEmptied nor moves focus', async () => {
       let current = many(2)
       vi.stubGlobal('fetch', vi.fn().mockImplementation(async () => response(current)))
