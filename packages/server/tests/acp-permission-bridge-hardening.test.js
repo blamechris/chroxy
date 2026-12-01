@@ -55,7 +55,7 @@ describe('acp-permission-bridge hardening (#7320 review)', () => {
   }
 
   beforeEach(() => {
-    tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-acp-harden-')))
+    tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-acp-harden-')))
     ruleStore = new PermissionRuleStore({ filePath: join(tmpDir, 'permission-rules.json') })
     requests = []
     pm = makePm()
@@ -220,20 +220,25 @@ describe('acp-permission-bridge hardening (#7320 review)', () => {
 
   describe('extra search roots reach the search-specific floor checks', () => {
     let home
+    let savedEnv
+    const ENV_KEYS = ['HOME', 'USERPROFILE', 'CLAUDE_CONFIG_DIR']
 
     beforeEach(() => {
       home = join(tmpDir, 'home')
       mkdirSync(join(home, '.claude', 'sessions'), { recursive: true })
       mkdirSync(join(home, 'src'), { recursive: true })
-      process.env.__ACP_TEST_SAVED_HOME = process.env.HOME ?? ''
+      // An UNSET variable must be unset again afterwards: restoring it as '' (HOME is unset on a
+      // Windows runner) leaves every later test in this file with an empty home directory.
+      savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]))
       process.env.HOME = home
       process.env.USERPROFILE = home
       delete process.env.CLAUDE_CONFIG_DIR
     })
     afterEach(() => {
-      process.env.HOME = process.env.__ACP_TEST_SAVED_HOME
-      process.env.USERPROFILE = process.env.__ACP_TEST_SAVED_HOME
-      delete process.env.__ACP_TEST_SAVED_HOME
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k]
+        else process.env[k] = v
+      }
     })
 
     // `.` is above the sessions directory: a recursive search from it reaches the sessions

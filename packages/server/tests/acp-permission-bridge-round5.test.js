@@ -44,7 +44,7 @@ describe('acp-permission-bridge round 5', () => {
   ]
 
   beforeEach(() => {
-    tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-acp-r5-')))
+    tmpDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-acp-r5-')))
     pm = new PermissionManager({ cwd: tmpDir, timeoutMs: 5000 })
   })
   afterEach(() => {

@@ -206,7 +206,8 @@ describe('GeminiSession --resume id validation', () => {
       }
       assert.deepEqual(resumeArgs('abc-123_x.y:z'), ['--resume=abc-123_x.y:z'])
       for (const bad of ['a b', 'a\nb', 'x;rm', '$(id)', 'a/b', 'é', 'a'.repeat(257)]) {
-        assert.deepEqual(resumeArgs(bad), [], `${JSON.stringify(bad.slice(0, 20))} must be skipped`)
+        // An invalid id is never stored, so the last valid one is what a later turn resumes.
+        assert.deepEqual(resumeArgs(bad), ['--resume=abc-123_x.y:z'], `${JSON.stringify(bad.slice(0, 20))} must be ignored`)
       }
     } finally {
       session.destroy()

@@ -125,3 +125,52 @@ describe('GeminiSession --resume after a failed resumed turn', () => {
     assert.equal(session._resumeSessionId, 'later')
   })
 })
+
+describe('GeminiSession stores and surfaces only plain-token session ids', () => {
+  const INVALID = ['a b', 'x;rm -rf', '$(id)', 'a/b', 'é', 'a'.repeat(257), 'a\nb', '']
+  const feed = (session, event) => {
+    const results = []
+    session.on('result', (r) => results.push(r))
+    const ctx = { messageId: 'm', didStreamStart: false, didEmitResult: false }
+    session._processJsonlLine(event, ctx)
+    return results
+  }
+  const makeBare = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-gemini-id-'))
+    const session = new GeminiSession({ cwd: dir, skillsDir: dir, repoSkillsDir: null })
+    return { session, cleanup: () => { session.destroy(); rmSync(dir, { recursive: true, force: true }) } }
+  }
+
+  it('an init event with an invalid id is not stored; a valid one is', () => {
+    const { session, cleanup } = makeBare()
+    try {
+      for (const id of INVALID) {
+        feed(session, { type: 'init', session_id: id })
+        assert.equal(session._resumeSessionId ?? null, null, JSON.stringify(id.slice(0, 20)))
+      }
+      feed(session, { type: 'init', session_id: ' ok-id_1.2:3 ' })
+      assert.equal(session._resumeSessionId, 'ok-id_1.2:3')
+      feed(session, { type: 'init', session_id: 'bad id' })
+      assert.equal(session._resumeSessionId, 'ok-id_1.2:3', 'an invalid id never replaces a stored one')
+    } finally { cleanup() }
+  })
+
+  it('a result event with an invalid id neither stores it nor surfaces it as result.sessionId', () => {
+    const { session, cleanup } = makeBare()
+    try {
+      for (const id of INVALID) {
+        const results = feed(session, { type: 'result', status: 'success', session_id: id, stats: { input_tokens: 1, output_tokens: 1 } })
+        assert.equal(results.at(-1).sessionId, null, JSON.stringify(id.slice(0, 20)))
+        assert.equal(session._resumeSessionId ?? null, null)
+      }
+      session._resumeSessionId = 'kept-id'
+      const kept = feed(session, { type: 'result', status: 'success', session_id: 'x y', stats: {} })
+      assert.equal(kept.at(-1).sessionId, 'kept-id')
+      assert.equal(session._resumeSessionId, 'kept-id')
+      const valid = feed(session, { type: 'result', status: 'success', session_id: 'new-id', stats: {} })
+      assert.equal(valid.at(-1).sessionId, 'new-id')
+      assert.equal(session._resumeSessionId, 'new-id')
+    } finally { cleanup() }
+  })
+})
+

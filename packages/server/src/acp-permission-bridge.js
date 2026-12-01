@@ -584,10 +584,13 @@ export class AcpToolCallMemory {
  * `oversize` means more targets than the floor's per-call limit: refuse.
  *
  * @param {object|null|undefined} toolCall
- * @param {{ known?: object, cwd?: string }} [opts]
+ * @param {{ known?: object, cwd?: string, resolveTarget?: Function, floorProbe?: Function, realpathFns?: Function[] }} [opts]
+ *   the last three are test seams (the component walk, the floor's search check, and the
+ *   canonicalisers tried on the cwd: `realpathSync`, which keeps a Windows 8.3 short name, and
+ *   `realpathSync.native`, which expands it)
  * @returns {{ toolName: string, input: object, toolCallId: string|undefined, kind: string|null, requirePrompt: boolean, oversize: boolean }}
  */
-export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd, resolveTarget = resolveTargetComponentwiseSync, floorProbe = isFlooredTarget } = {}) {
+export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd, resolveTarget = resolveTargetComponentwiseSync, floorProbe = isFlooredTarget, realpathFns = [realpathSync, realpathSync.native] } = {}) {
   const tc = toolCall && typeof toolCall === 'object' ? toolCall : {}
   const toolCallId = typeof tc.toolCallId === 'string' && tc.toolCallId.length > 0
     ? tc.toolCallId
@@ -695,14 +698,26 @@ export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd, resolveT
   const base = (typeof cwd === 'string' && cwd.length > 0) ? cwd : process.cwd()
   // ONE walk budget for the whole call, and the cwd is resolved once.
   const walk = { left: FLOOR_MAX_CALL_WALK }
-  let realBase
-  try { realBase = realpathSync(resolve(base)) } catch { realBase = null }
+  // The cwd in EVERY canonical spelling the filesystem has for it: `realpathSync` keeps a
+  // Windows 8.3 short name (`C:\WINDOWS\SERVIC~1\...`) and `realpathSync.native` expands it,
+  // and a target (an absolute path, a resource uri) may be written in either. A target is inside
+  // when it is under ANY of them; `isPathWithin` compares case-insensitively on win32. Only a
+  // target under none of them is outside, so a benign in-cwd target never prompts for a spelling.
   const resolvedBase = resolve(base)
-  const outsideCwd = (target) => {
-    if (realBase === null) return true
+  const realBases = []
+  for (const canonicalize of realpathFns) {
     try {
-      if (!isPathWithin(resolve(resolvedBase, target), resolvedBase)) return true
-      return !isPathWithin(resolveTarget(realBase, target, walk), realBase)
+      const real = canonicalize(resolvedBase)
+      if (!realBases.includes(real)) realBases.push(real)
+    } catch { /* that spelling is unavailable */ }
+  }
+  const spellings = [resolvedBase, ...realBases]
+  const underAnySpelling = (p) => spellings.some((b) => isPathWithin(p, b))
+  const outsideCwd = (target) => {
+    if (realBases.length === 0) return true
+    try {
+      if (!underAnySpelling(resolve(resolvedBase, target))) return true
+      return !underAnySpelling(resolveTarget(realBases[0], target, walk))
     } catch {
       return true
     }

@@ -122,6 +122,18 @@ export function _maybeRatchetContextWindow(session, modelId, inputTokens) {
 
 const RESUME_SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/
 
+/**
+ * The trimmed id when it is a plain token the CLI could be given back, else null. The id is
+ * the AGENT's, so nothing is stored or surfaced (`result.sessionId`) before it passes this.
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+function validResumeSessionId(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return RESUME_SESSION_ID_RE.test(trimmed) ? trimmed : null
+}
+
 export class GeminiSession extends JsonlSubprocessSession {
   static canonicalAssistantResponses = true
 
@@ -375,7 +387,7 @@ export class GeminiSession extends JsonlSubprocessSession {
     // The id is the AGENT's (the `init` event's `session_id`) and becomes an
     // argv value on the next spawn: only a plain token is ever passed back.
     this._lastTurnResumed = false
-    if (typeof this._resumeSessionId === 'string' && RESUME_SESSION_ID_RE.test(this._resumeSessionId.trim())) {
+    if (typeof this._resumeSessionId === 'string' && validResumeSessionId(this._resumeSessionId) !== null) {
       args.push(`--resume=${this._resumeSessionId.trim()}`)
       this._lastTurnResumed = true
     }
@@ -432,9 +444,8 @@ export class GeminiSession extends JsonlSubprocessSession {
     switch (event.type) {
       case 'init': {
         ctx.sawInit = true
-        if (typeof event.session_id === 'string' && event.session_id.trim().length > 0) {
-          this._resumeSessionId = event.session_id.trim()
-        }
+        const initId = validResumeSessionId(event.session_id)
+        if (initId) this._resumeSessionId = initId
         break
       }
 
@@ -545,9 +556,7 @@ export class GeminiSession extends JsonlSubprocessSession {
         if (this.model && inputTokens > 0) {
           _maybeRatchetContextWindow(this, this.model, inputTokens)
         }
-        const sessionId = typeof event.session_id === 'string' && event.session_id.trim().length > 0
-          ? event.session_id.trim()
-          : (this._resumeSessionId || null)
+        const sessionId = validResumeSessionId(event.session_id) ?? (this._resumeSessionId || null)
         if (sessionId) this._resumeSessionId = sessionId
         this.emit('result', {
           cost: null,
