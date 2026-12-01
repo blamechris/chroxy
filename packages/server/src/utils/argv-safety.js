@@ -227,7 +227,7 @@ export const AUDITED_SINKS = [
   {
     file: 'acp-session.js',
     match: "spawn(spawnSpec.command, spawnSpec.args, { cwd: this.cwd, stdio: ['pipe', 'pipe', 'pipe'], env: this._buildChildEnv(), ...spawnSpec.options, })",
-    reason: 'entryRef.args is providers.acp[].args from the operator config.json, loaded once at boot by registerAcpProviders(); no WS/client message reaches it.',
+    reason: 'entryRef.args is providers.acp[].args from the operator config.json loaded once at boot by registerAcpProviders(); GeminiAcpSession passes --acp and =-joined --model=<id> so no dash-leading model value can be split into a separate option.',
   },
 
   // ── auth-probes.js ──

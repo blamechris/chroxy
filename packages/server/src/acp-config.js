@@ -37,9 +37,10 @@
  * UNCONDITIONALLY at spawn time — applied in acp-session.js AFTER this map is
  * merged in, so it can never be smuggled back in via this map either.
  *
- * Permissions ship DENIED BY DEFAULT for every entry registered from this
- * block (#7319) — there is no config knob to change that yet. #7320 wires the
- * real permission bridge.
+ * Permissions (#7320) route through Chroxy's shared `PermissionManager` and
+ * `permission-floor.js` via `acp-permission-bridge.js`. Every approved call
+ * answers `allow_once` on the ACP wire so Chroxy keeps enforcement of the
+ * protected-path floor and live rule revocation on subsequent tool calls.
  *
  * This module is deliberately dependency-free (no SDK, no logger) so
  * config.js can import it without pulling the spawn/ACP-SDK machinery into

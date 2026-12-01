@@ -120,6 +120,20 @@ export function _maybeRatchetContextWindow(session, modelId, inputTokens) {
   return maybeRatchetContextWindow('gemini', modelId, inputTokens, session.emit.bind(session))
 }
 
+const RESUME_SESSION_ID_RE = /^[A-Za-z0-9._:-]{1,256}$/
+
+/**
+ * The trimmed id when it is a plain token the CLI could be given back, else null. The id is
+ * the AGENT's, so nothing is stored or surfaced (`result.sessionId`) before it passes this.
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+function validResumeSessionId(value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return RESUME_SESSION_ID_RE.test(trimmed) ? trimmed : null
+}
+
 export class GeminiSession extends JsonlSubprocessSession {
   static canonicalAssistantResponses = true
 
@@ -370,7 +384,32 @@ export class GeminiSession extends JsonlSubprocessSession {
     if (this.model) {
       args.push(`--model=${this.model}`)
     }
+    // The id is the AGENT's (the `init` event's `session_id`) and becomes an
+    // argv value on the next spawn: only a plain token is ever passed back.
+    this._lastTurnResumed = false
+    if (typeof this._resumeSessionId === 'string' && validResumeSessionId(this._resumeSessionId) !== null) {
+      args.push(`--resume=${this._resumeSessionId.trim()}`)
+      this._lastTurnResumed = true
+    }
     return args
+  }
+
+  /**
+   * A turn that was spawned with `--resume=<id>` and exited non-zero WITHOUT the CLI
+   * ever answering with an `init` event never accepted that id (an expired or unknown
+   * session): forget it, so the failure is one turn's error and every later turn spawns
+   * without `--resume` instead of failing the same way forever. A turn whose CLI did send
+   * `init` accepted the id, and a later failure (a rate limit, a crash) says nothing about
+   * it, so the conversation is kept. (No automatic retry: the failed turn's error and
+   * fallback result are emitted once, as for any failed turn.) A later `init` event stores
+   * a fresh id.
+   * @param {number} _code
+   * @param {{ sawInit?: boolean }} [ctx]
+   */
+  _onTurnFailed(_code, ctx) {
+    const resumed = this._lastTurnResumed
+    this._lastTurnResumed = false
+    if (resumed && !ctx?.sawInit) this._resumeSessionId = null
   }
 
   _buildChildEnv() {
@@ -403,6 +442,26 @@ export class GeminiSession extends JsonlSubprocessSession {
     if (!event || !event.type) return
 
     switch (event.type) {
+      case 'init': {
+        ctx.sawInit = true
+        const initId = validResumeSessionId(event.session_id)
+        if (initId) this._resumeSessionId = initId
+        break
+      }
+
+      case 'thought': {
+        const thoughtText = typeof event.content === 'string'
+          ? event.content
+          : (typeof event.text === 'string' ? event.text : '')
+        if (!thoughtText) break
+        if (!ctx.thinkingMessageId) {
+          ctx.thinkingMessageId = `${ctx.messageId}-thinking`
+          this.emit('stream_start', { messageId: ctx.thinkingMessageId, thinking: true })
+        }
+        this.emit('stream_delta', { messageId: ctx.thinkingMessageId, delta: thoughtText, thinking: true })
+        break
+      }
+
       case 'error': {
         const terminalWarning = typeof event.message === 'string'
           && /^(?:Loop detected, stopping execution|Maximum session turns exceeded|Agent execution blocked:)/i.test(event.message)
@@ -474,11 +533,15 @@ export class GeminiSession extends JsonlSubprocessSession {
         this._flushAssistantResponse(ctx)
         ctx.didEmitResult = true
         // Close any open stream before emitting result (provider contract)
+        if (ctx.thinkingMessageId) {
+          this.emit('stream_end', { messageId: ctx.thinkingMessageId, thinking: true })
+          ctx.thinkingMessageId = null
+        }
         if (ctx.didStreamStart) {
           this.emit('stream_end', { messageId: ctx.messageId })
           ctx.didStreamStart = false
         }
-        const usage = event.usage || {}
+        const usage = event.usage || event.stats || {}
         const inputTokens = usage.input_tokens || 0
         const outputTokens = usage.output_tokens || 0
         // #4414 learn-loop: same drift pattern as Codex (#3857) — the static
@@ -493,6 +556,8 @@ export class GeminiSession extends JsonlSubprocessSession {
         if (this.model && inputTokens > 0) {
           _maybeRatchetContextWindow(this, this.model, inputTokens)
         }
+        const sessionId = validResumeSessionId(event.session_id) ?? (this._resumeSessionId || null)
+        if (sessionId) this._resumeSessionId = sessionId
         this.emit('result', {
           cost: null,
           duration: null,
@@ -506,7 +571,7 @@ export class GeminiSession extends JsonlSubprocessSession {
             input_tokens: inputTokens,
             output_tokens: outputTokens,
           }),
-          sessionId: null,
+          sessionId,
         })
         break
       }

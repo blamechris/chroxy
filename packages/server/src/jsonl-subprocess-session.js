@@ -210,6 +210,13 @@ export class JsonlSubprocessSession extends BaseSession {
     throw new Error(`${this.constructor.name}._buildArgs must be overridden`)
   }
 
+  /**
+   * Called once when a turn's child exits non-zero (not on a user Stop). Default no-op.
+   * @param {number} _code the exit code
+   * @param {object} _ctx   the turn's context (what `_processJsonlLine` mutated)
+   */
+  _onTurnFailed(_code, _ctx) {}
+
   /** @returns {object} env map passed to spawn() */
   _buildChildEnv() {
     throw new Error(`${this.constructor.name}._buildChildEnv must be overridden`)
@@ -482,6 +489,10 @@ export class JsonlSubprocessSession extends BaseSession {
       // Mirrors CliSession._handleChildClose (#4602).
       const wasIntentionalStop = this._consumeIntentionalStop()
       if (this._destroying) return
+      if (ctx.thinkingMessageId) {
+        this.emit('stream_end', { messageId: ctx.thinkingMessageId, thinking: true })
+        ctx.thinkingMessageId = null
+      }
       if (ctx.didStreamStart) {
         this.emit('stream_end', { messageId: ctx.messageId })
         ctx.didStreamStart = false
@@ -497,6 +508,8 @@ export class JsonlSubprocessSession extends BaseSession {
         // this turn's one terminal result; the fallback below would be a second.
         if (this._stopMarkerEmitted) ctx.didEmitResult = true
       } else if (code !== 0 && code !== null) {
+        // Hook for a provider that must forget per-turn state a failed turn proves bad.
+        this._onTurnFailed(code, ctx)
         // Prefer high-signal stderr; fall back to raw so the user always
         // sees *some* explanation when the child died.
         const sourceBuf = stderrBuf || rawStderrBuf

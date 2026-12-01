@@ -118,8 +118,10 @@ export const NOT_DELEGABLE_TOOLS = new Set(['mcp_spawn', 'request_permissions', 
 //     `command`, permission-checked by the same function as Bash.
 //   - `shell` — codex's app-server driver (codex-app-server-session.js).
 // Gemini sessions (gemini-session.js) declare `permissions: false` and never
-// call `handlePermission` at all; ACP-backed providers (acp-session.js) deny
-// every permission request outright without reaching this module either.
+// call `handlePermission` at all. ACP-backed providers (acp-session.js) DO reach
+// it, through acp-permission-bridge.js, which maps each `session/request_permission`
+// onto one of these tool names (an ACP `execute` is `Bash`) and fails closed
+// (`requirePrompt`) on anything the floor cannot judge.
 // This is a DENYLIST beside a tool roster that grows with every Claude Code
 // release (PowerShell and Monitor were missed when it was first written) — a
 // new command-executing tool is approvable until its name is added here.
@@ -372,6 +374,14 @@ function collectTargetPaths(toolName, input) {
   return targets.some(_startsWithHomeMarker) ? null : targets
 }
 
+// #7320 — BEHAVIOUR PINNED BY tests/permission-manager-scoped-changes.test.js: an
+// `input.changes` list is unioned into the scoped-rule targets of EVERY provider,
+// not only ACP (whose bridge puts every location there). For a non-ACP Edit that
+// merely carries a stray `changes` field this is the safe direction: a path-scoped
+// ALLOW rule must cover every path the call names, so an extra target outside the
+// scope stops the rule matching (the call prompts), and an incomplete `changes`
+// list means no target set at all (no allow rule matches). A path-scoped DENY rule
+// matching any of the paths still denies. It can only remove an auto-allow, never add one.
 function _collectTargets(toolName, input) {
   if (!input || typeof input !== 'object') return null
   if (toolName === 'apply_patch') {
@@ -387,11 +397,33 @@ function _collectTargets(toolName, input) {
   if (toolName === 'Glob' || toolName === 'Grep') {
     if (toolName === 'Glob' && _globPatternLeavesRoot(input.pattern)) return null
     const root = effectiveSearchRoot(input)
-    return root === null ? null : [root]
+    if (root === null) return null
+    if (input.changes !== undefined) {
+      // #7320 — multi-location ACP search calls carry every target path in
+      // `input.changes`. Fail closed if `changes` is incomplete, otherwise
+      // inspect the union of `root` and every `changes` target.
+      const { complete, paths } = collectChangeTargets(input.changes)
+      if (!complete) return null
+      if (!paths.includes(root)) paths.push(root)
+      return paths.length > 0 ? paths : null
+    }
+    return [root]
   }
   const field = SCOPED_RULE_PATH_FIELD[toolName]
   if (field === undefined) return null
   const value = input[field]
+  if (input.changes !== undefined) {
+    // #7320 — multi-location ACP calls carry every target path in `input.changes`
+    // alongside `input.file_path`. Collect ALL of them (failing closed if
+    // `changes` is incomplete) so a path-scoped allow rule cannot match when a
+    // second location escapes the scope.
+    const { complete, paths } = collectChangeTargets(input.changes)
+    if (!complete) return null
+    if (typeof value === 'string' && value.length > 0 && !paths.includes(value)) {
+      paths.push(value)
+    }
+    return paths.length > 0 ? paths : null
+  }
   return typeof value === 'string' && value.length > 0 ? [value] : null
 }
 
@@ -546,8 +578,18 @@ function stoppedToolUseField(reason, toolUseId) {
  *   user_question       { toolUseId, questions }
  */
 export class PermissionManager extends EventEmitter {
-  constructor({ timeoutMs, log, maxPendingPermissions, cwd, ruleStore, mcpTrustLookup } = {}) {
+  constructor({ timeoutMs, log, maxPendingPermissions, cwd, ruleStore, mcpTrustLookup, refuseEditedInput = false, persistAllowAlways = true } = {}) {
     super()
+    // #7320 — a provider whose approval carries no way to apply an operator's
+    // edit (an ACP agent only receives an option id) sets this so an edited
+    // approval is REFUSED (the resolver then denies, with the reason shown to
+    // the operator) instead of silently approving the agent's ORIGINAL
+    // operation. Default off: every other provider forwards `updatedInput`.
+    this._refuseEditedInput = refuseEditedInput === true
+    // #7320 — `false` degrades an `allowAlways` to a one-shot allow: no durable
+    // project rule is written (a rule is keyed by project + tool, so it would
+    // also apply to every other provider's session in that cwd). Default on.
+    this._persistAllowAlways = persistAllowAlways !== false
     this._timeoutMs = timeoutMs || DEFAULT_TIMEOUT_MS
     this._log = log || console
     // #6834 — injectable DNS resolver for the MCP-trust prompt's resolved-address
@@ -827,6 +869,11 @@ export class PermissionManager extends EventEmitter {
     }
   }
 
+  /** The session cwd the protected-path floor resolves against (null when unset). */
+  get cwd() {
+    return this._cwd
+  }
+
   /**
    * Handle a permission check from the SDK canUseTool callback.
    *
@@ -847,9 +894,12 @@ export class PermissionManager extends EventEmitter {
    * @param {string} [sourceToolUseId] - #8336: the PROVIDER's id for this
    *   tool call (the SDK's `toolUseID`, BYOK's `block.id`) -- the id its
    *   `tool_start` is recorded under. Only AskUserQuestion reads it.
+   * @param {{ requirePrompt?: boolean }} [opts] #7320: `requirePrompt` makes this
+   *   request always prompt, in every mode and under every allow rule, exactly as a
+   *   floored one does (the caller's own fail-closed verdict, never a floor predicate).
    * @returns {Promise<{behavior: string, updatedInput?: Object, message?: string, updatedPermissions?: Array}>}
    */
-  handlePermission(toolName, input, signal, permissionMode, suggestions = undefined, sourceToolUseId = undefined) {
+  handlePermission(toolName, input, signal, permissionMode, suggestions = undefined, sourceToolUseId = undefined, { requirePrompt = false } = {}) {
     if (toolName === 'dev_preview') return Promise.resolve({ behavior: 'deny', message: 'Preview publication requires a client-bound explicit consent request' })
     if (toolName === 'AskUserQuestion') {
       return this._handleAskUserQuestion(input, signal, sourceToolUseId)
@@ -872,7 +922,11 @@ export class PermissionManager extends EventEmitter {
     // #7004 — that tool-aware choice IS isFlooredTarget (permission-floor.js),
     // the one predicate the HOOK path (`POST /permission-floor`) calls too, so
     // both pipelines cannot drift on which tool gets which floor.
-    const protectedTarget = isFlooredTarget(toolName, input, this._cwd)
+    // #7320 — `requirePrompt` is the caller's own fail-closed verdict (an ACP
+    // request whose targets could not be read, or a delete/move/outside-cwd
+    // call): it is treated exactly as a floored request — no mode and no allow
+    // rule may answer for the operator — without a second floor predicate here.
+    const protectedTarget = requirePrompt === true || isFlooredTarget(toolName, input, this._cwd)
 
     // 'auto' (= SDK bypassPermissions) short-circuit: approve every tool
     // call without consulting rules or emitting a prompt. SdkSession also
@@ -1229,6 +1283,11 @@ export class PermissionManager extends EventEmitter {
     const approvedInput = (decision === 'allow' || decision === 'allowAlways')
       ? mergeEditedInput(pending.input, editedInput, toolName)
       : pending.input
+    // #7320: mergeEditedInput returns the pending input's own REFERENCE when
+    // nothing was edited and a new object whenever an edit was applied.
+    if (this._refuseEditedInput && approvedInput !== pending.input) {
+      throw new EditedInputRefusedError('This agent cannot run an edited request, so it was denied. Approve the request unchanged or deny it.')
+    }
     this._pendingPermissions.delete(requestId)
     this._lastPermissionData.delete(requestId)
     this._clearPermissionTimer(requestId)
@@ -1277,7 +1336,7 @@ export class PermissionManager extends EventEmitter {
       // codex `shell`) degrades to a one-shot allow and is NEVER durably
       // whitelisted. Seed the in-memory persistent set too so the very next tool
       // call in THIS session auto-allows without re-prompting.
-      if (toolName && this._ruleStore && this._cwd) {
+      if (toolName && this._persistAllowAlways && this._ruleStore && this._cwd) {
         const persisted = this._ruleStore.addRule(this._cwd, { tool: toolName, decision: 'allow' })
         if (persisted) {
           // Re-seed the in-memory set so the very next tool call in THIS session

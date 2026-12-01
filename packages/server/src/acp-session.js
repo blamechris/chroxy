@@ -14,12 +14,14 @@
  * `codex-app-server-client.js` there is no need for a hand-rolled transport
  * layer here — this file IS the driving layer.
  *
- * Permissions ship HARDWIRED TO DENY ALL: `capabilities.inProcessPermissions`
- * is false (so `validateProviderClass` does not require
- * `respondToPermission`/`respondToQuestion` — see providers.js), and every
- * `session/request_permission` the agent sends is answered with a rejection
- * option by `_denyAllPermission`. That is a legal, safe, fully-testable
- * intermediate state; #7320 wires the real permission bridge.
+ * Permissions (#7320) route through Chroxy's shared in-process
+ * `PermissionManager` (`acp-permission-bridge.js`) and `permission-floor.js`
+ * (`capabilities.permissions: true`, `capabilities.inProcessPermissions: true`,
+ * `capabilities.autoPermissionMode: true`, `capabilities.permissionFloor: false`
+ * because external ACP agents only route tools for which they emit
+ * `session/request_permission`). Every approved call answers `allow_once` on
+ * the ACP wire so Chroxy retains enforcement of the protected-path floor and
+ * live rule revocation on subsequent tool calls.
  *
  * Translation onto Chroxy's EXISTING outbound session events only (no new
  * `@chroxy/protocol` wire types in this PR — see docs on `_onSessionUpdate`):
@@ -48,11 +50,12 @@ import { killProcessTree } from './platform.js'
 import { getChroxyHostEnv } from './chroxy-host-metadata.js'
 import { CHROXY_SECRET_DENYLIST, STANDARD_ALLOWLIST } from './utils/spawn-env.js'
 import { validateAcpProviders } from './acp-config.js'
-import { registerProvider, getRegisteredProviderNames } from './providers.js'
 import { BILLING_CLASSES } from './billing-class.js'
 import { turnOutcomeField, outcomeFromAcpStopReason } from './turn-outcome.js'
 import { createLogger, loggerForSession } from './logger.js'
 import { ACP_CUSTOMIZATION } from './provider-customization.js'
+import { PermissionManager, wirePermissionManager } from './permission-manager.js'
+import { bridgeAcpPermissionRequest, AcpToolCallMemory } from './acp-permission-bridge.js'
 
 const log = createLogger('acp-session')
 
@@ -219,17 +222,21 @@ export function createAcpSessionClass(rawEntry) {
 
     static get capabilities() {
       return {
-        // #7319 ships permissions hardwired to deny-all — no operator-facing
-        // permission flow exists yet, so `permissions` is false (mirrors
-        // gemini-session.js's "no permission surface at all" convention
-        // rather than codex/CLI's "surfaced, in-process or hook-routed"
-        // true). #7320 flips both this and inProcessPermissions on.
-        permissions: false,
-        inProcessPermissions: false,
+        // #7320 — ACP `session/request_permission` routes through Chroxy's
+        // in-process PermissionManager and shared permission-floor.js.
+        // Like CodexAppServerSession (#7825/#8619), ACP only surfaces tools
+        // for which the external agent chooses to emit `session/request_permission`,
+        // so `permissionFloor` stays false (enforcement `unknown`, never `chroxy`)
+        // while `autoPermissionMode: true` advertises Auto mode support.
+        permissions: true,
+        inProcessPermissions: true,
+        permissionFloor: false,
+        autoPermissionMode: true,
+        denyReason: false,
         // The spawned agent picks its own model; Chroxy has no visibility or
         // control over it in this PR.
         modelSwitch: false,
-        permissionModeSwitch: false,
+        permissionModeSwitch: true,
         planMode: false,
         resume: false,
         // fs/* and terminal/* client methods are not implemented yet — #7306.
@@ -301,6 +308,35 @@ export function createAcpSessionClass(rawEntry) {
       // teardown) don't each independently report the same failure.
       this._teardownReported = false
       this._connectionClosedGraceTimer = null
+      this._turnAbort = null
+      // #7320 — route `session/request_permission` through the real
+      // PermissionManager so the shared protected-path floor and session rules
+      // apply identically to SDK / BYOK / Codex app-server.
+      this._permissions = new PermissionManager({
+        cwd: this.cwd,
+        log: this._log || log,
+        ruleStore: opts.permissionRuleStore || null,
+        timeoutMs: opts.permissionTimeoutMs,
+        // An ACP approval is an option id: the agent runs its ORIGINAL operation,
+        // so an operator edit would be silently dropped. Refuse it instead (the
+        // resolver denies with a reason the operator sees).
+        refuseEditedInput: true,
+        // A durable `Edit allow` / `Read allow` rule is project-wide and would
+        // also bind every other provider's session in this cwd.
+        persistAllowAlways: false,
+      })
+      // Metadata the agent sent in tool_call / tool_call_update, to hydrate a
+      // permission request that carries only a toolCallId.
+      this._toolCallMemory = new AcpToolCallMemory()
+      wirePermissionManager(this, this._permissions, {
+        onRequest: () => this._clearResultTimeout(),
+        onResolved: () => { if (this._activeTurn && !this._permissions.hasPendingPrompt()) this._resetResultTimeout() },
+      })
+      this._spawnEntry = null
+    }
+
+    _getSpawnConfig() {
+      return { command: this._acpEntry.command, args: this._acpEntry.args }
     }
 
     _buildChildEnv() { return buildAcpChildEnv(this._acpEntry.env) }
@@ -311,9 +347,12 @@ export function createAcpSessionClass(rawEntry) {
 
     async start() {
       const entryRef = this._acpEntry
+      const spawnCfg = this._getSpawnConfig()
+      const effectiveEntry = { ...entryRef, command: spawnCfg.command, args: spawnCfg.args }
+      this._spawnEntry = effectiveEntry
       let child
       try {
-        const spawnSpec = prepareSpawn(entryRef.command, entryRef.args)
+        const spawnSpec = prepareSpawn(spawnCfg.command, spawnCfg.args)
         child = spawn(spawnSpec.command, spawnSpec.args, {
           cwd: this.cwd,
           stdio: ['pipe', 'pipe', 'pipe'],
@@ -323,10 +362,10 @@ export function createAcpSessionClass(rawEntry) {
       } catch (err) {
         // #8035 — see labelAcpSpawnFailure for which failures get a label. The
         // label keeps the spawn error's own code, which may be the real cause.
-        const labeled = labelAcpSpawnFailure(entryRef, `Failed to spawn ACP agent "${entryRef.label}"`)
+        const labeled = labelAcpSpawnFailure(effectiveEntry, `Failed to spawn ACP agent "${entryRef.label}"`)
         throw new Error(labeled
           ? `${labeled} (${err?.code || err?.message})`
-          : `Failed to spawn ACP agent "${entryRef.label}" (${entryRef.command}): ${err.message}`)
+          : `Failed to spawn ACP agent "${entryRef.label}" (${spawnCfg.command}): ${err.message}`)
       }
       this._child = child
 
@@ -348,11 +387,9 @@ export function createAcpSessionClass(rawEntry) {
       // instant the child starts talking.
       const app = acp.client({ name: 'chroxy' })
         .onNotification(acp.CLIENT_METHODS.session_update, (ctx) => this._onSessionUpdate(ctx.params))
-        // Trampoline (not a direct bound reference) so a test double can
-        // override `session._denyAllPermission` on the INSTANCE and have it
-        // take effect — the lookup happens at call time, not registration
-        // time. See acp-session.test.js's guard-proof test.
-        .onRequest(acp.CLIENT_METHODS.session_request_permission, (ctx) => this._denyAllPermission(ctx))
+        // Trampoline (not a direct bound reference) so test doubles or subclasses
+        // can inspect/override `_handlePermissionRequest` on the instance.
+        .onRequest(acp.CLIENT_METHODS.session_request_permission, (ctx) => this._handlePermissionRequest(ctx))
 
       let connection
       try {
@@ -452,6 +489,7 @@ export function createAcpSessionClass(rawEntry) {
       // and ignored below, instead of re-processing a turn that already ended.
       const turn = { messageId, thinkingMessageId: null, didStreamStart: false }
       this._activeTurn = turn
+      this._turnAbort = new AbortController()
       this._armResultTimeout()
 
       // #7319 review — ACP has no system-prompt channel, so the first-turn
@@ -520,6 +558,9 @@ export function createAcpSessionClass(rawEntry) {
       this._resetResultTimeout()
       const update = params?.update
       if (!update) return
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
+        this._toolCallMemory.record(update)
+      }
       switch (update.sessionUpdate) {
         case 'agent_message_chunk':
           this._onAgentMessageChunk(update)
@@ -671,6 +712,12 @@ export function createAcpSessionClass(rawEntry) {
       this._clearResultTimeout()
       this._closeOpenStreams(t)
       this._activeTurn = null
+      if (this._turnAbort) {
+        this._turnAbort.abort()
+        this._turnAbort = null
+      }
+      this._permissions.clearAll()
+      this._toolCallMemory.clear()
       const wasIntentional = this._consumeIntentionalStop()
       if (wasIntentional) {
         // #9241: the prompt RESOLVED while the Stop was armed: the requested stop. (The
@@ -702,6 +749,12 @@ export function createAcpSessionClass(rawEntry) {
       this._clearResultTimeout()
       this._closeOpenStreams(t)
       this._activeTurn = null
+      if (this._turnAbort) {
+        this._turnAbort.abort()
+        this._turnAbort = null
+      }
+      this._permissions.clearAll()
+      this._toolCallMemory.clear()
       const wasIntentional = this._consumeIntentionalStop()
       if (wasIntentional) this.emit('stopped', {})
       else this.emit('error', code ? { message, code } : { message })
@@ -737,28 +790,60 @@ export function createAcpSessionClass(rawEntry) {
     }
 
     // ------------------------------------------------------------------
-    // Permissions — hardwired to deny-all (#7319). #7320 replaces this with
-    // the real PermissionManager bridge.
+    // Permissions — bridged through PermissionManager + permission-floor.js (#7320)
     // ------------------------------------------------------------------
 
     /**
-     * Answer a `session/request_permission` request with a rejection. Picks a
-     * `reject_once` (preferred — the most locally-scoped decline) or
-     * `reject_always` option from whatever the agent offered; falls back to
-     * the protocol-legal `{outcome:'cancelled'}` if the agent offered no
-     * reject option at all (defensive — every real ACP agent offers one).
+     * Route an ACP `session/request_permission` request through Chroxy's
+     * in-process PermissionManager and shared protected-path floor.
      *
      * @param {{params: import('@agentclientprotocol/sdk').RequestPermissionRequest}} ctx
      */
-    async _denyAllPermission(ctx) {
-      const options = Array.isArray(ctx?.params?.options) ? ctx.params.options : []
-      const reject = options.find((o) => o?.kind === 'reject_once') || options.find((o) => o?.kind === 'reject_always')
-      const toolCallId = ctx?.params?.toolCall?.toolCallId ?? 'unknown'
-      ;(this._log || log).info(
-        `ACP permission request denied by default (toolCallId=${toolCallId}) — the permission bridge lands in #7320`,
-      )
-      if (reject) return { outcome: { outcome: 'selected', optionId: reject.optionId } }
-      return { outcome: { outcome: 'cancelled' } }
+    async _handlePermissionRequest(ctx) {
+      if (this._destroying || !this._activeTurn || this._turnAbort?.signal?.aborted) {
+        return { outcome: { outcome: 'cancelled' } }
+      }
+      return bridgeAcpPermissionRequest({
+        params: ctx?.params,
+        permissionManager: this._permissions,
+        permissionMode: this.permissionMode,
+        signal: this._turnAbort?.signal ?? null,
+        cwd: this.cwd,
+        toolCallMemory: this._toolCallMemory,
+      })
+    }
+
+    respondToPermission(requestId, decision, editedInput, reason, scope, resolvedBy) {
+      return this._permissions.respondToPermission(requestId, decision, editedInput, reason, scope, resolvedBy)
+    }
+
+    respondToQuestion(text, answersMap, toolUseId) {
+      return this._permissions.respondToQuestion(text, answersMap, toolUseId)
+    }
+
+    setPermissionRules(rules) {
+      this._permissions.setRules(rules)
+    }
+
+    getPermissionRules() {
+      return this._permissions.getRules()
+    }
+
+    getPersistentPermissionRules() {
+      if (typeof this._permissions.getPersistentRules === 'function') {
+        return this._permissions.getPersistentRules()
+      }
+      return []
+    }
+
+    setPersistentPermissionRules(rules) {
+      if (typeof this._permissions.setPersistentRules === 'function') {
+        this._permissions.setPersistentRules(rules)
+      }
+    }
+
+    _onPermissionModeChanged(mode) {
+      if (mode === 'auto') this._permissions.autoAllowPending()
     }
 
     // ------------------------------------------------------------------
@@ -793,7 +878,7 @@ export function createAcpSessionClass(rawEntry) {
     _onChildError(err) {
       if (this._destroying) return
       // #8035 — same backstop as start()'s sync spawn catch.
-      const labeled = labelAcpSpawnFailure(this._acpEntry, `Failed to run ACP agent "${this._acpEntry.label}"`)
+      const labeled = labelAcpSpawnFailure(this._spawnEntry || this._acpEntry, `Failed to run ACP agent "${this._acpEntry.label}"`)
       this._reportTeardown(labeled
         ? `${labeled} (${err?.code || err?.message})`
         : `Failed to run ACP agent "${this._acpEntry.label}": ${err.message}`)
@@ -849,6 +934,9 @@ export function createAcpSessionClass(rawEntry) {
       this.clearOutgoingQueue()
       if (!this._activeTurn) return
       this.markIntentionalStop()
+      if (this._turnAbort) {
+        this._turnAbort.abort()
+      }
       if (this._connection && this._sessionId) {
         try { await this._connection.agent.notify(acp.AGENT_METHODS.session_cancel, { sessionId: this._sessionId }) }
         catch (err) { (this._log || log).debug(`session/cancel notify failed: ${err.message}`) }
@@ -860,6 +948,12 @@ export function createAcpSessionClass(rawEntry) {
       this.clearOutgoingQueue({ emit: false })
       this._clearIntentionalStop()
       this._clearResultTimeout()
+      if (this._turnAbort) {
+        this._turnAbort.abort()
+        this._turnAbort = null
+      }
+      this._permissions.destroy()
+      this._toolCallMemory.clear()
       if (this._connectionClosedGraceTimer) { clearTimeout(this._connectionClosedGraceTimer); this._connectionClosedGraceTimer = null }
       this._activeTurn = null
       if (this._connection) {
@@ -919,6 +1013,17 @@ export function createAcpSessionClass(rawEntry) {
   return AcpSession
 }
 
+let _acpRegistrar = null
+
+/**
+ * Inject the provider registry hooks from `providers.js` so `acp-session.js`
+ * stays free of a top-level import cycle with `providers.js` (which imports
+ * `GeminiAcpSession`, a subclass built from `createAcpSessionClass`).
+ */
+export function setAcpProviderRegistrar(registrar) {
+  _acpRegistrar = registrar
+}
+
 /**
  * Register every valid `providers.acp` entry from the merged config as a
  * first-class provider (#7319) — one registered provider per configured
@@ -938,9 +1043,12 @@ export function registerAcpProviders(config) {
   // (informational, written by `chroxy init`) — nothing to register.
   if (typeof block !== 'object' || block === null || Array.isArray(block)) return []
   if (!Object.prototype.hasOwnProperty.call(block, 'acp')) return []
+  if (!_acpRegistrar) {
+    throw new Error('ACP provider registrar not initialized — import providers.js before calling registerAcpProviders')
+  }
 
   const { entries, warnings } = validateAcpProviders(block.acp, {
-    reservedIds: getRegisteredProviderNames(),
+    reservedIds: _acpRegistrar.getRegisteredProviderNames(),
   })
   for (const warning of warnings) {
     log.warn(warning)
@@ -948,10 +1056,10 @@ export function registerAcpProviders(config) {
 
   const registered = []
   for (const entry of entries) {
-    registerProvider(entry.id, createAcpSessionClass(entry))
+    _acpRegistrar.registerProvider(entry.id, createAcpSessionClass(entry))
     registered.push(entry.id)
     log.info(
-      `ACP provider registered: ${entry.id} → ${entry.command}${entry.args.length ? ` ${entry.args.join(' ')}` : ''} (permissions: deny-all)`,
+      `ACP provider registered: ${entry.id} → ${entry.command}${entry.args.length ? ` ${entry.args.join(' ')}` : ''} (permissions: PermissionManager)`,
     )
   }
   return registered

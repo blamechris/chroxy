@@ -103,6 +103,7 @@ const ENV_PINS = Object.freeze({
   // sentinel is strictly stronger — it defeats the inherited value AND leaves
   // the resolution to whatever production's default resolves to today.
   CHROXY_CODEX_APPSERVER: undefined,
+  CHROXY_GEMINI_ACP: undefined,
 })
 const ORIG_ENV = Object.freeze(Object.keys(ENV_PINS).map((k) => [k, process.env[k]]))
 for (const [k, v] of Object.entries(ENV_PINS)) {
@@ -277,6 +278,7 @@ function selectableProviderNames() {
 
 const NOT_SELECTABLE_REASONS = Object.freeze({
   'codex-appserver': 'hidden alias — getProvider("codex") resolves to this class, so it is checked as "codex"',
+  'gemini-acp': 'hidden alias — getProvider("gemini") resolves to this class when CHROXY_GEMINI_ACP=1',
   'user-shell': 'hidden PTY-only provider — no chat turn, no model roster of its own',
 })
 

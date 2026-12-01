@@ -33,6 +33,7 @@ export const PROVIDER_REPORTS_USAGE: Readonly<Record<string, boolean>> = {
   'ollama': true,
   'gemini': true,
   'gemini-byok': true,
+  'gemini-acp': false,
   'codex': true,
   'codex-appserver': true,
   // A user shell runs no model, so a tracked zero is accurate. Classifying it

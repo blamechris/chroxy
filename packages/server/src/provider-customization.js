@@ -141,12 +141,18 @@ export const ACP_CUSTOMIZATION = freezeDescriptor({
   ],
   nativeSkills: 'unknown',
   runtimeToggles: false,
-  toolConstraints: 'chroxy-runtime',
-  policyDecisions: false,
+  toolConstraints: 'provider-runtime',
+  policyDecisions: true,
   memoryProjection: 'provider-native',
   mcp: { discovery: false, toolCalls: false },
   byteBudgets: budgets(),
   egress: 'unknown',
+})
+
+export const GEMINI_ACP_CUSTOMIZATION = freezeDescriptor({
+  ...ACP_CUSTOMIZATION,
+  nativeDiscovery: native('unknown', ['GEMINI.md'], 'provider-context', 'global-workspace-jit'),
+  egress: 'cloud',
 })
 
 export const CLAUDE_CHANNEL_CUSTOMIZATION = freezeDescriptor({
