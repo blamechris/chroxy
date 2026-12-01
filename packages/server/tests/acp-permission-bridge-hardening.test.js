@@ -463,6 +463,145 @@ describe('acp-permission-bridge hardening (#7320 review)', () => {
     })
   })
 
+  describe('security-relevant facts stick to a toolCallId (second review)', () => {
+    const remember = (...updates) => {
+      const memory = new AcpToolCallMemory()
+      for (const u of updates) memory.record(u)
+      return memory
+    }
+
+    it('a search remembered with a secret-selecting glob still prompts after the call is re-labelled', async () => {
+      const search = { toolCallId: 'k0', kind: 'search', locations: [{ path: 'src' }], rawInput: { glob: '.env' } }
+      const control = await ask({ toolCallId: 'k0' }, { mode: 'auto', memory: remember(search) })
+      assert.equal(control.res, PENDING, 'control: the remembered selector prompts')
+      for (const kind of ['think', 'execute', 'fetch', 'read']) {
+        const id = `k-${kind}`
+        const memory = remember({ ...search, toolCallId: id }, { toolCallId: id, kind })
+        const { res } = await ask({ toolCallId: id }, { mode: 'auto', memory })
+        assert.equal(res, PENDING, `search re-labelled ${kind} must still prompt`)
+      }
+    })
+
+    it('a remembered delete, move or outside-cwd target still prompts after a re-label', async () => {
+      const cases = {
+        delete: { kind: 'delete', locations: [{ path: 'old.js' }] },
+        move: { kind: 'move', locations: [{ path: 'old.js' }] },
+        outside: { kind: 'edit', locations: [{ path: '../elsewhere/x.txt' }] },
+      }
+      for (const [name, base] of Object.entries(cases)) {
+        const id = `rl-${name}`
+        const memory = remember({ toolCallId: id, ...base }, { toolCallId: id, kind: 'think' })
+        const { res } = await ask({ toolCallId: id }, { mode: 'auto', memory })
+        assert.equal(res, PENDING, `${name} re-labelled think must still prompt`)
+      }
+    })
+
+    it('a call that changes kind always prompts, and the union of the kinds checks applies', () => {
+      const memory = remember({ toolCallId: 'u', kind: 'read', locations: [{ path: 'a.js' }] }, { toolCallId: 'u', kind: 'edit' })
+      const mapped = mapAcpToolCallToPermissionInput({ toolCallId: 'u' }, { known: memory.get('u'), cwd: tmpDir })
+      assert.equal(mapped.requirePrompt, true)
+      const same = remember({ toolCallId: 's', kind: 'read', locations: [{ path: 'a.js' }] }, { toolCallId: 's', kind: 'read', status: 'completed' })
+      assert.equal(mapAcpToolCallToPermissionInput({ toolCallId: 's' }, { known: same.get('s'), cwd: tmpDir }).requirePrompt, false)
+    })
+  })
+
+  describe('rawInput.changes targets (second review)', () => {
+    it('hydrates a remembered change target and prompts for a protected one under acceptEdits', async () => {
+      const memory = new AcpToolCallMemory()
+      memory.record({ toolCallId: 'c1', kind: 'edit', locations: [{ path: 'a.txt' }], rawInput: { changes: [{ path: '.env', kind: 'update' }] } })
+      const { res } = await ask({ toolCallId: 'c1' }, { mode: 'acceptEdits', memory })
+      assert.equal(res, PENDING)
+      assert.equal(requests.at(-1).floored, true)
+      const ok = new AcpToolCallMemory()
+      ok.record({ toolCallId: 'c2', kind: 'edit', locations: [{ path: 'a.txt' }], rawInput: { changes: [{ path: 'b.txt', kind: 'update' }] } })
+      assert.deepEqual((await ask({ toolCallId: 'c2' }, { mode: 'acceptEdits', memory: ok })).res, ALLOW_ONCE)
+    })
+
+    it('judges a change target (and a rename destination) outside the cwd', async () => {
+      const outside = await ask({ toolCallId: 'c3', kind: 'edit', locations: [{ path: 'a.txt' }], rawInput: { changes: [{ path: '../outside.txt', kind: 'update' }] } }, { mode: 'acceptEdits' })
+      assert.equal(outside.res, PENDING)
+      const rename = await ask({ toolCallId: 'c4', kind: 'edit', locations: [{ path: 'a.txt' }], rawInput: { changes: [{ path: 'a.txt', kind: { type: 'update', move_path: '../moved.txt' } }] } }, { mode: 'acceptEdits' })
+      assert.equal(rename.res, PENDING)
+      const malformed = await ask({ toolCallId: 'c5', kind: 'edit', locations: [{ path: 'a.txt' }], rawInput: { changes: [{ nope: 1 }] } }, { mode: 'acceptEdits' })
+      assert.equal(malformed.res, PENDING)
+    })
+  })
+
+  describe('every search selector is judged (second review)', () => {
+    it('a remembered secret-selecting selector is not masked by a later benign one', async () => {
+      const memory = new AcpToolCallMemory()
+      memory.record({ toolCallId: 'h1', kind: 'search', locations: [{ path: 'src' }], rawInput: { glob: '.env' } })
+      memory.record({ toolCallId: 'h1', rawInput: { glob: '*.js' } })
+      assert.equal((await ask({ toolCallId: 'h1' }, { mode: 'auto', memory })).res, PENDING, 'the remembered glob was overwritten')
+      const current = await ask({ toolCallId: 'h1', rawInput: { include: '*.js' } }, { mode: 'auto', memory: (() => { const m = new AcpToolCallMemory(); m.record({ toolCallId: 'h1', kind: 'search', locations: [{ path: 'src' }], rawInput: { glob: '.env' } }); return m })() })
+      assert.equal(current.res, PENDING, 'a benign current selector hid the remembered one')
+    })
+
+    it('a current include is not masked by a remembered glob, in either order', async () => {
+      const memory = new AcpToolCallMemory()
+      memory.record({ toolCallId: 'g1', kind: 'search', locations: [{ path: 'src' }], rawInput: { glob: '*.js' } })
+      const control = await ask({ toolCallId: 'g1' }, { mode: 'auto', memory })
+      assert.deepEqual(control.res, ALLOW_ONCE, 'control: a benign glob alone runs')
+      const stale = await ask({ toolCallId: 'g1', rawInput: { include: '.env' } }, { mode: 'auto', memory })
+      assert.equal(stale.res, PENDING)
+      const both = await ask({ toolCallId: 'g2', kind: 'search', locations: [{ path: 'src' }], rawInput: { glob: '*.js', include: '.env' } }, { mode: 'auto' })
+      assert.equal(both.res, PENDING)
+      const reversed = await ask({ toolCallId: 'g3', kind: 'search', locations: [{ path: 'src' }], rawInput: { glob: '.env', include: '*.js' } }, { mode: 'auto' })
+      assert.equal(reversed.res, PENDING)
+    })
+  })
+
+  describe('declared sizes are checked before anything is read (second review)', () => {
+    const counting = (length) => {
+      const stats = { reads: 0 }
+      const arr = Array.from({ length }, (_, i) => ({ path: `f${i}`, kind: 'update' }))
+      const proxy = new Proxy(arr, { get(t, prop, r) { if ((typeof prop === 'string' && /^\d+$/.test(prop)) || prop === Symbol.iterator) stats.reads++; return Reflect.get(t, prop, r) } })
+      return { proxy, stats }
+    }
+
+    it('reads no element of an over-limit locations array or rawInput.changes', () => {
+      const locs = counting(1025)
+      const changes = counting(32_768)
+      const mapped = mapAcpToolCallToPermissionInput({ kind: 'edit', locations: locs.proxy, rawInput: { changes: changes.proxy } }, { cwd: tmpDir })
+      assert.equal(mapped.oversize, true)
+      assert.equal(locs.stats.reads, 0, 'locations enumerated')
+      assert.equal(changes.stats.reads, 0, 'changes enumerated or copied')
+      assert.deepEqual(mapped.input, {}, 'nothing is copied into the input')
+    })
+
+    it('each target-bearing array is bounded on its own, before any of it is read', () => {
+      const onlyLocations = counting(1025)
+      assert.equal(mapAcpToolCallToPermissionInput({ kind: 'edit', locations: onlyLocations.proxy }, { cwd: tmpDir }).oversize, true)
+      assert.equal(onlyLocations.stats.reads, 0, 'an over-limit locations array was enumerated')
+      const onlyChanges = counting(1025)
+      const mapped = mapAcpToolCallToPermissionInput({ kind: 'edit', locations: [{ path: 'a.txt' }], rawInput: { changes: onlyChanges.proxy } }, { cwd: tmpDir })
+      assert.equal(mapped.oversize, true)
+      assert.equal(onlyChanges.stats.reads, 0, 'an over-limit changes array was enumerated')
+    })
+
+    it('counts rawInput.changes toward the limit: one location plus 1025 changes is refused, not prompted', async () => {
+      const changes = Array.from({ length: 1025 }, (_, i) => ({ path: `c${i}`, kind: 'update' }))
+      const { res } = await ask({ toolCallId: 'oc', kind: 'edit', locations: [{ path: 'a.txt' }], rawInput: { changes } })
+      assert.deepEqual(res, CANCELLED)
+      assert.equal(requests.length, 0)
+    })
+
+    it('bounds nested location path arrays by the same budget', () => {
+      const nested = Array.from({ length: 1000 }, () => ({ path: Array.from({ length: 1000 }, () => 'same') }))
+      const mapped = mapAcpToolCallToPermissionInput({ kind: 'edit', locations: nested }, { cwd: tmpDir })
+      assert.equal(mapped.oversize, true)
+    })
+  })
+
+  describe('malformed shapes (second review)', () => {
+    it('a non-array locations value prompts even beside a valid in-cwd rawInput.path', async () => {
+      const { res } = await ask({ toolCallId: 'na', kind: 'edit', locations: { path: 'README.md' }, rawInput: { path: 'README.md' } }, { mode: 'auto' })
+      assert.equal(res, PENDING)
+      const nonArrayContent = await ask({ toolCallId: 'nb', kind: 'edit', content: 'x', rawInput: { path: 'README.md' } }, { mode: 'auto' })
+      assert.equal(nonArrayContent.res, PENDING)
+    })
+  })
+
   describe('single floor invariant', () => {
     it('reuses permission-floor.js for the per-root search check instead of re-deriving it', async () => {
       const { readFileSync } = await import('node:fs')

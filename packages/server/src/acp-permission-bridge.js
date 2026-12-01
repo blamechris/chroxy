@@ -33,7 +33,7 @@
 import { realpathSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isFlooredTarget, FLOOR_MAX_CALL_TARGETS } from './permission-floor.js'
+import { isFlooredTarget, collectChangeTargets, FLOOR_MAX_CALL_TARGETS } from './permission-floor.js'
 import { resolveTargetComponentwiseSync } from './utils/componentwise-resolver.js'
 import { isPathWithin } from './utils/path-containment.js'
 
@@ -95,7 +95,32 @@ function normalizePathString(value) {
  * would be copied, so an agent-sized array is never enumerated past the cap.
  */
 function newFacts() {
-  return { paths: new Set(), malformed: false, oversize: false }
+  return { paths: new Set(), malformed: false, oversize: false, selectors: [], selectorsBad: false, budget: MAX_DECLARED_ELEMENTS }
+}
+
+// The most elements all of a call's target-bearing arrays may DECLARE in total
+// (each one also may not exceed FLOOR_MAX_CALL_TARGETS on its own). Lengths are
+// compared before anything is enumerated or copied.
+const MAX_DECLARED_ELEMENTS = FLOOR_MAX_CALL_TARGETS * 4
+const MAX_SELECTORS = 16
+
+function spend(facts, n) {
+  facts.budget -= n
+  if (n > FLOOR_MAX_CALL_TARGETS || facts.budget < 0) facts.oversize = true
+  return !facts.oversize
+}
+
+/** Every search selector spelling (`glob`, `include`) a call supplies; each is judged. */
+function collectSelectors(facts, rawInput) {
+  for (const key of ['glob', 'include']) {
+    const value = rawInput[key]
+    if (value === undefined || value === null) continue
+    let text = null
+    if (typeof value === 'string') text = value
+    else if (Array.isArray(value) && value.length <= 64 && value.every((v) => typeof v === 'string')) text = value.join(' ')
+    if (text === null || facts.selectors.length >= MAX_SELECTORS) { facts.selectorsBad = true; continue }
+    if (!facts.selectors.includes(text)) facts.selectors.push(text)
+  }
 }
 
 function addPath(facts, value, { blankIsMalformed = false } = {}) {
@@ -114,17 +139,23 @@ function addPath(facts, value, { blankIsMalformed = false } = {}) {
  * caller then requires a prompt.
  */
 function collectPaths(facts, tc) {
+  const raw = isPlainObject(tc.rawInput) ? tc.rawInput : null
+  // Declared lengths first: nothing is enumerated or copied once any target-bearing
+  // array (locations, diff content, rawInput.changes) is over the limit.
+  for (const arr of [tc.locations, tc.content, raw?.changes]) {
+    if (Array.isArray(arr) && !spend(facts, arr.length)) return
+  }
   if (tc.locations !== undefined && tc.locations !== null) {
     if (!Array.isArray(tc.locations)) facts.malformed = true
-    else if (tc.locations.length > FLOOR_MAX_CALL_TARGETS) facts.oversize = true
     else {
       for (const loc of tc.locations) {
         if (typeof loc === 'string') {
           // Not the ACP shape (`{ path }`), but the path is still judged.
           facts.malformed = true
           addPath(facts, loc)
-        } else if (isPlainObject(loc) && Array.isArray(loc.path) && loc.path.length <= FLOOR_MAX_CALL_TARGETS) {
+        } else if (isPlainObject(loc) && Array.isArray(loc.path)) {
           facts.malformed = true
+          if (!spend(facts, loc.path.length)) return
           for (const element of loc.path) addPath(facts, element)
         } else if (isPlainObject(loc)) {
           addPath(facts, loc.path, { blankIsMalformed: true })
@@ -137,7 +168,6 @@ function collectPaths(facts, tc) {
   }
   if (tc.content !== undefined && tc.content !== null) {
     if (!Array.isArray(tc.content)) facts.malformed = true
-    else if (tc.content.length > FLOOR_MAX_CALL_TARGETS) facts.oversize = true
     else {
       for (const item of tc.content) {
         if (isPlainObject(item) && item.type === 'diff') addPath(facts, item.path, { blankIsMalformed: true })
@@ -145,29 +175,24 @@ function collectPaths(facts, tc) {
       }
     }
   }
-  if (isPlainObject(tc.rawInput)) {
+  if (raw) {
     for (const key of RAW_PATH_FIELDS) {
-      const value = tc.rawInput[key]
+      const value = raw[key]
       if (value === undefined || value === null) continue
       addPath(facts, value)
     }
+    // rawInput.changes: the patch-shaped list (path, and a rename's destination),
+    // read by the same extraction the floor and scoped rules use.
+    if (raw.changes !== undefined && raw.changes !== null) {
+      if (!Array.isArray(raw.changes)) facts.malformed = true
+      else {
+        const { complete, paths } = collectChangeTargets(raw.changes)
+        if (!complete) facts.malformed = true
+        for (const changePath of paths) addPath(facts, changePath)
+      }
+    }
+    collectSelectors(facts, raw)
   }
-}
-
-/**
- * The search selector (`glob`, or the `include` spelling) as a string the
- * floor's Grep check understands. `undefined` = none; `null` = present but not
- * readable (the caller fails closed).
- */
-function searchSelector(rawInput) {
-  for (const key of ['glob', 'include']) {
-    const value = rawInput[key]
-    if (value === undefined || value === null) continue
-    if (typeof value === 'string') return value
-    if (Array.isArray(value) && value.length <= 64 && value.every((v) => typeof v === 'string')) return value.join(' ')
-    return null
-  }
-  return undefined
 }
 
 /**
@@ -189,8 +214,19 @@ export class AcpToolCallMemory {
     if (!isPlainObject(update) || !nonEmptyString(update.toolCallId)) return
     const id = update.toolCallId
     const prior = this._calls.get(id)
-    const facts = prior ? { paths: new Set(prior.paths), malformed: prior.malformed, oversize: prior.oversize } : newFacts()
+    const facts = newFacts()
+    if (prior) {
+      for (const p of prior.paths) facts.paths.add(p)
+      facts.malformed = prior.malformed
+      facts.oversize = prior.oversize
+      facts.selectors = [...prior.selectors]
+      facts.selectorsBad = prior.selectorsBad
+    }
     collectPaths(facts, update)
+    // Every kind the call has ever carried, not just the latest: a re-label must not
+    // drop the checks the earlier kind required.
+    const kinds = new Set(prior?.kinds || [])
+    if (nonEmptyString(update.kind)) kinds.add(update.kind)
     const rawInput = { ...(prior?.rawInput || {}) }
     if (isPlainObject(update.rawInput)) {
       for (const key of REMEMBERED_RAW_FIELDS) {
@@ -200,10 +236,13 @@ export class AcpToolCallMemory {
     const entry = {
       kind: nonEmptyString(update.kind) ? update.kind : (prior?.kind ?? null),
       title: nonEmptyString(update.title) ? update.title : (prior?.title ?? null),
+      kinds,
       rawInput,
       paths: facts.paths,
       malformed: facts.malformed,
       oversize: facts.oversize,
+      selectors: facts.selectors,
+      selectorsBad: facts.selectorsBad,
     }
     this._calls.delete(id)
     this._calls.set(id, entry)
@@ -274,20 +313,26 @@ export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd } = {}) {
   const ownRaw = isPlainObject(tc.rawInput) ? tc.rawInput : {}
   const rawInput = { ...(known?.rawInput || {}), ...ownRaw }
 
-  const facts = newFacts()
-  if (known) {
-    for (const p of known.paths) facts.paths.add(p)
-    facts.malformed = known.malformed
-    facts.oversize = known.oversize
-  }
   // Request first, hydrated paths after: the order the agent most recently named them.
   const ordered = newFacts()
   collectPaths(ordered, tc)
-  for (const p of facts.paths) ordered.paths.add(p)
-  if (ordered.paths.size > FLOOR_MAX_CALL_TARGETS) ordered.oversize = true
-  ordered.malformed = ordered.malformed || facts.malformed
-  ordered.oversize = ordered.oversize || facts.oversize
+  if (known) {
+    for (const p of known.paths) ordered.paths.add(p)
+    for (const sel of known.selectors) if (!ordered.selectors.includes(sel)) ordered.selectors.push(sel)
+    ordered.malformed = ordered.malformed || known.malformed
+    ordered.oversize = ordered.oversize || known.oversize
+    ordered.selectorsBad = ordered.selectorsBad || known.selectorsBad
+  }
+  if (ordered.paths.size > FLOOR_MAX_CALL_TARGETS || ordered.selectors.length > MAX_SELECTORS) ordered.oversize = true
+  // Over the limit: nothing below enumerates or copies anything further.
+  if (ordered.oversize) {
+    return { toolName: 'acp_tool', input: {}, toolCallId, kind, requirePrompt: true, oversize: true }
+  }
   const allPaths = [...ordered.paths]
+  // Every kind this call has carried (latest wins for the tool name; the checks below
+  // are the UNION of what each kind requires).
+  const kinds = new Set(known?.kinds || [])
+  if (nonEmptyString(tc.kind)) kinds.add(tc.kind)
 
   // Own-property lookup against a null-prototype table prevents prototype keys
   // (e.g. `toString`, `constructor`) from matching, and unknown/omitted kinds
@@ -306,8 +351,8 @@ export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd } = {}) {
       input.file_path = allPaths[0]
     }
   }
-  const selector = toolName === 'Grep' ? searchSelector(input) : undefined
-  if (typeof selector === 'string' && typeof input.glob !== 'string') input.glob = selector
+  // Every selector alias, remembered or current, is what the Grep check sees.
+  if (ordered.selectors.length > 0) input.glob = ordered.selectors.join(' ')
 
   // Every synthetic change carries a valid PATCH_CHANGE_KINDS `kind` so
   // `collectChangeTargets()` returns `complete: true` for well-formed ACP
@@ -341,29 +386,35 @@ export function mapAcpToolCallToPermissionInput(toolCall, { known, cwd } = {}) {
   if (description) input.description = description
   else delete input.description
 
-  let requirePrompt = ordered.malformed
-  if (PATH_KINDS.has(kind)) {
-    if (allPaths.length === 0) requirePrompt = true
-    // Deleting or moving is never something a mode or a rule may approve silently.
-    if (kind === 'delete' || kind === 'move') requirePrompt = true
-    const base = (typeof cwd === 'string' && cwd.length > 0) ? cwd : process.cwd()
-    if (!requirePrompt) {
-      for (const p of allPaths) {
-        if (resolvesOutsideCwd(p, base)) { requirePrompt = true; break }
-      }
-    }
-    if (kind === 'search' && !requirePrompt) {
-      if (selector === null) requirePrompt = true
-      else {
-        // The floor's search checks read only `input.path`; ask it about every root.
-        for (const root of allPaths) {
-          const probe = { path: root, ...(selector !== undefined ? { glob: selector } : {}) }
-          if (isFlooredTarget('Grep', probe, base)) { requirePrompt = true; break }
+  let requirePrompt = ordered.malformed || ordered.selectorsBad
+  // A call that changed kind between updates is not judged by whichever label came
+  // last (a re-label must not shed checks): it always prompts.
+  if (kinds.size > 1) requirePrompt = true
+  const kindList = kinds.size > 0 ? [...kinds] : [null]
+  const base = (typeof cwd === 'string' && cwd.length > 0) ? cwd : process.cwd()
+  for (const k of kindList) {
+    if (PATH_KINDS.has(k)) {
+      if (allPaths.length === 0) requirePrompt = true
+      // Deleting or moving is never something a mode or a rule may approve silently.
+      if (k === 'delete' || k === 'move') requirePrompt = true
+      if (!requirePrompt) {
+        for (const p of allPaths) {
+          if (resolvesOutsideCwd(p, base)) { requirePrompt = true; break }
         }
       }
+      if (k === 'search' && !requirePrompt) {
+        // The floor's search checks read only `input.path`; ask it about every root,
+        // with every selector the call supplied.
+        const probes = ordered.selectors.length > 0 ? ordered.selectors : [undefined]
+        outer: for (const root of allPaths) {
+          for (const sel of probes) {
+            if (isFlooredTarget('Grep', { path: root, ...(sel !== undefined ? { glob: sel } : {}) }, base)) { requirePrompt = true; break outer }
+          }
+        }
+      }
+    } else if (!NON_PATH_KINDS.has(k)) {
+      requirePrompt = true
     }
-  } else if (!NON_PATH_KINDS.has(kind)) {
-    requirePrompt = true
   }
 
   return { toolName, input, toolCallId, kind, requirePrompt, oversize: ordered.oversize }

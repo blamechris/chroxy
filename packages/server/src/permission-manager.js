@@ -118,8 +118,10 @@ export const NOT_DELEGABLE_TOOLS = new Set(['mcp_spawn', 'request_permissions', 
 //     `command`, permission-checked by the same function as Bash.
 //   - `shell` — codex's app-server driver (codex-app-server-session.js).
 // Gemini sessions (gemini-session.js) declare `permissions: false` and never
-// call `handlePermission` at all; ACP-backed providers (acp-session.js) deny
-// every permission request outright without reaching this module either.
+// call `handlePermission` at all. ACP-backed providers (acp-session.js) DO reach
+// it, through acp-permission-bridge.js, which maps each `session/request_permission`
+// onto one of these tool names (an ACP `execute` is `Bash`) and fails closed
+// (`requirePrompt`) on anything the floor cannot judge.
 // This is a DENYLIST beside a tool roster that grows with every Claude Code
 // release (PowerShell and Monitor were missed when it was first written) — a
 // new command-executing tool is approvable until its name is added here.
