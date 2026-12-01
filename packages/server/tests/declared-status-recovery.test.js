@@ -120,11 +120,16 @@ test('archive native restore retains decision on real recovery recipe', async ()
   } finally { h.close() }
 })
 
+// Child startup (Node boot + sandbox setup + module graph) scales with host load, so it
+// gets its own generous budget. The post-signal budget covers only what is under test.
+const CHILD_STARTUP_BUDGET_MS = 30000
+const CHILD_EXIT_BUDGET_MS = 5000
+
 async function writeThenCrash(dir, mode = 'kill') {
   const child = spawn(process.execPath, ['--import', './tests/_setup.mjs', '--experimental-test-module-mocks', fileURLToPath(new URL('./fixtures/declared-status-crash-writer.mjs', import.meta.url)), dir, mode], {
     cwd: fileURLToPath(new URL('../', import.meta.url)), stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   })
-  let stderr = '', timer
+  let stderr = '', startupTimer, exitTimer
   child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-8192) })
   const exited = new Promise((resolve, reject) => {
     child.once('error', reject)
@@ -133,19 +138,22 @@ async function writeThenCrash(dir, mode = 'kill') {
   const ready = new Promise((resolve) => child.on('message', (message) => {
     if (message?.type === 'declared-state-ready') resolve()
   }))
-  const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('Crash writer exceeded 5 second ceiling')), 5000) })
+  const startupDeadline = new Promise((_, reject) => { startupTimer = setTimeout(() => reject(new Error(`Crash writer never became ready within ${CHILD_STARTUP_BUDGET_MS} ms`)), CHILD_STARTUP_BUDGET_MS) })
   try {
-    await Promise.race([ready, exited.then(() => { throw new Error(`Child exited before state ready: ${stderr}`) }), deadline])
+    await Promise.race([ready, exited.then(() => { throw new Error(`Child exited before state ready: ${stderr}`) }), startupDeadline])
+    clearTimeout(startupTimer)
     const saved = JSON.parse(readFileSync(join(dir, 'crash.json'), 'utf8')).sessions[0]
     assert.equal(saved.declaredStatus.decision, 'Pick crash target', 'readiness must follow successful persistence')
     if (mode === 'graceful') child.send('finish-gracefully')
     else assert.equal(child.kill('SIGKILL'), true, 'parent must actually issue the abrupt termination')
-    const exit = await Promise.race([exited, deadline])
+    const exitDeadline = new Promise((_, reject) => { exitTimer = setTimeout(() => reject(new Error(`Crash writer did not exit within ${CHILD_EXIT_BUDGET_MS} ms of the signal`)), CHILD_EXIT_BUDGET_MS) })
+    const exit = await Promise.race([exited, exitDeadline])
     assert.equal(exit.signal, 'SIGKILL', 'recovery proof requires parent-triggered SIGKILL')
     assert.equal(existsSync(join(dir, 'graceful-exit')), false, 'no shutdown cleanup may run')
     return saved
   } finally {
-    clearTimeout(timer)
+    clearTimeout(startupTimer)
+    clearTimeout(exitTimer)
     if (child.exitCode === null && child.signalCode === null) {
       child.kill('SIGKILL')
       let cleanupTimer
@@ -158,7 +166,7 @@ async function writeThenCrash(dir, mode = 'kill') {
   }
 }
 
-test('abrupt parent SIGKILL after ready then boot restore keeps persisted decision without shutdown cleanup', { timeout: 10000 }, async () => {
+test('abrupt parent SIGKILL after ready then boot restore keeps persisted decision without shutdown cleanup', { timeout: 45000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'declared-status-crash-'))
   let sm
   try {
@@ -172,7 +180,7 @@ test('abrupt parent SIGKILL after ready then boot restore keeps persisted decisi
   } finally { sm?.destroyAll(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('crash recovery proof rejects a child exiting before persistence readiness', { timeout: 10000 }, async () => {
+test('crash recovery proof rejects a child exiting before persistence readiness', { timeout: 45000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'declared-status-early-exit-'))
   try {
     await assert.rejects(writeThenCrash(dir, 'exit-before-ready'), /Child exited before state ready/)
@@ -180,7 +188,7 @@ test('crash recovery proof rejects a child exiting before persistence readiness'
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('crash recovery proof rejects graceful shutdown after persistence readiness', { timeout: 10000 }, async () => {
+test('crash recovery proof rejects graceful shutdown after persistence readiness', { timeout: 45000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'declared-status-graceful-'))
   try {
     await assert.rejects(writeThenCrash(dir, 'graceful'), /requires parent-triggered SIGKILL/)

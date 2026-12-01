@@ -142,16 +142,32 @@ describe('gemini stream bounds (#9416)', () => {
       assert.ok(err.message.includes('quota used up'))
     })
 
-    it('scans linearly: a long line arriving in tiny chunks completes quickly and intact', async () => {
+    it('scans linearly: a long line arriving in tiny chunks is searched once, and arrives intact', async () => {
       const text = 'q'.repeat(900 * 1024)
       const payload = textFrame(text, { finishReason: 'STOP' })
       const chunks = []
       for (let i = 0; i < payload.length; i += 30) chunks.push(payload.slice(i, i + 30))
-      const started = Date.now()
-      const { final } = await run(clientFor(okResponse(bodyOf(chunks))))
-      const elapsed = Date.now() - started
+      // Count the work, not the time (#9436): total characters handed to a newline search. A scan that
+      // only looks at each new chunk touches about payload.length characters; one that rescans the
+      // accumulated line per chunk touches ~payload.length * chunks / 2, which no host speed can hide.
+      // This wraps String.prototype.indexOf for the duration of the call only and counts newline
+      // searches; the shim itself carries no test seam.
+      const realIndexOf = String.prototype.indexOf
+      let scanned = 0
+      String.prototype.indexOf = function (needle, ...rest) {
+        if (needle === '\n') scanned += this.length
+        return realIndexOf.call(this, needle, ...rest)
+      }
+      let final
+      try {
+        ({ final } = await run(clientFor(okResponse(bodyOf(chunks)))))
+      } finally {
+        String.prototype.indexOf = realIndexOf
+      }
       assert.equal(final.content[0].text === text, true)
-      assert.ok(elapsed < 2500, `took ${elapsed} ms`)
+      assert.ok(chunks.length > 10_000, 'the fixture must be many small chunks for the bound to mean anything')
+      assert.ok(scanned >= payload.length / 2, `the newline scan was not observed (${scanned} chars): the counting hook no longer sees the shim's search`)
+      assert.ok(scanned <= 4 * payload.length, `newline search touched ${scanned} chars for a ${payload.length}-char payload in ${chunks.length} chunks: not linear`)
     })
 
     it('parses many events delivered in one chunk', async () => {
