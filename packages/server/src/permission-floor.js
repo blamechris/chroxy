@@ -1531,7 +1531,9 @@ function grepGlobFloored(input, rootRelative) {
  *
  *   - {@link SECRET_READ_FLOOR_TOOLS} (Read / Glob / Grep — non-mutating) are
  *     floored ONLY on secret + credential files ({@link isSecretReadTarget});
- *     reading a config dir stays benign and un-prompted.
+ *     reading a config dir stays benign and un-prompted. The one addition is a
+ *     Grep ROOTED at a directory holding those files, which floors unless an
+ *     include glob narrows it (see {@link CREDENTIAL_CONFIG_DIRS}).
  *   - EVERY other tool (the mutating ones, and any future/unknown tool) gets the
  *     full config-dir + secret floor ({@link isProtectedPathTarget}) — defaulting
  *     the unknown case to the STRONGER floor is fail-safe.
@@ -1655,7 +1657,7 @@ function _searchTargets(input) {
 // here: an ordinary project-root search is above `.claude`, and a search with
 // no `glob` already reads whatever the ignore rules let through (the documented
 // directory-search limit), so judging ancestors would prompt on every search.
-const CREDENTIAL_CONFIG_DIRS = Object.freeze([
+export const CREDENTIAL_CONFIG_DIRS = Object.freeze([
   ...CREDENTIAL_CONFIG_SEQUENCES.map((sequence) => sequence.slice(0, -1)),
   [CLAUDE_SETTINGS_DIR],
 ].filter((dir, i, all) => all.findIndex((d) => d.join('/') === dir.join('/')) === i))
@@ -1663,7 +1665,8 @@ const CREDENTIAL_CONFIG_DIRS = Object.freeze([
 /**
  * Is the absolute `resolved` itself one of the {@link CREDENTIAL_CONFIG_DIRS}
  * (its last path names, in the lowercased or canonical spelling)? A name that
- * cannot be canonicalised, or an 8.3 short name in the last positions, floors.
+ * cannot be canonicalised floors. An 8.3 short name never reaches this check:
+ * the read floor's own target scan floors it first.
  * @param {string} resolved
  * @param {object} call
  * @returns {boolean}
@@ -1672,7 +1675,6 @@ function _isCredentialConfigDir(resolved, call) {
   const pieces = resolved.split(/[/\\]+/).filter((s) => s.length > 0 && s !== '..').map(segmentName)
   const longest = Math.max(...CREDENTIAL_CONFIG_DIRS.map((d) => d.length))
   const tail = pieces.slice(-longest)
-  if (tail.some((name) => SHORT_NAME_SEGMENT.test(name))) return true
   const canonical = []
   for (const name of tail) {
     const form = _canonicalNameIn(name, call)

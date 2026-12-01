@@ -23,7 +23,7 @@ providers in #7004.
 | `id_rsa` / `id_dsa` / `id_ecdsa` / `id_ed25519`, `.npmrc`, `.pgpass`, `.netrc` | floored | floored |
 | `*.pem`, `*.key`, `*.p12`, `*.pfx` | floored | floored |
 | `.git/config`, `.git/credentials`, `.config/git/{config,credentials}`, `.claude/settings*.json` | floored (credential-dense) | floored |
-| Anything else inside `.git/`, `.claude/`, `.vscode/`, `.config/git/` | **not** floored — reading a config file is benign | floored |
+| Anything else inside `.git/`, `.claude/`, `.vscode/`, `.config/git/` | **not** floored — reading a single config file is benign (a `Grep` *rooted at* one of these directories is judged separately, see §1b) | floored |
 | `.mcp.json` (any depth) | **not** floored | floored |
 | Ordinary files inside one of Claude Code's own worktrees, `<cwd>/.claude/worktrees/<name>/…` | not floored | **not** floored — the worktree is a workspace root (#8741, below) |
 | `<claude config dir>/sessions/*.key` (the `*.key` rule above, in the configured directory), and a `Grep` / `Glob` rooted at that `sessions/` directory itself | floored | floored |
@@ -338,7 +338,11 @@ Two path families are floored for reads (and writes) on top of the name rules:
   directories is rooted there. `Glob` returns names only, so it stays unfloored
   there. A search rooted *above* such a directory (the project root, `$HOME`) is
   not judged by this rule and remains under the directory-search note in §
-  "A directory Grep reads what the ignore rules let through".
+  "A directory Grep reads what the ignore rules let through". The roots not judged
+  include the project root, `.config`, `.claude/worktrees/<name>` and `$HOME`.
+  A bare `Grep` rooted at one of the directories (no `glob`, only an exclusion
+  glob, or only a `type`) prompts, so pass an include glob or search a
+  subdirectory instead.
 - **Inbox sockets.** Any path at or below `/tmp/cc-socks` or `/private/tmp/cc-socks`,
   matched on the resolved absolute path (written and symlink-resolved), so a relative
   path, a `..` route, a symlink into it, and either spelling of `/tmp` on macOS all

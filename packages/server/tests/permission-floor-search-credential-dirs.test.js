@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 
 import { PermissionManager } from '../src/permission-manager.js'
 import { evaluateHookFloorRequest } from '../src/ws-permissions.js'
-import { isFlooredTarget, isSecretReadTarget, FLOOR_SECRET_NAMES } from '../src/permission-floor.js'
+import { isFlooredTarget, isSecretReadTarget, FLOOR_SECRET_NAMES, CREDENTIAL_CONFIG_DIRS } from '../src/permission-floor.js'
 import { SYMLINK_SUPPORTED, SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 
 /**
@@ -112,7 +112,12 @@ describe('the searched directories stay consistent with the read floor', () => {
       `${FLOOR_SECRET_NAMES.claudeSettings.dir}/${FLOOR_SECRET_NAMES.claudeSettings.prefix}${FLOOR_SECRET_NAMES.claudeSettings.suffix}`,
     ]
     const parents = new Set(floored.map((f) => f.slice(0, f.lastIndexOf('/'))))
-    assert.deepEqual([...parents].sort(), [...DIRS].sort(), 'roster of directories')
+    const searched = new Set(CREDENTIAL_CONFIG_DIRS.map((dir) => dir.join('/')))
+    // Both directions: no read-floored file's directory is missing from the
+    // list the search rule uses, and the list holds no directory without one.
+    for (const dir of parents) assert.ok(searched.has(dir), `${dir} holds a read-floored file but is not searched`)
+    for (const dir of searched) assert.ok(parents.has(dir), `${dir} is searched but holds no read-floored file`)
+    assert.deepEqual([...searched].sort(), [...DIRS].sort(), 'roster of directories')
     for (const dir of parents) {
       assert.equal(isFlooredTarget('Grep', { pattern: 'x', path: dir }, project), true, `${dir} searched`)
     }
@@ -126,5 +131,57 @@ describe('the searched directories stay consistent with the read floor', () => {
     const at = src.indexOf('const CREDENTIAL_CONFIG_DIRS')
     assert.ok(at > 0, 'directory table present')
     assert.ok(/CREDENTIAL_CONFIG_SEQUENCES\.map/.test(src.slice(at, at + 300)), 'derived from the sequences table')
+  })
+})
+
+describe('root names in other spellings', () => {
+  it('prompts for a root written with compatibility or case-folded forms', async () => {
+    for (const spelling of ['.\uFF47\uFF49\uFF54', '\uFF0Egit', '.G\u0130T', '.\uFF43\uFF4C\uFF41\uFF55\uFF44\uFF45', 'GIT~1', 'CLAUDE~1']) {
+      assert.equal(isFlooredTarget('Grep', { pattern: 'x', path: spelling }, project), true, `grep ${JSON.stringify(spelling)}`)
+    }
+  })
+})
+
+describe('an allow rule does not stand in for the prompt', () => {
+  function pmWith(cwd, setup) {
+    const pm = new PermissionManager({ log: silentLog, cwd })
+    setup(pm)
+    const events = []
+    pm.on('permission_request', (d) => events.push(d))
+    return { pm, events }
+  }
+  async function prompts(setup, input, cwd = project) {
+    const { pm, events } = pmWith(cwd, setup)
+    const p = pm.handlePermission('Grep', input, null, 'default')
+    const prompted = events.length === 1
+    if (prompted) pm.respondToPermission(events[0].requestId, 'deny')
+    const result = await p
+    pm.destroy()
+    return { prompted, result }
+  }
+  const RULES = {
+    session: (pm) => pm.setRules([{ tool: 'Grep', decision: 'allow' }]),
+    durable: (pm) => pm.setPersistentRules([{ tool: 'Grep', decision: 'allow' }]),
+  }
+
+  it('prompts for a rooted Grep under a session or durable Grep allow rule', async () => {
+    for (const [kind, setup] of Object.entries(RULES)) {
+      for (const dir of DIRS) {
+        const { prompted } = await prompts(setup, { pattern: 'x', path: dir })
+        assert.equal(prompted, true, `${kind} rule, ${dir}`)
+      }
+    }
+  })
+
+  it('prompts for a pathless Grep whose cwd is such a directory, and not from the project root', async () => {
+    for (const [kind, setup] of Object.entries(RULES)) {
+      for (const dir of DIRS) {
+        const { prompted } = await prompts(setup, { pattern: 'x' }, join(project, dir))
+        assert.equal(prompted, true, `${kind} rule, cwd ${dir}`)
+      }
+      const { prompted, result } = await prompts(setup, { pattern: 'x' })
+      assert.equal(prompted, false, `${kind} rule, project root`)
+      assert.equal(result.behavior, 'allow')
+    }
   })
 })
