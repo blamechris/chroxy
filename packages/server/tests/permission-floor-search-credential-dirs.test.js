@@ -1,0 +1,130 @@
+import { describe, it, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, symlinkSync, rmSync, realpathSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
+import { PermissionManager } from '../src/permission-manager.js'
+import { evaluateHookFloorRequest } from '../src/ws-permissions.js'
+import { isFlooredTarget, isSecretReadTarget, FLOOR_SECRET_NAMES } from '../src/permission-floor.js'
+import { SYMLINK_SUPPORTED, SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
+
+/**
+ * A Grep rooted at a directory that holds read-floored files reads
+ * those files. It prompts unless a glob narrows the search away from them.
+ * A Glob (names only) and a search rooted above such a directory are unchanged. Fixtures are temp dirs.
+ */
+
+const silentLog = { info() {}, warn() {} }
+let sandbox
+let project
+
+before(() => {
+  sandbox = realpathSync.native(mkdtempSync(join(tmpdir(), 'floor-search-dirs-')))
+  project = join(sandbox, 'project')
+  mkdirSync(join(project, '.git'), { recursive: true })
+  mkdirSync(join(project, '.claude'), { recursive: true })
+  mkdirSync(join(project, '.config', 'git'), { recursive: true })
+  mkdirSync(join(project, 'src'), { recursive: true })
+})
+after(() => rmSync(sandbox, { recursive: true, force: true }))
+
+async function inProcessPrompts(tool, input, mode) {
+  const pm = new PermissionManager({ log: silentLog, cwd: project })
+  const events = []
+  pm.on('permission_request', (d) => events.push(d))
+  const p = pm.handlePermission(tool, input, null, mode)
+  const prompted = events.length === 1
+  if (prompted) pm.respondToPermission(events[0].requestId, 'deny')
+  await p
+  pm.destroy()
+  return prompted
+}
+
+async function assertAll(tool, input, expected, label) {
+  assert.equal(isFlooredTarget(tool, input, project), expected, `${label}: predicate`)
+  assert.equal(evaluateHookFloorRequest({ tool_name: tool, tool_input: input }, project).floor, expected, `${label}: hook`)
+  for (const mode of ['auto', 'acceptEdits']) {
+    assert.equal(await inProcessPrompts(tool, input, mode), expected, `${label}: in-process ${mode}`)
+  }
+}
+
+const DIRS = ['.git', '.claude', '.config/git']
+
+describe('a search rooted at a directory holding read-floored files', () => {
+  it('prompts for a Grep rooted there, in every spelling of the root', async () => {
+    for (const dir of DIRS) {
+      for (const spelling of [dir, `./${dir}`, `${dir}/`, `src/../${dir}`, join(project, dir), dir.toUpperCase()]) {
+        await assertAll('Grep', { pattern: 'x', path: spelling }, true, `grep ${spelling}`)
+      }
+    }
+  })
+
+  it('prompts for a Grep whose pathless root is the cwd itself', () => {
+    for (const dir of DIRS) {
+      assert.equal(isFlooredTarget('Grep', { pattern: 'x' }, join(project, dir)), true, `pathless grep in ${dir}`)
+    }
+  })
+
+  it('prompts for a root reached through a link', { skip: SYMLINK_SUPPORTED ? false : SKIP_NO_SYMLINK }, async () => {
+    symlinkSync(join(project, '.git'), join(project, 'plain-link'))
+    await assertAll('Grep', { pattern: 'x', path: 'plain-link' }, true, 'link to .git')
+  })
+
+  it('does not prompt when the selector narrows the search away from the files', async () => {
+    await assertAll('Grep', { pattern: 'x', path: '.git', glob: '*.js' }, false, 'grep *.js')
+    await assertAll('Grep', { pattern: 'x', path: '.claude', glob: '*.md' }, false, 'grep *.md in .claude')
+  })
+
+  it('prompts when the selector can reach a protected file or only excludes', async () => {
+    await assertAll('Grep', { pattern: 'x', path: '.git', glob: 'config' }, true, 'glob names the file')
+    await assertAll('Grep', { pattern: 'x', path: '.claude', glob: '*.json' }, true, 'glob reaches settings')
+    await assertAll('Grep', { pattern: 'x', path: '.git', glob: '!*.js' }, true, 'exclusion only')
+  })
+})
+
+describe('searches that are not rooted at such a directory are unchanged', () => {
+  it('leaves project-root, subdirectory and other searches alone', async () => {
+    await assertAll('Grep', { pattern: 'x' }, false, 'pathless grep at project root')
+    await assertAll('Grep', { pattern: 'x', path: '.' }, false, 'grep .')
+    await assertAll('Grep', { pattern: 'x', path: 'src' }, false, 'grep src')
+    await assertAll('Glob', { pattern: '**/*' }, false, 'glob project root')
+    await assertAll('Glob', { pattern: '*', path: 'src' }, false, 'glob src')
+    await assertAll('Grep', { pattern: 'x', path: '.vscode' }, false, 'grep .vscode')
+    await assertAll('Grep', { pattern: 'x', path: '.config' }, false, 'grep .config')
+  })
+
+  it('does not prompt for a Glob, which lists names only', async () => {
+    for (const dir of DIRS) {
+      await assertAll('Glob', { pattern: '*', path: dir }, false, `glob ${dir}`)
+      assert.equal(isFlooredTarget('Glob', { pattern: '*' }, join(project, dir)), false, `pathless glob in ${dir}`)
+    }
+  })
+})
+
+describe('the searched directories stay consistent with the read floor', () => {
+  // Every read-floored file that sits directly in a directory must have that
+  // directory covered by the search rule, and every covered directory must hold
+  // at least one read-floored file. Checked in both directions.
+  it('covers exactly the parents of the read-floored credential files', () => {
+    const floored = [
+      ...FLOOR_SECRET_NAMES.credentialConfigPaths,
+      `${FLOOR_SECRET_NAMES.claudeSettings.dir}/${FLOOR_SECRET_NAMES.claudeSettings.prefix}${FLOOR_SECRET_NAMES.claudeSettings.suffix}`,
+    ]
+    const parents = new Set(floored.map((f) => f.slice(0, f.lastIndexOf('/'))))
+    assert.deepEqual([...parents].sort(), [...DIRS].sort(), 'roster of directories')
+    for (const dir of parents) {
+      assert.equal(isFlooredTarget('Grep', { pattern: 'x', path: dir }, project), true, `${dir} searched`)
+    }
+    for (const file of floored) {
+      assert.equal(isSecretReadTarget({ file_path: file }, project), true, `${file} is read-floored`)
+    }
+  })
+
+  it('keeps the directory list derived from the read-floor tables, not restated', () => {
+    const src = readFileSync(new URL('../src/permission-floor.js', import.meta.url), 'utf8')
+    const at = src.indexOf('const CREDENTIAL_CONFIG_DIRS')
+    assert.ok(at > 0, 'directory table present')
+    assert.ok(/CREDENTIAL_CONFIG_SEQUENCES\.map/.test(src.slice(at, at + 300)), 'derived from the sequences table')
+  })
+})
