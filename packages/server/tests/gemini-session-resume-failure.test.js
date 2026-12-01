@@ -1,19 +1,21 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { GeminiSession } from '../src/gemini-session.js'
 
-// A fake `gemini` that is a local script (never the real CLI). It logs its argv, and acts
+// A fake `gemini` that is a local node script (never the real CLI). It is run the way the other
+// Gemini tests run theirs: the binary is `process.execPath` and the script path is the first
+// argument, so nothing depends on a shebang, an executable bit or a `.cmd` shim (none of which
+// a Windows runner honours for a bare script). It logs its argv, and acts
 // on a `MODE:` marker in the prompt:
 //   NOINIT_FAIL  exits 3 right away without ever sending `init` (the CLI refused the id)
 //   INIT_FAIL    sends `init` with the id it was given plus a message, then exits 1 (a 429)
 //   GATED_FAIL   like NOINIT_FAIL, but only once a gate file exists (so a Stop can be armed first)
 //   OK           init, a result, exit 0
-const FAKE = (nodePath, dir) => `#!${nodePath}
-const fs = require('node:fs')
+const FAKE = (dir) => `const fs = require('node:fs')
 const args = process.argv.slice(2)
 fs.appendFileSync(${JSON.stringify(join(dir, 'argv.log'))}, JSON.stringify(args) + '\\n')
 const prompt = (args.find((a) => a.startsWith('--prompt=')) || '')
@@ -41,14 +43,17 @@ describe('GeminiSession --resume after a failed resumed turn', () => {
 
   const makeSession = () => {
     const dir = mkdtempSync(join(tmpdir(), 'chroxy-gemini-resume-fail-'))
-    const bin = join(dir, 'gemini-fake')
-    writeFileSync(bin, FAKE(process.execPath, dir))
-    chmodSync(bin, 0o755)
-    const session = new GeminiSession({ cwd: dir, skillsDir: dir, repoSkillsDir: null, spawnPreflight: () => bin })
+    const script = join(dir, 'gemini-fake.cjs')
+    writeFileSync(script, FAKE(dir))
+    // The real `_buildArgs` (it owns the --resume logic), run by node against the fake script.
+    class FakeCliGemini extends GeminiSession {
+      _buildArgs(text) { return [script, ...super._buildArgs(text)] }
+    }
+    const session = new FakeCliGemini({ cwd: dir, skillsDir: dir, repoSkillsDir: null, spawnPreflight: () => process.execPath })
     session._processReady = true // start() would demand credentials; no real CLI is involved
     const events = { error: [], result: [], stopped: [] }
     for (const name of Object.keys(events)) session.on(name, (e) => events[name].push(e))
-    cleanups.push(() => { session.destroy(); rmSync(dir, { recursive: true, force: true }) })
+    cleanups.push(() => { session.destroy(); rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }) })
     // The resume argument each spawned turn actually received, from the fake CLI's own log.
     const spawns = () => (existsSync(join(dir, 'argv.log'))
       ? readFileSync(join(dir, 'argv.log'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).find((a) => a.startsWith('--resume=')) ?? null)
