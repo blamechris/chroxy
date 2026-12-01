@@ -193,7 +193,7 @@ describe('acp-permission-bridge round 5', () => {
       const entry = memory.get('r')
       assert.equal(entry.title, null)
       assert.deepEqual(entry.rawInput, {})
-      assert.equal(entry.malformed, true)
+      assert.equal(entry.malformed, true, 'the rejected command forces a prompt')
     })
 
     it('an over-long toolCallId is not remembered and a request carrying one is refused', async () => {
@@ -260,5 +260,102 @@ describe('acp-permission-bridge round 5', () => {
       assert.equal(memory.get('many').oversize, true)
       assert.equal(reads.get, 0)
     })
+  })
+
+  describe('non-path keys must hold what their name says (round 6)', () => {
+    const URL_ENV = () => pathToFileURL(join(tmpDir, '.env')).href
+    for (const kind of ['read', 'search']) {
+      it(`a file: url naming .env prompts for a ${kind} with a benign location (auto)`, async () => {
+        const { res } = await ask({ toolCallId: 'u', kind, locations: [{ path: 'README.md' }], rawInput: { url: URL_ENV() } }, { mode: 'auto' })
+        assert.equal(res, PENDING)
+      })
+    }
+
+    it('a file: url naming .env prompts for a fetch (auto), and a web url or a benign file: url runs (control)', async () => {
+      assert.equal((await ask({ toolCallId: 'f1', kind: 'fetch', rawInput: { url: URL_ENV() } }, { mode: 'auto' })).res, PENDING)
+      assert.deepEqual((await ask({ toolCallId: 'f2', kind: 'fetch', rawInput: { url: 'https://example.com/x' } }, { mode: 'auto' })).res, ALLOW_ONCE)
+      assert.deepEqual((await ask({ toolCallId: 'f3', kind: 'read', locations: [{ path: 'README.md' }], rawInput: { url: 'https://example.com/x' } }, { mode: 'auto' })).res, ALLOW_ONCE)
+      assert.deepEqual((await ask({ toolCallId: 'f4', kind: 'read', locations: [{ path: 'README.md' }], rawInput: { url: pathToFileURL(join(tmpDir, 'README.md')).href } }, { mode: 'auto' })).res, ALLOW_ONCE)
+    })
+
+    const FOREIGN = {
+      'an object url': { url: { path: '.env' } },
+      'an object command': { command: { path: '/etc/passwd' } },
+      'an object content': { content: { path: '.env' } },
+      'an object exclude': { exclude: { path: '/etc' } },
+      'a number description': { description: 5 },
+      'a list under query': { query: ['.env'] },
+      'a list of non-strings under command': { command: [{ path: '.env' }] },
+      'a list of non-strings under ignore': { ignore: [1, 2] },
+      'an object text': { text: { a: 1 } },
+      'an object old_string': { old_string: { a: 1 } },
+      'an object new_string': { new_string: { a: 1 } },
+      'an object description': { description: { a: 1 } },
+      'an object excludes': { excludes: { a: 1 } },
+      'an object exclude_pattern': { exclude_pattern: { a: 1 } },
+    }
+    for (const [label, rawInput] of Object.entries(FOREIGN)) {
+      it(`${label} prompts for a path kind (auto)`, async () => {
+        const { res } = await ask({ toolCallId: 'k', kind: 'read', locations: [{ path: 'README.md' }], rawInput }, { mode: 'auto' })
+        assert.equal(res, PENDING)
+      })
+    }
+
+    it('strings, an argv list under command, and string lists under the exclusion keys run (control)', async () => {
+      const rawInput = { command: ['ls', '-la'], description: 'd', query: 'q', content: 'c', text: 't', old_string: 'o', new_string: 'n', exclude: 'a', excludes: ['b'], exclude_pattern: ['c'], ignore: 'i' }
+      assert.deepEqual((await ask({ toolCallId: 'ok', kind: 'read', locations: [{ path: 'README.md' }], rawInput }, { mode: 'auto' })).res, ALLOW_ONCE)
+    })
+
+    it('a non-path kind keeps normal policy whatever those keys hold', async () => {
+      assert.deepEqual((await ask({ toolCallId: 'np', kind: 'execute', rawInput: { command: { path: 'x' } } }, { mode: 'auto' })).res, ALLOW_ONCE)
+    })
+  })
+
+  describe('an over-long title is display text only (round 6)', () => {
+    it('is dropped without a prompt, remembered or on the request', async () => {
+      const memory = new AcpToolCallMemory()
+      memory.record({ toolCallId: 'lt', kind: 'read', title: 'x'.repeat(5000), locations: [{ path: 'README.md' }] })
+      assert.equal(memory.get('lt').title, null)
+      assert.equal(memory.get('lt').malformed, false)
+      assert.deepEqual((await ask({ toolCallId: 'lt' }, { mode: 'auto', memory })).res, ALLOW_ONCE)
+      assert.deepEqual((await ask({ toolCallId: 'lt2', kind: 'read', title: 'x'.repeat(5000), locations: [{ path: 'README.md' }] }, { mode: 'auto' })).res, ALLOW_ONCE)
+    })
+  })
+
+  describe('an over-long kind on a request or update for a remembered call (round 6)', () => {
+    it('prompts for a request whose own kind is over-long even though the remembered kind is fine', async () => {
+      const memory = new AcpToolCallMemory()
+      memory.record({ toolCallId: 'rk', kind: 'read', locations: [{ path: 'README.md' }] })
+      assert.deepEqual((await ask({ toolCallId: 'rk' }, { mode: 'auto', memory })).res, ALLOW_ONCE)
+      assert.equal((await ask({ toolCallId: 'rk', kind: 'k'.repeat(100) }, { mode: 'auto', memory })).res, PENDING)
+    })
+
+    it('prompts after an update carrying an over-long kind', async () => {
+      const memory = new AcpToolCallMemory()
+      memory.record({ toolCallId: 'uk', kind: 'read', locations: [{ path: 'README.md' }] })
+      memory.record({ toolCallId: 'uk', kind: 'k'.repeat(100) })
+      assert.equal((await ask({ toolCallId: 'uk' }, { mode: 'auto', memory })).res, PENDING)
+    })
+  })
+
+  describe('foreign keys on every content block shape (round 6)', () => {
+    const README = { kind: 'edit', locations: [{ path: 'README.md' }] }
+    const wrap = (content) => ({ ...README, content: [{ type: 'content', content }] })
+    // In-cwd file URIs, so only the foreign key (not an outside-cwd target) can cause the prompt.
+    const CASES = (dir) => ({
+      'a string-valued foreign key on a text block': wrap({ type: 'text', text: 'x', uri: '.env' }),
+      'an object-valued foreign key on a text block': wrap({ type: 'text', text: 'x', path: { a: '.env' } }),
+      'a foreign key on an image block': wrap({ type: 'image', data: 'AA==', mimeType: 'image/png', path: '.env' }),
+      'a foreign key on an audio block': wrap({ type: 'audio', data: 'AA==', mimeType: 'audio/wav', file: '.env' }),
+      'a foreign key on a resource_link block': wrap({ type: 'resource_link', uri: pathToFileURL(join(dir, 'README.md')).href, name: 'x', path: '.env' }),
+      'a foreign key on a resource block': wrap({ type: 'resource', resource: { uri: pathToFileURL(join(dir, 'README.md')).href, text: 'x' }, path: '.env' }),
+      'a foreign key on the inner resource object': wrap({ type: 'resource', resource: { uri: pathToFileURL(join(dir, 'README.md')).href, text: 'x', path: '.env' } }),
+    })
+    for (const label of Object.keys(CASES('/unused'))) {
+      it(`${label} prompts (auto)`, async () => {
+        const { res } = await ask({ toolCallId: 'fk', ...CASES(tmpDir)[label] }, { mode: 'auto' })
+        assert.equal(res, PENDING)
+      })
+    }
   })
 })

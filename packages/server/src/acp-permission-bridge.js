@@ -85,6 +85,14 @@ const NON_PATH_FIELDS = [
   'changes', 'command', 'description', 'query', 'url', 'content', 'text',
   'old_string', 'new_string', 'exclude', 'excludes', 'exclude_pattern', 'ignore',
 ]
+// The non-path keys must HOLD what their name says, or the call is unjudgeable for a path
+// kind (an object under `command` or `content` may carry a path): text keys hold a string
+// (`command` may also be an argv list of strings, which the prompt description reads);
+// the exclusion keys hold a string or a list of strings. A `url` that is a file: URL is a
+// target exactly like `uri`; any other scheme is plain text for a non-path use.
+const TEXT_FIELDS = ['command', 'description', 'query', 'url', 'content', 'text', 'old_string', 'new_string']
+const LIST_OK_TEXT_FIELDS = new Set(['command'])
+const EXCLUDE_FIELDS = ['exclude', 'excludes', 'exclude_pattern', 'ignore']
 const RECOGNISED_RAW_FIELDS = new Set([...PATH_STRING_FIELDS, ...PATH_ARRAY_FIELDS, ...SELECTOR_FIELDS, ...NON_PATH_FIELDS])
 const MAX_RAW_ENTRIES = 256
 
@@ -109,6 +117,10 @@ const MAX_SELECTOR_LENGTH = 512
 // The most one remembered id may hold on to in total (paths, selectors, strings, kinds).
 const MAX_ENTRY_BYTES = 65536
 const SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]+:/
+
+function isStringList(v) {
+  return Array.isArray(v) && v.length <= MAX_REMEMBERED_ARRAY && v.every((e) => typeof e === 'string')
+}
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -386,6 +398,20 @@ function collectPaths(facts, tc) {
     if (value === undefined || value === null) continue
     addPath(facts, value)
   }
+  for (const key of TEXT_FIELDS) {
+    const value = raw[key]
+    if (value === undefined || value === null) continue
+    if (typeof value === 'string') {
+      if (key === 'url' && /^\s*file:/i.test(value)) addPath(facts, value)
+    } else if (!(LIST_OK_TEXT_FIELDS.has(key) && isStringList(value))) {
+      facts.unjudgeable = true
+    }
+  }
+  for (const key of EXCLUDE_FIELDS) {
+    const value = raw[key]
+    if (value === undefined || value === null || typeof value === 'string') continue
+    if (!isStringList(value)) facts.unjudgeable = true
+  }
   for (const key of PATH_ARRAY_FIELDS) {
     const value = raw[key]
     if (value === undefined || value === null) continue
@@ -444,6 +470,13 @@ function storedSize(entry) {
 }
 
 /**
+ * THREAT MODEL. The bridge judges what each `session/request_permission` itself declares.
+ * This memory only fills the gaps an honest agent leaves (an ID-only or partial request) and
+ * makes a re-label (a kind change, a later selector) sticky for as long as the id is remembered.
+ * It is not an authority: past MAX_REMEMBERED_TOOL_CALLS ids the oldest entry is evicted, and a
+ * request for an evicted id is judged on its own declared fields alone (an ID-only request with
+ * nothing to hydrate from has no kind and no target, so it still prompts).
+ *
  * Bounded memory of the metadata an agent sent in `tool_call` /
  * `tool_call_update` session updates, keyed by toolCallId. An ACP
  * `ToolCallUpdate` inside `session/request_permission` may omit everything but
@@ -492,8 +525,8 @@ export class AcpToolCallMemory {
       }
     }
     if (nonEmptyString(update.title)) {
-      if (update.title.length > MAX_TITLE_REMEMBERED) entry.malformed = true
-      else entry.title = update.title.trim()
+      // Display text only: an over-long title is dropped (stored nowhere), and causes no prompt.
+      if (update.title.length <= MAX_TITLE_REMEMBERED) entry.title = update.title.trim()
     }
     if (isPlainObject(update.rawInput)) {
       for (const key of REMEMBERED_RAW_FIELDS) {

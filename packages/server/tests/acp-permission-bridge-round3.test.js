@@ -231,7 +231,7 @@ describe('acp-permission-bridge round 3', () => {
       const mapped = mapAcpToolCallToPermissionInput({ kind: 'edit', locations }, { cwd: tmpDir, resolveTarget: fn })
       assert.equal(mapped.oversize, false)
       assert.equal(seen.calls, 30)
-      assert.equal(seen.budgets.size, 1, 'more than one walk budget was used across the paths of one call')
+      assert.equal(seen.budgets.size, 1, 'the paths of one call must share exactly one walk budget object')
       assert.ok([...seen.budgets][0].left <= 16384)
     })
 
@@ -282,12 +282,17 @@ describe('acp-permission-bridge round 3', () => {
       assert.equal(memory.get('p').oversize, true)
       assert.deepEqual((await ask({ toolCallId: 'p' }, { mode: 'auto', memory })).res, CANCELLED)
 
-      memory.record({ toolCallId: 'c', kind: 'execute', title: 'T'.repeat(50_000), rawInput: { command: 'echo '.concat('y'.repeat(100_000)) } })
+      memory.record({ toolCallId: 'c', kind: 'execute', rawInput: { command: 'echo '.concat('y'.repeat(100_000)) } })
       const entry = memory.get('c')
       assert.equal(entry.rawInput.command, undefined, 'an over-long value is rejected, not sliced')
-      assert.equal(entry.title, null, 'an over-long title is rejected, not sliced')
       assert.equal(entry.malformed, true, 'a rejected value forces a prompt')
       assert.equal((await ask({ toolCallId: 'c' }, { mode: 'auto', memory })).res, PENDING)
+
+      // A title is display text: an over-long one is dropped, not stored, and causes no prompt.
+      memory.record({ toolCallId: 't', kind: 'read', title: 'T'.repeat(50_000), locations: [{ path: 'a.txt' }] })
+      assert.equal(memory.get('t').title, null, 'an over-long title is dropped, not sliced')
+      assert.equal(memory.get('t').malformed, false, 'a long title must not cause a prompt')
+      assert.deepEqual((await ask({ toolCallId: 't' }, { mode: 'auto', memory })).res, ALLOW_ONCE)
     })
 
     it('clips the command in the prompt description', () => {

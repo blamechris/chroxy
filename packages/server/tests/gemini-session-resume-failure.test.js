@@ -95,9 +95,11 @@ describe('GeminiSession --resume after a failed resumed turn', () => {
     session._resumeSessionId = 'stop-me-not'
     await session.sendMessage('MODE:GATED_FAIL', [])
     session.markIntentionalStop()
-    const stopped = once(session, 'stopped')
+    // Both outcomes are emitted by the same child-close handler, so a broken stop flag fails
+    // here at once (the child exiting non-zero is reported as an error) instead of hanging.
+    const outcome = Promise.race([once(session, 'stopped').then(() => 'stopped'), once(session, 'error').then(() => 'error')])
     writeFileSync(join(dir, 'gate'), '')
-    await stopped
+    assert.equal(await outcome, 'stopped', 'a user Stop was reported as a failed turn')
     assert.equal(events.error.length, 0)
     assert.equal(session._resumeSessionId, 'stop-me-not')
   })
