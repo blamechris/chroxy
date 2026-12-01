@@ -1,5 +1,8 @@
-import { describe, it, beforeEach } from 'node:test'
+import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { EventEmitter } from 'events'
 import { registerProvider } from '../src/providers.js'
 import { SessionManager } from '../src/session-manager.js'
@@ -28,14 +31,22 @@ registerProvider('test-cost', StubSession)
 
 describe('cost budget tracking', () => {
   let sm
+  let stateDir
 
   beforeEach(() => {
+    // Per-test dir: a fixed /tmp path is shared (and overwritten) by concurrent
+    // suites, and leaks the state file plus its .bak (#9443).
+    stateDir = mkdtempSync(join(tmpdir(), 'chroxy-cost-budget-'))
     sm = new SessionManager({ skipPreflight: true,
       costBudget: 5.00,
       providerType: 'test-cost',
       defaultCwd: process.cwd(),
-      stateFilePath: '/tmp/test-cost-budget-state.json',
+      stateFilePath: join(stateDir, 'budget-state.json'),
     })
+  })
+
+  afterEach(() => {
+    rmSync(stateDir, { recursive: true, force: true })
   })
 
   it('tracks cumulative cost per session', () => {
@@ -139,7 +150,7 @@ describe('cost budget tracking', () => {
     const smNoBudget = new SessionManager({ skipPreflight: true,
       providerType: 'test-cost',
       defaultCwd: process.cwd(),
-      stateFilePath: '/tmp/test-cost-no-budget-state.json',
+      stateFilePath: join(stateDir, 'no-budget-state.json'),
     })
     const sid = smNoBudget.createSession({ name: 'Test' })
     const entry = smNoBudget.getSession(sid)

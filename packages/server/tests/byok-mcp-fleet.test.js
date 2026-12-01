@@ -1,7 +1,9 @@
-import { describe, it } from 'node:test'
+import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
+import { mkdtempSync, rmSync as rmSyncFs } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { recordTimerArms } from './test-helpers.js'
 import { MCPFleet, FLEET_KILL_GRACE_MS, DEFAULT_FLEET_START_CAP_MS, parseMcpToolName, mcpStateToStatus } from '../src/byok-mcp-fleet.js'
 import { MCP_STATES } from '../src/byok-mcp-client.js'
@@ -28,6 +30,12 @@ async function waitForReady(client, timeoutMs = 4000) {
 }
 
 describe('MCPFleet', () => {
+  // Per-test trust-store dir (the trust-gate and enable/disable tests write a
+  // trust store); removed in teardown so nothing lingers in the temp dir (#9443).
+  let trustDir
+  beforeEach(() => { trustDir = mkdtempSync(join(tmpdir(), 'chroxy-mcp-trust-test-')) })
+  afterEach(() => { rmSyncFs(trustDir, { recursive: true, force: true }) })
+
   it('aggregates tools from multiple ready servers with mcp__<server>__<tool> namespace', async () => {
     const tools = [{ name: 'echo', description: 'e', inputSchema: { type: 'object' } }]
     const fleet = new MCPFleet([
@@ -158,7 +166,7 @@ describe('MCPFleet', () => {
 
   describe('trust gate (#4457)', () => {
     it('consults trust store first — trusted tuple spawns without prompting', async () => {
-      const tmpStorePath = `/tmp/chroxy-mcp-trust-test-${process.pid}-${Date.now()}.json`
+      const tmpStorePath = join(trustDir, 'trust.json')
       const { recordTrust } = await import('../src/byok-mcp-trust.js')
       const server = { name: 'stub', command: process.execPath, args: [STUB], env: {} }
       recordTrust(server, tmpStorePath)
@@ -179,7 +187,7 @@ describe('MCPFleet', () => {
     })
 
     it('prompts on untrusted tuple; deny → DEAD, no persistence', async () => {
-      const tmpStorePath = `/tmp/chroxy-mcp-trust-test-${process.pid}-${Date.now()}-deny.json`
+      const tmpStorePath = join(trustDir, 'deny.json')
       const fs = await import('node:fs')
       const fakePermissionManager = { requestMcpTrust: async () => false }
       const fleet = new MCPFleet([cfg('untrusted')], {
@@ -194,7 +202,7 @@ describe('MCPFleet', () => {
     })
 
     it('prompts on untrusted tuple; allow → spawns + persists for next session', async () => {
-      const tmpStorePath = `/tmp/chroxy-mcp-trust-test-${process.pid}-${Date.now()}-allow.json`
+      const tmpStorePath = join(trustDir, 'allow.json')
       const fs = await import('node:fs')
       const fakePermissionManager = { requestMcpTrust: async () => true }
       const fleet = new MCPFleet([cfg('newserver')], {
@@ -219,7 +227,7 @@ describe('MCPFleet', () => {
     // this server came from — the whole point being to distinguish "my own
     // config" from "a repository I just cloned" (a `.mcp.json` server).
     it('forwards cfg.source into the requestMcpTrust payload', async () => {
-      const tmpStorePath = `/tmp/chroxy-mcp-trust-test-${process.pid}-${Date.now()}-source.json`
+      const tmpStorePath = join(trustDir, 'source.json')
       let captured = null
       const fakePermissionManager = {
         requestMcpTrust: async (req) => { captured = req; return true },
@@ -247,7 +255,7 @@ describe('MCPFleet', () => {
     // `.source` at all — the gate must forward `undefined` rather than
     // inventing a value, so the client can tell "no source" from "some source".
     it('omits source from the requestMcpTrust payload when cfg carries none', async () => {
-      const tmpStorePath = `/tmp/chroxy-mcp-trust-test-${process.pid}-${Date.now()}-nosource.json`
+      const tmpStorePath = join(trustDir, 'nosource.json')
       let captured = null
       const fakePermissionManager = {
         requestMcpTrust: async (req) => { captured = req; return true },
@@ -281,7 +289,7 @@ describe('MCPFleet', () => {
       // call recordTrust — the second write reads stale state and
       // clobbers the first. With the lock, prompts surface one at a
       // time and both allow decisions persist to disk.
-      const tmpStorePath = `/tmp/chroxy-mcp-trust-test-${process.pid}-${Date.now()}-serial.json`
+      const tmpStorePath = join(trustDir, 'serial.json')
       const fs = await import('node:fs')
       let activePrompts = 0
       let maxConcurrentPrompts = 0
@@ -434,7 +442,7 @@ describe('MCPFleet', () => {
     })
 
     it('re-enabling an already-trusted server does NOT re-prompt for trust', async () => {
-      const tmpStorePath = `/tmp/chroxy-mcp-trust-test-${process.pid}-${Date.now()}-toggle.json`
+      const tmpStorePath = join(trustDir, 'toggle.json')
       const fs = await import('node:fs')
       let prompts = 0
       const fakePermissionManager = { requestMcpTrust: async () => { prompts += 1; return true } }
