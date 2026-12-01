@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.11] - 2026-12-01
+
+### Added
+
+- **A native Google Gemini API provider, `gemini-byok` (#9412).** It runs on the in-process agent loop with the built-in Read, Write, Edit, Bash, Glob and Grep tools, the permission pipeline and the permission floor, MCP servers and project-instruction files, and needs no new dependency.
+  - The model list comes live from Gemini's model catalog, so new and preview models can be selected without a code change.
+  - Gemini's thinking output streams into the thinking bubble, and thought signatures survive multi-step tool calls.
+  - The thinking level is selectable, each model offering the levels its family supports plus `default` (#9431). Credential aliases on connections are honoured, and model discovery is bounded.
+  - Tool argument types (integer, number, boolean), tool-result images and thought signatures are kept intact through the translation (#9424).
+  - The response stream is bounded in line, event and total size, and a truncated, blocked or otherwise unsuccessful generation is reported as an error instead of a finished turn (#9428).
+  - The configured API key is removed from a turn's error text and the log, and a key the HTTP client cannot send is refused with a fixed message (#9423).
+- **Sessions created without a name are named after their project, for example `chroxy 7` (#9131).** A durable per-project counter issues the numbers, a name you give is always kept, and resumed sessions keep their names. Worktrees count toward their main repository. Set `sessionNaming: "legacy"` to keep `Session N`. The dashboard's New Session dialog leaves the name optional when the daemon numbers by project, and the mobile app sends no name when none is typed.
+- **A turn stopped before any reply now leaves a quiet "Stopped before a reply" row in the chat (#9276).** It shows live and after a reconnect, in the dashboard and the mobile app. A Stop after output has started still shows nothing extra, and the dashboard no longer announces a stopped turn as "Finished" (#9278).
+- **The dashboard keeps a local, privacy-filtered history of its own errors, with a reviewed Copy report in Settings -> Diagnostics (#9360, #9362).** Only allowlisted engine error templates and stack frames from the dashboard's own assets are kept. Nothing is uploaded.
+- **A read-only session-freshness reconciler and runner (#9311, #9314, #9316, #9320, #9322, #9324).** `chroxy freshness tick` grades how old each session's declared status is from the state file, the Claude Code session registry and the tail of Claude transcripts, writes a ledger and an outbox file, and sends nothing. It runs only from a pinned, stamped install; a development checkout is refused unless `--allow-dev-checkout` is passed. Follow-ups: a transcript tail with no status block reports `window_exhausted` (#9377), file-level read errors no longer trigger a source outage (#9379), held-back acknowledgement lines no longer spend the new-line budget (#9380), and the runner names the `.git` that blocks a pin and removes a stamp temp file when its rename fails (#9405).
+
 ### Changed
 
 - **Claude-provider sessions (claude-sdk, claude-cli, claude-tui and their Docker variants, web tasks) load project settings only after the owner trusts the folder.** The user's own Claude settings always load. The settings in a session's working directory (`.mcp.json`, `.claude/settings.json`, project `CLAUDE.md`, skills, agents and commands) do not, and `.claude/settings.local.json` never does. Every folder starts untrusted, including one with no command-bearing files, which loads its `CLAUDE.md` after one trust click.
@@ -18,10 +34,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - BYOK sessions are unchanged: each MCP server they start still needs an approval first.
   - A `Write` or `Edit` tool call on `.mcp.json` prompts under the permission floor; reading it does not.
   - The mobile app shows the same strip for the active session: whether its folder's project settings are trusted, with a **Review** dialog that lists what would run, **Trust this folder**, and **Stop trusting**, as the dashboard does. It is read-only unless the connection is the primary token and not bound to a session.
+- **The dashboard header fits narrow windows (#9421, #9426, #9430).** Header controls that do not fit move into the overflow menu, the right-hand group (CI chip, bell, More actions) stays on screen, the page no longer scrolls sideways at phone width, the header popover is bounded to the viewport, and the footer keeps the connection status visible.
+- **Unavailable continuation notices collapse (#9410, #9414).** Each notice has a headline that matches its state (next session ready, checking the seed, seed expired, seed unavailable), unavailable ones fold into a summary row, and **Dismiss all** clears them. Keyboard focus and the bulk controls stay reachable after a dismiss or a scroll.
+- **Toasts no longer cover the composer (#9166), and they draw beneath an open modal and pause until it closes (#9196).**
+- **The New Session dialog is tidier (#9174, #9190, #9143, #9298, #9231).** The modal fits its content and the viewport, every select uses one style, and the migration notice appears only for Claude-capable providers. The collapsed Advanced toggle names every non-default choice it holds, for example "Advanced (worktree isolation selected)". The Advanced toggle and the shared modal footer buttons have 44px tap targets.
+- **Tab past the Working directory field moves focus instead of taking a suggestion (#9134).** Tab completes a suggestion only after you have highlighted one with the arrow keys.
+- **Interrupting a turn before its first output asks for confirmation in the dashboard (#9244).** A held Stop key, a held permission shortcut and a held Enter on the Stop button each act once (#9269, #9274, #9350).
+- **Stop now says when it discarded queued follow-ups, in the dashboard and the mobile app (#9346).**
+- **Settings shows a saved provider override the connected server does not offer, and the migration notice (#9179).** The dashboard also gains a first-run hint in an empty chat, provider descriptions and a labelled Add server button (#9255).
+- **The sidebar menu hides Close Session for the last session (#9133).** The SDK provider badge tooltip reads "Claude Agent SDK, headless" instead of assuming API-key billing (#9135).
+- **`chroxy start` prints one line saying how many preflight warnings it hid (#9136).** `chroxy doctor` no longer announces the paused programmatic-credit cutover (#9176). `chroxy schedule` and the scheduler's refusal text name where the default provider comes from (#9177, #9200). Daemon CLIs say "could not verify" instead of "not running" for an unverified daemon record (#9335).
+- **A Codex request error shows a readable message (#9233), and the daemon logs a bounded, redacted copy of the raw payload of a Codex terminal error (#9409).**
+- **A deleted scheduled task whose session is kept explains why in that session (#9299).**
+- **Mission control and the tray badge group worktree sessions under their repository name (#9154).** Git changes outside a session's folder are shown as non-selectable and left out of bulk staging (#9155).
+- **The mobile app's Default provider chip describes the daemon's advertised default (#9158, #9358).** An answered permission record keeps its read-only detail view (#9160, #9187). Connection Failed Retry dials the current saved connection (#9357).
+- **The dashboard no longer stores a terminal buffer nothing reads (#9239).**
+- **The Docker image includes `ps` and `lsof`, so the orphan reaper runs inside it (#9326).** The reaper now logs a positive sweep line and warns once per cannot-check reason (#9253).
 
 ### Fixed
 
 - **The dashboard's Trust and Stop trusting buttons no longer stay disabled after a silent reconnect.** A trust change in flight is now cleared when the connection drops, like the other requests that wait on a reply.
+- **A `Grep` rooted at a directory that holds files the permission floor protects (`.git`, `.claude`, `.config/git`) now asks for permission in every mode unless an include glob narrows it (#9439).** The root is judged as written and with symlinks resolved, and a `Grep` with no path whose working directory is one of these directories is treated the same way.
+- **Tool inputs mask classic token shapes inside strings, explicit environment assignments such as `AWS_SECRET_ACCESS_KEY=...`, nested keys with secret-like names, and bare string inputs (#9104).** Quoted values of any length under a sensitive key name and PEM private-key blocks are masked whole (#9399).
+- **The binary-provenance root finder prefers the npm install directory when its manifest claims the launcher entry (#9103).** A package that ships its own `package.json` claiming the entry inside its tree now pins the outer install root, so a binary pin made under v0.11.10 for such a package mismatches once and needs a one-time re-pin.
+- **A scheduled task keeps its session across a daemon restart instead of creating a second one (#9247), waits for a freshly created session to finish starting before its first turn (#9263), and leaves a session a person is using alone (#9294).** Deleting a task keeps its session when the worktree holds unsaved work.
+- **Daemon wakes are bounded and kept out of the wrong turns.** After a set number of consecutive wakes with no typed input the next is refused (#9180); a retransmitted input no longer clears a user Stop (#9182); a wake into a session an orchestration or scheduler turn is driving is refused (#9183, #9304) and delivered once the session is released (#9305).
+- **A stopped, timed-out or errored orchestration turn's spend reaches the run ledger and budget (#9146, #9300).**
+- **Stop handling.** A claude-cli child that ignored the Stop is retired so its late reply is dropped (#9292), and a BYOK upstream error that races a Stop is shown instead of hidden (#9293).
+- **`set_model` accepts an overlay short ID whose target is on the provider's allowlist (#9152, #9303), and the dashboard header model tooltip describes the model the header already resolved (#9138).** Model display labels stay distinct when custom targets share a base label (#9107).
+- **Codex honours `willRetry` on an active turn (#9230).**
+- **A client that reconnects by history cursor receives tool input recorded after its `tool_start`, as `tool_input_backfill` (#9219).** A replayed reply's text is laid out around its tool cards as it streamed (#9371). A cleared permission prompt reads as expired live, as it does after a reload (#9369). A live container-lost error inside a replay window still marks the container lost (#9173).
+- **Closed-conversation transcripts, conversation previews and search handle claude-tui's string-content prompts (#9364, #9365).**
+- **`check_git_repo` bounds its whole probe, so a hung mount frees its slot (#9367).** A Glob that timed out waiting for a walk slot says so, and the daemon warns when walks stay stuck at the cap (#9185).
+- **The connection discovery record is no longer deleted when the OS refuses the pid probe (#9228).** Config-dir identities are compared by exact inode on Windows (#9352), and the bounded-regex match deadline starts once its worker can answer (#9354).
+- **A continuation announced during a metadata refresh gets its own baseline instead of being marked unavailable for good (#9404).**
+- **A usage-limit notice that mentions credits shows the usage-limit alert in claude-tui (#9105).**
+- **Dashboard.** The session panels reset on every active-session change (#9240); terminals stay mounted across a session switch (#9258); a background session's synthesized output and synthesized lines in a claude-tui terminal stay out of the live terminal (#9261, #9264); socket-scoped request state clears when a new connection replaces a live socket (#9306); a tracked session with no billed turns is not shown as a measured zero in the Tokens panel (#9356); and the Modal's in-flight Escape guard compares on one clock (#9378).
+- **Mobile app.** Open thinking blocks settle when a server error or a session crash ends a turn (#9337), and a sessionless informational server error no longer ends the active turn (#9347, also in the dashboard).
 
 ## [0.11.10] - 2026-11-11
 
