@@ -494,10 +494,14 @@ describe('stream pins (#9427)', () => {
     const toolIdx = final.content.flatMap((b, i) => (b.type === 'tool_use' ? [i] : []))
     assert.equal(toolIdx.length, 2)
     for (const i of toolIdx) {
-      assert.deepEqual(kinds(i), ['content_block_start', 'content_block_delta', 'content_block_stop'], `block ${i}`)
       const start = events.find((e) => e.index === i && e.type === 'content_block_start')
-      assert.equal(start.content_block.id, final.content[i].id)
       const delta = events.find((e) => e.index === i && e.type === 'content_block_delta')
+      const stop = events.find((e) => e.index === i && e.type === 'content_block_stop')
+      assert.ok(start, `no start event for index ${i}`)
+      assert.ok(delta, `no delta event for index ${i}`)
+      assert.ok(stop, `no stop event for index ${i}`)
+      assert.deepEqual(kinds(i), ['content_block_start', 'content_block_delta', 'content_block_stop'], `block ${i}`)
+      assert.equal(start.content_block.id, final.content[i].id)
       assert.deepEqual(JSON.parse(delta.delta.partial_json), final.content[i].input)
     }
     // the two calls are released one after the other, in the order they were made
