@@ -1531,7 +1531,9 @@ function grepGlobFloored(input, rootRelative) {
  *
  *   - {@link SECRET_READ_FLOOR_TOOLS} (Read / Glob / Grep — non-mutating) are
  *     floored ONLY on secret + credential files ({@link isSecretReadTarget});
- *     reading a config dir stays benign and un-prompted.
+ *     reading a config dir stays benign and un-prompted. The one addition is a
+ *     Grep ROOTED at a directory holding those files, which floors unless an
+ *     include glob narrows it (see {@link CREDENTIAL_CONFIG_DIRS}).
  *   - EVERY other tool (the mutating ones, and any future/unknown tool) gets the
  *     full config-dir + secret floor ({@link isProtectedPathTarget}) — defaulting
  *     the unknown case to the STRONGER floor is fail-safe.
@@ -1647,8 +1649,49 @@ function _searchTargets(input) {
   return targets
 }
 
+// The directories that hold the read-floored credential files, derived from
+// the same tables the read floor matches: the parent of each
+// CREDENTIAL_CONFIG_SEQUENCES entry (`.git`, `.config/git`) and the directory
+// of the `settings*.json` rule (`.claude`). A recursive search rooted at one of
+// them reads those files. Searches rooted ABOVE one are deliberately not judged
+// here: an ordinary project-root search is above `.claude`, and a search with
+// no `glob` already reads whatever the ignore rules let through (the documented
+// directory-search limit), so judging ancestors would prompt on every search.
+export const CREDENTIAL_CONFIG_DIRS = Object.freeze([
+  ...CREDENTIAL_CONFIG_SEQUENCES.map((sequence) => sequence.slice(0, -1)),
+  [CLAUDE_SETTINGS_DIR],
+].filter((dir, i, all) => all.findIndex((d) => d.join('/') === dir.join('/')) === i))
+
 /**
- * Where a Grep / Glob searches, against the inbox socket and sessions rules.
+ * Is the absolute `resolved` itself one of the {@link CREDENTIAL_CONFIG_DIRS}
+ * (its last path names, in the lowercased or canonical spelling)? A name that
+ * cannot be canonicalised floors, and so does an 8.3 short name in the last
+ * positions (a root that is the cwd itself has no relative segments for the
+ * read floor's target scan to see).
+ * @param {string} resolved
+ * @param {object} call
+ * @returns {boolean}
+ */
+function _isCredentialConfigDir(resolved, call) {
+  const pieces = resolved.split(/[/\\]+/).filter((s) => s.length > 0 && s !== '..').map(segmentName)
+  const longest = Math.max(...CREDENTIAL_CONFIG_DIRS.map((d) => d.length))
+  const tail = pieces.slice(-longest)
+  if (tail.some((name) => SHORT_NAME_SEGMENT.test(name))) return true
+  const canonical = []
+  for (const name of tail) {
+    const form = _canonicalNameIn(name, call)
+    if (form === null) return true
+    canonical.push(form)
+  }
+  const lowered = tail.map((name) => name.toLowerCase())
+  return CREDENTIAL_CONFIG_DIRS.some((dir) =>
+    [lowered, canonical].some((names) => names.length >= dir.length &&
+      dir.every((name, k) => names[names.length - dir.length + k] === name)))
+}
+
+/**
+ * Where a Grep / Glob searches, against the inbox socket, sessions and
+ * credential-config-directory rules.
  * A call with no path field searches from the session cwd, so the cwd stands
  * in for the missing root; a supplied root is judged in its written and its
  * symlink-resolved form. A Grep also floors from the sessions directory's
@@ -1674,6 +1717,11 @@ function _searchRootFloored(toolName, input, cwd) {
       for (const form of forms) {
         if (_hitsInboxSocketDir(form, call) || _isSessionsDir(form, call)) return true
         if (toolName === 'Grep' && !globAvoidsKeyFiles(input.glob) && _searchReachesSessions(form, call)) return true
+        // A Grep rooted at a directory holding read-floored files reads them
+        // unless a `glob` narrows it (the glob analysis floors one that can
+        // select a protected file). A Glob returns names only, so it is not
+        // judged here, as for the sessions directory's parent.
+        if (toolName === 'Grep' && _isCredentialConfigDir(form, call) && !globNarrowsSearch(input.glob)) return true
       }
     }
     return false
