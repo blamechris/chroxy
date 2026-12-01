@@ -271,6 +271,14 @@ describe('acp-permission-bridge round 5', () => {
       })
     }
 
+    it('the file: scheme is matched in any case (auto)', async () => {
+      const abs = join(tmpDir, '.env')
+      for (const url of [`FILE://${abs}`, `FiLe://${abs}`]) {
+        const { res } = await ask({ toolCallId: 'case', kind: 'read', locations: [{ path: 'README.md' }], rawInput: { url } }, { mode: 'auto' })
+        assert.equal(res, PENDING, url)
+      }
+    })
+
     it('a file: url naming .env prompts for a fetch (auto), and a web url or a benign file: url runs (control)', async () => {
       assert.equal((await ask({ toolCallId: 'f1', kind: 'fetch', rawInput: { url: URL_ENV() } }, { mode: 'auto' })).res, PENDING)
       assert.deepEqual((await ask({ toolCallId: 'f2', kind: 'fetch', rawInput: { url: 'https://example.com/x' } }, { mode: 'auto' })).res, ALLOW_ONCE)
@@ -292,6 +300,8 @@ describe('acp-permission-bridge round 5', () => {
       'an object new_string': { new_string: { a: 1 } },
       'an object description': { description: { a: 1 } },
       'an object excludes': { excludes: { a: 1 } },
+      'a 65-element command list': { command: Array(65).fill('a') },
+      'a 65-element exclude list': { exclude: Array(65).fill('a') },
       'an object exclude_pattern': { exclude_pattern: { a: 1 } },
     }
     for (const [label, rawInput] of Object.entries(FOREIGN)) {
@@ -304,6 +314,11 @@ describe('acp-permission-bridge round 5', () => {
     it('strings, an argv list under command, and string lists under the exclusion keys run (control)', async () => {
       const rawInput = { command: ['ls', '-la'], description: 'd', query: 'q', content: 'c', text: 't', old_string: 'o', new_string: 'n', exclude: 'a', excludes: ['b'], exclude_pattern: ['c'], ignore: 'i' }
       assert.deepEqual((await ask({ toolCallId: 'ok', kind: 'read', locations: [{ path: 'README.md' }], rawInput }, { mode: 'auto' })).res, ALLOW_ONCE)
+    })
+
+    it('lists of exactly 64 strings still run (control for the 65-element bound)', async () => {
+      const rawInput = { command: Array(64).fill('a'), exclude: Array(64).fill('a') }
+      assert.deepEqual((await ask({ toolCallId: 'l64', kind: 'read', locations: [{ path: 'README.md' }], rawInput }, { mode: 'auto' })).res, ALLOW_ONCE)
     })
 
     it('a non-path kind keeps normal policy whatever those keys hold', async () => {
