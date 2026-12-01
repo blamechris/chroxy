@@ -327,6 +327,18 @@ Two path families are floored for reads (and writes) on top of the name rules:
     search from an ordinary cwd is unchanged;
   - `Glob` returns names only, so it floors only when rooted *in* `sessions` (or the
     socket directory), never from the config directory or above.
+- **Directories that hold read-floored files.** A `Grep` rooted at one of the
+  directories that contain the credential-dense files of §1 (`.git`, `.claude`,
+  `.config/git`, derived from the same tables the read floor matches) recursively
+  reads those files, so it floors, in the written and the symlink-resolved spelling
+  of the root and in any case or `./`, trailing-`/` or `..` form. It does not floor
+  when an include `glob` narrows the search away from every protected file; a glob
+  that can select one (`config`, `*.json` under `.claude`, `*`), or that only
+  excludes, keeps the floor. A pathless `Grep` whose cwd is one of these
+  directories is rooted there. `Glob` returns names only, so it stays unfloored
+  there. A search rooted *above* such a directory (the project root, `$HOME`) is
+  not judged by this rule and remains under the directory-search note in §
+  "A directory Grep reads what the ignore rules let through".
 - **Inbox sockets.** Any path at or below `/tmp/cc-socks` or `/private/tmp/cc-socks`,
   matched on the resolved absolute path (written and symlink-resolved), so a relative
   path, a `..` route, a symlink into it, and either spelling of `/tmp` on macOS all
