@@ -2,7 +2,7 @@ import { describe, it, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, writeFileSync, unlinkSync, rmSync, statSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, unlinkSync, rmSync, statSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHttpHandler } from '../src/http-routes.js'
@@ -257,11 +257,18 @@ describe('continuation probe deadlines and slot', () => {
   let dir
   afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); dir = null })
   // First run (no marker file) blocks; later runs sleep `sleepMs` then answer.
-  function workerAt(sleepMs) {
+  // `slowFirstStartMs` makes the FIRST spawn dawdle before it does anything, as a
+  // slow Windows process start can: a deadline shorter than that kills it before
+  // it ever reaches the marker write (#9441).
+  function workerAt(sleepMs, { slowFirstStartMs = 0 } = {}) {
     dir = mkdtempSync(join(tmpdir(), 'continuation-probe-'))
     const marker = join(dir, 'marker')
     const worker = join(dir, 'worker.cjs')
     writeFileSync(worker, `const fs = require('fs')
+if (${slowFirstStartMs} > 0 && !fs.existsSync(${JSON.stringify(marker + '.slow')})) {
+  fs.writeFileSync(${JSON.stringify(marker + '.slow')}, '1')
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ${slowFirstStartMs})
+}
 process.stdin.resume()
 process.stdin.on('end', () => {
   const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
@@ -288,15 +295,32 @@ process.stdin.on('end', () => {
     assert.ok(Date.now() - started < 1000, 'returned at its own bound, not when the child closed')
     assert.equal(await holder, null)
   })
-  it('after a timeout kill a follow-up baseline call waits for the slot instead of getting null', async () => {
-    const worker = workerAt(0)
-    const probe = createContinuationProbe({ workerPath: worker, timeoutMs: 200 })
-    const entries = [{ id: 'x', seedPath: '/a', cwd: '/b' }]
-    assert.equal(await probe(entries), null, 'first child blocks and is killed at its deadline')
-    assert.equal(await probe(entries), null, 'positive control: a refresh call made while the slot is held still returns null at once')
-    const next = await probe(entries, { baseline: true })
-    assert.deepEqual(next, { x: 'y' })
-  })
+  // Hold the slot with a child that blocked and was then killed at its deadline.
+  // A child killed before it started never wrote the marker, so the NEXT spawn
+  // would block instead of answering and the follow-up could only time out
+  // (the Windows failure in #9441). Retry until the marker proves a started,
+  // blocked child was the one killed. A refresh call made while the previous
+  // (killed) child still holds the slot returns null at once, so pause between
+  // attempts; the attempt count is bounded.
+  async function holdSlotWithKilledChild(probe, entries) {
+    for (let attempt = 0; attempt < 50; attempt++) {
+      assert.equal(await probe(entries), null, 'a blocked or not-yet-started child is killed at its deadline')
+      if (existsSync(join(dir, 'marker'))) return
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    assert.fail('no spawned child ever started and blocked')
+  }
+  for (const [label, opts] of [['', {}], [' (first spawn starts slower than the deadline)', { slowFirstStartMs: 600 }]]) {
+    it(`after a timeout kill a follow-up baseline call waits for the slot instead of getting null${label}`, async () => {
+      const worker = workerAt(0, opts)
+      const probe = createContinuationProbe({ workerPath: worker, timeoutMs: 300 })
+      const entries = [{ id: 'x', seedPath: '/a', cwd: '/b' }]
+      await holdSlotWithKilledChild(probe, entries)
+      assert.equal(await probe(entries), null, 'positive control: a refresh call made while the slot is held still returns null at once')
+      const next = await probe(entries, { baseline: true })
+      assert.deepEqual(next, { x: 'y' })
+    })
+  }
 })
 
 describe('seed continuation HTTP flow', () => {
