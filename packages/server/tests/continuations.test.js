@@ -301,17 +301,23 @@ process.stdin.on('end', () => {
   // (the Windows failure in #9441). Retry until the marker proves a started,
   // blocked child was the one killed. A refresh call made while the previous
   // (killed) child still holds the slot returns null at once, so pause between
-  // attempts; the attempt count is bounded.
+  // attempts; the wait is bounded by time.
   async function holdSlotWithKilledChild(probe, entries) {
-    for (let attempt = 0; attempt < 50; attempt++) {
+    // Bounded by wall-clock time: while a killed child still holds the slot every
+    // attempt returns null at once, so an attempt count would only measure how
+    // slow the host is at closing a killed process.
+    const startedAt = Date.now()
+    let attempts = 0
+    while (Date.now() - startedAt < 15_000) {
+      attempts++
       assert.equal(await probe(entries), null, 'a blocked or not-yet-started child is killed at its deadline')
       if (existsSync(join(dir, 'marker'))) return
       await new Promise((resolve) => setTimeout(resolve, 20))
     }
-    assert.fail('no spawned child ever started and blocked')
+    assert.fail(`no spawned child started and blocked in ${Date.now() - startedAt} ms (${attempts} attempts)`)
   }
   for (const [label, opts] of [['', {}], [' (first spawn starts slower than the deadline)', { slowFirstStartMs: 600 }]]) {
-    it(`after a timeout kill a follow-up baseline call waits for the slot instead of getting null${label}`, async () => {
+    it(`after a timeout kill a follow-up baseline call waits for the slot instead of getting null${label}`, { timeout: 40_000 }, async () => {
       const worker = workerAt(0, opts)
       const probe = createContinuationProbe({ workerPath: worker, timeoutMs: 300 })
       const entries = [{ id: 'x', seedPath: '/a', cwd: '/b' }]
