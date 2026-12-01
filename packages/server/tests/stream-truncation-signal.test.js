@@ -15,7 +15,12 @@ describe('SessionManager — stream truncation client signal (#6431)', () => {
   it('emits one client-visible error session_event when an over-size delta is dropped', async (t) => {
     const { SessionManager } = await import('../src/session-manager.js')
     const tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-truncsig-'))
-    t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+    // Stop the debounced persist timer (and take the final synchronous write) BEFORE
+    // removing the dir: an un-unref'd timer would otherwise recreate it ~2 s later (#9443).
+    t.after(() => {
+      try { sm.destroyAll() } catch { /* sm was never constructed */ }
+      rmSync(tmpDir, { recursive: true, force: true })
+    })
     const tmpState = join(tmpDir, 'session-state.json')
     const sm = new SessionManager({ skipPreflight: true, stateFilePath: tmpState, persistenceDebounceMs: 0 })
     // Shrink the pending-stream cap so a small delta trips it (no 100MB alloc).
@@ -36,13 +41,17 @@ describe('SessionManager — stream truncation client signal (#6431)', () => {
     // error builder forwards only code + message, so we don't emit dead fields.
     assert.equal(errors[0].data.messageId, undefined)
 
-    sm.destroy?.()
   })
 
   it('does not emit for a normal-size stream', async (t) => {
     const { SessionManager } = await import('../src/session-manager.js')
     const tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-truncsig-ok-'))
-    t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+    // Stop the debounced persist timer (and take the final synchronous write) BEFORE
+    // removing the dir: an un-unref'd timer would otherwise recreate it ~2 s later (#9443).
+    t.after(() => {
+      try { sm.destroyAll() } catch { /* sm was never constructed */ }
+      rmSync(tmpDir, { recursive: true, force: true })
+    })
     const tmpState = join(tmpDir, 'session-state.json')
     const sm = new SessionManager({ skipPreflight: true, stateFilePath: tmpState, persistenceDebounceMs: 0 })
     sm._history._maxPendingStreamSize = 50
@@ -55,6 +64,5 @@ describe('SessionManager — stream truncation client signal (#6431)', () => {
 
     assert.equal(errors.length, 0, 'a normal stream emits no truncation error')
 
-    sm.destroy?.()
   })
 })

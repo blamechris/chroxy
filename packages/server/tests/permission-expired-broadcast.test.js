@@ -145,7 +145,12 @@ describe('permission_expired end-to-end broadcast (#2831)', () => {
       registerProvider('fake-permexp', FakePermExpSession)
 
       const tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-permexp-'))
-      t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+      // Stop the debounced persist timer (and take the final synchronous write) BEFORE
+      // removing the dir: an un-unref'd timer would otherwise recreate it ~2 s later (#9443).
+      t.after(() => {
+        try { sm.destroyAll() } catch { /* sm was never constructed */ }
+        rmSync(tmpDir, { recursive: true, force: true })
+      })
       const tmpState = join(tmpDir, 'session-state.json')
       const sm = new SessionManager({ skipPreflight: true,
         // providerType (NOT provider) is the SessionManager ctor opt that sets

@@ -32,11 +32,13 @@ registerProvider('test-cost', StubSession)
 describe('cost budget tracking', () => {
   let sm
   let stateDir
+  let extraManagers
 
   beforeEach(() => {
     // Per-test dir: a fixed /tmp path is shared (and overwritten) by concurrent
     // suites, and leaks the state file plus its .bak (#9443).
     stateDir = mkdtempSync(join(tmpdir(), 'chroxy-cost-budget-'))
+    extraManagers = []
     sm = new SessionManager({ skipPreflight: true,
       costBudget: 5.00,
       providerType: 'test-cost',
@@ -46,6 +48,10 @@ describe('cost budget tracking', () => {
   })
 
   afterEach(() => {
+    // createSession arms a 2 s debounced persist timer that is not unref'd and
+    // re-creates the dir on fire. destroyAll() cancels it and takes the final
+    // synchronous write, so nothing can touch stateDir after the rmSync (#9443).
+    for (const m of [sm, ...extraManagers]) m.destroyAll()
     rmSync(stateDir, { recursive: true, force: true })
   })
 
@@ -152,6 +158,7 @@ describe('cost budget tracking', () => {
       defaultCwd: process.cwd(),
       stateFilePath: join(stateDir, 'no-budget-state.json'),
     })
+    extraManagers.push(smNoBudget)
     const sid = smNoBudget.createSession({ name: 'Test' })
     const entry = smNoBudget.getSession(sid)
     const events = []
