@@ -40,7 +40,6 @@ describe('SessionManager — stream truncation client signal (#6431)', () => {
     // messageId/recoverable are intentionally absent — the normalizer's generic
     // error builder forwards only code + message, so we don't emit dead fields.
     assert.equal(errors[0].data.messageId, undefined)
-
   })
 
   it('does not emit for a normal-size stream', async (t) => {
@@ -63,6 +62,5 @@ describe('SessionManager — stream truncation client signal (#6431)', () => {
     sm._recordHistory('s2', 'stream_delta', { messageId: 'm9', delta: 'small' })
 
     assert.equal(errors.length, 0, 'a normal stream emits no truncation error')
-
   })
 })

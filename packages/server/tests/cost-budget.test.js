@@ -51,8 +51,16 @@ describe('cost budget tracking', () => {
     // createSession arms a 2 s debounced persist timer that is not unref'd and
     // re-creates the dir on fire. destroyAll() cancels it and takes the final
     // synchronous write, so nothing can touch stateDir after the rmSync (#9443).
-    for (const m of [sm, ...extraManagers]) m.destroyAll()
-    rmSync(stateDir, { recursive: true, force: true })
+    // try/finally: a throwing beforeEach (sm unassigned) or destroyAll() must not
+    // skip the removal. Reset sm so a stale manager from a prior test is never
+    // destroyed twice.
+    try {
+      for (const m of [sm, ...(extraManagers ?? [])]) m?.destroyAll()
+    } finally {
+      sm = undefined
+      extraManagers = undefined
+      rmSync(stateDir, { recursive: true, force: true })
+    }
   })
 
   it('tracks cumulative cost per session', () => {
