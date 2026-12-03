@@ -1215,10 +1215,7 @@ describe('DockerBackend.execInEnvironment()', () => {
   })
 
   it('rejects when the command exits non-zero (stderr message)', async () => {
-    const _mockExec = createMockExecFile({
-      errors: { exec: new Error('command failed') },
-    })
-    // Override to also supply stderr text
+    // Supply stderr text through a hand-rolled exec
     const backend = new DockerBackend({
       _execFile(_cmd, _args, _opts, cb) {
         cb(new Error('exit 1'), '', 'bash: no such file')

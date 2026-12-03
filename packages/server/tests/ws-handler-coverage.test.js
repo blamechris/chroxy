@@ -91,7 +91,7 @@ describe('resume_budget handler', () => {
   let ctx, client, ws
 
   beforeEach(() => {
-    const { manager, sessionsMap: _sessionsMap } = createMockSessionManager([
+    const { manager } = createMockSessionManager([
       { id: 'sess-1', name: 'Test', cwd: '/tmp' },
     ])
     manager.isBudgetPaused = () => true
@@ -464,7 +464,7 @@ describe('create_checkpoint handler', () => {
   })
 
   it('sends error when no resumeSessionId', async () => {
-    const { manager, sessionsMap: _sessionsMap } = createMockSessionManager([
+    const { manager } = createMockSessionManager([
       { id: 'sess-1', name: 'Test', cwd: '/tmp' },
     ])
     // resumeSessionId is undefined by default

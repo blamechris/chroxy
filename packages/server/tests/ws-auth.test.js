@@ -1859,22 +1859,22 @@ describe('handleKeyExchange', () => {
       assert.equal(errMsg.recoverable, false)
     })
 
-    it('clears the key exchange timeout on wrong message type', () => {
+    it('clears the key exchange timeout on wrong message type', async () => {
       const ws = makeMockWs()
-      let _cleared = false
-      const _fakeTimeout = { _cleared: false }
-      // We cannot intercept clearTimeout directly, but we verify the code path
-      // does not throw when called with a real (already-cleared) timeout reference
+      // The timer's callback would fire within 40ms if handleKeyExchange left it armed.
+      let timeoutFired = false
       const client = {
         ...makeMockClient({ authenticated: true }),
         encryptionPending: true,
-        _keyExchangeTimeout: setTimeout(() => {}, 999_999),
+        _keyExchangeTimeout: setTimeout(() => { timeoutFired = true }, 40),
         postAuthQueue: [],
       }
       const { ctx } = makeKeyExchangeCtx({ ws, client })
       handleKeyExchange(ctx, ws, { type: 'ping' })
       assert.equal(ws.closed, true)
-      clearTimeout(client._keyExchangeTimeout)  // cleanup dangling timer
+      await new Promise((r) => setTimeout(r, 120))
+      clearTimeout(client._keyExchangeTimeout)  // cleanup in case the assertion below fails
+      assert.equal(timeoutFired, false, 'key exchange timeout must be cleared on a wrong message type')
     })
   })
 })

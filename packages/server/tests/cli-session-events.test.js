@@ -639,7 +639,6 @@ describe('CliSession stream-event handling', () => {
     it('does not emit user_question for invalid JSON', () => {
       const session = createSession()
       const events = []
-      const _errors = []
       session.on('user_question', (data) => events.push(data))
 
       session._handleEvent(toolUseStart('AskUserQuestion', 'toolu_bad'))

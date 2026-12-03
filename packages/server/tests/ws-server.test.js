@@ -329,7 +329,7 @@ describe('WsServer drain behavior (multi-session mode)', () => {
     })
     const port = await startServerAndGetPort(server)
 
-    const { ws, messages: _messages } = await createClient(port, true)
+    const { ws } = await createClient(port, true)
 
     // Enable draining
     server.setDraining(true)
@@ -358,7 +358,7 @@ describe('WsServer drain behavior (multi-session mode)', () => {
     })
     const port = await startServerAndGetPort(server)
 
-    const { ws, messages: _messages } = await createClient(port, true)
+    const { ws } = await createClient(port, true)
 
     // Enable draining
     server.setDraining(true)
@@ -418,7 +418,7 @@ describe('WsServer drain behavior (multi-session mode)', () => {
     })
     const port = await startServerAndGetPort(server)
 
-    const { ws, messages: _messages } = await createClient(port, true)
+    const { ws } = await createClient(port, true)
 
     // Enable then disable draining
     server.setDraining(true)

@@ -163,9 +163,9 @@ describe('createPermissionHandler — validateHookAuth integration', () => {
     })
 
     const req = { headers: { authorization: 'Bearer test' }, on() {} }
-    let _statusCode = null
+    let statusCode = null
     const res = {
-      writeHead(code) { _statusCode = code },
+      writeHead(code) { statusCode = code },
       end() {},
       on() {},
     }
@@ -174,6 +174,8 @@ describe('createPermissionHandler — validateHookAuth integration', () => {
 
     assert.equal(hookAuthCalled, true, 'validateHookAuth should be called for /permission')
     assert.equal(bearerAuthCalled, false, 'validateBearerAuth should NOT be called for /permission')
+    // The (stubbed) validator owns the rejection response; the handler must not add its own.
+    assert.equal(statusCode, null, 'handler must not write a response after validateHookAuth rejects')
   })
 
   it('refuses, without consulting validateBearerAuth, when validateHookAuth is not provided', () => {

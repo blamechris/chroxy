@@ -82,7 +82,6 @@ describe('DockerSdkSession container lifecycle (integration)', { skip: SKIP }, (
 
       // The real start() calls super.start() which emits 'ready' via SdkSession
       // But SdkSession.start() sets _processReady — we can poll for it
-      const _origStart = session.start.bind(session)
       // Intercept _startContainer callback to know when container is ready
       const origStartContainer = session._startContainer.bind(session)
       session._startContainer = (_cb) => {
@@ -124,10 +123,6 @@ describe('DockerSdkSession container lifecycle (integration)', { skip: SKIP }, (
     const cliPath = session._containerCliPath
     assert.ok(cliPath, 'CLI path should be discovered')
     assert.ok(typeof cliPath === 'string' && cliPath.length > 0)
-    // Use shell form so && is interpreted; silently catch if file doesn't exist
-    const { stdout: _cliCheck } = await execFileAsync('docker', [
-      'exec', started, 'bash', '-c', `test -f ${cliPath} && echo exists`,
-    ], { timeout: 5000 }).catch(() => ({ stdout: '' }))
 
     // Clean up — destroy should remove the container
     session._containerId = started // restore since we intercepted

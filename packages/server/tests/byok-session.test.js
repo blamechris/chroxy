@@ -5051,9 +5051,7 @@ describe('ClaudeByokSession', () => {
       // returns the parent stream on the first 2 calls (round 1 + 2)
       // and the child stream impl on subsequent calls.
       const parentStreamFactory = session._client.messages.stream
-      let _totalCalls = 0
       session._client.messages.stream = (...streamArgs) => {
-        _totalCalls += 1
         // Parent emits exactly 1 stream call BEFORE the Task dispatches
         // (round 1 producing the tool_use), then exactly 1 stream call
         // AFTER (round 2 with the tool_result). The child fires its
@@ -6339,7 +6337,7 @@ describe('ClaudeByokSession', () => {
       // pending prompts so the user isn't left staring at modals.
       // BUT MCP trust prompts MUST NOT persist via the bypass — they
       // get denied so ~/.chroxy/mcp-trust.json stays untouched.
-      const { existsSync, readFileSync: _readFileSync } = await import('node:fs')
+      const { existsSync } = await import('node:fs')
       const session = new ClaudeByokSession({ cwd: '/tmp', model: 'claude-opus-4-8' })
       session._client = { messages: { stream: () => fakeStream([]) } }
       await session.start()

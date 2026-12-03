@@ -172,10 +172,10 @@ describe('EnvironmentManager.create()', () => {
 
   it('cleans up container when setup fails after start', async () => {
     // docker run succeeds, but exec (setup) fails
-    let _callCount = 0
+    const execArgs = []
     function mockExec(_cmd, args, opts, cb) {
       if (typeof opts === 'function') { cb = opts; opts = {} }
-      _callCount++
+      execArgs.push(args)
       if (args[0] === 'run') {
         cb(null, 'orphan-ctr\n', '')
         return
@@ -199,6 +199,11 @@ describe('EnvironmentManager.create()', () => {
     )
     // Environment should NOT be in the registry
     assert.equal(manager.list().length, 0)
+    // ...and the container started before the failure must be removed, not orphaned
+    assert.ok(
+      execArgs.some(a => a[0] === 'rm' && a.includes('orphan-ctr')),
+      'the half-created container must be removed'
+    )
   })
 
   it('includes security constraints in docker run', async () => {
@@ -1263,10 +1268,8 @@ describe('EnvironmentManager.create() with compose', () => {
 
   it('creates a compose environment with docker compose up', async () => {
     // Mock: compose -> up succeeds, ps returns JSON, exec succeeds (setup + install + prefix)
-    let _callCount = 0
     function mockExec(_cmd, args, opts, cb) {
       if (typeof opts === 'function') { cb = opts; opts = {} }
-      _callCount++
       if (args[0] === 'compose' && args.includes('up')) {
         cb(null, '', '')
         return
