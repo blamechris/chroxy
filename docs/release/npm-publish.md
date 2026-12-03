@@ -78,11 +78,48 @@ npm publish -w @chroxy/server --access public
 
 Expect an OTP prompt per publish if 2FA is on for writes.
 
+#### Before you start
+
+- **Publish from a clean checkout of the release tag.** The script refuses a dirty tree, and a long-lived checkout usually has untracked files. A detached worktree is the quickest clean copy:
+
+  ```bash
+  git worktree add --detach ../chroxy-release-X.Y.Z vX.Y.Z
+  cd ../chroxy-release-X.Y.Z && npm ci
+  ```
+
+- **Run it in an interactive terminal.** With no TTY, npm cannot offer the browser sign-in and fails with `EOTP` instead.
+- **Be at the browser before you start.** With 2FA on, each `npm publish` prints `Authenticate your account at … Press ENTER to open in the browser`. That sign-in expires after about 4 minutes, and an expired one fails with `E404` on `/-/v1/done` without publishing anything.
+
+  On a full run, the first prompt only appears after several minutes of verification. If step 1 has just passed on the same clean checkout, `--skip-verify` brings the first prompt up within seconds.
+
+#### If a publish stops part-way
+
+`+ @chroxy/<pkg>@X.Y.Z` means npm accepted the package, not that it can be installed yet. In the 0.11.11 publish:
+- `@chroxy/protocol` resolved about 2 minutes after it was accepted;
+- `@chroxy/server` took about 8 minutes;
+- the server tarball returned 404 for about 4 more minutes after `npm view` already showed it.
+
+The script waits about 2 minutes per package and then stops. Because it refuses to run when any of the three is already published, a run that stops after the first package has to be finished by hand:
+
+1. Check which packages are live: `npm view @chroxy/<pkg>@X.Y.Z version --prefer-online` for each of the three.
+2. Wait until the last published package prints its version. Then run the remaining commands from the block above, in order, waiting the same way after each one.
+
+Making the script wait longer and resume after a partial publish is tracked in #9446.
+
 ### 3. Confirm
 
 ```bash
 npm install -g @chroxy/server --prefer-online && chroxy doctor
 ```
+
+To check without replacing your own global install, install into a throwaway prefix with a temporary `HOME`:
+
+```bash
+T=$(mktemp -d) && HOME="$T" npm install -g --prefix "$T/prefix" @chroxy/server@X.Y.Z --prefer-online \
+  && HOME="$T" "$T/prefix/bin/chroxy" --version && HOME="$T" "$T/prefix/bin/chroxy" doctor
+```
+
+If that install fails with `404` on `server-X.Y.Z.tgz`, the tarball has not reached the registry yet. Wait until `curl -sI https://registry.npmjs.org/@chroxy/server/-/server-X.Y.Z.tgz` returns `200`, then retry.
 
 `--prefer-online` is not optional here. npm caches registry metadata, so a
 plain `npm install -g @chroxy/server` right after publishing will often install
