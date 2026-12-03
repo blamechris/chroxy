@@ -6625,9 +6625,17 @@ export class SessionManager extends EventEmitter {
         // Billing-class cost contract (#5630/#5629): which turns produce a
         // real dollar figure depends on the session's billing class.
         //   - subscription (claude-tui/claude-channel, and HOST claude-cli/sdk
-        //     BEFORE 2026-06-15): `total_cost_usd: null` → no per-turn dollar
-        //     charge; the cost accumulator stays zero and the UI shows the
-        //     no-dollar "Included (subscription)" chip.
+        //     BEFORE 2026-06-15): no per-turn dollar charge, and the UI shows
+        //     the no-dollar "Included (subscription)" chip. Do NOT assume the
+        //     provider sends `total_cost_usd: null` here (#8624): the Agent SDK
+        //     types it as a plain `number` on every result (sdk.d.ts
+        //     SDKResultSuccess / SDKResultError, `total_cost_usd: number`, SDK
+        //     0.2.141) and Claude Code computes it from token counts at its
+        //     built-in list prices, so a subscription login can deliver a finite
+        //     figure. The finite-cost gate below then accumulates an API-rate
+        //     EQUIVALENT, not spend. Billing class — not the presence of a
+        //     figure — decides whether it is a charge; the clients label it
+        //     (`formatSessionCostBadge` / `describeCostFigure` in store-core).
         //   - programmatic-credit (HOST claude-cli/sdk ON/AFTER 2026-06-15):
         //     real metered credit spend — the provider now forwards a finite
         //     `total_cost_usd`, so the finite-cost gate below accumulates it

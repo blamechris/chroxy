@@ -374,6 +374,9 @@ export {
   // formatters live in this one module.
   formatCostOverview,
   formatCostBreakdown,
+  // #8624: source + billing-class wording for the cost badge figure.
+  describeCostFigure,
+  formatSessionCostBadge,
   // #5039: error-path partial-cost helper shared by dashboard toast
   // sub-line and mobile Alert.alert body.
   formatPartialCostLine,
@@ -384,7 +387,7 @@ export {
   formatTokens,
   formatTokensCompact,
 } from './cost-format'
-export type { ErrorPartialCost } from './cost-format'
+export type { ErrorPartialCost, CostFigureContext, CostFigureDescription, CostFigureSource } from './cost-format'
 
 // #6201: shared duration formatters used by the app + dashboard activity
 // indicators (terse "Running Bash · 12s") and stream-stall chip (verbose

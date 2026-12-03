@@ -1848,6 +1848,8 @@ export function App() {
         // #8872: listed but not openable until the provider's start settles.
         starting: s.starting,
         provider: s.provider,
+        // #8624: lets the sidebar cost badge say whether its figure is a charge.
+        billingClass: s.billingClass,
         worktree: s.worktree,
         status: getSessionVisualStatus(s),
         // #3567: surface latched stdin-disabled flag from session_list.

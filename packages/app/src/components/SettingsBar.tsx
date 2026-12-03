@@ -2,8 +2,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Platform, Animated, AccessibilityInfo, Alert, Modal, Pressable, ScrollView, Switch, TextInput, Linking } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { findModelEntry, resolveCurrentModel, modelDisplayTarget, modelChoices, formatActiveModelLabel, resolveContextWindow, contextOccupancyTokens, contextFillPercent } from '@chroxy/store-core';
-import type { CumulativeUsage, PendingPermissionConfirm, SessionIntervention } from '@chroxy/store-core';
-import { formatCostBadge, stripAnsi } from '@chroxy/store-core';
+import type { BillingClass, CumulativeUsage, PendingPermissionConfirm, SessionIntervention } from '@chroxy/store-core';
+import { describeCostFigure, formatSessionCostBadge, stripAnsi } from '@chroxy/store-core';
 // #6901: single-source the Codex sandbox label/description for the read-only
 // active-sandbox badge (same list the create-time selector uses).
 import { CODEX_SANDBOX_MODE_META, type CodexSandboxMode, LEGACY_DEFAULT_THINKING_LEVEL, formatThinkingLevelLabel, isThinkingLevelMismatch } from '@chroxy/protocol';
@@ -81,7 +81,8 @@ export interface SettingsBarProps {
   // Server default cwd; only the no-active-session fallback for the summary.
   sessionCwd: string | null;
   // #8238: the ACTIVE session's cwd/repoCwd drive the summary location.
-  activeSession?: { cwd?: string | null; repoCwd?: string | null } | null;
+  // #8624: `billingClass` lets the cost badge say whether its figure is a charge.
+  activeSession?: { cwd?: string | null; repoCwd?: string | null; billingClass?: BillingClass | null } | null;
   isIdle: boolean;
   activeAgents: AgentInfo[];
   // #4764: chroxy-side intervention ring for the active session. When
@@ -371,6 +372,9 @@ export function SettingsBar({
   useEffect(() => {
     if (interventionCount === 0 && interventionsOpen) setInterventionsOpen(false);
   }, [interventionCount, interventionsOpen]);
+  // #8624: what the cost figure is (source) and whether it is billed.
+  const costFigure = describeCostFigure({ provider, billingClass: activeSession?.billingClass });
+  const costCtx = { provider, billingClass: activeSession?.billingClass };
   const hasCumulativeCost =
     !!cumulativeUsage && Number.isFinite(cumulativeUsage.costUsd) && cumulativeUsage.costUsd > 0;
   // Close a stale sheet if the cost predicate flips back to false (e.g.
@@ -566,10 +570,10 @@ export function SettingsBar({
             // resizing the visible badge.
             hitSlop={HEADER_BADGE_HIT_SLOP}
             accessibilityRole="button"
-            accessibilityLabel={`Session cost ${formatCostBadge(cumulativeUsage.costUsd)}. Tap for breakdown.`}
+            accessibilityLabel={`Session cost ${formatSessionCostBadge(cumulativeUsage.costUsd, costCtx)}${costFigure.notional ? ' (API-rate equivalent, not billed)' : ''}. Tap for breakdown.`}
             testID="session-cost-badge"
           >
-            <Text style={styles.costBadgeText}>{formatCostBadge(cumulativeUsage.costUsd)}</Text>
+            <Text style={styles.costBadgeText}>{formatSessionCostBadge(cumulativeUsage.costUsd, costCtx)}</Text>
           </Pressable>
         )}
         {expanded ? <Icon name="chevronDown" size={12} color={COLORS.textMuted} /> : <Icon name="chevronRight" size={12} color={COLORS.textMuted} />}
@@ -958,8 +962,18 @@ export function SettingsBar({
             >
               <Text style={styles.costSheetTitle}>Session cost</Text>
               <View style={styles.costSheetRow}>
-                <Text style={styles.costSheetLabel}>Total cost</Text>
-                <Text style={styles.costSheetValue}>${cumulativeUsage.costUsd.toFixed(4)}</Text>
+                <Text style={styles.costSheetLabel}>{costFigure.notional ? 'API-rate equivalent' : 'Total cost'}</Text>
+                <Text style={styles.costSheetValue}>{costFigure.notional ? '\u2248' : ''}${cumulativeUsage.costUsd.toFixed(4)}</Text>
+              </View>
+              {/* #8624: the figure's source and billing class, from the same
+                  helper as the dashboard tooltip so the wording cannot drift. */}
+              <View style={styles.costSheetRow}>
+                <Text style={styles.costSheetLabel}>Source</Text>
+                <Text style={styles.costSheetValue} testID="session-cost-source">{costFigure.sourceText}</Text>
+              </View>
+              <View style={styles.costSheetRow}>
+                <Text style={styles.costSheetLabel}>Billing</Text>
+                <Text style={styles.costSheetValue} testID="session-cost-billing">{costFigure.billingText}</Text>
               </View>
               <View style={styles.costSheetRow}>
                 <Text style={styles.costSheetLabel}>Turns billed</Text>
@@ -1597,6 +1611,9 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace',
     fontVariant: ['tabular-nums'],
+    flexShrink: 1,
+    textAlign: 'right',
+    marginLeft: 12,
   },
   costSheetDivider: {
     height: 1,

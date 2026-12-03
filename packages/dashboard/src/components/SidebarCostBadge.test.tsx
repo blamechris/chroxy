@@ -11,7 +11,7 @@
  */
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { render, screen, cleanup } from '@testing-library/react'
-import type { CumulativeUsage } from '@chroxy/store-core'
+import type { BillingClass, CumulativeUsage, SessionInfo } from '@chroxy/store-core'
 
 // The Sidebar component pulls in ServerPicker + ConversationSearch which
 // reach into the connection store. For the badge-render tests we don't
@@ -32,6 +32,7 @@ vi.mock('../store/connection', () => ({
 
 // Import AFTER vi.mock declarations so the mocks register first.
 import { Sidebar } from './Sidebar'
+import { SidebarTokenView } from './SidebarTokenView'
 // #4123: formatters now live in store-core, not Sidebar.tsx.
 import { formatCostBadge, formatCostBreakdown } from '@chroxy/store-core'
 // #5184: the configurable header badge component + its pure formatter.
@@ -119,7 +120,10 @@ describe('formatCostBreakdown (#4073)', () => {
 })
 
 describe('Sidebar cost badge rendering (#4073)', () => {
-  function makeProps(cumulativeUsage: CumulativeUsage | null | undefined) {
+  function makeProps(
+    cumulativeUsage: CumulativeUsage | null | undefined,
+    sessionExtra: { provider?: string; billingClass?: BillingClass } = {},
+  ) {
     return {
       repos: [
         {
@@ -133,6 +137,7 @@ describe('Sidebar cost badge rendering (#4073)', () => {
               name: 'session-1',
               isBusy: false,
               cumulativeUsage,
+              ...sessionExtra,
             },
           ],
           resumableSessions: [],
@@ -167,6 +172,48 @@ describe('Sidebar cost badge rendering (#4073)', () => {
     expect(title).toMatch(/Total cost: \$0\.4200/)
     expect(title).toContain(`Turns billed: ${localeNum(2)}`)
     expect(title).toContain(`Input tokens: ${localeNum(1000)}`)
+  })
+
+  // #8624: the SDK can send a finite total_cost_usd on a subscription login.
+  // The badge and the Tokens panel must then agree for the SAME session.
+  it('a subscription session never shows a bare $ figure beside "Included (subscription)"', () => {
+    const usage = { ...baseUsage, costUsd: 1.81, inputTokens: 1000, outputTokens: 500, turnsBilled: 4 }
+    render(<Sidebar {...makeProps(usage, { provider: 'claude-sdk', billingClass: 'subscription' })} />)
+    const badge = screen.getByTestId('sidebar-cost-badge-sess-1')
+    expect(badge.textContent).toBe('\u2248$1.81')
+    const title = badge.getAttribute('title') ?? ''
+    expect(title).toContain('API-rate equivalent: \u2248$1.8100')
+    expect(title).toContain('Source: reported by the provider (total_cost_usd)')
+    expect(title).toContain('Billing: not billed')
+    expect(title.includes('Total cost:')).toBe(false)
+    expect((badge.getAttribute('aria-label') ?? '').includes('not billed')).toBe(true)
+
+    const session: SessionInfo = {
+      sessionId: 'sess-1',
+      name: 'session-1',
+      cwd: '/tmp',
+      type: 'cli',
+      hasTerminal: false,
+      model: null,
+      permissionMode: null,
+      isBusy: false,
+      createdAt: 0,
+      conversationId: null,
+      provider: 'claude-sdk',
+      billingClass: 'subscription',
+      cumulativeUsage: usage,
+    }
+    render(<SidebarTokenView sessions={[session]} />)
+    expect(screen.getByTestId('sidebar-token-view-cost-subscription').textContent).toContain('Included (subscription)')
+  })
+
+  it('a byok session shows a plain $ figure whose tooltip says it is an estimate and a charge', () => {
+    render(<Sidebar {...makeProps({ ...baseUsage, costUsd: 0.42 }, { provider: 'claude-byok', billingClass: 'api-key' })} />)
+    const badge = screen.getByTestId('sidebar-cost-badge-sess-1')
+    expect(badge.textContent).toBe('$0.420')
+    const title = badge.getAttribute('title') ?? ''
+    expect(title).toContain('Source: estimated from token usage at list prices')
+    expect(title).toContain('Billing: a charge against your API key')
   })
 
   it('hides the badge when costUsd is exactly 0 (subscription-billed session)', () => {

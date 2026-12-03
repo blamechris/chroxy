@@ -299,7 +299,7 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 | `session_cost_threshold_crossed` | Soft warning when cumulative cost crosses a configured threshold (default $5); fires once per session |
 | `session_timeout` | Session destroyed due to idle timeout |
 | `session_updated` | Session metadata changed (e.g., rename) |
-| `session_usage` | Per-session cumulative token + cost totals (inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, costUsd, turnsBilled) emitted after each priced `result` event |
+| `session_usage` | Per-session cumulative token + cost totals (inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, costUsd, turnsBilled) emitted after each priced `result` event. `costUsd` is NOT always a charge (#8624): claude-sdk / claude-cli (and docker-sdk / docker-cli, which extend them) forward the Agent SDK's `total_cost_usd` verbatim — Claude Code's own list-price computation, so on a subscription login it is an API-rate equivalent that is not billed; claude-byok / docker-byok compute it in Chroxy (`computePromptCostUsd` over the price table); codex and the other non-Claude providers report `cost: null` (no badge). The session's `billingClass` (on `session_list`) says whether it is a charge (`api-key`, `programmatic-credit`) or not (`subscription`); the dashboard badge and the mobile header badge mark a subscription figure `≈` and name the source + billing class in the tooltip / breakdown sheet (`describeCostFigure`, `@chroxy/store-core`) |
 | `session_warning` | Session about to timeout (with remainingMs) |
 | `slash_commands` | Available slash command definitions |
 | `status` | Connection status (connected: true/false) |

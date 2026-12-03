@@ -11,7 +11,7 @@
  * either consumer.
  */
 
-import type { CumulativeUsage } from './types'
+import type { BillingClass, CumulativeUsage } from './types'
 
 /**
  * Format a USD value for the cost badge. Three tiers of fixed-decimal
@@ -196,25 +196,109 @@ export function formatTokensCompact(n: number): string {
 }
 
 /**
- * Build the multi-line breakdown shown in the dashboard's native browser
- * tooltip (the cost-badge hover popover) — one string, six rows separated
- * by newlines, suitable for a `<span title={...}>` attribute.
+ * #8624: what the badge's dollar figure IS, per provider and billing class.
  *
- * Not currently used by the mobile app: SettingsBar.tsx's tap-to-expand
- * sheet renders the six rows directly as `<View>` rows with separate
- * label / value text nodes (#4074), since RN doesn't support multi-line
- * tooltips. The two surfaces produce the same six pieces of information
- * in the same order; this helper formats the dashboard's native-tooltip
- * form.
+ * The same `cumulativeUsage.costUsd` field carries three different things:
+ *   - claude-sdk / claude-cli (and the docker-sdk / docker-cli variants, which
+ *     extend them): the Agent SDK result's `total_cost_usd`, forwarded verbatim.
+ *     Claude Code computes it from token counts at its built-in list prices, so
+ *     on a subscription login it is an API-rate equivalent, not an amount billed.
+ *   - claude-byok / docker-byok: Chroxy's own estimate (`computePromptCostUsd`
+ *     over the price table).
+ *   - anything else: not known here, so the wording stays neutral.
+ *
+ * `billingClass` (the server's per-session field, the same one that drives the
+ * Tokens panel's "Included (subscription)" chip) says whether the figure is a
+ * charge. Both inputs are optional; a missing one yields neutral wording and
+ * never a claim.
  */
-export function formatCostBreakdown(usage: CumulativeUsage): string {
+export interface CostFigureContext {
+  provider?: string | null
+  billingClass?: BillingClass | null
+}
+
+export type CostFigureSource = 'provider-reported' | 'estimated' | 'unknown'
+
+export interface CostFigureDescription {
+  source: CostFigureSource
+  sourceText: string
+  /** True only when the session is subscription-billed: the figure is not a charge. */
+  notional: boolean
+  billingText: string
+}
+
+const PROVIDER_REPORTED = new Set(['claude-sdk', 'claude-cli', 'docker-sdk', 'docker-cli', 'docker'])
+const ESTIMATED = new Set(['claude-byok', 'docker-byok'])
+const NOT_REPORTED = 'not reported for this session'
+
+export function describeCostFigure(ctx: CostFigureContext): CostFigureDescription {
+  const provider = ctx.provider ?? ''
+  let source: CostFigureSource = 'unknown'
+  let sourceText = NOT_REPORTED
+  if (PROVIDER_REPORTED.has(provider)) {
+    source = 'provider-reported'
+    sourceText = 'reported by the provider (total_cost_usd)'
+  } else if (ESTIMATED.has(provider)) {
+    source = 'estimated'
+    sourceText = 'estimated from token usage at list prices'
+  }
+  let billingText = NOT_REPORTED
+  let notional = false
+  if (ctx.billingClass === 'subscription') {
+    notional = true
+    billingText = 'not billed — an API-rate equivalent; included in your subscription'
+  } else if (ctx.billingClass === 'api-key') {
+    billingText = 'a charge against your API key'
+  } else if (ctx.billingClass === 'programmatic-credit') {
+    billingText = 'a charge against your programmatic credit pool'
+  }
+  return { source, sourceText, notional, billingText }
+}
+
+/**
+ * #8624: the badge text for a session's cost. A subscription session's figure is
+ * an API-rate equivalent, so it is marked approximate (`≈$1.81`) and can never
+ * read as a bare charge beside the Tokens panel's "Included (subscription)" chip.
+ */
+export function formatSessionCostBadge(costUsd: number, ctx: CostFigureContext): string {
+  const text = formatCostBadge(costUsd)
+  return ctx.billingClass === 'subscription' && text !== '$0' ? `≈${text}` : text
+}
+
+/**
+ * Build the multi-line breakdown shown in the dashboard's native browser
+ * tooltip (the cost-badge hover popover) — one string, suitable for a
+ * `<span title={...}>` attribute.
+ *
+ * With a `ctx` (#8624) the first row is labelled for what the figure is and two
+ * rows follow it naming its source and billing class; without one the legacy six
+ * rows are returned unchanged.
+ *
+ * The mobile app's SettingsBar.tsx tap-to-expand sheet renders the rows directly
+ * as `<View>` rows with separate label / value text nodes (#4074), since RN
+ * doesn't support multi-line tooltips; it builds them from `describeCostFigure`
+ * so the wording is shared.
+ */
+export function formatCostBreakdown(usage: CumulativeUsage, ctx?: CostFigureContext): string {
   const fmt = (n: number) => n.toLocaleString()
-  return [
-    `Total cost: $${usage.costUsd.toFixed(4)}`,
+  const totalRow = `Total cost: $${usage.costUsd.toFixed(4)}`
+  const rows = [
+    totalRow,
     `Turns billed: ${fmt(usage.turnsBilled)}`,
     `Input tokens: ${fmt(usage.inputTokens)}`,
     `Output tokens: ${fmt(usage.outputTokens)}`,
     `Cache read: ${fmt(usage.cacheReadTokens)}`,
     `Cache write: ${fmt(usage.cacheCreationTokens)}`,
-  ].join('\n')
+  ]
+  if (ctx) {
+    const d = describeCostFigure(ctx)
+    rows.splice(
+      0,
+      1,
+      d.notional ? `API-rate equivalent: ≈$${usage.costUsd.toFixed(4)}` : totalRow,
+      `Source: ${d.sourceText}`,
+      `Billing: ${d.billingText}`,
+    )
+  }
+  return rows.join('\n')
 }
