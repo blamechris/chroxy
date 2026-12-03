@@ -239,6 +239,16 @@
  *
  * And for the module-bindings kind specifically:
  *
+ *   - STILL-UNREAD WRAPS (#7703). A declaration that wraps across lines is
+ *     followed when the line ends in `: | & ? . <` (or `,` / `=`), or the next
+ *     line starts with an operator (`? : | & . > = , * % ^ + -`, or
+ *     `as` / `satisfies` / `instanceof` / `in`). A next line beginning with `(`,
+ *     `[` or a backtick is NOT followed: JS continues across those, but in a
+ *     semicolon-free file they also start a new statement, so the scan ends the
+ *     declaration there. Any declarator after such a wrap is silently absent
+ *     from the roster, with NO `unreadable` entry — "zero unreadable" is not
+ *     "zero unread".
+ *
  *   - SHADOWING. A local, parameter or catch binding sharing a module-level
  *     binding's name reads as a reference to it. This bullet said "that
  *     direction is safe (it rescues rather than accuses)" until #7691's review,
@@ -703,47 +713,92 @@ function interfaceBody(text, name) {
 }
 
 /**
- * Property names declared directly on `name`'s body (depth 0 of that body).
+ * `extractInterfaceFields` plus the members it could not read.
  *
- * Method signatures (`foo(): void`), index signatures and members of nested
- * object types are all skipped: only `name:`/`name?:` at the top level of the
- * body is a state field.
+ * Returns `{ fields, unparsed }`. `unparsed` is the interface kind's
+ * counterpart of the module-bindings `unreadable` channel (#7703): a depth-0
+ * member that is neither a `name:` field nor one of the shapes that are
+ * deliberately not state (method / accessor / call / index signatures, or the
+ * continuation of a member that wraps across lines). Before this it was DROPPED
+ * with nothing said, so a refactor that made `MessageHandlerContext` members
+ * unparseable shrank the roster and the run stayed green over what remained —
+ * the erosion #7689 closed for module bindings, still open one kind over.
+ *
+ * Each `unparsed` entry is the member's text, whitespace-collapsed and cut to
+ * 80 characters.
  *
  * @throws {CannotCheckError} if the interface is absent, unterminated, or
  *   yields zero fields.
  */
-export function extractInterfaceFields(text, name, { followExtends = false, _seen = new Set(), _top = true } = {}) {
-  if (_seen.has(name)) return []
+export function extractInterfaceFieldsDetailed(text, name, { followExtends = false, _seen = new Set(), _top = true } = {}) {
+  if (_seen.has(name)) return { fields: [], unparsed: [] }
   _seen.add(name)
   const stripped = stripComments(text)
   const { body, bases } = interfaceBody(stripped, name)
 
   const fields = []
+  const unparsed = []
   let depth = 0
+  // Type-argument nesting. `Map<string,\n number>` has a comma and a newline at
+  // brace depth 0 that are NOT member separators; counting them as such made
+  // `number>` look like a member start. `>` closes only when one is open and it
+  // is not the tail of `=>`, so an arrow type never unbalances it.
+  let angle = 0
   let atMemberStart = true
+  // The last significant character, to tell a member that WRAPS onto this line
+  // (`foo:\n  string`, `A |\n  B`) from one that starts here.
+  let prevSig = ''
   const member = /(?:readonly\s+)?([A-Za-z_$][\w$]*)\s*\??\s*:/y
+  // Not state: methods (`foo(): void`, `foo?<T>(): void`, `new (): X`) and
+  // accessors (`get foo(): T`). Brace-led members — index `[k: string]: T`,
+  // call `(x): T` — never reach the test, they open a nesting level first.
+  const nonField = /(?:(?:get|set)\s+)?[A-Za-z_$][\w$]*\s*\??\s*[(<]/y
   for (let i = 0; i < body.length; i++) {
     const c = body[i]
-    if (c === '{' || c === '(' || c === '[') { depth++; atMemberStart = false; continue }
-    if (c === '}' || c === ')' || c === ']') { depth--; atMemberStart = false; continue }
-    if (depth === 0 && (c === ';' || c === ',' || c === '\n')) { atMemberStart = true; continue }
+    if (c === '{' || c === '(' || c === '[') { depth++; atMemberStart = false; prevSig = c; continue }
+    if (c === '}' || c === ')' || c === ']') { depth--; atMemberStart = false; prevSig = c; continue }
+    if (c === '<') angle++
+    else if (c === '>' && angle > 0 && body[i - 1] !== '=') angle--
+    if (depth === 0 && angle === 0 && (c === ';' || c === ',' || c === '\n')) {
+      atMemberStart = true
+      if (c !== '\n') prevSig = c
+      continue
+    }
     if (/\s/.test(c)) continue
-    if (depth === 0 && atMemberStart) {
-      member.lastIndex = i
-      const m = member.exec(body)
-      if (m) fields.push(m[1])
+    if (depth === 0 && angle === 0 && atMemberStart) {
+      // `prevSig === ''` is the very first member, which cannot be a wrap —
+      // and `''` is a substring of everything, so it must be excluded by hand.
+      const wraps = (prevSig !== '' && (':|&?='.includes(prevSig) || prevSig === '=>')) ||
+        c === '|' || c === '&'
+      if (!wraps) {
+        member.lastIndex = i
+        const m = member.exec(body)
+        if (m) fields.push(m[1])
+        else {
+          nonField.lastIndex = i
+          if (!nonField.test(body)) {
+            let end = body.slice(i).search(/[;\n]/)
+            end = end === -1 ? body.length : i + end
+            unparsed.push(body.slice(i, end).replace(/\s+/g, ' ').trim().slice(0, 80))
+          }
+        }
+      }
     }
     atMemberStart = false
+    prevSig = c === '>' && body[i - 1] === '=' ? '=>' : c
   }
 
   let all = fields
+  let allUnparsed = unparsed
   if (followExtends) {
     for (const base of bases) {
       // Only a base declared in THIS file can be followed. One imported from
       // another module contributes nothing and is not an error: it is out of
       // this target's scope, not unreadable.
       try {
-        all = all.concat(extractInterfaceFields(text, base, { followExtends, _seen, _top: false }))
+        const b = extractInterfaceFieldsDetailed(text, base, { followExtends, _seen, _top: false })
+        all = all.concat(b.fields)
+        allUnparsed = allUnparsed.concat(b.unparsed)
       } catch (err) {
         if (!(err instanceof CannotCheckError)) throw err
       }
@@ -756,7 +811,23 @@ export function extractInterfaceFields(text, name, { followExtends = false, _see
       'longer understands its shape — both are "cannot check", not "clean".',
     )
   }
-  return unique
+  return { fields: unique, unparsed: allUnparsed }
+}
+
+/**
+ * Property names declared directly on `name`'s body (depth 0 of that body).
+ *
+ * Method signatures (`foo(): void`), index signatures and members of nested
+ * object types are all skipped: only `name:`/`name?:` at the top level of the
+ * body is a state field. A member this cannot classify is NOT in the return
+ * value and NOT reported here — use `extractInterfaceFieldsDetailed` for the
+ * `unparsed` list; `analyzeInterfaceTarget` does.
+ *
+ * @throws {CannotCheckError} if the interface is absent, unterminated, or
+ *   yields zero fields.
+ */
+export function extractInterfaceFields(text, name, opts = {}) {
+  return extractInterfaceFieldsDetailed(text, name, opts).fields
 }
 
 // ---------------------------------------------------------------------------
@@ -1927,6 +1998,31 @@ function identifierOffset(text, name) {
   return m ? m.index + m[1].length : 0
 }
 
+/** Last characters that cannot end a statement, so a newline after one is a
+ *  WRAP. `,` and `=` are handled by the caller's original rule; these are the
+ *  rest (#7703): `:` opens a multi-line annotation or a ternary arm, `|` / `&`
+ *  are a leading-or-trailing union/intersection, `?` a ternary, `.` a chain,
+ *  `<` an open type-argument list. `+`/`-` are deliberately absent — `b++`
+ *  ends a statement and widening to them duplicates a declarator (see the
+ *  continuation note in the scan below). */
+const WRAP_LAST = new Set([':', '|', '&', '?', '.', '<'])
+
+/** Does the text after the newline at `k` continue the declaration? A statement
+ *  cannot BEGIN with any of these, so a line that does is the tail of the
+ *  previous one: a ternary arm, a chain, the `>` closing a wrapped generic, a
+ *  union member, a binary operator, `= init` on its own line, comma-first
+ *  style, or a keyword operator. Not covered, by design: a line beginning with
+ *  `(`, `[` or a backtick, which JS also continues across but which is also how
+ *  a new statement can legitimately start in a semicolon-free file. */
+const WRAP_NEXT = /[?:|&.>=,*%^]|\+(?!\+)|-(?!-)|(?:as|satisfies|instanceof|in)(?![\w$])/y
+function nextLineContinues(s, k) {
+  let j = k
+  while (j < s.length && /\s/.test(s[j])) j++
+  if (j >= s.length) return false
+  WRAP_NEXT.lastIndex = j
+  return WRAP_NEXT.test(s)
+}
+
 export function extractModuleBindings(strippedText) {
   const s = strippedText
   const found = []
@@ -1994,6 +2090,14 @@ export function extractModuleBindings(strippedText) {
       let w = i - 1
       while (w >= 0 && /\s/.test(s[w])) w--
       if (wordEndingAt(s, w) === 'as') { i++; continue }
+      // `const` as a TYPE-PARAMETER MODIFIER (TS 5.0): `function f<const T,>(…)`,
+      // `<A, const B>`. Not a declaration, and read as one it swallows the rest
+      // of the line as a declarator list — since #7689 a build failure. A real
+      // declaration is never directly preceded by `<` or `,`: at depth 0 the
+      // only `<`/`,` that can sit before the keyword belong to a type-parameter
+      // list, because `const` cannot be an operand of a comparison or a list
+      // element (#7703).
+      if (s.startsWith('const', i) && (s[w] === '<' || s[w] === ',')) { i++; continue }
       decl.lastIndex = i
       const m = decl.exec(s)
       if (m) {
@@ -2004,6 +2108,11 @@ export function extractModuleBindings(strippedText) {
         let k = listStart
         let nest = 0
         let lastSig = ''
+        // True once the scan has crossed a newline the ORIGINAL rule would have
+        // ended the list at (#7703). The splitter's `genericEnd` refuses a
+        // newline, so a list that wraps this way is split on a copy with the
+        // newlines flattened to spaces — same length, so every offset holds.
+        let wrapped = false
         while (k < s.length) {
           const lit = literalEnd(s, k)
           if (lit > k) { lastSig = s[lit - 1]; k = lit; continue }
@@ -2034,11 +2143,27 @@ export function extractModuleBindings(strippedText) {
           // `+` concatenation) either sits inside brackets or ends its line on
           // a token that can also END a statement, so it cannot be told apart
           // here without a parser.
-          else if (nest === 0 && d === '\n' && lastSig !== ',' && lastSig !== '=') break
+          else if (nest === 0 && d === '\n' && lastSig !== ',' && lastSig !== '=') {
+            // WRAPS the original rule could not follow (#7703). It ended the list
+            // here, which dropped every later declarator SILENTLY — and for a
+            // ternary initializer, truncated `init` to its condition, which is
+            // usually a bare name and so read as an alias and excluded the
+            // whole binding:
+            //
+            //   let a: Map<\n string,\n number\n> = new Map(), b = 1   ->  b gone
+            //   const c = ready\n  ? mk()\n  : other(), d = mk()         ->  c, d gone
+            //
+            // Continuing is keyed on what CANNOT end a statement (a trailing `:`
+            // `|` `&` `?` `.` `<`, or a next line that starts with an operator),
+            // never on `+`/`-` at the end of the line: `b++` ends a statement.
+            if (WRAP_LAST.has(lastSig) || nextLineContinues(s, k)) wrapped = true
+            else break
+          }
           if (!/\s/.test(d)) lastSig = d
           k++
         }
-        const list = s.slice(listStart, k)
+        const rawList = s.slice(listStart, k)
+        const list = wrapped ? rawList.replace(/[\r\n]/g, ' ') : rawList
 
         for (const { text: raw, offset: rawAt } of splitTopLevelWithOffsets(list, ',')) {
           const { names, unparsed } = declaratorNames(raw)
@@ -2243,7 +2368,7 @@ function analyzeInterfaceTarget({ declText, interfaceName, followExtends = false
       'which is the one answer a guard must never give.',
     )
   }
-  const fields = extractInterfaceFields(declText, interfaceName, { followExtends })
+  const { fields, unparsed } = extractInterfaceFieldsDetailed(declText, interfaceName, { followExtends })
   const stripped = sources.map((s) => ({ path: s.path, text: stripComments(s.text) }))
 
   const perName = new Map()
@@ -2269,6 +2394,7 @@ function analyzeInterfaceTarget({ declText, interfaceName, followExtends = false
       `through ${receivers.map((r) => `${r}.`).join(' / ')} — 0 reads, 0 writes. Either dead ` +
       'state, or reached by an alias/closure this lint cannot see. Not a failure (see the header).',
     fileCount: sources.length,
+    unreadable: unparsed.map((u) => `${interfaceName} member: ${u}`),
   })
 }
 
@@ -2450,6 +2576,13 @@ export function runCli(argv = process.argv.slice(2)) {
   // outranks 1 ("I checked it and it is wrong"). Accumulated across targets so
   // one target's gap cannot stop the other from being reported (#7689).
   let uncheckable = 0
+  // Whole-target cannot-checks (a zero roster, a stale allowlist entry, two
+  // exported bindings sharing a name, an unreadable declaring file). They used
+  // to `return 2` from INSIDE this loop, so a cannot-check in the first target
+  // skipped the second entirely — the masking #7689 removed for the
+  // `unreadable` channel, left open for every other cannot-check (#7703).
+  // Collected here and decided ONCE, after every target has been reported.
+  let uncheckableTargets = 0
   for (const target of TARGETS) {
     const kind = target.kind ?? 'interface'
     const readSource = (rel) => ({ path: rel, text: readFileSync(join(root, rel), 'utf8') })
@@ -2464,7 +2597,8 @@ export function runCli(argv = process.argv.slice(2)) {
           `(${err.code || err.message}). Moved or renamed? Update TARGETS in ` +
           'scripts/lint-write-only-ctx-fields.mjs.',
         )
-        return 2
+        uncheckableTargets++
+        continue
       }
     }
 
@@ -2492,7 +2626,8 @@ export function runCli(argv = process.argv.slice(2)) {
     } catch (err) {
       if (err instanceof CannotCheckError) {
         console.error(`::error::[write-only-ctx] ${target.id}: CANNOT CHECK — ${err.message}`)
-        return 2
+        uncheckableTargets++
+        continue
       }
       throw err
     }
@@ -2537,14 +2672,20 @@ export function runCli(argv = process.argv.slice(2)) {
   // Checked AFTER the failure report so both are visible, and returned FIRST so
   // the exit code names the stronger verdict: a run that could not check part
   // of its subject is not merely a run with findings (#7689).
+  if (uncheckableTargets > 0) {
+    console.error(
+      `\n[write-only-ctx] CANNOT CHECK — ${uncheckableTargets} target(s) could not be checked ` +
+      'at all, so nothing in them was judged.',
+    )
+  }
   if (uncheckable > 0) {
     console.error(
       `\n[write-only-ctx] CANNOT CHECK — ${uncheckable} declarator(s) could not be read, so ` +
       'their bindings were never judged. A guard that reports clean over state it did not ' +
       'look at is the failure mode this lint exists to catch.',
     )
-    return 2
   }
+  if (uncheckable > 0 || uncheckableTargets > 0) return 2
   if (failed > 0) return 1
   log('[write-only-ctx] OK — no guarded state is written without a reader.')
   return 0

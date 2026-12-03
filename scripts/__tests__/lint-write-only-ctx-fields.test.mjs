@@ -46,7 +46,7 @@ const SCRIPT = resolve(HERE, '..', 'lint-write-only-ctx-fields.mjs')
 // pin a regression it had just fixed — left the run green at 320/320, exit 0.
 // A floor that trails the count is the shape this whole file exists to catch:
 // it passes, and what it is checking is not what it says.
-const MIN_CASES = 451
+const MIN_CASES = 480
 
 let pass = 0
 let fail = 0
@@ -197,6 +197,7 @@ const {
   classifyBindingReferences,
   classifyReferences,
   extractInterfaceFields,
+  extractInterfaceFieldsDetailed,
   extractModuleBindings,
   declaratorNames,
   genericEnd,
@@ -574,6 +575,126 @@ test('CLI exits 2 on an unparseable (unterminated) interface — never 0', () =>
   const r = runCliOn(dir)
   assert(r.status === 2, `exit ${r.status}\n${r.stdout}${r.stderr}`)
   assert(/CANNOT CHECK/.test(r.stderr), r.stderr)
+})
+
+// --- #7703 §2: the interface kind has an unreadable channel ----------------
+
+const IFACE_SHAPES_OK = [
+  'interface C {\n  a: number;\n  b?: string;\n  foo(): void;\n  bar?<T>(x: T): T;\n  get x(): number;\n  [k: string]: unknown;\n  (y: number): string;\n}',
+  'interface C {\n  a:\n    | "x"\n    | "y";\n  b: A |\n    B;\n  c: Map<string,\n    number>;\n  d: () =>\n    void;\n  e: { f: 1;\n    g: 2 };\n}',
+  'interface C {\n  a: number,\n  b: string,\n}',
+]
+for (const [i, src] of IFACE_SHAPES_OK.entries()) {
+  test(`extractInterfaceFieldsDetailed reports NOTHING unparsed for readable shape ${i + 1} (#7703)`, () => {
+    const r = extractInterfaceFieldsDetailed(src, 'C')
+    assert(r.unparsed.length === 0, `spurious unparsed: ${JSON.stringify(r.unparsed)}`)
+    assert(r.fields.length >= 1, `no fields read: ${JSON.stringify(r)}`)
+  })
+}
+
+test('extractInterfaceFieldsDetailed REPORTS a member it cannot read, and keeps its neighbours (#7703)', () => {
+  const r = extractInterfaceFieldsDetailed("interface C {\n  a: number;\n  'odd-key': string;\n  b: number;\n}", 'C')
+  assert(r.fields.join(',') === 'a,b', `fields: ${JSON.stringify(r.fields)}`)
+  assert(r.unparsed.length === 1 && /odd-key/.test(r.unparsed[0]), `unparsed: ${JSON.stringify(r.unparsed)}`)
+})
+
+test('extractInterfaceFields (array form) is unchanged for a caller that ignores unparsed (#7703)', () => {
+  assert(
+    extractInterfaceFields("interface C {\n  a: number;\n  'odd-key': string;\n}", 'C').join(',') === 'a',
+    'the array form changed shape',
+  )
+})
+
+test('extractInterfaceFieldsDetailed reports an unreadable member of a FOLLOWED base (#7703)', () => {
+  const src = "interface Base {\n  'odd-key': string;\n  z: number;\n}\ninterface C extends Base {\n  a: number;\n}"
+  const r = extractInterfaceFieldsDetailed(src, 'C', { followExtends: true })
+  assert(r.fields.join(',') === 'a,z', `fields: ${JSON.stringify(r.fields)}`)
+  assert(r.unparsed.length === 1, `unparsed: ${JSON.stringify(r.unparsed)}`)
+})
+
+test('analyzeTarget carries an interface unparsed member on `unreadable` (#7703)', () => {
+  const r = analyzeTarget({
+    declText: "interface C {\n  a: number;\n  'odd-key': string;\n}",
+    interfaceName: 'C',
+    receivers: ['_ctx'],
+    sources: [{ path: 'x.ts', text: 'const n = _ctx.a;\n' }],
+  })
+  assert(r.unreadable.length === 1 && /odd-key/.test(r.unreadable[0]), JSON.stringify(r.unreadable))
+})
+
+test('CLI exits 2 on an unreadable INTERFACE member and names it — roster erosion is fatal (#7703)', () => {
+  const r = runCliOn(fixtureRoot(
+    "interface MessageHandlerContext {\n  flag: boolean;\n  'odd-key': string;\n}\n" +
+    'let _ctx: MessageHandlerContext = { flag: false };\n' +
+    "export function run(): void { _ctx.flag = true; if (_ctx.flag) console.log('x'); }\n",
+  ))
+  assert(r.status === 2, `exit ${r.status}\n${r.stdout}${r.stderr}`)
+  assert(/CANNOT CHECK — unread declarator: MessageHandlerContext member: 'odd-key'/.test(r.stderr), r.stderr)
+})
+
+test('CLI exits 0 on an interface with only readable shapes — the other direction (#7703)', () => {
+  const r = runCliOn(fixtureRoot(
+    'interface MessageHandlerContext {\n  flag: boolean;\n  m(): void;\n  [k: string]: unknown;\n}\n' +
+    'let _ctx: MessageHandlerContext = { flag: false };\n' +
+    "export function run(): void { _ctx.flag = true; if (_ctx.flag) console.log('x'); }\n",
+  ))
+  assert(r.status === 0, `exit ${r.status}\n${r.stdout}${r.stderr}`)
+})
+
+// --- #7703 §1: a cannot-check in one target must not hide the other --------
+
+test('a cannot-check in the FIRST target does not skip the second (#7703)', () => {
+  const r = runCliOn(fixtureRoot('interface MessageHandlerContext {}\nlet _ctx: MessageHandlerContext = {} as never;\n', {
+    [DASH_DECL_REL]: `${DASH_TEST_EXPORTS}let deadState = new Map();\nexport function f(): void { deadState.set(1, 2); }\n`,
+  }))
+  assert(r.status === 2, `exit ${r.status}\n${r.stdout}${r.stderr}`)
+  assert(/app\/MessageHandlerContext: CANNOT CHECK/.test(r.stderr), `first target not reported: ${r.stderr}`)
+  assert(/deadState is WRITE-ONLY/.test(r.stderr), `second target was skipped: ${r.stderr}`)
+})
+
+test('a missing declaring file in the FIRST target does not skip the second (#7703)', () => {
+  const dir = fixtureRoot(CLEAN_DECL, {
+    [DASH_DECL_REL]: `${DASH_TEST_EXPORTS}let deadState = new Map();\nexport function f(): void { deadState.set(1, 2); }\n`,
+  })
+  rmSync(join(dir, DECL_REL))
+  const r = runCliOn(dir)
+  assert(r.status === 2, `exit ${r.status}\n${r.stdout}${r.stderr}`)
+  assert(/cannot read/.test(r.stderr), r.stderr)
+  assert(/deadState is WRITE-ONLY/.test(r.stderr), `second target was skipped: ${r.stderr}`)
+})
+
+test('a finding in the first target and a cannot-check in the second are BOTH reported (#7703)', () => {
+  const r = runCliOn(fixtureRoot(WRITE_ONLY_DECL, { [DASH_DECL_REL]: 'export function noop(): void {}\n' }))
+  assert(r.status === 2, `exit ${r.status} — cannot-check outranks a finding\n${r.stdout}${r.stderr}`)
+  assert(/MessageHandlerContext\.flag is WRITE-ONLY/.test(r.stderr), `the finding was lost: ${r.stderr}`)
+  assert(/dashboard\/store-module-state: CANNOT CHECK/.test(r.stderr), `the second target was not reported: ${r.stderr}`)
+})
+
+test('a cannot-check in BOTH targets reports both (#7703)', () => {
+  const r = runCliOn(fixtureRoot('interface MessageHandlerContext {}\nlet _ctx: MessageHandlerContext = {} as never;\n', {
+    [DASH_DECL_REL]: 'export function noop(): void {}\n',
+  }))
+  assert(r.status === 2, `exit ${r.status}`)
+  assert(/app\/MessageHandlerContext: CANNOT CHECK/.test(r.stderr), r.stderr)
+  assert(/dashboard\/store-module-state: CANNOT CHECK/.test(r.stderr), r.stderr)
+  assert(/2 target\(s\) could not be checked/.test(r.stderr), `the count is missing: ${r.stderr}`)
+})
+
+// --- #7703 §4: the summary pair is pinned in BOTH directions ----------------
+
+test('the FAIL summary and the CANNOT CHECK summary are BOTH printed, in that order (#7703)', () => {
+  // #7689 pinned "returned first" (the exit code). The other half — that the
+  // failure summary is still PRINTED when a cannot-check follows — was not:
+  // swapping the two blocks dropped the `FAIL — N` line and stayed green.
+  const r = runCliOn(fixtureRoot(WRITE_ONLY_DECL, {
+    [DASH_DECL_REL]: `${DASH_TEST_EXPORTS}let { a: { deep } } = make();\nexport function f(): number { return 1; }\n`,
+  }))
+  assert(r.status === 2, `exit ${r.status}\n${r.stderr}`)
+  const fail = r.stderr.indexOf('[write-only-ctx] FAIL — 1 field(s)/binding(s) written but never read')
+  const cannot = r.stderr.indexOf('[write-only-ctx] CANNOT CHECK — 1 declarator(s) could not be read')
+  assert(fail !== -1, `the FAIL summary line is missing: ${r.stderr}`)
+  assert(cannot !== -1, `the CANNOT CHECK summary line is missing: ${r.stderr}`)
+  assert(fail < cannot, `the summaries are out of order (FAIL at ${fail}, CANNOT CHECK at ${cannot})`)
 })
 
 test('CLI ignores a reader that lives in a test file', () => {
@@ -1997,7 +2118,31 @@ const literalAndWrapRoster = [
   // not obvious: the declaration-end scan stops at that same newline (the last
   // significant character is `<`, not `,` or `=`), so the list TRUNCATES to one
   // declarator instead of mis-splitting, and no fragment is produced at all.
-  ['a generic WRAPPED across lines, which truncates rather than mis-splits', 'let _w = new Map<\n  string, { a: number }\n>();\n', '_w', '#7688'],
+  // Was `truncates rather than mis-splits`; since #7703 the wrap is FOLLOWED
+  // (trailing `<`, then a next line starting `>`), so the answer is the same and
+  // the reason is not. A sibling declarator after it is the discriminating row
+  // below — truncation silently lost it.
+  ['a generic WRAPPED across lines', 'let _w = new Map<\n  string, { a: number }\n>();\n', '_w', '#7688'],
+  // #7703 §3. "Zero unreadable" was not "zero unread": each of these dropped
+  // `later` / the binding with NO unreadable entry and exit 0.
+  ['a multi-line generic ANNOTATION with a sibling declarator', 'let a: Map<\n  string,\n  number\n> = new Map(), later = compute();\n', 'a,later', '#7703'],
+  ['a multi-line UNION annotation, leading pipes', 'let u:\n  | A\n  | B = compute(), later = compute();\n', 'u,later', '#7703'],
+  ['a multi-line union annotation, trailing pipes', 'let u: A |\n  B = compute(), later = compute();\n', 'u,later', '#7703'],
+  ['a multi-line TERNARY initializer', 'let c = ready\n  ? compute()\n  : other(), later = compute();\n', 'c,later', '#7703'],
+  ['a ternary whose condition is a bare name — truncation read it as an ALIAS and lost the binding', 'const t = ready\n  ? compute()\n  : other();\n', 't', '#7703'],
+  ['a method CHAIN on the next line', 'const k = make()\n  .with(1)\n  .build();\n', 'k', '#7703'],
+  ['a `??` fallback on the next line', 'const f = a()\n  ?? b(), later = compute();\n', 'f,later', '#7703'],
+  ['an `as` cast on the next line', 'let q = compute()\n  as Foo, later = compute();\n', 'q,later', '#7703'],
+  // Controls: a statement that ends at the newline must still end there, or the
+  // widening above has swallowed the next declaration.
+  ['control: a statement ending in an identifier, next line a declaration', 'let a = compute()\nlet b = compute()\n', 'a,b', '#7703'],
+  ['control: a statement ending in `)`, next line an expression statement then a declaration', 'let a = compute()\nrun()\nlet b = compute()\n', 'a,b', '#7703'],
+  ['control: a `let` with no initializer ending in `>`', 'let a: Map<string, number>\nlet b = compute()\n', 'a,b', '#7703'],
+  // #7703 §5. `const` as a type-parameter modifier is not a declaration.
+  ['a `const` type parameter with a trailing comma', 'export function f<const T,>(x: T) { return x }\nexport const A = compute();\n', 'A', '#7703'],
+  ['a `const` type parameter in an arrow', 'export const g = <const T,>(x: T) => x;\nexport const A = compute();\n', 'g,A', '#7703'],
+  ['a `const` type parameter AFTER another', 'export function h<A, const B>(x: B) { return x }\nexport const Z = compute();\n', 'Z', '#7703'],
+  ['a `const` type parameter with a constraint', 'export function h<const T extends readonly unknown[]>(x: T) { return x }\nexport const Z = compute();\n', 'Z', '#7703'],
 ]
 // The issue tag is per-ROW, not baked into the template: rows added later
 // belong to a different issue, and a case name that misattributes itself is the
