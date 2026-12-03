@@ -31,7 +31,7 @@ shipped a package that installed cleanly and crashed on first import (#7187).
 
 ### 0. Preconditions
 
-- On `main`, clean tree, at the release commit (the `chore(release): cut vX.Y.Z` merge).
+- On `main` (or a clean detached checkout of the `vX.Y.Z` tag; see "Before you start" below), clean tree, at the release commit (the `chore(release): cut vX.Y.Z` merge).
 - The `vX.Y.Z` tag exists and `release.yml` is green.
 - Authenticated: `npm whoami` returns your username. If not, `npm login`
   (browser flow; works with 2FA). npm now restricts 2FA-bypassing tokens, so
@@ -83,6 +83,7 @@ Expect an OTP prompt per publish if 2FA is on for writes.
 - **Publish from a clean checkout of the release tag.** The script refuses a dirty tree, and a long-lived checkout usually has untracked files. A detached worktree is the quickest clean copy:
 
   ```bash
+  git fetch --tags origin
   git worktree add --detach ../chroxy-release-X.Y.Z vX.Y.Z
   cd ../chroxy-release-X.Y.Z && npm ci
   ```
@@ -95,14 +96,15 @@ Expect an OTP prompt per publish if 2FA is on for writes.
 #### If a publish stops part-way
 
 `+ @chroxy/<pkg>@X.Y.Z` means npm accepted the package, not that it can be installed yet. In the 0.11.11 publish:
+
 - `@chroxy/protocol` resolved about 2 minutes after it was accepted;
 - `@chroxy/server` took about 8 minutes;
 - the server tarball returned 404 for about 4 more minutes after `npm view` already showed it.
 
-The script waits about 2 minutes per package and then stops. Because it refuses to run when any of the three is already published, a run that stops after the first package has to be finished by hand:
+The script stops at the first package whose publish fails (for example, an expired sign-in) or that has not appeared within about 2 minutes. Because it refuses to run when any of the three is already published, finish by hand:
 
-1. Check which packages are live: `npm view @chroxy/<pkg>@X.Y.Z version --prefer-online` for each of the three.
-2. Wait until the last published package prints its version. Then run the remaining commands from the block above, in order, waiting the same way after each one.
+1. Check which packages npm accepted (the terminal shows a `+ @chroxy/<pkg>@X.Y.Z` line for each), and confirm each is live with `npm view @chroxy/<pkg>@X.Y.Z version --prefer-online`.
+2. Wait until the last accepted package prints its version. Then run the remaining commands from the block above in order, from the same clean checkout, waiting the same way after each one.
 
 Making the script wait longer and resume after a partial publish is tracked in #9446.
 
