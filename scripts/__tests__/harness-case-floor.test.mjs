@@ -320,12 +320,14 @@ const assert = (cond, msg) => { if (!cond) throw new Error(msg) }
  * assertGoesRed says which one it was.
  *
  * 120s is not "long enough that it never happens": it is the budget that fits
- * the job. The Scripts Tests job has timeout-minutes: 5 (300s) and this step
+ * the job. The Scripts Tests job has timeout-minutes: 8 (480s; it was 5, see
+ * #9461) and this step
  * starts 106-130s into it (measured on CI), so a genuinely wedged harness is
  * reported here, as a named timeout, at 130 + 120 + 2 (SIGKILL delay) + 5
- * (report grace) = 257s at the latest — before GitHub cancels the job and
+ * (report grace) = 257s at the latest — 223s inside the job's 480s, before
+ * GitHub cancels the job and
  * renders it as a failure with no diagnostic. 150s was the first value and it
- * put that figure at ~284s of 300s, with the arithmetic in this comment wrong
+ * put that figure at ~284s of what was then a 300s cap, with the arithmetic in this comment wrong
  * (2m07s + 150s is 4m37s, not the 4m17s it said). The relationship is now
  * ASSERTED against ci.yml by a case below rather than described, so a slower
  * setup or a raised budget cannot silently cross it. 120s is 2.2x the 54s
@@ -337,7 +339,7 @@ const HARNESS_TIMEOUT_MS = 120_000
 const KILL_DELAY_MS = 2_000
 /** After a timeout, how long to wait for the pipes to close before reporting anyway. */
 const REPORT_GRACE_MS = 5_000
-/** Where in the job's 300s this step starts, worst case measured on CI (106-130s). */
+/** Where in the job's 480s this step starts, worst case measured on CI (106-130s). */
 const STEP_START_WORST_MS = 130_000
 
 /**
@@ -876,7 +878,7 @@ rmSync(CONTROL_DIR, { recursive: true, force: true })
 // ---------------------------------------------------------------------------
 // One case per harness. Run with bounded concurrency: serially this is the sum
 // of every harness's runtime (bump-version.test.sh alone is ~20s), which is
-// real wall clock on a job with a five-minute cap.
+// real wall clock on a job with an eight-minute cap.
 // ---------------------------------------------------------------------------
 
 const subjects = roster.filter((h) => !selfMatches.includes(h.path))
