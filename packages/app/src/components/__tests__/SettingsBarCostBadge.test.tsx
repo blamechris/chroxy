@@ -124,6 +124,25 @@ describe('SettingsBar cost badge source + billing class (#8624)', () => {
     expect(sheet).not.toContain('Total cost');
   });
 
+  it('a missing billingClass stays neutral: plain figure, no billing claim', () => {
+    let tree: renderer.ReactTestRenderer | null = null;
+    act(() => {
+      tree = createTree(
+        <SettingsBar {...makeProps({ cumulativeUsage: usage })} provider="claude-sdk" activeSession={{}} />,
+      );
+    });
+    const root = tree!.root;
+    const badge = root.findByProps({ testID: 'session-cost-badge' });
+    expect(collectVisibleText(badge)).not.toContain('\u2248');
+    expect(badge.props.accessibilityLabel).not.toContain('not billed');
+    act(() => { badge.props.onPress(); });
+    const sheet = collectVisibleText(root.findByProps({ testID: 'session-cost-breakdown-sheet' }));
+    expect(sheet).toContain('Total cost');
+    expect(sheet).toContain('not reported for this session');
+    expect(sheet).not.toContain('a charge');
+    expect(sheet).not.toContain('not billed');
+  });
+
   it('shows a plain figure for a byok api-key session, sourced as an estimate', () => {
     let tree: renderer.ReactTestRenderer | null = null;
     act(() => {

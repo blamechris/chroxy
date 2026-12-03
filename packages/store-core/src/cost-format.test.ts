@@ -284,14 +284,23 @@ describe('cost figure source + billing class (#8624)', () => {
     expect(lines[2]).toBe('Billing: a charge against your programmatic credit pool')
   })
 
-  it('unknown provider and billing class stay neutral (no false claim)', () => {
+  it('a missing provider and billing class stay neutral (no false claim)', () => {
     const lines = formatCostBreakdown(usage, {}).split('\n')
     expect(lines[0]).toBe('Total cost: $1.8100')
     expect(lines[1]).toBe('Source: not reported for this session')
     expect(lines[2]).toBe('Billing: not reported for this session')
-    const known = formatCostBreakdown(usage, { provider: 'mystery', billingClass: 'api-key' }).split('\n')
-    expect(known[1]).toBe('Source: not reported for this session')
-    expect(known[2]).toBe('Billing: a charge against your API key')
+    const noClass = formatCostBreakdown(usage, { provider: 'claude-byok' }).split('\n')
+    expect(noClass[1]).toBe('Source: estimated from token usage at list prices')
+    expect(noClass[2]).toBe('Billing: not reported for this session')
+  })
+
+  it('every byok-loop provider, including an arbitrary anthropic-compatible id, is estimated', () => {
+    // byok-session.js computePromptCostUsd is the only other finite-cost producer.
+    for (const provider of ['deepseek', 'ollama', 'gemini-byok', 'my-endpoint']) {
+      const d = describeCostFigure({ provider, billingClass: 'api-key' })
+      expect(d.source).toBe('estimated')
+      expect(d.sourceText).toBe('estimated from token usage at list prices')
+    }
   })
 
   it('without a context argument the legacy six-row tooltip is unchanged', () => {
@@ -303,6 +312,12 @@ describe('cost figure source + billing class (#8624)', () => {
     expect(formatSessionCostBadge(1.81, { billingClass: 'api-key' })).toBe('$1.81')
     expect(formatSessionCostBadge(1.81, { billingClass: 'programmatic-credit' })).toBe('$1.81')
     expect(formatSessionCostBadge(1.81, {})).toBe('$1.81')
+    // no figure: same zero rule as formatCostBadge, no bare \u2248
+    for (const bad of [0, -1, NaN, Infinity]) {
+      expect(formatSessionCostBadge(bad, { billingClass: 'subscription' })).toBe('$0')
+    }
+    // a tiny positive figure still renders (as formatCostBadge does)
+    expect(formatSessionCostBadge(0.00001, { billingClass: 'subscription' })).toBe('\u2248$0.0000')
     expect(formatSessionCostBadge(0.42, { billingClass: 'subscription' })).toBe('\u2248$0.420')
   })
 })

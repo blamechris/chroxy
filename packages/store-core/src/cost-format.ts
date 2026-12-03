@@ -228,7 +228,6 @@ export interface CostFigureDescription {
 }
 
 const PROVIDER_REPORTED = new Set(['claude-sdk', 'claude-cli', 'docker-sdk', 'docker-cli', 'docker'])
-const ESTIMATED = new Set(['claude-byok', 'docker-byok'])
 const NOT_REPORTED = 'not reported for this session'
 
 export function describeCostFigure(ctx: CostFigureContext): CostFigureDescription {
@@ -238,7 +237,14 @@ export function describeCostFigure(ctx: CostFigureContext): CostFigureDescriptio
   if (PROVIDER_REPORTED.has(provider)) {
     source = 'provider-reported'
     sourceText = 'reported by the provider (total_cost_usd)'
-  } else if (ESTIMATED.has(provider)) {
+  } else if (provider !== '') {
+    // Only sdk-session.js / cli-session.js forward `total_cost_usd`; the only other
+    // finite-cost producer is byok-session.js (`computePromptCostUsd`), shared by
+    // claude-byok, docker-byok, deepseek, ollama, gemini-byok and every config-driven
+    // anthropic-compatible endpoint (arbitrary ids). Every remaining provider (codex,
+    // gemini, acp, claude-tui, ...) sends `cost: null`, so a finite figure beside any
+    // other provider id can only be that price-table estimate. Callers render this
+    // beside a figure; a missing provider stays neutral.
     source = 'estimated'
     sourceText = 'estimated from token usage at list prices'
   }
@@ -262,7 +268,9 @@ export function describeCostFigure(ctx: CostFigureContext): CostFigureDescriptio
  */
 export function formatSessionCostBadge(costUsd: number, ctx: CostFigureContext): string {
   const text = formatCostBadge(costUsd)
-  return ctx.billingClass === 'subscription' && text !== '$0' ? `≈${text}` : text
+  // Same zero/negative/non-finite rule as formatCostBadge (which renders those as '$0').
+  const hasFigure = Number.isFinite(costUsd) && costUsd > 0
+  return ctx.billingClass === 'subscription' && hasFigure ? `≈${text}` : text
 }
 
 /**

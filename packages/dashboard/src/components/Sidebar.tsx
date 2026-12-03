@@ -29,6 +29,10 @@ import { isImeComposing } from '../utils/ime'
 import { useShortcutRegistry } from '../shortcuts/useShortcutRegistry'
 import { formatBindingForAria } from '../shortcuts/registry'
 
+// #8624: reads the server's `billingClass` only. It deliberately does NOT copy
+// SidebarTokenView's `deriveBillingClass` api-key fallback: that fallback guesses a
+// class (defaulting to a charge) so its panel row still labels; here a guess would
+// put a billing claim beside a dollar figure, so a missing class stays neutral.
 function costCtx(session: { provider?: string; billingClass?: BillingClass }) {
   return { provider: session.provider, billingClass: session.billingClass }
 }
