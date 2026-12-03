@@ -142,7 +142,8 @@ import {
   stopHeartbeat,
   resetAllHandlerState,
 } from '../src/store/message-handler';
-import type { ConnectionState } from '../src/store/types';
+import type { ConnectionContext, ConnectionState } from '../src/store/types';
+import { createMockConnectionContext } from '../src/test-utils/mock-connection-context';
 
 // jest-expo does not auto-mock react-native's Alert; spy so we can assert on it.
 const mockAlert = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
@@ -251,15 +252,16 @@ describe('auth_ok encryption / identity refusal gate (#5635 / #5536 / #5614)', (
     setPendingPairingIdentityKey(null);
   });
 
-  function ctx(overrides: Record<string, unknown> = {}) {
-    return {
+  // Shared factory (#7705). `token`, `isReconnect` and `silent` take the factory
+  // defaults. Two overrides are this suite's own: the socket (its `close` spy is
+  // what expectRefused() asserts against) and the url, which must match the
+  // saved-connection fixtures' host so the identity target resolves to the pin.
+  function ctx(overrides: Partial<ConnectionContext> = {}) {
+    return createMockConnectionContext({
       url: 'wss://paired.example.com',
-      token: 'tok',
-      socket: mockSocket,
-      isReconnect: false,
-      silent: false,
+      socket: mockSocket as unknown as WebSocket,
       ...overrides,
-    } as any;
+    });
   }
 
   /** Assert the full terminal-refusal side-effect bundle. */
