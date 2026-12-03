@@ -98,6 +98,7 @@ describe('host_status_request handler', () => {
 
     // The success payload (sans the echoed requestId, which is not part of the
     // wire contract schema) must parse against the protocol schema.
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, ...rest } = payload
     const parsed = ServerHostStatusSnapshotSchema.safeParse(rest)
     assert.ok(parsed.success, `snapshot should be schema-valid: ${JSON.stringify(parsed.error?.issues)}`)
@@ -154,6 +155,7 @@ describe('host_status_request handler', () => {
     assert.equal(payload.error.code, 'FORBIDDEN')
     assert.equal(payload.requestId, 'r1')
     // Error replies must still satisfy the snapshot schema (empty survey).
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, error: _error, ...rest } = payload
     assert.ok(ServerHostStatusSnapshotSchema.safeParse(rest).success, 'FORBIDDEN reply must be a valid snapshot')
     assert.deepEqual(payload.repos, [])
@@ -188,6 +190,7 @@ describe('host_status_request handler', () => {
     const rejected = ctx._send.calls.find(c => c[1].requestId === 'b')
     assert.ok(rejected, 'second request should get a reply')
     assert.equal(rejected[1].error.code, 'SURVEY_IN_PROGRESS')
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _rid, error: _err, ...rest } = rejected[1]
     assert.ok(ServerHostStatusSnapshotSchema.safeParse(rest).success, 'in-progress reply must be a valid snapshot')
 
@@ -208,6 +211,7 @@ describe('host_status_request handler', () => {
     assert.equal(payload.error.code, 'SURVEY_FAILED')
     assert.match(payload.error.message, /git exploded/)
     assert.equal(payload.requestId, 'e1')
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, error: _error, ...rest } = payload
     assert.ok(ServerHostStatusSnapshotSchema.safeParse(rest).success, 'survey-failed reply must be a valid snapshot')
   })
@@ -293,6 +297,7 @@ describe('runner_status_request handler (#5253)', () => {
     const [, payload] = ctx._send.lastCall
     assert.equal(payload.type, 'runner_status_snapshot')
     assert.equal(payload.requestId, 'r1')
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, ...rest } = payload
     assert.ok(ServerRunnerStatusSnapshotSchema.safeParse(rest).success, JSON.stringify(ServerRunnerStatusSnapshotSchema.safeParse(rest).error?.issues))
     assert.equal(payload.repos[0].runners.length, 2)
@@ -337,6 +342,7 @@ describe('runner_status_request handler (#5253)', () => {
     assert.equal(ctx.surveyRunners.callCount, 0, 'must not survey for a bound client')
     const [, payload] = ctx._send.lastCall
     assert.equal(payload.error.code, 'FORBIDDEN')
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, error: _error, ...rest } = payload
     assert.ok(ServerRunnerStatusSnapshotSchema.safeParse(rest).success)
     assert.deepEqual(payload.repos, [])
@@ -361,6 +367,7 @@ describe('runner_status_request handler (#5253)', () => {
     const [, payload] = ctx._send.lastCall
     assert.equal(payload.error.code, 'SURVEY_FAILED')
     assert.match(payload.error.message, /launchctl exploded/)
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, error: _error, ...rest } = payload
     assert.ok(ServerRunnerStatusSnapshotSchema.safeParse(rest).success)
   })
@@ -970,6 +977,7 @@ describe('integration_status_request handler (#5499)', () => {
     const [, payload] = ctx._send.lastCall
     assert.equal(payload.type, 'integration_status_snapshot')
     assert.equal(payload.requestId, 'i1')
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, ...rest } = payload
     assert.ok(ServerIntegrationStatusSnapshotSchema.safeParse(rest).success, JSON.stringify(ServerIntegrationStatusSnapshotSchema.safeParse(rest).error?.issues))
     assert.equal(payload.repos.length, 2)
@@ -1017,6 +1025,7 @@ describe('integration_status_request handler (#5499)', () => {
     const [, payload] = ctx._send.lastCall
     assert.equal(payload.error.code, 'FORBIDDEN')
     assert.equal(payload.requestId, 'i1')
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, error: _error, ...rest } = payload
     assert.ok(ServerIntegrationStatusSnapshotSchema.safeParse(rest).success, 'FORBIDDEN reply must be a valid snapshot')
     assert.deepEqual(payload.repos, [])
@@ -1044,6 +1053,7 @@ describe('integration_status_request handler (#5499)', () => {
     const [, payload] = ctx._send.lastCall
     assert.equal(payload.error.code, 'SURVEY_FAILED')
     assert.match(payload.error.message, /stat exploded/)
+    // Keep the `_`: rest-sibling omit — the echoed requestId/error are stripped on purpose, not captured for a check.
     const { requestId: _requestId, error: _error, ...rest } = payload
     assert.ok(ServerIntegrationStatusSnapshotSchema.safeParse(rest).success)
   })

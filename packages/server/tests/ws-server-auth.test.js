@@ -1251,7 +1251,7 @@ describe('WsServer with TokenManager', () => {
     const port = await startServerAndGetPort(server)
 
     // Rotate the token
-    const _newToken = tokenManager.rotate()
+    tokenManager.rotate()
 
     // Auth with OLD token should still work (grace period)
     const { ws, messages } = await createClient(port, false)

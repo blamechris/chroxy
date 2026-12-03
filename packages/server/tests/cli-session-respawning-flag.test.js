@@ -139,9 +139,9 @@ describe('normal respawn still works (regression)', () => {
     session._respawning = false
     session._destroying = false
 
-    let _startCalled = 0
+    // done() firing from the start() stub IS the assertion: it is only reachable
+    // if _scheduleRespawn() actually called start().
     session.start = () => {
-      _startCalled++
       // Clean up
       session._destroying = true
       done()

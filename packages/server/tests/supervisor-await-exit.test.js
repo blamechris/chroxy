@@ -140,9 +140,9 @@ describe('supervisor shutdown awaits child exit (#2407)', () => {
     child.simulateReady()
 
     // Override kill to simulate the child actually exiting when SIGKILL'd
-    let _killCalled = false
+    // (Its call is deliberately not asserted: firing the force-kill timer
+    // immediately never reached this mock, so such a flag could not go red.)
     child.kill = mock.fn(() => {
-      _killCalled = true
       // Simulate the OS killing the child after SIGKILL
       setImmediate(() => child.simulateExit(null, 'SIGKILL'))
     })

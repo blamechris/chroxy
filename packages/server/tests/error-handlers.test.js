@@ -234,8 +234,8 @@ describe('--no-encrypt + tunnel guard (#1850)', () => {
   it('no-encrypt guard does not trigger when tunnel is none', async () => {
     // The guard condition: config.noEncrypt && config.tunnel && config.tunnel !== 'none'
     // When tunnel is 'none', exit(1) should NOT be called
-    const { noEncryptTunnelGuard: _noEncryptTunnelGuard } = await import('../src/server-cli-guard.js').catch(() => null) || {}
-    // If the guard is not exported separately, verify via the condition logic directly
+    // The guard is not exported separately (no server-cli-guard module exists),
+    // so verify the condition logic directly
     const shouldExit = (noEncrypt, tunnel) =>
       noEncrypt && tunnel && tunnel !== 'none'
 

@@ -636,11 +636,12 @@ describe('CliSession._handleStreamStall (#4467: stream-stall recovery)', () => {
 describe('CliSession.destroy', () => {
   it('sets destroying flag and nulls child', () => {
     const session = createReadySession()
-    const _child = session._child
+    const child = session._child
     session.destroy()
     assert.equal(session._destroying, true)
     // destroy() sets _child = null after calling stdin.end()
     assert.equal(session._child, null)
+    assert.equal(child.stdin.writableEnded, true, 'destroy() must close the old child\'s stdin')
   })
 
   it('clears all timers', () => {
