@@ -33,19 +33,38 @@ describe('MCPFleet', () => {
   // Per-test trust-store dir (the trust-gate and enable/disable tests write a
   // trust store); removed in teardown so nothing lingers in the temp dir (#9443).
   let trustDir
-  beforeEach(() => { trustDir = mkdtempSync(join(tmpdir(), 'chroxy-mcp-trust-test-')) })
-  afterEach(() => { rmSyncFs(trustDir, { recursive: true, force: true }) })
+  // Every fleet a test builds is registered here and destroyed in afterEach, which
+  // node:test runs even when the test body threw. A fleet that spawns children and
+  // is only destroyed by the last line of the body leaks them on a failed assertion
+  // (the `broken` restart loop plus the stub children keep `node --test` alive until
+  // an external timeout kills it) (#9447). destroy() is idempotent per client.
+  let fleets
+  function makeFleet(...args) {
+    const fleet = new MCPFleet(...args)
+    fleets.push(fleet)
+    return fleet
+  }
+  beforeEach(() => {
+    trustDir = mkdtempSync(join(tmpdir(), 'chroxy-mcp-trust-test-'))
+    fleets = []
+  })
+  afterEach(async () => {
+    try {
+      await Promise.all(fleets.map((f) => f.destroy()))
+    } finally {
+      rmSyncFs(trustDir, { recursive: true, force: true })
+    }
+  })
 
   it('aggregates tools from multiple ready servers with mcp__<server>__<tool> namespace', async () => {
     const tools = [{ name: 'echo', description: 'e', inputSchema: { type: 'object' } }]
-    const fleet = new MCPFleet([
+    const fleet = makeFleet([
       cfg('alpha', { MCP_STUB_TOOLS: JSON.stringify(tools) }),
       cfg('beta', { MCP_STUB_TOOLS: JSON.stringify(tools) }),
     ], { log: silentLog() })
     await fleet.start()
     const names = fleet.tools.map((t) => t.name).sort()
     assert.deepEqual(names, ['mcp__alpha__echo', 'mcp__beta__echo'])
-    await fleet.destroy()
   })
 
   it('excludes tools from dead servers', async () => {
@@ -54,7 +73,7 @@ describe('MCPFleet', () => {
     // fleet.start() waits the full restart budget — keeps this test asserting
     // the "DEAD by start()" invariant without depending on the new wall-clock
     // cap (which would return early and leave broken in RESTARTING).
-    const fleet = new MCPFleet([
+    const fleet = makeFleet([
       cfg('alpha'),
       { name: 'broken', command: process.execPath, args: ['-e', 'process.exit(2)'], env: {} },
     ], { log: silentLog(), startCapMs: 60_000 })
@@ -63,7 +82,6 @@ describe('MCPFleet', () => {
     assert.equal(fleet.clients[1].state, MCP_STATES.DEAD)
     const names = fleet.tools.map((t) => t.name)
     assert.deepEqual(names, ['mcp__alpha__echo'])
-    await fleet.destroy()
   })
 
   describe('start() wall-clock cap (#4456)', () => {
@@ -77,7 +95,7 @@ describe('MCPFleet', () => {
       // start() would wait the full ~7s restart budget on the broken one.
       // With a 300ms cap, we expect start() to return promptly — the broken
       // server is still in STARTING/RESTARTING (not DEAD).
-      const fleet = new MCPFleet([
+      const fleet = makeFleet([
         cfg('alpha'),
         { name: 'broken', command: process.execPath, args: ['-e', 'process.exit(2)'], env: {} },
       ], { log: silentLog(), startCapMs: 300 })
@@ -86,19 +104,25 @@ describe('MCPFleet', () => {
       // wait is that start() returned while `broken` was still not DEAD, below.
       const arms = recordTimerArms(t)
       await fleet.start()
-      assert.equal(arms.filter((a) => a.ms === 300).length, 1, 'start() must arm exactly one 300ms cap timer')
-      // alpha should have stabilized inside the cap (handshake ~50-200ms).
-      assert.equal(fleet.clients[0].state, MCP_STATES.READY)
+      const cap = arms.filter((a) => a.ms === 300)
+      assert.equal(cap.length, 1, 'start() must arm exactly one 300ms cap timer')
+      // #9447: the cap TIMER having fired is what released start() (broken can only
+      // settle after its ~7s restart budget). Whether alpha's child spawned and
+      // handshook inside 300ms depends on host load, so it is not asserted here.
+      assert.equal(cap[0].fired, true, 'the cap must have fired: it, not the handshakes, released start()')
       // broken should NOT be DEAD yet — the restart loop is still running
       // in the background. State will be STARTING or RESTARTING.
       assert.notEqual(fleet.clients[1].state, MCP_STATES.DEAD, 'cap fired before broken server exhausted its restart budget')
-      await fleet.destroy()
+      // alpha keeps starting in the background after the cap; wait for it on its
+      // own bounded clock instead of the cap's.
+      await waitForReady(fleet.clients[0], 20_000)
+      assert.equal(fleet.clients[0].state, MCP_STATES.READY)
     })
 
     it('returns immediately on the happy path (no cap-induced latency)', async (t) => {
       // All servers healthy — start() should resolve as soon as every
       // handshake completes, not because the cap fired.
-      const fleet = new MCPFleet([cfg('alpha'), cfg('beta')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha'), cfg('beta')], { log: silentLog() })
       const arms = recordTimerArms(t)
       await fleet.start()
       // #7041: "no cap-induced latency" means the cap timer was armed and never
@@ -110,37 +134,36 @@ describe('MCPFleet', () => {
       assert.equal(cap[0].fired, false, 'the cap must not have fired on the happy path')
       assert.equal(fleet.clients[0].state, MCP_STATES.READY)
       assert.equal(fleet.clients[1].state, MCP_STATES.READY)
-      await fleet.destroy()
     })
 
     it('uses DEFAULT_FLEET_START_CAP_MS when no override is supplied', async (t) => {
       // The cap default itself bounds the wait: with a permanently broken
       // server, start() must arm the default cap and return before that server
       // has used up its restart budget.
-      const fleet = new MCPFleet([
+      const fleet = makeFleet([
         cfg('alpha'),
         { name: 'broken', command: process.execPath, args: ['-e', 'process.exit(2)'], env: {} },
       ], { log: silentLog() })
       const arms = recordTimerArms(t)
       await fleet.start()
-      assert.equal(arms.filter((a) => a.ms === DEFAULT_FLEET_START_CAP_MS).length, 1, 'start() must arm the default cap')
+      const cap = arms.filter((a) => a.ms === DEFAULT_FLEET_START_CAP_MS)
+      assert.equal(cap.length, 1, 'start() must arm the default cap')
+      assert.equal(cap[0].fired, true, 'the default cap must have fired')
       assert.notEqual(fleet.clients[1].state, MCP_STATES.DEAD, 'the cap, not the restart budget, released start()')
-      await fleet.destroy()
     })
 
     it('bogus startCapMs (NaN, 0, negative) falls back to the default', async () => {
       // Defensive guard — non-positive setTimeout values would otherwise
       // coerce to 0 and break the cap entirely.
       for (const bogus of [NaN, 0, -1, '500', null, undefined]) {
-        const fleet = new MCPFleet([cfg('alpha')], { log: silentLog(), startCapMs: bogus })
+        const fleet = makeFleet([cfg('alpha')], { log: silentLog(), startCapMs: bogus })
         assert.equal(fleet._startCapMs, DEFAULT_FLEET_START_CAP_MS, `startCapMs=${String(bogus)} should fall back`)
-        await fleet.destroy()
       }
     })
   })
 
   it('destroy() ends hung children and arms its own FLEET_KILL_GRACE_MS + safety ceiling', async (t) => {
-    const fleet = new MCPFleet([
+    const fleet = makeFleet([
       cfg('hung1', { MCP_STUB_HANG: '1' }),
       cfg('hung2', { MCP_STUB_HANG: '1' }),
     ], { log: silentLog() })
@@ -174,7 +197,7 @@ describe('MCPFleet', () => {
       const fakePermissionManager = {
         requestMcpTrust: async () => { promptedCount += 1; return false },
       }
-      const fleet = new MCPFleet([server], {
+      const fleet = makeFleet([server], {
         log: silentLog(),
         permissionManager: fakePermissionManager,
         trustStorePath: tmpStorePath,
@@ -182,7 +205,6 @@ describe('MCPFleet', () => {
       await fleet.start()
       assert.equal(fleet.clients[0].state, MCP_STATES.READY)
       assert.equal(promptedCount, 0, 'pre-trusted tuple must NOT prompt')
-      await fleet.destroy()
       try { (await import('node:fs')).rmSync(tmpStorePath) } catch {}
     })
 
@@ -190,7 +212,7 @@ describe('MCPFleet', () => {
       const tmpStorePath = join(trustDir, 'deny.json')
       const fs = await import('node:fs')
       const fakePermissionManager = { requestMcpTrust: async () => false }
-      const fleet = new MCPFleet([cfg('untrusted')], {
+      const fleet = makeFleet([cfg('untrusted')], {
         log: silentLog(),
         permissionManager: fakePermissionManager,
         trustStorePath: tmpStorePath,
@@ -198,14 +220,13 @@ describe('MCPFleet', () => {
       await fleet.start()
       assert.equal(fleet.clients[0].state, MCP_STATES.DEAD)
       assert.equal(fs.existsSync(tmpStorePath), false, 'deny must not persist trust')
-      await fleet.destroy()
     })
 
     it('prompts on untrusted tuple; allow → spawns + persists for next session', async () => {
       const tmpStorePath = join(trustDir, 'allow.json')
       const fs = await import('node:fs')
       const fakePermissionManager = { requestMcpTrust: async () => true }
-      const fleet = new MCPFleet([cfg('newserver')], {
+      const fleet = makeFleet([cfg('newserver')], {
         log: silentLog(),
         permissionManager: fakePermissionManager,
         trustStorePath: tmpStorePath,
@@ -216,7 +237,6 @@ describe('MCPFleet', () => {
       const raw = JSON.parse(fs.readFileSync(tmpStorePath, 'utf8'))
       assert.equal(raw.trustedTuples.length, 1)
       assert.equal(raw.trustedTuples[0].name, 'newserver')
-      await fleet.destroy()
       try { fs.rmSync(tmpStorePath) } catch {}
     })
 
@@ -233,19 +253,18 @@ describe('MCPFleet', () => {
         requestMcpTrust: async (req) => { captured = req; return true },
       }
       const server = { ...cfg('withsource'), source: 'project-mcp-json' }
-      const fleet = new MCPFleet([server], {
+      const fleet = makeFleet([server], {
         log: silentLog(),
         permissionManager: fakePermissionManager,
         trustStorePath: tmpStorePath,
       })
-      // try/finally: fleet.start() spawns a real child process (see cfg()) —
-      // an assertion failure must not skip destroy() and leak it.
+      // fleet.start() spawns a real child process (see cfg()); makeFleet's
+      // afterEach destroys it even when an assertion below fails.
       try {
         await fleet.start()
         assert.ok(captured, 'requestMcpTrust must have been called')
         assert.equal(captured.source, 'project-mcp-json')
       } finally {
-        await fleet.destroy()
         try { (await import('node:fs')).rmSync(tmpStorePath) } catch {}
       }
     })
@@ -260,7 +279,7 @@ describe('MCPFleet', () => {
       const fakePermissionManager = {
         requestMcpTrust: async (req) => { captured = req; return true },
       }
-      const fleet = new MCPFleet([cfg('nosource')], {
+      const fleet = makeFleet([cfg('nosource')], {
         log: silentLog(),
         permissionManager: fakePermissionManager,
         trustStorePath: tmpStorePath,
@@ -270,16 +289,14 @@ describe('MCPFleet', () => {
         assert.ok(captured, 'requestMcpTrust must have been called')
         assert.equal(captured.source, undefined)
       } finally {
-        await fleet.destroy()
         try { (await import('node:fs')).rmSync(tmpStorePath) } catch {}
       }
     })
 
     it('no permissionManager → no trust gate, spawn behaves as in #4077', async () => {
-      const fleet = new MCPFleet([cfg('alpha')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha')], { log: silentLog() })
       await fleet.start()
       assert.equal(fleet.clients[0].state, MCP_STATES.READY)
-      await fleet.destroy()
     })
 
     it('serialises concurrent trust prompts across fleet clients (#4460)', async () => {
@@ -306,7 +323,7 @@ describe('MCPFleet', () => {
           return true
         },
       }
-      const fleet = new MCPFleet(
+      const fleet = makeFleet(
         [cfg('one'), cfg('two')],
         { log: silentLog(), permissionManager: fakePermissionManager, trustStorePath: tmpStorePath },
       )
@@ -319,7 +336,6 @@ describe('MCPFleet', () => {
         const raw = JSON.parse(fs.readFileSync(tmpStorePath, 'utf8'))
         assert.equal(raw.trustedTuples.length, 2, 'both allow decisions must persist (no lost-write)')
       } finally {
-        await fleet.destroy()
         try { fs.rmSync(tmpStorePath) } catch {}
       }
     })
@@ -336,41 +352,37 @@ describe('MCPFleet', () => {
     })
 
     it('routes mcp__<server>__<tool> to the matching client', async () => {
-      const fleet = new MCPFleet([cfg('alpha'), cfg('beta')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha'), cfg('beta')], { log: silentLog() })
       await fleet.start()
       const result = await fleet.callTool('mcp__alpha__echo', { greeting: 'hello' })
       assert.equal(result.content[0].text, JSON.stringify({ greeting: 'hello' }))
-      await fleet.destroy()
     })
 
     it('throws on unknown server name', async () => {
-      const fleet = new MCPFleet([cfg('alpha')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha')], { log: silentLog() })
       await fleet.start()
       await assert.rejects(fleet.callTool('mcp__ghost__echo', {}), /server not found/)
-      await fleet.destroy()
     })
 
     it('throws on malformed tool name', async () => {
-      const fleet = new MCPFleet([cfg('alpha')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha')], { log: silentLog() })
       await fleet.start()
       await assert.rejects(fleet.callTool('Read', {}), /malformed/)
-      await fleet.destroy()
     })
 
     it('throws when target server is not READY', async () => {
-      const fleet = new MCPFleet([
+      const fleet = makeFleet([
         { name: 'broken', command: process.execPath, args: ['-e', 'process.exit(2)'], env: {} },
       ], { log: silentLog() })
       await fleet.start()
       await assert.rejects(fleet.callTool('mcp__broken__anything', {}), /not ready/)
-      await fleet.destroy()
     })
   })
 
   describe('anthropicTools (#4078)', () => {
     it('renames inputSchema → input_schema and strips internal markers', async () => {
       const tools = [{ name: 'echo', description: 'e', inputSchema: { type: 'object', properties: { msg: { type: 'string' } } } }]
-      const fleet = new MCPFleet([cfg('alpha', { MCP_STUB_TOOLS: JSON.stringify(tools) })], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha', { MCP_STUB_TOOLS: JSON.stringify(tools) })], { log: silentLog() })
       await fleet.start()
       const anth = fleet.anthropicTools
       assert.equal(anth.length, 1)
@@ -380,35 +392,32 @@ describe('MCPFleet', () => {
       assert.equal(anth[0].inputSchema, undefined, 'inputSchema renamed away')
       assert.equal(anth[0]._mcpServer, undefined, 'internal marker stripped')
       assert.equal(anth[0]._mcpOriginalName, undefined, 'internal marker stripped')
-      await fleet.destroy()
     })
 
     it('falls back to { type: object } when MCP server omits inputSchema', async () => {
       const tools = [{ name: 'no_schema', description: 'd' }]
-      const fleet = new MCPFleet([cfg('alpha', { MCP_STUB_TOOLS: JSON.stringify(tools) })], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha', { MCP_STUB_TOOLS: JSON.stringify(tools) })], { log: silentLog() })
       await fleet.start()
       assert.deepEqual(fleet.anthropicTools[0].input_schema, { type: 'object' })
-      await fleet.destroy()
     })
 
     it('excludes anthropicTools from dead servers', async () => {
       // Same DEAD-by-start invariant as the earlier "excludes tools from dead
       // servers" test — bypass the #4456 wall-clock cap with a large override
       // so the broken server has time to walk through its full restart budget.
-      const fleet = new MCPFleet([
+      const fleet = makeFleet([
         cfg('alpha'),
         { name: 'broken', command: process.execPath, args: ['-e', 'process.exit(2)'], env: {} },
       ], { log: silentLog(), startCapMs: 60_000 })
       await fleet.start()
       const names = fleet.anthropicTools.map((t) => t.name)
       assert.deepEqual(names, ['mcp__alpha__echo'])
-      await fleet.destroy()
     })
   })
 
   describe('enable/disable (#6824)', () => {
     it('disable parks the client — its tools disappear and status becomes disabled', async () => {
-      const fleet = new MCPFleet([cfg('alpha'), cfg('beta')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha'), cfg('beta')], { log: silentLog() })
       await fleet.start()
       assert.deepEqual(fleet.tools.map((t) => t.name).sort(), ['mcp__alpha__echo', 'mcp__beta__echo'])
 
@@ -423,11 +432,10 @@ describe('MCPFleet', () => {
       const beta = statuses.find((s) => s.name === 'beta')
       assert.deepEqual(beta, { name: 'beta', status: 'disabled', enabled: false, canToggle: true })
       assert.deepEqual(fleet.disabledServers, ['beta'])
-      await fleet.destroy()
     })
 
     it('re-enable rebuilds + restarts the client — its tools reappear', async () => {
-      const fleet = new MCPFleet([cfg('alpha'), cfg('beta')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha'), cfg('beta')], { log: silentLog() })
       await fleet.start()
       await fleet.setEnabled('beta', false)
       assert.deepEqual(fleet.tools.map((t) => t.name), ['mcp__alpha__echo'])
@@ -438,7 +446,6 @@ describe('MCPFleet', () => {
       assert.equal(res.status, 'connected')
       assert.deepEqual(fleet.tools.map((t) => t.name).sort(), ['mcp__alpha__echo', 'mcp__beta__echo'])
       assert.deepEqual(fleet.disabledServers, [])
-      await fleet.destroy()
     })
 
     it('re-enabling an already-trusted server does NOT re-prompt for trust', async () => {
@@ -446,7 +453,7 @@ describe('MCPFleet', () => {
       const fs = await import('node:fs')
       let prompts = 0
       const fakePermissionManager = { requestMcpTrust: async () => { prompts += 1; return true } }
-      const fleet = new MCPFleet([cfg('alpha')], {
+      const fleet = makeFleet([cfg('alpha')], {
         log: silentLog(),
         permissionManager: fakePermissionManager,
         trustStorePath: tmpStorePath,
@@ -460,12 +467,11 @@ describe('MCPFleet', () => {
       // store, so the gate short-circuits without a new prompt.
       assert.equal(prompts, 1, 'already-trusted server reconnects silently on re-enable')
       assert.equal(fleet.clients.find((c) => c.name === 'alpha')?.state, MCP_STATES.READY)
-      await fleet.destroy()
       try { fs.rmSync(tmpStorePath) } catch {}
     })
 
     it('disabledServers seed: a parked server never spawns a client at start', async () => {
-      const fleet = new MCPFleet(
+      const fleet = makeFleet(
         [cfg('alpha'), cfg('beta')],
         { log: silentLog(), disabledServers: ['beta'] },
       )
@@ -476,11 +482,10 @@ describe('MCPFleet', () => {
       const statuses = fleet.getServerStatuses()
       assert.deepEqual(statuses.find((s) => s.name === 'beta'), { name: 'beta', status: 'disabled', enabled: false, canToggle: true })
       assert.deepEqual(fleet.disabledServers, ['beta'])
-      await fleet.destroy()
     })
 
     it('disabledServers seed filters out names that are not configured', async () => {
-      const fleet = new MCPFleet(
+      const fleet = makeFleet(
         [cfg('alpha')],
         { log: silentLog(), disabledServers: ['ghost', 'alpha'] },
       )
@@ -488,19 +493,17 @@ describe('MCPFleet', () => {
       assert.deepEqual(fleet.disabledServers, ['alpha'])
       await fleet.start()
       assert.deepEqual(fleet.tools.map((t) => t.name), [])
-      await fleet.destroy()
     })
 
     it('setEnabled on an unknown server returns found:false', async () => {
-      const fleet = new MCPFleet([cfg('alpha')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha')], { log: silentLog() })
       await fleet.start()
       const res = await fleet.setEnabled('nope', false)
       assert.deepEqual(res, { found: false, changed: false, status: null })
-      await fleet.destroy()
     })
 
     it('setEnabled is idempotent — toggling to the current state is a no-op', async () => {
-      const fleet = new MCPFleet([cfg('alpha')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha')], { log: silentLog() })
       await fleet.start()
       // Already enabled → enabling again is a no-op.
       const a = await fleet.setEnabled('alpha', true)
@@ -510,11 +513,10 @@ describe('MCPFleet', () => {
       const b = await fleet.setEnabled('alpha', false)
       assert.equal(b.changed, false)
       assert.equal(b.status, 'disabled')
-      await fleet.destroy()
     })
 
     it('ignores a churn toggle while the same server\'s park/unpark is in flight', async () => {
-      const fleet = new MCPFleet([cfg('alpha')], { log: silentLog() })
+      const fleet = makeFleet([cfg('alpha')], { log: silentLog() })
       await fleet.start()
       // Fire a disable (enters the latch, awaits the client's destroy grace)
       // and, before awaiting it, a flip-back enable for the SAME server. The
@@ -534,7 +536,6 @@ describe('MCPFleet', () => {
       const r3 = await fleet.setEnabled('alpha', true)
       assert.equal(r3.changed, true, 'latch released after the in-flight op settled')
       assert.equal(r3.status, 'connected')
-      await fleet.destroy()
     })
   })
 
