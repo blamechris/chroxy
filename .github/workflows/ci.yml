@@ -1802,7 +1802,10 @@ jobs:
   scripts-tests:
     name: Scripts Tests
     runs-on: ubuntu-24.04  # always GitHub-hosted — see LONG JOBS ON GITHUB-HOSTED RUNNERS (header)
-    timeout-minutes: 5
+    # #9461 — green runs take 3:42-4:27; a post-step cleanup stall of 84 s (PR #9460) pushed
+    # one past the old 5-minute cap and cancelled a fully passing required check. 8 minutes
+    # covers the 4:27 worst case plus that stall with over 2 minutes to spare.
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
