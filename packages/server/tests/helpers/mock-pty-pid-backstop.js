@@ -21,6 +21,10 @@ function failureMessage(pid, testName) {
 export function mockPtyPidBackstop(session, testName) {
   const pid = session?._term?.pid
   if (!Number.isInteger(pid) || pid <= 0 || pid > MAX_REAL_PID) return null
+  // Deliberately broad (#9432 asks for it): ANY mock.method on process.kill exempts
+  // the call. A test that stubs process.kill for another reason and still hands
+  // destroy() a live-looking pid arms a real escalation timer; the #9288
+  // foreign-signal guard remains the backstop for that case.
   if (process.kill.mock) return null
   session._term = null
   return failureMessage(pid, testName)

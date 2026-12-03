@@ -7295,6 +7295,7 @@ export class ClaudeTuiSession extends BaseSession {
     this._stopBackgroundTaskPoll()
     // #9432 — test-only seam, inert unless a test harness registers a function
     // under this global symbol (tests/_setup.mjs does; production never does).
+    // The Symbol.for key is reserved for tests.
     // It runs BEFORE the PTY handle is read so the harness can detach a mock
     // handle whose pid could name a live process, instead of arming the real
     // SIGKILL timer below.

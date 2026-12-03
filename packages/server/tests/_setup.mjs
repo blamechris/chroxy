@@ -332,6 +332,8 @@ export const {
 // Registered here, not per test file, so an unwired file cannot pass silently.
 // Sibling of the #9288 guard above, which stays as the independent defence.
 const takePtyPidViolation = installMockPtyPidBackstop()
+// Exported so mock-pty-pid-backstop.test.js can prove THIS install is live (#9432).
+export const PTY_PID_BACKSTOP_TAKE = takePtyPidViolation
 // Failing the test that caused it needs node:test's `afterEach`, but importing
 // node:test STARTS its runner, so it may only be imported by the test file's own
 // process — never by a child fixture that merely loads this setup via `--import`

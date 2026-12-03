@@ -8,6 +8,28 @@ import {
   MAX_REAL_PID,
   installMockPtyPidBackstop,
 } from './helpers/mock-pty-pid-backstop.js'
+import { PTY_PID_BACKSTOP_TAKE } from './_setup.mjs'
+
+// Captured at module load, BEFORE any beforeEach below swaps in a private
+// instance: this is the hook tests/_setup.mjs installed for the whole process.
+const SETUP_INSTALLED_HOOK = globalThis[PID_BACKSTOP_SYMBOL]
+
+describe('the backstop tests/_setup.mjs installs is live (#9432)', () => {
+  it('registers the hook under the global symbol', () => {
+    assert.equal(typeof SETUP_INSTALLED_HOOK, 'function',
+      'tests/_setup.mjs must call installMockPtyPidBackstop(); without it no claude-tui test is covered')
+  })
+
+  it('detaches and records a live-looking pid when run through the ORIGINAL hook', () => {
+    assert.equal(process.kill.mock, undefined, 'precondition: process.kill is not stubbed')
+    const session = { _term: { pid: 9999 }, _ptyExited: false }
+    SETUP_INSTALLED_HOOK(session)
+    // Consume first so the process-wide afterEach does not fail this very test.
+    const message = PTY_PID_BACKSTOP_TAKE('self-test')
+    assert.equal(session._term, null, 'handle detached so no real timer is armed')
+    assert.ok(/pid 9999 would reach the real destroy kill timer in "self-test"/.test(message), String(message))
+  })
+})
 
 describe('central mock-PTY pid backstop (#9432)', () => {
   let saved
