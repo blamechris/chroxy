@@ -269,14 +269,13 @@ describe('acp-permission-bridge hardening (#7320 review)', () => {
   })
 
   describe('bounded work', () => {
-    it('refuses (cancelled, no prompt) a request with more targets than the floor judges, quickly', async () => {
+    it('refuses (cancelled, no prompt) a request with more targets than the floor judges', async () => {
       const locations = Array.from({ length: 32_768 }, (_, i) => ({ path: `dir/file-${i}.txt` }))
-      const started = process.hrtime.bigint()
       const { res } = await ask({ toolCallId: 'big', kind: 'edit', locations }, { mode: 'auto' })
-      const ms = Number(process.hrtime.bigint() - started) / 1e6
+      // No elapsed ceiling (#7041): the refusal is structural (CANCELLED, no prompt),
+      // and the sibling tests above prove no element of an over-limit array is read.
       assert.deepEqual(res, CANCELLED)
       assert.equal(requests.length, 0)
-      assert.ok(ms < 1500, `a 32768-location request took ${ms.toFixed(0)}ms`)
     })
 
     it('the cap is the floor limit: 1025 distinct targets are refused, a 1024-target call is not', async () => {

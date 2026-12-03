@@ -646,13 +646,16 @@ describe('collectPendingPermissions (unit, over the real stores)', () => {
   it('a holder with 100,000 distinct children is cut at the ceiling in bounded time, and reported incomplete', () => {
     const root = new EventEmitter()
     const children = new Map()
-    for (let i = 0; i < 100_000; i++) children.set(`c${i}`, { _pendingPermissions: new Map() })
+    // Structural (#7041): count how many holders the walk actually reads instead
+    // of timing it. A walk that scaled with the children would read all 100,000.
+    let holdersRead = 0
+    for (let i = 0; i < 100_000; i++) {
+      children.set(`c${i}`, { get _pendingPermissions() { holdersRead++; return new Map() } })
+    }
     root._subagentPermissionRouting = children
-    const started = Date.now()
     const got = collectPendingPermissions({ sessionIds: ['s1'], sessionManager: manager({ s1: root }) })
-    const elapsed = Date.now() - started
     assert.equal(got.truncated, true)
-    assert.ok(elapsed < 500, `the walk must not scale with the number of children (took ${elapsed} ms)`)
+    assert.ok(holdersRead <= 2 * MAX_HOLDERS_PER_SESSION, `the walk must not scale with the number of children (read ${holdersRead} holders)`)
   })
 
   it('a tool name the redactor reduces to nothing reads as unknown, never as an empty string', () => {

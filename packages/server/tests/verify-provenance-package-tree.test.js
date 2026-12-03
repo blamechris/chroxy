@@ -772,11 +772,18 @@ describe('verifyProvenance — package tree (#8040): synthetic ~1000-file timing
       writeFileSync(join(subdir, `chunk-${i}.js`), content)
     }
 
+    // Structural (#7041): count file-content reads instead of asserting a clock.
+    let reads = 0
+    const countingSha256File = (p, opts) => sha256FileCached(p, {
+      ...opts,
+      readFileSync: (...args) => { reads += 1; return readFileSync(...args) },
+    })
     const ledger = makeLedger()
     const t0 = process.hrtime.bigint()
-    const cold = verifyProvenance({ resolvedPath: entry, mode: 'block', ledger, platform: 'linux' })
+    const cold = verifyProvenance({ resolvedPath: entry, mode: 'block', ledger, sha256File: countingSha256File, platform: 'linux' })
     const t1 = process.hrtime.bigint()
-    const warm = verifyProvenance({ resolvedPath: entry, mode: 'block', ledger, platform: 'linux' })
+    const readsAfterCold = reads
+    const warm = verifyProvenance({ resolvedPath: entry, mode: 'block', ledger, sha256File: countingSha256File, platform: 'linux' })
     const t2 = process.hrtime.bigint()
 
     const coldMs = Number(t1 - t0) / 1e6
@@ -787,9 +794,17 @@ describe('verifyProvenance — package tree (#8040): synthetic ~1000-file timing
 
     console.log(`[#8040 perf] ~${FILE_COUNT + 1} files, ${totalBytes} bytes: cold=${coldMs.toFixed(2)}ms warm(no-change)=${warmMs.toFixed(2)}ms`)
 
-    // Loose sanity bound, not a strict benchmark — the point is to prove the
-    // warm (no-change, per-turn) path stays cheap, not to pin an exact number.
-    assert.ok(warmMs < 1000, `warm no-change walk should stay well under 1s for ${FILE_COUNT} tiny files, got ${warmMs}ms`)
+    // The proof is structural (#7041): the cold walk read every file once, and the
+    // warm no-change walk re-read none of them.
+    // Floor = every chunk file + the entry + package.json. It is a floor, not an
+    // exact count, because the entry is hashed under two path spellings (the
+    // resolved and the realpath form), so the true total is 1002 here; the
+    // spelling count is an implementation detail this test should not pin.
+    const MIN_COLD_READS = FILE_COUNT + 2
+    assert.ok(readsAfterCold >= MIN_COLD_READS, `the cold walk must read every chunk file, the entry and package.json (>= ${MIN_COLD_READS} reads), read ${readsAfterCold}`)
+    assert.equal(reads, readsAfterCold, 'the warm no-change walk must not re-read ANY file content')
+    // Hang backstop only, not a benchmark: a loaded runner cannot reach this.
+    assert.ok(warmMs < 10_000, `warm no-change walk should not hang for ${FILE_COUNT} tiny files, got ${warmMs}ms`)
   })
 
   it('measures raw SHA-256 throughput on a large file, to extrapolate the win32 full-tree-rehash cost', () => {

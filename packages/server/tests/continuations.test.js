@@ -9,6 +9,7 @@ import { createHttpHandler } from '../src/http-routes.js'
 import { recordContinuation, listContinuations, createContinuationProbe, CONTINUATION_TTL_MS, BASELINE_MAX_WAIT_MS } from '../src/continuations.js'
 import { PushManager } from '../src/push.js'
 import { WsServer } from '../src/ws-server.js'
+import { recordTimerArms } from './test-helpers.js'
 
 const INGEST = 'fixture-ingest-credential'
 const PRIMARY = 'fixture-primary-credential'
@@ -290,9 +291,12 @@ process.stdin.on('end', () => {
     const probe = createContinuationProbe({ workerPath: worker, timeoutMs: 1500 })
     const entries = [{ id: 'x', seedPath: '/a', cwd: '/b' }]
     const holder = probe(entries) // first child blocks until its 1.5 s deadline kills it
-    const started = Date.now()
+    let holderSettled = false
+    holder.then(() => { holderSettled = true })
     assert.equal(await probe(entries, { baseline: true, waitMs: 150 }), null)
-    assert.ok(Date.now() - started < 1000, 'returned at its own bound, not when the child closed')
+    // Structural (#7041): the held child is still running when the bounded call
+    // returns, so it returned at its own bound, not when the child closed.
+    assert.equal(holderSettled, false, 'returned at its own bound, not when the child closed')
     assert.equal(await holder, null)
   })
   // Hold the slot with a child that blocked and was then killed at its deadline.
@@ -416,23 +420,25 @@ describe('seed continuation HTTP flow', () => {
     for (let i = 0; i < 60; i++) recordContinuation(server, { ...event, data: { ...event.data, seedPath: join(root, `${i}.md`) } })
     assert.equal((await listContinuations(server)).length, 50)
   })
-  it('isolates slow metadata with a deadline and concurrency bound while HTTP and timers stay responsive', async () => {
+  it('isolates slow metadata with a deadline and concurrency bound while HTTP and timers stay responsive', async (t) => {
     const { event, post, get } = await setup()
     await post()
     await (await get()).json()
     const slowWorker = join(root, 'slow-worker.cjs')
     writeFileSync(slowWorker, 'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10000)')
+    const arms = recordTimerArms(t)
     const probe = createContinuationProbe({ workerPath: slowWorker, timeoutMs: 150 })
     const pending = listContinuations(server, Date.now(), probe)
     assert.equal(await probe([{ id: 'second', ...event.data }]), null, 'only one child can be active')
     let timerFired = false
     const timer = setTimeout(() => { timerFired = true }, 0)
-    const started = Date.now()
     assert.equal((await get('fixture-denied')).status, 403, 'daemon HTTP responds during stalled stat')
     const result = await pending
     clearTimeout(timer)
     assert.equal(timerFired, true, 'main event loop runs while child is blocked')
-    assert.ok(Date.now() - started < 1000, 'child has an enforceable wall-clock deadline')
+    // Structural (#7041), not a clock: the 150 ms deadline timer is the one that
+    // was armed and fired. A child left to run its 10 s stall would not fire it.
+    assert.ok(arms.some((a) => a.ms === 150 && a.fired), 'the 150 ms child deadline fired')
     assert.equal(result[0].unavailable, 'metadata timeout')
     const expiredResult = await listContinuations(server, event.ts + CONTINUATION_TTL_MS + 1,
       () => { assert.fail('expired seeds and cwd must never be probed') })

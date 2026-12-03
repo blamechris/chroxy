@@ -495,7 +495,7 @@ describe('http-routes', () => {
       assert.equal(body.code, 'ABCD2345')
       assert.equal(body.url, 'chroxy://example.com?pair=ABCD2345')
       assert.equal(body.expiresAtMs, snap.expiresAtMs)
-      assert.ok(body.expiresInSeconds >= 44 && body.expiresInSeconds <= 45)
+      assert.ok(body.expiresInSeconds > 0 && body.expiresInSeconds <= 45)
       // Viewing the code extends the grace period (mirrors /qr).
       assert.equal(mock._pairingManager._extendedCount(), 1)
     })

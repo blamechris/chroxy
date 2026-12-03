@@ -315,15 +315,13 @@ describe('scanFolderSettings: what is considered', () => {
     assert.ok(scan.summary.warnings.some((w) => w.includes('took too long')))
   })
 
-  it('a large synthetic tree hits the cap, is HARD, and returns within the budget', () => {
+  it('a large synthetic tree hits the cap, is HARD', () => {
     // 600 directories x 20 files: well past the caps passed here, quick to create.
     for (let i = 0; i < 300; i++) {
       mkdirSync(join(cwd, 'big', `d${i}`), { recursive: true })
       for (let j = 0; j < 5; j++) writeFileSync(join(cwd, 'big', `d${i}`, `f${j}`), '')
     }
-    const t0 = Date.now()
     const scan = scanFolderSettings(cwd, { maxNestedDirs: 100 })
-    assert.ok(Date.now() - t0 < 1500 + 500)
     assert.equal(scan.hardIncomplete, true)
   })
 

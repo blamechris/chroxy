@@ -919,16 +919,23 @@ describe('ClaudeTuiSession', () => {
         }
       })
 
-      it('stops with NATIVE_ENDPOINT_UNVERIFIED only once the deadline passes', async () => {
+      it('stops with NATIVE_ENDPOINT_UNVERIFIED only once the deadline passes', async (t) => {
         ClaudeTuiSession.prototype._spawnPty = origSpawnPty
         const sink = mkdtempSync(join(fakeHome, 'marker-never-'))
         const { candidate, holder } = makeCandidate(sink, 400)
+        const arms = recordTimerArms(t)
         try {
           const started = Date.now()
           await assert.rejects(origSpawnPty.call(candidate, false), (err) => err.code === 'NATIVE_ENDPOINT_UNVERIFIED')
-          const elapsed = Date.now() - started
-          assert.ok(elapsed >= 380, 'waited out the deadline before refusing')
-          assert.ok(elapsed < 3000, 'and refused promptly after it, not much later')
+          // One-sided (#7041): the lower bound can only fail when the refusal
+          // came EARLY; slowness can never fail it. "Not much later" is not
+          // asserted -- the rejection itself is the proof the deadline ended it.
+          assert.ok(Date.now() - started >= 380, 'waited out the deadline before refusing')
+          // Structural (#7041): the PASSED 400 ms deadline was honoured -- about 8
+          // 50 ms polls. A deadline ignored in favour of the 5 s default would arm
+          // roughly 100. Slowness only arms fewer, never more.
+          const polls = arms.filter((a) => a.ms <= 50).length
+          assert.ok(polls < 30, `the 400 ms deadline was honoured; armed ${polls} poll timers`)
           assert.equal(holder.killed, true)
           assert.equal(candidate._nativeRouteMarkerTimer, null, 'no timer left behind')
         } finally {
@@ -937,17 +944,22 @@ describe('ClaudeTuiSession', () => {
         }
       })
 
-      it('refuses a late marker with invalid content immediately, without waiting out the deadline', async () => {
+      it('refuses a late marker with invalid content immediately, without waiting out the deadline', async (t) => {
         ClaudeTuiSession.prototype._spawnPty = origSpawnPty
         const sink = mkdtempSync(join(fakeHome, 'marker-bad-'))
         const { candidate } = makeCandidate(sink, 5000)
+        const arms = recordTimerArms(t)
         const timer = setTimeout(() => writeFileSync(join(sink, 'native-route.json'), JSON.stringify({
           version: 1, nonce: 'wrong', safe: true, firstPartyEndpoint: true, blockedKeys: [],
         })), 200)
         try {
-          const started = Date.now()
           await assert.rejects(origSpawnPty.call(candidate, false), (err) => err.code === 'NATIVE_ENDPOINT_ROUTE_MISMATCH')
-          assert.ok(Date.now() - started < 3000, 'a wrong verdict is not retried until the deadline')
+          // Structural (#7041), not a clock: the verdict is read on the poll that
+          // finds the marker. A retry-until-deadline loop would arm a 50 ms poll
+          // roughly a hundred times across the 5 s deadline (it rejects with the
+          // same code afterwards, so the code alone cannot tell the two apart).
+          const polls = arms.filter((a) => a.ms <= 50).length
+          assert.ok(polls < 20, `a wrong verdict is not retried until the deadline; armed ${polls} poll timers`)
         } finally {
           clearTimeout(timer)
           await candidate.destroy()
@@ -1117,12 +1129,12 @@ describe('ClaudeTuiSession', () => {
         mkdirSync(join(sink, 'native-route.json'))
         const { candidate, holder } = makeCandidate(sink, 1500)
         try {
-          const started = Date.now()
           await assert.rejects(
             origSpawnPty.call(candidate, false),
             (err) => err.code === 'NATIVE_ENDPOINT_UNVERIFIED' && /could not be read/.test(err.message),
           )
-          assert.ok(Date.now() - started < 1000, 'failed at once, not at the 1500 ms deadline')
+          // No elapsed ceiling (#7041): the deadline path rejects with a different
+          // message, so /could not be read/ above proves it failed at once.
           assert.equal(holder.killed, true)
         } finally {
           await candidate.destroy()

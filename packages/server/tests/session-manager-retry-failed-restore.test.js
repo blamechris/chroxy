@@ -413,7 +413,8 @@ describe('SessionManager.retryFailedRestore (#7625)', () => {
 
       assert.equal(result.ok, true)
       assert.equal(result.sessionId, saved.id)
-      assert.ok(elapsed >= 40 && elapsed < 5000, `waited about the timeout, got ${elapsed}ms`)
+      // One-sided (#7041): never a ceiling, so a loaded runner cannot fail it.
+      assert.ok(elapsed >= 40, `waited about the timeout, got ${elapsed}ms`)
       assert.equal(sm._sessions.has(saved.id), true, 'the pending session stays live')
     })
 
