@@ -299,7 +299,7 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 | `session_cost_threshold_crossed` | Soft warning when cumulative cost crosses a configured threshold (default $5); fires once per session |
 | `session_timeout` | Session destroyed due to idle timeout |
 | `session_updated` | Session metadata changed (e.g., rename) |
-| `session_usage` | Per-session cumulative token + cost totals (inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, costUsd, turnsBilled) emitted after each priced `result` event |
+| `session_usage` | Per-session cumulative token + cost totals (inputTokens, outputTokens, cacheReadTokens, cacheCreationTokens, costUsd, turnsBilled) after each priced `result` event. `costUsd` is not always a charge (#8624); see [session_usage cost derivation](#session_usage-cost-derivation) |
 | `session_warning` | Session about to timeout (with remainingMs) |
 | `slash_commands` | Available slash command definitions |
 | `status` | Connection status (connected: true/false) |
@@ -364,6 +364,18 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 - `git_status` / `git_branches` / `git_stage` / `git_unstage` / `git_commit` are project-scoped git operations; results dispatched via `_gitStatusCallback`, `_gitBranchesCallback`, `_gitStageCallback` (handles both `git_stage_result` and `git_unstage_result`), and `_gitCommitCallback` in the app store
 
 ## Project Files
+
+### session_usage cost derivation
+
+`cumulativeUsage.costUsd` (#8624) is not always a charge. Where it comes from, per provider:
+
+| Providers | Source of `costUsd` |
+|-----------|---------------------|
+| claude-sdk, claude-cli, docker-sdk, docker-cli, docker | The Agent SDK result's `total_cost_usd`, forwarded verbatim (`sdk-session.js`, `cli-session.js`). Claude Code computes it from token counts at its built-in list prices, so on a subscription login it is an API-rate equivalent that is not billed. The SDK types it as a plain `number`. |
+| claude-byok, docker-byok, deepseek, ollama, gemini-byok, config-driven anthropic-compatible endpoints | Chroxy's own estimate: `computePromptCostUsd` over the price table (`byok-session.js`). |
+| codex, gemini, ACP, claude-tui, claude-channel | `cost: null`, so no badge. |
+
+The session's `billingClass` (on `session_list`) says whether the figure is a charge: `api-key` and `programmatic-credit` are charges, `subscription` is not. Both badges use `describeCostFigure` / `formatSessionCostBadge` (`@chroxy/store-core`): a subscription figure renders as `≈$x` labelled "API-rate equivalent", and the tooltip / breakdown sheet names the source and billing class. A missing `billingClass` stays neutral.
 
 ### Server (`packages/server/src/`)
 

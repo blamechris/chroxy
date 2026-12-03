@@ -45,6 +45,7 @@ import type { SessionNotification } from './store/types'
 import { isSessionListed } from './store/utils'
 
 import { Sidebar, type RepoNode, type ContextMenuTarget } from './components/Sidebar'
+import { toActiveSessionNode } from './lib/sidebar-session-node'
 import { resolveActivePrimaryClientId } from './components/ViewersIndicator'
 import { type ContextMenuItem } from './components/SessionContextMenu'
 import { buildSidebarContextMenuItems } from './sidebarContextMenuItems'
@@ -1841,27 +1842,14 @@ export function App() {
         repo = { path: groupKey, name, defaultName, source: 'auto', exists: true, activeSessions: [], resumableSessions: [] }
         repoMap.set(groupKey, repo)
       }
-      repo.activeSessions.push({
-        sessionId: s.sessionId,
-        name: s.name,
-        isBusy: s.isBusy,
-        // #8872: listed but not openable until the provider's start settles.
-        starting: s.starting,
-        provider: s.provider,
-        worktree: s.worktree,
-        status: getSessionVisualStatus(s),
-        // #3567: surface latched stdin-disabled flag from session_list.
-        stdinForwardingDisabled: s.stdinForwardingDisabled,
-        // #4073: surface per-session running cost. Prefer the live
-        // session-state copy (updated by `session_usage` events) and
-        // fall back to the session_list snapshot for sessions that
-        // haven't received a session_usage tick yet.
-        // #4120: read from the shallow-equal selector above instead of
-        // `sessionStates` directly so this memo only recomputes when
-        // a cumulativeUsage value actually changes — not on every
-        // stream chunk.
-        cumulativeUsage: resolveSessionUsage(sidebarCumulativeUsage, s),
-      })
+      // #4073 / #4120: the live per-session usage (session_usage events) is read from the
+      // shallow-equal selector above, falling back to the session_list snapshot, so this
+      // memo only recomputes when a cumulativeUsage value actually changes.
+      repo.activeSessions.push(toActiveSessionNode(
+        s,
+        getSessionVisualStatus(s),
+        resolveSessionUsage(sidebarCumulativeUsage, s),
+      ))
     }
 
     // If no repos from sessions, create a default

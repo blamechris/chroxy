@@ -6,7 +6,8 @@
  */
 import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
 import type { CumulativeUsage, McpServer, SessionInfo, SessionVisualStatus, SessionRole, ChatActivityState } from '@chroxy/store-core'
-import { formatCostBadge, formatCostBreakdown, getProviderInfo } from '@chroxy/store-core'
+import { formatSessionCostBadge, formatCostBreakdown, getProviderInfo } from '@chroxy/store-core'
+import type { BillingClass } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
 import { overlayLiveUsage, useLiveCumulativeUsage } from '../store/live-usage'
 import { ConversationSearch } from './ConversationSearch'
@@ -28,6 +29,14 @@ import { isImeComposing } from '../utils/ime'
 import { useShortcutRegistry } from '../shortcuts/useShortcutRegistry'
 import { formatBindingForAria } from '../shortcuts/registry'
 
+// #8624: reads the server's `billingClass` only. It deliberately does NOT copy
+// SidebarTokenView's `deriveBillingClass` api-key fallback: that fallback guesses a
+// class (defaulting to a charge) so its panel row still labels; here a guess would
+// put a billing claim beside a dollar figure, so a missing class stays neutral.
+function costCtx(session: { provider?: string; billingClass?: BillingClass }) {
+  return { provider: session.provider, billingClass: session.billingClass }
+}
+
 export interface ActiveSessionNode {
   sessionId: string
   name: string
@@ -38,6 +47,10 @@ export interface ActiveSessionNode {
   // list instead of becoming a "Session not found".
   starting?: boolean
   provider?: string
+  // #8624: the server's per-session billing class — the same field the Tokens
+  // panel labels from — so the cost badge can say whether its figure is a
+  // charge or an API-rate equivalent.
+  billingClass?: BillingClass
   worktree?: boolean
   // #3567: latched stdin-forwarding-disabled flag from session_list
   // metadata. Surfaces a small badge on the sidebar row so the user
@@ -1091,18 +1104,22 @@ export function Sidebar({
                               )}
                               {session.cumulativeUsage && session.cumulativeUsage.costUsd > 0 && (
                                 // #4073: cost badge. Only render when
-                                // costUsd > 0 — subscription-billed sessions
-                                // (claude-tui) leave it at 0 and shouldn't
-                                // get decoration. Hover shows the full
+                                // costUsd > 0. Hover shows the full
                                 // breakdown via the dashboard's standard
                                 // native-title popover pattern.
+                                // #8624: the SDK can report a finite
+                                // total_cost_usd for a subscription login, so
+                                // the figure is marked approximate ("≈") and the
+                                // tooltip names its source and billing class —
+                                // never a bare "$x" beside the Tokens panel's
+                                // "Included (subscription)".
                                 <span
                                   className="sidebar-cost-badge"
                                   data-testid={`sidebar-cost-badge-${session.sessionId}`}
-                                  title={formatCostBreakdown(session.cumulativeUsage)}
-                                  aria-label={`Session cost ${formatCostBadge(session.cumulativeUsage.costUsd)}`}
+                                  title={formatCostBreakdown(session.cumulativeUsage, costCtx(session))}
+                                  aria-label={`Session cost ${formatSessionCostBadge(session.cumulativeUsage.costUsd, costCtx(session))}${session.billingClass === 'subscription' ? ' (API-rate equivalent, not billed)' : ''}`}
                                 >
-                                  {formatCostBadge(session.cumulativeUsage.costUsd)}
+                                  {formatSessionCostBadge(session.cumulativeUsage.costUsd, costCtx(session))}
                                 </span>
                               )}
                             </div>

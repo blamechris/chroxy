@@ -98,6 +98,73 @@ describe('formatCostBadge (#4074)', () => {
   });
 });
 
+describe('SettingsBar cost badge source + billing class (#8624)', () => {
+  const usage = { ...baseUsage, costUsd: 1.81, inputTokens: 1000, turnsBilled: 4 };
+
+  it('marks a subscription figure approximate and says it is not billed', () => {
+    let tree: renderer.ReactTestRenderer | null = null;
+    act(() => {
+      tree = createTree(
+        <SettingsBar
+          {...makeProps({ cumulativeUsage: usage })}
+          provider="claude-sdk"
+          activeSession={{ billingClass: 'subscription' }}
+        />,
+      );
+    });
+    const root = tree!.root;
+    const badge = root.findByProps({ testID: 'session-cost-badge' });
+    expect(collectVisibleText(badge)).toContain('\u2248$1.81');
+    expect(badge.props.accessibilityLabel).toContain('not billed');
+    act(() => { badge.props.onPress(); });
+    const sheet = collectVisibleText(root.findByProps({ testID: 'session-cost-breakdown-sheet' }));
+    expect(sheet).toContain('API-rate equivalent');
+    expect(sheet).toContain('reported by the provider (total_cost_usd)');
+    expect(sheet).toContain('not billed');
+    expect(sheet).not.toContain('Total cost');
+  });
+
+  it('a missing billingClass stays neutral: plain figure, no billing claim', () => {
+    let tree: renderer.ReactTestRenderer | null = null;
+    act(() => {
+      tree = createTree(
+        <SettingsBar {...makeProps({ cumulativeUsage: usage })} provider="claude-sdk" activeSession={{}} />,
+      );
+    });
+    const root = tree!.root;
+    const badge = root.findByProps({ testID: 'session-cost-badge' });
+    expect(collectVisibleText(badge)).not.toContain('\u2248');
+    expect(badge.props.accessibilityLabel).not.toContain('not billed');
+    act(() => { badge.props.onPress(); });
+    const sheet = collectVisibleText(root.findByProps({ testID: 'session-cost-breakdown-sheet' }));
+    expect(sheet).toContain('Total cost');
+    expect(sheet).toContain('not reported for this session');
+    expect(sheet).not.toContain('a charge');
+    expect(sheet).not.toContain('not billed');
+  });
+
+  it('shows a plain figure for a byok api-key session, sourced as an estimate', () => {
+    let tree: renderer.ReactTestRenderer | null = null;
+    act(() => {
+      tree = createTree(
+        <SettingsBar
+          {...makeProps({ cumulativeUsage: usage })}
+          provider="claude-byok"
+          activeSession={{ billingClass: 'api-key' }}
+        />,
+      );
+    });
+    const root = tree!.root;
+    const badge = root.findByProps({ testID: 'session-cost-badge' });
+    expect(collectVisibleText(badge)).not.toContain('\u2248');
+    act(() => { badge.props.onPress(); });
+    const sheet = collectVisibleText(root.findByProps({ testID: 'session-cost-breakdown-sheet' }));
+    expect(sheet).toContain('Total cost');
+    expect(sheet).toContain('estimated from token usage at list prices');
+    expect(sheet).toContain('a charge against your API key');
+  });
+});
+
 describe('SettingsBar cost badge rendering (#4074)', () => {
   it('renders the badge when cumulativeUsage.costUsd > 0', () => {
     let tree: renderer.ReactTestRenderer | null = null;

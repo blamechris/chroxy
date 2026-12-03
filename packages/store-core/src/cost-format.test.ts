@@ -10,6 +10,8 @@ import {
   formatCostBadge,
   formatCostOverview,
   formatCostBreakdown,
+  formatSessionCostBadge,
+  describeCostFigure,
   formatPartialCostLine,
   formatTokens,
   formatTokensCompact,
@@ -234,5 +236,88 @@ describe('formatTokensCompact (#5065)', () => {
   it('rounds non-integer input before applying thresholds', () => {
     expect(formatTokensCompact(999.6)).toBe('1.0k')
     expect(formatTokensCompact(999.4)).toBe('999')
+  })
+})
+
+describe('cost figure source + billing class (#8624)', () => {
+  const usage: CumulativeUsage = {
+    inputTokens: 1000,
+    outputTokens: 500,
+    cacheReadTokens: 0,
+    cacheCreationTokens: 0,
+    costUsd: 1.81,
+    turnsBilled: 4,
+  }
+
+  it('claude-sdk on a subscription: names the source and says it is not billed', () => {
+    // The case the issue names: finite total_cost_usd on a subscription login.
+    const lines = formatCostBreakdown(usage, { provider: 'claude-sdk', billingClass: 'subscription' }).split('\n')
+    expect(lines[0]).toBe('API-rate equivalent: \u2248$1.8100')
+    expect(lines[1]).toBe('Source: reported by the provider (total_cost_usd)')
+    expect(lines[2]).toBe('Billing: not billed \u2014 an API-rate equivalent; included in your subscription')
+    expect(lines[3]).toBe('Turns billed: 4')
+    expect(lines.some((l) => l.startsWith('Total cost:'))).toBe(false)
+  })
+
+  it('claude-cli / docker-sdk / docker-cli are provider-reported', () => {
+    for (const provider of ['claude-cli', 'docker-sdk', 'docker-cli', 'docker']) {
+      expect(describeCostFigure({ provider, billingClass: 'api-key' }).sourceText)
+        .toBe('reported by the provider (total_cost_usd)')
+    }
+  })
+
+  it('byok on an api key: estimated from list prices, a charge', () => {
+    const lines = formatCostBreakdown(usage, { provider: 'claude-byok', billingClass: 'api-key' }).split('\n')
+    expect(lines[0]).toBe('Total cost: $1.8100')
+    expect(lines[1]).toBe('Source: estimated from token usage at list prices')
+    expect(lines[2]).toBe('Billing: a charge against your API key')
+  })
+
+  it('docker-byok is estimated too', () => {
+    expect(describeCostFigure({ provider: 'docker-byok', billingClass: 'api-key' }).sourceText)
+      .toBe('estimated from token usage at list prices')
+  })
+
+  it('programmatic-credit is a charge against the credit pool', () => {
+    const lines = formatCostBreakdown(usage, { provider: 'claude-sdk', billingClass: 'programmatic-credit' }).split('\n')
+    expect(lines[0]).toBe('Total cost: $1.8100')
+    expect(lines[2]).toBe('Billing: a charge against your programmatic credit pool')
+  })
+
+  it('a missing provider and billing class stay neutral (no false claim)', () => {
+    const lines = formatCostBreakdown(usage, {}).split('\n')
+    expect(lines[0]).toBe('Total cost: $1.8100')
+    expect(lines[1]).toBe('Source: not reported for this session')
+    expect(lines[2]).toBe('Billing: not reported for this session')
+    const noClass = formatCostBreakdown(usage, { provider: 'claude-byok' }).split('\n')
+    expect(noClass[1]).toBe('Source: estimated from token usage at list prices')
+    expect(noClass[2]).toBe('Billing: not reported for this session')
+  })
+
+  it('every byok-loop provider, including an arbitrary anthropic-compatible id, is estimated', () => {
+    // byok-session.js computePromptCostUsd is the only other finite-cost producer.
+    for (const provider of ['deepseek', 'ollama', 'gemini-byok', 'my-endpoint']) {
+      const d = describeCostFigure({ provider, billingClass: 'api-key' })
+      expect(d.source).toBe('estimated')
+      expect(d.sourceText).toBe('estimated from token usage at list prices')
+    }
+  })
+
+  it('without a context argument the legacy six-row tooltip is unchanged', () => {
+    expect(formatCostBreakdown(usage).split('\n')).toHaveLength(6)
+  })
+
+  it('badge text: subscription figures are marked approximate, charges are not', () => {
+    expect(formatSessionCostBadge(1.81, { billingClass: 'subscription' })).toBe('\u2248$1.81')
+    expect(formatSessionCostBadge(1.81, { billingClass: 'api-key' })).toBe('$1.81')
+    expect(formatSessionCostBadge(1.81, { billingClass: 'programmatic-credit' })).toBe('$1.81')
+    expect(formatSessionCostBadge(1.81, {})).toBe('$1.81')
+    // no figure: same zero rule as formatCostBadge, no bare \u2248
+    for (const bad of [0, -1, NaN, Infinity]) {
+      expect(formatSessionCostBadge(bad, { billingClass: 'subscription' })).toBe('$0')
+    }
+    // a tiny positive figure still renders (as formatCostBadge does)
+    expect(formatSessionCostBadge(0.00001, { billingClass: 'subscription' })).toBe('\u2248$0.0000')
+    expect(formatSessionCostBadge(0.42, { billingClass: 'subscription' })).toBe('\u2248$0.420')
   })
 })
