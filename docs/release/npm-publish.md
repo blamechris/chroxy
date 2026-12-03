@@ -80,7 +80,7 @@ Expect an OTP prompt per publish if 2FA is on for writes.
 
 #### Before you start
 
-- **Publish from a clean checkout of the release tag.** The script refuses a dirty tree, and a long-lived checkout usually has untracked files. A detached worktree is the quickest clean copy:
+- **Publish from a clean checkout of the release tag.** The script refuses a dirty tree, and a long-lived checkout usually has untracked files. A detached worktree is the quickest clean copy. Run this from your main checkout, and use your remote's name for `blamechris/chroxy` if it is not `origin`:
 
   ```bash
   git fetch --tags origin
@@ -101,10 +101,12 @@ Expect an OTP prompt per publish if 2FA is on for writes.
 - `@chroxy/server` took about 8 minutes;
 - the server tarball returned 404 for about 4 more minutes after `npm view` already showed it.
 
-The script stops at the first package whose publish fails (for example, an expired sign-in) or that has not appeared within about 2 minutes. Because it refuses to run when any of the three is already published, finish by hand:
+The script stops, exiting nonzero, at the first package whose publish fails (for example, an expired sign-in) or that has not appeared within about 2 minutes. Because it refuses to run when any of the three is already published, finish by hand:
 
-1. Check which packages npm accepted (the terminal shows a `+ @chroxy/<pkg>@X.Y.Z` line for each), and confirm each is live with `npm view @chroxy/<pkg>@X.Y.Z version --prefer-online`.
-2. Wait until the last accepted package prints its version. Then run the remaining commands from the block above in order, from the same clean checkout, waiting the same way after each one.
+1. Run `npm view @chroxy/<pkg>@X.Y.Z version --prefer-online` for each of `protocol`, `store-core` and `server`. A package that prints its version is published. The terminal's `+ @chroxy/<pkg>@X.Y.Z` lines show what npm accepted, but a package accepted moments ago may not print yet, so give it a few minutes before treating it as missing.
+2. Wait until every accepted package prints its version. Then run the remaining commands from the block above in order, from the same clean checkout, waiting the same way after each one. If none was accepted (for example, the sign-in expired on the first package), start from the first command.
+
+Re-running a command for a package that npm already accepted fails with a "cannot publish over the previously published versions" error and changes nothing, so a wrong guess here is safe.
 
 Making the script wait longer and resume after a partial publish is tracked in #9446.
 
