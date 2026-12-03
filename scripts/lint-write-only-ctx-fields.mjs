@@ -237,6 +237,11 @@
  *     newline-tolerant separators, never line by line. A line-anchored grep
  *     undercounts exactly this shape.
  *
+ * And for the interface kind: a COMPUTED or index member (`[Symbol.iterator]: T`,
+ * `[K]: T`, `[k: string]: T`) opens a nesting level before the member test is
+ * reached, so it is silently skipped, not reported. A quoted key (`'a-b': T`)
+ * IS reported as unread.
+ *
  * And for the module-bindings kind specifically:
  *
  *   - STILL-UNREAD WRAPS (#7703). A declaration that wraps across lines is
@@ -769,7 +774,7 @@ export function extractInterfaceFieldsDetailed(text, name, { followExtends = fal
       // `prevSig === ''` is the very first member, which cannot be a wrap —
       // and `''` is a substring of everything, so it must be excluded by hand.
       const wraps = (prevSig !== '' && (':|&?='.includes(prevSig) || prevSig === '=>')) ||
-        c === '|' || c === '&'
+        c === '|' || c === '&' || c === '?' || c === ':'
       if (!wraps) {
         member.lastIndex = i
         const m = member.exec(body)
@@ -785,7 +790,25 @@ export function extractInterfaceFieldsDetailed(text, name, { followExtends = fal
       }
     }
     atMemberStart = false
+    // A string or template literal TYPE is stepped over whole, AFTER the
+    // member-start test above so a quoted key still gets judged. Without it a
+    // `<` inside `a: '<'` leaves `angle` above zero for the rest of the body
+    // and every later member silently vanishes (#7703 review). The same
+    // `literalEnd` the module-bindings scan uses; only called on a quote, never
+    // on `/`, whose branch scans backwards over the whole text.
+    if (c === '"' || c === "'" || c === '`') {
+      const e = literalEnd(body, i)
+      if (e > i) i = e - 1
+      prevSig = c
+      continue
+    }
     prevSig = c === '>' && body[i - 1] === '=' ? '=>' : c
+  }
+  // FAIL CLOSED. Every nesting counter must be back at zero at the end of the
+  // body; if not, the scan lost its place somewhere and the roster is short by
+  // an unknown amount — reported rather than returned as if complete.
+  if (angle !== 0 || depth !== 0) {
+    unparsed.push(`<unbalanced body: angle=${angle}, depth=${depth}>`)
   }
 
   let all = fields

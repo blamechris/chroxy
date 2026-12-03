@@ -46,7 +46,7 @@ const SCRIPT = resolve(HERE, '..', 'lint-write-only-ctx-fields.mjs')
 // pin a regression it had just fixed — left the run green at 320/320, exit 0.
 // A floor that trails the count is the shape this whole file exists to catch:
 // it passes, and what it is checking is not what it says.
-const MIN_CASES = 480
+const MIN_CASES = 488
 
 let pass = 0
 let fail = 0
@@ -591,6 +591,49 @@ for (const [i, src] of IFACE_SHAPES_OK.entries()) {
     assert(r.fields.length >= 1, `no fields read: ${JSON.stringify(r)}`)
   })
 }
+
+// #7703 review: literal types must not feed the `<`/`>` counter.
+for (const [label, src] of [
+  ["a `'<'` literal type", "interface C {\n  a: '<';\n  b: number;\n  c: number;\n}"],
+  ["a `'>'` literal type", "interface C {\n  a: '>';\n  b: number;\n  c: number;\n}"],
+  ['a template literal type holding `<`', 'interface C {\n  a: `x<${string}`;\n  b: number;\n  c: number;\n}'],
+  ['a union of `<` and `>` literals', "interface C {\n  a: '<' | '>' | '(';\n  b: number;\n  c: number;\n}"],
+]) {
+  test(`extractInterfaceFieldsDetailed keeps every member after ${label} (#7703)`, () => {
+    const r = extractInterfaceFieldsDetailed(src, 'C')
+    assert(r.fields.join(',') === 'a,b,c', `fields: ${JSON.stringify(r.fields)}`)
+    assert(r.unparsed.length === 0, `unparsed: ${JSON.stringify(r.unparsed)}`)
+  })
+}
+
+test('extractInterfaceFieldsDetailed FAILS CLOSED on an unbalanced body (#7703)', () => {
+  // `Map<string` never closes — synthetic, and the only way to reach the
+  // end-of-body check now that literals no longer unbalance the counter.
+  const r = extractInterfaceFieldsDetailed('interface C {\n  a: Map<string;\n  b: number;\n}', 'C')
+  assert(r.unparsed.some((u) => /unbalanced/.test(u)), `not reported: ${JSON.stringify(r)}`)
+})
+
+test('CLI exits 2 on an unbalanced interface body — never a short green roster (#7703)', () => {
+  const r = runCliOn(fixtureRoot(
+    'interface MessageHandlerContext {\n  flag: Map<string;\n  other: number;\n}\n' +
+    'let _ctx: MessageHandlerContext = { flag: false };\n' +
+    "export function run(): void { _ctx.flag = true; if (_ctx.flag) console.log('x'); }\n",
+  ))
+  assert(r.status === 2, `exit ${r.status}\n${r.stdout}${r.stderr}`)
+  assert(/unbalanced/.test(r.stderr), r.stderr)
+})
+
+test('a multi-line CONDITIONAL type member is not reported unread (#7703)', () => {
+  const r = extractInterfaceFieldsDetailed('interface C {\n  a: X extends Y\n    ? A\n    : B;\n  b: number;\n}', 'C')
+  assert(r.fields.join(',') === 'a,b', `fields: ${JSON.stringify(r.fields)}`)
+  assert(r.unparsed.length === 0, `unparsed: ${JSON.stringify(r.unparsed)}`)
+})
+
+test('a QUOTED key is still reported unread after the literal skip (#7703)', () => {
+  const r = extractInterfaceFieldsDetailed("interface C {\n  'odd-key': '<';\n  b: number;\n}", 'C')
+  assert(r.fields.join(',') === 'b', `fields: ${JSON.stringify(r.fields)}`)
+  assert(r.unparsed.length === 1 && /odd-key/.test(r.unparsed[0]), JSON.stringify(r.unparsed))
+})
 
 test('extractInterfaceFieldsDetailed REPORTS a member it cannot read, and keeps its neighbours (#7703)', () => {
   const r = extractInterfaceFieldsDetailed("interface C {\n  a: number;\n  'odd-key': string;\n  b: number;\n}", 'C')
