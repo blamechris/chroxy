@@ -4,7 +4,6 @@ import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { mockPtyPidBackstop } from './helpers/mock-pty-pid-backstop.js'
 import { ClaudeTuiSession } from '../src/claude-tui-session.js'
 import { TurnDriver } from '../src/orchestration/turn-driver.js'
 import { installTurnDrivenRegistry } from './helpers/turn-driven-registry.js'
@@ -34,13 +33,11 @@ describe('claude-tui: a requested Stop is a quiet stopped, not an error (#8558)'
     events = []
   })
 
-  afterEach(async (t) => {
+  afterEach(async () => {
     mock.timers.reset()
-    const backstop = mockPtyPidBackstop(session, t.name) // #9429
     if (session) { try { await session.destroy() } catch { /* ignore */ } session = null }
     rmSync(skillsDir, { recursive: true, force: true })
     rmSync(sinkBase, { recursive: true, force: true })
-    if (backstop) assert.fail(backstop)
   })
 
   // A session ready to run one turn. `onWrite` runs once the prompt has been

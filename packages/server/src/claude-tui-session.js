@@ -7293,6 +7293,14 @@ export class ClaudeTuiSession extends BaseSession {
     // #5431: stop the background-task transcript re-scan so a late tick
     // can't emit background_tasks_changed into a torn-down listener set.
     this._stopBackgroundTaskPoll()
+    // #9432 — test-only seam, inert unless a test harness registers a function
+    // under this global symbol (tests/_setup.mjs does; production never does).
+    // The Symbol.for key is reserved for tests.
+    // It runs BEFORE the PTY handle is read so the harness can detach a mock
+    // handle whose pid could name a live process, instead of arming the real
+    // SIGKILL timer below.
+    const testPidBackstop = globalThis[Symbol.for('chroxy.testPtyPidBackstop')]
+    if (typeof testPidBackstop === 'function') testPidBackstop(this)
     if (this._term) {
       // #5317 (WP-2.3) — capture the handle + pid BEFORE nulling so the
       // escalation timer (and _onPtyGone's cancel) still have something to act

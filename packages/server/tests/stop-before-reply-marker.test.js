@@ -479,7 +479,8 @@ describe('claude-tui: a provider that mints its own stopped result (#9241)', () 
     mkdirSync(session._sinkDir, { recursive: true, mode: 0o700 })
     session._waitForPrompt = async () => true
     session._writePtyTextThrottled = async () => { onWrite(session); return true }
-    session._term = { write: () => {}, kill: () => {}, pid: 4242 }
+    // 2 ** 30 cannot name a live process: destroy() arms a real SIGKILL timer for any live-looking pid (#9432)
+    session._term = { write: () => {}, kill: () => {}, pid: 2 ** 30 }
     session.on('error', () => {})
     w = watch(session)
     return session

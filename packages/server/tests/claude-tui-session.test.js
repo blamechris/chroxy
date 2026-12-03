@@ -9,7 +9,6 @@ import { ClaudeTuiSession, SINK_BASE_UNTRUSTED_CODE, buildNativeRouteCheckHook, 
 import { AUTH_FAILURE_PATTERNS, AUTH_FAILURE_COMPACT_PATTERNS } from '../src/claude-tui/pty-driver.js'
 import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 import { recordTimerArms, withParentClaudeSessionEnv, assertParentMarkersStripped } from './test-helpers.js'
-import { mockPtyPidBackstop } from './helpers/mock-pty-pid-backstop.js'
 import { pinTmpDaemonBase } from './helpers/pin-tmp-daemon-base.js'
 import { RespawnRateLimiter } from '../src/utils/respawn-rate-limiter.js'
 import { trustReviewed } from './helpers/trust-folder.js'
@@ -157,15 +156,13 @@ describe('ClaudeTuiSession', () => {
     emptySkillsDir = mkdtempSync(join(tmpdir(), 'chroxy-tui-skills-'))
   })
 
-  afterEach(async (t) => {
-    const backstop = mockPtyPidBackstop(session, t.name) // #9429
+  afterEach(async () => {
     if (session) {
       try { await session.destroy() } catch { /* ignore */ }
       session = null
     }
     if (emptySkillsDir) rmSync(emptySkillsDir, { recursive: true, force: true })
     emptySkillsDir = null
-    if (backstop) assert.fail(backstop)
   })
 
   describe('static metadata', () => {
@@ -5601,6 +5598,8 @@ describe('ClaudeTuiSession', () => {
       }
 
       it('SIGTERMs immediately and arms the escalation timer', async () => {
+        // pid 4242 is live-looking: stub process.kill so nothing real can be signalled (#9432)
+        mock.method(process, 'kill', () => {})
         const signals = []
         const s = makeLiveSession((sig) => signals.push(sig))
         await s.destroy()
@@ -5645,6 +5644,8 @@ describe('ClaudeTuiSession', () => {
       })
 
       it('does NOT escalate when the PTY exits within the grace window', async () => {
+        // pid 4242 is live-looking: stub process.kill so nothing real can be signalled (#9432)
+        mock.method(process, 'kill', () => {})
         const termSignals = []
         const s = makeLiveSession((sig) => termSignals.push(sig))
         await s.destroy()
