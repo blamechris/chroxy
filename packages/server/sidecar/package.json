@@ -8,7 +8,7 @@
     "chroxy-pod-agent": "agent.js"
   },
   "dependencies": {
-    "ws": "^8.16.0"
+    "ws": "^8.23.1"
   },
   "engines": {
     "node": ">=22"
