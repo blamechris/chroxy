@@ -256,11 +256,16 @@ describe('auth_ok encryption / identity refusal gate (#5635 / #5536 / #5614)', (
   // defaults. Two overrides are this suite's own: the socket (its `close` spy is
   // what expectRefused() asserts against) and the url, which must match the
   // saved-connection fixtures' host so the identity target resolves to the pin.
-  function ctx(overrides: Partial<ConnectionContext> = {}) {
+  // The wrapper repeats the factory's mapped-`never` constraint: a plain
+  // `Partial<ConnectionContext>` parameter would let a variable-held override
+  // carry a key that is not on the real type, the gap the factory closes.
+  function ctx<T extends Partial<ConnectionContext>>(
+    overrides?: T & Record<Exclude<keyof T, keyof ConnectionContext>, never>,
+  ): ConnectionContext {
     return createMockConnectionContext({
       url: 'wss://paired.example.com',
-      socket: mockSocket as unknown as WebSocket,
-      ...overrides,
+      socket: mockSocket,
+      ...(overrides ?? {}),
     });
   }
 
