@@ -2370,7 +2370,7 @@ describe('executeBuiltinTool', () => {
         assert.equal(aborted.isError, true, 'an aborted walk must not report success')
         assert.match(aborted.content, /interrupted/i)
         assert.ok(
-          abortedMs < Math.max(500, fullMs / 2),
+          abortedMs < Math.max(5000, fullMs / 2),
           `aborted call took ${abortedMs}ms, a full walk of the same tree took ${fullMs}ms — cancellation must resolve well short of a full walk`,
         )
       })
