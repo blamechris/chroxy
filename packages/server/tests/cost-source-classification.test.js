@@ -22,17 +22,30 @@
  *     <Class>)` call sites in providers.js instead (no fake binary, so the test is
  *     identical on Windows); `DOCKER_PROVIDER_IDS` must match those call sites.
  *
- * What is ENFORCED (and only this): inside a SESSION class (chain reaches
+ * What is ENFORCED (and only this). Classification is PER CLASS: one reported site makes a class
+ * `reported`, so a second, different cost path inside an already-classified class is not judged
+ * separately. Inside a SESSION class (chain reaches
  * BaseSession; SessionManager, RunLedger and budget code handle `costUsd` but are
  * not providers) a "finite-cost site" is any of
- *   (a) a result EMIT whose payload is not provably cost-free. The emit shapes are
- *       `<x>.emit('result', P)`, `emitTurnEvent('result', P)`, `<x>._emitResult(P, ..)`
- *       and a conditional callee wrapping either. P is cost-free only when it is an
- *       ObjectExpression with no computed key, whose `cost`/`costUsd` is the literal
- *       null (or absent), and whose spreads are themselves cost-free object
- *       literals (`...(c ? {a} : {})`, `...(c && {a})`); or an Identifier that is a
- *       parameter of the enclosing function (a forwarder, checked at ITS call
- *       site). A spread of a call, a local variable, any other payload shape: a site;
+ *   (a) an EMIT whose payload is not provably cost-free. Emit shapes read: `<x>.emit(ev, P)`,
+ *       `<x>['emit'](ev, P)`, bare `emit(ev, P)`, `.emit.call(t, ev, P)`, `.emit.apply(t, [ev, P])`.
+ *       The event is `result` or unreadable (anything but a string literal, or a const bound to
+ *       one) for every shape except a literal non-result name. FAIL CLOSED: `.apply` with a
+ *       non-literal array, `.emit` used as a value (alias, bind, callback), and `emit` renamed or
+ *       destructured from the session are sites. Forwarders are followed generically: any
+ *       function / method / const-bound arrow whose parameter flows into such an emit (through
+ *       other forwarders, to a fixpoint; a `...rest` forwarded into `super.emit` counts) is
+ *       checked at EVERY call by name (`f(x)`, `this.f(x)`, `a.b.f(x)`, an IIFE or a
+ *       conditional of arrows), with the argument at the forwarded index. A forwarder with no call
+ *       site found, or used as a value (callback, `.call`), is a site. P is cost-free only when
+ *       it is an ObjectExpression with no non-literal computed key, whose `cost`/`costUsd` is the
+ *       literal null (or absent), and whose spreads are themselves cost-free object literals
+ *       (`...(c ? {a} : {})`, `...(c && {a})`) or a call of an allowlisted helper; or an
+ *       Identifier that is a forwarding parameter of the enclosing function. Everything else
+ *       (a call such as JSON.parse(..), a spread of a variable, a local variable) is a site.
+ *       An emit capability passed to `new SkillsManager`, `new ThinkingStreams` or
+ *       `maybeRatchetContextWindow` is accepted only because those helper files are verified
+ *       below (no cost, literal non-result events only);
  *   (b) a `cost` / `costUsd` property (or computed key spelling it) whose value is
  *       not null/undefined, in any object in the class;
  *   (c) an assignment to `.cost` / `.costUsd` (or `['cost']`) of a non-null value.
@@ -77,6 +90,16 @@ const COST_FORMAT = join(HERE, '..', '..', 'store-core', 'src', 'cost-format.ts'
 // Helpers whose result may be spread into a payload: name -> the file that declares them.
 // The test below reads each declaring file and fails if it mentions cost at all.
 const COST_FREE_SPREAD_HELPERS = new Map([['turnOutcomeField', 'turn-outcome.js']])
+// Helpers handed an injected emit callback (`new SkillsManager({ emit })`, `new ThinkingStreams(emit)`,
+// `maybeRatchetContextWindow(.., session.emit.bind(session))`). An emit capability passed as an
+// argument to one of these is not a payload path the scanner can follow, so it is accepted ONLY
+// because the helper's file is verified below: it never mentions cost and every emit call in it has
+// a literal, non-'result' event. name -> declaring file.
+const EMIT_CAPABILITY_HELPERS = new Map([
+  ['SkillsManager', 'skills-manager.js'],
+  ['ThinkingStreams', 'thinking-stream.js'],
+  ['maybeRatchetContextWindow', join('utils', 'context-window-learn.js')],
+])
 const CHAIN_TERMINALS = new Set(['EventEmitter', 'Error', 'TypeError', 'RangeError', 'Map', 'Set', 'Array', 'Promise', 'Object'])
 
 function walk(node, visit, ancestors = []) {
@@ -97,7 +120,6 @@ const keyName = (p) => {
   return p.key.type === 'Identifier' ? p.key.name : p.key.value
 }
 const isNullish = (v) => (v.type === 'Literal' && v.value === null) || (v.type === 'Identifier' && v.name === 'undefined')
-const isFn = (a) => a.type === 'ArrowFunctionExpression' || a.type === 'FunctionExpression' || a.type === 'FunctionDeclaration'
 
 function readsTotalCostUsd(node) {
   let hit = false
@@ -106,24 +128,6 @@ function readsTotalCostUsd(node) {
     if (c.type === 'MemberExpression' && !c.computed && c.property.name === 'total_cost_usd') hit = true
   })
   return hit
-}
-
-/** The payload argument of a result emit call, or `undefined` when `n` is not one. */
-function resultEmit(n) {
-  if (n.type !== 'CallExpression') return undefined
-  const c = n.callee
-  const isResult = (a) => a && a.type === 'Literal' && a.value === 'result'
-  if (c.type === 'MemberExpression' && !c.computed) {
-    if (c.property.name === 'emit' && isResult(n.arguments[0])) return { payload: n.arguments[1] }
-    if (c.property.name === '_emitResult') return { payload: n.arguments[0] }
-  }
-  if (c.type === 'Identifier' && c.name === 'emitTurnEvent' && isResult(n.arguments[0])) return { payload: n.arguments[1] }
-  if (c.type === 'ConditionalExpression') {
-    let hit = false
-    walk(c, (d) => { if (d !== n && resultEmit(d)) hit = true })
-    if (hit) return { payload: n.arguments[0] }
-  }
-  return undefined
 }
 
 /** True when `node` is an object literal that provably carries no finite cost. */
@@ -151,27 +155,62 @@ function costFreeObject(node) {
   }
 }
 
-function paramNames(fn) {
-  const names = new Set()
-  for (const p of fn.params ?? []) {
-    if (p.type === 'Identifier') names.add(p.name)
-    else if (p.type === 'AssignmentPattern' && p.left.type === 'Identifier') names.add(p.left.name)
+const isFn = (a) => a.type === 'ArrowFunctionExpression' || a.type === 'FunctionExpression' || a.type === 'FunctionDeclaration'
+// True when `n` sits inside the arguments of a call/new of an allowlisted emit-capability helper.
+function insideHelperArg(anc, n) {
+  const path = anc.concat(n)
+  for (let i = 0; i < path.length - 1; i++) {
+    const a = path[i]
+    if ((a.type === 'CallExpression' || a.type === 'NewExpression') && a.callee.type === 'Identifier' &&
+        EMIT_CAPABILITY_HELPERS.has(a.callee.name) && a.arguments.includes(path[i + 1])) return true
   }
-  return names
+  return false
+}
+const nearestFn = (anc) => [...anc].reverse().find(isFn)
+const isStr = (a, v) => a && a.type === 'Literal' && typeof a.value === 'string' && (v === undefined || a.value === v)
+
+/**
+ * A call that emits an event, in any readable spelling:
+ *   <x>.emit(ev, P)   <x>['emit'](ev, P)   emit(ev, P)
+ *   <x>.emit.call(t, ev, P)   emit.call(t, ev, P)   <x>.emit.apply(t, [ev, P])
+ * Returns { event, payload } (AST nodes, either may be undefined), or null. For
+ * `.apply` the argument array is read when it is an array literal, else both are
+ * left undefined (unreadable: the caller fails closed).
+ */
+function emitCall(n) {
+  if (n.type !== 'CallExpression') return null
+  const isEmitRef = (c) =>
+    (c.type === 'Identifier' && c.name === 'emit') ||
+    (c.type === 'MemberExpression' && (c.computed ? isStr(c.property, 'emit') : c.property.name === 'emit'))
+  const c = n.callee
+  if (isEmitRef(c)) return { event: n.arguments[0], payload: n.arguments[1], unreadable: n.arguments.some((a) => a.type === 'SpreadElement') }
+  if (c.type === 'MemberExpression' && !c.computed && isEmitRef(c.object)) {
+    if (c.property.name === 'call') return { event: n.arguments[1], payload: n.arguments[2], unreadable: false }
+    if (c.property.name === 'apply') {
+      const arr = n.arguments[1]
+      if (arr && arr.type === 'ArrayExpression' && arr.elements.every((e) => e && e.type !== 'SpreadElement')) return { event: arr.elements[0], payload: arr.elements[1], unreadable: false }
+      return { event: undefined, payload: undefined, unreadable: true }
+    }
+  }
+  return null
 }
 
 /**
  * Analyse sources: [{ file, text }]. Pure (no fs), so the scanner can be proven on
  * synthetic input. Returns classes by name (with `session`, `sites`, `siteDescs`,
  * `reported`, `estimates`), duplicates, strays (finite-cost sites outside any class,
- * in files that declare a session class) and chain problems.
+ * in files that declare a session class) and chain problems. See the header for the
+ * rules; they fail closed on any shape this function cannot read.
  */
 export function analyzeSources(sources) {
   const classes = new Map()
   const duplicates = []
   const rawStrays = []
+  // Factory aliases are keyed by variable name across ALL files (not scoped): a name clash
+  // can only make a chain resolve to the wrong class or fail, never silently pass.
   const aliases = new Map()
   const chainProblems = []
+  const parsed = []
   for (const { file, text } of sources) {
     let ast
     try {
@@ -179,11 +218,17 @@ export function analyzeSources(sources) {
     } catch (err) {
       throw new Error(`cost-source-classification: cannot parse ${file}: ${err.message}`)
     }
+    const nodes = []
     const local = new Map()
+    const constStrings = new Map() // `const ev = 'result'`: name -> value, or null when ambiguous
     walk(ast, (n, anc) => {
-      // `const Alias = someFactory(...)`: a class built by a factory function.
-      if (n.type === 'VariableDeclarator' && n.id.type === 'Identifier' && n.init?.type === 'CallExpression' && n.init.callee.type === 'Identifier') {
-        aliases.set(n.id.name, n.init.callee.name)
+      nodes.push({ n, anc })
+      if (n.type === 'VariableDeclarator' && n.id.type === 'Identifier') {
+        if (n.init?.type === 'CallExpression' && n.init.callee.type === 'Identifier') aliases.set(n.id.name, n.init.callee.name)
+        // Only `const` counts: a `let` can be reassigned to anything after its first value.
+        const isConst = anc[anc.length - 1]?.type === 'VariableDeclaration' && anc[anc.length - 1].kind === 'const'
+        if (isConst && isStr(n.init)) constStrings.set(n.id.name, constStrings.has(n.id.name) ? null : n.init.value)
+        else constStrings.set(n.id.name, null)
       }
       if ((n.type === 'ClassDeclaration' || n.type === 'ClassExpression') && n.id) {
         if (n.superClass && n.superClass.type !== 'Identifier') {
@@ -200,11 +245,108 @@ export function analyzeSources(sources) {
         local.set(n, info)
       }
     })
-    walk(ast, (n, anc) => {
+    parsed.push({ file, nodes, local, constStrings })
+  }
+
+  // ---- forwarders: functions whose parameter flows into a result emit (fixpoint) ----
+  const fnInfo = new Map() // function node -> { name, params, payloadIdx:Set, eventIdx, calls }
+  const byName = new Map() // name -> [function node]
+  const fnNameOf = (n, parent) => {
+    if (n.type === 'FunctionDeclaration' && n.id) return n.id.name
+    if (!parent) return null
+    if (parent.type === 'VariableDeclarator' && parent.id.type === 'Identifier') return parent.id.name
+    if ((parent.type === 'MethodDefinition' || parent.type === 'Property') && !parent.computed) return parent.key.name ?? parent.key.value
+    if (parent.type === 'AssignmentExpression' && parent.left.type === 'MemberExpression' && !parent.left.computed) return parent.left.property.name
+    return null
+  }
+  for (const { nodes } of parsed) {
+    for (const { n, anc } of nodes) {
+      if (!isFn(n)) continue
+      const name = fnNameOf(n, anc[anc.length - 1])
+      const params = (n.params ?? []).map((p) => (p.type === 'Identifier' ? p.name : p.type === 'AssignmentPattern' && p.left.type === 'Identifier' ? p.left.name : p.type === 'RestElement' && p.argument.type === 'Identifier' ? p.argument.name : null))
+      fnInfo.set(n, { node: n, anc, name, params, payloadIdx: new Set(), eventIdx: null, calls: 0 })
+      if (name) byName.set(name, [...(byName.get(name) ?? []), n])
+    }
+  }
+  // Which function node(s) a call invokes.
+  const targetsOf = (n) => {
+    const c = n.callee
+    const out = []
+    const fromExpr = (e) => {
+      if (isFn(e)) out.push(e)
+      else if (e.type === 'ConditionalExpression') { fromExpr(e.consequent); fromExpr(e.alternate) }
+      else if (e.type === 'Identifier') out.push(...(byName.get(e.name) ?? []))
+      else if (e.type === 'MemberExpression' && !e.computed) out.push(...(byName.get(e.property.name) ?? []))
+      else if (e.type === 'MemberExpression' && isStr(e.property)) out.push(...(byName.get(e.property.value) ?? []))
+    }
+    // `super.x(...)` runs the parent's implementation (EventEmitter's emit for BaseSession): not a local function.
+    if (!(c.type === 'MemberExpression' && c.object.type === 'Super')) fromExpr(c)
+    return out
+  }
+  // `emit(event, ...rest)` forwarding its own rest parameter: the payload is rest's first element, i.e. the
+  // function's parameter at the rest index (so an override like BaseSession.emit is a forwarder, not a hole).
+  const restForward = (sink, n, fn) => {
+    const fi = fn ? fnInfo.get(fn) : null
+    const sp = n.arguments[1]
+    if (!fi || n.arguments.length !== 2 || !sp || sp.type !== 'SpreadElement' || sp.argument.type !== 'Identifier') return -1
+    const r = fi.params.indexOf(sp.argument.name)
+    return r >= 0 && fn.params[r]?.type === 'RestElement' ? r : -1
+  }
+  // The event of an emit sink: 'result' | 'other' | { param: fn, idx } | 'unreadable'
+  const eventKind = (ev, fn, constStrings) => {
+    if (!ev) return 'unreadable'
+    let v = isStr(ev) ? ev.value : undefined
+    if (v === undefined && ev.type === 'Identifier' && constStrings.get(ev.name)) v = constStrings.get(ev.name)
+    if (v !== undefined) return v === 'result' ? 'result' : 'other'
+    if (ev.type === 'Identifier' && fn) {
+      const i = fnInfo.get(fn)?.params.indexOf(ev.name)
+      if (i >= 0) return { idx: i }
+    }
+    return 'unreadable'
+  }
+  for (let changed = true; changed;) {
+    changed = false
+    for (const { constStrings, nodes } of parsed) {
+      for (const { n, anc } of nodes) {
+        if (n.type !== 'CallExpression') continue
+        const fn = nearestFn(anc)
+        const info = fn ? fnInfo.get(fn) : null
+        if (!info) continue
+        const mark = (arg) => {
+          if (arg?.type === 'Identifier') {
+            const i = info.params.indexOf(arg.name)
+            if (i >= 0 && !info.payloadIdx.has(i)) { info.payloadIdx.add(i); changed = true }
+          }
+        }
+        const sink = emitCall(n)
+        if (sink) {
+          const k = eventKind(sink.event, fn, constStrings)
+          if (k !== 'other') {
+            mark(sink.payload)
+            const r = restForward(sink, n, fn)
+            if (r >= 0 && !info.payloadIdx.has(r)) { info.payloadIdx.add(r); changed = true }
+          }
+          if (k && typeof k === 'object' && info.eventIdx !== k.idx) { info.eventIdx = k.idx; changed = true }
+        }
+        for (const t of targetsOf(n)) {
+          const ti = fnInfo.get(t)
+          if (!ti || t === fn) continue
+          if (ti.eventIdx !== null && isStr(n.arguments[ti.eventIdx]) && !isStr(n.arguments[ti.eventIdx], 'result')) continue
+          for (const i of ti.payloadIdx) mark(n.arguments[i])
+        }
+      }
+    }
+  }
+  const forwarderNames = new Set()
+  for (const i of fnInfo.values()) if (i.name && i.payloadIdx.size) forwarderNames.add(i.name)
+
+  // ---- sites ----
+  for (const { file, nodes, local, constStrings } of parsed) {
+    for (const { n, anc } of nodes) {
       const owner = [...anc].reverse().find((a) => local.has(a))
       const info = owner ? local.get(owner) : null
-      const site = (desc, reads) => {
-        const d = `${file}:${n.loc.start.line} ${desc}`
+      const site = (desc, reads, at = n) => {
+        const d = `${file}:${at.loc.start.line} ${desc}`
         if (info) {
           info.sites += 1
           info.siteDescs.push(d)
@@ -213,19 +355,71 @@ export function analyzeSources(sources) {
           rawStrays.push({ file, desc: d })
         }
       }
-      if (info && n.type === 'CallExpression' && n.callee.type === 'Identifier' && n.callee.name === 'computePromptCostUsd') {
-        info.estimates = true
+      const fn = nearestFn(anc)
+      const fi = fn ? fnInfo.get(fn) : null
+      const payloadOk = (p) => !p || costFreeObject(p) || (p.type === 'Identifier' && fi && fi.params.includes(p.name) && fi.payloadIdx.has(fi.params.indexOf(p.name)))
+      if (info && n.type === 'CallExpression' && n.callee.type === 'Identifier' && n.callee.name === 'computePromptCostUsd') info.estimates = true
+
+      if (n.type === 'CallExpression') {
+        // (a1) emit sinks
+        const sink = emitCall(n)
+        if (sink) {
+          const k = eventKind(sink.event, fn, constStrings)
+          if (k !== 'other' && restForward(sink, n, fn) < 0 && (sink.unreadable || !payloadOk(sink.payload)) && !insideHelperArg(anc, n)) {
+            site(`emit(${k === 'result' ? "'result'" : 'event not provably a non-result literal'}) with a payload not provably cost-free`, sink.payload && readsTotalCostUsd(sink.payload))
+          }
+        }
+        // (a2) calls of forwarders
+        for (const t of targetsOf(n)) {
+          const ti = fnInfo.get(t)
+          if (!ti || !ti.payloadIdx.size || t === fn) continue // t === fn: `super.emit` inside the override itself
+          ti.calls += 1
+          if (ti.eventIdx !== null && isStr(n.arguments[ti.eventIdx]) && !isStr(n.arguments[ti.eventIdx], 'result')) continue
+          for (const i of ti.payloadIdx) {
+            const arg = n.arguments[i]
+            if ((n.arguments.some((a) => a.type === 'SpreadElement') || !payloadOk(arg)) && !insideHelperArg(anc, n)) {
+              site(`call of forwarder ${ti.name ?? '<anonymous>'}() with an argument not provably cost-free`, arg && readsTotalCostUsd(arg))
+            }
+          }
+        }
       }
-      // (a) result emits
-      const emit = resultEmit(n)
-      if (emit) {
-        const p = emit.payload
-        const fn = [...anc].reverse().find(isFn)
-        const forwarder = p && p.type === 'Identifier' && fn && paramNames(fn).has(p.name)
-        if (p && !forwarder && !costFreeObject(p)) site('result emit with a payload not provably cost-free', readsTotalCostUsd(p))
+      // (a3) forwarder / emit referenced other than as a callee, destructured `emit`
+      if (info || owner === undefined) {
+        const parent = anc[anc.length - 1]
+        const grand = anc[anc.length - 2]
+        const calleeOfCall = (node) => parent?.type === 'CallExpression' && parent.callee === node
+        const nameOf = n.type === 'Identifier' ? n.name : n.type === 'MemberExpression' && !n.computed ? n.property.name : null
+        if (n.type === 'MemberExpression' && !n.computed && n.property.name === 'emit') {
+          const okUse = calleeOfCall(n) || (parent?.type === 'MemberExpression' && parent.object === n && ['call', 'apply'].includes(parent.property.name) && grand?.type === 'CallExpression' && grand.callee === parent) ||
+            (parent?.type === 'AssignmentExpression' && parent.left === n)
+          if (!okUse && !insideHelperArg(anc, n)) site('`.emit` used as a value (alias, bind, callback): its calls cannot be read')
+        }
+        // `{ emit: alias }` renames the emitter, and `{ emit } = this` takes it from the session: either way a
+        // later call is not a plain `emit(...)`. A plain `{ emit }` parameter (an option value) is fine: a
+        // bare `emit(...)` call is itself a checked sink above.
+        if (n.type === 'ObjectPattern') {
+          for (const p of n.properties) {
+            if (p.type !== 'Property' || p.computed || p.key.name !== 'emit') continue
+            const renamed = p.value.type === 'Identifier' ? p.value.name !== 'emit' : p.value.type !== 'AssignmentPattern'
+            const fromThis = parent?.type === 'VariableDeclarator' && parent.init && (parent.init.type === 'ThisExpression' || parent.init.type === 'MemberExpression')
+            if (renamed || fromThis) site('`emit` renamed or destructured from the session: its calls cannot be read')
+          }
+        }
+        if (n.type === 'MemberExpression' && !n.computed && forwarderNames.has(nameOf) && nameOf !== 'emit') {
+          const okUse = calleeOfCall(n) || (parent?.type === 'AssignmentExpression' && parent.left === n)
+          if (!okUse) site(`forwarder ${nameOf} used as a value (callback, .call/.apply, alias): its calls cannot be read`)
+        }
+        if (n.type === 'Identifier' && forwarderNames.has(n.name) && n.name !== 'emit') {
+          const decl = parent && ((parent.type === 'FunctionDeclaration' && parent.id === n) || (parent.type === 'VariableDeclarator' && parent.id === n) ||
+            (parent.type === 'FunctionExpression' && parent.id === n) || (parent.type === 'MemberExpression' && parent.property === n) ||
+            ((parent.type === 'MethodDefinition' || parent.type === 'Property') && parent.key === n && !parent.computed) ||
+            (parent.type === 'ImportSpecifier') || (parent.type === 'ExportSpecifier') || (parent.type === 'ExportNamedDeclaration') ||
+            (parent.type === 'AssignmentPattern' && parent.left === n) || (isFn(parent) && parent.params.includes(n)))
+          if (!decl && !calleeOfCall(n)) site(`forwarder ${n.name} used as a value (callback, alias): its calls cannot be read`)
+        }
       }
       // (b) properties / computed keys
-      if (n.type === 'Property' && isCostName(keyName(n)) && !isNullish(n.value)) {
+      if (n.type === 'Property' && isCostName(keyName(n)) && n.value && !isNullish(n.value) && anc[anc.length - 1]?.type === 'ObjectExpression') {
         site(`${keyName(n)} property`, readsTotalCostUsd(n.value))
       }
       // (c) assignments to .cost / .costUsd
@@ -234,7 +428,14 @@ export function analyzeSources(sources) {
         const name = l.computed ? (l.property.type === 'Literal' ? l.property.value : null) : l.property.name
         if (isCostName(name) && !isNullish(n.right)) site(`assignment to .${name}`, readsTotalCostUsd(n.right))
       }
-    })
+    }
+  }
+  // A forwarder that nothing was seen to call: its payload is never checked anywhere.
+  for (const i of fnInfo.values()) {
+    if (!i.payloadIdx.size || i.calls > 0 || insideHelperArg(i.anc, i.node)) continue
+    const ownerClass = [...classes.values()].find((c) => c.node.start <= i.node.start && i.node.end <= c.node.end && c.file === parsed.find((p) => p.nodes.some((x) => x.n === i.node))?.file)
+    const d = `${ownerClass?.file ?? '?'}:${i.node.loc.start.line} forwarder ${i.name ?? '<anonymous>'}() has no call site found: its payload is never checked`
+    if (ownerClass) { ownerClass.sites += 1; ownerClass.siteDescs.push(d) } else rawStrays.push({ file: ownerClass?.file ?? '?', desc: d })
   }
   // A superclass that is `const X = factory(...)` resolves to the single class that `factory` declares.
   for (const c of classes.values()) {
@@ -308,7 +509,7 @@ function readStaticRegistrations() {
 }
 
 describe('the cost-forwarding scanner catches each way a session can emit a finite cost (synthetic sources)', () => {
-  const BASE = { file: 'base.js', text: 'export class BaseSession {}' }
+  const BASE = { file: 'base.js', text: 'export class BaseSession { emit(e, d) { return super.emit(e, d) }\n _emitResult(payload) { this.emit(\'result\', payload) }\n _done() { this._emitResult({ cost: null }) } }' }
   const session = (body, extra = []) =>
     analyzeSources([BASE, { file: 's.js', text: `import { mk } from './h.js'\nexport class S extends BaseSession {\n run(r, data) {\n${body}\n }\n}` }, ...extra])
   const sitesOf = (a) => a.classes.get('S').sites
@@ -319,7 +520,7 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
     assert.deepEqual(unclassifiedProducers(a.classes), [])
   })
   it('control: an absent cost, a parameter forwarder and a conditional callee are cost-free', () => {
-    const a = session("this.emit('result', { duration: 1 })\nconst f = (p) => this._emitResult(p)\n;(r ? (p) => emitTurnEvent('result', p) : (p) => this._emitResult(p))({ cost: null })")
+    const a = session("const emitTurnEvent = (ev, p) => this.emit(ev, p)\nthis.emit('result', { duration: 1 })\nconst f = (p) => this._emitResult(p)\nf({ cost: null })\n;(r ? (p) => emitTurnEvent('result', p) : (p) => this._emitResult(p))({ cost: null })")
     assert.equal(sitesOf(a), 0, a.classes.get('S').siteDescs.join('\n'))
   })
   it('a finite literal cost is a site', () => {
@@ -352,6 +553,68 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
   it('a payload held in a local variable is a site (it cannot be proven cost-free)', () => {
     const a = session("const payload = { cost: null }\nthis._emitResult(payload)")
     assert.ok(sitesOf(a) > 0, 'local-variable payload escaped')
+  })
+  it('ESCAPE 1: a const-bound forwarder given a payload with a computed non-literal key', () => {
+    const a = session("const fin = (p) => this.emit('result', p)\nfin({ cost: null, ['co' + 'st']: 5 })")
+    assert.ok(sitesOf(a) > 0, 'forwarder call with a computed key escaped')
+  })
+  it('ESCAPE 2: a forwarder given an opaque call (JSON.parse) as payload', () => {
+    const a = session("const fin = (p) => this.emit('result', p)\nfin(JSON.parse('{}'))")
+    assert.ok(sitesOf(a) > 0, 'forwarder call with an opaque payload escaped')
+  })
+  it('ESCAPE 3: a forwarder given a payload that spreads a variable', () => {
+    const a = session("const fin = (p) => this.emit('result', p)\nfin({ ...data })")
+    assert.ok(sitesOf(a) > 0, 'forwarder call with a spread payload escaped')
+  })
+  it('ESCAPE 4: the event held in a const, and the payload a local', () => {
+    const a = session("const ev = 'result'\nconst d = { cost: 5 }\nthis.emit(ev, d)")
+    assert.ok(sitesOf(a) > 0, 'event held in a const escaped')
+  })
+  it('ESCAPE 4b: an unreadable event name makes the payload subject to the check; a literal non-result event does not', () => {
+    assert.ok(sitesOf(session("this.emit(data.name, { cost: 5 })")) > 0, 'dynamic event name escaped')
+    assert.ok(sitesOf(session("this.emit(data.name, JSON.parse('{}'))")) > 0, 'dynamic event name with an opaque payload escaped')
+    assert.ok(sitesOf(session("let ev = 'stream_delta'\nev = 'result'\nthis.emit(ev, JSON.parse('{}'))")) > 0, 'a reassigned let event escaped')
+    assert.equal(sitesOf(session("this.emit('stream_delta', { cost: 5, x: 1 })")), 1, 'a literal non-result event with a finite cost property is still a cost property')
+    assert.equal(sitesOf(session("this.emit('stream_delta', { x: 1 })")), 0)
+  })
+  it('ESCAPE 5: emit.call and emit.apply forms', () => {
+    assert.ok(sitesOf(session("const d = { cost: 5 }\nthis.emit.call(this, 'result', d)")) > 0, '.call escaped')
+    assert.ok(sitesOf(session("const d = { cost: 5 }\nthis.emit.apply(this, ['result', d])")) > 0, '.apply with an array escaped')
+    assert.ok(sitesOf(session("this.emit.apply(this, args)")) > 0, '.apply with an opaque array escaped')
+    assert.equal(sitesOf(session("this.emit.call(this, 'result', { cost: null })")), 0)
+  })
+  it('ESCAPE 6: emit destructured from this, then called with .call', () => {
+    const a = session("const { emit } = this\nconst d = { cost: 5 }\nemit.call(this, 'result', d)")
+    assert.ok(sitesOf(a) > 0, 'destructured emit escaped')
+    assert.ok(sitesOf(session("const { emit: e } = this\ne('result', JSON.parse('{}'))")) > 0, 'renamed destructured emit escaped')
+    assert.ok(sitesOf(session("const e = this.emit\ne('result', d)")) > 0, 'aliased emit escaped')
+    assert.ok(sitesOf(session("const e = this.emit.bind(this)\ne('result', d)")) > 0, 'bound emit escaped')
+  })
+  it('with no `emit` override in the base, the sink alone catches an unreadable event or a reassigned let', () => {
+    const bare = (body) => analyzeSources([{ file: 'base.js', text: 'export class BaseSession {}' }, { file: 's.js', text: `export class S extends BaseSession {\n run(data) {\n${body}\n }\n}` }]).classes.get('S').sites
+    assert.ok(bare("this.emit(data.name, JSON.parse('{}'))") > 0, 'unreadable event with an opaque payload escaped the sink')
+    assert.ok(bare("let ev = 'stream_delta'\nev = 'result'\nthis.emit(ev, JSON.parse('{}'))") > 0, 'reassigned let event escaped the sink')
+    assert.equal(bare("const ev = 'stream_delta'\nthis.emit(ev, JSON.parse('{}'))"), 0, 'a const non-result event is readable')
+  })
+  it('a plain `{ emit }` option parameter is not an alias', () => {
+    assert.equal(sitesOf(session("const f = ({ emit = true } = {}) => (emit ? 1 : 0)")), 0)
+  })
+  it('forwarders are followed through other forwarders to every call, by any receiver', () => {
+    const a = session("const inner = (p) => this.emit('result', p)\nconst outer = (q) => inner(q)\nouter({ cost: null })\nthis._host.outer({ cost: 5 })")
+    assert.ok(sitesOf(a) > 0, 'two-level forwarder with a finite payload escaped')
+    const ok = session("const inner = (p) => this.emit('result', p)\nconst outer = (q) => inner(q)\nouter({ cost: null })\nthis._host.outer({ cost: null })")
+    assert.equal(sitesOf(ok), 0, ok.classes.get('S').siteDescs.join('\n'))
+  })
+  it('a forwarder with no call site, or used as a value, is a site', () => {
+    assert.ok(sitesOf(session("const lonely = (p) => this.emit('result', p)")) > 0, 'forwarder with no call site escaped')
+    assert.ok(sitesOf(session("const fin = (p) => this.emit('result', p)\nfin({ cost: null })\n[d].forEach(fin)")) > 0, 'forwarder passed as a callback escaped')
+    assert.ok(sitesOf(session("this._emitResult.call(this, d)")) > 0, 'forwarder .call escaped')
+  })
+  it('an emit capability handed to an unknown helper is a site; to a verified helper it is not', () => {
+    assert.ok(sitesOf(session("new Other({ emit: (...a) => this.emit(...a) })")) > 0, 'unknown helper accepted an emit capability')
+    assert.equal(sitesOf(session("new SkillsManager({ emit: (...a) => this.emit(...a) })")), 0)
+    assert.equal(sitesOf(session("new ThinkingStreams((ev, dd) => this.emit(ev, dd), 1)")), 0)
+    assert.equal(sitesOf(session("maybeRatchetContextWindow('x', 'm', 1, this.emit.bind(this))")), 0)
   })
   it('a reported site reads total_cost_usd; an estimated class calls computePromptCostUsd', () => {
     const r = session("this.emit('result', { cost: data.total_cost_usd })")
@@ -480,6 +743,34 @@ describe('cost-figure source classification is derived from the session classes 
       const text = readFileSync(join(SRC, file), 'utf8')
       assert.ok(new RegExp(`function\\s+${name}\\b`).test(text), `${name} is not declared in ${file}`)
       assert.ok(!/cost/i.test(text), `${file} mentions cost: ${name} can no longer be assumed cost-free`)
+    }
+  })
+
+  it('turnOutcomeField is declared exactly once in src/, in turn-outcome.js (a same-named local cannot borrow its trust)', () => {
+    const decl = /(?:function\s+|(?:const|let|var)\s+)turnOutcomeField\b/
+    const files = readSrc().filter((f) => decl.test(f.text)).map((f) => f.file)
+    assert.deepEqual(files, ['turn-outcome.js'])
+    assert.equal((readSrc().find((f) => f.file === 'turn-outcome.js').text.match(/function\s+turnOutcomeField\b/g) ?? []).length, 1)
+  })
+
+  it('every emit-capability helper is declared once, never mentions cost, and emits only literal non-result events', () => {
+    for (const [name, file] of EMIT_CAPABILITY_HELPERS) {
+      const all = readSrc()
+      const declaring = all.filter((f) => new RegExp(`(?:class|function)\\s+${name}\\b`).test(f.text)).map((f) => f.file)
+      assert.deepEqual(declaring, [file], `${name} must be declared once, in ${file}`)
+      const text = all.find((f) => f.file === file).text
+      assert.ok(!/cost/i.test(text), `${file} mentions cost: ${name} can no longer be trusted with an emit capability`)
+      const ast = parse(text, { ecmaVersion: 'latest', sourceType: 'module', locations: true })
+      let emits = 0
+      walk(ast, (n) => {
+        if (n.type !== 'CallExpression') return
+        const c = n.callee
+        const callee = c.type === 'Identifier' ? c.name : c.type === 'MemberExpression' && !c.computed ? c.property.name : null
+        if (callee !== 'emit' && callee !== '_emit') return
+        emits += 1
+        assert.ok(isStr(n.arguments[0]) && !isStr(n.arguments[0], 'result'), `${file}:${n.loc.start.line} emits an event that is not a literal non-result name`)
+      })
+      assert.ok(emits > 0, `${file} has no emit calls: the verification is vacuous`)
     }
   })
 
