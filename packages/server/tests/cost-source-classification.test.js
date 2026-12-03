@@ -35,8 +35,10 @@
  *       destructured from the session are sites. Forwarders are followed generically: any
  *       function / method / const-bound arrow whose parameter flows into such an emit (through
  *       other forwarders, to a fixpoint; a `...rest` forwarded into `super.emit` counts) is
- *       checked at EVERY call by name (`f(x)`, `this.f(x)`, `a.b.f(x)`, an IIFE or a
- *       conditional of arrows), with the argument at the forwarded index. A forwarder with no call
+ *       checked at every call BY NAME or BY LITERAL MEMBER KEY (`f(x)`, `this.f(x)`, `a.b.f(x)`,
+ *       `this['f'](x)`, an IIFE or a conditional of arrows), with the argument at the forwarded
+ *       index. Calls through a computed non-literal key and forwarder default parameters are NOT
+ *       followed (see the known gaps below). A forwarder with no call
  *       site found, or used as a value (callback, `.call`), is a site. P is cost-free only when
  *       it is an ObjectExpression with no non-literal computed key, whose `cost`/`costUsd` is the
  *       literal null (or absent), and whose spreads are themselves cost-free object literals
@@ -45,7 +47,8 @@
  *       (a call such as JSON.parse(..), a spread of a variable, a local variable) is a site.
  *       An emit capability passed to `new SkillsManager`, `new ThinkingStreams` or
  *       `maybeRatchetContextWindow` is accepted only because those helper files are verified
- *       below (no cost, literal non-result events only);
+ *       below: no mention of cost, and every DIRECT `emit(...)` / `_emit(...)` call in the
+ *       helper body has a literal non-result event (other spellings are not verified);
  *   (b) a `cost` / `costUsd` property (or computed key spelling it) whose value is
  *       not null/undefined, in any object in the class;
  *   (c) an assignment to `.cost` / `.costUsd` (or `['cost']`) of a non-null value.
@@ -58,6 +61,16 @@
  * site. Also note: a `total_cost_usd` / `totalCostUsd` key on the emitted payload
  * is NOT read by session-manager (it reads `resultData.cost`), so it is not a cost
  * channel and is not treated as one here.
+ *
+ * Known gaps (tracked in a follow-up issue, #9472), none of which the scan reports:
+ *   1. a computed member call with a non-literal key: `this[k]('result', d)` with `k = 'emit'`,
+ *      `this[d.k](..)`, or a forwarder invoked as `this['fi' + 'n'](d)` (needs a literal key);
+ *   2. a forwarder default parameter: `(p = d) => this.emit('result', p)` called as `f()` (a
+ *      missing argument counts as cost-free);
+ *   3. the helper exemption covers EVERY emit lexically inside an allowlisted helper's
+ *      arguments, not only the capability pass-through itself;
+ *   4. the helper verifier reads only direct `emit` / `_emit` calls, so `this._emit.call(..)`,
+ *      `const e = this._emit; e(..)` or a renamed stored field inside a helper pass.
  *
  * Chains must resolve: a class whose superclass is not a plain identifier (a mixin
  * call) or whose chain ends at a name that is neither a class declared in src/ nor
