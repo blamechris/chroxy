@@ -205,12 +205,17 @@ export function formatTokensCompact(n: number): string {
  *     on a subscription login it is an API-rate equivalent, not an amount billed.
  *   - claude-byok / docker-byok: Chroxy's own estimate (`computePromptCostUsd`
  *     over the price table).
- *   - anything else: not known here, so the wording stays neutral.
+ *   - any other non-empty provider id: labelled "estimated from token usage at
+ *     list prices". The set is open-world (config-driven endpoints have
+ *     arbitrary ids), so this is a default, not a proof; the server test
+ *     `cost-source-classification.test.js` derives every cost-emitting session
+ *     class and fails if one is neither in `PROVIDER_REPORTED` nor an estimate.
+ *   - a missing / empty provider: neutral wording ("not reported for this session").
  *
  * `billingClass` (the server's per-session field, the same one that drives the
  * Tokens panel's "Included (subscription)" chip) says whether the figure is a
- * charge. Both inputs are optional; a missing one yields neutral wording and
- * never a claim.
+ * charge. Both inputs are optional; a missing provider yields neutral source
+ * wording and a missing billing class neutral billing wording, never a claim.
  */
 export interface CostFigureContext {
   provider?: string | null
