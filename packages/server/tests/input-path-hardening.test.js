@@ -44,7 +44,7 @@ describe('pre-filter for patterns the daemon will run (the time bound is tested 
     assert.equal(isSafeRegexSource(42), false)
   })
 
-  it('a refused pattern is never matched (the evaluator ignores it and answers fast)', async () => {
+  it('a refused pattern is never matched (the evaluator ignores it)', async () => {
     _resetSkipPatternCache()
     // Structural (#7041): the pattern must be refused BEFORE any matcher sees it.
     // A clock cannot prove that -- the real matcher's own 50 ms deadline would
@@ -54,6 +54,9 @@ describe('pre-filter for patterns the daemon will run (the time bound is tested 
     const verdict = await shouldSkipEvaluatorAsync('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!', { promptEvaluatorSkipPattern: '^(a+)+$' }, spy)
     assert.deepEqual(matched, [], 'the refused pattern must never reach the matcher')
     assert.equal(verdict, false)
+    // Positive control: a SAFE pattern does reach the matcher, so the spy seam is live.
+    await shouldSkipEvaluatorAsync('please refactor the whole module carefully, keeping every public export intact', { promptEvaluatorSkipPattern: '^please' }, spy)
+    assert.deepEqual(matched, ['^please'], 'a safe pattern must reach the matcher')
   })
 
   it('the setter reports a malformed pattern as malformed and a refused one as not accepted, and changes nothing', () => {

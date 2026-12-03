@@ -1486,12 +1486,17 @@ describe('executeBuiltinTool', () => {
       // race, confinement overhead would fold into the measurement and
       // loosen what the number actually proves).
       it('expandBraces/hasRangeBrace stay far from an event-loop-blocking time on adversarial range patterns', { timeout: 5000 }, () => {
+        // Structural (#7041): the expansion count is checked against
+        // GLOB_BRACE_EXPANSION_CAP (1000) BEFORE anything is built, so the
+        // over-cap shapes are refused with null. 17,576 = 26^3 > 1000.
+        assert.equal(expandBraces('{1..100000}'), null, 'an over-cap numeric range is refused')
+        assert.equal(expandBraces('{a..z}{a..z}{a..z}'), null, 'an over-cap letter-range chain is refused')
         for (const pattern of ['{1..100000}', '{1..999999999999}', '{a..z}{a..z}{a..z}', 'x{1..10..0}.txt']) {
           const t0 = Date.now()
           hasRangeBrace(pattern)
           expandBraces(pattern)
           const elapsedMs = Date.now() - t0
-          // Generous one-sided ceiling (#7041): materializing these ranges takes many seconds.
+          // Hang backstop only (#7041): the structural assertions above are the proof.
           assert.ok(elapsedMs < 2000, `${JSON.stringify(pattern)} must stay under 2000ms, took ${elapsedMs}ms`)
         }
       })
@@ -2394,11 +2399,10 @@ describe('executeBuiltinTool', () => {
 
         await walkPromise
         assert.ok(stopSetAt !== null, 'the walk must not have already finished before state.stop was even set')
+        // No sub-second ceiling (#7041): the collected-count assertion below is
+        // the structural proof the walk stopped. This is only a hang backstop.
         const respondedInMs = Date.now() - stopSetAt
-        assert.ok(
-          respondedInMs < 500,
-          `walkGlob must stop within a bounded time of state.stop being set, took ${respondedInMs}ms (tree: 15,000 files)`,
-        )
+        assert.ok(respondedInMs < 10_000, `walkGlob must stop after state.stop is set, took ${respondedInMs}ms (tree: 15,000 files)`)
         // The walk really was interrupted mid-flight, not merely finished on
         // its own at roughly the same moment: far fewer than 15,000 matches
         // were collected.

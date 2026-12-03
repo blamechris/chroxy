@@ -919,10 +919,11 @@ describe('ClaudeTuiSession', () => {
         }
       })
 
-      it('stops with NATIVE_ENDPOINT_UNVERIFIED only once the deadline passes', async () => {
+      it('stops with NATIVE_ENDPOINT_UNVERIFIED only once the deadline passes', async (t) => {
         ClaudeTuiSession.prototype._spawnPty = origSpawnPty
         const sink = mkdtempSync(join(fakeHome, 'marker-never-'))
         const { candidate, holder } = makeCandidate(sink, 400)
+        const arms = recordTimerArms(t)
         try {
           const started = Date.now()
           await assert.rejects(origSpawnPty.call(candidate, false), (err) => err.code === 'NATIVE_ENDPOINT_UNVERIFIED')
@@ -930,6 +931,11 @@ describe('ClaudeTuiSession', () => {
           // came EARLY; slowness can never fail it. "Not much later" is not
           // asserted -- the rejection itself is the proof the deadline ended it.
           assert.ok(Date.now() - started >= 380, 'waited out the deadline before refusing')
+          // Structural (#7041): the PASSED 400 ms deadline was honoured -- about 8
+          // 50 ms polls. A deadline ignored in favour of the 5 s default would arm
+          // roughly 100. Slowness only arms fewer, never more.
+          const polls = arms.filter((a) => a.ms <= 50).length
+          assert.ok(polls < 30, `the 400 ms deadline was honoured; armed ${polls} poll timers`)
           assert.equal(holder.killed, true)
           assert.equal(candidate._nativeRouteMarkerTimer, null, 'no timer left behind')
         } finally {

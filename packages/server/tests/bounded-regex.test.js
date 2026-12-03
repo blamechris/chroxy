@@ -40,13 +40,17 @@ describe('bounded regex matching', () => {
       let last = Date.now()
       const beat = setInterval(() => { const now = Date.now(); worstGap = Math.max(worstGap, now - last); last = now }, 5)
       const matched = await matcher.test(source, text)
+      // Yield one timer turn BEFORE reading the heartbeat: a match that ran inline
+      // resolves its promise as a microtask, ahead of the overdue interval tick, so
+      // without this the blocked gap is never recorded (and the guard cannot go red).
+      await new Promise((resolve) => setTimeout(resolve, 10))
       clearInterval(beat)
       assert.equal(matched, false, source)
       // No per-pattern elapsed ceiling (#7041): `matched === false` and the
       // timeouts counter below are the structural proof the deadline ended it.
       // The heartbeat gap stays as a generous smoke check: a matcher that ran
       // on this thread would hold the loop for many seconds, not hundreds of ms.
-      assert.ok(worstGap < 3000, `${source}: event loop was held for ${worstGap}ms`)
+      assert.ok(worstGap < 1000, `${source}: event loop was held for ${worstGap}ms`)
     }
     assert.ok(matcher.stats().timeouts >= CORPUS.length)
   })

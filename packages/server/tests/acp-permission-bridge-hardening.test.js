@@ -269,7 +269,7 @@ describe('acp-permission-bridge hardening (#7320 review)', () => {
   })
 
   describe('bounded work', () => {
-    it('refuses (cancelled, no prompt) a request with more targets than the floor judges, quickly', async () => {
+    it('refuses (cancelled, no prompt) a request with more targets than the floor judges', async () => {
       const locations = Array.from({ length: 32_768 }, (_, i) => ({ path: `dir/file-${i}.txt` }))
       const { res } = await ask({ toolCallId: 'big', kind: 'edit', locations }, { mode: 'auto' })
       // No elapsed ceiling (#7041): the refusal is structural (CANCELLED, no prompt),

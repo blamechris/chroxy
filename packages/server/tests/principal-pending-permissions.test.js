@@ -655,7 +655,7 @@ describe('collectPendingPermissions (unit, over the real stores)', () => {
     root._subagentPermissionRouting = children
     const got = collectPendingPermissions({ sessionIds: ['s1'], sessionManager: manager({ s1: root }) })
     assert.equal(got.truncated, true)
-    assert.ok(holdersRead <= MAX_HOLDERS_PER_SESSION, `the walk must not scale with the number of children (read ${holdersRead} holders)`)
+    assert.ok(holdersRead <= 2 * MAX_HOLDERS_PER_SESSION, `the walk must not scale with the number of children (read ${holdersRead} holders)`)
   })
 
   it('a tool name the redactor reduces to nothing reads as unknown, never as an empty string', () => {

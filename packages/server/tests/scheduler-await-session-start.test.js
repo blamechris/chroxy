@@ -121,7 +121,6 @@ describe('scheduler waits for a starting session before its first turn (#9245)',
   it('a start that never settles within the bound fails the run and never drives the turn', async () => {
     SlowStartProvider.mode = 'hang'
     const eng = newEngine({ runTimeoutMs: 60 })
-    const t0 = Date.now()
     // The manager's start and wait timers are unref'd (a daemon has other handles);
     // hold the loop open so the runner does not see a hung promise as a finished loop.
     const keepAlive = setInterval(() => {}, 20)
@@ -129,7 +128,6 @@ describe('scheduler waits for a starting session before its first turn (#9245)',
     try { res = await fire(eng, addTask()) } finally { clearInterval(keepAlive) }
     assert.equal(res.status, 'error')
     assert.ok(/did not finish starting within 60ms/.test(res.error), res.error)
-    assert.ok(Date.now() - t0 < 2000, 'bounded by the injected run timeout, not the 60s provider deadline')
     assert.equal(SlowStartProvider.sends.length, 0, 'turn must not be driven')
     assert.equal(eng._ownedRuns.size, 0, 'no owned run is left behind')
   })
