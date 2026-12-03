@@ -1,5 +1,8 @@
-import { describe, it, beforeEach } from 'node:test'
+import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { EventEmitter } from 'events'
 import { registerProvider } from '../src/providers.js'
 import { SessionManager } from '../src/session-manager.js'
@@ -28,14 +31,36 @@ registerProvider('test-cost', StubSession)
 
 describe('cost budget tracking', () => {
   let sm
+  let stateDir
+  let extraManagers
 
   beforeEach(() => {
+    // Per-test dir: a fixed /tmp path is shared (and overwritten) by concurrent
+    // suites, and leaks the state file plus its .bak (#9443).
+    stateDir = mkdtempSync(join(tmpdir(), 'chroxy-cost-budget-'))
+    extraManagers = []
     sm = new SessionManager({ skipPreflight: true,
       costBudget: 5.00,
       providerType: 'test-cost',
       defaultCwd: process.cwd(),
-      stateFilePath: '/tmp/test-cost-budget-state.json',
+      stateFilePath: join(stateDir, 'budget-state.json'),
     })
+  })
+
+  afterEach(() => {
+    // createSession arms a 2 s debounced persist timer that is not unref'd and
+    // re-creates the dir on fire. destroyAll() cancels it and takes the final
+    // synchronous write, so nothing can touch stateDir after the rmSync (#9443).
+    // try/finally: a throwing beforeEach (sm unassigned) or destroyAll() must not
+    // skip the removal. Reset sm so a stale manager from a prior test is never
+    // destroyed twice.
+    try {
+      for (const m of [sm, ...(extraManagers ?? [])]) m?.destroyAll()
+    } finally {
+      sm = undefined
+      extraManagers = undefined
+      rmSync(stateDir, { recursive: true, force: true })
+    }
   })
 
   it('tracks cumulative cost per session', () => {
@@ -139,8 +164,9 @@ describe('cost budget tracking', () => {
     const smNoBudget = new SessionManager({ skipPreflight: true,
       providerType: 'test-cost',
       defaultCwd: process.cwd(),
-      stateFilePath: '/tmp/test-cost-no-budget-state.json',
+      stateFilePath: join(stateDir, 'no-budget-state.json'),
     })
+    extraManagers.push(smNoBudget)
     const sid = smNoBudget.createSession({ name: 'Test' })
     const entry = smNoBudget.getSession(sid)
     const events = []

@@ -744,23 +744,27 @@ describe('SessionStatePersistence Windows .bak rotation (regression: #2908)', ()
 })
 
 describe('SessionStatePersistence defaults', () => {
+  let defaultsDir
+  beforeEach(() => { defaultsDir = mkdtempSync(join(tmpdir(), 'chroxy-persist-defaults-')) })
+  afterEach(() => { rmSync(defaultsDir, { recursive: true, force: true }) })
+
   it('defaults to 2000ms persist debounce', () => {
-    const p = new SessionStatePersistence({ stateFilePath: '/tmp/test.json' })
+    const p = new SessionStatePersistence({ stateFilePath: join(defaultsDir, 'test.json') })
     assert.equal(p._persistDebounceMs, 2000)
   })
 
   it('defaults to 24h TTL', () => {
-    const p = new SessionStatePersistence({ stateFilePath: '/tmp/test.json' })
+    const p = new SessionStatePersistence({ stateFilePath: join(defaultsDir, 'test.json') })
     assert.equal(p._stateTtlMs, 24 * 60 * 60 * 1000)
   })
 
   it('allows overriding persist debounce', () => {
-    const p = new SessionStatePersistence({ stateFilePath: '/tmp/test.json', persistDebounceMs: 500 })
+    const p = new SessionStatePersistence({ stateFilePath: join(defaultsDir, 'test.json'), persistDebounceMs: 500 })
     assert.equal(p._persistDebounceMs, 500)
   })
 
   it('allows overriding TTL', () => {
-    const p = new SessionStatePersistence({ stateFilePath: '/tmp/test.json', stateTtlMs: 1000 })
+    const p = new SessionStatePersistence({ stateFilePath: join(defaultsDir, 'test.json'), stateTtlMs: 1000 })
     assert.equal(p._stateTtlMs, 1000)
   })
 })

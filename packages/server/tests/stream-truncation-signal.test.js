@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { rmSync } from 'fs'
+import { mkdtempSync, rmSync } from 'fs'
+import { tmpdir } from 'os'
+import { join } from 'path'
 
 /**
  * #6431 — when a stream delta exceeds MAX_PENDING_STREAM_SIZE the server drops it
@@ -10,9 +12,16 @@ import { rmSync } from 'fs'
  * `stream_truncated`) so the truncation is observable instead of a silent desync.
  */
 describe('SessionManager — stream truncation client signal (#6431)', () => {
-  it('emits one client-visible error session_event when an over-size delta is dropped', async () => {
+  it('emits one client-visible error session_event when an over-size delta is dropped', async (t) => {
     const { SessionManager } = await import('../src/session-manager.js')
-    const tmpState = `/tmp/chroxy-truncsig-${Date.now()}-${Math.random()}.json`
+    const tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-truncsig-'))
+    // Stop the debounced persist timer (and take the final synchronous write) BEFORE
+    // removing the dir: an un-unref'd timer would otherwise recreate it ~2 s later (#9443).
+    t.after(() => {
+      try { sm.destroyAll() } catch { /* sm was never constructed */ }
+      rmSync(tmpDir, { recursive: true, force: true })
+    })
+    const tmpState = join(tmpDir, 'session-state.json')
     const sm = new SessionManager({ skipPreflight: true, stateFilePath: tmpState, persistenceDebounceMs: 0 })
     // Shrink the pending-stream cap so a small delta trips it (no 100MB alloc).
     sm._history._maxPendingStreamSize = 50
@@ -31,14 +40,18 @@ describe('SessionManager — stream truncation client signal (#6431)', () => {
     // messageId/recoverable are intentionally absent — the normalizer's generic
     // error builder forwards only code + message, so we don't emit dead fields.
     assert.equal(errors[0].data.messageId, undefined)
-
-    sm.destroy?.()
-    try { rmSync(tmpState, { force: true }) } catch { /* never written (no persistNeeded) */ }
   })
 
-  it('does not emit for a normal-size stream', async () => {
+  it('does not emit for a normal-size stream', async (t) => {
     const { SessionManager } = await import('../src/session-manager.js')
-    const tmpState = `/tmp/chroxy-truncsig-ok-${Date.now()}-${Math.random()}.json`
+    const tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-truncsig-ok-'))
+    // Stop the debounced persist timer (and take the final synchronous write) BEFORE
+    // removing the dir: an un-unref'd timer would otherwise recreate it ~2 s later (#9443).
+    t.after(() => {
+      try { sm.destroyAll() } catch { /* sm was never constructed */ }
+      rmSync(tmpDir, { recursive: true, force: true })
+    })
+    const tmpState = join(tmpDir, 'session-state.json')
     const sm = new SessionManager({ skipPreflight: true, stateFilePath: tmpState, persistenceDebounceMs: 0 })
     sm._history._maxPendingStreamSize = 50
 
@@ -49,8 +62,5 @@ describe('SessionManager — stream truncation client signal (#6431)', () => {
     sm._recordHistory('s2', 'stream_delta', { messageId: 'm9', delta: 'small' })
 
     assert.equal(errors.length, 0, 'a normal stream emits no truncation error')
-
-    sm.destroy?.()
-    try { rmSync(tmpState, { force: true }) } catch { /* ignore */ }
   })
 })

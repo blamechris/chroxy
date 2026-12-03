@@ -1,5 +1,8 @@
 import { describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { EventEmitter } from 'node:events'
 import { setupForwarding } from '../src/ws-forwarding.js'
 import { EventNormalizer, EVENT_MAP } from '../src/event-normalizer.js'
@@ -153,7 +156,7 @@ describe('permission_resolved end-to-end broadcast (#3048)', () => {
   })
 
   describe('session-manager _wireSessionEvents proxy', () => {
-    it('re-emits session.permission_resolved as session_event (builtinTransient)', async () => {
+    it('re-emits session.permission_resolved as session_event (builtinTransient)', async (t) => {
       const { SessionManager } = await import('../src/session-manager.js')
       const { registerProvider } = await import('../src/providers.js')
 
@@ -176,7 +179,14 @@ describe('permission_resolved end-to-end broadcast (#3048)', () => {
       declareUnknownCustomization(FakePermResolvedSession)
       registerProvider('fake-permresolved', FakePermResolvedSession)
 
-      const tmpState = `/tmp/chroxy-permresolved-${Date.now()}-${Math.random()}.json`
+      const tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-permresolved-'))
+      // Stop the debounced persist timer (and take the final synchronous write) BEFORE
+      // removing the dir: an un-unref'd timer would otherwise recreate it ~2 s later (#9443).
+      t.after(() => {
+        try { sm.destroyAll() } catch { /* sm was never constructed */ }
+        rmSync(tmpDir, { recursive: true, force: true })
+      })
+      const tmpState = join(tmpDir, 'session-state.json')
       const sm = new SessionManager({
         skipPreflight: true,
         // providerType (NOT provider) is the SessionManager ctor opt that sets

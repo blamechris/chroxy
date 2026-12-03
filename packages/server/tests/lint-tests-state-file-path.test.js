@@ -385,6 +385,50 @@ const m = new SessionManager({ cwd: '/tmp' })
     })
   })
 
+  describe('literal /tmp stateFilePath (#9443)', () => {
+    const SM = "import { SessionManager } from '../src/session-manager.js'\n"
+
+    test('CATCHES an inline string literal, naming the file and line', () => {
+      const r = runLint({ 'lit.test.js': SM + "const m = new SessionManager({ stateFilePath: '/tmp/x-state.json' })\n" })
+      assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`)
+      assert.ok(/lit\.test\.js:2\s+\(stateFilePath is the literal "\/tmp\/x-state\.json"\)/.test(r.stderr), r.stderr.slice(0, 500))
+    })
+
+    test('CATCHES a template literal whose head starts with /tmp/', () => {
+      const r = runLint({ 'tpl.test.js': SM + 'const m = new SessionManager({ stateFilePath: `/tmp/chroxy-${Date.now()}.json` })\n' })
+      assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`)
+      assert.ok(/tpl\.test\.js:2/.test(r.stderr), r.stderr.slice(0, 500))
+    })
+
+    test('CATCHES a same-file const holding a /tmp literal, passed by name', () => {
+      const r = runLint({
+        'var.test.js': SM + "const tmpState = `/tmp/chroxy-permexp-${Date.now()}.json`\nconst m = new SessionManager({ stateFilePath: tmpState })\n",
+      })
+      assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`)
+      assert.ok(/var\.test\.js:3/.test(r.stderr), r.stderr.slice(0, 500))
+    })
+
+    test('catches it on a non-SessionManager consumer (SessionStatePersistence)', () => {
+      const r = runLint({ 'sp.test.js': "const p = new SessionStatePersistence({ stateFilePath: '/tmp/test.json' })\n" })
+      assert.equal(r.status, 1, `${r.stdout}\n${r.stderr}`)
+    })
+
+    test('FAILS CLOSED (exit 2) on a file with a syntax error, naming it', () => {
+      // createSourceFile never throws; without the parseDiagnostics check this
+      // exits 0 over a half-parsed tree that may hide a literal /tmp path.
+      const r = runLint({ 'broken.test.js': "const x = { stateFilePath: '/tmp/a.json'\nconst y = ]\n" })
+      assert.equal(r.status, 2, `${r.stdout}\n${r.stderr}`)
+      assert.ok(/cannot check .*broken\.test\.js: syntax error/.test(r.stderr), r.stderr.slice(0, 500))
+    })
+
+    test('POSITIVE CONTROLS: a temp-dir path, a /tmp cwd, and a comment all pass', () => {
+      const r = runLint({
+        'ok.test.js': SM + "// stateFilePath: '/tmp/in-a-comment.json'\nconst m = new SessionManager({ stateFilePath: join(dir, 'state.json'), cwd: '/tmp/project' })\n",
+      })
+      assert.equal(r.status, 0, `${r.stdout}\n${r.stderr}`)
+    })
+  })
+
   test('passes against the real packages/server/tests tree (acceptance)', () => {
     // No --tests-dir override → the lint walks the real tests/. This is the
     // regression contract: the comment/string-awareness and loud-unparseable
