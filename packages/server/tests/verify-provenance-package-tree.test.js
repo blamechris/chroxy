@@ -796,7 +796,12 @@ describe('verifyProvenance — package tree (#8040): synthetic ~1000-file timing
 
     // The proof is structural (#7041): the cold walk read every file once, and the
     // warm no-change walk re-read none of them.
-    assert.ok(readsAfterCold >= FILE_COUNT, `the cold walk must read every file, read ${readsAfterCold}`)
+    // Floor = every chunk file + the entry + package.json. It is a floor, not an
+    // exact count, because the entry is hashed under two path spellings (the
+    // resolved and the realpath form), so the true total is 1002 here; the
+    // spelling count is an implementation detail this test should not pin.
+    const MIN_COLD_READS = FILE_COUNT + 2
+    assert.ok(readsAfterCold >= MIN_COLD_READS, `the cold walk must read every chunk file, the entry and package.json (>= ${MIN_COLD_READS} reads), read ${readsAfterCold}`)
     assert.equal(reads, readsAfterCold, 'the warm no-change walk must not re-read ANY file content')
     // Hang backstop only, not a benchmark: a loaded runner cannot reach this.
     assert.ok(warmMs < 10_000, `warm no-change walk should not hang for ${FILE_COUNT} tiny files, got ${warmMs}ms`)
