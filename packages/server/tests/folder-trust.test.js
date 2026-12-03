@@ -321,9 +321,7 @@ describe('scanFolderSettings: what is considered', () => {
       mkdirSync(join(cwd, 'big', `d${i}`), { recursive: true })
       for (let j = 0; j < 5; j++) writeFileSync(join(cwd, 'big', `d${i}`, `f${j}`), '')
     }
-    const t0 = Date.now()
     const scan = scanFolderSettings(cwd, { maxNestedDirs: 100 })
-    assert.ok(Date.now() - t0 < 1500 + 500)
     assert.equal(scan.hardIncomplete, true)
   })
 

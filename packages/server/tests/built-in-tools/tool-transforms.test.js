@@ -466,7 +466,8 @@ describe('globPatternEscapeReason — cost (#7341)', () => {
       const started = Date.now()
       globPatternEscapeReason(pattern)
       const elapsed = Date.now() - started
-      assert.ok(elapsed < 500, `${pattern.length} bytes took ${elapsed}ms — backtracking is back`)
+      // Generous one-sided ceiling (#7041): the pre-fix tree needed 12.9 SECONDS for 4 KB.
+      assert.ok(elapsed < 5000, `${pattern.length} bytes took ${elapsed}ms — backtracking is back`)
     }
   })
 

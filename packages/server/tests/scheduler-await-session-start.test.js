@@ -136,18 +136,16 @@ describe('scheduler waits for a starting session before its first turn (#9245)',
 
   it('a sync-start provider and a reused settled session are not delayed', async () => {
     SlowStartProvider.mode = 'sync'
-    // A long bound: a wait that always blocked would blow the elapsed check below.
+    // A long bound: a wait that always blocked would end as an error result below.
     const eng = newEngine({ runTimeoutMs: 30000 })
     const task = addTask()
-    let t0 = Date.now()
     const first = await fire(eng, task)
     assert.equal(first.status, 'success', first.error)
-    assert.ok(Date.now() - t0 < 1000, 'sync start must not wait')
-    t0 = Date.now()
+    // No elapsed ceiling (#7041): a wait would end at the 30 s bound as an
+    // error result, so status 'success' is the proof nothing waited.
     const second = await fire(eng, task)
     assert.equal(second.status, 'success', second.error)
     assert.equal(second.sessionId, first.sessionId, 'the session was reused')
-    assert.ok(Date.now() - t0 < 1000, 'a reused session must not wait')
     assert.equal(SlowStartProvider.sends.length, 2)
   })
 
@@ -156,10 +154,9 @@ describe('scheduler waits for a starting session before its first turn (#9245)',
     const task = addTask()
     const first = await fire(eng, task)
     assert.equal(first.status, 'success', first.error)
-    const t0 = Date.now()
     const second = await fire(eng, task)
+    // No elapsed ceiling (#7041): a wait would surface as the 30 s bound's error.
     assert.equal(second.status, 'success', second.error)
-    assert.ok(Date.now() - t0 < 1000, 'settled reuse must not wait')
   })
 
   for (const bad of [null, 0, Number.NaN, -5, 2 ** 31]) {

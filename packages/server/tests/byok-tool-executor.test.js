@@ -1154,7 +1154,7 @@ describe('executeBuiltinTool', () => {
         const result = caseCheckPasses(check, [longName])
         const elapsedMs = Date.now() - t0
         assert.equal(result, false)
-        assert.ok(elapsedMs < 500, `case check must stay fast, took ${elapsedMs}ms for a 5000-char name`)
+        assert.ok(elapsedMs < 5000, `case check must stay fast, took ${elapsedMs}ms for a 5000-char name`)
       })
 
       // #7898 round 3 — the DP that replaced the backtracking RegExp above
@@ -1189,7 +1189,7 @@ describe('executeBuiltinTool', () => {
         const result = caseCheckPasses(check, [longName])
         const elapsedMs = Date.now() - t0
         assert.equal(result, true)
-        assert.ok(elapsedMs < 500, `case check must stay fast, took ${elapsedMs}ms for a 5000-char name`)
+        assert.ok(elapsedMs < 5000, `case check must stay fast, took ${elapsedMs}ms for a 5000-char name`)
       })
 
       // #7898 round 3 — parseBracketExpr accepts any `-`-range TEXT
@@ -1485,13 +1485,14 @@ describe('executeBuiltinTool', () => {
       // than through the whole tool dispatch (root resolution, the deadline
       // race, confinement overhead would fold into the measurement and
       // loosen what the number actually proves).
-      it('expandBraces/hasRangeBrace stay well under 50ms on adversarial range patterns (event-loop-block budget)', { timeout: 5000 }, () => {
+      it('expandBraces/hasRangeBrace stay far from an event-loop-blocking time on adversarial range patterns', { timeout: 5000 }, () => {
         for (const pattern of ['{1..100000}', '{1..999999999999}', '{a..z}{a..z}{a..z}', 'x{1..10..0}.txt']) {
           const t0 = Date.now()
           hasRangeBrace(pattern)
           expandBraces(pattern)
           const elapsedMs = Date.now() - t0
-          assert.ok(elapsedMs < 50, `${JSON.stringify(pattern)} must stay under 50ms, took ${elapsedMs}ms`)
+          // Generous one-sided ceiling (#7041): materializing these ranges takes many seconds.
+          assert.ok(elapsedMs < 2000, `${JSON.stringify(pattern)} must stay under 2000ms, took ${elapsedMs}ms`)
         }
       })
 

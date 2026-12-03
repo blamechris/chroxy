@@ -46,9 +46,13 @@ describe('pre-filter for patterns the daemon will run (the time bound is tested 
 
   it('a refused pattern is never matched (the evaluator ignores it and answers fast)', async () => {
     _resetSkipPatternCache()
-    const started = Date.now()
-    const verdict = await shouldSkipEvaluatorAsync('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!', { promptEvaluatorSkipPattern: '^(a+)+$' })
-    assert.ok(Date.now() - started < 500)
+    // Structural (#7041): the pattern must be refused BEFORE any matcher sees it.
+    // A clock cannot prove that -- the real matcher's own 50 ms deadline would
+    // also answer `false` quickly -- so hand it a matcher that records its calls.
+    const matched = []
+    const spy = { test: async (source) => { matched.push(source); return false } }
+    const verdict = await shouldSkipEvaluatorAsync('aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa!', { promptEvaluatorSkipPattern: '^(a+)+$' }, spy)
+    assert.deepEqual(matched, [], 'the refused pattern must never reach the matcher')
     assert.equal(verdict, false)
   })
 

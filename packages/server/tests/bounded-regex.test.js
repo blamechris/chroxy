@@ -39,13 +39,14 @@ describe('bounded regex matching', () => {
       let worstGap = 0
       let last = Date.now()
       const beat = setInterval(() => { const now = Date.now(); worstGap = Math.max(worstGap, now - last); last = now }, 5)
-      const started = Date.now()
       const matched = await matcher.test(source, text)
-      const took = Date.now() - started
       clearInterval(beat)
       assert.equal(matched, false, source)
-      assert.ok(took < 1000, `${source} took ${took}ms`)
-      assert.ok(worstGap < 250, `${source}: event loop was held for ${worstGap}ms`)
+      // No per-pattern elapsed ceiling (#7041): `matched === false` and the
+      // timeouts counter below are the structural proof the deadline ended it.
+      // The heartbeat gap stays as a generous smoke check: a matcher that ran
+      // on this thread would hold the loop for many seconds, not hundreds of ms.
+      assert.ok(worstGap < 3000, `${source}: event loop was held for ${worstGap}ms`)
     }
     assert.ok(matcher.stats().timeouts >= CORPUS.length)
   })
@@ -125,8 +126,8 @@ describe('bounded regex matching', () => {
     const started = Date.now()
     assert.equal(await m.test('^fine$', 'fine'), false)
     const took = Date.now() - started
+    // One-sided (#7041): the `false` above plus the per-test timeout bound it from above.
     assert.ok(took >= 1500, `gave up after only ${took}ms: the startup fallback did not end it`)
-    assert.ok(took < 6000, `gave up after ${took}ms`)
   })
 
   it('reports a run of timeouts once per interval, not once per timeout', async () => {

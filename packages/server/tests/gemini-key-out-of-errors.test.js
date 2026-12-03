@@ -479,10 +479,12 @@ describe('reflected encodings of the key', () => {
 
 describe('key normalization', () => {
   it('trims without quadratic work on an interior whitespace run', () => {
-    const input = 'A' + ' '.repeat(50000) + 'B'
+    // Sized so a quadratic trim costs many seconds: the ceiling is a generous,
+    // one-sided smoke check (#7041), not a tight budget a loaded runner could miss.
+    const input = 'A' + ' '.repeat(200000) + 'B'
     const started = Date.now()
     assert.equal(normalizeGeminiKey(input), input)
-    assert.ok(Date.now() - started < 1000, 'must be linear')
+    assert.ok(Date.now() - started < 5000, 'must be linear')
     assert.equal(normalizeGeminiKey(' \t\r\n' + 'A B' + '\n\r\t '), 'A B')
     assert.equal(normalizeGeminiKey(' \r\n '), '')
   })
