@@ -9,6 +9,10 @@
 // this can name a live process.
 export const MAX_REAL_PID = 4194304
 
+function failureMessage(pid, testName) {
+  return `mock PTY pid ${pid} would reach the real destroy kill timer in "${testName}"; use pid undefined or 2 ** 30 (#9429)`
+}
+
 // Call from an afterEach BEFORE destroying `session`. Returns a failure message
 // when the session's PTY pid could reach the real kill timer (and detaches the
 // PTY so the teardown that follows cannot arm it), else null. A test that stubs
@@ -19,5 +23,34 @@ export function mockPtyPidBackstop(session, testName) {
   if (!Number.isInteger(pid) || pid <= 0 || pid > MAX_REAL_PID) return null
   if (process.kill.mock) return null
   session._term = null
-  return `mock PTY pid ${pid} would reach the real destroy kill timer in "${testName}"; use pid undefined or 2 ** 30 (#9429)`
+  return failureMessage(pid, testName)
+}
+
+// #9432 — central install. tests/_setup.mjs calls this once per test process, so
+// EVERY file that destroys a ClaudeTuiSession is covered with no per-file
+// opt-in (and no roster of files to keep in sync). It registers the function
+// that `ClaudeTuiSession.destroy()` looks up under a global symbol just before
+// it would arm the escalation timer (a no-op in production: nothing registers
+// it). The hook detaches an offending mock handle so no timer is armed, and
+// records the violation; the returned `afterEach` function fails the test that
+// caused it. Nothing here imports `node:fs` (#7262).
+export const PID_BACKSTOP_SYMBOL = Symbol.for('chroxy.testPtyPidBackstop')
+
+export function installMockPtyPidBackstop() {
+  const violations = []
+  globalThis[PID_BACKSTOP_SYMBOL] = (session) => {
+    // destroy() arms the timer only for a PTY it believes is still alive
+    // (`!_ptyExited`); an exited one never reaches process.kill, so it is safe.
+    if (session?._ptyExited) return
+    const pid = session?._term?.pid
+    const message = mockPtyPidBackstop(session, '\u0000')
+    if (message) violations.push(pid)
+  }
+  // Returns the failure for the test that just ran (or null), clearing state.
+  return function takeViolation(testName) {
+    if (violations.length === 0) return null
+    const pid = violations[0]
+    violations.length = 0
+    return failureMessage(pid, testName)
+  }
 }

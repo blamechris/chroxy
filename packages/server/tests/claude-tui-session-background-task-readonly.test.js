@@ -6,7 +6,6 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { ClaudeTuiSession } from '../src/claude-tui-session.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
-import { mockPtyPidBackstop } from './helpers/mock-pty-pid-backstop.js'
 import { readBackgroundTaskSnapshot, composeReadyNotificationBody, DEFAULT_READY_BODY } from '../src/notifications/ready-body.js'
 
 /**
@@ -68,8 +67,7 @@ describe('ClaudeTuiSession — read-only background-task snapshot reads must not
     Object.defineProperty(ClaudeTuiSession, 'BACKGROUND_TASK_POLL_MS', { value: 20, configurable: true })
   })
 
-  afterEach(async (t) => {
-    const backstop = mockPtyPidBackstop(session, t.name) // #9429
+  afterEach(async () => {
     if (session) { try { await session.destroy() } catch { /* ignore */ } }
     session = null
     if (origHome !== undefined) process.env.HOME = origHome
@@ -80,7 +78,6 @@ describe('ClaudeTuiSession — read-only background-task snapshot reads must not
     if (fakeHome) rmSync(fakeHome, { recursive: true, force: true })
     if (skillsDir) rmSync(skillsDir, { recursive: true, force: true })
     Object.defineProperty(ClaudeTuiSession, 'BACKGROUND_TASK_POLL_MS', origPollMsDescriptor)
-    if (backstop) assert.fail(backstop)
   })
 
   function writeSessFile(pid, sessionId, cwd = fakeCwd) {

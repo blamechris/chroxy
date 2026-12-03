@@ -90,6 +90,7 @@ import { installSpawnHomeSandbox } from '../../../scripts/lib/test-spawn-home-sa
 import { installPtyHomeSandbox } from '../../../scripts/lib/test-pty-home-sandbox.mjs'
 import { installRealBinaryTripwire } from '../../../scripts/lib/test-real-binary-tripwire.mjs'
 import { installForeignSignalGuard } from '../../../scripts/lib/test-foreign-signal-guard.mjs'
+import { installMockPtyPidBackstop } from './helpers/mock-pty-pid-backstop.js'
 import { assertNoTestForceExit } from '../../../scripts/lib/no-test-force-exit.mjs'
 import { installAssertMatchPayloadGuard } from '../../../scripts/lib/assert-match-payload-guard.mjs'
 
@@ -322,6 +323,37 @@ export const {
   installed: FOREIGN_SIGNAL_GUARD_INSTALLED,
   skipped: FOREIGN_SIGNAL_GUARD_SKIPPED,
 } = installForeignSignalGuard({ allowEnv: 'CHROXY_TEST_ALLOW_FOREIGN_SIGNALS' })
+
+// --- Mock-PTY pid backstop for every ClaudeTuiSession.destroy() (#9429/#9432) --
+// destroy() arms a REAL SIGKILL escalation timer for any positive-integer PTY
+// pid, so a mock handle with a live-looking pid (123, 9999, ...) signals an
+// unrelated process. The hook is a no-op for tests that stub process.kill, and
+// for pids that cannot name a process (undefined, 2 ** 30, >= 2147483600).
+// Registered here, not per test file, so an unwired file cannot pass silently.
+// Sibling of the #9288 guard above, which stays as the independent defence.
+const takePtyPidViolation = installMockPtyPidBackstop()
+// Failing the test that caused it needs node:test's `afterEach`, but importing
+// node:test STARTS its runner, so it may only be imported by the test file's own
+// process — never by a child fixture that merely loads this setup via `--import`
+// (that corrupted such a child's stdout/exit code: error-handlers.test.js).
+// A test file is recognised by the entry script the runner hands it.
+// lint-ignore-entry-point-guard: this recognises a test-file process to gate a node:test import, not "was this module run directly?"
+const isTestFileProcess = /\.test\.[cm]?js$/.test(process.argv[1] ?? '')
+if (isTestFileProcess) {
+  const { afterEach } = await import('node:test')
+  afterEach((t) => {
+    const message = takePtyPidViolation(t.name)
+    if (message) throw new Error(message)
+  })
+}
+// Fallback for a violation no afterEach reported (a process that is not a test
+// file, or a destroy() outside any test): make the process fail, loudly.
+process.on('exit', (code) => {
+  const message = takePtyPidViolation('<outside any test>')
+  if (!message) return
+  console.error(`[chroxy-test-sandbox] ${message}`)
+  if (code === 0) process.exitCode = 1
+})
 
 // --- Default the credential-store to "no keychain" ----------------------------
 // #5154: the credential store encrypts credentials.json with an OS-keychain
