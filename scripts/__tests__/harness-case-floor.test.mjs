@@ -339,7 +339,7 @@ const HARNESS_TIMEOUT_MS = 120_000
 const KILL_DELAY_MS = 2_000
 /** After a timeout, how long to wait for the pipes to close before reporting anyway. */
 const REPORT_GRACE_MS = 5_000
-/** Where in the job's 480s this step starts, worst case measured on CI (106-130s). */
+/** Where in the job this step starts, worst case measured on CI (106-130s). The job's cap is read from ci.yml below. */
 const STEP_START_WORST_MS = 130_000
 
 /**
