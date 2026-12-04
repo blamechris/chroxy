@@ -152,7 +152,7 @@ describe('refreshClaudeModels (#8275)', () => {
   // DISPOSITION (#9501): STRUCTURAL. The old wall-clock bound only showed that a 25 ms timeout
   // fired within 2 s. The timer is the observable: with setTimeout on the node:test mock clock,
   // the refresh must still be pending at 24 ms and settle null at exactly 25 ms. No real time passes, so host speed cannot move it.
-  it('times out a query that never answers, closes it, and leaves no timer behind', { timeout: 60_000 }, async (t) => {
+  it('times out a query that never answers and closes it', { timeout: 60_000 }, async (t) => {
     t.mock.timers.enable({ apis: ['setTimeout'] })
     const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)) }
     const q = stubQuery(() => new Promise(() => {}))
