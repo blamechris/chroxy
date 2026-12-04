@@ -25,7 +25,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useConnectionStore } from '../store/connection'
 import type { ChatMessage, PermissionDecision } from '../store/types'
-import { findPendingWriteForFile } from '@chroxy/store-core'
+import { earliestPendingPermissionExpiry, findPendingWriteForFile } from '@chroxy/store-core'
+import { useExpiryTick } from '../hooks/useExpiryTick'
 import { PreWriteDiffReview, isReviewableTool } from './PreWriteDiffReview'
 import type { PermissionEditedInput } from '@chroxy/store-core'
 
@@ -45,13 +46,25 @@ export function ViewerPreWriteReview({ filePath }: ViewerPreWriteReviewProps) {
     return (id ? s.sessionStates[id]?.messages : undefined) ?? EMPTY_MESSAGES
   })
 
-  // The live reviewable write (if any) targeting the open file. Date.now() at
-  // memo time is sufficient — the store's permission_resolved / permission_expired
-  // handlers mutate the message (which re-runs this memo); the authoritative
-  // countdown lives on the permission card, not here.
+  // Earliest future expiry among this session's live prompts (the same
+  // predicate findPendingWriteForFile uses: isLivePermissionPrompt). While
+  // disconnected no permission_expired frame changes `messages`, so this tick
+  // is what re-runs the memo when a prompt's `expiresAt` passes (#9489).
+  const earliestExpiry = useConnectionStore((s) => {
+    const id = s.activeSessionId
+    const m = id ? s.sessionStates[id]?.messages : undefined
+    return m ? earliestPendingPermissionExpiry({ [id as string]: { messages: m } }, Date.now()) : null
+  })
+  const expiryTick = useExpiryTick(ideEnabled ? earliestExpiry : null)
+
+  // The live reviewable write (if any) targeting the open file. Date.now() is
+  // read at memo time, so the memo must re-run when the clock crosses an expiry:
+  // `expiryTick` does that with no store change. While connected the store's
+  // permission_resolved / permission_expired handlers also mutate the message.
   const pending = useMemo(
     () => (ideEnabled ? findPendingWriteForFile(messages, filePath, Date.now(), isReviewableTool) : null),
-    [ideEnabled, messages, filePath],
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- expiryTick forces a re-read of the clock
+    [ideEnabled, messages, filePath, expiryTick],
   )
   const requestId = pending?.requestId ?? null
   const tool = pending?.tool ?? null

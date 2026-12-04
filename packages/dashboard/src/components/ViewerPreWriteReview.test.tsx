@@ -12,7 +12,7 @@
  * this file now only covers the component's wiring.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { render, screen, fireEvent, cleanup } from '@testing-library/react'
+import { render, screen, fireEvent, cleanup, act } from '@testing-library/react'
 import { ViewerPreWriteReview } from './ViewerPreWriteReview'
 import type { ChatMessage, PermissionDecision } from '../store/types'
 import type { PermissionEditedInput } from '@chroxy/store-core'
@@ -182,5 +182,33 @@ describe('ViewerPreWriteReview', () => {
     // result !== 'sent' → submitting is reset, so the buttons stay actionable
     // instead of wedging disabled.
     expect(approve.disabled).toBe(false)
+  })
+})
+
+describe('ViewerPreWriteReview expiry while disconnected (#9489)', () => {
+  const T0 = 1_800_000_000_000
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('retires the review when the prompt expires with no store change', () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(T0)
+    resetStore({
+      sessionStates: { s1: { messages: [editPrompt({ expiresAt: T0 + 60_000, timestamp: T0 })] } },
+      permissionInputs: pulledEdit(),
+      connectionPhase: 'reconnecting',
+    })
+    render(<ViewerPreWriteReview filePath={FILE} />)
+    // positive control: shown before expiry
+    expect(screen.queryByTestId('viewer-prewrite-review')).toBeTruthy()
+
+    act(() => { vi.advanceTimersByTime(59_000) })
+    expect(screen.queryByTestId('viewer-prewrite-review')).toBeTruthy()
+
+    // mockState is never touched: no frame, no store update.
+    act(() => { vi.advanceTimersByTime(1_500) })
+    expect(screen.queryByTestId('viewer-prewrite-review')).toBeNull()
   })
 })
