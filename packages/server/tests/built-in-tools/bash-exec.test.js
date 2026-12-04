@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { ChildProcess } from 'node:child_process'
+import { ChildProcess, execFileSync } from 'node:child_process'
 import { executeBash, HARD_KILL_GRACE_MS } from '../../src/built-in-tools/bash-exec.js'
 import { recordTimerArms } from '../test-helpers.js'
 
@@ -128,58 +128,103 @@ describe('executeBash', () => {
     // #9457: the old shape used a 10s runner timeout as both the hang
     // detector and a wall-clock budget, so a slow-but-healthy escalation on a
     // loaded host false-redded. Now the assertion is structural:
-    //   - the hard-kill timer (HARD_KILL_GRACE_MS) was armed and FIRED, and
-    //   - a SIGKILL was actually delivered (process.kill / child.kill spies) by the time the
-    //     timer callback returned, and
+    //   - the hard-kill timer (HARD_KILL_GRACE_MS) was armed and FIRED,
+    //   - a SIGKILL was sent to the SPAWNED CHILD'S pid, and only after the
+    //     timer fired, and
     //   - the child died of SIGKILL.
-    // A regressed guard is caught the moment the timer has fired without a
-    // SIGKILL having been sent (no waiting on a clock); a slow host only
-    // delays the timer, which nothing here bounds. The 60s runner timeout is
-    // a backstop for a hang the watchdog cannot see, not an assertion.
+    // A regressed guard is caught the moment the timer has fired without that
+    // SIGKILL; a timer that is never armed, or cleared before it fires, is
+    // caught by a deadline measured from the first SIGTERM (HARD_KILL_GRACE_MS
+    // plus slack). A slow host only delays the timer, which is why the post-kill
+    // bound starts at the SIGKILL, not at the SIGTERM. Every failure path reaps
+    // the TERM-ignoring fixture (finally + t.after), because an orphan keeps the
+    // runner's stdio open and turns a red test into a hang. The 60s runner
+    // timeout is the last-resort backstop; t.after still reaps if it fires.
     const arms = recordTimerArms(t)
+    const hardArms = () => arms.filter((a) => a.ms === HARD_KILL_GRACE_MS)
     const realKill = process.kill
     const kills = []
+    // `afterFire`: had the hard-kill timer already fired when this signal went out?
+    const record = (pid, sig) => kills.push({ pid, sig, afterFire: hardArms().some((a) => a.fired) })
     t.mock.method(process, 'kill', (pid, sig) => {
-      kills.push({ pid, sig })
+      record(pid, sig)
       return realKill.call(process, pid, sig)
     })
     // killProcessTree signals descendants through process.kill but the DIRECT
-    // child through child.kill(), so spy both or the direct child's SIGKILL
-    // is invisible (and so is its pid, for the leak cleanup below).
+    // child through child.kill(), so spy both or the direct child is invisible.
     const realChildKill = ChildProcess.prototype.kill
+    const directKills = []
     t.mock.method(ChildProcess.prototype, 'kill', function (sig) {
-      kills.push({ pid: this.pid, sig })
+      record(this.pid, sig)
+      directKills.push({ pid: this.pid, sig })
       return realChildKill.call(this, sig)
     })
-    const hardArms = () => arms.filter((a) => a.ms === HARD_KILL_GRACE_MS)
+    // The spawned child's pid: the target of the first SIGTERM sent through child.kill().
+    const childPid = () => (directKills.find((k) => k.sig === 'SIGTERM') || {}).pid
+
+    // Reap the fixture: only the direct child (identified by its command line, so a
+    // recycled pid is never touched) and descendants still parented to it. Never a
+    // group kill or a negative pid.
+    const reap = () => {
+      const pid = childPid()
+      if (!Number.isInteger(pid) || pid <= 0) return
+      let table
+      try { table = execFileSync('ps', ['-axo', 'pid=,ppid=,command='], { encoding: 'utf8' }) } catch { return }
+      const rows = table.split('\n').map((l) => /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(l)).filter(Boolean)
+        .map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), command: m[3] }))
+      const self = rows.find((r) => r.pid === pid)
+      if (!self || !self.command.includes('trap "" TERM')) return
+      const order = [pid]
+      for (let i = 0; i < order.length; i++) {
+        for (const r of rows) if (r.ppid === order[i] && !order.includes(r.pid)) order.push(r.pid)
+      }
+      for (const victim of order.reverse()) {
+        try { realKill.call(process, victim, 'SIGKILL') } catch {}
+      }
+    }
+    t.after(reap)
 
     const run = executeBash({
       command: `trap "" TERM; while true; do sleep 0.5; done`,
       timeoutMs: 200,
     })
-    // Bound the wait AFTER the escalation, not before it: a slow host delays
-    // the hard-kill timer (unbounded here by design), but once SIGKILL has
-    // been sent the child dies at once, so a child still alive this long after
-    // is a real failure, not load. Failing here keeps a regressed guard from
-    // hanging the runner instead of going red (#7340).
     const POST_KILL_BOUND_MS = 10_000
+    const NEVER_ARMED_SLACK_MS = 10_000
     let watchdogTimer
+    let termSeenAt = null
     let firedSeenAt = null
     const watchdog = new Promise((_, reject) => {
+      const fail = (msg) => { reject(new Error(msg)) }
       const tick = () => {
         const [arm] = hardArms()
+        const bad = kills.find((k) => k.sig === 'SIGKILL' && !k.afterFire)
+        if (bad) {
+          fail(`SIGKILL (pid ${bad.pid}) was sent before the hard-kill timer fired`)
+          return
+        }
+        if (termSeenAt === null && kills.some((k) => k.sig === 'SIGTERM')) termSeenAt = Date.now()
+        else if (termSeenAt !== null && !arm) {
+          // killChild arms the timer synchronously right after signalling, so a
+          // SIGTERM seen on an earlier tick with no arm means it never will be.
+          fail('hard-kill timer was never armed or was cleared before firing: no escalation timer exists after SIGTERM')
+          return
+        }
         if (arm && arm.fired) {
-          if (!kills.some((k) => k.sig === 'SIGKILL')) {
-            reject(new Error(
-              'the hard-kill timer fired but no SIGKILL was sent to the TERM-ignoring child — '
-              + 'the #4067 `!child.killed` guard regressed'))
+          const direct = childPid()
+          if (!kills.some((k) => k.sig === 'SIGKILL' && k.pid === direct)) {
+            fail('the hard-kill timer fired but no SIGKILL was sent to the spawned child '
+              + `(pid ${direct}) — the #4067 \`!child.killed\` guard regressed, or the SIGKILL targets another pid`)
             return
           }
           if (firedSeenAt === null) firedSeenAt = Date.now()
           else if (Date.now() - firedSeenAt > POST_KILL_BOUND_MS) {
-            reject(new Error(`the child was still alive ${POST_KILL_BOUND_MS}ms after SIGKILL escalation was sent`))
+            fail(`the child was still alive ${POST_KILL_BOUND_MS}ms after SIGKILL escalation was sent`)
             return
           }
+        } else if (termSeenAt !== null && Date.now() - termSeenAt > HARD_KILL_GRACE_MS + NEVER_ARMED_SLACK_MS) {
+          fail('hard-kill timer was never armed or was cleared before firing: '
+            + `no fired ${HARD_KILL_GRACE_MS}ms timer ${HARD_KILL_GRACE_MS + NEVER_ARMED_SLACK_MS}ms after SIGTERM`)
+          return
         }
         watchdogTimer = setImmediate(tick)
       }
@@ -192,21 +237,15 @@ describe('executeBash', () => {
       settled = true
     } finally {
       clearImmediate(watchdogTimer)
-      if (!settled) {
-        // A failed race leaves the TERM-ignoring fixture alive (and holding the
-        // runner's stdio open): SIGKILL every pid we signalled. Direct child
-        // included, which killProcessTree signals via child.kill().
-        for (const k of kills) {
-          if (!Number.isInteger(k.pid)) continue
-          try { realKill.call(process, k.pid, 'SIGKILL') } catch {}
-        }
-      }
+      if (!settled) reap()
     }
     assert.equal(r.timedOut, true, 'timeout MUST fire (precondition for this test)')
     const hard = hardArms()
     assert.equal(hard.length, 1, `exactly one ${HARD_KILL_GRACE_MS}ms hard-kill timer must be armed`)
     assert.equal(hard[0].fired, true, 'the hard-kill timer must have fired')
-    assert.ok(kills.some((k) => k.sig === 'SIGKILL'), 'SIGKILL must have been sent at the escalation')
+    const direct = childPid()
+    assert.ok(kills.some((k) => k.sig === 'SIGKILL' && k.pid === direct && k.afterFire),
+      `SIGKILL must have been sent to the spawned child (pid ${direct}) after the timer fired`)
     // SIGKILL was the killing signal — proves the child died by escalation.
     assert.equal(r.signal, 'SIGKILL',
       `expected signal=SIGKILL after the grace window, got signal=${r.signal} exitCode=${r.exitCode} — guard regressed?`)
