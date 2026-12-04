@@ -65,15 +65,22 @@ export class EnvironmentManager extends EventEmitter {
     this._environments = new Map()
     // Per-environment mutex: Map<envId, Promise> — serializes operations
     this._locks = new Map()
-    // #7575 — ids of environments currently mid-teardown. An INTERNAL, never-
-    // persisted marker (a Set, not an `env.status` value): `destroy()` adds an id
-    // before its first teardown `await` and clears it in a `finally`, and
-    // `getContainerInfo()` refuses a create while an id is present. It is NOT a
-    // fourth `status` — the wire enum (`EnvironmentStatusSchema`) is closed to
-    // running/stopped/error, and this marker is never serialized, so a client
-    // snapshot never carries it and a crash mid-teardown clears it for free
-    // (the Set is reconstructed empty on restart).
-    this._destroying = new Set()
+    // #7575 — environments currently mid-teardown, as Map<envId, holders>. An
+    // INTERNAL, never-persisted marker (not an `env.status` value): `destroy()`
+    // takes a hold before its first teardown `await` and releases it in a
+    // `finally`, and `getContainerInfo()` refuses a create while any hold is
+    // present. It is NOT a fourth `status` — the wire enum
+    // (`EnvironmentStatusSchema`) is closed to running/stopped/error, and this
+    // marker is never serialized, so a client snapshot never carries it and a
+    // crash mid-teardown clears it for free (the Map is reconstructed empty on
+    // restart).
+    //
+    // #7589: a COUNT, not a flag. A forced destroy now takes its hold BEFORE it
+    // waits for the per-environment lock, so two destroys of one environment can
+    // hold it at once; with a plain Set the first to finish (or fail) would clear
+    // the mark out from under the second, reopening the window for exactly the
+    // span it was meant to cover.
+    this._destroying = new Map()
     // Injected for testing — falls back to real execFile.
     // _execFile is forwarded to DockerBackend so existing tests that inject a
     // mock execFile continue to work without modification.
@@ -421,7 +428,27 @@ export class EnvironmentManager extends EventEmitter {
    * @throws {Error & {code: 'ENVIRONMENT_HAS_LIVE_SESSIONS', sessions: string[]}}
    *   when sessions are attached and `force` is not set. Nothing is torn down.
    */
-  async destroy(envId, { force = false, isAuthorized } = {}) {
+  async destroy(envId, { force = false, isAuthorized, onLiveSessions } = {}) {
+    // #7589 — a FORCED destroy takes its `_destroying` hold BEFORE the first
+    // `await`, i.e. before it queues for the per-environment lock. The unforced
+    // path needs no early hold: it sees `env.sessions` only after the lock is
+    // acquired and REFUSES if anything attached while it waited. A forced destroy
+    // skips that check on purpose, so a `create_session` that ran during the lock
+    // wait (another operation on this environment — restart, stop, a prior
+    // destroy — holds the lock across a docker call, which is a real macrotask
+    // gap) would pass `getContainerInfo`, attach a session, and then be
+    // `docker rm -f`ed out from under with no clean teardown and no
+    // `session_destroyed` broadcast. Marking first means every create that begins
+    // after this call is refused at `getContainerInfo`; every create that began
+    // before it already tagged `env.sessions`, which the force path drains below.
+    // The hold is released in the single `finally` at the bottom, so a refusal,
+    // an authority failure, an unknown id and a thrown backend error all leave
+    // the environment usable again (#7575's "failed teardown clears the marker").
+    let held = false
+    if (force) {
+      this._holdDestroying(envId)
+      held = true
+    }
     const release = await this._acquireLock(envId)
     try {
       assertAuthorized(isAuthorized)
@@ -433,6 +460,22 @@ export class EnvironmentManager extends EventEmitter {
         throw liveSessionsError(env)
       }
       log.info(`Destroying environment "${env.name}" (${envId})`)
+
+      // #7589 — the forced cascade's backstop. Its drain ran before this method
+      // queued for the lock, and the pre-lock hold above stops new creates through
+      // `getContainerInfo`, but a session can still be tagged by a path that does
+      // not re-read the container (a user-shell create held for host approval
+      // replays container info captured at REQUEST time). Hand any such
+      // straggler to the caller's teardown NOW — synchronously, still under the
+      // lock, before the first `await` below — so it dies cleanly while its
+      // container is alive instead of being `docker rm -f`ed from under it.
+      if (force && typeof onLiveSessions === 'function' && Array.isArray(env.sessions) && env.sessions.length > 0) {
+        try {
+          onLiveSessions([...env.sessions])
+        } catch (err) {
+          log.error(`force-destroy: straggler teardown failed for ${envId}: ${err?.stack || err}`)
+        }
+      }
 
       // #7575 — mark the environment mid-teardown BEFORE the first `await`, while
       // this method still holds the lock and no other task can run. `destroy` is
@@ -462,8 +505,14 @@ export class EnvironmentManager extends EventEmitter {
       // already passed could still `addSession` during this teardown, reopening
       // the window — close it then by re-checking `_destroying` inside
       // `addSession` (which runs synchronously and would observe this mark).
-      this._destroying.add(envId)
-      try {
+      // #7589 pins it: tests/environment-create-destroy-atomicity.test.js drives
+      // the REAL create handler and goes red if an `await` appears in that span.
+      if (!held) {
+        this._holdDestroying(envId)
+        held = true
+      }
+      // (a forced destroy already holds the marker from the top of the method)
+      {
         if (env.compose && env.composeProject) {
           await this._backend.destroyComposeEnvironment({
             composeFile: env.compose,
@@ -491,17 +540,30 @@ export class EnvironmentManager extends EventEmitter {
         this._persist()
         this.emit('environment_destroyed', { id: envId, name: env.name })
         log.info(`Environment "${env.name}" destroyed`)
-      } finally {
-        // Clear the marker on BOTH paths. On success the env is already gone, so
-        // this only matters on failure: a teardown that threw left the env
-        // registered and unchanged (nothing was deleted, `env.status` was never
-        // touched), and clearing the mark makes it immediately re-enterable —
-        // `getContainerInfo` stops refusing and a subsequent create succeeds.
-        this._destroying.delete(envId)
       }
     } finally {
+      // Release the hold on EVERY path, in this one place. On success the env is
+      // already gone, so this only matters on failure: a teardown that threw left
+      // the env registered and unchanged (nothing was deleted, `env.status` was
+      // never touched), and releasing the hold makes it immediately re-enterable —
+      // `getContainerInfo` stops refusing and a subsequent create succeeds. The
+      // same line covers a forced destroy that was refused by authority or an
+      // unknown id before it ever reached the teardown (#7589).
+      if (held) this._releaseDestroying(envId)
       release()
     }
+  }
+
+  /** #7589 — take one hold on the environment's mid-teardown marker. */
+  _holdDestroying(envId) {
+    this._destroying.set(envId, (this._destroying.get(envId) || 0) + 1)
+  }
+
+  /** #7589 — release one hold; the marker clears when the last holder lets go. */
+  _releaseDestroying(envId) {
+    const n = (this._destroying.get(envId) || 0) - 1
+    if (n > 0) this._destroying.set(envId, n)
+    else this._destroying.delete(envId)
   }
 
   /**
