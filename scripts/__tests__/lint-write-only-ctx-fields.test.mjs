@@ -46,7 +46,7 @@ const SCRIPT = resolve(HERE, '..', 'lint-write-only-ctx-fields.mjs')
 // pin a regression it had just fixed — left the run green at 320/320, exit 0.
 // A floor that trails the count is the shape this whole file exists to catch:
 // it passes, and what it is checking is not what it says.
-const MIN_CASES = 505
+const MIN_CASES = 506
 
 let pass = 0
 let fail = 0
@@ -1434,6 +1434,30 @@ test('delete reads the WIDE accessor window, like its siblings (#7699 review)', 
     far.writes.length === farAssign.writes.length,
     `delete and assignment disagree past the window: delete ${far.writes.length}w vs assign ${farAssign.writes.length}w`,
   )
+})
+
+test('the PREFIX increment reads the wide accessor window, like its siblings (#7701)', () => {
+  // `++o[k]` was handed the 64-byte operator slice, so `accessorStepEnd` hit an
+  // unbalanced `[` on any key longer than ~62 characters: a READ beside
+  // `o[k] = v`, `o[k]++` and `delete o[k]`, which were all WRITEs.
+  const on = { inPlaceMutationIsWrite: true }
+  const verdict = (src) => {
+    const r = classifyBindingReferences(stripComments(src), 'o', on)
+    return `${r.reads.length}r ${r.writes.length}w`
+  }
+  const key = 'k'.repeat(200)
+  assert(verdict(`++o[${key}];`) === '0r 1w', `prefix: ${verdict(`++o[${key}];`)}`)
+  assert(verdict(`++o[${key}];`) === verdict(`o[${key}] = v;`), 'prefix disagrees with assignment')
+  assert(verdict(`++o[${key}];`) === verdict(`o[${key}]++;`), 'prefix disagrees with postfix')
+  // Both sides of 256, tight. The step is `[` + key + `]`, so a 254-character
+  // key ends exactly on the 256th byte and a 255-character key does not.
+  const inside = verdict(`++o[${'k'.repeat(254)}];`)
+  assert(inside === '0r 1w', `last key inside the window: ${inside}`)
+  const outside = verdict(`++o[${'k'.repeat(255)}];`)
+  assert(outside === '1r 0w', `first key past the window: ${outside}`)
+  // ...and the far side agrees with the other predicates, which answer READ.
+  const far = 'k'.repeat(400)
+  assert(verdict(`++o[${far}];`) === verdict(`o[${far}] = v;`), 'prefix and assignment disagree past the window')
 })
 
 test('a DIRECT delete of a context field stays a WRITE on both columns (#7691)', () => {
