@@ -69,11 +69,29 @@ if [ -z "$missing" ]; then
   exit 0
 fi
 
+# Every line before the marker must be a package name (#9505). Only the LAST line
+# was checked above, so a second `OK 5`, a `-o Dpkg::Options::=...` or a line with
+# whitespace would otherwise reach `apt-get install` as an argument. This is the
+# lister's own grammar, chromium-missing-libs.mjs PACKAGE_NAME, spelled for bash;
+# chromium-missing-libs.test.mjs feeds one table to both so they cannot drift.
+# A blank line is rejected too: the lister never prints one, so a blank means the
+# output is not what the contract describes, and skipping it silently would hide
+# that. (The whole list being empty is the no-packages case, handled above.)
+# LC_COLLATE=C so [a-z] cannot match uppercase under a locale-aware collation.
+LC_COLLATE=C
+package_re='^[a-z0-9][a-z0-9+.-]+(:[a-z0-9-]+)?$'
+pkgs=()
+# A read loop, not `mapfile`: bash 3.2 (macOS, where the harness also runs) has none.
+while IFS= read -r line; do
+  if ! [[ "$line" =~ $package_re ]]; then
+    echo "::error::chromium-missing-libs lister printed a line that is not a package name: '${line}' (${lister}); refusing to pass it to apt-get"
+    exit 1
+  fi
+  pkgs+=("$line")
+done <<< "$missing"
+
 echo "Missing chromium system libraries:"
 echo "$missing"
-# A read loop, not `mapfile`: bash 3.2 (macOS, where the harness also runs) has none.
-pkgs=()
-while IFS= read -r line; do [ -n "$line" ] && pkgs+=("$line"); done <<< "$missing"
 export DEBIAN_FRONTEND=noninteractive
 for attempt in 1 2; do
   if timeout -k 10 60 sudo apt-get update \
