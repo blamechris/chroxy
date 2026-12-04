@@ -268,8 +268,9 @@ LABEL org.chroxy.claude-code.version=$CLAUDE_CODE_VERSION
 # CLI > env > config-file > default precedence, so `docker run -e
 # CHROXY_PROVIDER=claude-tui ...` still overrides this — it just won't work,
 # for the reason above. Without this line the daemon's own default
-# (DEFAULT_PROVIDER, currently claude-tui) would apply instead, which is
-# exactly the "fails obscurely" case this issue is about.
+# (DEFAULT_PROVIDER) would apply. That was claude-tui when this line was
+# added, the "fails obscurely" case this issue is about; pinning claude-sdk
+# here keeps the image working whatever the default is.
 ENV CHROXY_PROVIDER=claude-sdk
 
 # Create non-root user with home directory for config

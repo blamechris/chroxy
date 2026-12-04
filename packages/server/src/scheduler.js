@@ -54,7 +54,7 @@
 //    `capabilities.inProcessPermissions === true` (today: claude-sdk, claude-byok,
 //    codex via its app-server driver, deepseek, ollama — the live list is
 //    listSchedulableProviders(), read off the registry rather than hardcoded).
-//    Hook-routed providers — INCLUDING the daemon default `claude-tui`, plus
+//    Hook-routed providers — INCLUDING `claude-tui`, plus
 //    claude-cli, claude-channel, gemini, and codex when CHROXY_CODEX_APPSERVER=0
 //    downgrades it to the exec driver — route prompts through
 //    hooks/permission-hook.sh → POST /permission → ws-permissions.js, which emits

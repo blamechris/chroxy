@@ -1,7 +1,7 @@
 /**
  * Tests for the provider limitation note on the Create Session modal (#6312).
  *
- * A reduced-capability provider (notably claude-tui, the zero-config default —
+ * A reduced-capability provider (notably claude-tui, the former zero-config default —
  * no plan mode / streaming / model switch) previously communicated those gaps
  * only by the ABSENCE of a UI control. This note explains them at session
  * creation. Pins:

@@ -100,8 +100,8 @@ const PROVIDERS = {
 // and mobile app all agree on "which provider is the default?" from one
 // source (#5823). Re-exported here so existing server call sites
 // (server-cli.js, doctor.js, session-manager.js) keep importing it from the
-// provider registry. Flipped to claude-tui ahead of the 2026-06-15 cutover
-// (#5819) — see the protocol constant's doc for the billing rationale.
+// provider registry. The protocol constant's doc records the current default
+// and its history, so this comment does not restate it.
 export { DEFAULT_PROVIDER, USER_SHELL_PROVIDER }
 
 /**

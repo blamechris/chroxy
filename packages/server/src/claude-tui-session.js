@@ -18,7 +18,7 @@ import {
 } from 'fs'
 // #6132 (HOL fix from #5337): the per-turn hook-drain hot path uses async fs so a
 // slow/stuck sink (FUSE/NFS, full disk, tmpwatch race) can't block the shared
-// event loop — which would freeze EVERY claude-tui session (the default provider).
+// event loop — which would freeze EVERY claude-tui session.
 import { lstat, open, readdir, unlink } from 'fs/promises'
 import { tmpdir } from 'os'
 import { claudeConfigDir, sanitizeClaudeConfigDirEnv } from './utils/claude-config-dir.js'
@@ -2661,7 +2661,7 @@ export class ClaudeTuiSession extends BaseSession {
     //
     // Unlike CliSession, which degrades to env-var-only when its base is
     // unusable, this REFUSES: the sink is load-bearing for the permission floor
-    // on the default provider, and a session that ran on without hook
+    // on this provider, and a session that ran on without hook
     // permissions would be the false-safety shape docs/false-safety-guards.md
     // catalogues — success and not-checking reported identically. Surfaced on
     // the same `error`-then-throw path as the PTY/auth failures below, so

@@ -644,7 +644,7 @@ process.stdin.on("end", () => {
 # protected-path / secret-read floor covers (#7004). #6794/#6803 gave that floor
 # precedence over every lenient mode for the in-process providers, but this hook
 # decides auto/acceptEdits itself and never reaches permission-manager.js — so
-# claude-tui (the DEFAULT provider) and cli-session were auto-allowing `.env` /
+# claude-tui (then the default provider) and cli-session were auto-allowing `.env` /
 # `id_rsa` reads and `.git`/`.claude` writes with no prompt. A floored target is
 # never DENIED here; it is routed to the normal prompt, exactly as the in-process
 # path falls through to one.

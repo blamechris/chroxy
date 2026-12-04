@@ -1,7 +1,7 @@
 /**
  * Provider-capability limitation note (#6312).
  *
- * Some providers — notably `claude-tui`, the zero-config default — report
+ * Some providers — notably `claude-tui`, the former zero-config default — report
  * `modelSwitch` / `planMode` / `streaming` as `false`. The matching affordances
  * are gated client-side, but the limitation is communicated only by the ABSENCE
  * of a UI control, so a first-time user has no explanation for why plan mode,

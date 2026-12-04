@@ -1307,7 +1307,7 @@ export class OrchestrationManager extends EventEmitter {
       }
       const u = entry.cumulativeUsage || null
       const costUsd = Number.isFinite(u?.costUsd) ? u.costUsd : 0
-      // A subscription-billed baseline (claude-tui, the default provider) keeps
+      // A subscription-billed baseline (claude-tui) keeps
       // costUsd at 0 forever while doing real work — recording it as a $0
       // baseline would render "delegation cost MORE than the monolithic run",
       // the exact inversion the honesty rules exist to prevent. Same for a

@@ -244,7 +244,7 @@ describe('parseWebFetchResult', () => {
 })
 
 describe('parseWebFetchResult — Agent SDK WebFetchOutput (#6987)', () => {
-  // claude-tui (the default provider) forwards the PostToolUse hook's raw
+  // claude-tui forwards the PostToolUse hook's raw
   // `tool_response`; normalizeClaudeTuiToolResponse has no WebFetch rule, so it
   // reaches the wire as JSON.stringify(WebFetchOutput).
   it('extracts url, body and status from a JSON-stringified WebFetchOutput', () => {
