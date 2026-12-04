@@ -12,6 +12,8 @@ vi.mock('../store/connection', () => ({
 
 import { usePendingPermissionCounts } from './usePendingPermissionCounts'
 import { totalPendingPermissions } from '../utils/pendingPermissions'
+import { NotificationBanners, permissionNotificationStatus } from '../components/NotificationBanners'
+import type { SessionNotification } from '../store/types'
 
 const T0 = 1_800_000_000_000
 
@@ -101,5 +103,40 @@ describe('usePendingPermissionCounts expiry re-render (#9485)', () => {
     second.unmount()
     unmount()
     expect(vi.getTimerCount()).toBe(0)
+  })
+
+  // The banner reads `Date.now()` inside its `permissionStatus` call, and
+  // NotificationBanners is not memoized, so the expiry re-render the hook causes
+  // in App is enough to move a disconnected banner to its retired form.
+  it('retires a disconnected permission banner at expiry with no store change', () => {
+    setSessions({ a: [permission('1', T0 + 30_000)] })
+    const n: SessionNotification = {
+      id: 'n-1', sessionId: 'a', sessionName: 'Session A', eventType: 'permission',
+      message: 'Bash: ls', timestamp: T0, requestId: 'req-1',
+    }
+    function BannerHarness() {
+      usePendingPermissionCounts() // what App calls; the source of the re-render
+      const sessionStates = (storeState as { sessionStates: Record<string, { messages: ChatMessage[] }> }).sessionStates
+      return (
+        <NotificationBanners
+          notifications={[n]}
+          onApprove={vi.fn()}
+          onDeny={vi.fn()}
+          onDismiss={vi.fn()}
+          onMarkRead={vi.fn()}
+          onSwitchSession={vi.fn()}
+          isSessionListed={() => true}
+          isSessionStarting={() => false}
+          permissionStatus={(x) => permissionNotificationStatus(x, sessionStates, Date.now(), false)}
+        />
+      )
+    }
+    const { queryByTestId } = render(<BannerHarness />)
+    expect(queryByTestId('notification-banner-disconnected-hint')).not.toBeNull()
+    expect(queryByTestId('notification-banner-stale')).toBeNull()
+
+    act(() => { vi.advanceTimersByTime(30_500) })
+    expect(queryByTestId('notification-banner-stale')).not.toBeNull()
+    expect(queryByTestId('notification-banner-disconnected-hint')).toBeNull()
   })
 })
