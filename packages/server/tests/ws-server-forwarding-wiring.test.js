@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
 import { WsServer as _WsServer } from '../src/ws-server.js'
 import WebSocket from 'ws'
+import { DEFAULT_PROVIDER } from '@chroxy/protocol'
 
 /**
  * #7895 — `ws-server.js`'s `setupForwarding({ ... })` call must thread
@@ -141,9 +142,15 @@ describe('ws-server.js setupForwarding wiring (#7895) — end-to-end', () => {
     // found / provider unresolved" case resolveRosterProvider's second
     // parameter (defaultProvider) exists for. If setupForwarding ever drops
     // the defaultProvider wire, this roster falls back to
-    // resolveRosterProvider's own DEFAULT_PROVIDER constant ('claude-tui')
-    // instead of the daemon's configured 'claude-sdk', and the assertion below
-    // catches it on a real socket rather than a source grep.
+    // resolveRosterProvider's own DEFAULT_PROVIDER constant instead of the
+    // daemon's configured provider. That only shows if the configured provider
+    // DIFFERS from DEFAULT_PROVIDER (#9497: with both 'claude-sdk' after #8266
+    // the test passed with or without the wire), so it is derived as the first
+    // registered provider that is not DEFAULT_PROVIDER and stays distinct if
+    // the default moves again. resolveRosterProvider passes any non-empty name
+    // through as-is, so the tag is exactly this value.
+    const configuredProvider = ['claude-tui', 'claude-cli', 'claude-sdk'].find((p) => p !== DEFAULT_PROVIDER)
+    assert.ok(configuredProvider && configuredProvider !== DEFAULT_PROVIDER, 'precondition: configured provider must exist and differ from DEFAULT_PROVIDER or the wire cannot be observed')
     const manager = new EventEmitter()
     manager.getSession = (id) => (id === 'sess-1' ? { name: 'sess-1', cwd: '/tmp' } : undefined)
     manager.listSessions = () => []
@@ -160,7 +167,7 @@ describe('ws-server.js setupForwarding wiring (#7895) — end-to-end', () => {
       apiToken: 'test-token',
       sessionManager: manager,
       authRequired: false,
-      config: { provider: 'claude-sdk' },
+      config: { provider: configuredProvider },
     })
     const port = await startServerAndGetPort(server)
     const { ws, messages } = await createClient(port)
@@ -179,7 +186,7 @@ describe('ws-server.js setupForwarding wiring (#7895) — end-to-end', () => {
       'available_models'
     )
     assert.ok(rosterMsg, 'client should receive an available_models roster')
-    assert.equal(rosterMsg.provider, 'claude-sdk', 'roster must be tagged with config.provider, not DEFAULT_PROVIDER')
+    assert.equal(rosterMsg.provider, configuredProvider, 'roster must be tagged with config.provider, not DEFAULT_PROVIDER')
 
     ws.close()
   })
