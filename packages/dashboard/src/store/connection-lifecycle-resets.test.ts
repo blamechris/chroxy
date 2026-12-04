@@ -1424,16 +1424,18 @@ describe('#8207 a registry entry repointed MID-LADDER resets on the retry that d
   }
   let entryId = ''
   let dialed: string[] = []
+  let bProbeRejects = false
 
   beforeEach(() => {
     vi.useFakeTimers()
     dialed = []
+    bProbeRejects = false
     vi.stubGlobal('fetch', vi.fn((input: unknown) => {
       const u = String(input)
       dialed.push(u)
       // A's probe fails (the ladder retries); B's never settles, so only the
       // synchronous self-clear at the top of the retry's connect() is observed.
-      return u.includes('server-a') ? Promise.reject(new Error('A is down')) : new Promise(() => {})
+      return u.includes('server-a') || bProbeRejects ? Promise.reject(new Error('down')) : new Promise(() => {})
     }))
     entryId = useConnectionStore.getState().addServer('E', SERVER_A_URL, 'tok-a').id
     seedServerA({
@@ -1457,7 +1459,7 @@ describe('#8207 a registry entry repointed MID-LADDER resets on the retry that d
     setServerScope(null)
   })
 
-  async function failFirstProbeAndAdvance(repointTo: string | null) {
+  async function failFirstProbeAndAdvance(repointTo: string | null, advanceMs = 60_000) {
     useConnectionStore.getState().connect(SERVER_A_URL, 'tok-a')
     // Let A's rejected probe reach `scheduleRetry`.
     await vi.advanceTimersByTimeAsync(0)
@@ -1470,7 +1472,7 @@ describe('#8207 a registry entry repointed MID-LADDER resets on the retry that d
           e.id === entryId ? { ...e, wsUrl: repointTo } : e),
       } as unknown as Partial<State>)
     }
-    await vi.advanceTimersByTimeAsync(60_000)
+    await vi.advanceTimersByTimeAsync(advanceMs)
   }
 
   it('repointed to B: the retry dials B and A\'s roster and cursors are gone', async () => {
@@ -1478,6 +1480,31 @@ describe('#8207 a registry entry repointed MID-LADDER resets on the retry that d
     expect(dialed.some((u) => u.includes('server-b')), 'control: the retry really dialed B').toBe(true)
     expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => populated(f)), "A's roster survived").toEqual([])
     expect(getHistoryCursors(), "A's cursors would ride out in B's auth.historyCursors").toEqual({})
+  })
+
+  it('resets exactly once across the repoint and the B retries that follow (attempts 2..n)', async () => {
+    bProbeRejects = true
+    const forgetSpy = vi.fn(realActions.forgetSession)
+    const resetSpy = vi.fn(realActions._resetSessionMemory)
+    useConnectionStore.setState({ forgetSession: forgetSpy, _resetSessionMemory: resetSpy } as unknown as Partial<State>)
+    // Ladder delays are 1s, 2s, 3s, 5s, 8s: 4s reaches two attempts against B and leaves
+    // three more for after B's own state is written.
+    await failFirstProbeAndAdvance(SERVER_B_URL, 4_000)
+    const bProbes = () => dialed.filter((u) => u.includes('server-b')).length
+    expect(bProbes(), 'control: the ladder took at least two attempts against B').toBeGreaterThan(1)
+    expect(forgetSpy).toHaveBeenCalledTimes(1)
+    expect(resetSpy).toHaveBeenCalledTimes(1)
+    // B's own state, written after the reset: a second reset on a later B retry
+    // would wipe it again.
+    useConnectionStore.setState({ environments: [{ id: 'env-b' }] } as unknown as Partial<State>)
+    recordHistorySeq('sess-b', 7)
+    const before = bProbes()
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(bProbes(), 'control: more B retries ran after B state was written').toBeGreaterThan(before)
+    expect(forgetSpy).toHaveBeenCalledTimes(1)
+    expect(resetSpy).toHaveBeenCalledTimes(1)
+    expect((useConnectionStore.getState() as unknown as { environments: unknown[] }).environments).toHaveLength(1)
+    expect(getHistoryCursors()).toEqual({ 'sess-b': 7 })
   })
 
   it('same URL ladder: retries keep the roster and the cursors', async () => {
@@ -1519,9 +1546,15 @@ describe('#8207 a direct connect(B) fails A\'s armed requests BEFORE the reset',
     expect(useConnectionStore.getState().requestScheduledTasks(), 'control: the request armed').toBe(true)
     expect(useConnectionStore.getState().scheduledTasksLoading, 'control: in flight').toBe(true)
 
+    let failures = 0
+    const unsub = useConnectionStore.subscribe((now, prev) => {
+      if (now.scheduledTasksError !== null && prev.scheduledTasksError === null) failures += 1
+    })
     useConnectionStore.getState().connect(SERVER_B_URL, 'tok-b')
+    unsub()
 
     const st = useConnectionStore.getState()
+    expect(failures, 'A\'s scheduled-tasks failure callback ran exactly once').toBe(1)
     expect(st.scheduledTasksError, "A's disconnect error was written into B's state").toBeNull()
     expect(st.scheduledTasksLoading).toBe(false)
   })
