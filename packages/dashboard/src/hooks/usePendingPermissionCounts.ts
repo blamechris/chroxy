@@ -17,31 +17,21 @@
  * StrictMode: effects mount, clean up and mount again, so the timeout is armed,
  * cleared and re-armed. Cleanup always clears it, so exactly one is live.
  */
-import { useEffect, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { earliestPendingPermissionExpiry } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
 import { derivePendingPermissionCounts, withDecisionCounts } from '../utils/pendingPermissions'
+import { useExpiryTick } from './useExpiryTick'
 
-// setTimeout's delay is a signed 32-bit int; a larger one fires immediately.
-export const MAX_TIMEOUT_MS = 2 ** 31 - 1
+export { MAX_TIMEOUT_MS } from './useExpiryTick'
 
 export function usePendingPermissionCounts(): Record<string, number> {
-  const [tick, setTick] = useState(0)
   const counts = useConnectionStore(
     useShallow((s) => withDecisionCounts(derivePendingPermissionCounts(s.sessionStates, Date.now()), s.activity)),
   )
   const earliestExpiry = useConnectionStore((s) => earliestPendingPermissionExpiry(s.sessionStates, Date.now()))
-
-  // `tick` is a dependency so the timer re-arms after it fires: if it fired a
-  // hair early the prompt is still live and `earliestExpiry` is unchanged, which
-  // alone would leave nothing armed.
-  useEffect(() => {
-    if (earliestExpiry === null) return
-    const delay = Math.min(Math.max(earliestExpiry - Date.now(), 0), MAX_TIMEOUT_MS)
-    const id = setTimeout(() => setTick((n) => n + 1), delay)
-    return () => clearTimeout(id)
-  }, [earliestExpiry, tick])
-
+  // Re-renders at the earliest expiry so the selector above re-runs (the timer
+  // itself lives in useExpiryTick, shared with the IDE viewer, #9489).
+  useExpiryTick(earliestExpiry)
   return counts
 }
