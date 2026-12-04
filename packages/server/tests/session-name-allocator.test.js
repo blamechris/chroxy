@@ -107,10 +107,13 @@ function runChild(args) {
 async function allocOnce(args) {
   const { proc, st } = runChild({ mode: 'once', ...args })
   try {
-    await waitFor(() => st.exited, 3000, 'child allocate to return')
+    // DISPOSITION (#9468): BACKSTOP. This bound only stops a child that is blocked or
+    // spinning; it is generous because it also covers node's own start-up, which a loaded
+    // host can stall for many seconds. Correctness is asserted on the child's result.
+    await waitFor(() => st.exited, 60_000, 'child allocate to return')
   } catch {
     proc.kill('SIGKILL')
-    assert.fail('allocate did not return within 3s (blocked or spinning)')
+    assert.fail('allocate did not return within 60s (blocked or spinning)')
   }
   assert.equal(st.code, 0, st.err)
   return JSON.parse(st.out.trim())
@@ -461,8 +464,10 @@ describe('compare-and-swap by generation', () => {
     const dir = tmp('names-contend-')
     const r = await allocOnce({ mode: 'contend', dir, cwd: project('c') })
     assert.equal(r.reason, 'contended')
+    // DISPOSITION (#9468): STRUCTURAL. The attempt bound is the number of link attempts the
+    // child made, not how long they took; a missing bound would spin until allocOnce's
+    // backstop kills the child.
     assert.equal(r.links, 8)
-    assert.ok(r.elapsedMs < 1500)
     assert.deepEqual(gensOf(dir), [])
     assert.ok(!readdirSync(dir).some((n) => n.startsWith('session-names.tmp.')))
   })

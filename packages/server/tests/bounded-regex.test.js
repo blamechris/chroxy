@@ -128,7 +128,9 @@ describe('bounded regex matching', () => {
     assert.equal(m.stats().timeouts, 0)
   })
 
-  it('a worker that never becomes ready gives up at the startup timeout and counts as no match', { timeout: 8000 }, async (t) => {
+  // DISPOSITION (#9468): BACKSTOP. The work is the matcher's own 2 s real startup timer plus
+  // a worker spawn, so the old 8 s test timeout left only ~4x slack; 60 s only stops a hang.
+  it('a worker that never becomes ready gives up at the startup timeout and counts as no match', { timeout: 60_000 }, async (t) => {
     const m = createBoundedRegexMatcher({ timeoutMs: 10_000, workerUrl: NEVER_READY_WORKER })
     t.after(() => m.close())
     const started = Date.now()

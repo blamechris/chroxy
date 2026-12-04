@@ -348,7 +348,9 @@ describe('bounded tunnel settlement', () => {
     assert.equal(tunnel.process, null)
     assert.equal(tunnel._children.size, 0)
   })
-  it('escalates to KILL and confirms settlement', { timeout: 7000 }, async () => {
+  // DISPOSITION (#9468): BACKSTOP. stop() waits on real timers (up to 3 s for TERM, 2 s for
+  // KILL), so the old 7 s test timeout left <2x slack; 60 s only stops a hang.
+  it('escalates to KILL and confirms settlement', { timeout: 60_000 }, async () => {
     const tunnel = new PreviewTunnelAdapter({ port: 5100 })
     const proc = new EventEmitter()
     proc.exitCode = null
@@ -364,7 +366,8 @@ describe('bounded tunnel settlement', () => {
     assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'])
     assert.equal(tunnel.process, null)
   })
-  it('reports failure and retains an unconfirmed child', { timeout: 7000 }, async () => {
+  // DISPOSITION (#9468): BACKSTOP. Waits out the full 3 s + 2 s of real timers (see above).
+  it('reports failure and retains an unconfirmed child', { timeout: 60_000 }, async () => {
     const tunnel = new PreviewTunnelAdapter({ port: 5100 })
     const proc = new EventEmitter()
     proc.exitCode = null

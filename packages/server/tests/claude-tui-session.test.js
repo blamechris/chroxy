@@ -10117,7 +10117,9 @@ describe('ClaudeTuiSession — monotonic watchdog clocks (#5332)', () => {
     assert.ok(result, 'stall watchdog fired and emitted a result')
     // The fix discriminator: a wall-clock `Date.now() - startedAt` (startedAt
     // ≈ 9900) would be ~1.7e12. The monotonic delta is exactly the turn age.
-    assert.ok(result.duration >= TURN_AGE_MS && result.duration < 60_000,
+    // DISPOSITION (#9468): STRUCTURAL. The monotonic clock is injected and frozen, so the
+    // duration is exactly the turn age whatever the host speed; no upper window is needed.
+    assert.equal(result.duration, TURN_AGE_MS,
       `duration is the bounded monotonic turn age (got ${result.duration})`)
   })
 
