@@ -578,6 +578,7 @@ describe('canonicalStringify', () => {
         omitUndefined: undefined,
         omitFunction: () => 'ignored',
       },
+      // eslint-disable-next-line no-sparse-arrays -- the hole is the case under test: it must serialise as null, like JSON.stringify
       list: [1, undefined, () => 'ignored', , 5],
     }
 

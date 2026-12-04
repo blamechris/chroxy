@@ -3046,3 +3046,146 @@ something it cannot change out from under you (a pid it recorded, a handle you
 hold), and make "could not identify" and "could not observe" fail, never pass.
 The same holds for the observer: one that cannot tell "absent" from "unable to
 look" reports the same outcome for both.
+
+### 39. The measurement torn down before the observation it waited for — `#7041`
+
+`packages/server/tests/bounded-regex.test.js` has a case that runs each
+adversarial pattern in `CORPUS` through the bounded matcher and checks the
+daemon "stays responsive": a `setInterval` heartbeat on the test's own thread
+records `worstGap`, the longest gap between ticks, and the case asserted
+`worstGap < 250`. The point is that a match which ran inline would hold the
+event loop for seconds, and the heartbeat would see it.
+
+It could not see it. The test cleared the interval immediately after
+`await matcher.test(...)` returned. If the match had run on the main thread and
+blocked the loop, the tick that would have recorded the block was overdue, but a
+timer only fires in the next timer phase. The `await` resumed as a microtask,
+ahead of that phase, and `clearInterval(beat)` cancelled the overdue tick before
+it ran. A blocked loop and a free loop therefore both left `worstGap` at a few
+milliseconds. The assertion had a threshold and a message, and no input that
+could exceed the one: success and not-checking were the same outcome.
+
+The heartbeat was not the only thing in that loop that timed the match. The
+test also took `Date.now()` before and after the call and asserted
+`took < 1000`, which would have caught an inline match by a different route. That
+absolute elapsed-time ceiling is the flake class `#7041` was filed to remove, and
+`#9466` removed it along with its siblings. That made the heartbeat the only
+detector for "the matcher blocked this thread", and the only one that was inert.
+This entry is not a claim that the case was always unguarded: it is that the
+measurement meant to survive the removal had never been able to fail, which
+nothing showed while a second assertion happened to cover for it.
+
+The fix (`#9466`, test-only) makes the heartbeat able to fail by changing the
+order of teardown; loosening its threshold is not what fixed it:
+
+- after the match resolves, the test yields one timer turn
+  (`await new Promise((resolve) => setTimeout(resolve, 10))`) before the
+  heartbeat is read, so an overdue tick runs, and records its gap, first;
+- `clearInterval(beat)` moves into a `finally`, so a throw from the match cannot
+  leak a 5 ms interval into the runner;
+- `worstGap` is kept but loosened from 250 to 1000: it is now a generous smoke
+  check beside the structural proof. Elapsed time is no longer asserted per
+  pattern: `matched === false` and the `timeouts` counter after the loop are the
+  structural proof the deadline ended each match.
+
+**Proof.** With the matcher forced to run inline
+(`chain.then(() => new RegExp(source, 'i').test(str))` in place of `run()` in
+`bounded-regex.js`), and the case run alone under `--test-name-pattern`:
+
+- the post-`#9466` test fails on the first pattern (`.*a.*a.*b`) with
+  `.*a.*a.*b: event loop was held for 1344ms` (the PR measured 2591ms on its
+  host) and exits 1;
+- the pre-`#9466` test also fails, but on `.*a.*a.*b took 1343ms`, the
+  `took < 1000` assertion, not the heartbeat;
+- the pre-`#9466` heartbeat on its own (`took` removed, no yield) never goes red:
+  it records no gap on the first pattern, moves on to the catastrophic
+  `^(a+)+$` patterns, runs them inline, and is killed by `gtimeout` (rc 124);
+- with the matcher and test restored, the file passes 10/10, rc 0.
+
+Running the whole file under the inline mutation hangs, because other cases also
+run catastrophic patterns; that is why the proof uses `--test-name-pattern`.
+
+**Guard against it:** when a check measures something that happens later (a
+tick, a callback, a finalizer, a write), ask what is ordered between the
+measured event and the moment the measurement is read or torn down. A
+microtask continuation runs before every pending timer, so a probe cleared
+there has observed nothing the scheduler owed it. Yield to the phase the
+observation lives in before reading or cancelling the probe, release it in a
+`finally`, and prove it can go red by forcing the thing it watches for (here:
+run the match inline) rather than by trusting that a wide threshold would
+trip. A check that removes a sibling assertion needs the same question asked
+of what is left standing.
+
+### 40. The suite that reported `not ok` and exited 0 — `#7739`
+
+This entry **inverts the rule the rest of this repo teaches.** `AGENTS.md` says
+to check the exit code, not the output, because `cmd | grep -c FAIL` reports
+`grep`'s status and a green-looking summary can lie. Here the exit code is the
+signal that lies and the `not ok` line is the only truth.
+
+A `describe` body that throws while it is being **defined** (a hook that was
+never imported, an undefined helper, a bad destructure, a TDZ read) is printed
+as a suite-level result and nothing else:
+
+```
+not ok 2 - suite whose BODY throws at definition time
+# tests 1
+# suites 2
+# pass 1
+# fail 0
+# cancelled 0
+EXIT = 0
+```
+
+The suite's tests were never registered. `# tests` does not count them, `# fail`
+is 0, `# cancelled` is 0 (unlike a throwing `before()`, `#7648`), and the runner
+exits 0. Every machine-readable signal is green. Measured on node v22.23.2 with
+two committed fixtures: a missing `beforeEach` import and a call to an undefined
+helper. It was found by accident in `#7738`, where two tests silently never ran.
+
+It is the same family as `#7400` (results dropped, exit 0) but a different
+mechanism: there the tests ran and their results were lost; here they were never
+registered, so a floor on `# tests` cannot see them either (the floor would have
+to be the exact count, which is the hardcoded-list-beside-a-growing-set cause).
+A lint for a missing hook import would cover one spelling of the class (the
+"wired to only some of its callers").
+
+**The guard:** `scripts/lib/assert-test-count.mjs`, which already fronts every
+`node --test` package script, now fails when the output holds a real `not ok`
+result line with no `# TODO` / `# SKIP` directive while the summary says
+`# fail 0` and `# cancelled 0`. A genuinely failing test makes `# fail` positive
+and is still reported by the existing path with its existing message. It
+matches only result lines (`^\s*not ok <n>`), skips diagnostic YAML blocks, and
+cannot be forged by a test name (the runner escapes `#` in names; a test's own
+stdout is prefixed `# `). `packages/protocol`, the one package that ran
+`node --test` bare, now goes through the wrapper too (`--min 650`, live 738).
+
+**Proven red:** both fixtures exit 1 through the wrapper while bare
+`node --test` exits 0 (a PREMISE case asserts the latter, so a Node that fixes
+this says so). Removing the check turns seven harness cases red in about 13 s;
+dropping the directive exemption, the YAML skip or the line anchor each turns a
+control red. The fixtures are committed so the guard cannot be satisfied by
+zero rows.
+
+**Fail-safe edges (review rounds):** a diagnostic block opened with `---` and
+never closed would have hidden every later line, so output that ends inside a
+block now fails too ("unterminated TAP YAML diagnostic block"), and a result
+line at the block's own indent or shallower ends it. On real node 22 output
+neither fires: quoted text sits at least two columns deeper than `---`, and a
+complete run closes every block (measured in review with failing and TODO
+tests whose messages quote TAP lines; the server suite's 28,692 tests and
+protocol's 738 then ran through the guard with neither firing). CRLF output is
+handled; the `\r?\n` split is belt-and-braces, since `\s` already absorbs `\r`.
+
+**Not covered (open):** the wrapper reads TAP only (`# tests`); a CI step that
+runs a test file raw, or pipes a non-TAP reporter, is outside it. Exposure on
+merge was zero: four `scripts/__tests__` files import `node:test` and none
+defines a `describe` suite. Three of them (`updater-feed`, `report-coverage`,
+`blocked-report`) already reach the wrapper through `tee` and `--min`; the
+fourth, `check-project-rules`, runs raw with `test()` only. The other raw steps
+are hand-rolled harnesses with their own exit code. A skipped suite
+(`{ skip: true }`, `describe.skip`) is out of scope by design: its body is never
+evaluated.
+
+**Guard against it:** when a rule says "trust signal X over signal Y", find the
+case where X is the liar and write that case down next to the rule.

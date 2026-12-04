@@ -38,7 +38,7 @@
     "build": "tsc",
     "sync-redaction": "node scripts/sync-redaction.mjs",
     "prepare": "tsc",
-    "test": "node --import tsx/esm --import ../../scripts/lib/no-test-force-exit-hook.mjs --import ../../scripts/lib/assert-match-payload-guard-hook.mjs --test tests/*.test.js"
+    "test": "node ../../scripts/lib/assert-test-count.mjs --min 650 node --import tsx/esm --import ../../scripts/lib/no-test-force-exit-hook.mjs --import ../../scripts/lib/assert-match-payload-guard-hook.mjs --test tests/*.test.js"
   },
   "dependencies": {
     "zod": "^4.6.6"

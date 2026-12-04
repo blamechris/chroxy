@@ -254,19 +254,49 @@
  *     from the roster, with NO `unreadable` entry — "zero unreadable" is not
  *     "zero unread".
  *
- *   - SHADOWING. A local, parameter or catch binding sharing a module-level
- *     binding's name reads as a reference to it. This bullet said "that
- *     direction is safe (it rescues rather than accuses)" until #7691's review,
- *     and only half of that is true: a spurious READ rescues, but a spurious
- *     WRITE accuses, and a shadowing local that is ASSIGNED produces one.
- *     Measured — a module-level `let seen` with no real reference, beside
- *     `function f() { let seen = 0; seen = 1 }`, is reported WRITE-ONLY, a
- *     FAILURE, on a binding nothing touches.
+ *   - SHADOWING (#7700). A local, parameter, catch binding, `for` head or
+ *     function/class declaration sharing a module-level binding's name is a
+ *     DIFFERENT binding, and the scan reads it as the module's. This entry said
+ *     "safe, it rescues" and only half of that is true: a spurious READ rescues,
+ *     but a spurious WRITE accuses — a module-level `let seen` nothing touches,
+ *     beside `function f() { let seen = 0; seen = 1 }`, was reported
+ *     WRITE-ONLY, a FAILURE.
  *
- *     Not live: the roster's 39 shadowed names are all `pending`, which is
- *     PRIVATE and therefore scanned only inside its own module, and that module
- *     has zero in-module shadows. Filed rather than folded; this bullet is the
- *     one place a reader would otherwise be told the opposite.
+ *     `shadowScan` finds the shadowing declarations and the classifier DROPS a
+ *     write inside their scope. That is ALL it changes: since #7700 the change
+ *     only removes write sites, so every scope mistake rescues. A declaring
+ *     token keeps the classification it always had, and so does a shadowed read.
+ *     (A first version also dropped declaring tokens. A call or a default value
+ *     that merely LOOKS like a declaration then lost a genuine read and
+ *     manufactured a failure — 15 shapes — so that half was removed, not
+ *     tightened.)
+ *     Handled: let/const/var (lists, destructuring), function and arrow
+ *     parameters (plain, destructured, defaulted, annotated, TS parameter
+ *     properties, bare `x =>`), catch, `for` heads, function/class
+ *     declarations and named expressions; TypeScript return types and generics
+ *     are stepped over. `let`/`const` cover their whole block, `var` its
+ *     function, a `for` head its loop. In a file that is not the binding's own
+ *     module, a module-level declaration of the name covers the whole file.
+ *     Gaps, all in the RESCUE direction:
+ *       - EVERY declaring token that is not itself a write still classifies
+ *         exactly as it did before #7700 — a READ — so a sibling scope that
+ *         declares the name this way rescues a genuinely write-only binding.
+ *         That is: parameters (plain, destructured, defaulted-but-not-the-
+ *         default, arrow and bare `x =>`, TS parameter properties), catch
+ *         bindings, `for`-of / `for`-in heads, function and class declaration
+ *         names, named function and class expression names, and destructuring
+ *         declarators (`let { x: seen } = o`, `for (let [a, seen] of …)`).
+ *         A declarator whose token is a write (`let seen = 0`, a defaulted
+ *         parameter `seen = 2`, a `for (let seen = 0; …)` head) is not in this
+ *         list: that write is dropped, which is the point of the change;
+ *       - a shadowed READ (a local's USE of its own variable) rescues likewise;
+ *       - `var` is treated as function-scoped, a function TYPE's parameters
+ *         read as a parameter list, and an unmatched `{` runs to the end of
+ *         the file — ranges too WIDE, dropping writes that were genuine;
+ *       - ranges too NARROW (an unusually wrapped expression-bodied arrow, a
+ *         stray apostrophe in JSX text or a regex skewing block ends, `with`,
+ *         `eval`, `new Function`) leave a write undropped, which is the
+ *         behaviour before #7700, not a new accusation.
  *   - A PRIVATE binding is scanned in its OWN module only, which is what the
  *     language guarantees and what stops a same-named local in an unrelated
  *     file from rescuing it. An EXPORTED binding is scanned across the whole
@@ -327,11 +357,14 @@
  *     spellings; `++o` itself is untouched, because no accessor follows it and
  *     it rebinds rather than mutating. (#7532 still owns the flag.)
  *
- *     EVERY CLASSIFIER ENTRY ON THIS LIST IS NOW RESCUE-ONLY — a missed write,
+ *     EVERY CLASSIFIER ENTRY ON THIS LIST IS RESCUE-ONLY — a missed write,
  *     which can only lift a binding OUT of the failure bucket. That is the
- *     invariant the entry above used to be the single exception to, and it is
- *     load-bearing rather than decorative: an entry that ACCUSES turns a
- *     documented limit into a false red on real code.
+ *     invariant the SHADOWING entry used to be the single exception to, and
+ *     since #7700 the change only removes write sites, so every scope mistake
+ *     rescues. Dropping a write cannot create a failure, because a failure needs
+ *     zero reads and at least one write. The invariant is load-bearing rather
+ *     than decorative: an entry that ACCUSES turns a documented limit into a
+ *     false red on real code.
  *
  *     The word CLASSIFIER is doing real work and was added by #7688's review.
  *     The invariant holds over the entries about how a REFERENCE is judged; it
@@ -342,12 +375,9 @@
  *     file catalogues.
  *
  *     NO CLASSIFIER RULE IS EXEMPT FROM THE FLAG ANY MORE, since #7691 settled
- *     the last one. That is narrower than it first read here, and the narrowing
- *     is the point: the five in-place spellings now agree, which is a claim
- *     about the RULES. It is not a claim that nothing can accuse — the
- *     SHADOWING entry above can, by attributing a shadowing local's write to
- *     the binding it hides, and that was true before this change and stays true
- *     after it.
+ *     the last one: the five in-place spellings now agree, which is a claim about
+ *     the RULES. Whether anything can still ACCUSE is the question the paragraph
+ *     above answers — through the classifier, nothing known does.
  *     `DELETE_BEHIND` was tested before the flag and before the statement
  *     gate, so `delete o[k]` was a write on both kinds unconditionally. `delete
  *     o` on a bare binding is a strict-mode SyntaxError and every scanned file
@@ -961,18 +991,11 @@ const MUTATOR_AHEAD = new RegExp(`^\\s*\\??\\s*\\.\\s*(?:${MUTATORS.join('|')})\
  * several times over; one longer than that reads as a READ, which is the
  * rescue direction. Both sides are pinned.
  *
- * ONE window, THREE accessor predicates: `o[k] = v` (#7537), `o[k]++` (#7553)
- * and `delete o[k]` (#7691) are separated from their operator — or from the end
- * of the expression — by the same arbitrary index expression, so a second
- * number here would be a second thing to drift. Both sides of 256 are pinned
- * for each.
- *
- * The PREFIX increment is the one that is NOT on it: `++o[k]` reaches
- * `mutatesAtFirstAccessorStep` through the 64-byte operator slice it inherited
- * from #7558, so a key longer than ~62 characters makes it a read where its
- * three siblings are writes. Rescue-direction, pre-existing, and filed rather
- * than folded — `delete` was moved onto 256 here because this PR is what put it
- * on a window at all.
+ * ONE window, FOUR accessor predicates: `o[k] = v` (#7537), `o[k]++` (#7553),
+ * `delete o[k]` (#7691) and `++o[k]` (#7558) are separated from their operator
+ * — or from the end of the expression — by the same arbitrary index
+ * expression, so a second number here would be a second thing to drift. Both
+ * sides of 256 are pinned for each.
  */
 const ACCESSOR_ASSIGN_WINDOW = 256
 
@@ -1446,7 +1469,12 @@ function isWriteAt(text, index, end, { inPlaceMutationIsWrite = false } = {}) {
         // An accessor follows, so this is not a rebind of the binding. Whether
         // it is a mutation OF the binding depends on the step being the last
         // one — `++o.a.b` reaches past it and only READS `o`.
-        return mutatesAtFirstAccessorStep(after) && inPlaceMutationIsWrite && atStatementStart(text, index)
+        // The WIDE window, like every other accessor predicate: an index
+        // expression is arbitrary source, and on the 64-byte `after` slice
+        // `accessorStepEnd` hit an unbalanced `[` past ~62 characters, making
+        // `++o[<long key>]` a READ beside its three WRITE siblings (#7701).
+        return mutatesAtFirstAccessorStep(text.slice(end, end + ACCESSOR_ASSIGN_WINDOW)) &&
+          inPlaceMutationIsWrite && atStatementStart(text, index)
       }
     }
     return atStatementStart(text, index)
@@ -1512,15 +1540,29 @@ export function classifyReferences(strippedText, field, receivers, { inPlaceMuta
  * The `(?<![\w$.])` lookbehind keeps `obj.name` from matching, so a property
  * that happens to share a binding's name is not a reference to it.
  */
-export function classifyBindingReferences(strippedText, name, { skipIndex = -1, inPlaceMutationIsWrite = false } = {}) {
+export function classifyBindingReferences(strippedText, name, { skipIndex = -1, inPlaceMutationIsWrite = false, foreignFile = false } = {}) {
   const re = new RegExp(`(?<![\\w$.])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`, 'g')
   const reads = []
   const writes = []
+  // A local that shares the binding's name (#7700). Computed lazily, at the
+  // first WRITE site: the scan is a full pass, and its result is consulted for
+  // writes only, so a file that only reads the name never pays for it.
+  let shadow = null
   let m
   while ((m = re.exec(strippedText)) !== null) {
     if (m.index === skipIndex) continue
     const end = m.index + m[0].length
     const isWrite = isWriteAt(strippedText, m.index, end, { inPlaceMutationIsWrite })
+    // A WRITE the scan places inside a shadowing declaration's scope is the
+    // local's, not the binding's. This is the ONLY thing the scan changes: it
+    // removes write sites. A declaring token keeps the classification it always
+    // had, and a shadowed READ stays a read. Dropping a write can never create a
+    // failure (a failure needs zero reads and at least one write), so a scope
+    // computed too wide or too narrow can only rescue or leave base behaviour.
+    if (isWrite) {
+      shadow ??= shadowScan(strippedText, name, { fileScope: foreignFile })
+      if (shadow.ranges.some(([from, to]) => m.index >= from && m.index < to)) continue
+    }
     ;(isWrite ? writes : reads).push(lineOf(strippedText, m.index))
   }
   return { reads, writes }
@@ -2077,6 +2119,75 @@ function nextLineContinues(s, k) {
   return WRAP_NEXT.test(s)
 }
 
+/** The end of the declarator list that starts at `listStart`: the top-level `;`,
+ * or the newline that is not inside nesting and not a wrap. Extracted from
+ * `extractModuleBindings` so the shadow scan reads a list EXACTLY the way the
+ * roster does (#7700). `stopAtClose` ends it at the bracket that closes an
+ * ENCLOSING group, which a `for (const k of xs)` head needs and a depth-0
+ * declaration never does — left off for the extractor so its behaviour is
+ * byte-identical.
+ */
+function declaratorListEnd(s, listStart, { stopAtClose = false } = {}) {
+  let k = listStart
+  let nest = 0
+  let lastSig = ''
+  // True once the scan has crossed a newline the ORIGINAL rule would have
+  // ended the list at (#7703). The splitter's `genericEnd` refuses a
+  // newline, so a list that wraps this way is split on a copy with the
+  // newlines flattened to spaces — same length, so every offset holds.
+  let wrapped = false
+  while (k < s.length) {
+    const lit = literalEnd(s, k)
+    if (lit > k) { lastSig = s[lit - 1]; k = lit; continue }
+    const d = s[k]
+    if (d === '(' || d === '[' || d === '{') nest++
+    else if (d === ')' || d === ']' || d === '}') { nest--; if (stopAtClose && nest < 0) break }
+    else if (nest === 0 && d === ';') break
+    // A declaration may WRAP: `let a = 1,\n    b = 2`. Ending at the
+    // newline dropped every declarator past the first line — the exact
+    // shape #7533 exists to see, and the reason the fix looked complete
+    // while missing the formatting this repo actually uses.
+    //
+    // A trailing `,` or `=` continues the list, and the set stops there
+    // deliberately. `=` is the in-tree shape (`export const X =\n '...'`,
+    // scheduledTaskRequests.ts) and is always a continuation: every
+    // operator ending in `=` — `>=`, `!==`, `+=` — is binary, and `=>`
+    // ends in `>`.
+    //
+    // A wider set is NOT safe, and the reason is DUPLICATION rather than
+    // the swallow it looks like. With `+` added, `let a = b++\nlet c =
+    // f(), d = f()` runs the two statements together; `i = listStart`
+    // undoes the swallow by re-walking, but the over-long list is still
+    // SPLIT first, so `d` is emitted from the bogus list AND from the
+    // real one — measured `a,d,c,d`. The duplicate carries a skipIndex
+    // that does not match its own declaration, so that declaration stays
+    // in the scanned text and reads as a reference: the false-GREEN
+    // direction. Everything else that legitimately wraps (a `.` chain, a
+    // `+` concatenation) either sits inside brackets or ends its line on
+    // a token that can also END a statement, so it cannot be told apart
+    // here without a parser.
+    else if (nest === 0 && d === '\n' && lastSig !== ',' && lastSig !== '=') {
+      // WRAPS the original rule could not follow (#7703). It ended the list
+      // here, which dropped every later declarator SILENTLY — and for a
+      // ternary initializer, truncated `init` to its condition, which is
+      // usually a bare name and so read as an alias and excluded the
+      // whole binding:
+      //
+      //   let a: Map<\n string,\n number\n> = new Map(), b = 1   ->  b gone
+      //   const c = ready\n  ? mk()\n  : other(), d = mk()         ->  c, d gone
+      //
+      // Continuing is keyed on what CANNOT end a statement (a trailing `:`
+      // `|` `&` `?` `.` `<`, or a next line that starts with an operator),
+      // never on `+`/`-` at the end of the line: `b++` ends a statement.
+      if (WRAP_LAST.has(lastSig) || nextLineContinues(s, k)) wrapped = true
+      else break
+    }
+    if (!/\s/.test(d)) lastSig = d
+    k++
+  }
+  return { end: k, wrapped }
+}
+
 export function extractModuleBindings(strippedText) {
   const s = strippedText
   const found = []
@@ -2159,63 +2270,7 @@ export function extractModuleBindings(strippedText) {
         // or a newline that is not inside nesting. One `let a = 1, b = 2` is a
         // single declaration with two declarators, and both must be emitted.
         const listStart = m.index + m[0].length
-        let k = listStart
-        let nest = 0
-        let lastSig = ''
-        // True once the scan has crossed a newline the ORIGINAL rule would have
-        // ended the list at (#7703). The splitter's `genericEnd` refuses a
-        // newline, so a list that wraps this way is split on a copy with the
-        // newlines flattened to spaces — same length, so every offset holds.
-        let wrapped = false
-        while (k < s.length) {
-          const lit = literalEnd(s, k)
-          if (lit > k) { lastSig = s[lit - 1]; k = lit; continue }
-          const d = s[k]
-          if (d === '(' || d === '[' || d === '{') nest++
-          else if (d === ')' || d === ']' || d === '}') nest--
-          else if (nest === 0 && d === ';') break
-          // A declaration may WRAP: `let a = 1,\n    b = 2`. Ending at the
-          // newline dropped every declarator past the first line — the exact
-          // shape #7533 exists to see, and the reason the fix looked complete
-          // while missing the formatting this repo actually uses.
-          //
-          // A trailing `,` or `=` continues the list, and the set stops there
-          // deliberately. `=` is the in-tree shape (`export const X =\n '...'`,
-          // scheduledTaskRequests.ts) and is always a continuation: every
-          // operator ending in `=` — `>=`, `!==`, `+=` — is binary, and `=>`
-          // ends in `>`.
-          //
-          // A wider set is NOT safe, and the reason is DUPLICATION rather than
-          // the swallow it looks like. With `+` added, `let a = b++\nlet c =
-          // f(), d = f()` runs the two statements together; `i = listStart`
-          // undoes the swallow by re-walking, but the over-long list is still
-          // SPLIT first, so `d` is emitted from the bogus list AND from the
-          // real one — measured `a,d,c,d`. The duplicate carries a skipIndex
-          // that does not match its own declaration, so that declaration stays
-          // in the scanned text and reads as a reference: the false-GREEN
-          // direction. Everything else that legitimately wraps (a `.` chain, a
-          // `+` concatenation) either sits inside brackets or ends its line on
-          // a token that can also END a statement, so it cannot be told apart
-          // here without a parser.
-          else if (nest === 0 && d === '\n' && lastSig !== ',' && lastSig !== '=') {
-            // WRAPS the original rule could not follow (#7703). It ended the list
-            // here, which dropped every later declarator SILENTLY — and for a
-            // ternary initializer, truncated `init` to its condition, which is
-            // usually a bare name and so read as an alias and excluded the
-            // whole binding:
-            //
-            //   let a: Map<\n string,\n number\n> = new Map(), b = 1   ->  b gone
-            //   const c = ready\n  ? mk()\n  : other(), d = mk()         ->  c, d gone
-            //
-            // Continuing is keyed on what CANNOT end a statement (a trailing `:`
-            // `|` `&` `?` `.` `<`, or a next line that starts with an operator),
-            // never on `+`/`-` at the end of the line: `b++` ends a statement.
-            if (WRAP_LAST.has(lastSig) || nextLineContinues(s, k)) wrapped = true
-            else break
-          }
-          if (!/\s/.test(d)) lastSig = d
-          k++
-        }
+        const { end: k, wrapped } = declaratorListEnd(s, listStart)
         const rawList = s.slice(listStart, k)
         const list = wrapped ? rawList.replace(/[\r\n]/g, ' ') : rawList
 
@@ -2312,6 +2367,319 @@ export function extractModuleBindings(strippedText) {
     i++
   }
   return found
+}
+
+// ---------------------------------------------------------------------------
+// Shadowing locals (#7700)
+// ---------------------------------------------------------------------------
+
+/**
+ * Where a local, parameter, catch binding, `for` head or function/class
+ * declaration named `name` HIDES a module binding of that name.
+ *
+ * A bare-identifier scan cannot tell `seen` the module binding from `seen` the
+ * local. Until #7700 that was filed as "safe, it rescues", and only half of it
+ * is: a spurious READ rescues, but a spurious WRITE accuses, so
+ *
+ *     let seen = 0                                   // nothing touches it
+ *     export function f() { let seen = 0; seen = 1 }
+ *
+ * reported the untouched module binding WRITE-ONLY — a hard failure — on writes
+ * that belong to an unrelated local.
+ *
+ * Returns `{ ranges }`: `[from, to)` spans in which `name` is a different
+ * binding. The classifier DROPS a WRITE inside one, and nothing else: not a
+ * read, not a declaring token. Dropping a write can never create a failure, so
+ * a range that is wrong in either direction can only rescue or change nothing.
+ * That is why the scan is allowed to be a heuristic. A first version also
+ * dropped declaring tokens and reads; both can ACCUSE when the scan mistakes a
+ * call or a default value for a declaration, and the review of it found 15
+ * shapes that did, so they were removed rather than tightened.
+ *
+ * `fileScope` is for a file that is NOT the binding's own module: there a
+ * module-level declaration of the same name is a different binding too, and
+ * covers the whole file. In the declaring file a depth-0 declaration IS the
+ * binding and is never a shadow of itself.
+ *
+ * Forms handled — `let` / `const` / `var` (declarator lists, destructuring),
+ * function and arrow parameters (plain, destructured, defaulted, annotated, TS
+ * parameter properties, bare `x =>`), `catch (x)`, `for (let x …)` /
+ * `for (const [a, x] of …)`, and function / class declarations and named
+ * expressions. Scope: `let`/`const` and declarations cover their WHOLE enclosing
+ * block (a closure written before the `let` it closes over is still the local's);
+ * `var` covers its function body; a `for` head covers the loop; parameters cover
+ * the function.
+ *
+ * Out of model — every one of these can only leave a write undropped or drop
+ * one too many, so none can accuse:
+ *   - JSX text containing an apostrophe, a regex literal containing a quote and
+ *     a template `${…}` holding braces: brace matching steps over quotes and
+ *     backticks like `extractModuleBindings` does, so a stray quote skews the
+ *     block ends in THAT file. An unmatched `{` is taken to end at the end of
+ *     the file.
+ *   - A function type's parameter list (`let cb: (seen: number) => void`) reads
+ *     as a parameter list; its range runs to the end of the statement.
+ *   - An EXPRESSION-bodied arrow ends at the first unbalanced close, top-level
+ *     `;` / `,` or a newline the next line does not continue.
+ *   - `with`, `eval` and `new Function` can bind names no scan can see.
+ *   - No declaring token is dropped as a reference: parameters, catch and
+ *     `for` binders, function/class names and destructuring declarators keep
+ *     their pre-#7700 classification (a read), see the SHADOWING entry.
+ */
+export function shadowScan(s, name, { fileScope = false } = {}) {
+  const ranges = []
+  const out = { ranges }
+  const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const tokenRe = new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`)
+  if (!tokenRe.test(s)) return out
+
+  const close = bracketPairs(s)
+  const fnBodies = new Set()
+  const stack = []
+  const closeEnd = (open) => Math.min((close.get(open) ?? s.length) + 1, s.length)
+
+  /** Does the declarator or parameter `text` declare `name`? */
+  const declares = (text) => {
+    const lead = text.length - text.trimStart().length
+    let body = text.slice(lead)
+    const strip = /^(?:(?:public|private|protected|readonly|override)\s+)+|^\.\.\.\s*/
+    for (let m = strip.exec(body); m; m = strip.exec(body)) { body = body.slice(m[0].length) }
+    if (/^[{[]/.test(body)) {
+      const end = matchingBracket(body)
+      const span = body.slice(0, end === -1 ? body.length : end + 1)
+      const re = new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`, 'g')
+      for (let m = re.exec(span); m; m = re.exec(span)) {
+        const after = span.slice(m.index + name.length).match(/^\s*(\S)/)
+        const before = span.slice(0, m.index).match(/(\S)\s*$/)
+        // `{ seen: x }` names a KEY; `{ x = seen }` reads a DEFAULT.
+        if (after && after[1] === ':') continue
+        if (before && before[1] === '=') continue
+        return true
+      }
+      return false
+    }
+    return new RegExp(`^${esc}(?![\\w$])`).test(body)
+  }
+
+  /** Does a list of declarators / parameters declare `name`? */
+  const bindList = (list) => tokenRe.test(list) && splitTopLevel(list, ',').some(declares)
+
+  const skipWs = (k) => { while (k < s.length && /\s/.test(s[k])) k++; return k }
+  const wordBefore = (k) => {
+    let j = k - 1
+    while (j >= 0 && /\s/.test(s[j])) j--
+    return wordEndingAt(s, j)
+  }
+
+  /** The end of an expression-bodied arrow starting at `k`. */
+  const exprEnd = (k) => {
+    let nest = 0
+    let lastSig = ''
+    while (k < s.length) {
+      const c = s[k]
+      if (c === '"' || c === "'" || c === '`') { k = literalSkip(s, k); lastSig = c; continue }
+      if (c === '(' || c === '[' || c === '{') nest++
+      else if (c === ')' || c === ']' || c === '}') { if (nest === 0) return k; nest-- }
+      else if (nest === 0 && (c === ';' || c === ',')) return k
+      else if (nest === 0 && c === '\n') {
+        if (!/[=+\-*/%&|?:,.<(\[!~^>]/.test(lastSig) && !nextLineContinues(s, k)) return k
+      }
+      if (!/\s/.test(c)) lastSig = c
+      k++
+    }
+    return s.length
+  }
+
+  /** From just past a `:` in a return-type position, the index of the `=>` or
+   *  body `{` that ends the type, or -1. */
+  const typeEnd = (k) => {
+    let nest = 0
+    let lastSig = ':'
+    while (k < s.length) {
+      const c = s[k]
+      if (c === '"' || c === "'" || c === '`') { k = literalSkip(s, k); lastSig = c; continue }
+      if (c === '=' && s[k + 1] === '>') { if (nest === 0) return k; k += 2; lastSig = '>'; continue }
+      if (c === '{') {
+        if (nest === 0 && !/[:|&<,]/.test(lastSig)) return k
+        nest++
+      } else if (c === '(' || c === '[' || c === '<') nest++
+      else if (c === ')' || c === ']' || c === '}' || c === '>') { if (nest === 0) return -1; nest-- }
+      else if (nest === 0 && (c === ';' || c === '=' || c === ',')) return -1
+      else if (nest === 0 && c === '\n' && !/[:|&<,(]/.test(lastSig) && !nextLineContinues(s, k)) return -1
+      if (!/\s/.test(c)) lastSig = c
+      k++
+    }
+    return -1
+  }
+
+  /** What follows the `)` at `closeIdx`: a function body or an arrow. */
+  const bodyAfterParams = (closeIdx) => {
+    let j = skipWs(closeIdx + 1)
+    if (s[j] === ':') {
+      j = typeEnd(j + 1)
+      if (j === -1) return null
+    }
+    if (s[j] === '=' && s[j + 1] === '>') {
+      const k = skipWs(j + 2)
+      if (s[k] === '{') return { brace: k, end: closeEnd(k) }
+      return { brace: -1, end: exprEnd(k) }
+    }
+    if (s[j] === '{') return { brace: j, end: closeEnd(j) }
+    return null
+  }
+
+  const CONTROL_HEAD = new Set(['if', 'while', 'for', 'switch', 'with', 'await'])
+
+  const onParen = (open) => {
+    const closeIdx = close.get(open)
+    if (closeIdx === undefined) return
+    const pw = wordBefore(open)
+    if (CONTROL_HEAD.has(pw)) return
+    const body = bodyAfterParams(closeIdx)
+    if (!body) return
+    if (body.brace !== -1 && pw !== 'catch') fnBodies.add(body.brace)
+    if (bindList(s.slice(open + 1, closeIdx))) ranges.push([open, body.end])
+  }
+
+  const nearestBlock = () => {
+    for (let k = stack.length - 1; k >= 0; k--) if (stack[k].ch === '{') return stack[k].idx
+    return -1
+  }
+  const nearestFunction = () => {
+    for (let k = stack.length - 1; k >= 0; k--) if (stack[k].ch === '{' && fnBodies.has(stack[k].idx)) return stack[k].idx
+    return -1
+  }
+
+  /** Cover a declaration's scope, or — at module level — the whole file when the
+   *  file is not the binding's own, and nothing when it is (the binding). */
+  const scopeOf = (blockIdx) => {
+    if (blockIdx !== -1) ranges.push([blockIdx, closeEnd(blockIdx)])
+    // Depth 0 of the declaring file: this IS the module binding, no range.
+    else if (fileScope) ranges.push([0, s.length])
+  }
+
+  let i = 0
+  while (i < s.length) {
+    const c = s[i]
+    if (c === '"' || c === "'" || c === '`') { i = literalSkip(s, i); continue }
+    if (c === '{' || c === '[') { stack.push({ ch: c, idx: i }); i++; continue }
+    if (c === '(') { onParen(i); stack.push({ ch: c, idx: i }); i++; continue }
+    if (c === '}' || c === ']' || c === ')') { stack.pop(); i++; continue }
+    if (!/[A-Za-z_$]/.test(c)) { i++; continue }
+    const w = /[A-Za-z_$][\w$]*/y
+    w.lastIndex = i
+    const word = w.exec(s)[0]
+    const end = i + word.length
+    if (s[i - 1] === '.') { i = end; continue }
+
+    if (word === 'let' || word === 'const' || word === 'var') {
+      let p = i - 1
+      while (p >= 0 && /\s/.test(s[p])) p--
+      const skip =
+        wordEndingAt(s, p) === 'as' ||
+        (word === 'const' && (s[p] === '<' || s[p] === ','))
+      const ws = /\s+/y
+      ws.lastIndex = end
+      const m = ws.exec(s)
+      if (!skip && m) {
+        const listStart = end + m[0].length
+        const { end: listEnd, wrapped } = declaratorListEnd(s, listStart, { stopAtClose: true })
+        const raw = s.slice(listStart, listEnd)
+        const list = wrapped ? raw.replace(/[\r\n]/g, ' ') : raw
+        if (bindList(list)) {
+          const top = stack[stack.length - 1]
+          const forHead = top && top.ch === '(' && /^(?:for|await)$/.test(wordBefore(top.idx))
+          if (word === 'var') scopeOf(nearestFunction())
+          else if (forHead) {
+            const closeIdx = close.get(top.idx) ?? s.length
+            const j = skipWs(closeIdx + 1)
+            ranges.push([top.idx, s[j] === '{' ? closeEnd(j) : exprEnd(j)])
+          } else scopeOf(nearestBlock())
+        }
+      }
+      i = end
+      continue
+    }
+
+    if (word === 'function' || word === 'class') {
+      const nm = /\s*\*?\s*([A-Za-z_$][\w$]*)/y
+      nm.lastIndex = end
+      const m = nm.exec(s)
+      if (m && m[1] === name) {
+        // Statement position decides declaration (the whole block) from
+        // expression (only its own body). Leading modifiers are part of it.
+        let first = i
+        for (;;) {
+          let k = first - 1
+          while (k >= 0 && /\s/.test(s[k])) k--
+          const mw = wordEndingAt(s, k)
+          if (!/^(?:async|export|default|declare|abstract)$/.test(mw)) break
+          first = k - mw.length + 1
+        }
+        if (atStatementStart(s, first)) scopeOf(nearestBlock())
+        else {
+          let bodyEnd = -1
+          if (word === 'function') {
+            const open = s.indexOf('(', nm.lastIndex)
+            const cl = open === -1 ? undefined : close.get(open)
+            const b = cl === undefined ? null : bodyAfterParams(cl)
+            if (b) bodyEnd = b.end
+          } else {
+            const open = s.indexOf('{', nm.lastIndex)
+            if (open !== -1) bodyEnd = closeEnd(open)
+          }
+          ranges.push([i, bodyEnd === -1 ? s.length : bodyEnd])
+        }
+      }
+      i = end
+      continue
+    }
+
+    if (word === name) {
+      const arrow = /\s*=>/y
+      arrow.lastIndex = end
+      if (arrow.test(s)) {
+        const k = skipWs(arrow.lastIndex)
+        if (s[k] === '{') fnBodies.add(k)
+        ranges.push([i, s[k] === '{' ? closeEnd(k) : exprEnd(k)])
+      }
+    }
+    i = end
+  }
+  return out
+}
+
+/** Matching `{}` `()` `[]` pairs as `open -> close`. An unmatched opener maps to
+ *  nothing, and callers treat that as "to the end of the file" — wide, never
+ *  narrow. Steps over quoted spans only, like `extractModuleBindings`' own
+ *  walker, so it stays linear (`literalEnd`'s regex heuristic is not). */
+function bracketPairs(s) {
+  const pairs = new Map()
+  const stack = []
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]
+    if (c === '"' || c === "'" || c === '`') { i = literalSkip(s, i) - 1; continue }
+    if (c === '{' || c === '(' || c === '[') stack.push(i)
+    else if (c === '}' || c === ')' || c === ']') {
+      const o = stack.pop()
+      if (o !== undefined) pairs.set(o, i)
+    }
+  }
+  return pairs
+}
+
+/** The index just past the quoted span starting at `i`. A quoted string cannot
+ *  span a newline, so a stray apostrophe costs one line, not the file. */
+function literalSkip(s, i) {
+  const q = s[i]
+  let j = i + 1
+  while (j < s.length) {
+    if (s[j] === '\\') { j += 2; continue }
+    if (s[j] === q) return j + 1
+    if (q !== '`' && s[j] === '\n') return j
+    j++
+  }
+  return s.length
 }
 
 // ---------------------------------------------------------------------------
@@ -2522,7 +2890,7 @@ function analyzeModuleBindings({ declSources, sources, inPlaceMutationIsWrite = 
       if (b.exported) {
         for (const s of sources) {
           if (s.path === decl.path) continue
-          const r = classifyBindingReferences(byPath.get(s.path), b.name, { inPlaceMutationIsWrite })
+          const r = classifyBindingReferences(byPath.get(s.path), b.name, { inPlaceMutationIsWrite, foreignFile: true })
           for (const line of r.reads) reads.push(`${s.path}:${line}`)
           for (const line of r.writes) writes.push(`${s.path}:${line}`)
         }

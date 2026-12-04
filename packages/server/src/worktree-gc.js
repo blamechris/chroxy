@@ -410,7 +410,6 @@ const UNSAVED_KIND_LABELS = {
 
 // Control characters, bidi overrides/isolates and zero-width characters: text from git
 // or the filesystem must not be able to reorder or hide what the notice shows.
-// eslint-disable-next-line no-control-regex
 const NOTICE_STRIP = /[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
 
 /** Strip spoofing characters, then cap at `max` code points (never splitting a surrogate pair). */

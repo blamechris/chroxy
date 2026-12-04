@@ -148,6 +148,7 @@ describe('SessionManager unknown/misnamed ctor opts (#6944)', () => {
     process.env.CHROXY_DEBUG_CTOR_OPTS = '1'
     try {
       const warnings = captureWarnings(() => {
+        // eslint-disable-next-line no-new -- constructed for its side effect: the constructor emits the unknown-opts warning the test captures
         new SessionManager({
           skipPreflight: true,
           persistenceDebounceMs: 0, // WRONG key — the ctor opt is `persistDebounceMs`
@@ -170,6 +171,7 @@ describe('SessionManager unknown/misnamed ctor opts (#6944)', () => {
     process.env.CHROXY_DEBUG_CTOR_OPTS = '1'
     try {
       const warnings = captureWarnings(() => {
+        // eslint-disable-next-line no-new -- constructed for its side effect: the constructor emits the unknown-opts warning the test captures
         new SessionManager({
           skipPreflight: true,
           maxSessions: 5,
@@ -208,6 +210,7 @@ describe('SessionManager unknown/misnamed ctor opts (#6944)', () => {
     delete process.env.CHROXY_DEBUG_CTOR_OPTS
     try {
       const warnings = captureWarnings(() => {
+        // eslint-disable-next-line no-new -- constructed for its side effect: the constructor emits the unknown-opts warning the test captures
         new SessionManager({
           skipPreflight: true,
           legacyDebounceIntervalTypo: 0, // a genuinely unknown ctor option
@@ -236,6 +239,7 @@ describe('SessionManager unknown/misnamed ctor opts (#6944)', () => {
     delete process.env.CHROXY_DEBUG_CTOR_OPTS
     try {
       const firstWarnings = captureWarnings(() => {
+        // eslint-disable-next-line no-new -- constructed for its side effect: the constructor emits the unknown-opts warning the test captures
         new SessionManager({
           skipPreflight: true,
           totallyUniqueDedupTestKey: 0,
@@ -243,6 +247,7 @@ describe('SessionManager unknown/misnamed ctor opts (#6944)', () => {
         })
       })
       const secondWarnings = captureWarnings(() => {
+        // eslint-disable-next-line no-new -- constructed for its side effect: the constructor emits the unknown-opts warning the test captures
         new SessionManager({
           skipPreflight: true,
           totallyUniqueDedupTestKey: 0,

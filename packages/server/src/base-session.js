@@ -327,6 +327,7 @@ export function buildBaseSessionOpts(fullOpts = {}, overrides = {}) {
 function _coerceSkipPatternOpt(source) {
   if (typeof source !== 'string' || source.length === 0) return null
   try {
+    // eslint-disable-next-line no-new -- constructed only to validate the pattern: the constructor throws on a malformed one
     new RegExp(source, 'i')
     return source
   } catch {
@@ -2132,6 +2133,7 @@ export class BaseSession extends EventEmitter {
       next = null
     } else if (typeof value === 'string') {
       try {
+        // eslint-disable-next-line no-new -- constructed only to validate the pattern: the constructor throws on a malformed one
         new RegExp(value, 'i')
       } catch {
         return false

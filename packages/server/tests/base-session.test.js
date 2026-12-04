@@ -1746,6 +1746,7 @@ describe('BaseSession', () => {
     it('second activation with unchanged content fires no skill_changed event', async () => {
       writeFileSync(join(skillsDir, 'a.md'), 'unchanged')
       // First load — records the hash.
+      // eslint-disable-next-line no-new -- constructed for its side effect: the constructor loads the skills dir and the test asserts on the result
       new BaseSession({
         cwd: '/tmp',
         skillsDir,
@@ -1769,6 +1770,7 @@ describe('BaseSession', () => {
 
     it('changed content (warn mode) fires skill_changed with old + new hashes; skill still loads', async () => {
       writeFileSync(join(skillsDir, 'a.md'), 'original')
+      // eslint-disable-next-line no-new -- constructed for its side effect: the constructor loads the skills dir and the test asserts on the result
       new BaseSession({
         cwd: '/tmp',
         skillsDir,
@@ -1797,6 +1799,7 @@ describe('BaseSession', () => {
 
     it('changed content (block mode) fires skill_changed AND filters the skill out', async () => {
       writeFileSync(join(skillsDir, 'a.md'), 'original')
+      // eslint-disable-next-line no-new -- constructed for its side effect: the constructor loads the skills dir and the test asserts on the result
       new BaseSession({
         cwd: '/tmp',
         skillsDir,
@@ -1822,6 +1825,7 @@ describe('BaseSession', () => {
 
     it('skill_changed events fire on process.nextTick (after listeners can attach)', async () => {
       writeFileSync(join(skillsDir, 'a.md'), 'original')
+      // eslint-disable-next-line no-new -- constructed for its side effect: the constructor loads the skills dir and the test asserts on the result
       new BaseSession({
         cwd: '/tmp',
         skillsDir,
