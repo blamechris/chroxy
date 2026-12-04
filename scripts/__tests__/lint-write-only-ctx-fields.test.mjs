@@ -46,7 +46,7 @@ const SCRIPT = resolve(HERE, '..', 'lint-write-only-ctx-fields.mjs')
 // pin a regression it had just fixed — left the run green at 320/320, exit 0.
 // A floor that trails the count is the shape this whole file exists to catch:
 // it passes, and what it is checking is not what it says.
-const MIN_CASES = 506
+const MIN_CASES = 593
 
 let pass = 0
 let fail = 0
@@ -199,6 +199,7 @@ const {
   extractInterfaceFields,
   extractInterfaceFieldsDetailed,
   extractModuleBindings,
+  shadowScan,
   declaratorNames,
   genericEnd,
   incrementsThroughAccessor,
@@ -2783,6 +2784,218 @@ test('a dotted alias of a container that IS read stays green, and a constant one
   assert(has(r, 'live'), `the container alias fell out of the roster: ${JSON.stringify(r.fields)}`)
   assert(!has(r, 'LIMIT'), `the constant alias entered the roster: ${JSON.stringify(r.fields)}`)
   assert(r.failures.length === 0, JSON.stringify(r.failures))
+})
+
+// --- 10h. Shadowing locals (#7700) -----------------------------------------
+//
+// A local that shares a module binding's name used to have its WRITES attributed
+// to the binding it hides — the one classifier-side exception to the
+// rescue-only invariant, and an ACCUSATION: a binding nothing touches was
+// reported WRITE-ONLY.
+//
+// The rule now does ONE thing: a WRITE the scan places inside a shadowing
+// declaration's scope is dropped. It removes write sites and nothing else — a
+// declaring token (`(seen: number)`, `catch (seen)`) keeps the classification it
+// always had, a READ. A first version also dropped declaring tokens, and the
+// review found 15 shapes where a call or a default value that merely looked like
+// a declaration lost a genuine read and MANUFACTURED a failure; those are pinned
+// below. Dropping a write cannot create a failure (a failure needs zero reads and
+// a write), so a scope computed wrong in either direction can only rescue.
+//
+// Every declaration form is run in BOTH directions from one table:
+//   DROP  the module binding has no genuine reference; the local's writes must
+//         not put it in the failure bucket.
+//   EDGE  the same shadow lives in a SIBLING function while a genuine write sits
+//         beside it. For a declarator whose token is a write (`let seen = 0`) the
+//         genuine write must still count: exactly ONE write site. For a
+//         parameter, catch or `for`-of binder the declaring token is a READ, and
+//         it rescues the binding exactly as it did before #7700 — pinned as the
+//         documented gap rather than left implicit.
+// No form's function reads the local: a read would rescue the binding and make
+// the DROP row pass vacuously.
+const shadowForms = [
+  ['let in a function body (the issue)', 'export function g(): void { let seen = 0; seen = 1; }'],
+  ['let in a nested block', 'export function g(c: boolean): void { if (c) { let seen = 1; seen = 2; } }'],
+  ['var declared in an inner block, written outside it (hoisting)', 'export function g(c: boolean): void { if (c) { var seen = 1; } seen = 2; }'],
+  ['a closure written BEFORE the let it closes over', 'export function g(): void { function h(): void { seen = 2; } let seen = 0; h(); }'],
+  ['a plain parameter', 'export function g(seen: number): number { seen = 1; return 2; }'],
+  ['a parameter of a function with an object return type', 'export function g(seen: number): { a: number } { seen = 1; return { a: 2 }; }'],
+  ['a parameter of a generic function', 'export function g<T>(seen: Map<string, T>): void { seen = new Map(); }'],
+  ['a parenthesised arrow parameter', 'export const g = (a: number, seen: number): void => { seen = a; };'],
+  ['a bare arrow parameter with a block body', 'export const g = seen => { seen = 1; };'],
+  ['an arrow parameter with an EXPRESSION body', 'export const g = (seen: number) => (seen = 1);'],
+  ['a destructured parameter', 'export function g({ x: seen }: { x: number }): void { seen = 1; }'],
+  ['an array-destructured parameter', 'export const g = ([a, seen]: number[]): void => { seen = a; };'],
+  ['a parameter with a default', 'export function g(a = 1, seen = 2): void { seen = 3; run(a); }'],
+  ['a class constructor parameter property', 'export class G { constructor(private seen: number) { seen = 1; } }'],
+  ['an object-literal method parameter', 'export const g = { m(seen: number): void { seen = 1; } };'],
+  ['a catch binding', 'export function g(): void { try { run(); } catch (seen) { seen = 1; } }'],
+  ['a typed catch binding', 'export function g(): void { try { run(); } catch (seen: unknown) { seen = 1; } }'],
+  ['a for-let head', 'export function g(): void { for (let seen = 0; run(); seen++) { run(); } }'],
+  ['a for-of head', 'export function g(xs: number[]): void { for (let seen of xs) { seen = 1; } }'],
+  ['a for-of destructuring head', 'export function g(xs: number[][]): void { for (let [a, seen] of xs) { seen = a; } }'],
+  ['a function declaration in a block', 'export function g(): void { function seen(): void {} seen = run; }'],
+  ['a class declaration in a block', 'export function g(): void { class seen {} seen = run; }'],
+  ['the second declarator of a list', 'export function g(): void { let a = 1, seen = 2; seen = a; }'],
+  ['a destructured declaration', 'export function g(o: { x: number }): void { let { x: seen } = o; seen = 1; }'],
+  ['a brace inside a string before the shadow', "export function g(): string { const s = '}'; let seen = 1; seen = 2; return s; }"],
+  ['an increment of the local', 'export function g(): void { let seen = 0; seen++; }'],
+]
+// Forms whose declaring token is a READ, so a sibling one still rescues.
+const shadowReadBinderForms = new Set([
+  'a plain parameter', 'a parameter of a function with an object return type',
+  'a parameter of a generic function', 'a parenthesised arrow parameter',
+  'a bare arrow parameter with a block body', 'an arrow parameter with an EXPRESSION body',
+  'a destructured parameter', 'an array-destructured parameter',
+  'a class constructor parameter property', 'an object-literal method parameter',
+  'a catch binding', 'a typed catch binding', 'a for-of head', 'a for-of destructuring head',
+  'a function declaration in a block', 'a class declaration in a block', 'a destructured declaration',
+])
+for (const [label, g] of shadowForms) {
+  test('SHADOW DROP: ' + label + ' — the local does not accuse the module binding (#7700)', () => {
+    const r = analyzeBindings('let seen = 0;\n' + g + '\n')
+    assert(r.failures.length === 0, "a shadowing local's write accused the module binding: " + JSON.stringify(r.failures))
+  })
+  test('SHADOW EDGE: ' + label + (shadowReadBinderForms.has(label)
+    ? ' — a sibling binder named like the binding still rescues it (documented rescue gap, #7700)'
+    : ' — a genuine write beside it still counts (#7700)'), () => {
+    const r = analyzeBindings('let seen = 0;\nexport function f(): void { seen = 1; }\n' + g + '\n')
+    if (shadowReadBinderForms.has(label)) {
+      assert(r.failures.length === 0, 'the declaring token stopped being a read: ' + JSON.stringify(r.failures))
+      return
+    }
+    assert(r.failures.length === 1, 'the genuine write was hidden by a sibling shadow: ' + JSON.stringify(r.failures))
+    assert(/seen is WRITE-ONLY: 1 write site\(s\)/.test(r.failures[0]), r.failures[0])
+  })
+}
+
+// Edges of the scope itself. Each source has one shadow and the stated number of
+// genuine writes, none of them inside it.
+const shadowScopeEdges = [
+  ['a block shadow ends at its brace', 'let seen = 0;\nexport function f(c: boolean): void { if (c) { let seen = 1; seen = 2; } seen = 3; }\n', 1],
+  ['a for-let shadow ends with the loop', 'let seen = 0;\nexport function f(): void { for (let seen = 0; run(); seen++) { run(); } seen = 9; }\n', 1],
+  ['a function-local var does not leak into a sibling', 'let seen = 0;\nexport function g(): void { var seen = 1; seen = 2; }\nexport function f(): void { seen = 3; }\n', 1],
+  ['a brace inside a string does not move a shadow\'s end', "let seen = 0;\nexport function g(): string { const s = '}'; let seen = 1; seen = 2; return s; }\nexport function f(): void { seen = 3; }\n", 1],
+  ['a parameter of a DIFFERENT name shadows nothing', 'let seen = 0;\nexport function g(other: number): void { other = 1; }\nexport function f(): void { seen = 3; }\n', 1],
+  ['a call argument naming it is not a parameter list', 'let seen = 0;\nexport function f(): void { run(seen = 2); seen = 3; }\n', 2],
+  ['an if-condition naming it is not a parameter list', 'let seen = 0;\nexport function f(): void { if (seen = 1) { run(); } seen = 3; }\n', 2],
+  ['a for-head ASSIGNMENT is not a declaration', 'let seen = 0;\nexport function f(): void { for (seen = 0; run(); ) { run(); } }\n', 1],
+  ['a while-head assignment is not a declaration', 'let seen = 0;\nexport function f(): void { while (seen = run()) { run(); } }\n', 1],
+  ['a name in a DEFAULT value is not a binder', 'let seen = 0;\nexport function f(a = (seen = 5)): void { run(a); }\n', 1],
+]
+for (const [label, src, writes] of shadowScopeEdges) {
+  test('SHADOW SCOPE: ' + label + ' (#7700)', () => {
+    const r = analyzeBindings(src)
+    assert(r.failures.length === 1, 'expected the genuine write(s) to fail: ' + JSON.stringify(r.failures))
+    assert(new RegExp('seen is WRITE-ONLY: ' + writes + ' write site\\(s\\)').test(r.failures[0]), r.failures[0])
+  })
+}
+
+// The 15 shapes the first version of this change turned into FALSE failures: a
+// genuine read of the module binding inside something the scan took for a
+// declaration or a parameter list. Each source has one genuine write and one
+// genuine read, so it must NOT fail. They would all go red if declaring tokens
+// or reads were dropped again.
+const shadowRescuePins = [
+  'export function r(o){ const { a = f(seen) } = o; return a }',
+  'export function r(o){ const { a = x || seen } = o; return a }',
+  'export function r(o){ const { a = o.b ?? seen } = o; return a }',
+  'export function r(o){ const [a = x || seen] = o; return a }',
+  'export function r(o){ const { [seen]: a } = o; return a }',
+  'export function r({ a = x || seen }) { return a }',
+  'export function r({ a = 1 + seen }) { return a }',
+  'export function r({ a = c ? 1 : seen }) { return a }',
+  'export function r({ a: { b = x || seen } }) { return b }',
+  'export function g({ a = f(seen) }) { return a }',
+  'export const h = flag ? make(seen) : () => { go() }',
+  'export const h = flag ? make(seen) : x => x',
+  'export const h = flag ? (seen) : (a) => a',
+  'export function r(){ foo(seen)\n{ y() } }',
+  'export function r(){ if (x) foo(seen) \n{ y() } }',
+]
+for (const line of shadowRescuePins) {
+  test('SHADOW PIN: a genuine read survives ' + JSON.stringify(line) + ' (#7700)', () => {
+    const r = analyzeBindings('let seen = 0\nexport function w(){ seen = 1 }\n' + line + '\n')
+    assert(r.failures.length === 0, 'a genuine read was lost and the binding was accused: ' + JSON.stringify(r.failures))
+  })
+}
+
+test('SHADOW: a named function EXPRESSION\'s own name is a read and rescues (documented rescue gap, #7700)', () => {
+  const r = analyzeBindings('let seen = 0;\nexport const g = function seen(): void { run(); };\nexport function f(): void { seen = 3; }\n')
+  assert(r.failures.length === 0, JSON.stringify(r.failures))
+})
+
+test('SHADOW: a genuinely write-only module binding with no shadow anywhere still FAILS (#7700)', () => {
+  const r = analyzeBindings('let seen = 0;\nseen = 1;\nexport function f(): void { seen = 2; }\n')
+  assert(r.failures.length === 1 && /2 write site\(s\)/.test(r.failures[0]), JSON.stringify(r.failures))
+})
+
+test('SHADOW: a shadowed READ is still counted, so it still rescues (rescue-only, #7700)', () => {
+  // Deliberately NOT dropped: a shadowed read kept as a read can only lift a
+  // binding out of the failure bucket, so it stays safe however wrong the scope
+  // detection is. Dropping it would make a detector bug an accusation. This is
+  // the one documented gap left, and it is the safe direction.
+  const r = analyzeBindings('let seen = 0;\nexport function f(): void { seen = 1; }\nexport function g(seen: number): number { return seen; }\n')
+  assert(r.failures.length === 0, JSON.stringify(r.failures))
+})
+
+test('SHADOW: a module-level declaration in ANOTHER file shadows an exported binding (#7700)', () => {
+  const decl = 'export let seen = 0;\n'
+  const r = analyzeTarget({
+    kind: 'module-bindings',
+    declSources: [{ path: 'store/mod.ts', text: decl }],
+    sources: [
+      { path: 'store/mod.ts', text: decl },
+      { path: 'other/thing.ts', text: 'let seen = 0;\nexport function h(): void { seen = 1; }\n' },
+    ],
+    inPlaceMutationIsWrite: true,
+  })
+  assert(r.failures.length === 0, "an unrelated file's own module-level `seen` was attributed to the export: " + JSON.stringify(r.failures))
+})
+
+test('SHADOW EDGE: another file that shadows only in one function does not hide its other write (#7700)', () => {
+  const decl = 'export let seen = 0;\n'
+  const r = analyzeTarget({
+    kind: 'module-bindings',
+    declSources: [{ path: 'store/mod.ts', text: decl }],
+    sources: [
+      { path: 'store/mod.ts', text: decl },
+      { path: 'other/thing.ts', text: 'export function g(): void { let seen = 1; seen = 3; }\nexport function h(): void { seen = 2; }\n' },
+    ],
+    inPlaceMutationIsWrite: true,
+  })
+  assert(r.failures.length === 1 && /1 write site\(s\)/.test(r.failures[0]), JSON.stringify(r.failures))
+})
+
+// The scanner on its own, so a range is checked as a range and not only by the
+// verdict it happens to produce downstream.
+test('shadowScan: a let covers its WHOLE block, a sibling block is outside it', () => {
+  const s = 'let seen = 0;\nfunction f() { let seen = 1; }\nfunction g() { seen = 2; }\n'
+  const { ranges } = shadowScan(s, 'seen')
+  assert(ranges.length === 1, JSON.stringify(ranges))
+  const [from, to] = ranges[0]
+  assert(s.slice(from, to) === '{ let seen = 1; }', JSON.stringify(s.slice(from, to)))
+})
+
+test('shadowScan: the module binding\'s own depth-0 declaration is not a shadow of itself', () => {
+  const { ranges } = shadowScan('let seen = 0;\nfunction f() { seen = 1; }\n', 'seen')
+  assert(ranges.length === 0, 'the declaration shadowed itself')
+})
+
+test('shadowScan: with fileScope a depth-0 declaration covers the whole file', () => {
+  const { ranges } = shadowScan('let seen = 0;\nseen = 1;\n', 'seen', { fileScope: true })
+  assert(ranges.length === 1 && ranges[0][0] === 0, JSON.stringify(ranges))
+})
+
+test('shadowScan: an unbalanced brace still yields a range ending at the file end, never none', () => {
+  const s = 'function f() { let seen = 1;\n'
+  const { ranges } = shadowScan(s, 'seen')
+  assert(ranges.length === 1 && ranges[0][1] === s.length, JSON.stringify(ranges))
+})
+
+test('shadowScan: exposes ranges only — no binder set a classifier could drop reads by', () => {
+  const out = shadowScan('function f(a, seen) { return seen }\n', 'seen')
+  assert(Object.keys(out).join() === 'ranges', JSON.stringify(Object.keys(out)))
 })
 
 // ---------------------------------------------------------------------------
