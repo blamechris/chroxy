@@ -325,9 +325,14 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
       )}
       <span className="tool-name">{formatToolName(toolName, serverName)}</span>
       {summary && (
-        <span className="tool-input" data-testid="tool-input-summary" style={{ color: '#666' }}>
-          {summary}
-        </span>
+        <>
+          {/* #9014 — the two spans are inline siblings; without text between
+              them the header read "Bashecho hi". */}
+          {' '}
+          <span className="tool-input" data-testid="tool-input-summary" style={{ color: '#666' }}>
+            {summary}
+          </span>
+        </>
       )}
       {/* #7376: always visible (not behind the expand toggle) -- the whole point
           is that the user can tell "cut off, check before retrying" from "ran and failed"

@@ -66,6 +66,26 @@ import { pageHistory } from './history-page.js'
 import { SessionArchive } from './session-archive.js'
 import { stopClaudeModelRefresh, resumeClaudeModelRefresh } from './claude-model-refresh.js'
 
+// #9014: the largest `tool_input_delta` payload folded into history. Emitters send
+// the sanitised input, already capped near 10KB (`sanitizeToolInput`); anything
+// bigger is not one of those frames and is left out of the ring buffer.
+const MAX_TOOL_INPUT_DELTA_CHARS = 16 * 1024
+
+/**
+ * Parse a `tool_input_delta`'s `partialJson` when it is one whole JSON object.
+ * Returns `undefined` for anything else (a partial chunk, a non-object, an
+ * oversized or non-string payload) so the caller skips it.
+ */
+function parseWholeToolInput(partialJson) {
+  if (typeof partialJson !== 'string' || partialJson.length === 0 || partialJson.length > MAX_TOOL_INPUT_DELTA_CHARS) return undefined
+  try {
+    const parsed = JSON.parse(partialJson)
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Session events that `_wireSessionEvents` forwards to clients AND records to
  * history (one listener per name). A provider's static `customEvents` must not
@@ -6769,6 +6789,17 @@ export class SessionManager extends EventEmitter {
             ? session.describeThinkingLevel()
             : `requested=${session.thinkingLevel || 'default'}`
           sessionLog.info(`Thinking level on session ${sessionId}: ${described}${data?.reason ? ` — ${data.reason}` : ''}`)
+        }
+        // #9014: a provider that never tracks its tools (BYOK) delivers the
+        // sanitised input only as a single `tool_input_delta`, so
+        // `tool_input_recorded` (#8371) never fires for it and the `tool_start`
+        // history entry stays `input: null` -- a replay of a running tool lost
+        // its input summary. Fold a COMPLETE delta into history. Every emitter
+        // sends the sanitised full input in one frame (#8135 / #8137); a chunk
+        // that is not a whole JSON object is ignored, never stitched together.
+        if (event === 'tool_input_delta') {
+          const input = parseWholeToolInput(data?.partialJson)
+          if (input !== undefined) this._history.backfillToolInput(sessionId, data.toolUseId, input)
         }
         // #8348: journal the prompt's lifecycle BEFORE it is announced, so a
         // client that sees it end can always find the durable record. The

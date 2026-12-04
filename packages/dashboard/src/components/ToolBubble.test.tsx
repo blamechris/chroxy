@@ -29,6 +29,19 @@ describe('ToolBubble', () => {
     expect(screen.getByTestId('tool-input-summary')).toHaveTextContent('/path/to/file')
   })
 
+  // #9014 — the name and the summary are adjacent inline spans; with no text
+  // between them the header read "Bashecho hi".
+  it('separates the tool name from its input summary (#9014)', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="tool-sep" input={{ command: 'echo hi' }} />)
+    const text = screen.getByTestId('tool-bubble-tool-sep').textContent ?? ''
+    expect(/Bash\s+echo hi/.test(text), `header text was ${JSON.stringify(text)}`).toBe(true)
+  })
+
+  it('renders no stray separator when there is no summary (#9014)', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="tool-nosum" />)
+    expect(screen.getByTestId('tool-bubble-tool-nosum').textContent).toBe('Bash')
+  })
+
   // #7376 — a tool cut off by a terminated turn says so, visibly, without
   // expanding; a normal tool shows nothing extra.
   it('shows a terminated note (and withholds the synthesized result text) for a terminated tool (#7376)', () => {
