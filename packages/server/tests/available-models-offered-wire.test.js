@@ -1,6 +1,6 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ServerAvailableModelsSchema, ServerAvailableModelsEntrySchema } from '@chroxy/protocol'
@@ -11,6 +11,7 @@ import {
   resetModels,
   setInUseModelsProvider,
   getModels,
+  FALLBACK_MODELS,
 } from '../src/models.js'
 import { sendPostAuthInfo } from '../src/ws-history.js'
 import { buildOverlayReloadBroadcasts } from '../src/server-cli.js'
@@ -157,5 +158,85 @@ describe('available_models carries the offered marker (#9013)', () => {
     const saved = JSON.parse(readFileSync(out, 'utf-8')).models
     assert.ok(saved.some((m) => m.fullId === 'claude-opus-4-1'), 'row must still be persisted')
     assert.ok(saved.every((m) => !('offered' in m)), 'offered must never reach disk')
+  })
+})
+
+// #9013 round 1 — `offered: false` means "in the roster ONLY because a session
+// still uses it". A row the roster would show anyway must never carry it.
+describe('the offered marker is never put on a row the roster would show anyway (#9013)', () => {
+  const BASE = 'claude-opus-4-1'
+  const VARIANT = `${BASE}[1m]`
+  // A seed-only id, taken from the registry's own static seed.
+  const SEED_ID = FALLBACK_MODELS.find((m) => m.fullId.startsWith('claude-sonnet-5')).fullId
+  const OTHER_LIVE = [{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }]
+
+  function tmpDir() {
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-offered-roster-9013-'))
+    return dir
+  }
+  function cacheWith(values) {
+    const file = join(tmpDir(), 'models.json')
+    const seeded = createModelsRegistry()
+    seeded.updateModels(values.map((value) => ({ value, displayName: value })))
+    assert.equal(seeded.saveCache(file), true)
+    return file
+  }
+  function loaded(file, inUse) {
+    const r = createModelsRegistry()
+    r.setInUseModelsProvider(() => inUse)
+    assert.equal(r.loadCache(file), true)
+    return r
+  }
+  const row = (r, fullId) => r.getModels().find((m) => m.fullId === fullId)
+
+  it('(a) an in-use [1m] variant of a base the live answer lists keeps its row, unmarked', () => {
+    const r = loaded(cacheWith([BASE, VARIANT]), [VARIANT])
+    r.updateModels([{ value: BASE, displayName: 'Opus 4.1' }])
+    const v = row(r, VARIANT)
+    assert.ok(v, 'the in-use variant must stay in the roster')
+    assert.ok(!('offered' in v), 'the variant of an offered base must not carry offered')
+  })
+
+  it('(b) a variant retained while its base was absent is unmarked once the base returns live', () => {
+    const r = loaded(cacheWith([BASE, VARIANT]), [VARIANT])
+    r.updateModels(OTHER_LIVE)
+    assert.strictEqual(row(r, VARIANT)?.offered, false, 'base absent: the variant is retained and marked')
+    r.updateModels([{ value: BASE, displayName: 'Opus 4.1' }])
+    const v = row(r, VARIANT)
+    assert.ok(v, 'the variant must still be in the roster')
+    assert.ok(!('offered' in v), 'the base is back: the marker must clear')
+  })
+
+  it('(c) a hand-edited cache row carrying offered:false boots unmarked', () => {
+    const file = cacheWith([BASE])
+    const parsed = JSON.parse(readFileSync(file, 'utf-8'))
+    parsed.models.find((m) => m.fullId === BASE).offered = false
+    writeFileSync(file, JSON.stringify(parsed))
+    const r = loaded(file, [])
+    const b = row(r, BASE)
+    assert.ok(b, 'the cached row must load')
+    assert.ok(!('offered' in b), 'a disk offered must not reach clients')
+  })
+
+  it('(d) an in-use [1m] variant whose base is NOT offered stays marked, including a retained base', () => {
+    const r = loaded(cacheWith([BASE, VARIANT]), [BASE, VARIANT])
+    r.updateModels(OTHER_LIVE)
+    assert.strictEqual(row(r, BASE)?.offered, false)
+    assert.strictEqual(row(r, VARIANT)?.offered, false)
+  })
+
+  it('(e) an in-use seed-only row the live answer omits stays, unmarked', () => {
+    const r = loaded(cacheWith([BASE]), [SEED_ID, `${SEED_ID}[1m]`])
+    r.updateModels([{ value: BASE, displayName: 'Opus 4.1' }])
+    for (const id of [SEED_ID, `${SEED_ID}[1m]`]) {
+      const m = row(r, id)
+      assert.ok(m, `${id} must stay in the roster`)
+      assert.ok(!('offered' in m), `${id} is offered by the static seed and must not carry offered`)
+    }
+  })
+
+  it('(f) static-seed union rows are written to the cache file', () => {
+    const saved = JSON.parse(readFileSync(cacheWith([BASE]), 'utf-8')).models.map((m) => m.fullId)
+    assert.ok(saved.includes(SEED_ID), 'the seed-only row is persisted, so the next boot stamps it provider-reported')
   })
 })
