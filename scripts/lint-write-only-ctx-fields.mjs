@@ -1544,13 +1544,13 @@ export function classifyBindingReferences(strippedText, name, { skipIndex = -1, 
   const re = new RegExp(`(?<![\\w$.])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w$])`, 'g')
   const reads = []
   const writes = []
-  // A local that shares the binding's name (#7700). Computed lazily: most files
-  // never mention the name, and the scan is a full pass.
+  // A local that shares the binding's name (#7700). Computed lazily, at the
+  // first WRITE site: the scan is a full pass, and its result is consulted for
+  // writes only, so a file that only reads the name never pays for it.
   let shadow = null
   let m
   while ((m = re.exec(strippedText)) !== null) {
     if (m.index === skipIndex) continue
-    shadow ??= shadowScan(strippedText, name, { fileScope: foreignFile })
     const end = m.index + m[0].length
     const isWrite = isWriteAt(strippedText, m.index, end, { inPlaceMutationIsWrite })
     // A WRITE the scan places inside a shadowing declaration's scope is the
@@ -1559,7 +1559,10 @@ export function classifyBindingReferences(strippedText, name, { skipIndex = -1, 
     // had, and a shadowed READ stays a read. Dropping a write can never create a
     // failure (a failure needs zero reads and at least one write), so a scope
     // computed too wide or too narrow can only rescue or leave base behaviour.
-    if (isWrite && shadow.ranges.some(([from, to]) => m.index >= from && m.index < to)) continue
+    if (isWrite) {
+      shadow ??= shadowScan(strippedText, name, { fileScope: foreignFile })
+      if (shadow.ranges.some(([from, to]) => m.index >= from && m.index < to)) continue
+    }
     ;(isWrite ? writes : reads).push(lineOf(strippedText, m.index))
   }
   return { reads, writes }
