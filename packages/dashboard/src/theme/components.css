@@ -5389,20 +5389,23 @@ button.sidebar-token-view-session-row:hover {
 
 .perm-countdown.urgent { color: var(--accent-red); font-weight: bold; }
 
+/* #8229: the expired card's Dismiss meets the 44pt tap floor (it had no styling). */
+.perm-expired-info .btn-dismiss {
+  min-height: 44px;
+  min-width: 44px;
+}
+
 /* ---- Permission Expired Summary (#7365) ---- */
 /* End-of-turn aggregate for permission prompts that expired unanswered —
    distinct from (and rendered in addition to) the per-prompt `.perm-expired-info`
    marker above. */
-.permission-expired-summary {
-  /* #8229: weighted like the other turn-level notices -- it wears the
-     `.turn-outcome-marker` + `-interrupted` classes (amber tint, token colours)
-     and only overrides what a wrapping, jump-link-bearing row needs. */
-  display: flex;
+/* #8229: weighted like the other turn-level notices -- it wears the
+   `.turn-outcome-marker` + `-interrupted` classes (amber tint, token colours,
+   inline-flex, gap) and only overrides what a wrapping, jump-link-bearing
+   row needs, here. */
+.permission-expired-summary.turn-outcome-marker {
   flex-wrap: wrap;
   gap: 10px;
-}
-
-.permission-expired-summary.turn-outcome-marker {
   padding: 6px 12px;
   border-radius: 10px;
   max-width: 85%;

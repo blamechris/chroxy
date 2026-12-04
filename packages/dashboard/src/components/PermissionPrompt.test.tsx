@@ -333,10 +333,13 @@ describe('PermissionPrompt', () => {
     expect(/Timed out/.test(text), 'no "Timed out" label').toBe(false)
     expect(/already handled/.test(text), 'no appended (Expired ...) note').toBe(false)
     expect(/Claude/.test(text), 'provider-neutral').toBe(false)
+    expect(/continu/i.test(text), 'says nothing about the turn continuing').toBe(false)
     expect((text.match(/expired/gi) ?? []).length, 'one expiry statement').toBe(1)
     const info = screen.getByTestId('perm-expired-info')
-    expect(info.getAttribute('role')).toBe('status')
-    expect(info).toHaveTextContent('Permission expired')
+    // inside the card's own assertive live region -- no nested status role
+    expect(info.closest('[aria-live="assertive"]')).not.toBeNull()
+    expect(info.getAttribute('role')).toBeNull()
+    expect(info).toHaveTextContent('Permission expired — this request was not approved')
     expect(screen.getByTestId('permission-prompt')).toHaveTextContent('git commit -m wip')
   })
 

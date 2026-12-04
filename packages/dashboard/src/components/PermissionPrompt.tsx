@@ -516,8 +516,8 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
       )}
 
       {isExpired && !answered && (
-        <div className="perm-expired-info" data-testid="perm-expired-info" role="status">
-          <span className="perm-expired-msg">Permission expired — continuing without this tool</span>
+        <div className="perm-expired-info" data-testid="perm-expired-info">
+          <span className="perm-expired-msg">Permission expired — this request was not approved</span>
           <button className="btn-dismiss" onClick={() => { focusRecordRef.current = true; dismissExpiredPermission(requestId) }} type="button" aria-label="Dismiss expired permission">
             Dismiss
           </button>
