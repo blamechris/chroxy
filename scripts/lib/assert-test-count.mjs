@@ -51,6 +51,8 @@
  * the floor, lower it in the same PR.
  */
 import { spawn } from 'node:child_process'
+import { constants as osConstants } from 'node:os'
+import fs from 'node:fs'
 
 // --- The documented floor -----------------------------------------------------
 // Set below the observed full-suite count with deliberate headroom for honest
@@ -137,6 +139,135 @@ child.stdout.on('data', (chunk) => {
   process.stdout.write(chunk)
 })
 
+// --- Signal forwarding (#8795) ------------------------------------------------
+// A signal addressed to THIS pid alone (GNU `timeout`, a supervisor, `kill`)
+// used to kill the wrapper and orphan the test command, leaving it — and
+// whatever fixture it held — running. Now SIGTERM/SIGINT/SIGHUP are forwarded
+// to the child this wrapper spawned (never to any other pid: `child.kill`
+// signals only `child.pid`, and is a no-op once the child has exited), and when
+// the child is gone the wrapper re-raises the same signal on itself so its exit
+// status reads as "terminated by <signal>" to its own parent.
+//
+//   - Terminal Ctrl-C signals the whole foreground group, so the child may
+//     receive SIGINT both directly and from here. That is harmless for a test
+//     runner (a repeat SIGINT/SIGTERM is not an escalation); each signal name is
+//     forwarded at most once so a signal storm is not amplified.
+//   - A child that ignores the signal is SIGKILLed after a grace period, so the
+//     wrapper can never wait forever on a child that will not die.
+//   - Windows: signals are not deliverable the POSIX way (`kill` there is an
+//     unconditional TerminateProcess, and with `shell: true` it would hit only
+//     the cmd.exe shim, not the real command). No handlers are installed, so
+//     win32 behaviour is unchanged.
+//   - SIGKILL to the wrapper is uncatchable: no cleanup can be promised for it.
+const FORWARDED_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP']
+const KILL_GRACE_DEFAULT_MS = 10000
+// Upper bound: Node clamps timers above 2^31-1 ms to 1 ms, which would turn a
+// huge override into an instant SIGKILL. 10 minutes is far past any sane grace.
+const KILL_GRACE_MAX_MS = 600000
+// Margin between the SIGKILL escalation and the unconditional finish.
+const FINISH_MARGIN_MS = 3000
+// How long the interrupted finish waits for its stderr note before re-raising anyway.
+// Defensive, for a stderr descriptor left in blocking mode (a TTY under flow
+// control, or a blocking pipe). On the hosts tested (macOS, a Linux container)
+// the shared descriptor was non-blocking, so the old synchronous write got a
+// caught EAGAIN rather than blocking. No test reproduces the block.
+const STDERR_NOTE_BOUND_MS = 250
+// After the child exits, how long stdout may keep draining before we finish.
+const STDOUT_DRAIN_MS = 500
+let KILL_GRACE_MS = KILL_GRACE_DEFAULT_MS
+if (process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS !== undefined) {
+  const parsed = Number(process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS)
+  if (Number.isInteger(parsed) && parsed > 0 && parsed <= KILL_GRACE_MAX_MS) {
+    KILL_GRACE_MS = parsed
+  } else {
+    console.error(
+      `[assert-test-count] ignoring invalid CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS='${process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS}' ` +
+      `(must be an integer from 1 to ${KILL_GRACE_MAX_MS}); using default ${KILL_GRACE_DEFAULT_MS}.`,
+    )
+  }
+}
+let forwardedSignal = null
+let deadlineArmed = false
+const alreadyForwarded = new Set()
+const forwarders = new Map()
+
+const removeForwarders = () => {
+  for (const [sig, fn] of forwarders) process.removeListener(sig, fn)
+  forwarders.clear()
+}
+
+// The interrupted finish must NEVER depend on stdout EOF or on a stream
+// callback: a grandchild that inherited our stdout pipe keeps it open after
+// the direct child is dead, and a blocked stderr never calls back. So it is
+// driven by the child's `exit`, by `close`, and by a REF'd deadline timer armed
+// when the signal arrives; whichever comes first wins, once.
+let finished = false
+const finishInterrupted = () => {
+  if (finished) return
+  finished = true
+  removeForwarders()
+  try { child.stdout.destroy() } catch {}
+  // The diagnostic is best-effort and must never gate the re-raise: a SYNC write
+  // blocks the main thread when our stderr is a full pipe nobody reads, and the
+  // wrapper would then hang after a signal where the bare child exits at once.
+  // `fs.write` runs on the libuv threadpool, so the main thread stays free. The
+  // re-raise happens in its callback OR after a short REF'd bound, whichever
+  // comes first, once. The bound is what makes a callback that never fires
+  // harmless; the callback only spares a prompt write the extra wait.
+  let reraised = false
+  const reraise = () => {
+    if (reraised) return
+    reraised = true
+    setTimeout(() => process.exit(128 + (osConstants.signals[forwardedSignal] ?? 1)), 1000)
+    process.kill(process.pid, forwardedSignal)
+  }
+  setTimeout(reraise, STDERR_NOTE_BOUND_MS)
+  try {
+    fs.write(2, `\n[assert-test-count] interrupted by ${forwardedSignal}; child terminated.\n`, reraise)
+  } catch { reraise() }
+}
+
+if (process.platform !== 'win32') {
+  for (const sig of FORWARDED_SIGNALS) {
+    const fn = () => {
+      // INVARIANT: once ANY handled signal arrives, the wrapper terminates in
+      // bounded time whatever the state of the child or its stdio. So the
+      // bookkeeping and the deadline come FIRST, before every early return; a
+      // return placed above them would swallow the signal (a child that already
+      // exited while a grandchild holds our stdout pipe open leaves `close`,
+      // the only other finisher, waiting on EOF forever).
+      if (forwardedSignal === null) forwardedSignal = sig
+      if (!deadlineArmed) {
+        deadlineArmed = true
+        // Deliberately REF'd: it must keep the loop alive and fire even if the
+        // child's pipes never close. It is a backstop for a child that never
+        // emits `exit` (e.g. an unkillable one); no test can reach it, because
+        // the SIGKILL escalation always produces an `exit` first.
+        setTimeout(finishInterrupted, KILL_GRACE_MS + FINISH_MARGIN_MS)
+      }
+      if (alreadyForwarded.has(sig)) return // everything below ran for this name
+      alreadyForwarded.add(sig)
+      if (child.exitCode !== null || child.signalCode !== null) {
+        // Child already gone (its `exit` ran before we knew about the signal):
+        // nothing to forward, just let stdout drain briefly and finish.
+        setTimeout(finishInterrupted, STDOUT_DRAIN_MS)
+        return
+      }
+      child.kill(sig)
+      const killer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }, KILL_GRACE_MS)
+      killer.unref()
+    }
+    forwarders.set(sig, fn)
+    process.on(sig, fn)
+  }
+}
+
+child.on('exit', () => {
+  if (forwardedSignal !== null) setTimeout(finishInterrupted, STDOUT_DRAIN_MS)
+})
+
 child.on('error', (err) => {
   console.error(`[assert-test-count] failed to spawn '${cmd}': ${err.message}`)
   process.exit(2)
@@ -144,6 +275,13 @@ child.on('error', (err) => {
 
 child.on('close', (code, signal) => {
   const fail = () => process.exit(1)
+
+  // A forwarded termination signal outranks every verdict below: the run was
+  // interrupted, so neither the summary nor the floor describes a finished run.
+  // Re-raise on ourselves (handlers removed, so the default action applies) so
+  // the exit status is the conventional "killed by <signal>"; the explicit exit
+  // is only a fallback if the signal is somehow ignored.
+  if (forwardedSignal !== null) return finishInterrupted()
 
   // Parse the aggregate TAP summary. The Node test runner prints one summary
   // block at the very end; we take the LAST occurrence of each line so a
