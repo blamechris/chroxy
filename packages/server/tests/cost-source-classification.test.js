@@ -67,9 +67,19 @@
  * literal / provably cost-free; a forwarder called without a defaulted payload argument is checked against
  * the DEFAULT (cost-free only when the default itself is); and only the exact pass-through shapes
  * `(...a) => x.emit(...a)`, `(ev, d) => x.emit(ev, d)` and `x.emit.bind(x)` are exempt inside an allowlisted
- * helper's arguments. Remaining limits: a computed-key call is judged by its arguments alone (a forwarder
- * reached only that way fails closed as "no call site found"), and a ONE-argument computed-key call on a
- * receiver other than `this` (`log[level](msg)`) is not judged.
+ * helper's arguments. A literal non-result first argument of a computed-key call is trusted only while no
+ * forwarder with a built-in event could be its target (else the arguments at that forwarder's payload indexes
+ * must be cost-free). A computed key on `this` inside an emit-capability helper fails the helper verifier.
+ * ACCEPTED ESCAPES (pinned by negative controls in the synthetic block; a future tightening should flip them):
+ *   - a computed-key call is judged by its arguments alone, so a forwarder reached only that way fails closed
+ *     as "no call site found";
+ *   - a ONE-argument computed-key call on a receiver other than `this`: `log[level](msg)`, `this.x[k](d)`,
+ *     `const self = this; self[k](d)` (an alias of `this` is not tracked);
+ *   - a value use of a computed key: `const e = this[k]; e('result', d)`. A literal `const e = this.emit` IS
+ *     flagged, but flagging every `this[k]` READ would hit ordinary property reads (maps, handler tables);
+ *   - an `{ emit: (ev, d) => this.emit(ev, d) }` object held in a variable and handed to a helper afterwards:
+ *     the function is not lexically a helper argument, and its payload is a forwarding parameter. The scanner
+ *     before #9472 missed it as well (see the control test).
  *
  * Chains must resolve: a class whose superclass is not a plain identifier (a mixin
  * call) or whose chain ends at a name that is neither a class declared in src/ nor
@@ -213,7 +223,11 @@ function exemptCall(anc, n) {
   const f = nearestFn(anc)
   return !!f && n.type === 'CallExpression' && passThroughCall(f) === n && handedToHelper(anc.slice(0, anc.lastIndexOf(f)), f)
 }
-/** True when `n` is `<x>.emit` in `<x>.emit.bind(<x>)` and that bind call is handed to an allowlisted helper. */
+/**
+ * True when `n` is `<x>.emit` in `<x>.emit.bind(<x>)` and that bind call is handed to an allowlisted helper.
+ * It accepts ANY `<x>` bound to itself: handing a helper `x`'s own emit is handing it the capability itself, and
+ * the helper is verified to use it only for literal non-result events, so no receiver can make that harmful.
+ */
 function exemptBind(anc, n) {
   const parent = anc[anc.length - 1]
   const grand = anc[anc.length - 2]
@@ -429,7 +443,12 @@ export function analyzeSources(sources) {
         // may be an emit or a forwarder (judged on `this[..]`, or with an event + payload; a one-argument call on another
         // receiver such as `log[level](msg)` is a logger-shaped call): unless its event is a literal non-result name, every argument must be a
         // literal or provably cost-free.
-        if (isComputedKeyCall(n) && (n.callee.object.type === 'ThisExpression' || n.arguments.length >= 2) && !(isStr(n.arguments[0]) && !isStr(n.arguments[0], 'result')) &&
+        // A literal non-result first argument clears the call only while no forwarder with a BUILT-IN event
+        // (`(a, p) => this.emit('result', p)`) could be the target: the key may name one, and its payload is not argument 0.
+        const hiddenForwarderOk = () => [...fnInfo.values()].every((f) => !f.payloadIdx.size || f.eventIdx !== null ||
+          [...f.payloadIdx].every((i) => n.arguments[i] === undefined || n.arguments[i].type === 'Literal' || payloadOk(n.arguments[i])))
+        if (isComputedKeyCall(n) && (n.callee.object.type === 'ThisExpression' || n.arguments.length >= 2) &&
+            !(isStr(n.arguments[0]) && !isStr(n.arguments[0], 'result') && hiddenForwarderOk()) &&
             (n.arguments.some((a) => a.type === 'SpreadElement') || !n.arguments.every((a) => a.type === 'Literal' || payloadOk(a)))) {
           site('call through a computed non-literal key (could be an emit or a forwarder) with an argument not provably cost-free', n.arguments.some((a) => readsTotalCostUsd(a)))
         }
@@ -566,6 +585,9 @@ export function emitHelperProblems(text, file) {
     if (n.type === 'Property' && parent?.type === 'ObjectPattern' && !n.computed && isEmitName(n.key.name)) {
       const v = n.value.type === 'AssignmentPattern' ? n.value.left : n.value
       if (!(v.type === 'Identifier' && v.name === n.key.name)) problems.push(`${file}:${n.loc.start.line} the injected emit is destructured under another name`)
+    }
+    if (n.type === 'MemberExpression' && n.computed && n.object.type === 'ThisExpression' && !isStr(n.property)) {
+      problems.push(`${file}:${n.loc.start.line} a computed non-literal key on this: the injected emit could be reached through it`)
     }
     if (!ref) return
     const at = `${file}:${n.loc.start.line}`
@@ -749,6 +771,16 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
     assert.equal(sitesOf(session("this[data.k]('stream_delta', data)")), 0)
     assert.equal(sitesOf(session("this['other'](data)")), 0)
     assert.equal(sitesOf(session("log[level](`x ${data}`)")), 0, 'a one-argument call on another receiver is logger-shaped')
+    // a literal non-result event does not clear the call when the key can reach a forwarder whose event is built in
+    assert.ok(sitesOf(session("const fin = (a, p) => this.emit('result', p)\nfin(1, { cost: null })\nthis['fi' + 'n']('x', data)")) > 0, 'a literal first argument hid a built-in-event forwarder payload')
+    assert.equal(sitesOf(session("const fin = (a, p) => this.emit('result', p)\nfin(1, { cost: null })\nthis['fi' + 'n']('x', { cost: null })")), 0, 'a cost-free payload at the forwarder index is fine')
+  })
+  it('accepted escapes of the computed-key rule (see header): a future tightening should flip these on purpose', () => {
+    const msg = 'accepted escape, see header: a future tightening should flip this'
+    assert.equal(sitesOf(session("const self = this\nself[k](data)")), 0, msg)
+    assert.equal(sitesOf(session("this.x[k](data)")), 0, msg)
+    assert.equal(sitesOf(session("const e = this[k]\ne('result', data)")), 0, msg)
+    assert.equal(sitesOf(session("const o = { emit: (ev, d) => this.emit(ev, d) }\nnew SkillsManager(o)")), 0, msg)
   })
   it('SHAPE 2: a forwarder called without its defaulted payload argument is a site unless the default is cost-free', () => {
     assert.ok(sitesOf(session("const fin = (p = data) => this.emit('result', p)\nfin()")) > 0, 'a defaulted payload parameter escaped')
@@ -788,6 +820,8 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
     }
     const stored = (field, call) => emitHelperProblems(`export class H {\n  constructor(emit) {\n    this.${field} = emit\n  }\n  go(x) {\n    ${call}\n  }\n}`, 'h.js')
     assert.ok(stored('_send', "this._send('result', x)").problems.length > 0, 'a renamed stored field escaped')
+    assert.ok(helper("const k = '_emit'\nthis[k]('result', x)").problems.length > 0, 'a computed non-literal key on this escaped the helper verifier')
+    assert.ok(helper("this['_em' + 'it']('result', x)").problems.length > 0, 'a concatenated key on this escaped the helper verifier')
     assert.deepEqual(stored('_emit', "this._emit('stream_end', x)").problems, [])
     assert.ok(emitHelperProblems("export function f(a, emit) {\n  emit.call(null, 'result', a)\n}", 'h.js').problems.length > 0, 'emit.call escaped')
     assert.ok(emitHelperProblems("export function f(a, emit) {\n  forward(emit)\n}", 'h.js').problems.length > 0, 'emit passed on escaped')
