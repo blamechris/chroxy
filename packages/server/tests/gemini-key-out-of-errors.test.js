@@ -210,7 +210,7 @@ describe('encoded forms of the key', () => {
   })
 
   it('scrubs a thrown plain object carrying the encoded key in error.message and the key in code', async () => {
-    const fetchFn = async () => { throw { message: 'x', error: { message: encodeURIComponent(encKey), status: encKey }, code: encKey } } // eslint-disable-line no-throw-literal
+    const fetchFn = async () => { throw { message: 'x', error: { message: encodeURIComponent(encKey), status: encKey }, code: encKey } }
     const err = await failure(createAnthropicGeminiShimClient({ apiKey: encKey, fetchFn }))
     assert.ok(!hasKeyRun(everyText(err), 'k'.repeat(14)), 'key material in the error')
     assert.ok(!hasKeyRun(everyText(err), encodeURIComponent(encKey)), 'encoded key in the error')
@@ -388,7 +388,7 @@ describe('fail closed and key length cap', () => {
   })
 
   it('a fetch error object with a throwing code getter reaches the caller withheld', async () => {
-    const fetchFn = async () => { throw { message: 'x', get code() { throw new Error(`leak ${oddKey}`) } } } // eslint-disable-line no-throw-literal
+    const fetchFn = async () => { throw { message: 'x', get code() { throw new Error(`leak ${oddKey}`) } } }
     const err = await failure(createAnthropicGeminiShimClient({ apiKey: oddKey, fetchFn }))
     assert.equal(err.message, GEMINI_DETAILS_WITHHELD_MESSAGE)
     assert.ok(!everyText(err).includes(oddKey), 'no key material')

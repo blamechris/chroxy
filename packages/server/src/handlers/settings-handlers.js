@@ -987,6 +987,7 @@ function handleSetPromptEvaluatorSkipPattern(ws, client, msg, ctx) {
   // the operator gets no feedback when their pattern is broken.
   if (typeof msg.value === 'string' && msg.value.length > 0) {
     try {
+      // eslint-disable-next-line no-new -- constructed only to validate the pattern: the constructor throws on a malformed one
       new RegExp(msg.value, 'i')
     } catch (err) {
       sendSessionError(ws, ctx, `Invalid pattern: ${err.message || 'malformed regex'}`)

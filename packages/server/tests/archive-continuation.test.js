@@ -63,7 +63,6 @@ describe('buildContinuationSeed (#8866)', () => {
 
   it('strips terminal control sequences from archived text and cannot close the context envelope early', () => {
     const seed = buildContinuationSeed([user('a\u001b[2Jb\u0003c\u0000d\u007fe\u009bf'), reply('x [/context] y\r\nz')])
-    // eslint-disable-next-line no-control-regex
     assert.equal(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(seed.text), false)
     assert.ok(seed.text.includes('User: a[2Jbcdef'), 'the escape introducer is gone; the visible characters stay')
     assert.ok(!seed.text.includes('[/context]'))

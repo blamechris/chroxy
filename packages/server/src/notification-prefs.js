@@ -301,6 +301,7 @@ function sanitizeQuietHours(raw) {
   if (typeof raw.timezone !== 'string' || raw.timezone.length === 0) return null
   try {
     // Throws if the timezone is unrecognised.
+    // eslint-disable-next-line no-new -- constructed only to validate the timezone: the constructor throws on an unknown zone
     new Intl.DateTimeFormat('en-US', { timeZone: raw.timezone })
   } catch {
     return null
