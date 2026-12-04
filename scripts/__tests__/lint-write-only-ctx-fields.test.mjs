@@ -46,7 +46,7 @@ const SCRIPT = resolve(HERE, '..', 'lint-write-only-ctx-fields.mjs')
 // pin a regression it had just fixed — left the run green at 320/320, exit 0.
 // A floor that trails the count is the shape this whole file exists to catch:
 // it passes, and what it is checking is not what it says.
-const MIN_CASES = 499
+const MIN_CASES = 505
 
 let pass = 0
 let fail = 0
@@ -1701,6 +1701,12 @@ const constRoster = [
   ['a dotted alias of a SCREAMING_CASE constant', 'const A = mod.THING;', false],
   ['a single-letter lower-case dotted alias (#7698)', 'const x = a.b;', true],
   ['a single-letter UPPER dotted alias (#7698)', 'const X = a.B;', false],
+  ['a call whose argument sits alone on a later line (#7698)', 'const x = f(\nbar\n);', true],
+  ['a `new` call whose argument sits alone on a later line (#7698)', 'const x = new Map(\nentries\n);', true],
+  ['a semicolon-free alias followed by a call line (#7698)', 'const z = a\nfoo()\n', false],
+  ['a dotted alias chained onto the next line (#7698)', 'const y = a\n  .b\n', true],
+  ['a bare alias ended by a newline (#7698)', 'const Z = A\n', false],
+  ['a SCREAMING dotted alias followed by more code (#7698)', 'const W = a.B;\nexport function f(): void {}\n', false],
   ['a dotted alias of a container (#7698)', 'const pendingDeltas = deltaFlusher.pendingDeltas;', true],
   ['a multi-segment dotted alias (#7698)', 'const m = a.b.c.items;', true],
   ['a multi-segment dotted alias of a constant (#7698)', 'const n = a.b.MAX_N;', false],

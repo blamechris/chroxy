@@ -1605,8 +1605,10 @@ function isConstantInitializer(init) {
   if (/^(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=;\n]*)?=>/.test(t)) return true
   // A bare identifier or dotted path that ends the declaration is a CANDIDATE
   // alias; which candidates count as new state is decided below (#7698). A `(`
-  // or `<` after it means a CALL, which is state.
-  const alias = /^([A-Za-z_$][\w$]*)((?:\s*\??\s*\.\s*[A-Za-z_$][\w$]*)*)\s*(?:;|$)/m.exec(t)
+  // or `<` after it means a CALL, which is state. The match is anchored to the
+  // START of the initializer (no `m` flag, which let `^` match a later line of
+  // `f(\nbar\n)` and hide a call) and ends at `;`, a newline or the end.
+  const alias = /^([A-Za-z_$][\w$]*)((?:\s*\??\s*\.\s*[A-Za-z_$][\w$]*)*)[^\S\n]*(?:;|\r?\n|$)/.exec(t)
   if (alias) {
     // A BARE identifier is another name for a binding or import: excluded.
     if (alias[2] === '') return true
