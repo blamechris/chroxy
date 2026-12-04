@@ -3146,9 +3146,9 @@ helper. It was found by accident in `#7738`, where two tests silently never ran.
 It is the same family as `#7400` (results dropped, exit 0) but a different
 mechanism: there the tests ran and their results were lost; here they were never
 registered, so a floor on `# tests` cannot see them either (the floor would have
-to be the exact count, which is the hardcoded-list-beside-a-growing-set cause). A lint for a missing
-hook import would cover one spelling of the class (the "wired to only some
-of its callers").
+to be the exact count, which is the hardcoded-list-beside-a-growing-set cause).
+A lint for a missing hook import would cover one spelling of the class (the
+"wired to only some of its callers").
 
 **The guard:** `scripts/lib/assert-test-count.mjs`, which already fronts every
 `node --test` package script, now fails when the output holds a real `not ok`
@@ -3160,26 +3160,32 @@ cannot be forged by a test name (the runner escapes `#` in names; a test's own
 stdout is prefixed `# `). `packages/protocol`, the one package that ran
 `node --test` bare, now goes through the wrapper too (`--min 650`, live 738).
 
-**Proven red:** both fixtures exit 1 through the wrapper while bare `node --test`
-exits 0 (a PREMISE case asserts the latter, so a Node that fixes this says so).
-Removing the check turns five harness cases red in 12 s; dropping the directive
-exemption, the YAML skip or the line anchor each turns a control red. The
-fixtures are committed so the guard cannot be satisfied by zero rows.
+**Proven red:** both fixtures exit 1 through the wrapper while bare
+`node --test` exits 0 (a PREMISE case asserts the latter, so a Node that fixes
+this says so). Removing the check turns seven harness cases red in about 13 s;
+dropping the directive exemption, the YAML skip or the line anchor each turns a
+control red. The fixtures are committed so the guard cannot be satisfied by
+zero rows.
 
 **Fail-safe edges (review rounds):** a diagnostic block opened with `---` and
 never closed would have hidden every later line, so output that ends inside a
 block now fails too ("unterminated TAP YAML diagnostic block"), and a result
 line at the block's own indent or shallower ends it. On real node 22 output
 neither fires: quoted text sits at least two columns deeper than `---`, and a
-complete run closes every block. CRLF output is handled; the `\r?\n` split is
-belt-and-braces, since `\s` already absorbs `\r`.
+complete run closes every block (measured in review with failing and TODO
+tests whose messages quote TAP lines; the server suite's 28,692 tests and
+protocol's 738 then ran through the guard with neither firing). CRLF output is
+handled; the `\r?\n` split is belt-and-braces, since `\s` already absorbs `\r`.
 
 **Not covered (open):** the wrapper reads TAP only (`# tests`); a CI step that
 runs a test file raw, or pipes a non-TAP reporter, is outside it. Exposure on
-merge was zero: of the 13 raw `scripts/__tests__` steps in `ci.yml`, ten are
-hand-rolled harnesses with their own exit code, and the three that import
-`node:test` define no `describe` suite. A skipped suite (`{ skip: true }`,
-`describe.skip`) is out of scope by design: its body is never evaluated.
+merge was zero: four `scripts/__tests__` files import `node:test` and none
+defines a `describe` suite. Three of them (`updater-feed`, `report-coverage`,
+`blocked-report`) already reach the wrapper through `tee` and `--min`; the
+fourth, `check-project-rules`, runs raw with `test()` only. The other raw steps
+are hand-rolled harnesses with their own exit code. A skipped suite
+(`{ skip: true }`, `describe.skip`) is out of scope by design: its body is never
+evaluated.
 
 **Guard against it:** when a rule says "trust signal X over signal Y", find the
 case where X is the liar and write that case down next to the rule.
