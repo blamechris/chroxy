@@ -1482,14 +1482,24 @@ describe('#8207 a registry entry repointed MID-LADDER resets on the retry that d
     expect(getHistoryCursors(), "A's cursors would ride out in B's auth.historyCursors").toEqual({})
   })
 
-  it('resets exactly once across the repoint and the B retries that follow (attempts 2..n)', async () => {
+  // The ladder delay is jittered (`d + floor(random * d * 0.5)`), so the retry
+  // timing is a RANGE, not a point. Pin both extremes of `Math.random` so the
+  // advance window below is proven against the fastest and the slowest ladder.
+  let randomSpy: ReturnType<typeof vi.spyOn> | null = null
+  afterEach(() => { randomSpy?.mockRestore(); randomSpy = null })
+
+  it.each([0, 0.9999])('resets exactly once across the repoint and the B retries that follow (attempts 2..n), Math.random pinned to %s', async (pinned) => {
+    randomSpy = vi.spyOn(Math, 'random').mockReturnValue(pinned)
     bProbeRejects = true
     const forgetSpy = vi.fn(realActions.forgetSession)
     const resetSpy = vi.fn(realActions._resetSessionMemory)
     useConnectionStore.setState({ forgetSession: forgetSpy, _resetSessionMemory: resetSpy } as unknown as Partial<State>)
-    // Ladder delays are 1s, 2s, 3s, 5s, 8s: 4s reaches two attempts against B and leaves
-    // three more for after B's own state is written.
-    await failFirstProbeAndAdvance(SERVER_B_URL, 4_000)
+    // Ladder delays are 1s, 2s, 3s, 5s, 8s, each jittered up by < 50%. The 1st B
+    // probe lands at 1000..1499 ms and the 2nd at 3000..4498 ms (1499 + 2999 worst
+    // case); the 3rd cannot land before 6000 ms (1000 + 2000 + 3000). 4_500 ms
+    // therefore always reaches two attempts against B and never a third, leaving
+    // the rest for after B's own state is written.
+    await failFirstProbeAndAdvance(SERVER_B_URL, 4_500)
     const bProbes = () => dialed.filter((u) => u.includes('server-b')).length
     expect(bProbes(), 'control: the ladder took at least two attempts against B').toBeGreaterThan(1)
     expect(forgetSpy).toHaveBeenCalledTimes(1)
