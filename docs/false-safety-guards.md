@@ -3115,3 +3115,71 @@ observation lives in before reading or cancelling the probe, release it in a
 run the match inline) rather than by trusting that a wide threshold would
 trip. A check that removes a sibling assertion needs the same question asked
 of what is left standing.
+
+### 40. The suite that reported `not ok` and exited 0 — `#7739`
+
+This entry **inverts the rule the rest of this repo teaches.** `AGENTS.md` says
+to check the exit code, not the output, because `cmd | grep -c FAIL` reports
+`grep`'s status and a green-looking summary can lie. Here the exit code is the
+signal that lies and the `not ok` line is the only truth.
+
+A `describe` body that throws while it is being **defined** (a hook that was
+never imported, an undefined helper, a bad destructure, a TDZ read) is printed
+as a suite-level result and nothing else:
+
+```
+not ok 2 - suite whose BODY throws at definition time
+# tests 1
+# suites 2
+# pass 1
+# fail 0
+# cancelled 0
+EXIT = 0
+```
+
+The suite's tests were never registered. `# tests` does not count them, `# fail`
+is 0, `# cancelled` is 0 (unlike a throwing `before()`, `#7648`), and the runner
+exits 0. Every machine-readable signal is green. Measured on node v22.23.2 with
+two committed fixtures: a missing `beforeEach` import and a call to an undefined
+helper. It was found by accident in `#7738`, where two tests silently never ran.
+
+It is the same family as `#7400` (results dropped, exit 0) but a different
+mechanism: there the tests ran and their results were lost; here they were never
+registered, so a floor on `# tests` cannot see them either (the floor would have
+to be the exact count, which is the hardcoded-list-beside-a-growing-set cause). A lint for a missing
+hook import would cover one spelling of the class (the "wired to only some
+of its callers").
+
+**The guard:** `scripts/lib/assert-test-count.mjs`, which already fronts every
+`node --test` package script, now fails when the output holds a real `not ok`
+result line with no `# TODO` / `# SKIP` directive while the summary says
+`# fail 0` and `# cancelled 0`. A genuinely failing test makes `# fail` positive
+and is still reported by the existing path with its existing message. It
+matches only result lines (`^\s*not ok <n>`), skips diagnostic YAML blocks, and
+cannot be forged by a test name (the runner escapes `#` in names; a test's own
+stdout is prefixed `# `). `packages/protocol`, the one package that ran
+`node --test` bare, now goes through the wrapper too (`--min 650`, live 738).
+
+**Proven red:** both fixtures exit 1 through the wrapper while bare `node --test`
+exits 0 (a PREMISE case asserts the latter, so a Node that fixes this says so).
+Removing the check turns five harness cases red in 12 s; dropping the directive
+exemption, the YAML skip or the line anchor each turns a control red. The
+fixtures are committed so the guard cannot be satisfied by zero rows.
+
+**Fail-safe edges (review rounds):** a diagnostic block opened with `---` and
+never closed would have hidden every later line, so output that ends inside a
+block now fails too ("unterminated TAP YAML diagnostic block"), and a result
+line at the block's own indent or shallower ends it. On real node 22 output
+neither fires: quoted text sits at least two columns deeper than `---`, and a
+complete run closes every block. CRLF output is handled; the `\r?\n` split is
+belt-and-braces, since `\s` already absorbs `\r`.
+
+**Not covered (open):** the wrapper reads TAP only (`# tests`); a CI step that
+runs a test file raw, or pipes a non-TAP reporter, is outside it. Exposure on
+merge was zero: of the 13 raw `scripts/__tests__` steps in `ci.yml`, ten are
+hand-rolled harnesses with their own exit code, and the three that import
+`node:test` define no `describe` suite. A skipped suite (`{ skip: true }`,
+`describe.skip`) is out of scope by design: its body is never evaluated.
+
+**Guard against it:** when a rule says "trust signal X over signal Y", find the
+case where X is the liar and write that case down next to the rule.
