@@ -30,7 +30,7 @@
  *     byok-tool-executor.js` `runWebFetch`) emits
  *     `Prompt: <prompt>\nURL: <url>\n\n<content>` — parsed into its
  *     three parts so the client can show the source URL as a link and
- *     the body as formatted text. The claude-tui provider (the default)
+ *     the body as formatted text. The claude-tui provider
  *     forwards the Agent SDK's `WebFetchOutput` as
  *     `JSON.stringify({ bytes, code, codeText, result, durationMs, url })`
  *     (`claude-tui-tool-response.js` has no WebFetch rule, so the hook's

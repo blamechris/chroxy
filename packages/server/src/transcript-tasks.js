@@ -3,7 +3,7 @@
 // Monitor streams), a pending ScheduleWakeup, and (#7327) the most recently
 // OBSERVED model from a Claude Code session transcript
 // (`~/.claude/projects/<slug>/<sessionId>.jsonl`). The model field exists
-// because claude-tui — the default provider — is a PTY-driven interactive
+// because claude-tui is a PTY-driven interactive
 // TUI with no structured init event of its own (unlike cli-session/sdk-
 // session, which learn their booted model from the CLI/SDK's own init
 // payload); the transcript's `message.model` on assistant entries is the

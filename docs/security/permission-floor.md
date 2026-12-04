@@ -391,7 +391,7 @@ IN-PROCESS (SDK / BYOK / supported provider adapters)
   SDK Auto PreToolUse ──→ PermissionManager             │
                          └─ isFlooredTarget(...) ───────┤
                                                         │
-HOOK-ROUTED (claude-tui = the DEFAULT provider, cli-session)
+HOOK-ROUTED (claude-tui and cli-session)
   Claude Code PreToolUse → hooks/permission-hook.sh      │  permission-floor.js
      ├─ approve / plan  → POST /permission (prompt)      │  (single source of truth)
      └─ auto / acceptEdits                               │

@@ -169,7 +169,7 @@ export interface AwaitingFirstOutputState extends SessionBusyState {
  * `error` (a provider error: the turn has already answered). NOT output: the
  * client-side `'thinking'` spinner placeholder (`filterThinking`'s target),
  * `system` lines, an EMPTY `response` (the slot a `stream_start` opens before
- * its first delta; claude-tui, the default provider, emits it as the turn
+ * its first delta; claude-tui emits it as the turn
  * begins), and user bubbles that are still queued (they are follow-ups
  * behind the running turn, not the turn's own prompt).
  *

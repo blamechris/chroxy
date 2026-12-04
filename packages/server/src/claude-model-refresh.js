@@ -4,7 +4,7 @@
  *
  * The picker is fed by the live list `claude` reports (`supportedModels()`).
  * Chroxy used to ask for it only when a claude-sdk session initialised, so a
- * daemon whose sessions are claude-tui (the default) kept the list it warmed
+ * daemon whose sessions are claude-tui kept the list it warmed
  * from `models-cache.json` at boot indefinitely.
  *
  * WHEN it runs: only from a user-created claude-tui session, after that

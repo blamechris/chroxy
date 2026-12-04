@@ -564,7 +564,7 @@ export function createPermissionHandler({ sendFn, broadcastFn, validateBearerAut
    * ITSELF, in shell, and never reaches `permission-manager.js` — so the
    * protected-path / secret-read floor that #6794/#6803 put in front of every
    * lenient-mode short-circuit did not exist for the hook-routed providers
-   * (claude-tui — the DEFAULT provider — and cli-session). Under `auto` /
+   * (claude-tui and cli-session). Under `auto` /
    * `acceptEdits` those sessions read `.env` / `id_rsa` and wrote into `.git`/
    * `.claude` with no prompt.
    *

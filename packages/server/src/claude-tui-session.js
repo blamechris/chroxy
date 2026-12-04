@@ -18,7 +18,7 @@ import {
 } from 'fs'
 // #6132 (HOL fix from #5337): the per-turn hook-drain hot path uses async fs so a
 // slow/stuck sink (FUSE/NFS, full disk, tmpwatch race) can't block the shared
-// event loop — which would freeze EVERY claude-tui session (the default provider).
+// event loop — which would freeze EVERY claude-tui session.
 import { lstat, open, readdir, unlink } from 'fs/promises'
 import { tmpdir } from 'os'
 import { claudeConfigDir, sanitizeClaudeConfigDirEnv } from './utils/claude-config-dir.js'

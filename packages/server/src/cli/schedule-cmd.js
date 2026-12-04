@@ -16,7 +16,7 @@
  *   - `scheduledProviderRefusalReason` — the exact "will this provider be
  *     refused?" check `scheduler.js` runs before every fire. A task whose
  *     target provider has no in-process permission answering (including the
- *     daemon DEFAULT `claude-tui`) gets a clear warning at create/edit time
+ *     `claude-tui`) gets a clear warning at create/edit time
  *     instead of silently sitting dead until an operator notices `refused`
  *     outcomes days later.
  *   - `resolveScheduledPermissionMode` — the exact clamp the engine applies

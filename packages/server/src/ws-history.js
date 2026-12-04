@@ -1867,8 +1867,7 @@ export function resendPendingQuestions(ctx, ws, sessionId) {
  *
  * It delegates to `permissions.resendPendingPermissions` — the ONE
  * implementation, which the connect-time (unfiltered) resend also uses — and
- * covers both the SDK-held and the hook-held (claude-tui, the default
- * provider) pending sets.
+ * covers both the SDK-held and the hook-held (claude-tui) pending sets.
  *
  * `ctx.permissions` is the permission handler; ctx fixtures that never built
  * one have nothing to re-send, hence the optional chain on it alone — the

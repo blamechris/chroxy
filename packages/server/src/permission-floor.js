@@ -6,7 +6,7 @@
  *   - IN-PROCESS (SDK / BYOK / codex app-server): `permission-manager.js`
  *     `handlePermission` calls {@link isFlooredTarget} before every lenient-mode
  *     short-circuit (auto / an `allow` rule / acceptEdits).
- *   - HOOK-ROUTED (claude-tui — the DEFAULT provider — and cli-session):
+ *   - HOOK-ROUTED (claude-tui and cli-session):
  *     `hooks/permission-hook.sh` decides auto / acceptEdits in SHELL, so it
  *     cannot import this module. It instead consults `POST /permission-floor`
  *     (`ws-permissions.js` `handlePermissionFloorCheck`), which calls the SAME
