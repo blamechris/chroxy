@@ -2127,6 +2127,12 @@ jobs:
         # `gtimeout` on it.
         run: bash scripts/__tests__/run-with-timeout.test.sh
 
+      - name: Run chromium-missing-libs.mjs tests
+        # #9487 — the dependency-list lookup the Dashboard Smoke job's apt step
+        # trusts. Its fail-closed cases (no nativeDeps.js, unknown distro, empty
+        # list) are asserted at the process boundary: rc 2 AND empty stdout.
+        run: node scripts/__tests__/chromium-missing-libs.test.mjs
+
       - name: Every hand-rolled harness goes red when its cases stop running
         # #7653 — eleven of the repo's sixteen hand-rolled harnesses printed
         # their normal summary with every counter at zero and exited 0: "all
@@ -2273,9 +2279,64 @@ jobs:
       - name: Build dashboard
         run: npm run build -w @chroxy/dashboard
 
-      - name: Install Playwright chromium
+      # #9487 — the install is TWO bounded steps, not `install --with-deps`.
+      #
+      # `--with-deps` apt-installs Playwright's `tools` list (xvfb and ~20 MB of
+      # font packages) plus its `chromium` shared libraries on every run. A slow
+      # mirror (27 kB/s, twice on 2026-12-04) spent this job's whole 15 minutes
+      # inside that one call, and the job was CANCELLED with no verdict, which
+      # blocks gated merges. Headless chromium here needs no fonts and no xvfb,
+      # and the hosted image already carries the libraries, so each half now has
+      # its own `timeout-minutes`: a stall fails as "The action '<step>' has
+      # timed out after N minutes" naming the step, not as a bare cancellation.
+      - name: Download Playwright chromium (CDN, no apt)
+        timeout-minutes: 5
         working-directory: packages/server
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install chromium
+
+      - name: Install missing chromium system libraries (apt only if needed)
+        # scripts/chromium-missing-libs.mjs reads the `chromium` list for this
+        # runner's distro out of the installed playwright-core's own
+        # nativeDeps.js (so it follows Playwright upgrades), adds the
+        # libfontconfig*/libfreetype* rendering libs, drops every font package
+        # and xvfb, and prints what dpkg says is NOT installed. Expect it to
+        # print nothing on the hosted image.
+        #
+        # When nothing is missing NO apt command runs, not even `apt-get
+        # update`: that is a mirror round trip too, and the mirror is the thing
+        # that stalled.
+        #
+        # FAIL CLOSED: the script exits 2 with an empty stdout when it cannot
+        # determine the list (no nativeDeps.js, no entry for this distro, an
+        # empty list, no dpkg-query). `set -e` makes that fail THIS step; it must
+        # never be read as "nothing missing" (docs/false-safety-guards.md). The
+        # assignment below is deliberately not piped, so its exit status is the
+        # script's.
+        #
+        # Budget: two attempts of (update 60 s + install 150 s), each under
+        # `timeout`, is at most 420 s, inside this step's 8 minutes, so a hung
+        # apt ends as a named step timeout rather than eating the job.
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          missing="$(node scripts/chromium-missing-libs.mjs)"
+          if [ -z "$missing" ]; then
+            echo "No chromium system libraries missing; skipping apt entirely."
+            exit 0
+          fi
+          echo "Missing chromium system libraries:"
+          echo "$missing"
+          mapfile -t pkgs <<< "$missing"
+          export DEBIAN_FRONTEND=noninteractive
+          for attempt in 1 2; do
+            if timeout -k 10 60 sudo apt-get update \
+              && timeout -k 10 150 sudo apt-get install -y --no-install-recommends "${pkgs[@]}"; then
+              exit 0
+            fi
+            echo "apt attempt $attempt failed or timed out"
+          done
+          echo "::error::could not install the missing chromium system libraries"
+          exit 1
 
       - name: Seed local server config
         # A fixed token + externalUrl: the externalUrl makes server-cmd skip the
