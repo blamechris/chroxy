@@ -44,8 +44,14 @@ export const ENVIRONMENT_HAS_LIVE_SESSIONS = 'ENVIRONMENT_HAS_LIVE_SESSIONS'
  * holds the environment lock across `createSession`), so one snapshot is not
  * enough; an unbounded loop would let a client that creates sessions in a loop
  * wedge an operator's force-destroy. Bounded, then the destroy proceeds — the
- * operator asked for `force`, and a straggler is a session the container
- * teardown was going to kill anyway.
+ * operator asked for `force`.
+ *
+ * #7589: a session left over after the bound is no longer simply stranded.
+ * `EnvironmentManager.destroy()` takes its mid-teardown hold before it queues
+ * for the environment lock, so no create that begins after the cascade can
+ * attach, and it hands whatever is STILL attached once it holds the lock back
+ * through `onLiveSessions` (below) for a clean teardown while the container is
+ * still alive.
  */
 export const MAX_CASCADE_PASSES = 5
 
@@ -89,42 +95,57 @@ export async function destroyEnvironmentWithSessions({
 }) {
   const destroyedSessions = []
   assertAuthorized(isAuthorized)
+  const hasSessionManager = !!sessionManager && typeof sessionManager.destroySession === 'function'
+
+  // Push BEFORE the destroy, deliberately (#7571 review S2). This list is two
+  // things at once: the caller's report, and — via the `pending` filter in the
+  // drain loop and in `onLiveSessions` — the cascade's own record of what it has
+  // already attempted. Pushing after a successful destroy would make a session
+  // whose `destroySession` throws deterministically re-enter `pending` on every
+  // pass, so ONE broken session could consume all MAX_CASCADE_PASSES and starve
+  // the sessions behind it of a clean teardown — the exact outcome the cascade
+  // exists to prevent.
+  //
+  // The cost is that `destroyedSessions` can name a session whose teardown
+  // threw, so it is "attempted", not "confirmed". That misreport is confined to
+  // the handlers' `log.warn` summary; nothing branches on the list, and the
+  // environment goes away regardless. Attempted-once-each is the right trade
+  // against starve-the-rest-for-one-bad-session.
+  const destroyOne = (sessionId) => {
+    destroyedSessions.push(sessionId)
+    try {
+      sessionManager.destroySession(sessionId)
+    } catch (err) {
+      // A session that fails to tear down must not block the destroy the
+      // operator explicitly forced — the container teardown below ends it
+      // regardless. Log loudly; never rethrow.
+      log.error(`force-destroy: failed to destroy session ${sessionId} in ${environmentId}: ${err?.stack || err}`)
+    }
+  }
+
+  // #7589 — runs inside `EnvironmentManager.destroy()` once it holds the lock
+  // and the mid-teardown marker, synchronously, before the container is touched.
+  const onLiveSessions = hasSessionManager
+    ? (ids) => {
+        const pending = ids.filter((id) => !destroyedSessions.includes(id))
+        if (pending.length === 0) return
+        log.warn(`force-destroy: ${pending.length} session(s) attached to ${environmentId} after the cascade drained it — tearing them down cleanly before the container goes: ${pending.join(', ')}`)
+        for (const sessionId of pending) destroyOne(sessionId)
+      }
+    : undefined
 
   if (force) {
     // Drain first, so every session gets a real teardown while its container is
     // still alive. Re-read between passes: `env.sessions` is mutated by
     // `_cleanupSessionMaps` as each destroy lands, and a session can attach
     // mid-cascade.
-    if (sessionManager && typeof sessionManager.destroySession === 'function') {
+    if (hasSessionManager) {
       for (let pass = 0; pass < MAX_CASCADE_PASSES; pass++) {
         const live = [...(environmentManager.get?.(environmentId)?.sessions || [])]
         const pending = live.filter((id) => !destroyedSessions.includes(id))
         if (pending.length === 0) break
         for (const sessionId of pending) {
-          // Push BEFORE the destroy, deliberately (#7571 review S2). This list
-          // is two things at once: the caller's report, and — via the `pending`
-          // filter above — the loop's own record of what it has already
-          // attempted. Pushing after a successful destroy would make a session
-          // whose `destroySession` throws deterministically re-enter `pending`
-          // on every pass, so ONE broken session could consume all
-          // MAX_CASCADE_PASSES and starve the sessions behind it of a clean
-          // teardown — the exact outcome the cascade exists to prevent.
-          //
-          // The cost is that `destroyedSessions` can name a session whose
-          // teardown threw, so it is "attempted", not "confirmed". That
-          // misreport is confined to the handlers' `log.warn` summary; nothing
-          // branches on the list, and the environment goes away regardless.
-          // Attempted-once-each is the right trade against
-          // starve-the-rest-for-one-bad-session.
-          destroyedSessions.push(sessionId)
-          try {
-            sessionManager.destroySession(sessionId)
-          } catch (err) {
-            // A session that fails to tear down must not block the destroy the
-            // operator explicitly forced — the container teardown below ends it
-            // regardless. Log loudly; never rethrow.
-            log.error(`force-destroy: failed to destroy session ${sessionId} in ${environmentId}: ${err?.stack || err}`)
-          }
+          destroyOne(sessionId)
         }
       }
     } else if ((environmentManager.get?.(environmentId)?.sessions || []).length > 0) {
@@ -137,6 +158,6 @@ export async function destroyEnvironmentWithSessions({
   // attached after the last pass must not turn an explicit force into a
   // failure.
   assertAuthorized(isAuthorized)
-  await environmentManager.destroy(environmentId, { force, isAuthorized })
+  await environmentManager.destroy(environmentId, { force, isAuthorized, onLiveSessions })
   return { destroyedSessions }
 }
