@@ -961,18 +961,11 @@ const MUTATOR_AHEAD = new RegExp(`^\\s*\\??\\s*\\.\\s*(?:${MUTATORS.join('|')})\
  * several times over; one longer than that reads as a READ, which is the
  * rescue direction. Both sides are pinned.
  *
- * ONE window, THREE accessor predicates: `o[k] = v` (#7537), `o[k]++` (#7553)
- * and `delete o[k]` (#7691) are separated from their operator — or from the end
- * of the expression — by the same arbitrary index expression, so a second
- * number here would be a second thing to drift. Both sides of 256 are pinned
- * for each.
- *
- * The PREFIX increment is the one that is NOT on it: `++o[k]` reaches
- * `mutatesAtFirstAccessorStep` through the 64-byte operator slice it inherited
- * from #7558, so a key longer than ~62 characters makes it a read where its
- * three siblings are writes. Rescue-direction, pre-existing, and filed rather
- * than folded — `delete` was moved onto 256 here because this PR is what put it
- * on a window at all.
+ * ONE window, FOUR accessor predicates: `o[k] = v` (#7537), `o[k]++` (#7553),
+ * `delete o[k]` (#7691) and `++o[k]` (#7558) are separated from their operator
+ * — or from the end of the expression — by the same arbitrary index
+ * expression, so a second number here would be a second thing to drift. Both
+ * sides of 256 are pinned for each.
  */
 const ACCESSOR_ASSIGN_WINDOW = 256
 
@@ -1446,7 +1439,12 @@ function isWriteAt(text, index, end, { inPlaceMutationIsWrite = false } = {}) {
         // An accessor follows, so this is not a rebind of the binding. Whether
         // it is a mutation OF the binding depends on the step being the last
         // one — `++o.a.b` reaches past it and only READS `o`.
-        return mutatesAtFirstAccessorStep(after) && inPlaceMutationIsWrite && atStatementStart(text, index)
+        // The WIDE window, like every other accessor predicate: an index
+        // expression is arbitrary source, and on the 64-byte `after` slice
+        // `accessorStepEnd` hit an unbalanced `[` past ~62 characters, making
+        // `++o[<long key>]` a READ beside its three WRITE siblings (#7701).
+        return mutatesAtFirstAccessorStep(text.slice(end, end + ACCESSOR_ASSIGN_WINDOW)) &&
+          inPlaceMutationIsWrite && atStatementStart(text, index)
       }
     }
     return atStatementStart(text, index)
