@@ -91,14 +91,20 @@ export const useNotificationStore = create<NotificationState>((set) => ({
       };
       const cutoff = Date.now() - ACTIVITY_TTL_MS;
       // A re-delivered request (reconnect resend, subscribe replay) must not add a
-      // second row: drop any prior row for the same (requestId, eventType). The
-      // history is AsyncStorage-backed, so this holds after in-memory state resets.
-      const prior = entry.requestId
-        ? state.activityHistory.filter(
-            (e) => !(e.requestId === entry.requestId && e.eventType === entry.eventType),
+      // second row: update the prior row for the same (requestId, eventType) in
+      // place, keeping its position and first-arrival timestamp. The history is
+      // AsyncStorage-backed, so this holds after in-memory state resets.
+      const priorIdx = entry.requestId
+        ? state.activityHistory.findIndex(
+            (e) => e.requestId === entry.requestId && e.eventType === entry.eventType,
           )
-        : state.activityHistory;
-      const updated = [...prior, entry]
+        : -1;
+      const merged = priorIdx === -1
+        ? [...state.activityHistory, entry]
+        : state.activityHistory.map((e, i) =>
+            i === priorIdx ? { ...entry, id: e.id, timestamp: e.timestamp } : e,
+          );
+      const updated = merged
         .filter((e) => e.timestamp > cutoff)
         .slice(-MAX_ACTIVITY_ENTRIES);
       persistActivity(updated);

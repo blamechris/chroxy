@@ -8,6 +8,7 @@ import { _testMessageHandler, setStore } from '../../store/message-handler';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 import { createEmptySessionState } from '../../store/utils';
 import { useNotificationStore } from '../../store/notifications';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import type { ConnectionState } from '../../store/types';
 
 jest.mock('@react-native-async-storage/async-storage', () => ({
@@ -92,5 +93,46 @@ describe('permission_request activity history (#8341)', () => {
     add(n('a'));
     add(n('b'));
     expect(rows('completed')).toHaveLength(2);
+  });
+
+  it('keeps the first-arrival timestamp and position when redelivered later', () => {
+    boot();
+    const nowSpy = jest.spyOn(Date, 'now');
+    const base = 1_800_000_000_000;
+    nowSpy.mockReturnValue(base);
+    _testMessageHandler.handle(frame('s2', 'req-1'));
+    nowSpy.mockReturnValue(base + 1000);
+    _testMessageHandler.handle(frame('s2', 'req-2'));
+    nowSpy.mockReturnValue(base + 600_000);
+    _testMessageHandler.handle(frame('s2', 'req-1'));
+    nowSpy.mockRestore();
+    const r = rows();
+    expect(r.map((e) => e.requestId)).toEqual(['req-1', 'req-2']);
+    expect(r[0].timestamp).toBe(base);
+  });
+
+  it('keys on eventType too: same requestId, different event type, two rows', () => {
+    boot();
+    const add = useNotificationStore.getState().addSessionNotification;
+    const n = (id: string, eventType: 'permission' | 'completed') => ({
+      id, sessionId: 's2', sessionName: 'B', eventType, message: 'm', timestamp: Date.now(), requestId: 'req-1',
+    });
+    add(n('a', 'permission'));
+    add(n('b', 'completed'));
+    expect(useNotificationStore.getState().activityHistory).toHaveLength(2);
+  });
+
+  it('dedupes against rows hydrated from storage and keeps old rows without requestId', async () => {
+    boot();
+    const now = Date.now();
+    (AsyncStorage.getItem as jest.Mock).mockResolvedValueOnce(JSON.stringify([
+      { id: 'old', sessionId: 's2', sessionName: 'B', eventType: 'permission', message: 'old', timestamp: now - 5000 },
+      { id: 'h', sessionId: 's2', sessionName: 'B', eventType: 'permission', message: 'Bash', timestamp: now - 4000, requestId: 'req-1' },
+    ]));
+    await useNotificationStore.getState().loadActivityHistory();
+    _testMessageHandler.handle(frame('s2', 'req-1'));
+    const r = rows();
+    expect(r.map((e) => e.id)).toEqual(['old', 'h']);
+    expect(r[1].timestamp).toBe(now - 4000);
   });
 });
