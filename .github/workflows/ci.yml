@@ -2127,6 +2127,18 @@ jobs:
         # `gtimeout` on it.
         run: bash scripts/__tests__/run-with-timeout.test.sh
 
+      - name: Run chromium-missing-libs.mjs tests
+        # #9487 — the dependency-list lookup the Dashboard Smoke job's apt step
+        # trusts. Its fail-closed cases (no nativeDeps.js, unknown distro, empty
+        # list) are asserted at the process boundary: rc 2 AND empty stdout.
+        run: node scripts/__tests__/chromium-missing-libs.test.mjs
+
+      - name: Run install-chromium-libs.sh tests
+        # #9487 — the Dashboard Smoke apt step's body, driven with fake
+        # timeout/sudo/apt-get on a temp PATH: zero apt calls when nothing is
+        # missing, retry, double failure, and a failing or crashing lister.
+        run: bash scripts/__tests__/install-chromium-libs.test.sh
+
       - name: Every hand-rolled harness goes red when its cases stop running
         # #7653 — eleven of the repo's sixteen hand-rolled harnesses printed
         # their normal summary with every counter at zero and exited 0: "all
@@ -2273,9 +2285,41 @@ jobs:
       - name: Build dashboard
         run: npm run build -w @chroxy/dashboard
 
-      - name: Install Playwright chromium
+      # #9487 — the install is TWO bounded steps, not `install --with-deps`.
+      #
+      # `--with-deps` apt-installs Playwright's `tools` list (xvfb and ~20 MB of
+      # font packages) plus its `chromium` shared libraries on every run. A slow
+      # mirror (27 kB/s, twice on 2026-12-04) spent this job's whole 15 minutes
+      # inside that one call, and the job was CANCELLED with no verdict, which
+      # blocks gated merges. Headless chromium here needs no fonts and no xvfb,
+      # and the hosted image already carries the libraries, so each half now has
+      # its own `timeout-minutes`: a stall fails as "The action '<step>' has
+      # timed out after N minutes" naming the step, not as a bare cancellation.
+      - name: Download Playwright chromium (CDN, no apt)
+        timeout-minutes: 5
         working-directory: packages/server
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install chromium
+
+      - name: Install missing chromium system libraries (apt only if needed)
+        # scripts/install-chromium-libs.sh (tested by
+        # scripts/__tests__/install-chromium-libs.test.sh) asks
+        # scripts/chromium-missing-libs.mjs which of Playwright's `chromium`
+        # libraries (plus libfontconfig*/libfreetype*; no font packages, no xvfb)
+        # dpkg lacks. Expect none on the hosted image, in which case NO apt
+        # command runs, not even `apt-get update`: that is a mirror round trip
+        # too, and the mirror is what stalled.
+        #
+        # FAIL CLOSED: a lister that cannot determine the list (exit 2) or
+        # crashes fails this step; it is never read as "nothing missing"
+        # (docs/false-safety-guards.md). The lister's stdout must END with a
+        # line `OK <N>` (N >= 1 packages checked); a run that exits 0 without
+        # that marker (it never ran, or was cut off) also fails the step, and
+        # package names are validated against the Debian grammar before any can
+        # reach apt. Otherwise two attempts of (update 60 s +
+        # install 150 s), each under `timeout`, are at most 420 s, inside this
+        # step's 8 minutes, so a hung apt ends as a named step timeout.
+        timeout-minutes: 8
+        run: bash scripts/install-chromium-libs.sh
 
       - name: Seed local server config
         # A fixed token + externalUrl: the externalUrl makes server-cmd skip the
