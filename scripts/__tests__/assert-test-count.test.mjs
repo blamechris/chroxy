@@ -32,7 +32,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 35
+const EXPECTED_CASES = 37
 
 let pass = 0
 let fail = 0
@@ -385,6 +385,53 @@ await test('a repeated signal is forwarded at most once (#8795 S1)', async () =>
     let n = 0
     try { n = readFileSync(f.pidFile + '.cnt', 'utf8').length } catch {}
     eq(n, 1, 'SIGTERMs the child received')
+  } finally {
+    f.cleanup()
+  }
+})
+// The child prints a clean summary, leaves a grandchild holding the inherited
+// stdout pipe, and exits 0 — so the wrapper's `exit` has fired and `close` is
+// stuck waiting on EOF (#8795 B1b).
+const startExitedChildFixture = async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'assert-test-count-8795-'))
+  const gcFile = join(dir, 'gc.pid')
+  const childCode =
+    "process.stdout.write('# tests 5\\n# fail 0\\n');" +
+    "require('child_process').spawn(process.execPath,['-e'," +
+    "\"require('fs').writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>{},20000)\"," +
+    `process.argv[1],'${FIXTURE_MARK}'],{stdio:'inherit'});` +
+    "setTimeout(()=>process.exit(0),200)"
+  const proc = spawn(process.execPath, [script, '--min', '1', process.execPath, '-e', childCode, gcFile],
+    { env: { ...insulatedEnv }, stdio: ['ignore', 'pipe', 'pipe'] })
+  proc.stdout.resume(); proc.stderr.resume()
+  let exited = null
+  const exit = new Promise((r) => proc.on('exit', (code, signal) => { exited = { code, signal }; r(exited) }))
+  let gc = null
+  await waitUntil(() => { try { gc = Number(readFileSync(gcFile, 'utf8')); return gc > 0 } catch { return false } })
+  await sleep(500) // the direct child (200 ms) is gone by now
+  const cleanup = () => {
+    if (gc && alive(gc)) { try { process.kill(gc, 'SIGKILL') } catch {} }
+    if (exited === null) { try { proc.kill('SIGKILL') } catch {} }
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return { proc, exit, cleanup, hasExited: () => exited !== null }
+}
+await test('SIGTERM after the child already exited, with a grandchild holding stdout, still terminates the wrapper (#8795 B1b)', async () => {
+  const f = await startExitedChildFixture()
+  try {
+    process.kill(f.proc.pid, 'SIGTERM')
+    const done = await Promise.race([f.exit, sleep(WAIT_MS).then(() => null)])
+    if (done === null) throw new Error(`wrapper still running ${WAIT_MS}ms after SIGTERM (child exited, grandchild holds stdout)`)
+    eq(done.signal, 'SIGTERM', 'wrapper exit signal')
+  } finally {
+    f.cleanup()
+  }
+})
+await test('CONTROL: with no signal the same fixture keeps waiting on the grandchild, as before #8795 (#8795 B1b)', async () => {
+  const f = await startExitedChildFixture()
+  try {
+    await sleep(1000)
+    if (f.hasExited()) throw new Error('wrapper exited on its own while a grandchild still held stdout; the no-signal path changed')
   } finally {
     f.cleanup()
   }

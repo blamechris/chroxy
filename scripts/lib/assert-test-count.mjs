@@ -181,6 +181,7 @@ if (process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS !== undefined) {
   }
 }
 let forwardedSignal = null
+let deadlineArmed = false
 const alreadyForwarded = new Set()
 const forwarders = new Map()
 
@@ -210,18 +211,34 @@ const finishInterrupted = () => {
 if (process.platform !== 'win32') {
   for (const sig of FORWARDED_SIGNALS) {
     const fn = () => {
-      if (alreadyForwarded.has(sig)) return
-      alreadyForwarded.add(sig)
+      // INVARIANT: once ANY handled signal arrives, the wrapper terminates in
+      // bounded time whatever the state of the child or its stdio. So the
+      // bookkeeping and the deadline come FIRST, before every early return; a
+      // return placed above them would swallow the signal (a child that already
+      // exited while a grandchild holds our stdout pipe open leaves `close`,
+      // the only other finisher, waiting on EOF forever).
       if (forwardedSignal === null) forwardedSignal = sig
-      if (child.exitCode !== null || child.signalCode !== null) return
+      if (!deadlineArmed) {
+        deadlineArmed = true
+        // Deliberately REF'd: it must keep the loop alive and fire even if the
+        // child's pipes never close. It is a backstop for a child that never
+        // emits `exit` (e.g. an unkillable one); no test can reach it, because
+        // the SIGKILL escalation always produces an `exit` first.
+        setTimeout(finishInterrupted, KILL_GRACE_MS + FINISH_MARGIN_MS)
+      }
+      if (alreadyForwarded.has(sig)) return // everything below ran for this name
+      alreadyForwarded.add(sig)
+      if (child.exitCode !== null || child.signalCode !== null) {
+        // Child already gone (its `exit` ran before we knew about the signal):
+        // nothing to forward, just let stdout drain briefly and finish.
+        setTimeout(finishInterrupted, STDOUT_DRAIN_MS)
+        return
+      }
       child.kill(sig)
       const killer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
       }, KILL_GRACE_MS)
       killer.unref()
-      // Deliberately REF'd: it must keep the loop alive and fire even if the
-      // child's pipes never close.
-      setTimeout(finishInterrupted, KILL_GRACE_MS + FINISH_MARGIN_MS)
     }
     forwarders.set(sig, fn)
     process.on(sig, fn)
