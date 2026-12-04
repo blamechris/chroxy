@@ -32,7 +32,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 31
+const EXPECTED_CASES = 35
 
 let pass = 0
 let fail = 0
@@ -329,9 +329,10 @@ await test('the child receives the SAME signal the wrapper got, not a stand-in (
 })
 await test('a child that ignores SIGTERM is SIGKILLed after the grace period, not waited on forever (#8795)',
   signalCase('SIGTERM', "process.on('SIGTERM',()=>{})", { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: '300' }))
-await test('a terminal-style SIGINT that reaches both wrapper and child is harmless (#8795)', async () => {
+await test('CONTROL (also passes on base; pins no-hang, not forwarding): a terminal-style SIGINT reaching both wrapper and child is harmless (#8795)', async () => {
   // Ctrl-C signals the whole foreground group, so the child gets its SIGINT
-  // directly AND via forwarding. Pin that the doubled delivery neither hangs nor
+  // directly AND via forwarding. This is a no-hang CONTROL: it passes without
+  // forwarding too, so the cases above carry the forwarding claim. Pin that the doubled delivery neither hangs nor
   // changes the verdict.
   const f = await startFixture("process.on('SIGINT',()=>setTimeout(()=>process.exit(0),100))")
   try {
@@ -344,6 +345,63 @@ await test('a terminal-style SIGINT that reaches both wrapper and child is harml
     if (!(await waitUntil(() => !alive(f.childPid)))) throw new Error('child survived')
   } finally {
     f.cleanup()
+  }
+})
+await test('a grandchild that inherited stdout cannot hang an interrupted wrapper (#8795 B1)', async () => {
+  // `close` waits for stdout EOF, and a grandchild holding the pipe keeps it
+  // open after the direct child is dead. The interrupted finish must not wait.
+  const f = await startFixture(
+    "process.on('SIGTERM',()=>{});" +
+    "require('child_process').spawn(process.execPath,['-e'," +
+    "\"require('fs').writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>{},15000)\"," +
+    "process.argv[1]+'.gc'],{stdio:'inherit'})",
+    { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: '300' })
+  let gc = null
+  try {
+    if (!f.ready) throw new Error('fixture never became ready')
+    if (!(await waitUntil(() => { try { gc = Number(readFileSync(f.pidFile + '.gc', 'utf8')); return gc > 0 } catch { return false } }))) {
+      throw new Error('grandchild never started')
+    }
+    process.kill(f.proc.pid, 'SIGTERM')
+    const done = await Promise.race([f.exit, sleep(WAIT_MS).then(() => null)])
+    if (done === null) throw new Error(`wrapper still running ${WAIT_MS}ms after SIGTERM with a stdout-holding grandchild`)
+    eq(done.signal, 'SIGTERM', 'wrapper exit signal')
+  } finally {
+    if (gc && alive(gc)) { try { process.kill(gc, 'SIGKILL') } catch {} }
+    f.cleanup()
+  }
+})
+await test('a repeated signal is forwarded at most once (#8795 S1)', async () => {
+  const f = await startFixture(
+    "process.on('SIGTERM',()=>fs.appendFileSync(process.argv[1]+'.cnt','x'))",
+    { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: '1500' })
+  try {
+    if (!f.ready) throw new Error('fixture never became ready')
+    process.kill(f.proc.pid, 'SIGTERM')
+    await sleep(150)
+    process.kill(f.proc.pid, 'SIGTERM')
+    const done = await Promise.race([f.exit, sleep(WAIT_MS).then(() => null)])
+    if (done === null) throw new Error(`wrapper still running ${WAIT_MS}ms after SIGTERM`)
+    let n = 0
+    try { n = readFileSync(f.pidFile + '.cnt', 'utf8').length } catch {}
+    eq(n, 1, 'SIGTERMs the child received')
+  } finally {
+    f.cleanup()
+  }
+})
+const graceWarning = 'ignoring invalid CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS'
+await test('an invalid or out-of-range kill-grace override warns and falls back (#8795 S2)', async () => {
+  for (const v of ['abc', '0', '-5', '1.5', '1e12', '600001', '']) {
+    const { code, out } = await runCapture(['--min', '1', ...tap(2, 0)], { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: v })
+    eq(code, 0, `exit for '${v}'`)
+    if (!out.includes(graceWarning)) throw new Error(`no warning for '${v}'; got:\n${out.slice(-300)}`)
+  }
+})
+await test('CONTROL: an unset or in-range kill-grace override is silent (#8795 S2)', async () => {
+  for (const env of [{}, { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: '1' }, { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: '600000' }]) {
+    const { code, out } = await runCapture(['--min', '1', ...tap(2, 0)], env)
+    eq(code, 0, 'exit')
+    if (out.includes(graceWarning)) throw new Error(`unexpected warning for ${JSON.stringify(env)}`)
   }
 })
 

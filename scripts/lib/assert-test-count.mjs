@@ -52,6 +52,7 @@
  */
 import { spawn } from 'node:child_process'
 import { constants as osConstants } from 'node:os'
+import fs from 'node:fs'
 
 // --- The documented floor -----------------------------------------------------
 // Set below the observed full-suite count with deliberate headroom for honest
@@ -160,8 +161,25 @@ child.stdout.on('data', (chunk) => {
 //   - SIGKILL to the wrapper is uncatchable: no cleanup can be promised for it.
 const FORWARDED_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP']
 const KILL_GRACE_DEFAULT_MS = 10000
-const killGraceParsed = Number(process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS)
-const KILL_GRACE_MS = Number.isInteger(killGraceParsed) && killGraceParsed > 0 ? killGraceParsed : KILL_GRACE_DEFAULT_MS
+// Upper bound: Node clamps timers above 2^31-1 ms to 1 ms, which would turn a
+// huge override into an instant SIGKILL. 10 minutes is far past any sane grace.
+const KILL_GRACE_MAX_MS = 600000
+// Margin between the SIGKILL escalation and the unconditional finish.
+const FINISH_MARGIN_MS = 3000
+// After the child exits, how long stdout may keep draining before we finish.
+const STDOUT_DRAIN_MS = 500
+let KILL_GRACE_MS = KILL_GRACE_DEFAULT_MS
+if (process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS !== undefined) {
+  const parsed = Number(process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS)
+  if (Number.isInteger(parsed) && parsed > 0 && parsed <= KILL_GRACE_MAX_MS) {
+    KILL_GRACE_MS = parsed
+  } else {
+    console.error(
+      `[assert-test-count] ignoring invalid CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS='${process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS}' ` +
+      `(must be an integer from 1 to ${KILL_GRACE_MAX_MS}); using default ${KILL_GRACE_DEFAULT_MS}.`,
+    )
+  }
+}
 let forwardedSignal = null
 const alreadyForwarded = new Set()
 const forwarders = new Map()
@@ -169,6 +187,24 @@ const forwarders = new Map()
 const removeForwarders = () => {
   for (const [sig, fn] of forwarders) process.removeListener(sig, fn)
   forwarders.clear()
+}
+
+// The interrupted finish must NEVER depend on stdout EOF or on a stream
+// callback: a grandchild that inherited our stdout pipe keeps it open after
+// the direct child is dead, and a blocked stderr never calls back. So it is
+// driven by the child's `exit`, by `close`, and by a REF'd deadline timer armed
+// when the signal arrives; whichever comes first wins, once.
+let finished = false
+const finishInterrupted = () => {
+  if (finished) return
+  finished = true
+  removeForwarders()
+  try { child.stdout.destroy() } catch {}
+  try {
+    fs.writeSync(2, `\n[assert-test-count] interrupted by ${forwardedSignal}; child terminated.\n`)
+  } catch {}
+  const fallback = setTimeout(() => process.exit(128 + (osConstants.signals[forwardedSignal] ?? 1)), 1000)
+  process.kill(process.pid, forwardedSignal)
 }
 
 if (process.platform !== 'win32') {
@@ -179,15 +215,22 @@ if (process.platform !== 'win32') {
       if (forwardedSignal === null) forwardedSignal = sig
       if (child.exitCode !== null || child.signalCode !== null) return
       child.kill(sig)
-      const timer = setTimeout(() => {
+      const killer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
       }, KILL_GRACE_MS)
-      timer.unref()
+      killer.unref()
+      // Deliberately REF'd: it must keep the loop alive and fire even if the
+      // child's pipes never close.
+      setTimeout(finishInterrupted, KILL_GRACE_MS + FINISH_MARGIN_MS)
     }
     forwarders.set(sig, fn)
     process.on(sig, fn)
   }
 }
+
+child.on('exit', () => {
+  if (forwardedSignal !== null) setTimeout(finishInterrupted, STDOUT_DRAIN_MS)
+})
 
 child.on('error', (err) => {
   console.error(`[assert-test-count] failed to spawn '${cmd}': ${err.message}`)
@@ -202,14 +245,7 @@ child.on('close', (code, signal) => {
   // Re-raise on ourselves (handlers removed, so the default action applies) so
   // the exit status is the conventional "killed by <signal>"; the explicit exit
   // is only a fallback if the signal is somehow ignored.
-  if (forwardedSignal !== null) {
-    removeForwarders()
-    process.stderr.write(`\n[assert-test-count] interrupted by ${forwardedSignal}; child terminated.\n`, () => {
-      process.kill(process.pid, forwardedSignal)
-      setTimeout(() => process.exit(128 + (osConstants.signals[forwardedSignal] ?? 1)), 1000)
-    })
-    return
-  }
+  if (forwardedSignal !== null) return finishInterrupted()
 
   // Parse the aggregate TAP summary. The Node test runner prints one summary
   // block at the very end; we take the LAST occurrence of each line so a
