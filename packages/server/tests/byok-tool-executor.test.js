@@ -5,7 +5,9 @@ import { glob as fsGlob, rm as rmAsync, symlink as symlinkAsync, rename as renam
 import { tmpdir, homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { createServer } from 'node:http'
-import { confirmEntryStillInside, executeBuiltinTool, compileCaseCheck, caseCheckPasses, segmentMatches, walkGlob, acquireGlobWalkSlot, globWalkSlotStats, expandBraces, parseRangeGroup, hasRangeBrace, hostBraceDepthExceeded, buildSafeBashEnv } from '../src/byok-tool-executor.js'
+import fsPromises from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
+import { confirmEntryStillInside, executeBuiltinTool, compileCaseCheck, caseCheckPasses, segmentMatches, walkGlob, acquireGlobWalkSlot, globWalkSlotStats, expandBraces, __setGlobWalkStartHookForTest, parseRangeGroup, hasRangeBrace, hostBraceDepthExceeded, buildSafeBashEnv } from '../src/byok-tool-executor.js'
 import { globPatternComplexityReason } from '../src/built-in-tools/tool-transforms.js'
 
 /**
@@ -2408,11 +2410,17 @@ describe('executeBuiltinTool', () => {
         // after the tool returned pre-fix, wasting up to 2.3GB RSS and 63x
         // request-latency inflation) — is proven by the next test, which calls
         // `walkGlob` directly and times its OWN promise.
-        // DISPOSITION (#9501): BACKSTOP. No duration assertion (and so no full-walk timing control,
-        // which only existed to give that bound meaning). The proof is the result: the call
-        // returns `isError: true` with /interrupted/ only when the abort took effect on the large
-        // tree, and an ignored abort would finish the walk and report success. The timeout only
-        // stops a call that never returns.
+        // DISPOSITION (#9501): BACKSTOP. No duration assertion (and no full-walk timing control,
+        // which only existed to give that bound meaning). What this test proves is that an aborted
+        // call is reported as an error (`isError: true`, /interrupted/) and not as success. It does
+        // NOT prove the walk stopped early through the signal: runGlob races the walk against the
+        // abort, so a regression that only applies the abort after the walk finished would still
+        // return this result. Measured against exactly that mutant (abort applied after walkGlob
+        // resolves), the OLD bound, `abortedMs < Math.max(5000, fullMs / 2)`, stayed green too
+        // (fullMs=199 ms, abortedMs=185 ms: the 5000 ms floor applies on any host whose full walk is
+        // under 10 s), so nothing was lost by dropping it. The signal -> `state.stop` wiring is
+        // proven by the next test, and the walk's own stop by the direct walkGlob test after it.
+        // The timeout only stops a call that never returns.
         it('an aborted walk is reported as interrupted on a large tree', { timeout: 120_000 }, async () => {
           const controller = new AbortController()
           setTimeout(() => controller.abort(), 2)
@@ -2422,6 +2430,34 @@ describe('executeBuiltinTool', () => {
 
           assert.equal(aborted.isError, true, 'an aborted walk must not report success')
           assert.match(aborted.content, /interrupted/i)
+        })
+
+        // DISPOSITION (#9501): STRUCTURAL. The abort fires inside the walk-start hook, after the
+        // call took its slot and before the first directory is read. If the signal reaches
+        // `state.stop` at once, collectAll returns before walkGlob and `opendir` is never called on
+        // this 15,000-file tree; a signal applied only after the walk finished reads the whole
+        // tree first. The count of real opendir calls (a spy on the builtin, synced into the ESM
+        // binding) does not depend on host speed.
+        it('an abort raised before the walk starts reaches state.stop: no directory is read', { timeout: 120_000 }, async (t) => {
+          const calls = []
+          const original = fsPromises.opendir
+          t.mock.method(fsPromises, 'opendir', (...args) => { calls.push(args[0]); return original(...args) })
+          syncBuiltinESMExports()
+          const controller = new AbortController()
+          __setGlobWalkStartHookForTest(async () => { controller.abort() })
+          let aborted
+          try {
+            aborted = await executeBuiltinTool({
+              toolName: 'Glob', input: { pattern: '**/*.ts' }, signal: controller.signal, ...ctx(),
+            })
+          } finally {
+            __setGlobWalkStartHookForTest(null)
+            t.mock.restoreAll()
+            syncBuiltinESMExports()
+          }
+          assert.equal(aborted.isError, true)
+          assert.match(aborted.content, /interrupted/i)
+          assert.equal(calls.length, 0, `the walk must not read a directory after the abort (read ${calls.length})`)
         })
 
         // #7356 — THE test for the actual defect: does `walkGlob`'s own promise
