@@ -3112,6 +3112,12 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // stays A until `auth_ok` (and `forgetSession()` nulls it), so this fires once,
     // on the first attempt that dials a different URL, and never on later retries
     // or on a same-URL ladder (`wsUrl` is null or equal then).
+    // A URL difference is the proxy for a daemon difference. A quick-tunnel
+    // rotation (`applyRotatedTunnelUrlDashboard` repoints the entry to the SAME
+    // daemon's new `wss://` URL) therefore lands here too: it already lost its
+    // session list via `forgetSession()`, and now also its replay cursors, so the
+    // first reconnect does a full replay instead of a delta one. Equivalent
+    // spellings of one URL are #9486.
     if (isDifferentDaemonUrl(currentUrl, url)) {
       // #8207 — fail A's outstanding request correlations FIRST. Their callbacks
       // write A-request state (e.g. `scheduledTasksError`); run after the reset
