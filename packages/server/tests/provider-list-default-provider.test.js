@@ -4,7 +4,7 @@
  *  1. `provider_list` (and, by the same derivation, `auth_bootstrap`) carries
  *     the daemon's OWN resolved default provider (`resolveDaemonDefaultProvider`),
  *     so a client can override its baked-in `DEFAULT_PROVIDER` constant
- *     (claude-tui) with what THIS server actually runs by default — e.g. a
+ *     (claude-sdk since #8266, claude-tui before) with what THIS server actually runs by default — e.g. a
  *     Docker image's `ENV CHROXY_PROVIDER=claude-sdk`.
  *
  *  2. `listProviders()` marks `claude-tui` unavailable (`auth.ready: false`,

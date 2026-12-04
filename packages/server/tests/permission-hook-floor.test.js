@@ -19,7 +19,7 @@ import { SYMLINK_SUPPORTED, SKIP_NO_SYMLINK } from './helpers/symlink-support.js
  * THE BUG (live on main): #6794/#6803 gave the floor precedence over every
  * lenient mode — but only in `permission-manager.js`, which the HOOK-routed
  * providers never traverse. `hooks/permission-hook.sh` decides `auto` and
- * `acceptEdits` itself, in shell, so on **claude-tui — the DEFAULT provider** a
+ * `acceptEdits` itself, in shell, so on **claude-tui** a
  * session in either mode read `.env` / `id_rsa` and wrote into `.git`/`.claude`
  * with NO prompt.
  *

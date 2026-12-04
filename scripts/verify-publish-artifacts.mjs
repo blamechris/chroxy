@@ -142,7 +142,7 @@ try {
     }
     // #8165: `chroxy doctor` ALWAYS fails two required binary checks on the
     // hosted release runner (ubuntu-24.04 has neither `cloudflared` nor the
-    // default claude-tui provider's `claude`), so requiring doctor's own
+    // `claude` binary that claude-tui needs), so requiring doctor's own
     // "All checks passed" line made this gate permanently red for a reason
     // unrelated to whether the package we just installed actually works.
     // spawnSync (not execFileSync/run) so a nonzero exit is data, not a

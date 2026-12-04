@@ -13,7 +13,7 @@ import {
 } from './fixtures/claude-transcript-thinking.js'
 
 /**
- * #7393 — claude-tui (the default provider) showed nothing while the model
+ * #7393 — claude-tui showed nothing while the model
  * reasoned. The TUI is deliver-on-complete: the answer arrives in the Stop
  * hook's `last_assistant_message`, and the reasoning exists only as `thinking`
  * blocks in the session transcript JSONL. While a turn is busy the hook-poll

@@ -8,7 +8,7 @@ import { ClaudeTuiSession } from '../src/claude-tui-session.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
 
 /**
- * #7327 — claude-tui (the default provider) never populated `bootedModel`,
+ * #7327 — claude-tui never populated `bootedModel`,
  * so the dashboard's model badge/header stayed blank for every session that
  * didn't specify an explicit `model` override. Unlike cli-session/sdk-session
  * (which learn their booted model from the CLI/SDK's own structured init

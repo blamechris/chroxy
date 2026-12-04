@@ -17,7 +17,7 @@ import { BaseSession } from '../src/base-session.js'
  * turn leaves behind, and #7379/#7381 made that expiry release the daemon's own
  * pending entry so a reconnect cannot resurrect a dead prompt.
  *
- * None of it reached `claude-tui` — which is DEFAULT_PROVIDER. It mints a
+ * None of it reached `claude-tui` — then DEFAULT_PROVIDER (until #8266). It mints a
  * `_hookSecret` and its prompts land in the same `pendingPermissions` map via
  * the same `permission-hook.sh`, but it had no `_pendingPermissionIds`, no
  * `notifyPermissionPending`/`Resolved`, and never emitted `permission_expired`.

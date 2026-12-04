@@ -76,7 +76,7 @@ describe('runDoctorChecks', () => {
     // straight from "no explicit --provider" to the CONFIG FILE's provider,
     // skipping the env tier entirely — a Docker image with no config file yet
     // written and `CHROXY_PROVIDER=claude-sdk` set still reported/preflighted
-    // DEFAULT_PROVIDER (claude-tui), the one provider the image doesn't
+    // DEFAULT_PROVIDER (then claude-tui), the one provider the image doesn't
     // support. A DEDICATED temp CHROXY_CONFIG_DIR guarantees no config.json is
     // present (the real fix only matters when the file tier has nothing to
     // say), independent of whatever other tests in this file/worker write to

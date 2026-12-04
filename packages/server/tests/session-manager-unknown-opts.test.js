@@ -18,7 +18,7 @@ import { getLogLevel, setLogLevel } from '../src/logger.js'
  * #6944 — the SessionManager constructor used to silently swallow any option key
  * it didn't destructure. A caller passing `provider:` (the createSession() opt)
  * where the constructor expects `providerType:` was ignored, so createSession()
- * fell back to DEFAULT_PROVIDER (claude-tui) and spawned a REAL `claude` PTY —
+ * fell back to DEFAULT_PROVIDER (claude-tui, the default then) and spawned a REAL `claude` PTY —
  * the leaked handle that hung the #6933 CI run.
  *
  * These tests assert the guard surfaces the misuse (never silently ignores it),

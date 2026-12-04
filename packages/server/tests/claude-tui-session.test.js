@@ -9352,7 +9352,7 @@ describe('ClaudeTuiSession — hook-sink vanish recovery (#5329)', () => {
   // weaker copy of it. Its own trigger is "something under os.tmpdir() was
   // cleared", which on a shared /tmp is exactly when another local user's squat
   // wins the race, so a bare recursive mkdir here would re-open the hole start()
-  // now closes — mid-session, silently, on the default provider.
+  // now closes — mid-session, silently, on claude-tui.
   it('recreates the sink dir 0700 rather than at the umask default (#7372)', { skip: process.platform === 'win32' }, () => {
     session = makeSession()
     session._sinkDir = join(dir, 's-mode')

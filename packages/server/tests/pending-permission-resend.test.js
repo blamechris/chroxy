@@ -14,7 +14,7 @@
  * SAME `resendPendingPermissions` the connect path uses (now with a session
  * filter), covering both holders:
  *  - SDK sessions: `session._pendingPermissions` + `_lastPermissionData`;
- *  - hook-routed sessions (claude-tui — the default provider, cli-session):
+ *  - hook-routed sessions (claude-tui and cli-session):
  *    the handler's `pendingPermissions` map, owned via `permissionSessionMap`.
  */
 import { describe, it } from 'node:test'

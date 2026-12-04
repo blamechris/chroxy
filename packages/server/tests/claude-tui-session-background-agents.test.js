@@ -8,7 +8,7 @@ import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
 import { pinTmpDaemonBase } from './helpers/pin-tmp-daemon-base.js'
 
 /**
- * #7396 -- claude-tui (the DEFAULT provider) tracks subagents.
+ * #7396 -- claude-tui tracks subagents.
  *
  * Before this, `ClaudeTuiSession` never populated `_activeAgents` and never
  * emitted `agent_spawned` / `agent_completed`, so every background-subagent

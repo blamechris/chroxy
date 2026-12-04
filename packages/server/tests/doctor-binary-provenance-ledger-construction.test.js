@@ -62,11 +62,14 @@ const { verifyProvenance: realVerifyProvenance } = await import('../src/utils/ve
 const CLASSIFY_NATIVE_VERIFY_PROVENANCE = (opts) => realVerifyProvenance({ ...opts, classifyBinary: () => ({ kind: 'native' }) })
 
 // #8096: `providers: []` does NOT mean "no provider row" — `resolveProviders`
-// (doctor.js) falls back to `DEFAULT_PROVIDER` ('claude-tui') whenever the
-// `providers` array is empty, and `effectiveDefault === 'claude-tui'` then
-// ALSO runs the claude-tui-driving version probe (doctor.js step 5.6). Both
-// resolve the REAL `claude` binary via its fixed `CLAUDE_BINARY_CANDIDATES`
-// list (`~/.local/bin/claude` on this repo's own dev machines) — the gate-on
+// (doctor.js) falls back to `DEFAULT_PROVIDER` (now 'claude-sdk'; it was
+// 'claude-tui' until #8266) whenever the `providers` array is empty, and that
+// default still resolves a REAL provider binary. When the effective default is
+// 'claude-tui' (the empty-`providers` fallback before #8266, an explicit
+// config today), doctor.js step 5.6 ALSO runs the claude-tui-driving version
+// probe. Both resolve the REAL `claude` binary via its fixed
+// `CLAUDE_BINARY_CANDIDATES` list (`~/.local/bin/claude` on this repo's own
+// dev machines) — the gate-on
 // test below would then hash (and, were the gate off, exec) the REAL `claude`
 // installed on the machine running this suite, which has nothing to do with
 // what these two tests actually check (ledger CONSTRUCTION, not which

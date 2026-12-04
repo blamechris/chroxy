@@ -896,8 +896,8 @@ describe('SessionManager.restoreState', () => {
       timestamp: Date.now(),
       sessions: [
         // stdinForwardingDisabled is an SdkSession-specific latch, so pin the
-        // provider rather than rely on the manager default (claude-tui since
-        // #5819) — these fixtures predate the per-session provider field.
+        // provider rather than rely on the manager default (claude-tui from
+        // #5819 until #8266) — these fixtures predate the per-session provider field.
         { name: 'StdinDisabled', cwd: '/tmp', model: null, permissionMode: 'approve', provider: 'claude-sdk', sdkSessionId: null, stdinForwardingDisabled: true },
         { name: 'StdinOk', cwd: '/tmp', model: null, permissionMode: 'approve', provider: 'claude-sdk', sdkSessionId: null, stdinForwardingDisabled: false },
         { name: 'NoField', cwd: '/tmp', model: null, permissionMode: 'approve', provider: 'claude-sdk', sdkSessionId: null },
