@@ -37,8 +37,7 @@
  *       other forwarders, to a fixpoint; a `...rest` forwarded into `super.emit` counts) is
  *       checked at every call BY NAME or BY LITERAL MEMBER KEY (`f(x)`, `this.f(x)`, `a.b.f(x)`,
  *       `this['f'](x)`, an IIFE or a conditional of arrows), with the argument at the forwarded
- *       index. Calls through a computed non-literal key and forwarder default parameters are NOT
- *       followed (see the known gaps below). A forwarder with no call
+ *       index. A forwarder with no call
  *       site found, or used as a value (callback, `.call`), is a site. P is cost-free only when
  *       it is an ObjectExpression with no non-literal computed key, whose `cost`/`costUsd` is the
  *       literal null (or absent), and whose spreads are themselves cost-free object literals
@@ -47,8 +46,9 @@
  *       (a call such as JSON.parse(..), a spread of a variable, a local variable) is a site.
  *       An emit capability passed to `new SkillsManager`, `new ThinkingStreams` or
  *       `maybeRatchetContextWindow` is accepted only because those helper files are verified
- *       below: no mention of cost, and every DIRECT `emit(...)` / `_emit(...)` call in the
- *       helper body has a literal non-result event (other spellings are not verified);
+ *       below: no mention of cost, and every reference to the injected emit in the helper body is a
+ *       literal non-result-event call, a parameter, or a store into an `emit` / `_emit` field
+ *       (`.call` / `.apply` / `.bind`, aliases and renamed fields fail);
  *   (b) a `cost` / `costUsd` property (or computed key spelling it) whose value is
  *       not null/undefined, in any object in the class;
  *   (c) an assignment to `.cost` / `.costUsd` (or `['cost']`) of a non-null value.
@@ -62,15 +62,14 @@
  * is NOT read by session-manager (it reads `resultData.cost`), so it is not a cost
  * channel and is not treated as one here.
  *
- * Known gaps (tracked in a follow-up issue, #9472), none of which the scan reports:
- *   1. a computed member call with a non-literal key: `this[k]('result', d)` with `k = 'emit'`,
- *      `this[d.k](..)`, or a forwarder invoked as `this['fi' + 'n'](d)` (needs a literal key);
- *   2. a forwarder default parameter: `(p = d) => this.emit('result', p)` called as `f()` (a
- *      missing argument counts as cost-free);
- *   3. the helper exemption covers EVERY emit lexically inside an allowlisted helper's
- *      arguments, not only the capability pass-through itself;
- *   4. the helper verifier reads only direct `emit` / `_emit` calls, so `this._emit.call(..)`,
- *      `const e = this._emit; e(..)` or a renamed stored field inside a helper pass.
+ * Also read (#9472): a call through a computed NON-literal key (`this[k](..)`, `this[d.k](..)`,
+ * `this['fi' + 'n'](d)`) is a site unless its event is a literal non-result name or every argument is a
+ * literal / provably cost-free; a forwarder called without a defaulted payload argument is checked against
+ * the DEFAULT (cost-free only when the default itself is); and only the exact pass-through shapes
+ * `(...a) => x.emit(...a)`, `(ev, d) => x.emit(ev, d)` and `x.emit.bind(x)` are exempt inside an allowlisted
+ * helper's arguments. Remaining limits: a computed-key call is judged by its arguments alone (a forwarder
+ * reached only that way fails closed as "no call site found"), and a ONE-argument computed-key call on a
+ * receiver other than `this` (`log[level](msg)`) is not judged.
  *
  * Chains must resolve: a class whose superclass is not a plain identifier (a mixin
  * call) or whose chain ends at a name that is neither a class declared in src/ nor
@@ -169,18 +168,62 @@ function costFreeObject(node) {
 }
 
 const isFn = (a) => a.type === 'ArrowFunctionExpression' || a.type === 'FunctionExpression' || a.type === 'FunctionDeclaration'
-// True when `n` sits inside the arguments of a call/new of an allowlisted emit-capability helper.
-function insideHelperArg(anc, n) {
-  const path = anc.concat(n)
-  for (let i = 0; i < path.length - 1; i++) {
-    const a = path[i]
-    if ((a.type === 'CallExpression' || a.type === 'NewExpression') && a.callee.type === 'Identifier' &&
-        EMIT_CAPABILITY_HELPERS.has(a.callee.name) && a.arguments.includes(path[i + 1])) return true
+const isHelperCall = (a) => (a.type === 'CallExpression' || a.type === 'NewExpression') && a.callee.type === 'Identifier' && EMIT_CAPABILITY_HELPERS.has(a.callee.name)
+// True when `node` (whose ancestors are `anc`) is handed to an allowlisted emit-capability helper: as one of
+// its arguments, or as the value of a plain property of an object-literal argument (`new X({ emit: node })`).
+function handedToHelper(anc, node) {
+  let parent = anc[anc.length - 1]
+  let child = node
+  if (parent?.type === 'Property' && !parent.computed && parent.value === child) {
+    if (anc[anc.length - 2]?.type !== 'ObjectExpression') return false
+    child = anc[anc.length - 2]
+    parent = anc[anc.length - 3]
   }
-  return false
+  return !!parent && isHelperCall(parent) && parent.arguments.includes(child)
+}
+const sameRef = (a, b) => (a.type === 'ThisExpression' && b.type === 'ThisExpression') || (a.type === 'Identifier' && b.type === 'Identifier' && a.name === b.name)
+const isMemberNamed = (c, name) => c.type === 'MemberExpression' && !c.computed && c.property.name === name
+/**
+ * The emit call of a function that is EXACTLY a capability pass-through, else null:
+ *   (...a) => <x>.emit(...a)      (ev, d) => <x>.emit(ev, d)
+ * (an expression body, or a block holding that one call as an expression / return statement).
+ */
+function passThroughCall(f) {
+  if (!f || f.type === 'FunctionDeclaration' || f.async || f.generator) return null
+  let call = f.body
+  if (call.type === 'BlockStatement') {
+    const only = call.body.length === 1 ? call.body[0] : null
+    call = only?.type === 'ExpressionStatement' ? only.expression : only?.type === 'ReturnStatement' ? only.argument : null
+  }
+  if (!call || call.type !== 'CallExpression' || !isMemberNamed(call.callee, 'emit') || f.params.length === 0) return null
+  const ps = f.params
+  if (ps.length === 1 && ps[0].type === 'RestElement' && ps[0].argument.type === 'Identifier') {
+    const a = call.arguments
+    return a.length === 1 && a[0].type === 'SpreadElement' && a[0].argument.type === 'Identifier' && a[0].argument.name === ps[0].argument.name ? call : null
+  }
+  if (!ps.every((p) => p.type === 'Identifier') || call.arguments.length !== ps.length) return null
+  return call.arguments.every((a, i) => a.type === 'Identifier' && a.name === ps[i].name) ? call : null
 }
 const nearestFn = (anc) => [...anc].reverse().find(isFn)
+/**
+ * True when call `n` is the body of a pass-through function handed to an allowlisted helper. This is the ONLY
+ * emit/forwarder-call exemption: any other emit inside a helper's arguments is checked like any other.
+ */
+function exemptCall(anc, n) {
+  const f = nearestFn(anc)
+  return !!f && n.type === 'CallExpression' && passThroughCall(f) === n && handedToHelper(anc.slice(0, anc.lastIndexOf(f)), f)
+}
+/** True when `n` is `<x>.emit` in `<x>.emit.bind(<x>)` and that bind call is handed to an allowlisted helper. */
+function exemptBind(anc, n) {
+  const parent = anc[anc.length - 1]
+  const grand = anc[anc.length - 2]
+  if (!(parent?.type === 'MemberExpression' && parent.object === n && isMemberNamed(parent, 'bind') && grand?.type === 'CallExpression' && grand.callee === parent)) return false
+  return isMemberNamed(n, 'emit') && grand.arguments.length === 1 && sameRef(n.object, grand.arguments[0]) && handedToHelper(anc.slice(0, -2), grand)
+}
 const isStr = (a, v) => a && a.type === 'Literal' && typeof a.value === 'string' && (v === undefined || a.value === v)
+
+/** `<x>[<expr>](..)` where <expr> is not a string literal: the callee's name is unknown. */
+const isComputedKeyCall = (n) => n.type === 'CallExpression' && n.callee.type === 'MemberExpression' && n.callee.computed && !isStr(n.callee.property)
 
 /**
  * A call that emits an event, in any readable spelling:
@@ -378,9 +421,17 @@ export function analyzeSources(sources) {
         const sink = emitCall(n)
         if (sink) {
           const k = eventKind(sink.event, fn, constStrings)
-          if (k !== 'other' && restForward(sink, n, fn) < 0 && (sink.unreadable || !payloadOk(sink.payload)) && !insideHelperArg(anc, n)) {
+          if (k !== 'other' && restForward(sink, n, fn) < 0 && (sink.unreadable || !payloadOk(sink.payload)) && !exemptCall(anc, n)) {
             site(`emit(${k === 'result' ? "'result'" : 'event not provably a non-result literal'}) with a payload not provably cost-free`, sink.payload && readsTotalCostUsd(sink.payload))
           }
+        }
+        // (a1b) a call through a computed NON-literal key (`this[k](..)`, `this[d.k](..)`, `this['em' + 'it'](..)`)
+        // may be an emit or a forwarder (judged on `this[..]`, or with an event + payload; a one-argument call on another
+        // receiver such as `log[level](msg)` is a logger-shaped call): unless its event is a literal non-result name, every argument must be a
+        // literal or provably cost-free.
+        if (isComputedKeyCall(n) && (n.callee.object.type === 'ThisExpression' || n.arguments.length >= 2) && !(isStr(n.arguments[0]) && !isStr(n.arguments[0], 'result')) &&
+            (n.arguments.some((a) => a.type === 'SpreadElement') || !n.arguments.every((a) => a.type === 'Literal' || payloadOk(a)))) {
+          site('call through a computed non-literal key (could be an emit or a forwarder) with an argument not provably cost-free', n.arguments.some((a) => readsTotalCostUsd(a)))
         }
         // (a2) calls of forwarders
         for (const t of targetsOf(n)) {
@@ -390,8 +441,11 @@ export function analyzeSources(sources) {
           if (ti.eventIdx !== null && isStr(n.arguments[ti.eventIdx]) && !isStr(n.arguments[ti.eventIdx], 'result')) continue
           for (const i of ti.payloadIdx) {
             const arg = n.arguments[i]
-            if ((n.arguments.some((a) => a.type === 'SpreadElement') || !payloadOk(arg)) && !insideHelperArg(anc, n)) {
-              site(`call of forwarder ${ti.name ?? '<anonymous>'}() with an argument not provably cost-free`, arg && readsTotalCostUsd(arg))
+            // A missing argument for a DEFAULTED parameter runs the default: it must itself be cost-free.
+            const dflt = arg === undefined && ti.node.params[i]?.type === 'AssignmentPattern' ? ti.node.params[i].right : null
+            const bad = n.arguments.some((a) => a.type === 'SpreadElement') || !payloadOk(dflt ?? arg)
+            if (bad && !exemptCall(anc, n)) {
+              site(`call of forwarder ${ti.name ?? '<anonymous>'}() with an argument not provably cost-free`, (dflt ?? arg) && readsTotalCostUsd(dflt ?? arg))
             }
           }
         }
@@ -405,7 +459,7 @@ export function analyzeSources(sources) {
         if (n.type === 'MemberExpression' && !n.computed && n.property.name === 'emit') {
           const okUse = calleeOfCall(n) || (parent?.type === 'MemberExpression' && parent.object === n && ['call', 'apply'].includes(parent.property.name) && grand?.type === 'CallExpression' && grand.callee === parent) ||
             (parent?.type === 'AssignmentExpression' && parent.left === n)
-          if (!okUse && !insideHelperArg(anc, n)) site('`.emit` used as a value (alias, bind, callback): its calls cannot be read')
+          if (!okUse && !exemptBind(anc, n)) site('`.emit` used as a value (alias, bind, callback): its calls cannot be read')
         }
         // `{ emit: alias }` renames the emitter, and `{ emit } = this` takes it from the session: either way a
         // later call is not a plain `emit(...)`. A plain `{ emit }` parameter (an option value) is fine: a
@@ -445,7 +499,7 @@ export function analyzeSources(sources) {
   }
   // A forwarder that nothing was seen to call: its payload is never checked anywhere.
   for (const i of fnInfo.values()) {
-    if (!i.payloadIdx.size || i.calls > 0 || insideHelperArg(i.anc, i.node)) continue
+    if (!i.payloadIdx.size || i.calls > 0 || (passThroughCall(i.node) && handedToHelper(i.anc, i.node))) continue
     const ownerClass = [...classes.values()].find((c) => c.node.start <= i.node.start && i.node.end <= c.node.end && c.file === parsed.find((p) => p.nodes.some((x) => x.n === i.node))?.file)
     const d = `${ownerClass?.file ?? '?'}:${i.node.loc.start.line} forwarder ${i.name ?? '<anonymous>'}() has no call site found: its payload is never checked`
     if (ownerClass) { ownerClass.sites += 1; ownerClass.siteDescs.push(d) } else rawStrays.push({ file: ownerClass?.file ?? '?', desc: d })
@@ -482,6 +536,57 @@ export function analyzeSources(sources) {
 /** Session classes with a finite-cost site that say neither "reported" nor "estimated". */
 function unclassifiedProducers(classes) {
   return [...classes.values()].filter((c) => c.session && c.sites > 0 && !c.reported && !c.estimates).map((c) => c.name)
+}
+
+/**
+ * Verify an emit-capability helper's source (see EMIT_CAPABILITY_HELPERS). Pure, so it is proven on synthetic text.
+ * Returns { problems, emits }. Every REFERENCE to the injected emit (an identifier or member named `emit` /
+ * `_emit`) must be one of: a call with a literal non-result event; a parameter declaration; the target of a
+ * store (`this._emit = ..`); the value stored into a field named `emit` / `_emit`; or `typeof emit`. Anything
+ * else (`.call` / `.apply` / `.bind`, an alias, a callback, a renamed stored field) lets the capability reach
+ * a call this verifier cannot read, so it is a problem.
+ */
+export function emitHelperProblems(text, file) {
+  const ast = parse(text, { ecmaVersion: 'latest', sourceType: 'module', locations: true })
+  const problems = []
+  let emits = 0
+  const isEmitName = (s) => s === 'emit' || s === '_emit'
+  const memberName = (m) => (m.computed ? (isStr(m.property) ? m.property.value : null) : m.property.name)
+  const isStoreField = (m) => m && m.type === 'MemberExpression' && isEmitName(memberName(m))
+  walk(ast, (n, anc) => {
+    const parent = anc[anc.length - 1]
+    let ref = false
+    if (n.type === 'Identifier' && isEmitName(n.name)) {
+      const isMemberProp = parent?.type === 'MemberExpression' && parent.property === n && !parent.computed
+      const isKey = (parent?.type === 'Property' || parent?.type === 'PropertyDefinition' || parent?.type === 'MethodDefinition') && parent.key === n && !parent.computed && !(parent.type === 'Property' && parent.shorthand && parent.value === n)
+      ref = !isMemberProp && !isKey
+    } else if (n.type === 'MemberExpression' && isEmitName(memberName(n))) {
+      ref = true
+    }
+    if (n.type === 'Property' && parent?.type === 'ObjectPattern' && !n.computed && isEmitName(n.key.name)) {
+      const v = n.value.type === 'AssignmentPattern' ? n.value.left : n.value
+      if (!(v.type === 'Identifier' && v.name === n.key.name)) problems.push(`${file}:${n.loc.start.line} the injected emit is destructured under another name`)
+    }
+    if (!ref) return
+    const at = `${file}:${n.loc.start.line}`
+    if (parent?.type === 'CallExpression' && parent.callee === n) {
+      emits += 1
+      const ev = parent.arguments[0]
+      if (!(isStr(ev) && !isStr(ev, 'result'))) problems.push(`${at} emits an event that is not a literal non-result name`)
+      return
+    }
+    // A parameter declaration: `(emit)`, `(a, emit = x)`, `({ emit })` (a default's VALUE is a use, not a declaration).
+    if (n.type === 'Identifier') {
+      const inParams = anc.some((a, j) => isFn(a) && a.params.includes(anc[j + 1] ?? n))
+      const inDefaultValue = anc.some((a, j) => a.type === 'AssignmentPattern' && (anc[j + 1] ?? n) === a.right)
+      if (inParams && !inDefaultValue) return
+    }
+    if (parent?.type === 'AssignmentExpression' && parent.left === n && n.type === 'MemberExpression') return // `this._emit = ..`
+    if (parent?.type === 'AssignmentExpression' && parent.right === n && isStoreField(parent.left)) return // `this._emit = emit`
+    if (parent?.type === 'UnaryExpression' && parent.operator === 'typeof') return
+    problems.push(`${at} the injected emit reaches something other than a literal-event call (alias, .call/.apply/.bind, callback or a renamed stored field)`)
+  })
+  return { problems, emits }
 }
 
 function readSrc() {
@@ -600,6 +705,10 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
     const a = session("const { emit } = this\nconst d = { cost: 5 }\nemit.call(this, 'result', d)")
     assert.ok(sitesOf(a) > 0, 'destructured emit escaped')
     assert.ok(sitesOf(session("const { emit: e } = this\ne('result', JSON.parse('{}'))")) > 0, 'renamed destructured emit escaped')
+    // Each destructure clause on its own (the two above are each also caught by the sink or the other clause).
+    assert.ok(sitesOf(session("const { emit } = this\nfoo(emit)")) > 0, 'an un-renamed emit destructured from this escaped')
+    assert.ok(sitesOf(session("const { emit: e } = opts\nfoo(e)")) > 0, 'a renamed emit destructured from a non-session escaped')
+    assert.ok(sitesOf(session("const { emit: e } = this\nfoo(e)")) > 0, 'a renamed emit destructured from this escaped')
     assert.ok(sitesOf(session("const e = this.emit\ne('result', d)")) > 0, 'aliased emit escaped')
     assert.ok(sitesOf(session("const e = this.emit.bind(this)\ne('result', d)")) > 0, 'bound emit escaped')
   })
@@ -628,6 +737,62 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
     assert.equal(sitesOf(session("new SkillsManager({ emit: (...a) => this.emit(...a) })")), 0)
     assert.equal(sitesOf(session("new ThinkingStreams((ev, dd) => this.emit(ev, dd), 1)")), 0)
     assert.equal(sitesOf(session("maybeRatchetContextWindow('x', 'm', 1, this.emit.bind(this))")), 0)
+  })
+  it('SHAPE 1: a computed member call with a non-literal key is an emit candidate that must be proven cost-free', () => {
+    assert.ok(sitesOf(session("const k = 'emit'\nthis[k]('result', data)")) > 0, 'a const-key computed emit escaped')
+    assert.ok(sitesOf(session("this[data.k]('result', data)")) > 0, 'a data-key computed emit escaped')
+    assert.ok(sitesOf(session("this['em' + 'it']('result', JSON.parse('{}'))")) > 0, 'a concatenated-key computed emit escaped')
+    assert.ok(sitesOf(session("const fin = (p) => this.emit('result', p)\nfin({ cost: null })\nthis['fi' + 'n'](data)")) > 0, 'a forwarder called through a computed key escaped')
+    assert.ok(sitesOf(session("this[data.k](...args)")) > 0, 'a spread through a computed key escaped')
+    // controls: provably cost-free, or a literal non-result event, or a literal key that names something else
+    assert.equal(sitesOf(session("const k = 'emit'\nthis[k]('result', { cost: null })")), 0)
+    assert.equal(sitesOf(session("this[data.k]('stream_delta', data)")), 0)
+    assert.equal(sitesOf(session("this['other'](data)")), 0)
+    assert.equal(sitesOf(session("log[level](`x ${data}`)")), 0, 'a one-argument call on another receiver is logger-shaped')
+  })
+  it('SHAPE 2: a forwarder called without its defaulted payload argument is a site unless the default is cost-free', () => {
+    assert.ok(sitesOf(session("const fin = (p = data) => this.emit('result', p)\nfin()")) > 0, 'a defaulted payload parameter escaped')
+    assert.ok(sitesOf(session("const fin = (ev, p = JSON.parse('{}')) => this.emit(ev, p)\nfin('result')")) > 0, 'an opaque default escaped')
+    assert.equal(sitesOf(session("const fin = (p = { cost: null }) => this.emit('result', p)\nfin()")), 0, 'a cost-free default is fine')
+    assert.equal(sitesOf(session("const fin = (p = data) => this.emit('result', p)\nfin({ cost: null })")), 0, 'an explicit cost-free argument overrides the default')
+  })
+  it('SHAPE 3: only the exact capability pass-through shapes are exempt inside an allowlisted helper\'s arguments', () => {
+    assert.ok(sitesOf(session("new SkillsManager({ emit: (...a) => this.emit('result', data) })")) > 0, 'a result emit in the callback escaped')
+    assert.ok(sitesOf(session("new SkillsManager({ emit: (ev, d) => this.emit(ev, data) })")) > 0, 'a callback that swaps its payload escaped')
+    assert.ok(sitesOf(session("new ThinkingStreams((ev, d) => { this.emit(ev, d); this.emit('result', data) }, 1)")) > 0, 'a second emit in a block body escaped')
+    assert.ok(sitesOf(session("new SkillsManager({ emit: (...a) => this.emit(...a), other: this.emit('result', data) })")) > 0, 'a sibling emit in the options escaped')
+    assert.ok(sitesOf(session("maybeRatchetContextWindow('x', 'm', 1, this.emit.bind(other))")) > 0, 'a bind to another receiver escaped')
+    assert.ok(sitesOf(session("maybeRatchetContextWindow('x', 'm', 1, this.emit)")) > 0, 'a bare emit reference escaped')
+    // controls: the three pass-through shapes stay cost-free
+    assert.equal(sitesOf(session("new SkillsManager({ emit: (...a) => this.emit(...a) })")), 0)
+    assert.equal(sitesOf(session("new SkillsManager({ emit: (ev, d) => this.emit(ev, d) })")), 0)
+    assert.equal(sitesOf(session("new ThinkingStreams((ev, dd) => this.emit(ev, dd), 1)")), 0)
+    assert.equal(sitesOf(session("maybeRatchetContextWindow('x', 'm', 1, this.emit.bind(this))")), 0)
+    assert.equal(sitesOf(session("maybeRatchetContextWindow('x', 'm', 1, session.emit.bind(session))")), 0)
+  })
+  it('SHAPE 4: the emit-capability helper verifier follows the injected emit through every spelling', () => {
+    const helper = (body) => emitHelperProblems(`export class H {\n  constructor({ emit }) {\n    if (typeof emit !== 'function') throw new TypeError('x')\n    this._emit = emit\n  }\n  go(x) {\n${body}\n  }\n}`, 'h.js')
+    const ok = helper("this._emit('stream_delta', x)")
+    assert.deepEqual(ok.problems, [], ok.problems.join('\n'))
+    assert.equal(ok.emits, 1)
+    assert.ok(helper("this._emit('result', x)").problems.length > 0, 'a literal result event escaped')
+    for (const body of [
+      "this._emit.call(null, 'result', x)",
+      "this._emit.apply(null, ['result', x])",
+      "this._emit.bind(this)('result', x)",
+      "const e = this._emit\ne('result', x)",
+      "setTimeout(this._emit, 0)",
+      "this._emit(x.ev, x)",
+    ]) {
+      assert.ok(helper(body).problems.length > 0, `${body} escaped the helper verifier`)
+    }
+    const stored = (field, call) => emitHelperProblems(`export class H {\n  constructor(emit) {\n    this.${field} = emit\n  }\n  go(x) {\n    ${call}\n  }\n}`, 'h.js')
+    assert.ok(stored('_send', "this._send('result', x)").problems.length > 0, 'a renamed stored field escaped')
+    assert.deepEqual(stored('_emit', "this._emit('stream_end', x)").problems, [])
+    assert.ok(emitHelperProblems("export function f(a, emit) {\n  emit.call(null, 'result', a)\n}", 'h.js').problems.length > 0, 'emit.call escaped')
+    assert.ok(emitHelperProblems("export function f(a, emit) {\n  forward(emit)\n}", 'h.js').problems.length > 0, 'emit passed on escaped')
+    assert.ok(emitHelperProblems("export function f(a, { emit: send }) {\n  send('result', a)\n}", 'h.js').problems.length > 0, 'a renamed destructured parameter escaped')
+    assert.deepEqual(emitHelperProblems("export function f(a, emit) {\n  if (typeof emit === 'function') emit('models_updated', a)\n}", 'h.js').problems, [])
   })
   it('a reported site reads total_cost_usd; an estimated class calls computePromptCostUsd', () => {
     const r = session("this.emit('result', { cost: data.total_cost_usd })")
@@ -773,16 +938,8 @@ describe('cost-figure source classification is derived from the session classes 
       assert.deepEqual(declaring, [file], `${name} must be declared once, in ${file}`)
       const text = all.find((f) => f.file === file).text
       assert.ok(!/cost/i.test(text), `${file} mentions cost: ${name} can no longer be trusted with an emit capability`)
-      const ast = parse(text, { ecmaVersion: 'latest', sourceType: 'module', locations: true })
-      let emits = 0
-      walk(ast, (n) => {
-        if (n.type !== 'CallExpression') return
-        const c = n.callee
-        const callee = c.type === 'Identifier' ? c.name : c.type === 'MemberExpression' && !c.computed ? c.property.name : null
-        if (callee !== 'emit' && callee !== '_emit') return
-        emits += 1
-        assert.ok(isStr(n.arguments[0]) && !isStr(n.arguments[0], 'result'), `${file}:${n.loc.start.line} emits an event that is not a literal non-result name`)
-      })
+      const { problems, emits } = emitHelperProblems(text, file)
+      assert.deepEqual(problems, [], problems.join('\n'))
       assert.ok(emits > 0, `${file} has no emit calls: the verification is vacuous`)
     }
   })
