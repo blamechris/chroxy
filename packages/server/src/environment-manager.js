@@ -469,13 +469,7 @@ export class EnvironmentManager extends EventEmitter {
       // straggler to the caller's teardown NOW — synchronously, still under the
       // lock, before the first `await` below — so it dies cleanly while its
       // container is alive instead of being `docker rm -f`ed from under it.
-      if (force && typeof onLiveSessions === 'function' && Array.isArray(env.sessions) && env.sessions.length > 0) {
-        try {
-          onLiveSessions([...env.sessions])
-        } catch (err) {
-          log.error(`force-destroy: straggler teardown failed for ${envId}: ${err?.stack || err}`)
-        }
-      }
+      this._tearDownStragglers(envId, env, force, onLiveSessions, 'before the backend teardown')
 
       // #7575 — mark the environment mid-teardown BEFORE the first `await`, while
       // this method still holds the lock and no other task can run. `destroy` is
@@ -536,6 +530,24 @@ export class EnvironmentManager extends EventEmitter {
           }
         }
 
+        // #9509 — the cascade's SECOND backstop. The lock-time call above covers a
+        // session tagged before the teardown began; the teardown itself awaits (a
+        // docker call, then the snapshot removals), and a deferred create that
+        // replays pre-captured container info can `addSession` inside that gap
+        // without ever passing `getContainerInfo`. Only reached when every await
+        // above SUCCEEDED, so a failed teardown keeps the environment and any
+        // session on it untouched. The container is already gone here, so this is
+        // not the clean-before-the-container-dies teardown of the first call, but
+        // it still runs the provider teardown, emits `session_destroyed` and
+        // removes the tag, instead of leaving an entry in `_sessions` that points
+        // at a removed container. The cascade's `attempted` set makes this a no-op
+        // for anything the first call or the drain already handled. Forced only: an
+        // unforced destroy has no consent to destroy sessions (its refusal is the
+        // whole policy), so a deferred attach during ITS teardown stays a residual
+        // window. No `await` between here and the delete/mark release below, so
+        // nothing can attach after this call.
+        this._tearDownStragglers(envId, env, force, onLiveSessions, 'after the backend teardown')
+
         this._environments.delete(envId)
         this._persist()
         this.emit('environment_destroyed', { id: envId, name: env.name })
@@ -551,6 +563,21 @@ export class EnvironmentManager extends EventEmitter {
       // unknown id before it ever reached the teardown (#7589).
       if (held) this._releaseDestroying(envId)
       release()
+    }
+  }
+
+  /**
+   * #7589 / #9509 — hand whatever is attached to the caller's teardown. Forced
+   * destroys only; synchronous; never throws (a failing teardown must not stop the
+   * destroy the operator forced).
+   */
+  _tearDownStragglers(envId, env, force, onLiveSessions, when) {
+    if (!force || typeof onLiveSessions !== 'function') return
+    if (!Array.isArray(env.sessions) || env.sessions.length === 0) return
+    try {
+      onLiveSessions([...env.sessions])
+    } catch (err) {
+      log.error(`force-destroy: straggler teardown failed for ${envId} (${when}): ${err?.stack || err}`)
     }
   }
 
