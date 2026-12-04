@@ -167,6 +167,10 @@ const KILL_GRACE_MAX_MS = 600000
 // Margin between the SIGKILL escalation and the unconditional finish.
 const FINISH_MARGIN_MS = 3000
 // How long the interrupted finish waits for its stderr note before re-raising anyway.
+// Defensive, for a stderr descriptor left in blocking mode (a TTY under flow
+// control, or a blocking pipe). On the hosts tested (macOS, a Linux container)
+// the shared descriptor was non-blocking, so the old synchronous write got a
+// caught EAGAIN rather than blocking. No test reproduces the block.
 const STDERR_NOTE_BOUND_MS = 250
 // After the child exits, how long stdout may keep draining before we finish.
 const STDOUT_DRAIN_MS = 500
