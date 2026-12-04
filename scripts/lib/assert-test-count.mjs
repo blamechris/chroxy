@@ -36,6 +36,13 @@
  *        - `C > 0` (a `before()` hook threw, so tests were CANCELLED rather than
  *          run — counted in `N` and leaving `M` at zero, so neither other check
  *          can see them), OR
+ *        - the output holds a real `not ok` result line with no TODO/SKIP
+ *          directive although `M` and `C` are both zero (#7739: a `describe`
+ *          body threw at DEFINITION time — the runner prints `not ok <suite>`,
+ *          registers none of its tests, and exits 0; a skipped suite/test is
+ *          out of scope — its body is never evaluated), OR
+ *        - the output ends inside a `---` YAML block that never closed, so the
+ *          check above could not read the lines after it, OR
  *        - `N < EXPECTED_MIN_TESTS` (enough of the suite went missing to fall
  *          below the documented floor — a glob that stopped matching, a file
  *          that failed to load, a bad merge that deleted a directory), OR
@@ -113,6 +120,60 @@ while (process.argv[argIdx] === '--min' || process.argv[argIdx] === '--min-passe
     minPassed = parsed
   }
   argIdx += 2
+}
+
+// --- Definition-time suite failures (#7739) -----------------------------------
+const MAX_SUITE_FAILURES_SHOWN = 5
+
+/**
+ * Real TAP result lines reporting `not ok` that carry no TODO/SKIP directive.
+ *
+ * Only genuine result lines count: `^\s*not ok <number>`. That excludes a test
+ * NAME containing the text (it follows `ok N - `), output a test printed itself
+ * (the runner prefixes it `# `), and the contents of a diagnostic YAML block
+ * (`---` ... `...`, e.g. a multi-line `error: |-` that quotes a TAP line). The
+ * TODO/SKIP directive is the runner's own marker for an outcome it does not
+ * count as a failure; a `#` inside a name is escaped by the runner (`\#`), so a
+ * name cannot forge the directive.
+ *
+ * Out of scope: a skipped suite or test (`{ skip: true }`, `describe.skip`). Its
+ * body is never evaluated, so a throw there unregisters nothing.
+ *
+ * A `---` block that is never closed makes the rest of the output unreadable,
+ * so it is reported (`unterminatedAt`) and the wrapper fails on it.
+ */
+function findUnreportedNotOk(tapText) {
+  const found = []
+  let inYaml = false
+  let yamlIndent = 0
+  let yamlStart = 0
+  const lines = tapText.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (inYaml) {
+      const m = /^(\s*)\.\.\.\s*$/.exec(line)
+      if (m && m[1].length === yamlIndent) { inYaml = false; continue }
+      // The runner indents a diagnostic block UNDER its result line, so a result
+      // line at the block's own indent or shallower cannot belong to it: the
+      // block was never closed. End it and examine the line normally.
+      const r = /^(\s*)(?:not )?ok \d+/.exec(line)
+      if (!(r && r[1].length <= yamlIndent)) continue
+      inYaml = false
+    }
+    const open = /^(\s*)---\s*$/.exec(line)
+    if (open) {
+      inYaml = true
+      yamlIndent = open[1].length
+      yamlStart = i + 1
+      continue
+    }
+    if (!/^\s*not ok \d+/.test(line)) continue
+    if (/(?<!\\)#\s*(TODO|SKIP)\b/i.test(line)) continue
+    found.push(line)
+  }
+  // Fail safe: output that ends INSIDE a block means every later line was
+  // skipped unread, so "no `not ok` found" would be the not-checking outcome.
+  return { found, unterminatedAt: inYaml ? yamlStart : null }
 }
 
 const cmd = process.argv[argIdx]
@@ -341,6 +402,38 @@ child.on('close', (code, signal) => {
       '  They are still counted in `# tests` and leave `# fail 0`, which is why neither\n' +
       '  the failure check nor the count floor above can see this. Fix the hook — the\n' +
       '  tests underneath it have reported nothing about the code they cover.',
+    )
+    return fail()
+  }
+
+  // A SUITE that threw while its body was being DEFINED (#7739). The runner
+  // prints `not ok N - <suite>` for it, but registers none of the tests inside,
+  // so `# tests` never counts them, `# fail` stays 0 and the exit code is 0 —
+  // every other signal on this page is green. This inverts the repo's usual
+  // advice ("trust the exit code, not the output"): here the `not ok` line is
+  // the only truth. Reaching this point means `# fail 0` and `# cancelled 0`, so
+  // ANY real result line reporting `not ok` without a TODO/SKIP directive is
+  // exactly that case (a genuinely failing test would have made `# fail` > 0).
+  const { found: suiteFailures, unterminatedAt } = findUnreportedNotOk(captured)
+  if (unterminatedAt !== null) {
+    console.error(
+      `\n[assert-test-count] FAIL: unterminated TAP YAML diagnostic block starting at line ${unterminatedAt}; ` +
+      'cannot verify the lines after it.\n' +
+      '  A `---` block with no closing `...` hides every later result line from the\n' +
+      '  definition-time `not ok` check (#7739), so the run cannot be called clean.',
+    )
+    return fail()
+  }
+  if (suiteFailures.length > 0) {
+    const shown = suiteFailures.slice(0, MAX_SUITE_FAILURES_SHOWN)
+    const more = suiteFailures.length - shown.length
+    console.error(
+      `\n[assert-test-count] FAIL: ${suiteFailures.length} \`not ok\` result line(s) while the summary says \`# fail 0\`.\n` +
+      shown.map((l) => `    ${l.trim()}`).join('\n') + (more > 0 ? `\n    ... and ${more} more` : '') + '\n' +
+      '  This is a definition-time suite failure: a `describe` body threw while it was being\n' +
+      '  evaluated (a hook that was never imported, an undefined helper, a bad destructure).\n' +
+      '  The runner reports it as `not ok` but exits 0 and never registers the tests inside,\n' +
+      '  so they ran nothing and are counted nowhere. Fix the throw named above.',
     )
     return fail()
   }

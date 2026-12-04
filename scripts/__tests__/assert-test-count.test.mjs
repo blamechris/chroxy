@@ -32,7 +32,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 38
+const EXPECTED_CASES = 54
 
 let pass = 0
 let fail = 0
@@ -475,6 +475,120 @@ await test('an interrupted run still prints its one-line note on a readable stde
     f.cleanup()
   }
 })
+// --- #7739: a suite that throws at DEFINITION time -------------------------------
+// The runner prints `not ok N - <suite>` but registers none of the suite's tests,
+// so `# fail` stays 0, `# tests` does not count them and the exit code is 0.
+// The fixtures are committed files so the guard cannot be satisfied by zero rows.
+const FIXTURES = resolve(__dirname, 'fixtures', 'definition-throw')
+const fixture = (name) => join(FIXTURES, `${name}.fixture.mjs`)
+/** Run the wrapper over a REAL `node --test` of a fixture; bounded so a hang is a failure. */
+const runFixture = (name, extra = ['--min', '1']) => new Promise((done) => {
+  execFile(process.execPath, [script, ...extra, process.execPath, '--test', fixture(name)], {
+    env: { ...insulatedEnv }, timeout: 60000, killSignal: 'SIGKILL',
+  }, (err, stdout, stderr) => done({ code: err ? err.code ?? 1 : 0, out: `${stdout}${stderr}` }))
+})
+/** Run `node --test` on a fixture with NO wrapper: the runner's own verdict. */
+const runBare = (name) => new Promise((done) => {
+  execFile(process.execPath, ['--test', fixture(name)], {
+    env: { ...insulatedEnv }, timeout: 60000, killSignal: 'SIGKILL',
+  }, (err, stdout, stderr) => done({ code: err ? err.code ?? 1 : 0, out: `${stdout}${stderr}` }))
+})
+
+await test('PREMISE: node --test itself exits 0 with `# fail 0` on both definition-time throws (#7739)', async () => {
+  // If a future Node starts failing these, the guard is redundant and this says so.
+  for (const name of ['missing-hook', 'undefined-helper']) {
+    const { code, out } = await runBare(name)
+    eq(code, 0, `bare node exit for ${name}`)
+    if (!/^not ok 2 - /m.test(out)) throw new Error(`${name}: no suite-level not ok in node output`)
+    if (!/^# fail 0$/m.test(out)) throw new Error(`${name}: node no longer reports # fail 0`)
+  }
+})
+await test('RED: a describe whose hook is used but not imported fails the run (#7739)', async () => {
+  const { code, out } = await runFixture('missing-hook')
+  eq(code, 1, 'exit')
+  const ok = out.includes('definition-time suite failure') &&
+    /not ok 2 - suite whose BODY throws at definition time/.test(out) && !out.includes('[assert-test-count] OK')
+  if (!ok) throw new Error(`wrong verdict:\n${out.slice(-500)}`)
+})
+await test('RED: a describe body calling an undefined helper fails the run too (not just a missing import) (#7739)', async () => {
+  const { code, out } = await runFixture('undefined-helper')
+  eq(code, 1, 'exit')
+  const ok = out.includes('definition-time suite failure') &&
+    /not ok 2 - suite whose body calls an undefined helper/.test(out)
+  if (!ok) throw new Error(`wrong verdict:\n${out.slice(-500)}`)
+})
+await test('CONTROL: a normal passing run still exits 0 (#7739)', async () => {
+  const { code, out } = await runFixture('passing')
+  eq(code, 0, 'exit')
+  if (out.includes('definition-time suite failure')) throw new Error('guard fired on a passing run')
+})
+await test('CONTROL: a normal failing test still exits 1 through the existing fail path, message unchanged (#7739)', async () => {
+  const { code, out } = await runFixture('failing-test')
+  eq(code, 1, 'exit')
+  if (!out.includes('1 test(s) failed (see TAP output above)')) throw new Error('existing failure message changed')
+  if (out.includes('definition-time suite failure')) throw new Error('new guard fired on an ordinary failure')
+})
+await test('CONTROL: a failing { todo: true } test and a skipped test do not trip the guard (#7739)', async () => {
+  const { code, out } = await runFixture('todo-and-skip', ['--min', '3'])
+  eq(code, 0, 'exit')
+  if (!/^\s*not ok 2 - is a known failure # TODO/m.test(out)) throw new Error('fixture no longer emits `not ok # TODO`')
+})
+await test('CONTROL: "not ok" inside a test name or printed by a test body does not trip the guard (#7739)', async () => {
+  const { code, out } = await runFixture('not-ok-in-name', ['--min', '2'])
+  eq(code, 0, 'exit')
+  if (!/^# not ok 9 - printed by a test body/m.test(out)) throw new Error('fixture no longer prints the lookalike')
+})
+// Synthetic TAP, to pin the line grammar the real runs above cannot reach.
+const tapText = (lines) => [process.execPath, '-e',
+  `console.log(${JSON.stringify(lines.join('\n'))}); console.log('# tests 3'); console.log('# fail 0'); console.log('# cancelled 0')`]
+await test('a nested (indented) `not ok` result line with no directive fails (#7739)', async () => {
+  eq(await run(['--min', '1', ...tapText(['    ok 1 - a', '    not ok 2 - b'])]), 1, 'exit')
+})
+await test('CONTROL: `not ok` text inside a diagnostic YAML block is not a result line (#7739)', async () => {
+  const lines = ['ok 1 - a', '  ---', '  error: |-', '    not ok 7 - quoted in an error', '  ...']
+  eq(await run(['--min', '1', ...tapText(lines)]), 0, 'exit')
+})
+await test('CONTROL: a SKIP directive does not trip the guard, and a name cannot forge one (#7739)', async () => {
+  eq(await run(['--min', '1', ...tapText(['not ok 1 - x # SKIP reason'])]), 0, 'skip exit')
+  eq(await run(['--min', '1', ...tapText(['not ok 1 - name \\# TODO forged'])]), 1, 'escaped-hash exit')
+})
+await test('RED: an unterminated YAML block fails instead of hiding a later `not ok` (#7739)', async () => {
+  const lines = ['ok 1 - a', '  ---', '  duration_ms: 1', '    not ok 2 - hidden by a block that never closes']
+  const { code, out } = await runCapture(['--min', '1', ...tapText(lines)])
+  eq(code, 1, 'exit')
+  if (!out.includes('unterminated TAP YAML diagnostic block starting at line 2')) throw new Error(`wrong verdict:\n${out.slice(-400)}`)
+})
+await test('a result line at the block\'s own indent or shallower ends an unclosed block and is still checked (#7739)', async () => {
+  const lines = ['ok 1 - a', '  ---', '  duration_ms: 1', 'not ok 2 - b']
+  const { code, out } = await runCapture(['--min', '1', ...tapText(lines)])
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  if (!verdict.includes('1 `not ok` result line(s)') || verdict.includes('unterminated')) throw new Error(`wrong verdict:\n${verdict}`)
+})
+await test('RED: a block with no closing `...` that runs to the end of output fails (#7739)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapText(['ok 1 - a', '  ---', '  duration_ms: 1'])])
+  eq(code, 1, 'exit')
+  if (!out.includes('unterminated TAP YAML diagnostic block')) throw new Error(`wrong verdict:\n${out.slice(-400)}`)
+})
+const tapRaw = (text) => [process.execPath, '-e',
+  `process.stdout.write(${JSON.stringify(text)} + '# tests 3\\r\\n# fail 0\\r\\n# cancelled 0\\r\\n')`]
+await test('a directive-less `not ok` in CRLF TAP fails (#7739)', async () => {
+  eq(await run(['--min', '1', ...tapRaw('ok 1 - a\r\nnot ok 2 - b\r\n')]), 1, 'exit')
+})
+await test('CONTROL: CRLF TAP with a `# TODO` line and a YAML block quoting `not ok` passes (#7739)', async () => {
+  const text = 'ok 1 - a\r\nnot ok 2 - b # TODO\r\n  ---\r\n  error: |-\r\n    not ok 7 - quoted\r\n  ...\r\n'
+  eq(await run(['--min', '1', ...tapRaw(text)]), 0, 'exit')
+})
+await test('the failure message names the offending lines and caps them at five (#7739)', async () => {
+  const lines = [1, 2, 3, 4, 5, 6, 7].map((i) => `not ok ${i} - suite${i}`)
+  const { code, out } = await runCapture(['--min', '1', ...tapText(lines)])
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL')) // the wrapper echoes the child's own TAP above it
+  const ok = verdict.includes('7 `not ok` result line(s)') && verdict.includes('not ok 5 - suite5') &&
+    !verdict.includes('not ok 6 - suite6') && verdict.includes('and 2 more')
+  if (!ok) throw new Error(`unexpected message:\n${out.slice(-500)}`)
+})
+
 await test('no command at all is a usage error', async () => {
   eq(await run(['--min', '5']), 2, 'exit')
 })
