@@ -299,11 +299,29 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
     await macrotask()
     assert.equal(envManager._destroying.get(env.id), 2, 'both destroys hold the marker')
 
-    destroyGate.open()
+    // A's teardown is parked on the FIRST gate (the backend captured it). Swap in
+    // a second gate before releasing the first, so B's own teardown — which reads
+    // the variable when it is reached, after A has released — parks on it.
+    const firstGate = destroyGate
+    destroyGate = gate()
+    const secondGate = destroyGate
+    firstGate.open()
     const aErr = await a
     assert.match(aErr.message, /first teardown failed/)
+    await macrotask() // B has resumed and is parked in ITS teardown
+    // A has released. With a flag instead of a count, A's release would have
+    // cleared the mark here, with B mid-teardown.
+    assert.equal(envManager._destroying.has(env.id), true, 'B still holds the marker after A released')
+    assert.equal(envManager._destroying.get(env.id), 1)
+    const ctx = makeHandlerCtx()
+    createViaHandler(ctx, env.id)
+    const refusal = ctx._sent.find((m) => m.type === 'session_error')
+    assert.ok(refusal && /destroying/.test(refusal.message), 'a create while B is mid-teardown is refused')
+    assert.equal(mgr.listSessions().length, 0)
+
+    secondGate.open()
     await b // B's own teardown succeeds
-    assert.equal(envManager._destroying.size, 0)
+    assert.equal(envManager._destroying.size, 0, 'the mark clears when the last holder lets go')
     assert.equal(envManager.get(env.id), null)
   })
 
@@ -322,8 +340,16 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
     // every session still alive must belong to an environment that still exists.
     // Clean code resolves each ordering safely — create first: it tags, so the
     // destroy's #7562 check refuses; destroy first: its marker refuses the
-    // create. Only an `await` between the read and the tag lets a create whose
+    // create. Only a yield between the read and the tag lets a create whose
     // read passed attach DURING a teardown that already saw an empty env.
+    //
+    // Which pin catches which yield: THIS cell goes red only for a MACROTASK
+    // yield (setImmediate, a timer, I/O) — the destroy is parked at its gate
+    // across macrotasks, so only a create body that resumes in a later macrotask
+    // lands inside the teardown. A MICROTASK yield (`await null`) resumes before
+    // the destroy's own lock/check microtasks finish, so it does not go red here;
+    // the synchronous PIN above (session exists the instant the handler returns)
+    // is the one that catches it.
     const env = await makeEnv()
     destroyGate = gate()
     const ctx = makeHandlerCtx()

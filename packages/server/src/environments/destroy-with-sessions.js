@@ -94,6 +94,8 @@ export async function destroyEnvironmentWithSessions({
   isAuthorized,
 }) {
   const destroyedSessions = []
+  // O(1) mirror of `destroyedSessions` for the "already attempted" filters.
+  const attempted = new Set()
   assertAuthorized(isAuthorized)
   const hasSessionManager = !!sessionManager && typeof sessionManager.destroySession === 'function'
 
@@ -113,6 +115,7 @@ export async function destroyEnvironmentWithSessions({
   // against starve-the-rest-for-one-bad-session.
   const destroyOne = (sessionId) => {
     destroyedSessions.push(sessionId)
+    attempted.add(sessionId)
     try {
       sessionManager.destroySession(sessionId)
     } catch (err) {
@@ -127,7 +130,7 @@ export async function destroyEnvironmentWithSessions({
   // and the mid-teardown marker, synchronously, before the container is touched.
   const onLiveSessions = hasSessionManager
     ? (ids) => {
-        const pending = ids.filter((id) => !destroyedSessions.includes(id))
+        const pending = ids.filter((id) => !attempted.has(id))
         if (pending.length === 0) return
         log.warn(`force-destroy: ${pending.length} session(s) attached to ${environmentId} after the cascade drained it — tearing them down cleanly before the container goes: ${pending.join(', ')}`)
         for (const sessionId of pending) destroyOne(sessionId)
@@ -142,7 +145,7 @@ export async function destroyEnvironmentWithSessions({
     if (hasSessionManager) {
       for (let pass = 0; pass < MAX_CASCADE_PASSES; pass++) {
         const live = [...(environmentManager.get?.(environmentId)?.sessions || [])]
-        const pending = live.filter((id) => !destroyedSessions.includes(id))
+        const pending = live.filter((id) => !attempted.has(id))
         if (pending.length === 0) break
         for (const sessionId of pending) {
           destroyOne(sessionId)
