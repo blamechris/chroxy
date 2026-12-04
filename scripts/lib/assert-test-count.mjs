@@ -36,6 +36,10 @@
  *        - `C > 0` (a `before()` hook threw, so tests were CANCELLED rather than
  *          run — counted in `N` and leaving `M` at zero, so neither other check
  *          can see them), OR
+ *        - the output holds a real `not ok` result line with no TODO/SKIP
+ *          directive although `M` and `C` are both zero (#7739: a `describe`
+ *          body threw at DEFINITION time — the runner prints `not ok <suite>`,
+ *          registers none of its tests, and exits 0), OR
  *        - `N < EXPECTED_MIN_TESTS` (enough of the suite went missing to fall
  *          below the documented floor — a glob that stopped matching, a file
  *          that failed to load, a bad merge that deleted a directory), OR
@@ -113,6 +117,43 @@ while (process.argv[argIdx] === '--min' || process.argv[argIdx] === '--min-passe
     minPassed = parsed
   }
   argIdx += 2
+}
+
+// --- Definition-time suite failures (#7739) -----------------------------------
+const MAX_SUITE_FAILURES_SHOWN = 5
+
+/**
+ * Real TAP result lines reporting `not ok` that carry no TODO/SKIP directive.
+ *
+ * Only genuine result lines count: `^\s*not ok <number>`. That excludes a test
+ * NAME containing the text (it follows `ok N - `), output a test printed itself
+ * (the runner prefixes it `# `), and the contents of a diagnostic YAML block
+ * (`---` ... `...`, e.g. a multi-line `error: |-` that quotes a TAP line). The
+ * TODO/SKIP directive is the runner's own marker for an outcome it does not
+ * count as a failure; a `#` inside a name is escaped by the runner (`\#`), so a
+ * name cannot forge the directive.
+ */
+function findUnreportedNotOk(tapText) {
+  const found = []
+  let inYaml = false
+  let yamlIndent = 0
+  for (const line of tapText.split('\n')) {
+    if (inYaml) {
+      const m = /^(\s*)\.\.\.\s*$/.exec(line)
+      if (m && m[1].length === yamlIndent) inYaml = false
+      continue
+    }
+    const open = /^(\s*)---\s*$/.exec(line)
+    if (open) {
+      inYaml = true
+      yamlIndent = open[1].length
+      continue
+    }
+    if (!/^\s*not ok \d+/.test(line)) continue
+    if (/(?<!\\)#\s*(TODO|SKIP)\b/i.test(line)) continue
+    found.push(line)
+  }
+  return found
 }
 
 const cmd = process.argv[argIdx]
@@ -341,6 +382,29 @@ child.on('close', (code, signal) => {
       '  They are still counted in `# tests` and leave `# fail 0`, which is why neither\n' +
       '  the failure check nor the count floor above can see this. Fix the hook — the\n' +
       '  tests underneath it have reported nothing about the code they cover.',
+    )
+    return fail()
+  }
+
+  // A SUITE that threw while its body was being DEFINED (#7739). The runner
+  // prints `not ok N - <suite>` for it, but registers none of the tests inside,
+  // so `# tests` never counts them, `# fail` stays 0 and the exit code is 0 —
+  // every other signal on this page is green. This inverts the repo's usual
+  // advice ("trust the exit code, not the output"): here the `not ok` line is
+  // the only truth. Reaching this point means `# fail 0` and `# cancelled 0`, so
+  // ANY real result line reporting `not ok` without a TODO/SKIP directive is
+  // exactly that case (a genuinely failing test would have made `# fail` > 0).
+  const suiteFailures = findUnreportedNotOk(captured)
+  if (suiteFailures.length > 0) {
+    const shown = suiteFailures.slice(0, MAX_SUITE_FAILURES_SHOWN)
+    const more = suiteFailures.length - shown.length
+    console.error(
+      `\n[assert-test-count] FAIL: ${suiteFailures.length} \`not ok\` result line(s) while the summary says \`# fail 0\`.\n` +
+      shown.map((l) => `    ${l.trim()}`).join('\n') + (more > 0 ? `\n    ... and ${more} more` : '') + '\n' +
+      '  This is a definition-time suite failure: a `describe` body threw while it was being\n' +
+      '  evaluated (a hook that was never imported, an undefined helper, a bad destructure).\n' +
+      '  The runner reports it as `not ok` but exits 0 and never registers the tests inside,\n' +
+      '  so they ran nothing and are counted nowhere. Fix the throw named above.',
     )
     return fail()
   }
