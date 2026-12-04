@@ -3284,6 +3284,7 @@ function pickCharset(ctype) {
     // Constructor throws if the label is unknown to the WHATWG registry.
     // We only use the throw signal — `new TextDecoder(label)` itself is
     // not retained; the real decoder is built per-call in readBodyCapped.
+    // eslint-disable-next-line no-new -- constructed only to validate the label: the constructor throws on an unknown encoding
     new TextDecoder(label)
     return label
   } catch {

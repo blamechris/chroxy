@@ -557,6 +557,7 @@ export function createMockSession(overrides = {}) {
     if (value === null || value === '') {
       next = null
     } else if (typeof value === 'string') {
+      // eslint-disable-next-line no-new -- constructed only to validate the pattern: the constructor throws on a malformed one
       try { new RegExp(value, 'i') } catch { return false }
       next = value
     } else {

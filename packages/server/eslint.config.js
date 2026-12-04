@@ -67,9 +67,50 @@ const SHARED_RULES = {
   'no-unused-vars': ['error', { argsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_', varsIgnorePattern: '^_' }],
   'no-undef': 'error',
   'no-console': 'off',
+
+  // Enabled in #7706. Each rule below was named by an `eslint-disable` comment while
+  // the config never turned it on, so the comment suppressed nothing — twelve of the
+  // fourteen dead disables #7680 removed were this shape.
+  //
+  // `no-sparse-arrays`: a hole in an array literal is almost always a typo. One
+  // finding (tests/models-factory.test.js), deliberate and disabled in place.
+  'no-sparse-arrays': 'error',
+  // `no-new`: `new X()` for its side effect only. 15 findings, all deliberate and
+  // disabled in place: 6 construct a RegExp / TextDecoder / Intl.DateTimeFormat purely
+  // so the constructor's throw validates the input, 9 are tests constructing an object
+  // whose constructor does the work under test.
+  'no-new': 'error',
+
+  // DELIBERATELY OFF, with the count each would find (measured with inline config
+  // ignored over src/ tests/ scripts/, 2026-12-03), so nobody re-derives it:
+  //
+  // `no-control-regex` (29): this package drives a PTY and parses/strips ANSI, so a
+  // control character in a regex is the purpose of the regex, not a slip. Every one of
+  // the 29 is a terminal-escape strip, a control-character sanitiser, or a test
+  // asserting that one worked. Enabling it buys 29 suppression comments and no
+  // finding. The three disables that named it were dead and are removed.
+  //
+  // `require-yield` (27): every one is an async-generator stub that throws or never
+  // yields, which is how this suite builds a stream that fails mid-turn
+  // (`async *[Symbol.asyncIterator]() { throw err }`), plus `idlePrompt` in
+  // claude-model-refresh.js, an input stream that deliberately never yields. A
+  // generator that should have yielded and does not is not a shape this code has.
+  //
+  // Not `extends eslint:recommended`: recommended also enables rules (`no-empty`,
+  // `no-prototype-builtins`, ...) this package has never been measured against, and
+  // the answer to "a hardcoded list beside a growing set" is a measured opt-in per
+  // rule here, each with its count, rather than an unmeasured bulk adoption.
 }
 
 export default [
+  {
+    // An `eslint-disable` that suppresses nothing is a defect, not a leftover. That is
+    // exactly what a disable naming a rule this config never enabled is (#7706), and
+    // ESLint reports both the same way. The default is `warn`, which is the bucket
+    // nobody reads; `error` makes the invariant "every disable names an enabled rule
+    // and still has a finding to suppress" a gate. Applies to every block below.
+    linterOptions: { reportUnusedDisableDirectives: 'error' },
+  },
   {
     files: ['src/**/*.js'],
     languageOptions: { ecmaVersion: 2024, sourceType: 'module', globals: NODE_GLOBALS },

@@ -34,7 +34,6 @@ export const CONTINUATION_SEED_SOURCE = 'archived_session'
 // C0 controls other than \t and \n, DEL, and C1 controls. The seed is typed
 // into a terminal by claude-tui; an escape sequence inside archived output must
 // never reach it as one.
-// eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g
 
 /**
