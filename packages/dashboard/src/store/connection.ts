@@ -3106,7 +3106,19 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
     // Detect if connecting to a different server — clear old session data + queue
     const currentUrl = get().wsUrl;
-    if (_retryCount === 0 && isDifferentDaemonUrl(currentUrl, url)) {
+    // NOT gated on `_retryCount === 0`: `scheduleRetry` re-resolves the registry
+    // endpoint (#5597) and re-enters here with `_retryCount > 0`, so an entry
+    // repointed MID-LADDER dials a different daemon on a retry. The store `wsUrl`
+    // stays A until `auth_ok` (and `forgetSession()` nulls it), so this fires once,
+    // on the first attempt that dials a different URL, and never on later retries
+    // or on a same-URL ladder (`wsUrl` is null or equal then).
+    if (isDifferentDaemonUrl(currentUrl, url)) {
+      // #8207 — fail A's outstanding request correlations FIRST. Their callbacks
+      // write A-request state (e.g. `scheduledTasksError`); run after the reset
+      // below they would put an A error into B's freshly cleared state. The
+      // later `if (existing) clearSocketScopedCorrelations(...)` then finds
+      // nothing armed and is a no-op (the maps are already empty).
+      if (get().socket) clearSocketScopedCorrelations(set, get, 'replaced');
       get().forgetSession();
       clearMessageQueue();
       // #8207 — `forgetSession()` leaves the connection-scoped roster, the replay
@@ -3118,8 +3130,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // apiToken are re-recorded at `auth_ok`, after this.
       //
       // Persisted cache, by route (documented, not unified — #8207 item 4):
-      //   - HERE (the automatic reconnect ladder, health-check retry, Tauri
-      //     `server_ready`): `forgetSession()` runs `clearPersistedState()`, so
+      //   - HERE (the automatic reconnect ladder INCLUDING a mid-ladder repoint on
+      //     a retry attempt, health-check retry, Tauri `server_ready`):
+      //     `forgetSession()` runs `clearPersistedState()`, so
       //     the persisted session list / messages cache is WIPED. This path
       //     has no server scope of its own to file the old cache under.
       //   - `retargetToServer` (manual Retry via `connectToServer`, `switchServer`,

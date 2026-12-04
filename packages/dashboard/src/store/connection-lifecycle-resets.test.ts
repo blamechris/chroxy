@@ -1411,3 +1411,118 @@ describe('#8207 a DIRECT connect() to a different daemon resets connection-scope
     expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => !populated(f))).toEqual([])
   })
 })
+
+describe('#8207 a registry entry repointed MID-LADDER resets on the retry that dials the new daemon', () => {
+  // Fake timers, the REAL `connect()` and `scheduleRetry`. The health probe to
+  // server A rejects so the ladder schedules a retry; the active entry is then
+  // repointed to B and the timer advanced, so the retry re-enters `connect()`
+  // with `_retryCount > 0` and a URL the store's `wsUrl` (still A) does not match.
+  const realActions = {
+    connect: useConnectionStore.getState().connect,
+    forgetSession: useConnectionStore.getState().forgetSession,
+    _resetSessionMemory: useConnectionStore.getState()._resetSessionMemory,
+  }
+  let entryId = ''
+  let dialed: string[] = []
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    dialed = []
+    vi.stubGlobal('fetch', vi.fn((input: unknown) => {
+      const u = String(input)
+      dialed.push(u)
+      // A's probe fails (the ladder retries); B's never settles, so only the
+      // synchronous self-clear at the top of the retry's connect() is observed.
+      return u.includes('server-a') ? Promise.reject(new Error('A is down')) : new Promise(() => {})
+    }))
+    entryId = useConnectionStore.getState().addServer('E', SERVER_A_URL, 'tok-a').id
+    seedServerA({
+      activeServerId: entryId,
+      wsUrl: SERVER_A_URL,
+      connectionPhase: 'disconnected',
+      socket: null,
+    } as unknown as Partial<State>)
+    resetReplayReconcile({ clearCursors: true })
+    recordHistorySeq('sess-a', 42)
+  })
+
+  afterEach(() => {
+    useConnectionStore.getState().disconnect()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    useConnectionStore.setState({ ...realActions } as unknown as Partial<State>)
+    clearMessageQueue()
+    resetReplayReconcile({ clearCursors: true })
+    resetTranscriptFetchTracking()
+    setServerScope(null)
+  })
+
+  async function failFirstProbeAndAdvance(repointTo: string | null) {
+    useConnectionStore.getState().connect(SERVER_A_URL, 'tok-a')
+    // Let A's rejected probe reach `scheduleRetry`.
+    await vi.advanceTimersByTimeAsync(0)
+    expect(dialed.some((u) => u.includes('server-a')), 'control: A was probed').toBe(true)
+    expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => !populated(f)), 'control: roster still A\'s').toEqual([])
+    expect(getHistoryCursors(), 'control: cursor still recorded').toEqual({ 'sess-a': 42 })
+    if (repointTo) {
+      useConnectionStore.setState({
+        serverRegistry: useConnectionStore.getState().serverRegistry.map((e) =>
+          e.id === entryId ? { ...e, wsUrl: repointTo } : e),
+      } as unknown as Partial<State>)
+    }
+    await vi.advanceTimersByTimeAsync(60_000)
+  }
+
+  it('repointed to B: the retry dials B and A\'s roster and cursors are gone', async () => {
+    await failFirstProbeAndAdvance(SERVER_B_URL)
+    expect(dialed.some((u) => u.includes('server-b')), 'control: the retry really dialed B').toBe(true)
+    expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => populated(f)), "A's roster survived").toEqual([])
+    expect(getHistoryCursors(), "A's cursors would ride out in B's auth.historyCursors").toEqual({})
+  })
+
+  it('same URL ladder: retries keep the roster and the cursors', async () => {
+    await failFirstProbeAndAdvance(null)
+    expect(dialed.filter((u) => u.includes('server-a')).length, 'control: the ladder retried A').toBeGreaterThan(1)
+    expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => !populated(f))).toEqual([])
+    expect(getHistoryCursors()).toEqual({ 'sess-a': 42 })
+  })
+})
+
+describe('#8207 a direct connect(B) fails A\'s armed requests BEFORE the reset', () => {
+  const realActions = {
+    connect: useConnectionStore.getState().connect,
+    _resetSessionMemory: useConnectionStore.getState()._resetSessionMemory,
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
+  })
+
+  afterEach(() => {
+    useConnectionStore.getState().disconnect()
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    useConnectionStore.setState({ ...realActions } as unknown as Partial<State>)
+    clearMessageQueue()
+    resetReplayReconcile({ clearCursors: true })
+    setServerScope(null)
+  })
+
+  it('the scheduled-tasks request armed on A\'s socket leaves no A error in B\'s state', () => {
+    const aSocket = { readyState: WebSocket.OPEN, send: vi.fn(), close: vi.fn() }
+    seedServerA({
+      wsUrl: SERVER_A_URL,
+      connectionPhase: 'connected',
+      socket: aSocket,
+    } as unknown as Partial<State>)
+    expect(useConnectionStore.getState().requestScheduledTasks(), 'control: the request armed').toBe(true)
+    expect(useConnectionStore.getState().scheduledTasksLoading, 'control: in flight').toBe(true)
+
+    useConnectionStore.getState().connect(SERVER_B_URL, 'tok-b')
+
+    const st = useConnectionStore.getState()
+    expect(st.scheduledTasksError, "A's disconnect error was written into B's state").toBeNull()
+    expect(st.scheduledTasksLoading).toBe(false)
+  })
+})
