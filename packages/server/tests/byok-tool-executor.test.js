@@ -1498,12 +1498,20 @@ describe('executeBuiltinTool', () => {
         // over-cap shapes are refused with null. 17,576 = 26^3 > 1000.
         assert.equal(expandBraces('{1..100000}'), null, 'an over-cap numeric range is refused')
         assert.equal(expandBraces('{a..z}{a..z}{a..z}'), null, 'an over-cap letter-range chain is refused')
-        // DISPOSITION (#9468): BACKSTOP. No duration assertion: the `null` results above are
-        // the proof, and these calls only have to RETURN (an expander that materialized
-        // `{1..999999999999}` would not return at all, and the CI job timeout is the stop).
-        for (const pattern of ['{1..100000}', '{1..999999999999}', '{a..z}{a..z}{a..z}', 'x{1..10..0}.txt']) {
-          hasRangeBrace(pattern)
-          expandBraces(pattern)
+        // DISPOSITION (#9468): BACKSTOP. No duration assertion: every pattern below has an exact
+        // result assertion (measured against the current src), and these calls only have to
+        // RETURN (an expander that materialized `{1..999999999999}` would not return at all,
+        // and the CI job timeout is the stop).
+        const expected = [
+          ['{1..100000}', null],
+          ['{1..999999999999}', null],
+          ['{a..z}{a..z}{a..z}', null],
+          // A zero step is not a range: it stays one literal word.
+          ['x{1..10..0}.txt', ['x{1..10..0}.txt']],
+        ]
+        for (const [pattern, want] of expected) {
+          assert.equal(hasRangeBrace(pattern), true, `${JSON.stringify(pattern)} is recognised as a range brace`)
+          assert.deepEqual(expandBraces(pattern), want, `${JSON.stringify(pattern)} expands to ${JSON.stringify(want)}`)
         }
       })
 
@@ -2329,6 +2337,7 @@ describe('executeBuiltinTool', () => {
         // guards (a walk that blocks the loop, as fs.glob's synchronous matcher did for
         // seconds); the 200 ms ceiling is a bound on that gap, with the tick count asserted
         // so a walk too fast to observe cannot pass vacuously.
+        // A host stall during the walk can still trip it, which is inherent to a duration contract.
         it('the event loop keeps turning during a large walk (concurrent timer probe)', { timeout: 120_000 }, async () => {
           const gaps = []
           let last = Date.now()
