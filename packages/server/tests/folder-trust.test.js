@@ -218,12 +218,13 @@ describe('scanFolderSettings: what is considered', () => {
     assert.notEqual(scanFolderSettings(cwd).digest, before)
   })
 
-  it('a FIFO is HARD and the scan returns promptly (no hang)', { skip: process.platform === 'win32' }, async () => {
+  // DISPOSITION (#9501): BACKSTOP. `hardIncomplete` is the proof the FIFO was classified without
+  // being opened (opening one blocks forever, so a slow-but-returning scan is not the failure
+  // mode). The old `< 2000` ms bound only added host speed; the timeout is a generous backstop.
+  it('a FIFO is HARD and the scan returns (no hang)', { skip: process.platform === 'win32', timeout: 60_000 }, async () => {
     mkdirSync(join(cwd, '.claude', 'agents'), { recursive: true })
     execFileSync('mkfifo', [join(cwd, '.claude', 'agents', 'pipe.md')])
-    const t0 = Date.now()
     const scan = scanFolderSettings(cwd)
-    assert.ok(Date.now() - t0 < 2000)
     assert.equal(scan.hardIncomplete, true)
     assert.equal((await trust(cwd)).ok, false)
     assert.equal(isFolderTrusted(cwd), false)

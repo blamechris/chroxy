@@ -485,17 +485,18 @@ describe('the identity lookups are bounded and fail closed', () => {
     assert.equal(floorInternalsForTest.hitsConfigRoot(target, false, undefined, 10_000), false)
   })
 
-  it('many deep targets cost few lookups and stay fast', () => {
+  // DISPOSITION (#9501): STRUCTURAL. The lookup count is the observable of "shared across the call and
+  // stops at the first missing directory"; it does not depend on host speed. The `< 2000` ms bound
+  // only restated it through time and is gone.
+  it('many deep targets cost few lookups', () => {
     const root = mkRoot('claude-data')
     process.env.CLAUDE_CONFIG_DIR = root
     let calls = 0
     const stat = (p, o) => { calls++; return statSync(p, o) }
     const deep = Array.from({ length: 240 }, (_, i) => `m${i}`)
-    const started = Date.now()
     const targets = Array.from({ length: 64 }, (_, k) => join(project, ...deep, `f${k}.txt`))
     floorInternalsForTest.hitsConfigRoot(targets, false, stat, 16384)
     assert.ok(calls < 64, `lookups are shared across the call and stop at the first missing directory; got ${calls}`)
-    assert.ok(Date.now() - started < 2000, 'stays fast')
     assert.equal(hookFloors('Read', { file_path: join(project, ...deep, 'f.txt') }), false, 'an ordinary deep read is not floored')
   })
 })

@@ -484,6 +484,9 @@ describe('key normalization', () => {
     const input = 'A' + ' '.repeat(200000) + 'B'
     const started = Date.now()
     assert.equal(normalizeGeminiKey(input), input)
+    // DISPOSITION (#9501): CONTRACT. A quadratic trim returns the same string, only slower, so time
+    // is the only observable. It costs many seconds at this size and the linear trim a few
+    // milliseconds, so the one-sided 5 s ceiling holds ~1000x over a loaded host.
     assert.ok(Date.now() - started < 5000, 'must be linear')
     assert.equal(normalizeGeminiKey(' \t\r\n' + 'A B' + '\n\r\t '), 'A B')
     assert.equal(normalizeGeminiKey(' \r\n '), '')

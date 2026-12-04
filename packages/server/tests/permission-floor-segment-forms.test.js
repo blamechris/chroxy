@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync, realpathSync, linkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { isFlooredTarget } from '../src/permission-floor.js'
+import { isFlooredTarget, segmentName } from '../src/permission-floor.js'
 import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 import { SKIP_NO_HARDLINK } from './helpers/hardlink-support.js'
 
@@ -98,7 +98,19 @@ it('a long run of dots or spaces in one segment is handled in linear time', () =
     // The verdict is the resolver's (a name this long fails closed); the time is the point.
     const t0 = Date.now()
     floored('Read', `${filler.repeat(200_000)}x`)
+    // DISPOSITION (#9501): CONTRACT. The verdict is fixed (the target is over FLOOR_MAX_TARGET_BYTES,
+    // so isFlooredTarget refuses it before it resolves anything), so a slow bound check is
+    // observable only as time. Linear costs milliseconds at 200,000 characters; the 2 s ceiling is
+    // a one-sided regression bound.
     assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0} ms`)
+    // That early refusal means the call above never reaches the trim in segmentName, so it is timed
+    // on its own: the shape a regex trim (`/[. ]+$/`) turns quadratic on is a long run followed by a
+    // character that is not part of it. Same CONTRACT disposition and ceiling; the name comes back
+    // unchanged, so a super-linear trim is again visible only as time.
+    const segment = `${filler.repeat(200_000)}x`
+    const t1 = Date.now()
+    assert.equal(segmentName(segment) === segment, true, 'a name with no trailing dots or spaces is unchanged')
+    assert.ok(Date.now() - t1 < 2000, `segmentName took ${Date.now() - t1} ms`)
   }
 })
 

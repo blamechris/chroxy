@@ -137,17 +137,18 @@ it('a queued announcement older than the staleness bound fails closed without a 
   assert.equal(fresh.opportunity.fingerprint, 'fresh')
 })
 
+// DISPOSITION (#9501): BACKSTOP. The probe stays unresolved until `finish(null)`, which runs only
+// after list has returned, so list answering at all is the proof it did not wait on the probe. The
+// 3000 ms race in listWithin is the hang backstop; the extra `< 3000` ms assertion only added host speed.
 it('list returns within its bounded wait while a baseline probe is slow, reading checking metadata', async () => {
   const server = { _continuationListWaitMs: 100 }
   const ts = Date.now()
   let finish
   recordContinuation(server, announce('/vault/NEXT-slow.md', ts), ts, () => new Promise((resolve) => { finish = resolve }))
-  const started = Date.now()
   const result = await listWithin(3000, () => listContinuations(server, ts))
   finish(null) // always release the probe, so a failing run cannot hang the process
   await server._continuationRefresh
   assert.notEqual(result, 'unbounded', 'list is bounded by its wait, not by the baseline deadline')
-  assert.ok(Date.now() - started < 3000)
   assert.deepEqual([result[0].available, result[0].unavailable], [false, 'checking metadata'])
 })
 
@@ -231,7 +232,10 @@ it('a list cannot re-verify an established entry while baseline work holds the w
   assert.equal(listProbes, 1)
 })
 
-it('a probe that never answers fails its batch closed inside the budget, ends the loop, and a later announcement still gets its own baseline', { timeout: 10_000 }, async () => {
+// DISPOSITION (#9501): BACKSTOP. The first probe never answers, so `await server._continuationRefresh`
+// returns only if the batch budget closed it; `baselineFailed`, the slot wait and the released refresh
+// slot are asserted. The old `< 3000` ms bound only added host speed; the timeout is a hang backstop.
+it('a probe that never answers fails its batch closed inside the budget, ends the loop, and a later announcement still gets its own baseline', { timeout: 60_000 }, async () => {
   const server = {}
   const ts = Date.now()
   const waits = []
@@ -241,10 +245,8 @@ it('a probe that never answers fails its batch closed inside the budget, ends th
     return ++calls === 1 ? new Promise(() => {}) : Promise.resolve({ [entries[0].id]: 'later-file' })
   }
   probe.baselineTimeoutMs = 50
-  const started = Date.now()
   const stuck = recordContinuation(server, announce('/vault/NEXT-stuck.md', ts), Date.now() - (BASELINE_MAX_WAIT_MS - 50 - 100), probe)
   await server._continuationRefresh
-  assert.ok(Date.now() - started < 3000, 'loop ended within the batch budget')
   assert.ok(waits[0] > 0 && waits[0] <= 100, `slot wait is the remaining budget, got ${waits[0]}`)
   assert.equal(stuck.opportunity.baselineFailed, true)
   assert.equal(server._continuationRefresh, null, 'the loop no longer holds the refresh slot')

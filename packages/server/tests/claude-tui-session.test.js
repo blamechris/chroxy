@@ -967,7 +967,12 @@ describe('ClaudeTuiSession', () => {
         }
       })
 
-      it('destroy() during the wait leaves teardown to destroy(): no refusal, SIGKILL escalation still runs for a PTY that ignores SIGTERM', async () => {
+      // DISPOSITION (#9501): BACKSTOP. Whether destroy() cut the wait short is already proven by
+      // result: had it waited out the 30 s deadline, `pending` would settle as a coded refusal
+      // (not 'resolved') and `_spawnRefusal` would be latched, both asserted below, as is the
+      // cleared marker timer. The old `< 2000` ms bound only added host speed, so it is gone;
+      // the timeout is a generous hang backstop.
+      it('destroy() during the wait leaves teardown to destroy(): no refusal, SIGKILL escalation still runs for a PTY that ignores SIGTERM', { timeout: 120_000 }, async () => {
         ClaudeTuiSession.prototype._spawnPty = origSpawnPty
         const sink = mkdtempSync(join(fakeHome, 'marker-destroy-'))
         const { candidate } = makeCandidate(sink, 30000)
@@ -998,11 +1003,9 @@ describe('ClaudeTuiSession', () => {
           const sent = await candidate.sendMessage('hi')
           assert.equal(sent?.ok, false, 'sendMessage is refused while verification is pending')
 
-          const started = Date.now()
           await candidate.destroy()
           const outcome = await pending
           assert.equal(outcome, 'resolved', 'a deliberate destroy is not a coded refusal')
-          assert.ok(Date.now() - started < 2000, 'destroy did not wait out the 30 s deadline')
           assert.equal(candidate._nativeRouteMarkerTimer, null)
           assert.equal(candidate._spawnRefusal, null, 'no refusal latched')
           assert.equal(candidate._ptyExited, false, '_ptyExited stays false until a real exit')
@@ -1086,7 +1089,11 @@ describe('ClaudeTuiSession', () => {
         })
       }
 
-      it('a real PTY exit during the wait ends it without a refusal and the session is never reported ready', async () => {
+      // DISPOSITION (#9501): BACKSTOP. The wait ending on the exit is proven by result: waiting
+      // out the 30 s deadline would settle `pending` as a refusal, not 'resolved', and would
+      // latch `_spawnRefusal`, both asserted below. The old `< 2000` ms bound only added host
+      // speed; the timeout is a generous hang backstop.
+      it('a real PTY exit during the wait ends it without a refusal and the session is never reported ready', { timeout: 120_000 }, async () => {
         ClaudeTuiSession.prototype._spawnPty = origSpawnPty
         const sink = mkdtempSync(join(fakeHome, 'marker-ptyexit-'))
         const { candidate } = makeCandidate(sink, 30000)
@@ -1106,10 +1113,8 @@ describe('ClaudeTuiSession', () => {
         try {
           const pending = origSpawnPty.call(candidate, false).then(() => 'resolved', (e) => e)
           await new Promise((r) => setTimeout(r, 150))
-          const started = Date.now()
           onExit({ exitCode: 1 })
           assert.equal(await pending, 'resolved')
-          assert.ok(Date.now() - started < 2000, 'the wait ended promptly on the exit')
           assert.equal(candidate._spawnRefusal, null, 'a dead PTY is not a route refusal')
           assert.equal(candidate._nativeRouteVerifiedForSpawn, false)
           assert.equal(candidate._ptyExited, true)

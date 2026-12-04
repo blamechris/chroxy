@@ -1760,6 +1760,10 @@ describe('executeBuiltinTool', () => {
         for (const [name, s] of Object.entries(families)) {
           assert.equal(hostBraceDepthExceeded(s), false, `${name}: control — the family must pass, so the whole string is scanned`)
           const { ratio, bestS, bestC } = bestRatio(() => { sink += hostBraceDepthExceeded(s) ? 1 : 0 }, () => { sink += obliviousPass(s) }, 15, MAX_RATIO)
+          // DISPOSITION (#9501): CONTRACT. A rescan returns the same depth, only slower, so the
+          // cost is the only observable. It is a RATIO against an in-process control, not a wall
+          // clock: a loaded host slows subject and control alike, and a rescan reads 173x-3,340x
+          // against a limit of 8 (best of up to 15 interleaved pairs).
           assert.ok(ratio < MAX_RATIO, `${name}: depth scan took ${ratio.toFixed(1)}x the oblivious pass (${bestS.toFixed(3)}ms vs ${bestC.toFixed(3)}ms) — a rescan, not one pass`)
         }
         assert.ok(sink > 0, 'both sides ran and produced a result')
@@ -1788,6 +1792,10 @@ describe('executeBuiltinTool', () => {
             for (const p of expanded) hostBraceDepthExceeded(p)
             best = Math.min(best, performance.now() - t0)
           }
+          // DISPOSITION (#9501): CONTRACT. The absolute cost of the synchronous block runGlob
+          // pays is the contract (the ratio test above catches super-linearity, this catches a
+          // constant-factor loss). Best of 3; 3-6 ms uninstrumented, 153 ms on the one CI
+          // reading, so 1000 ms keeps ~6x over CI and a rescan reads seconds.
           assert.ok(best < AGG_CEILING_MS, `${unit}: depth scan over 999 expansions took ${best.toFixed(1)}ms (ceiling ${AGG_CEILING_MS}ms)`)
         }
       })
@@ -1819,6 +1827,8 @@ describe('executeBuiltinTool', () => {
           5,
           MAX_RATIO,
         )
+        // DISPOSITION (#9501): CONTRACT. Per-`{` rescanning is invisible in the compiled result;
+        // a ratio against a same-process control (limit 6, measured 1.8-2.0, regression 28x).
         assert.ok(ratio < MAX_RATIO, `30 unmatched "{" made compiling ${ratio.toFixed(1)}x slower (${bestS.toFixed(0)}ms vs ${bestC.toFixed(0)}ms) — pairing is rescanning per "{"`)
       })
 
@@ -1849,6 +1859,8 @@ describe('executeBuiltinTool', () => {
             5,
             MAX_RATIO,
           )
+          // DISPOSITION (#9501): CONTRACT. A per-`[` rescan or allocation changes only the cost of
+          // compiling, so the ratio against a same-length literal run (limit 8) is the observable.
           assert.ok(ratio < MAX_RATIO, `${name}: compiling took ${ratio.toFixed(1)}x a literal run of the same length (${bestS.toFixed(1)}ms vs ${bestC.toFixed(1)}ms) — a rescan or per-"[" allocation`)
         }
       })
@@ -1938,32 +1950,32 @@ describe('executeBuiltinTool', () => {
       // and not the generic "Tool Glob failed: <exception message>" a
       // RangeError would otherwise surface as (see the worst-case-bound
       // comment's "what the time bound does not cover" section).
-      it('Glob with an over-depth pattern returns a clean EINVAL fast, not a tool crash', { timeout: 5000 }, async () => {
-        const t0 = Date.now()
+      // DISPOSITION (#9501): BACKSTOP. The refusal is proven by result: only the early cap
+      // check yields this exact EINVAL with the depth reason (a pattern that went on to
+      // compile or walk would report something else), so no duration can fail a passing run;
+      // the generous test timeout only stops a call that never returns.
+      it('Glob with an over-depth pattern returns a clean EINVAL, not a tool crash', { timeout: 60_000 }, async () => {
         const r = await executeBuiltinTool({
           toolName: 'Glob',
           input: { pattern: nestedBraceChain(40) },
           ...ctx(),
         })
-        const elapsedMs = Date.now() - t0
         assert.equal(r.isError, true)
         assert.match(r.content, /EINVAL: glob pattern is too complex/)
         assert.match(r.content, /nesting deeper than 32/)
-        assert.ok(elapsedMs < PERF_BUDGET_MS, `rejection must be near-instant, took ${elapsedMs}ms`)
       })
 
-      it('Glob with an over-length pattern returns a clean EINVAL fast', { timeout: 5000 }, async () => {
-        const t0 = Date.now()
+      // DISPOSITION (#9501): BACKSTOP. Same shape as the over-depth test above: the exact EINVAL
+      // with the length reason is the proof, the timeout only stops a hang.
+      it('Glob with an over-length pattern returns a clean EINVAL', { timeout: 60_000 }, async () => {
         const r = await executeBuiltinTool({
           toolName: 'Glob',
           input: { pattern: '{*a,*b}'.repeat(300) }, // 2100 chars, well-formed but over the length cap
           ...ctx(),
         })
-        const elapsedMs = Date.now() - t0
         assert.equal(r.isError, true)
         assert.match(r.content, /EINVAL: glob pattern is too complex/)
         assert.match(r.content, /longer than 2000 characters/)
-        assert.ok(elapsedMs < PERF_BUDGET_MS, `rejection must be near-instant, took ${elapsedMs}ms`)
       })
 
       // #7918 — `hasSlashSpanningBrace`/`expandBraces`'s OWN bound
@@ -1976,17 +1988,17 @@ describe('executeBuiltinTool', () => {
       // `/` (`{a/x,b}`) so the pattern actually takes the whole-pattern
       // expansion path at all; the other ten are ordinary `{c,d}`-shaped
       // multipliers.
-      it('Glob rejects a slash-spanning brace pattern whose alternatives exceed the expansion cap, fast', { timeout: 5000 }, async () => {
+      // DISPOSITION (#9501): BACKSTOP. The EINVAL naming the brace-alternative cap is the proof
+      // that the count was refused before any alternative was built (an expander that built
+      // them would walk and report no such reason); the timeout only stops a hang.
+      it('Glob rejects a slash-spanning brace pattern whose alternatives exceed the expansion cap', { timeout: 60_000 }, async () => {
         const groups = ['{a/x,b}', ...Array.from({ length: 10 }, (_, i) => `{${String.fromCharCode(99 + i * 2)},${String.fromCharCode(100 + i * 2)}}`)]
         const pattern = groups.join('')
         assert.ok(pattern.length < 200, 'sanity: this pattern must stay far under the 2000-char length cap')
-        const t0 = Date.now()
         const r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern }, ...ctx() })
-        const elapsedMs = Date.now() - t0
         assert.equal(r.isError, true)
         assert.match(r.content, /EINVAL: glob pattern is too complex/)
         assert.match(r.content, /brace alternatives/)
-        assert.ok(elapsedMs < PERF_BUDGET_MS, `rejection must be near-instant (the count is computed before any alternative is built), took ${elapsedMs}ms`)
       })
 
       // Positive control for the cap above: the SAME shape (a slash-spanning
@@ -2027,6 +2039,10 @@ describe('executeBuiltinTool', () => {
         const t0 = Date.now()
         const out = expandBraces(pattern)
         const elapsedMs = Date.now() - t0
+        // DISPOSITION (#9501): CONTRACT. A rescanning expander is observable only as time (the
+        // result is identical); it took 12.3 SECONDS on this pattern and the linear one takes
+        // about a millisecond, so the 2 s ceiling sits ~6x below the regression and ~1000x
+        // above the passing side. The exact-result assertions below keep it from passing vacuously.
         assert.ok(elapsedMs < PERF_BUDGET_MS, `expansion must be linear in pattern length, took ${elapsedMs}ms`)
         // Not vacuous: the expansion really happened, in full.
         assert.ok(Array.isArray(out), 'an under-cap pattern must expand, not be refused')
@@ -2067,14 +2083,15 @@ describe('executeBuiltinTool', () => {
         assert.deepEqual(expandBraces('{a[,]b,c/d}').sort(), [']b', 'a[', 'c/d'])
       })
 
-      it('expandBraces refuses an over-cap pattern without materializing it', { timeout: 5000 }, () => {
-        const t0 = Date.now()
+      // DISPOSITION (#9501): BACKSTOP. `expandBraces(...) === null` is the structural proof (an
+      // expander that materialized the 2^16 alternatives returns an array, so the null
+      // assertion fails legibly); no duration assertion, and the timeout only stops a hang.
+      it('expandBraces refuses an over-cap pattern without materializing it', { timeout: 60_000 }, () => {
         // 2^16 alternatives: counting must saturate, never multiply out.
         // (Small enough that an expander which DID materialize it would
         // still return — and fail the null assertion legibly — rather than
         // exhaust the heap and take the whole file down with it.)
         assert.equal(expandBraces('{x/y,z}' + '{a,b}'.repeat(15)), null)
-        assert.ok(Date.now() - t0 < PERF_BUDGET_MS)
         // Exactly at the cap is allowed; one past it is not.
         const ten = '{a,b,c,d,e,f,g,h,i,j}'
         assert.equal(expandBraces(`${ten}${ten}${ten}/x`).length, 1000)
@@ -2097,6 +2114,9 @@ describe('executeBuiltinTool', () => {
         const elapsedMs = Date.now() - t0
         assert.equal(noMatch, false)
         assert.equal(match, true, 'the innermost literal "z" alternative must still match')
+        // DISPOSITION (#9501): CONTRACT. The cap exists to bound an O(depth^2) parse cost, and
+        // at the cap that cost is observable only as time (results are identical). Measured
+        // 0.02-0.14 ms per call against a 2000 ms ceiling.
         assert.ok(elapsedMs < PERF_BUDGET_MS, `depth-32 nested braces must stay fast, took ${elapsedMs}ms`)
       })
 
@@ -2154,6 +2174,10 @@ describe('executeBuiltinTool', () => {
           const result = caseCheckPasses(check, [name])
           const elapsedMs = Date.now() - t0
           assert.equal(result, expect)
+          // DISPOSITION (#9501): CONTRACT. A backtracking matcher returns the same answer, only
+          // slower, so time is the only observable. The pre-batching regression measured 19-77
+          // SECONDS on these rows (see the table's measuredMs); the passing side is ~20-40 ms,
+          // so the 2 s ceiling holds ~50x over a loaded runner and ~10x under the regression.
           assert.ok(elapsedMs < PERF_BUDGET_MS, `"${label}" must stay under ${PERF_BUDGET_MS}ms, took ${elapsedMs}ms`)
         })
       }
@@ -2194,6 +2218,8 @@ describe('executeBuiltinTool', () => {
           const result = segmentMatches(matcher, name)
           const elapsedMs = Date.now() - t0
           assert.equal(result, expect)
+          // DISPOSITION (#9501): CONTRACT. Same as the direct table above, through the matcher
+          // walkGlob calls: the answer is unchanged by a regression, only the time moves.
           assert.ok(elapsedMs < PERF_BUDGET_MS, `"${label}" must stay under ${PERF_BUDGET_MS}ms through segmentMatches (the function walkGlob actually calls), took ${elapsedMs}ms`)
         })
       }
@@ -2209,7 +2235,10 @@ describe('executeBuiltinTool', () => {
       // purely as a non-hang sanity check, not the primary guard.
       for (const { label, pattern, name, expect } of perfTable) {
         if (label.startsWith('round-2 ')) continue // already has a dedicated integration test below
-        it(`the real Glob dispatch matches correctly and does not hang: ${label} (integration, correctness only)`, { timeout: 5000 }, async () => {
+        // DISPOSITION (#9501): BACKSTOP. The answer (`expect`, checked against the real file) is the
+        // proof and the comment above says this row is not a complexity guard, so no duration
+        // assertion; the timeout only stops a walk that never returns.
+        it(`the real Glob dispatch matches correctly and does not hang: ${label} (integration, correctness only)`, { timeout: 60_000 }, async () => {
           // Scale the SAME adversarial name down to 250 chars (see above),
           // preserving whether it carries the `.ts` extension: the
           // brace-chain rows only match a string that itself ENDS in 'a'/'b'
@@ -2220,12 +2249,9 @@ describe('executeBuiltinTool', () => {
           // directly against the pattern's own semantics before relying on it.
           const realName = name.endsWith('.ts') ? `${'a'.repeat(247)}.ts` : 'a'.repeat(250)
           writeFileSync(join(dir, realName), '1')
-          const t0 = Date.now()
           const r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern }, ...ctx() })
-          const elapsedMs = Date.now() - t0
           assert.equal(r.isError, false)
           assert.equal(r.content.includes(realName), expect, `"${label}" must ${expect ? '' : 'not '}match the real file through the live walk`)
-          assert.ok(elapsedMs < PERF_BUDGET_MS, `"${label}" must not hang through the real Glob dispatch, took ${elapsedMs}ms`)
         })
       }
 
@@ -2267,6 +2293,8 @@ describe('executeBuiltinTool', () => {
         const result = caseCheckPasses(check, realSegs)
         const elapsedMs = Date.now() - t0
         assert.equal(result, true)
+        // DISPOSITION (#9501): CONTRACT. The path-level DP's complexity is invisible in its
+        // (correct) answer; measured ~0.2 ms against the 2000 ms ceiling.
         assert.ok(elapsedMs < PERF_BUDGET_MS, `50-level path must stay fast, took ${elapsedMs}ms`)
       })
     })

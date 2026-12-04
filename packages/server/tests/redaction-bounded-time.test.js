@@ -358,6 +358,10 @@ describe('the cut follows redaction, never precedes it', () => {
     assert.equal(out._truncated, true)
     assert.ok(out.summary.endsWith('... [truncated]'), 'marked as cut')
     assert.ok(out.summary.length <= MAX_INPUT_CHARS + 20, 'cut to the cap')
+    // DISPOSITION (#9501): CONTRACT. A redaction pass that went super-linear on this input
+    // returns the same cut value, only after far more work, so the work is the only observable.
+    // `ms` is this process's CPU time (cpuMs), not wall clock, so a starved host does not
+    // inflate it; the bound is the file's 256 KiB budget.
     assert.ok(ms < BUDGET_MS, `took ${ms.toFixed(0)} ms`)
   })
 
@@ -684,6 +688,8 @@ describe('the logger redacts the whole line, then cuts it', () => {
     assert.ok(out.startsWith('before word word'), 'the start of the line is kept')
     assert.ok(out.endsWith('... [truncated]'), 'marked as cut')
     assert.equal(out.length, LIMIT - REDACT_SCAN_MARGIN + '... [truncated]'.length)
+    // DISPOSITION (#9501): CONTRACT. Same as the sanitizeToolInput case above: CPU time of a
+    // redact-then-cut pass over a 2 MB line; a super-linear pass returns the same text, only slower.
     assert.ok(ms < BUDGET_MS * 2, `took ${ms.toFixed(0)} ms`)
   })
 
