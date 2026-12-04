@@ -278,9 +278,17 @@
  *     function, a `for` head its loop. In a file that is not the binding's own
  *     module, a module-level declaration of the name covers the whole file.
  *     Gaps, all in the RESCUE direction:
- *       - a parameter, catch or `for` binder named like the module binding is
- *         still a READ of it, as it was before #7700, so a sibling scope that
- *         declares one rescues a genuinely write-only binding;
+ *       - EVERY declaring token that is not itself a write still classifies
+ *         exactly as it did before #7700 — a READ — so a sibling scope that
+ *         declares the name this way rescues a genuinely write-only binding.
+ *         That is: parameters (plain, destructured, defaulted-but-not-the-
+ *         default, arrow and bare `x =>`, TS parameter properties), catch
+ *         bindings, `for`-of / `for`-in heads, function and class declaration
+ *         names, named function and class expression names, and destructuring
+ *         declarators (`let { x: seen } = o`, `for (let [a, seen] of …)`).
+ *         A declarator whose token is a write (`let seen = 0`, a defaulted
+ *         parameter `seen = 2`, a `for (let seen = 0; …)` head) is not in this
+ *         list: that write is dropped, which is the point of the change;
  *       - a shadowed READ (a local's USE of its own variable) rescues likewise;
  *       - `var` is treated as function-scoped, a function TYPE's parameters
  *         read as a parameter list, and an unmatched `{` runs to the end of
@@ -2411,8 +2419,9 @@ export function extractModuleBindings(strippedText) {
  *   - An EXPRESSION-bodied arrow ends at the first unbalanced close, top-level
  *     `;` / `,` or a newline the next line does not continue.
  *   - `with`, `eval` and `new Function` can bind names no scan can see.
- *   - A parameter, catch or `for` binder is NOT dropped as a reference: it
- *     keeps its pre-#7700 classification (a read), see the SHADOWING entry.
+ *   - No declaring token is dropped as a reference: parameters, catch and
+ *     `for` binders, function/class names and destructuring declarators keep
+ *     their pre-#7700 classification (a read), see the SHADOWING entry.
  */
 export function shadowScan(s, name, { fileScope = false } = {}) {
   const ranges = []
