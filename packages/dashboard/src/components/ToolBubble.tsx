@@ -262,14 +262,24 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
   // #4308) or images-only (#4317) is treated as done — matches the
   // pulse / ActivityIndicator predicate. Pre-fix this branch could
   // render the streaming preview for a tool that had already resolved.
+  // #9014 — the preview also covers a replayed bubble: history replay
+  // re-emits `tool_start` with the full `input` but never rebuilds the
+  // `inputPartial` accumulator, so with no `inputPartial` the expanded
+  // running-tool view falls back to `input` (object → pretty JSON,
+  // string → verbatim). `inputPartial`, when present, always wins.
   const partialPreview = useMemo(() => {
-    if (!expanded || hasResult || !inputPartial || suppressRawInput) return null
-    const parsed = tryParseCompleteJson(inputPartial)
-    if (parsed !== undefined) {
-      return { text: JSON.stringify(parsed, null, 2), parsed: true }
+    if (!expanded || hasResult || suppressRawInput) return null
+    if (inputPartial) {
+      const parsed = tryParseCompleteJson(inputPartial)
+      if (parsed !== undefined) {
+        return { text: JSON.stringify(parsed, null, 2), parsed: true }
+      }
+      return { text: inputPartial, parsed: false }
     }
-    return { text: inputPartial, parsed: false }
-  }, [expanded, hasResult, inputPartial, suppressRawInput])
+    if (input == null || input === '') return null
+    if (typeof input === 'string') return { text: input, parsed: false }
+    return { text: JSON.stringify(input, null, 2), parsed: true }
+  }, [expanded, hasResult, input, inputPartial, suppressRawInput])
 
   const toggle = () => setExpanded(prev => {
     const next = !prev
@@ -325,9 +335,14 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
       )}
       <span className="tool-name">{formatToolName(toolName, serverName)}</span>
       {summary && (
-        <span className="tool-input" data-testid="tool-input-summary" style={{ color: '#666' }}>
-          {summary}
-        </span>
+        <>
+          {/* #9014 — the two spans are inline siblings; without text between
+              them the header read "Bashecho hi". */}
+          {' '}
+          <span className="tool-input" data-testid="tool-input-summary" style={{ color: '#666' }}>
+            {summary}
+          </span>
+        </>
       )}
       {/* #7376: always visible (not behind the expand toggle) -- the whole point
           is that the user can tell "cut off, check before retrying" from "ran and failed"
@@ -417,7 +432,8 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
         </div>
       )}
       {/* #4081: streaming preview — shown only while expanded AND no
-          result yet. The `tool_input_delta` accumulator renders as a
+          result yet. The `tool_input_delta` accumulator (or, for a
+          replayed bubble with no accumulator, `input` — #9014) renders as a
           code block; unparseable mid-stream JSON renders verbatim
           (NOT as an error). Result arrival flips the bubble to the
           standard result view above.

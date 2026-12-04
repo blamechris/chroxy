@@ -29,6 +29,19 @@ describe('ToolBubble', () => {
     expect(screen.getByTestId('tool-input-summary')).toHaveTextContent('/path/to/file')
   })
 
+  // #9014 — the name and the summary are adjacent inline spans; with no text
+  // between them the header read "Bashecho hi".
+  it('separates the tool name from its input summary (#9014)', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="tool-sep" input={{ command: 'echo hi' }} />)
+    const text = screen.getByTestId('tool-bubble-tool-sep').textContent ?? ''
+    expect(/Bash\s+echo hi/.test(text), `header text was ${JSON.stringify(text)}`).toBe(true)
+  })
+
+  it('renders no stray separator when there is no summary (#9014)', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="tool-nosum" />)
+    expect(screen.getByTestId('tool-bubble-tool-nosum').textContent).toBe('Bash')
+  })
+
   // #7376 — a tool cut off by a terminated turn says so, visibly, without
   // expanding; a normal tool shows nothing extra.
   it('shows a terminated note (and withholds the synthesized result text) for a terminated tool (#7376)', () => {
@@ -1140,5 +1153,67 @@ describe('ToolBubble — WebSearch/WebFetch structured render (#6757)', () => {
       const thumb = screen.getByTestId('tool-result-image-tu-d4-0').querySelector('img')!
       await waitFor(() => expect(thumb).toHaveAttribute('data-thumb-state', 'downscaled'))
     })
+  })
+})
+
+describe('ToolBubble — replayed running tool shows its input when expanded (#9014)', () => {
+  const open = () => fireEvent.click(screen.getByRole('button'))
+
+  it('pretty-prints input when expanded with no inputPartial and no result', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="rp-1" input={{ command: 'echo hi' }} />)
+    open()
+    const preview = screen.getByTestId('tool-input-partial-rp-1')
+    expect(preview).toHaveTextContent('"command": "echo hi"')
+    expect(preview).toHaveAttribute('data-parsed', 'true')
+  })
+
+  it('shows no preview while collapsed', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="rp-2" input={{ command: 'echo hi' }} />)
+    expect(screen.queryByTestId('tool-input-partial-rp-2')).not.toBeInTheDocument()
+  })
+
+  it('stays suppressed for AskUserQuestion', () => {
+    render(
+      <ToolBubble
+        toolName="AskUserQuestion"
+        toolUseId="rp-3"
+        input={{ questions: [{ question: 'Which one?' }] }}
+      />,
+    )
+    open()
+    expect(screen.queryByTestId('tool-input-partial-rp-3')).not.toBeInTheDocument()
+    expect(screen.getByTestId('tool-bubble-rp-3').textContent).not.toContain('"questions"')
+  })
+
+  it('shows the result, not the input preview, once a result exists', () => {
+    render(
+      <ToolBubble toolName="Bash" toolUseId="rp-4" input={{ command: 'echo hi' }} result="hi" />,
+    )
+    open()
+    expect(screen.queryByTestId('tool-input-partial-rp-4')).not.toBeInTheDocument()
+    expect(screen.getByTestId('tool-bubble-rp-4').textContent).toContain('hi')
+  })
+
+  it('shows a string input verbatim', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="rp-5" input="echo plain" />)
+    open()
+    const preview = screen.getByTestId('tool-input-partial-rp-5')
+    expect(preview).toHaveTextContent('echo plain')
+    expect(preview).toHaveAttribute('data-parsed', 'false')
+  })
+
+  it('prefers inputPartial over input when both are present', () => {
+    render(
+      <ToolBubble
+        toolName="Bash"
+        toolUseId="rp-6"
+        input={{ command: 'from-input' }}
+        inputPartial='{"command":"from-partial"}'
+      />,
+    )
+    open()
+    const preview = screen.getByTestId('tool-input-partial-rp-6')
+    expect(preview).toHaveTextContent('from-partial')
+    expect(preview.textContent).not.toContain('from-input')
   })
 })
