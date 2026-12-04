@@ -24,7 +24,7 @@ import { useConnectionStore } from '../store/connection'
 import { derivePendingPermissionCounts, withDecisionCounts } from '../utils/pendingPermissions'
 
 // setTimeout's delay is a signed 32-bit int; a larger one fires immediately.
-const MAX_TIMEOUT_MS = 2 ** 31 - 1
+export const MAX_TIMEOUT_MS = 2 ** 31 - 1
 
 export function usePendingPermissionCounts(): Record<string, number> {
   const [tick, setTick] = useState(0)

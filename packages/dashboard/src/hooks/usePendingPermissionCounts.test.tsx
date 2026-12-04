@@ -10,7 +10,7 @@ vi.mock('../store/connection', () => ({
   useConnectionStore: (selector: (s: Record<string, unknown>) => unknown) => selector(storeState),
 }))
 
-import { usePendingPermissionCounts } from './usePendingPermissionCounts'
+import { usePendingPermissionCounts, MAX_TIMEOUT_MS } from './usePendingPermissionCounts'
 import { totalPendingPermissions } from '../utils/pendingPermissions'
 import { NotificationBanners, permissionNotificationStatus } from '../components/NotificationBanners'
 import type { SessionNotification } from '../store/types'
@@ -102,6 +102,26 @@ describe('usePendingPermissionCounts expiry re-render (#9485)', () => {
     expect(vi.getTimerCount()).toBe(1)
     second.unmount()
     unmount()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  // Pins the `tick` dependency of the arming effect (mutant (c): drop `tick` from
+  // the deps). An expiry beyond MAX_TIMEOUT_MS gets a CLAMPED timer that fires
+  // while the prompt is still live. `earliestExpiry` is unchanged then, so only
+  // the bumped `tick` re-runs the effect and re-arms; without it the badge would
+  // stay stale past the real expiry.
+  it('re-arms when a clamped timer fires while the prompt is still live', () => {
+    setSessions({ a: [permission('1', T0 + MAX_TIMEOUT_MS + 1_000)] })
+    const { container } = render(<Harness />)
+    expect(text(container, 'total')).toBe('1')
+    expect(vi.getTimerCount()).toBe(1)
+
+    act(() => { vi.advanceTimersByTime(MAX_TIMEOUT_MS) })
+    expect(text(container, 'total')).toBe('1')
+    expect(vi.getTimerCount()).toBe(1) // re-armed for the remaining second
+
+    act(() => { vi.advanceTimersByTime(1_100) })
+    expect(text(container, 'total')).toBe('0')
     expect(vi.getTimerCount()).toBe(0)
   })
 
