@@ -9,6 +9,7 @@ import {
   derivePendingPermissionSessions,
   derivePendingPermissionCounts,
   totalPendingPermissions,
+  earliestPendingPermissionExpiry,
   selectNextPendingSession,
   pathMatchesViewer,
   findPendingWriteForFile,
@@ -355,5 +356,20 @@ describe('hasPermissionOutcomeRecord (#8374)', () => {
     expect(hasPermissionOutcomeRecord(st, 'req-1')).toBe(true)
     expect(hasPermissionOutcomeRecord(states({ s1: [prompt()] }), 'req-1', [prompt({ permissionOutcome: 'stopped' })])).toBe(true)
     expect(hasPermissionOutcomeRecord(undefined, 'req-1')).toBe(false)
+  })
+})
+
+describe('earliestPendingPermissionExpiry (#9485)', () => {
+  it('returns the soonest future expiry across sessions, ignoring expired, answered and question prompts', () => {
+    const st = {
+      a: { messages: [prompt({ id: 'a1', requestId: 'r1', expiresAt: NOW + 90_000 }), prompt({ id: 'a2', requestId: 'r2', expiresAt: NOW - 1 })] },
+      b: { messages: [prompt({ id: 'b1', requestId: 'r3', expiresAt: NOW + 30_000 }), prompt({ id: 'b2', requestId: 'r4', expiresAt: NOW + 5_000, answered: 'allow' })] },
+    }
+    expect(earliestPendingPermissionExpiry(st, NOW)).toBe(NOW + 30_000)
+  })
+
+  it('returns null when nothing can still expire', () => {
+    expect(earliestPendingPermissionExpiry({}, NOW)).toBeNull()
+    expect(earliestPendingPermissionExpiry({ a: { messages: [prompt({ expiresAt: NOW })] } }, NOW)).toBeNull()
   })
 })

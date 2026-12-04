@@ -1213,6 +1213,7 @@ export {
   countLivePermissionPrompts,
   derivePendingPermissionCounts,
   derivePendingPermissionSessions,
+  earliestPendingPermissionExpiry,
   totalPendingPermissions,
   selectNextPendingSession,
   // #6859 (IDE P3.3 follow-up of #6857/#6544) — viewer↔pending-write

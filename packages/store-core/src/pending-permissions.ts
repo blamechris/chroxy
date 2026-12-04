@@ -274,6 +274,28 @@ export function derivePendingPermissionSessions(
   return out
 }
 
+/**
+ * The soonest FUTURE `expiresAt` among live pending permission prompts across
+ * all sessions, or null when none can still expire (#9485). Display-only: lets a
+ * client arm ONE timer for the moment a count derived from
+ * {@link isLivePermissionPrompt} changes with no store update. Uses the same
+ * predicate, so it can never disagree with the count about what is live.
+ */
+export function earliestPendingPermissionExpiry(
+  sessionStates: Record<string, { messages: ChatMessage[] }>,
+  now: number,
+): number | null {
+  let earliest: number | null = null
+  for (const id in sessionStates) {
+    for (const m of sessionStates[id]!.messages) {
+      if (isLivePermissionPrompt(m, now) && (earliest === null || m.expiresAt! < earliest)) {
+        earliest = m.expiresAt!
+      }
+    }
+  }
+  return earliest
+}
+
 /** Total live pending permissions across all sessions. */
 export function totalPendingPermissions(counts: Record<string, number>): number {
   let total = 0
