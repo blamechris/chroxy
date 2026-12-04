@@ -5388,31 +5388,43 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .perm-countdown.urgent { color: var(--accent-red); font-weight: bold; }
-.perm-countdown.expired { color: var(--text-dim); font-style: italic; }
+
+/* #8229: the expired line and its Dismiss sit side by side, wrapping when narrow. */
+.perm-expired-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+/* The Dismiss look is shared with `.btn-evaluator-dismiss` (below); here it
+   keeps the 44pt tap floor. */
+.perm-expired-info .btn-dismiss {
+  min-height: 44px;
+  min-width: 44px;
+}
 
 /* ---- Permission Expired Summary (#7365) ---- */
 /* End-of-turn aggregate for permission prompts that expired unanswered —
    distinct from (and rendered in addition to) the per-prompt `.perm-expired-info`
-   marker above, which stays unchanged. */
-.permission-expired-summary {
-  display: flex;
-  align-items: center;
+   marker above. */
+/* #8229: weighted like the other turn-level notices -- it wears the
+   `.turn-outcome-marker` + `-interrupted` classes (amber tint, token colours,
+   inline-flex, gap) and only overrides what a wrapping, jump-link-bearing
+   row needs, here. */
+.permission-expired-summary.turn-outcome-marker {
   flex-wrap: wrap;
   gap: 10px;
-  background: var(--bg-permission);
-  border: 1px solid var(--border-permission);
+  padding: 6px 12px;
   border-radius: 10px;
-  padding: 10px 14px;
-  align-self: flex-start;
   max-width: 85%;
+  font-size: var(--text-sm);
 }
 
 .permission-expired-summary-text {
   font-size: var(--text-sm);
-  /* #7353 review: --text-dim is 3.3:1 on --bg-primary, below AA for small
-     italic text; --text-muted is 5.4:1, matching the dropped-permission record. */
-  color: var(--text-muted);
-  font-style: italic;
+  font-weight: 600;
+  /* colour inherited from the marker (--accent-orange); no dim italic */
 }
 
 .permission-expired-summary-jump {
@@ -7156,7 +7168,11 @@ button.sidebar-token-view-session-row:hover {
   cursor: pointer;
 }
 .btn-evaluator-apply:hover { background: #3a8eef; }
-.btn-evaluator-dismiss {
+/* #8229: the expired permission card's Dismiss shares this outlined secondary
+   style. The compound selector out-ranks `.permission-prompt button`, which
+   would otherwise strip the border. */
+.btn-evaluator-dismiss,
+.perm-expired-info .btn-dismiss {
   padding: 6px 12px;
   border: 1px solid var(--scrollbar-thumb);
   border-radius: 6px;
@@ -7165,7 +7181,8 @@ button.sidebar-token-view-session-row:hover {
   font-size: var(--text-sm);
   cursor: pointer;
 }
-.btn-evaluator-dismiss:hover {
+.btn-evaluator-dismiss:hover,
+.perm-expired-info .btn-dismiss:hover {
   color: var(--text-primary);
   border-color: var(--text-dim);
 }

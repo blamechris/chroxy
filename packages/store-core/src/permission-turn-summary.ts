@@ -5,8 +5,8 @@
  * answer, the agent continues without that tool — silently. #7364 fixed the
  * *notification* half (chroxy never even requested `Notification` permission,
  * so nothing ever fired). This module fixes the *aggregate* half: the
- * per-prompt marker (`PermissionPrompt.tsx`'s "Permission expired — Claude
- * will continue without this tool") is easy to miss once the turn has moved
+ * per-prompt marker (`PermissionPrompt.tsx`'s "Permission expired — this
+ * request was not approved") is easy to miss once the turn has moved
  * on, because it is one collapsed row in a long transcript. Nothing
  * summarised "this turn ran without N tools it asked for" at the point where
  * the user reads the result — until now.
