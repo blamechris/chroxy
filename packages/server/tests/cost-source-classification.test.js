@@ -234,6 +234,9 @@ function exemptBind(anc, n) {
   if (!(parent?.type === 'MemberExpression' && parent.object === n && isMemberNamed(parent, 'bind') && grand?.type === 'CallExpression' && grand.callee === parent)) return false
   return isMemberNamed(n, 'emit') && grand.arguments.length === 1 && sameRef(n.object, grand.arguments[0]) && handedToHelper(anc.slice(0, -2), grand)
 }
+// The expression that actually reaches parameter `i` of function `f` at call `n`: the argument, else the
+// parameter's default, else undefined (nothing reaches it).
+const effectiveArg = (n, f, i) => n.arguments[i] ?? (f.params[i]?.type === 'AssignmentPattern' ? f.params[i].right : undefined)
 const isStr = (a, v) => a && a.type === 'Literal' && typeof a.value === 'string' && (v === undefined || a.value === v)
 
 /** `<x>[<expr>](..)` where <expr> is not a string literal: the callee's name is unknown. */
@@ -443,13 +446,14 @@ export function analyzeSources(sources) {
         // may be an emit or a forwarder (judged on `this[..]`, or with an event + payload; a one-argument call on another
         // receiver such as `log[level](msg)` is a logger-shaped call): unless its event is a literal non-result name, every argument must be a
         // literal or provably cost-free.
-        // A literal non-result first argument clears the call only while no forwarder with a BUILT-IN event
-        // (`(a, p) => this.emit('result', p)`) could be the target: the key may name one, and its payload is not argument 0.
+        // A literal non-result first argument clears the ARGUMENT check only; whatever the first argument is, the key may
+        // name a forwarder with a BUILT-IN event (`(a, p) => this.emit('result', p)`) whose payload is not argument 0, so
+        // every such forwarder's effective payload (the argument, else the parameter's default) must be cost-free.
         const hiddenForwarderOk = () => [...fnInfo.values()].every((f) => !f.payloadIdx.size || f.eventIdx !== null ||
-          [...f.payloadIdx].every((i) => n.arguments[i] === undefined || n.arguments[i].type === 'Literal' || payloadOk(n.arguments[i])))
+          [...f.payloadIdx].every((i) => { const e = effectiveArg(n, f.node, i); return e === undefined || e.type === 'Literal' || payloadOk(e) }))
         if (isComputedKeyCall(n) && (n.callee.object.type === 'ThisExpression' || n.arguments.length >= 2) &&
-            !(isStr(n.arguments[0]) && !isStr(n.arguments[0], 'result') && hiddenForwarderOk()) &&
-            (n.arguments.some((a) => a.type === 'SpreadElement') || !n.arguments.every((a) => a.type === 'Literal' || payloadOk(a)))) {
+            (n.arguments.some((a) => a.type === 'SpreadElement') || !hiddenForwarderOk() ||
+              (!(isStr(n.arguments[0]) && !isStr(n.arguments[0], 'result')) && !n.arguments.every((a) => a.type === 'Literal' || payloadOk(a))))) {
           site('call through a computed non-literal key (could be an emit or a forwarder) with an argument not provably cost-free', n.arguments.some((a) => readsTotalCostUsd(a)))
         }
         // (a2) calls of forwarders
@@ -459,12 +463,11 @@ export function analyzeSources(sources) {
           ti.calls += 1
           if (ti.eventIdx !== null && isStr(n.arguments[ti.eventIdx]) && !isStr(n.arguments[ti.eventIdx], 'result')) continue
           for (const i of ti.payloadIdx) {
-            const arg = n.arguments[i]
-            // A missing argument for a DEFAULTED parameter runs the default: it must itself be cost-free.
-            const dflt = arg === undefined && ti.node.params[i]?.type === 'AssignmentPattern' ? ti.node.params[i].right : null
-            const bad = n.arguments.some((a) => a.type === 'SpreadElement') || !payloadOk(dflt ?? arg)
+            const arg = effectiveArg(n, ti.node, i)
+            // A missing argument for a DEFAULTED parameter runs the default: effectiveArg yields it.
+            const bad = n.arguments.some((a) => a.type === 'SpreadElement') || !payloadOk(arg)
             if (bad && !exemptCall(anc, n)) {
-              site(`call of forwarder ${ti.name ?? '<anonymous>'}() with an argument not provably cost-free`, (dflt ?? arg) && readsTotalCostUsd(dflt ?? arg))
+              site(`call of forwarder ${ti.name ?? '<anonymous>'}() with an argument not provably cost-free`, arg && readsTotalCostUsd(arg))
             }
           }
         }
@@ -774,6 +777,12 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
     // a literal non-result event does not clear the call when the key can reach a forwarder whose event is built in
     assert.ok(sitesOf(session("const fin = (a, p) => this.emit('result', p)\nfin(1, { cost: null })\nthis['fi' + 'n']('x', data)")) > 0, 'a literal first argument hid a built-in-event forwarder payload')
     assert.equal(sitesOf(session("const fin = (a, p) => this.emit('result', p)\nfin(1, { cost: null })\nthis['fi' + 'n']('x', { cost: null })")), 0, 'a cost-free payload at the forwarder index is fine')
+    // a MISSING payload argument runs the parameter's default, which must be cost-free (same rule as a direct call)
+    assert.ok(sitesOf(session("const fin = (a, p = data) => this.emit('result', p)\nfin(1, { cost: null })\nthis['fi' + 'n']('x')")) > 0, 'a missing argument hid a non-cost-free default (arrow forwarder)')
+    assert.ok(sitesOf(session("const o = { fin(a, p = data) { this.emit('result', p) } }\no.fin(1, { cost: null })\nthis['f' + 'in']('x')")) > 0, 'a missing argument hid a non-cost-free default (method forwarder)')
+    assert.equal(sitesOf(session("const fin = (a, p = { cost: null }) => this.emit('result', p)\nfin(1, { cost: null })\nthis['fi' + 'n']('x')")), 0, 'a cost-free default is fine')
+    const cls = analyzeSources([BASE, { file: 's.js', text: "export class S extends BaseSession {\n fin(a, p = data) { this.emit('result', p) }\n run() { this.fin(1, { cost: null }); this['f' + 'in']('x') }\n}" }])
+    assert.ok(cls.classes.get('S').sites > 0, 'a class-method forwarder with a non-cost-free default escaped a computed-key call')
   })
   it('accepted escapes of the computed-key rule (see header): a future tightening should flip these on purpose', () => {
     const msg = 'accepted escape, see header: a future tightening should flip this'
