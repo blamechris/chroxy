@@ -166,6 +166,8 @@ const KILL_GRACE_DEFAULT_MS = 10000
 const KILL_GRACE_MAX_MS = 600000
 // Margin between the SIGKILL escalation and the unconditional finish.
 const FINISH_MARGIN_MS = 3000
+// How long the interrupted finish waits for its stderr note before re-raising anyway.
+const STDERR_NOTE_BOUND_MS = 250
 // After the child exits, how long stdout may keep draining before we finish.
 const STDOUT_DRAIN_MS = 500
 let KILL_GRACE_MS = KILL_GRACE_DEFAULT_MS
@@ -201,11 +203,24 @@ const finishInterrupted = () => {
   finished = true
   removeForwarders()
   try { child.stdout.destroy() } catch {}
+  // The diagnostic is best-effort and must never gate the re-raise: a SYNC write
+  // blocks the main thread when our stderr is a full pipe nobody reads, and the
+  // wrapper would then hang after a signal where the bare child exits at once.
+  // `fs.write` runs on the libuv threadpool, so the main thread stays free. The
+  // re-raise happens in its callback OR after a short REF'd bound, whichever
+  // comes first, once. The bound is what makes a callback that never fires
+  // harmless; the callback only spares a prompt write the extra wait.
+  let reraised = false
+  const reraise = () => {
+    if (reraised) return
+    reraised = true
+    setTimeout(() => process.exit(128 + (osConstants.signals[forwardedSignal] ?? 1)), 1000)
+    process.kill(process.pid, forwardedSignal)
+  }
+  setTimeout(reraise, STDERR_NOTE_BOUND_MS)
   try {
-    fs.writeSync(2, `\n[assert-test-count] interrupted by ${forwardedSignal}; child terminated.\n`)
-  } catch {}
-  const fallback = setTimeout(() => process.exit(128 + (osConstants.signals[forwardedSignal] ?? 1)), 1000)
-  process.kill(process.pid, forwardedSignal)
+    fs.write(2, `\n[assert-test-count] interrupted by ${forwardedSignal}; child terminated.\n`, reraise)
+  } catch { reraise() }
 }
 
 if (process.platform !== 'win32') {

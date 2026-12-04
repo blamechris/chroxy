@@ -32,7 +32,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 37
+const EXPECTED_CASES = 39
 
 let pass = 0
 let fail = 0
@@ -263,7 +263,7 @@ const waitUntil = async (pred, ms = WAIT_MS) => {
  * a failing case can never leave an orphan behind for longer than that.
  * Resolves once the child printed READY (so handlers are installed).
  */
-const startFixture = async (childBody, env = {}) => {
+const startFixture = async (childBody, env = {}, { drainStderr = true } = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'assert-test-count-8795-'))
   const pidFile = join(dir, 'child.pid')
   const code =
@@ -276,7 +276,8 @@ const startFixture = async (childBody, env = {}) => {
     { env: { ...insulatedEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
   let out = ''
   proc.stdout.on('data', (c) => { out += c })
-  proc.stderr.on('data', (c) => { out += c })
+  // drainStderr:false leaves the pipe unread on purpose (the stalled-stderr case).
+  if (drainStderr) proc.stderr.on('data', (c) => { out += c })
   const exit = new Promise((r) => proc.on('exit', (code, signal) => r({ code, signal })))
   let exited = null
   exit.then((v) => { exited = v })
@@ -456,6 +457,42 @@ await test('CONTROL: an unset or in-range kill-grace override is silent (#8795 S
     const { code, out } = await runCapture(['--min', '1', ...tap(2, 0)], env)
     eq(code, 0, 'exit')
     if (out.includes(graceWarning)) throw new Error(`unexpected warning for ${JSON.stringify(env)}`)
+  }
+})
+
+await test('an interrupted run still prints its one-line note on a readable stderr before the signal is re-raised (#8795)', async () => {
+  const f = await startFixture('')
+  try {
+    if (!f.ready) throw new Error('fixture never became ready')
+    process.kill(f.proc.pid, 'SIGTERM')
+    const done = await Promise.race([f.exit, sleep(WAIT_MS).then(() => null)])
+    if (done === null) throw new Error(`wrapper still running ${WAIT_MS}ms after SIGTERM`)
+    eq(done.signal, 'SIGTERM', 'wrapper exit signal')
+    // The pipe reader may deliver the final chunk just after `exit`.
+    if (!(await waitUntil(() => f.output().includes('interrupted by SIGTERM; child terminated')))) {
+      throw new Error(`no interruption note; got:\n${f.output().slice(-300)}`)
+    }
+  } finally {
+    f.cleanup()
+  }
+})
+await test('a wrapper whose stderr pipe is full and never read still re-raises the signal in bounded time (#8795)', async () => {
+  // The child fills the stderr pipe it shares with the wrapper (a blocking
+  // write: it stalls once the pipe is full) and has no SIGTERM handler. Nothing
+  // reads that pipe, so a synchronous diagnostic write in the wrapper would
+  // block its main thread and the signal would never be re-raised.
+  const f = await startFixture(
+    "setTimeout(()=>{const b=Buffer.alloc(65536,120);for(let i=0;i<64;i++)fs.writeSync(2,b)},200)",
+    {}, { drainStderr: false })
+  try {
+    if (!f.ready) throw new Error(`fixture never became ready; got:\n${f.output().slice(-300)}`)
+    await sleep(1000) // let the child fill the pipe and stall
+    process.kill(f.proc.pid, 'SIGTERM') // the WRAPPER pid only
+    const done = await Promise.race([f.exit, sleep(8000).then(() => null)])
+    if (done === null) throw new Error('wrapper blocked on a stalled stderr')
+    eq(done.signal, 'SIGTERM', 'wrapper exit signal')
+  } finally {
+    f.cleanup()
   }
 })
 
