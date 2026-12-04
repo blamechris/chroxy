@@ -1792,10 +1792,11 @@ describe('executeBuiltinTool', () => {
             for (const p of expanded) hostBraceDepthExceeded(p)
             best = Math.min(best, performance.now() - t0)
           }
-          // DISPOSITION (#9501): CONTRACT. The absolute cost of the synchronous block runGlob
-          // pays is the contract (the ratio test above catches super-linearity, this catches a
-          // constant-factor loss). Best of 3; 3-6 ms uninstrumented, 153 ms on the one CI
-          // reading, so 1000 ms keeps ~6x over CI and a rescan reads seconds.
+          // DISPOSITION (#9501): CONTRACT. This ceiling guards a constant-factor loss in the
+          // synchronous block runGlob pays, not the rescan regression: the real `lastClose` rescan
+          // measured about 70 ms here, well under 1000 ms, and stays green on this ceiling. The
+          // ratio test above is what catches that rescan. Best of 3; 3-6 ms uninstrumented, 153 ms
+          // on the one CI reading, so 1000 ms keeps ~6x over CI.
           assert.ok(best < AGG_CEILING_MS, `${unit}: depth scan over 999 expansions took ${best.toFixed(1)}ms (ceiling ${AGG_CEILING_MS}ms)`)
         }
       })
@@ -2407,30 +2408,20 @@ describe('executeBuiltinTool', () => {
         // after the tool returned pre-fix, wasting up to 2.3GB RSS and 63x
         // request-latency inflation) — is proven by the next test, which calls
         // `walkGlob` directly and times its OWN promise.
-        it('an aborted walk stops promptly on a large tree, far short of a full walk', { timeout: 120_000 }, async () => {
-          // POSITIVE CONTROL first: how long does an uninterrupted walk of this
-          // exact tree take? Without this, "the aborted call was fast" could
-          // just mean the whole tree walks fast anyway, proving nothing about
-          // cancellation.
-          const t0 = Date.now()
-          const full = await executeBuiltinTool({ toolName: 'Glob', input: { pattern: '**/*.ts' }, ...ctx() })
-          const fullMs = Date.now() - t0
-          assert.equal(full.isError, false)
-
+        // DISPOSITION (#9501): BACKSTOP. No duration assertion (and so no full-walk timing control,
+        // which only existed to give that bound meaning). The proof is the result: the call
+        // returns `isError: true` with /interrupted/ only when the abort took effect on the large
+        // tree, and an ignored abort would finish the walk and report success. The timeout only
+        // stops a call that never returns.
+        it('an aborted walk is reported as interrupted on a large tree', { timeout: 120_000 }, async () => {
           const controller = new AbortController()
           setTimeout(() => controller.abort(), 2)
-          const t1 = Date.now()
           const aborted = await executeBuiltinTool({
             toolName: 'Glob', input: { pattern: '**/*.ts' }, signal: controller.signal, ...ctx(),
           })
-          const abortedMs = Date.now() - t1
 
           assert.equal(aborted.isError, true, 'an aborted walk must not report success')
           assert.match(aborted.content, /interrupted/i)
-          assert.ok(
-            abortedMs < Math.max(5000, fullMs / 2),
-            `aborted call took ${abortedMs}ms, a full walk of the same tree took ${fullMs}ms — cancellation must resolve well short of a full walk`,
-          )
         })
 
         // #7356 — THE test for the actual defect: does `walkGlob`'s own promise

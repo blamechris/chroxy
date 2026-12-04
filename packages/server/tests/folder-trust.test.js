@@ -219,9 +219,13 @@ describe('scanFolderSettings: what is considered', () => {
   })
 
   // DISPOSITION (#9501): BACKSTOP. `hardIncomplete` is the proof the FIFO was classified without
-  // being opened (opening one blocks forever, so a slow-but-returning scan is not the failure
-  // mode). The old `< 2000` ms bound only added host speed; the timeout is a generous backstop.
-  it('a FIFO is HARD and the scan returns (no hang)', { skip: process.platform === 'win32', timeout: 60_000 }, async () => {
+  // being opened. scanFolderSettings is synchronous, so if it ever opened the FIFO, openSync would
+  // block the event loop forever and the node:test `timeout` could not interrupt it: the CI job's
+  // timeout is the backstop for that hang, not a per-test one. The old `< 2000` ms bound only
+  // added host speed (it could not fire during a real hang either) and is gone. No per-test
+  // timeout is kept for the scan; the awaited `trust()` calls below are async, but they are not
+  // where the hang would be.
+  it('a FIFO is HARD and the scan returns (no hang)', { skip: process.platform === 'win32' }, async () => {
     mkdirSync(join(cwd, '.claude', 'agents'), { recursive: true })
     execFileSync('mkfifo', [join(cwd, '.claude', 'agents', 'pipe.md')])
     const scan = scanFolderSettings(cwd)
