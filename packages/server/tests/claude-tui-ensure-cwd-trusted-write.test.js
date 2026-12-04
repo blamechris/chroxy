@@ -2,7 +2,7 @@
  * #7046 — write fidelity of `ensureCwdTrusted`, the DEFAULT provider's
  * `~/.claude.json` writer.
  *
- * `claude-tui` is DEFAULT_PROVIDER, and `ClaudeTuiSession.start()` calls
+ * `claude-tui` was DEFAULT_PROVIDER until #8266, and `ClaudeTuiSession.start()` calls
  * `ensureCwdTrusted(cwd)` on every start where the cwd is not already
  * trusted+onboarded — so this path rewrites `~/.claude.json` far more often than
  * the BYOK `add_mcp_server` path #7002 hardened. It had the SAME two defects, one

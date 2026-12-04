@@ -744,7 +744,7 @@ describe('chroxy schedule — registry path agrees with the daemon (#7015, #7052
 // `defaultProviderName` into "provider '<name>' will be REFUSED…" whenever
 // the resolved provider is hook-routed), exactly as the pre-existing #7014
 // coverage in tests/cli/schedule-cmd.test.js does — 'claude-sdk' has
-// in-process permissions (no warning), 'claude-tui' (DEFAULT_PROVIDER) is
+// in-process permissions (no warning), 'claude-tui' is
 // hook-routed (always warns).
 describe('buildDeps defaultProviderName resolution honours CLI > ENV > file > default (#8189)', () => {
   // Mirrors doctor.test.js's `withIsolatedEnv` (#8151) — gives this test its

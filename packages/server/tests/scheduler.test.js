@@ -41,7 +41,7 @@ const MINUTE = 60 * 1000
 /**
  * A provider the engine will agree to fire at: one whose
  * `capabilities.inProcessPermissions` is true, so the engine can actually observe
- * and answer its permission prompts. The daemon DEFAULT (claude-tui) is NOT one —
+ * and answer its permission prompts. claude-tui (the daemon default until #8266) is NOT one —
  * see the 'unsupported provider' block below — so every task that is expected to
  * RUN has to name one explicitly.
  */

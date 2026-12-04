@@ -250,7 +250,7 @@ describe('entry-point call site: server-cli-child.js (#7254)', () => {
   //
   // The child boots against the `ollama` provider in a throwaway config dir.
   // That is not arbitrary: it is the cheapest provider that reaches `ready`.
-  // The default (claude-tui) spawns a real `claude` TUI subprocess, and an
+  // claude-tui spawns a real `claude` TUI subprocess, and an
   // API-key provider such as deepseek aborts with ProviderCredentialMissingError
   // before main() finishes. `noAuth` plus a loopback `host` additionally keep
   // the child from advertising itself over mDNS on the developer's LAN

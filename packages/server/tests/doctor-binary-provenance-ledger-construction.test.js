@@ -62,7 +62,7 @@ const { verifyProvenance: realVerifyProvenance } = await import('../src/utils/ve
 const CLASSIFY_NATIVE_VERIFY_PROVENANCE = (opts) => realVerifyProvenance({ ...opts, classifyBinary: () => ({ kind: 'native' }) })
 
 // #8096: `providers: []` does NOT mean "no provider row" — `resolveProviders`
-// (doctor.js) falls back to `DEFAULT_PROVIDER` ('claude-tui') whenever the
+// (doctor.js) falls back to `DEFAULT_PROVIDER` ('claude-tui' until #8266) whenever the
 // `providers` array is empty, and `effectiveDefault === 'claude-tui'` then
 // ALSO runs the claude-tui-driving version probe (doctor.js step 5.6). Both
 // resolve the REAL `claude` binary via its fixed `CLAUDE_BINARY_CANDIDATES`
