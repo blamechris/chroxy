@@ -3046,3 +3046,72 @@ something it cannot change out from under you (a pid it recorded, a handle you
 hold), and make "could not identify" and "could not observe" fail, never pass.
 The same holds for the observer: one that cannot tell "absent" from "unable to
 look" reports the same outcome for both.
+
+### 39. The measurement torn down before the observation it waited for — `#7041`
+
+`packages/server/tests/bounded-regex.test.js` has a case that runs each
+adversarial pattern in `CORPUS` through the bounded matcher and checks the
+daemon "stays responsive": a `setInterval` heartbeat on the test's own thread
+records `worstGap`, the longest gap between ticks, and the case asserted
+`worstGap < 250`. The point is that a match which ran inline would hold the
+event loop for seconds, and the heartbeat would see it.
+
+It could not see it. The test cleared the interval immediately after
+`await matcher.test(...)` returned. If the match had run on the main thread and
+blocked the loop, the tick that would have recorded the block was overdue, but a
+timer only fires in the next timer phase. The `await` resumed as a microtask,
+ahead of that phase, and `clearInterval(beat)` cancelled the overdue tick before
+it ran. A blocked loop and a free loop therefore both left `worstGap` at a few
+milliseconds. The assertion had a threshold and a message, and no input that
+could exceed the one: success and not-checking were the same outcome.
+
+The heartbeat was not the only thing in that loop that timed the match. The
+test also took `Date.now()` before and after the call and asserted
+`took < 1000`, which would have caught an inline match by a different route. That
+absolute elapsed-time ceiling is the flake class `#7041` was filed to remove, and
+`#9466` removed it along with its siblings. That made the heartbeat the only
+detector for "the matcher blocked this thread", and the only one that was inert.
+This entry is not a claim that the case was always unguarded: it is that the
+measurement meant to survive the removal had never been able to fail, which
+nothing showed while a second assertion happened to cover for it.
+
+The fix (`#9466`, test-only) makes the heartbeat able to fail by changing the
+order of teardown; loosening its threshold is not what fixed it:
+
+- after the match resolves, the test yields one timer turn
+  (`await new Promise((resolve) => setTimeout(resolve, 10))`) before the
+  heartbeat is read, so an overdue tick runs, and records its gap, first;
+- `clearInterval(beat)` moves into a `finally`, so a throw from the match cannot
+  leak a 5 ms interval into the runner;
+- `worstGap` is kept but loosened from 250 to 1000: it is now a generous smoke
+  check beside the structural proof. Elapsed time is no longer asserted per
+  pattern: `matched === false` and the `timeouts` counter after the loop are the
+  structural proof the deadline ended each match.
+
+**Proof.** With the matcher forced to run inline
+(`chain.then(() => new RegExp(source, 'i').test(str))` in place of `run()` in
+`bounded-regex.js`), and the case run alone under `--test-name-pattern`:
+
+- the post-`#9466` test fails on the first pattern (`.*a.*a.*b`) with
+  `.*a.*a.*b: event loop was held for 1344ms` (the PR measured 2591ms on its
+  host) and exits 1;
+- the pre-`#9466` test also fails, but on `.*a.*a.*b took 1343ms`, the
+  `took < 1000` assertion, not the heartbeat;
+- the pre-`#9466` heartbeat on its own (`took` removed, no yield) never goes red:
+  it records no gap on the first pattern, moves on to the catastrophic
+  `^(a+)+$` patterns, runs them inline, and is killed by `gtimeout` (rc 124);
+- with the matcher and test restored, the file passes 10/10, rc 0.
+
+Running the whole file under the inline mutation hangs, because other cases also
+run catastrophic patterns; that is why the proof uses `--test-name-pattern`.
+
+**Guard against it:** when a check measures something that happens later (a
+tick, a callback, a finalizer, a write), ask what is ordered between the
+measured event and the moment the measurement is read or torn down. A
+microtask continuation runs before every pending timer, so a probe cleared
+there has observed nothing the scheduler owed it. Yield to the phase the
+observation lives in before reading or cancelling the probe, release it in a
+`finally`, and prove it can go red by forcing the thing it watches for (here:
+run the match inline) rather than by trusting that a wide threshold would
+trip. A check that removes a sibling assertion needs the same question asked
+of what is left standing.

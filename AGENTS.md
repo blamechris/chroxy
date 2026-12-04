@@ -361,6 +361,8 @@ The recurring causes:
   in (`#7653`)
 - a search keyed on a property the subject itself changes — `pgrep -f` for a
   fixture that had `exec`ed away its own argv (`#9088`)
+- a probe cleared before the observation it waits for can run — an interval
+  cancelled in the microtask ahead of its overdue tick (`#7041`)
 
 **Collapse to a boolean before asserting against file text.** A failing
 `assert.match(subject, re)` carries the ENTIRE subject as the error's `actual`
