@@ -3075,7 +3075,8 @@ This entry is not a claim that the case was always unguarded: it is that the
 measurement meant to survive the removal had never been able to fail, which
 nothing showed while a second assertion happened to cover for it.
 
-The fix (`#9466`, test-only) changes the order of teardown, not the threshold:
+The fix (`#9466`, test-only) makes the heartbeat able to fail by changing the
+order of teardown; loosening its threshold is not what fixed it:
 
 - after the match resolves, the test yields one timer turn
   (`await new Promise((resolve) => setTimeout(resolve, 10))`) before the
@@ -3083,9 +3084,9 @@ The fix (`#9466`, test-only) changes the order of teardown, not the threshold:
 - `clearInterval(beat)` moves into a `finally`, so a throw from the match cannot
   leak a 5 ms interval into the runner;
 - `worstGap` is kept but loosened from 250 to 1000: it is now a generous smoke
-  check beside the structural proof. Elapsed time is no longer
-  asserted per pattern: `matched === false` and the `timeouts` counter after the
-  loop are the structural proof the deadline ended each match.
+  check beside the structural proof. Elapsed time is no longer asserted per
+  pattern: `matched === false` and the `timeouts` counter after the loop are the
+  structural proof the deadline ended each match.
 
 **Proof.** With the matcher forced to run inline
 (`chain.then(() => new RegExp(source, 'i').test(str))` in place of `run()` in
