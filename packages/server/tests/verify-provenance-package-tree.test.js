@@ -803,8 +803,9 @@ describe('verifyProvenance — package tree (#8040): synthetic ~1000-file timing
     const MIN_COLD_READS = FILE_COUNT + 2
     assert.ok(readsAfterCold >= MIN_COLD_READS, `the cold walk must read every chunk file, the entry and package.json (>= ${MIN_COLD_READS} reads), read ${readsAfterCold}`)
     assert.equal(reads, readsAfterCold, 'the warm no-change walk must not re-read ANY file content')
-    // Hang backstop only, not a benchmark: a loaded runner cannot reach this.
-    assert.ok(warmMs < 10_000, `warm no-change walk should not hang for ${FILE_COUNT} tiny files, got ${warmMs}ms`)
+    // DISPOSITION (#9468): BACKSTOP, and no longer an assertion: the read-count assertions
+    // above are the whole verdict (a warm walk that re-hashed would show extra reads), and
+    // warmMs is only logged.
   })
 
   it('measures raw SHA-256 throughput on a large file, to extrapolate the win32 full-tree-rehash cost', () => {

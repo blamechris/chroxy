@@ -556,6 +556,10 @@ describe('permission-hook.sh: the floor forces a PROMPT under auto/acceptEdits (
     const elapsed = Date.now() - started
     assert.equal(decisionOf(stdout).permissionDecision, 'allow', 'a complete path-less body is still proven un-floorable')
     assert.equal(daemon.stats.floorRequests, 0, 'and still takes the fast path')
+    // DISPOSITION (#9468): CONTRACT. Time is the only observable of a cubic scan. On bash 3.2
+    // this 24 KB body costs well over a minute with the substitution (28.7 s at 16 KB), and
+    // runHook's own 10 s `timeout` already kills it; the linear `tr` costs milliseconds, so
+    // the 5 s ceiling has ~1000x of slack on the passing side.
     assert.ok(elapsed < 5_000, `the completeness scan must be linear; took ${elapsed}ms`)
   })
 

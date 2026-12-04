@@ -466,7 +466,11 @@ describe('globPatternEscapeReason — cost (#7341)', () => {
       const started = Date.now()
       globPatternEscapeReason(pattern)
       const elapsed = Date.now() - started
-      // Generous one-sided ceiling (#7041): the pre-fix tree needed 12.9 SECONDS for 4 KB.
+      // DISPOSITION (#9468): CONTRACT. The duration IS what this guards: a
+      // super-linear scan is only observable as time. The ceiling is one-sided
+      // and ~2.5x below the 12.9 SECONDS the pre-fix tree needed for the FIRST
+      // 4 KB case alone, while the linear scan costs milliseconds even at
+      // 200 KB, so a host would need to be ~1000x slower to fail a passing run.
       assert.ok(elapsed < 5000, `${pattern.length} bytes took ${elapsed}ms — backtracking is back`)
     }
   })

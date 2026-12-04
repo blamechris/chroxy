@@ -1154,6 +1154,10 @@ describe('executeBuiltinTool', () => {
         const result = caseCheckPasses(check, [longName])
         const elapsedMs = Date.now() - t0
         assert.equal(result, false)
+        // DISPOSITION (#9468): CONTRACT. Time is the only observable of a
+        // backtracking regression. The old matcher needed ~13 SECONDS here and the
+        // DP costs milliseconds, so the 5 s ceiling sits between them with ~1000x
+        // of slack on the passing side.
         assert.ok(elapsedMs < 5000, `case check must stay fast, took ${elapsedMs}ms for a 5000-char name`)
       })
 
@@ -1189,6 +1193,10 @@ describe('executeBuiltinTool', () => {
         const result = caseCheckPasses(check, [longName])
         const elapsedMs = Date.now() - t0
         assert.equal(result, true)
+        // DISPOSITION (#9468): CONTRACT. Time is the only observable of a
+        // backtracking regression. The old matcher needed ~13 SECONDS here and the
+        // DP costs milliseconds, so the 5 s ceiling sits between them with ~1000x
+        // of slack on the passing side.
         assert.ok(elapsedMs < 5000, `case check must stay fast, took ${elapsedMs}ms for a 5000-char name`)
       })
 
@@ -1458,46 +1466,52 @@ describe('executeBuiltinTool', () => {
       // GLOB_BRACE_EXPANSION_CAP (1,000) and must FAIL CLOSED with a clean
       // EINVAL, never a silent truncation and never by generating the range
       // to find out how big it is.
-      it('Glob rejects an over-cap numeric range fast, without materializing it', { timeout: 5000 }, async () => {
-        const t0 = Date.now()
+      // DISPOSITION (#9468): BACKSTOP. The structural proof that the over-cap range is
+      // refused without being materialized is the `expandBraces(...) === null`
+      // assertions in the `expandBraces` test just below (a materializing expander returns the
+      // members instead); this dispatch-level test only checks the clean EINVAL
+      // surfaces, so the test timeout stops a hang and no duration can fail a
+      // passing run.
+      it('Glob rejects an over-cap numeric range without materializing it', { timeout: 60_000 }, async () => {
         const r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern: '{1..100000}' }, ...ctx() })
-        const elapsedMs = Date.now() - t0
         assert.equal(r.isError, true)
         assert.match(r.content, /EINVAL: glob pattern is too complex/)
         assert.match(r.content, /brace alternatives/)
-        assert.ok(elapsedMs < 2000, `rejection must be near-instant, took ${elapsedMs}ms`)
       })
 
-      it('Glob rejects an over-cap combinatorial letter-range pattern fast, without materializing it', { timeout: 5000 }, async () => {
-        const t0 = Date.now()
+      it('Glob rejects an over-cap combinatorial letter-range pattern without materializing it', { timeout: 60_000 }, async () => {
         const r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern: '{a..z}{a..z}{a..z}' }, ...ctx() })
-        const elapsedMs = Date.now() - t0
         assert.equal(r.isError, true)
         assert.match(r.content, /EINVAL: glob pattern is too complex/)
         assert.match(r.content, /brace alternatives/)
-        assert.ok(elapsedMs < 2000, `rejection must be near-instant, took ${elapsedMs}ms`)
       })
 
-      // #7951 acceptance — a dedicated, tight timing budget (the task's own
-      // number: the first #7945 draft blocked the event loop 292 SECONDS on
-      // an analogous comma-group shape). Called directly, the same reason
+      // #7951 acceptance — the first #7945 draft blocked the event loop 292
+      // SECONDS on an analogous comma-group shape; the refusal is now proven
+      // by result (#9468), not by a clock. Called directly, the same reason
       // `expandBraces`'s own linear-time test above calls it directly rather
       // than through the whole tool dispatch (root resolution, the deadline
-      // race, confinement overhead would fold into the measurement and
-      // loosen what the number actually proves).
-      it('expandBraces/hasRangeBrace stay far from an event-loop-blocking time on adversarial range patterns', { timeout: 5000 }, () => {
+      // race, confinement overhead would obscure which layer refused).
+      it('expandBraces/hasRangeBrace refuse adversarial range patterns without materializing them', { timeout: 60_000 }, () => {
         // Structural (#7041): the expansion count is checked against
         // GLOB_BRACE_EXPANSION_CAP (1000) BEFORE anything is built, so the
         // over-cap shapes are refused with null. 17,576 = 26^3 > 1000.
         assert.equal(expandBraces('{1..100000}'), null, 'an over-cap numeric range is refused')
         assert.equal(expandBraces('{a..z}{a..z}{a..z}'), null, 'an over-cap letter-range chain is refused')
-        for (const pattern of ['{1..100000}', '{1..999999999999}', '{a..z}{a..z}{a..z}', 'x{1..10..0}.txt']) {
-          const t0 = Date.now()
-          hasRangeBrace(pattern)
-          expandBraces(pattern)
-          const elapsedMs = Date.now() - t0
-          // Hang backstop only (#7041): the structural assertions above are the proof.
-          assert.ok(elapsedMs < 2000, `${JSON.stringify(pattern)} must stay under 2000ms, took ${elapsedMs}ms`)
+        // DISPOSITION (#9468): BACKSTOP. No duration assertion: every pattern below has an exact
+        // result assertion (measured against the current src), and these calls only have to
+        // RETURN (an expander that materialized `{1..999999999999}` would not return at all,
+        // and the CI job timeout is the stop).
+        const expected = [
+          ['{1..100000}', null],
+          ['{1..999999999999}', null],
+          ['{a..z}{a..z}{a..z}', null],
+          // A zero step is not a range: it stays one literal word.
+          ['x{1..10..0}.txt', ['x{1..10..0}.txt']],
+        ]
+        for (const [pattern, want] of expected) {
+          assert.equal(hasRangeBrace(pattern), true, `${JSON.stringify(pattern)} is recognised as a range brace`)
+          assert.deepEqual(expandBraces(pattern), want, `${JSON.stringify(pattern)} expands to ${JSON.stringify(want)}`)
         }
       })
 
@@ -2294,122 +2308,137 @@ describe('executeBuiltinTool', () => {
 
         assert.equal(r.isError, false)
         assert.match(r.content, /No matches/)
+        // DISPOSITION (#9468): CONTRACT. Whether the dispatch still routes through a
+        // backtracking matcher is observable only as time. Pre-#7901 this pair took ~8.7 s
+        // (87 s on the issue's own repro); the walk costs milliseconds, so 3 s sits
+        // between them with ~1000x of slack on the passing side.
         assert.ok(elapsedMs < 3000, `must return fast, took ${elapsedMs}ms (pre-#7901 this took ~8.7s on this machine)`)
       })
 
-      // #7901's second acceptance bullet: the event loop must keep turning
-      // WHILE a large walk is in flight — a concurrent timer probe firing on
-      // schedule is the direct, daemon-relevant observable (`fs.glob`'s
-      // synchronous internal matching is what froze every session, every WS
-      // client and the tunnel health checks for the duration). A moderately
-      // adversarial-but-ordinary pattern shape gives it several probe ticks
-      // to observe without needing an unrealistically huge fixture.
-      it('the event loop keeps turning during a large walk (concurrent timer probe)', { timeout: 15_000 }, async () => {
-        buildBigTree(dir, 15, 1000) // 15,000 files
-
-        const gaps = []
-        let last = Date.now()
-        const probe = setInterval(() => {
-          const now = Date.now()
-          gaps.push(now - last)
-          last = now
-        }, 5)
-
-        let r
-        try {
-          r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern: '**/*.ts' }, ...ctx() })
-        } finally {
-          clearInterval(probe)
-        }
-
-        assert.equal(r.isError, false)
-        assert.ok(
-          gaps.length >= 4,
-          `probe must have fired several times during the walk (fired ${gaps.length}) — the walk finished too fast to prove anything; enlarge the fixture`,
-        )
-        const maxGap = Math.max(...gaps)
-        assert.ok(
-          maxGap < 200,
-          `event loop must keep turning throughout the walk, max observed gap between probe ticks was ${maxGap}ms (probe fired ${gaps.length} times, nominal interval 5ms)`,
-        )
-      })
-
-      // #7356 — the TOOL CALL returns promptly on abort, proven on a large
-      // tree, by comparing the ABORTED call's duration against an UNABORTED
-      // control over the identical tree. NOTE what this test does and does
-      // NOT prove: `runGlob`'s deadline/abort race
-      // (`Promise.race([collect, deadlineReached])`) resolves via
-      // `deadlineReached` — a timer/abort callback independent of whether the
-      // WALK itself ever notices `state.stop` — so this proves the CALLER
-      // gets its answer back quickly, but not that the walk stops generating
-      // filesystem work afterward. That second property — the actual #7356
-      // defect (a 200,000-file/9,111-dir tree left orphans running up to 15s
-      // after the tool returned pre-fix, wasting up to 2.3GB RSS and 63x
-      // request-latency inflation) — is proven by the next test, which calls
-      // `walkGlob` directly and times its OWN promise.
-      it('an aborted walk stops promptly on a large tree, far short of a full walk', { timeout: 15_000 }, async () => {
-        buildBigTree(dir, 15, 1000) // 15,000 files
-
-        // POSITIVE CONTROL first: how long does an uninterrupted walk of this
-        // exact tree take? Without this, "the aborted call was fast" could
-        // just mean the whole tree walks fast anyway, proving nothing about
-        // cancellation.
-        const t0 = Date.now()
-        const full = await executeBuiltinTool({ toolName: 'Glob', input: { pattern: '**/*.ts' }, ...ctx() })
-        const fullMs = Date.now() - t0
-        assert.equal(full.isError, false)
-
-        const controller = new AbortController()
-        setTimeout(() => controller.abort(), 2)
-        const t1 = Date.now()
-        const aborted = await executeBuiltinTool({
-          toolName: 'Glob', input: { pattern: '**/*.ts' }, signal: controller.signal, ...ctx(),
-        })
-        const abortedMs = Date.now() - t1
-
-        assert.equal(aborted.isError, true, 'an aborted walk must not report success')
-        assert.match(aborted.content, /interrupted/i)
-        assert.ok(
-          abortedMs < Math.max(5000, fullMs / 2),
-          `aborted call took ${abortedMs}ms, a full walk of the same tree took ${fullMs}ms — cancellation must resolve well short of a full walk`,
-        )
-      })
-
-      // #7356 — THE test for the actual defect: does `walkGlob`'s own promise
-      // stop generating filesystem work once `state.stop` is set, or does it
-      // keep walking in the background regardless of what the caller's race
-      // already decided? Calls `walkGlob` directly (exported for exactly this
-      // purpose — see its export comment) rather than through
-      // `executeBuiltinTool`, and times from the MOMENT `state.stop` is set
-      // (not from call start), so the measurement is of the walk's own
-      // response latency, not of an unrelated setTimeout's scheduling slop.
-      it('walkGlob itself stops within a bounded time of state.stop being set (direct)', { timeout: 15_000 }, async () => {
-        dir = realpathSync(dir) // walkGlob takes a canonical root
-        buildBigTree(dir, 15, 1000) // 15,000 files
-        const { matchers } = compileCaseCheck('**/*.ts')
-        const state = { stop: null, visited: 0 }
-        const results = []
-        const walkPromise = walkGlob({
-          realRoot: dir, matchers, cwdRealCache: new Map(), cwdCacheTtl: 30_000,
-          state, results, maxEntries: 2_000_000,
+      // DISPOSITION (#9468): the 15,000-file tree is built SYNCHRONOUSLY (about 15,000
+      // writeFileSync calls), so building it inside a timed test body let a stalled host
+      // spend the test's own timeout on setup (a 15 s timeout cancelled the aborted-walk
+      // test at 63,987 ms of loop stall, 2026-12-03). It is built in a beforeEach hook,
+      // which no test timeout covers, and each test's own timeout is a generous hang
+      // backstop for the async walk it awaits.
+      describe('large-tree walks (15,000 files, built outside the timed body)', () => {
+        beforeEach(() => {
+          buildBigTree(dir, 15, 1000)
         })
 
-        let stopSetAt = null
-        setTimeout(() => { state.stop = 'interrupted'; stopSetAt = Date.now() }, 2)
+        // #7901's second acceptance bullet: the event loop must keep turning
+        // WHILE a large walk is in flight — a concurrent timer probe firing on
+        // schedule is the direct, daemon-relevant observable (`fs.glob`'s
+        // synchronous internal matching is what froze every session, every WS
+        // client and the tunnel health checks for the duration). A moderately
+        // adversarial-but-ordinary pattern shape gives it several probe ticks
+        // to observe without needing an unrealistically huge fixture.
+        // DISPOSITION (#9468): CONTRACT. The longest gap between probe ticks IS what this
+        // guards (a walk that blocks the loop, as fs.glob's synchronous matcher did for
+        // seconds); the 200 ms ceiling is a bound on that gap, with the tick count asserted
+        // so a walk too fast to observe cannot pass vacuously.
+        // A host stall during the walk can still trip it, which is inherent to a duration contract.
+        it('the event loop keeps turning during a large walk (concurrent timer probe)', { timeout: 120_000 }, async () => {
+          const gaps = []
+          let last = Date.now()
+          const probe = setInterval(() => {
+            const now = Date.now()
+            gaps.push(now - last)
+            last = now
+          }, 5)
 
-        await walkPromise
-        assert.ok(stopSetAt !== null, 'the walk must not have already finished before state.stop was even set')
-        // No sub-second ceiling (#7041): the collected-count assertion below is
-        // the structural proof the walk stopped. This is only a hang backstop.
-        const respondedInMs = Date.now() - stopSetAt
-        assert.ok(respondedInMs < 10_000, `walkGlob must stop after state.stop is set, took ${respondedInMs}ms (tree: 15,000 files)`)
-        // The walk really was interrupted mid-flight, not merely finished on
-        // its own at roughly the same moment: far fewer than 15,000 matches
-        // were collected.
-        assert.ok(
-          results.length < 15_000,
-          `an interrupted walk over 15,000 files collected ${results.length} — it should have stopped short, not completed`,
-        )
+          let r
+          try {
+            r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern: '**/*.ts' }, ...ctx() })
+          } finally {
+            clearInterval(probe)
+          }
+
+          assert.equal(r.isError, false)
+          assert.ok(
+            gaps.length >= 4,
+            `probe must have fired several times during the walk (fired ${gaps.length}) — the walk finished too fast to prove anything; enlarge the fixture`,
+          )
+          const maxGap = Math.max(...gaps)
+          assert.ok(
+            maxGap < 200,
+            `event loop must keep turning throughout the walk, max observed gap between probe ticks was ${maxGap}ms (probe fired ${gaps.length} times, nominal interval 5ms)`,
+          )
+        })
+
+        // #7356 — the TOOL CALL returns promptly on abort, proven on a large
+        // tree, by comparing the ABORTED call's duration against an UNABORTED
+        // control over the identical tree. NOTE what this test does and does
+        // NOT prove: `runGlob`'s deadline/abort race
+        // (`Promise.race([collect, deadlineReached])`) resolves via
+        // `deadlineReached` — a timer/abort callback independent of whether the
+        // WALK itself ever notices `state.stop` — so this proves the CALLER
+        // gets its answer back quickly, but not that the walk stops generating
+        // filesystem work afterward. That second property — the actual #7356
+        // defect (a 200,000-file/9,111-dir tree left orphans running up to 15s
+        // after the tool returned pre-fix, wasting up to 2.3GB RSS and 63x
+        // request-latency inflation) — is proven by the next test, which calls
+        // `walkGlob` directly and times its OWN promise.
+        it('an aborted walk stops promptly on a large tree, far short of a full walk', { timeout: 120_000 }, async () => {
+          // POSITIVE CONTROL first: how long does an uninterrupted walk of this
+          // exact tree take? Without this, "the aborted call was fast" could
+          // just mean the whole tree walks fast anyway, proving nothing about
+          // cancellation.
+          const t0 = Date.now()
+          const full = await executeBuiltinTool({ toolName: 'Glob', input: { pattern: '**/*.ts' }, ...ctx() })
+          const fullMs = Date.now() - t0
+          assert.equal(full.isError, false)
+
+          const controller = new AbortController()
+          setTimeout(() => controller.abort(), 2)
+          const t1 = Date.now()
+          const aborted = await executeBuiltinTool({
+            toolName: 'Glob', input: { pattern: '**/*.ts' }, signal: controller.signal, ...ctx(),
+          })
+          const abortedMs = Date.now() - t1
+
+          assert.equal(aborted.isError, true, 'an aborted walk must not report success')
+          assert.match(aborted.content, /interrupted/i)
+          assert.ok(
+            abortedMs < Math.max(5000, fullMs / 2),
+            `aborted call took ${abortedMs}ms, a full walk of the same tree took ${fullMs}ms — cancellation must resolve well short of a full walk`,
+          )
+        })
+
+        // #7356 — THE test for the actual defect: does `walkGlob`'s own promise
+        // stop generating filesystem work once `state.stop` is set, or does it
+        // keep walking in the background regardless of what the caller's race
+        // already decided? Calls `walkGlob` directly (exported for exactly this
+        // purpose — see its export comment) rather than through
+        // `executeBuiltinTool`, and times from the MOMENT `state.stop` is set
+        // (not from call start), so the measurement is of the walk's own
+        // response latency, not of an unrelated setTimeout's scheduling slop.
+        it('walkGlob itself stops within a bounded time of state.stop being set (direct)', { timeout: 120_000 }, async () => {
+          dir = realpathSync(dir) // walkGlob takes a canonical root
+          const { matchers } = compileCaseCheck('**/*.ts')
+          const state = { stop: null, visited: 0 }
+          const results = []
+          const walkPromise = walkGlob({
+            realRoot: dir, matchers, cwdRealCache: new Map(), cwdCacheTtl: 30_000,
+            state, results, maxEntries: 2_000_000,
+          })
+
+          let stopSetAt = null
+          setTimeout(() => { state.stop = 'interrupted'; stopSetAt = Date.now() }, 2)
+
+          await walkPromise
+          assert.ok(stopSetAt !== null, 'the walk must not have already finished before state.stop was even set')
+          // DISPOSITION (#9468): BACKSTOP. No duration assertion (#7041): the collected-count
+          // assertion below is the structural proof the walk stopped, and the test timeout
+          // stops a walk that never returns.
+          // The walk really was interrupted mid-flight, not merely finished on
+          // its own at roughly the same moment: far fewer than 15,000 matches
+          // were collected.
+          assert.ok(
+            results.length < 15_000,
+            `an interrupted walk over 15,000 files collected ${results.length} — it should have stopped short, not completed`,
+          )
+        })
       })
 
       // #7356 — concurrent Glob walks are bounded. The limiter is daemon-wide
@@ -2497,7 +2526,10 @@ describe('executeBuiltinTool', () => {
           }
         })
 
-        it('never runs more walks than the cap, and every queued Glob still returns the full result', { timeout: 30_000 }, async () => {
+        // DISPOSITION (#9468): BACKSTOP. Builds the 15,000-file tree synchronously inside the
+        // body and then runs four full walks, so the test timeout is sized to that work
+        // (hang backstop only; the assertions are on observed slot counts and results).
+        it('never runs more walks than the cap, and every queued Glob still returns the full result', { timeout: 120_000 }, async () => {
           process.env.CHROXY_GLOB_MAX_CONCURRENT = '2'
           buildBigTree(dir, 15, 1000) // 15,000 files — long enough that all four calls overlap
 
@@ -2575,7 +2607,9 @@ describe('executeBuiltinTool', () => {
           }
         })
 
-        it('parallel Globs each cancel their OWN walk: aborting one leaves the other intact, and both slots come back', { timeout: 30_000 }, async () => {
+        // DISPOSITION (#9468): BACKSTOP. Same sizing as the test above: a synchronous
+        // 15,000-file build in the body, so the timeout is a generous hang backstop.
+        it('parallel Globs each cancel their OWN walk: aborting one leaves the other intact, and both slots come back', { timeout: 120_000 }, async () => {
           process.env.CHROXY_GLOB_MAX_CONCURRENT = '2'
           buildBigTree(dir, 15, 1000)
           const controller = new AbortController()
@@ -3332,7 +3366,7 @@ describe('executeBuiltinTool', () => {
       // (real directories on the current descent path, by dev:ino) closes
       // it: entering a real directory that is already an ancestor on THIS
       // path is refused before any of its entries are read.
-      it('does not grow unbounded on a self-referential symlink loop reached via a determinate segment inside \'**\' (DoS #7910 review round 2)', { timeout: 10_000 }, async () => {
+      it('does not grow unbounded on a self-referential symlink loop reached via a determinate segment inside \'**\' (DoS #7910 review round 2)', { timeout: 60_000 }, async () => {
         dir = realpathSync(dir) // walkGlob takes a canonical root
         mkdirSync(join(dir, 'sub'))
         symlinkSync('.', join(dir, 'sub', 'selfloop'))
@@ -3341,14 +3375,13 @@ describe('executeBuiltinTool', () => {
         const { matchers } = compileCaseCheck('**/selfloop/**')
         const state = { stop: null, visited: 0 }
         const results = []
-        const t0 = Date.now()
+        // DISPOSITION (#9468): BACKSTOP. The match-count bounds below are the structural
+        // proof; the test timeout only stops a walk that never returns.
         await walkGlob({
           realRoot: dir, matchers, cwdRealCache: new Map(), cwdCacheTtl: 30_000,
           state, results, maxEntries: 50_000_000,
         })
-        const ms = Date.now() - t0
 
-        assert.ok(ms < 10_000, `a self-loop through a determinate segment must not blow up the walk time, took ${ms}ms`)
         // Bounded LINEARLY in the number of siblings (visiting each real
         // entry a small constant number of times), never exponentially —
         // the unpatched shape grew past 1,600 matches on an equivalent
@@ -3483,14 +3516,13 @@ describe('executeBuiltinTool', () => {
         assert.equal(lines.some((l) => l.startsWith('real-link/')), false, '"**" must never descend through a symlink it merely absorbed')
       })
 
-      it('terminates a symlink self-loop discovered only via ** absorption, cheaply (DoS #7910 review)', async () => {
+      // DISPOSITION (#9468): BACKSTOP. The listing assertions below are the structural proof
+      // the loop is not re-entered; the test timeout only stops a walk that never returns.
+      it('terminates a symlink self-loop discovered only via ** absorption (DoS #7910 review)', { timeout: 60_000 }, async () => {
         mkdirSync(join(dir, 'loopdir'))
         symlinkSync('.', join(dir, 'loopdir/selfloop'))
-        const t0 = Date.now()
         const r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern: '**' }, ...ctx() })
-        const ms = Date.now() - t0
         assert.equal(r.isError, false)
-        assert.ok(ms < 10_000, `a bare-**-discovered symlink self-loop must terminate quickly, took ${ms}ms`)
         const lines = r.content.split('\n')
         assert.ok(lines.includes('loopdir/selfloop'), 'the self-loop symlink itself is still listed')
         assert.equal(lines.includes('loopdir/selfloop/selfloop'), false, '"**" must not re-discover the loop through its own absorption')
@@ -3541,19 +3573,18 @@ describe('executeBuiltinTool', () => {
       // `selfloop -> .`, which fs.glob also does), so it needs its own
       // termination proof: repeated, `**`-heavy patterns over a self-loop
       // with many siblings stay finite and fast.
-      it('`**`-crossing patterns terminate cheaply through a self-loop with many siblings (DoS #7916)', {
-        timeout: 20_000,
+      // DISPOSITION (#9468): BACKSTOP. The line-count bound is the structural proof; the
+      // test timeout only stops a walk that never returns.
+      it('`**`-crossing patterns terminate through a self-loop with many siblings (DoS #7916)', {
+        timeout: 120_000,
         skip: process.platform === 'win32',
       }, async () => {
         mkdirSync(join(dir, 'sub'))
         symlinkSync('.', join(dir, 'sub', 'selfloop'))
         for (let i = 0; i < 40; i++) writeFileSync(join(dir, 'sub', `f${i}.txt`), '1')
         for (const pattern of ['**/*', '**/*/*', '**/selfloop/*', '**/*/**/*', '**/*/**/*/**/*']) {
-          const t0 = Date.now()
           const r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern }, ...ctx() })
-          const ms = Date.now() - t0
           assert.equal(r.isError, false)
-          assert.ok(ms < 10_000, `${pattern} must terminate quickly, took ${ms}ms`)
           assert.ok(r.content.split('\n').length < 400, `${pattern} must stay bounded, got ${r.content.split('\n').length} lines`)
         }
       })
@@ -3604,17 +3635,16 @@ describe('executeBuiltinTool', () => {
           }
         }],
       ]) {
+        // DISPOSITION (#9468): BACKSTOP. The line-count bound is the structural proof; the
+        // test timeout only stops a walk that never returns.
         it(`a persisting ** stays bounded with several links: ${name} (DoS #7916 review)`, {
-          timeout: 40_000,
+          timeout: 120_000,
           skip: process.platform === 'win32',
         }, async () => {
           build()
-          const t0 = Date.now()
           const r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern }, ...ctx() })
-          const ms = Date.now() - t0
           assert.equal(r.isError, false)
           const lines = r.content.split('\n').length
-          assert.ok(ms < 10_000, `${pattern} must terminate quickly, took ${ms}ms`)
           assert.ok(lines < 100, `${pattern} must stay bounded, got ${lines} lines`)
         })
       }
@@ -3674,8 +3704,10 @@ describe('executeBuiltinTool', () => {
       // identical fixture and pattern (`took 6ms` for 20 hops on this
       // machine), so this is a real parity claim, not merely "does not
       // hang".
-      it('terminates quickly on a **-free pattern with many repeated self-loop hops, matching fs.glob (DoS/termination #7916 partial fix)', {
-        timeout: 10_000,
+      // DISPOSITION (#9468): BACKSTOP. The exact-content assertion is the structural proof
+      // (the chain resolves and matches); the test timeout only stops a walk that never returns.
+      it('terminates on a **-free pattern with many repeated self-loop hops, matching fs.glob (DoS/termination #7916 partial fix)', {
+        timeout: 60_000,
         // symlinkSync needs a privilege the Windows CI runner lacks by default (#7288).
         skip: process.platform === 'win32',
       }, async () => {
@@ -3685,12 +3717,9 @@ describe('executeBuiltinTool', () => {
 
         const hops = 20
         const pattern = `sub/${'selfloop/'.repeat(hops)}file.txt`
-        const t0 = Date.now()
         const r = await executeBuiltinTool({ toolName: 'Glob', input: { pattern }, ...ctx() })
-        const ms = Date.now() - t0
 
         assert.equal(r.isError, false)
-        assert.ok(ms < 10_000, `a ${hops}-hop **-free self-loop chain must terminate quickly, took ${ms}ms`)
         assert.equal(r.content, `sub/${'selfloop/'.repeat(hops)}file.txt`, 'must match fs.glob exactly for this exact chain length')
       })
 
@@ -3711,7 +3740,10 @@ describe('executeBuiltinTool', () => {
       // test's `**/selfloop/**`, its FIRST segment is not `**`, so a gate
       // that only looked at `matchers[0]` would also go red here.
       it('still enforces the full ancestor-cycle guard when the pattern contains ** anywhere, even after literal selfloop hops (DoS control #7916 partial fix)', {
-        timeout: 5_000,
+        // DISPOSITION (#9468): BACKSTOP. The match-count bound below is the structural proof
+        // (1,599 lines with the guard off, 0 with it on); the test timeout only stops a walk
+        // that never returns.
+        timeout: 60_000,
         // symlinkSync needs a privilege the Windows CI runner lacks by default (#7288).
         skip: process.platform === 'win32',
       }, async () => {
@@ -3719,13 +3751,10 @@ describe('executeBuiltinTool', () => {
         for (let i = 0; i < 40; i++) writeFileSync(join(dir, 'sub', `f${i}.txt`), '1')
         symlinkSync('.', join(dir, 'sub', 'selfloop'))
 
-        const t0 = Date.now()
         const r = await executeBuiltinTool({
           toolName: 'Glob', input: { pattern: 'sub/selfloop/**/selfloop/**' }, ...ctx(),
         })
-        const ms = Date.now() - t0
         assert.equal(r.isError, false)
-        assert.ok(ms < 10_000, `a **-containing pattern through a self-loop must still be bounded, took ${ms}ms`)
         const lines = r.content.startsWith('No matches') ? [] : r.content.split('\n')
         assert.ok(lines.length < 200, `a **-containing pattern through a self-loop must still be bounded in match count, got ${lines.length}`)
       })
