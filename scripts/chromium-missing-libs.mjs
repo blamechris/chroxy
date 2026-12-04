@@ -84,13 +84,16 @@ export function missingPackages(required, isInstalled) {
   return required.filter((p) => !isInstalled(p))
 }
 
-/** dpkg-backed seam. Only a status of exactly `installed` counts; an unrunnable dpkg-query throws. */
+/** dpkg-backed seam. Installed when ANY output line is exactly `installed` (one line per arch); an unrunnable dpkg-query throws. */
 export function dpkgIsInstalled(pkg, run = spawnSync) {
-  const r = run('dpkg-query', ['-W', '-f=${db:Status-Status}', pkg], { encoding: 'utf8' })
+  // Newline-terminated: with a foreign architecture enabled dpkg prints one
+  // status per installed arch, and without a separator they run together
+  // (`installedinstalled`), which would read as missing and cause needless apt.
+  const r = run('dpkg-query', ['-W', '-f=${db:Status-Status}\\n', pkg], { encoding: 'utf8' })
   if (r.error) throw new CannotDetermineError(`cannot run dpkg-query: ${r.error.message}`)
   // rc 1 with "no packages found" is dpkg's normal answer for an unknown package.
   if (r.status !== 0 && r.status !== 1) throw new CannotDetermineError(`dpkg-query exited ${r.status} for ${pkg}: ${(r.stderr || '').trim()}`)
-  return r.status === 0 && (r.stdout || '').trim() === 'installed'
+  return r.status === 0 && (r.stdout || '').split('\n').some((l) => l.trim() === 'installed')
 }
 
 function resolveNativeDeps() {

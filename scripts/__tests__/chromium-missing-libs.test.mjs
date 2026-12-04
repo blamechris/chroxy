@@ -22,7 +22,7 @@ import {
   CannotDetermineError, distroKey, requiredPackages, missingPackages, dpkgIsInstalled,
 } from '../chromium-missing-libs.mjs'
 
-const EXPECTED_CASES = 26
+const EXPECTED_CASES = 28
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'chromium-missing-libs.mjs')
 
@@ -86,6 +86,8 @@ check('unsupported arch throws', throwsCannot(() => distroKey('ID=ubuntu\nVERSIO
 // --- dpkgIsInstalled (fake runner, no dpkg needed) -----------------------------
 const fake = (r) => () => r
 check('dpkg status "installed" counts', dpkgIsInstalled('p', fake({ status: 0, stdout: 'installed' })) === true)
+check('multi-arch: two "installed" lines count as installed', dpkgIsInstalled('p', fake({ status: 0, stdout: 'installed\ninstalled\n' })) === true)
+check('multi-arch: one non-installed arch plus one installed counts', dpkgIsInstalled('p', fake({ status: 0, stdout: 'config-files\ninstalled\n' })) === true)
 check('dpkg status "config-files" does not count', dpkgIsInstalled('p', fake({ status: 0, stdout: 'config-files' })) === false)
 check('dpkg rc 1 (unknown package) is "missing"', dpkgIsInstalled('p', fake({ status: 1, stdout: '', stderr: 'no packages found' })) === false)
 check('dpkg-query not runnable throws, not "missing"', throwsCannot(() => dpkgIsInstalled('p', fake({ error: new Error('ENOENT') }))))

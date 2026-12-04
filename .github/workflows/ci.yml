@@ -2133,6 +2133,12 @@ jobs:
         # list) are asserted at the process boundary: rc 2 AND empty stdout.
         run: node scripts/__tests__/chromium-missing-libs.test.mjs
 
+      - name: Run install-chromium-libs.sh tests
+        # #9487 — the Dashboard Smoke apt step's body, driven with fake
+        # timeout/sudo/apt-get on a temp PATH: zero apt calls when nothing is
+        # missing, retry, double failure, and a failing or crashing lister.
+        run: bash scripts/__tests__/install-chromium-libs.test.sh
+
       - name: Every hand-rolled harness goes red when its cases stop running
         # #7653 — eleven of the repo's sixteen hand-rolled harnesses printed
         # their normal summary with every counter at zero and exited 0: "all
@@ -2295,48 +2301,21 @@ jobs:
         run: npx playwright install chromium
 
       - name: Install missing chromium system libraries (apt only if needed)
-        # scripts/chromium-missing-libs.mjs reads the `chromium` list for this
-        # runner's distro out of the installed playwright-core's own
-        # nativeDeps.js (so it follows Playwright upgrades), adds the
-        # libfontconfig*/libfreetype* rendering libs, drops every font package
-        # and xvfb, and prints what dpkg says is NOT installed. Expect it to
-        # print nothing on the hosted image.
+        # scripts/install-chromium-libs.sh (tested by
+        # scripts/__tests__/install-chromium-libs.test.sh) asks
+        # scripts/chromium-missing-libs.mjs which of Playwright's `chromium`
+        # libraries (plus libfontconfig*/libfreetype*; no font packages, no xvfb)
+        # dpkg lacks. Expect none on the hosted image, in which case NO apt
+        # command runs, not even `apt-get update`: that is a mirror round trip
+        # too, and the mirror is what stalled.
         #
-        # When nothing is missing NO apt command runs, not even `apt-get
-        # update`: that is a mirror round trip too, and the mirror is the thing
-        # that stalled.
-        #
-        # FAIL CLOSED: the script exits 2 with an empty stdout when it cannot
-        # determine the list (no nativeDeps.js, no entry for this distro, an
-        # empty list, no dpkg-query). `set -e` makes that fail THIS step; it must
-        # never be read as "nothing missing" (docs/false-safety-guards.md). The
-        # assignment below is deliberately not piped, so its exit status is the
-        # script's.
-        #
-        # Budget: two attempts of (update 60 s + install 150 s), each under
-        # `timeout`, is at most 420 s, inside this step's 8 minutes, so a hung
-        # apt ends as a named step timeout rather than eating the job.
+        # FAIL CLOSED: a lister that cannot determine the list (exit 2) or
+        # crashes fails this step; it is never read as "nothing missing"
+        # (docs/false-safety-guards.md). Otherwise two attempts of (update 60 s +
+        # install 150 s), each under `timeout`, are at most 420 s, inside this
+        # step's 8 minutes, so a hung apt ends as a named step timeout.
         timeout-minutes: 8
-        run: |
-          set -euo pipefail
-          missing="$(node scripts/chromium-missing-libs.mjs)"
-          if [ -z "$missing" ]; then
-            echo "No chromium system libraries missing; skipping apt entirely."
-            exit 0
-          fi
-          echo "Missing chromium system libraries:"
-          echo "$missing"
-          mapfile -t pkgs <<< "$missing"
-          export DEBIAN_FRONTEND=noninteractive
-          for attempt in 1 2; do
-            if timeout -k 10 60 sudo apt-get update \
-              && timeout -k 10 150 sudo apt-get install -y --no-install-recommends "${pkgs[@]}"; then
-              exit 0
-            fi
-            echo "apt attempt $attempt failed or timed out"
-          done
-          echo "::error::could not install the missing chromium system libraries"
-          exit 1
+        run: bash scripts/install-chromium-libs.sh
 
       - name: Seed local server config
         # A fixed token + externalUrl: the externalUrl makes server-cmd skip the
