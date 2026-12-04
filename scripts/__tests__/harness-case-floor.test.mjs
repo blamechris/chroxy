@@ -124,7 +124,7 @@ const MIN_HARNESSES = 12
 
 
 /** One case per harness, plus the fixed cases below. */
-const FIXED_CASES = 23
+const FIXED_CASES = 25
 
 /**
  * WHAT COUNTS AS A SUBJECT, and why it is the shebang.
@@ -285,16 +285,35 @@ const liveProbes = new Set()
  * so the same sweep that removes the probe copies kills what the pid files name.
  */
 let controlDirForSweep = null
+/**
+ * Kills what the surviving pidfiles name, but only a process that still looks like
+ * ours: its command line or environment mentions the control directory or one of
+ * this run's markers. A pid is not an identity. A control that finished already
+ * killed its process and unlinked its pidfile, but a signal can land in between,
+ * and by then the pid may belong to an unrelated process. If `ps` cannot be read
+ * nothing is killed. Returns the pids it killed.
+ */
 const reapControlPids = () => {
-  if (!controlDirForSweep) return
+  if (!controlDirForSweep) return []
   let names = []
-  try { names = readdirSync(controlDirForSweep, { recursive: true }) } catch { return }
+  try { names = readdirSync(controlDirForSweep, { recursive: true }) } catch { return [] }
+  const pids = []
   for (const n of names) {
     if (!/(^|\/)([a-z-]+\.pid|pid)$/.test(String(n))) continue
-    let pid = 0
-    try { pid = Number(readFileSync(join(controlDirForSweep, String(n)), 'utf8').trim()) } catch { continue }
-    if (pid > 1) { try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } }
+    try { pids.push(Number(readFileSync(join(controlDirForSweep, String(n)), 'utf8').trim())) } catch { /* unreadable */ }
   }
+  if (pids.length === 0) return []
+  let rows
+  try { rows = parsePs(psRaw(), '', 0).rows } catch { return [] }
+  const ours = new RegExp(`hcf${process.pid}x`)
+  const killed = []
+  for (const pid of pids) {
+    if (!(pid > 1)) continue
+    const row = rows.find((r) => r.pid === pid)
+    if (!row || !(row.text.includes(controlDirForSweep) || ours.test(row.text))) continue
+    try { process.kill(pid, 'SIGKILL'); killed.push(pid) } catch { /* gone */ }
+  }
+  return killed
 }
 const sweepProbes = () => { reapControlPids(); for (const p of liveProbes) rmSync(p, { force: true }) }
 process.on('exit', sweepProbes)
@@ -456,23 +475,47 @@ const MIN_PROCESSES_SCANNED = 3
 const sleepMs = (ms) => new Promise((res) => setTimeout(res, ms))
 let runSeq = 0
 
-/** One read of the process table. Throws if `ps` cannot be read. */
-const scanFor = (marker) => {
+/** One raw read of the process table. Throws if `ps` cannot be read. */
+function psRaw() {
   // BSD-style flags work on both procps (Linux) and macOS; `e` appends each
   // process's environment, `ww` stops `ps` truncating either at the terminal width.
-  const raw = execFileSync('ps', ['axeww', '-o', 'pid=,command='],
+  return execFileSync('ps', ['axeww', '-o', 'pid=,command='],
     { env: { PATH: CLEAN_ENV.PATH ?? '/usr/bin:/bin' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
-  // The text kept for a report stops before the first NAME=value, i.e. before the environment `e` appended.
+}
+
+/**
+ * Pure parse of one `ps` read. A line that does not start with a pid (an
+ * environment value with an embedded newline continues onto the next line) is
+ * not skipped silently: `unparsedMarked` counts those that mention the marker,
+ * because a leftover hiding in one is exactly a process this scan cannot name.
+ */
+function parsePs(raw, marker, selfPid) {
   const lines = raw.split('\n').filter((l) => l.trim() !== '')
+  const rows = []
   const hits = []
+  let unparsedMarked = 0
   for (const line of lines) {
     const m = /^\s*(\d+)\s(.*)$/s.exec(line)
-    if (!m) continue
+    if (!m) { if (marker && line.includes(marker)) unparsedMarked++; continue }
     const pid = Number(m[1])
-    if (pid !== process.pid && m[2].includes(marker)) hits.push({ pid, text: m[2].split(/\s[A-Za-z_][A-Za-z0-9_]*=/, 1)[0].slice(0, 160) })
+    rows.push({ pid, text: m[2] })
+    // The text kept for a report stops before the first NAME=value, i.e. before the environment `e` appended.
+    if (pid !== selfPid && marker && m[2].includes(marker)) hits.push({ pid, text: m[2].split(/\s[A-Za-z_][A-Za-z0-9_]*=/, 1)[0].slice(0, 160) })
   }
-  return { scanned: lines.length, hits }
+  return { scanned: lines.length, rows, hits, unparsedMarked }
 }
+
+/** What makes a parsed read untrustworthy, or null. */
+const scanErrorOf = (r) => {
+  if (r.unparsedMarked > 0) {
+    return `${r.unparsedMarked} line(s) of ps output carry the marker but do not start with a pid (a multi-line environment value?), ` +
+      'so a leftover process may be hiding in them and cannot be named'
+  }
+  return r.scanned < MIN_PROCESSES_SCANNED
+    ? `ps listed only ${r.scanned} process(es), so it cannot have looked at the process table` : null
+}
+
+const scanFor = (marker) => parsePs(psRaw(), marker, process.pid)
 
 /** Wait for what the group kill is still tearing down, then report what is still there. */
 const findLeaks = async (marker) => {
@@ -483,8 +526,7 @@ const findLeaks = async (marker) => {
       await sleepMs(LEAK_POLL_MS)
       r = scanFor(marker)
     }
-    const scanError = r.scanned < MIN_PROCESSES_SCANNED
-      ? `ps listed only ${r.scanned} process(es), so it cannot have looked at the process table` : null
+    const scanError = scanErrorOf(r)
     return { leaked: r.hits, scanned: r.scanned, scanError }
   } catch (err) {
     return { leaked: [], scanned: 0, scanError: `ps failed: ${err.message.split('\n')[0]}` }
@@ -785,7 +827,7 @@ const controlHarness = (mode, pidfile) => {
     // It execs node, not sleep: on macOS `ps` hides a SIP-protected binary's
     // environment, so a leftover `sleep` is invisible to the leak scan, and the
     // control below asserts the scan sees this one (#9463).
-    straggler: `perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$HCF_NODE" -e 'setTimeout(() => {}, 600000)' & echo $! > "${pidfile}"; sleep 600`,
+    straggler: `perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$HCF_NODE" -e 'setTimeout(() => {}, 600000)' "${pidfile}" & echo $! > "${pidfile}"; sleep 600`,
     signalled: 'kill -KILL $$',
     crashes: 'exit 3',
   }[mode] ?? ':'
@@ -868,28 +910,23 @@ const runControl = async (mode) => {
   return { substitutions, ...outcome, neutered, src, pidfile }
 }
 
-/**
- * Returns the assertion message `assertGoesRed` threw, or null if it accepted.
- * A bare `catch {}` would count a CRASH as a correct rejection — the negative
- * controls would then pass while proving nothing, which is the failure they
- * exist to prevent. A non-assertion error is re-thrown.
- */
-const rejectionOf = (result, label) => {
-  try { assertGoesRed(result, label) } catch (err) {
-    if (!(err instanceof Error) || err instanceof TypeError || err instanceof ReferenceError) throw err
-    return err.message
-  }
-  return null
-}
-
-/** The message an assertion threw, or null if it held. A non-assertion error is re-thrown, as rejectionOf does. */
-const rejectionOf2 = (fn) => {
+/** The message an assertion thunk threw, or null if it held. A non-assertion error is re-thrown (see rejectionOf). */
+const rejectionOfThunk = (fn) => {
   try { fn() } catch (err) {
     if (!(err instanceof Error) || err instanceof TypeError || err instanceof ReferenceError) throw err
     return err.message
   }
   return null
 }
+
+/**
+ * Returns the assertion message `assertGoesRed` threw, or null if it accepted.
+ * A bare `catch {}` would count a CRASH as a correct rejection — the negative
+ * controls would then pass while proving nothing, which is the failure they
+ * exist to prevent. A non-assertion error is re-thrown.
+ */
+const rejectionOf = (result, label) => rejectionOfThunk(() => assertGoesRed(result, label))
+
 
 for (const [mode, spec] of Object.entries(CONTROL_MODES)) {
   await test(`CONTROL: a synthetic "${mode}" harness is ${spec.verdict}ed${spec.because ? ` (${spec.because})` : ''}`, async () => {
@@ -941,6 +978,7 @@ for (const [mode, spec] of Object.entries(CONTROL_MODES)) {
       // runs AFTER the "grandchild is gone" assertion, which is why it is here.
       const pid = readPid(join(CONTROL_DIR, `${mode}.pid`))
       if (pid && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } }
+      rmSync(join(CONTROL_DIR, `${mode}.pid`), { force: true })
     }
   })
 }
@@ -960,12 +998,14 @@ for (const [mode, spec] of Object.entries(CONTROL_MODES)) {
  *              spot named above run(), so that comment stays true; it is killed by the case.
  */
 const leakHarness = (mode, pidfile) => {
-  const node = `"$HCF_NODE" -e 'setTimeout(() => {}, 600000)'`
+  // The pidfile path is an argument of every launch: it is how the exit sweep recognises a process as this
+  // control's (a path under CONTROL_DIR) without the run marker, which `env -i` removes.
+  const node = `"$HCF_NODE" -e 'setTimeout(() => {}, 600000)' "${pidfile}"`
   const launch = {
     clean: node,
     leakenv: node,
-    leakcmd: `env -i "$HCF_NODE" -e 'setTimeout(() => {}, 600000)' "$TMPDIR/leftover"`,
-    blind: `env -i "$HCF_NODE" -e 'setTimeout(() => {}, 600000)'`,
+    leakcmd: `env -i "$HCF_NODE" -e 'setTimeout(() => {}, 600000)' "${pidfile}" "$TMPDIR/leftover"`,
+    blind: `env -i "$HCF_NODE" -e 'setTimeout(() => {}, 600000)' "${pidfile}"`,
   }[mode]
   const trap = mode === 'clean' ? 'trap \'kill "$p" 2>/dev/null\' EXIT\n' : ''
   return `#!/usr/bin/env bash
@@ -984,7 +1024,7 @@ const runLeakControl = async (mode) => {
   const script = join(dir, 'harness.sh')
   writeFileSync(script, leakHarness(mode, pidfile))
   const r = await run('bash', [script], dir, 30_000, CONTROL_ENV)
-  return { ...r, pid: readPid(pidfile) }
+  return { ...r, pid: readPid(pidfile), pidfile }
 }
 
 const waitDead = async (pid) => { for (let i = 0; i < 30 && pidAlive(pid); i++) await sleepMs(100) }
@@ -1000,7 +1040,7 @@ for (const mode of ['clean', 'leakenv', 'leakcmd', 'blind']) {
       if (found) {
         assert(r.leaked.some((l) => l.pid === r.pid),
           `the ${mode} leftover (pid ${r.pid}) was not reported; reported: ${JSON.stringify(r.leaked.map((l) => l.pid))}`)
-        const why = rejectionOf2(() => assertNoLeak(r, `synthetic-${mode}`))
+        const why = rejectionOfThunk(() => assertNoLeak(r, `synthetic-${mode}`))
         assert(why !== null && why.includes('LEFT 1 PROCESS'),
           `assertNoLeak did not reject a harness that left a process alive: ${why}`)
         await waitDead(r.pid)
@@ -1019,6 +1059,8 @@ for (const mode of ['clean', 'leakenv', 'leakcmd', 'blind']) {
     } finally {
       const pid = r?.pid ?? null
       if (pid && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } }
+      // Reaped: unlink the pidfile so the exit sweep only ever sees controls that did NOT finish.
+      if (r?.pidfile) rmSync(r.pidfile, { force: true })
     }
   })
 }
@@ -1044,6 +1086,48 @@ await test('the leak scan can look: a deliberately leaked process carrying the m
   } finally {
     try { process.kill(canary.pid, 'SIGKILL') } catch { /* gone */ }
   }
+})
+
+await test('the exit sweep kills a control\'s leftover but never a process that merely holds a pid from a pidfile (#9463)', async () => {
+  const stranger = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'],
+    { env: CLEAN_ENV, detached: true, stdio: 'ignore' })
+  const ours = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)', join(CONTROL_DIR, 'sweep-ours.pid')],
+    { env: CLEAN_ENV, detached: true, stdio: 'ignore' })
+  stranger.unref(); ours.unref()
+  const strangerFile = join(CONTROL_DIR, 'sweep-stranger.pid')
+  const oursFile = join(CONTROL_DIR, 'sweep-ours.pid')
+  try {
+    writeFileSync(strangerFile, `${stranger.pid}\n`)
+    writeFileSync(oursFile, `${ours.pid}\n`)
+    await sleepMs(300) // let both exec so ps shows their final command lines
+    const killed = reapControlPids()
+    await waitDead(ours.pid)
+    assert(killed.includes(ours.pid) && !pidAlive(ours.pid),
+      `the sweep did not kill a process whose command line names the control directory (killed: ${JSON.stringify(killed)}): ` +
+      'the case would pass with the sweep doing nothing')
+    assert(pidAlive(stranger.pid) && !killed.includes(stranger.pid),
+      `the sweep killed pid ${stranger.pid}, which a pidfile named but whose command line and environment carry no ` +
+      'marker and no control directory. A pid is not an identity: after a reuse that is somebody else\'s process.')
+  } finally {
+    for (const c of [stranger, ours]) { try { process.kill(c.pid, 'SIGKILL') } catch { /* gone */ } }
+    rmSync(strangerFile, { force: true }); rmSync(oursFile, { force: true })
+  }
+})
+
+await test('ps output the scan cannot attribute to a pid, but which carries the marker, is a scan error and not a pass (#9463)', () => {
+  const marker = 'hcfTESTMARKER'
+  const clean = parsePs('  101 /bin/a\n  102 /bin/b X=1\n  103 /bin/c\n', marker, 0)
+  assert(clean.hits.length === 0 && scanErrorOf(clean) === null, 'a plain listing with no marker must be a clean scan')
+  const hit = parsePs(`  101 /bin/a\n  102 /bin/b FOO=${marker}\n  103 /bin/c\n`, marker, 0)
+  assert(hit.hits.length === 1 && hit.hits[0].pid === 102 && scanErrorOf(hit) === null,
+    'a marker on a well-formed line must be a hit, not an error')
+  // An environment value with an embedded newline: the second line has no pid.
+  const split = parsePs(`  101 /bin/a\n  102 /bin/b FOO=x\n${marker} continued\n  103 /bin/c\n`, marker, 0)
+  const err = scanErrorOf(split)
+  assert(split.unparsedMarked === 1 && err !== null && err.includes('do not start with a pid'),
+    `a continuation line carrying the marker was not reported as a scan error (unparsedMarked ${split.unparsedMarked}, error ${err})`)
+  const other = parsePs('  101 /bin/a\ncontinued with nothing\n  102 /bin/b\n  103 /bin/c\n', marker, 0)
+  assert(scanErrorOf(other) === null, 'an unparsed line without the marker must not be an error')
 })
 
 /**

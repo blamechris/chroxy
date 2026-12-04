@@ -80,6 +80,13 @@ printf '[core]\n\thooksPath = %s/hooks\n[commit]\n\tgpgsign = true\n[user]\n\tsi
 DECOY_PID=''
 LISTENER_PID=''
 SPAWNED=()
+# Drop a pid from SPAWNED once it has been waited on: the pid is free for reuse from then on, and the
+# EXIT sweep must not kill whatever process holds it next (#9463). Bash 3.2 + set -u safe.
+untrack() {
+  local keep=() sp
+  for sp in ${SPAWNED[@]+"${SPAWNED[@]}"}; do [ "$sp" = "$1" ] || keep+=("$sp"); done
+  SPAWNED=(${keep[@]+"${keep[@]}"})
+}
 cleanup() {
   [ -n "$DECOY_PID" ] && kill "$DECOY_PID" 2>/dev/null
   [ -n "$LISTENER_PID" ] && kill "$LISTENER_PID" 2>/dev/null
@@ -275,7 +282,7 @@ node -e 'const f=process.argv[1],r=JSON.parse(require("fs").readFileSync(f,"utf8
 pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 4 ] && kill -0 "$MENTION_PID" 2>/dev/null && pass "stop refuses a PID whose command line only mentions \$SMOKE (exact shape required)" || fail "stop refuses a PID whose command line only mentions \$SMOKE (exact shape required)" "rc=$RC"
 SPAWNED+=("$MENTION_PID")
-kill "$MENTION_PID" 2>/dev/null; wait "$MENTION_PID" 2>/dev/null
+kill "$MENTION_PID" 2>/dev/null; wait "$MENTION_PID" 2>/dev/null; untrack "$MENTION_PID"
 node -e 'const f=process.argv[1],r=JSON.parse(require("fs").readFileSync(f,"utf8"));r.pid=Number(process.argv[2]);require("fs").writeFileSync(f,JSON.stringify(r))' "$PJ" "$DECOY_PID"
 pd clean "$SMOKE" >/dev/null 2>&1; RC=$?
 [ "$RC" -ne 0 ] && [ -d "$SMOKE" ] && pass "clean also refuses and leaves \$SMOKE in place on a PID mismatch" || fail "clean also refuses and leaves \$SMOKE in place on a PID mismatch" "rc=$RC"
@@ -371,7 +378,7 @@ env -i HOME="$HOME_T" PATH="$WORK/nolsof" /bin/bash "$PD" start >"$WORK/nolsof.o
 SP=$!; SPAWNED+=("$SP")
 for _ in $(seq 1 100); do ls "$HOME_T"/chroxy-previews/chroxy-smoke.*/config/stub-argv.json >/dev/null 2>&1 && break; sleep 0.1; done
 STUB_PID="$(pgrep -f "$WORK/stubs/stub-nohealth.js" | head -1)"
-kill -TERM "$SP" 2>/dev/null; wait "$SP" 2>/dev/null; RC=$?
+kill -TERM "$SP" 2>/dev/null; wait "$SP" 2>/dev/null; RC=$?; untrack "$SP"
 [ "$RC" -eq 143 ] && pass "an interrupted start exits 143" || fail "an interrupted start exits 143" "rc=$RC"
 [ "$(count_smoke_dirs)" = "$BEFORE" ] && pass "an interrupted start removes the scratch dir (the token)" || fail "an interrupted start removes the scratch dir (the token)"
 [ -n "$STUB_PID" ] && ! kill -0 "$STUB_PID" 2>/dev/null && pass "an interrupted start kills the daemon it launched" || fail "an interrupted start kills the daemon it launched" "stub=$STUB_PID"
