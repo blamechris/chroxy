@@ -4,7 +4,7 @@
 // `verify-publish-artifacts.mjs` used to require `chroxy doctor`'s own "All
 // checks passed" line and let a nonzero exit throw, which meant the release
 // gate could never pass on the hosted runner: ubuntu-24.04 has neither
-// `cloudflared` nor the default claude-tui provider's `claude` binary, so
+// `cloudflared` nor the `claude` binary that claude-tui needs, so
 // doctor always reports two FAILs there. `classifyDoctorOutput` is the pure
 // classifier that replaces that all-or-nothing check, and
 // `classifyDoctorSpawnResult` wraps it with the two things a bare captured
@@ -81,7 +81,7 @@ check('non-string input (null) is not ok', classifyDoctorOutput(null).ok === fal
 // ---------------------------------------------------------------------------
 // The real case this script exists for: Node.js + Dependencies OK, and the
 // ONLY FAILs are the two binaries that are never on the hosted runner
-// (cloudflared, and the default claude-tui provider's claude) — must pass.
+// (cloudflared, and the claude binary claude-tui needs) — must pass.
 // This stands in for "good tarball plus missing binaries passes": once the
 // tarball installed cleanly, doctor's own binary checks are the only thing
 // standing between this gate and green on ubuntu-24.04.

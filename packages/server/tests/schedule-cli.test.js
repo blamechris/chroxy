@@ -151,7 +151,7 @@ describe('chroxy schedule create (#6868)', () => {
   })
 
   // The core honesty requirement: a task whose target provider the engine
-  // would REFUSE (e.g. the daemon default claude-tui — no in-process
+  // would REFUSE (e.g. claude-tui — no in-process
   // permission answering) must warn AT CREATE TIME, using the engine's own
   // check (injected here as checkProviderRefusal) rather than a re-derived rule.
   it('warns at create time when the target provider would be refused by the engine', () => {

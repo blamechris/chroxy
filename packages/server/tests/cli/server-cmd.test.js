@@ -113,7 +113,7 @@ describe('chroxy start -c <path> gates from the merged config (#8074 review C1)'
     // still resolves mode 'off' (no `binaryProvenance` key here) and exposes
     // itself, rather than accidentally matching `other.json`'s `block` mode
     // for the wrong reason. It also keeps a fresh HOME from falling through
-    // to DEFAULT_PROVIDER (`claude-tui`, @chroxy/protocol) if provider
+    // to DEFAULT_PROVIDER (`claude-tui` until #8266, `claude-sdk` now; @chroxy/protocol) if provider
     // resolution ever regressed too — `claude-tui` would run the SEPARATE
     // claude-tui-driving version probe against this same shimmed `claude`,
     // entangling this test with an unrelated code path.
