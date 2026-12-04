@@ -415,7 +415,7 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
           // re-announce the changing time every second (worse than silence — the
           // #4873 reconnect-storm spam class). aria-live="off" excludes the tick
           // from announcements while the container still announces the request
-          // ONCE on appearance. The visual urgent/expired styling is unaffected.
+          // ONCE on appearance. The visual urgent styling is unaffected.
           aria-live="off"
         >
           {formatCountdown(remaining)}

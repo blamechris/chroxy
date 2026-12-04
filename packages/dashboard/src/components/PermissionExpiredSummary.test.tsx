@@ -13,6 +13,10 @@ describe('PermissionExpiredSummary (#7365)', () => {
     const summary = screen.getByTestId('permission-expired-summary')
     expect(summary.classList.contains('turn-outcome-marker')).toBe(true)
     expect(summary.classList.contains('turn-outcome-marker-interrupted')).toBe(true)
+    const icon = summary.querySelector('.turn-outcome-marker-icon')
+    expect(icon).not.toBeNull()
+    expect(icon?.textContent).toBe('\u26a1')
+    expect(icon?.getAttribute('aria-hidden')).toBe('true')
     expect(summary.getAttribute('role')).toBe('status')
   })
 
