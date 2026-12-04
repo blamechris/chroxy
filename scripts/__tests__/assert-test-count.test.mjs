@@ -15,9 +15,9 @@
  */
 
 import { drainStdioAndExit } from '../flush-and-exit.mjs'
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { dirname, resolve, join } from 'node:path'
-import { writeFileSync, rmSync } from 'node:fs'
+import { writeFileSync, rmSync, readFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 
@@ -32,7 +32,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 24
+const EXPECTED_CASES = 31
 
 let pass = 0
 let fail = 0
@@ -236,6 +236,115 @@ await test('a PARTIAL TAP summary (tests line, no fail line) fails', async () =>
   // The existing missing-summary case emits NEITHER line, so the floor branch
   // catches its mutant anyway (#7462) — this one distinguishes the null-check.
   eq(await run(['--min', '5', process.execPath, '-e', "console.log('# tests 5')"]), 1, 'exit')
+})
+
+// --- #8795: a signal addressed to the wrapper alone must reach its child ----
+//
+// The wrapper sits between a supervisor (npm, GNU timeout, a CI runner) and the
+// real test command. Before #8795 a SIGTERM/SIGINT/SIGHUP sent to ITS pid killed
+// the wrapper and orphaned the child — which kept running, and kept whatever it
+// held (a live cluster fixture, a port). Every case below signals the wrapper
+// pid ALONE, then asserts on three observables: the wrapper's own exit status,
+// the child's death, and a bounded wait for both so a regression reads as a
+// failure rather than a hang (docs/false-safety-guards.md, #7340).
+const FIXTURE_MARK = 'assert-test-count-8795-fixture'
+const WAIT_MS = 8000
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+const alive = (pid) => { try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' } }
+const waitUntil = async (pred, ms = WAIT_MS) => {
+  const end = Date.now() + ms
+  while (Date.now() < end) { if (pred()) return true; await sleep(25) }
+  return pred()
+}
+
+/**
+ * Start the wrapper around a long-lived fixture child. `childBody` runs after
+ * the child has written its pid file; the fixture also self-exits after 30s so
+ * a failing case can never leave an orphan behind for longer than that.
+ * Resolves once the child printed READY (so handlers are installed).
+ */
+const startFixture = async (childBody, env = {}) => {
+  const dir = mkdtempSync(join(tmpdir(), 'assert-test-count-8795-'))
+  const pidFile = join(dir, 'child.pid')
+  const code =
+    "const fs=require('fs');fs.writeFileSync(process.argv[1],String(process.pid));" +
+    `${childBody};setTimeout(()=>process.exit(9),30000);` +
+    "process.stdout.write('READY\\n');setInterval(()=>{},1000)"
+  const proc = spawn(process.execPath,
+    [script, '--min', '1', process.execPath, '-e', code, pidFile, FIXTURE_MARK],
+    { env: { ...insulatedEnv, ...env }, stdio: ['ignore', 'pipe', 'pipe'] })
+  let out = ''
+  proc.stdout.on('data', (c) => { out += c })
+  proc.stderr.on('data', (c) => { out += c })
+  const exit = new Promise((r) => proc.on('exit', (code, signal) => r({ code, signal })))
+  let exited = null
+  exit.then((v) => { exited = v })
+  const ready = await waitUntil(() => out.includes('READY'))
+  const childPid = ready ? Number(readFileSync(pidFile, 'utf8')) : null
+  const cleanup = () => {
+    if (childPid && alive(childPid)) { try { process.kill(childPid, 'SIGKILL') } catch {} }
+    if (exited === null) { try { proc.kill('SIGKILL') } catch {} }
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return { proc, exit, pidFile, childPid, ready, cleanup, output: () => out, hasExited: () => exited !== null }
+}
+
+const signalCase = (sig, childBody = '', env = {}) => async () => {
+  const f = await startFixture(childBody, env)
+  try {
+    if (!f.ready) throw new Error(`fixture never became ready; got:\n${f.output().slice(-300)}`)
+    process.kill(f.proc.pid, sig) // the WRAPPER pid only
+    const done = await Promise.race([f.exit, sleep(WAIT_MS).then(() => null)])
+    if (done === null) throw new Error(`wrapper still running ${WAIT_MS}ms after ${sig}`)
+    eq(done.signal, sig, 'wrapper exit signal')
+    if (!(await waitUntil(() => !alive(f.childPid)))) throw new Error(`child ${f.childPid} survived ${sig} sent to the wrapper`)
+  } finally {
+    f.cleanup()
+  }
+}
+
+await test('SIGTERM to the wrapper pid alone terminates the child and the wrapper reports SIGTERM (#8795)', signalCase('SIGTERM'))
+await test('SIGINT to the wrapper pid alone terminates the child and the wrapper reports SIGINT (#8795)', signalCase('SIGINT'))
+await test('SIGHUP to the wrapper pid alone terminates the child and the wrapper reports SIGHUP (#8795)', signalCase('SIGHUP'))
+await test('a child that handles SIGTERM and exits 0 still leaves the wrapper reporting SIGTERM (#8795)',
+  signalCase('SIGTERM', "process.on('SIGTERM',()=>setTimeout(()=>process.exit(0),50))"))
+await test('the child receives the SAME signal the wrapper got, not a stand-in (#8795)', async () => {
+  // Default-action children die of any signal, so the cases above cannot tell
+  // SIGINT from SIGUSR2. This child records the name it was handed.
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    const f = await startFixture(
+      "for(const s of ['SIGTERM','SIGINT','SIGHUP','SIGUSR2'])process.on(s,(n)=>{fs.writeFileSync(process.argv[1]+'.sig',n);process.exit(0)})")
+    try {
+      if (!f.ready) throw new Error('fixture never became ready')
+      process.kill(f.proc.pid, sig)
+      const done = await Promise.race([f.exit, sleep(WAIT_MS).then(() => null)])
+      if (done === null) throw new Error(`wrapper still running ${WAIT_MS}ms after ${sig}`)
+      let got = null
+      try { got = readFileSync(f.pidFile + '.sig', 'utf8') } catch {}
+      eq(got, sig, `signal delivered to the child after ${sig} to the wrapper`)
+    } finally {
+      f.cleanup()
+    }
+  }
+})
+await test('a child that ignores SIGTERM is SIGKILLed after the grace period, not waited on forever (#8795)',
+  signalCase('SIGTERM', "process.on('SIGTERM',()=>{})", { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: '300' }))
+await test('a terminal-style SIGINT that reaches both wrapper and child is harmless (#8795)', async () => {
+  // Ctrl-C signals the whole foreground group, so the child gets its SIGINT
+  // directly AND via forwarding. Pin that the doubled delivery neither hangs nor
+  // changes the verdict.
+  const f = await startFixture("process.on('SIGINT',()=>setTimeout(()=>process.exit(0),100))")
+  try {
+    if (!f.ready) throw new Error('fixture never became ready')
+    process.kill(f.childPid, 'SIGINT')
+    process.kill(f.proc.pid, 'SIGINT')
+    const done = await Promise.race([f.exit, sleep(WAIT_MS).then(() => null)])
+    if (done === null) throw new Error(`wrapper still running ${WAIT_MS}ms after a doubled SIGINT`)
+    eq(done.signal, 'SIGINT', 'wrapper exit signal')
+    if (!(await waitUntil(() => !alive(f.childPid)))) throw new Error('child survived')
+  } finally {
+    f.cleanup()
+  }
 })
 
 await test('no command at all is a usage error', async () => {

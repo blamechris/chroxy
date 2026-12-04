@@ -51,6 +51,7 @@
  * the floor, lower it in the same PR.
  */
 import { spawn } from 'node:child_process'
+import { constants as osConstants } from 'node:os'
 
 // --- The documented floor -----------------------------------------------------
 // Set below the observed full-suite count with deliberate headroom for honest
@@ -137,6 +138,57 @@ child.stdout.on('data', (chunk) => {
   process.stdout.write(chunk)
 })
 
+// --- Signal forwarding (#8795) ------------------------------------------------
+// A signal addressed to THIS pid alone (GNU `timeout`, a supervisor, `kill`)
+// used to kill the wrapper and orphan the test command, leaving it — and
+// whatever fixture it held — running. Now SIGTERM/SIGINT/SIGHUP are forwarded
+// to the child this wrapper spawned (never to any other pid: `child.kill`
+// signals only `child.pid`, and is a no-op once the child has exited), and when
+// the child is gone the wrapper re-raises the same signal on itself so its exit
+// status reads as "terminated by <signal>" to its own parent.
+//
+//   - Terminal Ctrl-C signals the whole foreground group, so the child may
+//     receive SIGINT both directly and from here. That is harmless for a test
+//     runner (a repeat SIGINT/SIGTERM is not an escalation); each signal name is
+//     forwarded at most once so a signal storm is not amplified.
+//   - A child that ignores the signal is SIGKILLed after a grace period, so the
+//     wrapper can never wait forever on a child that will not die.
+//   - Windows: signals are not deliverable the POSIX way (`kill` there is an
+//     unconditional TerminateProcess, and with `shell: true` it would hit only
+//     the cmd.exe shim, not the real command). No handlers are installed, so
+//     win32 behaviour is unchanged.
+//   - SIGKILL to the wrapper is uncatchable: no cleanup can be promised for it.
+const FORWARDED_SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP']
+const KILL_GRACE_DEFAULT_MS = 10000
+const killGraceParsed = Number(process.env.CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS)
+const KILL_GRACE_MS = Number.isInteger(killGraceParsed) && killGraceParsed > 0 ? killGraceParsed : KILL_GRACE_DEFAULT_MS
+let forwardedSignal = null
+const alreadyForwarded = new Set()
+const forwarders = new Map()
+
+const removeForwarders = () => {
+  for (const [sig, fn] of forwarders) process.removeListener(sig, fn)
+  forwarders.clear()
+}
+
+if (process.platform !== 'win32') {
+  for (const sig of FORWARDED_SIGNALS) {
+    const fn = () => {
+      if (alreadyForwarded.has(sig)) return
+      alreadyForwarded.add(sig)
+      if (forwardedSignal === null) forwardedSignal = sig
+      if (child.exitCode !== null || child.signalCode !== null) return
+      child.kill(sig)
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }, KILL_GRACE_MS)
+      timer.unref()
+    }
+    forwarders.set(sig, fn)
+    process.on(sig, fn)
+  }
+}
+
 child.on('error', (err) => {
   console.error(`[assert-test-count] failed to spawn '${cmd}': ${err.message}`)
   process.exit(2)
@@ -144,6 +196,20 @@ child.on('error', (err) => {
 
 child.on('close', (code, signal) => {
   const fail = () => process.exit(1)
+
+  // A forwarded termination signal outranks every verdict below: the run was
+  // interrupted, so neither the summary nor the floor describes a finished run.
+  // Re-raise on ourselves (handlers removed, so the default action applies) so
+  // the exit status is the conventional "killed by <signal>"; the explicit exit
+  // is only a fallback if the signal is somehow ignored.
+  if (forwardedSignal !== null) {
+    removeForwarders()
+    process.stderr.write(`\n[assert-test-count] interrupted by ${forwardedSignal}; child terminated.\n`, () => {
+      process.kill(process.pid, forwardedSignal)
+      setTimeout(() => process.exit(128 + (osConstants.signals[forwardedSignal] ?? 1)), 1000)
+    })
+    return
+  }
 
   // Parse the aggregate TAP summary. The Node test runner prints one summary
   // block at the very end; we take the LAST occurrence of each line so a
