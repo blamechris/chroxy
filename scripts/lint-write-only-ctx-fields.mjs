@@ -255,22 +255,21 @@
  *     "zero unread".
  *
  *   - SHADOWING (#7700). A local, parameter, catch binding, `for` head or
- *     function/class declaration sharing a module-level binding's name is
- *     DIFFERENT from it, and the scan used to read it as the binding. That was
- *     filed as "safe, it rescues", and only half of it is: a spurious READ
- *     rescues, but a spurious WRITE accuses — a module-level `let seen` that
- *     nothing touches, beside `function f() { let seen = 0; seen = 1 }`, was
- *     reported WRITE-ONLY, a FAILURE. Its mirror was the more insidious one: the
- *     DECLARING token (`(seen: number)`, `catch (seen)`, `for (let seen of
- *     xs)`) counted as a read and silently rescued a genuinely write-only
- *     binding whenever any function declared a parameter of that name.
+ *     function/class declaration sharing a module-level binding's name is a
+ *     DIFFERENT binding, and the scan reads it as the module's. This entry said
+ *     "safe, it rescues" and only half of that is true: a spurious READ rescues,
+ *     but a spurious WRITE accuses — a module-level `let seen` nothing touches,
+ *     beside `function f() { let seen = 0; seen = 1 }`, was reported
+ *     WRITE-ONLY, a FAILURE.
  *
- *     `shadowScan` now finds the declarations. The declaring token is neither
- *     a read nor a write; a WRITE inside the scope of a shadowing declaration is
- *     dropped; a shadowed READ is KEPT. Keeping it is the deliberate half: a
- *     read that stays a read can only rescue, so a wrong scope can never turn
- *     into an accusation. The gap that remains is exactly that — a binding whose
- *     only reader is a same-named local's USE of it is rescued.
+ *     `shadowScan` finds the shadowing declarations and the classifier DROPS a
+ *     write inside their scope. That is ALL it changes: since #7700 the change
+ *     only removes write sites, so every scope mistake rescues. A declaring
+ *     token keeps the classification it always had, and so does a shadowed read.
+ *     (A first version also dropped declaring tokens. A call or a default value
+ *     that merely LOOKS like a declaration then lost a genuine read and
+ *     manufactured a failure — 15 shapes — so that half was removed, not
+ *     tightened.)
  *     Handled: let/const/var (lists, destructuring), function and arrow
  *     parameters (plain, destructured, defaulted, annotated, TS parameter
  *     properties, bare `x =>`), catch, `for` heads, function/class
@@ -278,18 +277,18 @@
  *     are stepped over. `let`/`const` cover their whole block, `var` its
  *     function, a `for` head its loop. In a file that is not the binding's own
  *     module, a module-level declaration of the name covers the whole file.
- *     Limits, by direction:
- *       - rescue (wide, safe): `var` is function-scoped, a function TYPE's
- *         parameters read as a parameter list, an unmatched `{` runs to the
- *         end of the file, and a name in a binding pattern's key position is
- *         skipped only when followed by `:`.
- *       - accuse (narrow): an expression-bodied arrow wrapped in an unusual way
- *         ends early; a name buried in a NESTED default of a destructured
- *         parameter reads as its binder (a dropped read); a stray apostrophe in
- *         JSX text or a regex literal skews block ends in that file; `with`,
- *         `eval` and `new Function` bind names no scan can see. None occurs in
- *         the scanned targets, and each needs the shadowed name to be written
- *         inside the affected span.
+ *     Gaps, all in the RESCUE direction:
+ *       - a parameter, catch or `for` binder named like the module binding is
+ *         still a READ of it, as it was before #7700, so a sibling scope that
+ *         declares one rescues a genuinely write-only binding;
+ *       - a shadowed READ (a local's USE of its own variable) rescues likewise;
+ *       - `var` is treated as function-scoped, a function TYPE's parameters
+ *         read as a parameter list, and an unmatched `{` runs to the end of
+ *         the file — ranges too WIDE, dropping writes that were genuine;
+ *       - ranges too NARROW (an unusually wrapped expression-bodied arrow, a
+ *         stray apostrophe in JSX text or a regex skewing block ends, `with`,
+ *         `eval`, `new Function`) leave a write undropped, which is the
+ *         behaviour before #7700, not a new accusation.
  *   - A PRIVATE binding is scanned in its OWN module only, which is what the
  *     language guarantees and what stops a same-named local in an unrelated
  *     file from rescuing it. An EXPORTED binding is scanned across the whole
@@ -351,21 +350,15 @@
  *     it rebinds rather than mutating. (#7532 still owns the flag.)
  *
  *     EVERY CLASSIFIER ENTRY ON THIS LIST IS RESCUE-ONLY — a missed write,
- *     which can only lift a binding OUT of the failure bucket — SINCE #7700,
- *     WITH ONE NARROWED CAVEAT. The SHADOWING entry was the single exception: ANY
- *     shadowing local's WRITE was attributed to the binding it hid, an
- *     accusation. It is now a handful of named, rare shapes (the "accuse" limits
- *     under SHADOWING), not the general case; the rest of the entry is a choice
- *     of which error to make rather than a promise that scope detection is
- *     perfect. A shadowed write is
- *     dropped, so a wrong scope loses a write (rescue). A shadowed read is kept,
- *     so a wrong scope never loses a read (which would accuse). The invariant is
- *     load-bearing rather than decorative: an entry that ACCUSES turns a
- *     documented limit into a false red on real code. Each accuse-direction
- *     limit of the scope scan is a MISSED shadow of a rare shape, or a binder
- *     misread inside a nested default, and is named above rather than hidden.
+ *     which can only lift a binding OUT of the failure bucket. That is the
+ *     invariant the SHADOWING entry used to be the single exception to, and
+ *     since #7700 the change only removes write sites, so every scope mistake
+ *     rescues. Dropping a write cannot create a failure, because a failure needs
+ *     zero reads and at least one write. The invariant is load-bearing rather
+ *     than decorative: an entry that ACCUSES turns a documented limit into a
+ *     false red on real code.
  *
-     The word CLASSIFIER is doing real work and was added by #7688's review.
+ *     The word CLASSIFIER is doing real work and was added by #7688's review.
  *     The invariant holds over the entries about how a REFERENCE is judged; it
  *     does not hold, and never did, over the roster-membership entry above —
  *     a name admitted to the roster whose every reader is out of model is
@@ -377,7 +370,7 @@
  *     the last one: the five in-place spellings now agree, which is a claim about
  *     the RULES. Whether anything can still ACCUSE is the question the paragraph
  *     above answers — through the classifier, nothing known does.
-     `DELETE_BEHIND` was tested before the flag and before the statement
+ *     `DELETE_BEHIND` was tested before the flag and before the statement
  *     gate, so `delete o[k]` was a write on both kinds unconditionally. `delete
  *     o` on a bare binding is a strict-mode SyntaxError and every scanned file
  *     is an ES module, so that rule only ever fires THROUGH AN ACCESSOR —
@@ -1550,14 +1543,14 @@ export function classifyBindingReferences(strippedText, name, { skipIndex = -1, 
   while ((m = re.exec(strippedText)) !== null) {
     if (m.index === skipIndex) continue
     shadow ??= shadowScan(strippedText, name, { fileScope: foreignFile })
-    // The DECLARING token of a local — `(seen: number)`, `catch (seen)`,
-    // `let seen` — is not a reference to the module binding at all.
-    if (shadow.binders.has(m.index)) continue
     const end = m.index + m[0].length
     const isWrite = isWriteAt(strippedText, m.index, end, { inPlaceMutationIsWrite })
     // A WRITE the scan places inside a shadowing declaration's scope is the
-    // local's, not the binding's. Only writes are dropped: a shadowed READ stays
-    // a read, which can only rescue.
+    // local's, not the binding's. This is the ONLY thing the scan changes: it
+    // removes write sites. A declaring token keeps the classification it always
+    // had, and a shadowed READ stays a read. Dropping a write can never create a
+    // failure (a failure needs zero reads and at least one write), so a scope
+    // computed too wide or too narrow can only rescue or leave base behaviour.
     if (isWrite && shadow.ranges.some(([from, to]) => m.index >= from && m.index < to)) continue
     ;(isWrite ? writes : reads).push(lineOf(strippedText, m.index))
   }
@@ -2381,24 +2374,16 @@ export function extractModuleBindings(strippedText) {
  *     export function f() { let seen = 0; seen = 1 }
  *
  * reported the untouched module binding WRITE-ONLY — a hard failure — on writes
- * that belong to an unrelated local. The declaring token mattered the other
- * way: `(seen: number)`, `catch (seen)` and `for (let seen of xs)` each counted
- * as a READ of the module binding, so any function that happened to declare a
- * parameter of that name silently rescued a genuinely write-only binding.
+ * that belong to an unrelated local.
  *
- * Returns
- *   `ranges`   `[from, to)` spans in which `name` is a different binding. The
- *              classifier DROPS a WRITE inside one. It does NOT drop a read:
- *              a shadowed read kept as a read can only rescue, so the worst a
- *              wrong range can do is lift a binding out of the failure bucket.
- *              Dropping reads too would be the more precise rule and would make
- *              every detector mistake an accusation, which is the one thing the
- *              rescue-only invariant exists to rule out. Ranges therefore err
- *              WIDE where the grammar is ambiguous.
- *   `binders`  offsets of the declaring tokens themselves. These are not
- *              references at all (not a read, not a write), and they are exact
- *              rather than wide: a token wrongly taken for a declaration is a
- *              dropped read, which accuses.
+ * Returns `{ ranges }`: `[from, to)` spans in which `name` is a different
+ * binding. The classifier DROPS a WRITE inside one, and nothing else: not a
+ * read, not a declaring token. Dropping a write can never create a failure, so
+ * a range that is wrong in either direction can only rescue or change nothing.
+ * That is why the scan is allowed to be a heuristic. A first version also
+ * dropped declaring tokens and reads; both can ACCUSE when the scan mistakes a
+ * call or a default value for a declaration, and the review of it found 15
+ * shapes that did, so they were removed rather than tightened.
  *
  * `fileScope` is for a file that is NOT the binding's own module: there a
  * module-level declaration of the same name is a different binding too, and
@@ -2414,29 +2399,24 @@ export function extractModuleBindings(strippedText) {
  * `var` covers its function body; a `for` head covers the loop; parameters cover
  * the function.
  *
- * Out of model, all on the rescue side except where stated:
- *   - NESTED defaults inside a destructuring pattern: `{ a = b ? seen : c }` —
- *     a name after `=` is skipped, but one buried in a nested default is read as
- *     a binder. Accuse-direction (a dropped read); needs a shadowed name inside
- *     a default of a destructured parameter, and no occurrence exists.
+ * Out of model — every one of these can only leave a write undropped or drop
+ * one too many, so none can accuse:
  *   - JSX text containing an apostrophe, a regex literal containing a quote and
  *     a template `${…}` holding braces: brace matching steps over quotes and
  *     backticks like `extractModuleBindings` does, so a stray quote skews the
  *     block ends in THAT file. An unmatched `{` is taken to end at the end of
- *     the file, which is wide, not narrow.
+ *     the file.
  *   - A function type's parameter list (`let cb: (seen: number) => void`) reads
- *     as a parameter list; its range runs to the end of the statement. Wide.
+ *     as a parameter list; its range runs to the end of the statement.
  *   - An EXPRESSION-bodied arrow ends at the first unbalanced close, top-level
- *     `;` / `,` or a newline the next line does not continue. A body wrapped
- *     some other way ends early, leaving a write after the wrap undropped.
- *     Accuse-direction, and needs a parameter of the binding's name assigned
- *     inside an unusually wrapped expression body.
+ *     `;` / `,` or a newline the next line does not continue.
  *   - `with`, `eval` and `new Function` can bind names no scan can see.
+ *   - A parameter, catch or `for` binder is NOT dropped as a reference: it
+ *     keeps its pre-#7700 classification (a read), see the SHADOWING entry.
  */
 export function shadowScan(s, name, { fileScope = false } = {}) {
   const ranges = []
-  const binders = new Set()
-  const out = { ranges, binders }
+  const out = { ranges }
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
   const tokenRe = new RegExp(`(?<![\\w$.])${esc}(?![\\w$])`)
   if (!tokenRe.test(s)) return out
@@ -2446,14 +2426,12 @@ export function shadowScan(s, name, { fileScope = false } = {}) {
   const stack = []
   const closeEnd = (open) => Math.min((close.get(open) ?? s.length) + 1, s.length)
 
-  /** Offsets within `text` of the tokens that DECLARE `name` there. */
-  const bindersIn = (text) => {
-    const offs = []
+  /** Does the declarator or parameter `text` declare `name`? */
+  const declares = (text) => {
     const lead = text.length - text.trimStart().length
     let body = text.slice(lead)
-    let at = lead
     const strip = /^(?:(?:public|private|protected|readonly|override)\s+)+|^\.\.\.\s*/
-    for (let m = strip.exec(body); m; m = strip.exec(body)) { body = body.slice(m[0].length); at += m[0].length }
+    for (let m = strip.exec(body); m; m = strip.exec(body)) { body = body.slice(m[0].length) }
     if (/^[{[]/.test(body)) {
       const end = matchingBracket(body)
       const span = body.slice(0, end === -1 ? body.length : end + 1)
@@ -2464,24 +2442,15 @@ export function shadowScan(s, name, { fileScope = false } = {}) {
         // `{ seen: x }` names a KEY; `{ x = seen }` reads a DEFAULT.
         if (after && after[1] === ':') continue
         if (before && before[1] === '=') continue
-        offs.push(at + m.index)
+        return true
       }
-    } else if (new RegExp(`^${esc}(?![\\w$])`).test(body)) {
-      offs.push(at)
+      return false
     }
-    return offs
+    return new RegExp(`^${esc}(?![\\w$])`).test(body)
   }
 
-  /** Record binders found in one list of declarators / parameters. Returns true
-   *  if any matched. */
-  const bindList = (list, base) => {
-    let any = false
-    if (!tokenRe.test(list)) return false
-    for (const part of splitTopLevelWithOffsets(list, ',')) {
-      for (const off of bindersIn(part.text)) { binders.add(base + part.offset + off); any = true }
-    }
-    return any
-  }
+  /** Does a list of declarators / parameters declare `name`? */
+  const bindList = (list) => tokenRe.test(list) && splitTopLevel(list, ',').some(declares)
 
   const skipWs = (k) => { while (k < s.length && /\s/.test(s[k])) k++; return k }
   const wordBefore = (k) => {
@@ -2557,7 +2526,7 @@ export function shadowScan(s, name, { fileScope = false } = {}) {
     const body = bodyAfterParams(closeIdx)
     if (!body) return
     if (body.brace !== -1 && pw !== 'catch') fnBodies.add(body.brace)
-    if (bindList(s.slice(open + 1, closeIdx), open + 1)) ranges.push([open, body.end])
+    if (bindList(s.slice(open + 1, closeIdx))) ranges.push([open, body.end])
   }
 
   const nearestBlock = () => {
@@ -2571,12 +2540,10 @@ export function shadowScan(s, name, { fileScope = false } = {}) {
 
   /** Cover a declaration's scope, or — at module level — the whole file when the
    *  file is not the binding's own, and nothing when it is (the binding). */
-  const scopeOf = (blockIdx, bindersBefore) => {
-    if (blockIdx !== -1) { ranges.push([blockIdx, closeEnd(blockIdx)]); return }
-    if (fileScope) { ranges.push([0, s.length]); return }
-    // Depth 0 of the declaring file: this IS the module binding. Un-record the
-    // binders so it is not mistaken for a local of its own.
-    for (const b of [...binders]) if (!bindersBefore.has(b)) binders.delete(b)
+  const scopeOf = (blockIdx) => {
+    if (blockIdx !== -1) ranges.push([blockIdx, closeEnd(blockIdx)])
+    // Depth 0 of the declaring file: this IS the module binding, no range.
+    else if (fileScope) ranges.push([0, s.length])
   }
 
   let i = 0
@@ -2607,16 +2574,15 @@ export function shadowScan(s, name, { fileScope = false } = {}) {
         const { end: listEnd, wrapped } = declaratorListEnd(s, listStart, { stopAtClose: true })
         const raw = s.slice(listStart, listEnd)
         const list = wrapped ? raw.replace(/[\r\n]/g, ' ') : raw
-        const before = new Set(binders)
-        if (bindList(list, listStart)) {
+        if (bindList(list)) {
           const top = stack[stack.length - 1]
           const forHead = top && top.ch === '(' && /^(?:for|await)$/.test(wordBefore(top.idx))
-          if (word === 'var') scopeOf(nearestFunction(), before)
+          if (word === 'var') scopeOf(nearestFunction())
           else if (forHead) {
             const closeIdx = close.get(top.idx) ?? s.length
             const j = skipWs(closeIdx + 1)
             ranges.push([top.idx, s[j] === '{' ? closeEnd(j) : exprEnd(j)])
-          } else scopeOf(nearestBlock(), before)
+          } else scopeOf(nearestBlock())
         }
       }
       i = end
@@ -2628,7 +2594,6 @@ export function shadowScan(s, name, { fileScope = false } = {}) {
       nm.lastIndex = end
       const m = nm.exec(s)
       if (m && m[1] === name) {
-        const at = nm.lastIndex - name.length
         // Statement position decides declaration (the whole block) from
         // expression (only its own body). Leading modifiers are part of it.
         let first = i
@@ -2639,9 +2604,7 @@ export function shadowScan(s, name, { fileScope = false } = {}) {
           if (!/^(?:async|export|default|declare|abstract)$/.test(mw)) break
           first = k - mw.length + 1
         }
-        const before = new Set(binders)
-        binders.add(at)
-        if (atStatementStart(s, first)) scopeOf(nearestBlock(), before)
+        if (atStatementStart(s, first)) scopeOf(nearestBlock())
         else {
           let bodyEnd = -1
           if (word === 'function') {
@@ -2664,7 +2627,6 @@ export function shadowScan(s, name, { fileScope = false } = {}) {
       const arrow = /\s*=>/y
       arrow.lastIndex = end
       if (arrow.test(s)) {
-        binders.add(i)
         const k = skipWs(arrow.lastIndex)
         if (s[k] === '{') fnBodies.add(k)
         ranges.push([i, s[k] === '{' ? closeEnd(k) : exprEnd(k)])
