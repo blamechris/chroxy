@@ -3106,9 +3106,59 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
     // Detect if connecting to a different server — clear old session data + queue
     const currentUrl = get().wsUrl;
-    if (_retryCount === 0 && isDifferentDaemonUrl(currentUrl, url)) {
+    // NOT gated on `_retryCount === 0`: `scheduleRetry` re-resolves the registry
+    // endpoint (#5597) and re-enters here with `_retryCount > 0`, so an entry
+    // repointed MID-LADDER dials a different daemon on a retry. The store `wsUrl`
+    // stays A until `auth_ok` (and `forgetSession()` nulls it), so this fires once,
+    // on the first attempt that dials a different URL, and never on later retries
+    // or on a same-URL ladder (`wsUrl` is null or equal then).
+    // A URL difference is the proxy for a daemon difference. A quick-tunnel
+    // rotation (`applyRotatedTunnelUrlDashboard` repoints the entry to the SAME
+    // daemon's new `wss://` URL) therefore lands here too: it already lost its
+    // session list via `forgetSession()`, and now also its replay cursors, so the
+    // first reconnect does a full replay instead of a delta one. Equivalent
+    // spellings of one URL are #9486.
+    if (isDifferentDaemonUrl(currentUrl, url)) {
+      // #8207 — fail A's outstanding request correlations FIRST. Their callbacks
+      // write A-request state (e.g. `scheduledTasksError`); run after the reset
+      // below they would put an A error into B's freshly cleared state. The
+      // later `if (existing) clearSocketScopedCorrelations(...)` then finds
+      // nothing armed and is a no-op (the maps are already empty).
+      if (get().socket) clearSocketScopedCorrelations(set, get, 'replaced');
       get().forgetSession();
       clearMessageQueue();
+      // #8207 — `forgetSession()` leaves the connection-scoped roster, the replay
+      // cursors and the module trackers alone, and a direct connect to another URL
+      // (Tauri `server_ready`, the reconnect scheduler, the health-check retry)
+      // reaches it without `retargetToServer`, which only fires when the server
+      // ids differ. In-memory only: this runs no `clearPersistedState()` beyond
+      // forgetSession's own, so what a switch keeps on disk is unchanged. wsUrl and
+      // apiToken are re-recorded at `auth_ok`, after this.
+      //
+      // Persisted cache, by route (documented, not unified — #8207 item 4):
+      //   - HERE (the automatic reconnect ladder INCLUDING a mid-ladder repoint on
+      //     a retry attempt, health-check retry, Tauri `server_ready`):
+      //     `forgetSession()` runs `clearPersistedState()`, so
+      //     the persisted session list / messages cache is WIPED. This path
+      //     has no server scope of its own to file the old cache under.
+      //   - `retargetToServer` (manual Retry via `connectToServer`, `switchServer`,
+      //     `connectLocal`): KEEPS the cache, because each server's cache lives
+      //     in its own scope (`setServerScope`) and a switch back restores it.
+      // A repointed entry therefore loses its cache on the ladder and keeps it
+      // on manual Retry. `_resetSessionMemory()` below touches memory only.
+      //
+      // Which roster fields the post-auth burst re-seeds (so which of these
+      // clears is the ONLY thing standing between B's UI and A's data): the
+      // burst re-sends `auth_ok` (serverCapabilities, connectedClients),
+      // `session_list`, `available_models` / `available_permission_modes` for
+      // the active provider, and `auth_bootstrap` (availableProviders,
+      // slashCommands, customAgents). NOT re-seeded, pulled on demand only:
+      // permissionInputs, resolvedPermissions, dismissedExpiredPermissions,
+      // webTasks, filePickerFiles, mcpResources, conversationHistory,
+      // searchResults, checkpoints, environments, environmentDestroyRefusals,
+      // infoNotifications, other providers' modelsByProvider /
+      // permissionModesByProvider entries, and the replay cursors.
+      get()._resetSessionMemory();
     }
     if (_retryCount === 0 && get().activeServerId !== ownedServerId) {
       retargetToServer(set, get, ownedServerId);
@@ -3835,9 +3885,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       ...createEmptyInFlightMarkers(),
       // #8411 / #7588 — the object-shaped transient readings and the active-session
       // panels, the same pair `disconnect()` and `_resetSessionMemory` spread. A
-      // direct `connect()` to another URL reaches this action alone (#8207), and an
-      // open references modal or a pending file-open from the old daemon is as wrong
-      // there as after a switch.
+      // direct `connect()` to another URL runs this action and then
+      // `_resetSessionMemory()` (#8207), so an open references modal or a pending
+      // file-open from the old daemon is cleared there as after a switch.
       ...createEmptyConnectionReadings(),
       ...createEmptySessionPanels(),
       // #7555 — `messages` and `terminalRawBuffer` used to be spelled out here.
@@ -3976,7 +4026,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `scheduledTasks`, `credentialsStatus`, `byokCredentialsStatus`, their
       // selections and error) whose satellites are cleared just above, and the
       // Control Room survey readings. Without it a different-daemon `connect()`
-      // (this action is all it reaches, #8207) showed server A's run list and
+      // (before #8207 this action was all it reached) showed server A's run list and
       // A's masked key previews beside B's empty satellites. Spread rather than
       // spelled out so this site and `_resetSessionMemory` cannot drift. NOT in
       // `disconnect()` and NOT in `auth_ok`'s non-reconnect branch — each member

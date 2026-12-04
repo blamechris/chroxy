@@ -244,7 +244,7 @@ describe('#7579 the failed connect, end to end', () => {
 describe('#7579 forgetSession also drops the two #7625 / transcript overlays it used to skip', () => {
   it('failedRestores and transcriptViewer are cleared by a different-daemon connect()', () => {
     // `disconnect()` and `_resetSessionMemory` both nulled these; `forgetSession`
-    // — the only site a direct `connect()` to another URL reaches (#8207) — did
+    // — the site a direct `connect()` to another URL ran alone before #8207 — did
     // not, though the roster comment on `failedRestores` calls the pair BOTH
     // full-reset sites.
     useConnectionStore.setState({
