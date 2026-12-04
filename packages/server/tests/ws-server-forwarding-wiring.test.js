@@ -145,10 +145,11 @@ describe('ws-server.js setupForwarding wiring (#7895) — end-to-end', () => {
     // resolveRosterProvider's own DEFAULT_PROVIDER constant instead of the
     // daemon's configured provider. That only shows if the configured provider
     // DIFFERS from DEFAULT_PROVIDER (#9497: with both 'claude-sdk' after #8266
-    // the test passed with or without the wire), so it is derived as the first
-    // registered provider that is not DEFAULT_PROVIDER and stays distinct if
-    // the default moves again. resolveRosterProvider passes any non-empty name
-    // through as-is, so the tag is exactly this value.
+    // the test passed with or without the wire), so it is picked from a fixed
+    // list of three built-in Claude provider names as the first that is not
+    // DEFAULT_PROVIDER; at most one of the three can equal the default, so the
+    // pick stays distinct if the default moves again. resolveRosterProvider
+    // passes any non-empty name through as-is, so the tag is exactly this value.
     const configuredProvider = ['claude-tui', 'claude-cli', 'claude-sdk'].find((p) => p !== DEFAULT_PROVIDER)
     assert.ok(configuredProvider && configuredProvider !== DEFAULT_PROVIDER, 'precondition: configured provider must exist and differ from DEFAULT_PROVIDER or the wire cannot be observed')
     const manager = new EventEmitter()
