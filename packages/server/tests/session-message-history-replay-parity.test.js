@@ -874,6 +874,9 @@ describe('the redaction scan is bounded (#6630 round 3)', () => {
 
   // Generous (of CPU time): the bounded scan costs tens of milliseconds here, and an unbounded one
   // of this size costs seconds, so the margin keeps the test steady on a slow runner.
+  // DISPOSITION (#9501): CONTRACT, for every LIMIT_MS assertion in this describe. An unbounded or
+  // super-linear scan produces the same redacted output, only after far more work, so the work is the
+  // only observable. It is measured in process CPU time (`time`), which a descheduled host does not inflate.
   const LIMIT_MS = 500
 
   for (const unit of HOSTILE_UNITS) {

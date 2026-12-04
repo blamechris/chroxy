@@ -2,6 +2,8 @@ import { describe, it, beforeEach, afterEach, after, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'child_process'
 import { chmodSync, fstatSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, rmSync, symlinkSync, writeFileSync, readFileSync, existsSync, statSync, utimesSync, realpathSync } from 'fs'
+import fs from 'fs'
+import { syncBuiltinESMExports } from 'module'
 import { tmpdir } from 'os'
 import { join, sep } from 'path'
 import { fileURLToPath } from 'url'
@@ -967,7 +969,15 @@ describe('ClaudeTuiSession', () => {
         }
       })
 
-      it('destroy() during the wait leaves teardown to destroy(): no refusal, SIGKILL escalation still runs for a PTY that ignores SIGTERM', async () => {
+      // DISPOSITION (#9501): STRUCTURAL. The result assertions below do NOT show that destroy() cut
+      // the wait short: a wait that ran out its 30 s deadline throws a refusal that start()'s
+      // `_destroying` guard swallows, so `pending` still resolves and `_spawnRefusal` stays null.
+      // The observable is the marker path: the early return in _verifyNativeRouteMarker means no
+      // marker read happens after destroy() is called, while a loop that kept polling reads it
+      // again. The read count (a spy on the builtin readFileSync, synced into the ESM binding)
+      // does not depend on host speed. The old `< 2000` ms bound is gone; the timeout is only a
+      // hang backstop.
+      it('destroy() during the wait leaves teardown to destroy(): no refusal, SIGKILL escalation still runs for a PTY that ignores SIGTERM', { timeout: 120_000 }, async () => {
         ClaudeTuiSession.prototype._spawnPty = origSpawnPty
         const sink = mkdtempSync(join(fakeHome, 'marker-destroy-'))
         const { candidate } = makeCandidate(sink, 30000)
@@ -988,21 +998,29 @@ describe('ClaudeTuiSession', () => {
           if (sig === 0) return
           throw new Error('ESRCH')
         })
+        const markerReads = []
+        const realReadFileSync = fs.readFileSync
+        mock.method(fs, 'readFileSync', (p, ...rest) => {
+          if (String(p).endsWith('native-route.json')) markerReads.push(p)
+          return realReadFileSync(p, ...rest)
+        })
+        syncBuiltinESMExports()
         const savedDescriptor = Object.getOwnPropertyDescriptor(ClaudeTuiSession, 'DESTROY_GRACE_MS')
         Object.defineProperty(ClaudeTuiSession, 'DESTROY_GRACE_MS', { configurable: true, get: () => 100 })
         try {
           const pending = origSpawnPty.call(candidate, false).then(() => 'resolved', (e) => e)
           await new Promise((r) => setTimeout(r, 150))
+          assert.ok(markerReads.length > 0, 'control: the wait was polling the marker before destroy()')
           assert.equal(candidate.writeTerminalInput('x'), false, 'raw input is refused while verification is pending')
           candidate.on('error', () => {})
           const sent = await candidate.sendMessage('hi')
           assert.equal(sent?.ok, false, 'sendMessage is refused while verification is pending')
 
-          const started = Date.now()
+          const readsAtDestroy = markerReads.length
           await candidate.destroy()
           const outcome = await pending
+          assert.equal(markerReads.length, readsAtDestroy, 'no marker read after destroy(): the wait ended on the cancellation check')
           assert.equal(outcome, 'resolved', 'a deliberate destroy is not a coded refusal')
-          assert.ok(Date.now() - started < 2000, 'destroy did not wait out the 30 s deadline')
           assert.equal(candidate._nativeRouteMarkerTimer, null)
           assert.equal(candidate._spawnRefusal, null, 'no refusal latched')
           assert.equal(candidate._ptyExited, false, '_ptyExited stays false until a real exit')
@@ -1013,6 +1031,7 @@ describe('ClaudeTuiSession', () => {
         } finally {
           Object.defineProperty(ClaudeTuiSession, 'DESTROY_GRACE_MS', savedDescriptor)
           mock.restoreAll()
+          syncBuiltinESMExports()
           rmSync(sink, { recursive: true, force: true })
         }
       })
@@ -1086,7 +1105,11 @@ describe('ClaudeTuiSession', () => {
         })
       }
 
-      it('a real PTY exit during the wait ends it without a refusal and the session is never reported ready', async () => {
+      // DISPOSITION (#9501): BACKSTOP. The wait ending on the exit is proven by result: waiting
+      // out the 30 s deadline would settle `pending` as a refusal, not 'resolved', and would
+      // latch `_spawnRefusal`, both asserted below. The old `< 2000` ms bound only added host
+      // speed; the timeout is a generous hang backstop.
+      it('a real PTY exit during the wait ends it without a refusal and the session is never reported ready', { timeout: 120_000 }, async () => {
         ClaudeTuiSession.prototype._spawnPty = origSpawnPty
         const sink = mkdtempSync(join(fakeHome, 'marker-ptyexit-'))
         const { candidate } = makeCandidate(sink, 30000)
@@ -1106,10 +1129,8 @@ describe('ClaudeTuiSession', () => {
         try {
           const pending = origSpawnPty.call(candidate, false).then(() => 'resolved', (e) => e)
           await new Promise((r) => setTimeout(r, 150))
-          const started = Date.now()
           onExit({ exitCode: 1 })
           assert.equal(await pending, 'resolved')
-          assert.ok(Date.now() - started < 2000, 'the wait ended promptly on the exit')
           assert.equal(candidate._spawnRefusal, null, 'a dead PTY is not a route refusal')
           assert.equal(candidate._nativeRouteVerifiedForSpawn, false)
           assert.equal(candidate._ptyExited, true)

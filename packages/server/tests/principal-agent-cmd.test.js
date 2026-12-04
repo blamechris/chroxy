@@ -80,16 +80,17 @@ describe('AgentControlClient.request settles with the common pending-operation c
     return client
   }
 
-  it('close() right after request() rejects it promptly and leaves no listener or pending entry', async () => {
+  // DISPOSITION (#9501): BACKSTOP. The request has a 30 s timeout, so a close() that failed to settle it
+  // would reject with a timeout error, not /client closed/ (asserted), and leave the listener and
+  // pending entry (asserted). The old `< 2000` ms bound only added host speed.
+  it('close() right after request() rejects it and leaves no listener or pending entry', { timeout: 120_000 }, async () => {
     const client = await connected()
     const before = client.listenerCount('message')
-    const t0 = Date.now()
     const pending = client.request('principal_admin_list', {}, { replyType: 'never_sent', timeoutMs: 30_000 })
     assert.equal(client.listenerCount('message'), before + 1)
     assert.equal(client._pendingRequests.size, 1)
     await client.close()
     await assert.rejects(pending, /client closed/)
-    assert.ok(Date.now() - t0 < 2000, 'settled promptly, not at the 30s timeout')
     assert.equal(client.listenerCount('message'), before)
     assert.equal(client._pendingRequests.size, 0)
   })

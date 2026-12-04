@@ -149,12 +149,25 @@ describe('refreshClaudeModels (#8275)', () => {
     assert.equal(existsSync(cachePath), false)
   })
 
-  it('times out a query that never answers, closes it, and leaves no timer behind', async () => {
+  // DISPOSITION (#9501): STRUCTURAL. The old wall-clock bound only showed that a 25 ms timeout
+  // fired within 2 s. The timer is the observable: with setTimeout on the node:test mock clock,
+  // the refresh must still be pending at 24 ms and settle null at exactly 25 ms. No real time passes, so host speed cannot move it.
+  it('times out a query that never answers and closes it', { timeout: 60_000 }, async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)) }
     const q = stubQuery(() => new Promise(() => {}))
-    const start = Date.now()
-    const models = await refreshClaudeModels({ bin: () => '/c', queryFn: q, timeoutMs: 25 })
+    let settled = false
+    const run = refreshClaudeModels({ bin: () => '/c', queryFn: q, timeoutMs: 25 }).then((m) => { settled = true; return m })
+    await flush()
+    assert.equal(q.calls.length, 1, 'the query started')
+    t.mock.timers.tick(24)
+    await flush()
+    assert.equal(settled, false, 'still pending one tick before the 25 ms timeout')
+    t.mock.timers.tick(1)
+    await flush()
+    assert.equal(settled, true, 'settled at the 25 ms timeout')
+    const models = await run
     assert.equal(models, null)
-    assert.ok(Date.now() - start < 2000)
     assert.equal(q.calls[0].handle.closed, 1)
   })
 
