@@ -355,6 +355,32 @@ describe('SettingsPanel', () => {
       expect(optionLabels()).toEqual(['Server default', 'GPT-5.5'])
     })
 
+    it('leaves a retained (offered:false) row out of the new-session choices (#9013)', () => {
+      const retained = { id: 'opus-4-1', label: 'Opus 4.1', fullId: 'claude-opus-4-1', offered: false }
+      setMockState({
+        defaultProvider: 'claude-sdk',
+        defaultModel: '',
+        availableProviders: [{ name: 'claude-sdk' }],
+        modelsByProvider: { 'claude-sdk': { models: [opus, retained], defaultModelId: 'opus' } },
+      })
+      render(<SettingsPanel isOpen onClose={vi.fn()} />)
+      expect(optionLabels()).toEqual(['Server default', 'Opus'])
+    })
+
+    it('keeps a saved default that is now retained visible but not selectable (#9013)', () => {
+      const retained = { id: 'opus-4-1', label: 'Opus 4.1', fullId: 'claude-opus-4-1', offered: false }
+      setMockState({
+        defaultProvider: 'claude-sdk',
+        defaultModel: 'opus-4-1',
+        availableProviders: [{ name: 'claude-sdk' }],
+        modelsByProvider: { 'claude-sdk': { models: [opus, retained], defaultModelId: 'opus' } },
+      })
+      render(<SettingsPanel isOpen onClose={vi.fn()} />)
+      const kept = screen.getByTestId('default-model-retained') as HTMLOptionElement
+      expect(kept.textContent).toBe('Opus 4.1 (no longer offered)')
+      expect(kept.disabled).toBe(true)
+    })
+
     it('hides the field entirely when the default provider has no roster of its own', () => {
       // Not "falls back to the Claude list" — an id this provider cannot run is
       // worse than no default at all, since create-time drops it silently.

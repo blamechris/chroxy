@@ -556,6 +556,12 @@ export const ServerAvailableModelsEntrySchema = z.object({
     provenance: z.unknown().optional(),
     reasoningLevels: z.unknown().optional(),
     defaultReasoningLevel: z.unknown().optional(),
+    // #9013 — `false` marks a row the server keeps only because a live session
+    // still uses it after a live refresh stopped reporting it (#8967). Absent
+    // means "offered" (every row that is not retained carries no key). `z.unknown()`
+    // for the same fail-soft reason as the fields above: the handler keeps only
+    // the boolean `false` and drops anything else without rejecting the entry.
+    offered: z.unknown().optional(),
 });
 /**
  * How a model row got into the registry (#7723, epic #7721).
@@ -595,6 +601,7 @@ export const MODEL_ENTRY_METADATA_KEYS = Object.freeze([
     'provenance',
     'reasoningLevels',
     'defaultReasoningLevel',
+    'offered',
 ]);
 export const ServerAvailableModelsSchema = z.object({
     type: z.literal('available_models'),

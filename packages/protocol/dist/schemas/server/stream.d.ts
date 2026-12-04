@@ -294,6 +294,7 @@ export declare const ServerAvailableModelsEntrySchema: z.ZodObject<{
     provenance: z.ZodOptional<z.ZodUnknown>;
     reasoningLevels: z.ZodOptional<z.ZodUnknown>;
     defaultReasoningLevel: z.ZodOptional<z.ZodUnknown>;
+    offered: z.ZodOptional<z.ZodUnknown>;
 }, z.core.$strip>;
 /**
  * How a model row got into the registry (#7723, epic #7721).
@@ -326,7 +327,7 @@ export type ModelProvenance = (typeof MODEL_PROVENANCE_VALUES)[number];
  * `ServerAvailableModelsEntrySchema` without adding it here goes red instead
  * of being silently dropped on the way to the wire.
  */
-export declare const MODEL_ENTRY_METADATA_KEYS: readonly ["provenance", "reasoningLevels", "defaultReasoningLevel"];
+export declare const MODEL_ENTRY_METADATA_KEYS: readonly ["provenance", "reasoningLevels", "defaultReasoningLevel", "offered"];
 export declare const ServerAvailableModelsSchema: z.ZodObject<{
     type: z.ZodLiteral<"available_models">;
     models: z.ZodOptional<z.ZodArray<z.ZodUnknown>>;

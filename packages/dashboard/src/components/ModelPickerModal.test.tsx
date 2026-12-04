@@ -270,3 +270,22 @@ describe('ModelPickerModal — models the backend refused (#8909)', () => {
     }
   })
 })
+
+describe('ModelPickerModal retained rows (#9013)', () => {
+  const RETAINED = { id: 'opus-4-1', label: 'Opus 4.1', fullId: 'claude-opus-4-1', offered: false as const }
+
+  it('renders a "no longer offered" hint on an offered:false row, still selectable', () => {
+    const { props } = renderModal({ availableModels: [...MODELS, RETAINED], activeModel: 'opus-4-1' })
+    const row = screen.getByTestId('model-picker-item-opus-4-1')
+    expect(row.textContent).toMatch(/no longer offered/)
+    expect((row as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(row)
+    expect(props.onSelect).toHaveBeenCalledWith('opus-4-1')
+  })
+
+  it('renders no hint on a normal row', () => {
+    renderModal({ availableModels: [...MODELS, RETAINED] })
+    expect(screen.getByTestId('model-picker-item-sonnet').textContent).not.toMatch(/no longer offered/)
+    expect(screen.getByTestId('model-picker-item-opus').textContent).not.toMatch(/no longer offered/)
+  })
+})

@@ -30,4 +30,10 @@ export interface ModelInfo {
   reasoningLevels?: string[];
   /** The level the provider applies when a turn names none (#7723). */
   defaultReasoningLevel?: string;
+  /**
+   * `false` only when the server keeps this row because a live session still
+   * uses it although the provider no longer offers it (#9013). Never `true`:
+   * an offered row carries no key, so absent means offered.
+   */
+  offered?: false;
 }

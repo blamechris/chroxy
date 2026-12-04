@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { findModelEntry, modelChoices, formatActiveModelLabel, modelDisplayTarget } from './model-display'
+import { findModelEntry, modelChoices, formatActiveModelLabel, modelDisplayTarget, isRetainedModel, modelsForNewSession } from './model-display'
 import { mergeModelsByProvider, selectModelsForProvider } from './models-by-provider'
 
 const models = [
@@ -147,5 +147,22 @@ describe('current model versus new-session recommendation (#8603)', () => {
     expect(formatActiveModelLabel(roster, 'claude-fable-5-1', 'sonnet-5-5', 'claude-sdk')).toBe('Fable 5.1')
     expect(formatActiveModelLabel(roster, 'claude-sonnet-5-5', 'sonnet-5-5', 'claude-sdk')).toBe('Default (Sonnet 5.5)')
     expect(modelDisplayTarget(roster, 'default', 'sonnet-5-5', 'claude-sdk')).toBe('default')
+  })
+})
+
+describe('retained (offered: false) rows (#9013)', () => {
+  const live = { id: 'opus', fullId: 'claude-opus-5-5', label: 'Opus 5.5' }
+  const retained = { id: 'opus-4-1', fullId: 'claude-opus-4-1', label: 'Opus 4.1', offered: false as const }
+  it('isRetainedModel is true only for offered === false', () => {
+    expect(isRetainedModel(retained)).toBe(true)
+    expect(isRetainedModel(live)).toBe(false)
+    expect(isRetainedModel(undefined)).toBe(false)
+  })
+  it('modelsForNewSession drops retained rows and keeps the rest in order', () => {
+    expect(modelsForNewSession([retained, live]).map(m => m.id)).toEqual(['opus'])
+    expect(modelsForNewSession([live])).toEqual([live])
+  })
+  it('modelChoices keeps the marker so a picker can render the hint', () => {
+    expect(modelChoices([live, retained]).find(m => m.id === 'opus-4-1')?.offered).toBe(false)
   })
 })
