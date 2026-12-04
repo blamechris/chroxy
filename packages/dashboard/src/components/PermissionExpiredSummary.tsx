@@ -3,8 +3,8 @@
  * expired unanswered during a turn (#7365).
  *
  * Distinct from — and does not replace — the per-prompt marker rendered by
- * `PermissionPrompt.tsx` ("Permission expired — Claude will continue without
- * this tool"), which stays exactly as it was. That marker is easy to miss
+ * `PermissionPrompt.tsx` ("Permission expired — continuing without this
+ * tool"), which stays exactly as it was. That marker is easy to miss
  * once the turn has moved on (one collapsed row in a long transcript); this
  * is the persistent, aggregate surface attached to the turn: how many
  * prompts expired, which tools they were for, and a jump back to the first
@@ -66,7 +66,7 @@ export function PermissionExpiredSummary({ count, tools, firstRequestId }: Permi
   )
 
   return (
-    <div className="permission-expired-summary" data-testid="permission-expired-summary" role="status">
+    <div className="permission-expired-summary turn-outcome-marker turn-outcome-marker-interrupted" data-testid="permission-expired-summary" role="status">
       <span className="permission-expired-summary-text" data-testid="permission-expired-summary-text">
         {summaryText(count, tools)}
       </span>

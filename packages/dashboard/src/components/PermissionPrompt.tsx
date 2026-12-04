@@ -353,7 +353,7 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
           // #8264: the question itself, readable — never the tool input as JSON.
           <AskUserQuestionPermissionBody toolInput={toolInput} />
         ) : (
-          <><span className="perm-tool">{tool}</span>: {description || 'Permission requested'}</>
+          <><span className="perm-tool">{tool}</span>: {stripExpiredNote(description) || 'Permission requested'}</>
         )}
       </div>
 
@@ -403,9 +403,12 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
         />
       )}
 
-      {!answered && (
+      {/* #8229: once expired, the expiry is stated ONCE, by `perm-expired-info`
+          below -- no "Timed out" countdown label and no appended "(Expired ...)"
+          note beside it. */}
+      {!answered && !isExpired && (
         <div
-          className={`perm-countdown${isUrgent ? ' urgent' : ''}${isExpired ? ' expired' : ''}`}
+          className={`perm-countdown${isUrgent ? ' urgent' : ''}`}
           data-testid="perm-countdown"
           // #5731 (a11y): the countdown ticks every second INSIDE the assertive
           // alertdialog container. Without muting it, the live region would
@@ -415,7 +418,7 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
           // ONCE on appearance. The visual urgent/expired styling is unaffected.
           aria-live="off"
         >
-          {isExpired ? 'Timed out' : formatCountdown(remaining)}
+          {formatCountdown(remaining)}
         </div>
       )}
 
@@ -513,8 +516,8 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
       )}
 
       {isExpired && !answered && (
-        <div className="perm-expired-info" data-testid="perm-expired-info">
-          <span className="perm-expired-msg">Permission expired — Claude will continue without this tool</span>
+        <div className="perm-expired-info" data-testid="perm-expired-info" role="status">
+          <span className="perm-expired-msg">Permission expired — continuing without this tool</span>
           <button className="btn-dismiss" onClick={() => { focusRecordRef.current = true; dismissExpiredPermission(requestId) }} type="button" aria-label="Dismiss expired permission">
             Dismiss
           </button>

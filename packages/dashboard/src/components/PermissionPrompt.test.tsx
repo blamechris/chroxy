@@ -314,7 +314,30 @@ describe('PermissionPrompt', () => {
       />
     )
     act(() => { vi.advanceTimersByTime(3000) })
-    expect(screen.getByTestId('perm-countdown')).toHaveTextContent('Timed out')
+    // #8229: the expiry is stated ONCE, by perm-expired-info; the countdown goes away.
+    expect(screen.queryByTestId('perm-countdown')).not.toBeInTheDocument()
+    expect(screen.getByTestId('perm-expired-info')).toBeInTheDocument()
+  })
+
+  it('states the expiry exactly once, provider-neutrally (#8229)', () => {
+    const { container } = render(
+      <PermissionPrompt
+        requestId="req-1"
+        tool="Bash"
+        description={'git commit -m wip\n(Expired \u2014 this permission was already handled or timed out)'}
+        remainingMs={0}
+        onRespond={vi.fn()}
+      />
+    )
+    const text = container.textContent ?? ''
+    expect(/Timed out/.test(text), 'no "Timed out" label').toBe(false)
+    expect(/already handled/.test(text), 'no appended (Expired ...) note').toBe(false)
+    expect(/Claude/.test(text), 'provider-neutral').toBe(false)
+    expect((text.match(/expired/gi) ?? []).length, 'one expiry statement').toBe(1)
+    const info = screen.getByTestId('perm-expired-info')
+    expect(info.getAttribute('role')).toBe('status')
+    expect(info).toHaveTextContent('Permission expired')
+    expect(screen.getByTestId('permission-prompt')).toHaveTextContent('git commit -m wip')
   })
 
   it('hides buttons when expired and shows expired info', () => {
@@ -443,7 +466,8 @@ describe('PermissionPrompt', () => {
         onRespond={vi.fn()}
       />
     )
-    expect(screen.getByTestId('perm-countdown')).toHaveTextContent('Timed out')
+    expect(screen.queryByTestId('perm-countdown')).not.toBeInTheDocument()
+    expect(screen.getByTestId('perm-expired-info')).toBeInTheDocument()
   })
 
   // #3619: countdown math uses `performance.now()` so a wall-clock jump
@@ -472,7 +496,7 @@ describe('PermissionPrompt', () => {
       act(() => { vi.advanceTimersByTime(1000) })
       // Wall-clock jumped by an hour; monotonic clock advanced by 1s.
       // Countdown must follow the monotonic clock (0:08), not snap to
-      // expired (0:00 / "Timed out").
+      // expired (0:00 / the expired state).
       expect(screen.getByTestId('perm-countdown')).toHaveTextContent('0:08')
     } finally {
       dateNowSpy.mockRestore()

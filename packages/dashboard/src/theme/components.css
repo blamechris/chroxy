@@ -5388,31 +5388,31 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .perm-countdown.urgent { color: var(--accent-red); font-weight: bold; }
-.perm-countdown.expired { color: var(--text-dim); font-style: italic; }
 
 /* ---- Permission Expired Summary (#7365) ---- */
 /* End-of-turn aggregate for permission prompts that expired unanswered —
    distinct from (and rendered in addition to) the per-prompt `.perm-expired-info`
-   marker above, which stays unchanged. */
+   marker above. */
 .permission-expired-summary {
+  /* #8229: weighted like the other turn-level notices -- it wears the
+     `.turn-outcome-marker` + `-interrupted` classes (amber tint, token colours)
+     and only overrides what a wrapping, jump-link-bearing row needs. */
   display: flex;
-  align-items: center;
   flex-wrap: wrap;
   gap: 10px;
-  background: var(--bg-permission);
-  border: 1px solid var(--border-permission);
+}
+
+.permission-expired-summary.turn-outcome-marker {
+  padding: 6px 12px;
   border-radius: 10px;
-  padding: 10px 14px;
-  align-self: flex-start;
   max-width: 85%;
+  font-size: var(--text-sm);
 }
 
 .permission-expired-summary-text {
   font-size: var(--text-sm);
-  /* #7353 review: --text-dim is 3.3:1 on --bg-primary, below AA for small
-     italic text; --text-muted is 5.4:1, matching the dropped-permission record. */
-  color: var(--text-muted);
-  font-style: italic;
+  font-weight: 600;
+  /* colour inherited from the marker (--accent-orange); no dim italic */
 }
 
 .permission-expired-summary-jump {

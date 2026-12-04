@@ -8,6 +8,14 @@ import { PermissionExpiredSummary } from './PermissionExpiredSummary'
 afterEach(cleanup)
 
 describe('PermissionExpiredSummary (#7365)', () => {
+  it('is weighted like the other turn-level notices, not dim italic (#8229)', () => {
+    render(<PermissionExpiredSummary count={2} tools={['Bash', 'Write']} firstRequestId="req-1" />)
+    const summary = screen.getByTestId('permission-expired-summary')
+    expect(summary.classList.contains('turn-outcome-marker')).toBe(true)
+    expect(summary.classList.contains('turn-outcome-marker-interrupted')).toBe(true)
+    expect(summary.getAttribute('role')).toBe('status')
+  })
+
   it('renders the count and the tool names', () => {
     render(<PermissionExpiredSummary count={2} tools={['Bash', 'Write']} firstRequestId="req-1" />)
     const summary = screen.getByTestId('permission-expired-summary')
