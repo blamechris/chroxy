@@ -72,7 +72,7 @@ function gate() {
 const macrotask = () => new Promise((resolve) => setImmediate(resolve))
 
 describe('#7589 create/destroy atomicity through the real handler and cascade', () => {
-  let tmpDir, envManager, mgr, removed, restartGate, restartEntered, destroyGate, destroyFailure
+  let tmpDir, envManager, mgr, removed, restartGate, restartEntered, destroyGate, destroyFailure, imageGate, imageFailure
 
   beforeEach(() => {
     removed = []
@@ -80,6 +80,8 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
     restartEntered = null
     destroyGate = null
     destroyFailure = null
+    imageGate = null
+    imageFailure = null
     tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-env-atomicity-'))
     const backend = {
       async createEnvironment() {
@@ -97,7 +99,10 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
         if (destroyFailure) { const err = destroyFailure; destroyFailure = null; throw err } // one-shot
         removed.push(containerId)
       },
-      async removeImage() {},
+      async removeImage() {
+        if (imageGate) await imageGate.promise
+        if (imageFailure) { const err = imageFailure; imageFailure = null; throw err } // one-shot
+      },
     }
     envManager = new EnvironmentManager({ statePath: join(tmpDir, 'environments.json'), backend })
     mgr = new SessionManager({
@@ -213,6 +218,154 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
     assert.deepEqual(result.destroyedSessions, [straggler])
     assert.equal(mgr.getSession(straggler), null)
     assert.deepEqual(removed, [env.containerId])
+  })
+
+  // ---- #9509: a straggler that attaches DURING the backend teardown --------
+
+  /** Count (and optionally fail) every `destroySession` the cascade issues. */
+  function spyDestroySession(failFor = null) {
+    const calls = []
+    const real = mgr.destroySession.bind(mgr)
+    mgr.destroySession = (id, ...rest) => {
+      calls.push(id)
+      if (id === failFor) throw new Error('session teardown failed')
+      return real(id, ...rest)
+    }
+    return calls
+  }
+
+  it('#9509: a session that attaches DURING the backend teardown is torn down cleanly, not stranded', async () => {
+    // A deferred create replays container info captured at request time and tags
+    // the environment via `SessionManager.createSession` -> `addSession`
+    // (session-manager.js, the `_environmentManager?.addSession` call) without
+    // `getContainerInfo`. The lock-time `onLiveSessions` already ran, so only a
+    // second call after the backend teardown can see it.
+    const env = await makeEnv()
+    destroyGate = gate()
+    const order = []
+    mgr.on('session_destroyed', ({ sessionId }) => order.push(`session:${sessionId}`))
+    envManager.on('environment_destroyed', ({ id }) => order.push(`env:${id}`))
+    const calls = spyDestroySession()
+
+    const cascade = destroyEnvironmentWithSessions({
+      environmentManager: envManager, sessionManager: mgr, environmentId: env.id, force: true,
+    })
+    await macrotask() // destroy() holds the lock and is parked inside the backend teardown
+    const straggler = createDirect(env)
+    assert.deepEqual(envManager.get(env.id).sessions, [straggler], 'the deferred create attached mid-teardown')
+
+    destroyGate.open()
+    const result = await cascade
+
+    assert.equal(mgr.getSession(straggler), null, 'the session must not survive the environment')
+    assert.equal(mgr.listSessions().length, 0)
+    assert.deepEqual(order, [`session:${straggler}`, `env:${env.id}`])
+    assert.equal(envManager.get(env.id), null)
+    assert.deepEqual(result.destroyedSessions, [straggler])
+    assert.deepEqual(calls, [straggler], 'destroyed exactly once')
+    assert.equal(envManager._destroying.size, 0)
+  })
+
+  it('#9509: a failed backend teardown does NOT tear down a session that attached during it', async () => {
+    const env = await makeEnv()
+    destroyGate = gate()
+    destroyFailure = new Error('docker rm failed')
+    const calls = spyDestroySession()
+
+    const cascade = destroyEnvironmentWithSessions({
+      environmentManager: envManager, sessionManager: mgr, environmentId: env.id, force: true,
+    }).then(() => null, (e) => e)
+    await macrotask()
+    const survivor = createDirect(env)
+    destroyGate.open()
+    const err = await cascade
+
+    assert.match(err.message, /docker rm failed/)
+    assert.ok(envManager.get(env.id), 'the environment survives a failed teardown')
+    assert.ok(mgr.getSession(survivor), 'and so does the session on it')
+    assert.deepEqual(calls, [], 'no teardown was issued for it')
+    assert.equal(envManager._destroying.size, 0)
+  })
+
+  const withSnapshot = async () => {
+    const env = await makeEnv()
+    env.snapshots = [{ image: 'snap-img' }] // the manager hands back its live record
+    assert.ok(envManager.get(env.id).snapshots.length === 1, 'fixture: the snapshot is on the record')
+    return env
+  }
+
+  it('#9509: a session that attaches DURING the snapshot removal is still torn down before the record goes', async () => {
+    const env = await withSnapshot()
+    imageGate = gate()
+    const order = []
+    mgr.on('session_destroyed', ({ sessionId }) => order.push(`session:${sessionId}`))
+    envManager.on('environment_destroyed', ({ id }) => order.push(`env:${id}`))
+
+    const cascade = destroyEnvironmentWithSessions({
+      environmentManager: envManager, sessionManager: mgr, environmentId: env.id, force: true,
+    })
+    await macrotask() // the container is removed; destroy() is parked in removeImage
+    assert.deepEqual(removed, [env.containerId])
+    const straggler = createDirect(env)
+    imageGate.open()
+    await cascade
+
+    assert.equal(mgr.getSession(straggler), null)
+    assert.deepEqual(order, [`session:${straggler}`, `env:${env.id}`])
+    assert.equal(envManager.get(env.id), null)
+    assert.equal(envManager._destroying.size, 0)
+  })
+
+  it('#9509: a snapshot removal that throws skips the backstop; environment and session survive, mark released', async () => {
+    const env = await withSnapshot()
+    destroyGate = gate() // the session attaches in the container teardown, BEFORE the snapshot loop
+    imageFailure = new Error('rmi failed')
+    const calls = spyDestroySession()
+
+    const cascade = destroyEnvironmentWithSessions({
+      environmentManager: envManager, sessionManager: mgr, environmentId: env.id, force: true,
+    }).then(() => null, (e) => e)
+    await macrotask()
+    const survivor = createDirect(env)
+    destroyGate.open()
+    const err = await cascade
+
+    assert.match(err.message, /rmi failed/)
+    assert.ok(envManager.get(env.id), 'the environment survives')
+    assert.ok(mgr.getSession(survivor), 'and so does the session on it')
+    assert.deepEqual(calls, [])
+    assert.equal(envManager._destroying.size, 0)
+  })
+
+  it('#9509: a session the cascade already attempted is not destroyed a second time', async () => {
+    const env = await makeEnv()
+    const stuck = createDirect(env)
+    const calls = spyDestroySession(stuck) // its teardown throws and leaves it attached
+    destroyGate = gate()
+
+    const cascade = destroyEnvironmentWithSessions({
+      environmentManager: envManager, sessionManager: mgr, environmentId: env.id, force: true,
+    })
+    await macrotask()
+    assert.ok(envManager.get(env.id).sessions.includes(stuck), 'still attached while the teardown is parked')
+    destroyGate.open()
+    await cascade
+
+    assert.deepEqual(calls, [stuck], 'attempted once by the cascade, never retried by either backstop call')
+  })
+
+  it('#9509: the UNFORCED path does not hand attached sessions to onLiveSessions', async () => {
+    // Without `force` there is no consent to destroy sessions; the refusal is the
+    // whole policy. The residual window is recorded in destroy()'s comment.
+    const env = await makeEnv()
+    destroyGate = gate()
+    const seen = []
+    const destroying = envManager.destroy(env.id, { onLiveSessions: (ids) => seen.push(ids) })
+    await macrotask()
+    createDirect(env)
+    destroyGate.open()
+    await destroying
+    assert.deepEqual(seen, [])
   })
 
   it('the UNFORCED path is unchanged — a create during its lock wait attaches, and the destroy REFUSES', async () => {

@@ -52,6 +52,12 @@ export const ENVIRONMENT_HAS_LIVE_SESSIONS = 'ENVIRONMENT_HAS_LIVE_SESSIONS'
  * attach, and it hands whatever is STILL attached once it holds the lock back
  * through `onLiveSessions` (below) for a clean teardown while the container is
  * still alive.
+ *
+ * #9509: a create that skips `getContainerInfo` (a deferred create replaying
+ * earlier container info) can still attach DURING the backend teardown, after
+ * that first call. `destroy()` therefore calls `onLiveSessions` a second time,
+ * once the teardown succeeded and before it deletes the record. The `attempted`
+ * filter makes both calls idempotent: each session is torn down at most once.
  */
 export const MAX_CASCADE_PASSES = 5
 
@@ -126,13 +132,18 @@ export async function destroyEnvironmentWithSessions({
     }
   }
 
-  // #7589 — runs inside `EnvironmentManager.destroy()` once it holds the lock
-  // and the mid-teardown marker, synchronously, before the container is touched.
+  // #7589 / #9509 — runs inside `EnvironmentManager.destroy()` synchronously,
+  // twice: once it holds the lock and the mid-teardown marker (before the
+  // container is touched), and again after the backend teardown succeeded (for a
+  // session that attached during it). Not called when the teardown threw.
   const onLiveSessions = hasSessionManager
-    ? (ids) => {
+    ? (ids, { containerGone = false } = {}) => {
         const pending = ids.filter((id) => !attempted.has(id))
         if (pending.length === 0) return
-        log.warn(`force-destroy: ${pending.length} session(s) attached to ${environmentId} after the cascade drained it — tearing them down cleanly before the container goes: ${pending.join(', ')}`)
+        const tail = containerGone
+          ? 'tearing them down now (the container is already removed)'
+          : 'tearing them down cleanly before the container goes'
+        log.warn(`force-destroy: ${pending.length} session(s) attached to ${environmentId} after the cascade drained it — ${tail}: ${pending.join(', ')}`)
         for (const sessionId of pending) destroyOne(sessionId)
       }
     : undefined
