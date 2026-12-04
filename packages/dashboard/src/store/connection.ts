@@ -3116,6 +3116,29 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // ids differ. In-memory only: this runs no `clearPersistedState()` beyond
       // forgetSession's own, so what a switch keeps on disk is unchanged. wsUrl and
       // apiToken are re-recorded at `auth_ok`, after this.
+      //
+      // Persisted cache, by route (documented, not unified — #8207 item 4):
+      //   - HERE (the automatic reconnect ladder, health-check retry, Tauri
+      //     `server_ready`): `forgetSession()` runs `clearPersistedState()`, so
+      //     the persisted session list / messages cache is WIPED. This path
+      //     has no server scope of its own to file the old cache under.
+      //   - `retargetToServer` (manual Retry via `connectToServer`, `switchServer`,
+      //     `connectLocal`): KEEPS the cache, because each server's cache lives
+      //     in its own scope (`setServerScope`) and a switch back restores it.
+      // A repointed entry therefore loses its cache on the ladder and keeps it
+      // on manual Retry. `_resetSessionMemory()` below touches memory only.
+      //
+      // Which roster fields the post-auth burst re-seeds (so which of these
+      // clears is the ONLY thing standing between B's UI and A's data): the
+      // burst re-sends `auth_ok` (serverCapabilities, connectedClients),
+      // `session_list`, `available_models` / `available_permission_modes` for
+      // the active provider, and `auth_bootstrap` (availableProviders,
+      // slashCommands, customAgents). NOT re-seeded, pulled on demand only:
+      // permissionInputs, resolvedPermissions, dismissedExpiredPermissions,
+      // webTasks, filePickerFiles, mcpResources, conversationHistory,
+      // searchResults, checkpoints, environments, environmentDestroyRefusals,
+      // infoNotifications, other providers' modelsByProvider /
+      // permissionModesByProvider entries, and the replay cursors.
       get()._resetSessionMemory();
     }
     if (_retryCount === 0 && get().activeServerId !== ownedServerId) {

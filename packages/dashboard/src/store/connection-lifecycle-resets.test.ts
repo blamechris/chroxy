@@ -1351,6 +1351,8 @@ describe('#8207 a DIRECT connect() to a different daemon resets connection-scope
 
     const survivors = CONNECTION_SCOPED_RESET_FIELDS.filter((f) => populated(f))
     expect(survivors, "server A's roster survived a direct connect to server B").toEqual([])
+    // #7552: environments carries live session ids of A; its clear is asserted by name.
+    expect((useConnectionStore.getState() as unknown as { environments: unknown[] }).environments).toEqual([])
     expect(getHistoryCursors(), "A's replay cursors would ride out in B's auth").toEqual({})
     expect(_testQueueInternals.getQueue()).toEqual([])
     expect(
