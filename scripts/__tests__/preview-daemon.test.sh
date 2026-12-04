@@ -87,6 +87,14 @@ cleanup() {
   # their command lines do not necessarily mention $WORK).
   local sp
   for sp in ${SPAWNED[@]+"${SPAWNED[@]}"}; do kill "$sp" 2>/dev/null; done
+  # Every scratch daemon the script itself started, stopped by the script's own
+  # `clean` (it kills the recorded pid and removes the dir). A case that fails or
+  # exits early between `start` and its `clean` would otherwise leave the daemon
+  # to the pgrep below, which only sees a command line that still mentions WORK (#9463).
+  local d
+  for d in "$HOME_T"/chroxy-previews/chroxy-smoke.*; do
+    [ -d "$d" ] && env HOME="$HOME_T" bash "$PD" clean "$d" >/dev/null 2>&1
+  done
   # Any stub daemon a failing case left behind: only ones whose command line is
   # under WORK (never a pattern kill outside it).
   local p
@@ -94,6 +102,11 @@ cleanup() {
   rm -rf "$WORK"
 }
 trap cleanup EXIT
+# A killed run (a cancelled job sends TERM, a terminal INT/HUP) must reach the EXIT trap
+# above; the shell's default for these does not promise to (#9463).
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 # --- the stub daemon -------------------------------------------------------
 make_stub() { # <mode> -> path
@@ -261,6 +274,7 @@ node -e "setTimeout(() => {}, 300000)" "$SMOKE/config/config.json" & MENTION_PID
 node -e 'const f=process.argv[1],r=JSON.parse(require("fs").readFileSync(f,"utf8"));r.pid=Number(process.argv[2]);require("fs").writeFileSync(f,JSON.stringify(r))' "$PJ" "$MENTION_PID"
 pd stop "$SMOKE" >/dev/null 2>&1; RC=$?
 [ "$RC" -eq 4 ] && kill -0 "$MENTION_PID" 2>/dev/null && pass "stop refuses a PID whose command line only mentions \$SMOKE (exact shape required)" || fail "stop refuses a PID whose command line only mentions \$SMOKE (exact shape required)" "rc=$RC"
+SPAWNED+=("$MENTION_PID")
 kill "$MENTION_PID" 2>/dev/null; wait "$MENTION_PID" 2>/dev/null
 node -e 'const f=process.argv[1],r=JSON.parse(require("fs").readFileSync(f,"utf8"));r.pid=Number(process.argv[2]);require("fs").writeFileSync(f,JSON.stringify(r))' "$PJ" "$DECOY_PID"
 pd clean "$SMOKE" >/dev/null 2>&1; RC=$?
@@ -354,7 +368,7 @@ env -i HOME="$HOME_T" PATH="$WORK/nolsof" /bin/bash "$PD" start >"$WORK/nolsof.o
 
 # Trap: killing a start that is waiting on /health removes the dir and the daemon.
 ( exec env HOME="$HOME_T" PREVIEW_DAEMON_SKIP_BUILD=1 PREVIEW_DAEMON_CLI="$STUB_NOHEALTH" PREVIEW_DAEMON_HEALTH_TIMEOUT=60 bash "$PD" start ) >/dev/null 2>&1 &
-SP=$!
+SP=$!; SPAWNED+=("$SP")
 for _ in $(seq 1 100); do ls "$HOME_T"/chroxy-previews/chroxy-smoke.*/config/stub-argv.json >/dev/null 2>&1 && break; sleep 0.1; done
 STUB_PID="$(pgrep -f "$WORK/stubs/stub-nohealth.js" | head -1)"
 kill -TERM "$SP" 2>/dev/null; wait "$SP" 2>/dev/null; RC=$?

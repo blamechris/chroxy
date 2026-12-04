@@ -74,7 +74,8 @@
 
 import { drainStdioAndExit } from '../flush-and-exit.mjs'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -123,7 +124,7 @@ const MIN_HARNESSES = 12
 
 
 /** One case per harness, plus the fixed cases below. */
-const FIXED_CASES = 18
+const FIXED_CASES = 23
 
 /**
  * WHAT COUNTS AS A SUBJECT, and why it is the shebang.
@@ -277,7 +278,25 @@ const CLEAN_ENV = scrubEnv(process.env)
  * even if they survive.
  */
 const liveProbes = new Set()
-const sweepProbes = () => { for (const p of liveProbes) rmSync(p, { force: true }) }
+/**
+ * The controls' long-lived grandchildren (#9463). Each control kills its own in a
+ * `finally`, which a signal or an escaping throw skips, and a straggler left the
+ * process group so nothing else will. Their pid files live under this directory,
+ * so the same sweep that removes the probe copies kills what the pid files name.
+ */
+let controlDirForSweep = null
+const reapControlPids = () => {
+  if (!controlDirForSweep) return
+  let names = []
+  try { names = readdirSync(controlDirForSweep, { recursive: true }) } catch { return }
+  for (const n of names) {
+    if (!/(^|\/)([a-z-]+\.pid|pid)$/.test(String(n))) continue
+    let pid = 0
+    try { pid = Number(readFileSync(join(controlDirForSweep, String(n)), 'utf8').trim()) } catch { continue }
+    if (pid > 1) { try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } }
+  }
+}
+const sweepProbes = () => { reapControlPids(); for (const p of liveProbes) rmSync(p, { force: true }) }
 process.on('exit', sweepProbes)
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => { sweepProbes(); process.exit(1) })
@@ -352,7 +371,7 @@ const STEP_START_WORST_MS = 130_000
  * run. SIGKILL after SIGTERM because a harness with a `trap ... TERM` (several
  * of them are about signals) can ignore the first.
  */
-const run = (cmd, args, cwd, timeoutMs = HARNESS_TIMEOUT_MS, env = CLEAN_ENV) => new Promise((resolve) => {
+const runCore = (cmd, args, cwd, timeoutMs, env) => new Promise((resolve) => {
   const started = Date.now()
   const child = spawn(cmd, args, { cwd, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] })
   let out = ''
@@ -393,6 +412,118 @@ const run = (cmd, args, cwd, timeoutMs = HARNESS_TIMEOUT_MS, env = CLEAN_ENV) =>
     finish(code, signal)
   })
 })
+
+/**
+ * LEFTOVER PROCESSES (#9463).
+ *
+ * run() kills the harness's process GROUP when it ends, which reaches anything
+ * the harness started the ordinary way and nothing that left the group:
+ * `setsid`, a daemon that double-forks, `nohup env -i ... &` run from a script
+ * that has since exited. Those are what the runner's "Cleaning up orphan
+ * processes" phase finds after the last step: 84 s of it once, on a job that
+ * then hit its time limit. Nothing here ever looked, so a harness that leaked
+ * was green.
+ *
+ * HOW run() LOOKS. Every run gets a unique marker, and the harness sees it two
+ * ways: as HCF_LEAK_MARKER in its environment, and as the name of the scratch
+ * directory TMPDIR points at (so every `mktemp -d`, and every path the harness
+ * builds under it, carries it). After the harness has exited, one
+ * `ps axeww -o pid=,command=` is read and a process whose command line OR
+ * environment mentions the marker is a leftover. Leftovers are reported, then
+ * killed (only ever by a pid that carries this run's unique marker), so a
+ * guard that fails does not itself leave the orphans it found.
+ *
+ * WHAT IT CANNOT SEE, stated so nobody reads green as "nothing left":
+ *   - a process that cleared its environment (`env -i`) AND has no path under
+ *     the scratch directory in its arguments;
+ *   - on macOS, a SIP-protected binary (/bin/sleep, /usr/bin/perl, /bin/bash):
+ *     `ps` withholds its environment, so only its arguments can give it away;
+ *   - a process running as another user, or one that rewrote its own argv;
+ *   - a harness that writes outside TMPDIR (a hardcoded /tmp path) and passes
+ *     that path alone.
+ * The first two are closed where they matter by the harness itself (the
+ * preview-daemon harness reaps by pid); the rest are listed, not covered.
+ *
+ * AND IT MUST NOT PASS WHEN IT CANNOT LOOK. A failed `ps`, or one that returned
+ * almost nothing, sets `scanError` and assertNoLeak fails on it. The canary case
+ * below plants a leftover on purpose and requires the scan to find it, which is
+ * what separates "looked and found nothing" from "could not look".
+ */
+const LEAK_SETTLE_MS = 1_500
+const LEAK_POLL_MS = 150
+/** `ps` always lists at least itself, its parent shell and this process. */
+const MIN_PROCESSES_SCANNED = 3
+const sleepMs = (ms) => new Promise((res) => setTimeout(res, ms))
+let runSeq = 0
+
+/** One read of the process table. Throws if `ps` cannot be read. */
+const scanFor = (marker) => {
+  // BSD-style flags work on both procps (Linux) and macOS; `e` appends each
+  // process's environment, `ww` stops `ps` truncating either at the terminal width.
+  const raw = execFileSync('ps', ['axeww', '-o', 'pid=,command='],
+    { env: { PATH: CLEAN_ENV.PATH ?? '/usr/bin:/bin' }, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
+  // The text kept for a report stops before the first NAME=value, i.e. before the environment `e` appended.
+  const lines = raw.split('\n').filter((l) => l.trim() !== '')
+  const hits = []
+  for (const line of lines) {
+    const m = /^\s*(\d+)\s(.*)$/s.exec(line)
+    if (!m) continue
+    const pid = Number(m[1])
+    if (pid !== process.pid && m[2].includes(marker)) hits.push({ pid, text: m[2].split(/\s[A-Za-z_][A-Za-z0-9_]*=/, 1)[0].slice(0, 160) })
+  }
+  return { scanned: lines.length, hits }
+}
+
+/** Wait for what the group kill is still tearing down, then report what is still there. */
+const findLeaks = async (marker) => {
+  try {
+    const deadline = Date.now() + LEAK_SETTLE_MS
+    let r = scanFor(marker)
+    while (r.hits.length > 0 && Date.now() < deadline) {
+      await sleepMs(LEAK_POLL_MS)
+      r = scanFor(marker)
+    }
+    const scanError = r.scanned < MIN_PROCESSES_SCANNED
+      ? `ps listed only ${r.scanned} process(es), so it cannot have looked at the process table` : null
+    return { leaked: r.hits, scanned: r.scanned, scanError }
+  } catch (err) {
+    return { leaked: [], scanned: 0, scanError: `ps failed: ${err.message.split('\n')[0]}` }
+  }
+}
+
+const reap = (leaked) => {
+  for (const { pid } of leaked) { try { process.kill(pid, 'SIGKILL') } catch { /* already gone */ } }
+}
+
+/**
+ * Run a child (see runCore) under a unique leak marker and report what it left
+ * alive. The marker, and a scratch TMPDIR named after it, are added to `env`.
+ */
+const run = async (cmd, args, cwd, timeoutMs = HARNESS_TIMEOUT_MS, env = CLEAN_ENV) => {
+  const marker = `hcf${process.pid}x${++runSeq}x${randomBytes(3).toString('hex')}`
+  const scratch = join(tmpdir(), marker)
+  mkdirSync(scratch, { recursive: true })
+  try {
+    const outcome = await runCore(cmd, args, cwd, timeoutMs, { ...env, TMPDIR: scratch, HCF_LEAK_MARKER: marker })
+    const found = await findLeaks(marker)
+    reap(found.leaked)
+    return { ...outcome, ...found, marker }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true })
+  }
+}
+
+/** The leak assertion, kept apart from assertGoesRed so a control that leaks on purpose can still use that. */
+const assertNoLeak = ({ leaked, scanned, scanError }, label) => {
+  assert(!scanError,
+    `${label}: COULD NOT LOOK for processes it left behind (${scanError}), which is not the same as finding ` +
+    'none. Treating it as clean is how a leak goes unseen.')
+  assert(leaked.length === 0,
+    `${label}: LEFT ${leaked.length} PROCESS(ES) ALIVE after the harness exited (of ${scanned} on the host): ` +
+    `${leaked.map((l) => `pid ${l.pid} ${l.text.slice(0, 100)}`).join(' | ')}. They outlive their step, and the ` +
+    'runner then spends its cleanup phase reaping them. They have been killed. Make the harness kill what it ' +
+    'starts on every exit path (an EXIT trap over recorded pids, or a finally).')
+}
 
 /**
  * Neuter one harness's counters in a sibling copy, run it, and report what
@@ -538,6 +669,7 @@ if (selfMatches.length !== 1) {
 // ---------------------------------------------------------------------------
 
 const CONTROL_DIR = mkdtempSync(join(tmpdir(), 'harness-floor-control-'))
+controlDirForSweep = CONTROL_DIR
 
 /**
  * Three synthetic harnesses, identical but for their floor:
@@ -650,7 +782,10 @@ const controlHarness = (mode, pidfile) => {
     wedged: `sleep 600 & echo $! > "${pidfile}"; wait`,
     // setsid() via perl (not every setsid binary exists on macOS). Its stdout
     // and stderr are the harness's, so it holds the pipes open after the kill.
-    straggler: `perl -MPOSIX -e 'POSIX::setsid(); exec "sleep", "600"' & echo $! > "${pidfile}"; sleep 600`,
+    // It execs node, not sleep: on macOS `ps` hides a SIP-protected binary's
+    // environment, so a leftover `sleep` is invisible to the leak scan, and the
+    // control below asserts the scan sees this one (#9463).
+    straggler: `perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' "$HCF_NODE" -e 'setTimeout(() => {}, 600000)' & echo $! > "${pidfile}"; sleep 600`,
     signalled: 'kill -KILL $$',
     crashes: 'exit 3',
   }[mode] ?? ':'
@@ -698,6 +833,9 @@ const CONTROL_TIMEOUT_MS = 3_000
 const pidAlive = (pid) => { try { process.kill(pid, 0); return true } catch { return false } }
 const readPid = (file) => { try { return Number(readFileSync(file, 'utf8').trim()) || null } catch { return null } }
 
+/** What the controls that start a long-lived node process need, and nothing the real harnesses see. */
+const CONTROL_ENV = { ...CLEAN_ENV, HCF_NODE: process.execPath }
+
 const runControl = async (mode) => {
   const p = join(CONTROL_DIR, `control-${mode}.sh`)
   const pidfile = join(CONTROL_DIR, `${mode}.pid`)
@@ -719,7 +857,7 @@ const runControl = async (mode) => {
   const deadlineMs = timeoutMs + 20_000
   let deadline
   const outcome = await Promise.race([
-    run('bash', [np], CONTROL_DIR, timeoutMs),
+    run('bash', [np], CONTROL_DIR, timeoutMs, CONTROL_ENV),
     new Promise((_, reject) => {
       deadline = setTimeout(() => reject(new Error(
         `run() did not report within ${deadlineMs / 1000}s of a ${timeoutMs / 1000}s budget — ` +
@@ -738,6 +876,15 @@ const runControl = async (mode) => {
  */
 const rejectionOf = (result, label) => {
   try { assertGoesRed(result, label) } catch (err) {
+    if (!(err instanceof Error) || err instanceof TypeError || err instanceof ReferenceError) throw err
+    return err.message
+  }
+  return null
+}
+
+/** The message an assertion threw, or null if it held. A non-assertion error is re-thrown, as rejectionOf does. */
+const rejectionOf2 = (fn) => {
+  try { fn() } catch (err) {
     if (!(err instanceof Error) || err instanceof TypeError || err instanceof ReferenceError) throw err
     return err.message
   }
@@ -783,6 +930,11 @@ for (const [mode, spec] of Object.entries(CONTROL_MODES)) {
         assert(r.pipesReleased,
           'the straggler still holds the harness pipes after the report: an open read end keeps a node ' +
           'process alive for as long as the straggler lives (measured: report at 6s, exit at 25s).')
+        // #9463. It left the process group, so only the leak scan can have seen it.
+        const spid = readPid(r.pidfile)
+        assert(spid && r.leaked.some((l) => l.pid === spid),
+          `the straggler's setsid grandchild (pid ${spid}) was not reported as a leftover (leaked: ` +
+          `${JSON.stringify(r.leaked.map((l) => l.pid))}): the leak scan is blind to a process that left the group.`)
       }
     } finally {
       // Whatever happened above, no sleeping grandchild outlives this case. It
@@ -792,6 +944,107 @@ for (const [mode, spec] of Object.entries(CONTROL_MODES)) {
     }
   })
 }
+
+/**
+ * #9463. The leak scan, proven both ways. Each control is a bash harness that
+ * starts one long-lived node process in a NEW session (perl setsid, as the
+ * straggler does), so the group kill in run() cannot reach it, with its output
+ * redirected so it does not hold the pipes and make the run look like a timeout.
+ *
+ *   clean      records the pid and kills it from an EXIT trap   -> nothing left
+ *   leakenv    the same, without the trap                       -> found by the
+ *              marker in its ENVIRONMENT, and reaped
+ *   leakcmd    the same under `env -i`, with a path under       -> found by the marker in its
+ *              $TMPDIR in its arguments                            ARGUMENTS, and reaped
+ *   blind      `env -i` and no path: carries the marker nowhere -> NOT found. This pins the blind
+ *              spot named above run(), so that comment stays true; it is killed by the case.
+ */
+const leakHarness = (mode, pidfile) => {
+  const node = `"$HCF_NODE" -e 'setTimeout(() => {}, 600000)'`
+  const launch = {
+    clean: node,
+    leakenv: node,
+    leakcmd: `env -i "$HCF_NODE" -e 'setTimeout(() => {}, 600000)' "$TMPDIR/leftover"`,
+    blind: `env -i "$HCF_NODE" -e 'setTimeout(() => {}, 600000)'`,
+  }[mode]
+  const trap = mode === 'clean' ? 'trap \'kill "$p" 2>/dev/null\' EXIT\n' : ''
+  return `#!/usr/bin/env bash
+set -u
+perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV' ${launch} </dev/null >/dev/null 2>&1 &
+p=$!
+echo "$p" > "${pidfile}"
+${trap}sleep 0.3
+exit 0
+`
+}
+
+const runLeakControl = async (mode) => {
+  const dir = mkdtempSync(join(CONTROL_DIR, `leak-${mode}-`))
+  const pidfile = join(dir, 'pid')
+  const script = join(dir, 'harness.sh')
+  writeFileSync(script, leakHarness(mode, pidfile))
+  const r = await run('bash', [script], dir, 30_000, CONTROL_ENV)
+  return { ...r, pid: readPid(pidfile) }
+}
+
+const waitDead = async (pid) => { for (let i = 0; i < 30 && pidAlive(pid); i++) await sleepMs(100) }
+
+for (const mode of ['clean', 'leakenv', 'leakcmd', 'blind']) {
+  const found = mode === 'leakenv' || mode === 'leakcmd'
+  await test(`CONTROL: a harness that leaves a setsid process (${mode}) is ${found ? 'reported and reaped' : mode === 'clean' ? 'clean when it kills its own' : 'NOT seen, the stated blind spot'}`, async () => {
+    let r
+    try {
+      r = await runLeakControl(mode)
+      assert(r.pid, 'the control never recorded its process pid, so "it was found" or "it was not" proves nothing')
+      assert(!r.scanError, `the scan could not look: ${r.scanError}`)
+      if (found) {
+        assert(r.leaked.some((l) => l.pid === r.pid),
+          `the ${mode} leftover (pid ${r.pid}) was not reported; reported: ${JSON.stringify(r.leaked.map((l) => l.pid))}`)
+        const why = rejectionOf2(() => assertNoLeak(r, `synthetic-${mode}`))
+        assert(why !== null && why.includes('LEFT 1 PROCESS'),
+          `assertNoLeak did not reject a harness that left a process alive: ${why}`)
+        await waitDead(r.pid)
+        assert(!pidAlive(r.pid), `the reported leftover (pid ${r.pid}) is still alive: it was reported but not reaped`)
+      } else {
+        assert(r.leaked.length === 0, `the ${mode} control was reported as leaking: ${JSON.stringify(r.leaked)}`)
+        assertNoLeak(r, `synthetic-${mode}`)
+        if (mode === 'blind') {
+          assert(pidAlive(r.pid),
+            'the blind control died on its own, so it no longer demonstrates a process the scan cannot see')
+        } else {
+          await waitDead(r.pid)
+          assert(!pidAlive(r.pid), 'the harness killed its process from its trap, but it is still alive')
+        }
+      }
+    } finally {
+      const pid = r?.pid ?? null
+      if (pid && pidAlive(pid)) { try { process.kill(pid, 'SIGKILL') } catch { /* gone */ } }
+    }
+  })
+}
+
+await test('the leak scan can look: a deliberately leaked process carrying the marker is found (#9463)', async () => {
+  const marker = `hcf-canary-${process.pid}-${randomBytes(3).toString('hex')}`
+  const canary = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600000)'],
+    { env: { ...CLEAN_ENV, HCF_LEAK_MARKER: marker }, detached: true, stdio: 'ignore' })
+  canary.unref()
+  try {
+    let r
+    for (let i = 0; i < 20; i++) {
+      r = scanFor(marker)
+      if (r.hits.some((h) => h.pid === canary.pid)) break
+      await sleepMs(100)
+    }
+    assert(r.scanned >= MIN_PROCESSES_SCANNED, `ps listed only ${r.scanned} processes`)
+    assert(r.hits.some((h) => h.pid === canary.pid),
+      `THE LEAK SCAN CANNOT SEE THIS HOST's PROCESS ENVIRONMENTS: it did not find pid ${canary.pid}, which carries ` +
+      `the marker in its environment (ps listed ${r.scanned} processes). On this host a green leak check would mean ` +
+      '"could not look", not "nothing left". Refusing to proceed as if it had looked.')
+    assert(scanFor(`${marker}-absent`).hits.length === 0, 'a marker nothing carries still matched a process')
+  } finally {
+    try { process.kill(canary.pid, 'SIGKILL') } catch { /* gone */ }
+  }
+})
 
 /**
  * #9194. A synthetic floored node:test harness, probed through the SAME
@@ -873,6 +1126,7 @@ await test('the worst-case timeout path fits inside the Scripts Tests job timeou
     `the job's ${jobMs / 1000}s timeout cancels it with no diagnostic. Lower the budget or raise timeout-minutes.`)
 })
 
+controlDirForSweep = null
 rmSync(CONTROL_DIR, { recursive: true, force: true })
 
 // ---------------------------------------------------------------------------
@@ -890,6 +1144,7 @@ const worker = async () => {
     const result = await neuterAndRun(h)
     if (!slowest || result.ms > slowest.ms) slowest = { path: h.path, ms: result.ms }
     await test(`${h.path} goes red when its cases stop counting`, () => assertGoesRed(result, h.path))
+    await test(`${h.path} leaves no process alive`, () => assertNoLeak(result, h.path))
   }
 }
 
@@ -897,7 +1152,7 @@ await Promise.all(Array.from({ length: CONCURRENCY }, worker))
 
 // --- summary ---------------------------------------------------------------
 const ran = pass + fail
-const expected = FIXED_CASES + subjects.length
+const expected = FIXED_CASES + 2 * subjects.length
 process.stdout.write(`\n${pass} passed, ${fail} failed\n`)
 // Printed so the margin is visible in every run's log, not only when it is gone:
 // a harness creeping toward the budget shows up here, releases before it flakes.
