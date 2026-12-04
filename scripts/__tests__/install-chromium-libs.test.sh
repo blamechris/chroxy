@@ -20,7 +20,7 @@ SCRIPT="$REPO_ROOT/scripts/install-chromium-libs.sh"
 
 # Every case must run: a harness whose cases stop executing reports
 # "passed: 0 failed: 0" and exits 0 (#7653).
-EXPECTED_CASES=33
+EXPECTED_CASES=38
 
 PASS=0
 FAIL=0
@@ -95,6 +95,11 @@ mklister l-nomarker 'printf "libgbm1\nlibnss3\n"'
 mklister l-ok0 'echo "OK 0"'
 mklister l-rc2 'echo "cannot determine" >&2; exit 2'
 mklister l-crash 'echo libgbm1; exit 1'
+mklister l-extra-ok 'printf "libgbm1\nOK 5\nOK 3\n"'
+mklister l-dash 'printf "libgbm1\n-oDpkg::Options::=--force-all\nOK 3\n"'
+mklister l-space 'printf "libgbm1\nlibnss3 libx\nOK 3\n"'
+mklister l-xok 'printf "libgbm1\nxOK 5\n"'
+mklister l-pkgok 'printf "libgbm1\npkg OK 5\n"'
 
 # run <lister> [update_fails] [install_fails]: sets OUT, RC; the call log is $LOG.
 run() {
@@ -167,6 +172,21 @@ run l-nomarker
 check "packages but no OK line (rc 0): rc 1, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has '::error::')"
 run l-ok0
 check "OK 0: rc 1, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has '::error::')"
+
+# every line before the marker must be a package name (#9505): a bad line is an
+# error, never an argument to apt-get. The name parity with the lister's own
+# grammar is asserted in chromium-missing-libs.test.mjs.
+run l-extra-ok
+check "extra OK line before the marker: rc 1, ::error:: naming it, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has "::error::" && has "'OK 5'")"
+run l-dash
+check "option-shaped line: rc 1, ::error:: naming it, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has "::error::" && has "'-oDpkg::Options::=--force-all'")"
+run l-space
+check "line with whitespace: rc 1, ::error:: naming it, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has "::error::" && has "'libnss3 libx'")"
+# the marker is anchored: a last line that merely CONTAINS 'OK <N>' is not it
+run l-xok
+check "last line xOK 5 is not the marker: rc 1, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has '::error::')"
+run l-pkgok
+check "last line 'pkg OK 5' is not the marker: rc 1, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has '::error::')"
 
 # whitespace-only override: empty argv
 LOG="$TMP/log.ws"; : > "$LOG"

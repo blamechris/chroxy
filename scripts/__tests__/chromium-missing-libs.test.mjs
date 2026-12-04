@@ -14,15 +14,15 @@
 
 import { drainStdioAndExit } from '../flush-and-exit.mjs'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
-  CannotDetermineError, distroKey, requiredPackages, missingPackages, dpkgIsInstalled,
+  CannotDetermineError, PACKAGE_NAME, distroKey, requiredPackages, missingPackages, dpkgIsInstalled,
 } from '../chromium-missing-libs.mjs'
 
-const EXPECTED_CASES = 37
+const EXPECTED_CASES = 51
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'chromium-missing-libs.mjs')
 
@@ -129,6 +129,43 @@ for (const [label, bad] of [['leading dash', '-oAPT::Foo=1'], ['embedded whitesp
 }
 check('a valid name with an arch suffix is accepted', requiredPackages({ [KEY]: { chromium: ['libnss3:amd64'] } }, KEY).length === 1)
 check('a name with a bad arch suffix is rejected', throwsCannot(() => requiredPackages({ [KEY]: { chromium: ['libnss3:A B'] } }, KEY)))
+
+// Grammar parity (#9505): install-chromium-libs.sh re-validates every lister line
+// with a bash ERE that is a second spelling of PACKAGE_NAME. ONE table, written
+// here by hand, drives both; the expectation is the table's column, never either
+// implementation's answer, so neither can drift without a row going red.
+const PARITY = [
+  ['libasound2t64', true], ['libc6:amd64', true], ['libgtk-3-0', true], ['libstdc++6', true],
+  ['libx11.6', true], ['ab', true],
+  ['-o', false], ['OK 5', false], ['Lib', false], ['a', false], ['x y', false], ['foo:', false], ['libc6:AMD', false],
+  ['', false],
+]
+const fakeBin = join(scratch, 'fakebin')
+mkdirSync(fakeBin)
+const aptLog = join(scratch, 'apt.log')
+writeFileSync(join(fakeBin, 'sudo'), '#!/bin/sh\necho "sudo $*" >> "$FAKE_LOG"\nexit 0\n')
+writeFileSync(join(fakeBin, 'timeout'), '#!/bin/sh\nshift 3\nexec "$@"\n')
+chmodSync(join(fakeBin, 'sudo'), 0o755)
+chmodSync(join(fakeBin, 'timeout'), 0o755)
+const INSTALLER = join(dirname(SCRIPT), 'install-chromium-libs.sh')
+PARITY.forEach(([name, valid], i) => {
+  // The row sits BETWEEN two valid names so an empty row is a blank line in the
+  // middle of the list, not the (separate) empty-list case.
+  const data = join(scratch, `parity-${i}.txt`)
+  writeFileSync(data, `libgbm1\n${name}\nlibnss3\nOK 3\n`)
+  const lister = join(scratch, `parity-${i}.sh`)
+  writeFileSync(lister, `#!/bin/sh\ncat '${data}'\n`)
+  chmodSync(lister, 0o755)
+  rmSync(aptLog, { force: true })
+  const r = spawnSync('bash', [INSTALLER], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: `${fakeBin}:${process.env.PATH}`, FAKE_LOG: aptLog, CHROMIUM_MISSING_LIBS_CMD: lister },
+  })
+  const installed = r.status === 0 && existsSync(aptLog) && readFileSync(aptLog, 'utf8').includes(` ${name} `)
+  const rejected = r.status === 1 && !existsSync(aptLog) && r.stdout.includes('::error::')
+  check(`name grammar parity, ${JSON.stringify(name)} is ${valid ? 'valid' : 'invalid'}: PACKAGE_NAME and install-chromium-libs.sh agree`,
+    PACKAGE_NAME.test(name) === valid && (valid ? installed : rejected))
+})
 
 console.log('\nchromium-missing-libs.mjs')
 console.log(results.join('\n'))
