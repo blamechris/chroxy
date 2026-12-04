@@ -267,6 +267,7 @@ const startFixture = async (childBody, env = {}) => {
   const dir = mkdtempSync(join(tmpdir(), 'assert-test-count-8795-'))
   const pidFile = join(dir, 'child.pid')
   const code =
+    // lint-ignore-entry-point-guard: fixture child script, argv[1] is the path the test passes, not an entry-point check
     "const fs=require('fs');fs.writeFileSync(process.argv[1],String(process.pid));" +
     `${childBody};setTimeout(()=>process.exit(9),30000);` +
     "process.stdout.write('READY\\n');setInterval(()=>{},1000)"
@@ -313,6 +314,7 @@ await test('the child receives the SAME signal the wrapper got, not a stand-in (
   // SIGINT from SIGUSR2. This child records the name it was handed.
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     const f = await startFixture(
+      // lint-ignore-entry-point-guard: fixture child script, argv[1] is the path the test passes, not an entry-point check
       "for(const s of ['SIGTERM','SIGINT','SIGHUP','SIGUSR2'])process.on(s,(n)=>{fs.writeFileSync(process.argv[1]+'.sig',n);process.exit(0)})")
     try {
       if (!f.ready) throw new Error('fixture never became ready')
@@ -353,7 +355,9 @@ await test('a grandchild that inherited stdout cannot hang an interrupted wrappe
   const f = await startFixture(
     "process.on('SIGTERM',()=>{});" +
     "require('child_process').spawn(process.execPath,['-e'," +
+    // lint-ignore-entry-point-guard: fixture child script, argv[1] is the path the test passes, not an entry-point check
     "\"require('fs').writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>{},15000)\"," +
+    // lint-ignore-entry-point-guard: fixture child script, argv[1] is the path the test passes, not an entry-point check
     "process.argv[1]+'.gc'],{stdio:'inherit'})",
     { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: '300' })
   let gc = null
@@ -373,6 +377,7 @@ await test('a grandchild that inherited stdout cannot hang an interrupted wrappe
 })
 await test('a repeated signal is forwarded at most once (#8795 S1)', async () => {
   const f = await startFixture(
+    // lint-ignore-entry-point-guard: fixture child script, argv[1] is the path the test passes, not an entry-point check
     "process.on('SIGTERM',()=>fs.appendFileSync(process.argv[1]+'.cnt','x'))",
     { CHROXY_ASSERT_TEST_COUNT_KILL_GRACE_MS: '1500' })
   try {
@@ -398,7 +403,9 @@ const startExitedChildFixture = async () => {
   const childCode =
     "process.stdout.write('# tests 5\\n# fail 0\\n');" +
     "require('child_process').spawn(process.execPath,['-e'," +
+    // lint-ignore-entry-point-guard: fixture child script, argv[1] is the path the test passes, not an entry-point check
     "\"require('fs').writeFileSync(process.argv[1],String(process.pid));setTimeout(()=>{},20000)\"," +
+    // lint-ignore-entry-point-guard: fixture child script, argv[1] is the path the test passes, not an entry-point check
     `process.argv[1],'${FIXTURE_MARK}'],{stdio:'inherit'});` +
     "setTimeout(()=>process.exit(0),200)"
   const proc = spawn(process.execPath, [script, '--min', '1', process.execPath, '-e', childCode, gcFile],
