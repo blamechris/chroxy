@@ -15,6 +15,7 @@ export {
   countLivePermissionPrompts,
   derivePendingPermissionCounts,
   derivePendingPermissionSessions,
+  earliestPendingPermissionExpiry,
   totalPendingPermissions,
   selectNextPendingSession,
 } from '@chroxy/store-core'

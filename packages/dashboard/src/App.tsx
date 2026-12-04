@@ -57,7 +57,8 @@ import { useVoiceInput } from './hooks/useVoiceInput'
 import { useReplayInProgress } from './hooks/useReplayInProgress'
 import { toWireAttachments } from './utils/attachment-utils'
 import { toMessageAttachments } from './utils/attachment-preview'
-import { derivePendingPermissionCounts, totalPendingPermissions, selectNextPendingSession, withDecisionCounts } from './utils/pendingPermissions'
+import { totalPendingPermissions, selectNextPendingSession } from './utils/pendingPermissions'
+import { usePendingPermissionCounts } from './hooks/usePendingPermissionCounts'
 import { processImageFiles, filterImageFiles } from './utils/image-utils'
 import { getLocalConnectionToken } from './utils/local-auth'
 import { SessionBar, type SessionTabData, type SessionStatus } from './components/SessionBar'
@@ -1725,9 +1726,9 @@ export function App() {
   // re-renders a tab when its pending state actually flips, not on every stream
   // delta. The `expiresAt > now` check (inside the helper) clears the indicator
   // on expiry/timeout, which set `options: undefined` but not `answered`.
-  const pendingPermissionCounts = useConnectionStore(
-    useShallow((s) => withDecisionCounts(derivePendingPermissionCounts(s.sessionStates, Date.now()), s.activity)),
-  )
+  // #9485: the hook also re-renders when a prompt's `expiresAt` passes, so the
+  // count drops with no store update (the disconnected case).
+  const pendingPermissionCounts = usePendingPermissionCounts()
 
   const sessionTabs: SessionTabData[] = useMemo(
     () => {
