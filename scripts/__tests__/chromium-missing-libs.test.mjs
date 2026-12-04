@@ -22,7 +22,7 @@ import {
   CannotDetermineError, PACKAGE_NAME, distroKey, requiredPackages, missingPackages, dpkgIsInstalled,
 } from '../chromium-missing-libs.mjs'
 
-const EXPECTED_CASES = 50
+const EXPECTED_CASES = 51
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'chromium-missing-libs.mjs')
 
@@ -137,7 +137,7 @@ check('a name with a bad arch suffix is rejected', throwsCannot(() => requiredPa
 const PARITY = [
   ['libasound2t64', true], ['libc6:amd64', true], ['libgtk-3-0', true], ['libstdc++6', true],
   ['libx11.6', true], ['ab', true],
-  ['-o', false], ['OK 5', false], ['Lib', false], ['a', false], ['x y', false], ['foo:', false],
+  ['-o', false], ['OK 5', false], ['Lib', false], ['a', false], ['x y', false], ['foo:', false], ['libc6:AMD', false],
   ['', false],
 ]
 const fakeBin = join(scratch, 'fakebin')
