@@ -22,7 +22,7 @@ import {
   CannotDetermineError, distroKey, requiredPackages, missingPackages, dpkgIsInstalled,
 } from '../chromium-missing-libs.mjs'
 
-const EXPECTED_CASES = 28
+const EXPECTED_CASES = 37
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), '..', 'chromium-missing-libs.mjs')
 
@@ -85,9 +85,14 @@ check('unsupported arch throws', throwsCannot(() => distroKey('ID=ubuntu\nVERSIO
 
 // --- dpkgIsInstalled (fake runner, no dpkg needed) -----------------------------
 const fake = (r) => () => r
+let seenArgs = null
+const recording = (r) => (cmd, args) => { seenArgs = [cmd, args]; return r }
 check('dpkg status "installed" counts', dpkgIsInstalled('p', fake({ status: 0, stdout: 'installed' })) === true)
 check('multi-arch: two "installed" lines count as installed', dpkgIsInstalled('p', fake({ status: 0, stdout: 'installed\ninstalled\n' })) === true)
 check('multi-arch: one non-installed arch plus one installed counts', dpkgIsInstalled('p', fake({ status: 0, stdout: 'config-files\ninstalled\n' })) === true)
+dpkgIsInstalled('libx', recording({ status: 0, stdout: 'installed\n' }))
+check('dpkg-query argv is exactly -W, the newline-terminated format, the package', JSON.stringify(seenArgs) === JSON.stringify(['dpkg-query', ['-W', '-f=${db:Status-Status}\n', 'libx']]))
+check('dpkg-query format ends in a real newline (multi-arch fix)', seenArgs[1][1].endsWith('\n'))
 check('dpkg status "config-files" does not count', dpkgIsInstalled('p', fake({ status: 0, stdout: 'config-files' })) === false)
 check('dpkg rc 1 (unknown package) is "missing"', dpkgIsInstalled('p', fake({ status: 1, stdout: '', stderr: 'no packages found' })) === false)
 check('dpkg-query not runnable throws, not "missing"', throwsCannot(() => dpkgIsInstalled('p', fake({ error: new Error('ENOENT') }))))
@@ -96,11 +101,11 @@ check('dpkg-query crashing (rc 2) throws', throwsCannot(() => dpkgIsInstalled('p
 // --- the CLI, at the process boundary ------------------------------------------
 {
   const r = cli('--native-deps', goodDeps, '--distro', KEY, '--installed-list', writeList('all.txt', req))
-  check('CLI all present: rc 0 and EMPTY stdout', r.status === 0 && r.stdout === '')
+  check('CLI all present: rc 0 and ONLY the OK 5 marker', r.status === 0 && r.stdout === 'OK 5\n')
 }
 {
   const r = cli('--native-deps', goodDeps, '--distro', KEY, '--installed-list', writeList('some.txt', ['libnss3', 'libfontconfig1']))
-  check('CLI some missing: rc 0 and exactly the missing, one per line', r.status === 0 && r.stdout === 'libgbm1\nlibasound2t64\nlibfreetype6\n')
+  check('CLI some missing: rc 0 and exactly the missing, one per line', r.status === 0 && r.stdout === 'libgbm1\nlibasound2t64\nlibfreetype6\nOK 5\n')
 }
 {
   const r = cli('--native-deps', join(scratch, 'nope.js'), '--distro', KEY, '--installed-list', writeList('a.txt', req))
@@ -115,6 +120,15 @@ check('dpkg-query crashing (rc 2) throws', throwsCannot(() => dpkgIsInstalled('p
   const r = cli('--native-deps', empty, '--distro', KEY, '--installed-list', writeList('c.txt', req))
   check('CLI empty chromium list: rc 2, empty stdout (not "nothing missing")', r.status === 2 && r.stdout === '' && /empty or malformed/.test(r.stderr))
 }
+
+// Name validation: nothing that is not a Debian package name may reach apt.
+for (const [label, bad] of [['leading dash', '-oAPT::Foo=1'], ['embedded whitespace', 'libx y'], ['uppercase', 'LibX'], ['empty string', ''], ['single character', 'a']]) {
+  const f = writeDeps(`bad-${label.replace(/ /g, '-')}.js`, { [KEY]: { tools: [], chromium: ['libnss3', bad] } })
+  const r = cli('--native-deps', f, '--distro', KEY, '--installed-list', writeList('d.txt', ['libnss3']))
+  check(`CLI ${label} package name: rc 2 and empty stdout`, r.status === 2 && r.stdout === '')
+}
+check('a valid name with an arch suffix is accepted', requiredPackages({ [KEY]: { chromium: ['libnss3:amd64'] } }, KEY).length === 1)
+check('a name with a bad arch suffix is rejected', throwsCannot(() => requiredPackages({ [KEY]: { chromium: ['libnss3:A B'] } }, KEY)))
 
 console.log('\nchromium-missing-libs.mjs')
 console.log(results.join('\n'))

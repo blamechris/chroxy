@@ -25,15 +25,26 @@
 // message on stderr and NOTHING on stdout, when: nativeDeps.js cannot be found
 // or loaded, it has no entry for the distro key, the entry's chromium list is
 // empty or malformed, the distro key cannot be derived, or dpkg-query cannot be
-// run. Exit 0 with empty stdout means exactly "the list was read, non-empty,
+// run. Exit 0 with only the `OK <N>` line means exactly "the list was read, non-empty,
 // and every package on it is installed".
+//
+// OUTPUT CONTRACT. stdout is the missing package names, one per line, followed
+// by a FINAL line exactly `OK <N>` (N = packages checked, at least 1). The
+// installer requires that marker: a run that exits 0 without ever running main
+// (an entry-point guard that reads false, a truncated process) prints nothing,
+// and nothing must not read as "nothing is missing" (#7503's shape).
+//
+// NAMES. Every required name must match the Debian package-name grammar
+// (below) before anything is returned; a name that does not is a
+// CannotDetermineError, so nothing starting with `-` or containing whitespace
+// can ever reach apt as an option or extra argument.
 //
 // Usage:
 //   node scripts/chromium-missing-libs.mjs
 //        [--native-deps <nativeDeps.js>]  default: playwright-core resolved from packages/server
 //        [--distro <key>]                 default: <os-release ID><VERSION_ID>-<x64|arm64>
 //        [--installed-list <file>]        TEST SEAM: newline list of installed packages, no dpkg
-// Exit: 0 ok (stdout = missing packages, possibly none), 2 cannot determine.
+// Exit: 0 ok (stdout = missing packages then `OK <N>`), 2 cannot determine.
 
 import { createRequire } from 'node:module'
 import { readFileSync, existsSync } from 'node:fs'
@@ -47,6 +58,9 @@ export class CannotDetermineError extends Error {}
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 // Font RENDERING libraries, taken by NAME PATTERN from Playwright's `tools`
 // list. Font packages (fonts-*, xfonts-*, ttf-*) and xvfb never match.
+// Debian package names: lowercase alphanumerics, `+`, `.`, `-`, starting with an
+// alphanumeric and at least two characters, optionally `:<arch>`.
+export const PACKAGE_NAME = /^[a-z0-9][a-z0-9+.-]+(:[a-z0-9-]+)?$/
 const RENDER_LIB = /^lib(fontconfig|freetype)/
 
 /** playwright-core's own distro key: `<ID><VERSION_ID>-<x64|arm64>`. */
@@ -76,7 +90,12 @@ export function requiredPackages(deps, key) {
     throw new CannotDetermineError(`nativeDeps.js ${JSON.stringify(key)} has an empty or malformed chromium list`)
   }
   const tools = Array.isArray(entry.tools) ? entry.tools : []
-  return [...new Set([...chromium, ...tools.filter((p) => typeof p === 'string' && RENDER_LIB.test(p))])]
+  const required = [...new Set([...chromium, ...tools.filter((p) => typeof p === 'string' && RENDER_LIB.test(p))])]
+  const bad = required.filter((p) => !PACKAGE_NAME.test(p))
+  if (bad.length) {
+    throw new CannotDetermineError(`${JSON.stringify(key)} lists package names that are not valid Debian names: ${bad.map((p) => JSON.stringify(p)).join(', ')}`)
+  }
+  return required
 }
 
 /** `isInstalled(pkg) -> boolean` is the seam; it must THROW when it cannot answer. */
@@ -89,7 +108,7 @@ export function dpkgIsInstalled(pkg, run = spawnSync) {
   // Newline-terminated: with a foreign architecture enabled dpkg prints one
   // status per installed arch, and without a separator they run together
   // (`installedinstalled`), which would read as missing and cause needless apt.
-  const r = run('dpkg-query', ['-W', '-f=${db:Status-Status}\\n', pkg], { encoding: 'utf8' })
+  const r = run('dpkg-query', ['-W', '-f=${db:Status-Status}\n', pkg], { encoding: 'utf8' })
   if (r.error) throw new CannotDetermineError(`cannot run dpkg-query: ${r.error.message}`)
   // rc 1 with "no packages found" is dpkg's normal answer for an unknown package.
   if (r.status !== 0 && r.status !== 1) throw new CannotDetermineError(`dpkg-query exited ${r.status} for ${pkg}: ${(r.stderr || '').trim()}`)
@@ -145,7 +164,7 @@ if (isEntryPoint(import.meta.url)) {
   try {
     const { key, required, missing } = run(process.argv.slice(2))
     process.stderr.write(`chromium-missing-libs: ${key}: ${required.length} required, ${missing.length} missing\n`)
-    if (missing.length) process.stdout.write(missing.join('\n') + '\n')
+    process.stdout.write([...missing, `OK ${required.length}`].join('\n') + '\n')
     process.exit(0)
   } catch (err) {
     if (!(err instanceof CannotDetermineError)) throw err

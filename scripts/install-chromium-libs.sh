@@ -18,16 +18,33 @@
 # is at most 420 s, inside the step's 8 minutes.
 #
 # Seam: CHROMIUM_MISSING_LIBS_CMD is the lister (default: the sibling
-# chromium-missing-libs.mjs). It prints missing packages one per line, and exits
-# non-zero (2) when it cannot determine them.
+# chromium-missing-libs.mjs, run as a real argv so a path with spaces works; only
+# an explicit override is word-split).
 #
-# Exit: 0 installed or nothing to install; 1 lister failed or apt failed twice.
+# LISTER CONTRACT: stdout is the missing packages, one per line, then a FINAL
+# line exactly `OK <N>` (N >= 1, packages checked), exit 0; or exit non-zero
+# (2) when it cannot determine them. This script requires the marker, because a
+# lister that exits 0 without running (an entry-point guard reading false, a
+# truncated process) prints nothing, and nothing must not read as "nothing is
+# missing" (#7503's shape).
+#
+# Exit: 0 installed or nothing to install; 1 lister failed or violated its
+# contract, or apt failed twice.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
-lister="${CHROMIUM_MISSING_LIBS_CMD:-node $here/chromium-missing-libs.mjs}"
-# shellcheck disable=SC2206 # deliberate word-splitting of the seam command
-lister_argv=($lister)
+if [ -n "${CHROMIUM_MISSING_LIBS_CMD:-}" ]; then
+  lister="$CHROMIUM_MISSING_LIBS_CMD"
+  # shellcheck disable=SC2206 # deliberate word-splitting of the seam override
+  lister_argv=($lister)
+else
+  lister_argv=(node "$here/chromium-missing-libs.mjs")
+  lister="${lister_argv[*]}"
+fi
+if [ "${#lister_argv[@]}" -eq 0 ]; then
+  echo "::error::CHROMIUM_MISSING_LIBS_CMD is set but names no command; refusing to guess what is missing"
+  exit 1
+fi
 
 # Not piped, and checked explicitly: the assignment's status IS the lister's.
 # A lister that fails (rc 2: no nativeDeps.js, unknown distro, empty list, no
@@ -38,6 +55,14 @@ if ! missing="$("${lister_argv[@]}")"; then
   echo "::error::chromium-missing-libs lister failed (${lister}); refusing to guess what is missing"
   exit 1
 fi
+
+# The last line must be the success marker; it is not a package.
+last="${missing##*$'\n'}"
+if ! [[ "$last" =~ ^OK\ [1-9][0-9]*$ ]]; then
+  echo "::error::chromium-missing-libs lister did not end with an 'OK <N>' marker (${lister}); it may not have run, refusing to treat that as nothing missing"
+  exit 1
+fi
+if [ "$last" = "$missing" ]; then missing=""; else missing="${missing%$'\n'*}"; fi
 
 if [ -z "$missing" ]; then
   echo "No chromium system libraries missing; skipping apt entirely."

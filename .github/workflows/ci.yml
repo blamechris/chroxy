@@ -2311,7 +2311,11 @@ jobs:
         #
         # FAIL CLOSED: a lister that cannot determine the list (exit 2) or
         # crashes fails this step; it is never read as "nothing missing"
-        # (docs/false-safety-guards.md). Otherwise two attempts of (update 60 s +
+        # (docs/false-safety-guards.md). The lister's stdout must END with a
+        # line `OK <N>` (N >= 1 packages checked); a run that exits 0 without
+        # that marker (it never ran, or was cut off) also fails the step, and
+        # package names are validated against the Debian grammar before any can
+        # reach apt. Otherwise two attempts of (update 60 s +
         # install 150 s), each under `timeout`, are at most 420 s, inside this
         # step's 8 minutes, so a hung apt ends as a named step timeout.
         timeout-minutes: 8

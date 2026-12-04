@@ -20,7 +20,7 @@ SCRIPT="$REPO_ROOT/scripts/install-chromium-libs.sh"
 
 # Every case must run: a harness whose cases stop executing reports
 # "passed: 0 failed: 0" and exits 0 (#7653).
-EXPECTED_CASES=22
+EXPECTED_CASES=33
 
 PASS=0
 FAIL=0
@@ -38,19 +38,33 @@ trap 'rm -rf "$TMP"' EXIT
 FAKEBIN="$TMP/bin"
 mkdir -p "$FAKEBIN"
 
-# timeout: drop `-k N SECS`, run the rest.
+# timeout: the real call shape is `timeout -k N SECS cmd...`. Anything else
+# fails loudly (exit 99, recorded) so a future change to the real call shape goes
+# red instead of misbehaving. This fake never returns 124 and never times
+# anything out: that is behaviourally equivalent for the script under test,
+# which treats EVERY non-zero status (124 from a real timeout included) as one
+# failed attempt.
 cat > "$FAKEBIN/timeout" <<'FAKE'
 #!/usr/bin/env bash
+if [ "$#" -lt 4 ] || [ "$1" != "-k" ] || ! [[ "$2" =~ ^[0-9]+$ ]] || ! [[ "$3" =~ ^[0-9]+$ ]]; then
+  echo "timeout BADSHAPE $*" >> "$FAKE_LOG"
+  exit 99
+fi
 shift 3
 exec "$@"
 FAKE
-# sudo: record, then behave as apt: `update` fails its first FAKE_UPDATE_FAILS calls.
+# sudo: record, then behave as apt: `update` fails its first FAKE_UPDATE_FAILS
+# calls and `install` its first FAKE_INSTALL_FAILS calls.
 cat > "$FAKEBIN/sudo" <<'FAKE'
 #!/usr/bin/env bash
 echo "sudo $*" >> "$FAKE_LOG"
 if [ "$1" = "apt-get" ] && [ "$2" = "update" ]; then
   n=$(grep -c '^sudo apt-get update' "$FAKE_LOG")
   [ "$n" -le "${FAKE_UPDATE_FAILS:-0}" ] && exit 100
+fi
+if [ "$1" = "apt-get" ] && [ "$2" = "install" ]; then
+  n=$(grep -c '^sudo apt-get install' "$FAKE_LOG")
+  [ "$n" -le "${FAKE_INSTALL_FAILS:-0}" ] && exit 100
 fi
 exit 0
 FAKE
@@ -60,22 +74,33 @@ cat > "$FAKEBIN/apt-get" <<'FAKE'
 echo "apt-get $*" >> "$FAKE_LOG"
 exit 0
 FAKE
-chmod +x "$FAKEBIN/timeout" "$FAKEBIN/sudo" "$FAKEBIN/apt-get"
+# node: runs the stub "mjs" (a bash script) the default-lister case places beside
+# the copied installer, and records the path it was handed, to prove it arrives
+# as ONE argument.
+cat > "$FAKEBIN/node" <<'FAKE'
+#!/usr/bin/env bash
+echo "node $1" >> "$NODE_LOG"
+exec bash "$@"
+FAKE
+chmod +x "$FAKEBIN/timeout" "$FAKEBIN/sudo" "$FAKEBIN/apt-get" "$FAKEBIN/node"
 
 mklister() { # name, body
   printf '#!/usr/bin/env bash\n%s\n' "$2" > "$TMP/$1"
   chmod +x "$TMP/$1"
 }
-mklister l-empty ':'
-mklister l-two 'printf "libgbm1\nlibnss3\n"'
+mklister l-empty 'echo "OK 3"'
+mklister l-two 'printf "libgbm1\nlibnss3\nOK 3\n"'
+mklister l-silent ':'
+mklister l-nomarker 'printf "libgbm1\nlibnss3\n"'
+mklister l-ok0 'echo "OK 0"'
 mklister l-rc2 'echo "cannot determine" >&2; exit 2'
 mklister l-crash 'echo libgbm1; exit 1'
 
-# run <lister> [update_fails]: sets OUT, RC; the call log is $LOG.
+# run <lister> [update_fails] [install_fails]: sets OUT, RC; the call log is $LOG.
 run() {
   LOG="$TMP/log.$1.$RANDOM"
   : > "$LOG"
-  OUT="$(PATH="$FAKEBIN:$PATH" FAKE_LOG="$LOG" FAKE_UPDATE_FAILS="${2:-0}" \
+  OUT="$(PATH="$FAKEBIN:$PATH" FAKE_LOG="$LOG" FAKE_UPDATE_FAILS="${2:-0}" FAKE_INSTALL_FAILS="${3:-0}" \
     CHROMIUM_MISSING_LIBS_CMD="$TMP/$1" bash "$SCRIPT" 2>&1)"
   RC=$?
 }
@@ -113,18 +138,50 @@ check "both fail: rc 1" "$(ok_if [ "$RC" -eq 1 ])"
 check "both fail: ::error:: line" "$(ok_if has '::error::could not install')"
 check "both fail: exactly two updates, no install" "$(ok_if [ "$(calls 'apt-get update')" -eq 2 ] && [ "$(calls 'apt-get install')" -eq 0 ])"
 
+# install (not just update) failing
+run l-two 0 1
+check "install fails once: rc 0" "$(ok_if [ "$RC" -eq 0 ])"
+check "install fails once: two updates and two installs" "$(ok_if [ "$(calls 'apt-get update')" -eq 2 ] && [ "$(calls 'apt-get install')" -eq 2 ])"
+run l-two 0 2
+check "install fails twice: rc 1 with ::error::" "$(ok_if [ "$RC" -eq 1 ] && has '::error::could not install')"
+check "install fails twice: two updates and two installs" "$(ok_if [ "$(calls 'apt-get update')" -eq 2 ] && [ "$(calls 'apt-get install')" -eq 2 ])"
+check "no call used a malformed timeout shape" "$(ok_if [ "$(calls BADSHAPE)" -eq 0 ])"
+
 # (e) lister exits 2
 run l-rc2
 check "lister rc 2: rc non-zero" "$(ok_if [ "$RC" -ne 0 ])"
 check "lister rc 2: ZERO apt calls" "$(ok_if [ ! -s "$LOG" ])"
-check "lister rc 2: message names the lister" "$(ok_if has 'chromium-missing-libs lister failed')"
+check "lister rc 2: ::error:: message names the lister" "$(ok_if has '::error::chromium-missing-libs lister failed')"
 check "lister rc 2: does not claim nothing is missing" "$(ok_if [ "$(has 'skipping apt' && echo y)" != y ])"
 
 # (f) lister crashes after printing a package
 run l-crash
 check "lister crash: rc non-zero" "$(ok_if [ "$RC" -ne 0 ])"
 check "lister crash: ZERO apt calls (partial list not installed)" "$(ok_if [ ! -s "$LOG" ])"
-check "lister crash: message names the lister" "$(ok_if has 'chromium-missing-libs lister failed')"
+check "lister crash: ::error:: message names the lister" "$(ok_if has '::error::chromium-missing-libs lister failed')"
+
+# success marker: "did not run" must not read as "nothing missing"
+run l-silent
+check "silent lister (rc 0, no output): rc 1, zero apt calls, ::error::" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has '::error::' && ! has 'skipping apt')"
+run l-nomarker
+check "packages but no OK line (rc 0): rc 1, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has '::error::')"
+run l-ok0
+check "OK 0: rc 1, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has '::error::')"
+
+# whitespace-only override: empty argv
+LOG="$TMP/log.ws"; : > "$LOG"
+OUT="$(PATH="$FAKEBIN:$PATH" FAKE_LOG="$LOG" CHROMIUM_MISSING_LIBS_CMD='   ' bash "$SCRIPT" 2>&1)"; RC=$?
+check "whitespace-only override: rc 1 with ::error::, zero apt calls" "$(ok_if [ "$RC" -eq 1 ] && [ ! -s "$LOG" ] && has '::error::')"
+
+# default lister argv survives a directory name containing a space
+SPACED="$TMP/dir with space/scripts"
+mkdir -p "$SPACED"
+cp "$SCRIPT" "$SPACED/install-chromium-libs.sh"
+printf 'echo "OK 3"\n' > "$SPACED/chromium-missing-libs.mjs"
+LOG="$TMP/log.space"; : > "$LOG"; NLOG="$TMP/nodelog"; : > "$NLOG"
+OUT="$(PATH="$FAKEBIN:$PATH" FAKE_LOG="$LOG" NODE_LOG="$NLOG" bash "$SPACED/install-chromium-libs.sh" 2>&1)"; RC=$?
+check "spaced dir, default lister: rc 0 and skip line" "$(ok_if [ "$RC" -eq 0 ] && has 'skipping apt entirely')"
+check "spaced dir, default lister: the path reached node as ONE argument" "$(ok_if grep -q '^node .*/dir with space/scripts/chromium-missing-libs.mjs$' "$NLOG")"
 
 echo ""
 echo "passed: $PASS  failed: $FAIL"
