@@ -1575,6 +1575,18 @@ export function blankModuleClauses(text) {
  * SOURCE being destructured rather than the declarator's value — so the
  * question this function answers is not the one that declarator poses.
  *
+ * DECIDED in #7698: the exclusion is split by shape. A BARE identifier alias
+ * stays excluded (every measured instance, four of five in packages/dashboard/
+ * src/store/, is an import-sourced interval constant, and the noise argument
+ * below applies in full). A DOTTED path is admitted unless its final segment
+ * is SCREAMING_CASE, because `other.path` can resolve to a mutable container
+ * (`const pendingDeltas = deltaFlusher.pendingDeltas`, a Map mutated in place)
+ * and nothing else judges it. Narrower than "admit every dotted path" so a
+ * constant such as `Enum.VALUE` stays quiet; the cost is that a naming
+ * convention is a weak guard, and a lower-case dotted CONSTANT will now show up
+ * (as a roster entry judged on its reads, not as a failure unless it is
+ * written and never read).
+ *
  * The NOISE argument above is the whole justification, and it is worth saying
  * what it is NOT. An earlier draft of this paragraph added "and excluding it
  * loses nothing, because the source is in the roster and gets judged there".
@@ -1590,7 +1602,18 @@ function isConstantInitializer(init) {
   if (/^(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=;\n]*)?=>/.test(t)) return true
   // A bare identifier or dotted path that ends the declaration — an alias, not
   // new state. A `(` or `<` after it means a CALL, which is state.
-  if (/^[A-Za-z_$][\w$]*(?:\s*\??\s*\.\s*[A-Za-z_$][\w$]*)*\s*(?:;|$)/m.test(t)) return true
+  const alias = /^([A-Za-z_$][\w$]*)((?:\s*\??\s*\.\s*[A-Za-z_$][\w$]*)*)\s*(?:;|$)/m.exec(t)
+  if (alias) {
+    // A BARE identifier is another name for a binding or import: excluded.
+    if (alias[2] === '') return true
+    // A DOTTED path binds a PROPERTY, and a property can be a live container
+    // (`const pendingDeltas = deltaFlusher.pendingDeltas`, #7698). Excluded
+    // only when the final segment is SCREAMING_CASE, a constant by convention
+    // (`const A = Enum.VALUE`). A computed segment (`o['k']`) never matches
+    // the path grammar above, so it is admitted without any help from here.
+    const last = alias[2].split(/\??\s*\./).pop().trim()
+    return /^[A-Z][A-Z0-9_]*$/.test(last)
+  }
   return false
 }
 
@@ -1648,10 +1671,12 @@ function isConstantInitializer(init) {
  *     not obvious, so it is pinned: the declaration-end scan stops at that same
  *     newline, so the list TRUNCATES to its first declarator rather than
  *     mis-splitting, and no fabricated fragment is produced (#7688);
- *   - a `const` whose initializer is a single-name alias or dotted path. That
- *     is `isConstantInitializer`'s deliberate noise trade, and it is a real
- *     coverage hole rather than a neutral one — see the `isPattern` note at the
- *     call site for the measurement.
+ *   - a `const` whose initializer is a single-name BARE alias, or a dotted path
+ *     ending in a SCREAMING_CASE constant. That is `isConstantInitializer`'s
+ *     deliberate noise trade, and it is a real coverage hole rather than a
+ *     neutral one — see the `isPattern` note at the call site for the
+ *     measurement. A dotted alias with any other final segment has been IN the
+ *     roster since #7698.
  * Each of those is missing COVERAGE, never a false green on a binding that is
  * in the roster.
  */
@@ -2227,8 +2252,8 @@ export function extractModuleBindings(strippedText) {
           // an ordinary refactor away from a roster that silently halves.
           //
           // The alias rule is NOT weakened for the shape it was written for: a
-          // single-name `const ALIAS = OTHER` or `const ALIAS = other.path` is
-          // still excluded. The reason is the NOISE cost in
+          // single-name `const ALIAS = OTHER` is still excluded (a dotted path is
+          // judged by its final segment since #7698). The reason is the NOISE cost in
           // `isConstantInitializer`'s docblock (#7523), and it is worth being
           // exact about what that buys, because the tempting justification —
           // "excluding it loses nothing, the source is in the roster and gets
@@ -2245,9 +2270,10 @@ export function extractModuleBindings(strippedText) {
           // rule exists to suppress — whereas a destructured name carries no
           // such presumption: `const { cache } = registry` binds a container,
           // and mutating it in place is the only write shape a `const` has.
-          // The single-name dotted alias losing real state is a REAL residual
-          // hole, filed rather than folded; it is not evidence for keeping the
-          // pattern form inside the rule.
+          // The single-name dotted alias losing real state was a REAL residual
+          // hole, filed as #7698 and closed by splitting the rule in
+          // `isConstantInitializer`; it is not evidence for keeping the pattern
+          // form inside the rule.
           const isPattern = /^[{[]/.test(raw.trim())
           for (const name of names) {
             if (m[2] !== 'const' || isPattern || (init !== null && !isConstantInitializer(init))) {

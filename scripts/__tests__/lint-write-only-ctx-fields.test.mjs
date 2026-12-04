@@ -46,7 +46,7 @@ const SCRIPT = resolve(HERE, '..', 'lint-write-only-ctx-fields.mjs')
 // pin a regression it had just fixed — left the run green at 320/320, exit 0.
 // A floor that trails the count is the shape this whole file exists to catch:
 // it passes, and what it is checking is not what it says.
-const MIN_CASES = 488
+const MIN_CASES = 497
 
 let pass = 0
 let fail = 0
@@ -1698,7 +1698,13 @@ const constRoster = [
   ['a regex literal', 'const RE = /^a$/i;', false],
   ['a boolean literal', 'const ON = true;', false],
   ['an alias of another binding', 'const A = SC_A;', false],
-  ['a dotted alias', 'const A = mod.thing;', false],
+  ['a dotted alias of a SCREAMING_CASE constant', 'const A = mod.THING;', false],
+  ['a dotted alias of a container (#7698)', 'const pendingDeltas = deltaFlusher.pendingDeltas;', true],
+  ['a multi-segment dotted alias (#7698)', 'const m = a.b.c.items;', true],
+  ['a multi-segment dotted alias of a constant (#7698)', 'const n = a.b.MAX_N;', false],
+  ['an optional-chain dotted alias (#7698)', 'const m = a?.b?.items;', true],
+  ['an optional-chain dotted alias of a constant (#7698)', 'const n = a?.b?.MAX_N;', false],
+  ['a computed-segment alias (#7698)', "const m = a['items'];", true],
   ['an arrow function', 'const f = (s: S): boolean => s.x;', false],
   ['a function expression', 'const f = function () { return 1; };', false],
   ['a `new` expression', 'const m = new Map<string, number>();', true],
@@ -2076,7 +2082,7 @@ const literalAndWrapRoster = [
   // skipped, and the roster comes out EMPTY.
   ['a real declaration after an `as` CAST', 'const x = y as T;\nconst z = mk();\n', 'x,z', '#7689'],
   ['a property named `as` does not suppress the next declaration', 'const o = { as: 1 };\nexport const B = mk();\n', 'o,B', '#7689'],
-  ['a MEMBER ACCESS `.as` ending a line, which is not the keyword', 'const q = o.as\nlet pending = new Map();\n', 'pending', '#7689'],
+  ['a MEMBER ACCESS `.as` ending a line, which is not the keyword', 'const q = o.as\nlet pending = new Map();\n', 'q,pending', '#7689'],
   ['an identifier ENDING in `as`, which is not the keyword', 'const q = schemas\nlet pending = new Map();\n', 'pending', '#7689'],
   // The width edges. The first version read a FIXED 12-character slice and had
   // two bad ones: a gap of exactly 10 put the rejecting character outside the
@@ -2113,7 +2119,8 @@ const literalAndWrapRoster = [
   // and the three rows above go red; weaken `isConstantInitializer` instead and
   // these two do.
   ['a single-name alias, which is still NOT state', 'const ALIAS = OTHER;\n', '', '#7688'],
-  ['a single-name DOTTED alias, still NOT state', 'const ALIAS = other.path;\n', '', '#7688'],
+  ['a single-name dotted alias of a CONSTANT, still NOT state', 'const ALIAS = other.PATH;\n', '', '#7688'],
+  ['a single-name dotted alias of a container IS state', 'const alias = other.path;\n', 'alias', '#7698'],
   // #7688's second half. `Map<string, { a: number; b: number }>` did not match
   // the generic lookahead — it rejected any `<...>` containing a `;`, and a TS
   // inline object type carries its own — so the comma INSIDE the generic split
@@ -2632,7 +2639,7 @@ test('a single-name alias is STILL rescued from the roster, so the carve-out did
   // `OTHER` is undeclared here, so if `ALIAS` entered the roster it would have
   // zero references and reach the WARNING bucket — a standing warning on a
   // green run is the failure mode `isConstantInitializer` exists to prevent.
-  const r = analyzeBindings("const ALIAS = OTHER;\nconst DOTTED = other.path;\nlet seen = 0;\nexport function f(): number { seen = 1; return seen; }\n")
+  const r = analyzeBindings("const ALIAS = OTHER;\nconst DOTTED = other.PATH;\nlet seen = 0;\nexport function f(): number { seen = 1; return seen; }\n")
   assert(!has(r, 'ALIAS'), `the alias entered the roster: ${JSON.stringify(r.fields)}`)
   assert(!has(r, 'DOTTED'), `the dotted alias entered the roster: ${JSON.stringify(r.fields)}`)
   assert(has(r, 'seen'), `real state fell OUT of the roster: ${JSON.stringify(r.fields)}`)
@@ -2725,6 +2732,25 @@ test('the SHIPPED TARGETS table still covers both kinds', () => {
     dash.declDirs.includes('packages/dashboard/src/store'),
     `declDirs drifted: ${JSON.stringify(dash.declDirs)}`,
   )
+})
+
+test('CLI exits 1 on a dotted alias of a container, written and never read (#7698)', () => {
+  // `const pendingDeltas = deltaFlusher.pendingDeltas` bound a live Map that
+  // the alias rule hid; a `.set` through the bare name was attributed to nothing.
+  const r = runCliOn(fixtureRoot(CLEAN_DECL, {
+    [DASH_DECL_REL]:
+      `${DASH_TEST_EXPORTS}const pendingDeltas = flusher.pendingDeltas;\n` +
+      "export function f(): void { pendingDeltas.set('k', 1); }\n",
+  }))
+  assert(r.status === 1, `exit ${r.status}\n${r.stdout}${r.stderr}`)
+  assert(/store\/message-handler\.ts::pendingDeltas is WRITE-ONLY/.test(r.stderr), r.stderr)
+})
+
+test('a dotted alias of a container that IS read stays green, and a constant one stays out (#7698)', () => {
+  const r = analyzeBindings("const live = flusher.pending;\nconst LIMIT = cfg.MAX_N;\nexport function f(): number { live.set('k', 1); return live.size; }\n")
+  assert(has(r, 'live'), `the container alias fell out of the roster: ${JSON.stringify(r.fields)}`)
+  assert(!has(r, 'LIMIT'), `the constant alias entered the roster: ${JSON.stringify(r.fields)}`)
+  assert(r.failures.length === 0, JSON.stringify(r.failures))
 })
 
 // ---------------------------------------------------------------------------
