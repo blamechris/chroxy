@@ -1155,3 +1155,65 @@ describe('ToolBubble — WebSearch/WebFetch structured render (#6757)', () => {
     })
   })
 })
+
+describe('ToolBubble — replayed running tool shows its input when expanded (#9014)', () => {
+  const open = () => fireEvent.click(screen.getByRole('button'))
+
+  it('pretty-prints input when expanded with no inputPartial and no result', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="rp-1" input={{ command: 'echo hi' }} />)
+    open()
+    const preview = screen.getByTestId('tool-input-partial-rp-1')
+    expect(preview).toHaveTextContent('"command": "echo hi"')
+    expect(preview).toHaveAttribute('data-parsed', 'true')
+  })
+
+  it('shows no preview while collapsed', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="rp-2" input={{ command: 'echo hi' }} />)
+    expect(screen.queryByTestId('tool-input-partial-rp-2')).not.toBeInTheDocument()
+  })
+
+  it('stays suppressed for AskUserQuestion', () => {
+    render(
+      <ToolBubble
+        toolName="AskUserQuestion"
+        toolUseId="rp-3"
+        input={{ questions: [{ question: 'Which one?' }] }}
+      />,
+    )
+    open()
+    expect(screen.queryByTestId('tool-input-partial-rp-3')).not.toBeInTheDocument()
+    expect(screen.getByTestId('tool-bubble-rp-3').textContent).not.toContain('"questions"')
+  })
+
+  it('shows the result, not the input preview, once a result exists', () => {
+    render(
+      <ToolBubble toolName="Bash" toolUseId="rp-4" input={{ command: 'echo hi' }} result="hi" />,
+    )
+    open()
+    expect(screen.queryByTestId('tool-input-partial-rp-4')).not.toBeInTheDocument()
+    expect(screen.getByTestId('tool-bubble-rp-4').textContent).toContain('hi')
+  })
+
+  it('shows a string input verbatim', () => {
+    render(<ToolBubble toolName="Bash" toolUseId="rp-5" input="echo plain" />)
+    open()
+    const preview = screen.getByTestId('tool-input-partial-rp-5')
+    expect(preview).toHaveTextContent('echo plain')
+    expect(preview).toHaveAttribute('data-parsed', 'false')
+  })
+
+  it('prefers inputPartial over input when both are present', () => {
+    render(
+      <ToolBubble
+        toolName="Bash"
+        toolUseId="rp-6"
+        input={{ command: 'from-input' }}
+        inputPartial='{"command":"from-partial"}'
+      />,
+    )
+    open()
+    const preview = screen.getByTestId('tool-input-partial-rp-6')
+    expect(preview).toHaveTextContent('from-partial')
+    expect(preview.textContent).not.toContain('from-input')
+  })
+})
