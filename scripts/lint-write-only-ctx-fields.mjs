@@ -1585,7 +1585,10 @@ export function blankModuleClauses(text) {
  * constant such as `Enum.VALUE` stays quiet; the cost is that a naming
  * convention is a weak guard, and a lower-case dotted CONSTANT will now show up
  * (as a roster entry judged on its reads, not as a failure unless it is
- * written and never read).
+ * written and never read). The other direction is a hole, not noise: a mutable
+ * container whose final segment is upper case (`const Q = store.QUEUE`,
+ * `const M = a.b.MAP`) stays excluded and hidden. None exists in today's
+ * dashboard or app tree.
  *
  * The NOISE argument above is the whole justification, and it is worth saying
  * what it is NOT. An earlier draft of this paragraph added "and excluding it

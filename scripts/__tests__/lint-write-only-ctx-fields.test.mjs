@@ -46,7 +46,7 @@ const SCRIPT = resolve(HERE, '..', 'lint-write-only-ctx-fields.mjs')
 // pin a regression it had just fixed — left the run green at 320/320, exit 0.
 // A floor that trails the count is the shape this whole file exists to catch:
 // it passes, and what it is checking is not what it says.
-const MIN_CASES = 497
+const MIN_CASES = 499
 
 let pass = 0
 let fail = 0
@@ -1699,6 +1699,8 @@ const constRoster = [
   ['a boolean literal', 'const ON = true;', false],
   ['an alias of another binding', 'const A = SC_A;', false],
   ['a dotted alias of a SCREAMING_CASE constant', 'const A = mod.THING;', false],
+  ['a single-letter lower-case dotted alias (#7698)', 'const x = a.b;', true],
+  ['a single-letter UPPER dotted alias (#7698)', 'const X = a.B;', false],
   ['a dotted alias of a container (#7698)', 'const pendingDeltas = deltaFlusher.pendingDeltas;', true],
   ['a multi-segment dotted alias (#7698)', 'const m = a.b.c.items;', true],
   ['a multi-segment dotted alias of a constant (#7698)', 'const n = a.b.MAX_N;', false],
