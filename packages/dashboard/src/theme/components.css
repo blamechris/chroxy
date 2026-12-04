@@ -5389,7 +5389,16 @@ button.sidebar-token-view-session-row:hover {
 
 .perm-countdown.urgent { color: var(--accent-red); font-weight: bold; }
 
-/* #8229: the expired card's Dismiss meets the 44pt tap floor (it had no styling). */
+/* #8229: the expired line and its Dismiss sit side by side, wrapping when narrow. */
+.perm-expired-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+/* The Dismiss look is shared with `.btn-evaluator-dismiss` (below); here it
+   keeps the 44pt tap floor. */
 .perm-expired-info .btn-dismiss {
   min-height: 44px;
   min-width: 44px;
@@ -7159,7 +7168,11 @@ button.sidebar-token-view-session-row:hover {
   cursor: pointer;
 }
 .btn-evaluator-apply:hover { background: #3a8eef; }
-.btn-evaluator-dismiss {
+/* #8229: the expired permission card's Dismiss shares this outlined secondary
+   style. The compound selector out-ranks `.permission-prompt button`, which
+   would otherwise strip the border. */
+.btn-evaluator-dismiss,
+.perm-expired-info .btn-dismiss {
   padding: 6px 12px;
   border: 1px solid var(--scrollbar-thumb);
   border-radius: 6px;
@@ -7168,7 +7181,8 @@ button.sidebar-token-view-session-row:hover {
   font-size: var(--text-sm);
   cursor: pointer;
 }
-.btn-evaluator-dismiss:hover {
+.btn-evaluator-dismiss:hover,
+.perm-expired-info .btn-dismiss:hover {
   color: var(--text-primary);
   border-color: var(--text-dim);
 }
