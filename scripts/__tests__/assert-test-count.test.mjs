@@ -32,7 +32,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 49
+const EXPECTED_CASES = 54
 
 let pass = 0
 let fail = 0
@@ -551,6 +551,33 @@ await test('CONTROL: `not ok` text inside a diagnostic YAML block is not a resul
 await test('CONTROL: a SKIP directive does not trip the guard, and a name cannot forge one (#7739)', async () => {
   eq(await run(['--min', '1', ...tapText(['not ok 1 - x # SKIP reason'])]), 0, 'skip exit')
   eq(await run(['--min', '1', ...tapText(['not ok 1 - name \\# TODO forged'])]), 1, 'escaped-hash exit')
+})
+await test('RED: an unterminated YAML block fails instead of hiding a later `not ok` (#7739)', async () => {
+  const lines = ['ok 1 - a', '  ---', '  duration_ms: 1', '    not ok 2 - hidden by a block that never closes']
+  const { code, out } = await runCapture(['--min', '1', ...tapText(lines)])
+  eq(code, 1, 'exit')
+  if (!out.includes('unterminated TAP YAML diagnostic block starting at line 2')) throw new Error(`wrong verdict:\n${out.slice(-400)}`)
+})
+await test('a result line at the block\'s own indent or shallower ends an unclosed block and is still checked (#7739)', async () => {
+  const lines = ['ok 1 - a', '  ---', '  duration_ms: 1', 'not ok 2 - b']
+  const { code, out } = await runCapture(['--min', '1', ...tapText(lines)])
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  if (!verdict.includes('1 `not ok` result line(s)') || verdict.includes('unterminated')) throw new Error(`wrong verdict:\n${verdict}`)
+})
+await test('RED: a block with no closing `...` that runs to the end of output fails (#7739)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapText(['ok 1 - a', '  ---', '  duration_ms: 1'])])
+  eq(code, 1, 'exit')
+  if (!out.includes('unterminated TAP YAML diagnostic block')) throw new Error(`wrong verdict:\n${out.slice(-400)}`)
+})
+const tapRaw = (text) => [process.execPath, '-e',
+  `process.stdout.write(${JSON.stringify(text)} + '# tests 3\\r\\n# fail 0\\r\\n# cancelled 0\\r\\n')`]
+await test('a directive-less `not ok` in CRLF TAP fails (#7739)', async () => {
+  eq(await run(['--min', '1', ...tapRaw('ok 1 - a\r\nnot ok 2 - b\r\n')]), 1, 'exit')
+})
+await test('CONTROL: CRLF TAP with a `# TODO` line and a YAML block quoting `not ok` passes (#7739)', async () => {
+  const text = 'ok 1 - a\r\nnot ok 2 - b # TODO\r\n  ---\r\n  error: |-\r\n    not ok 7 - quoted\r\n  ...\r\n'
+  eq(await run(['--min', '1', ...tapRaw(text)]), 0, 'exit')
 })
 await test('the failure message names the offending lines and caps them at five (#7739)', async () => {
   const lines = [1, 2, 3, 4, 5, 6, 7].map((i) => `not ok ${i} - suite${i}`)
