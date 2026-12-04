@@ -430,6 +430,15 @@ export function analyzeSources(sources) {
       }
       const fn = nearestFn(anc)
       const fi = fn ? fnInfo.get(fn) : null
+      // What reaches parameter `i` of forwarder `f` at call `n` is judged here, in the CALLER's scope. An explicit
+      // argument is the caller's own expression, so a forwarding parameter of the caller counts. A DEFAULT is an
+      // expression of the forwarder's scope: a name in it is not the caller's parameter, so it gets no such credit
+      // and must be provably cost-free on its own (an object literal that costFreeObject accepts, or a literal).
+      const argPayloadOk = (n, f, i) => {
+        if (n.arguments[i] !== undefined) return payloadOk(n.arguments[i])
+        const prm = f.params[i]
+        return prm?.type !== 'AssignmentPattern' || prm.right.type === 'Literal' || costFreeObject(prm.right)
+      }
       const payloadOk = (p) => !p || costFreeObject(p) || (p.type === 'Identifier' && fi && fi.params.includes(p.name) && fi.payloadIdx.has(fi.params.indexOf(p.name)))
       if (info && n.type === 'CallExpression' && n.callee.type === 'Identifier' && n.callee.name === 'computePromptCostUsd') info.estimates = true
 
@@ -450,7 +459,7 @@ export function analyzeSources(sources) {
         // name a forwarder with a BUILT-IN event (`(a, p) => this.emit('result', p)`) whose payload is not argument 0, so
         // every such forwarder's effective payload (the argument, else the parameter's default) must be cost-free.
         const hiddenForwarderOk = () => [...fnInfo.values()].every((f) => !f.payloadIdx.size || f.eventIdx !== null ||
-          [...f.payloadIdx].every((i) => { const e = effectiveArg(n, f.node, i); return e === undefined || e.type === 'Literal' || payloadOk(e) }))
+          [...f.payloadIdx].every((i) => { const e = effectiveArg(n, f.node, i); return e === undefined || e.type === 'Literal' || argPayloadOk(n, f.node, i) }))
         if (isComputedKeyCall(n) && (n.callee.object.type === 'ThisExpression' || n.arguments.length >= 2) &&
             (n.arguments.some((a) => a.type === 'SpreadElement') || !hiddenForwarderOk() ||
               (!(isStr(n.arguments[0]) && !isStr(n.arguments[0], 'result')) && !n.arguments.every((a) => a.type === 'Literal' || payloadOk(a))))) {
@@ -465,7 +474,7 @@ export function analyzeSources(sources) {
           for (const i of ti.payloadIdx) {
             const arg = effectiveArg(n, ti.node, i)
             // A missing argument for a DEFAULTED parameter runs the default: effectiveArg yields it.
-            const bad = n.arguments.some((a) => a.type === 'SpreadElement') || !payloadOk(arg)
+            const bad = n.arguments.some((a) => a.type === 'SpreadElement') || !argPayloadOk(n, ti.node, i)
             if (bad && !exemptCall(anc, n)) {
               site(`call of forwarder ${ti.name ?? '<anonymous>'}() with an argument not provably cost-free`, arg && readsTotalCostUsd(arg))
             }
@@ -585,9 +594,12 @@ export function emitHelperProblems(text, file) {
     } else if (n.type === 'MemberExpression' && isEmitName(memberName(n))) {
       ref = true
     }
-    if (n.type === 'Property' && parent?.type === 'ObjectPattern' && !n.computed && isEmitName(n.key.name)) {
+    if (n.type === 'Property' && parent?.type === 'ObjectPattern') {
+      // keyName reads `emit`, 'emit' and ['emit'] alike; a computed non-literal key (null) could be any of them.
+      const kn = keyName(n)
       const v = n.value.type === 'AssignmentPattern' ? n.value.left : n.value
-      if (!(v.type === 'Identifier' && v.name === n.key.name)) problems.push(`${file}:${n.loc.start.line} the injected emit is destructured under another name`)
+      if (kn === null) problems.push(`${file}:${n.loc.start.line} a computed non-literal key in a destructuring pattern could rename the injected emit`)
+      else if (isEmitName(kn) && !(v.type === 'Identifier' && v.name === kn)) problems.push(`${file}:${n.loc.start.line} the injected emit is destructured under another name`)
     }
     if (n.type === 'MemberExpression' && n.computed && n.object.type === 'ThisExpression' && !isStr(n.property)) {
       problems.push(`${file}:${n.loc.start.line} a computed non-literal key on this: the injected emit could be reached through it`)
@@ -784,6 +796,12 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
     const cls = analyzeSources([BASE, { file: 's.js', text: "export class S extends BaseSession {\n fin(a, p = data) { this.emit('result', p) }\n run() { this.fin(1, { cost: null }); this['f' + 'in']('x') }\n}" }])
     assert.ok(cls.classes.get('S').sites > 0, 'a class-method forwarder with a non-cost-free default escaped a computed-key call')
   })
+  it('SCOPE: a forwarder default is judged on its own, never as a forwarded parameter of the CALLER', () => {
+    // `data` in `p = data` is the forwarder's own scope; the caller happens to have a forwarded parameter named `data`
+    assert.ok(sitesOf(session("const fin = (a, p = data) => this.emit('result', p)\nfin(1, { cost: null })\nconst fwd = (data) => { this.emit('result', data); this['fi' + 'n']('x') }\nfwd({ cost: null })")) > 0, 'a default borrowed the caller\'s forwarded parameter (computed-key call)')
+    assert.ok(sitesOf(session("const fin = (a, p = data) => this.emit('result', p)\nfin(1, { cost: null })\nconst fwd = (data) => { this.emit('result', data); fin(1) }\nfwd({ cost: null })")) > 0, 'a default borrowed the caller\'s forwarded parameter (direct call)')
+    assert.equal(sitesOf(session("const fin = (a, p = { cost: null }) => this.emit('result', p)\nfin(1, { cost: null })\nconst fwd = (data) => { this.emit('result', data); this['fi' + 'n']('x'); fin(1) }\nfwd({ cost: null })")), 0, 'a cost-free default is fine from inside a forwarder')
+  })
   it('accepted escapes of the computed-key rule (see header): a future tightening should flip these on purpose', () => {
     const msg = 'accepted escape, see header: a future tightening should flip this'
     assert.equal(sitesOf(session("const self = this\nself[k](data)")), 0, msg)
@@ -834,6 +852,10 @@ describe('the cost-forwarding scanner catches each way a session can emit a fini
     assert.deepEqual(stored('_emit', "this._emit('stream_end', x)").problems, [])
     assert.ok(emitHelperProblems("export function f(a, emit) {\n  emit.call(null, 'result', a)\n}", 'h.js').problems.length > 0, 'emit.call escaped')
     assert.ok(emitHelperProblems("export function f(a, emit) {\n  forward(emit)\n}", 'h.js').problems.length > 0, 'emit passed on escaped')
+    for (const pat of ["{ 'emit': send }", "{ '_emit': send }", "{ ['emit']: send }", "{ ['_emit']: send }", '{ [k]: send }']) {
+      assert.ok(emitHelperProblems(`export function f(a, ${pat}) {\n  send('result', a)\n}`, 'h.js').problems.length > 0, `${pat} renamed the injected emit unseen`)
+    }
+    assert.deepEqual(emitHelperProblems("export function f(a, { 'emit': emit }) {\n  emit('models_updated', a)\n}", 'h.js').problems, [], 'a string-literal key keeping the name is fine')
     assert.ok(emitHelperProblems("export function f(a, { emit: send }) {\n  send('result', a)\n}", 'h.js').problems.length > 0, 'a renamed destructured parameter escaped')
     assert.deepEqual(emitHelperProblems("export function f(a, emit) {\n  if (typeof emit === 'function') emit('models_updated', a)\n}", 'h.js').problems, [])
   })
