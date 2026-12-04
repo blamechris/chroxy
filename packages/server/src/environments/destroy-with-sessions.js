@@ -137,10 +137,13 @@ export async function destroyEnvironmentWithSessions({
   // container is touched), and again after the backend teardown succeeded (for a
   // session that attached during it). Not called when the teardown threw.
   const onLiveSessions = hasSessionManager
-    ? (ids) => {
+    ? (ids, { containerGone = false } = {}) => {
         const pending = ids.filter((id) => !attempted.has(id))
         if (pending.length === 0) return
-        log.warn(`force-destroy: ${pending.length} session(s) attached to ${environmentId} after the cascade drained it — tearing them down cleanly before the container goes: ${pending.join(', ')}`)
+        const tail = containerGone
+          ? 'tearing them down now (the container is already removed)'
+          : 'tearing them down cleanly before the container goes'
+        log.warn(`force-destroy: ${pending.length} session(s) attached to ${environmentId} after the cascade drained it — ${tail}: ${pending.join(', ')}`)
         for (const sessionId of pending) destroyOne(sessionId)
       }
     : undefined

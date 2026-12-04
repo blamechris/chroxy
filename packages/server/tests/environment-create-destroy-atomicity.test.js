@@ -72,7 +72,7 @@ function gate() {
 const macrotask = () => new Promise((resolve) => setImmediate(resolve))
 
 describe('#7589 create/destroy atomicity through the real handler and cascade', () => {
-  let tmpDir, envManager, mgr, removed, restartGate, restartEntered, destroyGate, destroyFailure
+  let tmpDir, envManager, mgr, removed, restartGate, restartEntered, destroyGate, destroyFailure, imageGate, imageFailure
 
   beforeEach(() => {
     removed = []
@@ -80,6 +80,8 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
     restartEntered = null
     destroyGate = null
     destroyFailure = null
+    imageGate = null
+    imageFailure = null
     tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-env-atomicity-'))
     const backend = {
       async createEnvironment() {
@@ -97,7 +99,10 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
         if (destroyFailure) { const err = destroyFailure; destroyFailure = null; throw err } // one-shot
         removed.push(containerId)
       },
-      async removeImage() {},
+      async removeImage() {
+        if (imageGate) await imageGate.promise
+        if (imageFailure) { const err = imageFailure; imageFailure = null; throw err } // one-shot
+      },
     }
     envManager = new EnvironmentManager({ statePath: join(tmpDir, 'environments.json'), backend })
     mgr = new SessionManager({
@@ -279,6 +284,56 @@ describe('#7589 create/destroy atomicity through the real handler and cascade', 
     assert.ok(envManager.get(env.id), 'the environment survives a failed teardown')
     assert.ok(mgr.getSession(survivor), 'and so does the session on it')
     assert.deepEqual(calls, [], 'no teardown was issued for it')
+    assert.equal(envManager._destroying.size, 0)
+  })
+
+  const withSnapshot = async () => {
+    const env = await makeEnv()
+    env.snapshots = [{ image: 'snap-img' }] // the manager hands back its live record
+    assert.ok(envManager.get(env.id).snapshots.length === 1, 'fixture: the snapshot is on the record')
+    return env
+  }
+
+  it('#9509: a session that attaches DURING the snapshot removal is still torn down before the record goes', async () => {
+    const env = await withSnapshot()
+    imageGate = gate()
+    const order = []
+    mgr.on('session_destroyed', ({ sessionId }) => order.push(`session:${sessionId}`))
+    envManager.on('environment_destroyed', ({ id }) => order.push(`env:${id}`))
+
+    const cascade = destroyEnvironmentWithSessions({
+      environmentManager: envManager, sessionManager: mgr, environmentId: env.id, force: true,
+    })
+    await macrotask() // the container is removed; destroy() is parked in removeImage
+    assert.deepEqual(removed, [env.containerId])
+    const straggler = createDirect(env)
+    imageGate.open()
+    await cascade
+
+    assert.equal(mgr.getSession(straggler), null)
+    assert.deepEqual(order, [`session:${straggler}`, `env:${env.id}`])
+    assert.equal(envManager.get(env.id), null)
+    assert.equal(envManager._destroying.size, 0)
+  })
+
+  it('#9509: a snapshot removal that throws skips the backstop; environment and session survive, mark released', async () => {
+    const env = await withSnapshot()
+    destroyGate = gate() // the session attaches in the container teardown, BEFORE the snapshot loop
+    imageFailure = new Error('rmi failed')
+    const calls = spyDestroySession()
+
+    const cascade = destroyEnvironmentWithSessions({
+      environmentManager: envManager, sessionManager: mgr, environmentId: env.id, force: true,
+    }).then(() => null, (e) => e)
+    await macrotask()
+    const survivor = createDirect(env)
+    destroyGate.open()
+    const err = await cascade
+
+    assert.match(err.message, /rmi failed/)
+    assert.ok(envManager.get(env.id), 'the environment survives')
+    assert.ok(mgr.getSession(survivor), 'and so does the session on it')
+    assert.deepEqual(calls, [])
     assert.equal(envManager._destroying.size, 0)
   })
 

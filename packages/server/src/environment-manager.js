@@ -469,7 +469,7 @@ export class EnvironmentManager extends EventEmitter {
       // straggler to the caller's teardown NOW — synchronously, still under the
       // lock, before the first `await` below — so it dies cleanly while its
       // container is alive instead of being `docker rm -f`ed from under it.
-      this._tearDownStragglers(envId, env, force, onLiveSessions, 'before the backend teardown')
+      this._tearDownStragglers(envId, env, force, onLiveSessions, false)
 
       // #7575 — mark the environment mid-teardown BEFORE the first `await`, while
       // this method still holds the lock and no other task can run. `destroy` is
@@ -546,7 +546,7 @@ export class EnvironmentManager extends EventEmitter {
         // whole policy), so a deferred attach during ITS teardown stays a residual
         // window. No `await` between here and the delete/mark release below, so
         // nothing can attach after this call.
-        this._tearDownStragglers(envId, env, force, onLiveSessions, 'after the backend teardown')
+        this._tearDownStragglers(envId, env, force, onLiveSessions, true)
 
         this._environments.delete(envId)
         this._persist()
@@ -568,16 +568,17 @@ export class EnvironmentManager extends EventEmitter {
 
   /**
    * #7589 / #9509 — hand whatever is attached to the caller's teardown. Forced
-   * destroys only; synchronous; never throws (a failing teardown must not stop the
+   * destroys only (`containerGone` tells the callback whether the backend teardown
+   * already ran); synchronous; never throws (a failing teardown must not stop the
    * destroy the operator forced).
    */
-  _tearDownStragglers(envId, env, force, onLiveSessions, when) {
+  _tearDownStragglers(envId, env, force, onLiveSessions, containerGone) {
     if (!force || typeof onLiveSessions !== 'function') return
     if (!Array.isArray(env.sessions) || env.sessions.length === 0) return
     try {
-      onLiveSessions([...env.sessions])
+      onLiveSessions([...env.sessions], { containerGone })
     } catch (err) {
-      log.error(`force-destroy: straggler teardown failed for ${envId} (${when}): ${err?.stack || err}`)
+      log.error(`force-destroy: straggler teardown failed for ${envId} (container ${containerGone ? 'already removed' : 'still alive'}): ${err?.stack || err}`)
     }
   }
 
