@@ -6794,9 +6794,18 @@ export class SessionManager extends EventEmitter {
         // sanitised input only as a single `tool_input_delta`, so
         // `tool_input_recorded` (#8371) never fires for it and the `tool_start`
         // history entry stays `input: null` -- a replay of a running tool lost
-        // its input summary. Fold a COMPLETE delta into history. Every emitter
-        // sends the sanitised full input in one frame (#8135 / #8137); a chunk
-        // that is not a whole JSON object is ignored, never stitched together.
+        // its input summary. Fold a COMPLETE delta into history. The fold
+        // relies on every emitter sending the sanitised full input in one
+        // frame (#8135 / #8137): byok-session.js, cli-session.js and
+        // sdk-session.js each emit `JSON.stringify()` of what
+        // `this._recordToolInput()` returned, which runs `sanitizeToolInput`
+        // (redaction.js). A new emitter must keep that contract, or a
+        // complete-looking partial would overwrite a better input here. A
+        // chunk that is not a whole JSON object is ignored, never stitched
+        // together, and a later tool_result backfill still wins. The parsed
+        // copy is not registered with `markSanitized`: the one
+        // `isSanitizedToolInput` check (`boundPermissionOutcomeInput`) reads a
+        // permission event's own input, never this history entry.
         if (event === 'tool_input_delta') {
           const input = parseWholeToolInput(data?.partialJson)
           if (input !== undefined) this._history.backfillToolInput(sessionId, data.toolUseId, input)
