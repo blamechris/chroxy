@@ -511,6 +511,10 @@ npm run lint
 - [Changelog](CHANGELOG.md)
 - Security internals: [bearer-token authority](docs/security/bearer-token-authority.md), [permission floor](docs/security/permission-floor.md), [encryption threat model](docs/security/encryption-threat-model.md), [credentials at rest](docs/security/credentials-at-rest.md), [spawned-binary provenance](docs/security/spawned-binary-provenance.md)
 
+## Research and benchmarks
+
+Chroxy is included in [ReviewBench](https://github.com/review-bench/ReviewBench), an open AI code review benchmark developed by GitHub and Microsoft. Its corpus includes [Chroxy PR #2266](https://github.com/blamechris/chroxy/pull/2266), which adds validation to the automated versioning workflow. See the [benchmark mirror](https://github.com/review-bench/blamechris_chroxy) and [official announcement](https://github.blog/ai-and-ml/github-copilot/reviewbench-an-open-benchmark-for-ai-code-review/).
+
 ## Contributing
 
 Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting a PR.
