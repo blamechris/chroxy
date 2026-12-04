@@ -17,6 +17,8 @@ export interface ActivityEntry {
   eventType: SessionNotification['eventType'];
   message: string;
   timestamp: number;
+  /** Set for request-scoped events (permission); one row per (requestId, eventType). */
+  requestId?: string;
 }
 
 const ACTIVITY_STORAGE_KEY = 'chroxy_activity_history';
@@ -85,9 +87,24 @@ export const useNotificationStore = create<NotificationState>((set) => ({
         eventType: notification.eventType,
         message: notification.message,
         timestamp: notification.timestamp,
+        ...(notification.requestId ? { requestId: notification.requestId } : {}),
       };
       const cutoff = Date.now() - ACTIVITY_TTL_MS;
-      const updated = [...state.activityHistory, entry]
+      // A re-delivered request (reconnect resend, subscribe replay) must not add a
+      // second row: update the prior row for the same (requestId, eventType) in
+      // place, keeping its position and first-arrival timestamp. The history is
+      // AsyncStorage-backed, so this holds after in-memory state resets.
+      const priorIdx = entry.requestId
+        ? state.activityHistory.findIndex(
+            (e) => e.requestId === entry.requestId && e.eventType === entry.eventType,
+          )
+        : -1;
+      const merged = priorIdx === -1
+        ? [...state.activityHistory, entry]
+        : state.activityHistory.map((e, i) =>
+            i === priorIdx ? { ...entry, id: e.id, timestamp: e.timestamp } : e,
+          );
+      const updated = merged
         .filter((e) => e.timestamp > cutoff)
         .slice(-MAX_ACTIVITY_ENTRIES);
       persistActivity(updated);
