@@ -3016,6 +3016,77 @@ replaces the search with identity plus observation:
 - a fixture that ends on its own writes `<fixture>.ended`, and a pid that ended
   with that marker fails, because the wrapper did not end it.
 
+**Proof.** Per the PR: with a wrapper that returns 124 and reaps nothing, the
+original harness exits 0 with both fixtures alive, and the modified harness
+exits 1 with exactly the two liveness cases red, naming the pids the stand-in
+started. An identity never written, malformed or unterminated also goes red. A
+reviewer ran a stand-in that returns 124 and reaps nothing on Linux (Debian 12,
+bash 5.2, procps 4.0.2): both liveness cases went red there, and so did other
+cases, the passthrough-rc ones, which an always-124 stand-in breaks by
+construction. The entry's writer did not re-run any of these.
+
+**The fix's first revision carried a second instance, caught in review before
+landing.** Its "terminated" branch accepted a `Z` row from `ps` before checking
+that `ps` had succeeded or had listed the asking process, so a failing or
+partial `ps` could pass the case. That is the same shape one layer down: a
+"cannot observe" outcome and a "terminated" outcome reading alike. The merged
+probe counts nothing `ps` prints unless it exited 0, every line is one
+well-formed row for one of the two pids asked about, and the harness's own pid
+is among them. Asking about the harness in the same call is what makes a `ps`
+exit status meaningful: a `ps` able to look exits 0 even when the fixture is
+gone, so a failing, silent or partial one is "unknown", not "gone". The PR
+records this as tested on macOS, with the reviewer's Linux run confirming it
+for procps.
+
+**Guard against it:** when a check looks for a thing by a property of that
+thing, ask whether the thing controls that property. A process can replace its
+argv, a file can be renamed, a record can be rewritten: the search then reports
+"not found" for a subject that is still there. Identify the subject by
+something it cannot change out from under you (a pid it recorded, a handle you
+hold), and make "could not identify" and "could not observe" fail, never pass.
+The same holds for the observer: one that cannot tell "absent" from "unable to
+look" reports the same outcome for both.
+
+### 39. The measurement torn down before the observation it waited for — `#7041`
+
+`packages/server/tests/bounded-regex.test.js` has a case that runs each
+adversarial pattern in `CORPUS` through the bounded matcher and checks the
+daemon "stays responsive": a `setInterval` heartbeat on the test's own thread
+records `worstGap`, the longest gap between ticks, and the case asserted
+`worstGap < 250`. The point is that a match which ran inline would hold the
+event loop for seconds, and the heartbeat would see it.
+
+It could not see it. The test cleared the interval immediately after
+`await matcher.test(...)` returned. If the match had run on the main thread and
+blocked the loop, the tick that would have recorded the block was overdue, but a
+timer only fires in the next timer phase. The `await` resumed as a microtask,
+ahead of that phase, and `clearInterval(beat)` cancelled the overdue tick before
+it ran. A blocked loop and a free loop therefore both left `worstGap` at a few
+milliseconds. The assertion had a threshold and a message, and no input that
+could exceed the one: success and not-checking were the same outcome.
+
+The heartbeat was not the only thing in that loop that timed the match. The
+test also took `Date.now()` before and after the call and asserted
+`took < 1000`, which would have caught an inline match by a different route. That
+absolute elapsed-time ceiling is the flake class `#7041` was filed to remove, and
+`#9466` removed it along with its siblings. That made the heartbeat the only
+detector for "the matcher blocked this thread", and the only one that was inert.
+This entry is not a claim that the case was always unguarded: it is that the
+measurement meant to survive the removal had never been able to fail, which
+nothing showed while a second assertion happened to cover for it.
+
+The fix (`#9466`, test-only) changes the order of teardown, not the threshold:
+
+- after the match resolves, the test yields one timer turn
+  (`await new Promise((resolve) => setTimeout(resolve, 10))`) before the
+  heartbeat is read, so an overdue tick runs, and records its gap, first;
+- `clearInterval(beat)` moves into a `finally`, so a throw from the match cannot
+  leak a 5 ms interval into the runner;
+- `worstGap` is kept but loosened from 250 to 1000: it is now a generous smoke
+  check beside the structural proof. Elapsed time is no longer
+  asserted per pattern: `matched === false` and the `timeouts` counter after the
+  loop are the structural proof the deadline ended each match.
+
 **Proof.** With the matcher forced to run inline
 (`chain.then(() => new RegExp(source, 'i').test(str))` in place of `run()` in
 `bounded-regex.js`), and the case run alone under `--test-name-pattern`:
