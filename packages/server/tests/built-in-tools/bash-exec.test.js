@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { executeBash } from '../../src/built-in-tools/bash-exec.js'
+import { ChildProcess } from 'node:child_process'
+import { executeBash, HARD_KILL_GRACE_MS } from '../../src/built-in-tools/bash-exec.js'
+import { recordTimerArms } from '../test-helpers.js'
 
 /**
  * Tests for built-in-tools/bash-exec.js — basic exec, timeout, abort,
@@ -99,7 +101,7 @@ describe('executeBash', () => {
     await assert.rejects(() => executeBash({ command: 'echo x', timeoutMs: -5 }), /positive number/)
   })
 
-  it('SIGKILL DOES escalate when the child ignores SIGTERM past the grace window (#4067)', { timeout: 10_000 }, async () => {
+  it('SIGKILL DOES escalate when the child ignores SIGTERM past the grace window (#4067)', { timeout: 60_000 }, async (t) => {
     // Why this is the right shape:
     //
     // At t=200ms the timeoutHandle fires and calls
@@ -118,23 +120,95 @@ describe('executeBash', () => {
     //             → SIGKILL fires, child dies, executeBash returns
     //
     // So this test is specifically arranged so the OLD guard would
-    // wedge (hang past the 10s test-runner timeout = failure) and the
-    // NEW guard escalates cleanly. `trap "" TERM` silently ignores
-    // SIGTERM. Command is passed directly to executeBash — which
+    // wedge and the NEW guard escalates cleanly. `trap "" TERM` silently
+    // ignores SIGTERM. Command is passed directly to executeBash — which
     // already wraps it in `bash -c` — to avoid a double-bash where the
     // trap might be installed in the wrong process (Copilot review).
-    const t0 = Date.now()
-    const r = await executeBash({
+    //
+    // #9457: the old shape used a 10s runner timeout as both the hang
+    // detector and a wall-clock budget, so a slow-but-healthy escalation on a
+    // loaded host false-redded. Now the assertion is structural:
+    //   - the hard-kill timer (HARD_KILL_GRACE_MS) was armed and FIRED, and
+    //   - a SIGKILL was actually delivered (process.kill / child.kill spies) by the time the
+    //     timer callback returned, and
+    //   - the child died of SIGKILL.
+    // A regressed guard is caught the moment the timer has fired without a
+    // SIGKILL having been sent (no waiting on a clock); a slow host only
+    // delays the timer, which nothing here bounds. The 60s runner timeout is
+    // a backstop for a hang the watchdog cannot see, not an assertion.
+    const arms = recordTimerArms(t)
+    const realKill = process.kill
+    const kills = []
+    t.mock.method(process, 'kill', (pid, sig) => {
+      kills.push({ pid, sig })
+      return realKill.call(process, pid, sig)
+    })
+    // killProcessTree signals descendants through process.kill but the DIRECT
+    // child through child.kill(), so spy both or the direct child's SIGKILL
+    // is invisible (and so is its pid, for the leak cleanup below).
+    const realChildKill = ChildProcess.prototype.kill
+    t.mock.method(ChildProcess.prototype, 'kill', function (sig) {
+      kills.push({ pid: this.pid, sig })
+      return realChildKill.call(this, sig)
+    })
+    const hardArms = () => arms.filter((a) => a.ms === HARD_KILL_GRACE_MS)
+
+    const run = executeBash({
       command: `trap "" TERM; while true; do sleep 0.5; done`,
       timeoutMs: 200,
     })
-    const elapsed = Date.now() - t0
+    // Bound the wait AFTER the escalation, not before it: a slow host delays
+    // the hard-kill timer (unbounded here by design), but once SIGKILL has
+    // been sent the child dies at once, so a child still alive this long after
+    // is a real failure, not load. Failing here keeps a regressed guard from
+    // hanging the runner instead of going red (#7340).
+    const POST_KILL_BOUND_MS = 10_000
+    let watchdogTimer
+    let firedSeenAt = null
+    const watchdog = new Promise((_, reject) => {
+      const tick = () => {
+        const [arm] = hardArms()
+        if (arm && arm.fired) {
+          if (!kills.some((k) => k.sig === 'SIGKILL')) {
+            reject(new Error(
+              'the hard-kill timer fired but no SIGKILL was sent to the TERM-ignoring child — '
+              + 'the #4067 `!child.killed` guard regressed'))
+            return
+          }
+          if (firedSeenAt === null) firedSeenAt = Date.now()
+          else if (Date.now() - firedSeenAt > POST_KILL_BOUND_MS) {
+            reject(new Error(`the child was still alive ${POST_KILL_BOUND_MS}ms after SIGKILL escalation was sent`))
+            return
+          }
+        }
+        watchdogTimer = setImmediate(tick)
+      }
+      tick()
+    })
+    let r
+    let settled = false
+    try {
+      r = await Promise.race([run, watchdog])
+      settled = true
+    } finally {
+      clearImmediate(watchdogTimer)
+      if (!settled) {
+        // A failed race leaves the TERM-ignoring fixture alive (and holding the
+        // runner's stdio open): SIGKILL every pid we signalled. Direct child
+        // included, which killProcessTree signals via child.kill().
+        for (const k of kills) {
+          if (!Number.isInteger(k.pid)) continue
+          try { realKill.call(process, k.pid, 'SIGKILL') } catch {}
+        }
+      }
+    }
     assert.equal(r.timedOut, true, 'timeout MUST fire (precondition for this test)')
-    // SIGKILL was the killing signal — proves the guard fired.
+    const hard = hardArms()
+    assert.equal(hard.length, 1, `exactly one ${HARD_KILL_GRACE_MS}ms hard-kill timer must be armed`)
+    assert.equal(hard[0].fired, true, 'the hard-kill timer must have fired')
+    assert.ok(kills.some((k) => k.sig === 'SIGKILL'), 'SIGKILL must have been sent at the escalation')
+    // SIGKILL was the killing signal — proves the child died by escalation.
     assert.equal(r.signal, 'SIGKILL',
-      `expected signal=SIGKILL after 2s grace, got signal=${r.signal} exitCode=${r.exitCode} — guard regressed?`)
-    // And it took at least HARD_KILL_GRACE_MS (2s) to escalate.
-    assert.ok(elapsed >= 2000,
-      `SIGKILL must wait HARD_KILL_GRACE_MS=2000ms, escalated after only ${elapsed}ms`)
+      `expected signal=SIGKILL after the grace window, got signal=${r.signal} exitCode=${r.exitCode} — guard regressed?`)
   })
 })
