@@ -2661,7 +2661,7 @@ export class ClaudeTuiSession extends BaseSession {
     //
     // Unlike CliSession, which degrades to env-var-only when its base is
     // unusable, this REFUSES: the sink is load-bearing for the permission floor
-    // on the default provider, and a session that ran on without hook
+    // on this provider, and a session that ran on without hook
     // permissions would be the false-safety shape docs/false-safety-guards.md
     // catalogues — success and not-checking reported identically. Surfaced on
     // the same `error`-then-throw path as the PTY/auth failures below, so
