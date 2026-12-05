@@ -298,71 +298,26 @@ beside a growing set, which is the first cause below. The catalogue says so
 itself: consult the entries, not a tally that is stale the moment one merges.
 The recurring causes:
 
-- a hardcoded list next to a set that grows (`#7192`, `#7197`, `#7267`) —
-  including one that lived in **CI config**, where no lint, test or code review
-  of the repo could reach it (`#7270`)
+- a hardcoded list next to a set that grows, even one in CI config that no repo check reaches (`#7192`, `#7197`, `#7267`, `#7270`)
 - "cannot check this" silently treated as "nothing to check" (`#7195`, `#7210`)
-- a precondition that is false, so the body never runs and the job is green
-  (`#7184`, `#7198`)
+- a precondition that is false, so the body never runs and the job is green (`#7184`, `#7198`)
 - testing the source tree when the artifact is what ships (`#7189`)
-- a guard wired to only some of its callers, correct for every input it sees
-  and never reached by the rest (`#7262`)
-- a check that denies *everything*, so its negative tests pass for the wrong
-  reason and would keep passing with the check deleted outright (`#7273`)
-- a validated value handed on to something that parses it under a different
-  grammar — a pathspec, a revision, a glob, a shell word (`#7281`)
-- a guard whose comment describes a stronger check than its code performs — a
-  character class that admits the flag it claims to block, a substring match
-  standing in for a token match (`#7290`, `#7291`)
-- a real defence against the *neighbouring* class, mistaken for cover — shell
-  quoting stops the shell, and the quoted word still begins with `-` when the
-  spawned program runs its own option parser over it (`#7295`)
-- a guard that HANGS instead of failing — `assert.match` against a multi-KB
-  source slice wedges `node --test` with an empty TAP stream, so its two states
-  are green and "flake", never red (`#7340`)
-- a guard whose precondition a NEIGHBOURING loop falsifies — a per-frame re-pin
-  holds the "this scroll was ours" flag continuously and restores the position
-  the guard tests, so `programmatic && atBottom` is true by construction and the
-  user-scrolled-up branch is never reached (`#7399`)
-- the TEST RUNNER itself dropping results — `--test-force-exit` reported 154 to
-  192 of one file's 192 tests across five runs, every run `# fail 0` and exit 0,
-  while a side-channel proved all 192 had executed (`#7400`)
-- a coverage test whose EXPECTATION is derived from its own subject — a parity
-  test that iterated `ALL_CATEGORIES` and checked a map built from
-  `ALL_CATEGORIES`, so it could not go red and never once compared the two
-  rosters it was named for (`#7424`)
-- a filter whose terms match NOTHING, so the gate is satisfied by zero rows —
-  `/batch-merge`'s CI gate named two check contexts this repo has never produced,
-  selected 0 of a real PR's 23, and reported "no required check is failing" on a
-  payload containing `Server Tests=FAILURE` (`#7503`); its first FIX then
-  reintroduced the shape one layer down, classifying with an external `jq` whose
-  failure yields the same empty list as "nothing wrong" — ask that question of
-  every tool a gate shells out to (`#7540` review)
-- a roster checked in only ONE direction — every name in the list is a real job,
-  while nothing asks whether a real job is in the list; the same gap was filed
-  four times, once per job, before anyone read it as a missing invariant
-  (`#7199`, `#7216`, `#7544`, `#7639`)
-- a test suite that runs in NO job — executable, passing, and named by no
-  workflow step for its whole life, while guarding the release updater-feed
-  merge; the same sweep found that nothing in `.github/` had ever `bash -n`'d a
-  shell script (`#7504`)
-- a guard that asserts its subject's SPELLING because the subject lives where
-  nothing can execute it — three regexes over a CI step's YAML text, 6/6
-  mutations of that step surviving, four of them SILENTLY and two turning the
-  sweep into a no-op that reports success. The sharpest EXCLUDES a subtree, so
-  the asserted literal stays byte-for-byte intact while seven files leave the
-  sweep; the issue's own APPEND spelling widens instead, because git UNIONS
-  pathspecs (`#7646`)
-- a hand-rolled harness that reports success over ZERO cases — eleven of this
-  repo's sixteen printed their usual summary with every counter at zero and
-  exited 0, `merge-updater-feeds.test.sh` (the release updater-feed merge)
-  among them. The bug report's own table listed five of the eleven, and the
-  enumeration written to replace it found a seventeenth file nobody had scoped
-  in (`#7653`)
-- a search keyed on a property the subject itself changes — `pgrep -f` for a
-  fixture that had `exec`ed away its own argv (`#9088`)
-- a probe cleared before the observation it waits for can run — an interval
-  cancelled in the microtask ahead of its overdue tick (`#7041`)
+- a guard wired to only some of its callers (`#7262`)
+- a check that denies *everything*, so its negative tests pass with the check deleted (`#7273`)
+- a validated value parsed under a different grammar downstream: a pathspec, revision, glob or shell word (`#7281`)
+- a guard whose comment promises a stronger check than its code performs (`#7290`, `#7291`)
+- a real defence against the *neighbouring* class mistaken for cover: quoting stops the shell, not the spawned program's option parser (`#7295`)
+- a guard that HANGS instead of failing, so its two states read as green and "flake" (`#7340`)
+- a guard whose precondition a NEIGHBOURING loop falsifies, so the branch is never reached (`#7399`)
+- the TEST RUNNER dropping results while `# fail 0` and exit 0 (`#7400`)
+- a coverage test whose EXPECTATION is derived from its own subject (`#7424`)
+- a filter whose terms match NOTHING, so zero rows satisfy the gate; ask the same of every tool a gate shells out to (`#7503`, `#7540` review)
+- a roster checked in only ONE direction (`#7199`, `#7216`, `#7544`, `#7639`)
+- a test suite that runs in NO job (`#7504`)
+- a guard that asserts its subject's SPELLING because nothing can execute the subject (`#7646`)
+- a hand-rolled harness that reports success over ZERO cases (`#7653`)
+- a search keyed on a property the subject itself changes (`#9088`)
+- a probe cleared before the observation it waits for can run (`#7041`)
 
 **Collapse to a boolean before asserting against file text.** A failing
 `assert.match(subject, re)` carries the ENTIRE subject as the error's `actual`

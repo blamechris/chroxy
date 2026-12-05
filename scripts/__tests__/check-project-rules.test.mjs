@@ -12,10 +12,19 @@ import { stageScript } from './helpers/stage-script.mjs'
 
 // Count actual completed cases as well as the node:test verdict. The roster
 // guard neuters these increments to prove a zero-case run cannot pass.
-const EXPECTED_CASES = 20
+//
+// The padded-source guard re-runs this file with the real AGENTS.md inflated
+// until its chain sits exactly on the size floor (CHROXY_RULES_TEST_PAD = the
+// bytes added). In that mode only the cases tagged `nested` are registered, so
+// a nested-chain case that goes back to building on SOURCE fails there.
+const PAD_ENV = 'CHROXY_RULES_TEST_PAD'
+const PADDED_RUN = process.env[PAD_ENV] !== undefined
+const NESTED_CASES = 4
+const EXPECTED_CASES = PADDED_RUN ? NESTED_CASES : 21
 let pass = 0
 let fail = 0
-function test(name, fn) {
+function test(name, fn, { nested = false } = {}) {
+  if (PADDED_RUN && !nested) return nodeTest(name, { skip: 'covered by the unpadded run' }, () => {})
   return nodeTest(name, async t => {
     try {
       await fn(t)
@@ -32,18 +41,35 @@ process.once('beforeExit', () => {
     console.error(`HARNESS BROKEN: ran ${ran} cases, expected ${EXPECTED_CASES} — a case stopped executing`)
     process.exitCode = 1
   }
+  if (PADDED_RUN) console.error(`PADDED_RUN_CASES=${pass} FAILED=${fail}`)
 })
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
-const SOURCE = readFileSync(join(REPO, 'AGENTS.md'), 'utf8')
+const REAL_SOURCE = readFileSync(join(REPO, 'AGENTS.md'), 'utf8')
+const PAD_BYTES = PADDED_RUN ? Number(process.env[PAD_ENV]) : 0
+assert.ok(Number.isInteger(PAD_BYTES) && PAD_BYTES >= 0, `${PAD_ENV} must be a non-negative integer`)
+// The real contract, optionally inflated by the padded-source guard.
+const SOURCE = REAL_SOURCE + 'p'.repeat(PAD_BYTES)
+// The smallest root AGENTS.md the checker accepts: the authored title plus every
+// contract heading. A case about ids, ordering or ancestry builds on this, so it
+// neither depends on nor consumes the real AGENTS.md's size headroom.
+const CONTRACT_SECTIONS = [
+  'Project Overview', 'Critical Dev Notes', 'PRIME Compatibility and Authority',
+  'Session Start Protocol', 'Git Workflow', 'Code Style', 'Testing Conventions',
+  'Architecture', 'Dev Commands', 'UI Verification with Maestro', 'Repo Memory MCP', 'Reference',
+]
+const MINIMAL_ROOT = '# Chroxy Development Notes\n\n' + CONTRACT_SECTIONS.map((name, index) => {
+  const id = CHROXY_REQUIRED_PROJECT_RULE_IDS[index]
+  return `<!-- chroxy-required-rule:start ${id} -->\n## ${name}\n\nMinimal.\n<!-- chroxy-required-rule:end ${id} -->\n`
+}).join('\n')
 const SCRIPT = join(REPO, 'scripts/check-project-rules.mjs')
 
-function fixture(t) {
+function fixture(t, { agents = SOURCE } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'chroxy-project-rules-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const init = spawnSync('git', ['init', '--quiet', root], { encoding: 'utf8', timeout: 10000 })
   assert.equal(init.status, 0, init.stderr)
-  writeFileSync(join(root, 'AGENTS.md'), SOURCE)
+  writeFileSync(join(root, 'AGENTS.md'), agents)
   writeFileSync(join(root, 'CLAUDE.md'), '@AGENTS.md\n')
   writeFileSync(join(root, 'GEMINI.md'), '@./AGENTS.md\n')
   stageScript(SCRIPT, join(root, 'scripts'))
@@ -134,7 +160,7 @@ test('both adapters fail on wrong, empty, missing, duplicated, fenced, or commen
 })
 
 test('unsupported layers fail even when root settings are Git-ignored', t => {
-  const root = fixture(t)
+  const root = fixture(t, { agents: MINIMAL_ROOT })
   for (const path of ['AGENTS.override.md', '.codex/config.toml', '.gemini/settings.json', 'packages/nested/CLAUDE.md', 'packages/nested/GEMINI.md', 'packages/nested/AGENTS.override.md']) {
     const file = join(root, path)
     mkdirSync(dirname(file), { recursive: true })
@@ -146,7 +172,7 @@ test('unsupported layers fail even when root settings are Git-ignored', t => {
 })
 
 test('ignored nested instructions are still checked in inventoried project directories', t => {
-  const root = fixture(t)
+  const root = fixture(t, { agents: MINIMAL_ROOT })
   const directory = join(root, 'packages/nested')
   mkdirSync(directory, { recursive: true })
   writeFileSync(join(directory, 'source.js'), '// project source\n')
@@ -163,7 +189,7 @@ test('ignored nested instructions are still checked in inventoried project direc
 })
 
 test('nested chains include all ancestor files and the shared 23-byte separator', t => {
-  const root = fixture(t)
+  const root = fixture(t, { agents: MINIMAL_ROOT })
   assert.equal(Buffer.byteLength(DOC_SEPARATOR), 23)
   const directory = join(root, 'packages/nested')
   mkdirSync(directory, { recursive: true })
@@ -175,10 +201,10 @@ test('nested chains include all ancestor files and the shared 23-byte separator'
   assert.ok(nested.margin >= MIN_MARGIN_BYTES)
   writeFileSync(join(directory, 'AGENTS.md'), 'x'.repeat(DOC_CAP_BYTES))
   red(root, "source 'project:packages/nested/AGENTS.md'")
-})
+}, { nested: true })
 
 test('lexically early nested rules are compiled in root-to-target directory order', t => {
-  const root = fixture(t)
+  const root = fixture(t, { agents: MINIMAL_ROOT })
   const parentText = 'NESTED DIRECTORY RULE\n'
   const childText = 'DEEP NESTED DIRECTORY RULE\n'
   mkdirSync(join(root, 'AAA/deeper'), { recursive: true })
@@ -196,10 +222,10 @@ test('lexically early nested rules are compiled in root-to-target directory orde
   assert.deepEqual(childChain.files, ['AGENTS.md', 'AAA/AGENTS.md', 'AAA/deeper/AGENTS.md'])
   assert.deepEqual(childChain.sourceIds, ['project:AGENTS.md', 'project:AAA/AGENTS.md', 'project:AAA/deeper/AGENTS.md'])
   assert.ok(childChain.bytes > parentChain.bytes + Buffer.byteLength(childText))
-})
+}, { nested: true })
 
 test('portable chains use bounded collision-resistant ids for space, Unicode, and long paths', t => {
-  const root = fixture(t)
+  const root = fixture(t, { agents: MINIMAL_ROOT })
   const parts = ['My App', 'café', 'nested-' + 'x'.repeat(90)]
   let directory = root
   const files = ['AGENTS.md']
@@ -237,10 +263,10 @@ test('portable chains use bounded collision-resistant ids for space, Unicode, an
   assert.notEqual(unicodeTarget, literalHashTarget)
   assert.ok(unicodeTarget.startsWith('native:sha256-'))
   assert.ok(literalHashTarget.startsWith('native:sha256-'))
-})
+}, { nested: true })
 
 test('explicit cwd checks a wholly ignored root-to-nested chain and refuses unsafe selections', t => {
-  const root = fixture(t)
+  const root = fixture(t, { agents: MINIMAL_ROOT })
   const ignored = join(root, 'ignored', 'deeper')
   mkdirSync(ignored, { recursive: true })
   writeFileSync(join(root, '.gitignore'), 'ignored/\n')
@@ -268,14 +294,14 @@ test('explicit cwd checks a wholly ignored root-to-nested chain and refuses unsa
   symlinkSync(ignored, join(root, 'linked-cwd'))
   red(root, 'uses a symlink', { args: ['--cwd', 'linked-cwd'] })
   red(root, 'ENOENT', { args: ['--cwd', 'missing-cwd'] })
-})
+}, { nested: true })
 
 test('portable source validation preserves and counts a UTF-8 BOM', t => {
-  const root = fixture(t)
+  const root = fixture(t, { agents: MINIMAL_ROOT })
   const plain = checkProjectRules({ root }).chains.find(chain => chain.directory === '.')
   writeFileSync(join(root, 'AGENTS.md'), Buffer.concat([
     Buffer.from([0xef, 0xbb, 0xbf]),
-    Buffer.from(SOURCE, 'utf8'),
+    Buffer.from(MINIMAL_ROOT, 'utf8'),
   ]))
   const withBom = checkProjectRules({ root }).chains.find(chain => chain.directory === '.')
   assert.equal(withBom.bytes, plain.bytes + 3)
@@ -283,9 +309,9 @@ test('portable source validation preserves and counts a UTF-8 BOM', t => {
 })
 
 test('UTF-8 bytes, rather than JavaScript string length, consume the byte budget', t => {
-  const root = fixture(t)
-  const spare = DOC_CAP_BYTES - MACHINE_BUDGET_BYTES - Buffer.byteLength(SOURCE) - Buffer.byteLength(DOC_SEPARATOR) - MIN_MARGIN_BYTES
-  writeFileSync(join(root, 'AGENTS.md'), SOURCE + 'é'.repeat(Math.floor(spare / 2) + 1))
+  const root = fixture(t, { agents: MINIMAL_ROOT })
+  const spare = DOC_CAP_BYTES - MACHINE_BUDGET_BYTES - Buffer.byteLength(MINIMAL_ROOT) - Buffer.byteLength(DOC_SEPARATOR) - MIN_MARGIN_BYTES
+  writeFileSync(join(root, 'AGENTS.md'), MINIMAL_ROOT + 'é'.repeat(Math.floor(spare / 2) + 1))
   red(root, 'below 2048')
 })
 
@@ -328,7 +354,7 @@ test('failed Git inventory produces a failure, never an empty successful chain',
 
 
 test('dangling nested rule and override symlinks cannot disappear from discovery', t => {
-  const root = fixture(t)
+  const root = fixture(t, { agents: MINIMAL_ROOT })
   const directory = join(root, 'packages/nested')
   mkdirSync(directory, { recursive: true })
   writeFileSync(join(directory, 'source.js'), '// inventoried source\n')
@@ -347,4 +373,36 @@ test('discovery errors other than ENOENT fail rather than meaning an absent laye
   const root = fixture(t)
   writeFileSync(join(root, '.codex'), 'not a directory\n')
   red(root, 'ENOTDIR')
+})
+
+test('nested-chain cases keep passing when the real AGENTS.md sits exactly on the size floor', t => {
+  assert.equal(PADDED_RUN, false, 'the padded re-run must not recurse into itself')
+  const root = fixture(t)
+  const base = checkProjectRules({ root }).chains.find(chain => chain.directory === '.')
+  const pad = base.margin - MIN_MARGIN_BYTES
+  assert.ok(pad >= 0, `the real chain is already below the ${MIN_MARGIN_BYTES}-byte floor (margin ${base.margin})`)
+  // Prove the padding is exact: the root chain lands ON the floor, and one more
+  // byte is refused. Anything looser would let a nested case hide behind slack.
+  const headroomOf = out => Number(/agents-md headroom=(\d+) bytes/.exec(out)?.[1])
+  assert.equal(headroomOf(run(root).stdout), pad, 'the CLI must print the AGENTS.md headroom')
+  writeFileSync(join(root, 'AGENTS.md'), SOURCE + 'p'.repeat(pad))
+  assert.equal(checkProjectRules({ root }).chains.find(chain => chain.directory === '.').margin, MIN_MARGIN_BYTES)
+  assert.equal(headroomOf(run(root).stdout), 0)
+  // One AGENTS.md byte is one chain byte, so the printed headroom shrinks 1:1.
+  writeFileSync(join(root, 'AGENTS.md'), SOURCE + 'p'.repeat(Math.max(0, pad - 100)))
+  assert.equal(headroomOf(run(root).stdout), Math.min(100, pad))
+  writeFileSync(join(root, 'AGENTS.md'), SOURCE + 'p'.repeat(pad + 1))
+  red(root, `margin ${MIN_MARGIN_BYTES - 1} is below ${MIN_MARGIN_BYTES}`)
+  // The nested-chain cases build on a synthetic minimal root. Re-run just them
+  // against the padded real AGENTS.md: building on SOURCE again would put their
+  // chains under the floor, so this goes red the day one of them re-couples.
+  const rerun = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
+    encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, [PAD_ENV]: String(pad) },
+  })
+  assert.equal(rerun.error, undefined, rerun.error?.message)
+  assert.equal(rerun.signal, null, 'padded re-run must finish, not time out or crash')
+  const tail = `${rerun.stderr}`.slice(-2000)
+  assert.ok(tail.includes(`PADDED_RUN_CASES=${NESTED_CASES} FAILED=0`), `padded re-run did not pass every nested case; stderr tail: ${tail}`)
+  assert.equal(rerun.status, 0, `padded re-run exited ${rerun.status}; stderr tail: ${tail}`)
 })
