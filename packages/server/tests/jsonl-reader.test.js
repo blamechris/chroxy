@@ -942,6 +942,19 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
       assert.equal(promptPreview(user('<system-reminder>cut off here')), null)
     })
 
+    it('only scans the first 64 KB: typed text past more than 64 KB of closed blocks is not found (#9546)', () => {
+      const block = '<system-reminder>' + 'x'.repeat(1000) + '</system-reminder>'
+      const lead = block.repeat(Math.ceil((64 * 1024) / block.length) + 1)
+      assert.ok(lead.length > 64 * 1024)
+      assert.equal(promptPreview(user(lead + 'typed text')), null)
+    })
+
+    it('returns null in bounded time for a 70 KB unclosed block (#9546)', () => {
+      const t0 = Date.now()
+      assert.equal(promptPreview(user('<system-reminder>' + 'y'.repeat(70 * 1024))), null)
+      assert.ok(Date.now() - t0 < 1000, 'preview of an unclosed block must be bounded')
+    })
+
     it('skips flagged array entries too (#9546)', () => {
       assert.equal(promptPreview(user([{ type: 'text', text: 'skill text' }], { isMeta: true })), null)
     })

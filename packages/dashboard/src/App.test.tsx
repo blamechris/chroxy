@@ -2987,6 +2987,16 @@ describe('App', () => {
       expect(resumeConversation).toHaveBeenCalledWith(CONV_CODEX, '/tmp/repo', 'codex')
     })
 
+    it('re-requests the list on reconnect, and not while disconnected', () => {
+      const fetchConversationHistory = vi.fn()
+      stateOverrides = connected({ connectionPhase: 'disconnected', fetchConversationHistory })
+      const { rerender } = render(<App />)
+      expect(fetchConversationHistory).not.toHaveBeenCalled()
+      stateOverrides = connected({ fetchConversationHistory })
+      rerender(<App />)
+      expect(fetchConversationHistory).toHaveBeenCalledTimes(1)
+    })
+
     it('re-requests the list when a session is created or closed, not on every render', () => {
       const fetchConversationHistory = vi.fn()
       stateOverrides = connected({ fetchConversationHistory })

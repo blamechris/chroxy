@@ -49,4 +49,17 @@ describe('buildResumableGroups (#9546)', () => {
     )
     expect(groups.flatMap(g => g.conversations.map(c => c.conversationId))).toEqual(['ok'])
   })
+
+  it('puts a conversation from an open worktree session\'s cwd under that session\'s repo group, not an extra project', () => {
+    const wt = '/home/u/work/repo-wt'
+    const others = Array.from({ length: RESUMABLE_EXTRA_REPOS }, (_, i) => conv(`o${i}`, `/o${i}`, { modifiedAtMs: 5_000 - i }))
+    const groups = buildResumableGroups(
+      [...others, conv('w', wt, { modifiedAtMs: 1 })],
+      [{ cwd: wt, repoCwd: '/work/repo' }],
+    )
+    const repo = groups.find(g => g.key === '/work/repo')
+    expect(repo?.conversations.map(c => c.conversationId)).toEqual(['w'])
+    expect(groups.find(g => g.key === wt)).toBeUndefined()
+    expect(groups.filter(g => g.key !== '/work/repo')).toHaveLength(RESUMABLE_EXTRA_REPOS)
+  })
 })

@@ -45,9 +45,16 @@ export function buildResumableGroups(
 ): ResumableGroup[] {
   const openIds = new Set<string>()
   const openKeys = new Set<string>()
+  // An open session's own cwd -> its group key, so a conversation started in a
+  // worktree whose session is open here lands in that session's repo group.
+  const keyByCwd = new Map<string, string>()
   for (const s of sessions) {
     if (s.conversationId) openIds.add(s.conversationId)
-    if (s.cwd) openKeys.add(sessionGroupKey(s))
+    if (s.cwd) {
+      const key = sessionGroupKey(s)
+      openKeys.add(key)
+      keyByCwd.set(s.cwd, key)
+    }
   }
 
   const sorted = [...conversations].sort((a, b) => (b.modifiedAtMs ?? 0) - (a.modifiedAtMs ?? 0))
@@ -56,7 +63,7 @@ export function buildResumableGroups(
     if (!c.preview || !c.cwd || MANAGED_WORKTREE_RE.test(c.cwd)) continue
     // Already a session here: its own row is the way in.
     if (openIds.has(c.conversationId) || (c.inUse === true && c.inUseBy === 'chroxy')) continue
-    const key = sessionGroupKey({ cwd: c.cwd })
+    const key = keyByCwd.get(c.cwd) ?? sessionGroupKey({ cwd: c.cwd })
     let group = groups.get(key)
     if (!group) {
       group = { key, cwd: c.cwd, conversations: [] }
