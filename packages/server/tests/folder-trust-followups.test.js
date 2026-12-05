@@ -556,11 +556,19 @@ describe('store lock: never two holders', () => {
     setLockWaitForTest(100)
     setReclaimHookForTest(() => clock.advance(500))
     let attempts = 0
+    let runaway = false
     setLockLinkForTest(() => {
       attempts += 1
-      // Fail loudly rather than spin if the bound is gone (the loop has no await on this path).
-      if (attempts > 10) throw new Error('runaway: no bound on the post-deadline attempts')
-      placeJudged() // every attempt meets a fresh stale lock that the reclaim then removes
+      if (attempts > 10) {
+        // The bound is gone. This path never sleeps, so end the loop ourselves: a live holder's lock
+        // cannot be reclaimed, and the (moved) clock is past the deadline, so the call gives up.
+        runaway = true
+        mkdirSync(process.env.CHROXY_CONFIG_DIR, { recursive: true })
+        writeFileSync(lockPath(), `${process.ppid}\nlive-holder\n${Date.now()}\n\n\n`)
+      } else {
+        placeJudged() // every attempt meets a fresh stale lock that the reclaim then removes
+      }
+      // EEXIST-coded: any other error from the link falls through to the O_EXCL fallback.
       throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
     })
     try {
@@ -568,7 +576,32 @@ describe('store lock: never two holders', () => {
     } finally {
       clock.restore()
     }
+    assert.equal(runaway, false, `the post-deadline attempts are unbounded (${attempts} attempts)`)
     assert.equal(attempts, 2, 'the first attempt, and the single one past the deadline')
+  })
+
+  it('a reclaim before the deadline does not use up the one post-deadline attempt (#9340)', { timeout: 5000 }, async () => {
+    const clock = fakeClock()
+    setLockWaitForTest(100)
+    let reclaims = 0
+    setReclaimHookForTest(() => { reclaims += 1; clock.advance(reclaims === 1 ? 0 : 500) })
+    let attempts = 0
+    setLockLinkForTest((from, to) => {
+      attempts += 1
+      if (attempts <= 2) { // the first two attempts each meet a fresh stale lock
+        placeJudged()
+        throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
+      }
+      linkSync(from, to)
+    })
+    let runs = 0
+    try {
+      await withInterprocessLock(folderTrustStorePath(), async () => { runs += 1 })
+    } finally {
+      clock.restore()
+    }
+    assert.equal(reclaims, 2, 'one reclaim before the deadline, one past it')
+    assert.equal(runs, 1)
   })
 
   it('three processes contending while stale locks are pre-placed never overlap in the critical section', { timeout: 120_000 }, async () => {
