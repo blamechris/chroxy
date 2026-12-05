@@ -257,6 +257,42 @@ describe('durable registrations across a restart (#9530)', () => {
     assert.equal(manager.tokens.has(PHONE), false, 'and its credential still ends it')
   })
 
+  it('a scoped durable claim is not widened by a restart while an unscoped connection still held it', async () => {
+    pm = new PairingManager({ wsUrl: 'wss://example.com' })
+    const t = pm.validatePairing(pm.currentPairingId).sessionToken
+    const first = new PushManager({ storagePath: path() })
+    first.registerToken(PHONE, `pair:${pm.credentialId(t)}`, { sessionId: 'sess-a', durable: true })
+    first.registerToken(PHONE, 'connection-still-open') // the daemon stops before it leaves
+
+    const manager = boot(pm)
+    try {
+      const spy = stubFetch()
+      await manager.send('permission', 'T', 'B', { sessionId: 'sess-b' })
+      assert.deepEqual(recipients(spy), [], 'still limited to its session')
+    } finally {
+      mock.restoreAll()
+    }
+    pm.revokeSessionTokenById(pm.credentialId(t))
+    assert.equal(manager.tokens.has(PHONE), false, 'and not pinned past its credential')
+  })
+
+  it('a pairing store torn down with the daemon does not read as every device unpaired', async () => {
+    pm = new PairingManager({ wsUrl: 'wss://example.com' })
+    const t = pm.validatePairing(pm.currentPairingId).sessionToken
+    new PushManager({ storagePath: path() }).registerToken(PHONE, `pair:${pm.credentialId(t)}`, { durable: true })
+    const manager = boot(pm)
+    pm.destroy()
+    pm = null
+    try {
+      stubFetch()
+      await manager.send('permission', 'T', 'B', { sessionId: 'sess-1' })
+    } finally {
+      mock.restoreAll()
+    }
+    assert.equal(manager.tokens.has(PHONE), true)
+    assert.equal(JSON.parse(readFileSync(path(), 'utf-8')).durable.length, 1, 'and stays on disk')
+  })
+
   it('ignores malformed durable entries', () => {
     writeFileSync(path(), JSON.stringify({
       tokens: [],

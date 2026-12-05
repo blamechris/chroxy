@@ -3330,35 +3330,37 @@ export class WsServer {
   }
 
   /**
-   * True when the connection authenticated with the PRIMARY token (or auth is
-   * disabled). Fails closed: any session binding, any recorded pairing
-   * credential, or a primary flag that is not exactly `true` means "not primary".
-   */
-  /**
    * #9530: is the stored credential behind a durable push owner still valid?
    * `pair:<id>` must name a stored pairing token, `primary:<digest>` the current
-   * primary token. Anything else is not live.
+   * primary token. Anything else is not live. With no pairing manager wired, no
+   * `pair:` owner is live (fail closed).
    * @param {string} ownerId
+   * @param {() => Set<string>} pairedIds - the stored pairing tokens' ids, built on first use
    * @returns {boolean}
    */
-  _isLivePushOwner(ownerId, pairedIds = null) {
+  _isLivePushOwner(ownerId, pairedIds) {
     if (typeof ownerId !== 'string') return false
     if (ownerId.startsWith('primary:')) {
       return this.authRequired && typeof this.apiToken === 'string' && this.apiToken.length > 0 &&
         ownerId === primaryOwnerId(this.apiToken)
     }
-    if (ownerId.startsWith('pair:')) {
-      const ids = pairedIds ?? new Set((this._pairingManager?.listSessionTokens?.() ?? []).map((t) => t.id))
-      return ids.has(ownerId.slice('pair:'.length))
-    }
+    if (ownerId.startsWith('pair:')) return pairedIds().has(ownerId.slice('pair:'.length))
     return false
   }
 
   /** #9530: release every durable push owner whose credential is gone. */
   _pruneDurablePushOwners() {
     if (!this.pushManager?.pruneDurableOwners) return
+    if (this.pushManager.hasDurableOwners?.() === false) return
+    // A destroyed pairing store is empty because the daemon is going down, not
+    // because every device was unpaired: the tokens are still valid on disk.
+    if (this._pairingManager?.destroyed === true) return
     try {
-      const pairedIds = new Set((this._pairingManager?.listSessionTokens?.() ?? []).map((t) => t.id))
+      let ids = null
+      const pairedIds = () => {
+        if (ids === null) ids = new Set((this._pairingManager?.listSessionTokens?.() ?? []).map((t) => t.id))
+        return ids
+      }
       const pruned = this.pushManager.pruneDurableOwners((owner) => this._isLivePushOwner(owner, pairedIds))
       if (pruned > 0) log.info(`Pruned ${pruned} push registration(s) whose credential is gone`)
     } catch (err) {
@@ -3366,6 +3368,11 @@ export class WsServer {
     }
   }
 
+  /**
+   * True when the connection authenticated with the PRIMARY token (or auth is
+   * disabled). Fails closed: any session binding, any recorded pairing
+   * credential, or a primary flag that is not exactly `true` means "not primary".
+   */
   _holdsPrimaryCredential(client) {
     if (client.boundSessionId != null) return false
     if (client.pairingCredential != null) return false

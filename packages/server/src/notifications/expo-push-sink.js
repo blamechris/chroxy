@@ -128,7 +128,7 @@ export class ExpoPushSink extends NotificationSink {
       // owner (and scope) so revoking the credential can still release them.
       // Malformed entries are skipped, never trusted.
       const durable = Array.isArray(data?.durable) ? data.durable : []
-      const durableUnscoped = new Set()
+      const durablyOwned = new Set()
       for (const entry of durable) {
         const token = entry?.token
         const owner = entry?.owner
@@ -144,6 +144,7 @@ export class ExpoPushSink extends NotificationSink {
           this._tokenOwners.set(token, owners)
         }
         owners.add(owner)
+        durablyOwned.add(token)
         if (sessionId !== null) {
           let scoped = this._ownerSessions.get(token)
           if (!scoped) {
@@ -151,16 +152,16 @@ export class ExpoPushSink extends NotificationSink {
             this._ownerSessions.set(token, scoped)
           }
           scoped.set(owner, sessionId)
-        } else {
-          durableUnscoped.add(token)
         }
       }
       for (const token of pushTokens) {
         if (typeof token === 'string' && token.length > 0) {
           this.tokens.add(token)
-          // An unscoped durable owner restored above already accounts for this
-          // entry, and revoking its credential must be able to remove it.
-          if (durableUnscoped.has(token)) continue
+          // A token a stored credential holds lasts as long as that credential and
+          // keeps that credential's scope. Whatever unscoped connection also held
+          // it when the file was written is gone now, so it must not come back as
+          // a permanent unscoped owner (#9530).
+          if (durablyOwned.has(token)) continue
           // A destination restored from disk was registered unscoped, by the host.
           // Record that as an owner so a session-scoped registration of the same
           // token can neither narrow it nor remove it when that connection leaves.
@@ -364,6 +365,11 @@ export class ExpoPushSink extends NotificationSink {
     }
     this._durableOwners.delete(ownerId)
     return pruned
+  }
+
+  /** #9530: whether any registration is held by a stored credential. */
+  hasDurableOwners() {
+    return this._durableOwners.size > 0
   }
 
   /**

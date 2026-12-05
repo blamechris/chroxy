@@ -487,6 +487,11 @@ export class PushManager {
     this._durableOwnerCheck = typeof fn === 'function' ? fn : null
   }
 
+  /** #9530: whether any registration is held by a stored credential. */
+  hasDurableOwners() {
+    return this._expoSink.hasDurableOwners()
+  }
+
   /** #9530: release durable owners whose credential is no longer live. See ExpoPushSink.pruneDurableOwners. */
   pruneDurableOwners(isLive) {
     return this._expoSink.pruneDurableOwners(isLive)
