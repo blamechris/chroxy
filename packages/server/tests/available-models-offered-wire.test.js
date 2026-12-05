@@ -286,38 +286,32 @@ describe('the offered marker is never put on a row the roster would show anyway 
   })
 })
 
-// #9513 item 2 — a window learned for a seed row survives a refresh.
-describe('an in-use static-seed row keeps its learned context window across a refresh (#9513)', () => {
-  const LEARNED = 123456
-  const seedRows = FALLBACK_MODELS.filter((m) => !m.fullId.endsWith('[1m]') && Number.isInteger(m.contextWindow))
-  const SEED = seedRows.find((m) => m.fullId.startsWith('claude-sonnet-5'))
-  const NEIGHBOUR = seedRows.find((m) => m.fullId !== SEED.fullId)
+// #9518 — a learned window is NOT applied to a seed row at a refresh: the SDK's
+// modelUsage window for a base model is the 200K tier, and `[1m]` synthesis
+// needs a base window of at least 1M, so keeping it would drop the 1M choice.
+describe('a base seed row that learned the 200K tier keeps its [1m] variant across a refresh (#9513)', () => {
+  const SEED = FALLBACK_MODELS.find((m) => m.fullId.startsWith('claude-sonnet-5') && !m.fullId.endsWith('[1m]') && m.contextWindow >= 1_000_000)
 
-  function refreshed() {
-    dir = mkdtempSync(join(tmpdir(), 'chroxy-offered-window-9513-'))
-    const file = join(dir, 'models.json')
-    const seeded = createModelsRegistry()
-    seeded.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
-    assert.equal(seeded.saveCache(file), true)
+  it('the variant is still in the roster', () => {
+    assert.ok(SEED, 'fixture: a >=1M seed row must exist')
     const r = createModelsRegistry()
-    r.setInUseModelsProvider(() => [SEED.fullId])
-    assert.equal(r.loadCache(file), true)
-    assert.equal(r.updateContextWindow(SEED.fullId, LEARNED), true)
     r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
-    return { r, out: join(dir, 'saved.json') }
-  }
-
-  it('the row and the written cache hold the learned window', () => {
-    assert.notEqual(SEED.contextWindow, LEARNED, 'fixture must differ from the seed')
-    const { r, out } = refreshed()
-    assert.strictEqual(r.getModels().find((m) => m.fullId === SEED.fullId)?.contextWindow, LEARNED)
-    assert.equal(r.saveCache(out), true)
-    const saved = JSON.parse(readFileSync(out, 'utf-8')).models.find((m) => m.fullId === SEED.fullId)
-    assert.strictEqual(saved?.contextWindow, LEARNED)
+    assert.ok(r.getModels().some((m) => m.fullId === `${SEED.fullId}[1m]`), 'precondition: variant synthesized')
+    assert.equal(r.updateContextWindow(SEED.fullId, 200000), true)
+    r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
+    assert.ok(r.getModels().some((m) => m.fullId === `${SEED.fullId}[1m]`), 'the [1m] choice must not leave the picker')
   })
+})
 
-  it('control: a seed row with no learned window keeps the seed value', () => {
-    const { r } = refreshed()
-    assert.strictEqual(r.getModels().find((m) => m.fullId === NEIGHBOUR.fullId)?.contextWindow, NEIGHBOUR.contextWindow)
+// #9513 — `offered` from the getModelMetadata hook never reaches a row.
+describe('a hook-supplied offered never reaches a row (#9513)', () => {
+  it('no row carries offered, seed and synthesized [1m] rows included', () => {
+    const r = createModelsRegistry({ getModelMetadata: () => ({ offered: false, label: 'Hooked' }) })
+    r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
+    const rows = r.getModels()
+    assert.ok(rows.some((m) => m.fullId.endsWith('[1m]')), 'precondition: a synthesized variant exists')
+    assert.ok(rows.length > 1, 'precondition: seed rows unioned')
+    const marked = rows.filter((m) => 'offered' in m).map((m) => m.fullId)
+    assert.deepEqual(marked, [])
   })
 })

@@ -546,7 +546,15 @@ export function createModelsRegistry(hooks = {}) {
     ? hooks.resolveContextWindow
     : resolveClaudeContextWindow
   const cachePathFn = typeof hooks.cachePath === 'function' ? hooks.cachePath : getDefaultCachePath
-  const getModelMetadataFn = typeof hooks.getModelMetadata === 'function' ? hooks.getModelMetadata : null
+  // #9513: `offered` is the registry's own marker; strip it from hook metadata once, here, so no call site can receive it.
+  const getModelMetadataFn = typeof hooks.getModelMetadata === 'function'
+    ? (fullId) => {
+        const meta = hooks.getModelMetadata(fullId)
+        if (meta === null || meta === undefined || typeof meta !== 'object') return meta
+        const { offered: _hookOffered, ...rest } = meta
+        return rest
+      }
+    : null
   const overlay = hooks.overlay instanceof Map ? hooks.overlay : new Map()
   // ONE discriminator for every rule in this registry whose PREMISE is a fact
   // about Claude rather than about "a model registry". Identity, not a name
@@ -1475,10 +1483,7 @@ export function createModelsRegistry(hooks = {}) {
           const providerMeta = getModelMetadataFn ? getModelMetadataFn(fb.fullId) : null
           const id = declared?.shortId ?? providerMeta?.id ?? deriveIdFn(fb.fullId)
           const label = declared?.label || providerMeta?.label || humanizeModelId(id)
-          // #9513: a window learned for THIS fullId outranks the seed value, so an
-          // in-use seed row does not snap back to the seed at a refresh.
-          const contextWindow = contextWindowOverrides.get(fb.fullId)
-            ?? declared?.contextWindow
+          const contextWindow = declared?.contextWindow
             ?? providerMeta?.contextWindow
             ?? fb.contextWindow
             ?? resolveContextWindowFn(fb.fullId)
