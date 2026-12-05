@@ -1552,10 +1552,10 @@ export function createModelsRegistry(hooks = {}) {
       const isLongContextCapable = (m) => {
         if (m.contextWindow >= 1_000_000) return true
         if (!contextWindowOverrides.has(m.fullId)) return false
-        const capability = capabilityWindows.get(m.fullId)
-          ?? (getModelMetadataFn ? getModelMetadataFn(m.fullId)?.contextWindow : undefined)
-          ?? resolveContextWindowFn(m.fullId)
-        return capability >= 1_000_000
+        // No entry means no live/seed pass has recorded what this row can do
+        // (a cache-only row): judge it by its own sub-1M window, as main does,
+        // never by a heuristic that can disagree with the provider.
+        return capabilityWindows.get(m.fullId) >= 1_000_000
       }
       if (isClaudeRegistry) {
         for (const m of converted) {
@@ -1754,7 +1754,6 @@ export function createModelsRegistry(hooks = {}) {
      * labels or a default context window.
      */
     loadCache(path = cachePathFn()) {
-      capabilityWindows.clear()
       try {
         const raw = readFileSync(path, 'utf-8')
         const parsed = JSON.parse(raw)
@@ -1957,6 +1956,11 @@ export function createModelsRegistry(hooks = {}) {
         if (defaultDiscarded) nextDefault = null
 
         applyModels(models, nextDefault)
+        // #9518 — the roster was just replaced, so what earlier passes recorded
+        // is stale. Cleared only here, on the success path: a missing, empty or
+        // corrupt file returns false above and leaves the roster (and so what
+        // it can do) untouched.
+        capabilityWindows.clear()
         // #5932: remember the cache-applied list so an overlay reload in the
         // CLI-only window (no SDK refresh yet) preserves these entries.
         lastCacheModels = cachedModels

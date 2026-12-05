@@ -383,6 +383,98 @@ describe('a seed row keeps what it learned, and a base row keeps its [1m] varian
     assert.ok(kept.contextWindow < 1_000_000, 'precondition: its cached window is sub-1M')
     assert.equal(r.getModels().some((m) => m.fullId === `${ID}[1m]`), false)
   })
+
+  it('a failed loadCache leaves what a live row can do untouched', () => {
+    const ID = 'claude-opus-4-1'
+    const r = createModelsRegistry({ resolveContextWindow: () => 1_000_000 })
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1', contextWindow: 200000 }])
+    assert.equal(r.updateContextWindow(ID, 150000), true)
+    assert.equal(r.loadCache(join(tmpdir(), 'chroxy-9518-no-such-cache.json')), false)
+    r.updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+    assert.ok(r.getModels().some((m) => m.fullId === ID), 'precondition: the live row is retained')
+    assert.equal(r.getModels().some((m) => m.fullId === `${ID}[1m]`), false)
+  })
+
+  it('a retained live row that can do 1M and learned the 200K tier keeps its [1m] variant', () => {
+    const ID = 'claude-opus-4-1'
+    const r = createModelsRegistry()
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1', contextWindow: 1_000_000 }])
+    assert.ok(r.getModels().some((m) => m.fullId === `${ID}[1m]`), 'precondition: variant minted')
+    assert.equal(r.updateContextWindow(ID, 200000), true)
+    r.updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+    assert.ok(r.getModels().some((m) => m.fullId === ID), 'precondition: the live row is retained')
+    assert.ok(r.getModels().some((m) => m.fullId === `${ID}[1m]`), 'the partial refresh must not drop the choice')
+  })
+
+  it('a failed loadCache keeps the variant of a retained live row that can do 1M', () => {
+    const ID = 'claude-opus-4-1'
+    const r = createModelsRegistry()
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1', contextWindow: 1_000_000 }])
+    assert.equal(r.updateContextWindow(ID, 200000), true)
+    assert.equal(r.loadCache(join(tmpdir(), 'chroxy-9518-no-such-cache.json')), false)
+    r.updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+    assert.ok(r.getModels().some((m) => m.fullId === `${ID}[1m]`), 'the failed load must not wipe what the row can do')
+  })
+
+  it('a cache-only row retained in use with a learned window gets no variant from the heuristic', () => {
+    const ID = 'claude-opus-4-1'
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-cache-learned-9518-'))
+    const file = join(dir, 'models.json')
+    const seeded = createModelsRegistry()
+    seeded.updateModels([{ value: ID, displayName: 'Opus 4.1' }])
+    assert.equal(seeded.saveCache(file), true)
+    const r = createModelsRegistry({ resolveContextWindow: () => 1_000_000 })
+    r.setInUseModelsProvider(() => [ID])
+    assert.equal(r.loadCache(file), true)
+    assert.equal(r.updateContextWindow(ID, 150000), true)
+    r.updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+    const kept = r.getModels().find((m) => m.fullId === ID)
+    assert.ok(kept, 'precondition: the in-use cache row is retained')
+    assert.equal(kept.contextWindow, 150000)
+    assert.equal(r.getModels().some((m) => m.fullId === `${ID}[1m]`), false)
+  })
+
+  // What the registry offered before must not decide what it offers after a
+  // reset or a successful cache load: the decisions equal a FRESH registry's.
+  describe('stale capability never outlives a reset or a cache load', () => {
+    const ID = 'claude-opus-4-1'
+    const decisions = (r) => r.getModels().map((m) => `${m.fullId}@${m.contextWindow}`).sort()
+    function cacheFile() {
+      dir = mkdtempSync(join(tmpdir(), 'chroxy-cap-stale-9518-'))
+      const file = join(dir, 'models.json')
+      const seeded = createModelsRegistry()
+      seeded.updateModels([{ value: ID, displayName: 'Opus 4.1' }])
+      assert.equal(seeded.saveCache(file), true)
+      return file
+    }
+    // The row returns from the cache with a learned window and no live report.
+    function sequence(r, file) {
+      r.setInUseModelsProvider(() => [ID])
+      assert.equal(r.loadCache(file), true)
+      assert.equal(r.updateContextWindow(ID, 150000), true)
+      r.updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+      return decisions(r)
+    }
+    const oneMillionLive = (r) => r.updateModels([{ value: ID, displayName: 'Opus 4.1', contextWindow: 1_000_000 }])
+
+    it('after a successful loadCache', () => {
+      const file = cacheFile()
+      const fresh = sequence(createModelsRegistry(), file)
+      const r = createModelsRegistry()
+      oneMillionLive(r)
+      assert.ok(r.getModels().some((m) => m.fullId === `${ID}[1m]`), 'precondition: it was 1M-capable')
+      assert.deepEqual(sequence(r, file), fresh)
+    })
+
+    it('after resetModels', () => {
+      const file = cacheFile()
+      const fresh = sequence(createModelsRegistry(), file)
+      const r = createModelsRegistry()
+      oneMillionLive(r)
+      r.resetModels()
+      assert.deepEqual(sequence(r, file), fresh)
+    })
+  })
 })
 
 // #9513 — `offered` from the getModelMetadata hook never reaches a row, while
