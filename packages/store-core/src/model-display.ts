@@ -2,6 +2,24 @@
 import type { ModelInfo } from './types'
 import { isClaudeBackedProvider } from './context-window'
 
+/**
+ * True for a row the server keeps only because a live session still uses it,
+ * after the provider stopped offering it (#9013). Only the boolean `false`
+ * counts; an absent marker means offered.
+ */
+export function isRetainedModel(model: ModelInfo | null | undefined): boolean {
+  return model?.offered === false
+}
+
+/**
+ * The rows a NEW session may be given: every row except a retained one (#9013).
+ * A retained row stays visible and selectable for the session that uses it, but
+ * a new session must not be started on a model the provider no longer offers.
+ */
+export function modelsForNewSession<T extends ModelInfo>(models: readonly T[]): T[] {
+  return models.filter(m => !isRetainedModel(m))
+}
+
 /** Exact IDs win over full-ID aliases. Display fallback must never select a row. */
 export function findModelEntry(models: readonly ModelInfo[], model: string | null | undefined): ModelInfo | undefined {
   if (!model) return undefined

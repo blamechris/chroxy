@@ -137,3 +137,26 @@ describe('SettingsBar refused models (#8915)', () => {
     expect(setModel).toHaveBeenCalledWith('gpt-5.4');
   });
 });
+
+describe('SettingsBar retained models (#9013)', () => {
+  const retainedModels = [
+    { id: 'opus', label: 'Opus 5.5', fullId: 'claude-opus-5-5' },
+    { id: 'opus-4-1', label: 'Opus 4.1', fullId: 'claude-opus-4-1', offered: false as const },
+  ];
+
+  it('marks an offered:false chip "no longer offered" and keeps it selectable', () => {
+    const setModel = jest.fn();
+    const tree = render(makeProps({ setModel, provider: 'claude-sdk', activeModel: 'opus', availableModels: retainedModels }));
+    const retained = chip(tree, 'opus-4-1');
+    expect(chipText(retained)).toContain('no longer offered');
+    expect(retained.props.disabled).toBeFalsy();
+    expect(retained.props.accessibilityHint).toContain('no longer offers');
+    act(() => { retained.props.onPress(); });
+    expect(setModel).toHaveBeenCalledWith('opus-4-1');
+  });
+
+  it('puts no hint on a normal chip', () => {
+    const tree = render(makeProps({ provider: 'claude-sdk', activeModel: 'opus', availableModels: retainedModels }));
+    expect(chipText(chip(tree, 'opus'))).not.toContain('no longer offered');
+  });
+});

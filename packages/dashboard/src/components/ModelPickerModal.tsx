@@ -11,7 +11,7 @@
  * non-selectable row.
  */
 import { useMemo, useState, useRef, useEffect, useCallback } from 'react'
-import { findModelEntry, resolveCurrentModel, modelChoices } from '@chroxy/store-core'
+import { findModelEntry, resolveCurrentModel, modelChoices, isRetainedModel } from '@chroxy/store-core'
 import { Modal } from './Modal'
 import type { ModelInfo } from '../store/types'
 import { isImeComposing } from '../utils/ime'
@@ -178,6 +178,7 @@ export function ModelPickerModal({
                     {m.label || m.id}
                     {isDefault ? ' (default)' : ''}
                     {rejected ? ' — refused by this session\'s client' : ''}
+                    {isRetainedModel(m) ? ' — no longer offered' : ''}
                   </span>
                   {isActive ? (
                     <span className="model-picker-item-check" aria-hidden="true">

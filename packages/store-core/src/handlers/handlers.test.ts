@@ -5282,6 +5282,7 @@ describe('handleAvailableModels', () => {
     provenance: 'discovered',
     reasoningLevels: ['low', 'high'],
     defaultReasoningLevel: 'high',
+    offered: false,
   }
 
   it('every MODEL_ENTRY_METADATA_KEYS key has a wire fixture, and no extras (#7748)', () => {
@@ -5325,6 +5326,27 @@ describe('handleAvailableModels', () => {
       ],
     })
     expect(result.models).toEqual([{ id: 'a', label: 'A', fullId: 'a', contextWindow: 272_000 }])
+  })
+
+  it('keeps offered only when it is the boolean false (#9013)', () => {
+    const result = handleAvailableModels({
+      models: [
+        { id: 'a', label: 'A', fullId: 'a', offered: false },
+        { id: 'b', label: 'B', fullId: 'b', offered: true },
+        { id: 'c', label: 'C', fullId: 'c', offered: 'false' },
+        { id: 'd', label: 'D', fullId: 'd', offered: 0 },
+        { id: 'e', label: 'E', fullId: 'e', offered: null },
+        { id: 'f', label: 'F', fullId: 'f' },
+      ],
+    })
+    expect(result.models).toEqual([
+      { id: 'a', label: 'A', fullId: 'a', offered: false },
+      { id: 'b', label: 'B', fullId: 'b' },
+      { id: 'c', label: 'C', fullId: 'c' },
+      { id: 'd', label: 'D', fullId: 'd' },
+      { id: 'e', label: 'E', fullId: 'e' },
+      { id: 'f', label: 'F', fullId: 'f' },
+    ])
   })
 
   it('extracts defaultModelId when string', () => {

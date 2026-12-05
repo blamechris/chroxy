@@ -36,6 +36,8 @@ import {
   // what create-time will accept, and an untagged roster proves nothing).
   selectOwnModelsForProvider,
   modelChoices,
+  modelsForNewSession,
+  isRetainedModel,
   findModelEntry,
 } from '@chroxy/store-core'
 import { isTauri } from '../utils/tauri'
@@ -1180,7 +1182,10 @@ export function SettingsContent({ active, showConsoleTab, onToggleConsoleTab, in
     [modelsByProvider, effectiveProvider],
   )
 
-  const defaultModelChoices = useMemo(() => modelChoices(availableModels), [availableModels])
+  // #9013 — a row the provider no longer offers (kept only for a live session
+  // that uses it) is not a choice for NEW sessions, so it is left out of the
+  // default-model list rather than offered with a warning.
+  const defaultModelChoices = useMemo(() => modelChoices(modelsForNewSession(availableModels)), [availableModels])
   // Normalize only the displayed value. Keep the persisted accepted alias until
   // the user actually chooses a model, and keep sending original option IDs.
   const savedDefaultEntry = findModelEntry(availableModels, defaultModel)
@@ -1314,6 +1319,12 @@ export function SettingsContent({ active, showConsoleTab, onToggleConsoleTab, in
                   onChange={handleModelChange}
                 >
                   <option value="">Server default</option>
+                  {/* #9013 — a saved default that is now retained stays shown, but cannot be re-picked. */}
+                  {isRetainedModel(savedDefaultEntry) && (
+                    <option value={defaultModel ?? ''} disabled data-testid="default-model-retained">
+                      {`${savedDefaultEntry?.label || savedDefaultEntry?.id} (no longer offered)`}
+                    </option>
+                  )}
                   {defaultModelChoices.map(m => (
                     <option key={m.id} value={m.id}>{m.label}</option>
                   ))}

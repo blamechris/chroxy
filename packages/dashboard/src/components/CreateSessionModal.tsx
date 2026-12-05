@@ -11,7 +11,7 @@ import { Modal } from './Modal'
 import { usePathAutocomplete } from '../hooks/usePathAutocomplete'
 import { DirectoryBrowser } from './DirectoryBrowser'
 import { useConnectionStore } from '../store/connection'
-import { buildProviderLimitationNote, deriveWorktreeSwitch, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
+import { buildProviderLimitationNote, deriveWorktreeSwitch, findModelEntry, isRetainedModel, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
 import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
@@ -343,7 +343,9 @@ export function resolveCreateSessionModel(
   // depending on which provider broadcast last.
   const own = selectOwnModelsForProvider(modelsByProvider, provider)
   if (!own) return undefined
-  return own.models.some(m => m.id === model || m.fullId === model)
+  const entry = findModelEntry(own.models, model)
+  // #9013 — a row the provider no longer offers is never applied to a new session.
+  return entry && !isRetainedModel(entry)
     ? model
     : undefined
 }

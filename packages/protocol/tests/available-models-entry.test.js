@@ -141,3 +141,36 @@ describe('MODEL_ENTRY_METADATA_KEYS / MODEL_PROVENANCE_VALUES (#7723)', () => {
     assert.ok(mod.MODEL_ENTRY_METADATA_KEYS, 'MODEL_ENTRY_METADATA_KEYS must be exported from the barrel')
   })
 })
+
+describe('ServerAvailableModelsEntrySchema offered marker (#9013)', () => {
+  const base = { id: 'opus', label: 'Opus', fullId: 'claude-opus-4-1' }
+
+  it('accepts offered: false and keeps it', async () => {
+    const { ServerAvailableModelsEntrySchema } = await load()
+    const result = ServerAvailableModelsEntrySchema.safeParse({ ...base, offered: false })
+    assert.ok(result.success, 'offered:false must parse')
+    assert.equal(result.data.offered, false)
+  })
+
+  it('leaves an entry with no offered key byte-identical', async () => {
+    const { ServerAvailableModelsEntrySchema } = await load()
+    const result = ServerAvailableModelsEntrySchema.safeParse(base)
+    assert.ok(result.success)
+    assert.equal(JSON.stringify(result.data), JSON.stringify(base))
+    assert.ok(!('offered' in result.data), 'an absent offered must stay absent')
+  })
+
+  it('never rejects the entry for a non-boolean offered', async () => {
+    const { ServerAvailableModelsEntrySchema } = await load()
+    for (const bad of ['no', 0, null, { v: 1 }, ['false']]) {
+      const result = ServerAvailableModelsEntrySchema.safeParse({ ...base, offered: bad })
+      assert.ok(result.success, `offered=${JSON.stringify(bad)} must not reject the entry`)
+      assert.equal(result.data.id, 'opus')
+    }
+  })
+
+  it('is part of the metadata roster', async () => {
+    const { MODEL_ENTRY_METADATA_KEYS } = await load()
+    assert.ok(MODEL_ENTRY_METADATA_KEYS.includes('offered'))
+  })
+})

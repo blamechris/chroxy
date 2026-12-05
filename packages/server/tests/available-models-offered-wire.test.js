@@ -1,0 +1,242 @@
+import { describe, it, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ServerAvailableModelsSchema, ServerAvailableModelsEntrySchema } from '@chroxy/protocol'
+import {
+  createModelsRegistry,
+  loadModelsCache,
+  updateModels,
+  resetModels,
+  setInUseModelsProvider,
+  getModels,
+  FALLBACK_MODELS,
+} from '../src/models.js'
+import { sendPostAuthInfo } from '../src/ws-history.js'
+import { buildOverlayReloadBroadcasts } from '../src/server-cli.js'
+
+// #9013 — the `offered: false` marker (#8967) must reach the wire. The rows are
+// produced by the REAL default registry and carried by the REAL post-auth
+// `available_models` sender; nothing here hand-builds an entry.
+const STALE = [
+  { value: 'claude-sonnet-4-5', displayName: 'Sonnet 4.5' },
+  { value: 'claude-opus-4-1', displayName: 'Opus 4.1' },
+]
+const LIVE = [
+  { value: 'claude-opus-5-5', displayName: 'Opus 5.5' },
+  { value: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5' },
+]
+
+let dir = null
+function warmCache() {
+  dir = mkdtempSync(join(tmpdir(), 'chroxy-offered-wire-9013-'))
+  const cache = join(dir, 'models.json')
+  const seeded = createModelsRegistry()
+  seeded.updateModels(STALE)
+  assert.equal(seeded.saveCache(cache), true)
+  resetModels()
+  assert.equal(loadModelsCache(cache), true)
+  return cache
+}
+
+afterEach(() => {
+  setInUseModelsProvider(null)
+  resetModels()
+  if (dir) rmSync(dir, { recursive: true, force: true })
+  dir = null
+})
+
+function makeCtx() {
+  const sends = []
+  return {
+    sends,
+    ctx: {
+      clients: new Map(),
+      sessionManager: null,
+      cliSession: { isReady: false, model: null, bootedModel: null, permissionMode: 'approve', cwd: '/tmp' },
+      defaultSessionId: null,
+      serverMode: 'legacy',
+      serverVersion: '0.2.0',
+      latestVersion: '0.2.0',
+      gitInfo: { commit: 'abc1234' },
+      encryptionEnabled: false,
+      localhostBypass: false,
+      keyExchangeTimeoutMs: 5000,
+      protocolVersion: 3,
+      minProtocolVersion: 1,
+      webTaskManager: { getFeatureStatus: () => ({ available: false, remote: false, teleport: false }) },
+      send: (_ws, msg) => { sends.push(msg); return true },
+      broadcast: () => {},
+      getConnectedClientList: () => [],
+      permissions: { resendPendingPermissions: () => {} },
+    },
+  }
+}
+
+/** The `available_models` frame the post-auth sender emits, as it crosses the wire. */
+function wireModels() {
+  const { ctx, sends } = makeCtx()
+  const ws = { readyState: 1, send: () => {}, close: () => {} }
+  ctx.clients.set(ws, {
+    id: 'client-9013', socketIp: '10.0.0.1', activeSessionId: null,
+    encryptionPending: false, postAuthQueue: null, _flushing: false, _flushOverflow: null,
+  })
+  sendPostAuthInfo(ctx, ws)
+  const frame = sends.find((m) => m.type === 'available_models')
+  assert.ok(frame, 'post-auth must send an available_models frame')
+  return JSON.parse(JSON.stringify(frame)).models
+}
+
+describe('available_models carries the offered marker (#9013)', () => {
+  it('a retained in-use row reaches the wire with offered: false', () => {
+    warmCache()
+    setInUseModelsProvider(() => ['claude-opus-4-1'])
+    updateModels(LIVE)
+    const rows = wireModels()
+    const kept = rows.find((m) => m.fullId === 'claude-opus-4-1')
+    assert.ok(kept, 'the in-use row must be on the wire')
+    assert.strictEqual(kept.offered, false)
+  })
+
+  it('every other row carries no offered key', () => {
+    warmCache()
+    setInUseModelsProvider(() => ['claude-opus-4-1'])
+    updateModels(LIVE)
+    const rows = wireModels()
+    const others = rows.filter((m) => m.fullId !== 'claude-opus-4-1')
+    assert.ok(others.length >= LIVE.length, 'live rows must be present')
+    const withKey = others.filter((m) => 'offered' in m).map((m) => m.fullId)
+    assert.deepEqual(withKey, [])
+  })
+
+  it('the wire frame and each entry parse against the protocol schemas with offered kept', () => {
+    warmCache()
+    setInUseModelsProvider(() => ['claude-opus-4-1'])
+    updateModels(LIVE)
+    const rows = wireModels()
+    const frame = ServerAvailableModelsSchema.safeParse({ type: 'available_models', models: rows, defaultModel: null, provider: 'claude-sdk' })
+    assert.ok(frame.success, 'frame must parse')
+    const kept = rows.find((m) => m.fullId === 'claude-opus-4-1')
+    const parsed = ServerAvailableModelsEntrySchema.safeParse(kept)
+    assert.ok(parsed.success && parsed.data.offered === false, 'schema must keep offered:false')
+  })
+
+  it('the overlay re-broadcast carries it too', () => {
+    warmCache()
+    setInUseModelsProvider(() => ['claude-opus-4-1'])
+    updateModels(LIVE)
+    const [frame] = buildOverlayReloadBroadcasts({ models: getModels(), defaultModelId: null })
+    const wire = JSON.parse(JSON.stringify(frame)).models
+    assert.strictEqual(wire.find((m) => m.fullId === 'claude-opus-4-1')?.offered, false)
+  })
+
+  it('the row leaves the wire once no session uses it', () => {
+    warmCache()
+    let inUse = ['claude-opus-4-1']
+    setInUseModelsProvider(() => inUse)
+    updateModels(LIVE)
+    assert.ok(wireModels().some((m) => m.fullId === 'claude-opus-4-1'))
+    inUse = []
+    updateModels(LIVE)
+    const rows = wireModels()
+    assert.ok(!rows.some((m) => m.fullId === 'claude-opus-4-1'), 'retired row survived')
+    assert.ok(rows.every((m) => !('offered' in m)), 'no row may keep the marker')
+  })
+
+  it('the persisted cache still has no offered key', () => {
+    const cache = warmCache()
+    setInUseModelsProvider(() => ['claude-opus-4-1'])
+    updateModels(LIVE)
+    assert.strictEqual(getModels().find((m) => m.fullId === 'claude-opus-4-1').offered, false)
+    const r = createModelsRegistry()
+    r.setInUseModelsProvider(() => ['claude-opus-4-1'])
+    assert.equal(r.loadCache(cache), true)
+    r.updateModels(LIVE)
+    const out = join(dir, 'saved.json')
+    assert.equal(r.saveCache(out), true)
+    const saved = JSON.parse(readFileSync(out, 'utf-8')).models
+    assert.ok(saved.some((m) => m.fullId === 'claude-opus-4-1'), 'row must still be persisted')
+    assert.ok(saved.every((m) => !('offered' in m)), 'offered must never reach disk')
+  })
+})
+
+// #9013 round 1 — `offered: false` means "in the roster ONLY because a session
+// still uses it". A row the roster would show anyway must never carry it.
+describe('the offered marker is never put on a row the roster would show anyway (#9013)', () => {
+  const BASE = 'claude-opus-4-1'
+  const VARIANT = `${BASE}[1m]`
+  // A seed-only id, taken from the registry's own static seed.
+  const SEED_ID = FALLBACK_MODELS.find((m) => m.fullId.startsWith('claude-sonnet-5')).fullId
+  const OTHER_LIVE = [{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }]
+
+  function tmpDir() {
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-offered-roster-9013-'))
+    return dir
+  }
+  function cacheWith(values) {
+    const file = join(tmpDir(), 'models.json')
+    const seeded = createModelsRegistry()
+    seeded.updateModels(values.map((value) => ({ value, displayName: value })))
+    assert.equal(seeded.saveCache(file), true)
+    return file
+  }
+  function loaded(file, inUse) {
+    const r = createModelsRegistry()
+    r.setInUseModelsProvider(() => inUse)
+    assert.equal(r.loadCache(file), true)
+    return r
+  }
+  const row = (r, fullId) => r.getModels().find((m) => m.fullId === fullId)
+
+  it('(a) an in-use [1m] variant of a base the live answer lists keeps its row, unmarked', () => {
+    const r = loaded(cacheWith([BASE, VARIANT]), [VARIANT])
+    r.updateModels([{ value: BASE, displayName: 'Opus 4.1' }])
+    const v = row(r, VARIANT)
+    assert.ok(v, 'the in-use variant must stay in the roster')
+    assert.ok(!('offered' in v), 'the variant of an offered base must not carry offered')
+  })
+
+  it('(b) a variant retained while its base was absent is unmarked once the base returns live', () => {
+    const r = loaded(cacheWith([BASE, VARIANT]), [VARIANT])
+    r.updateModels(OTHER_LIVE)
+    assert.strictEqual(row(r, VARIANT)?.offered, false, 'base absent: the variant is retained and marked')
+    r.updateModels([{ value: BASE, displayName: 'Opus 4.1' }])
+    const v = row(r, VARIANT)
+    assert.ok(v, 'the variant must still be in the roster')
+    assert.ok(!('offered' in v), 'the base is back: the marker must clear')
+  })
+
+  it('(c) a hand-edited cache row carrying offered:false boots unmarked', () => {
+    const file = cacheWith([BASE])
+    const parsed = JSON.parse(readFileSync(file, 'utf-8'))
+    parsed.models.find((m) => m.fullId === BASE).offered = false
+    writeFileSync(file, JSON.stringify(parsed))
+    const r = loaded(file, [])
+    const b = row(r, BASE)
+    assert.ok(b, 'the cached row must load')
+    assert.ok(!('offered' in b), 'a disk offered must not reach clients')
+  })
+
+  it('(d) an in-use [1m] variant whose base is NOT offered stays marked, including a retained base', () => {
+    const r = loaded(cacheWith([BASE, VARIANT]), [BASE, VARIANT])
+    r.updateModels(OTHER_LIVE)
+    assert.strictEqual(row(r, BASE)?.offered, false)
+    assert.strictEqual(row(r, VARIANT)?.offered, false)
+  })
+
+  it('(e) an in-use seed-only row the live answer omits stays, unmarked', () => {
+    const r = loaded(cacheWith([BASE]), [SEED_ID, `${SEED_ID}[1m]`])
+    r.updateModels([{ value: BASE, displayName: 'Opus 4.1' }])
+    for (const id of [SEED_ID, `${SEED_ID}[1m]`]) {
+      const m = row(r, id)
+      assert.ok(m, `${id} must stay in the roster`)
+      assert.ok(!('offered' in m), `${id} is offered by the static seed and must not carry offered`)
+    }
+  })
+
+  it('(f) static-seed union rows are written to the cache file', () => {
+    const saved = JSON.parse(readFileSync(cacheWith([BASE]), 'utf-8')).models.map((m) => m.fullId)
+    assert.ok(saved.includes(SEED_ID), 'the seed-only row is persisted, so the next boot stamps it provider-reported')
+  })
+})

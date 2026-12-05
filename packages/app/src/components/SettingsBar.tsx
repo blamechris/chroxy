@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Platform, Animated, AccessibilityInfo, Alert, Modal, Pressable, ScrollView, Switch, TextInput, Linking } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
-import { findModelEntry, resolveCurrentModel, modelDisplayTarget, modelChoices, formatActiveModelLabel, resolveContextWindow, contextOccupancyTokens, contextFillPercent } from '@chroxy/store-core';
+import { findModelEntry, resolveCurrentModel, modelDisplayTarget, modelChoices, isRetainedModel, formatActiveModelLabel, resolveContextWindow, contextOccupancyTokens, contextFillPercent } from '@chroxy/store-core';
 import type { BillingClass, CumulativeUsage, PendingPermissionConfirm, SessionIntervention } from '@chroxy/store-core';
 import { describeCostFigure, formatSessionCostBadge, stripAnsi } from '@chroxy/store-core';
 // #6901: single-source the Codex sandbox label/description for the read-only
@@ -609,6 +609,7 @@ export function SettingsBar({
                   {choices.map((m) => {
                     const isActive = activeEntry != null && (m.fullId || m.id) === (activeEntry.fullId || activeEntry.id);
                     const rejected = rejectedSet.has(m.id) || (m.fullId != null && rejectedSet.has(m.fullId));
+                    const retained = isRetainedModel(m);
                     return (
                       <TouchableOpacity
                         key={m.id}
@@ -624,12 +625,15 @@ export function SettingsBar({
                         accessibilityState={{ selected: isActive, disabled: rejected }}
                         accessibilityHint={rejected
                           ? `The backend refused ${m.fullId || m.id} for the client this session launched, so it cannot be used here.`
-                          : `Model target: ${m.fullId || m.id}`}
+                          : retained
+                            ? `Model target: ${m.fullId || m.id}. The provider no longer offers this model; this session still uses it.`
+                            : `Model target: ${m.fullId || m.id}`}
                         activeOpacity={0.7}
                       >
                         <Text style={[styles.chipText, isActive && styles.chipTextActive]}>
                           {isActive || (m.fullId || m.id) === (defaultEntry?.fullId || defaultEntry?.id) ? formatActiveModelLabel(availableModels, m.id, defaultModelId, provider) : m.label}
                           {rejected ? ' · refused by this session\'s client' : ''}
+                          {retained ? ' · no longer offered' : ''}
                         </Text>
                       </TouchableOpacity>
                     );

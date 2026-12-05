@@ -69,3 +69,24 @@ describe('resolveCreateSessionModel (#7728)', () => {
     expect(resolveCreateSessionModel('claude-sdk', '  opus  ', BOTH)).toBe('opus')
   })
 })
+
+describe('resolveCreateSessionModel skips a retained row (#9013)', () => {
+  const RETAINED: ModelsByProvider = {
+    'claude-sdk': {
+      models: [
+        { id: 'sonnet', label: 'Sonnet', fullId: 'claude-sonnet-5-5' },
+        { id: 'opus-4-1', label: 'Opus 4.1', fullId: 'claude-opus-4-1', offered: false },
+      ],
+      defaultModelId: 'sonnet',
+    },
+  }
+
+  it('never applies an offered:false default to a new session, by id or full id', () => {
+    expect(resolveCreateSessionModel('claude-sdk', 'opus-4-1', RETAINED)).toBeUndefined()
+    expect(resolveCreateSessionModel('claude-sdk', 'claude-opus-4-1', RETAINED)).toBeUndefined()
+  })
+
+  it('still applies an offered row from the same roster', () => {
+    expect(resolveCreateSessionModel('claude-sdk', 'sonnet', RETAINED)).toBe('sonnet')
+  })
+})

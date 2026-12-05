@@ -178,6 +178,7 @@ export interface AvailableModelsPayload {
  *   `MODEL_PROVENANCE_VALUES`; `reasoningLevels` only when it is an array of
  *   non-empty strings; `defaultReasoningLevel` only when it is a non-empty
  *   string. Each drops on its own — a bad one never rejects the entry.
+ * - `offered` (#9013) is kept only when it is the boolean `false`.
  * - String entries are trimmed; the trimmed value is used as `id` and `fullId`,
  *   and `label` is the trimmed value with its first character uppercased.
  * - `defaultModel` is normalised via `parseStringField` — trimmed; empty or
@@ -228,6 +229,12 @@ export function handleAvailableModels(
             }
             if (typeof defaultReasoningLevel === 'string' && defaultReasoningLevel.trim() !== '') {
               info.defaultReasoningLevel = defaultReasoningLevel
+            }
+            // #9013 — only the boolean `false` is meaningful (a retained row the
+            // provider no longer offers). `true`, strings and numbers are dropped,
+            // so an unknown value from a newer server can never mark a row.
+            if (parsed.data.offered === false) {
+              info.offered = false
             }
             return info
           }

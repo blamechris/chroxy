@@ -1367,13 +1367,31 @@ export function createModelsRegistry(hooks = {}) {
       const reported = new Map(fresh)
       if (isClaudeRegistry) {
         const inUse = inUseModelFullIds()
+        // `offered: false` means "in the roster ONLY because a session still
+        // uses it". A row the roster would show anyway must never carry it:
+        // a static-seed row (the #3075 union below re-adds it, and
+        // `persistableModels` writes such rows to the cache, so `loadCache`
+        // stamps them as provider-reported on the next boot), or a `[1m]`
+        // variant of a base that is itself offered (the SDK never lists
+        // variants, so the live answer cannot report it).
+        const seedFullIds = new Set(unionableSeedRows().map(r => r.fullId))
+        const isOffered = (fullId) =>
+          fresh.has(fullId) || liveReportedFullIds.has(fullId) || seedFullIds.has(fullId)
         for (const m of activeModels) {
           // (holds for cache rows too: `loadCache` stamps them into providerReportedFullIds)
           if (fresh.has(m.fullId) || !providerReportedFullIds.has(m.fullId)) continue
           if (liveReportedFullIds.has(m.fullId)) {
             reported.set(m.fullId, m)
           } else if (inUse.has(m.fullId)) {
-            reported.set(m.fullId, { ...m, offered: false })
+            if (seedFullIds.has(m.fullId)) continue // the union re-adds it, unmarked
+            if (m.fullId.endsWith(ONE_M_SUFFIX) && isOffered(m.fullId.slice(0, -ONE_M_SUFFIX.length))) {
+              // Keep the row (pre-#8967 it was always retained while in use)
+              // but clear any marker an earlier refresh left on it.
+              const { offered: _offered, ...unmarked } = m
+              reported.set(m.fullId, unmarked)
+            } else {
+              reported.set(m.fullId, { ...m, offered: false })
+            }
           }
         }
         for (const fullId of fresh.keys()) liveReportedFullIds.add(fullId)
@@ -1775,7 +1793,10 @@ export function createModelsRegistry(hooks = {}) {
             }
             return true
           })
-          .map(m => {
+          .map(cachedEntry => {
+            // #8967: `offered` is a runtime-only marker (see `persistableModels`);
+            // a hand-edited or future-version cache row must not boot marked.
+            const { offered: _cachedOffered, ...m } = cachedEntry
             // #4434: when the cached label is missing/empty (older cache
             // files, or operators hand-editing the on-disk cache that
             // landed in #4413), prefer the provider's own metadata label
