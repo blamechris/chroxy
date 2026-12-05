@@ -16,6 +16,7 @@ import { ChatView, type ChatViewMessage } from '../components/ChatView'
 import { useConnectionStore } from '../store/connection'
 import { _testMessageHandler, clearDeltaBuffers, resetReplayFlags } from '../store/message-handler'
 import { createEmptySessionState } from '../store/utils'
+import { ActivityIndicator, findInFlightToolUse } from '../components/ActivityIndicator'
 
 const SID = 's-takeover'
 const LEAD = 'Earlier in this conversation (before it was taken over here). The oldest turns were left out.'
@@ -27,6 +28,12 @@ const note = (content: string, historySeq: number, timestamp: number) => ({
 const turn = (messageType: string, content: string, historySeq: number, extra: Record<string, unknown> = {}) => ({
   type: 'message', messageType, content, timestamp: 100 + historySeq, historySeq, ...extra,
 })
+
+/** An earlier tool call as the server seeds it: a start, then its result, for the same toolUseId. */
+const toolCall = (toolUseId: string, tool: string, input: unknown, seq: number) => [
+  { type: 'tool_start', messageId: toolUseId, toolUseId, tool, input, timestamp: 100 + seq, historySeq: seq },
+  { type: 'tool_result', toolUseId, result: 'The result of this earlier call is not shown here.', truncated: false, timestamp: 100 + seq, historySeq: seq + 1 },
+]
 
 function reset() {
   clearDeltaBuffers()
@@ -92,8 +99,8 @@ describe('a taken-over conversation renders its earlier turns (dashboard, #9541)
     note(LEAD, 1, 50),
     turn('user_input', 'EARLIER-QUESTION', 2),
     turn('response', 'EARLIER-ANSWER', 3),
-    turn('tool_use', '{"command":"echo hi"}', 4, { tool: 'Bash' }),
-    note(TRAIL, 5, 500),
+    ...toolCall('toolu_1', 'Bash', { command: 'echo hi' }, 4),
+    note(TRAIL, 6, 500),
   ]
 
   it('shows both notes and the turns, in order, instead of the empty chat', () => {
@@ -140,5 +147,30 @@ describe('a taken-over conversation renders its earlier turns (dashboard, #9541)
     ]))
     expect(html).not.toContain('a plain system event')
     expect(html).toContain('EARLIER-QUESTION')
+  })
+
+  it('earlier tool calls read as finished: nothing in flight, no "Running", no pending marker', () => {
+    const messages = replay([
+      note(LEAD, 1, 50),
+      turn('user_input', 'EARLIER-QUESTION', 2),
+      ...toolCall('toolu_1', 'Bash', { command: 'echo hi' }, 3),
+      ...toolCall('toolu_2', 'Read', { file_path: '/a' }, 5),
+      note(TRAIL, 7, 500),
+    ])
+    const tools = messages.filter((m) => m.type === 'tool_use')
+    expect(tools.map((m) => m.tool)).toEqual(['Bash', 'Read'])
+    expect(tools.every((m) => m.toolResult !== undefined)).toBe(true)
+    expect(findInFlightToolUse(messages)).toBeNull()
+    expect(useConnectionStore.getState().sessionStates[SID]!.activeTools ?? []).toHaveLength(0)
+    // The owner's first live turn makes the session busy: the indicator must not name an old call.
+    useConnectionStore.setState((st) => ({
+      sessionStates: { ...st.sessionStates, [SID]: { ...st.sessionStates[SID]!, isIdle: false } },
+    }))
+    const { container } = render(<ActivityIndicator />)
+    expect(container.textContent ?? '').not.toMatch(/Running/)
+    cleanup()
+    const html = dom(messages)
+    expect(html).not.toMatch(/tool-bubble-pulse/)
+    expect(html).not.toMatch(/no result yet|input not received yet/)
   })
 })

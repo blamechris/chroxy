@@ -18,7 +18,7 @@ import { isGitRepoSync } from './utils/git-repo.js'
 import { sweepOrphanChroxyWorktrees, worktreeUnsavedWorkReport, describeUnsavedWork, sanitizeNoticeText } from './worktree-gc.js'
 import { hasPersistedTranscript, readConversationHistoryWithMetaAsync } from './jsonl-reader.js'
 import { resolveTranscriptSource } from './transcript-sources.js'
-import { redactBounded } from './redaction.js'
+import { sanitizeToolInput } from './redaction.js'
 import { NATIVE_RESUME_DRIVER, nativeRestoreError } from './codex-native-resume.js'
 import { buildContinuationSeed, coerceContinuationSeed, continuationSeedItem, sanitizeSeedText } from './archive-continuation.js'
 import { readSessionContext } from './session-context.js'
@@ -132,14 +132,15 @@ export function defaultStateFile() {
 // #9541: what a taken-over conversation's seeded history may weigh. The ring keeps
 // this many slots free for the session's own new turns (half of a small ring); a
 // reply or prompt longer than EARLIER_TURN_TEXT_MAX is cut with a marker, and a tool
-// call's input (redacted, as a live one is) at EARLIER_TURN_TOOL_MAX. Together they
-// bound the persisted seed: 500 entries x 16 KB at the very worst, against the 50 KB
-// per entry the state file's own cap would allow.
+// call's input goes through sanitizeToolInput (its own 10 KB cap, as a live one does).
+// A tool call costs two ring slots (start and result). Together they bound the
+// persisted seed well under the 50 KB per entry the state file's own cap would allow.
 // The `subtype` the two notes carry (message-wire.js forwards it; store-core's `isEarlierHistoryNote` reads it).
 const EARLIER_HISTORY_SUBTYPE = 'earlier_history'
 const EARLIER_TURNS_NEW_TURN_ROOM = 250
 const EARLIER_TURN_TEXT_MAX = 16 * 1024
-const EARLIER_TURN_TOOL_MAX = 4 * 1024
+// The result text every seeded tool call carries: the transcript slice keeps the call, not what it returned.
+const EARLIER_TOOL_RESULT_TEXT = 'The result of this earlier call is not shown here.'
 function clipEarlierText(text) {
   return text.length > EARLIER_TURN_TEXT_MAX ? `${text.slice(0, EARLIER_TURN_TEXT_MAX)}[truncated]` : text
 }
@@ -6090,7 +6091,16 @@ export class SessionManager extends EventEmitter {
     const usable = (Array.isArray(entries) ? entries : []).filter((e) => e
       && (e.type === 'user_input' || e.type === 'response' || e.type === 'tool_use')
       && typeof e.content === 'string')
-    const kept = budget > 0 ? usable.slice(-budget) : []
+    // A tool call is two ring entries (its start and its result), a turn one: take the newest that fit.
+    const cost = (e) => (e.type === 'tool_use' ? 2 : 1)
+    const kept = []
+    let used = 0
+    for (let i = usable.length - 1; i >= 0; i--) {
+      const c = cost(usable[i])
+      if (used + c > budget) break
+      used += c
+      kept.unshift(usable[i])
+    }
     const omitted = usable.length - kept.length
     const left = truncated || omitted > 0
     const now = Date.now()
@@ -6109,16 +6119,36 @@ export class SessionManager extends EventEmitter {
     }
     const record = (data) => this._history.recordHistory(sessionId, 'message', data)
     record({ type: 'system', subtype: EARLIER_HISTORY_SUBTYPE, content: lead, timestamp: Math.min(now, firstTs) - 1 })
-    for (const e of kept) {
-      record({
-        type: e.type,
-        content: e.type === 'tool_use'
-          ? redactBounded(e.content, EARLIER_TURN_TOOL_MAX)
-          : clipEarlierText(e.content),
-        ...(e.type === 'tool_use' && typeof e.tool === 'string' ? { tool: e.tool } : {}),
-        timestamp: Number.isFinite(e.timestamp) ? e.timestamp : now,
+    const usedIds = new Set()
+    kept.forEach((e, i) => {
+      const timestamp = Number.isFinite(e.timestamp) ? e.timestamp : now
+      if (e.type !== 'tool_use') {
+        record({ type: e.type, content: clipEarlierText(e.content), timestamp })
+        return
+      }
+      // The shape a live call is recorded in (a start, then its result), so a client
+      // reads a finished call and not one still running. The input goes through the
+      // sanitizer the live path uses; the result is a constant, never transcript text.
+      let input = null
+      try { input = sanitizeToolInput(JSON.parse(e.content)) } catch { /* no input to show */ }
+      let toolUseId = typeof e.messageId === 'string' && e.messageId ? e.messageId : `earlier-tool-${i}`
+      if (usedIds.has(toolUseId)) toolUseId = `${toolUseId}-earlier-${i}`
+      usedIds.add(toolUseId)
+      this._history.recordHistory(sessionId, 'tool_start', {
+        messageId: toolUseId,
+        toolUseId,
+        tool: typeof e.tool === 'string' && e.tool ? e.tool : 'tool',
+        input,
+        timestamp,
       })
-    }
+      this._history.recordHistory(sessionId, 'tool_result', {
+        toolUseId,
+        result: EARLIER_TOOL_RESULT_TEXT,
+        truncated: false,
+        isError: false,
+        timestamp,
+      })
+    })
     record({ type: 'system', subtype: EARLIER_HISTORY_SUBTYPE, content: 'Taken over in Chroxy. New turns follow.', timestamp: Math.max(Date.now(), now) })
     if (left) this._history.markTruncated(sessionId)
     this._flushPersistOrWarn(sessionId)

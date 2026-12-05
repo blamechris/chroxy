@@ -184,6 +184,9 @@ export const ServerMessageSchema = z.object({
   // `code` (error-envelope classification) — `subtype` mirrors the SDK/CLI's
   // own system-event subtype field so a future second structured system
   // event doesn't have to hijack `code`'s error-only semantics.
+  // `subtype: 'earlier_history'` (#9541) is the other value in use: the two notes
+  // around a taken-over conversation's seeded earlier turns. It is a plain
+  // `system` message (no `compactMetadata`); clients keep it in the chat flow.
   subtype: z.string().max(64).optional(),
   compactMetadata: ServerCompactMetadataSchema.optional(),
   // #6845: by the same producer convention as `subtype`/`compactMetadata`

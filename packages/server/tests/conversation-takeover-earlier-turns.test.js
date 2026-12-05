@@ -1,7 +1,7 @@
 import { describe, it, before, after, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, realpathSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionManager } from '../src/session-manager.js'
@@ -134,6 +134,14 @@ function replayedChat(sent) {
   assert.ok(start >= 0 && end > start, `the takeover must be followed by a history replay: ${JSON.stringify(sent.map((m) => m.message || m.type)).slice(0, 300)}`)
   return sent.slice(start + 1, end).filter((m) => m.type === 'message')
 }
+/** Every frame between the replay's start and end, in order (messages AND tool frames). */
+function replayedFrames(sent) {
+  const start = sent.findIndex((m) => m.type === 'history_replay_start')
+  const end = sent.findIndex((m) => m.type === 'history_replay_end')
+  assert.ok(start >= 0 && end > start, 'the takeover must be followed by a history replay')
+  return sent.slice(start + 1, end).filter((m) => m.type === 'message' || m.type === 'tool_start' || m.type === 'tool_result')
+}
+const shapeOf = (frames) => frames.map((m) => (m.type === 'message' ? `${m.messageType}:${m.content}` : `${m.type}:${m.tool || m.result}`))
 const textsOf = (chat) => chat.map((m) => `${m.messageType}:${m.content}`)
 
 describe('taking over a Claude conversation shows its earlier turns (#9541)', () => {
@@ -146,19 +154,31 @@ describe('taking over a Claude conversation shows its earlier turns (#9541)', ()
     assert.ok(types.indexOf('session_switched') >= 0, `precondition: the takeover succeeded: ${JSON.stringify(env.sent.map((m) => m.message || m.type))}`)
     assert.ok(types.indexOf('session_switched') < types.indexOf('history_replay_start'), 'the replay follows the switch')
     const chat = replayedChat(env.sent)
-    assert.equal(chat.length, 2 + 6 + 1, 'two notes around three exchanges plus the one tool call')
+    assert.equal(chat.length, 2 + 6, 'two notes around three exchanges')
     assert.equal(chat[0].messageType, 'system')
     assert.ok(/^Earlier in this conversation \(before it was taken over here\)\.$/.test(chat[0].content), chat[0].content)
     assert.deepEqual(textsOf(chat).slice(1, -1), [
       'user_input:question 1',
       'response:answer 1',
-      'tool_use:{"command":"echo hi"}',
       'user_input:question 2',
       'response:answer 2',
       'user_input:question 3',
       'response:answer 3',
     ])
-    assert.equal(chat[3].tool, 'Bash', 'a tool call keeps its tool name')
+    // The earlier tool call is a FINISHED call, in the shape a live one is recorded in: a start, then its result.
+    const frames = replayedFrames(env.sent)
+    const starts = frames.filter((m) => m.type === 'tool_start')
+    const results = frames.filter((m) => m.type === 'tool_result')
+    assert.equal(starts.length, 1)
+    assert.equal(starts[0].tool, 'Bash')
+    assert.deepEqual(starts[0].input, { command: 'echo hi' })
+    assert.equal(starts[0].toolUseId, 'toolu_1')
+    assert.equal(results.length, 1)
+    assert.equal(results[0].toolUseId, 'toolu_1', 'the result is for the same call')
+    assert.equal(frames.indexOf(results[0]), frames.indexOf(starts[0]) + 1, 'the result follows its start immediately')
+    assert.equal(results[0].result, 'The result of this earlier call is not shown here.', 'a server constant, never transcript text')
+    assert.ok(!results[0].isError)
+    assert.equal(chat.some((m) => m.messageType === 'tool_use'), false, 'no bare tool_use message row, which a client reads as still running')
     assert.equal(chat[0].subtype, 'earlier_history', 'the notes are tagged so a client keeps them in the chat flow')
     assert.equal(chat[chat.length - 1].subtype, 'earlier_history')
     assert.equal(chat[1].subtype, undefined, 'the turns are not')
@@ -261,8 +281,15 @@ describe('taking over a Claude conversation shows its earlier turns (#9541)', ()
     let touched = 0
     const realTouch = env.manager.touchActivity.bind(env.manager)
     env.manager.touchActivity = (...a) => { touched++; return realTouch(...a) }
-    env.manager.seedEarlierHistory(sid, { entries: [{ type: 'response', content: 'more', timestamp: 1 }] })
+    let scheduled = 0
+    const realSchedule = env.manager._schedulePersist.bind(env.manager)
+    env.manager._schedulePersist = (...a) => { scheduled++; return realSchedule(...a) }
+    env.manager.seedEarlierHistory(sid, { entries: [
+      { type: 'response', content: 'more', timestamp: 1 },
+      { type: 'tool_use', tool: 'Bash', content: '{}', messageId: 'toolu_x', timestamp: 2 },
+    ] })
     assert.equal(touched, 0, 'seeding is no activity signal')
+    assert.equal(scheduled, 0, 'seeding persists once, by its own flush, not through the live path\'s debounce')
     assert.deepEqual(live, [], 'and still nothing on the live path')
     const sess = env.manager._sessions.get(sid)
     assert.equal(sess._pendingDeclaredStatus, undefined, 'a seeded reply is not a candidate declared status')
@@ -296,5 +323,86 @@ describe('taking over a Claude conversation shows its earlier turns (#9541)', ()
     replayHistory({ sessionManager: restored, send: (_w, m) => afterRestart.push(m), clients: new Map() }, env.ws, restoredId, { forceFull: true })
     await turns()
     assert.deepEqual(textsOf(replayedChat(afterRestart)), first, 'the seed survives a daemon restart')
+  })
+})
+
+describe('the takeover seed under concurrency, close, caps and persistence (#9541 review probes)', () => {
+  it('two takeovers of one conversation at once: one session, one switch, one refusal', async () => {
+    writeTranscript(CONV, 3)
+    const env = makeEnv()
+    await Promise.all([resume(env), resume(env)])
+    await turns()
+    assert.equal(env.manager._sessions.size, 1, 'one conversation, one session')
+    assert.equal(env.sent.filter((m) => m.type === 'session_switched').length, 1)
+    assert.equal(env.sent.filter((m) => m.code === 'CONVERSATION_IN_USE').length, 1)
+  })
+
+  it('a connection that closes during the transcript read creates no session', async () => {
+    writeTranscript(CONV, 3)
+    const env = makeEnv()
+    const realRead = env.manager.readEarlierTurns.bind(env.manager)
+    env.manager.readEarlierTurns = async (a) => { const r = await realRead(a); env.ws.emit('close'); return r }
+    await resume(env)
+    await turns()
+    assert.equal(env.manager._sessions.size, 0, 'nobody is left to own the session')
+    assert.equal(env.sent.some((m) => m.type === 'session_switched'), false)
+  })
+
+  it('the state file holds the seed with no flush from the test', async () => {
+    writeTranscript(CONV, 3)
+    const env = makeEnv()
+    await resume(env)
+    await turns()
+    const raw = readFileSync(env.manager._stateFilePath, 'utf8')
+    assert.ok(raw.includes('question 2'), 'the seeded turns are already on disk')
+    assert.ok(raw.includes('Taken over in Chroxy'), 'and so is the trailing note')
+  })
+
+  it('a huge reply, prompt and tool input are each cut to a bound', async () => {
+    const dir = join(projectsDir, projectSlug(cwd))
+    mkdirSync(dir, { recursive: true })
+    const ts = new Date(Date.UTC(2026, 0, 1)).toISOString()
+    const big = 'x'.repeat(100 * 1024)
+    writeFileSync(join(dir, `${CONV}.jsonl`), [
+      JSON.stringify({ type: 'user', uuid: 'u1', timestamp: ts, message: { content: [{ type: 'text', text: big }] } }),
+      JSON.stringify({ type: 'assistant', uuid: 'a1', timestamp: ts, message: { content: [{ type: 'text', text: big }, { type: 'tool_use', id: 't1', name: 'Bash', input: { command: big } }] } }),
+    ].join('\n') + '\n')
+    const env = makeEnv()
+    await resume(env)
+    await turns()
+    const history = env.manager.getHistory([...env.manager._sessions.keys()][0])
+    const texts = history.filter((e) => e.messageType === 'user_input' || e.messageType === 'response')
+    assert.equal(texts.length, 2, 'precondition: the prompt and the reply were seeded')
+    assert.ok(texts.every((e) => e.content.length <= 16 * 1024 + 11), `text cap: ${texts.map((e) => e.content.length)}`)
+    const start = history.find((e) => e.type === 'tool_start')
+    assert.ok(start, 'precondition: the tool call was seeded')
+    assert.ok(JSON.stringify(start.input).length <= 12 * 1024, `tool input cap: ${JSON.stringify(start.input).length}`)
+  })
+
+  it('a tool input is redacted as a live one is, and an unparseable one seeds as no input', () => {
+    writeTranscript(CONV, 1)
+    const env = makeEnv()
+    const sid = env.manager.createSession({ name: 'x', cwd, provider: PROVIDER })
+    env.manager.seedEarlierHistory(sid, { entries: [
+      { type: 'tool_use', tool: 'Bash', content: JSON.stringify({ command: 'ls', password: 'hunter2-not-real' }), messageId: 'toolu_a', timestamp: 5 },
+      { type: 'tool_use', tool: 'Bash', content: '{not json', messageId: 'toolu_b', timestamp: 6 },
+    ] })
+    const starts = env.manager.getHistory(sid).filter((e) => e.type === 'tool_start')
+    assert.equal(starts.length, 2)
+    assert.equal(starts[0].input.command, 'ls')
+    assert.ok(!JSON.stringify(starts[0].input).includes('hunter2-not-real'), 'a secret-named key is redacted')
+    assert.equal(starts[1].input, null)
+  })
+
+  it('a tool call costs two ring slots: the budget keeps the newest calls that fit', () => {
+    const env = makeEnv({ managerOpts: { maxMessages: 20 } }) // room 10, two notes: budget 8
+    const sid = env.manager.createSession({ name: 'x', cwd, provider: PROVIDER })
+    const entries = []
+    for (let i = 1; i <= 6; i++) entries.push({ type: 'tool_use', tool: 'Bash', content: '{}', messageId: `toolu_${i}`, timestamp: i })
+    const r = env.manager.seedEarlierHistory(sid, { entries })
+    assert.deepEqual(r, { seeded: 4, omitted: 2 }, '4 calls x 2 slots = the 8 slots of budget')
+    const ids = env.manager.getHistory(sid).filter((e) => e.type === 'tool_start').map((e) => e.toolUseId)
+    assert.deepEqual(ids, ['toolu_3', 'toolu_4', 'toolu_5', 'toolu_6'])
+    assert.ok(env.manager.getHistory(sid).length <= 20 - 10, 'room is left for new turns')
   })
 })

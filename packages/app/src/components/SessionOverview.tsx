@@ -12,7 +12,7 @@ import {
   Animated,
   type AlertButton,
 } from 'react-native';
-import { formatCostOverview, isTurnOutcomeMarker } from '@chroxy/store-core';
+import { formatCostOverview, isEarlierHistoryNote, isTurnOutcomeMarker } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
 import type { SessionInfo, SessionHealth, SessionState, SessionNotification } from '../store/types';
 import { Icon, type IconName } from './Icon';
@@ -107,18 +107,19 @@ interface SessionCardProps {
 
 /**
  * The message the card previews: the last one that is not a turn-outcome chip
- * (#8461). "Reply cut off" / "Stopped" describe HOW the reply ended, so showing
+ * (#8461) or an earlier-history note (#9541: "Taken over in Chroxy. New turns follow."
+ * would otherwise be the preview of a taken-over conversation until its first turn). "Reply cut off" / "Stopped" describe HOW the reply ended, so showing
  * one in place of the reply hid the only text worth previewing; the card skips
  * it and shows the reply itself (or, for a refusal with no text, the user's last
  * input). Exported for tests.
  */
-export function lastPreviewMessage<T extends Parameters<typeof isTurnOutcomeMarker>[0]>(
+export function lastPreviewMessage<T extends Parameters<typeof isTurnOutcomeMarker>[0] & Parameters<typeof isEarlierHistoryNote>[0]>(
   messages: readonly T[] | undefined,
 ): T | null {
   if (!messages) return null;
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]!;
-    if (!isTurnOutcomeMarker(m)) return m;
+    if (!isTurnOutcomeMarker(m) && !isEarlierHistoryNote(m)) return m;
   }
   return null;
 }
