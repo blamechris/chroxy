@@ -1128,6 +1128,9 @@ async function acquireAndRun(lockPath, token, deadline, fn, storePath) {
     return new Error('folder trust store is locked by another process')
   }
   collectTempFiles(lockPath)
+  // A reclaim that frees the lock just as the wait runs out still earns one more acquire. One in
+  // total, not one per reclaim: locks that keep reappearing stale must still end at the deadline.
+  let pastDeadlineAttemptUsed = false
   for (;;) {
     try {
       const how = createLock(lockPath, body, token)
@@ -1162,8 +1165,13 @@ async function acquireAndRun(lockPath, token, deadline, fn, storePath) {
       // An unreadable lock is judged by its lease alone.
       const stale = content === undefined ? leaseExpired(lockPath, LOCK_LEASE_MS) : lockIsStale(lockPath, content)
       if (identity && stale && reclaimStale(lockPath, content, identity)) {
-        // Progress was made; go round again, but never past the deadline.
-        if (Date.now() > deadline) throw timedOut()
+        // Progress was made and the lock is free: go round again. Past the deadline that is a
+        // single further attempt (`createLock` still refuses under contention); a held lock never
+        // gets here, and the next failure ends at the deadline check below.
+        if (Date.now() > deadline) {
+          if (pastDeadlineAttemptUsed) throw timedOut()
+          pastDeadlineAttemptUsed = true
+        }
         continue
       }
     }
