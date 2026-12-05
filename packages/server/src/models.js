@@ -883,6 +883,18 @@ export function createModelsRegistry(hooks = {}) {
   // temporal dead zone when the closure runs.
   const contextWindowOverrides = new Map()
 
+  // #9518 — what each row CAN do, as opposed to what it last measured: the
+  // declared / provider / seed window with the learned override left out.
+  // `[1m]` synthesis is gated on this, not on the row's current window,
+  // because the SDK reports the 200K tier for a base model and learning it
+  // must not remove the 1M choice. Registry-scoped (not per refresh) so a row
+  // a partial refresh RETAINS keeps the capability its last live/seed pass
+  // recorded, instead of falling back to a heuristic that can disagree with
+  // the provider. Overwritten on every live/seed pass, pruned at the end of a
+  // refresh to the rows that are still in the roster, cleared by
+  // resetModels() and loadCache() so a departed row never decides anything.
+  const capabilityWindows = new Map()
+
   // #7810 — ratchet-learned contextWindow values for DECLARATION-ONLY rows: a
   // fullId `isUnpersistableDeclaredRow()` excludes from `persistableModels()`
   // because the operator's overlay, not a provider report, is its only
@@ -1331,10 +1343,11 @@ export function createModelsRegistry(hooks = {}) {
           // 200k default — and (b) any caller with no provider metadata hook
           // at all, which is the shape the follow-on stamping producers and
           // the cache-reload path feed.
-          const contextWindow = contextWindowOverrides.get(fullId)
-            ?? usableContextWindow(m)
+          const reportedWindow = usableContextWindow(m)
             ?? providerMeta?.contextWindow
             ?? resolveContextWindowFn(fullId)
+          capabilityWindows.set(fullId, reportedWindow)
+          const contextWindow = contextWindowOverrides.get(fullId) ?? reportedWindow
           // #9513: `offered` is the registry's own runtime marker, never a
           // provider claim. Strip it from the live entry (and its metadata) so a
           // provider-supplied value cannot reach the wire; the retention loop
@@ -1482,10 +1495,15 @@ export function createModelsRegistry(hooks = {}) {
           const providerMeta = getModelMetadataFn ? getModelMetadataFn(fb.fullId) : null
           const id = declared?.shortId ?? providerMeta?.id ?? deriveIdFn(fb.fullId)
           const label = declared?.label || providerMeta?.label || humanizeModelId(id)
-          const contextWindow = declared?.contextWindow
+          const seedWindow = declared?.contextWindow
             ?? providerMeta?.contextWindow
             ?? fb.contextWindow
             ?? resolveContextWindowFn(fb.fullId)
+          capabilityWindows.set(fb.fullId, seedWindow)
+          // #9518 — a window a live turn learned for this row outranks the seed
+          // value, in use or not. `[1m]` synthesis reads `capabilityWindows`,
+          // so the learned 200K tier no longer costs the base its 1M variant.
+          const contextWindow = contextWindowOverrides.get(fb.fullId) ?? seedWindow
           // #7806 — a declared-only row (the operator's overlay is its ONLY
           // justification for being here) must not inherit `provenance` from
           // either source. #7888 round 3 — no longer stripped inline here:
@@ -1528,10 +1546,21 @@ export function createModelsRegistry(hooks = {}) {
       // premium ratio is. Warn-once per variant so an operator notices
       // before the bills lie. Forward-compat only — no current breakage.
       const variants = []
+      // #9518 — long-context capability, not the last measured window. A row
+      // that learned a window (override) is judged by what its provider / seed
+      // declares; a row with none is judged by its own window as before.
+      const isLongContextCapable = (m) => {
+        if (m.contextWindow >= 1_000_000) return true
+        if (!contextWindowOverrides.has(m.fullId)) return false
+        // No entry means no live/seed pass has recorded what this row can do
+        // (a cache-only row): judge it by its own sub-1M window, as main does,
+        // never by a heuristic that can disagree with the provider.
+        return capabilityWindows.get(m.fullId) >= 1_000_000
+      }
       if (isClaudeRegistry) {
         for (const m of converted) {
           if (!m.fullId || m.fullId.endsWith(ONE_M_SUFFIX)) continue
-          if (m.contextWindow < 1_000_000) continue
+          if (!isLongContextCapable(m)) continue
           const variantFullId = `${m.fullId}${ONE_M_SUFFIX}`
           if (seenFullIds.has(variantFullId)) continue
           const variantId = `${m.id}${ONE_M_SUFFIX}`
@@ -1611,6 +1640,9 @@ export function createModelsRegistry(hooks = {}) {
           ...m, value: m.fullId, displayName: m.id === nextDefault ? `Default (${m.label})` : m.label,
         }))
         : sdkModels
+      for (const fullId of [...capabilityWindows.keys()]) {
+        if (!converted.some(m => m.fullId === fullId)) capabilityWindows.delete(fullId)
+      }
       applyModels(converted, nextDefault)
       return converted
     },
@@ -1661,6 +1693,7 @@ export function createModelsRegistry(hooks = {}) {
 
     resetModels() {
       contextWindowOverrides.clear()
+      capabilityWindows.clear()
       // #7810: the declaration-only counterpart of contextWindowOverrides —
       // a reset forgets everything learned, this map included.
       learnedContextWindows.clear()
@@ -1923,6 +1956,11 @@ export function createModelsRegistry(hooks = {}) {
         if (defaultDiscarded) nextDefault = null
 
         applyModels(models, nextDefault)
+        // #9518 — the roster was just replaced, so what earlier passes recorded
+        // is stale. Cleared only here, on the success path: a missing, empty or
+        // corrupt file returns false above and leaves the roster (and so what
+        // it can do) untouched.
+        capabilityWindows.clear()
         // #5932: remember the cache-applied list so an overlay reload in the
         // CLI-only window (no SDK refresh yet) preserves these entries.
         lastCacheModels = cachedModels
