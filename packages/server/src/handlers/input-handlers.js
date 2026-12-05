@@ -1586,8 +1586,8 @@ function handleUserQuestionResponse(ws, client, msg, ctx) {
     // whose id is not the pending question's. cli-session ignores it.
     // #4651: forward msg.freeformText as a final opts object — claude-tui-
     // session uses it to drive the two-stage Other-path write (digit →
-    // text-input prompt → freeform text + Enter). Other providers ignore
-    // the trailing arg.
+    // text-input prompt → freeform text + Enter). #9531: every other provider
+    // answers with the typed text in place of the Other label.
     const opts = hasFreeform ? { freeformText: msg.freeformText } : undefined
     const delivered = entry.session.respondToQuestion(msg.answer, msg.answers, msg.toolUseId, opts)
     // #8362: the one place every provider's answer passes through. cli and tui

@@ -692,6 +692,20 @@ describe('CliSession.respondToQuestion', () => {
     assert.equal(parsed.message.content[0].text, 'My answer')
   })
 
+  // #9531: an Other answer's typed text is what reaches claude, not the label.
+  it('writes the typed text of an Other answer, not the label', () => {
+    const session = createReadySession()
+    const written = []
+    session._child.stdin = new Writable({
+      write(chunk, enc, cb) { written.push(chunk.toString()); cb() },
+    })
+    session._waitingForAnswer = true
+
+    session.respondToQuestion('Other', undefined, 'ask-1', { freeformText: 'Kiwi7' })
+    assert.equal(written.length, 1)
+    assert.equal(JSON.parse(written[0].trim()).message.content[0].text, 'Kiwi7')
+  })
+
   it('ignores when not waiting', () => {
     const session = createReadySession()
     const written = []

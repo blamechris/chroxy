@@ -4,6 +4,7 @@ import { resolve, relative, sep, isAbsolute } from 'node:path'
 import { realpathSync } from 'node:fs'
 import { resolveTargetComponentwiseSync } from './utils/componentwise-resolver.js'
 import { isPathWithin } from './utils/path-containment.js'
+import { freeformAnswerText } from './utils/freeform-answer.js'
 import { createLogger } from './logger.js'
 import { globPatternEscapeReason } from './built-in-tools/tool-transforms.js'
 // #7004: the protected-path / secret-read FLOOR lives in permission-floor.js — a
@@ -1368,11 +1369,14 @@ export class PermissionManager extends EventEmitter {
    *   against whichever question happens to be pending now. Absent, the answer
    *   goes to the pending question as before. `typeof === 'string'`, not
    *   truthiness: an empty id is still an id, and still not this question's.
+   * @param {{ freeformText?: string }} [opts] - #9531: an "Other" answer arrives
+   *   as `text` = the Other label plus `opts.freeformText` = what was typed. The
+   *   agent gets the typed text.
    * @returns {boolean|undefined} `false` only when the answer was refused for a
    *   mismatching `toolUseId` (the pending question is untouched, nothing reached
    *   the agent). `undefined` otherwise, including "nothing was pending".
    */
-  respondToQuestion(text, answersMap, toolUseId = undefined) {
+  respondToQuestion(text, answersMap, toolUseId = undefined, opts = undefined) {
     if (!this._pendingUserAnswer) return
     if (typeof toolUseId === 'string' && toolUseId !== this._pendingUserAnswer.toolUseId) {
       this._logWarn(
@@ -1399,7 +1403,11 @@ export class PermissionManager extends EventEmitter {
     this._pendingUserAnswer = null
     this._waitingForAnswer = false
 
-    this._logInfo(`Question response received: "${text.slice(0, 60)}"`)
+    // #9531: the agent gets the typed text of an Other answer. The log keeps the
+    // label and only the typed text's length, as input-handlers does.
+    const answerText = freeformAnswerText(text, opts)
+    const typedNote = answerText === text ? '' : ` + typed text (${answerText.length} chars)`
+    this._logInfo(`Question response received: "${text.slice(0, 60)}"${typedNote}`)
 
     // Emit before resolve() so listeners (e.g. the SdkSession
     // inactivity-timer resumer, #2831) see the state flip before any
@@ -1428,7 +1436,7 @@ export class PermissionManager extends EventEmitter {
     } else if (questions.length > 0) {
       // Fallback: single answer mapped to all questions
       for (const q of questions) {
-        answers[q.question] = text
+        answers[q.question] = answerText
       }
     }
 
