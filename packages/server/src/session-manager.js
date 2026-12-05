@@ -5759,6 +5759,18 @@ export class SessionManager extends EventEmitter {
       return { ok: true, sessionId: restoredId }
     }
     if (outcome.ok) {
+      // #8863: a retry that came back is activity. `_attemptRestoreOne` re-seeded
+      // the frozen `lastActivityAt` the entry was parked with, so a session
+      // retried more than the staleness window after its last turn would be set
+      // aside by the next boot before the user typed anything. Done here, after
+      // the start has SETTLED, and not right after the sync restore: a start()
+      // that rejects re-parks from the live entry's timestamp, so stamping early
+      // would thaw the #7627 freeze on every failed retry. A pending start is
+      // not stamped for the same reason (a late rejection would carry it).
+      if (this._sessions.has(restoredId)) {
+        this.touchActivity(restoredId)
+        this._flushPersistOrWarn(restoredId)
+      }
       log.info(`Retry restored session ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'})`)
       return { ok: true, sessionId: restoredId }
     }
