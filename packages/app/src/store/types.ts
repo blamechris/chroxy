@@ -12,7 +12,7 @@ import type { ConnectionIdentityTarget } from '@chroxy/store-core';
 
 // #6453 — canonical WIRE attachment type for the sendInput signature (was an
 // inline `{ type; mediaType; data; name }[]`; the app only sends binary).
-import type { AgentConnection, BinaryAttachment, InputContextEnvelope, ServerPermissionInputMessage, CodexSandboxMode } from '@chroxy/protocol';
+import type { AgentConnection, BinaryAttachment, InputContextEnvelope, ServerPermissionInputMessage, ServerExternalSessionsSnapshotMessage, CodexSandboxMode } from '@chroxy/protocol';
 
 // Re-export shared protocol types from store-core
 export type {
@@ -411,6 +411,11 @@ export interface ModelsAndPermissionsData {
   // diffs, keyed by requestId. Fed by the `permission_input` reply to a
   // `get_permission_input` pull (see requestPermissionInput).
   permissionInputs: Record<string, ServerPermissionInputMessage>;
+  // #9529: latest read-only survey of Claude Code / Codex sessions running OUTSIDE
+  // Chroxy (`external_sessions_snapshot`). Null until the first reply, and again
+  // after a disconnect (the survey is host-specific). Pull-only: re-requested by
+  // the Mission Control screen while it is focused.
+  externalSessionsSnapshot: ServerExternalSessionsSnapshotMessage | null;
   // #6543 (feature B): the server's advertised capability map from `auth_ok`
   // (`{ ide: true, … }`). Gates the mobile pre-write-diff review to servers with
   // `features.ide` on, mirroring the dashboard's `serverCapabilities?.ide` gate.
@@ -644,6 +649,8 @@ export interface MessageInputActions {
   sendPermissionResponse: (requestId: string, decision: string, editedInput?: PermissionEditedInput | null) => 'sent' | 'queued' | false;
   /** #6543: pull the full redacted tool input for a pending permission (a `permission_input` reply lands in `permissionInputs`). */
   requestPermissionInput: (requestId: string) => boolean;
+  /** #9529: ask the server for the outside-session survey; false when the socket is not open. */
+  requestExternalSessions: () => boolean;
   /**
    * Send a `user_question_response` answer to the server.
    *

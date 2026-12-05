@@ -751,6 +751,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   sessionStates: {},
   // #6543 (feature B): pulled full redacted tool inputs keyed by requestId.
   permissionInputs: {},
+  externalSessionsSnapshot: null,
   // #6543 (feature B): server capability map from auth_ok; gates the pre-write diff.
   serverCapabilities: {},
   activity: createEmptyActivityState(),
@@ -1892,6 +1893,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // per-connection; a resolved prompt already self-prunes, this clears the
       // tail if we disconnect mid-prompt).
       permissionInputs: {},
+      // #9529 — the outside-session survey is host-specific; drop it on disconnect.
+      externalSessionsSnapshot: null,
       timeoutWarning: null,
       // #4542: clear the cached prefs snapshot on disconnect so the next
       // connect refetches from the actual server (snapshots are host-specific).
@@ -2335,6 +2338,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     }
     return result;
   },
+
+  // #9529: pull the outside-session survey. Old servers ignore the unknown type.
+  requestExternalSessions: (): boolean => sendIfOpen({ type: 'external_sessions_request' }),
 
   // #6543 (feature B): pull the full redacted tool input for a pending permission
   // so the mobile prompt can render a per-hunk pre-write diff. The reply is a
