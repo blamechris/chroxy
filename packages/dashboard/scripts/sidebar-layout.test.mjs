@@ -23,6 +23,13 @@ const CASES = [
   ['short-collapsed', 640, 'collapsed', 'flow'],
   ['short-expanded', 640, 'expanded', 'flow'],
   ['tiny-collapsed', 480, 'collapsed', 'flow'],
+  // #9571: a laptop-height window. Collapsed, the tree still holds more than
+  // its floor; with Archived expanded the column cannot hold the tree at the
+  // floor, so it must flow instead of leaving a two-row scroller.
+  ['laptop-collapsed', 900, 'collapsed', 'boxed'],
+  ['laptop-expanded', 900, 'expanded', 'flow'],
+  ['small-laptop-collapsed', 800, 'collapsed', 'flow'],
+  ['small-laptop-expanded', 800, 'expanded', 'flow'],
   ['tall-collapsed', 1200, 'collapsed', 'boxed'],
   ['tall-expanded', 1200, 'expanded', 'boxed'],
 ]
@@ -58,6 +65,11 @@ async function measure(page, archived) {
     const endCol = rect(col)
     return {
       modes: [...modes],
+      // #9571: the floor must hold a repo header and 4 rows at the real heights.
+      treeMinHeight: Number.parseFloat(getComputedStyle(tree).minHeight),
+      treePadBottom: Number.parseFloat(getComputedStyle(tree).paddingBottom),
+      headerHeight: tree.querySelector('.sidebar-repo-header')?.getBoundingClientRect().height ?? null,
+      rowHeight: tree.querySelector('.sidebar-session-item')?.getBoundingClientRect().height ?? null,
       sessions: document.querySelectorAll('[data-testid^="session-item-"]').length,
       col: { clientHeight: col.clientHeight, scrollHeight: col.scrollHeight, overflowY: getComputedStyle(col).overflowY },
       tree: { clientHeight: tree.clientHeight, scrollHeight: tree.scrollHeight, overflowY: getComputedStyle(tree).overflowY },
@@ -74,7 +86,20 @@ async function measure(page, archived) {
 // comparison: `null <= n` is true and `Math.abs(null)` is 0.
 const num = (v, what) => { assert.ok(typeof v === 'number' && Number.isFinite(v), `${what} was not measured (${v})`); return v }
 
+// #9571: at the 44px row floor a boxed tree of 96px showed one header and two
+// rows. The floor must hold a repo header plus this many rows, measured from
+// the rendered heights rather than a number copied from the stylesheet.
+const MIN_BOXED_ROWS = 4
+function treeFloor(m) {
+  return num(m.headerHeight, 'the repo header height') + MIN_BOXED_ROWS * num(m.rowHeight, 'the session row height') + num(m.treePadBottom, 'the tree bottom padding')
+}
+
+function assertFloor(m) {
+  assert.ok(num(m.treeMinHeight, 'the tree min-height') >= treeFloor(m), `the tree's min-height ${m.treeMinHeight} holds a repo header (${m.headerHeight}) and ${MIN_BOXED_ROWS} rows (${m.rowHeight} each) plus ${m.treePadBottom} padding = ${treeFloor(m)}`)
+}
+
 function assertFlowing(m) {
+  assertFloor(m)
   assert.ok(m.col.scrollHeight > m.col.clientHeight + 1, `the column scrolls on a short window (${m.col.scrollHeight} vs ${m.col.clientHeight})`)
   assert.ok(m.tree.scrollHeight <= m.tree.clientHeight + 1, `the tree has no content hidden behind its own scroll (scrollHeight ${m.tree.scrollHeight} > clientHeight ${m.tree.clientHeight})`)
   assert.ok(m.tree.overflowY !== 'auto' && m.tree.overflowY !== 'scroll', `the tree's overflow-y is ${m.tree.overflowY}, a nested scroller`)
@@ -82,6 +107,8 @@ function assertFlowing(m) {
 }
 
 function assertBoxed(m) {
+  assertFloor(m)
+  assert.ok(m.tree.clientHeight >= treeFloor(m) - 1, `the boxed tree shows its header and ${MIN_BOXED_ROWS} rows (clientHeight ${m.tree.clientHeight} < ${treeFloor(m)})`)
   assert.ok(m.col.scrollHeight <= m.col.clientHeight + 1, `the column must not overflow on a tall window (${m.col.scrollHeight} vs ${m.col.clientHeight})`)
   assert.ok(m.tree.scrollHeight > m.tree.clientHeight + 1, `the list is longer than the tree box, so it scrolls inside it (${m.tree.scrollHeight} vs ${m.tree.clientHeight})`)
   assert.ok(m.tree.overflowY === 'auto', `the tree keeps its own scroller (overflow-y ${m.tree.overflowY})`)

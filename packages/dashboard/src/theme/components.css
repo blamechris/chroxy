@@ -929,14 +929,18 @@ a.dev-preview-chip__link:focus-visible {
 
 .sidebar-tree {
   flex: 1;
-  /* #8867 — the Archived section below must not crush the tree to nothing. */
-  min-height: 96px;
+  /* #8867 — the Archived section below must not crush the tree to nothing.
+     #9571 — 216px = repo header (30) + 4 session rows at the 44px tap-target
+     floor (176) + the bottom padding (8) + the repo margin (2). The old 96px
+     predates 44px rows and left a header and two rows. Keep equal to
+     FALLBACK_TREE_FLOOR in useSidebarTreeFlow.ts (a Sidebar test compares them). */
+  min-height: 216px;
   overflow-y: auto;
   padding: 0 0 8px;
 }
 
 /* #8888 — when the column overflows (useSidebarTreeFlow), the boxed tree would
-   be a 96px scroller nested in the column scroller. Flowing, it takes its
+   be a 216px scroller nested in the column scroller. Flowing, it takes its
    content height and the column is the only scroller. */
 .sidebar-tree.sidebar-tree--flow {
   flex: 1 0 auto;

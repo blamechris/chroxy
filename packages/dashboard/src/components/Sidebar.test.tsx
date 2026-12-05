@@ -12,6 +12,7 @@ import type { ConnectedClient } from '../store/types'
 import type { CumulativeUsage, SessionInfo } from '@chroxy/store-core'
 import { getProviderInfo } from '@chroxy/store-core'
 import { DEFAULT_PROVIDER } from '@chroxy/protocol'
+import { FALLBACK_TREE_FLOOR } from './useSidebarTreeFlow'
 
 // #7793 — mutable so tests can arm live `sessionStates[id].cumulativeUsage`
 // values (the session_usage-patched slice) independently of the `sessions`
@@ -930,11 +931,20 @@ describe('Sidebar — short window: one scroll column, footer pinned (#8886)', (
     expect(cs.display).toBe('flex')
     expect(cs.flexDirection).toBe('column')
     const tree = container.querySelector('.sidebar-tree') as HTMLElement
-    expect(px(getComputedStyle(tree).minHeight) >= 96).toBe(true)
+    expect(px(getComputedStyle(tree).minHeight) >= FALLBACK_TREE_FLOOR).toBe(true)
+  })
+
+  // #9571 — the hook's jsdom fallback and the stylesheet floor are one number.
+  it('the tree floor in the stylesheet equals the hook fallback and holds a header plus 4 rows', () => {
+    const { container } = renderSidebar()
+    const tree = container.querySelector('.sidebar-tree') as HTMLElement
+    expect(px(getComputedStyle(tree).minHeight)).toBe(FALLBACK_TREE_FLOOR)
+    // header 30 + 4 rows of 44 + 8 bottom padding
+    expect(FALLBACK_TREE_FLOOR >= 30 + 4 * 44 + 8).toBe(true)
   })
 
   // #8888 — when the column overflows, the tree flows with it instead of being
-  // a 96px scroller nested inside it. The class is toggled by useSidebarTreeFlow
+  // a floor-height scroller nested inside it. The class is toggled by useSidebarTreeFlow
   // (see its test); here the stylesheet must make that class mean "content
   // height, no own scroller" while the default stays boxed.
   it('the tree is boxed by default and the flow modifier gives it content height with no own scroller', () => {
@@ -949,7 +959,7 @@ describe('Sidebar — short window: one scroll column, footer pinned (#8886)', (
     expect(flowing.flexGrow).toBe('1')
     expect(flowing.flexShrink).toBe('0')
     expect(flowing.flexBasis).toBe('auto')
-    expect(px(flowing.minHeight) >= 96).toBe(true)
+    expect(px(flowing.minHeight) >= FALLBACK_TREE_FLOOR).toBe(true)
   })
 
   it('the sidebar itself still clips, so the column is the only thing that scrolls', () => {

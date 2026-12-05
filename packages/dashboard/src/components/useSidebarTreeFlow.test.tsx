@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, act, cleanup } from '@testing-library/react'
 import { useRef } from 'react'
-import { useSidebarTreeFlow } from './useSidebarTreeFlow'
+import { useSidebarTreeFlow, FALLBACK_TREE_FLOOR } from './useSidebarTreeFlow'
 
 class FakeResizeObserver {
   static instances: FakeResizeObserver[] = []
@@ -51,7 +51,7 @@ afterEach(() => {
   for (const k of ['clientHeight', 'scrollHeight', 'offsetHeight']) delete (HTMLElement.prototype as unknown as Record<string, unknown>)[k]
 })
 
-// The tree floor falls back to 96 (no stylesheet in this file).
+// The tree floor falls back to FALLBACK_TREE_FLOOR (no stylesheet in this file).
 function setup(geometry: Geometry) {
   geo = geometry
   stubGeometry()
@@ -64,23 +64,32 @@ function setup(geometry: Geometry) {
 
 describe('useSidebarTreeFlow', () => {
   it('flows when the column overflows with the tree at its floor', () => {
-    const { tree } = setup({ clientHeight: 400, scrollHeight: 900, treeHeight: 96 })
-    // need = 900 - 96 + 96 = 900 > 400
+    const { tree } = setup({ clientHeight: 400, scrollHeight: 900, treeHeight: FALLBACK_TREE_FLOOR })
+    // need = 900 - floor + floor = 900 > 400
+    expect(tree.className).toBe('flow')
+  })
+
+  // #9571 — the 900px window: the column fits (739 = 739) with the tree squeezed
+  // to the OLD 96px floor, but not with a floor that holds a header and 4 rows.
+  it('flows when the column fits only with the tree squeezed below the floor', () => {
+    expect(FALLBACK_TREE_FLOOR).toBeGreaterThanOrEqual(30 + 4 * 44)
+    const { tree } = setup({ clientHeight: 739, scrollHeight: 739, treeHeight: 96 })
+    // need = 739 - 96 + floor = 859 > 739
     expect(tree.className).toBe('flow')
   })
 
   it('stays boxed when the column fits', () => {
     const { tree } = setup({ clientHeight: 1000, scrollHeight: 1000, treeHeight: 600 })
-    // need = 1000 - 600 + 96 = 496 <= 1000
+    // need = 1000 - 600 + floor = 616 <= 1000
     expect(tree.className).toBe('boxed')
   })
 
   it('does not oscillate: the same window gives the same answer from the flow state', () => {
-    const { tree, fire } = setup({ clientHeight: 400, scrollHeight: 900, treeHeight: 96 })
+    const { tree, fire } = setup({ clientHeight: 400, scrollHeight: 900, treeHeight: FALLBACK_TREE_FLOOR })
     expect(tree.className).toBe('flow')
     // Flowing, the tree is content height (700) and the column scrolls by the
     // same amount more; the other sections are unchanged, so need is unchanged.
-    geo = { clientHeight: 400, scrollHeight: 900 - 96 + 700, treeHeight: 700 }
+    geo = { clientHeight: 400, scrollHeight: 900 - FALLBACK_TREE_FLOOR + 700, treeHeight: 700 }
     fire()
     fire()
     expect(tree.className).toBe('flow')
@@ -92,7 +101,7 @@ describe('useSidebarTreeFlow', () => {
   })
 
   it('observes the column and each child, and disconnects on unmount', () => {
-    const { view } = setup({ clientHeight: 400, scrollHeight: 900, treeHeight: 96 })
+    const { view } = setup({ clientHeight: 400, scrollHeight: 900, treeHeight: FALLBACK_TREE_FLOOR })
     const ro = FakeResizeObserver.instances[0]!
     expect(ro.observed.length).toBe(4) // the column + its three children
     view.unmount()
@@ -100,7 +109,7 @@ describe('useSidebarTreeFlow', () => {
   })
 
   it('evaluates once without ResizeObserver (jsdom) and does not throw', () => {
-    geo = { clientHeight: 400, scrollHeight: 900, treeHeight: 96 }
+    geo = { clientHeight: 400, scrollHeight: 900, treeHeight: FALLBACK_TREE_FLOOR }
     stubGeometry()
     vi.stubGlobal('ResizeObserver', undefined)
     const view = render(<Harness />)
@@ -108,14 +117,14 @@ describe('useSidebarTreeFlow', () => {
   })
 
   it('uses the floor-adjusted rule, not the raw scrollHeight (a naive rule would flow here)', () => {
-    // client 1000, scroll 1504, tree 700: need = 1504 - 700 + 96 = 900 <= 1000.
-    // The raw scrollHeight (1504) would say flow although the others fit.
-    const { tree } = setup({ clientHeight: 1000, scrollHeight: 1504, treeHeight: 700 })
+    // client 1000, scroll 1404, tree 700: need = 1404 - 700 + floor = 920 <= 1000.
+    // The raw scrollHeight (1404) would say flow although the others fit.
+    const { tree } = setup({ clientHeight: 1000, scrollHeight: 1404, treeHeight: 700 })
     expect(tree.className).toBe('boxed')
   })
 
   it('observes a child added after mount (sections mount and unmount)', async () => {
-    const { view } = setup({ clientHeight: 400, scrollHeight: 900, treeHeight: 96 })
+    const { view } = setup({ clientHeight: 400, scrollHeight: 900, treeHeight: FALLBACK_TREE_FLOOR })
     const col = view.getByTestId('col')
     const extra = document.createElement('div')
     await act(async () => { col.appendChild(extra); await Promise.resolve() })
@@ -124,7 +133,7 @@ describe('useSidebarTreeFlow', () => {
   })
 
   it('re-runs when `mounted` flips', () => {
-    geo = { clientHeight: 400, scrollHeight: 900, treeHeight: 96 }
+    geo = { clientHeight: 400, scrollHeight: 900, treeHeight: FALLBACK_TREE_FLOOR }
     stubGeometry()
     vi.stubGlobal('ResizeObserver', FakeResizeObserver)
     const view = render(<Harness mounted={false} />)
