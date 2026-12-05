@@ -883,6 +883,18 @@ export function createModelsRegistry(hooks = {}) {
   // temporal dead zone when the closure runs.
   const contextWindowOverrides = new Map()
 
+  // #9518 — what each row CAN do, as opposed to what it last measured: the
+  // declared / provider / seed window with the learned override left out.
+  // `[1m]` synthesis is gated on this, not on the row's current window,
+  // because the SDK reports the 200K tier for a base model and learning it
+  // must not remove the 1M choice. Registry-scoped (not per refresh) so a row
+  // a partial refresh RETAINS keeps the capability its last live/seed pass
+  // recorded, instead of falling back to a heuristic that can disagree with
+  // the provider. Overwritten on every live/seed pass, pruned at the end of a
+  // refresh to the rows that are still in the roster, cleared by
+  // resetModels() and loadCache() so a departed row never decides anything.
+  const capabilityWindows = new Map()
+
   // #7810 — ratchet-learned contextWindow values for DECLARATION-ONLY rows: a
   // fullId `isUnpersistableDeclaredRow()` excludes from `persistableModels()`
   // because the operator's overlay, not a provider report, is its only
@@ -1281,12 +1293,6 @@ export function createModelsRegistry(hooks = {}) {
       // are invalid (the sample is capped to avoid log bloat).
       let droppedCount = 0
       const droppedSample = []
-      // #9518 — what each row CAN do, as opposed to what it last measured:
-      // the declared / provider / seed window with the learned override left
-      // out. `[1m]` synthesis is gated on this, not on the row's current
-      // window, because the SDK reports the 200K tier for a base model and
-      // learning it must not remove the 1M choice.
-      const capabilityWindows = new Map()
       const converted = sdkModels
         .filter(m => {
           const ok = m && typeof m.value === 'string' && m.value.length > 0
@@ -1634,6 +1640,9 @@ export function createModelsRegistry(hooks = {}) {
           ...m, value: m.fullId, displayName: m.id === nextDefault ? `Default (${m.label})` : m.label,
         }))
         : sdkModels
+      for (const fullId of [...capabilityWindows.keys()]) {
+        if (!converted.some(m => m.fullId === fullId)) capabilityWindows.delete(fullId)
+      }
       applyModels(converted, nextDefault)
       return converted
     },
@@ -1684,6 +1693,7 @@ export function createModelsRegistry(hooks = {}) {
 
     resetModels() {
       contextWindowOverrides.clear()
+      capabilityWindows.clear()
       // #7810: the declaration-only counterpart of contextWindowOverrides —
       // a reset forgets everything learned, this map included.
       learnedContextWindows.clear()
@@ -1744,6 +1754,7 @@ export function createModelsRegistry(hooks = {}) {
      * labels or a default context window.
      */
     loadCache(path = cachePathFn()) {
+      capabilityWindows.clear()
       try {
         const raw = readFileSync(path, 'utf-8')
         const parsed = JSON.parse(raw)
