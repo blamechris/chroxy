@@ -21,6 +21,25 @@ export const HISTORY_ENTRY_BYTES = 64 * 1024
 export const HISTORY_FIELD_CHARS = 16 * 1024
 
 /**
+ * #9024 / #9370: keep, of a reply entry's `splits`, only what lies strictly inside the first `max`
+ * characters of its text (a split, or one of its boundaries, past a clip points into text that is
+ * gone, and one out-of-range point makes a client drop the whole list). Returns the list to
+ * record, or `undefined` when none is left. Never mutates its input.
+ */
+export function clipReplySplits(splits, max) {
+  if (!Array.isArray(splits)) return undefined
+  const kept = []
+  for (const split of splits) {
+    if (!split || typeof split.at !== 'number' || split.at >= max) continue
+    if (!Array.isArray(split.boundaries)) { kept.push(split); continue }
+    const { boundaries, ...rest } = split
+    const inside = boundaries.filter((point) => typeof point === 'number' && point < max)
+    kept.push(inside.length > 0 ? { ...rest, boundaries: inside } : rest)
+  }
+  return kept.length > 0 ? kept : undefined
+}
+
+/**
  * #8860: one preserved-history entry as the history-page replies send it.
  *
  * - The same `truncateEntry` the persistence boundary uses (it also drops
@@ -53,8 +72,8 @@ export function historyWireEntry(raw, history) {
       // page no longer carries (or into the marker), and one such point makes a client drop
       // the whole list: keep those inside what is kept, and none if none remain.
       if (key === 'content' && value.length > max && Array.isArray(entry.splits)) {
-        const kept = entry.splits.filter((split) => split && typeof split.at === 'number' && split.at < max)
-        if (kept.length > 0) entry.splits = kept
+        const kept = clipReplySplits(entry.splits, max)
+        if (kept) entry.splits = kept
         else delete entry.splits
       }
     } else if (value && typeof value === 'object') {

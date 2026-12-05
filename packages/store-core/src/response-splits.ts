@@ -17,10 +17,13 @@
  * whole-entry dedup and completion paths handle it unchanged.
  *
  * The rule for where a split is made is {@link postToolSplit}, the one the live split
- * uses, applied to the text before the tool. It is NOT identical to live: live re-checks
- * the rule on every later delta while a tool sits below the bubble, and a replay only
- * knows where the tool fell. A sentence that finishes after a tool call splits live
- * (at the first delta that finds the text complete) and stays above the card here.
+ * uses. Live applies it to the text before the tool AND re-checks it on every later delta
+ * while a tool sits below the bubble, so a sentence that finishes after a tool call splits
+ * at the first delta that finds the text complete (#9370). A replay does not have the
+ * deltas, so the server records, on each split, the text length at which each later delta
+ * arrived (`boundaries`); the layout applies the same rule at each of them in order and
+ * splits at the first the rule accepts, exactly where live did. An entry with no boundaries
+ * (an older server) is checked at the tool's own point only, as before.
  *
  * Shared by the dashboard and the mobile app; neither carries a copy.
  */
@@ -32,12 +35,18 @@ export type { ResponseSplit }
 
 const MAX_SPLITS = 64
 const MAX_TOOL_ID = 256
+const MAX_BOUNDARIES = 64
 
 /**
  * Read `splits` off a raw wire frame. Anything that is not a well-formed, strictly
  * increasing list of in-range points is dropped whole (`undefined`): an unrecognised
  * value must never turn into a position, and a half-trusted list could cut text in the
  * wrong places. Returns `undefined` for an empty list too.
+ *
+ * A split's optional `boundaries` (#9370) must be strictly increasing integers after its
+ * `at`, before the next split's `at` (before the end of the text, for the last). A split
+ * whose boundaries are not is kept WITHOUT them: they only add checkpoints, so dropping
+ * them is the layout the entry had before they existed.
  */
 export function parseResponseSplits(raw: unknown, contentLength: number): ResponseSplit[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_SPLITS) return undefined
@@ -48,10 +57,23 @@ export function parseResponseSplits(raw: unknown, contentLength: number): Respon
     const { at, toolUseId } = item as Record<string, unknown>
     if (typeof at !== 'number' || !Number.isInteger(at) || at <= last || at > contentLength) return undefined
     if (typeof toolUseId !== 'string' || toolUseId.length === 0 || toolUseId.length > MAX_TOOL_ID) return undefined
-    out.push({ at, toolUseId })
+    const boundaries = parseBoundaries((item as Record<string, unknown>).boundaries, at, raw[out.length + 1], contentLength)
+    out.push(boundaries ? { at, toolUseId, boundaries } : { at, toolUseId })
     last = at
   }
   return out
+}
+
+function parseBoundaries(raw: unknown, at: number, next: unknown, contentLength: number): number[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > MAX_BOUNDARIES) return undefined
+  const following = next && typeof next === 'object' ? (next as Record<string, unknown>).at : undefined
+  const nextAt = typeof following === 'number' ? following : contentLength
+  let prev = at
+  for (const point of raw) {
+    if (typeof point !== 'number' || !Number.isInteger(point) || point <= prev || point >= nextAt) return undefined
+    prev = point
+  }
+  return raw as number[]
 }
 
 function toolRowIndex(messages: readonly ChatMessage[], toolUseId: string): number {
@@ -82,17 +104,24 @@ function cutReply(
     if (row === -1 || row <= lastRow) return
     lastRow = row
     anchor ??= split.toolUseId
-    const prior = content.slice(start, split.at)
-    // `carry` is always '' when `split` is true (a split needs a sentence boundary, so the
-    // text cannot end in a word character): there is no word to move across the tool.
-    if (!postToolSplit(prior, content.slice(split.at)).split) return
-    pieces.push({
-      message: { id: `${bubble.id}-seg-${i}`, type: 'response', content: prior, timestamp: bubble.timestamp },
-      above: anchor,
-    })
-    lastApplied = split.toolUseId
-    start = split.at
-    anchor = null
+    // The points live evaluated the rule at while this call's card sat below the bubble:
+    // the call itself, then each later delta's arrival, in order. The first the rule accepts
+    // is the split; after it live had moved on to a new bubble, so the rest are not read.
+    for (const point of [split.at, ...(split.boundaries ?? [])]) {
+      if (point <= start || (point >= content.length && point !== split.at)) continue
+      const prior = content.slice(start, point)
+      // `carry` is always '' when `split` is true (a split needs a sentence boundary, so the
+      // text cannot end in a word character): there is no word to move across the tool.
+      if (!postToolSplit(prior, content.slice(point)).split) continue
+      pieces.push({
+        message: { id: `${bubble.id}-seg-${i}`, type: 'response', content: prior, timestamp: bubble.timestamp },
+        above: anchor,
+      })
+      lastApplied = split.toolUseId
+      start = point
+      anchor = null
+      break
+    }
   })
   const rest = content.slice(start)
   const tail = rest.length > 0 ? (start === 0 ? bubble : { ...bubble, content: rest }) : null

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionManager } from '../src/session-manager.js'
-import { SessionMessageHistory, MAX_REPLY_SPLITS, MAX_SPLIT_TOOL_ID_LENGTH } from '../src/session-message-history.js'
+import { SessionMessageHistory, MAX_REPLY_SPLITS, MAX_SPLIT_TOOL_ID_LENGTH, MAX_SPLIT_BOUNDARIES } from '../src/session-message-history.js'
 import { replayHistory, CAPABILITY_HISTORY_INFLIGHT_REPLY } from '../src/ws-history.js'
 import { historyWireEntry, HISTORY_FIELD_CHARS } from '../src/history-page.js'
 
@@ -224,6 +224,129 @@ describe('recording where tool calls interrupted a reply (#9024)', () => {
     const restored = new SessionMessageHistory()
     restored.setHistory('s1', persisted)
     assert.deepEqual(reply(restored).splits, [{ at: 2, toolUseId: 'tu1' }])
+  })
+})
+
+describe('recording where each later delta arrived, for the sentence rule a replay re-checks (#9370)', () => {
+  const end = (h) => h.recordHistory('s1', 'stream_end', { messageId: 'm1' })
+
+  it('notes the text length every delta after the call arrived at, strictly increasing, on that split', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['Let me', { tool: 'tu1' }, ' fin', 'ish.', ' Next.'])
+    end(h)
+    // ' fin' arrives AT the split (the split's own point); 'ish.' at 10, ' Next.' at 14. The text ends at 20: no delta follows it.
+    assert.deepEqual(reply(h).splits, [{ at: 6, toolUseId: 'tu1', boundaries: [10, 14] }])
+    assert.equal(reply(h).content.length, 20)
+  })
+
+  it('records the text length only, never the rule: the same numbers whatever the text says', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['Let me', { tool: 'tu1' }, ' keep', ' going', ' on'])
+    end(h)
+    assert.deepEqual(reply(h).splits, [{ at: 6, toolUseId: 'tu1', boundaries: [11, 17] }])
+  })
+
+  it('a later call takes over: its deltas go on ITS split, the earlier list stops before it', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['One', { tool: 'tu1' }, ' two', ' three', { tool: 'tu2' }, ' four', ' five'])
+    end(h)
+    assert.deepEqual(reply(h).splits, [
+      { at: 3, toolUseId: 'tu1', boundaries: [7] },
+      { at: 13, toolUseId: 'tu2', boundaries: [18] },
+    ])
+  })
+
+  it('a call straight after another (no text between) keeps listing on the first split', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['Let me', { tool: 'tu1' }, { tool: 'tu2' }, ' finish.', ' Next.'])
+    end(h)
+    assert.deepEqual(reply(h).splits, [{ at: 6, toolUseId: 'tu1', boundaries: [14] }])
+  })
+
+  it('no delta after the call, or only the one that arrives at it: no boundaries field', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['Let me', { tool: 'tu1' }, ' finish.'])
+    end(h)
+    assert.equal('boundaries' in reply(h).splits[0], false)
+  })
+
+  it('a reply with no call, and empty deltas, record none', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['Hello.', ' world.', '', ' again.'])
+    end(h)
+    assert.equal('splits' in reply(h), false)
+    const g = new SessionMessageHistory()
+    turn(g, ['Let me', { tool: 'tu1' }, ' ok', '', '', ' go.'])
+    end(g)
+    assert.deepEqual(reply(g).splits, [{ at: 6, toolUseId: 'tu1', boundaries: [9] }])
+  })
+
+  it('is bounded: the first MAX_SPLIT_BOUNDARIES are kept, the rest are not listed', () => {
+    const h = new SessionMessageHistory()
+    h.recordHistory('s1', 'stream_start', { messageId: 'm1' })
+    h.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: 'ab' })
+    h.recordHistory('s1', 'tool_start', TOOL('tu1'))
+    const count = MAX_SPLIT_BOUNDARIES + 25
+    for (let i = 0; i < count + 1; i++) h.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: 'x' })
+    end(h)
+    const { boundaries } = reply(h).splits[0]
+    assert.equal(boundaries.length, MAX_SPLIT_BOUNDARIES)
+    assert.equal(boundaries[0], 3, 'the first delta arrives at the split itself; the second at 3')
+    assert.equal(boundaries.at(-1), 2 + MAX_SPLIT_BOUNDARIES, 'the bound keeps the FIRST ones, in order')
+  })
+
+  it('never between the two halves of a surrogate pair', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['ab', { tool: 'tu1' }, ' cd\ud83d', '\ude00 ef', ' gh'])
+    end(h)
+    // arrivals at 2 (the split), at 6 (just after the high half: skipped), and at 10
+    assert.deepEqual(reply(h).splits, [{ at: 2, toolUseId: 'tu1', boundaries: [10] }])
+  })
+
+  it('the open-stream snapshot carries a copy, so far', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['Let me', { tool: 'tu1' }, ' fin', 'ish.'])
+    const [only] = h.getPendingResponseStreams('s1')
+    assert.deepEqual(only.splits, [{ at: 6, toolUseId: 'tu1', boundaries: [10] }])
+    only.splits[0].boundaries.push(999)
+    assert.deepEqual(h.getPendingResponseStreams('s1')[0].splits[0].boundaries, [10], 'a caller cannot change what the entry will record')
+  })
+
+  it('survives a state-file round trip, and a clip keeps only the boundaries inside the kept text', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['Let me', { tool: 'tu1' }, ' fin', 'ish.', ' Next.'])
+    end(h)
+    const persisted = JSON.parse(JSON.stringify(h.getHistory('s1').map((e) => h.truncateEntry(e))))
+    const restored = new SessionMessageHistory()
+    restored.setHistory('s1', persisted)
+    assert.deepEqual(reply(restored).splits, [{ at: 6, toolUseId: 'tu1', boundaries: [10, 14] }])
+
+    const big = new SessionMessageHistory()
+    big.recordHistory('s1', 'stream_start', { messageId: 'm1' })
+    big.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: 'ab' })
+    big.recordHistory('s1', 'tool_start', TOOL('tu1'))
+    big.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: 'c' })
+    big.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: 'd'.repeat(55 * 1024) })
+    big.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: 'e' })
+    end(big)
+    assert.deepEqual(reply(big).splits[0].boundaries, [3, 3 + 55 * 1024])
+    assert.deepEqual(big.truncateEntry(reply(big)).splits, [{ at: 2, toolUseId: 'tu1', boundaries: [3] }])
+  })
+
+  it('a history page clips the boundaries with the text', () => {
+    const q = (n) => '"'.repeat(n)
+    const h = new SessionMessageHistory()
+    h.recordHistory('s1', 'stream_start', { messageId: 'm1' })
+    h.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: q(10) })
+    h.recordHistory('s1', 'tool_start', TOOL('tu1'))
+    h.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: q(5) })
+    h.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: q(39990) })
+    h.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: q(10) })
+    end(h)
+    assert.deepEqual(reply(h).splits[0].boundaries, [15, 40005])
+    const wire = historyWireEntry(reply(h), h)
+    assert.ok(wire.content.endsWith('[truncated]'))
+    assert.deepEqual(wire.splits, [{ at: 10, toolUseId: 'tu1', boundaries: [15] }])
   })
 })
 

@@ -4,7 +4,7 @@
  * uses for its post-tool continuation split.
  */
 import { describe, it, expect, afterEach } from 'vitest'
-import { parseResponseSplits, layoutReplayedReplies, layoutReplayedRepliesAtReplayEnd } from './response-splits'
+import { parseResponseSplits, layoutReplayedReplies, layoutReplayedRepliesAtReplayEnd, type ResponseSplit } from './response-splits'
 import { postToolSplit } from './sentence-boundary'
 import { handleMessage } from './handlers/stream'
 import { isReplayDuplicate, completeHeldResponseStream } from './replay-dedup'
@@ -22,7 +22,7 @@ const tool = (toolUseId: string): ChatMessage =>
   ({ id: toolUseId, type: 'tool_use', content: 'x', tool: 'Read', toolUseId, timestamp: 1 }) as ChatMessage
 const reply = (content: string, id = 'm1'): ChatMessage => ({ id, type: 'response', content, timestamp: 5 })
 const shape = (rows: ChatMessage[]) => rows.map((m) => (m.type === 'response' ? [m.id, m.content] : [m.type === 'tool_use' ? m.toolUseId : m.type]))
-const withSplits = (m: ChatMessage, responseSplits: Array<{ at: number; toolUseId: string }>): ChatMessage => ({ ...m, responseSplits })
+const withSplits = (m: ChatMessage, responseSplits: ResponseSplit[]): ChatMessage => ({ ...m, responseSplits })
 
 const A = 'Reading the file. '
 const B = 'Now running the tests. '
@@ -61,6 +61,33 @@ describe('parseResponseSplits', () => {
   })
 })
 
+
+describe('parseResponseSplits: boundaries (#9370)', () => {
+  const split = (boundaries: unknown) => [{ at: 3, toolUseId: 'a', boundaries }, { at: 12, toolUseId: 'b' }]
+
+  it('keeps a strictly increasing list inside (at, next at)', () => {
+    expect(parseResponseSplits(split([5, 9]), 20)).toEqual([{ at: 3, toolUseId: 'a', boundaries: [5, 9] }, { at: 12, toolUseId: 'b' }])
+  })
+  it('the last split\'s list must end before the end of the text', () => {
+    expect(parseResponseSplits([{ at: 3, toolUseId: 'a', boundaries: [5, 19] }], 20)).toEqual([{ at: 3, toolUseId: 'a', boundaries: [5, 19] }])
+    expect(parseResponseSplits([{ at: 3, toolUseId: 'a', boundaries: [5, 20] }], 20)).toEqual([{ at: 3, toolUseId: 'a' }])
+  })
+  it.each([
+    ['not a list', 'x'],
+    ['empty', []],
+    ['at the split itself', [3]],
+    ['before the split', [2]],
+    ['at the next split', [5, 12]],
+    ['past the next split', [13]],
+    ['not increasing', [9, 5]],
+    ['repeated', [5, 5]],
+    ['fractional', [5.5]],
+    ['a string', ['5']],
+    ['over 64 points', Array.from({ length: 65 }, (_, i) => 4 + i * 0.1)],
+  ])('drops only the boundaries (the split stays) when they are %s', (_n, raw) => {
+    expect(parseResponseSplits(split(raw), 20)).toEqual([{ at: 3, toolUseId: 'a' }, { at: 12, toolUseId: 'b' }])
+  })
+})
 
 describe('layoutReplayedReplies', () => {
   const A2 = 'Reading the file. '
@@ -134,6 +161,45 @@ describe('layoutReplayedReplies', () => {
     const t3 = ' Done.'
     const out = layoutReplayedReplies([user(), tool('tu1'), tool('tu2'), withSplits(reply(t1 + t2 + t3), [{ at: t1.length, toolUseId: 'tu1' }, { at: (t1 + t2).length, toolUseId: 'tu2' }])])!
     expect(shape(out)).toEqual([['user_input'], ['m1-seg-1', t1 + t2], ['tu1'], ['tu2'], ['m1', t3]])
+  })
+
+  it('#9370: a sentence that finishes on a later delta splits there, with the call\'s card above the rest', () => {
+    const text = 'Let me finish. Next.'
+    const out = layoutReplayedReplies([user(), tool('tu1'), withSplits(reply(text), [{ at: 6, toolUseId: 'tu1', boundaries: [10, 14] }])])!
+    expect(shape(out)).toEqual([['user_input'], ['m1-seg-0', 'Let me finish.'], ['tu1'], ['m1', ' Next.']])
+  })
+
+  it('#9370: the first accepted boundary wins, the later ones are not read', () => {
+    const text = 'Let me finish. Next. Last.'
+    const out = layoutReplayedReplies([user(), tool('tu1'), withSplits(reply(text), [{ at: 6, toolUseId: 'tu1', boundaries: [14, 20] }])])!
+    expect(shape(out)).toEqual([['user_input'], ['m1-seg-0', 'Let me finish.'], ['tu1'], ['m1', ' Next. Last.']])
+  })
+
+  it('#9370: no boundary the rule accepts: the reply stays whole above the card', () => {
+    const text = 'Let me keep going on'
+    const out = layoutReplayedReplies([user(), tool('tu1'), withSplits(reply(text), [{ at: 6, toolUseId: 'tu1', boundaries: [11, 17] }])])!
+    expect(shape(out)).toEqual([['user_input'], ['m1', text], ['tu1']])
+  })
+
+  it('#9370: a boundary is not read once the call\'s own point split (live had moved on)', () => {
+    const text = 'Done. Then more. Fine.'
+    const out = layoutReplayedReplies([user(), tool('tu1'), withSplits(reply(text), [{ at: 5, toolUseId: 'tu1', boundaries: [16] }])])!
+    expect(shape(out)).toEqual([['user_input'], ['m1-seg-0', 'Done.'], ['tu1'], ['m1', ' Then more. Fine.']])
+  })
+
+  it('#9370: a call whose tool row is not held reads none of its boundaries', () => {
+    const text = 'Let me finish. Next.'
+    const out = layoutReplayedReplies([user(), withSplits(reply(text), [{ at: 6, toolUseId: 'gone', boundaries: [10, 14] }])])!
+    expect(shape(out)).toEqual([['user_input'], ['m1', text]])
+  })
+
+  it('#9370: a boundary split, then a later call: the text between sits above the later card', () => {
+    const text = 'One. Two three. Four.'
+    const out = layoutReplayedReplies([user(), tool('tu1'), tool('tu2'), withSplits(reply(text), [
+      { at: 4, toolUseId: 'tu1' },
+      { at: 8, toolUseId: 'tu2', boundaries: [15] },
+    ])])!
+    expect(shape(out)).toEqual([['user_input'], ['m1-seg-0', 'One.'], ['tu1'], ['m1-seg-1', ' Two three.'], ['tu2'], ['m1', ' Four.']])
   })
 
   it('an empty tail means no tail bubble', () => {
@@ -296,6 +362,18 @@ describe('the full replay swap, then the layout (#9009 / #9023)', () => {
     const prefix = [user(), reply('A. ', 'm1'), { ...tool('t1'), toolResult: 'ok' } as ChatMessage, reply('B. ', 'm1-cont-5')]
     const out = swapAndLay(prefix, [user(), tool('t1'), withSplits(reply('A. B. '), [{ at: 3, toolUseId: 't1' }])], 'm1-cont-5')
     expect(shape(out)).toEqual([['user_input'], ['m1-seg-0', 'A. '], ['t1'], ['m1', 'B. ']])
+  })
+
+  it('#9370 duplication case with boundaries: the ring evicted t1 and kept the whole entry: the text shows once', () => {
+    const prefix = [user(), reply('Let me finish.', 'm1'), { ...tool('t1'), toolResult: 'ok' } as ChatMessage, reply(' Next.', 'm1-cont-5')]
+    const out = swapAndLay(prefix, [user(), withSplits(reply('Let me finish. Next.'), [{ at: 6, toolUseId: 't1', boundaries: [14] }])], 'm1-cont-5')
+    expect(shape(out)).toEqual([['user_input'], ['m1', 'Let me finish. Next.']])
+  })
+
+  it('#9370 loss case with boundaries: t1 still held: nothing lost, nothing twice, split where live split', () => {
+    const prefix = [user(), reply('Let me finish.', 'm1'), { ...tool('t1'), toolResult: 'ok' } as ChatMessage, reply(' Next.', 'm1-cont-5')]
+    const out = swapAndLay(prefix, [user(), tool('t1'), withSplits(reply('Let me finish. Next.'), [{ at: 6, toolUseId: 't1', boundaries: [14] }])], 'm1-cont-5')
+    expect(shape(out)).toEqual([['user_input'], ['m1-seg-0', 'Let me finish.'], ['t1'], ['m1', ' Next.']])
   })
 
   it('live growth beyond the last split lands in the TAIL below the card, not on a piece above it', () => {
