@@ -7,7 +7,7 @@
  * position and was quadratic on a long run of whitespace.
  *
  * Exact semantics of that regex are kept, including `.*$`: `.` does not match
- * `\r`, `\u2028` or `\u2029`, so a `#\s` is only a directive if no such
+ * `\n`, `\r`, `\u2028` or `\u2029`, so a `#\s` is only a directive if no such
  * terminator follows its whitespace character. Every candidate therefore starts
  * at or after the last terminator, less one (the `\s` itself may be it).
  * `trimEnd` and `\s` agree on the whitespace set (WhiteSpace + LineTerminator).
@@ -16,7 +16,7 @@ export function stripDirective(raw) {
   let lastTerminator = -1
   for (let i = raw.length - 1; i >= 0; i--) {
     const c = raw.charCodeAt(i)
-    if (c === 0x0d || c === 0x2028 || c === 0x2029) { lastTerminator = i; break }
+    if (c === 0x0a || c === 0x0d || c === 0x2028 || c === 0x2029) { lastTerminator = i; break }
   }
   const candidate = /(?<=\s)#\s/g
   candidate.lastIndex = Math.max(0, lastTerminator - 1)

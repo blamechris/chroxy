@@ -798,7 +798,7 @@ const equivalenceTable = [
   'plain name', '', '   ', '\t', 'a \\# b', 'a \\# b # c', 'a #b', 'a# b', 'a#b', 'a # b # c # d',
   'a\t#\tb', 'a \u00a0# b', 'a\u2003#\u3000b', 'a #', 'a # ', '#', '# x', ' # x', 'a # TODO later',
   'a # SKIP', 'a #TODO', 'a  \t #\t TODO x', 'a # x\ry', 'a # x\u2028y', 'a # x\u2029y', 'a #\rb',
-  'a #\r', 'a # b\r', 'a # b # c\rd', 'a # b\r # c', 'x\r # y', 'a \\# b # c\rd # e', 'a ## b', 'a # # b',
+  'a #\r', 'a # x\ny', 'a #\nb', 'a # b\n # c', 'a # b\r', 'a # b # c\rd', 'a # b\r # c', 'x\r # y', 'a \\# b # c\rd # e', 'a ## b', 'a # # b',
 ]
 
 await test('the directive strip equals the old regex on a fixed table (#9553)', () => {
@@ -811,7 +811,7 @@ await test('the directive strip equals the old regex on 600 seeded generated nam
   // Deterministic LCG: no run-time randomness, so a failure reproduces from the printed name.
   let seed = 9553
   const next = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed }
-  const alphabet = ['a', ' ', '\t', '#', '\\', '\r']
+  const alphabet = ['a', ' ', '\t', '#', '\\', '\r', '\n']
   for (let n = 0; n < 600; n++) {
     let raw = ''
     const len = next() % 14
