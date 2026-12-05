@@ -141,7 +141,6 @@ function replayedFrames(sent) {
   assert.ok(start >= 0 && end > start, 'the takeover must be followed by a history replay')
   return sent.slice(start + 1, end).filter((m) => m.type === 'message' || m.type === 'tool_start' || m.type === 'tool_result')
 }
-const shapeOf = (frames) => frames.map((m) => (m.type === 'message' ? `${m.messageType}:${m.content}` : `${m.type}:${m.tool || m.result}`))
 const textsOf = (chat) => chat.map((m) => `${m.messageType}:${m.content}`)
 
 describe('taking over a Claude conversation shows its earlier turns (#9541)', () => {
