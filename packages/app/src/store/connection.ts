@@ -1260,7 +1260,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       isReconnect || _retryCount > 0 || wasConnectedPhase ? 'reconnecting' : 'connecting';
     // Re-learn the default for every transport, including same-server redials:
     // an older daemon must never inherit a previous connection's advertisement.
-    set({ socket: null, serverDefaultProvider: null });
+    set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
     useConnectionLifecycleStore.getState().setConnectionPhase(phase);
     useConnectionLifecycleStore.getState().setConnectionError(
       // Only clear on fresh user-initiated connections (not retries/reconnects)
@@ -1593,7 +1593,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
             socket.onmessage = null;
             try { socket.close(); } catch { /* already closing */ }
             // Clear the server default like every other teardown (#9159).
-            set({ socket: null, serverDefaultProvider: null });
+            set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
             // Mirror the onerror first-write-wins guard so a paired drop can't
             // double-write the phase/error; then hand off to the ladder.
             if (!reconnectScheduler.scheduled) {
@@ -1672,7 +1672,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       clearHandshakeTimer();
 
       const wasConnected = !useConnectionLifecycleStore.getState().userDisconnected && (useConnectionLifecycleStore.getState().connectionPhase === 'connected' || socketCtx.authReceived === true);
-      set({ socket: null, serverDefaultProvider: null });
+      set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
 
       // #7456 — the replay window and its live-arrival ledger are
       // per-CONNECTION state, like the rebuild baseline: release them on the
@@ -1770,7 +1770,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // (this attempt errored; the reconnect ladder takes over).
       clearHandshakeTimer();
 
-      set({ socket: null, serverDefaultProvider: null });
+      set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
 
       // #7456 — the replay window and its live-arrival ledger are
       // per-CONNECTION state, like the rebuild baseline: release them on the
