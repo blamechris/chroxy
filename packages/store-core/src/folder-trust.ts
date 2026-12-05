@@ -8,7 +8,7 @@
  * to, the outgoing request, and the text both banners show. No store or socket
  * access lives here.
  */
-import { FOLDER_TRUST_BLOCKING_WARNING, type ServerFolderTrustStateMessage } from '@chroxy/protocol'
+import { FOLDER_TRUST_BLOCKING_WARNING, FOLDER_TRUST_WARNING_PREFIX, type ServerFolderTrustStateMessage } from '@chroxy/protocol'
 
 /** One session's `folder_trust_state`, kept as the wire frame minus its type/sessionId. */
 export type FolderTrustEntry = Pick<
@@ -137,6 +137,15 @@ export function folderTrustReadOnlyReason(entry: FolderTrustEntry): FolderTrustR
 // it from (#9516): a hard problem, a folder too large, a scan that timed out or failed, and
 // "N more problems not shown".
 const BLOCKING_WARNING = FOLDER_TRUST_BLOCKING_WARNING
+
+/**
+ * True when every blocking reason is a "too large to review" note (and there is at least one).
+ * A "N more problems not shown" line makes it false: the hidden reasons are unknown. Display
+ * only: it picks the advice text and never decides what can be trusted.
+ */
+export function folderTrustTooLargeOnly(blocking: string[]): boolean {
+  return blocking.length > 0 && blocking.every((w) => w.startsWith(FOLDER_TRUST_WARNING_PREFIX.tooLarge))
+}
 
 /**
  * Splits a summary's warnings into the reasons the review is incomplete (only for an

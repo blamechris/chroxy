@@ -1315,5 +1315,6 @@ export {
   canTrustFolderSnapshot,
   folderTrustReadOnlyReason,
   folderTrustSplitWarnings,
+  folderTrustTooLargeOnly,
 } from './folder-trust'
 export type { FolderTrustEntry, FolderTrustRequest, FolderTrustReadOnlyReason } from './folder-trust'

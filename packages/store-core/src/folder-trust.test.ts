@@ -13,6 +13,7 @@ import {
   canTrustFolderSnapshot,
   folderTrustReadOnlyReason,
   folderTrustSplitWarnings,
+  folderTrustTooLargeOnly,
   type FolderTrustEntry,
 } from './folder-trust'
 
@@ -180,5 +181,22 @@ describe('folderTrustSplitWarnings', () => {
       folderTrustMoreProblemsWarning(7),
     ]
     expect(folderTrustSplitWarnings(summary({ untrustable: true, warnings: built }))).toEqual({ blocking: built, notes: [] })
+  })
+})
+
+describe('folderTrustTooLargeOnly', () => {
+  const big = (what: string) => `${FOLDER_TRUST_WARNING_PREFIX.tooLarge} (more than ${what})`
+  it('is true for one or two too-large notes', () => {
+    expect(folderTrustTooLargeOnly([big('2000 settings files')])).toBe(true)
+    expect(folderTrustTooLargeOnly([big('200000 entries'), big('32 MB of settings files')])).toBe(true)
+  })
+  it('is false for an empty list', () => {
+    expect(folderTrustTooLargeOnly([])).toBe(false)
+  })
+  it('is false when any other reason is present', () => {
+    expect(folderTrustTooLargeOnly([big('2000 settings files'), 'Cannot review this folder: /p/x: not a regular file'])).toBe(false)
+  })
+  it('is false with a "more problems not shown" line, whose hidden reasons are unknown', () => {
+    expect(folderTrustTooLargeOnly([big('2000 settings files'), folderTrustMoreProblemsWarning(3)])).toBe(false)
   })
 })
