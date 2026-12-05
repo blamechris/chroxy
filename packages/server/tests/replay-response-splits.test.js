@@ -1,12 +1,13 @@
 import { describe, it, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { SessionManager } from '../src/session-manager.js'
 import { SessionMessageHistory, MAX_REPLY_SPLITS, MAX_SPLIT_TOOL_ID_LENGTH, MAX_SPLIT_BOUNDARIES } from '../src/session-message-history.js'
 import { replayHistory, CAPABILITY_HISTORY_INFLIGHT_REPLY } from '../src/ws-history.js'
-import { historyWireEntry, HISTORY_FIELD_CHARS } from '../src/history-page.js'
+import { historyWireEntry, clipReplySplits, HISTORY_FIELD_CHARS, HISTORY_ENTRY_BYTES } from '../src/history-page.js'
 
 /**
  * #9024 -- a reply is ONE history entry, recorded at stream_end, after the tool rows of
@@ -347,6 +348,171 @@ describe('recording where each later delta arrived, for the sentence rule a repl
     const wire = historyWireEntry(reply(h), h)
     assert.ok(wire.content.endsWith('[truncated]'))
     assert.deepEqual(wire.splits, [{ at: 10, toolUseId: 'tu1', boundaries: [15] }])
+  })
+})
+
+// #9523: the live-vs-replay parity cases are ONE shared file; the store-core test lays `recorded`
+// out as a replay, and this one holds the REAL recorder to `recorded`, so neither side can move alone.
+const PARITY_PATH = resolve(dirname(fileURLToPath(import.meta.url)), '../../store-core/src/contract-fixtures/response-splits-parity-data.ts')
+function readParityCases() {
+  const source = readFileSync(PARITY_PATH, 'utf8')
+  const start = source.indexOf('/* json:start */')
+  const end = source.lastIndexOf('/* json:end */')
+  assert.ok(start >= 0 && end > start, 'response-splits-parity-data.ts lost its json:start / json:end markers')
+  return JSON.parse(source.slice(start + '/* json:start */'.length, end)).cases
+}
+
+describe('the real recorder produces what the shared parity cases say it does (#9523)', () => {
+  const cases = readParityCases()
+  it('reads the cases', () => {
+    assert.ok(cases.length >= 11, `only ${cases.length} cases were read`)
+  })
+  for (const c of cases) {
+    it(c.name, () => {
+      const h = new SessionMessageHistory()
+      turn(h, c.steps)
+      h.recordHistory('s1', 'stream_end', { messageId: 'm1' })
+      const entry = reply(h)
+      assert.equal(entry.content, c.recorded.content)
+      assert.deepEqual(entry.splits ?? [], c.recorded.splits)
+    })
+  }
+})
+
+describe('a boundary exactly at a clip is dropped, with its split (#9523)', () => {
+  const q = (n) => '"'.repeat(n)
+  const end = (h) => h.recordHistory('s1', 'stream_end', { messageId: 'm1' })
+  const delta = (h, d) => h.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: d })
+
+  /** One split at 10; boundaries at MAX - 1, MAX and MAX + 1000, each recorded where the delta really arrived. */
+  function boundaryAtClip(MAX, ch) {
+    const h = new SessionMessageHistory()
+    h.recordHistory('s1', 'stream_start', { messageId: 'm1' })
+    delta(h, ch.repeat(10))
+    h.recordHistory('s1', 'tool_start', TOOL('tu1'))
+    delta(h, ch.repeat(MAX - 11)) // arrives at the split itself
+    delta(h, ch) // arrives at MAX - 1
+    delta(h, ch.repeat(1000)) // arrives at MAX
+    delta(h, ch.repeat(30000)) // arrives at MAX + 1000
+    end(h)
+    return h
+  }
+
+  it('a history page keeps the boundary below the clip and drops the one AT it', () => {
+    const h = boundaryAtClip(HISTORY_FIELD_CHARS, '"')
+    assert.deepEqual(reply(h).splits[0].boundaries, [HISTORY_FIELD_CHARS - 1, HISTORY_FIELD_CHARS, HISTORY_FIELD_CHARS + 1000])
+    const wire = historyWireEntry(reply(h), h)
+    assert.ok(wire.content.endsWith('[truncated]'), 'the page clipped the reply')
+    assert.deepEqual(wire.splits, [{ at: 10, toolUseId: 'tu1', boundaries: [HISTORY_FIELD_CHARS - 1] }])
+  })
+
+  it('a history page drops a split whose `at` is exactly the clip', () => {
+    const h = new SessionMessageHistory()
+    h.recordHistory('s1', 'stream_start', { messageId: 'm1' })
+    delta(h, q(HISTORY_FIELD_CHARS - 1))
+    h.recordHistory('s1', 'tool_start', TOOL('tu1')) // at MAX - 1: kept
+    delta(h, '"')
+    h.recordHistory('s1', 'tool_start', TOOL('tu2')) // at MAX: the marker alone would be the tail below it
+    delta(h, q(30000))
+    end(h)
+    assert.deepEqual(reply(h).splits.map((sp) => sp.at), [HISTORY_FIELD_CHARS - 1, HISTORY_FIELD_CHARS])
+    const wire = historyWireEntry(reply(h), h)
+    assert.ok(wire.content.endsWith('[truncated]'))
+    assert.deepEqual(wire.splits, [{ at: HISTORY_FIELD_CHARS - 1, toolUseId: 'tu1' }])
+  })
+
+  it('truncateEntry drops the boundary AT its own clip, and keeps the one below it', () => {
+    const MAX = 50 * 1024
+    const h = boundaryAtClip(MAX, 'y')
+    assert.deepEqual(reply(h).splits[0].boundaries, [MAX - 1, MAX, MAX + 1000])
+    const clipped = h.truncateEntry(reply(h))
+    assert.ok(clipped.content.endsWith('[truncated]'))
+    assert.deepEqual(clipped.splits, [{ at: 10, toolUseId: 'tu1', boundaries: [MAX - 1] }])
+  })
+
+  it('clipReplySplits itself: strictly inside max, for a boundary and for an `at`', () => {
+    assert.deepEqual(clipReplySplits([{ at: 5, toolUseId: 'a', boundaries: [7, 9, 10, 11] }], 10), [{ at: 5, toolUseId: 'a', boundaries: [7, 9] }])
+    assert.deepEqual(clipReplySplits([{ at: 4, toolUseId: 'a' }, { at: 10, toolUseId: 'b' }], 10), [{ at: 4, toolUseId: 'a' }])
+    assert.equal(clipReplySplits([{ at: 10, toolUseId: 'a', boundaries: [3] }], 10), undefined)
+  })
+})
+
+describe('the largest `splits` the recorder can produce against the entry budget (#9523)', () => {
+  const q = (n) => '"'.repeat(n)
+  const bytes = (v) => Buffer.byteLength(JSON.stringify(v))
+
+  /**
+   * The most the recorder allows, packed where it costs most once a page clips the text: MAX_REPLY_SPLITS
+   * splits with the longest tool id, each with MAX_SPLIT_BOUNDARIES boundaries, all of them at five-digit
+   * offsets below HISTORY_FIELD_CHARS (so the clip keeps every one), over escape-heavy text (a quote is two bytes).
+   */
+  function worstReply() {
+    const h = new SessionMessageHistory()
+    h.recordHistory('s1', 'stream_start', { messageId: 'm1' })
+    const delta = (d) => h.recordHistory('s1', 'stream_delta', { messageId: 'm1', delta: d })
+    delta(q(12000))
+    for (let i = 0; i < MAX_REPLY_SPLITS; i++) {
+      h.recordHistory('s1', 'tool_start', TOOL(String(i).padStart(MAX_SPLIT_TOOL_ID_LENGTH, 't')))
+      for (let j = 0; j < MAX_SPLIT_BOUNDARIES + 1; j++) delta('"') // the first arrives at the split itself
+    }
+    delta(q(30000))
+    h.recordHistory('s1', 'stream_end', { messageId: 'm1' })
+    return h
+  }
+
+  it('the recorder reaches its bounds, and the wire entry keeps its text and its splits within the budget', () => {
+    const h = worstReply()
+    const entry = reply(h)
+    assert.equal(entry.splits.length, MAX_REPLY_SPLITS)
+    assert.ok(entry.splits.every((sp) => sp.toolUseId.length === MAX_SPLIT_TOOL_ID_LENGTH && sp.boundaries.length === MAX_SPLIT_BOUNDARIES))
+    const stored = h.truncateEntry(entry)
+    // what the page would carry if it clipped the text and left the splits as the clip alone leaves them
+    const clippedSplits = clipReplySplits(stored.splits, HISTORY_FIELD_CHARS)
+    assert.equal(clippedSplits.length, MAX_REPLY_SPLITS, 'every split and boundary lies below the clip')
+    const splitsBytes = bytes(clippedSplits)
+    // the bound from the caps: one split is its keys, a 5-digit `at`, the longest id and MAX_SPLIT_BOUNDARIES 5-digit
+    // boundaries with their commas; the list adds its brackets and the commas between splits
+    const perSplitMax = bytes({ at: 99999, toolUseId: 't'.repeat(MAX_SPLIT_TOOL_ID_LENGTH), boundaries: [] }) + MAX_SPLIT_BOUNDARIES * '99999,'.length
+    const splitsBound = MAX_REPLY_SPLITS * (perSplitMax + 1) + 2
+    assert.ok(splitsBytes <= splitsBound, `splits are ${splitsBytes} bytes, past the bound ${splitsBound}`)
+    const wire = historyWireEntry(entry, h)
+    assert.ok(!wire._truncated, 'the worst-case entry fell to the last resort')
+    assert.equal(wire.content.length, HISTORY_FIELD_CHARS + '[truncated]'.length, 'the text is what stays')
+    assert.ok(bytes(wire) <= HISTORY_ENTRY_BYTES)
+    // the control: without the shedding, the clipped splits alone put this entry over budget
+    const unshed = bytes({ ...wire, splits: clippedSplits })
+    assert.ok(unshed > HISTORY_ENTRY_BYTES, `unshed this entry is ${unshed} bytes, within the budget: the shedding is not needed, tighten the case`)
+    // boundaries went first; the splits themselves stayed
+    assert.equal(wire.splits.length, MAX_REPLY_SPLITS)
+    assert.ok(wire.splits.every((sp) => !('boundaries' in sp) && typeof sp.at === 'number' && sp.toolUseId.length === MAX_SPLIT_TOOL_ID_LENGTH))
+    console.log(`# worst case: splits ${splitsBytes} B (bound ${splitsBound}), unshed entry ${unshed} B, wire entry ${bytes(wire)} B, budget ${HISTORY_ENTRY_BYTES} B`)
+  })
+
+  it('an entry still over budget with its boundaries gone loses its splits, not its text', () => {
+    const h = new SessionMessageHistory()
+    // 7000 control characters are six bytes each on the wire: the text alone takes ~51 KB, the 64 bare splits ~20 KB more
+    const content = '\u0001'.repeat(7000) + 'x'.repeat(HISTORY_FIELD_CHARS - 7000 + 1000)
+    const splits = Array.from({ length: MAX_REPLY_SPLITS }, (_, i) => ({
+      at: 100 + i * 10,
+      toolUseId: String(i).padStart(MAX_SPLIT_TOOL_ID_LENGTH, 't'),
+      boundaries: [200 + i * 10],
+    }))
+    const entry = { type: 'message', messageType: 'response', content, messageId: 'm1', timestamp: 5, splits }
+    const wire = historyWireEntry(entry, h)
+    assert.ok(!wire._truncated, 'the entry fell to the last resort')
+    assert.equal('splits' in wire, false, 'the splits went, after the boundaries')
+    assert.equal(wire.content.length, HISTORY_FIELD_CHARS + '[truncated]'.length)
+    assert.ok(bytes(wire) <= HISTORY_ENTRY_BYTES)
+    // controls: the text alone fits, and the bare splits would not have
+    assert.ok(bytes({ ...wire, splits: splits.map(({ boundaries: _b, ...rest }) => rest) }) > HISTORY_ENTRY_BYTES, 'the bare splits fit: tighten the case')
+  })
+
+  it('an entry that fits keeps its boundaries untouched', () => {
+    const h = new SessionMessageHistory()
+    turn(h, ['Let me', { tool: 'tu1' }, ' fin', 'ish.', ' Next.'])
+    h.recordHistory('s1', 'stream_end', { messageId: 'm1' })
+    const wire = historyWireEntry(reply(h), h)
+    assert.deepEqual(wire.splits, [{ at: 6, toolUseId: 'tu1', boundaries: [10, 14] }])
   })
 })
 
