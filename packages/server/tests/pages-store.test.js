@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, symlinkSync, existsSync, statSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, symlinkSync, existsSync, statSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -172,5 +172,161 @@ test('minted slugs are unique and base64url', () => {
       assert.equal(slugs.has(meta.slug), false)
       slugs.add(meta.slug)
     }
+  } finally { cleanup() }
+})
+
+// ---- replace() — republish a page in place, keeping its slug (#9366) --------
+
+// Every file and directory under `dir`, relative, with content for files, so a
+// before/after comparison sees any byte that changed or any entry that appeared.
+function snapshotTree(dir, rel = '') {
+  const out = {}
+  for (const name of readdirSync(join(dir, rel)).sort()) {
+    const p = rel ? `${rel}/${name}` : name
+    if (statSync(join(dir, p)).isDirectory()) {
+      out[`${p}/`] = null
+      Object.assign(out, snapshotTree(dir, p))
+    } else {
+      out[p] = readFileSync(join(dir, p), 'utf8')
+    }
+  }
+  return out
+}
+
+function publishTwoFiles(store) {
+  return store.publish({
+    title: 'v1',
+    files: [
+      { path: 'index.html', content: '<h1>old</h1>' },
+      { path: 'old-only.css', content: 'p{}' },
+    ],
+  })
+}
+
+test('replace keeps the slug and serves the new entry content', () => {
+  const { store, dir, cleanup } = freshStore()
+  try {
+    const v1 = publishTwoFiles(store)
+    const v2 = store.replace(v1.slug, { title: 'v2', files: [{ path: 'index.html', content: '<h1>new</h1>' }] })
+    assert.equal(v2.slug, v1.slug)
+    assert.equal(readFileSync(store.resolveFile(v1.slug, ''), 'utf8'), '<h1>new</h1>')
+    assert.equal(readFileSync(join(dir, v1.slug, 'index.html'), 'utf8'), '<h1>new</h1>')
+    assert.equal(store.list().length, 1)
+  } finally { cleanup() }
+})
+
+test('replace drops an asset that only the old version had', () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const v1 = publishTwoFiles(store)
+    assert.ok(store.resolveFile(v1.slug, 'old-only.css'))
+    store.replace(v1.slug, { files: [{ path: 'index.html', content: '<p>n</p>' }] })
+    assert.equal(store.resolveFile(v1.slug, 'old-only.css'), null)
+  } finally { cleanup() }
+})
+
+test('replace updates title, bytes and updatedAt but keeps createdAt and entry', () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const v1 = publishTwoFiles(store)
+    const before = { ...store.get(v1.slug) }
+    const v2 = store.replace(v1.slug, { title: 'v2', files: [{ path: 'index.html', content: '<p>twelve bytes!!</p>' }] })
+    assert.equal(v2.title, 'v2')
+    assert.equal(v2.bytes, Buffer.byteLength('<p>twelve bytes!!</p>'))
+    assert.notEqual(v2.bytes, before.bytes)
+    assert.equal(v2.createdAt, before.createdAt)
+    assert.equal(v2.entry, before.entry)
+    assert.equal(typeof v2.updatedAt, 'number')
+    assert.ok(v2.updatedAt >= before.createdAt)
+    assert.equal(store.get(v1.slug).title, 'v2')
+    // Persisted: a fresh store over the same dir sees the replacement.
+    const reloaded = new PagesStore({ pagesDir: store._pagesDir })
+    assert.equal(reloaded.get(v1.slug).title, 'v2')
+    assert.equal(reloaded.get(v1.slug).updatedAt, v2.updatedAt)
+  } finally { cleanup() }
+})
+
+test('replace keeps list() ordering by createdAt', async () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const a = store.publishHtml({ title: 'a', html: '<p>a</p>' })
+    await new Promise((r) => setTimeout(r, 5))
+    const b = store.publishHtml({ title: 'b', html: '<p>b</p>' })
+    assert.deepEqual(store.list().map((p) => p.slug), [b.slug, a.slug])
+    store.replace(a.slug, { title: 'a2', files: [{ path: 'index.html', content: '<p>a2</p>' }] })
+    assert.deepEqual(store.list().map((p) => p.slug), [b.slug, a.slug])
+  } finally { cleanup() }
+})
+
+test('replace of an unknown or invalid slug returns null and changes nothing', () => {
+  const { store, dir, cleanup } = freshStore()
+  try {
+    publishTwoFiles(store)
+    const treeBefore = snapshotTree(dir)
+    const unknown = 'A'.repeat(22)
+    assert.equal(store.replace(unknown, { files: [{ path: 'index.html', content: 'x' }] }), null)
+    assert.equal(store.replace('../etc', { files: [{ path: 'index.html', content: 'x' }] }), null)
+    assert.equal(store.replace('', { files: [{ path: 'index.html', content: 'x' }] }), null)
+    assert.equal(store.replace(undefined, { files: [{ path: 'index.html', content: 'x' }] }), null)
+    assert.deepEqual(snapshotTree(dir), treeBefore)
+    assert.equal(store.list().length, 1)
+  } finally { cleanup() }
+})
+
+test('replace validation failures throw, keep the old page served and leave no staging dir', () => {
+  const { store, dir, cleanup } = freshStore({ maxPageBytes: 64 })
+  try {
+    const v1 = store.publish({ title: 'v1', files: [{ path: 'index.html', content: '<h1>old</h1>' }] })
+    const treeBefore = snapshotTree(dir)
+    const bad = [
+      [{ path: '../escape.html', content: 'x' }, { path: 'index.html', content: 'x' }], // traversal
+      [{ path: 'other.html', content: 'x' }], // no index.html
+      [{ path: 'index.html', content: 'x'.repeat(65) }], // over the per-page cap
+      [], // empty
+    ]
+    for (const files of bad) {
+      assert.throws(() => store.replace(v1.slug, { title: 'v2', files }), Error)
+    }
+    assert.equal(readFileSync(store.resolveFile(v1.slug, ''), 'utf8'), '<h1>old</h1>')
+    assert.equal(store.get(v1.slug).title, 'v1')
+    assert.deepEqual(snapshotTree(dir), treeBefore)
+    assert.deepEqual(readdirSync(dir).filter((n) => n.startsWith('.')).sort(), [])
+  } finally { cleanup() }
+})
+
+test('replace counts the new bytes in place of the old: a page at the total cap can be replaced by one of equal size', () => {
+  const { store, cleanup } = freshStore({ maxTotalBytes: 20 })
+  try {
+    const v1 = store.publish({ files: [{ path: 'index.html', content: 'x'.repeat(20) }] })
+    assert.equal(store._totalBytes(), 20)
+    const v2 = store.replace(v1.slug, { files: [{ path: 'index.html', content: 'y'.repeat(20) }] })
+    assert.equal(v2.bytes, 20)
+    assert.equal(store._totalBytes(), 20)
+    // Growing past the cap is still refused, and leaves the old page in place.
+    assert.throws(() => store.replace(v1.slug, { files: [{ path: 'index.html', content: 'z'.repeat(21) }] }), /total pages cap/)
+    assert.equal(readFileSync(store.resolveFile(v1.slug, ''), 'utf8'), 'y'.repeat(20))
+  } finally { cleanup() }
+})
+
+test('replace accounts for other pages when checking the total cap', () => {
+  const { store, cleanup } = freshStore({ maxTotalBytes: 30 })
+  try {
+    store.publish({ files: [{ path: 'index.html', content: 'a'.repeat(10) }] })
+    const v1 = store.publish({ files: [{ path: 'index.html', content: 'b'.repeat(10) }] })
+    store.replace(v1.slug, { files: [{ path: 'index.html', content: 'c'.repeat(20) }] }) // 10 + 20 = 30, ok
+    assert.throws(() => store.replace(v1.slug, { files: [{ path: 'index.html', content: 'd'.repeat(21) }] }), /total pages cap/)
+  } finally { cleanup() }
+})
+
+test('replace leaves no staging or old dir behind on success, and keeps 0700/0600 modes', () => {
+  const { store, dir, cleanup } = freshStore()
+  try {
+    const v1 = publishTwoFiles(store)
+    store.replace(v1.slug, { files: [{ path: 'index.html', content: '<p>n</p>' }, { path: 'sub/a.css', content: 'p{}' }] })
+    assert.deepEqual(readdirSync(dir).sort(), ['index.json', v1.slug].sort())
+    assert.equal(statSync(join(dir, v1.slug)).mode & 0o777, 0o700)
+    assert.equal(statSync(join(dir, v1.slug, 'sub')).mode & 0o777, 0o700)
+    assert.equal(statSync(join(dir, v1.slug, 'index.html')).mode & 0o777, 0o600)
+    assert.equal(statSync(join(dir, v1.slug, 'sub', 'a.css')).mode & 0o777, 0o600)
   } finally { cleanup() }
 })

@@ -406,6 +406,8 @@ This is a deliberate exception to "every control surface is bearer-token gated,"
 | **No slug scanning / disk DoS** | The route is per-IP rate-limited (`_pagesRateLimiter`) before any fs work. Per-page and total-size caps bound disk use; `chroxy pages rm <slug>` deletes the directory + manifest entry, revoking the link instantly. |
 | **Scope** | The route only serves files under the pages directory — it can never read session state, credentials, or any other `~/.chroxy/` content. |
 
+The pages management API is primary-token only. Replacing a page (`POST /api/pages` with `replace: "<slug>"`) uses the same gate and post-body bearer recheck as publish: it changes the content served under an existing slug, grants no new authority, and is not reachable with a bound token.
+
 The unauthenticated blast radius is therefore: anyone who **already holds a valid slug** can read that one static page (which the publisher chose to share) — equivalent to handing someone the link. A scanner with no slug gets rate-limited 404s.
 
 ## 12. Known Risks

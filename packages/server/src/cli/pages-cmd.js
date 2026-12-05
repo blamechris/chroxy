@@ -3,6 +3,7 @@
  * unguessable URL served by the running daemon (Chroxy Pages, #5683).
  *
  *   chroxy publish report.html [--title "..."]   → prints the share URL
+ *   chroxy publish report.html --replace <slug>  → republish in place (same URL)
  *   chroxy pages list                            → list published pages
  *   chroxy pages rm <slug>                       → revoke a page
  *
@@ -87,16 +88,20 @@ export async function runPublishCmd(filePath, options = {}, deps = {}) {
   }
   const title = options.title || basename(filePath).replace(/\.[^.]+$/, '') || 'Untitled'
 
-  const result = await daemonRequest('POST', '/api/pages', deps, { body: { title, html } })
+  const replaceSlug = options.replace
+  const body = replaceSlug ? { title, html, replace: replaceSlug } : { title, html }
+  const result = await daemonRequest('POST', '/api/pages', deps, { body })
   if (!result.ok) {
     if (options.json) write(JSON.stringify(result, null, 2))
-    else reportFailure(result, writeErr)
+    else if (replaceSlug && result.reason === 'http_error' && result.status === 404) {
+      writeErr(`No page with slug ${replaceSlug}; nothing was published.`)
+    } else reportFailure(result, writeErr)
     return result
   }
   const url = result.publicBase ? `${result.publicBase}${result.json.path}` : result.json.path
   const out = { ok: true, slug: result.json.slug, url, title: result.json.title }
   if (options.json) write(JSON.stringify(out, null, 2))
-  else write(`Published "${out.title}" → ${url}`)
+  else write(`${replaceSlug ? 'Replaced' : 'Published'} "${out.title}" → ${url}`)
   return out
 }
 
@@ -143,6 +148,7 @@ export function registerPagesCommands(program) {
     .command('publish <file>')
     .description('Publish an HTML file to an unguessable share URL served by the running daemon')
     .option('--title <title>', 'Title for the page (defaults to the filename)')
+    .option('--replace <slug>', 'Republish over an existing page, keeping its slug and share URL (to rotate a link, publish new and `pages rm` the old one)')
     .option('--json', 'Output machine-readable JSON')
     .action(async (file, options) => {
       const result = await runPublishCmd(file, options)
