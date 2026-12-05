@@ -12,6 +12,8 @@ export interface RecentSession {
   preview: string
   cwd: string
   updatedAt: number
+  /** #9527: where the conversation is still open; resuming is refused until it is closed there. */
+  inUseLabel?: string | null
 }
 
 export interface WelcomeScreenProps {
@@ -109,6 +111,15 @@ export function WelcomeScreen({
                       >
                         {abbreviatePath(session.cwd)}
                       </span>
+                      {session.inUseLabel && (
+                        <span
+                          className="welcome-recent-in-use"
+                          data-testid={`welcome-recent-in-use-${session.conversationId}`}
+                          title="Close it there before taking it over"
+                        >
+                          {session.inUseLabel}
+                        </span>
+                      )}
                       <span className="welcome-recent-time">{relativeTime(session.updatedAt)}</span>
                     </span>
                   </button>

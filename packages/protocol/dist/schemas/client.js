@@ -1215,6 +1215,9 @@ export const ResumeConversationSchema = z.object({
     conversationId: z.string().max(256),
     cwd: z.string().max(4096).optional(),
     name: z.string().max(200).optional(),
+    // #9527: the provider to resume on. Omitted: the server picks one that can
+    // read the conversation.
+    provider: z.string().max(64).optional(),
 });
 export const SearchConversationsSchema = z.object({
     type: z.literal('search_conversations'),

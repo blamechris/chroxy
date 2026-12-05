@@ -36,6 +36,7 @@ import {
   nextMessageId,
   isSessionStarting,
   deriveGatedQuestionIds,
+  conversationInUseLabel,
   type SessionInfo,
 } from '@chroxy/store-core'
 import { useConnectionStore } from './store/connection'
@@ -2807,6 +2808,7 @@ export function App() {
         preview: c.preview!,
         cwd: c.cwd!,
         updatedAt: c.modifiedAtMs,
+        inUseLabel: conversationInUseLabel(c),
       })),
     [conversationHistory],
   )

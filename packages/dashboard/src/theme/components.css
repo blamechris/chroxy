@@ -9187,6 +9187,12 @@ button.sidebar-token-view-session-row:hover {
   font-family: var(--font-mono);
 }
 
+.welcome-recent-in-use {
+  color: var(--accent-orange);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
 .welcome-recent-time {
   color: var(--text-dim);
   font-size: var(--text-xs);

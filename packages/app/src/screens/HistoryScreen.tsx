@@ -16,6 +16,7 @@ import type { RootStackParamList } from '../App';
 import { useConnectionStore } from '../store/connection';
 import type { ConversationSummary, SearchResult } from '../store/types';
 import { COLORS } from '../constants/colors';
+import { conversationInUseLabel } from '@chroxy/store-core';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -60,6 +61,9 @@ function ConversationRow({
       ? item.preview.slice(0, 80) + '...'
       : item.preview
     : 'No preview available';
+  // #9527: another app still has it open; the server refuses the resume until
+  // it is closed there.
+  const inUseLabel = conversationInUseLabel(item);
 
   return (
     <View style={styles.row}>
@@ -71,6 +75,12 @@ function ConversationRow({
           <Text style={styles.metaText}>{formatRelativeTime(item.modifiedAtMs)}</Text>
           <Text style={styles.metaDot}>{'\u00B7'}</Text>
           <Text style={styles.metaText}>{formatSize(item.sizeBytes)}</Text>
+          {inUseLabel && (
+            <>
+              <Text style={styles.metaDot}>{'\u00B7'}</Text>
+              <Text style={styles.inUseText} testID={`history-in-use-${item.conversationId}`}>{inUseLabel}</Text>
+            </>
+          )}
         </View>
       </View>
       <TouchableOpacity
@@ -474,6 +484,10 @@ const styles = StyleSheet.create({
   },
   metaText: {
     color: COLORS.textMuted,
+    fontSize: 12,
+  },
+  inUseText: {
+    color: COLORS.accentOrange,
     fontSize: 12,
   },
   metaDot: {

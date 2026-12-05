@@ -5152,6 +5152,17 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #9527: is a native conversation (Claude conversation id or Codex thread id)
+   * already held by one of this daemon's sessions, live or parked?
+   * @param {string} conversationId
+   * @returns {{ sessionId: string, name: string|null, parked: boolean }|null}
+   */
+  findConversationOwner(conversationId) {
+    if (typeof conversationId !== 'string' || conversationId.length === 0) return null
+    return this._findConversationOwner({ sdkSessionId: conversationId, nativeResume: { threadId: conversationId } })
+  }
+
+  /**
    * #8866: is the conversation `saved` names already held by a live session or a
    * parked failed restore? Matches the saved session id, the Claude conversation
    * id, or the Codex native thread id.
