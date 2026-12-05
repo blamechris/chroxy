@@ -1485,8 +1485,10 @@ function sendPostAuthBurst(ws, sendFn) {
 }
 
 httpServer.listen(PORT, () => {
-  console.log(`[mock] Chroxy mock server listening on port ${PORT}`)
+  // `--port 0` binds an ephemeral port; report the one actually bound (#9574).
+  const boundPort = httpServer.address().port
+  console.log(`[mock] Chroxy mock server listening on port ${boundPort}`)
   console.log(`[mock] Token: ${API_TOKEN}`)
-  console.log(`[mock] Health: http://localhost:${PORT}/`)
-  console.log(`[mock] WebSocket: ws://localhost:${PORT}`)
+  console.log(`[mock] Health: http://localhost:${boundPort}/`)
+  console.log(`[mock] WebSocket: ws://localhost:${boundPort}`)
 })

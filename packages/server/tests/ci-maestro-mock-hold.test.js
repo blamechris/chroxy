@@ -14,14 +14,6 @@ const root = resolve(import.meta.dirname, '../../..')
 const mockServer = resolve(root, 'packages/app/.maestro/mock-server.mjs')
 const releaseScript = readFileSync(resolve(root, 'packages/app/.maestro/scripts/release-reconnect-hold.js'), 'utf8')
 
-async function unusedPort() {
-  const probe = createServer()
-  await new Promise((resolve, reject) => probe.once('error', reject).listen(0, '127.0.0.1', resolve))
-  const port = probe.address().port
-  await new Promise(resolve => probe.close(resolve))
-  return port
-}
-
 async function waitForStatus(url, expected, timeoutMs = 5000) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -34,16 +26,29 @@ async function waitForStatus(url, expected, timeoutMs = 5000) {
   throw new Error(`mock health never returned ${expected}`)
 }
 
-async function startMock(t, failsafeMs = 45000) {
-  const port = await unusedPort()
-  const child = spawn(process.execPath, [mockServer, '--port', String(port)], {
+// The mock binds its own ephemeral port (`--port 0`) and prints the one it got,
+// so there is no probe-then-spawn window for another process to take the port
+// (#9574). `portArg` is a seam so a test can force a collision deterministically.
+async function startMock(t, failsafeMs = 45000, { portArg = '0' } = {}) {
+  const child = spawn(process.execPath, [mockServer, '--port', String(portArg)], {
     cwd: root,
     env: { ...process.env, MAESTRO_MOCK_HOLD_FAILSAFE_MS: String(failsafeMs) },
     stdio: ['ignore', 'pipe', 'pipe']
   })
   let logs = ''
-  child.stdout.on('data', chunk => { logs += chunk })
-  child.stderr.on('data', chunk => { logs += chunk })
+  const listening = new Promise((resolve, reject) => {
+    const check = () => {
+      const match = /listening on port (\d+)/.exec(logs)
+      if (match) resolve(Number(match[1]))
+    }
+    child.stdout.on('data', chunk => { logs += chunk; check() })
+    child.stderr.on('data', chunk => { logs += chunk })
+    child.once('close', (code, signal) => {
+      reject(new Error(`mock exited before listening (code ${code}, signal ${signal})\n${logs}`))
+    })
+    child.once('error', reject)
+  })
+  listening.catch(() => {})
   t.after(async () => {
     if (child.exitCode === null) child.kill()
     if (child.exitCode === null) {
@@ -51,6 +56,13 @@ async function startMock(t, failsafeMs = 45000) {
       catch { child.kill('SIGKILL') }
     }
   })
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`mock never reported a port\n${logs}`)), 10000)
+  })
+  let port
+  try { port = await Promise.race([listening, timeout]) }
+  finally { clearTimeout(timer) }
   const base = `http://127.0.0.1:${port}`
   try { await waitForStatus(`${base}/health`, 200) }
   catch (error) { throw new Error(`${error.message}\n${logs}`) }
@@ -73,6 +85,28 @@ function postRelease(base) {
     method: 'POST', signal: AbortSignal.timeout(3000)
   })
 }
+
+describe('Maestro mock port ownership (#9574)', () => {
+  it('starts on a port of its own choosing while another port is held on all interfaces', async t => {
+    const held = createServer()
+    await new Promise((resolve, reject) => held.once('error', reject).listen(0, '::', resolve))
+    t.after(() => new Promise(resolve => held.close(resolve)))
+    const heldPort = held.address().port
+    const { port } = await startMock(t)
+    assert.notEqual(port, heldPort)
+    assert.ok(port > 0, 'the printed port must be the bound one, not the literal 0')
+  })
+
+  it('reports a port that is already taken as a clear child failure, not a health timeout', async t => {
+    const held = createServer()
+    await new Promise((resolve, reject) => held.once('error', reject).listen(0, '::', resolve))
+    t.after(() => new Promise(resolve => held.close(resolve)))
+    await assert.rejects(
+      startMock(t, 45000, { portArg: held.address().port }),
+      error => /mock exited before listening/.test(error.message) && /EADDRINUSE/.test(error.message)
+    )
+  })
+})
 
 describe('Maestro mock disconnected-action window (#5699)', () => {
   it('accepts only the exact localhost peer forms for the control endpoint', () => {
