@@ -16,6 +16,12 @@ import { classifyNonProjectCwd, deriveProject } from './project.js'
 import { EMITTERS, HOOK_EVENT_FOR_TYPE } from './emitters.js'
 
 export const SOURCE = 'claude-hooks'
+/** Envelope `source` values an emitter may carry; anything else → SOURCE. */
+export const SOURCES = ['claude-hooks', 'codex-hooks']
+
+export function resolveSource(arg) {
+  return SOURCES.includes(arg) ? arg : SOURCE
+}
 export const DEFAULT_TIMEOUT_MS = 250
 
 /** IngestEventSchema bounds (kept in sync with @chroxy/protocol ingest.ts). */
@@ -55,16 +61,19 @@ export function sanitizeData(data) {
  * unknown. `project` is sent explicitly (cwd git-root walk, then
  * $CLAUDE_PROJECT_DIR) — the server's own cwd derivation is fallback only.
  */
-export function buildEnvelope(hookEvent, payload = {}, { env = process.env, now = Date.now } = {}) {
+export function buildEnvelope(hookEvent, payload = {}, { env = process.env, now = Date.now, source = SOURCE, worktree = false } = {}) {
   const emitter = EMITTERS[hookEvent]
   if (!emitter) return null
   const { type, data } = emitter(payload)
   const envelope = {
-    source: SOURCE,
+    source: resolveSource(source),
     type,
     data: sanitizeData(data),
     ts: now(),
   }
+  // Session runs in a worktree checkout (Claude Code desktop does this for
+  // whole sessions). The flag lets the server keep it registry-only.
+  if (worktree) envelope.data.worktree = true
   const project = deriveProject(typeof payload.cwd === 'string' ? payload.cwd : null, env)
   if (project) envelope.project = project.slice(0, MAX_PROJECT_CHARS)
   const sessionId = typeof payload.session_id === 'string' && payload.session_id.length > 0
@@ -104,6 +113,7 @@ function debugLog(env, message) {
  */
 export async function runEmit({
   hookEventArg = null,
+  source = SOURCE,
   stdinText = '',
   env = process.env,
   fetchImpl = fetch,
@@ -128,21 +138,22 @@ export async function runEmit({
     }
 
     // #5439 GAP B — non-project session filter (port of claude-notify.sh's
-    // tmp / home / worktree cwd filter): temp-dir and home-root sessions are
-    // suppressed outright; worktree-agent cwds pass ONLY subagent events
-    // through (their counts belong to the parent project — deriveProject
-    // remaps the name), so parallel agents don't thrash the parent embed's
-    // lifecycle. CHROXY_HOOKS_SKIP_CWD_FILTER=1 bypasses (tests/debugging),
-    // mirroring the bash CLAUDE_NOTIFY_SKIP_TMP_FILTER.
+    // tmp / home cwd filter): temp-dir and home-root sessions are suppressed
+    // outright. Worktree cwds (`<repo>/.claude/worktrees/<name>`, chroxy
+    // session worktrees) are NOT dropped: the Claude Code desktop app runs
+    // whole sessions there. Every event is emitted with `data.worktree = true`
+    // (project still remapped to the parent) so the server can keep them
+    // registry-only and the per-project Discord embed undisturbed.
+    // CHROXY_HOOKS_SKIP_CWD_FILTER=1 bypasses (tests/debugging), mirroring
+    // the bash CLAUDE_NOTIFY_SKIP_TMP_FILTER.
+    let worktree = false
     if (env.CHROXY_HOOKS_SKIP_CWD_FILTER !== '1') {
       const cwdKind = classifyNonProjectCwd(typeof payload.cwd === 'string' ? payload.cwd : null, env)
-      if (
-        cwdKind === 'tmp' || cwdKind === 'home' ||
-        (cwdKind === 'worktree' && hookEvent !== 'SubagentStart' && hookEvent !== 'SubagentStop')
-      ) {
+      if (cwdKind === 'tmp' || cwdKind === 'home') {
         debugLog(env, `suppressed ${hookEvent} from non-project cwd (${cwdKind})`)
         return { sent: false, reason: 'non_project_cwd' }
       }
+      worktree = cwdKind === 'worktree'
     }
 
     const secret = resolveIngestSecret(env)
@@ -151,7 +162,7 @@ export async function runEmit({
       return { sent: false, reason: 'no_secret' }
     }
 
-    const envelope = buildEnvelope(hookEvent, payload, { env, now })
+    const envelope = buildEnvelope(hookEvent, payload, { env, now, source, worktree })
     const url = resolveIngestUrl(env)
 
     const res = await fetchImpl(url, {

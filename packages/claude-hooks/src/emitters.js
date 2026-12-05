@@ -107,7 +107,29 @@ export function stop(payload) {
   return { type: 'stop', data: baseData(payload) }
 }
 
-/** Claude Code hook event name → emitter. */
+/**
+ * Codex `PermissionRequest` (an approval prompt is about to be shown) →
+ * the same `notification` envelope Claude's permission_prompt matcher
+ * produces, so the server's needs-approval / `waiting` path is shared.
+ *
+ * PRIVACY: only the tool NAME is forwarded. `tool_input` (commands, file
+ * contents, URLs), prompt text, `last_assistant_message` and
+ * `transcript_path` never leave the host.
+ */
+export function permissionRequest(payload) {
+  const data = baseData(payload)
+  data.notificationType = 'permission_prompt'
+  const tool = str(payload.tool_name)
+  if (tool) data.tool = tool
+  return { type: 'notification', data }
+}
+
+/** Codex `Interrupt` (the user cancelled the turn) ends the turn like `Stop`. */
+export function interrupt(payload) {
+  return { type: 'stop', data: baseData(payload) }
+}
+
+/** Claude Code / Codex hook event name → emitter. */
 export const EMITTERS = {
   SessionStart: sessionStart,
   SessionEnd: sessionEnd,
@@ -117,6 +139,9 @@ export const EMITTERS = {
   PostToolUse: postToolUse,
   UserPromptSubmit: userPromptSubmit,
   Stop: stop,
+  // Codex-only (Claude's installer never registers these two).
+  PermissionRequest: permissionRequest,
+  Interrupt: interrupt,
 }
 
 /** Ingest type (CLI arg form) → hook event name, so `emit session_start` works. */
@@ -129,4 +154,6 @@ export const HOOK_EVENT_FOR_TYPE = {
   post_tool_use: 'PostToolUse',
   user_prompt_submit: 'UserPromptSubmit',
   stop: 'Stop',
+  permission_request: 'PermissionRequest',
+  interrupt: 'Interrupt',
 }

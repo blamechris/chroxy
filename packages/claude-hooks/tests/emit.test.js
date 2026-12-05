@@ -923,8 +923,7 @@ describe('runEmit', () => {
 
   // #5439 GAP B — non-project session filtering (port of claude-notify.sh's
   // tmp / home / worktree cwd filter). Suppressed events never touch the
-  // network; worktree cwds still pass SUBAGENT events through (their counts
-  // belong to the parent project).
+  // network; worktree cwds are emitted flagged data.worktree.
   describe('non-project cwd suppression (#5439 GAP B)', () => {
     it('suppresses events from /tmp cwds', async () => {
       const tmpCwd = mkdtempSync('/tmp/hooks-tmpfilter-')
@@ -967,60 +966,53 @@ describe('runEmit', () => {
       assert.equal(JSON.parse(received.at(-1).body).project, 'realproject')
     })
 
-    it('suppresses non-subagent events from worktree cwds, but lets subagent events through remapped to the parent', async () => {
+    it('emits every event from a worktree cwd, flagged data.worktree and remapped to the parent project', async () => {
       const root = mkdtempSync(join(tmpdir(), 'hooks-wtfilter-'))
       const wt = join(root, 'parentproj', '.claude', 'worktrees', 'agent-xyz')
       mkdirSync(wt, { recursive: true })
 
-      const countBefore = received.length
-      const start = await emit({
-        hookEventArg: 'session_start',
-        stdinText: JSON.stringify({ cwd: wt, session_id: 's-wt' }),
-        env: envFor(),
-        now: () => NOW,
-      })
-      assert.deepEqual(start, { sent: false, reason: 'non_project_cwd' })
-      assert.equal(received.length, countBefore, 'worktree SessionStart suppressed')
+      for (const arg of ['session_start', 'notification', 'stop', 'subagent_stop']) {
+        const countBefore = received.length
+        const result = await emit({
+          hookEventArg: arg,
+          stdinText: JSON.stringify({ cwd: wt, session_id: 's-wt' }),
+          env: envFor(),
+          now: () => NOW,
+        })
+        assert.deepEqual(result, { sent: true }, `${arg} from a worktree is sent`)
+        assert.equal(received.length, countBefore + 1)
+        const sent = JSON.parse(received.at(-1).body)
+        assert.equal(sent.data.worktree, true, `${arg} carries the worktree flag`)
+        assert.equal(sent.project, 'parentproj')
+      }
+    })
 
-      const stop = await emit({
-        hookEventArg: 'subagent_stop',
-        stdinText: JSON.stringify({ cwd: wt, session_id: 's-wt' }),
-        env: envFor(),
-        now: () => NOW,
-      })
-      assert.deepEqual(stop, { sent: true }, 'worktree SubagentStop reaches the counting code')
+    it('does NOT flag events from a normal project cwd', async () => {
+      const proj = join(mkdtempSync(join(tmpdir(), 'hooks-noflag-')), 'plainproj')
+      mkdirSync(join(proj, '.git'), { recursive: true })
+      await emit({ hookEventArg: 'session_start', stdinText: JSON.stringify({ cwd: proj }), env: envFor(), now: () => NOW })
       const sent = JSON.parse(received.at(-1).body)
-      assert.equal(sent.type, 'subagent_stop')
-      assert.equal(sent.project, 'parentproj', 'subagent counts belong to the parent project')
+      assert.equal('worktree' in sent.data, false)
     })
 
     // #5464: chroxy session worktrees (~/.chroxy/worktrees/<id>) get the
     // SAME semantics as agent worktrees — without this, every chroxy
     // worktree session mints a noise embed keyed on the opaque hex id.
-    it('suppresses non-subagent events from ~/.chroxy/worktrees cwds, but lets subagent events through remapped to the parent (#5464)', async () => {
+    it('emits events from ~/.chroxy/worktrees cwds flagged, remapped to the parent repo (#5464)', async () => {
       const { root, wt } = chroxyWorktreeFixture()
       const env = { ...envFor(), CHROXY_HOOKS_CHROXY_WORKTREES_ROOT: root }
-
-      const countBefore = received.length
-      const start = await emit({
-        hookEventArg: 'session_start',
-        stdinText: JSON.stringify({ cwd: wt, session_id: 's-cwt' }),
-        env,
-        now: () => NOW,
-      })
-      assert.deepEqual(start, { sent: false, reason: 'non_project_cwd' })
-      assert.equal(received.length, countBefore, 'chroxy worktree SessionStart suppressed')
-
-      const stop = await emit({
-        hookEventArg: 'subagent_stop',
-        stdinText: JSON.stringify({ cwd: wt, session_id: 's-cwt' }),
-        env,
-        now: () => NOW,
-      })
-      assert.deepEqual(stop, { sent: true }, 'chroxy worktree SubagentStop reaches the counting code')
-      const sent = JSON.parse(received.at(-1).body)
-      assert.equal(sent.type, 'subagent_stop')
-      assert.equal(sent.project, 'coolproj', 'subagent counts belong to the parent repo, not the opaque worktree id')
+      for (const arg of ['session_start', 'subagent_stop']) {
+        const result = await emit({
+          hookEventArg: arg,
+          stdinText: JSON.stringify({ cwd: wt, session_id: 's-cwt' }),
+          env,
+          now: () => NOW,
+        })
+        assert.deepEqual(result, { sent: true })
+        const sent = JSON.parse(received.at(-1).body)
+        assert.equal(sent.data.worktree, true)
+        assert.equal(sent.project, 'coolproj', 'parent repo, not the opaque worktree id')
+      }
     })
 
     it('CHROXY_HOOKS_SKIP_CWD_FILTER=1 bypasses the filter (test/debug escape hatch)', async () => {
