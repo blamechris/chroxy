@@ -473,6 +473,16 @@ export class PushManager {
     return this._expoSink.releaseTokenOwner(token, ownerId)
   }
 
+  /** #9530: end every registration held by a stored credential. See ExpoPushSink.releaseOwner. */
+  releaseOwner(ownerId) {
+    return this._expoSink.releaseOwner(ownerId)
+  }
+
+  /** #9530: release durable owners whose credential is no longer live. See ExpoPushSink.pruneDurableOwners. */
+  pruneDurableOwners(isLive) {
+    return this._expoSink.pruneDurableOwners(isLive)
+  }
+
   /**
    * Validate a push-token string. Implementation lives on ExpoPushSink
    * (it's an Expo/FCM token format concern); kept on PushManager because

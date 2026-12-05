@@ -439,6 +439,16 @@ export class PairingManager extends EventEmitter {
   }
 
   /**
+   * #9530: the same one-way id, for callers outside the manager that need to name
+   * a stored credential without holding on to it (a push registration's owner).
+   * @param {string} token
+   * @returns {string}
+   */
+  credentialId(token) {
+    return this._deviceIdForToken(token)
+  }
+
+  /**
    * Live snapshot of the paired-device session tokens for an operator surface
    * (#6678 — the dashboard Paired Devices panel). Sweeps expired tokens first so
    * the roster is current, then maps each surviving token to a wire-safe view:

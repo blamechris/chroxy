@@ -328,6 +328,15 @@ The `status` ingest event also writes the bounded `declaredStatus` metadata for 
 | Rotation | Optional via the `tokenExpiry` config key or `CHROXY_TOKEN_EXPIRY` env var ([`config.js`](../../packages/server/src/config.js)), driven by `TokenManager`; old token honored for a grace period (`DEFAULT_GRACE_MS = 5m`) and a `token_rotated` event (`reason: 'scheduled'`) is emitted — clients re-key transparently and live sessions survive | Sliding (#6598): each connect refreshes the token's clock; re-pair only after the TTL elapses idle | New secret per session | Delete the file + restart the daemon (a fresh secret is generated; hook emitters pick it up on their next read) |
 | Revocation | Regenerate (via `chroxy init` or scheduled rotation; old token invalid after grace window), or `TokenManager.revoke()` — the panic button: old token invalid **immediately** (no grace), live user-shells severed, all connections forced to re-auth (`reason: 'revoke'`, §12, #6006) | Expiry (configurable sliding TTL, default 30d, #6598), `PairingManager.destroy()`, the restart-scoped `chroxy tokens revoke [handle] \| --all` CLI (#6599), or a **live** per-device / revoke-all from the dashboard Paired Devices panel (`PairingManager.revokeSessionTokenById` / `revokeAllSessionTokens` via the primary-only `DELETE /api/paired-devices[/:id]` routes — effective on the running daemon, no restart; #6678) | Session destroyed | Delete/replace the file + restart |
 
+### Push registrations follow the credential that made them (#9530)
+
+A push token registered over the WebSocket (`register_push_token`) is owned by the credential the connection authenticated with, when that credential is durable and revocable:
+
+- a **paired device's session token**: the owner is `pair:<credential id>`, the same one-way id the Paired Devices panel shows. The registration outlives the device's socket (iOS drops it soon after the app is suspended) and ends when the token is revoked, expires or is evicted (`session_token_removed`; not on daemon teardown, which leaves the token valid on disk).
+- the **current primary token**: the owner is `primary:<sha256 prefix>`. It ends when the primary token rotates (scheduled or revoke).
+
+Any other registration (an agent principal, `--no-auth`, a primary token that is no longer the current one) is owned by the connection and pruned when it closes, as the 2026-04-11 audit (blocker 6) required. Durable registrations are written to `push-tokens.json` with their owner key (a digest, never the credential) and scope; at startup each one is checked against the pairing store and the current primary token, and dropped if its credential is gone. So a client that registers a token and leaves keeps receiving prompts only while it still holds a credential the operator can revoke.
+
 **Implication of static-by-default primary token:** if it leaks, an attacker has full authority until the user manually regenerates and re-pairs. The mitigation surface is:
 
 - Constant-time comparison (`safeTokenCompare`) on every validation path to prevent timing oracles
