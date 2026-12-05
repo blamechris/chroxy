@@ -769,4 +769,231 @@ export class HiddenSession extends BaseSession {
     })
   })
 
+  // #9558: a session subclass written as a class EXPRESSION was invisible to the
+  // matcher, and a class the matcher could not reach was invisible to the floor.
+  describe('class expressions and the AST floor (#9558)', () => {
+    const IMPORT = "import { BaseSession, buildBaseSessionOpts } from './base-session.js'\n"
+    const DROPPING_EXPR = `${IMPORT}
+export const DroppyExpr = class extends BaseSession {
+  constructor(opts = {}) {
+    super({ cwd: opts.cwd })
+  }
+}
+`
+    const GOOD_EXPR = `${IMPORT}
+export const GoodExpr = class extends BaseSession {
+  constructor(opts = {}) {
+    super(buildBaseSessionOpts(opts))
+  }
+}
+`
+    const run = (files, extraArgs = []) => {
+      const { dir, srcDir } = setupFixtureTree(files)
+      cleanups.push(dir)
+      if (!extraArgs.length) return runLint(srcDir)
+      const r = spawnSync(process.execPath, [LINT_SCRIPT, '--src-dir', srcDir, ...extraArgs], { encoding: 'utf8' })
+      return { code: r.status, stdout: r.stdout || '', stderr: r.stderr || '' }
+    }
+
+    test('a dropping class expression exits 1 and is named', () => {
+      const { code, stdout, stderr } = run({ 'droppy.js': DROPPING_EXPR })
+      assert.equal(code, 1, `the class expression was not analyzed:\n${stdout}\n${stderr}`)
+      assert.ok(/class DroppyExpr/.test(stderr), `must name the class:\n${stderr}`)
+      assert.ok(/droppy\.js:3/.test(stderr), `must name file:line of the statement:\n${stderr}`)
+      assert.ok(/streamStallTimeoutMs/.test(stderr), `must name a dropped opt:\n${stderr}`)
+    })
+
+    for (const [label, kw, src] of [
+      ['const', 'const', DROPPING_EXPR],
+      ['let', 'let', DROPPING_EXPR.replace('export const', 'export let')],
+      ['var, not exported', 'var', DROPPING_EXPR.replace('export const', 'var')],
+    ]) {
+      test(`a dropping class expression bound with ${label} exits 1`, () => {
+        const { code, stdout, stderr } = run({ 'droppy.js': src })
+        assert.equal(code, 1, `${kw}: ${stdout}\n${stderr}`)
+        assert.ok(/class DroppyExpr/.test(stderr), stderr)
+      })
+    }
+
+    test('a compliant class expression exits 0 and is counted', () => {
+      const { code, stdout, stderr } = run({ 'good.js': GOOD_EXPR })
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+      assert.ok(/OK: 1 session subclass/.test(stdout), stdout)
+    })
+
+    test('compliant spread and full-object class expressions are counted too', () => {
+      const spread = `${IMPORT}\nconst SpreadExpr = class extends BaseSession {\n  constructor(opts = {}) { super({ ...opts }) }\n}\nexport { SpreadExpr }\n`
+      const full = `${IMPORT}\nexport const FullExpr = class extends BaseSession {\n  constructor(opts = {}) {\n    super({ cwd: opts.cwd, model: 1, permissionMode: 1, skillsDir: 1, repoSkillsDir: 1, maxSkillBytes: 1, chroxyContextHint: 1, streamStallTimeoutMs: 1, resultTimeoutMs: 1, hardTimeoutMs: 1 })\n  }\n}\n`
+      const { code, stdout, stderr } = run({ 'spread.js': spread, 'full.js': full, 'good.js': GOOD_EXPR })
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+      assert.ok(/OK: 2 session subclass/.test(stdout), stdout)
+    })
+
+    // The lint reports the BINDING (`NamedExpr`), the name the rest of the program
+    // imports and extends, not the expression's inner name (visible only inside it).
+    test('a named class expression is reported by its binding, not its inner name', () => {
+      const src = DROPPING_EXPR.replace('class extends', 'class InnerName extends').replace('DroppyExpr', 'NamedExpr')
+      const { code, stdout, stderr } = run({ 'named.js': src })
+      assert.equal(code, 1, `${stdout}\n${stderr}`)
+      assert.ok(/class NamedExpr\b/.test(stderr), stderr)
+      assert.ok(!/class InnerName\b/.test(stderr), 'must not report the inner name')
+    })
+
+    test('an ignore comment above a class expression statement is honoured', () => {
+      const src = DROPPING_EXPR.replace('export const', '// lint-ignore-opt-forwarding: model,permissionMode,skillsDir,repoSkillsDir,maxSkillBytes,chroxyContextHint,streamStallTimeoutMs,resultTimeoutMs,hardTimeoutMs\nexport const')
+      const { code, stdout, stderr } = run({ 'ignored.js': src })
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+    })
+
+    test('a class-expression intermediate base feeds the closure: the dropping leaf is named', () => {
+      const mid = `${IMPORT}\nexport const MidSession = class extends BaseSession {\n  constructor(opts = {}) { super(buildBaseSessionOpts(opts)) }\n}\n`
+      const leaf = "import { MidSession } from './mid.js'\nexport class LeafSession extends MidSession {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\n"
+      const { code, stdout, stderr } = run({ 'mid.js': mid, 'leaf.js': leaf })
+      assert.equal(code, 1, `the leaf under a class-expression base was not checked:\n${stdout}\n${stderr}`)
+      assert.ok(/class LeafSession/.test(stderr), stderr)
+      assert.ok(!/class MidSession/.test(stderr), 'the compliant mid layer must not be reported')
+    })
+
+    test('a class-expression LEAF under a declared base is checked too', () => {
+      const mid = `${IMPORT}\nexport class MidSession extends BaseSession {\n  constructor(opts = {}) { super(buildBaseSessionOpts(opts)) }\n}\n`
+      const leaf = "import { MidSession } from './mid.js'\nexport const LeafExpr = class extends MidSession {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\n"
+      const { code, stdout, stderr } = run({ 'mid.js': mid, 'leaf.js': leaf })
+      assert.equal(code, 1, `${stdout}\n${stderr}`)
+      assert.ok(/class LeafExpr/.test(stderr), stderr)
+    })
+
+    // --- the AST floor ------------------------------------------------------
+
+    test('floor: an anonymous default-export subclass the matcher cannot spell exits 2 and is named', () => {
+      const src = `${IMPORT}\nexport default class extends BaseSession {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\n`
+      const t0 = Date.now()
+      const { code, stdout, stderr } = run({ 'anon.js': src })
+      assert.equal(code, 2, `the unreachable class passed:\n${stdout}\n${stderr}`)
+      assert.ok(/anon\.js:3/.test(stderr), `must name file:line:\n${stderr}`)
+      assert.ok(/<anonymous>/.test(stderr), `must say it is anonymous:\n${stderr}`)
+      assert.ok(/never visited/.test(stderr), stderr)
+      assert.ok(!/OK:/.test(stdout), 'must not print OK')
+      assert.ok(Date.now() - t0 < 10000, 'the floor must fail quickly')
+    })
+
+    test('floor: a bare assignment of a class expression exits 2 and names the assignment target', () => {
+      const src = `${IMPORT}\nlet Late\nLate = class extends BaseSession {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\nexport { Late }\n`
+      const { code, stdout, stderr } = run({ 'late.js': src })
+      assert.equal(code, 2, `${stdout}\n${stderr}`)
+      assert.ok(/class Late extends BaseSession/.test(stderr), stderr)
+    })
+
+    test('floor: a subclass of an unreachable class is unreachable too, and named', () => {
+      const anon = `${IMPORT}\nlet Late\nLate = class extends BaseSession {\n  constructor(opts = {}) { super(buildBaseSessionOpts(opts)) }\n}\nexport { Late }\n`
+      const leaf = "import { Late } from './late.js'\nexport class Under extends Late {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\n"
+      const { code, stderr } = run({ 'late.js': anon, 'under.js': leaf })
+      assert.equal(code, 2, stderr)
+      assert.ok(/class Late extends BaseSession/.test(stderr), stderr)
+      assert.ok(/class Under extends Late/.test(stderr), stderr)
+    })
+
+    test('floor: --dry-run does not soften it', () => {
+      const src = `${IMPORT}\nexport default class extends BaseSession {}\n`
+      const { code, stderr } = run({ 'good.js': GOOD_EXPR, 'anon.js': src }, ['--dry-run'])
+      assert.equal(code, 2)
+      assert.ok(/never visited/.test(stderr), `must be the floor's own failure:\n${stderr}`)
+    })
+
+    // The reason the roster comes from the AST and not from a text scan (#9556
+    // removed a raw scan for failing the lint on exactly this).
+    test('a class named only inside comments, strings and templates is not a floor failure', () => {
+      const ghosts = [
+        '/*\nexport default class extends BaseSession {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\n*/',
+        '// export default class extends BaseSession {}',
+        "const a = 'export default class extends BaseSession { constructor(opts = {}) { super({ cwd: 1 }) } }'",
+        'const b = "const GhostExpr = class extends BaseSession {}"',
+        'const c = `\nclass GhostDecl extends BaseSession {\n  constructor(opts = {}) { super({ cwd: 1 }) }\n}\n`',
+        'const d = <i>class GhostJsx extends BaseSession {}</i>',
+      ].join('\n')
+      const { code, stdout, stderr } = run({ 'good.js': GOOD_EXPR, 'ghosts.js': `${ghosts}\n` })
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+      assert.ok(/OK: 1 session subclass/.test(stdout), stdout)
+    })
+
+    // The issue's second shape: strip() read `/*` in JSX text as a comment open and
+    // blanked the rest of the file, so DroppySession was never visited and the
+    // lint printed OK. strip() is JSX-aware now, so the class is analyzed.
+    test('a /* in JSX text above a dropping class does not hide it', () => {
+      const src = `${IMPORT}\nconst x = <div>/* hi</div>\nexport class DroppySession extends BaseSession { constructor(opts = {}) { super({ cwd: opts.cwd }) } }\n`
+      const { code, stdout, stderr } = run({ 'jsx.js': src })
+      assert.notEqual(code, 0, `the hidden class passed:\n${stdout}\n${stderr}`)
+      assert.equal(code, 1, `${stdout}\n${stderr}`)
+      assert.ok(/class DroppySession/.test(stderr), stderr)
+      assert.ok(!/OK:/.test(stdout), 'must not print OK')
+    })
+
+    // --- a file that does not parse ------------------------------------------
+    // The parse tree of a broken file omits whatever the error swallowed, so BOTH
+    // the matcher's AST filter and the floor go blind to a class below it. Main
+    // exited 1 naming the class; it must not become an OK.
+    // `line` is the line of the parser's FIRST diagnostic, which is what the lint
+    // reports. In the fixture below the broken statement is line 6 and the dropping
+    // class line 7. TypeScript does not report at line 6 for all of them: an
+    // unterminated template is reported at EOF (line 8, the empty line after the
+    // final newline), and an unclosed `<div>` / `<T` is first reported where the
+    // parser expected more input, on the next line (7). A wrong line must go red.
+    for (const [label, broken, line] of [
+      ['an unterminated template literal', 'const s = `never closed', 8],
+      ['an unclosed JSX tag', 'const x = <div>', 7],
+      ['an unclosed JSX opening tag', 'const x = <T', 7],
+    ]) {
+      test(`a file with ${label} before a dropping class exits 2 naming the file`, () => {
+        const src = `${IMPORT}\nexport class Fine extends BaseSession {\n  constructor(opts = {}) { super(buildBaseSessionOpts(opts)) }\n}\n${broken}\nexport class Dr extends BaseSession { constructor(o) { super({ cwd: 1 }) } }\n`
+        const { code, stdout, stderr } = run({ 'broken.js': src })
+        assert.equal(code, 2, `${label}:\n${stdout}\n${stderr}`)
+        assert.ok(/broken\.js/.test(stderr), `must name the file:\n${stderr}`)
+        assert.ok(stderr.includes(`broken.js: it does not parse (line ${line}:`), `must say why, at line ${line}:\n${stderr}`)
+        assert.ok(!/OK:/.test(stdout), 'must not print OK')
+      })
+    }
+
+    // --- the roster's name and parent rules ----------------------------------
+    test('floor: an assigned named class expression is known by its binding, not its inner name', () => {
+      const late = `${IMPORT}\nlet Late\nLate = class Inner extends BaseSession {\n  constructor(opts = {}) { super(buildBaseSessionOpts(opts)) }\n}\nexport { Late }\n`
+      const leaf = "import { Late } from './late.js'\nexport class Under extends Late {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\n"
+      const { code, stderr } = run({ 'late.js': late, 'under.js': leaf })
+      assert.equal(code, 2, stderr)
+      // `Late` itself is reached (the matcher reads `class Inner extends BaseSession`
+      // as a declaration), but `Under` extends the BINDING, which only the roster knows.
+      assert.ok(/class Under extends Late/.test(stderr), `the binding must place the subclass:\n${stderr}`)
+    })
+
+    test('floor: a subclass of a namespace-qualified session base exits 2 and is named', () => {
+      const src = "import * as ns from './base-session.js'\nexport class Qualified extends ns.BaseSession {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\n"
+      const { code, stdout, stderr } = run({ 'good.js': GOOD_EXPR, 'qual.js': src })
+      assert.equal(code, 2, `${stdout}\n${stderr}`)
+      assert.ok(/class Qualified extends BaseSession/.test(stderr), stderr)
+      assert.ok(/never visited/.test(stderr), stderr)
+    })
+
+    test('a non-session class beside a session subclass is not a floor failure', () => {
+      const src = "import { EventEmitter } from 'events'\nexport class Emitter extends EventEmitter {}\nexport const Other = class extends EventEmitter {}\n"
+      const { code, stdout, stderr } = run({ 'good.js': GOOD_EXPR, 'emitter.js': src })
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+      assert.ok(/OK: 1 session subclass/.test(stdout), stdout)
+    })
+
+    // The ignore comment and the reported line belong to the START of the
+    // statement, not to the `class` keyword two lines down.
+    describe('a class expression split across lines', () => {
+      const KEYS = 'model,permissionMode,skillsDir,repoSkillsDir,maxSkillBytes,chroxyContextHint,streamStallTimeoutMs,resultTimeoutMs,hardTimeoutMs'
+      const SPLIT = `${IMPORT}\nexport const SplitExpr =\n  class extends BaseSession {\n    constructor(opts = {}) { super({ cwd: opts.cwd }) }\n  }\n`
+      test('an ignore comment above the export line is honoured', () => {
+        const src = SPLIT.replace('export const SplitExpr', `// lint-ignore-opt-forwarding: ${KEYS}\nexport const SplitExpr`)
+        const { code, stdout, stderr } = run({ 'split.js': src })
+        assert.equal(code, 0, `${stdout}\n${stderr}`)
+      })
+      test('without it the report names the statement line, not the keyword line', () => {
+        const { code, stderr } = run({ 'split.js': SPLIT })
+        assert.equal(code, 1, stderr)
+        assert.ok(/split\.js:3\s+class SplitExpr/.test(stderr), stderr)
+      })
+    })
+  })
+
 })

@@ -20,8 +20,8 @@
  *    between it and the real ctor would silently drop the mismatched key —
  *    this is the NEW primary drift guard (exit 2).
  * 3. Walks every `*.js` under `packages/server/src/` and, for each
- *    `export class X extends (BaseSession|JsonlSubprocessSession)`,
- *    inspects the `super(...)` shape:
+ *    `class X extends <session base>` — a declaration OR a class expression
+ *    (`const X = class extends <session base>`, #9558) — inspects the `super(...)` shape:
  *      - `super(buildBaseSessionOpts(...))` → COMPLIANT by construction
  *        (coverage guaranteed by step 2 + the picker copying every key).
  *      - `super(opts)` / `super({ ...opts })` → naturally immune.
@@ -59,8 +59,9 @@ import { fileURLToPath } from 'node:url'
 // Dynamic, so an unloadable stripper exits 2 ("the lint could not run") rather
 // than 1 ("a subclass drops an opt").
 let stripComments
+let classRoster
 try {
-  ({ stripComments } = await import('./lib/strip-comments.mjs'))
+  ({ stripComments, classRoster } = await import('./lib/strip-comments.mjs'))
 } catch (err) {
   console.error(`lint-session-opt-forwarding: cannot load the comment stripper: ${err.message}`)
   process.exit(2)
@@ -75,6 +76,27 @@ function strip(src, fileName) {
     return stripComments(src, fileName)
   } catch (err) {
     console.error(`lint-session-opt-forwarding: cannot strip comments from ${fileName}: ${err.message}`)
+    process.exit(2)
+  }
+}
+
+// Same contract as strip(): a parser throw is "could not read this file" (exit 2),
+// never an uncaught exception (exit 1 is reserved for "a subclass drops an opt").
+function rosterOf(src, fileName) {
+  try {
+    const { classes, diagnostics } = classRoster(src, fileName)
+    // A file that does not parse yields a tree that silently omits whatever the
+    // error swallowed (an unterminated template or unclosed JSX tag hides every
+    // class below it), so neither the matcher nor the floor could see it. That is
+    // "could not read", not "no classes".
+    if (diagnostics.length) {
+      console.error(`lint-session-opt-forwarding: cannot read ${fileName}: it does not parse `
+        + `(line ${diagnostics[0].line}: ${diagnostics[0].message}), so a session subclass below it could be hidden`)
+      process.exit(2)
+    }
+    return classes
+  } catch (err) {
+    console.error(`lint-session-opt-forwarding: cannot parse classes in ${fileName}: ${err.message}`)
     process.exit(2)
   }
 }
@@ -294,16 +316,51 @@ const ROOT_SESSION_BASES = ['BaseSession', 'JsonlSubprocessSession']
 // exempt: it IS the consumer and correctly uses the picker toward BaseSession.
 const PICKER_FORBIDDEN_ANCESTORS = ['ClaudeByokSession']
 
-// Matches `class X extends Y` (with or without `export`, any indentation — the
-// factory-defined AnthropicCompatibleSession is a plain `class`, not exported).
-const ANY_CLASS_RE = /(?:export\s+)?class\s+([A-Za-z_$][\w$]*)\s+extends\s+([A-Za-z_$][\w$]*)\b/g
+// Matches a class with an `extends` clause in either of its two spellings (#9558):
+//   - a declaration:      `[export] class X extends Y`   (any indentation — the
+//     factory-defined AnthropicCompatibleSession is a plain `class`, not exported);
+//   - a class EXPRESSION: `[export] const|let|var X = class [Inner] extends Y`.
+// For an expression the lint reports the BINDING `X`, not the optional inner name:
+// `X` is the name the rest of the program imports, extends and greps for, while
+// `Inner` is visible only inside the class body.
+//
+// Groups: 1 = expression binding, 2 = its `class` keyword, 3 = declaration `class`
+// keyword, 4 = declaration name, 5 = parent. The `d` flag gives the keyword offset,
+// which is what the AST roster is keyed on.
+const IDENT = '[A-Za-z_$][\\w$]*'
+function buildClassRegex(parentAlt) {
+  return new RegExp(
+    `(?<![\\w$])(?:export\\s+)?(?:` +
+      `(?:const|let|var)\\s+(${IDENT})\\s*=\\s*(class)(?:\\s+${IDENT})?` +
+      `|(class)\\s+(${IDENT}))` +
+    `\\s+extends\\s+(${parentAlt})\\b`,
+    'dg',
+  )
+}
+const ANY_CLASS_RE = buildClassRegex(IDENT)
+
+/**
+ * Every class the regex matcher sees in `stripped`, as
+ * `{ className, parent, index, keywordIdx }`. A hit whose `class` keyword is not a
+ * real class in the parse tree (`realClass`, the AST roster's keyword offsets) is
+ * dropped: it is text inside a string, a template or JSX, not a class.
+ */
+function classMatches(stripped, re, realClass) {
+  const out = []
+  for (const m of stripped.matchAll(re)) {
+    const kw = (m.indices[2] || m.indices[3])[0]
+    if (!realClass.has(kw)) continue
+    out.push({ className: m[1] || m[4], parent: m[5], index: m.index, keywordIdx: kw })
+  }
+  return out
+}
 
 /** Collect every `class X extends Y` edge ({ child, parent }) across all sources. */
-function collectClassEdges(allStrippedSources) {
+function collectClassEdges(files) {
   const edges = []
-  for (const stripped of allStrippedSources) {
-    for (const m of stripped.matchAll(ANY_CLASS_RE)) {
-      edges.push({ child: m[1], parent: m[2] })
+  for (const { stripped, realClass } of files) {
+    for (const m of classMatches(stripped, ANY_CLASS_RE, realClass)) {
+      edges.push({ child: m.className, parent: m.parent })
     }
   }
   return edges
@@ -332,10 +389,10 @@ function descendantClosure(edges, seeds, { includeSeeds }) {
   return out
 }
 
-/** Build a `class X extends <one of baseNames>` global matcher (m[1]=class, m[2]=parent). */
+/** Build a `class X extends <one of baseNames>` global matcher (see buildClassRegex). */
 function buildSessionClassRegex(baseNames) {
   const alt = [...baseNames].map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
-  return new RegExp(`(?:export\\s+)?class\\s+([A-Za-z_$][\\w$]*)\\s+extends\\s+(${alt})\\b`, 'g')
+  return buildClassRegex(alt)
 }
 
 function lineOf(src, idx) {
@@ -554,32 +611,44 @@ function main() {
   // (roots + every transitive subclass → the scan matcher picks up direct AND
   // second-tier subclasses) and the picker-ban set (every transitive descendant
   // of a forbidden ancestor, ancestor itself exempt).
-  const classEdges = collectClassEdges(allFiles.map(f => strip(readFileSync(f, 'utf8'), f)))
+  const parsed = allFiles.map((file) => {
+    const origSrc = readFileSync(file, 'utf8')
+    const roster = rosterOf(origSrc, file)
+    return {
+      file,
+      origSrc,
+      stripped: strip(origSrc, file),
+      roster,
+      realClass: new Set(roster.map(r => r.keywordPos)),
+    }
+  })
+  const classEdges = collectClassEdges(parsed)
   const sessionBases = descendantClosure(classEdges, ROOT_SESSION_BASES, { includeSeeds: true })
   const pickerForbidden = descendantClosure(classEdges, PICKER_FORBIDDEN_ANCESTORS, { includeSeeds: false })
   const classRe = buildSessionClassRegex(sessionBases)
 
-  const files = allFiles.filter(f => !f.endsWith('/base-session.js'))
+  const files = parsed.filter(p => !p.file.endsWith('/base-session.js'))
   const offenders = []
   let analyzedCount = 0
   // #8274 floor: every class the matcher VISITS must be analyzed or skipped for a
   // legitimate reason; one the parser could not read lands here.
   const unreadable = []
   let visitedCount = 0  // every class the matcher reached, analyzed or skipped for any reason
+  const visitedKeywords = new Map()  // file -> Set of `class` keyword offsets the matcher reached
 
-  for (const file of files) {
-    const origSrc = readFileSync(file, 'utf8')
-    if (!classRe.test(origSrc)) continue
-    classRe.lastIndex = 0
-    const strippedSrc = strip(origSrc, file)
-    let m
-    while ((m = classRe.exec(strippedSrc)) !== null) {
-      const className = m[1]
-      const classDeclIdx = m.index
-      const declLine = lineOf(strippedSrc, classDeclIdx)
+  for (const { file, origSrc, stripped: strippedSrc, realClass } of files) {
+    const visited = new Set()
+    visitedKeywords.set(file, visited)
+    for (const m of classMatches(strippedSrc, classRe, realClass)) {
+      const className = m.className
+      // Report and look for the ignore comment at the START of the statement
+      // (`export const X = class ...`); analyze from the `class` keyword, whose
+      // next `{` opens the class body for a declaration and an expression alike.
+      const declLine = lineOf(strippedSrc, m.index)
       const ignore = findIgnoreList(origSrc, declLine)
-      const analysis = analyzeClass(file, origSrc, strippedSrc, classDeclIdx, className)
+      const analysis = analyzeClass(file, origSrc, strippedSrc, m.keywordIdx, className)
       visitedCount++
+      visited.add(m.keywordIdx)
       if (analysis.skipped) {
         if (!LEGIT_SKIP_REASONS.has(analysis.reason)) {
           unreadable.push({ file, line: declLine, className, reason: analysis.reason })
@@ -641,19 +710,61 @@ function main() {
         })
       }
     }
-    classRe.lastIndex = 0
   }
 
-  // #8274 floor. Exit 2 ("the lint could not do its job"), never 1 and never
-  // softened by --dry-run: a class the parser could not read is a class this lint
-  // did not check, and an OK over it says nothing.
+  // The AST floor (#9558). Built from the PARSE TREE of the ORIGINAL source, so it
+  // shares nothing with strip(), the class regexes or the closure above: a class
+  // that is really in the code and descends from a session base, but that the
+  // matcher never reached, is a class this lint did not check.
+  const astEdges = []
+  for (const { roster } of parsed) {
+    for (const r of roster) if (r.name && r.parent) astEdges.push({ child: r.name, parent: r.parent })
+  }
+  const astSessionBases = descendantClosure(astEdges, ROOT_SESSION_BASES, { includeSeeds: true })
+  const missed = []
+  for (const { file, roster } of files) {
+    for (const r of roster) {
+      if (r.parent && astSessionBases.has(r.parent) && !visitedKeywords.get(file).has(r.keywordPos)) {
+        missed.push({ file, line: r.line, className: r.name || '<anonymous>', parent: r.parent })
+      }
+    }
+  }
+
+  // The floor. Exit 2 ("the lint could not do its job"), never 1 and never
+  // softened by --dry-run: a class this lint did not check is a class an OK says
+  // nothing about. It has three parts, each aimed at a different way to lose a class:
   //
-  // `unreadable` IS the whole floor, deliberately. An earlier draft also compared
-  // against an independent textual scan for classes the matcher never visited, and
-  // that half was removed because no input can reach it: `strip()` blanks comments
-  // and nothing else, so the stripped text and the raw text agree on every real
-  // declaration. The only shape on which they differ is a class named inside a block
-  // comment, where the scan would FAIL the lint on text that is not a class.
+  //   1. `unreadable` (#8274): the matcher VISITED the class but the bracket parser
+  //      could not read its body.
+  //   2. `missed` (#9558): the class is really in the code (a node in the parse
+  //      tree of the original text), descends from a session base by the AST's OWN
+  //      closure, and the matcher never reached it — a shape the regexes do not
+  //      spell (`export default class extends BaseSession`, `X = class extends ...`
+  //      without a declaration keyword, a parent hidden behind such a class), or
+  //      text the stripper damaged. The roster is read from the AST, not from raw
+  //      text, so a class named only inside a comment, a string or JSX text is not
+  //      in it: an earlier raw-text scan was removed in #9556 because it failed the
+  //      lint on exactly that, and this half cannot return that false positive.
+  //      (That removal also claimed no input could make stripped and raw text
+  //      disagree. A JSX text node containing `/*` did — strip() is now JSX-aware,
+  //      and this half is what catches the next such disagreement.)
+  //   3. zero visits, below.
+  //
+  // What the floor does NOT cover, so nobody reads it as more: `base-session.js` is
+  // exempt from the matcher and so from part 2 (as it always was); a class whose
+  // `extends` operand is neither an identifier nor `a.b` — `mixin(BaseSession)`, a
+  // conditional — gets no parent in the roster and is not floor-checked (the matcher
+  // never saw those either); and a file that does not parse exits 2 in rosterOf
+  // before any of this runs, because its tree cannot be trusted to list its classes.
+  if (missed.length) {
+    console.error('ERROR: the lint did not reach every session subclass in the parse tree (floor, #9558):')
+    for (const u of missed) {
+      console.error(`  ${u.file}:${u.line}  class ${u.className} extends ${u.parent}  — never visited by the matcher`)
+    }
+    console.error('A class the lint did not visit is a class it is not checking. Write it as')
+    console.error('`class X extends <base>` or `const X = class extends <base>`, or fix the matcher;')
+    console.error('do not lower this floor.')
+  }
   if (unreadable.length) {
     console.error('ERROR: the lint could not read every session subclass it matched (floor, #8274):')
     for (const u of unreadable) {
@@ -661,8 +772,8 @@ function main() {
     }
     console.error('A class the lint cannot read is a class it is not checking. Fix the parser or the source shape;')
     console.error('do not lower this floor.')
-    process.exit(2)
   }
+  if (missed.length || unreadable.length) process.exit(2)
   // Zero visits: the matcher (buildSessionClassRegex or the base-class closure) found
   // no session subclass at all, so nothing was checked. Counts VISITS, not
   // `analyzedCount`: a tree whose classes all legitimately skip was still read.
