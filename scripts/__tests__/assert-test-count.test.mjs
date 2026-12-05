@@ -33,7 +33,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 70
+const EXPECTED_CASES = 73
 
 let pass = 0
 let fail = 0
@@ -740,6 +740,25 @@ await test('REAL TAP: a hook-only failure still takes the unchanged CANCELLED pa
   if (!verdict.startsWith('[assert-test-count] FAIL: 1 test(s) were CANCELLED, not run.') || verdict.includes('Failing tests') || verdict.includes('::error::')) {
     throw new Error(verdict)
   }
+})
+
+// Real TAP from `node --test --test-reporter=tap` (stacks trimmed, paths set to /repo):
+// the failing test's multi-line `error: |-` body quotes TAP-looking lines.
+await test('REAL TAP: an error body quoting `failureType: cancelledByParent` does not hide the failing test (#8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-error-body-a.tap')])
+  eq(code, 1, 'exit')
+  if (!out.includes('    - multi a (/repo/a.test.mjs)')) throw new Error(out.slice(-400))
+})
+await test('REAL TAP: an error body quoting `...`, `not ok 9 - fake` and a failureType names the real test once, never the fake (#8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-error-body-b.tap')])
+  eq(code, 1, 'exit')
+  const named = out.slice(out.indexOf('[assert-test-count] FAIL')).split('\n').filter((l) => l.startsWith('    - '))
+  if (named.length !== 1 || !named[0].includes('multi b (/repo/b.test.mjs)') || out.includes('fake (')) throw new Error(out.slice(-500))
+})
+await test('REAL TAP: an error body quoting `location:` and `type:` does not override the real ones (#8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-error-body-c.tap')])
+  eq(code, 1, 'exit')
+  if (!out.includes('    - multi c (/repo/c.test.mjs)') || out.includes('/evil/x.js (')) throw new Error(out.slice(-400))
 })
 
 await test('no command at all is a usage error', async () => {

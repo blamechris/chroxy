@@ -211,8 +211,10 @@ function findFailingTests(tapText) {
     if (inYaml) {
       const m = /^(\s*)\.\.\.\s*$/.exec(line)
       if (m && m[1].length === yamlIndent) { inYaml = false; continue }
-      const kv = /^\s*(location|type|failureType):\s*(.*)$/.exec(line)
-      if (kv && current) current[kv[1]] = kv[2].replace(/^'(.*)'$/, '$1')
+      // Node writes a block's own keys at exactly the `---` indent; the body of a
+      // multi-line `error: |-` sits deeper and must not be read as a key.
+      const kv = /^(\s*)(location|type|failureType):\s*(.*)$/.exec(line)
+      if (kv && current && kv[1].length === yamlIndent) current[kv[2]] = kv[3].replace(/^'(.*)'$/, '$1')
       continue
     }
     const open = /^(\s*)---\s*$/.exec(line)
