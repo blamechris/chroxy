@@ -19,7 +19,7 @@
  *   - atomic write: temp file + rename in the same directory
  *
  * The registered command embeds the absolute node binary
- * (process.execPath) and the absolute bin script path so hooks don't
+ * (process.execPath, mapped to a Homebrew opt path that survives upgrades) and the absolute bin script path so hooks don't
  * depend on the (often minimal) hook-environment PATH and skip npx
  * resolution entirely — that's most of the <100ms budget.
  *
@@ -150,6 +150,35 @@ export function defaultBinPath() {
 /** Shell-safe single quoting for embedded absolute paths. */
 function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`
+}
+
+const HOMEBREW_CELLAR_NODE_RE = /^(.+)\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/
+
+/**
+ * Homebrew installs node under a versioned Cellar path that `brew upgrade`
+ * deletes, while `<prefix>/opt/<formula>` is a stable symlink to the current
+ * version. If `execPath` is a Cellar path and the opt path resolves to the very
+ * same binary, return the opt path; otherwise return `execPath` unchanged.
+ * Never throws (#9529).
+ */
+export function stableNodePath(execPath, { realpathSync: realpath = realpathSync, existsSync: exists = existsSync } = {}) {
+  try {
+    const m = HOMEBREW_CELLAR_NODE_RE.exec(execPath)
+    if (!m) return execPath
+    const optPath = `${m[1]}/opt/${m[2]}/bin/node`
+    if (!exists(optPath)) return execPath
+    return realpath(optPath) === realpath(execPath) ? optPath : execPath
+  } catch {
+    return execPath
+  }
+}
+
+/** Node path to embed in hooks: CHROXY_HOOKS_NODE (as-is) wins, else the stable path. */
+export function defaultNodePath(env = process.env, execPath = process.execPath, seams) {
+  if (typeof env.CHROXY_HOOKS_NODE === 'string' && env.CHROXY_HOOKS_NODE.length > 0) {
+    return env.CHROXY_HOOKS_NODE
+  }
+  return stableNodePath(execPath, seams)
 }
 
 export function buildHookCommand(hookEvent, { nodePath = process.execPath, binPath = defaultBinPath(), target = CLAUDE_TARGET } = {}) {
@@ -555,7 +584,7 @@ function updateSettings(settingsPath, mutate, { _seams = {} } = {}) {
 }
 
 /** Install (idempotent). Returns the file path written. */
-export function installHooks({ settingsPath = defaultSettingsPath(), nodePath, binPath, target = CLAUDE_TARGET, _seams } = {}) {
+export function installHooks({ settingsPath = defaultSettingsPath(), nodePath = defaultNodePath(), binPath, target = CLAUDE_TARGET, _seams } = {}) {
   updateSettings(settingsPath, (settings) => addOwnHooks(settings, { nodePath, binPath, target }), { _seams })
   return settingsPath
 }
