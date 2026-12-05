@@ -377,12 +377,17 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
     // interactive multi-question form / summary is rendering.
     !showMultiQuestionForm && !showMultiQuestionSummary &&
     (message.answered != null || !otherActive);
-  const showFreetextInput = isPrompt && otherActive && !message.answered && !isExpired;
+  // #9533 — a question with no options (a codex free-text question, #1245's
+  // zero-options path) has nothing to tap, so its text input shows without an
+  // Other tap. Questions only: a permission prompt (requestId) always has its
+  // own buttons, and the multi-question form has its own controls.
+  const isFreeTextOnly = isPrompt && !message.requestId && !hasOptions && !useMultiForm;
+  const showFreetextInput = isPrompt && (otherActive || isFreeTextOnly) && !message.answered && !isExpired;
   // #5699 — when an unanswered, non-expired prompt is showing but we're offline,
   // explain why the (disabled) answer controls can't be used.
   const showDisconnectedAnswerHint =
     isPrompt && !connected && message.answered == null && !isExpired &&
-    (hasOptions || useMultiForm || otherActive);
+    (hasOptions || useMultiForm || otherActive || isFreeTextOnly);
 
   // Answered permission prompts (with requestId) collapse to a compact pill.
   // user_question prompts (no requestId) are NOT collapsed.
@@ -803,7 +808,9 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
             // tests and Maestro flows. Pairs with `approval-freetext-send`
             // on the Send button so flows can drive Other-mode end-to-end.
             testID="approval-freetext-input"
-            autoFocus
+            // #9533 — focus only after an Other tap. A free-text-only card
+            // renders its input on arrival, and must not raise the keyboard.
+            autoFocus={otherActive}
             onSubmitEditing={() => {
               const trimmed = otherText.trim();
               // #5699/#6079 — gate the Enter-key path on a live connection too
@@ -853,19 +860,21 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
           >
             <Text style={styles.promptFreetextSendText}>Send</Text>
           </TouchableOpacity>
-          <TouchableOpacity
-            style={styles.promptFreetextCancel}
-            accessibilityRole="button"
-            // #5634 — cancel the freeform response and return to the options.
-            accessibilityLabel="Cancel response"
-            testID="approval-freetext-cancel"
-            onPress={() => {
-              setOtherActive(false);
-              setOtherText('');
-            }}
-          >
-            <Text style={styles.promptFreetextCancelText}>Cancel</Text>
-          </TouchableOpacity>
+          {otherActive && (
+            <TouchableOpacity
+              style={styles.promptFreetextCancel}
+              accessibilityRole="button"
+              // #5634 — cancel the freeform response and return to the options.
+              accessibilityLabel="Cancel response"
+              testID="approval-freetext-cancel"
+              onPress={() => {
+                setOtherActive(false);
+                setOtherText('');
+              }}
+            >
+              <Text style={styles.promptFreetextCancelText}>Cancel</Text>
+            </TouchableOpacity>
+          )}
         </View>
       )}
       {endedNotice ? (

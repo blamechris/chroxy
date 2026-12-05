@@ -1469,6 +1469,37 @@ describe('CodexAppServerSession — approval surfacing (#6605 Phase 2)', () => {
       assert.deepEqual(responded, [[43, { answers: { a: { answers: ['typed a'] }, b: { answers: ['typed b'] } } }]])
     })
 
+    // A Stop landing between two questions finds nothing pending to deny. The
+    // next question must not open on the stopped turn, and codex must get an
+    // answer (an error), not wait for the question timeout.
+    it('a Stop between two questions opens no second card and answers codex with an error', async () => {
+      const { s, responded } = open('approve')
+      const qs = capture(s, ['user_question'])
+      const params = { ...pick, questions: [
+        { id: 'a', header: 'A', question: 'First?', isOther: false, isSecret: false, options: [{ label: 'x', description: '' }] },
+        { id: 'b', header: 'B', question: 'Second?', isOther: false, isSecret: false, options: [{ label: 'y', description: '' }] },
+      ] }
+      s._onServerRequest({ id: 48, method: 'item/tool/requestUserInput', params })
+      s.respondToQuestion('x', undefined, qs[0][1].toolUseId)
+      s._endTurnAbort() // Stop, synchronously after the answer, before the loop resumes
+      await tick()
+      assert.equal(qs.length, 1, 'no second card on a stopped turn')
+      assert.equal(s._permissions.hasPendingPrompt(), false, 'nothing left pending')
+      assert.equal(responded.length, 1)
+      assert.equal(responded[0][0], 48)
+      assert.ok(responded[0][1].error)
+    })
+
+    it('a question that times out answers codex with an error', async () => {
+      const { s, responded } = open('approve')
+      s._permissions._timeoutMs = 20
+      capture(s, ['user_question'])
+      s._onServerRequest({ id: 49, method: 'item/tool/requestUserInput', params: pick })
+      await new Promise((r) => setTimeout(r, 60))
+      assert.equal(responded[0][0], 49)
+      assert.ok(responded[0][1].error)
+    })
+
     it('an unresolved Other sentinel is not passed to codex as the answer', async () => {
       const { s, responded } = open('approve')
       const qs = capture(s, ['user_question'])

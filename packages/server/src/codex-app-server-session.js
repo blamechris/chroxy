@@ -2490,8 +2490,21 @@ export class CodexAppServerSession extends BaseSession {
       return
     }
     const sourceToolUseId = typeof params?.itemId === 'string' && params.itemId ? params.itemId : undefined
+    // The turn this request belongs to. Stop and destroy both end it through
+    // `_endTurnAbort()`, which aborts this controller. A Stop that lands
+    // BETWEEN two questions finds nothing pending to deny, so check here before
+    // every card and before answering: a later question must not open on a
+    // stopped turn. Handing the aborted signal on is not enough by itself,
+    // because PermissionManager's abort listener never fires for a signal that
+    // was already aborted when it was added.
+    const signal = this._turnAbort?.signal
+    const stillLive = () => signal?.aborted !== true
     const answers = {}
     for (const [i, q] of raw.entries()) {
+      if (!stillLive()) {
+        this._client?.respondError(rpcId, -32000, 'Cancelled')
+        return
+      }
       const text = (typeof q.question === 'string' && q.question.trim()) || (typeof q.header === 'string' && q.header.trim()) || `Question ${i + 1}`
       const options = Array.isArray(q.options)
         ? q.options
@@ -2501,7 +2514,7 @@ export class CodexAppServerSession extends BaseSession {
       const question = { question: text, ...(typeof q.header === 'string' && q.header ? { header: q.header } : {}), options, multiSelect: false }
       let result
       try {
-        result = await this._permissions.handlePermission('AskUserQuestion', { questions: [question] }, this._turnAbort?.signal, this.permissionMode, undefined, sourceToolUseId)
+        result = await this._permissions.handlePermission('AskUserQuestion', { questions: [question] }, signal, this.permissionMode, undefined /* suggestions */, sourceToolUseId)
       } catch (err) {
         result = { behavior: 'deny', message: err?.message || 'question error' }
       }
@@ -2517,6 +2530,10 @@ export class CodexAppServerSession extends BaseSession {
         return
       }
       answers[typeof q.id === 'string' && q.id ? q.id : `q${i}`] = { answers: [value] }
+    }
+    if (!stillLive()) {
+      this._client?.respondError(rpcId, -32000, 'Cancelled')
+      return
     }
     this._client?.respond(rpcId, { answers })
   }
