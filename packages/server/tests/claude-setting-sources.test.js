@@ -374,11 +374,19 @@ describe('CLI session argv', () => {
     return { dir, session, spawns }
   }
 
+  // Resolves once the session's pending trust verification has answered (bounded: 5 s).
+  async function untilVerified(session) {
+    for (let i = 0; i < 500 && session._pendingStartGen != null; i++) await new Promise((r) => setTimeout(r, 10))
+    assert.equal(session._pendingStartGen ?? null, null, 'the trust verification finished')
+  }
+
   it('a CliSession destroyed while its trusted folder is being verified never launches', async () => {
     const { session, spawns } = await trustedCli('setting-sources-cli-destroyed-')
     session.start()
     session.destroy()
-    await new Promise((r) => setTimeout(r, 300))
+    // No launch event exists to wait for, so wait for the verification to FINISH: the session
+    // clears `_pendingStartGen` as its trust scan answers, just before it decides to launch.
+    await untilVerified(session)
     assert.equal(spawns.length, 0)
   })
 
@@ -387,7 +395,12 @@ describe('CLI session argv', () => {
     try {
       session.start()
       session.start()
-      await new Promise((r) => setTimeout(r, 400))
+      // Wait (bounded) for the first launch, then for the verification to finish, then a short
+      // settle in which a second launch from the other start would show up.
+      for (let i = 0; i < 500 && spawns.length === 0; i++) await new Promise((r) => setTimeout(r, 10))
+      assert.equal(spawns.length, 1, 'a start launched')
+      await untilVerified(session)
+      await new Promise((r) => setTimeout(r, 200))
       assert.equal(spawns.length, 1)
     } finally {
       session.destroy()

@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  buildFolderTrustBlockingWarning,
   FOLDER_TRUST_BLOCKING_WARNING,
   FOLDER_TRUST_WARNING_PREFIX,
   folderTrustMoreProblemsWarning,
@@ -42,8 +43,20 @@ describe('folder-trust warning wording (#9516)', () => {
     }
   })
 
+  it('matches each prefix literally: a regex metacharacter in a prefix changes nothing it accepts', () => {
+    const re = buildFolderTrustBlockingWarning(['Folder [a+b] is bad', 'x.y'])
+    assert.ok(re.test('Folder [a+b] is bad'))
+    assert.ok(re.test('x.y: /p/x: detail'))
+    assert.ok(re.test('4 more problems not shown'))
+    // Unescaped, '[a+b]' is a character class and '.' matches any character.
+    for (const decoy of ['Folder a is bad', 'Folder b is bad', 'Folder ab is bad', 'xzy', 'x.yz']) {
+      assert.equal(re.test(decoy), false, decoy)
+    }
+  })
+
   it('is exported from the package entry', () => {
     assert.equal(barrel.FOLDER_TRUST_BLOCKING_WARNING, FOLDER_TRUST_BLOCKING_WARNING)
     assert.equal(barrel.folderTrustMoreProblemsWarning, folderTrustMoreProblemsWarning)
+    assert.equal(barrel.buildFolderTrustBlockingWarning, buildFolderTrustBlockingWarning)
   })
 })

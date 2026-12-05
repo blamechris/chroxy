@@ -18,10 +18,23 @@ export const FOLDER_TRUST_WARNING_PREFIX = {
 export function folderTrustMoreProblemsWarning(count) {
     return `${count} more problems not shown`;
 }
+// Local on purpose: this module is a Zod-free, import-free subpath, so it cannot borrow one.
+function escapeRegExp(text) {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+/**
+ * Build the "this warning is a REASON the review is incomplete" pattern from a list of
+ * prefixes. Each prefix is matched literally (a regex metacharacter in a reworded prefix
+ * must not change what the pattern accepts), followed by a word boundary; the
+ * "N more problems not shown" line is always accepted.
+ */
+export function buildFolderTrustBlockingWarning(prefixes) {
+    return new RegExp('^(' + prefixes.map((p) => escapeRegExp(p) + '\\b').join('|') + '|\\d+ more problems not shown$)');
+}
 /** True for a warning that is a REASON the review is incomplete (the rest are notes). */
-export const FOLDER_TRUST_BLOCKING_WARNING = new RegExp('^(' + [
+export const FOLDER_TRUST_BLOCKING_WARNING = buildFolderTrustBlockingWarning([
     FOLDER_TRUST_WARNING_PREFIX.cannotReview,
     FOLDER_TRUST_WARNING_PREFIX.tooLarge,
     FOLDER_TRUST_WARNING_PREFIX.couldNotReview,
     FOLDER_TRUST_WARNING_PREFIX.notTrusted,
-].map((p) => p + '\\b').join('|') + '|\\d+ more problems not shown$)');
+]);
