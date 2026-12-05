@@ -1,13 +1,18 @@
 import { useLayoutEffect, useState, type RefObject } from 'react'
 
-/** The tree's floor when the stylesheet is not available (jsdom without the CSS). */
-const FALLBACK_TREE_FLOOR = 96
+/**
+ * The tree's floor when the stylesheet is not available (jsdom without the CSS).
+ * #9571: a repo header plus 4 rows at the 44px tap-target floor. It must equal
+ * `.sidebar-tree`'s `min-height` in components.css; Sidebar.test.tsx compares
+ * the two so one cannot move alone.
+ */
+export const FALLBACK_TREE_FLOOR = 216
 
 /**
  * #8888 — decide whether the sidebar's project tree should FLOW with the scroll
  * column instead of scrolling inside it.
  *
- * `.sidebar-tree` is boxed by default (`flex: 1`, a 96px floor, its own
+ * `.sidebar-tree` is boxed by default (`flex: 1`, a 216px floor, its own
  * scroller), so on a tall window it fills the space above the Archived section
  * and panel slot. When the column cannot hold every section with the tree at
  * that floor, the column scrolls and a boxed tree would be a small scroller
