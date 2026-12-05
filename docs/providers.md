@@ -510,11 +510,31 @@ recorded.
 The dashboard model picker marks a refused model as disabled ("refused by this session's client") for every session on that same client and auth route: the per-session `provider_runtime_info` frame carries the refused ids as `rejectedModels`, and is resent to every session of the provider when a rejection is recorded. The shared `available_models` roster is not filtered.
 
 Codex's `approvalPolicy` is derived from the session's permission mode, and
-Chroxy's `PermissionManager` decides whether to prompt or auto-resolve:
+Chroxy's `PermissionManager` decides whether to prompt or auto-resolve. Chroxy
+also sends `approvalsReviewer: "user"` on `thread/start` and on every
+`turn/start`, in every mode, so approval requests come to Chroxy even when
+`~/.codex/config.toml` sets `approvals_reviewer = "auto_review"`. That setting
+otherwise hands every escalation to codex's own reviewer subagent, and Chroxy
+never hears about it (#9532). Chroxy never edits your codex config. Auto is no
+exception: deferring to codex's reviewer there would skip Chroxy's
+protected-path floor.
+
+Which codex actions prompt:
+
+- **Prompts:** an action codex wants to run outside the sandbox, such as a
+  write outside the workspace under `workspace-write` or any write under
+  `read-only`. Also a sandbox-scope
+  escalation (`request_permissions`), an MCP connector's elicitation, and a
+  question codex asks you (`requestUserInput`, shown as a question card).
+- **Does not prompt:** anything the sandbox already allows, such as reads and
+  edits inside the workspace under `workspace-write`. Codex runs those without
+  sending any approval request, in every mode.
+
+The table below is about the requests that do reach Chroxy:
 
 | Permission mode | codex `approvalPolicy` | Behaviour |
 |---|---|---|
-| `approve` (default) | `on-request` | Every codex command / file edit prompts for your approval. |
+| `approve` (default) | `on-request` | Every approval request codex sends prompts for your approval. Actions the sandbox already allows send none (see above). |
 | `acceptEdits` | `on-request` | Codex **file edits auto-approve**; **commands still prompt**. |
 | `auto` | `on-request` | Codex command, file-edit and connector approval requests that pass Chroxy's protected-path / secret-read floor are **auto-allowed** without a prompt; a floor hit and a sandbox-scope escalation (`request_permissions`) still prompt. Gated by `allowAutoPermissionMode` like Claude's Auto (#8619). Switching *to* `auto` also drains pending prompts (floor hits and escalations excepted). |
 | `plan` | `on-request` | Not a real codex mode (codex has no plan enforcement) — behaves like `approve`. |
