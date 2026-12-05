@@ -906,6 +906,16 @@ describe('conversation-handlers', () => {
       assert.equal(ctx._sent[0].inUseBy, 'chroxy')
     })
 
+    it('refuses when another takeover of the thread started while the Codex checks ran', async () => {
+      let owned = false
+      const { ctx, captured } = codexCtx({ findCodexThreadHolder: createSpy(async () => { owned = true; return { state: 'free' } }) })
+      ctx.sessions.sessionManager.findConversationOwner = createSpy(() => (owned ? { sessionId: 's2', name: 'Other', parked: false } : null))
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex', cwd: HOME }, ctx)
+      assert.equal(captured.length, 0)
+      assert.equal(ctx._sent[0].code, 'CONVERSATION_IN_USE')
+      assert.equal(ctx._sent[0].sessionId, 's2')
+    })
+
     it('looks the cwd up in the Codex store when the client sent none', async () => {
       const { ctx, captured } = codexCtx({ scanCodexThreads: createSpy(async () => [{ conversationId: TID, cwd: HOME }]) })
       await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex' }, ctx)

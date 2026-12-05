@@ -328,6 +328,21 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       return
     }
   }
+  // The Codex checks above await (lsof, the store scan), so a second takeover
+  // of the same thread may have started meanwhile: ask this daemon again, with
+  // nothing awaited between the answer and createSession.
+  const late = ctx.sessions.sessionManager.findConversationOwner(conversationId)
+  if (late) {
+    ctx.transport.send(ws, {
+      type: 'session_error',
+      code: 'CONVERSATION_IN_USE',
+      conversationId,
+      message: `This conversation is still open in ${describeHolderHost('chroxy')}${late.name ? ` ("${late.name}")` : ''}. Close it there, then take it over.`,
+      inUseBy: 'chroxy',
+      sessionId: late.sessionId,
+    })
+    return
+  }
   try {
     const name = (typeof msg.name === 'string' && msg.name.trim()) ? msg.name.trim() : 'Resumed'
     const sessionId = ctx.sessions.sessionManager.createSession({

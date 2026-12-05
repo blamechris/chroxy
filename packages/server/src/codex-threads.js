@@ -40,6 +40,14 @@ const DEFAULT_MAX_THREADS = 300
 const CONCURRENCY = 10
 const ORIGINATOR_RE = /^[A-Za-z0-9 ._-]{1,64}$/
 const LSOF_TIMEOUT_MS = 3000
+// A thread with no display name (every `codex exec` thread) is previewed by its
+// first message from the user. Codex puts instructions and context before it,
+// so up to PREVIEW_HEAD_BYTES of the rollout is read, once per file: the
+// preview never changes, so it is cached by path.
+const PREVIEW_HEAD_BYTES = 1024 * 1024
+const PREVIEW_MAX_CHARS = 200
+const PREVIEW_CACHE_MAX = 2000
+const previewCache = new Map()
 
 async function listDir(dir) {
   try { return await readdir(dir, { withFileTypes: true }) } catch { return [] }
@@ -79,6 +87,35 @@ async function readThreadNames(codexHome) {
     } catch { /* a torn last line, or a format change: skip */ }
   }
   return names
+}
+
+/** Text of a user message record that the user typed, or null. */
+function userTextOf(rec) {
+  const p = rec?.type === 'response_item' ? rec.payload : null
+  if (!p || p.type !== 'message' || p.role !== 'user' || !Array.isArray(p.content)) return null
+  const text = p.content.find(c => c?.type === 'input_text' && typeof c.text === 'string')?.text?.trim()
+  // Codex injects AGENTS.md and environment context as user-role messages.
+  if (!text || text.startsWith('<') || text.startsWith('# AGENTS.md instructions')) return null
+  return text.replace(/\s+/g, ' ').slice(0, PREVIEW_MAX_CHARS)
+}
+
+/** The first message the user typed in a rollout, or null. */
+async function readFirstUserText(file, sessionsDir) {
+  if (previewCache.has(file)) return previewCache.get(file)
+  const head = await readContainedBytes(file, sessionsDir, PREVIEW_HEAD_BYTES, { head: true })
+  if (!head) return null
+  let text = null
+  let start = 0
+  for (let nl = head.indexOf(0x0a); nl >= 0; start = nl + 1, nl = head.indexOf(0x0a, start)) {
+    try { text = userTextOf(JSON.parse(head.subarray(start, nl).toString('utf8'))) } catch { /* skip */ }
+    if (text) break
+  }
+  // Only a found preview is final: a rollout still being written may not have it yet.
+  if (text) {
+    if (previewCache.size >= PREVIEW_CACHE_MAX) previewCache.delete(previewCache.keys().next().value)
+    previewCache.set(file, text)
+  }
+  return text
 }
 
 /** The first line of a rollout, parsed, or null. */
@@ -130,7 +167,7 @@ export async function scanCodexThreads({ codexHome = codexHomeDir(), maxThreads 
       modifiedAt: st.mtime.toISOString(),
       modifiedAtMs: st.mtimeMs,
       sizeBytes: st.size,
-      preview: names.get(id) ?? null,
+      preview: names.get(id) ?? await readFirstUserText(file, sessionsDir),
       ...(typeof meta.originator === 'string' && ORIGINATOR_RE.test(meta.originator) ? { originator: meta.originator } : {}),
     }
   }), CONCURRENCY)

@@ -42,6 +42,19 @@ describe('codex-threads (#9527)', () => {
       ])
     })
 
+    it('previews an unnamed thread by the first message the user typed, skipping injected context', async () => {
+      const msg = (role, text) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role, content: [{ type: 'input_text', text }] } })
+      rollout(['2026', '12', '04'], 'rollout-p.jsonl', { id: T1, cwd: '/work/p' }, { extraLines: [
+        msg('developer', 'system rules'),
+        msg('user', '# AGENTS.md instructions\n\nrules'),
+        msg('user', '<environment_context>x</environment_context>'),
+        JSON.stringify({ type: 'world_state', payload: { big: 'z'.repeat(100 * 1024) } }),
+        msg('user', '  Fix the   flaky login test  '),
+        msg('user', 'second message'),
+      ] })
+      assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.preview), ['Fix the flaky login test'])
+    })
+
     it('lists a thread id lowercased', async () => {
       rollout(['2026', '12', '04'], 'rollout-up.jsonl', { id: T1.toUpperCase(), cwd: '/work/up' })
       assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.conversationId), [T1])
