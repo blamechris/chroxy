@@ -204,7 +204,8 @@ describe('stdin error listener', () => {
     const dir = dirname(fileURLToPath(import.meta.url))
     const source = readFileSync(join(dir, '../src/cli-session.js'), 'utf-8')
 
-    const respondMatch = source.match(/respondToQuestion\(text\)[\s\S]*?^\s{2}\}/m)
+    // #9531: match the definition by name, whatever its parameter list.
+    const respondMatch = source.match(/^\s{2}respondToQuestion\([^)]*\)\s*\{[\s\S]*?^\s{2}\}/m)
     assert.ok(respondMatch, 'respondToQuestion method must exist')
     assert.ok(
       respondMatch[0].includes('try {') && respondMatch[0].includes('stdin.write'),
