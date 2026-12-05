@@ -146,6 +146,7 @@ export function describeHolderHost(host) {
     case 'claude-desktop': return 'the Claude desktop app'
     case 'cli': return 'a Claude Code terminal session'
     case 'chroxy': return 'another Chroxy session'
+    case 'codex': return 'the Codex app or CLI'
     default: return `another Claude Code process (${host})`
   }
 }

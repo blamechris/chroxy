@@ -2809,6 +2809,7 @@ export function App() {
         cwd: c.cwd!,
         updatedAt: c.modifiedAtMs,
         inUseLabel: conversationInUseLabel(c),
+        provider: c.provider ?? null,
       })),
     [conversationHistory],
   )
