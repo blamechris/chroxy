@@ -116,9 +116,10 @@ export class PagesStore {
   }
 
   /**
-   * Manifest entry for a slug, or null. Own-property only: `pages` is a plain
-   * object, so a slug-shaped inherited name (`__defineGetter__`,
-   * `propertyIsEnumerable`) must not resolve to a prototype member.
+   * Manifest entry for a slug, or null: an own-property lookup behind
+   * isValidSlug, shared by get, remove, resolveFile and replace. `pages` is a
+   * plain object, so without hasOwn a slug-shaped inherited name such as
+   * `__defineGetter__` would resolve to a prototype member.
    */
   _entry(slug) {
     if (!isValidSlug(slug)) return null

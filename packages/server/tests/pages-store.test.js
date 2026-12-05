@@ -355,13 +355,21 @@ test('inherited property names are not pages: replace/get/remove/resolveFile tre
   const { store, dir, cleanup } = freshStore()
   try {
     publishTwoFiles(store)
-    const treeBefore = snapshotTree(dir)
     // Both are valid slug shapes (16-64 base64url chars) that exist on Object.prototype.
-    for (const name of ['__defineGetter__', 'propertyIsEnumerable']) {
+    const names = ['__defineGetter__', 'propertyIsEnumerable']
+    // Give each a REAL directory with an index.html, so resolveFile would find a
+    // file if the manifest lookup wrongly resolved the inherited member.
+    for (const name of names) {
+      mkdirSync(join(dir, name), { recursive: true, mode: 0o700 })
+      writeFileSync(join(dir, name, 'index.html'), '<p>decoy</p>', { mode: 0o600 })
+    }
+    const treeBefore = snapshotTree(dir)
+    for (const name of names) {
       assert.equal(isValidSlug(name), true, name)
       assert.equal(store.get(name), null, `get ${name}`)
       assert.equal(store.remove(name), false, `remove ${name}`)
       assert.equal(store.resolveFile(name, ''), null, `resolveFile ${name}`)
+      assert.equal(store.resolveFile(name, 'index.html'), null, `resolveFile ${name} index.html`)
       assert.equal(store.replace(name, { files: [{ path: 'index.html', content: 'x' }] }), null, `replace ${name}`)
     }
     assert.deepEqual(snapshotTree(dir), treeBefore)
