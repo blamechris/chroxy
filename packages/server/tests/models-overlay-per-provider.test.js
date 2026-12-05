@@ -48,6 +48,23 @@ afterEach(() => {
 const FAKE = 'gemini-test-9-ultra'
 
 describe('#6377 per-provider model overlay', () => {
+  it('a models.json contextWindow of 1e999 (parses to Infinity) is ignored; a finite one is honoured (#7771)', () => {
+    const path = overlayPath()
+    // Raw text: JSON.stringify would write null for Infinity and hide the literal.
+    writeFileSync(path, `{
+      "${FAKE}-inf": { "provider": "gemini", "label": "Inf", "contextWindow": 1e999 },
+      "${FAKE}-ok": { "provider": "gemini", "label": "Ok", "contextWindow": 300000 }
+    }`)
+    assert.equal(reloadModelsOverlay(path).reloaded, true)
+    const gem = getRegistryForProvider('gemini')
+    const inf = gem.getModels().find((m) => m.fullId === `${FAKE}-inf`)
+    const ok = gem.getModels().find((m) => m.fullId === `${FAKE}-ok`)
+    assert.ok(inf, 'the row itself is still offered')
+    assert.ok(Number.isFinite(inf.contextWindow) && inf.contextWindow > 0, 'the served window is the finite fallback, not Infinity')
+    assert.ok(ok, 'control row present')
+    assert.equal(ok.contextWindow, 300000)
+  })
+
   it('a provider-tagged entry seeds that provider registry (picker + allowlist), not the Claude one', () => {
     const path = writeOverlay({
       [FAKE]: { provider: 'gemini', label: 'Gemini Test 9 Ultra', contextWindow: 1000000 },

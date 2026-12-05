@@ -275,7 +275,7 @@ function loadModelsOverlayResult(path = getDefaultOverlayPath()) {
     const entry = { fullId }
     if (typeof value.shortId === 'string' && value.shortId.length > 0) entry.shortId = value.shortId
     if (typeof value.label === 'string' && value.label.length > 0) entry.label = value.label
-    if (typeof value.contextWindow === 'number' && value.contextWindow > 0) entry.contextWindow = value.contextWindow
+    if (Number.isFinite(value.contextWindow) && value.contextWindow > 0) entry.contextWindow = value.contextWindow
     if (value.pricing && typeof value.pricing === 'object' && !Array.isArray(value.pricing)) {
       entry.pricing = value.pricing
     }
