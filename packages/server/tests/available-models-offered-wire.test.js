@@ -239,4 +239,79 @@ describe('the offered marker is never put on a row the roster would show anyway 
     const saved = JSON.parse(readFileSync(cacheWith([BASE]), 'utf-8')).models.map((m) => m.fullId)
     assert.ok(saved.includes(SEED_ID), 'the seed-only row is persisted, so the next boot stamps it provider-reported')
   })
+
+  // #9513 item 1 — the `liveReportedFullIds` term of `isOffered`. Dropping it
+  // left every case above green, because nothing retained a base as
+  // earlier-live while its cached variant was in use.
+  it('(g) an in-use [1m] variant of a base retained as earlier-live stays, unmarked', () => {
+    const r = loaded(cacheWith([BASE, VARIANT]), [VARIANT])
+    r.updateModels([{ value: BASE, displayName: 'Opus 4.1' }]) // refresh 1: BASE is live
+    assert.ok(row(r, VARIANT), 'refresh 1 keeps the variant')
+    r.updateModels(OTHER_LIVE) // refresh 2: BASE absent, retained as earlier-live
+    const b = row(r, BASE)
+    assert.ok(b && !('offered' in b), 'the earlier-live base is retained, unmarked')
+    const v = row(r, VARIANT)
+    assert.ok(v, 'the in-use variant must stay in the roster')
+    assert.ok(!('offered' in v), 'its base is offered (earlier-live), so the variant must not carry offered')
+  })
+
+  // #9513 item 3 — `offered` is the registry's marker, never a provider claim.
+  it('(h) a provider-supplied offered (false or true) does not reach the registry rows', () => {
+    const r = createModelsRegistry()
+    r.updateModels([
+      { value: 'claude-opus-5-5', displayName: 'Opus 5.5', offered: false },
+      { value: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', offered: true },
+    ])
+    for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5']) {
+      const m = row(r, id)
+      assert.ok(m, `${id} must be in the roster`)
+      assert.ok(!('offered' in m), `${id} must not carry a provider-supplied offered`)
+    }
+  })
+
+  it('(i) a provider-supplied offered does not reach the wire', () => {
+    resetModels()
+    updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5', offered: false }])
+    const m = wireModels().find((x) => x.fullId === 'claude-opus-5-5')
+    assert.ok(m, 'the live row must be on the wire')
+    assert.ok(!('offered' in m), 'a live row never carries offered')
+  })
+
+  it('(j) a synthesized [1m] variant of a retained, marked base still inherits the marker', () => {
+    const r = loaded(cacheWith([BASE]), [BASE])
+    assert.equal(r.updateContextWindow(BASE, 1_000_000), true)
+    r.updateModels(OTHER_LIVE)
+    assert.strictEqual(row(r, BASE)?.offered, false, 'the in-use base is retained and marked')
+    assert.strictEqual(row(r, VARIANT)?.offered, false, 'the synthesized variant inherits the marker')
+  })
+})
+
+// #9518 — a learned window is NOT applied to a seed row at a refresh: the SDK's
+// modelUsage window for a base model is the 200K tier, and `[1m]` synthesis
+// needs a base window of at least 1M, so keeping it would drop the 1M choice.
+describe('a base seed row that learned the 200K tier keeps its [1m] variant across a refresh (#9513)', () => {
+  const SEED = FALLBACK_MODELS.find((m) => m.fullId.startsWith('claude-sonnet-5') && !m.fullId.endsWith('[1m]') && m.contextWindow >= 1_000_000)
+
+  it('the variant is still in the roster', () => {
+    assert.ok(SEED, 'fixture: a >=1M seed row must exist')
+    const r = createModelsRegistry()
+    r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
+    assert.ok(r.getModels().some((m) => m.fullId === `${SEED.fullId}[1m]`), 'precondition: variant synthesized')
+    assert.equal(r.updateContextWindow(SEED.fullId, 200000), true)
+    r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
+    assert.ok(r.getModels().some((m) => m.fullId === `${SEED.fullId}[1m]`), 'the [1m] choice must not leave the picker')
+  })
+})
+
+// #9513 — `offered` from the getModelMetadata hook never reaches a row.
+describe('a hook-supplied offered never reaches a row (#9513)', () => {
+  it('no row carries offered, seed and synthesized [1m] rows included', () => {
+    const r = createModelsRegistry({ getModelMetadata: () => ({ offered: false, label: 'Hooked' }) })
+    r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
+    const rows = r.getModels()
+    assert.ok(rows.some((m) => m.fullId.endsWith('[1m]')), 'precondition: a synthesized variant exists')
+    assert.ok(rows.length > 1, 'precondition: seed rows unioned')
+    const marked = rows.filter((m) => 'offered' in m).map((m) => m.fullId)
+    assert.deepEqual(marked, [])
+  })
 })

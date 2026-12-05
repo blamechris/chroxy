@@ -546,7 +546,15 @@ export function createModelsRegistry(hooks = {}) {
     ? hooks.resolveContextWindow
     : resolveClaudeContextWindow
   const cachePathFn = typeof hooks.cachePath === 'function' ? hooks.cachePath : getDefaultCachePath
-  const getModelMetadataFn = typeof hooks.getModelMetadata === 'function' ? hooks.getModelMetadata : null
+  // #9513: `offered` is the registry's own marker; strip it from hook metadata once, here, so no call site can receive it.
+  const getModelMetadataFn = typeof hooks.getModelMetadata === 'function'
+    ? (fullId) => {
+        const meta = hooks.getModelMetadata(fullId)
+        if (meta === null || meta === undefined || typeof meta !== 'object') return meta
+        const { offered: _hookOffered, ...rest } = meta
+        return rest
+      }
+    : null
   const overlay = hooks.overlay instanceof Map ? hooks.overlay : new Map()
   // ONE discriminator for every rule in this registry whose PREMISE is a fact
   // about Claude rather than about "a model registry". Identity, not a name
@@ -1328,7 +1336,12 @@ export function createModelsRegistry(hooks = {}) {
             ?? usableContextWindow(m)
             ?? providerMeta?.contextWindow
             ?? resolveContextWindowFn(fullId)
-          return withModelMetadata({ id: derivedId, label, fullId, contextWindow }, m, providerMeta)
+          // #9513: `offered` is the registry's own runtime marker, never a
+          // provider claim. Strip it from the live entry (and its metadata) so a
+          // provider-supplied value cannot reach the wire; the retention loop
+          // below is the only writer.
+          const { offered: _liveOffered, ...entry } = withModelMetadata({ id: derivedId, label, fullId, contextWindow }, m, providerMeta)
+          return entry
         })
 
       if (droppedCount > 0) {
@@ -1384,6 +1397,9 @@ export function createModelsRegistry(hooks = {}) {
             reported.set(m.fullId, m)
           } else if (inUse.has(m.fullId)) {
             if (seedFullIds.has(m.fullId)) continue // the union re-adds it, unmarked
+            // A retained in-use [1m] variant of an offered base is deliberately
+            // unmarked even when the base's live window is under 1M (so it would
+            // not be re-synthesized): the CLI accepts [1m] of an offered base.
             if (m.fullId.endsWith(ONE_M_SUFFIX) && isOffered(m.fullId.slice(0, -ONE_M_SUFFIX.length))) {
               // Keep the row (pre-#8967 it was always retained while in use)
               // but clear any marker an earlier refresh left on it.
