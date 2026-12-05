@@ -33,7 +33,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 73
+const EXPECTED_CASES = 74
 
 let pass = 0
 let fail = 0
@@ -759,6 +759,33 @@ await test('REAL TAP: an error body quoting `location:` and `type:` does not ove
   const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-error-body-c.tap')])
   eq(code, 1, 'exit')
   if (!out.includes('    - multi c (/repo/c.test.mjs)') || out.includes('/evil/x.js (')) throw new Error(out.slice(-400))
+})
+
+await test('a 500-character name and an over-long file path are clipped to 200 characters in all three outputs (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const name = 'n'.repeat(500)
+  const file = `/repo/${'d'.repeat(250)}/x.js`
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(leaf('', 1, name, file), 1)],
+    { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const bullet = verdict.split('\n').find((l) => l.startsWith('    - '))
+  const annotation = verdict.split('\n').find((l) => l.startsWith('::error::'))
+  const item = readFileSync(summary, 'utf8').split('\n').find((l) => l.startsWith('- '))
+  const clippedName = 'n'.repeat(200)
+  const clippedFile = file.slice(0, 200)
+  const longestRun = (text, ch) => Math.max(0, ...(text.match(new RegExp(`${ch}+`, 'g')) ?? []).map((m) => m.length))
+  for (const [label, line] of [['FAIL bullet', bullet], ['annotation', annotation], ['summary item', item]]) {
+    if (!line) throw new Error(`${label}: missing`)
+    if (!line.includes(clippedName)) throw new Error(`${label}: name not clipped to 200 characters`)
+    if (longestRun(line, 'n') !== 200) throw new Error(`${label}: name run is ${longestRun(line, 'n')}, want 200`)
+    // The path is clipped to 200 characters including its 6-character '/repo/' prefix, leaving a d-run of 194.
+    if (longestRun(line, 'd') !== clippedFile.replace(/^\/repo\//, '').length) throw new Error(`${label}: file path not clipped to 200 characters`)
+  }
+  // `out` above the FAIL line is the child's own TAP echoed unchanged, which legitimately holds the full name.
+  if (verdict.includes('n'.repeat(201)) || readFileSync(summary, 'utf8').includes('n'.repeat(201))) {
+    throw new Error('the full name appears in stderr or the summary')
+  }
 })
 
 await test('no command at all is a usage error', async () => {
