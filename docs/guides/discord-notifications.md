@@ -164,6 +164,12 @@ The non-secret knobs live in `~/.chroxy/config.json` under
   `true` when a webhook is configured; set `false` to keep them off Discord
   while the per-project status embed / billing alerts stay on.
 
+Ingested external-session events can be kept out of Discord and push while
+still feeding the Control Room's external-session list: set
+`notifications.ingest.forward` to `false` (default `true`). Hook events from
+`.claude/worktrees/` checkouts are always list-only. See
+[packages/server/CONFIG.md](../../packages/server/CONFIG.md).
+
 See [packages/server/CONFIG.md](../../packages/server/CONFIG.md#discord-notifications-notificationsdiscord)
 for the full key reference.
 

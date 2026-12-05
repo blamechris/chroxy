@@ -185,6 +185,9 @@ const CONFIG_SCHEMA = {
   // CHROXY_DISCORD_WEBHOOK_URL or ~/.chroxy/credentials.json (0600); see
   // discord-credentials.js. Documented in CONFIG.md +
   // docs/guides/discord-notifications.md.
+  // `notifications.ingest.forward` (boolean, default true; #9529): when false,
+  // events ingested over POST /api/events update the external-session registry
+  // but are not forwarded to push/Discord (wave_complete and status excepted).
   notifications: 'object',
   // #5158: worktree garbage-collection. `{ autoReap?: boolean, reapIntervalMs?:
   // number, maxLockAgeMs?: number }` — when `autoReap` is true, the server
@@ -1643,8 +1646,26 @@ export function validateConfig(config, verbose = false) {
       // is deliberately warn-only (a cosmetic-notifications typo must never
       // stop the daemon from booting).
       warnings.push(`Invalid value for 'notifications': expected an object, got ${Array.isArray(config.notifications) ? 'array' : typeof config.notifications}`)
-    } else if (config.notifications.discord !== undefined) {
-      validateDiscordNotificationsBlock(config.notifications.discord, warnings)
+    } else {
+      if (config.notifications.discord !== undefined) {
+        validateDiscordNotificationsBlock(config.notifications.discord, warnings)
+      }
+      // `notifications.ingest.forward` (#9529): warn-only, like the discord block.
+      const ingest = config.notifications.ingest
+      if (ingest !== undefined) {
+        if (typeof ingest !== 'object' || ingest === null || Array.isArray(ingest)) {
+          warnings.push(`Invalid value for 'notifications.ingest': expected an object, got ${Array.isArray(ingest) ? 'array' : typeof ingest}`)
+        } else {
+          // Inline (not warnUnknownKeys): a single boolean knob, documented in
+          // prose rather than the CONFIG.md sub-key roster tables.
+          for (const key of Object.keys(ingest)) {
+            if (key !== 'forward') warnings.push(`Invalid value for 'notifications.ingest.${key}': unknown key (supported: forward)`)
+          }
+          if (Object.prototype.hasOwnProperty.call(ingest, 'forward') && typeof ingest.forward !== 'boolean') {
+            warnings.push(`Invalid value for 'notifications.ingest.forward': expected a boolean, got ${JSON.stringify(ingest.forward)}`)
+          }
+        }
+      }
     }
   }
 

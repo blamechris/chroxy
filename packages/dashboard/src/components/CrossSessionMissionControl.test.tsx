@@ -152,6 +152,25 @@ describe('CrossSessionMissionControl', () => {
     expect(screen.queryByTestId('mission-control-session-tree-x1')).toBeNull()
   })
 
+  // #9529 — waiting status + source labels.
+  it('renders waiting as text ("Waiting for approval"), not colour alone, and labels sources', () => {
+    const external: ExternalSessionEntry[] = [
+      { source: 'claude-hooks', sessionId: 'w1', name: 'a', project: 'a', cwd: '/a', status: 'waiting', subagents: 0, lastActivityTs: T0 },
+      { source: 'codex-hooks', sessionId: 'w2', name: 'b', project: 'b', cwd: '/b', status: 'idle', subagents: 0, lastActivityTs: T0 },
+      { source: 'weird-src', sessionId: 'w3', name: 'c', project: 'c', cwd: '/c', status: 'running', subagents: 0, lastActivityTs: T0 },
+    ]
+    render(<CrossSessionMissionControl activity={createEmptyActivityState()} sessions={[]} external={external} now={NOW} />)
+    const badge = screen.getByTestId('mission-control-external-status-w1')
+    expect(badge.textContent).toBe('Waiting for approval')
+    expect(badge.getAttribute('aria-label')).toBe('Status: Waiting for approval')
+    expect(badge.className).toContain('status-waiting')
+    expect(screen.getByTestId('mission-control-external-source-w1').textContent).toBe('Claude Code')
+    expect(screen.getByTestId('mission-control-external-source-w2').textContent).toBe('Codex')
+    expect(screen.getByTestId('mission-control-external-source-w3').textContent).toBe('weird-src')
+    // Still read-only: no buttons anywhere in the external section.
+    expect(screen.getByTestId('mission-control-external').querySelectorAll('button').length).toBe(0)
+  })
+
   it('shows both managed groups and the external section together', () => {
     const state = stateOf({ s1: [entry({ id: 'e1', status: 'running' })] })
     render(<CrossSessionMissionControl activity={state} sessions={[SESSIONS[0]!]} external={EXTERNAL} now={NOW} />)

@@ -4,7 +4,8 @@ import { writeFileSync, readFileSync, existsSync, mkdtempSync, rmSync } from 'fs
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { EventEmitter } from 'events'
-import { SessionManager, formatIdleDuration } from '../src/session-manager.js'
+import { SessionManager, formatIdleDuration, RETIRED_CONVERSATION_ID_MAX } from '../src/session-manager.js'
+import { EXTERNAL_SESSION_TTL_MS } from '../src/external-session-registry.js'
 import { assertForwardingPattern, captureProviderOpts } from './helpers/provider-forwarding.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
 
@@ -4158,5 +4159,71 @@ describe('#5665 — monthly programmatic-credit budget meter', () => {
     assert.equal(status.percent, null)
     assert.equal(status.warning, false)
     assert.equal(status.exceeded, false)
+  })
+})
+
+describe('SessionManager.getExternalSessions managed-id filter (#9529)', () => {
+  it('hides external entries whose id is a managed session conversation id, at read time', () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    mgr.recordExternalSessionEvent('user_prompt_submit', 'claude-hooks', 'conv-managed', { project: 'p' })
+    mgr.recordExternalSessionEvent('user_prompt_submit', 'claude-hooks', 'conv-external', { project: 'q' })
+    assert.deepEqual(mgr.getExternalSessions().map((s) => s.sessionId).sort(), ['conv-external', 'conv-managed'])
+
+    // The id becomes known only after the first event: the filter must apply late.
+    const session = new EventEmitter()
+    session.isRunning = false
+    session.destroy = () => {}
+    session.resumeSessionId = 'conv-managed'
+    mgr._sessions.set('s1', { session, type: 'cli', name: 'S1', cwd: '/tmp' })
+    assert.deepEqual(mgr.getExternalSessions().map((s) => s.sessionId), ['conv-external'])
+
+    // A managed session without a conversation id hides nothing.
+    session.resumeSessionId = null
+    assert.equal(mgr.getExternalSessions().length, 2)
+  })
+})
+
+describe('SessionManager retired conversation ids (#9529)', () => {
+  function managed(mgr, id, conv) {
+    const session = new EventEmitter()
+    session.isRunning = false
+    session.destroy = () => {}
+    session.resumeSessionId = conv
+    mgr._sessions.set(id, { session, type: 'cli', name: id, cwd: '/tmp' })
+  }
+
+  it('a destroyed managed session whose hooks never sent session_end does not reappear as external', () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    managed(mgr, 's1', 'conv-1')
+    mgr.recordExternalSessionEvent('user_prompt_submit', 'claude-hooks', 'conv-1', { project: 'p' })
+    mgr.recordExternalSessionEvent('user_prompt_submit', 'claude-hooks', 'conv-other', { project: 'q' })
+    mgr._cleanupSessionMaps('s1')
+    assert.deepEqual(mgr.getExternalSessions().map((s) => s.sessionId), ['conv-other'])
+    // A late hook event for the dead session's conversation stays hidden too.
+    mgr.recordExternalSessionEvent('stop', 'claude-hooks', 'conv-1', {})
+    assert.deepEqual(mgr.getExternalSessions().map((s) => s.sessionId), ['conv-other'])
+  })
+
+  it('a managed session without a conversation id retires nothing', () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    managed(mgr, 's1', null)
+    mgr._cleanupSessionMaps('s1')
+    assert.equal(mgr._retiredConversationIds.size, 0)
+  })
+
+  it('the retired set is bounded (oldest evicted)', () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    for (let i = 0; i < RETIRED_CONVERSATION_ID_MAX + 5; i++) mgr._retireConversationId(`c${i}`)
+    assert.equal(mgr._retiredConversationIds.size, RETIRED_CONVERSATION_ID_MAX)
+    assert.equal(mgr._retiredConversationIds.has('c0'), false)
+    assert.equal(mgr._retiredConversationIds.has(`c${RETIRED_CONVERSATION_ID_MAX + 4}`), true)
+  })
+
+  it('retired ids expire after the registry TTL', () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    mgr._retireConversationId('old', Date.now() - EXTERNAL_SESSION_TTL_MS - 1000)
+    mgr.recordExternalSessionEvent('stop', 'claude-hooks', 'old', {})
+    assert.deepEqual(mgr.getExternalSessions().map((s) => s.sessionId), ['old'])
+    assert.equal(mgr._retiredConversationIds.has('old'), false)
   })
 })

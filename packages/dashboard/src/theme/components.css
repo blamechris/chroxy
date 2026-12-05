@@ -2188,7 +2188,8 @@ button.sidebar-token-view-session-row:hover {
   border-color: var(--accent-red-border);
 }
 
-.control-room-status-badge.status-blocked {
+.control-room-status-badge.status-blocked,
+.control-room-status-badge.status-waiting {
   color: var(--accent-orange);
   background: var(--accent-orange-medium);
   border-color: var(--accent-orange-border-strong);
@@ -2285,6 +2286,11 @@ button.sidebar-token-view-session-row:hover {
 .mission-control-external-session .control-room-entry.is-readonly {
   cursor: default;
   opacity: 0.92;
+}
+.mc-source {
+  font-size: 10px;
+  color: var(--text-muted, #888);
+  margin-left: 8px;
 }
 .mc-subagents {
   font-size: 10px;

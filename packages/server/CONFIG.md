@@ -1020,6 +1020,17 @@ Status-message state (message ids, current state per project) persists in
 id in `~/.chroxy/discord-billing-state.json`. Full setup walkthrough:
 [docs/guides/discord-notifications.md](../../docs/guides/discord-notifications.md).
 
+### Ingested-event forwarding (`notifications.ingest`)
+
+Events posted to `POST /api/events` by external sessions (Claude Code / Codex
+hooks) always update the read-only external-session list in the Control Room.
+By default they are also forwarded to the push and Discord sinks.
+`notifications.ingest.forward` (boolean, default `true`) set to `false` keeps
+every ingested event except `wave_complete` and `status` out of those sinks
+while the external-session list stays live. Events the hooks tag as coming from
+a `.claude/worktrees/` checkout (`data.worktree: true`, other than subagent
+events) are always registry-only, regardless of this switch.
+
 ### Opt-in features (`features`)
 
 Some surfaces are **off by default** and activate only when the operator opts in.
