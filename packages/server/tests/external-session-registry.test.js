@@ -246,3 +246,15 @@ describe('ExternalSessionRegistry waiting status (#9529)', () => {
     assert.deepEqual(by, { a: 'waiting', b: 'idle' })
   })
 })
+
+describe('ExternalSessionRegistry.dropBySessionId (#9529)', () => {
+  it('removes matching entries across sources and leaves others', () => {
+    const r = new ExternalSessionRegistry()
+    r.record('stop', 'a', 's1')
+    r.record('stop', 'b', 's1')
+    r.record('stop', 'a', 's2')
+    assert.equal(r.dropBySessionId('s1'), 2)
+    assert.deepEqual(r.getSessions().map((s) => s.sessionId), ['s2'])
+    assert.equal(r.dropBySessionId('nope'), 0)
+  })
+})

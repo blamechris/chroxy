@@ -545,7 +545,7 @@ export function handleEventIngest(server, req, res) {
       // per-project embed still counts them; (b) every event but
       // wave_complete/status when `notifications.ingest.forward` is false.
       const isSubagentEvent = event.type === 'subagent_start' || event.type === 'subagent_stop'
-      const worktreeOnly = data.worktree === true && !isSubagentEvent
+      const worktreeOnly = data.worktree === true && !isSubagentEvent && event.type !== 'wave_complete'
       const forwardDisabled = server.config?.notifications?.ingest?.forward === false
       const registryOnly = event.type !== 'wave_complete' && (worktreeOnly || forwardDisabled)
 

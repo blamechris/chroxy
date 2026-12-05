@@ -109,6 +109,36 @@ describe('event ingest registry-only paths (#9529)', () => {
     assert.equal(sends.length, 1)
   })
 
+  async function postWave(extra) {
+    mockServer._continuationProbe = async () => ({ ok: false, reason: 'stub' })
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${SECRET}` },
+      body: JSON.stringify({
+        source: 'session-seed', sessionId: 'w1', type: 'wave_complete', ts: TS,
+        data: { seedPath: '/tmp/seed.md', cwd: '/a/b', ...extra },
+      }),
+    })
+    return { status: res.status, body: await res.json() }
+  }
+
+  it('wave_complete is recorded as a continuation and sent once, never registry-only', async () => {
+    const r = await postWave({})
+    assert.equal(r.status, 200)
+    assert.equal(r.body.category, 'continuation')
+    assert.notEqual(r.body.registryOnly, true)
+    assert.equal(sends.length, 1)
+    assert.equal(sends[0].category, 'continuation')
+    assert.equal(mockServer._continuations.size, 1)
+  })
+
+  it('a worktree-flagged wave_complete is refused by the envelope schema (continuations carry paths only), so it can never be swallowed as registry-only', async () => {
+    const r = await postWave({ worktree: true })
+    assert.equal(r.status, 400)
+    assert.equal(sends.length, 0)
+    assert.equal(registry.length, 0)
+  })
+
   describe('notifications.ingest.forward = false', () => {
     beforeEach(async () => {
       httpServer.close()

@@ -33,6 +33,9 @@
  *     ingest route is bearer-gated and rate-limited)
  *
  * Events without a sessionId are ignored — there is nothing to key on.
+ *
+ * Known limit: ANY post_tool_use clears 'waiting', so a denied prompt (no tool
+ * runs) stays 'waiting' until the session's next event.
  */
 
 import { compositeKey } from './utils/composite-key.js'
@@ -181,6 +184,15 @@ export class ExternalSessionRegistry {
       touchedAt: now,
     })
     return true
+  }
+
+  /** Remove every entry (any source) whose sessionId matches. Returns the count removed. */
+  dropBySessionId(sessionId) {
+    let n = 0
+    for (const [key, entry] of this._entries) {
+      if (entry.sessionId === sessionId) { this._entries.delete(key); n++ }
+    }
+    return n
   }
 
   /**

@@ -42,7 +42,10 @@ import { PermissionRuleStore } from './permission-rule-store.js'
 import { permissionDecisionToken } from './permission-scope.js'
 import { ScheduledTaskStore, defaultScheduledTasksPath, isScheduledTaskIdShape } from './scheduled-task-store.js'
 import { createLogger } from './logger.js'
-import { ExternalSessionRegistry } from './external-session-registry.js'
+import { ExternalSessionRegistry, EXTERNAL_SESSION_TTL_MS } from './external-session-registry.js'
+
+/** Cap on remembered conversation ids of destroyed managed sessions (#9529). */
+export const RETIRED_CONVERSATION_ID_MAX = 1000
 import { metrics } from './metrics.js'
 import { auditShellDestroy } from './shell-audit.js'
 import { recordShell, forgetShell, reapOrphanShells } from './user-shell-registry.js'
@@ -1117,6 +1120,7 @@ export class SessionManager extends EventEmitter {
     this._agentCommIds = new Map() // agentCommId -> sessionId (mailbox live-interrupt routing)
     this._mailboxEvents = [] // bounded ring buffer of recent mailbox deliveries (Control Room observability)
     this._externalSessions = new ExternalSessionRegistry() // #5969 — live external (/api/events) sessions for mission control
+    this._retiredConversationIds = new Map() // conversation id of a destroyed managed session -> retiredAt (#9529); bounded, TTL'd
     this._sessionLastActivityAt = new Map() // sessionId -> last meaningful user/agent activity timestamp
     // #8301: sessions whose user pressed Stop and has not typed since — daemon turns are refused (see daemonTurnRefusal).
     this._userStopped = new Set()
@@ -1235,6 +1239,10 @@ export class SessionManager extends EventEmitter {
     // in its own loop. Both are pinned per-path in
     // tests/environment-session-wiring.test.js.
     if (entry?.environmentId) this._environmentManager?.removeSession(entry.environmentId, sessionId)
+    // #9529: a managed session killed without its hooks sending session_end
+    // would otherwise reappear as an external idle session. Remember its
+    // conversation id and drop any registry entry for it.
+    this._retireConversationId(entry?.session?.resumeSessionId)
     this._sessions.delete(sessionId)
     this._sessionLastActivityAt.delete(sessionId)
     this._timeoutManager.removeSession(sessionId)
@@ -1395,6 +1403,16 @@ export class SessionManager extends EventEmitter {
     } catch { /* observability only — never disturb the ingest path */ }
   }
 
+  _retireConversationId(id, now = Date.now()) {
+    if (typeof id !== 'string' || id.length === 0) return
+    try { this._externalSessions.dropBySessionId(id) } catch { /* observability only */ }
+    this._retiredConversationIds.delete(id) // re-insert = newest
+    this._retiredConversationIds.set(id, now)
+    while (this._retiredConversationIds.size > RETIRED_CONVERSATION_ID_MAX) {
+      this._retiredConversationIds.delete(this._retiredConversationIds.keys().next().value)
+    }
+  }
+
   /** Live external (/api/events) sessions for mission control, newest-activity first. */
   getExternalSessions() {
     // Chroxy's own Claude/Codex children load the user-level hooks, so they
@@ -1405,6 +1423,12 @@ export class SessionManager extends EventEmitter {
     for (const entry of this._sessions.values()) {
       const id = entry?.session?.resumeSessionId
       if (typeof id === 'string' && id.length > 0) managedIds.add(id)
+    }
+    // Plus ids of managed sessions destroyed since (entries expire with the registry TTL).
+    const cutoff = Date.now() - EXTERNAL_SESSION_TTL_MS
+    for (const [id, at] of this._retiredConversationIds) {
+      if (at < cutoff) this._retiredConversationIds.delete(id)
+      else managedIds.add(id)
     }
     const all = this._externalSessions.getSessions()
     return managedIds.size === 0 ? all : all.filter((s) => !managedIds.has(s.sessionId))
