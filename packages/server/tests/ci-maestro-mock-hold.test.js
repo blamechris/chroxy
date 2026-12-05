@@ -43,7 +43,7 @@ async function startMock(t, failsafeMs = 45000, { portArg = '0' } = {}) {
     }
     child.stdout.on('data', chunk => { logs += chunk; check() })
     child.stderr.on('data', chunk => { logs += chunk })
-    child.once('exit', (code, signal) => {
+    child.once('close', (code, signal) => {
       reject(new Error(`mock exited before listening (code ${code}, signal ${signal})\n${logs}`))
     })
     child.once('error', reject)
