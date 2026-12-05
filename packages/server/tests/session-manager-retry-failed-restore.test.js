@@ -33,6 +33,8 @@ let failNextStart = false
 // promise that settles accordingly, which is what Codex app-server and
 // claude-tui do.
 let startMode = 'sync'
+// 'controlled': start() stays pending until the test calls controlledStart().
+let controlledStart = null
 class Retry7625 extends EventEmitter {
   constructor(opts) {
     super()
@@ -57,6 +59,7 @@ class Retry7625 extends EventEmitter {
       return Promise.resolve().then(() => { this.isRunning = true })
     }
     if (startMode === 'hang') return new Promise(() => {})
+    if (startMode === 'controlled') return new Promise((resolve) => { controlledStart = () => { this.isRunning = true; resolve() } })
     this.isRunning = true
   }
   destroy() {} sendMessage() {} interrupt() {} setModel() {} setPermissionMode() {}
@@ -436,5 +439,108 @@ describe('SessionManager.retryFailedRestore (#7625)', () => {
       const result = await retry
       assert.equal(result.ok, true)
     })
+  })
+})
+
+// #8863 — a successful Retry counts as activity. The parked entry's
+// lastActivityAt is frozen (#7627) and `_attemptRestoreOne` re-seeds it, so a
+// session retried more than the 24h staleness window after its last turn was
+// already stale: a daemon restart before the user typed anything set it aside.
+describe('SessionManager.retryFailedRestore activity stamp (#8863)', () => {
+  const made = []
+  let dir
+
+  afterEach(() => {
+    failNextStart = false
+    startMode = 'sync'
+    for (const m of made.splice(0)) { try { m.destroy?.() } catch { /* ignore */ } }
+    if (dir) rmSync(dir, { recursive: true, force: true })
+    dir = null
+  })
+
+  function makeSm() {
+    if (!dir) dir = mkdtempSync(join(tmpdir(), 'chroxy-retry-8863-'))
+    const m = new SessionManager({ stateFilePath: join(dir, 'state.json'), providerType: 'test-retry-7625' })
+    made.push(m)
+    return m
+  }
+
+  it('a session retried after the staleness window is restored LIVE by the next boot', async () => {
+    const sm = makeSm()
+    const saved = park(sm, dir, { lastActivityAt: Date.now() - 25 * 60 * 60 * 1000 })
+
+    const result = await sm.retryFailedRestore(saved.id)
+    assert.equal(result.ok, true)
+    assert.equal(sm._sessions.has(saved.id), true, 'CONTROL: live after the retry')
+
+    // A fresh daemon boots from the state file the retry wrote.
+    const sm2 = makeSm()
+    sm2.restoreState()
+    assert.equal(sm2._sessions.has(saved.id), true, 'the retried session is restored live, not set aside as stale')
+    assert.equal(sm2._history.getHistory(saved.id).length, 2, 'its history came with it')
+  })
+
+  it('stamps lastActivityAt to now on a successful retry', async () => {
+    const sm = makeSm()
+    const old = Date.now() - 25 * 60 * 60 * 1000
+    const saved = park(sm, dir, { lastActivityAt: old })
+    const before = Date.now()
+
+    await sm.retryFailedRestore(saved.id)
+
+    const stamped = sm._sessionLastActivityAt.get(saved.id)
+    assert.ok(stamped >= before, `lastActivityAt moved to the retry, got ${stamped - old}ms after the old value`)
+    const onDisk = sm.serializeState().sessions.find((s) => s.id === saved.id)
+    assert.ok(onDisk.lastActivityAt >= before, 'the serialized entry carries the new stamp')
+  })
+
+  it('a FAILED sync retry leaves lastActivityAt frozen and the session parked', async () => {
+    const sm = makeSm()
+    const old = Date.now() - 25 * 60 * 60 * 1000
+    const saved = park(sm, dir, { lastActivityAt: old })
+    failNextStart = true
+
+    const result = await sm.retryFailedRestore(saved.id)
+
+    assert.equal(result.ok, false)
+    assert.equal(sm._failedRestores.get(saved.id).saved.lastActivityAt, old, 'frozen')
+    assert.equal(sm._sessionLastActivityAt.has(saved.id), false, 'no activity recorded for a session that is not live')
+  })
+
+  it('a retry whose session is destroyed while its start settles is not stamped or persisted', async () => {
+    const sm = makeSm()
+    const saved = park(sm, dir, { lastActivityAt: Date.now() - 25 * 60 * 60 * 1000 })
+    startMode = 'controlled'
+    controlledStart = null
+
+    const retry = sm.retryFailedRestore(saved.id, { settleTimeoutMs: 60_000 })
+    // The sync attempt maps the session and calls start(), which stays pending.
+    const deadline = Date.now() + 10_000
+    while (!controlledStart && Date.now() < deadline) await new Promise((r) => setImmediate(r))
+    assert.ok(controlledStart, 'CONTROL: start() is pending')
+    assert.equal(sm._sessions.has(saved.id), true, 'CONTROL: the session is live while the start is pending')
+
+    sm.destroySession(saved.id, { archive: false })
+    assert.equal(sm._sessions.has(saved.id), false, 'CONTROL: destroyed during the settle wait')
+    controlledStart()
+    const result = await retry
+
+    assert.equal(result.ok, true)
+    assert.equal(sm._sessionLastActivityAt.has(saved.id), false, 'no activity entry for a session that is gone')
+    const ids = (sm.serializeState()?.sessions ?? []).map((x) => x.id)
+    assert.equal(ids.includes(saved.id), false, 'the gone session is not in the serialized state')
+  })
+
+  it('an async start() rejection re-parks with the frozen lastActivityAt', async () => {
+    const sm = makeSm()
+    const old = Date.now() - 25 * 60 * 60 * 1000
+    const saved = park(sm, dir, { lastActivityAt: old })
+    startMode = 'reject'
+
+    const result = await sm.retryFailedRestore(saved.id)
+
+    assert.equal(result.ok, false)
+    assert.equal(sm._failedRestores.has(saved.id), true, 're-parked')
+    assert.equal(sm._failedRestores.get(saved.id).saved.lastActivityAt, old, 'frozen across the async failure')
   })
 })

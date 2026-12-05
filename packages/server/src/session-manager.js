@@ -5411,6 +5411,8 @@ export class SessionManager extends EventEmitter {
       log.error(`Archive restore's provider start failed for ${JSON.stringify(String(saved.name))}: ${message}`)
       return fail(err?.code || 'START_FAILED', message, mode === 'native' ? { sessionId: restoredId } : {})
     }
+    // The new-thread path already stamped activity in createSession().
+    if (mode === 'native' && !outcome.pending) this._recordSettledRestoreActivity(restoredId)
     log.info(`Archive ${mode === 'native' ? 'restored' : 'continued as a new thread'}: ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'})`)
     return { ok: true, mode, sessionId: restoredId, ...(awaitStart.seed ? { seed: awaitStart.seed } : {}) }
   }
@@ -5759,6 +5761,7 @@ export class SessionManager extends EventEmitter {
       return { ok: true, sessionId: restoredId }
     }
     if (outcome.ok) {
+      this._recordSettledRestoreActivity(restoredId)
       log.info(`Retry restored session ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'})`)
       return { ok: true, sessionId: restoredId }
     }
@@ -5795,6 +5798,27 @@ export class SessionManager extends EventEmitter {
       timer.unref?.()
     })
     return Promise.race([handle, timeout]).finally(() => clearTimeout(timer))
+  }
+
+  /**
+   * #8863: a restore the user asked for (Retry of a parked entry, or a native
+   * restore from the archive) that came back is activity. `_attemptRestoreOne`
+   * re-seeds the frozen `lastActivityAt` the record carried, which for these two
+   * callers is usually older than the boot staleness window, so a restart before
+   * the user typed would set the session aside again.
+   *
+   * Call it ONLY after the provider start has settled ok, never right after the
+   * sync restore and never for a failed or still-pending start: a start() that
+   * rejects re-parks from the live entry's timestamp, so stamping early would
+   * thaw the #7627 freeze (a chronically failing entry could never age out).
+   *
+   * @param {string} sessionId
+   * @private
+   */
+  _recordSettledRestoreActivity(sessionId) {
+    if (!this._sessions.has(sessionId)) return
+    this.touchActivity(sessionId)
+    this._flushPersistOrWarn(sessionId)
   }
 
   /**
