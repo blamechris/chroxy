@@ -218,7 +218,7 @@ import { PROTOCOL_VERSION } from '@chroxy/protocol';
 // store-core reducer so a malformed payload is dropped, not crashed on (same
 // pattern the dashboard feeder uses). Resolved via the jest moduleNameMapper
 // `^@chroxy/protocol/schemas$` and the protocol package's `./schemas` export.
-import { ServerActivitySnapshotSchema, ServerActivityDeltaSchema, ServerPermissionInputSchema, ServerSessionPrStatusSchema } from '@chroxy/protocol/schemas';
+import { ServerActivitySnapshotSchema, ServerActivityDeltaSchema, ServerExternalSessionsSnapshotSchema, ServerPermissionInputSchema, ServerSessionPrStatusSchema } from '@chroxy/protocol/schemas';
 import { hapticSuccess } from '../utils/haptics';
 import type {
   ChatMessage,
@@ -4424,6 +4424,17 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const parsed = ServerPermissionInputSchema.safeParse(msg);
       if (!parsed.success) return;
       set({ permissionInputs: { ...get().permissionInputs, [parsed.data.requestId]: parsed.data } });
+      return;
+    }
+
+    // #9529 — read-only survey of Claude Code / Codex sessions running outside
+    // Chroxy. REPLACE the stored snapshot; Zod-validated, drop-on-malformed. A
+    // refusal (session-bound token) arrives as `error` + empty sessions and is
+    // stored so the screen can explain it instead of showing an empty list.
+    case 'external_sessions_snapshot': {
+      const parsed = ServerExternalSessionsSnapshotSchema.safeParse(msg);
+      if (!parsed.success) return;
+      set({ externalSessionsSnapshot: parsed.data });
       return;
     }
 

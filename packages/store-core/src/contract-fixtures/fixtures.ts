@@ -3874,6 +3874,34 @@ export const SWITCH_FIXTURES: ContractFixture[] = [
     },
   },
 
+  // external_sessions_snapshot (#9529) — the read-only survey of Claude Code /
+  // Codex sessions running outside Chroxy. Became a both-clients switch type when
+  // the mobile app gained a `case 'external_sessions_snapshot':` (dashboard uses
+  // its HANDLERS map). Both reducers REPLACE `externalSessionsSnapshot` with the
+  // Zod-parsed payload; the dashboard additionally clears its own loading flag.
+  {
+    name: 'external_sessions_snapshot stores the parsed survey, including a waiting session (both clients)',
+    type: 'external_sessions_snapshot',
+    message: {
+      type: 'external_sessions_snapshot',
+      generatedAt: '2026-12-04T10:00:00.000Z',
+      sessions: [
+        { source: 'claude-hooks', sessionId: 'x1', name: 'proj', project: 'proj', cwd: '/w/proj', status: 'waiting', subagents: 1, lastActivityTs: 1800000000000 },
+      ],
+    },
+    expect: {
+      flat: {
+        externalSessionsSnapshot: {
+          type: 'external_sessions_snapshot',
+          generatedAt: '2026-12-04T10:00:00.000Z',
+          sessions: [
+            { source: 'claude-hooks', sessionId: 'x1', name: 'proj', project: 'proj', cwd: '/w/proj', status: 'waiting', subagents: 1, lastActivityTs: 1800000000000 },
+          ],
+        },
+      },
+    },
+  },
+
   // append_memory_result (#6861) — the `#`-quick-append ack. Both clients append
   // an IDENTICAL system confirmation (via the shared formatMemoryAppendNotice) to
   // the active session transcript, naming the file and whether it was created; an

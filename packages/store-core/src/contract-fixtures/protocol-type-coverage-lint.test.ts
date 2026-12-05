@@ -214,7 +214,6 @@ const DASHBOARD_ONLY = new Set<string>([
   'integration_action_ack',     // Control Room Integrations action ack (#5500) — dashboard-only
   'integration_status_snapshot',// Control Room Integrations survey (#5499) — dashboard-only
   'mailbox_status_snapshot',    // Control Room Mailbox tab survey (#5914) — dashboard-only
-  'external_sessions_snapshot', // Control Room mission-control external-session survey (#5969, epic #5422) — dashboard-only (mobile parity tracked by #5968)
   'repo_events_snapshot',       // Control Room repo-events survey (#5966, epic #5422 phase 5) — GitHub-webhook activity, dashboard-only for v1; mobile parity deferred
   'repo_events_delta',          // Control Room repo-events LIVE delta (#6536, PR-2 of #5966) — host-broadcast of a new webhook event; dashboard-only for v1; mobile parity deferred
   'github_webhook_config',      // Control Room repo-events webhook-secret config reply (#6540, item 3 of #6536) — set/rotate/status; dashboard-only for v1 (the mobile app has no Control Room); mobile parity deferred

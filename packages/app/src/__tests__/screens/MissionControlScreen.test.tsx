@@ -20,6 +20,14 @@ jest.mock('../../store/connection', () => ({
   useConnectionStore: (selector: (s: Record<string, unknown>) => unknown) => selector(mockStoreState),
 }));
 
+// The Screen polls the outside-session survey only while focused + connected
+// (#9529); this file covers the aggregate view, so stay unfocused/disconnected.
+// The poll itself is covered by OutsideSessionsSection.test.tsx.
+jest.mock('@react-navigation/native', () => ({ useIsFocused: () => false }));
+jest.mock('../../store/connection-lifecycle', () => ({
+  useConnectionLifecycleStore: (selector: (s: Record<string, unknown>) => unknown) => selector({ connectionPhase: 'disconnected' }),
+}));
+
 const T0 = 1_800_000_000_000;
 
 function entry(over: Partial<ActivityEntry> & Pick<ActivityEntry, 'id'>): ActivityEntry {

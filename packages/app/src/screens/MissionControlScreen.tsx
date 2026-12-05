@@ -8,8 +8,8 @@
  * running/blocked/failed/idle SESSION counts. Each session renders as a row with
  * a derived-status badge.
  *
- * Scope (PR1): read-only only — NO drill-down/expansion, NO cancel/jump, NO
- * external-sessions section. The live data feeder (dispatching
+ * Scope (PR1): read-only only — NO drill-down/expansion, NO cancel/jump. The
+ * read-only "Outside Chroxy" section (#9529) is the header slot. The live data feeder (dispatching
  * `activity_snapshot` / `activity_delta` into `state.activity`) is PR2; until it
  * lands the view shows the empty state for a fresh store.
  *
@@ -26,7 +26,10 @@ import type {
   SessionDerivedStatus,
 } from '@chroxy/store-core';
 import { selectCrossSessionActivity } from '@chroxy/store-core';
+import { useIsFocused } from '@react-navigation/native';
 import { useConnectionStore } from '../store/connection';
+import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
+import { OutsideSessionsSection, useOutsideSessionsPolling } from '../components/OutsideSessionsSection';
 import { COLORS } from '../constants/colors';
 
 // The store-core cross-session reducer state. Imported inline to avoid colliding
@@ -76,27 +79,31 @@ export interface MissionControlBodyProps {
   activity: CrossSessionState;
   /** The authoritative session list (drives membership + grouping). */
   sessions: readonly CrossSessionMeta[];
+  /** Rendered above the groups (and in the empty state): the "Outside Chroxy" section (#9529). */
+  header?: React.ReactNode;
 }
 
 /**
  * Pure, prop-driven render of the cross-session aggregate. Exported so the
  * render test can seed fixtures directly without a store or navigator.
  */
-export function MissionControlBody({ activity, sessions }: MissionControlBodyProps): React.ReactElement {
+export function MissionControlBody({ activity, sessions, header }: MissionControlBodyProps): React.ReactElement {
   const cross = selectCrossSessionActivity(activity, sessions);
 
   if (cross.groups.length === 0) {
     return (
-      <View style={styles.container} testID="mission-control">
+      <ScrollView style={styles.container} contentContainerStyle={styles.content} testID="mission-control">
+        {header}
         <View style={styles.emptyWrap} testID="mission-control-empty">
           <Text style={styles.emptyText}>No active sessions</Text>
         </View>
-      </View>
+      </ScrollView>
     );
   }
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content} testID="mission-control">
+      {header}
       <View style={styles.header}>
         <Text style={styles.headerLabel}>All sessions</Text>
         <RollupChips rollup={cross.total} testIdPrefix="mission-control-total" />
@@ -159,7 +166,15 @@ export function MissionControlScreen(): React.ReactElement {
   const activity = useConnectionStore((s) => s.activity);
   const sessions = useConnectionStore((s) => s.sessions);
   const metas = React.useMemo(() => sessions.map(toMeta), [sessions]);
-  return <MissionControlBody activity={activity} sessions={metas} />;
+  // #9529: the read-only "Outside Chroxy" survey is pulled while this screen is
+  // focused AND the socket is connected; blur/disconnect/unmount stops the poll.
+  const focused = useIsFocused();
+  const connected = useConnectionLifecycleStore((s) => s.connectionPhase === 'connected');
+  const requestExternalSessions = useConnectionStore((s) => s.requestExternalSessions);
+  const snapshot = useConnectionStore((s) => s.externalSessionsSnapshot);
+  useOutsideSessionsPolling(focused && connected, requestExternalSessions);
+  const header = <OutsideSessionsSection snapshot={snapshot} now={Date.now()} />;
+  return <MissionControlBody activity={activity} sessions={metas} header={header} />;
 }
 
 export default MissionControlScreen;
