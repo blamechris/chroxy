@@ -18,7 +18,7 @@ Registers `SessionStart`, `SessionEnd`, `SubagentStart`, `SubagentStop`, `Notifi
 (`idle_prompt` + `permission_prompt` matchers), `PostToolUse`, `UserPromptSubmit`, and
 `Stop` hooks in `~/.claude/settings.json`. The registered command embeds the absolute node
 binary and script path, so hooks don't depend on the hook environment's PATH and skip npx
-resolution.
+resolution. On Homebrew the versioned `Cellar` node path (deleted by `brew upgrade`) is replaced by the stable `<prefix>/opt/<formula>/bin/node` link when it points at the same binary; set `CHROXY_HOOKS_NODE` to embed a specific node path as-is.
 
 - **Idempotent** — safe to re-run; converges to exactly one entry per event and migrates
   entries from a previous checkout path.
