@@ -192,40 +192,46 @@ export function outboundSchemasForType(type) {
 /**
  * Top-level keys the TRANSPORT adds after the producer built the frame, so no
  * producer schema declares them and they are not "unknown" in the #7108 sense.
- * Every entry names its injection site; add a key only with one.
+ * Each entry names its key, its injection site, and (optionally) the only frame
+ * types it is injected on; an absent `types` means every type. Add a key only
+ * with an injection site.
+ *
+ * @type {ReadonlyArray<Readonly<{ key: string, site: string, types?: readonly string[] }>>}
  */
 export const TRANSPORT_ENVELOPE_KEYS = Object.freeze([
   // Session tag stamped onto every session-scoped frame:
   //   packages/server/src/ws-broadcaster.js:235  `{ ...message, sessionId }`
   //   packages/server/src/ws-forwarding.js:689   legacy dev_preview_status re-tag
-  'sessionId',
+  Object.freeze({ key: 'sessionId', site: 'packages/server/src/ws-broadcaster.js:235' }),
   // Per-client monotonic sequence number, assigned at send time:
   //   packages/server/src/ws-client-sender.js:75  `{ ...message, seq: client._seq }`
-  'seq',
-  // Wall-clock stamp on stream_start / stream_delta / stream_end only:
+  Object.freeze({ key: 'seq', site: 'packages/server/src/ws-client-sender.js:75' }),
+  // Wall-clock stamp, stream frames only (STREAM_TS_TYPES in ws-forwarding.js):
   //   packages/server/src/ws-forwarding.js:27  `{ ...msg, serverTs: Date.now() }`
-  'serverTs',
+  Object.freeze({
+    key: 'serverTs',
+    site: 'packages/server/src/ws-forwarding.js:27',
+    types: Object.freeze(['stream_start', 'stream_delta', 'stream_end']),
+  }),
 ])
 
-const ENVELOPE_KEY_SET = new Set(TRANSPORT_ENVELOPE_KEYS)
+/** True when `key` on a frame of `type` is a transport-injected envelope key. */
+function isEnvelopeKey(type, key) {
+  return TRANSPORT_ENVELOPE_KEYS.some((e) => e.key === key && (!e.types || e.types.includes(type)))
+}
 
 /**
- * The top-level keys an arm declares, or null when it cannot be read as a plain
- * object shape (union, intersection, effect/pipe, or an object that accepts extra
- * keys via passthrough/catchall). Null means "cannot check", never "nothing unknown".
+ * The top-level keys an arm declares, or null when it is not a plain object arm
+ * (union, intersection, pipe or effect). Null means "cannot check", never "nothing
+ * unknown". A passthrough/catchall object still has a readable declared shape, so
+ * its undeclared extra keys are exactly what #7108 reports.
  *
  * @param {object} schema
  * @returns {Set<string> | null}
  */
 function declaredKeysOf(schema) {
-  const def = schema?._def
-  const kind = def?.type ?? def?.typeName
+  const kind = schema?._def?.type ?? schema?._def?.typeName
   if (kind !== 'object' && kind !== 'ZodObject') return null
-  const catchall = def?.catchall
-  if (catchall) {
-    const catchKind = catchall?._def?.type ?? catchall?._def?.typeName
-    if (catchKind !== 'never' && catchKind !== 'ZodNever') return null
-  }
   const shape = shapeOf(schema)
   if (!shape || typeof shape !== 'object') return null
   return new Set(Object.keys(shape))
@@ -267,7 +273,7 @@ export function validateOutbound(message) {
       const declared = declaredKeysOf(schema)
       const unknownKeys = declared === null
         ? null
-        : Object.keys(message).filter((k) => !declared.has(k) && !ENVELOPE_KEY_SET.has(k)).sort()
+        : Object.keys(message).filter((k) => !declared.has(k) && !isEnvelopeKey(type, k)).sort()
       // Preference: a clean diff, then "cannot check", then the fewest unknown keys.
       if (unknownKeys !== null && unknownKeys.length === 0) return { ok: true }
       if (best === null || (best.unknownKeys !== null && (unknownKeys === null || unknownKeys.length < best.unknownKeys.length))) {

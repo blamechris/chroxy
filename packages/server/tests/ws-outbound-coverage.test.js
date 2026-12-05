@@ -681,12 +681,30 @@ describe('#7085 outbound schema coverage', () => {
         assert.doesNotThrow(() => validateOutbound({ ...GOOD, surprise: { deep: true } }))
       })
 
-      it('excludes every transport-envelope key', () => {
-        assert.ok(TRANSPORT_ENVELOPE_KEYS.includes('sessionId'), 'sessionId is the decision\'s named envelope key')
-        for (const key of TRANSPORT_ENVELOPE_KEYS) {
-          assert.deepEqual(validateOutbound({ ...GOOD, [key]: 'x' }), { ok: true }, `${key} is injected downstream of the producer`)
+      it('excludes every transport-envelope key on the types it is injected on', () => {
+        assert.ok(TRANSPORT_ENVELOPE_KEYS.some((e) => e.key === 'sessionId'), 'sessionId is the decision\'s named envelope key')
+        for (const e of TRANSPORT_ENVELOPE_KEYS) {
+          assert.ok(e.site && /:\d+$/.test(e.site), `${e.key} names its injection site`)
+        }
+        for (const key of ['sessionId', 'seq']) {
+          assert.deepEqual(validateOutbound({ ...GOOD, [key]: 'x' }), { ok: true }, `${key} is injected on every type`)
         }
         assert.deepEqual(validateOutbound({ ...GOOD, sessionId: 's', extra: 1 }).unknownKeys, ['extra'])
+      })
+
+      it('serverTs is an envelope key on stream frames only', () => {
+        const stream = validateOutbound({ type: 'stream_delta', messageId: 'm', delta: 'd', serverTs: 1 })
+        assert.equal(stream.ok, true, JSON.stringify(stream))
+        assert.equal(stream.unknownKeys, undefined, 'serverTs on a stream_delta is injected, not unknown')
+        const other = validateOutbound({ ...GOOD, serverTs: 1 })
+        assert.deepEqual(other.unknownKeys, ['serverTs'], 'serverTs on a non-stream frame is reported')
+      })
+
+      it('diffs a passthrough arm instead of calling it unchecked', () => {
+        const r = validateOutbound({ type: 'message_queued', sessionId: 's', text: 't', queueLength: 0, undeclaredExtra: 1 })
+        assert.equal(r.ok, true, JSON.stringify(r))
+        assert.equal(r.unknownKeysUnchecked, undefined, 'a passthrough object has a readable shape')
+        assert.ok(r.unknownKeys.includes('undeclaredExtra'), JSON.stringify(r))
       })
 
       it('judges a frame against the accepting arm that declares its keys, not the first arm', () => {
