@@ -748,6 +748,7 @@ export class CodexAppServerSession extends BaseSession {
   _buildThreadParams(sandbox) {
     return {
       approvalPolicy: this._approvalPolicy(), // #6605 P2 — derived from permission mode
+      approvalsReviewer: this._approvalsReviewer(), // #9532 — approvals come to Chroxy, never codex's own reviewer
       cwd: this.cwd,
       sandbox,
       ...((this.model || this._defaultFallbackModel) ? { model: this.model || this._defaultFallbackModel } : {}),
@@ -785,6 +786,7 @@ export class CodexAppServerSession extends BaseSession {
     return {
       threadId: this._threadId,
       approvalPolicy: this._approvalPolicy(), // #6605 P2 — per-turn, tracks mode changes
+      approvalsReviewer: this._approvalsReviewer(), // #9532 — re-pinned every turn
       input,
       ...(this.model ? { model: this.model } : {}),
       // #7730 — the OTHER half of the asymmetry: on `turn/start`, `effort` IS a
@@ -2575,6 +2577,24 @@ export class CodexAppServerSession extends BaseSession {
   // any RPC, in Auto as in Approve.
   _approvalPolicy() {
     return 'on-request'
+  }
+
+  // #9532: who reviews an approval request. Always `user`, i.e. the client,
+  // which is Chroxy. A user's `~/.codex/config.toml` may set
+  // `approvals_reviewer = "auto_review"`; codex then hands every escalation to
+  // its own reviewer subagent and never sends Chroxy a requestApproval RPC, so
+  // the phone never hears about it and the permission floor never sees it.
+  // Pinned on thread/start and on every turn/start, so nothing the config says
+  // and no mode switch can move it.
+  //
+  // Auto is no exception. Auto is Chroxy's own unattended answer: the
+  // PermissionManager decides each request, and the floor (#7825) still
+  // reserves protected paths for a human. Letting codex's reviewer decide
+  // instead would skip that floor, which is exactly what #8619 kept Auto from
+  // doing. The native-resume contract (codex-native-resume.js) already
+  // requires `user` for the same reason.
+  _approvalsReviewer() {
+    return 'user'
   }
 
   // In-process permission responses (capabilities.inProcessPermissions) — thin

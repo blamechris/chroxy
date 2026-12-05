@@ -2407,10 +2407,11 @@ describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
       assert.ok(threadCall, 'thread/start was sent')
       assert.deepEqual(threadCall[1], {
         approvalPolicy: 'on-request',
+        approvalsReviewer: 'user',
         cwd: '/tmp',
         sandbox: CODEX_DEFAULT_SANDBOX,
       }, 'no `model` key when the operator set none — codex falls back to ~/.codex/config.toml')
-      assert.deepEqual(Object.keys(threadCall[1]), ['approvalPolicy', 'cwd', 'sandbox'])
+      assert.deepEqual(Object.keys(threadCall[1]), ['approvalPolicy', 'approvalsReviewer', 'cwd', 'sandbox'])
     } finally {
       s.destroy()
       cleanup()
@@ -2425,7 +2426,7 @@ describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
       await s.start()
       const params = calls.find(([m]) => m === 'thread/start')[1]
       assert.equal(params.model, 'gpt-5-codex')
-      assert.deepEqual(Object.keys(params), ['approvalPolicy', 'cwd', 'sandbox', 'model'])
+      assert.deepEqual(Object.keys(params), ['approvalPolicy', 'approvalsReviewer', 'cwd', 'sandbox', 'model'])
     } finally {
       s.destroy()
       cleanup()
@@ -2660,12 +2661,14 @@ describe('CodexAppServerSession — param builders (#7729)', () => {
     try {
       assert.deepEqual(s._buildThreadParams('workspace-write'), {
         approvalPolicy: 'on-request',
+        approvalsReviewer: 'user',
         cwd: '/tmp',
         sandbox: 'workspace-write',
       })
       s.model = 'gpt-5.5'
       assert.deepEqual(s._buildThreadParams('read-only'), {
         approvalPolicy: 'on-request',
+        approvalsReviewer: 'user',
         cwd: '/tmp',
         sandbox: 'read-only',
         model: 'gpt-5.5',
@@ -2684,12 +2687,14 @@ describe('CodexAppServerSession — param builders (#7729)', () => {
       assert.deepEqual(s._buildTurnParams(input), {
         threadId: 'th-9',
         approvalPolicy: 'on-request',
+        approvalsReviewer: 'user',
         input,
       })
       s.model = 'gpt-5.5'
       assert.deepEqual(s._buildTurnParams(input), {
         threadId: 'th-9',
         approvalPolicy: 'on-request',
+        approvalsReviewer: 'user',
         input,
         model: 'gpt-5.5',
       })
@@ -2714,6 +2719,23 @@ describe('CodexAppServerSession — param builders (#7729)', () => {
     }
   })
 
+  // #9532: a user's ~/.codex/config.toml can set approvals_reviewer =
+  // "auto_review", which routes every escalation to codex's own reviewer and
+  // never to Chroxy. Both builders pin `user` in every mode, Auto included.
+  it('approvalsReviewer is `user` on BOTH builders in every permission mode (#9532)', () => {
+    const { s, cleanup } = mkSession()
+    try {
+      for (const mode of ['approve', 'acceptEdits', 'plan', 'auto']) {
+        s.permissionMode = mode
+        assert.equal(s._buildThreadParams('read-only').approvalsReviewer, 'user', `thread/start in ${mode}`)
+        assert.equal(s._buildTurnParams([]).approvalsReviewer, 'user', `turn/start in ${mode}`)
+      }
+    } finally {
+      s.destroy()
+      cleanup()
+    }
+  })
+
   it('turn/start is SENT the builder output (the builder is wired, not merely correct)', async () => {
     const { s, cleanup, calls } = mkStartedSession({ model: 'gpt-5-codex' }, { 'thread/start': THREAD_START_ECHO, 'turn/start': { turn: { id: 'tu-1' } } })
     try {
@@ -2721,7 +2743,7 @@ describe('CodexAppServerSession — param builders (#7729)', () => {
       await s.sendMessage('hello')
       const turnCall = calls.find(([m]) => m === 'turn/start')
       assert.ok(turnCall, 'turn/start was sent')
-      assert.deepEqual(Object.keys(turnCall[1]), ['threadId', 'approvalPolicy', 'input', 'model'])
+      assert.deepEqual(Object.keys(turnCall[1]), ['threadId', 'approvalPolicy', 'approvalsReviewer', 'input', 'model'])
       assert.equal(turnCall[1].threadId, 'th-1')
       assert.equal(turnCall[1].model, 'gpt-5-codex')
       assert.equal(turnCall[1].input[0].text, 'hello')
@@ -2900,6 +2922,31 @@ describe('CodexAppServerSession — the effort reaches the wire (#7730)', () => 
     }
   })
 
+  // #9532: the reviewer pin reaches the wire on thread/start and on every turn,
+  // including the turns after a permission-mode switch.
+  it('approvalsReviewer `user` is sent on thread/start and on every turn across mode switches (#9532)', async () => {
+    const { s, cleanup, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO, 'turn/start': { turn: { id: 'tu-1' } } })
+    try {
+      await s.start()
+      assert.equal(calls.find(([m]) => m === 'thread/start')[1].approvalsReviewer, 'user')
+      // The session starts in approve: one turn there, then one after each switch.
+      const modes = ['approve', 'acceptEdits', 'plan', 'auto', 'approve']
+      for (const [i, mode] of modes.entries()) {
+        if (i > 0) assert.equal(s.setPermissionMode(mode), true, `switch to ${mode} accepted`)
+        assert.equal(s.permissionMode, mode)
+        await s.sendMessage(`turn ${i}`)
+        s._isBusy = false
+        s._activeTurn = null
+      }
+      const turns = calls.filter(([m]) => m === 'turn/start')
+      assert.equal(turns.length, modes.length)
+      assert.deepEqual(turns.map(([, p]) => p.approvalsReviewer), modes.map(() => 'user'))
+    } finally {
+      s.destroy()
+      cleanup()
+    }
+  })
+
   it('the effort rides EVERY subsequent turn, not just the one after the change', async () => {
     const { s, cleanup, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO, 'turn/start': { turn: { id: 'tu-1' } } })
     try {
@@ -2940,11 +2987,11 @@ describe('CodexAppServerSession — the effort reaches the wire (#7730)', () => 
     const { s, cleanup } = mkSession()
     try {
       s._threadId = 'th-9'
-      assert.deepEqual(Object.keys(s._buildThreadParams('read-only')), ['approvalPolicy', 'cwd', 'sandbox'])
-      assert.deepEqual(Object.keys(s._buildTurnParams([])), ['threadId', 'approvalPolicy', 'input'])
+      assert.deepEqual(Object.keys(s._buildThreadParams('read-only')), ['approvalPolicy', 'approvalsReviewer', 'cwd', 'sandbox'])
+      assert.deepEqual(Object.keys(s._buildTurnParams([])), ['threadId', 'approvalPolicy', 'approvalsReviewer', 'input'])
       s.setThinkingLevel('xhigh')
-      assert.deepEqual(Object.keys(s._buildThreadParams('read-only')), ['approvalPolicy', 'cwd', 'sandbox', 'config'])
-      assert.deepEqual(Object.keys(s._buildTurnParams([])), ['threadId', 'approvalPolicy', 'input', 'effort'])
+      assert.deepEqual(Object.keys(s._buildThreadParams('read-only')), ['approvalPolicy', 'approvalsReviewer', 'cwd', 'sandbox', 'config'])
+      assert.deepEqual(Object.keys(s._buildTurnParams([])), ['threadId', 'approvalPolicy', 'approvalsReviewer', 'input', 'effort'])
     } finally {
       s.destroy()
       cleanup()
