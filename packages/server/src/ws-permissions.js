@@ -16,6 +16,7 @@ import { buildPermissionRequestMessage } from '@chroxy/protocol'
 import { isBoundClient } from './environments/authority.js'
 import { NOT_DELEGABLE_TOOLS } from './permission-manager.js'
 import { HOOK_PERMISSION_DECISION_WINDOW_MS } from './permission-deadlines.js'
+import { agentNameForSession } from './utils/agent-name.js'
 
 const log = createLogger('ws')
 
@@ -462,8 +463,14 @@ export function createPermissionHandler({ sendFn, broadcastFn, validateBearerAut
         // and in the activity_update/activity_waiting/inactivity_warning
         // pushes (push-notification-handler.js). Omitted (not null) when the
         // request maps to no chroxy session, matching the broadcast's convention.
+        // #9533: name the owning session's agent. A prompt with no owning
+        // session comes from an external Claude Code session's hook, so it
+        // keeps "Claude".
+        const ownerEntry = ownerSessionId ? getSessionManager?.()?.getSession?.(ownerSessionId) ?? null : null
+        const agentName = agentNameForSession(ownerEntry, 'Claude')
+        const ownerName = typeof ownerEntry?.name === 'string' && ownerEntry.name ? ownerEntry.name : undefined
         settlePush(
-          pushManager.send('permission', 'Permission needed', `Claude wants to use: ${tool}`, { requestId, tool, sessionId: ownerSessionId || undefined }, 'permission'),
+          pushManager.send('permission', 'Permission needed', `${agentName} wants to use: ${tool}`, { requestId, tool, sessionId: ownerSessionId || undefined, sessionName: ownerName }, 'permission'),
           `permission requested: ${tool}`,
           log,
         )

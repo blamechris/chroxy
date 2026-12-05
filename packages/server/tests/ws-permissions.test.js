@@ -580,6 +580,37 @@ describe('createPermissionHandler', () => {
         'push data must carry the owning sessionId so a notification tap can route to it (#6792)')
     })
 
+    // #9533: a hook-routed prompt names its owning session's agent; one with
+    // no owning session comes from an external Claude Code hook and says Claude.
+    it('names the owning session provider in the push body (#9533)', async () => {
+      const pushManager = { send: mock.fn() }
+      class FakeTui { static get displayLabel() { return 'Claude Code (TUI · subscription)' } }
+      const ownerSession = { notifyPermissionPending: mock.fn(), notifyPermissionResolved: mock.fn() }
+      const findSessionByHookSecret = mock.fn(() => ({ session: ownerSession, sessionId: 'sess-tui' }))
+      const sm = { getSession: (id) => (id === 'sess-tui' ? { session: new FakeTui(), name: 'TUI work' } : null) }
+      const opts = makeHandlerOpts({ pushManager, findSessionByHookSecret, getSessionManager: mock.fn(() => sm) })
+      const { handlePermissionRequest, destroy } = createPermissionHandler(opts)
+      destroyFn = destroy
+      const req = makeReq(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } }), { authorization: 'Bearer hook-secret-push' })
+      handlePermissionRequest(req, makeRes())
+      await new Promise(r => setImmediate(r))
+      assert.equal(pushManager.send.mock.calls.length, 1)
+      const [category, , body, pushData] = pushManager.send.mock.calls[0].arguments
+      assert.equal(category, 'permission')
+      assert.equal(body, 'Claude Code wants to use: Bash')
+      assert.equal(pushData.sessionName, 'TUI work')
+    })
+
+    it('says Claude for a hook prompt with no owning session (#9533)', async () => {
+      const pushManager = { send: mock.fn() }
+      const opts = makeHandlerOpts({ pushManager })
+      const { handlePermissionRequest, destroy } = createPermissionHandler(opts)
+      destroyFn = destroy
+      handlePermissionRequest(makeReq(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'ls' } })), makeRes())
+      await new Promise(r => setImmediate(r))
+      assert.equal(pushManager.send.mock.calls[0].arguments[2], 'Claude wants to use: Bash')
+    })
+
     it('omits sessionId from the push data when the request maps to no chroxy session (#6792)', async () => {
       // No hook secret → ownerSessionId stays null → the push must not
       // invent a sessionId, matching the broadcast's #5667 convention.

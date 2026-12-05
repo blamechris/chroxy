@@ -1398,6 +1398,98 @@ describe('CodexAppServerSession — approval surfacing (#6605 Phase 2)', () => {
     })
   })
 
+  describe('requestUserInput becomes a question card (#9533)', () => {
+    const pick = { threadId: 't1', turnId: 'u1', itemId: 'item-q', isBlocking: true, questions: [
+      { id: 'word', header: 'Word', question: 'Which single word should I write?', isOther: true, isSecret: false,
+        options: [{ label: 'Teal', description: 'a colour' }, { label: 'Amber', description: '' }] },
+    ] }
+    // A failed assertion before the answer would leave the question's timeout
+    // running and stall the file instead of failing it. Clear whatever is
+    // still pending after every case.
+    let live = null
+    const open = (mode) => { live = mkApprovalSession(mode); return live }
+    afterEach(() => {
+      if (!live) return
+      live.s._permissions.clearAll()
+      live.cleanup()
+      live = null
+    })
+
+    it('emits a user_question with the codex question and options (was -32601 declined)', () => {
+      const { s, responded } = open('approve')
+      const qs = capture(s, ['user_question'])
+      s._onServerRequest({ id: 40, method: 'item/tool/requestUserInput', params: pick })
+      assert.equal(responded.length, 0, 'not declined, waiting for the user')
+      assert.equal(qs.length, 1)
+      const q = qs[0][1].questions[0]
+      assert.equal(q.question, 'Which single word should I write?')
+      assert.equal(q.header, 'Word')
+      assert.deepEqual(q.options, [{ label: 'Teal', description: 'a colour' }, { label: 'Amber' }])
+      assert.equal(qs[0][1].sourceToolUseId, 'item-q')
+      s.respondToQuestion('Teal', undefined, qs[0][1].toolUseId)
+    })
+
+    it('answers the RPC with the picked option keyed by question id', async () => {
+      const { s, responded } = open('auto')
+      const qs = capture(s, ['user_question'])
+      s._onServerRequest({ id: 41, method: 'item/tool/requestUserInput', params: pick })
+      s.respondToQuestion('Amber', undefined, qs[0][1].toolUseId)
+      await tick()
+      assert.deepEqual(responded, [[41, { answers: { word: { answers: ['Amber'] } } }]])
+    })
+
+    it('sends the typed text of an Other answer, not the Other label', async () => {
+      const { s, responded } = open('approve')
+      const qs = capture(s, ['user_question'])
+      s._onServerRequest({ id: 42, method: 'item/tool/requestUserInput', params: pick })
+      s.respondToQuestion('Other', undefined, qs[0][1].toolUseId, { freeformText: 'Saffron' })
+      await tick()
+      assert.deepEqual(responded, [[42, { answers: { word: { answers: ['Saffron'] } } }]])
+    })
+
+    it('maps a multi-question answer back to each id, keeping same-text questions apart', async () => {
+      const { s, responded } = open('approve')
+      const qs = capture(s, ['user_question'])
+      const params = { ...pick, questions: [
+        { id: 'a', header: 'A', question: 'Same?', isOther: false, isSecret: false, options: [{ label: 'x', description: '' }] },
+        { id: 'b', header: 'B', question: 'Same?', isOther: false, isSecret: false, options: null },
+      ] }
+      s._onServerRequest({ id: 43, method: 'item/tool/requestUserInput', params })
+      const shown = qs[0][1].questions.map((q) => q.question)
+      assert.deepEqual(shown, ['Same?', 'Same? (2)'])
+      assert.deepEqual(qs[0][1].questions[1].options, [], 'a free-text question has no options')
+      s.respondToQuestion('', { 'Same?': 'x', 'Same? (2)': 'typed' }, qs[0][1].toolUseId)
+      await tick()
+      assert.deepEqual(responded, [[43, { answers: { a: { answers: ['x'] }, b: { answers: ['typed'] } } }]])
+    })
+
+    it('refuses a secret question without showing it', () => {
+      const { s, responded } = open('approve')
+      const qs = capture(s, ['user_question'])
+      const params = { ...pick, questions: [{ ...pick.questions[0], isSecret: true }] }
+      s._onServerRequest({ id: 44, method: 'item/tool/requestUserInput', params })
+      assert.equal(qs.length, 0, 'a secret question is never put on a card')
+      assert.equal(responded[0][0], 44)
+      assert.ok(responded[0][1].error, 'answered with an error')
+    })
+
+    it('a stopped turn answers codex with an error, not an empty answer', async () => {
+      const { s, responded } = open('approve')
+      capture(s, ['user_question'])
+      s._onServerRequest({ id: 45, method: 'item/tool/requestUserInput', params: pick })
+      s._turnAbort.abort()
+      await tick()
+      assert.equal(responded[0][0], 45)
+      assert.ok(responded[0][1].error)
+    })
+
+    it('a request with no questions is an error', () => {
+      const { s, responded } = open('approve')
+      s._onServerRequest({ id: 46, method: 'item/tool/requestUserInput', params: { ...pick, questions: [] } })
+      assert.ok(responded[0][1].error)
+    })
+  })
+
   describe('MCP connector elicitation surfacing (#6635)', () => {
     const elicitParams = { serverName: 'github', threadId: 't1', mode: 'form', message: 'Allow writing a comment to issue #42?', requestedSchema: {} }
 

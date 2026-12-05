@@ -191,7 +191,7 @@ describe('PushNotificationHandler — sink-agnostic gate (#5413 Phase 2)', () =>
   it('a Discord-only setup gets error and waiting pushes too', () => {
     const { sessionManager, sends } = makeFakes({ hasTokens: false, hasConfiguredSinks: true, wsServer: fakeWsServer() })
     sessionManager.emit('session_event', { sessionId: 's1', event: 'error', data: { message: 'boom' } })
-    sessionManager.emit('session_event', { sessionId: 's1', event: 'permission_request', data: { tool: 'Bash' } })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'user_question', data: {} })
     assert.deepEqual(sends.map((s) => s.category), ['activity_error', 'activity_waiting'])
   })
 
@@ -227,12 +227,13 @@ describe('PushNotificationHandler — per-event push fan-out', () => {
     assert.equal(sends[0].data.detail, 'boom')
   })
 
-  it('permission_request sends an activity_waiting push with the tool', () => {
+  // #9533: one prompt, one notification. The event normalizer's `permission`
+  // push (it carries the requestId the lock-screen actions need) is the only
+  // one for a permission_request; this handler used to send a second.
+  it('permission_request sends no push from this handler (#9533)', () => {
     const { sessionManager, sends } = makeFakes({ wsServer: fakeWsServer() })
     sessionManager.emit('session_event', { sessionId: 's1', event: 'permission_request', data: { tool: 'Bash' } })
-    assert.equal(sends.length, 1)
-    assert.equal(sends[0].category, 'activity_waiting')
-    assert.equal(sends[0].data.detail, 'Bash')
+    assert.equal(sends.length, 0)
   })
 
   it('user_question sends an activity_waiting push', () => {
@@ -241,6 +242,24 @@ describe('PushNotificationHandler — per-event push fan-out', () => {
     assert.equal(sends.length, 1)
     assert.equal(sends[0].category, 'activity_waiting')
     assert.equal(sends[0].data.state, 'waiting')
+  })
+
+  // #9533: the question push names the session's agent, not "Claude".
+  it('user_question names the session provider in the push body (#9533)', () => {
+    const { sessionManager, sends } = makeFakes({ wsServer: fakeWsServer() })
+    class FakeCodex { static get displayLabel() { return 'OpenAI Codex (app-server)' } }
+    class FakeSdk { static get displayLabel() { return 'Claude Code (SDK)' } }
+    sessionManager.getSession = (id) => ({ name: `name-${id}`, session: id === 'cx' ? new FakeCodex() : new FakeSdk() })
+    sessionManager.emit('session_event', { sessionId: 'cx', event: 'user_question', data: {} })
+    sessionManager.emit('session_event', { sessionId: 'sd', event: 'user_question', data: {} })
+    assert.deepEqual(sends.map((s) => s.body), ['OpenAI Codex has a question', 'Claude Code has a question'])
+    assert.equal(sends[0].data.sessionName, 'name-cx')
+  })
+
+  it('user_question with no known provider says "The agent" (#9533)', () => {
+    const { sessionManager, sends } = makeFakes({ wsServer: fakeWsServer() })
+    sessionManager.emit('session_event', { sessionId: 's1', event: 'user_question', data: {} })
+    assert.equal(sends[0].body, 'The agent has a question')
   })
 
   it('inactivity_warning pushes regardless of active viewers (#3899)', () => {

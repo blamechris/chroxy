@@ -9,6 +9,7 @@ import { permissionScope } from './permission-scope.js'
 import { resolvedByField } from './permission-resolved-by.js'
 import { buildThinkingLevelChanged } from './thinking-level-wire.js'
 import { buildFolderTrustStateMessageIfCached, folderTrustFrameApplies } from './folder-trust-wire.js'
+import { agentNameForSession } from './utils/agent-name.js'
 
 const log = createLogger('event-normalizer')
 
@@ -702,43 +703,50 @@ Object.assign(EVENT_MAP, {
     registrations: [{ map: 'question', key: data.toolUseId, value: ctx.sessionId }],
   }),
 
-  permission_request: (data, ctx) => ({
-    messages: [{
-      msg: buildPermissionRequestMessage({
-        requestId: data.requestId,
-        tool: data.tool,
-        description: data.description,
-        input: data.input,
-        remainingMs: data.remainingMs,
-        // #7968: the permission-floor verdict permission-manager.js computed
-        // (protectedTarget / isFlooredTarget) for this prompt. Coerced to a
-        // real boolean, and FAIL-CLOSED: only an explicit `false` goes out as
-        // `false`. A missing or non-boolean value means the emitter stated no
-        // verdict, and `false` is the one value a consumer (#7854's
-        // agent-control) reads as clearance to `allow` unattended — so
-        // "unknown" must become `true` here, never `false`.
-        floored: data.floored !== false,
-        explicitConsent: data.explicitConsent,
-        nonDelegable: data.nonDelegable,
-      }),
-    }],
-    registrations: [{ map: 'permission', key: data.requestId, value: ctx.sessionId }],
-    sideEffects: [{
-      type: 'push',
-      category: 'permission',
-      title: 'Permission needed',
-      body: `Claude wants to use: ${data.tool}`,
-      // #6792: carry the triggering sessionId in the push data (data-only,
-      // doesn't change the visible notification) so a notification tap can
-      // route straight to this session — matches the registration above and
-      // the sessionId already carried by the HTTP hook path's push
-      // (ws-permissions.js) and the activity_* pushes. #6847 "omit not null":
-      // include the key ONLY when truthy so the wire shape matches the HTTP
-      // hook path (ws-permissions.js), which omits it for the null-ctx path.
-      data: { requestId: data.requestId, tool: data.tool, ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}) },
-      channelId: 'permission',
-    }],
-  }),
+  permission_request: (data, ctx) => {
+    // #9533: name the session's agent, not "Claude", and carry the session name
+    // the dropped duplicate `activity_waiting` push used to (the Discord sink
+    // keys its status embed on it).
+    const entry = ctx.getSessionEntry?.() ?? null
+    const sessionName = typeof entry?.name === 'string' && entry.name ? entry.name : null
+    return {
+      messages: [{
+        msg: buildPermissionRequestMessage({
+          requestId: data.requestId,
+          tool: data.tool,
+          description: data.description,
+          input: data.input,
+          remainingMs: data.remainingMs,
+          // #7968: the permission-floor verdict permission-manager.js computed
+          // (protectedTarget / isFlooredTarget) for this prompt. Coerced to a
+          // real boolean, and FAIL-CLOSED: only an explicit `false` goes out as
+          // `false`. A missing or non-boolean value means the emitter stated no
+          // verdict, and `false` is the one value a consumer (#7854's
+          // agent-control) reads as clearance to `allow` unattended — so
+          // "unknown" must become `true` here, never `false`.
+          floored: data.floored !== false,
+          explicitConsent: data.explicitConsent,
+          nonDelegable: data.nonDelegable,
+        }),
+      }],
+      registrations: [{ map: 'permission', key: data.requestId, value: ctx.sessionId }],
+      sideEffects: [{
+        type: 'push',
+        category: 'permission',
+        title: 'Permission needed',
+        body: `${agentNameForSession(entry)} wants to use: ${data.tool}`,
+        // #6792: carry the triggering sessionId in the push data (data-only,
+        // doesn't change the visible notification) so a notification tap can
+        // route straight to this session — matches the registration above and
+        // the sessionId already carried by the HTTP hook path's push
+        // (ws-permissions.js) and the activity_* pushes. #6847 "omit not null":
+        // include the key ONLY when truthy so the wire shape matches the HTTP
+        // hook path (ws-permissions.js), which omits it for the null-ctx path.
+        data: { requestId: data.requestId, tool: data.tool, ...(ctx.sessionId ? { sessionId: ctx.sessionId } : {}), ...(sessionName ? { sessionName } : {}) },
+        channelId: 'permission',
+      }],
+    }
+  },
 
   permission_expired: (data, ctx) => ({
     // #7379: retiring the card in the clients is only half of it — the daemon's

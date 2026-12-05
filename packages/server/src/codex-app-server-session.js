@@ -2253,6 +2253,14 @@ export class CodexAppServerSession extends BaseSession {
       this._routeMcpElicitation(id, params)
       return
     }
+    if (method === 'item/tool/requestUserInput') {
+      // #9533: codex is asking the user a question. Surface it as a Chroxy
+      // question card (the same AskUserQuestion flow SDK sessions use) and answer
+      // the RPC with what the user picked or typed. Was declined with -32601, so
+      // the question only ever reached the user as end-of-turn text.
+      this._routeUserInput(id, params)
+      return
+    }
     ;(this._log || log).warn(`codex app-server: unsupported serverRequest ${method} — declining`)
     this._client?.respondError(id, -32601, 'unsupported request')
   }
@@ -2446,6 +2454,79 @@ export class CodexAppServerSession extends BaseSession {
     // decline is always the safe status quo (matches the pre-#6635 -32601 outcome).
     const action = allow && !this._elicitationRequiresContent(params) ? 'accept' : 'decline'
     this._client?.respond(rpcId, { action })
+  }
+
+  // #9533: bridge `item/tool/requestUserInput` (ToolRequestUserInputParams:
+  // questions[] of { id, header, question, isOther, isSecret, options[]|null })
+  // into PermissionManager's AskUserQuestion flow, which emits `user_question`
+  // and resolves when the user answers, the turn is stopped or the question times
+  // out. The response is ToolRequestUserInputResponse:
+  // { answers: { [questionId]: { answers: string[] } } }.
+  //
+  // A secret question is refused rather than shown: the card, its answer and the
+  // session's history are not a place for a password. Anything that ends the
+  // question without an answer (Stop, timeout, a newer question) is a JSON-RPC
+  // error, so codex sees the tool call fail instead of an empty answer it could
+  // mistake for the user's choice.
+  async _routeUserInput(rpcId, params) {
+    const raw = Array.isArray(params?.questions) ? params.questions.filter((q) => q && typeof q === 'object') : []
+    if (raw.length === 0) {
+      this._client?.respondError(rpcId, -32602, 'requestUserInput carried no questions')
+      return
+    }
+    if (raw.some((q) => q.isSecret === true)) {
+      ;(this._log || log).warn('codex app-server: secret requestUserInput is not shown in Chroxy — declining (#9533)')
+      this._client?.respondError(rpcId, -32000, 'Secret input cannot be collected through Chroxy; ask the user to provide it another way.')
+      return
+    }
+    // The answers come back keyed by question TEXT (the AskUserQuestion
+    // contract), so two questions with the same text would share one answer.
+    // Make each text unique before it is shown.
+    const used = new Set()
+    const mapped = raw.map((q, i) => {
+      const base = (typeof q.question === 'string' && q.question.trim()) || (typeof q.header === 'string' && q.header.trim()) || `Question ${i + 1}`
+      let text = base
+      for (let n = 2; used.has(text); n++) text = `${base} (${n})`
+      used.add(text)
+      const options = Array.isArray(q.options)
+        ? q.options
+          .filter((o) => o && typeof o.label === 'string' && o.label.length > 0)
+          .map((o) => ({ label: o.label, ...(typeof o.description === 'string' && o.description ? { description: o.description } : {}) }))
+        : []
+      return {
+        id: typeof q.id === 'string' && q.id ? q.id : `q${i}`,
+        question: {
+          question: text,
+          ...(typeof q.header === 'string' && q.header ? { header: q.header } : {}),
+          options,
+          multiSelect: false,
+        },
+      }
+    })
+    let result
+    try {
+      result = await this._permissions.handlePermission(
+        'AskUserQuestion',
+        { questions: mapped.map((m) => m.question) },
+        this._turnAbort?.signal,
+        this.permissionMode,
+        undefined,
+        typeof params?.itemId === 'string' && params.itemId ? params.itemId : undefined,
+      )
+    } catch (err) {
+      result = { behavior: 'deny', message: err?.message || 'question error' }
+    }
+    if (result?.behavior !== 'allow') {
+      this._client?.respondError(rpcId, -32000, result?.message || 'The user did not answer')
+      return
+    }
+    const given = result.updatedInput?.answers || {}
+    const answers = {}
+    for (const m of mapped) {
+      const value = given[m.question.question]
+      if (typeof value === 'string' && value.length > 0) answers[m.id] = { answers: [value] }
+    }
+    this._client?.respond(rpcId, { answers })
   }
 
   // True when accepting would need structured `content` we can't yet collect:

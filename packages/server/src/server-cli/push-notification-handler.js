@@ -23,6 +23,7 @@ import {
   composeReadyNotificationBody,
   readBackgroundTaskSnapshot,
 } from '../notifications/ready-body.js'
+import { agentNameForSession } from '../utils/agent-name.js'
 
 export class PushNotificationHandler {
   /**
@@ -219,17 +220,14 @@ export class PushNotificationHandler {
           // branches above (#3866).
           log.debug(`Idle push suppressed for ${sessionId}: wsServer not yet initialized`)
         }
-      } else if (event === 'permission_request') {
-        const sessionName = sessionManager.getSession(sessionId)?.name
-        pushManager.send('activity_waiting', 'Waiting for approval', `Permission needed: ${data.tool}`, {
-          sessionId,
-          sessionName,
-          state: 'waiting',
-          detail: data.tool,
-        })
       } else if (event === 'user_question') {
-        const sessionName = sessionManager.getSession(sessionId)?.name
-        pushManager.send('activity_waiting', 'Input needed', 'Claude has a question', {
+        // #9533: a permission_request is NOT pushed here. The event normalizer's
+        // `permission` push (with the requestId the lock-screen Approve/Deny
+        // actions need) is the one notification for it; this one used to buzz
+        // the phone a second time for the same prompt.
+        const entry = sessionManager.getSession(sessionId)
+        const sessionName = entry?.name
+        pushManager.send('activity_waiting', 'Input needed', `${agentNameForSession(entry)} has a question`, {
           sessionId,
           sessionName,
           state: 'waiting',
