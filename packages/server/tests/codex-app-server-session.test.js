@@ -1447,20 +1447,36 @@ describe('CodexAppServerSession — approval surfacing (#6605 Phase 2)', () => {
       assert.deepEqual(responded, [[42, { answers: { word: { answers: ['Saffron'] } } }]])
     })
 
-    it('maps a multi-question answer back to each id, keeping same-text questions apart', async () => {
+    // The clients' multi-question form takes neither free text nor Other text,
+    // so each codex question is its own single-question card, asked in turn.
+    it('asks several questions one card at a time and maps each answer to its id', async () => {
       const { s, responded } = open('approve')
       const qs = capture(s, ['user_question'])
       const params = { ...pick, questions: [
-        { id: 'a', header: 'A', question: 'Same?', isOther: false, isSecret: false, options: [{ label: 'x', description: '' }] },
+        { id: 'a', header: 'A', question: 'Same?', isOther: true, isSecret: false, options: [{ label: 'x', description: '' }] },
         { id: 'b', header: 'B', question: 'Same?', isOther: false, isSecret: false, options: null },
       ] }
       s._onServerRequest({ id: 43, method: 'item/tool/requestUserInput', params })
-      const shown = qs[0][1].questions.map((q) => q.question)
-      assert.deepEqual(shown, ['Same?', 'Same? (2)'])
-      assert.deepEqual(qs[0][1].questions[1].options, [], 'a free-text question has no options')
-      s.respondToQuestion('', { 'Same?': 'x', 'Same? (2)': 'typed' }, qs[0][1].toolUseId)
+      assert.equal(qs.length, 1, 'only the first question is shown')
+      assert.equal(qs[0][1].questions.length, 1)
+      s.respondToQuestion('Other', undefined, qs[0][1].toolUseId, { freeformText: 'typed a' })
       await tick()
-      assert.deepEqual(responded, [[43, { answers: { a: { answers: ['x'] }, b: { answers: ['typed'] } } }]])
+      assert.equal(qs.length, 2, 'the second question follows the first answer')
+      assert.deepEqual(qs[1][1].questions[0].options, [], 'a free-text question has no options')
+      assert.equal(responded.length, 0, 'codex is answered once, after the last question')
+      s.respondToQuestion('typed b', undefined, qs[1][1].toolUseId)
+      await tick()
+      assert.deepEqual(responded, [[43, { answers: { a: { answers: ['typed a'] }, b: { answers: ['typed b'] } } }]])
+    })
+
+    it('an unresolved Other sentinel is not passed to codex as the answer', async () => {
+      const { s, responded } = open('approve')
+      const qs = capture(s, ['user_question'])
+      s._onServerRequest({ id: 47, method: 'item/tool/requestUserInput', params: pick })
+      s.respondToQuestion('__chroxy_other__', undefined, qs[0][1].toolUseId)
+      await tick()
+      assert.equal(responded[0][0], 47)
+      assert.ok(responded[0][1].error, 'answered with an error, not the sentinel')
     })
 
     it('refuses a secret question without showing it', () => {

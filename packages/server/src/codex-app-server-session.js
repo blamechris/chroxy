@@ -27,6 +27,10 @@ import { createLogger, loggerForSession } from './logger.js'
 import { USAGE_LIMIT_CODE } from './claude-tui/usage-limit.js'
 import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_VERSION, nativeRestoreError, nativeMachineId, bindNativeOwnership, validateLocator, validateEcho, policyNoBroader, writeBindings, resumeParams, sandboxMode } from './codex-native-resume.js'
 
+// #9533: the value the clients give the Other option they add to every
+// question (store-core OTHER_OPTION_VALUE). Never a real answer.
+const OTHER_SENTINEL = '__chroxy_other__'
+
 // Image extensions codex can attach for VISION via a `localImage` input item.
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'])
 
@@ -2463,8 +2467,14 @@ export class CodexAppServerSession extends BaseSession {
   // out. The response is ToolRequestUserInputResponse:
   // { answers: { [questionId]: { answers: string[] } } }.
   //
+  // Each question is asked as its OWN card, one after another. The clients'
+  // single-question card takes free text (a question with no options) and the
+  // typed text of an Other answer; their multi-question form does neither, so a
+  // codex question with no options could not be answered there and an Other
+  // pick would come back as the client's internal sentinel.
+  //
   // A secret question is refused rather than shown: the card, its answer and the
-  // session's history are not a place for a password. Anything that ends the
+  // session's history are not a place for a password. Anything that ends a
   // question without an answer (Stop, timeout, a newer question) is a JSON-RPC
   // error, so codex sees the tool call fail instead of an empty answer it could
   // mistake for the user's choice.
@@ -2479,52 +2489,34 @@ export class CodexAppServerSession extends BaseSession {
       this._client?.respondError(rpcId, -32000, 'Secret input cannot be collected through Chroxy; ask the user to provide it another way.')
       return
     }
-    // The answers come back keyed by question TEXT (the AskUserQuestion
-    // contract), so two questions with the same text would share one answer.
-    // Make each text unique before it is shown.
-    const used = new Set()
-    const mapped = raw.map((q, i) => {
-      const base = (typeof q.question === 'string' && q.question.trim()) || (typeof q.header === 'string' && q.header.trim()) || `Question ${i + 1}`
-      let text = base
-      for (let n = 2; used.has(text); n++) text = `${base} (${n})`
-      used.add(text)
+    const sourceToolUseId = typeof params?.itemId === 'string' && params.itemId ? params.itemId : undefined
+    const answers = {}
+    for (const [i, q] of raw.entries()) {
+      const text = (typeof q.question === 'string' && q.question.trim()) || (typeof q.header === 'string' && q.header.trim()) || `Question ${i + 1}`
       const options = Array.isArray(q.options)
         ? q.options
           .filter((o) => o && typeof o.label === 'string' && o.label.length > 0)
           .map((o) => ({ label: o.label, ...(typeof o.description === 'string' && o.description ? { description: o.description } : {}) }))
         : []
-      return {
-        id: typeof q.id === 'string' && q.id ? q.id : `q${i}`,
-        question: {
-          question: text,
-          ...(typeof q.header === 'string' && q.header ? { header: q.header } : {}),
-          options,
-          multiSelect: false,
-        },
+      const question = { question: text, ...(typeof q.header === 'string' && q.header ? { header: q.header } : {}), options, multiSelect: false }
+      let result
+      try {
+        result = await this._permissions.handlePermission('AskUserQuestion', { questions: [question] }, this._turnAbort?.signal, this.permissionMode, undefined, sourceToolUseId)
+      } catch (err) {
+        result = { behavior: 'deny', message: err?.message || 'question error' }
       }
-    })
-    let result
-    try {
-      result = await this._permissions.handlePermission(
-        'AskUserQuestion',
-        { questions: mapped.map((m) => m.question) },
-        this._turnAbort?.signal,
-        this.permissionMode,
-        undefined,
-        typeof params?.itemId === 'string' && params.itemId ? params.itemId : undefined,
-      )
-    } catch (err) {
-      result = { behavior: 'deny', message: err?.message || 'question error' }
-    }
-    if (result?.behavior !== 'allow') {
-      this._client?.respondError(rpcId, -32000, result?.message || 'The user did not answer')
-      return
-    }
-    const given = result.updatedInput?.answers || {}
-    const answers = {}
-    for (const m of mapped) {
-      const value = given[m.question.question]
-      if (typeof value === 'string' && value.length > 0) answers[m.id] = { answers: [value] }
+      if (result?.behavior !== 'allow') {
+        this._client?.respondError(rpcId, -32000, result?.message || 'The user did not answer')
+        return
+      }
+      const value = result.updatedInput?.answers?.[text]
+      // An unresolved Other pick (a client that sent its sentinel instead of the
+      // typed text) is not an answer the agent should act on.
+      if (typeof value !== 'string' || value.length === 0 || value === OTHER_SENTINEL) {
+        this._client?.respondError(rpcId, -32000, 'The user did not give an answer')
+        return
+      }
+      answers[typeof q.id === 'string' && q.id ? q.id : `q${i}`] = { answers: [value] }
     }
     this._client?.respond(rpcId, { answers })
   }
