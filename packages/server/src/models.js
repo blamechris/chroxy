@@ -943,7 +943,17 @@ export function createModelsRegistry(hooks = {}) {
    * unrelated to this map.
    */
   function resolveDeclaredRowWindow(row) {
-    if (!isUnpersistableDeclaredRow(row.fullId)) return row
+    if (!isUnpersistableDeclaredRow(row.fullId)) {
+      // #9562 — a row a provider (or the seed) supplies shows what it learned,
+      // exactly as `updateModels` displays it. An overlay reload or cache-warm
+      // rebuilds such a row at its seed/cached window; without this the learned
+      // override stayed in the map under a window that disagreed with it, and
+      // `updateContextWindow(<id>, <seed window>)` then read as a no-op, so the
+      // next refresh resurrected the stale override.
+      const learned = contextWindowOverrides.get(row.fullId)
+      if (learned === undefined || learned === row.contextWindow) return row
+      return { ...row, contextWindow: learned }
+    }
     const resolved = contextWindowOverrides.get(row.fullId)
       ?? overlayDeclaredFullIds.get(row.fullId)?.contextWindow
       ?? learnedContextWindows.get(row.fullId)
@@ -1293,6 +1303,9 @@ export function createModelsRegistry(hooks = {}) {
       // are invalid (the sample is capped to avoid log bloat).
       let droppedCount = 0
       const droppedSample = []
+      // #9562 — the window the CALLER reported per id (undefined when none),
+      // before any learned override, for the overlay-replay snapshot below.
+      const callerWindows = new Map()
       const converted = sdkModels
         .filter(m => {
           const ok = m && typeof m.value === 'string' && m.value.length > 0
@@ -1343,6 +1356,7 @@ export function createModelsRegistry(hooks = {}) {
           // 200k default — and (b) any caller with no provider metadata hook
           // at all, which is the shape the follow-on stamping producers and
           // the cache-reload path feed.
+          callerWindows.set(fullId, usableContextWindow(m))
           const reportedWindow = usableContextWindow(m)
             ?? providerMeta?.contextWindow
             ?? resolveContextWindowFn(fullId)
@@ -1633,12 +1647,28 @@ export function createModelsRegistry(hooks = {}) {
       // Keep provider observations for overlay reloads. Claude retains its
       // reconciled provider rows (never declaration-only rows); other providers
       // retain the raw replacement snapshot. Re-derive against the new overlay.
+      // #9562 — the replay must hand `updateModels` what the provider REPORTED,
+      // not the window the row displays: a learned override is already in
+      // `m.contextWindow`, and replaying it would record the learned 200K as the
+      // row's capability and drop its [1m] variant. A fresh row's reported
+      // window is `callerWindows`; a retained live row keeps what the previous
+      // snapshot held. Undefined stays undefined (the key is omitted), so a row
+      // the provider gave no window replays with none and resolves the same chain.
+      const previousReported = new Map(
+        (isClaudeRegistry && Array.isArray(lastSdkModels) ? lastSdkModels : []).map(r => [r.fullId, r.contextWindow]),
+      )
       lastSdkModels = isClaudeRegistry
         // #8967: only LIVE-reported rows are replayed by applyOverlay; a kept
         // in-use cache row must not be laundered into a live observation.
-        ? converted.filter(m => providerReportedFullIds.has(m.fullId) && liveReportedFullIds.has(m.fullId)).map(m => ({
-          ...m, value: m.fullId, displayName: m.id === nextDefault ? `Default (${m.label})` : m.label,
-        }))
+        ? converted.filter(m => providerReportedFullIds.has(m.fullId) && liveReportedFullIds.has(m.fullId)).map(m => {
+          const { contextWindow: _displayed, ...rest } = m
+          const reported = callerWindows.has(m.fullId) ? callerWindows.get(m.fullId) : previousReported.get(m.fullId)
+          return {
+            ...rest,
+            ...(reported === undefined ? {} : { contextWindow: reported }),
+            value: m.fullId, displayName: m.id === nextDefault ? `Default (${m.label})` : m.label,
+          }
+        })
         : sdkModels
       for (const fullId of [...capabilityWindows.keys()]) {
         if (!converted.some(m => m.fullId === fullId)) capabilityWindows.delete(fullId)

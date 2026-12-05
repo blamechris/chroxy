@@ -477,6 +477,134 @@ describe('a seed row keeps what it learned, and a base row keeps its [1m] varian
   })
 })
 
+// #9562 — an overlay reload replays the live pass with what the provider
+// REPORTED, so the learned window neither becomes the row's capability (which
+// dropped its [1m] variant) nor survives under a displayed window that disagrees.
+describe('an overlay reload keeps what a row can do and what it learned (#9562)', () => {
+  const SEED = FALLBACK_MODELS.find((m) => m.fullId.startsWith('claude-sonnet-5') && !m.fullId.endsWith('[1m]') && m.contextWindow >= 1_000_000)
+  const OTHER = { value: 'claude-opus-4-1', displayName: 'Opus 4.1' }
+  const variantOf = (r, id = SEED.fullId) => r.getModels().find((m) => m.fullId === `${id}[1m]`)
+  const baseOf = (r, id = SEED.fullId) => r.getModels().find((m) => m.fullId === id)
+  const overlayLabel = () => new Map([['claude-extra-1', { fullId: 'claude-extra-1', shortId: 'extra', label: 'Extra Model' }]])
+  const liveOneMillion = [OTHER, { value: SEED.fullId, displayName: 'Sonnet', contextWindow: 1_000_000 }]
+
+  it('a live 1M base that learned 200K keeps its variant across an empty overlay reload', () => {
+    const r = createModelsRegistry()
+    r.updateModels(liveOneMillion)
+    assert.ok(variantOf(r), 'precondition: variant minted')
+    assert.equal(r.updateContextWindow(SEED.fullId, 200000), true)
+    r.updateModels(liveOneMillion) // a refresh snapshots the row WITH its learned window
+    assert.ok(variantOf(r), 'precondition: the refresh keeps the variant')
+    r.applyOverlay(new Map())
+    assert.ok(variantOf(r), 'the replay must not record the learned 200K as the capability')
+    assert.equal(baseOf(r).contextWindow, 200000, 'the learned window still wins on display')
+  })
+
+  it('and across an overlay that only declares an unrelated row', () => {
+    const r = createModelsRegistry()
+    r.updateModels(liveOneMillion)
+    assert.equal(r.updateContextWindow(SEED.fullId, 200000), true)
+    r.updateModels(liveOneMillion)
+    r.applyOverlay(overlayLabel())
+    assert.equal(baseOf(r, 'claude-extra-1')?.label, 'Extra Model', 'precondition: the overlay applied')
+    assert.ok(variantOf(r), 'the [1m] choice survives')
+    assert.equal(baseOf(r).contextWindow, 200000)
+  })
+
+  it('a base the provider reports at 200K (heuristic 1M) still gets no variant after a replay', () => {
+    const r = createModelsRegistry({ resolveContextWindow: () => 1_000_000 })
+    r.updateModels([OTHER, { value: SEED.fullId, displayName: 'Sonnet', contextWindow: 200000 }])
+    assert.equal(variantOf(r), undefined, 'precondition: no variant')
+    r.applyOverlay(new Map())
+    assert.equal(variantOf(r), undefined, 'replay, unlearned')
+    assert.equal(r.updateContextWindow(SEED.fullId, 150000), true)
+    r.updateModels([OTHER, { value: SEED.fullId, displayName: 'Sonnet', contextWindow: 200000 }])
+    r.applyOverlay(overlayLabel())
+    assert.equal(variantOf(r), undefined, 'replay, learned')
+    assert.equal(baseOf(r).contextWindow, 150000)
+  })
+
+  it('a row the provider gave no window replays with the capability its live pass recorded', () => {
+    const ID = 'claude-opus-4-1'
+    // The metadata hook says 300K while the heuristic says 1M: a replay that
+    // substituted the heuristic for the missing reported window would mint a variant.
+    const r = createModelsRegistry({
+      resolveContextWindow: () => 1_000_000,
+      getModelMetadata: (id) => (id === ID ? { contextWindow: 300000 } : null),
+    })
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1' }])
+    assert.equal(baseOf(r, ID).contextWindow, 300000, 'precondition: the hook window')
+    assert.equal(variantOf(r, ID), undefined, 'precondition: no variant')
+    assert.equal(r.updateContextWindow(ID, 150000), true)
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1' }])
+    r.applyOverlay(new Map())
+    assert.equal(variantOf(r, ID), undefined, 'no capability may be invented')
+    assert.equal(baseOf(r, ID).contextWindow, 150000)
+  })
+
+  it('a row the provider gave no window keeps a 1M variant it earned from the heuristic', () => {
+    const ID = 'claude-opus-4-1'
+    const r = createModelsRegistry({ resolveContextWindow: () => 1_000_000 })
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1' }])
+    assert.ok(variantOf(r, ID), 'precondition: variant minted')
+    assert.equal(r.updateContextWindow(ID, 200000), true)
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1' }])
+    r.applyOverlay(new Map())
+    assert.ok(variantOf(r, ID), 'same capability as the live pass')
+  })
+
+  it('a retained live row replays with its original reported window, not the learned one', () => {
+    const r = createModelsRegistry()
+    r.updateModels(liveOneMillion)
+    assert.equal(r.updateContextWindow(SEED.fullId, 200000), true)
+    r.updateModels([OTHER, { value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+    assert.ok(baseOf(r), 'precondition: the live row is retained')
+    r.applyOverlay(new Map())
+    assert.ok(variantOf(r), 'the retained row still replays as 1M-capable')
+  })
+
+  it('a seed row: relearning the seed window after an overlay reload is not a no-op, and no refresh resurrects the override', () => {
+    const r = createModelsRegistry()
+    assert.equal(r.updateContextWindow(SEED.fullId, 150000), true)
+    r.applyOverlay(new Map())
+    assert.equal(baseOf(r).contextWindow, 150000, 'the learned window and the display agree after the reload')
+    assert.equal(r.updateContextWindow(SEED.fullId, SEED.contextWindow), true, 'relearning the seed window must register')
+    r.updateModels([OTHER])
+    assert.equal(baseOf(r).contextWindow, SEED.contextWindow, 'the next refresh shows the seed window')
+    assert.ok(variantOf(r))
+  })
+
+  it('a live row: the same sequence never resurrects the override', () => {
+    const r = createModelsRegistry()
+    r.updateModels(liveOneMillion)
+    assert.equal(r.updateContextWindow(SEED.fullId, 150000), true)
+    r.updateModels(liveOneMillion)
+    r.applyOverlay(new Map())
+    assert.equal(baseOf(r).contextWindow, 150000)
+    assert.ok(variantOf(r), 'the variant survives')
+    assert.equal(r.updateContextWindow(SEED.fullId, 1_000_000), true)
+    r.updateModels(liveOneMillion)
+    assert.equal(baseOf(r).contextWindow, 1_000_000)
+    assert.ok(variantOf(r))
+  })
+
+  it('a row with no capability entry is still denied, replay or not', () => {
+    const ID = 'claude-opus-4-1'
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-cap-none-9562-'))
+    const file = join(dir, 'models.json')
+    const seeded = createModelsRegistry()
+    seeded.updateModels([{ value: ID, displayName: 'Opus 4.1' }])
+    assert.equal(seeded.saveCache(file), true)
+    const r = createModelsRegistry({ resolveContextWindow: () => 1_000_000 })
+    r.setInUseModelsProvider(() => [ID])
+    assert.equal(r.loadCache(file), true)
+    assert.equal(r.updateContextWindow(ID, 150000), true)
+    r.updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+    r.applyOverlay(new Map())
+    assert.equal(variantOf(r, ID), undefined)
+  })
+})
+
 // #9513 — `offered` from the getModelMetadata hook never reaches a row, while
 // the hook's other fields (here `label`) still do.
 describe('a hook-supplied offered never reaches a row (#9513)', () => {
