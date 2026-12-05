@@ -2450,15 +2450,14 @@ export class CliSession extends BaseSession {
    */
   respondToQuestion(text, _answersMap, _toolUseId, opts) {
     if (!this._child || !this._waitingForAnswer) return
-    // #9531: an Other answer's typed text, not the Other label.
-    text = freeformAnswerText(text, opts)
     this._waitingForAnswer = false
     this._pendingQuestion = null // #7457 -- co-located with the flag.
     const ndjson = JSON.stringify({
       type: 'user',
       message: {
         role: 'user',
-        content: [{ type: 'text', text }],
+        // #9531: an Other answer's typed text, not the Other label.
+        content: [{ type: 'text', text: freeformAnswerText(text, opts) }],
       },
     })
     try {

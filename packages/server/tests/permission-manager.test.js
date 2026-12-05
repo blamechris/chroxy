@@ -697,6 +697,28 @@ describe('PermissionManager', () => {
       assert.deepEqual(result.updatedInput.answers, { 'Which fruit?': 'Kiwi7' })
     })
 
+    it('logs only the length of an Other answer\'s typed text', async () => {
+      const lines = []
+      pm._log = { info: (m) => lines.push(m) }
+      const questions = [{ question: 'Which fruit?', options: [{ label: 'Apple' }] }]
+      const promise = pm._handleAskUserQuestion({ questions }, null)
+      pm.respondToQuestion('Other', undefined, undefined, { freeformText: 'secret-kiwi' })
+      await promise
+      assert.ok(!lines.some(l => l.includes('secret-kiwi')), 'typed text must not reach the log')
+      assert.ok(lines.some(l => l.includes('typed text (11 chars)')), 'log names the typed length')
+    })
+
+    it('keeps per-question answers when answersMap is set, even with freeformText', async () => {
+      const questions = [
+        { question: 'Which fruit?', options: [{ label: 'Apple' }] },
+        { question: 'Which colour?', options: [{ label: 'Red' }] },
+      ]
+      const promise = pm._handleAskUserQuestion({ questions }, null)
+      pm.respondToQuestion('Other', { 'Which fruit?': 'Apple', 'Which colour?': 'Red' }, undefined, { freeformText: 'Kiwi7' })
+      const result = await promise
+      assert.deepEqual(result.updatedInput.answers, { 'Which fruit?': 'Apple', 'Which colour?': 'Red' })
+    })
+
     it('keeps the answer when freeformText is empty or absent', async () => {
       const questions = [{ question: 'Which fruit?', options: [{ label: 'Apple' }] }]
       const first = pm._handleAskUserQuestion({ questions }, null)
