@@ -57,4 +57,12 @@ describe('SessionOverview card preview and turn-outcome chips (#8461)', () => {
     const texts = renderOverview([reply]);
     expect(texts.some((t) => t.includes('half an answer'))).toBe(true);
   });
+
+  it('previews the last earlier turn, not the "Taken over" note that follows it (#9541)', () => {
+    const lead = msg({ id: 'n1', type: 'system', content: 'Earlier in this conversation (before it was taken over here).', earlierHistory: true } as Partial<ChatMessage> & Pick<ChatMessage, 'id' | 'type'>);
+    const trail = msg({ id: 'n2', type: 'system', content: 'Taken over in Chroxy. New turns follow.', earlierHistory: true } as Partial<ChatMessage> & Pick<ChatMessage, 'id' | 'type'>);
+    const texts = renderOverview([lead, reply, trail]);
+    expect(texts.some((t) => t.includes('half an answer'))).toBe(true);
+    expect(texts.some((t) => t.includes('Taken over in Chroxy'))).toBe(false);
+  });
 });

@@ -426,6 +426,14 @@ export interface ChatMessage {
    */
   turnOutcome?: MarkedTurnOutcome;
   /**
+   * #9541 — set on the `type: 'system'` notes a taken-over conversation opens and
+   * closes its earlier turns with ("Earlier in this conversation ...", "Taken over
+   * in Chroxy. New turns follow."). Read from the frame's `subtype`; `content`
+   * carries the words. Lets the chat show them where a bare `system` row would be
+   * left to the System tab (see `isEarlierHistoryNote`).
+   */
+  earlierHistory?: true;
+  /**
    * #9069 — set on the `type: 'system'` "Not sent" notice a Stop leaves when it
    * discards queued follow-ups: the entries it names, in order. Lets later
    * `message_dequeued{interrupted}` frames from the same Stop extend the one
