@@ -563,6 +563,59 @@ describe('an overlay reload keeps what a row can do and what it learned (#9562)'
     assert.ok(variantOf(r), 'the retained row still replays as 1M-capable')
   })
 
+  it('a retained row the provider reported at 200K (heuristic 1M) replays without a variant', () => {
+    const ID = 'claude-opus-4-1'
+    const r = createModelsRegistry({ resolveContextWindow: () => 1_000_000 })
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1', contextWindow: 200000 }])
+    assert.equal(variantOf(r, ID), undefined, 'precondition: no variant')
+    r.updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+    assert.ok(baseOf(r, ID), 'precondition: the row is retained by the partial refresh')
+    r.applyOverlay(new Map())
+    assert.ok(baseOf(r, ID), 'the row survives the replay')
+    assert.equal(variantOf(r, ID), undefined, 'a lost reported window must not fall back to the heuristic 1M')
+  })
+
+  it('a retained row the provider reported at 1M (heuristic 200K) that learned 200K keeps its variant on replay', () => {
+    const ID = 'claude-opus-4-1'
+    const r = createModelsRegistry({ resolveContextWindow: () => 200000 })
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1', contextWindow: 1_000_000 }])
+    assert.ok(variantOf(r, ID), 'precondition: variant minted')
+    assert.equal(r.updateContextWindow(ID, 200000), true)
+    r.updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5' }])
+    assert.ok(baseOf(r, ID), 'precondition: the row is retained')
+    assert.ok(variantOf(r, ID), 'precondition: the partial refresh keeps the variant')
+    r.applyOverlay(new Map())
+    assert.ok(variantOf(r, ID), 'a lost reported window must not fall back to the heuristic 200K')
+  })
+
+  it('a refresh where the provider reports NO window replaces what the earlier refresh reported', () => {
+    const ID = 'claude-opus-4-1'
+    const r = createModelsRegistry({ resolveContextWindow: () => 200000 })
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1', contextWindow: 1_000_000 }])
+    assert.ok(variantOf(r, ID), 'precondition: reported 1M mints a variant')
+    r.updateModels([{ value: ID, displayName: 'Opus 4.1' }])
+    assert.equal(variantOf(r, ID), undefined, 'precondition: no window now, heuristic 200K, no variant')
+    r.applyOverlay(new Map())
+    assert.equal(variantOf(r, ID), undefined, 'the replay must not resurrect the earlier 1M report')
+  })
+
+  it('a window learned on a [1m] variant row itself survives an overlay reload', () => {
+    const ID = 'claude-opus-4-1'
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-variant-window-9562-'))
+    const file = join(dir, 'models.json')
+    const seeded = createModelsRegistry()
+    seeded.updateModels([{ value: ID, displayName: 'Opus 4.1', contextWindow: 1_000_000 }])
+    assert.ok(variantOf(seeded, ID), 'precondition: variant minted')
+    assert.equal(seeded.saveCache(file), true)
+    // Cache-warmed, no refresh yet: the overlay reload rebuilds the variant row from the cache.
+    const r = createModelsRegistry()
+    assert.equal(r.loadCache(file), true)
+    assert.equal(r.updateContextWindow(`${ID}[1m]`, 900000), true)
+    assert.equal(variantOf(r, ID).contextWindow, 900000, 'precondition: learned on the variant')
+    r.applyOverlay(new Map())
+    assert.equal(variantOf(r, ID)?.contextWindow, 900000, 'the variant keeps what it learned')
+  })
+
   it('a seed row: relearning the seed window after an overlay reload is not a no-op, and no refresh resurrects the override', () => {
     const r = createModelsRegistry()
     assert.equal(r.updateContextWindow(SEED.fullId, 150000), true)
