@@ -2353,12 +2353,16 @@ describe('executeBuiltinTool', () => {
       // which no test timeout covers, and each test's own timeout is a generous hang
       // backstop for the async walk it awaits.
       describe('large-tree walks (15,000 files, built outside the timed body)', () => {
+        const parkedGates = []
         beforeEach(() => {
           buildBigTree(dir, 15, 1000)
           __setGlobWalkTrackingForTest(true)
         })
 
         afterEach(async () => {
+          // Open every gate a test parked an orphan on, so a failing assertion in the test body
+          // cannot leave the walk parked and wedge the settle below (cancelling the rest of the file).
+          for (const release of parkedGates.splice(0)) release()
           try {
             await __settleGlobWalksForTest()
           } finally {
@@ -2504,6 +2508,7 @@ describe('executeBuiltinTool', () => {
           const call = executeBuiltinTool({
             toolName: 'Glob', input: { pattern: '**/*.ts' }, signal: controller.signal, ...ctx(),
           })
+          parkedGates.push(release)
           await parked
           controller.abort()
           const result = await call
