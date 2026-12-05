@@ -11,6 +11,7 @@ export function conversationInUseLabel(conv: Pick<ConversationSummary, 'inUse' |
     case 'chroxy': return 'Open in Chroxy'
     case 'claude-desktop': return 'Open in Claude app'
     case 'cli': return 'Open in a terminal'
+    case 'codex': return 'Open in Codex'
     default: return 'Open elsewhere'
   }
 }

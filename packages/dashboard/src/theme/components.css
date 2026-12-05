@@ -9174,6 +9174,9 @@ button.sidebar-token-view-session-row:hover {
 
 .welcome-recent-preview {
   flex: 1;
+  /* The meta column (cwd, in-use badge, time) gives way first: a long path
+     must not squeeze the preview to a letter. */
+  min-width: 40%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -9184,19 +9187,24 @@ button.sidebar-token-view-session-row:hover {
   align-items: center;
   gap: 0.75rem;
   margin-left: 1rem;
-  flex-shrink: 0;
+  min-width: 0;
 }
 
 .welcome-recent-cwd {
   color: var(--text-dim);
   font-size: var(--text-xs);
   font-family: var(--font-mono);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .welcome-recent-in-use {
   color: var(--accent-orange);
   font-size: var(--text-xs);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .welcome-recent-time {
@@ -9204,6 +9212,7 @@ button.sidebar-token-view-session-row:hover {
   font-size: var(--text-xs);
   min-width: 5em;
   text-align: right;
+  flex-shrink: 0;
 }
 
 .welcome-shortcuts {

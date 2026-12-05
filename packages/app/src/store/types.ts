@@ -723,7 +723,7 @@ export interface DiscoveryActions {
   fetchSlashCommands: () => void;
   fetchCustomAgents: () => void;
   fetchConversationHistory: () => void;
-  resumeConversation: (conversationId: string, cwd?: string) => void;
+  resumeConversation: (conversationId: string, cwd?: string, provider?: string | null) => void;
   searchConversations: (query: string) => void;
   clearSearchResults: () => void;
   requestFullHistory: (sessionId?: string) => void;

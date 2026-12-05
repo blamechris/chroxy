@@ -14,12 +14,14 @@ export interface RecentSession {
   updatedAt: number
   /** #9527: where the conversation is still open; resuming is refused until it is closed there. */
   inUseLabel?: string | null
+  /** #9527: the store it was found in (`claude`, `codex`); sent back on resume. */
+  provider?: string | null
 }
 
 export interface WelcomeScreenProps {
   onNewSession: () => void
   recentSessions: RecentSession[]
-  onResumeSession: (conversationId: string, cwd: string) => void
+  onResumeSession: (conversationId: string, cwd: string, provider?: string | null) => void
   className?: string
 }
 
@@ -101,7 +103,7 @@ export function WelcomeScreen({
                   <button
                     type="button"
                     className="welcome-recent-btn"
-                    onClick={() => onResumeSession(session.conversationId, session.cwd)}
+                    onClick={() => onResumeSession(session.conversationId, session.cwd, session.provider ?? null)}
                   >
                     <span className="welcome-recent-preview">{session.preview}</span>
                     <span className="welcome-recent-meta">

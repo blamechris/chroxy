@@ -2319,7 +2319,7 @@ export interface ConnectionState {
 
   // Conversation history (resume past conversations)
   fetchConversationHistory: () => void;
-  resumeConversation: (conversationId: string, cwd?: string) => void;
+  resumeConversation: (conversationId: string, cwd?: string, provider?: string | null) => void;
 
   // #6863 — read-only transcript viewer. `requestConversationTranscript`
   // sends `request_conversation_transcript` (#6860) and opens the viewer in

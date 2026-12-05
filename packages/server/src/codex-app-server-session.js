@@ -1,5 +1,5 @@
 import { assistantResponseText } from './assistant-response.js'
-import { mkdirSync, writeFileSync, rmSync } from 'fs'
+import { mkdirSync, writeFileSync, rmSync, realpathSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { tmpdir } from 'os'
 import { join, basename, extname, posix as posixPath, win32 as win32Path } from 'path'
@@ -198,6 +198,9 @@ export class CodexAppServerSession extends BaseSession {
   }
   static get nativeResumeDriver() { return NATIVE_RESUME_DRIVER }
 
+  /** #9527: the outside thread this session took over, or null. */
+  get takenOverThreadId() { return this._takeoverThreadId }
+
   get nativeResumeState() {
     if (!this._nativeLocator) return this._nativeResumeSaved ? structuredClone(this._nativeResumeSaved) : null
     return {
@@ -311,6 +314,9 @@ export class CodexAppServerSession extends BaseSession {
     }))
     this._nativeResumeSaved = opts.nativeResume || null
     this._nativeRestore = opts.isRestore === true || this._nativeResumeSaved !== null
+    // #9527: a Codex thread started outside Chroxy that this NEW session takes
+    // over. Never combined with a restore of Chroxy's own saved thread.
+    this._takeoverThreadId = !this._nativeRestore && typeof opts.takeoverThreadId === 'string' && opts.takeoverThreadId ? opts.takeoverThreadId : null
     this._nativeLocator = null
     this._nativeResumeCapability = 'unknown'
     this._nativeSettingsUnverified = false
@@ -602,13 +608,17 @@ export class CodexAppServerSession extends BaseSession {
     this._noteNewerBundledClient()
     const actualAuthRoute = await this._verifyConnectionAuthRoute()
     this._observedAuthRoute = actualAuthRoute || null
-    if (!this._nativeRestore) this._avoidRejectedDefaultModel()
+    // A takeover sends no fallback model (it would switch the thread's model).
+    if (!this._nativeRestore && !this._takeoverThreadId) this._avoidRejectedDefaultModel()
     if (this._nativeRestore) this._verifyNativeOwnership(init)
     const started = await this._client.request(
-      this._nativeRestore ? 'thread/resume' : 'thread/start',
-      this._nativeRestore ? this._buildResumeParams() : this._buildThreadParams(sandbox),
+      this._nativeRestore || this._takeoverThreadId ? 'thread/resume' : 'thread/start',
+      this._nativeRestore ? this._buildResumeParams()
+        : this._takeoverThreadId ? this._buildTakeoverParams(sandbox)
+          : this._buildThreadParams(sandbox),
     )
     if (this._nativeRestore) this._verifyNativeResume(started, init)
+    if (this._takeoverThreadId) this._verifyTakeover(started, sandbox)
     if (typeof started?.thread?.id !== 'string' || !started.thread.id) throw nativeRestoreError('THREAD_INVALID', 'native thread identity was missing')
     this._verifyStartedConnectionRoute(started, actualAuthRoute)
     this._threadId = started?.thread?.id || null
@@ -648,6 +658,57 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   _buildResumeParams() { return resumeParams(this._nativeResumeSaved) }
+
+  /**
+   * #9527: resume an outside thread under THIS session's authority: Chroxy's
+   * approval policy, approvals routed to the user (so they reach Chroxy's
+   * permission pipeline and the phone), Chroxy's sandbox and cwd. Nothing the
+   * other app recorded for the thread (an auto-review reviewer, a broader
+   * sandbox) carries over. Only an explicitly chosen model is sent; a fallback
+   * would silently switch the thread's model.
+   */
+  _buildTakeoverParams(sandbox) {
+    const config = {
+      ...(this._reasoningEffortOverride ? { model_reasoning_effort: this._reasoningEffortOverride } : {}),
+      // The outside thread may carry extra writable roots or network access;
+      // a takeover gets none of them.
+      ...(sandbox === 'workspace-write' ? { sandbox_workspace_write: { writable_roots: [], network_access: false } } : {}),
+    }
+    return {
+      threadId: this._takeoverThreadId,
+      excludeTurns: true,
+      approvalPolicy: this._approvalPolicy(),
+      approvalsReviewer: 'user',
+      cwd: this.cwd,
+      sandbox,
+      ...(this.model ? { model: this.model } : {}),
+      ...(Object.keys(config).length > 0 ? { config } : {}),
+    }
+  }
+
+  /**
+   * #9527: the resumed thread must be the one asked for, in this session's cwd,
+   * under the approval policy asked for, with a sandbox no broader than the one
+   * asked for. Any doubt fails the start; there is no fallback thread.
+   */
+  _verifyTakeover(started, sandbox) {
+    const fail = (why) => { throw new Error(`Codex takeover refused: ${why}`) }
+    let echo
+    try { echo = validateEcho(started) } catch { fail('the resumed thread did not confirm its identity, settings and approval policy') }
+    if (echo.thread.id !== this._takeoverThreadId) fail('Codex resumed a different thread')
+    if (echo.approvalPolicy !== this._approvalPolicy() || echo.approvalsReviewer !== 'user') fail('approvals would not be routed to Chroxy')
+    let sameCwd = false
+    try { sameCwd = realpathSync(echo.cwd) === realpathSync(this.cwd) } catch { /* unresolvable → not the same */ }
+    if (!sameCwd) fail('the thread did not move to this session\'s working directory')
+    const expected = {
+      'read-only': { type: 'readOnly', networkAccess: false },
+      'workspace-write': { type: 'workspaceWrite', networkAccess: false, writableRoots: [], excludeSlashTmp: false, excludeTmpdirEnvVar: false },
+      'danger-full-access': { type: 'dangerFullAccess' },
+    }[sandbox]
+    if (!expected || sandboxMode(echo.sandbox) !== sandbox || !policyNoBroader(echo.sandbox, expected, this.cwd)) {
+      fail('the thread\'s sandbox is broader than this session\'s')
+    }
+  }
 
   _nativeOwnership(init) {
     return bindNativeOwnership({ cwd: this.cwd, codexHome: init?.codexHome, machineId: this._nativeHostResolver(), ownerId: this._nativeOwnerResolver() })

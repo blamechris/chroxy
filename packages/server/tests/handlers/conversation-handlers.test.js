@@ -6,7 +6,7 @@ import { createSpy, createMockSession, makeSessionIndexCtx, nsCtx } from '../tes
 import { CliSession, buildClaudeCliArgs } from '../../src/cli-session.js'
 import { SdkSession } from '../../src/sdk-session.js'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir, homedir } from 'node:os'
 import { join } from 'node:path'
 import { encodeProjectPath } from '../../src/jsonl-reader.js'
 import { createReadLimiter } from '../../src/utils/read-limiter.js'
@@ -44,6 +44,10 @@ function makeCtx(sessions = new Map(), overrides = {}) {
     // #9527: never read the real Claude session registry
     findLiveClaudeHolder: createSpy(() => ({ state: 'free' })),
     readLiveClaudeHolders: createSpy(() => ({ ok: true, holders: new Map() })),
+    // #9527: never read the real ~/.codex or run lsof
+    scanCodexThreads: createSpy(async () => []),
+    findCodexThreadHolder: createSpy(async () => ({ state: 'free' })),
+    readHeldCodexThreads: createSpy(async () => ({ ok: true, held: new Set() })),
     sessionManager: {
       getSession: createSpy((id) => sessions.get(id)),
       // The conversation the daemon associates with a session (what a
@@ -627,17 +631,17 @@ describe('conversation-handlers', () => {
         assert.equal(captured[0].provider, 'claude-sdk')
       })
 
-      it('an explicitly requested non-Claude provider (codex) is refused before createSession', async () => {
+      it('an explicitly requested provider that cannot resume (gemini) is refused before createSession', async () => {
         const ctx = makeCtx()
         ctx.sessions.sessionManager.createSession = createSpy(() => 'should-not-be-called')
         await conversationHandlers.resume_conversation(makeWs(), makeClient(), {
           conversationId: '00000000-0000-0000-0000-000000000456',
-          provider: 'codex',
+          provider: 'gemini',
         }, ctx)
         assert.equal(ctx.sessions.sessionManager.createSession.callCount, 0)
         const errors = ctx._sent.filter(m => m.type === 'session_error')
         assert.equal(errors.length, 1)
-        assert.ok(/codex cannot resume this conversation/.test(errors[0].message), errors[0].message)
+        assert.ok(/gemini cannot resume this conversation/.test(errors[0].message), errors[0].message)
       })
 
       it('no active session: handler skips the capability gate entirely', async () => {
@@ -848,6 +852,118 @@ describe('conversation-handlers', () => {
       await conversationHandlers.list_conversations(makeWs(), makeClient(), {}, ctx)
       const list = ctx._sent.find(m => m.type === 'conversations_list').conversations
       assert.equal(list[0].inUse, undefined)
+    })
+  })
+
+  describe('resume_conversation takeover of a Codex thread (#9527)', () => {
+    const TID = '01a24449-d54c-79e3-ab53-5b1704740f52'
+    const HOME = homedir()
+
+    function codexCtx(overrides = {}) {
+      const sessions = new Map()
+      const newSession = createMockSession()
+      newSession.takenOverThreadId = TID
+      sessions.set('new-id', { session: newSession, name: 'Resumed', cwd: HOME })
+      const ctx = makeCtx(sessions, overrides)
+      const captured = []
+      ctx.sessions.sessionManager.createSession = createSpy((opts) => { captured.push(opts); return 'new-id' })
+      return { ctx, captured }
+    }
+
+    it('creates a codex session that takes the thread over (not a Claude resume)', async () => {
+      const { ctx, captured } = codexCtx()
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex', cwd: HOME }, ctx)
+      assert.deepEqual(ctx._sent.filter(m => m.type === 'session_error'), [])
+      assert.equal(captured.length, 1)
+      assert.equal(captured[0].provider, 'codex')
+      assert.equal(captured[0].takeoverThreadId, TID)
+      assert.equal(captured[0].resumeSessionId, undefined)
+      assert.equal(ctx._sent.find(m => m.type === 'session_switched').conversationId, TID)
+    })
+
+    it('refuses while another process holds the thread\'s writer lock', async () => {
+      const { ctx, captured } = codexCtx({ findCodexThreadHolder: createSpy(async () => ({ state: 'held', pid: 9, host: 'codex' })) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex', cwd: HOME }, ctx)
+      assert.equal(captured.length, 0)
+      const [err] = ctx._sent
+      assert.equal(err.code, 'CONVERSATION_IN_USE')
+      assert.equal(err.inUseBy, 'codex')
+      assert.ok(/Codex app or CLI/.test(err.message), err.message)
+      assert.equal(ctx.findLiveClaudeHolder.callCount, 0, 'a Codex thread is not looked up in the Claude registry')
+    })
+
+    it('an unavailable lock check defers to the app-server\'s own refusal', async () => {
+      const { ctx, captured } = codexCtx({ findCodexThreadHolder: createSpy(async () => ({ state: 'unknown', reason: 'lsof is unavailable (ENOENT)' })) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex', cwd: HOME }, ctx)
+      assert.equal(captured.length, 1)
+    })
+
+    it('refuses when this daemon already runs the thread', async () => {
+      const { ctx, captured } = codexCtx()
+      ctx.sessions.sessionManager.findConversationOwner = createSpy(() => ({ sessionId: 's9', name: null, parked: false }))
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex', cwd: HOME }, ctx)
+      assert.equal(captured.length, 0)
+      assert.equal(ctx._sent[0].inUseBy, 'chroxy')
+    })
+
+    it('refuses when another takeover of the thread started while the Codex checks ran', async () => {
+      let owned = false
+      const { ctx, captured } = codexCtx({ findCodexThreadHolder: createSpy(async () => { owned = true; return { state: 'free' } }) })
+      ctx.sessions.sessionManager.findConversationOwner = createSpy(() => (owned ? { sessionId: 's2', name: 'Other', parked: false } : null))
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex', cwd: HOME }, ctx)
+      assert.equal(captured.length, 0)
+      assert.equal(ctx._sent[0].code, 'CONVERSATION_IN_USE')
+      assert.equal(ctx._sent[0].sessionId, 's2')
+    })
+
+    it('looks the cwd up in the Codex store when the client sent none', async () => {
+      const { ctx, captured } = codexCtx({ scanCodexThreads: createSpy(async () => [{ conversationId: TID, cwd: HOME }]) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex' }, ctx)
+      assert.equal(captured[0].cwd, HOME)
+    })
+
+    it('takes over an uppercase spelling as the lowercase thread, and finds its cwd and holder', async () => {
+      const holder = createSpy(async (id) => (id === TID ? { state: 'held', pid: 9, host: 'codex' } : { state: 'free' }))
+      const held = codexCtx({ findCodexThreadHolder: holder })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID.toUpperCase(), provider: 'codex', cwd: HOME }, held.ctx)
+      assert.equal(held.captured.length, 0)
+      assert.equal(held.ctx._sent[0].inUseBy, 'codex')
+
+      const free = codexCtx({ scanCodexThreads: createSpy(async () => [{ conversationId: TID, cwd: HOME }]) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID.toUpperCase(), provider: 'codex' }, free.ctx)
+      assert.equal(free.captured[0]?.takeoverThreadId, TID)
+      assert.equal(free.captured[0]?.cwd, HOME)
+    })
+
+    it('refuses a thread that is not in the Codex store when no cwd was sent', async () => {
+      const { ctx, captured } = codexCtx()
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex' }, ctx)
+      assert.equal(captured.length, 0)
+      assert.ok(/not found in the Codex store/.test(ctx._sent[0].message))
+    })
+
+    it('list_conversations adds Codex threads, newest first, and marks the held ones', async () => {
+      const T2 = '01a24449-d54c-79e3-ab53-5b1704740f53'
+      const ctx = makeCtx(new Map(), {
+        scanConversations: createSpy(async () => [{ conversationId: '0a1b2c3d-0000-4000-8000-000000000001', provider: 'claude', cwd: HOME, modifiedAtMs: 2 }]),
+        scanCodexThreads: createSpy(async () => [
+          { conversationId: TID, provider: 'codex', cwd: HOME, modifiedAtMs: 3 },
+          { conversationId: T2, provider: 'codex', cwd: HOME, modifiedAtMs: 1 },
+        ]),
+        readHeldCodexThreads: createSpy(async () => ({ ok: true, held: new Set([T2]) })),
+      })
+      await conversationHandlers.list_conversations(makeWs(), makeClient(), {}, ctx)
+      const list = ctx._sent.find(m => m.type === 'conversations_list').conversations
+      assert.deepEqual(list.map(c => [c.provider, c.inUseBy ?? null]), [['codex', null], ['claude', null], ['codex', 'codex']])
+    })
+
+    it('list_conversations still lists Claude conversations when the Codex scan fails', async () => {
+      const ctx = makeCtx(new Map(), {
+        scanConversations: createSpy(async () => [{ conversationId: '0a1b2c3d-0000-4000-8000-000000000001', provider: 'claude', cwd: HOME }]),
+        scanCodexThreads: createSpy(async () => { throw new Error('boom') }),
+      })
+      await conversationHandlers.list_conversations(makeWs(), makeClient(), {}, ctx)
+      assert.equal(ctx._sent.find(m => m.type === 'conversations_list').conversations.length, 1)
     })
   })
 

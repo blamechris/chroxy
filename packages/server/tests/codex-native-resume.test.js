@@ -522,3 +522,119 @@ describe('native checkpoint files-only fallback keeps the production session and
     })
   }
 })
+
+// #9527: taking over a thread another app started. The new session resumes it
+// under Chroxy's own approval policy, reviewer, sandbox and cwd.
+describe('Codex takeover of an outside thread (#9527)', () => {
+  const takeoverEcho = (f) => ({ ...f.echo, thread: { ...f.echo.thread, id: 'outside-thread' } })
+
+  it('resumes the outside thread with Chroxy authority and becomes its owner', async () => {
+    const f = fixture()
+    try {
+      f.response(takeoverEcho(f))
+      const s = f.session({ takeoverThreadId: 'outside-thread', permissionMode: 'approve' })
+      await s.start()
+      const [[method, params]] = rpc(f)
+      assert.equal(method, 'thread/resume')
+      assert.equal(params.threadId, 'outside-thread')
+      assert.equal(params.approvalPolicy, 'on-request')
+      assert.equal(params.approvalsReviewer, 'user')
+      assert.equal(params.sandbox, 'read-only')
+      assert.equal(params.cwd, f.cwd)
+      assert.equal(params.excludeTurns, true)
+      assert.equal('model' in params, false, 'no fallback model may switch the thread')
+      assert.equal(s.takenOverThreadId, 'outside-thread')
+      assert.equal(s.nativeResumeState?.threadId, 'outside-thread', 'a verified takeover is restorable like any native session')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+
+  it('workspace-write takes over with no extra writable roots or network, and refuses an echo that keeps them', async () => {
+    const f = fixture()
+    try {
+      const ws = (extra = {}) => ({ ...takeoverEcho(f), sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [], excludeSlashTmp: false, excludeTmpdirEnvVar: false, ...extra } })
+      f.response(ws())
+      const s = f.session({ takeoverThreadId: 'outside-thread', codexSandbox: 'workspace-write' })
+      await s.start()
+      assert.deepEqual(rpc(f)[0][1].config?.sandbox_workspace_write, { writable_roots: [], network_access: false })
+      await s.destroy()
+      f.calls.length = 0
+      f.response(ws({ writableRoots: [f.home] }))
+      const broader = f.session({ takeoverThreadId: 'outside-thread', codexSandbox: 'workspace-write' })
+      await assert.rejects(broader.start(), /sandbox is broader/)
+      await broader.destroy()
+    } finally { f.cleanup() }
+  })
+
+  it('sends an explicitly chosen model', async () => {
+    const f = fixture()
+    try {
+      f.response(takeoverEcho(f))
+      const s = f.session({ takeoverThreadId: 'outside-thread', model: 'gpt-native' })
+      await s.start()
+      assert.equal(rpc(f)[0][1].model, 'gpt-native')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+
+  for (const [name, alter] of [
+    ['a different thread', f => f.response({ ...takeoverEcho(f), thread: { ...f.echo.thread, id: 'other' } })],
+    ['another reviewer', f => f.response({ ...takeoverEcho(f), approvalsReviewer: 'auto_review' })],
+    ['another approval policy', f => f.response({ ...takeoverEcho(f), approvalPolicy: 'never' })],
+    ['an active writer elsewhere', f => { const e = new Error('thread outside-thread already has an active writer'); e.jsonRpcCode = -32600; f.reject(e) }],
+    ['a full-access sandbox kept from the outside thread', f => f.response({ ...takeoverEcho(f), sandbox: { type: 'dangerFullAccess' } })],
+    ['network access kept from the outside thread', f => f.response({ ...takeoverEcho(f), sandbox: { type: 'readOnly', networkAccess: true } })],
+    ['the thread staying in another working directory', f => f.response({ ...takeoverEcho(f), cwd: f.home, thread: { ...takeoverEcho(f).thread, cwd: f.home } })],
+    ['a missing sandbox echo', f => { const e = { ...takeoverEcho(f) }; delete e.sandbox; f.response(e) }],
+  ]) it(`fails the start, without falling back to a fresh thread, on ${name}`, async () => {
+    const f = fixture()
+    try {
+      alter(f)
+      const s = f.session({ takeoverThreadId: 'outside-thread' })
+      await assert.rejects(s.start())
+      assert.deepEqual(rpc(f).map(([m]) => m), ['thread/resume'], 'no thread/start may replace the refused takeover')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+
+  it('a restore of Chroxy\'s own thread ignores a takeover id', async () => {
+    const f = fixture()
+    try {
+      const locator = await saved(f)
+      const s = f.session({ nativeResume: locator, isRestore: true, takeoverThreadId: 'outside-thread' })
+      await s.start()
+      assert.equal(rpc(f)[0][1].threadId, 'native-original')
+      assert.equal(s.takenOverThreadId, null)
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+})
+
+// #9527: SessionManager forwards a takeover only to a fresh app-server session.
+describe('SessionManager takeoverThreadId guard (#9527)', () => {
+  it('forwards the takeover to a fresh app-server session', async () => {
+    const f = fixture(); let mgr
+    try {
+      f.response({ ...f.echo, thread: { ...f.echo.thread, id: 'outside-thread' } })
+      mgr = manager(f)
+      const id = mgr.createSession({ provider: 'test-native-resume', cwd: f.cwd, name: 'Takeover', codexSandbox: 'read-only', takeoverThreadId: 'outside-thread' })
+      await ManagedNativeFixture.last.startPromise
+      assert.equal(mgr.getSession(id).session.takenOverThreadId, 'outside-thread')
+      assert.equal(mgr.findConversationOwner('outside-thread')?.sessionId, id)
+    } finally { mgr?.destroyAll(); f.cleanup() }
+  })
+  it('refuses a takeover on a restore', () => {
+    const f = fixture(); let mgr
+    try {
+      mgr = manager(f)
+      assert.throws(() => mgr.createSession({ provider: 'test-native-resume', cwd: f.cwd, codexSandbox: 'read-only', takeoverThreadId: 'outside-thread', isRestore: true }), /app-server provider/)
+    } finally { mgr?.destroyAll(); f.cleanup() }
+  })
+  it('refuses a takeover on a provider without the app-server driver', () => {
+    const f = fixture(); let mgr
+    try {
+      mgr = manager(f)
+      assert.throws(() => mgr.createSession({ provider: 'claude-sdk', cwd: f.cwd, takeoverThreadId: 'outside-thread' }), /app-server provider/)
+    } finally { mgr?.destroyAll(); f.cleanup() }
+  })
+})

@@ -13,6 +13,8 @@ export interface ConversationSummary {
   sizeBytes: number;
   preview: string | null;
   cwd: string | null;
+  /** #7828/#9527: the store it was found in (`claude`, `codex`); null when untagged. */
+  provider?: string | null;
   /** #9527: another process (another app, or a session of this daemon) has it open. */
   inUse?: boolean;
   /** #9527: who holds it: `chroxy`, `claude-desktop`, `cli`, or another host token. */

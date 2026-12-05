@@ -2127,7 +2127,7 @@ export class SessionManager extends EventEmitter {
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
    * @returns {string} sessionId
    */
-  createSession({ name, cwd, model, permissionMode, resumeSessionId, nativeResume, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, cwd, model, permissionMode, resumeSessionId, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2175,6 +2175,11 @@ export class SessionManager extends EventEmitter {
     if (nativeResume && (!isRestore || ProviderClass.nativeResumeDriver !== NATIVE_RESUME_DRIVER)) {
       throw nativeRestoreError('DRIVER_INCOMPATIBLE', 'saved native state cannot be routed into another provider or driver')
     }
+    // #9527: taking over an outside Codex thread needs the app-server driver,
+    // and is a fresh session — never a restore of Chroxy's own saved thread.
+    if (takeoverThreadId && (isRestore || nativeResume || ProviderClass.nativeResumeDriver !== NATIVE_RESUME_DRIVER)) {
+      throw new Error('Taking over a Codex thread needs the Codex app-server provider')
+    }
     if (isRestore && resolvedProvider === 'codex' && ProviderClass.nativeResumeDriver !== NATIVE_RESUME_DRIVER && !resumeSessionId) {
       throw nativeRestoreError('LOCATOR_MISSING', 'this saved Codex state has no native resume identity; create a new session explicitly')
     }
@@ -2188,6 +2193,7 @@ export class SessionManager extends EventEmitter {
       ...(ProviderClass.nativeResumeDriver === NATIVE_RESUME_DRIVER ? {
         nativeResume: isRestore ? nativeResume || null : null,
         isRestore,
+        takeoverThreadId: takeoverThreadId || null,
         nativeResumePersist: () => this._flushPersistOrWarn(sessionId),
       } : {}),
       transforms: this._transforms,
@@ -5215,7 +5221,7 @@ export class SessionManager extends EventEmitter {
       (savedId && id === savedId) || (conversationId && uuid(conv) === conversationId) || (threadId && uuid(thread) === threadId)
     for (const [id, entry] of this._sessions) {
       const s = entry.session
-      if (matches(id, str(s?.resumeSessionId), str(s?.nativeResumeState?.threadId))) {
+      if (matches(id, str(s?.resumeSessionId), str(s?.nativeResumeState?.threadId) || str(s?.takenOverThreadId))) {
         return { sessionId: id, name: entry.name ?? null, parked: false }
       }
     }

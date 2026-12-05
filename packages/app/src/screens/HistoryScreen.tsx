@@ -54,7 +54,7 @@ function ConversationRow({
   onResume,
 }: {
   item: ConversationSummary;
-  onResume: (conversationId: string, cwd?: string) => void;
+  onResume: (conversationId: string, cwd?: string, provider?: string | null) => void;
 }) {
   const preview = item.preview
     ? item.preview.length > 80
@@ -85,7 +85,7 @@ function ConversationRow({
       </View>
       <TouchableOpacity
         style={styles.resumeButton}
-        onPress={() => onResume(item.conversationId, item.cwd || undefined)}
+        onPress={() => onResume(item.conversationId, item.cwd || undefined, item.provider ?? null)}
         accessibilityRole="button"
         accessibilityLabel={`Resume conversation: ${preview}`}
       >
@@ -210,8 +210,8 @@ export function HistoryScreen() {
   }, [conversationHistory]);
 
   const handleResume = useCallback(
-    (conversationId: string, cwd?: string) => {
-      resumeConversation(conversationId, cwd);
+    (conversationId: string, cwd?: string, provider?: string | null) => {
+      resumeConversation(conversationId, cwd, provider);
       navigation.goBack();
     },
     [resumeConversation, navigation],

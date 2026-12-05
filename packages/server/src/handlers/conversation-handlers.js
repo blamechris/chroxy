@@ -19,6 +19,8 @@ import { sendChunkedWithBackpressure, sendHistoryEntry } from '../ws-history.js'
 import { createLogger, loggerForSession } from '../logger.js'
 import { getProvider, resolveDaemonDefaultProvider, transcriptProviderOf } from '../providers.js'
 import { findLiveClaudeHolder as defaultFindLiveClaudeHolder, readLiveClaudeHolders as defaultReadLiveClaudeHolders, describeHolderHost } from '../conversation-owners.js'
+import { scanCodexThreads as defaultScanCodexThreads, findCodexThreadHolder as defaultFindCodexThreadHolder, readHeldCodexThreads as defaultReadHeldCodexThreads } from '../codex-threads.js'
+import { NATIVE_RESUME_DRIVER } from '../codex-native-resume.js'
 
 const log = createLogger('ws')
 
@@ -67,12 +69,24 @@ async function handleListConversations(ws, client, msg, ctx) {
         { key: `scan\0${JSON.stringify(scanOpts)}`, ...admissionFor(client, isBoundClient), signal: closing.signal },
         () => scan(scanOpts),
       )
+      // #9527: outside Codex threads, listed only where they can be taken over.
+      if (codexTakeoverAvailable()) {
+        const codex = await (ctx.transcriptReadLimiter || defaultTranscriptReadLimiter).submit(
+          { key: 'scan-codex', ...admissionFor(client, isBoundClient), signal: closing.signal },
+          () => (ctx.scanCodexThreads || defaultScanCodexThreads)(),
+        ).catch((err) => {
+          if (err instanceof ReadCancelledError) throw err
+          log.warn(`Failed to scan Codex threads: ${err.message}`)
+          return []
+        })
+        if (codex.length > 0) all = [...all, ...codex].sort((a, b) => (b?.modifiedAtMs ?? 0) - (a?.modifiedAtMs ?? 0))
+      }
     } finally {
       closing.dispose()
     }
     // Adversary A8: scope results so a bound pairing-issued client
     // cannot enumerate conversations outside its session cwd.
-    const conversations = markConversationsInUse(scopeConversationsToClient(all, client, ctx), ctx)
+    const conversations = await markConversationsInUse(scopeConversationsToClient(all, client, ctx), ctx)
     ctx.transport.send(ws, { type: 'conversations_list', conversations })
   } catch (err) {
     if (err instanceof ReadCancelledError) return
@@ -106,6 +120,8 @@ function canResumeClaude(name) {
 function resolveResumeProvider(requested, client, ctx) {
   if (requested !== undefined && requested !== null) {
     if (canResumeClaude(requested)) return { ok: true, provider: requested }
+    // #9527: a Codex thread is taken over by the app-server driver only.
+    if (requested === 'codex' && codexTakeoverAvailable()) return { ok: true, provider: 'codex' }
     return { ok: false, reason: `Provider ${typeof requested === 'string' ? requested : '(invalid)'} cannot resume this conversation` }
   }
   const active = client.activeSessionId && ctx.sessions.sessionManager.getSession(client.activeSessionId)
@@ -115,6 +131,27 @@ function resolveResumeProvider(requested, client, ctx) {
   if (canResumeClaude(daemonDefault)) return { ok: true, provider: daemonDefault }
   if (canResumeClaude('claude-sdk')) return { ok: true, provider: 'claude-sdk' }
   return { ok: false, reason: 'No provider that can resume Claude conversations is available' }
+}
+
+/** Is the Codex provider the app-server driver, the only one that can resume a thread? */
+function codexTakeoverAvailable() {
+  return providerClassOf('codex')?.nativeResumeDriver === NATIVE_RESUME_DRIVER
+}
+
+/**
+ * Who holds Codex thread `threadId`: a session of this daemon, or another
+ * process with its writer lock open. When the early check cannot run the
+ * takeover proceeds: Codex's app-server refuses a second writer itself.
+ */
+async function findCodexHolder(threadId, ctx) {
+  const own = ctx.sessions.sessionManager.findConversationOwner?.(threadId)
+  if (own) return { state: 'held', host: 'chroxy', sessionId: own.sessionId, sessionName: own.name || null }
+  const r = await (ctx.findCodexThreadHolder || defaultFindCodexThreadHolder)(threadId)
+  if (r.state === 'unknown') {
+    log.warn(`Codex writer-lock check unavailable (${r.reason}); relying on the app-server's own refusal`)
+    return { state: 'free' }
+  }
+  return r
 }
 
 /**
@@ -139,7 +176,7 @@ function findConversationHolder(conversationId, ctx) {
  * before the user tries to take one over. When the registry cannot be read
  * nothing is marked: the resume itself still refuses.
  */
-function markConversationsInUse(conversations, ctx) {
+async function markConversationsInUse(conversations, ctx) {
   if (!Array.isArray(conversations) || conversations.length === 0) return conversations
   let holders = null
   try {
@@ -148,12 +185,23 @@ function markConversationsInUse(conversations, ctx) {
   } catch (err) {
     log.warn(`Failed to read the Claude session registry: ${err.message}`)
   }
+  let codexHeld = null
+  if (conversations.some((c) => c?.provider === 'codex')) {
+    try {
+      const snap = await (ctx.readHeldCodexThreads || defaultReadHeldCodexThreads)()
+      if (snap.ok) codexHeld = snap.held
+    } catch (err) {
+      log.warn(`Failed to read Codex writer locks: ${err.message}`)
+    }
+  }
   const sm = ctx.sessions.sessionManager
   return conversations.map((c) => {
     if (!c || typeof c.conversationId !== 'string') return c
-    if (c.provider != null && c.provider !== 'claude') return c
+    const isCodex = c.provider === 'codex'
+    if (c.provider != null && c.provider !== 'claude' && !isCodex) return c
     const own = sm.findConversationOwner?.(c.conversationId)
     if (own) return { ...c, inUse: true, inUseBy: 'chroxy' }
+    if (isCodex) return codexHeld?.has(c.conversationId.toLowerCase()) ? { ...c, inUse: true, inUseBy: 'codex' } : c
     const live = holders?.get(c.conversationId.toLowerCase())
     if (live) return { ...c, inUse: true, inUseBy: live.host }
     return c
@@ -249,7 +297,9 @@ async function handleResumeConversation(ws, client, msg, ctx) {
   // #9527: never become a second writer. Refuse while this daemon or any live
   // Claude Code process (the desktop app, a terminal) still has it open, and
   // while that cannot be determined.
-  const holder = findConversationHolder(conversationId, ctx)
+  const holder = target.provider === 'codex'
+    ? await findCodexHolder(conversationId, ctx)
+    : findConversationHolder(conversationId, ctx)
   if (holder.state !== 'free') {
     ctx.transport.send(ws, {
       type: 'session_error',
@@ -262,11 +312,42 @@ async function handleResumeConversation(ws, client, msg, ctx) {
     })
     return
   }
+  // A Codex thread resumes in its own working directory. With no hint from the
+  // client it is looked up in Codex's store, and validated like any other cwd.
+  let resumeCwd = cwd
+  if (target.provider === 'codex' && !resumeCwd) {
+    const threads = await (ctx.scanCodexThreads || defaultScanCodexThreads)().catch(() => [])
+    resumeCwd = threads.find((t) => t.conversationId?.toLowerCase() === conversationId)?.cwd
+    if (!resumeCwd) {
+      sendSessionError(ws, ctx, 'This Codex thread was not found in the Codex store')
+      return
+    }
+    const cwdError = validateCwdAllowed(resumeCwd, ctx.services.config)
+    if (cwdError) {
+      sendSessionError(ws, ctx, cwdError)
+      return
+    }
+  }
+  // The Codex checks above await (lsof, the store scan), so a second takeover
+  // of the same thread may have started meanwhile: ask this daemon again, with
+  // nothing awaited between the answer and createSession.
+  const late = ctx.sessions.sessionManager.findConversationOwner(conversationId)
+  if (late) {
+    ctx.transport.send(ws, {
+      type: 'session_error',
+      code: 'CONVERSATION_IN_USE',
+      conversationId,
+      message: `This conversation is still open in ${describeHolderHost('chroxy')}${late.name ? ` ("${late.name}")` : ''}. Close it there, then take it over.`,
+      inUseBy: 'chroxy',
+      sessionId: late.sessionId,
+    })
+    return
+  }
   try {
     const name = (typeof msg.name === 'string' && msg.name.trim()) ? msg.name.trim() : 'Resumed'
     const sessionId = ctx.sessions.sessionManager.createSession({
-      resumeSessionId: conversationId,
-      cwd: cwd || undefined,
+      ...(target.provider === 'codex' ? { takeoverThreadId: conversationId } : { resumeSessionId: conversationId }),
+      cwd: resumeCwd || undefined,
       name,
       provider: target.provider,
     })
@@ -274,7 +355,7 @@ async function handleResumeConversation(ws, client, msg, ctx) {
     ctx.transport.setActiveSession(client, sessionId)
     ctx.transport.subscribeClient(client, sessionId)
     const entry = ctx.sessions.sessionManager.getSession(sessionId)
-    ctx.transport.send(ws, { type: 'session_switched', sessionId, name: entry.name, cwd: entry.cwd, conversationId: entry.session.resumeSessionId || null })
+    ctx.transport.send(ws, { type: 'session_switched', sessionId, name: entry.name, cwd: entry.cwd, conversationId: entry.session.resumeSessionId || entry.session.takenOverThreadId || null })
     ctx.transport.sendSessionInfo(ws, sessionId)
     ctx.transport.replayHistory(ws, sessionId)
     ctx.transport.broadcastSessionList()

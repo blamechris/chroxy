@@ -6261,11 +6261,13 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     }
   },
 
-  resumeConversation: (conversationId: string, cwd?: string) => {
+  resumeConversation: (conversationId: string, cwd?: string, provider?: string | null) => {
     const { socket } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
       const payload: Record<string, unknown> = { type: 'resume_conversation', conversationId };
       if (cwd) payload.cwd = cwd;
+      // #9527: a listed Codex thread is taken over by the Codex provider.
+      if (provider === 'codex') payload.provider = provider;
       wsSend(socket, payload);
     }
   },

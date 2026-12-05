@@ -48,7 +48,7 @@ export interface BuildSidebarContextMenuItemsArgs {
     environmentId?: string
     skipPermissions?: boolean
   }) => void
-  resumeConversation: (conversationId: string, cwd?: string) => void
+  resumeConversation: (conversationId: string, cwd?: string, provider?: string | null) => void
   /**
    * #6863 (epic #6765) — open a read-only transcript viewer instead of
    * resuming. NEVER calls `createSession` / spawns a provider; works even
@@ -264,7 +264,7 @@ export function buildSidebarContextMenuItems(
       {
         id: 'resume',
         label: 'Resume Conversation',
-        onClick: () => resumeConversation(conversationId, cwd),
+        onClick: () => resumeConversation(conversationId, cwd, conv?.provider ?? null),
       },
       {
         // #6863 — read-only viewer, additive alongside Resume. Always
