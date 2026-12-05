@@ -404,4 +404,18 @@ describe('the takeover seed under concurrency, close, caps and persistence (#954
     assert.deepEqual(ids, ['toolu_3', 'toolu_4', 'toolu_5', 'toolu_6'])
     assert.ok(env.manager.getHistory(sid).length <= 20 - 10, 'room is left for new turns')
   })
+
+  it('tool calls sharing one id seed with distinct ids, each result paired with its own start', () => {
+    const env = makeEnv()
+    const sid = env.manager.createSession({ name: 'x', cwd, provider: PROVIDER })
+    env.manager.seedEarlierHistory(sid, { entries: [1, 2, 3].map((n) => (
+      { type: 'tool_use', tool: 'Bash', content: JSON.stringify({ n }), messageId: 'dup', timestamp: n }
+    )) })
+    const tools = env.manager.getHistory(sid).filter((e) => e.type === 'tool_start' || e.type === 'tool_result')
+    assert.deepEqual(tools.map((e) => e.type), ['tool_start', 'tool_result', 'tool_start', 'tool_result', 'tool_start', 'tool_result'])
+    const starts = tools.filter((e) => e.type === 'tool_start')
+    assert.equal(new Set(starts.map((e) => e.toolUseId)).size, 3, `distinct ids: ${starts.map((e) => e.toolUseId)}`)
+    assert.deepEqual(starts.map((e) => e.input.n), [1, 2, 3])
+    for (let i = 0; i < 6; i += 2) assert.equal(tools[i + 1].toolUseId, tools[i].toolUseId, 'a result follows its own start')
+  })
 })

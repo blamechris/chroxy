@@ -6129,6 +6129,7 @@ export class SessionManager extends EventEmitter {
       // The shape a live call is recorded in (a start, then its result), so a client
       // reads a finished call and not one still running. The input goes through the
       // sanitizer the live path uses; the result is a constant, never transcript text.
+      // Tool events are stamped when they are recorded, so earlier calls carry the takeover time.
       let input = null
       try { input = sanitizeToolInput(JSON.parse(e.content)) } catch { /* no input to show */ }
       let toolUseId = typeof e.messageId === 'string' && e.messageId ? e.messageId : `earlier-tool-${i}`
@@ -6139,14 +6140,11 @@ export class SessionManager extends EventEmitter {
         toolUseId,
         tool: typeof e.tool === 'string' && e.tool ? e.tool : 'tool',
         input,
-        timestamp,
       })
       this._history.recordHistory(sessionId, 'tool_result', {
         toolUseId,
         result: EARLIER_TOOL_RESULT_TEXT,
         truncated: false,
-        isError: false,
-        timestamp,
       })
     })
     record({ type: 'system', subtype: EARLIER_HISTORY_SUBTYPE, content: 'Taken over in Chroxy. New turns follow.', timestamp: Math.max(Date.now(), now) })
