@@ -383,6 +383,7 @@ describe('CLI session argv', () => {
   it('a CliSession destroyed while its trusted folder is being verified never launches', async () => {
     const { session, spawns } = await trustedCli('setting-sources-cli-destroyed-')
     session.start()
+    assert.notEqual(session._pendingStartGen ?? null, null, 'start() is verifying the trusted folder')
     session.destroy()
     // No launch event exists to wait for, so wait for the verification to FINISH: the session
     // clears `_pendingStartGen` as its trust scan answers, just before it decides to launch.
@@ -394,6 +395,7 @@ describe('CLI session argv', () => {
     const { session, spawns } = await trustedCli('setting-sources-cli-twice-')
     try {
       session.start()
+      assert.notEqual(session._pendingStartGen ?? null, null, 'start() is verifying the trusted folder')
       session.start()
       // Wait (bounded) for the first launch, then for the verification to finish, then a short
       // settle in which a second launch from the other start would show up.

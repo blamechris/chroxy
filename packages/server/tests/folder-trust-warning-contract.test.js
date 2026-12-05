@@ -173,6 +173,7 @@ describe('the daemon\'s real incomplete-review warnings are the clients\' blocki
     record((await getFolderTrustStateForLaunch(folder('cov-never-trusted'))).summary) // notTrusted
 
     setWorkerForTest({ url: CRASH_WORKER, timeoutMs: 30_000 })
+    // The folder name must contain "exit": fixtures/folder-trust-crash-worker.mjs ends the worker thread for such a path.
     const crashing = folder('cov-exit')
     assert.equal((await trustFolder(crashing, scanFolderSettings(crashing).digest)).ok, true)
     record((await getFolderTrustStateForLaunch(crashing)).summary) // couldNotReview
