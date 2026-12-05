@@ -565,6 +565,7 @@ function main() {
   // #8274 floor: every class the matcher VISITS must be analyzed or skipped for a
   // legitimate reason; one the parser could not read lands here.
   const unreadable = []
+  let visitedCount = 0  // every class the matcher reached, analyzed or skipped for any reason
 
   for (const file of files) {
     const origSrc = readFileSync(file, 'utf8')
@@ -578,6 +579,7 @@ function main() {
       const declLine = lineOf(strippedSrc, classDeclIdx)
       const ignore = findIgnoreList(origSrc, declLine)
       const analysis = analyzeClass(file, origSrc, strippedSrc, classDeclIdx, className)
+      visitedCount++
       if (analysis.skipped) {
         if (!LEGIT_SKIP_REASONS.has(analysis.reason)) {
           unreadable.push({ file, line: declLine, className, reason: analysis.reason })
@@ -659,6 +661,15 @@ function main() {
     }
     console.error('A class the lint cannot read is a class it is not checking. Fix the parser or the source shape;')
     console.error('do not lower this floor.')
+    process.exit(2)
+  }
+  // Zero visits: the matcher (buildSessionClassRegex or the base-class closure) found
+  // no session subclass at all, so nothing was checked. Counts VISITS, not
+  // `analyzedCount`: a tree whose classes all legitimately skip was still read.
+  if (visitedCount === 0) {
+    console.error(`ERROR: the lint matched no session subclass under ${SRC_DIR}, so it checked nothing (floor, #8274).`)
+    console.error('Every provider session extends BaseSession; a match of zero means the class matcher or the')
+    console.error('base-class closure regressed. Fix it; do not lower this floor.')
     process.exit(2)
   }
 

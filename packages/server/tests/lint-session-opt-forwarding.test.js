@@ -741,8 +741,28 @@ export class HiddenSession extends BaseSession {
       assert.ok(/OK: 1 session subclass/.test(stdout), stdout)
     })
 
-    test('a tree with no session subclass at all is not a floor failure', () => {
+    test('a tree that matches no session subclass fails: the lint checked nothing', () => {
       const { dir, srcDir } = setupFixtureTree({})
+      cleanups.push(dir)
+      const { code, stdout, stderr } = runLint(srcDir)
+      assert.equal(code, 2, `${stdout}\n${stderr}`)
+      assert.ok(/matched no session subclass/.test(stderr), stderr)
+      assert.ok(!/OK:/.test(stdout), 'must not print OK')
+    })
+
+    test('--dry-run does not soften the zero-class floor', () => {
+      const { dir, srcDir } = setupFixtureTree({})
+      cleanups.push(dir)
+      const result = spawnSync(process.execPath, [LINT_SCRIPT, '--src-dir', srcDir, '--dry-run'], { encoding: 'utf8' })
+      assert.equal(result.status, 2)
+    })
+
+    // Counts visits, not analyses: the only class here legitimately skips (no
+    // constructor), and the lint still read it.
+    test('a tree whose only class legitimately skips still passes', () => {
+      const { dir, srcDir } = setupFixtureTree({
+        'inherit.js': "import { BaseSession } from './base-session.js'\nexport class InheritSession extends BaseSession {\n  hello() { return 1 }\n}\n",
+      })
       cleanups.push(dir)
       const { code, stdout, stderr } = runLint(srcDir)
       assert.equal(code, 0, `${stdout}\n${stderr}`)
