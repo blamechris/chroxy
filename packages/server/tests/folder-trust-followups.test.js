@@ -512,6 +512,98 @@ describe('store lock: never two holders', () => {
     assert.equal(existsSync(lockPath()), false)
   })
 
+  // A clock the test moves: the reclaim (or a failed attempt) takes "time" without waiting for it.
+  const fakeClock = () => {
+    const real = Date.now
+    let offset = 0
+    Date.now = () => real() + offset
+    return { advance: (ms) => { offset += ms }, restore: () => { Date.now = real } }
+  }
+
+  it('a reclaim that finishes past the deadline still gets the acquire: the critical section runs (#9340)', { timeout: 5000 }, async () => {
+    placeJudged()
+    const clock = fakeClock()
+    setLockWaitForTest(100)
+    setReclaimHookForTest(() => clock.advance(500))
+    let runs = 0
+    try {
+      await withInterprocessLock(folderTrustStorePath(), async () => { runs += 1 })
+    } finally {
+      clock.restore()
+    }
+    assert.equal(runs, 1)
+    assert.equal(existsSync(lockPath()), false)
+  })
+
+  it('a lock that stays held by a live holder is still refused at the deadline, with no extra attempt (#9340)', { timeout: 5000 }, async () => {
+    mkdirSync(process.env.CHROXY_CONFIG_DIR, { recursive: true })
+    writeFileSync(lockPath(), `${process.ppid}\nlive-holder\n${Date.now()}\n\n\n`)
+    const clock = fakeClock()
+    setLockWaitForTest(100)
+    let attempts = 0
+    setLockLinkForTest(() => { attempts += 1; clock.advance(1000); throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' }) })
+    try {
+      await assert.rejects(withInterprocessLock(folderTrustStorePath(), async () => {}), /locked by another process/)
+    } finally {
+      clock.restore()
+    }
+    // The one attempt ends past the deadline on the moved clock, and nothing follows it.
+    assert.equal(attempts, 1)
+  })
+
+  it('locks that keep turning up stale after the deadline get one extra attempt in total, then the call times out (#9340)', { timeout: 5000 }, async () => {
+    const clock = fakeClock()
+    setLockWaitForTest(100)
+    setReclaimHookForTest(() => clock.advance(500))
+    let attempts = 0
+    let runaway = false
+    setLockLinkForTest(() => {
+      attempts += 1
+      if (attempts > 10) {
+        // The bound is gone. This path never sleeps, so end the loop ourselves: a live holder's lock
+        // cannot be reclaimed, and the (moved) clock is past the deadline, so the call gives up.
+        runaway = true
+        mkdirSync(process.env.CHROXY_CONFIG_DIR, { recursive: true })
+        writeFileSync(lockPath(), `${process.ppid}\nlive-holder\n${Date.now()}\n\n\n`)
+      } else {
+        placeJudged() // every attempt meets a fresh stale lock that the reclaim then removes
+      }
+      // EEXIST-coded: any other error from the link falls through to the O_EXCL fallback.
+      throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
+    })
+    try {
+      await assert.rejects(withInterprocessLock(folderTrustStorePath(), async () => {}), /locked by another process/)
+    } finally {
+      clock.restore()
+    }
+    assert.equal(runaway, false, `the post-deadline attempts are unbounded (${attempts} attempts)`)
+    assert.equal(attempts, 2, 'the first attempt, and the single one past the deadline')
+  })
+
+  it('a reclaim before the deadline does not use up the one post-deadline attempt (#9340)', { timeout: 5000 }, async () => {
+    const clock = fakeClock()
+    setLockWaitForTest(100)
+    let reclaims = 0
+    setReclaimHookForTest(() => { reclaims += 1; clock.advance(reclaims === 1 ? 0 : 500) })
+    let attempts = 0
+    setLockLinkForTest((from, to) => {
+      attempts += 1
+      if (attempts <= 2) { // the first two attempts each meet a fresh stale lock
+        placeJudged()
+        throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' })
+      }
+      linkSync(from, to)
+    })
+    let runs = 0
+    try {
+      await withInterprocessLock(folderTrustStorePath(), async () => { runs += 1 })
+    } finally {
+      clock.restore()
+    }
+    assert.equal(reclaims, 2, 'one reclaim before the deadline, one past it')
+    assert.equal(runs, 1)
+  })
+
   it('three processes contending while stale locks are pre-placed never overlap in the critical section', { timeout: 120_000 }, async () => {
     mkdirSync(process.env.CHROXY_CONFIG_DIR, { recursive: true })
     const critical = join(root, 'critical')
