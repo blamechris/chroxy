@@ -124,4 +124,64 @@ describe('stripComments', () => {
       for (const f of ['x.mts', 'x.cts']) assert.equal(sees(src, f), false, f)
     })
   })
+
+  // #9558: JSX text is not trivia. `<div>/* hi</div>` contains no comment, but a
+  // JsxText node starts where the `>` ends and the parser's leading-comment lookup
+  // at that offset read `/*` as a block comment running to EOF, blanking every line
+  // after it. A guard reading the result then never saw the code below.
+  describe('JSX text is not a comment (#9558)', () => {
+    // `.js` parses JSX too: the script kind for plain JS enables it.
+    const FILES = ['x.jsx', 'x.tsx', 'x.js']
+
+    test('a /* in JSX text does not blank the code after it', () => {
+      for (const f of FILES) {
+        const src = `const x = <div>/* hi</div>\nconst ${NEEDLE} = 1\n`
+        assert.equal(sees(src, f), true, f)
+        assert.ok(stripComments(src, f).includes('/* hi'), `${f}: the text was blanked`)
+      }
+    })
+
+    test('a // opening JSX text does not blank the rest of its line', () => {
+      for (const f of FILES) {
+        const src = `const x = <a>// ${NEEDLE}</a>\nconst y = 1\n`
+        assert.equal(sees(src, f), true, f)
+      }
+    })
+
+    test('a comment-only text node followed by a closing tag keeps the length contract', () => {
+      for (const f of FILES) {
+        const src = `const x = (\n  <p>/* a\n  b */</p>\n)\nconst ${NEEDLE} = 1\n`
+        const out = stripComments(src, f)
+        assert.equal(out.length, src.length, f)
+        assert.equal(out.split('\n').length, src.split('\n').length, f)
+        assert.ok(out.includes(NEEDLE), f)
+      }
+    })
+
+    // The skip is by JsxText position only: a real comment inside `{ }`, inside a
+    // tag, or in the surrounding code must still be blanked.
+    test('real comments around JSX are still blanked', () => {
+      for (const f of FILES) {
+        const src = [
+          `// ${NEEDLE} 1`,
+          'const x = (',
+          `  <div /* ${NEEDLE} 2 */ id="a">`,
+          `    {/* ${NEEDLE} 3 */}`,
+          '    text',
+          '  </div>',
+          ') // trailing ' + NEEDLE + ' 4',
+          '',
+        ].join('\n')
+        assert.equal(sees(src, f), false, f)
+        assert.equal(stripComments(src, f).length, src.length, f)
+      }
+    })
+
+    // In a file the parser reads as plain TS, `<div>` is a comparison, so a `/*`
+    // after it IS a comment. Pins that the skip is parse-driven, not textual.
+    test('in a .ts file the same text is a real comment', () => {
+      const src = `const x = a < b > /* ${NEEDLE} */ c\n`
+      assert.equal(sees(src, 'x.ts'), false)
+    })
+  })
 })

@@ -134,13 +134,94 @@ function commentRanges(text, fileName) {
       ranges.push(range)
     }
   }
+  // #9558: JSX text is not trivia. `<div>/* hi</div>` has NO comment — `/* hi` is
+  // the element's text — but a JsxText node starts at the end of the `>` before it,
+  // and `getLeadingCommentRanges` at that offset reads `/*` as a block comment
+  // that runs to EOF, blanking every line after it. The offset is shared by the
+  // JsxText's full start and by the previous token's end, so it is skipped for both
+  // by position, not by node. Real comments in JSX live inside `{ }` or inside a
+  // tag, never at a JsxText start, so nothing legitimate is lost.
+  const jsxTextStarts = new Set()
+  const findJsxText = (node) => {
+    if (node.kind === ts.SyntaxKind.JsxText) jsxTextStarts.add(node.getFullStart())
+    for (const child of node.getChildren(sourceFile)) findJsxText(child)
+  }
+  findJsxText(sourceFile)
+  const collectUnlessJsxText = (pos) => {
+    if (!jsxTextStarts.has(pos)) collect(pos)
+  }
   const walk = (node) => {
-    collect(node.getFullStart())
-    collect(node.getEnd())
+    collectUnlessJsxText(node.getFullStart())
+    collectUnlessJsxText(node.getEnd())
     for (const child of node.getChildren(sourceFile)) walk(child)
   }
   walk(sourceFile)
   return ranges.sort((a, b) => a.pos - b.pos)
+}
+
+/**
+ * Every class that has an `extends` clause, read from the PARSE TREE of `text`
+ * (#9558). `ClassDeclaration` and `ClassExpression` both, so `const X = class
+ * extends Y {}` is as visible as `class X extends Y {}`.
+ *
+ * This exists so a caller can ask "what classes are really here" without a regex
+ * and without `stripComments`: a class named only inside a comment, a string or
+ * JSX text is not a node, so it is not in the result — which is exactly what a raw
+ * text scan cannot promise.
+ *
+ * Each entry is `{ name, parent, keywordPos, line }`:
+ *   - `name`: the declared name; for a class EXPRESSION the binding it is assigned
+ *     to (`const X = class extends Y` → `X`, an assignment `X = class ...` too),
+ *     else the expression's own inner name, else `null` (anonymous);
+ *   - `parent`: the `extends` operand as an identifier name (`Y`), or the right-hand
+ *     name of a property access (`ns.Y` → `Y`); `null` for anything else (a call,
+ *     a parenthesised expression);
+ *   - `keywordPos`: the offset of the `class` keyword — the same in the original
+ *     text and in `stripComments(text)`, which preserves every offset;
+ *   - `line`: the 1-based line of that keyword.
+ */
+export function classRoster(text, fileName = 'input.js') {
+  const sourceFile = ts.createSourceFile(
+    fileName, text, ts.ScriptTarget.Latest, /* setParentNodes */ true, scriptKindFor(fileName),
+  )
+  const roster = []
+  const bindingNameOf = (node) => {
+    let parent = node.parent
+    while (parent && (ts.isParenthesizedExpression(parent) || ts.isAsExpression(parent))) parent = parent.parent
+    if (!parent) return null
+    if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) return parent.name.text
+    if (ts.isBinaryExpression(parent) && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+      if (ts.isIdentifier(parent.left)) return parent.left.text
+      if (ts.isPropertyAccessExpression(parent.left)) return parent.left.name.text
+    }
+    return null
+  }
+  const parentNameOf = (expr) => {
+    if (ts.isIdentifier(expr)) return expr.text
+    if (ts.isPropertyAccessExpression(expr)) return expr.name.text
+    return null
+  }
+  const visit = (node) => {
+    if ((ts.isClassDeclaration(node) || ts.isClassExpression(node)) && node.heritageClauses) {
+      const ext = node.heritageClauses.find((h) => h.token === ts.SyntaxKind.ExtendsKeyword)
+      const kw = node.getChildren(sourceFile).find((c) => c.kind === ts.SyntaxKind.ClassKeyword)
+      if (ext && ext.types.length && kw) {
+        const keywordPos = kw.getStart(sourceFile)
+        const name = ts.isClassExpression(node)
+          ? bindingNameOf(node) || (node.name ? node.name.text : null)
+          : (node.name ? node.name.text : null)
+        roster.push({
+          name,
+          parent: parentNameOf(ext.types[0].expression),
+          keywordPos,
+          line: sourceFile.getLineAndCharacterOfPosition(keywordPos).line + 1,
+        })
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(sourceFile)
+  return roster.sort((a, b) => a.keywordPos - b.keywordPos)
 }
 
 /**
