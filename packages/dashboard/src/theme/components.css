@@ -12912,6 +12912,19 @@ button.sidebar-token-view-session-row:hover {
   flex-shrink: 0;
 }
 
+/* #9541: the notes around a taken-over conversation's earlier turns. */
+.earlier-history-note {
+  align-self: center;
+  max-width: 85%;
+  padding: 4px 10px;
+  margin: 8px 0;
+  color: var(--text-dim);
+  font-size: var(--text-xs, 11px);
+  text-align: center;
+  border-top: 1px solid var(--border-primary, rgba(255, 255, 255, 0.08));
+  border-bottom: 1px solid var(--border-primary, rgba(255, 255, 255, 0.08));
+}
+
 .turn-outcome-marker-truncated,
 .turn-outcome-marker-interrupted {
   color: var(--accent-orange);

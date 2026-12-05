@@ -185,3 +185,21 @@ describe('selectSystemMessages (#8461)', () => {
     expect(selectSystemMessages([outcome])).toEqual([]);
   });
 });
+
+// #9541 -- the notes around a taken-over conversation's earlier turns belong to the
+// Chat feed (they bracket those turns), not to the System tab.
+describe('earlier-history notes (#9541)', () => {
+  const note = msg({ id: 'eh1', type: 'system', content: 'Earlier in this conversation', earlierHistory: true } as Partial<ChatMessage> & Pick<ChatMessage, 'id' | 'type'>);
+
+  it('reaches the Chat tab, compact mode on or off, and not the System tab', () => {
+    expect(shouldShowInChat(note, opts(false))).toBe(true);
+    expect(shouldShowInChat(note, opts(true))).toBe(true);
+    expect(selectSystemMessages([note])).toEqual([]);
+  });
+
+  it('control: an ordinary system row is still the System tab\'s', () => {
+    const plain = msg({ id: 'sys2', type: 'system', content: 'Connected' });
+    expect(shouldShowInChat(plain, opts(false))).toBe(false);
+    expect(selectSystemMessages([plain, note]).map((m) => m.id)).toEqual(['sys2']);
+  });
+});

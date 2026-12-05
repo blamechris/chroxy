@@ -433,6 +433,15 @@ export class SessionMessageHistory extends EventEmitter {
   }
 
   /**
+   * #9541: say the ring is not the whole conversation (a seed that left older turns
+   * out). The same flag an overflowing ring raises, so replay frames carry it as is.
+   * @param {string} sessionId
+   */
+  markTruncated(sessionId) {
+    this._historyTruncated.set(sessionId, true)
+  }
+
+  /**
    * #8336 — the highest seq this session has handed out (0 when none). It is
    * what a state file records so the NEXT run can keep numbering past it; the
    * newest retained entry carries it, but the counter is the authority because

@@ -28,6 +28,7 @@ import type { MarkedTurnOutcome } from '@chroxy/protocol'
 import type { ChatMessage } from './types'
 import { nextMessageId } from './utils'
 import { isDiscardNotice } from './handlers/outgoing-queue'
+import { isEarlierHistoryNote } from './earlier-history-note'
 
 /** Test id both clients put on the chip, so one smoke script drives either. */
 export const TURN_OUTCOME_MARKER_TESTID = 'turn-outcome-marker'
@@ -99,7 +100,7 @@ export function isTurnOutcomeMarker(m: ChatMessage): boolean {
  * live append and a replay rebuild cannot disagree about it (#8461).
  */
 export function isSystemTabMessage(m: ChatMessage): boolean {
-  return m.type === 'system' && !isTurnOutcomeMarker(m) && !isDiscardNotice(m)
+  return m.type === 'system' && !isTurnOutcomeMarker(m) && !isDiscardNotice(m) && !isEarlierHistoryNote(m)
 }
 
 /**
