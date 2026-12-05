@@ -27,6 +27,10 @@ import { createLogger, loggerForSession } from './logger.js'
 import { USAGE_LIMIT_CODE } from './claude-tui/usage-limit.js'
 import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_VERSION, nativeRestoreError, nativeMachineId, bindNativeOwnership, validateLocator, validateEcho, policyNoBroader, writeBindings, resumeParams, sandboxMode } from './codex-native-resume.js'
 
+// #9533: the value the clients give the Other option they add to every
+// question (store-core OTHER_OPTION_VALUE). Never a real answer.
+const OTHER_SENTINEL = '__chroxy_other__'
+
 // Image extensions codex can attach for VISION via a `localImage` input item.
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'])
 
@@ -2253,6 +2257,14 @@ export class CodexAppServerSession extends BaseSession {
       this._routeMcpElicitation(id, params)
       return
     }
+    if (method === 'item/tool/requestUserInput') {
+      // #9533: codex is asking the user a question. Surface it as a Chroxy
+      // question card (the same AskUserQuestion flow SDK sessions use) and answer
+      // the RPC with what the user picked or typed. Was declined with -32601, so
+      // the question only ever reached the user as end-of-turn text.
+      this._routeUserInput(id, params)
+      return
+    }
     ;(this._log || log).warn(`codex app-server: unsupported serverRequest ${method} — declining`)
     this._client?.respondError(id, -32601, 'unsupported request')
   }
@@ -2446,6 +2458,84 @@ export class CodexAppServerSession extends BaseSession {
     // decline is always the safe status quo (matches the pre-#6635 -32601 outcome).
     const action = allow && !this._elicitationRequiresContent(params) ? 'accept' : 'decline'
     this._client?.respond(rpcId, { action })
+  }
+
+  // #9533: bridge `item/tool/requestUserInput` (ToolRequestUserInputParams:
+  // questions[] of { id, header, question, isOther, isSecret, options[]|null })
+  // into PermissionManager's AskUserQuestion flow, which emits `user_question`
+  // and resolves when the user answers, the turn is stopped or the question times
+  // out. The response is ToolRequestUserInputResponse:
+  // { answers: { [questionId]: { answers: string[] } } }.
+  //
+  // Each question is asked as its OWN card, one after another. The clients'
+  // single-question card takes free text (a question with no options) and the
+  // typed text of an Other answer; their multi-question form does neither, so a
+  // codex question with no options could not be answered there and an Other
+  // pick would come back as the client's internal sentinel.
+  //
+  // A secret question is refused rather than shown: the card, its answer and the
+  // session's history are not a place for a password. Anything that ends a
+  // question without an answer (Stop, timeout, a newer question) is a JSON-RPC
+  // error, so codex sees the tool call fail instead of an empty answer it could
+  // mistake for the user's choice.
+  async _routeUserInput(rpcId, params) {
+    const raw = Array.isArray(params?.questions) ? params.questions.filter((q) => q && typeof q === 'object') : []
+    if (raw.length === 0) {
+      this._client?.respondError(rpcId, -32602, 'requestUserInput carried no questions')
+      return
+    }
+    if (raw.some((q) => q.isSecret === true)) {
+      ;(this._log || log).warn('codex app-server: secret requestUserInput is not shown in Chroxy — declining (#9533)')
+      this._client?.respondError(rpcId, -32000, 'Secret input cannot be collected through Chroxy; ask the user to provide it another way.')
+      return
+    }
+    const sourceToolUseId = typeof params?.itemId === 'string' && params.itemId ? params.itemId : undefined
+    // The turn this request belongs to. Stop and destroy both end it through
+    // `_endTurnAbort()`, which aborts this controller. A Stop that lands
+    // BETWEEN two questions finds nothing pending to deny, so check here before
+    // every card and before answering: a later question must not open on a
+    // stopped turn. Handing the aborted signal on is not enough by itself,
+    // because PermissionManager's abort listener never fires for a signal that
+    // was already aborted when it was added.
+    const signal = this._turnAbort?.signal
+    const stillLive = () => signal?.aborted !== true
+    const answers = {}
+    for (const [i, q] of raw.entries()) {
+      if (!stillLive()) {
+        this._client?.respondError(rpcId, -32000, 'Cancelled')
+        return
+      }
+      const text = (typeof q.question === 'string' && q.question.trim()) || (typeof q.header === 'string' && q.header.trim()) || `Question ${i + 1}`
+      const options = Array.isArray(q.options)
+        ? q.options
+          .filter((o) => o && typeof o.label === 'string' && o.label.length > 0)
+          .map((o) => ({ label: o.label, ...(typeof o.description === 'string' && o.description ? { description: o.description } : {}) }))
+        : []
+      const question = { question: text, ...(typeof q.header === 'string' && q.header ? { header: q.header } : {}), options, multiSelect: false }
+      let result
+      try {
+        result = await this._permissions.handlePermission('AskUserQuestion', { questions: [question] }, signal, this.permissionMode, undefined /* suggestions */, sourceToolUseId)
+      } catch (err) {
+        result = { behavior: 'deny', message: err?.message || 'question error' }
+      }
+      if (result?.behavior !== 'allow') {
+        this._client?.respondError(rpcId, -32000, result?.message || 'The user did not answer')
+        return
+      }
+      const value = result.updatedInput?.answers?.[text]
+      // An unresolved Other pick (a client that sent its sentinel instead of the
+      // typed text) is not an answer the agent should act on.
+      if (typeof value !== 'string' || value.length === 0 || value === OTHER_SENTINEL) {
+        this._client?.respondError(rpcId, -32000, 'The user did not give an answer')
+        return
+      }
+      answers[typeof q.id === 'string' && q.id ? q.id : `q${i}`] = { answers: [value] }
+    }
+    if (!stillLive()) {
+      this._client?.respondError(rpcId, -32000, 'Cancelled')
+      return
+    }
+    this._client?.respond(rpcId, { answers })
   }
 
   // True when accepting would need structured `content` we can't yet collect:

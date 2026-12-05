@@ -1169,6 +1169,25 @@ describe('EventNormalizer', () => {
       // path's omit-when-falsy wire shape (ws-permissions.js).
       assert.equal(Object.prototype.hasOwnProperty.call(pushEffect.data, 'sessionId'), false)
     })
+
+    // #9533: the push names the session's agent and carries its name.
+    it('names the session provider in the push body and carries the session name (#9533)', () => {
+      class FakeCodex { static get displayLabel() { return 'OpenAI Codex (app-server)' } }
+      const data = { requestId: 'req-1', tool: 'shell', description: 'run ls', input: {}, remainingMs: 60000 }
+      const ctx = makeCtx({ getSessionEntry: () => ({ session: new FakeCodex(), name: 'Codex work' }) })
+      const pushEffect = normalizer.normalize('permission_request', data, ctx).sideEffects.find(se => se.type === 'push')
+      assert.equal(pushEffect.body, 'OpenAI Codex wants to use: shell')
+      assert.equal(pushEffect.data.sessionName, 'Codex work')
+      assert.equal(pushEffect.data.requestId, 'req-1')
+      assert.equal(pushEffect.category, 'permission')
+    })
+
+    it('says "The agent" and omits sessionName when the session entry is unknown (#9533)', () => {
+      const data = { requestId: 'req-1', tool: 'Bash', description: 'x', input: {}, remainingMs: 60000 }
+      const pushEffect = normalizer.normalize('permission_request', data, makeCtx({ getSessionEntry: () => null })).sideEffects.find(se => se.type === 'push')
+      assert.equal(pushEffect.body, 'The agent wants to use: Bash')
+      assert.equal(Object.prototype.hasOwnProperty.call(pushEffect.data, 'sessionName'), false)
+    })
   })
 
   // ---- EVENT_MAP: permission_resolved (#3048) ----

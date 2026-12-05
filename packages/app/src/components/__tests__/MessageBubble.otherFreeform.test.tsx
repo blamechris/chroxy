@@ -208,3 +208,43 @@ describe('MessageBubble Other / freeform answer (#4755)', () => {
     );
   });
 });
+
+// #9533 — a question with no options (a codex free-text question) has nothing
+// to tap, so the card must offer its text input straight away and send the
+// typed text as a plain string.
+describe('MessageBubble free-text-only question (#9533)', () => {
+  function makeFreeTextQuestion(): ChatMessage {
+    return {
+      id: 'q-free',
+      type: 'prompt',
+      content: 'Which single word should I write?',
+      timestamp: Date.now(),
+      toolUseId: 'ask-free',
+      tool: 'AskUserQuestion',
+      options: [],
+    } as ChatMessage;
+  }
+
+  it('shows the text input with no Other tap, and sends the typed string', () => {
+    const onSelectOption = jest.fn();
+    const tree = render(makeFreeTextQuestion(), onSelectOption);
+    const inputs = tree.root.findAllByProps({ testID: 'approval-freetext-input' });
+    expect(inputs.length).toBeGreaterThanOrEqual(1);
+    expect(tree.root.findAllByProps({ testID: 'approval-freetext-cancel' })).toHaveLength(0);
+    act(() => {
+      inputs[0].props.onChangeText('Teal');
+    });
+    const send = tree.root.findAllByProps({ testID: 'approval-freetext-send' })[0];
+    act(() => {
+      send.props.onPress();
+    });
+    expect(onSelectOption).toHaveBeenCalledWith('Teal', 'q-free', undefined, 'ask-free');
+  });
+
+  it('does not add a text input to a permission prompt with no options', () => {
+    const msg = { ...makeFreeTextQuestion(), requestId: 'req-1', tool: 'Bash' } as ChatMessage;
+    const tree = render(msg, jest.fn());
+    expect(tree.root.findAllByProps({ testID: 'approval-freetext-input' })).toHaveLength(0);
+  });
+});
+
