@@ -817,8 +817,8 @@ export function createAcpSessionClass(rawEntry) {
       return this._permissions.respondToPermission(requestId, decision, editedInput, reason, scope, resolvedBy)
     }
 
-    respondToQuestion(text, answersMap, toolUseId) {
-      return this._permissions.respondToQuestion(text, answersMap, toolUseId)
+    respondToQuestion(text, answersMap, toolUseId, opts) {
+      return this._permissions.respondToQuestion(text, answersMap, toolUseId, opts)
     }
 
     setPermissionRules(rules) {

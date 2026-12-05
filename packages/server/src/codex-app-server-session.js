@@ -2493,9 +2493,9 @@ export class CodexAppServerSession extends BaseSession {
     return this._permissions.respondToPermission(requestId, decision, editedInput, reason, scope, resolvedBy)
   }
 
-  respondToQuestion(text, answers, toolUseId) {
-    // #8460: same shared manager, same id check as SDK/BYOK.
-    return this._permissions.respondToQuestion(text, answers, toolUseId)
+  respondToQuestion(text, answers, toolUseId, opts) {
+    // #8460: same shared manager, same id check as SDK/BYOK. #9531: opts as there.
+    return this._permissions.respondToQuestion(text, answers, toolUseId, opts)
   }
 
   // #6829 — permission-rule accessors, mirroring SdkSession/ByokSession. Codex's

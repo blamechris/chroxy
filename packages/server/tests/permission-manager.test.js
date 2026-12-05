@@ -685,6 +685,29 @@ describe('PermissionManager', () => {
       assert.equal(pm._waitingForAnswer, false)
     })
 
+    // #9531: an Other answer arrives as the Other label plus the typed text in
+    // opts.freeformText. The agent must get the typed text, not the label.
+    it('answers with the typed text of an Other answer, not the label', async () => {
+      const questions = [{ question: 'Which fruit?', options: [{ label: 'Apple' }, { label: 'Banana' }] }]
+      const promise = pm._handleAskUserQuestion({ questions }, null)
+
+      pm.respondToQuestion('Other', undefined, undefined, { freeformText: 'Kiwi7' })
+      const result = await promise
+      assert.equal(result.behavior, 'allow')
+      assert.deepEqual(result.updatedInput.answers, { 'Which fruit?': 'Kiwi7' })
+    })
+
+    it('keeps the answer when freeformText is empty or absent', async () => {
+      const questions = [{ question: 'Which fruit?', options: [{ label: 'Apple' }] }]
+      const first = pm._handleAskUserQuestion({ questions }, null)
+      pm.respondToQuestion('Apple', undefined, undefined, { freeformText: '' })
+      assert.deepEqual((await first).updatedInput.answers, { 'Which fruit?': 'Apple' })
+
+      const second = pm._handleAskUserQuestion({ questions }, null)
+      pm.respondToQuestion('Apple', undefined, undefined, undefined)
+      assert.deepEqual((await second).updatedInput.answers, { 'Which fruit?': 'Apple' })
+    })
+
     it('auto-denies on abort signal', async () => {
       const controller = new AbortController()
       const promise = pm._handleAskUserQuestion({ questions: [] }, controller.signal)

@@ -28,6 +28,7 @@ import { buildSpawnEnv } from './utils/spawn-env.js'
 import { RespawnRateLimiter } from './utils/respawn-rate-limiter.js'
 import { assertSafeArgvValue } from './utils/argv-safety.js'
 import { writePermissionModeSidecarAtomic } from './utils/permission-mode-sidecar.js'
+import { freeformAnswerText } from './utils/freeform-answer.js'
 import { sweepStaleOwnedDirs, ensureOwnedBaseDir, OWNER_PID_FILE } from './utils/stale-session-dirs.js'
 import { createLogger, loggerForSession } from './logger.js'
 import { formatIdleDuration } from './session-timeout-manager.js'
@@ -2447,8 +2448,10 @@ export class CliSession extends BaseSession {
    * Claude is waiting for user input on stdin mid-turn, so we bypass
    * the _isBusy check and write directly.
    */
-  respondToQuestion(text) {
+  respondToQuestion(text, _answersMap, _toolUseId, opts) {
     if (!this._child || !this._waitingForAnswer) return
+    // #9531: an Other answer's typed text, not the Other label.
+    text = freeformAnswerText(text, opts)
     this._waitingForAnswer = false
     this._pendingQuestion = null // #7457 -- co-located with the flag.
     const ndjson = JSON.stringify({

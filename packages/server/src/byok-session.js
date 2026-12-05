@@ -2834,9 +2834,10 @@ export class ClaudeByokSession extends BaseSession {
   /**
    * Response to an AskUserQuestion tool. Same forwarding pattern.
    */
-  respondToQuestion(text, answersMap, toolUseId) {
+  respondToQuestion(text, answersMap, toolUseId, opts) {
     // #8460: the id lets the manager refuse an answer meant for a different question.
-    return this._permissions.respondToQuestion(text, answersMap, toolUseId)
+    // #9531: opts carries an Other answer's typed text.
+    return this._permissions.respondToQuestion(text, answersMap, toolUseId, opts)
   }
 
   /**
