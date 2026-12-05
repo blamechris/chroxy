@@ -55,7 +55,8 @@ import { claudeConfigDir } from './utils/claude-config-dir.js'
 import { canonicalJson, sha256Hex, withTrustStoreLock, writeFileAtomic0600 } from './byok-mcp-trust.js'
 import { redactMcpUrl } from './byok-mcp-config.js'
 import { createLogger } from './logger.js'
-import { FOLDER_TRUST_WARNING_PREFIX, folderTrustMoreProblemsWarning } from '@chroxy/protocol'
+// Zod-free subpath: the scan worker's import graph stays free of Zod, as with mcp-validation (#9519).
+import { FOLDER_TRUST_WARNING_PREFIX, folderTrustMoreProblemsWarning } from '@chroxy/protocol/folder-trust-warnings'
 
 const TOO_LARGE = FOLDER_TRUST_WARNING_PREFIX.tooLarge
 
