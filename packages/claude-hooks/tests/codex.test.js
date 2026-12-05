@@ -37,6 +37,10 @@ const BIN_PATH = fileURLToPath(new URL('../bin/chroxy-hooks.js', import.meta.url
 const BIN = '/opt/somewhere/chroxy/packages/claude-hooks/bin/chroxy-hooks.js'
 const NODE = '/usr/local/bin/node'
 const NOW = 1_700_000_000_000
+// Fixtures live under os.tmpdir(), which is /tmp on Linux and would classify as
+// a temp cwd and be suppressed. Point the temp-prefix list at a path no fixture
+// is under so the suite behaves the same on every OS.
+const NO_TMP = { CHROXY_HOOKS_TMP_PREFIXES: '/chroxy-nonexistent-tmp' }
 
 const tempDir = (p) => mkdtempSync(join(tmpdir(), p))
 const pretty = (x) => JSON.stringify(x, null, 2) + '\n'
@@ -204,7 +208,7 @@ describe('bin (spawned) with a capturing daemon', () => {
   function runBin(args, { env = {}, stdin = '' } = {}) {
     return new Promise((resolvePromise) => {
       const child = execFile(process.execPath, [BIN_PATH, ...args], {
-        env: { ...process.env, CHROXY_INGEST_URL: url, CHROXY_INGEST_SECRET: 'codex-test-secret', ...env },
+        env: { ...process.env, CHROXY_INGEST_URL: url, CHROXY_INGEST_SECRET: 'codex-test-secret', ...NO_TMP, ...env },
         timeout: 10_000,
       }, (error, stdout, stderr) => resolvePromise({ code: error?.code ?? 0, stdout, stderr }))
       child.stdin.end(stdin)
@@ -286,7 +290,7 @@ describe('worktree flag through runEmit', () => {
     const fetchImpl = async (_u, init) => { sent.push(JSON.parse(init.body)); return { ok: true } }
     const wt = join(tempDir('wt-flag-'), 'proj', '.claude', 'worktrees', 'w1')
     mkdirSync(wt, { recursive: true })
-    const env = { CHROXY_INGEST_SECRET: 's', CHROXY_INGEST_URL: 'http://127.0.0.1:1/x' }
+    const env = { CHROXY_INGEST_SECRET: 's', CHROXY_INGEST_URL: 'http://127.0.0.1:1/x', ...NO_TMP }
     await runEmit({ hookEventArg: 'stop', stdinText: JSON.stringify({ cwd: wt }), env, fetchImpl, now: () => NOW })
     assert.equal(sent.at(-1).data.worktree, true)
     assert.equal(sent.at(-1).project, 'proj')
