@@ -515,7 +515,7 @@ describe('Provider Registry', () => {
         assert.equal(sdk.auth.ready, false)
         assert.equal(sdk.auth.source, 'none')
         assert.equal(sdk.auth.envVar, null)
-        assert.match(sdk.auth.hint, /claude login|ANTHROPIC_API_KEY/)
+        assert.match(sdk.auth.hint, /claude auth login|ANTHROPIC_API_KEY/)
       } finally {
         restoreKeys()
       }
@@ -529,7 +529,7 @@ describe('Provider Registry', () => {
         const sdk = list.find(p => p.name === 'claude-sdk')
         assert.equal(sdk.auth.ready, true)
         assert.equal(sdk.auth.source, 'oauth')
-        assert.match(sdk.auth.detail, /OAuth from `claude login`/)
+        assert.match(sdk.auth.detail, /OAuth from `claude auth login`/)
         // #5630/#5629: OAuth = the host pool, era-gated. Before 2026-06-15 it's
         // subscription; on/after it's programmatic-credit. Either is valid here
         // depending on the wall-clock era (deterministic per-era coverage lives
@@ -1294,8 +1294,8 @@ describe('Docker Provider Naming (#2475)', () => {
       // The fix is scoped to docker providers — the host CLI provider must
       // keep mentioning `claude login` because on the host that IS the path.
       const credSpec = CliSession.preflight.credentials
-      assert.match(credSpec.hint, /claude login/,
-        'host CLI provider must still mention claude login — it works on the host')
+      assert.match(credSpec.hint, /claude auth login/,
+        'host CLI provider must still mention claude auth login — it works on the host')
     })
 
     it('host SdkSession still tells the user to log in on the host (regression guard) — with the current command (#8223)', () => {

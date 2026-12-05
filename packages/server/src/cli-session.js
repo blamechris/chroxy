@@ -34,6 +34,7 @@ import { createLogger, loggerForSession } from './logger.js'
 import { formatIdleDuration } from './session-timeout-manager.js'
 import { BILLING_CLASSES, isProgrammaticCreditEra } from './billing-class.js'
 import { turnOutcomeField, outcomeFromSdkResult } from './turn-outcome.js'
+import { CLAUDE_LOGIN_COMMAND } from './utils/claude-login-command.js'
 
 const log = createLogger('cli-session')
 
@@ -377,7 +378,7 @@ export class CliSession extends BaseSession {
       },
       credentials: {
         envVars: ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'],
-        hint: 'run `claude login` or set ANTHROPIC_API_KEY',
+        hint: `run \`${CLAUDE_LOGIN_COMMAND}\` or set ANTHROPIC_API_KEY`,
         optional: true,
       },
     }
@@ -407,7 +408,7 @@ export class CliSession extends BaseSession {
       source: 'oauth',
       envVar: null,
       envVars,
-      hint: 'run `claude login` if not yet authed',
+      hint: `run \`${CLAUDE_LOGIN_COMMAND}\` if not yet authed`,
       detail: era
         ? 'Programmatic credit pool — monthly metered credits (CLI strips ANTHROPIC_API_KEY before spawn)'
         : 'Claude subscription (CLI strips ANTHROPIC_API_KEY before spawn)',

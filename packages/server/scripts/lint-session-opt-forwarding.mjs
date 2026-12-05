@@ -375,10 +375,14 @@ function findIgnoreList(origSrc, lineNo) {
 
 function findConstructorBlock(strippedSrc, classDeclIdx) {
   // Locate the `{` opening the class body, then the `constructor(` inside.
+  // #8274: "could not find the class body" and "the class has no constructor" are
+  // different facts. The first is the parser losing the class (a nested template
+  // literal unbalances findMatchingBracket) and must not read as the second, which
+  // is a legitimate skip.
   const classBodyOpen = strippedSrc.indexOf('{', classDeclIdx)
-  if (classBodyOpen === -1) return null
+  if (classBodyOpen === -1) return { unbalanced: true }
   const classBodyClose = findMatchingBracket(strippedSrc, classBodyOpen, '{', '}')
-  if (classBodyClose === -1) return null
+  if (classBodyClose === -1) return { unbalanced: true }
   const body = strippedSrc.slice(classBodyOpen, classBodyClose + 1)
   const ctorOffsetInBody = body.indexOf('constructor(')
   if (ctorOffsetInBody === -1) return null
@@ -388,6 +392,7 @@ function findConstructorBlock(strippedSrc, classDeclIdx) {
 
 function analyzeClass(filePath, origSrc, strippedSrc, classDeclIdx, className) {
   const block = findConstructorBlock(strippedSrc, classDeclIdx)
+  if (block && block.unbalanced) return { skipped: true, reason: 'unbalanced class body' }
   if (!block) {
     return { skipped: true, reason: 'no constructor found' }
   }
@@ -468,6 +473,16 @@ function analyzeClass(filePath, origSrc, strippedSrc, classDeclIdx, className) {
   return { className, unrecognizedSuper: superArgs.slice(0, 60), classDeclLine, ctorLine }
 }
 
+// #8274: skip reasons that mean "this class needs no per-key analysis" — it
+// inherits the parent constructor, or forwards every opt by spread/reference.
+// Every OTHER skip reason (unbalanced brackets, no super() call) means the
+// parser could not read the class, and the lint must not count it as checked.
+const LEGIT_SKIP_REASONS = new Set([
+  'no constructor found',
+  'super forwards rest-spread/positional',
+  'super spreads an identifier',
+])
+
 function walk(dir, acc = []) {
   for (const ent of readdirSync(dir)) {
     const p = join(dir, ent)
@@ -547,6 +562,10 @@ function main() {
   const files = allFiles.filter(f => !f.endsWith('/base-session.js'))
   const offenders = []
   let analyzedCount = 0
+  // #8274 floor: every class the matcher VISITS must be analyzed or skipped for a
+  // legitimate reason; one the parser could not read lands here.
+  const unreadable = []
+  let visitedCount = 0  // every class the matcher reached, analyzed or skipped for any reason
 
   for (const file of files) {
     const origSrc = readFileSync(file, 'utf8')
@@ -560,7 +579,13 @@ function main() {
       const declLine = lineOf(strippedSrc, classDeclIdx)
       const ignore = findIgnoreList(origSrc, declLine)
       const analysis = analyzeClass(file, origSrc, strippedSrc, classDeclIdx, className)
-      if (analysis.skipped) continue
+      visitedCount++
+      if (analysis.skipped) {
+        if (!LEGIT_SKIP_REASONS.has(analysis.reason)) {
+          unreadable.push({ file, line: declLine, className, reason: analysis.reason })
+        }
+        continue
+      }
       analyzedCount++
 
       // #5367: `super(buildBaseSessionOpts(...))` — compliant by construction
@@ -617,6 +642,35 @@ function main() {
       }
     }
     classRe.lastIndex = 0
+  }
+
+  // #8274 floor. Exit 2 ("the lint could not do its job"), never 1 and never
+  // softened by --dry-run: a class the parser could not read is a class this lint
+  // did not check, and an OK over it says nothing.
+  //
+  // `unreadable` IS the whole floor, deliberately. An earlier draft also compared
+  // against an independent textual scan for classes the matcher never visited, and
+  // that half was removed because no input can reach it: `strip()` blanks comments
+  // and nothing else, so the stripped text and the raw text agree on every real
+  // declaration. The only shape on which they differ is a class named inside a block
+  // comment, where the scan would FAIL the lint on text that is not a class.
+  if (unreadable.length) {
+    console.error('ERROR: the lint could not read every session subclass it matched (floor, #8274):')
+    for (const u of unreadable) {
+      console.error(`  ${u.file}:${u.line}  class ${u.className}  — parser skipped it (${u.reason})`)
+    }
+    console.error('A class the lint cannot read is a class it is not checking. Fix the parser or the source shape;')
+    console.error('do not lower this floor.')
+    process.exit(2)
+  }
+  // Zero visits: the matcher (buildSessionClassRegex or the base-class closure) found
+  // no session subclass at all, so nothing was checked. Counts VISITS, not
+  // `analyzedCount`: a tree whose classes all legitimately skip was still read.
+  if (visitedCount === 0) {
+    console.error(`ERROR: the lint matched no session subclass under ${SRC_DIR}, so it checked nothing (floor, #8274).`)
+    console.error('Every provider session extends BaseSession; a match of zero means the class matcher or the')
+    console.error('base-class closure regressed. Fix it; do not lower this floor.')
+    process.exit(2)
   }
 
   if (offenders.length) {

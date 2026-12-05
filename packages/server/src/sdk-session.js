@@ -573,8 +573,8 @@ export class SdkSession extends BaseSession {
         envVars,
         hint,
         detail: era
-          ? 'Programmatic credit pool — monthly metered credits (OAuth from `claude login`)'
-          : 'Claude subscription (OAuth from `claude login`)',
+          ? `Programmatic credit pool — monthly metered credits (OAuth from \`${CLAUDE_LOGIN_COMMAND}\`)`
+          : `Claude subscription (OAuth from \`${CLAUDE_LOGIN_COMMAND}\`)`,
         billingClass: era ? BILLING_CLASSES.PROGRAMMATIC_CREDIT : BILLING_CLASSES.SUBSCRIPTION,
       }
     }

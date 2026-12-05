@@ -5,6 +5,7 @@ import { ALLOWED_MODEL_IDS } from './models.js'
 import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata } from './claude-model-catalog.js'
 import { BILLING_CLASSES } from './billing-class.js'
 import { CLAUDE_BINARY_CANDIDATES } from './utils/claude-binary.js'
+import { CLAUDE_LOGIN_COMMAND } from './utils/claude-login-command.js'
 
 // Minimum `claude` CLI version that ships the `--channels` MCP transport.
 // Verified present in v2.1.163 (the locally-installed CLI) and documented
@@ -104,7 +105,7 @@ export class ClaudeChannelSession extends BaseSession {
       },
       credentials: {
         envVars: [],
-        hint: 'run `claude login` (subscription required — this provider does NOT accept ANTHROPIC_API_KEY)',
+        hint: `run \`${CLAUDE_LOGIN_COMMAND}\` (subscription required — this provider does NOT accept ANTHROPIC_API_KEY)`,
         optional: true,
       },
     }
@@ -127,7 +128,7 @@ export class ClaudeChannelSession extends BaseSession {
       source: 'oauth',
       envVar: null,
       envVars,
-      hint: 'run `claude login` if not yet authed',
+      hint: `run \`${CLAUDE_LOGIN_COMMAND}\` if not yet authed`,
       detail: 'Claude subscription (channel MCP — bypasses programmatic credit metering · research preview)',
       // Channel MCP bypasses credit metering — flat subscription billing in
       // both eras (#5629 leaves this UNCHANGED).

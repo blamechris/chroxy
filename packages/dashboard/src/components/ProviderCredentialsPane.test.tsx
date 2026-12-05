@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, cleanup, fireEvent } from '@testing-library/react'
 import { ProviderCredentialsPane } from './ProviderCredentialsPane'
 import type { ProviderCredentialEntry, ProviderCredentialTestResult } from '../store/types'
+import { CLAUDE_LOGIN_COMMAND } from '@chroxy/store-core'
 
 const mockSetCredential = vi.fn(() => true)
 const mockDeleteCredential = vi.fn(() => true)
@@ -224,4 +225,14 @@ describe('ProviderCredentialsPane', () => {
     render(<ProviderCredentialsPane isOpen={true} />)
     expect(screen.getByTestId('provider-credentials-file-error').textContent).toContain('mode 644')
   })
+
+  // #8274: the sign-in hint is built from the shared constant, not typed by hand.
+  it('names the shared sign-in command in the OAuth hint, not the stale `claude login`', () => {
+    setMockState({ credentialsStatus: { credentials: [entry()] } })
+    const { container } = render(<ProviderCredentialsPane isOpen={true} />)
+    const codes = Array.from(container.querySelectorAll('code')).map((c) => c.textContent)
+    expect(codes).toContain(CLAUDE_LOGIN_COMMAND)
+    expect(codes).not.toContain('claude login')
+  })
+
 })

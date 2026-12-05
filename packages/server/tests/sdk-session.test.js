@@ -2724,6 +2724,7 @@ describe('SdkSession', () => {
         'docker: container 7f3a4018c9e2b1d0 is not running',
         '/Users/someone/.local/share/claude/versions/2.1.401/claude ENOENT',
         'connect ECONNREFUSED 127.0.0.1:4010',
+        'request took 401.5ms before the socket closed', // #8274: the `\\.\\d` lookahead branch
         'unauthorized_client is not a real token here',
       ]) {
         it(`a thrown ${JSON.stringify(raw)} is NOT AUTH_REQUIRED (word-bound 401 / unauthorized)`, async () => {
