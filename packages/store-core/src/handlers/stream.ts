@@ -517,6 +517,9 @@ export function handleMessage(
           return meta ? { compactMetadata: meta } : {}
         })()
       : {}),
+    // #9541: the notes around a taken-over conversation's earlier turns. Gated on
+    // `system` + the one subtype, like the markers below.
+    ...(msgType === 'system' && msg.subtype === 'earlier_history' ? { earlierHistory: true as const } : {}),
     // #6845: preserve the MCP-prompt expansion marker so renderers can show an
     // "expanded from MCP prompt" block with the actual server-controlled text
     // injected as the user turn. Gated on `msgType === 'system'` + the

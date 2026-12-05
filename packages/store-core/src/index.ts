@@ -1254,6 +1254,8 @@ export {
   turnOutcomeMarkerText,
 } from './turn-outcome-marker'
 export type { TurnOutcomeEvent } from './turn-outcome-marker'
+// #9541: the notes around a taken-over conversation's earlier turns.
+export { isEarlierHistoryNote, EARLIER_HISTORY_NOTE_TESTID } from './earlier-history-note'
 
 // #7365 — per-turn aggregation of permission prompts that expired unanswered.
 // Dashboard-only consumer today (the web transcript's end-of-turn summary);

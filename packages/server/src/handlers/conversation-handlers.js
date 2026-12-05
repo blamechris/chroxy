@@ -328,6 +328,27 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       return
     }
   }
+  // #9541: the earlier turns of a Claude conversation, read BEFORE the re-check
+  // below so nothing is awaited between that re-check and createSession. Only
+  // reached once the holder check has passed (a refusal reads nothing). A read
+  // that cannot be served does not stop the takeover: the seed then says so.
+  // Codex keeps today's behaviour: its thread is not in a transcript we can read.
+  let earlier = null
+  if (target.provider !== 'codex' && typeof ctx.sessions.sessionManager.readEarlierTurns === 'function') {
+    const closing = signalOnClose(ws)
+    try {
+      earlier = await ctx.sessions.sessionManager.readEarlierTurns({
+        conversationId,
+        cwd: resumeCwd,
+        sources: ctx.runtime?.transcriptSources,
+        readOpts: { ...admissionFor(client, isBoundClient), signal: closing.signal },
+      })
+    } finally {
+      closing.dispose()
+    }
+    // The connection went away while the read ran: nobody to answer, nothing created.
+    if (closing.signal.aborted) return
+  }
   // The Codex checks above await (lsof, the store scan), so a second takeover
   // of the same thread may have started meanwhile: ask this daemon again, with
   // nothing awaited between the answer and createSession.
@@ -351,6 +372,15 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       name,
       provider: target.provider,
     })
+    // #9541: history only, before anything can be replayed. A failure here must not
+    // undo a takeover that already created the session.
+    if (earlier && typeof ctx.sessions.sessionManager.seedEarlierHistory === 'function') {
+      try {
+        ctx.sessions.sessionManager.seedEarlierHistory(sessionId, earlier)
+      } catch (err) {
+        log.warn(`Failed to seed the earlier turns of ${conversationId}: ${err.message}`)
+      }
+    }
     // #5563: index-maintaining helpers.
     ctx.transport.setActiveSession(client, sessionId)
     ctx.transport.subscribeClient(client, sessionId)

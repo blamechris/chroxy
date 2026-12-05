@@ -935,6 +935,16 @@ describe('conversation-handlers', () => {
       assert.equal(free.captured[0]?.cwd, HOME)
     })
 
+    it('#9541: a Codex takeover is untouched: no transcript read, nothing seeded', async () => {
+      const { ctx, captured } = codexCtx()
+      ctx.sessions.sessionManager.readEarlierTurns = createSpy(async () => ({ entries: [], truncated: false, unavailable: null }))
+      ctx.sessions.sessionManager.seedEarlierHistory = createSpy(() => null)
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex', cwd: HOME }, ctx)
+      assert.equal(captured.length, 1, 'precondition: the takeover went ahead')
+      assert.equal(ctx.sessions.sessionManager.readEarlierTurns.callCount, 0)
+      assert.equal(ctx.sessions.sessionManager.seedEarlierHistory.callCount, 0)
+    })
+
     it('refuses a thread that is not in the Codex store when no cwd was sent', async () => {
       const { ctx, captured } = codexCtx()
       await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex' }, ctx)

@@ -25,6 +25,7 @@ import type { SelectOptionValue } from './chat/MessageBubble';
 import type { MultiQuestionAnswersMap } from './chat/MultiQuestionForm';
 import { CompactionMarker } from './CompactionMarker';
 import { TurnOutcomeMarker } from './TurnOutcomeMarker';
+import { EarlierHistoryNote } from './EarlierHistoryNote';
 import { insertCompactionMarkers } from './insertCompactionMarkers';
 import { buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
@@ -606,6 +607,20 @@ function ChatViewForSession({
             reduceMotion={reduceMotion}
           >
             <TurnOutcomeMarker outcome={msg.turnOutcome} timestamp={msg.timestamp} />
+          </AnimatedMessage>
+        );
+      }
+      // #9541 — the notes around a taken-over conversation's earlier turns. The
+      // shared pipeline (and shouldShowInChat) lets exactly these `system` rows in.
+      if (msg.type === 'system' && msg.earlierHistory) {
+        return (
+          <AnimatedMessage
+            type={msg.type}
+            timestamp={msg.timestamp}
+            mountTime={mountTimeRef.current}
+            reduceMotion={reduceMotion}
+          >
+            <EarlierHistoryNote text={msg.content} />
           </AnimatedMessage>
         );
       }

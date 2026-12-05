@@ -190,6 +190,10 @@ export function buildMessageWire(data) {
     msg.subtype = data.subtype
     msg.compactMetadata = boundedCompactMetadata(data.compactMetadata)
   }
+  // #9541: the note a taken-over conversation's seeded history opens and closes with.
+  // Only the subtype travels: it is what lets a client keep the row in the chat flow
+  // (a bare `system` row belongs to the System tab).
+  if (data.type === 'system' && data.subtype === 'earlier_history') msg.subtype = data.subtype
   // #6845: forward the MCP-prompt expansion marker (the honesty surface for a
   // server-controlled `/mcp__server__prompt` expansion injected as the user
   // turn). Gated identically to compact_boundary — `messageType: 'system'` +

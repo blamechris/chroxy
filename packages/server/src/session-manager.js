@@ -18,6 +18,7 @@ import { isGitRepoSync } from './utils/git-repo.js'
 import { sweepOrphanChroxyWorktrees, worktreeUnsavedWorkReport, describeUnsavedWork, sanitizeNoticeText } from './worktree-gc.js'
 import { hasPersistedTranscript, readConversationHistoryWithMetaAsync } from './jsonl-reader.js'
 import { resolveTranscriptSource } from './transcript-sources.js'
+import { redactBounded } from './redaction.js'
 import { NATIVE_RESUME_DRIVER, nativeRestoreError } from './codex-native-resume.js'
 import { buildContinuationSeed, coerceContinuationSeed, continuationSeedItem, sanitizeSeedText } from './archive-continuation.js'
 import { readSessionContext } from './session-context.js'
@@ -128,6 +129,47 @@ const log = createLogger('session-manager')
 export function defaultStateFile() {
   return configPath('session-state.json')
 }
+// #9541: what a taken-over conversation's seeded history may weigh. The ring keeps
+// this many slots free for the session's own new turns (half of a small ring); a
+// reply or prompt longer than EARLIER_TURN_TEXT_MAX is cut with a marker, and a tool
+// call's input (redacted, as a live one is) at EARLIER_TURN_TOOL_MAX. Together they
+// bound the persisted seed: 500 entries x 16 KB at the very worst, against the 50 KB
+// per entry the state file's own cap would allow.
+// The `subtype` the two notes carry (message-wire.js forwards it; store-core's `isEarlierHistoryNote` reads it).
+const EARLIER_HISTORY_SUBTYPE = 'earlier_history'
+const EARLIER_TURNS_NEW_TURN_ROOM = 250
+const EARLIER_TURN_TEXT_MAX = 16 * 1024
+const EARLIER_TURN_TOOL_MAX = 4 * 1024
+function clipEarlierText(text) {
+  return text.length > EARLIER_TURN_TEXT_MAX ? `${text.slice(0, EARLIER_TURN_TEXT_MAX)}[truncated]` : text
+}
+/**
+ * The one Claude transcript read: resolved inside the provider store with
+ * real-path containment and the file's identity, then admitted through the
+ * shared limiter with the opened descriptor checked. Shared by the full-history
+ * replay and the takeover seed, so both report the same caps from one place.
+ *
+ * Throws `ReadLimitError` (too many reads in flight) as is, and any resolve
+ * refusal as an Error carrying the resolver's `code` as `transcriptCode`.
+ *
+ * @param {object} p
+ * @param {string} p.conversationId
+ * @param {string|null} [p.cwd]
+ * @param {Array<{provider: string, projectsDir: string}>} [p.sources] - the provider-tagged roots
+ * @param {{ clientKey?: string, restricted?: boolean, signal?: AbortSignal }} [p.readOpts]
+ * @returns {Promise<{ messages: Array<object>, truncated: boolean }>}
+ */
+async function readClaudeTranscriptSlice({ conversationId, cwd, sources, readOpts = {} }) {
+  const src = resolveTranscriptSource({ provider: 'claude', conversationId, cwd, ...(sources ? { sources } : {}) })
+  if (!src.ok) throw Object.assign(new Error(src.reason), { transcriptCode: src.code })
+  return readConversationHistoryWithMetaAsync(src.path, undefined, {
+    expectedIdentity: src.identity,
+    clientKey: readOpts.clientKey,
+    restricted: readOpts.restricted,
+    signal: readOpts.signal,
+  })
+}
+
 // #5982 — grace before auto-removing an exited user-shell session, so a live
 // viewer sees the "[shell exited]" marker before the session vanishes.
 const AUTO_REMOVE_ON_EXIT_DELAY_MS = 1500
@@ -5960,14 +6002,7 @@ export class SessionManager extends EventEmitter {
         // Resolved inside the provider store with real-path containment and the
         // file's identity, like every other transcript read; the reader then
         // admits it through the shared limiter and checks the opened descriptor.
-        const src = resolveTranscriptSource({ provider: 'claude', conversationId, cwd: entry.cwd })
-        if (!src.ok) throw new Error(src.reason)
-        const { messages, truncated } = await readConversationHistoryWithMetaAsync(src.path, undefined, {
-          expectedIdentity: src.identity,
-          clientKey: readOpts.clientKey,
-          restricted: readOpts.restricted,
-          signal: readOpts.signal,
-        })
+        const { messages, truncated } = await readClaudeTranscriptSlice({ conversationId, cwd: entry.cwd, readOpts })
         if (messages.length > 0) {
           return {
             entries: withRetainedPermissionOutcomes(messages, this.getHistory(sessionId), truncated),
@@ -5988,6 +6023,106 @@ export class SessionManager extends EventEmitter {
       source: 'ring',
       truncated: this.isHistoryTruncated(sessionId),
     }
+  }
+
+  /**
+   * #9541: the earlier turns of a Claude conversation about to be taken over, read
+   * from its transcript on disk BEFORE the session that resumes it exists. Never
+   * throws for a read that cannot be served: the takeover proceeds without the
+   * turns, and `unavailable` names a short category (never a path or raw error
+   * text) the leading note reports.
+   *
+   * @param {object} p
+   * @param {string} p.conversationId
+   * @param {string|null} [p.cwd]
+   * @param {Array<{provider: string, projectsDir: string}>} [p.sources]
+   * @param {{ clientKey?: string, restricted?: boolean, signal?: AbortSignal }} [p.readOpts]
+   * @param {Function} [p.read] - test seam: the transcript reader
+   * @returns {Promise<{ entries: Array<object>, truncated: boolean, unavailable: null|'busy'|'not_found'|'unreadable' }>}
+   */
+  async readEarlierTurns({ conversationId, cwd, sources, readOpts = {}, read = readClaudeTranscriptSlice }) {
+    try {
+      const { messages, truncated } = await read({ conversationId, cwd, sources, readOpts })
+      return { entries: messages, truncated: truncated === true, unavailable: null }
+    } catch (err) {
+      const unavailable = err?.name === 'ReadLimitError'
+        ? 'busy'
+        : (err?.transcriptCode === 'source_unavailable' ? 'not_found' : 'unreadable')
+      log.warn(`Earlier turns of conversation ${conversationId} not loaded: ${unavailable}`)
+      return { entries: [], truncated: false, unavailable }
+    }
+  }
+
+  /**
+   * #9541: put a taken-over conversation's earlier turns into the NEW session's
+   * history, as history and nothing else.
+   *
+   * The ring then holds, in order: a leading system note, the earlier turns (the
+   * newest that fit, when the transcript or the ring is too small for all of
+   * them), and a trailing system note. Every replay shows them: the one that
+   * follows the takeover, a reconnect, a session switch, another client
+   * subscribing, and a daemon restart (the ring is persisted).
+   *
+   * Recorded straight into the history, NOT through the live path: no
+   * `session_event` (so no notification, no busy/idle, no permission or question
+   * state), no activity touch, no declared-status candidate, and nothing goes to
+   * the provider (the agent has these turns natively through `--resume`).
+   *
+   * Source-agnostic: `entries` are transcript-reader entries
+   * (`{ type: 'user_input'|'response'|'tool_use', content, tool?, timestamp }`),
+   * so another provider's reader can call this unchanged.
+   *
+   * @param {string} sessionId
+   * @param {object} p
+   * @param {Array<object>} [p.entries] - oldest first
+   * @param {boolean} [p.truncated] - the source left older turns out already
+   * @param {null|'busy'|'not_found'|'unreadable'} [p.unavailable] - the read failed; why, as a category
+   * @returns {{ seeded: number, omitted: number } | null} null when the session is gone
+   */
+  seedEarlierHistory(sessionId, { entries = [], truncated = false, unavailable = null } = {}) {
+    const entry = this._sessions.get(sessionId)
+    if (!entry || entry._destroying) return null
+    const max = this._history.maxHistory
+    // Room for the new session's own turns: the seed never takes more than what
+    // is left after two notes and this reserve (half the ring on a small one).
+    const room = Math.min(EARLIER_TURNS_NEW_TURN_ROOM, Math.floor(max / 2))
+    const budget = Math.max(0, max - 2 - room)
+    const usable = (Array.isArray(entries) ? entries : []).filter((e) => e
+      && (e.type === 'user_input' || e.type === 'response' || e.type === 'tool_use')
+      && typeof e.content === 'string')
+    const kept = budget > 0 ? usable.slice(-budget) : []
+    const omitted = usable.length - kept.length
+    const left = truncated || omitted > 0
+    const now = Date.now()
+    const firstTs = Number.isFinite(kept[0]?.timestamp) ? kept[0].timestamp : now
+    let lead
+    if (unavailable) {
+      const why = unavailable === 'busy'
+        ? 'too many transcript reads were in progress'
+        : (unavailable === 'not_found' ? 'its transcript file was not found' : 'its transcript could not be read')
+      lead = `Earlier turns of this conversation could not be loaded here (${why}). The agent still has the whole conversation.`
+    } else if (kept.length === 0) {
+      lead = 'This conversation had no earlier turns to show here. Taken over in Chroxy.'
+    } else {
+      lead = 'Earlier in this conversation (before it was taken over here)' +
+        (left ? '. The oldest turns were left out.' : '.')
+    }
+    const record = (data) => this._history.recordHistory(sessionId, 'message', data)
+    record({ type: 'system', subtype: EARLIER_HISTORY_SUBTYPE, content: lead, timestamp: Math.min(now, firstTs) - 1 })
+    for (const e of kept) {
+      record({
+        type: e.type,
+        content: e.type === 'tool_use'
+          ? redactBounded(e.content, EARLIER_TURN_TOOL_MAX)
+          : clipEarlierText(e.content),
+        ...(e.type === 'tool_use' && typeof e.tool === 'string' ? { tool: e.tool } : {}),
+        timestamp: Number.isFinite(e.timestamp) ? e.timestamp : now,
+      })
+    }
+    record({ type: 'system', subtype: EARLIER_HISTORY_SUBTYPE, content: 'Taken over in Chroxy. New turns follow.', timestamp: Math.max(Date.now(), now) })
+    if (left) this._history.markTruncated(sessionId)
+    this._flushPersistOrWarn(sessionId)
+    return { seeded: kept.length, omitted }
   }
 
   /**
