@@ -3523,6 +3523,7 @@ describe('conversation history messages', () => {
     manager.listSessions = () => Array.from(sessionsMap.entries()).map(([id, e]) => ({
       id, name: e.name, cwd: e.cwd, type: e.type,
     }))
+    manager.findConversationOwner = () => null // #9527: no session here holds it
     manager.createSession = (opts) => {
       const newId = 'resumed-session'
       sessionsMap.set(newId, { session: mockSession, name: opts.name || 'Resumed', cwd: opts.cwd || '/tmp', type: 'cli' })
@@ -3758,7 +3759,10 @@ describe('provider capability gates', () => {
     ws.close()
   })
 
-  it('rejects resume_conversation when resume capability is false', async () => {
+  // #9527: the capability is checked on the provider the conversation resumes
+  // on, not on the session the client has focused. A requested provider that
+  // cannot resume is refused before anything is created.
+  it('rejects resume_conversation on a provider without the resume capability', async () => {
     MockSessionWithCaps._caps = { planMode: true, resume: false, permissionModeSwitch: true }
     const mockSession = new MockSessionWithCaps()
     const manager = new EventEmitter()
@@ -3769,6 +3773,9 @@ describe('provider capability gates', () => {
     manager.getHistory = () => []
     manager.getFullHistoryAsync = async () => []
     manager._sessions = sessionsMap
+    manager.findConversationOwner = () => null
+    let created = 0
+    manager.createSession = () => { created++; return 'never' }
 
     server = new WsServer({
       port: 0,
@@ -3790,11 +3797,13 @@ describe('provider capability gates', () => {
     send(ws, {
       type: 'resume_conversation',
       conversationId: 'a1b2c3d4-e5f6-7890-abcd-ef1234567890',
+      provider: 'gemini',
     })
 
     const error = await waitForMessage(messages, 'session_error', 2000)
     assert.ok(error, 'Should receive session_error')
-    assert.ok(error.message.includes('resume'), 'Error should mention resume')
+    assert.ok(error.message.includes('cannot resume'), 'Error should say the provider cannot resume: ' + error.message)
+    assert.equal(created, 0, 'nothing is created on a provider that cannot resume')
 
     ws.close()
   })
@@ -3967,6 +3976,7 @@ describe('subscribedSessionIds consistency (#1488)', () => {
     ResumeCapableClass.capabilities = { resume: true }
     Object.setPrototypeOf(sessionsMap.get('initial').session, ResumeCapableClass.prototype)
 
+    mockManager.findConversationOwner = () => null // #9527: no session here holds it
     mockManager.createSession = ({ name, cwd, resumeSessionId }) => {
       const id = 'resumed-sess'
       const s = createMockSession()

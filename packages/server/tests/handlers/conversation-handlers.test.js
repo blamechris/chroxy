@@ -41,11 +41,16 @@ function makeCtx(sessions = new Map(), overrides = {}) {
     // Default test stubs — never touch real ~/.claude/projects
     scanConversations: createSpy(async () => []),
     searchConversations: createSpy(async () => []),
+    // #9527: never read the real Claude session registry
+    findLiveClaudeHolder: createSpy(() => ({ state: 'free' })),
+    readLiveClaudeHolders: createSpy(() => ({ ok: true, holders: new Map() })),
     sessionManager: {
       getSession: createSpy((id) => sessions.get(id)),
       // The conversation the daemon associates with a session (what a
       // session-scoped client is allowed to read).
       getConversationId: createSpy((id) => sessions.get(id)?.session?.resumeSessionId ?? null),
+      // #9527: no session of this daemon holds the conversation
+      findConversationOwner: createSpy(() => null),
       createSession: createSpy(() => 'new-id'),
       listSessions: createSpy(() => []),
       getFullHistoryAsync: createSpy(async () => ({ entries: [], source: 'ring', truncated: false })),
@@ -594,32 +599,45 @@ describe('conversation-handlers', () => {
         assert.deepEqual(errors, [], 'SDK active session must also proceed past the capability gate')
       })
 
-      it('non-resume providers (codex) are still rejected at the capability gate', async () => {
-        // CodexSession.capabilities.resume === false. The handler must reject
-        // BEFORE calling createSession so the bug enabled by #4928 (CLI now
-        // proceeds) doesn't accidentally let other providers through.
-        assert.equal(CodexSession.capabilities.resume, false,
-          'precondition: codex still does not support resume; without this the test asserts the wrong contract')
-
+      it('a focused codex session no longer blocks resuming a Claude conversation (#9527)', async () => {
+        // The capability is checked on the provider the conversation is resumed
+        // ON, not on whatever session the client has focused. A Codex tab used
+        // to make every Claude conversation un-resumable; it now resumes on a
+        // Claude-family provider.
+        assert.equal(CodexSession.capabilities.resume, false, 'precondition: codex does not support this resume')
         const sessions = new Map()
         const activeSession = createMockSession()
         Object.setPrototypeOf(activeSession, CodexSession.prototype)
-        sessions.set('active-codex', { session: activeSession, name: 'Codex', cwd: '/tmp' })
+        sessions.set('active-codex', { session: activeSession, name: 'Codex', cwd: '/tmp', provider: 'codex' })
+        const newSession = createMockSession()
+        newSession.resumeSessionId = '00000000-0000-0000-0000-000000000456'
+        sessions.set('new-id', { session: newSession, name: 'Resumed', cwd: '/tmp' })
 
         const ctx = makeCtx(sessions)
-        ctx.sessions.sessionManager.createSession = createSpy(() => 'should-not-be-called')
+        const captured = []
+        ctx.sessions.sessionManager.createSession = createSpy((opts) => { captured.push(opts); return 'new-id' })
         const client = makeClient({ activeSessionId: 'active-codex' })
 
         await conversationHandlers.resume_conversation(makeWs(), client, {
           conversationId: '00000000-0000-0000-0000-000000000456',
         }, ctx)
 
-        assert.equal(ctx.sessions.sessionManager.createSession.callCount, 0,
-          'createSession must NOT be called when the active provider declares resume: false')
+        assert.deepEqual(ctx._sent.filter(m => m.type === 'session_error'), [])
+        assert.equal(captured.length, 1)
+        assert.equal(captured[0].provider, 'claude-sdk')
+      })
+
+      it('an explicitly requested non-Claude provider (codex) is refused before createSession', async () => {
+        const ctx = makeCtx()
+        ctx.sessions.sessionManager.createSession = createSpy(() => 'should-not-be-called')
+        await conversationHandlers.resume_conversation(makeWs(), makeClient(), {
+          conversationId: '00000000-0000-0000-0000-000000000456',
+          provider: 'codex',
+        }, ctx)
+        assert.equal(ctx.sessions.sessionManager.createSession.callCount, 0)
         const errors = ctx._sent.filter(m => m.type === 'session_error')
         assert.equal(errors.length, 1)
-        assert.match(errors[0].message, /does not support conversation resume/,
-          'rejection message must point the client at the capability mismatch')
+        assert.ok(/codex cannot resume this conversation/.test(errors[0].message), errors[0].message)
       })
 
       it('no active session: handler skips the capability gate entirely', async () => {
@@ -681,6 +699,158 @@ describe('conversation-handlers', () => {
   // every provider (including capabilities.resume === false ones). The reader is
   // injected via ctx.readConversationTranscript so the suite never touches the
   // real ~/.claude/projects tree.
+  // #9527: taking over a conversation another app started.
+  describe('resume_conversation takeover (#9527)', () => {
+    const CONV = '0a1b2c3d-0000-4000-8000-00000000c0de'
+
+    function resumable(overrides = {}) {
+      const sessions = new Map()
+      const newSession = createMockSession()
+      newSession.resumeSessionId = CONV
+      sessions.set('new-id', { session: newSession, name: 'Resumed', cwd: '/tmp' })
+      const ctx = makeCtx(sessions, overrides)
+      const captured = []
+      ctx.sessions.sessionManager.createSession = createSpy((opts) => { captured.push(opts); return 'new-id' })
+      return { ctx, captured, sessions }
+    }
+
+    it('refuses while a live Claude Code process (the desktop app) holds the conversation', async () => {
+      const { ctx, captured } = resumable({ findLiveClaudeHolder: createSpy(() => ({ state: 'held', pid: 4242, host: 'claude-desktop' })) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured.length, 0, 'createSession must not run while another writer holds the transcript')
+      const [err] = ctx._sent
+      assert.equal(err.type, 'session_error')
+      assert.equal(err.code, 'CONVERSATION_IN_USE')
+      assert.equal(err.conversationId, CONV)
+      assert.equal(err.inUseBy, 'claude-desktop')
+      assert.ok(/Claude desktop app/.test(err.message), err.message)
+      assert.equal(ctx.findLiveClaudeHolder.calls[0][0], CONV)
+    })
+
+    it('matches an uppercase spelling of a held conversation, and resumes the lowercase id', async () => {
+      const held = createSpy((id) => (id === CONV ? { state: 'held', pid: 4242, host: 'cli' } : { state: 'free' }))
+      const { ctx, captured } = resumable({ findLiveClaudeHolder: held })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV.toUpperCase() }, ctx)
+      assert.equal(captured.length, 0, 'an uppercase id must not read as a different, free conversation')
+      assert.equal(ctx._sent[0].code, 'CONVERSATION_IN_USE')
+      assert.equal(ctx._sent[0].conversationId, CONV)
+
+      const free = resumable()
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV.toUpperCase() }, free.ctx)
+      assert.equal(free.captured[0]?.resumeSessionId, CONV)
+    })
+
+    it('refuses when this daemon cannot say whether it holds the conversation', async () => {
+      const { ctx, captured } = resumable()
+      delete ctx.sessions.sessionManager.findConversationOwner
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured.length, 0)
+      assert.equal(ctx._sent[0].code, 'CONVERSATION_IN_USE')
+      assert.ok(/cannot list its own conversations/.test(ctx._sent[0].message), ctx._sent[0].message)
+    })
+
+    it('refuses when the registry cannot be read: unknown is never treated as free', async () => {
+      const { ctx, captured } = resumable({ findLiveClaudeHolder: createSpy(() => ({ state: 'unknown', reason: 'the Claude session registry could not be listed (EACCES)' })) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured.length, 0)
+      const [err] = ctx._sent
+      assert.equal(err.code, 'CONVERSATION_IN_USE')
+      assert.equal(err.inUseBy, undefined)
+      assert.ok(/Cannot tell/.test(err.message) && /EACCES/.test(err.message), err.message)
+    })
+
+    it('refuses when one of this daemon\'s own sessions already runs the conversation', async () => {
+      const { ctx, captured } = resumable()
+      ctx.sessions.sessionManager.findConversationOwner = createSpy(() => ({ sessionId: 'sess-7', name: 'Mine', parked: false }))
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured.length, 0)
+      const [err] = ctx._sent
+      assert.equal(err.code, 'CONVERSATION_IN_USE')
+      assert.equal(err.inUseBy, 'chroxy')
+      assert.equal(err.sessionId, 'sess-7')
+      assert.equal(ctx.findLiveClaudeHolder.callCount, 0, 'the daemon\'s own record answers first')
+    })
+
+    it('a lookup that throws is treated as unknown and refused', async () => {
+      const { ctx, captured } = resumable({ findLiveClaudeHolder: createSpy(() => { throw new Error('boom') }) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured.length, 0)
+      assert.equal(ctx._sent[0].code, 'CONVERSATION_IN_USE')
+    })
+
+    it('resumes when nobody holds it', async () => {
+      const { ctx, captured } = resumable()
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured.length, 1)
+      assert.equal(captured[0].resumeSessionId, CONV)
+      assert.ok(ctx._sent.some(m => m.type === 'session_switched'))
+    })
+
+    it('keeps the focused Claude-family provider', async () => {
+      const { ctx, captured, sessions } = resumable()
+      sessions.set('active', { session: createMockSession(), name: 'A', cwd: '/tmp', provider: 'claude-cli' })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient({ activeSessionId: 'active' }), { conversationId: CONV }, ctx)
+      assert.equal(captured[0].provider, 'claude-cli')
+    })
+
+    it('honours an explicitly requested Claude-family provider', async () => {
+      const { ctx, captured } = resumable()
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV, provider: 'claude-cli' }, ctx)
+      assert.equal(captured[0].provider, 'claude-cli')
+    })
+
+    it('never resumes on a non-Claude daemon default', async () => {
+      const { ctx, captured } = resumable({ config: { provider: 'codex' } })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured[0].provider, 'claude-sdk')
+    })
+
+    it('a non-string provider is refused', async () => {
+      const { ctx, captured } = resumable()
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV, provider: 7 }, ctx)
+      assert.equal(captured.length, 0)
+      assert.equal(ctx._sent[0].type, 'session_error')
+    })
+
+    it('list_conversations marks conversations open elsewhere and leaves the rest alone', async () => {
+      const held = '0a1b2c3d-0000-4000-8000-000000000001'
+      const mine = '0a1b2c3d-0000-4000-8000-000000000002'
+      const free = '0a1b2c3d-0000-4000-8000-000000000003'
+      const codexSameId = '0a1b2c3d-0000-4000-8000-000000000001'
+      const row = (conversationId, provider = 'claude') => ({ conversationId, provider, cwd: '/tmp', project: '-tmp', projectName: 'tmp', preview: 'p', modifiedAt: '', modifiedAtMs: 0, sizeBytes: 1 })
+      const ctx = makeCtx(new Map(), {
+        scanConversations: createSpy(async () => [row(held), row(mine), row(free), row(codexSameId, 'codex')]),
+        readLiveClaudeHolders: createSpy(() => ({ ok: true, holders: new Map([[held, { pid: 1, host: 'cli' }]]) })),
+      })
+      ctx.sessions.sessionManager.findConversationOwner = createSpy((id) => (id === mine ? { sessionId: 's', name: null, parked: false } : null))
+      await conversationHandlers.list_conversations(makeWs(), makeClient(), {}, ctx)
+      const list = ctx._sent.find(m => m.type === 'conversations_list').conversations
+      assert.deepEqual(list.map(c => [c.inUse ?? false, c.inUseBy ?? null]), [[true, 'cli'], [true, 'chroxy'], [false, null], [false, null]])
+    })
+
+    it('list_conversations marks a held conversation whatever the casing of its id', async () => {
+      const id = '0a1b2c3d-0000-4000-8000-0000000000ab'
+      const ctx = makeCtx(new Map(), {
+        scanConversations: createSpy(async () => [{ conversationId: id.toUpperCase(), provider: 'claude', cwd: '/tmp' }]),
+        readLiveClaudeHolders: createSpy(() => ({ ok: true, holders: new Map([[id, { pid: 1, host: 'cli' }]]) })),
+      })
+      await conversationHandlers.list_conversations(makeWs(), makeClient(), {}, ctx)
+      const list = ctx._sent.find(m => m.type === 'conversations_list').conversations
+      assert.equal(list[0].inUseBy, 'cli')
+    })
+
+    it('list_conversations marks nothing when the registry cannot be read', async () => {
+      const id = '0a1b2c3d-0000-4000-8000-000000000001'
+      const ctx = makeCtx(new Map(), {
+        scanConversations: createSpy(async () => [{ conversationId: id, provider: 'claude', cwd: '/tmp' }]),
+        readLiveClaudeHolders: createSpy(() => ({ ok: false, reason: 'x' })),
+      })
+      await conversationHandlers.list_conversations(makeWs(), makeClient(), {}, ctx)
+      const list = ctx._sent.find(m => m.type === 'conversations_list').conversations
+      assert.equal(list[0].inUse, undefined)
+    })
+  })
+
   describe('request_conversation_transcript', () => {
     const CONV_ID = '00000000-0000-0000-0000-0000000c0ffe'
 

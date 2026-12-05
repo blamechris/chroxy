@@ -17,6 +17,8 @@ import { isBoundClient, markConversationFrame } from '../environments/authority.
 import { ReadLimitError, ReadCancelledError, admissionFor } from '../utils/read-limiter.js'
 import { sendChunkedWithBackpressure, sendHistoryEntry } from '../ws-history.js'
 import { createLogger, loggerForSession } from '../logger.js'
+import { getProvider, resolveDaemonDefaultProvider, transcriptProviderOf } from '../providers.js'
+import { findLiveClaudeHolder as defaultFindLiveClaudeHolder, readLiveClaudeHolders as defaultReadLiveClaudeHolders, describeHolderHost } from '../conversation-owners.js'
 
 const log = createLogger('ws')
 
@@ -70,7 +72,7 @@ async function handleListConversations(ws, client, msg, ctx) {
     }
     // Adversary A8: scope results so a bound pairing-issued client
     // cannot enumerate conversations outside its session cwd.
-    const conversations = scopeConversationsToClient(all, client, ctx)
+    const conversations = markConversationsInUse(scopeConversationsToClient(all, client, ctx), ctx)
     ctx.transport.send(ws, { type: 'conversations_list', conversations })
   } catch (err) {
     if (err instanceof ReadCancelledError) return
@@ -81,6 +83,81 @@ async function handleListConversations(ws, client, msg, ctx) {
     log.warn(`Failed to scan conversations: ${err.message}`)
     ctx.transport.send(ws, { type: 'conversations_list', conversations: [] })
   }
+}
+
+// -- #9527: taking over a conversation another app started ------------------
+
+/** A registered provider class, or null for an unknown name. */
+function providerClassOf(name) {
+  try { return getProvider(name) } catch { return null }
+}
+
+/** A provider that can resume a Claude-store conversation: claude family + resume capability. */
+function canResumeClaude(name) {
+  return typeof name === 'string' && transcriptProviderOf(name) === 'claude' && providerClassOf(name)?.capabilities?.resume === true
+}
+
+/**
+ * The provider a resumed conversation runs on. An explicit request must name a
+ * provider that can read the conversation; otherwise the focused session's
+ * provider when it can, then the daemon default when it can, then claude-sdk.
+ * @returns {{ ok: true, provider: string } | { ok: false, reason: string }}
+ */
+function resolveResumeProvider(requested, client, ctx) {
+  if (requested !== undefined && requested !== null) {
+    if (canResumeClaude(requested)) return { ok: true, provider: requested }
+    return { ok: false, reason: `Provider ${typeof requested === 'string' ? requested : '(invalid)'} cannot resume this conversation` }
+  }
+  const active = client.activeSessionId && ctx.sessions.sessionManager.getSession(client.activeSessionId)
+  const activeProvider = active?.provider ?? active?.session?.provider
+  if (canResumeClaude(activeProvider)) return { ok: true, provider: activeProvider }
+  const daemonDefault = resolveDaemonDefaultProvider(ctx.services.config)
+  if (canResumeClaude(daemonDefault)) return { ok: true, provider: daemonDefault }
+  if (canResumeClaude('claude-sdk')) return { ok: true, provider: 'claude-sdk' }
+  return { ok: false, reason: 'No provider that can resume Claude conversations is available' }
+}
+
+/**
+ * Who holds `conversationId`: a session of this daemon, a live Claude Code
+ * process, nobody, or unknown (which callers treat as held).
+ */
+function findConversationHolder(conversationId, ctx) {
+  try {
+    const sm = ctx.sessions.sessionManager
+    if (typeof sm?.findConversationOwner !== 'function') return { state: 'unknown', reason: 'this daemon cannot list its own conversations' }
+    const own = sm.findConversationOwner(conversationId)
+    if (own) return { state: 'held', host: 'chroxy', sessionId: own.sessionId, sessionName: own.name || null }
+    const find = ctx.findLiveClaudeHolder || defaultFindLiveClaudeHolder
+    return find(conversationId)
+  } catch (err) {
+    return { state: 'unknown', reason: `the check failed (${err?.message || 'error'})` }
+  }
+}
+
+/**
+ * Mark the conversations another process has open, so a client can say so
+ * before the user tries to take one over. When the registry cannot be read
+ * nothing is marked: the resume itself still refuses.
+ */
+function markConversationsInUse(conversations, ctx) {
+  if (!Array.isArray(conversations) || conversations.length === 0) return conversations
+  let holders = null
+  try {
+    const snap = (ctx.readLiveClaudeHolders || defaultReadLiveClaudeHolders)()
+    if (snap.ok) holders = snap.holders
+  } catch (err) {
+    log.warn(`Failed to read the Claude session registry: ${err.message}`)
+  }
+  const sm = ctx.sessions.sessionManager
+  return conversations.map((c) => {
+    if (!c || typeof c.conversationId !== 'string') return c
+    if (c.provider != null && c.provider !== 'claude') return c
+    const own = sm.findConversationOwner?.(c.conversationId)
+    if (own) return { ...c, inUse: true, inUseBy: 'chroxy' }
+    const live = holders?.get(c.conversationId.toLowerCase())
+    if (live) return { ...c, inUse: true, inUseBy: live.host }
+    return c
+  })
 }
 
 async function handleSearchConversations(ws, client, msg, ctx) {
@@ -139,20 +216,27 @@ async function handleResumeConversation(ws, client, msg, ctx) {
     return
   }
 
-  // Check resume capability on the active session's provider
-  const activeEntry = client.activeSessionId && ctx.sessions.sessionManager.getSession(client.activeSessionId)
-  if (activeEntry && !activeEntry.session.constructor.capabilities?.resume) {
-    sendSessionError(ws, ctx, 'This provider does not support conversation resume')
-    return
-  }
-  const { conversationId, cwd } = msg
-  if (!conversationId || typeof conversationId !== 'string') {
+  const { conversationId: rawConversationId, cwd } = msg
+  if (!rawConversationId || typeof rawConversationId !== 'string') {
     sendSessionError(ws, ctx, 'Missing conversationId')
     return
   }
   // Validate conversationId is a UUID to prevent path traversal
-  if (!CONVERSATION_ID_RE.test(conversationId)) {
+  if (!CONVERSATION_ID_RE.test(rawConversationId)) {
     sendSessionError(ws, ctx, 'Invalid conversationId format')
+    return
+  }
+  // #9527: one conversation, one spelling. The id is matched against the
+  // registry and this daemon's sessions by string, while a case-insensitive
+  // filesystem opens the same transcript for any casing — so an uppercase id
+  // must not read as a different, free conversation.
+  const conversationId = rawConversationId.toLowerCase()
+  // #9527: the conversation is resumed on a provider that can read it. The
+  // capability is checked on THAT provider, not on whatever session the client
+  // happens to have focused.
+  const target = resolveResumeProvider(msg.provider, client, ctx)
+  if (!target.ok) {
+    sendSessionError(ws, ctx, target.reason)
     return
   }
   if (cwd) {
@@ -162,12 +246,29 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       return
     }
   }
+  // #9527: never become a second writer. Refuse while this daemon or any live
+  // Claude Code process (the desktop app, a terminal) still has it open, and
+  // while that cannot be determined.
+  const holder = findConversationHolder(conversationId, ctx)
+  if (holder.state !== 'free') {
+    ctx.transport.send(ws, {
+      type: 'session_error',
+      code: 'CONVERSATION_IN_USE',
+      conversationId,
+      message: holder.state === 'held'
+        ? `This conversation is still open in ${describeHolderHost(holder.host)}${holder.sessionName ? ` ("${holder.sessionName}")` : ''}. Close it there, then take it over.`
+        : `Cannot tell whether this conversation is still open elsewhere: ${holder.reason}. Not resuming it, to avoid two writers on one transcript.`,
+      ...(holder.state === 'held' ? { inUseBy: holder.host, ...(holder.sessionId ? { sessionId: holder.sessionId } : {}) } : {}),
+    })
+    return
+  }
   try {
     const name = (typeof msg.name === 'string' && msg.name.trim()) ? msg.name.trim() : 'Resumed'
     const sessionId = ctx.sessions.sessionManager.createSession({
       resumeSessionId: conversationId,
       cwd: cwd || undefined,
       name,
+      provider: target.provider,
     })
     // #5563: index-maintaining helpers.
     ctx.transport.setActiveSession(client, sessionId)

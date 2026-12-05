@@ -137,4 +137,17 @@ describe('WelcomeScreen', () => {
     renderWelcome({ className: 'custom-welcome' })
     expect(screen.getByTestId('welcome-screen')).toHaveClass('custom-welcome')
   })
+
+  // #9527: a conversation another app still has open says where, because the
+  // server refuses to take it over until it is closed there.
+  it('shows where a recent conversation is still open, and nothing for the rest', () => {
+    renderWelcome({
+      recentSessions: [
+        { conversationId: 'held', preview: 'Held', cwd: '/a/b', updatedAt: Date.now(), inUseLabel: 'Open in Claude app' },
+        { conversationId: 'free', preview: 'Free', cwd: '/a/b', updatedAt: Date.now(), inUseLabel: null },
+      ],
+    })
+    expect(screen.getByTestId('welcome-recent-in-use-held')).toHaveTextContent('Open in Claude app')
+    expect(screen.queryByTestId('welcome-recent-in-use-free')).toBeNull()
+  })
 })

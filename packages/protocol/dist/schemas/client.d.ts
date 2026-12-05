@@ -1059,6 +1059,7 @@ export declare const ResumeConversationSchema: z.ZodObject<{
     conversationId: z.ZodString;
     cwd: z.ZodOptional<z.ZodString>;
     name: z.ZodOptional<z.ZodString>;
+    provider: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export declare const SearchConversationsSchema: z.ZodObject<{
     type: z.ZodLiteral<"search_conversations">;
@@ -2048,6 +2049,7 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     conversationId: z.ZodString;
     cwd: z.ZodOptional<z.ZodString>;
     name: z.ZodOptional<z.ZodString>;
+    provider: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"search_conversations">;
     query: z.ZodString;
