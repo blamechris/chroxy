@@ -120,3 +120,4 @@ export * from './turn-termination.ts';
 export * from './turn-outcome.ts';
 export * from './scheduled-task-health.ts';
 export * from './replay-timing.ts';
+export * from './folder-trust-warnings.ts';

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import type { ServerFolderTrustStateMessage } from '@chroxy/protocol'
+import { FOLDER_TRUST_WARNING_PREFIX, folderTrustMoreProblemsWarning, type ServerFolderTrustStateMessage } from '@chroxy/protocol'
 import {
   FOLDER_TRUST_FALLBACK_ERROR,
   folderTrustEntryFromFrame,
@@ -172,5 +172,13 @@ describe('folderTrustSplitWarnings', () => {
   })
   it('treats every warning as a note when the summary is reviewable', () => {
     expect(folderTrustSplitWarnings(summary({ untrustable: false, warnings }))).toEqual({ blocking: [], notes: warnings })
+  })
+  it('treats every warning the daemon builds from the shared module as blocking (#9516)', () => {
+    const built = [
+      ...Object.values(FOLDER_TRUST_WARNING_PREFIX).map((p) => `${p}: /p/x: detail`),
+      ...Object.values(FOLDER_TRUST_WARNING_PREFIX).map((p) => p),
+      folderTrustMoreProblemsWarning(7),
+    ]
+    expect(folderTrustSplitWarnings(summary({ untrustable: true, warnings: built }))).toEqual({ blocking: built, notes: [] })
   })
 })

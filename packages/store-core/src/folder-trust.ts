@@ -8,7 +8,7 @@
  * to, the outgoing request, and the text both banners show. No store or socket
  * access lives here.
  */
-import type { ServerFolderTrustStateMessage } from '@chroxy/protocol'
+import { FOLDER_TRUST_BLOCKING_WARNING, type ServerFolderTrustStateMessage } from '@chroxy/protocol'
 
 /** One session's `folder_trust_state`, kept as the wire frame minus its type/sessionId. */
 export type FolderTrustEntry = Pick<
@@ -133,9 +133,10 @@ export function folderTrustReadOnlyReason(entry: FolderTrustEntry): FolderTrustR
   return entry.summary?.untrustable ? 'incomplete' : 'owner_only'
 }
 
-// The daemon's wording for a scan that could not finish (folder-trust.js: a hard problem,
-// a folder too large, a scan that timed out or failed), and "N more problems not shown".
-const BLOCKING_WARNING = /^(Cannot review this folder\b|This folder is too large to review\b|This folder could not be reviewed\b|This folder is not trusted\b|\d+ more problems not shown$)/
+// The daemon's wording for a scan that could not finish, from the one module the daemon builds
+// it from (#9516): a hard problem, a folder too large, a scan that timed out or failed, and
+// "N more problems not shown".
+const BLOCKING_WARNING = FOLDER_TRUST_BLOCKING_WARNING
 
 /**
  * Splits a summary's warnings into the reasons the review is incomplete (only for an
