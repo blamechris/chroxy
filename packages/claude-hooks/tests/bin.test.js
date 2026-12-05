@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -100,8 +100,8 @@ describe('chroxy-hooks bin', () => {
 
     const uninstall = await runBin(['uninstall'], { env: { CHROXY_HOOKS_SETTINGS_PATH: settingsPath } })
     assert.equal(uninstall.code, 0)
-    const cleaned = JSON.parse(readFileSync(settingsPath, 'utf-8'))
-    assert.equal(JSON.stringify(cleaned).includes('chroxy-hooks'), false)
+    // Nothing but our entries was in the file, so uninstall deletes it.
+    assert.equal(existsSync(settingsPath), false)
   })
 
   it('unknown commands exit non-zero with usage on stderr', async () => {

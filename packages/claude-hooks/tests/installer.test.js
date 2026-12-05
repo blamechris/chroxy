@@ -339,10 +339,7 @@ describe('uninstallHooks', () => {
     const path = tempSettingsPath()
     installHooks({ settingsPath: path, nodePath: NODE, binPath: BIN })
     uninstallHooks({ settingsPath: path })
-    const settings = read(path)
-    for (const event of HOOK_EVENTS) {
-      assert.equal(ourEntries(settings, event).length, 0)
-    }
+    assert.equal(existsSync(path), false, 'file that held only our entries is deleted')
   })
 })
 

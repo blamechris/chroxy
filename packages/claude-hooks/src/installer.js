@@ -68,6 +68,74 @@ export const TYPE_FOR_HOOK_EVENT = {
  */
 const NOTIFICATION_MATCHERS = ['idle_prompt', 'permission_prompt']
 
+/**
+ * An install target: which events we register in a file's `hooks` key and
+ * what each entry looks like. Claude Code's settings.json and Codex's
+ * hooks.json share one `hooks` grammar, so there is ONE installer
+ * (prune-then-add, atomic write) parameterised by target.
+ */
+export const CLAUDE_TARGET = Object.freeze({
+  name: 'claude',
+  events: HOOK_EVENTS,
+  types: TYPE_FOR_HOOK_EVENT,
+  // Claude registration is unchanged: no --source flag (the emitter's default).
+  sourceFlag: null,
+  entryFor: (command) => ({ type: 'command', command }),
+  matchersFor: (event) => (event === 'Notification' ? NOTIFICATION_MATCHERS : null),
+})
+
+/** Codex events (hooks feature, 0.163+). PermissionRequest/Interrupt are Codex-only. */
+export const CODEX_HOOK_EVENTS = [
+  'SessionStart',
+  'SessionEnd',
+  'UserPromptSubmit',
+  'Stop',
+  'PermissionRequest',
+  'PostToolUse',
+  'SubagentStart',
+  'SubagentStop',
+  'Interrupt',
+]
+
+export const CODEX_TYPE_FOR_HOOK_EVENT = {
+  SessionStart: 'session_start',
+  SessionEnd: 'session_end',
+  UserPromptSubmit: 'user_prompt_submit',
+  Stop: 'stop',
+  PermissionRequest: 'permission_request',
+  PostToolUse: 'post_tool_use',
+  SubagentStart: 'subagent_start',
+  SubagentStop: 'subagent_stop',
+  Interrupt: 'interrupt',
+}
+
+export const CODEX_TARGET = Object.freeze({
+  name: 'codex',
+  events: CODEX_HOOK_EVENTS,
+  types: CODEX_TYPE_FOR_HOOK_EVENT,
+  sourceFlag: 'codex-hooks',
+  // Background handlers cannot block or decide anything. SessionEnd is run
+  // synchronously by Codex regardless, so it gets a short timeout instead.
+  // Codex caps SessionEnd and Interrupt at 3 s (default 1 s).
+  entryFor: (command, event) => {
+    if (event === 'SessionEnd') return { type: 'command', command, timeout: 2 }
+    if (event === 'Interrupt') return { type: 'command', command, timeout: 3, async: true }
+    return { type: 'command', command, timeout: 5, async: true }
+  },
+  matchersFor: () => null,
+})
+
+/** `$CODEX_HOME/hooks.json`, else `~/.codex/hooks.json`; CHROXY_HOOKS_CODEX_PATH wins (tests). */
+export function defaultCodexHooksPath(env = process.env) {
+  if (typeof env.CHROXY_HOOKS_CODEX_PATH === 'string' && env.CHROXY_HOOKS_CODEX_PATH.length > 0) {
+    return env.CHROXY_HOOKS_CODEX_PATH
+  }
+  if (typeof env.CODEX_HOME === 'string' && env.CODEX_HOME.length > 0) {
+    return join(env.CODEX_HOME, 'hooks.json')
+  }
+  return join(homedir(), '.codex', 'hooks.json')
+}
+
 export function defaultSettingsPath(env = process.env) {
   if (typeof env.CHROXY_HOOKS_SETTINGS_PATH === 'string' && env.CHROXY_HOOKS_SETTINGS_PATH.length > 0) {
     return env.CHROXY_HOOKS_SETTINGS_PATH
@@ -84,18 +152,22 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, `'\\''`)}'`
 }
 
-export function buildHookCommand(hookEvent, { nodePath = process.execPath, binPath = defaultBinPath() } = {}) {
-  const type = TYPE_FOR_HOOK_EVENT[hookEvent]
+export function buildHookCommand(hookEvent, { nodePath = process.execPath, binPath = defaultBinPath(), target = CLAUDE_TARGET } = {}) {
+  const type = target.types[hookEvent]
   if (!type) throw new Error(`Unknown hook event: ${hookEvent}`)
-  return `${shellQuote(nodePath)} ${shellQuote(binPath)} emit ${type}`
+  const flag = target.sourceFlag ? ` --source ${target.sourceFlag}` : ''
+  return `${shellQuote(nodePath)} ${shellQuote(binPath)} emit ${type}${flag}`
 }
 
-/** The exact emit types the installer ever writes. */
-const KNOWN_EMIT_TYPES = new Set(Object.values(TYPE_FOR_HOOK_EVENT))
+/** The exact emit types the installer ever writes (any target). */
+const KNOWN_EMIT_TYPES = new Set([
+  ...Object.values(TYPE_FOR_HOOK_EVENT),
+  ...Object.values(CODEX_TYPE_FOR_HOOK_EVENT),
+])
 
 /**
  * Matches ONLY commands of the exact shape this installer writes:
- *   '<nodePath>' '<binPath>' emit <type>
+ *   '<nodePath>' '<binPath>' emit <type>[ --source <claude-hooks|codex-hooks>]
  * where <binPath> carries the COMMAND_MARKER. Both paths are single-quoted
  * (shellQuote), there are no shell operators, and the trailing token is one
  * of our known emit types. This is deliberately stricter than a bare
@@ -111,7 +183,7 @@ const KNOWN_EMIT_TYPES = new Set(Object.values(TYPE_FOR_HOOK_EVENT))
  *   group 2: bin/script path (inside quotes) — must contain the marker
  *   group 3: emit type
  */
-const OUR_COMMAND_RE = /^'((?:[^']|'\\'')*)' '((?:[^']|'\\'')*)' emit ([a-z_]+)$/
+const OUR_COMMAND_RE = /^'((?:[^']|'\\'')*)' '((?:[^']|'\\'')*)' emit ([a-z_]+)(?: --source (?:claude-hooks|codex-hooks))?$/
 
 function isOurs(hookEntry) {
   if (
@@ -188,7 +260,14 @@ export function removeOwnHooks(settings) {
       hooks[event] = pruned
     }
   }
-  out.hooks = hooks
+  // A `hooks` object that OUR removal emptied is dropped, so install then
+  // uninstall restores a file that had no `hooks` key byte-for-byte. A
+  // `hooks: {}` that was already empty (nothing of ours removed) is kept.
+  if (Object.keys(hooks).length === 0 && Object.keys(out.hooks).length > 0) {
+    delete out.hooks
+  } else {
+    out.hooks = hooks
+  }
   return out
 }
 
@@ -196,10 +275,10 @@ export function removeOwnHooks(settings) {
  * Pure transform: prune our stale entries, then append exactly one fresh
  * entry per managed hook event (two for Notification — one per matcher).
  */
-export function addOwnHooks(settings, { nodePath, binPath } = {}) {
+export function addOwnHooks(settings, { nodePath, binPath, target = CLAUDE_TARGET } = {}) {
   const out = removeOwnHooks(settings)
   const hooks = { ...(out.hooks && typeof out.hooks === 'object' ? out.hooks : {}) }
-  for (const event of HOOK_EVENTS) {
+  for (const event of target.events) {
     // A managed event key holding something other than an array is a
     // malformed settings.json — appending would silently clobber whatever
     // the user had there. Same policy as unparseable JSON: abort, never
@@ -207,13 +286,14 @@ export function addOwnHooks(settings, { nodePath, binPath } = {}) {
     if (event in hooks && hooks[event] !== undefined && !Array.isArray(hooks[event])) {
       throw new Error(`hooks.${event} in settings.json has an unexpected shape (expected an array) — fix or remove it, then re-run`)
     }
-    const command = buildHookCommand(event, { nodePath, binPath })
-    const entry = { type: 'command', command }
+    const command = buildHookCommand(event, { nodePath, binPath, target })
+    const entry = target.entryFor(command, event)
     const existing = Array.isArray(hooks[event]) ? hooks[event] : []
-    if (event === 'Notification') {
+    const matchers = target.matchersFor(event)
+    if (matchers) {
       hooks[event] = [
         ...existing,
-        ...NOTIFICATION_MATCHERS.map((matcher) => ({ matcher, hooks: [entry] })),
+        ...matchers.map((matcher) => ({ matcher, hooks: [entry] })),
       ]
     } else {
       hooks[event] = [...existing, { hooks: [entry] }]
@@ -325,6 +405,9 @@ function stampOwnerOnlyAcl(filePath, exec) {
 
 class SettingsConflictError extends Error {}
 
+/** Returned by an updateSettings mutator: our removal emptied the file, so delete it. */
+const DELETE_FILE = Symbol('delete-file')
+
 const MAX_UPDATE_ATTEMPTS = 5
 
 const modeOf = (path) => {
@@ -413,6 +496,24 @@ function writeSettingsAtomic(settingsPath, payload, snapshot, seams) {
 }
 
 /**
+ * Remove a file our uninstall emptied (nothing but our own entries was in
+ * it), so install -> uninstall leaves no file when there was none before.
+ * A symlinked path is NOT deleted (that would leave a dangling dotfile link);
+ * it is rewritten as `{}` instead. The same unchanged-since-read check as a
+ * write runs immediately before the unlink.
+ */
+function deleteEmptied(settingsPath, destPath, snapshot, seams) {
+  let isLink = false
+  try { isLink = lstatSync(settingsPath).isSymbolicLink() } catch { /* gone */ }
+  if (isLink) {
+    writeSettingsAtomic(settingsPath, '{}\n', snapshot, seams)
+    return
+  }
+  verifyUnchanged(settingsPath, destPath, snapshot, seams)
+  seams.unlink(destPath)
+}
+
+/**
  * Read-merge-write with optimistic lost-update detection (see
  * writeSettingsAtomic for the residual window): `mutate(settings)` returns the
  * next settings object, or null for "nothing to write". On a detected change
@@ -434,6 +535,10 @@ function updateSettings(settingsPath, mutate, { _seams = {} } = {}) {
     const mode = raw === null ? null : modeOf(path)
     const next = mutate(raw === null ? {} : parseSettings(raw, settingsPath))
     if (!next) return
+    if (next === DELETE_FILE) {
+      deleteEmptied(settingsPath, path, { path, mode, hash: sha256(raw) }, seams)
+      return
+    }
     const payload = JSON.stringify(next, null, 2) + '\n'
     if (!existsSync(dirname(path))) {
       mkdirSync(dirname(path), { recursive: true })
@@ -449,16 +554,24 @@ function updateSettings(settingsPath, mutate, { _seams = {} } = {}) {
   throw new Error(`${settingsPath} kept changing while it was being updated; gave up after ${MAX_UPDATE_ATTEMPTS} attempts so another writer's changes are not overwritten — re-run`)
 }
 
-/** Install (idempotent). Returns the settings path written. */
-export function installHooks({ settingsPath = defaultSettingsPath(), nodePath, binPath, _seams } = {}) {
-  updateSettings(settingsPath, (settings) => addOwnHooks(settings, { nodePath, binPath }), { _seams })
+/** Install (idempotent). Returns the file path written. */
+export function installHooks({ settingsPath = defaultSettingsPath(), nodePath, binPath, target = CLAUDE_TARGET, _seams } = {}) {
+  updateSettings(settingsPath, (settings) => addOwnHooks(settings, { nodePath, binPath, target }), { _seams })
   return settingsPath
 }
 
-/** Uninstall: removes ONLY our own entries. Missing file is a no-op. */
+/**
+ * Uninstall: removes ONLY our own entries (any target's shape). A missing
+ * file, or one with nothing of ours in it, is untouched. If removing our
+ * entries leaves an empty object the file is deleted: statelessly we cannot
+ * tell "install created it" from "it held nothing else", and an empty hooks
+ * file is inert either way.
+ */
 export function uninstallHooks({ settingsPath = defaultSettingsPath(), _seams } = {}) {
-  updateSettings(settingsPath, (settings) => (
-    Object.keys(settings).length === 0 ? null : removeOwnHooks(settings)
-  ), { _seams })
+  updateSettings(settingsPath, (settings) => {
+    const removed = removeOwnHooks(settings)
+    if (JSON.stringify(removed) === JSON.stringify(settings)) return null
+    return Object.keys(removed).length === 0 ? DELETE_FILE : removed
+  }, { _seams })
   return settingsPath
 }

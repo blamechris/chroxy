@@ -29,6 +29,52 @@ resolution.
 node packages/claude-hooks/bin/chroxy-hooks.js uninstall   # removes ONLY chroxy-hooks entries
 ```
 
+### Codex (`--codex`)
+
+Codex CLI/desktop (0.163+) has a stable hooks feature with Claude-compatible config. The
+same installer writes it:
+
+```bash
+node packages/claude-hooks/bin/chroxy-hooks.js install --codex     # $CODEX_HOME/hooks.json (default ~/.codex/hooks.json)
+node packages/claude-hooks/bin/chroxy-hooks.js uninstall --codex
+```
+
+Registers `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `Stop`, `PermissionRequest`,
+`PostToolUse`, `SubagentStart`, `SubagentStop` and `Interrupt`, each running
+`emit <type> --source codex-hooks` (envelope `source: "codex-hooks"`). Handlers are
+`async: true` with a 5 s timeout (`Interrupt`: 3 s, the most Codex allows it), so they
+cannot block or decide anything; `SessionEnd` (which Codex runs synchronously) gets a 2 s
+timeout.
+
+**Trust step (required).** Codex only runs hooks you have trusted. After installing, open
+**Settings > Hooks** in the Codex desktop app (CLI: `/hooks`) and trust the chroxy-hooks
+entries. This package never writes trust state or touches `config.toml`.
+
+Mapping: `PermissionRequest` becomes a `notification` with
+`notificationType: "permission_prompt"` and `tool` (the tool NAME only); `Interrupt`
+becomes `stop`; the rest map as Claude's do.
+
+**Uninstall / byte identity.** `uninstall` (and `uninstall --codex`) removes only our own
+entries and drops the event arrays and `hooks` key that removal emptied. Install then
+uninstall of a file formatted as `JSON.stringify(x, null, 2) + '\n'` restores it
+byte-for-byte, including other hooks on the same events. If nothing is left (`{}`), the
+file is deleted: statelessly we cannot tell "install created it" from "it held nothing
+else", and an empty file is inert either way. A symlinked file is rewritten as `{}`
+instead of deleted. A file with nothing of ours in it is never rewritten. (Edges: a pre-existing `{}` or `{"hooks":{}}` file ends up deleted after install then uninstall, not restored; an
+original `"hooks": {}` or `[]` event array that held only our entry is not restored.)
+
+### What each target sends, and never sends
+
+Sent: the event type, `cwd`, session id, derived project name, the tool name
+(`PostToolUse`, Codex `PermissionRequest`), Claude `Notification` message/title/type, the
+`SessionStart` source and `SessionEnd` reason, `data.worktree` (see below).
+
+Never sent, by either target: prompt text, `tool_input`, `last_assistant_message`,
+`transcript_path`, model output of any kind. Tests plant secret-looking values in those
+fields and assert they never appear in the POST body. `emit` never writes to stdout (a
+JSON on stdout from a Codex `PermissionRequest` hook could be read as a decision), never
+returns a decision, and always exits 0.
+
 ## Configuration
 
 Everything resolves automatically from the chroxy daemon's config; env vars override:
@@ -40,6 +86,7 @@ Everything resolves automatically from the chroxy daemon's config; env vars over
 | `CHROXY_INGEST_SECRET` | contents of `<configDir>/ingest-secret` (provisioned by the daemon at startup) |
 | `CHROXY_HOOKS_CHROXY_WORKTREES_ROOT` | `<configDir>/worktrees` (chroxy session-worktree root; test-surface override) |
 | `CHROXY_HOOKS_SETTINGS_PATH` | `~/.claude/settings.json` (install/uninstall target — Claude Code's own root, **not** chroxy's, and unaffected by `CHROXY_CONFIG_DIR`) |
+| `CHROXY_HOOKS_CODEX_PATH` | `$CODEX_HOME/hooks.json`, else `~/.codex/hooks.json` (`install --codex` / `uninstall --codex` target) |
 | `CHROXY_HOOKS_DEBUG=1` | stderr diagnostics from `emit` (silent otherwise) |
 | `CHROXY_HOOKS_SKIP_CWD_FILTER=1` | bypass the non-project cwd filter (tests/debugging) |
 
@@ -59,8 +106,11 @@ then cwd → nearest `.git`, then `$CLAUDE_PROJECT_DIR`) and sent explicitly; th
 cwd derivation is fallback only.
 
 Non-project sessions are filtered hook-side (#5439, #5464): temp-dir (`/tmp`, `/var/tmp`)
-and home-root cwds emit nothing; worktree cwds (both sources) emit only subagent events,
-attributed to the parent project. The `Notification` emitter forwards `notification_type`
+and home-root cwds emit nothing. Worktree cwds (`<repo>/.claude/worktrees/<name>` and chroxy
+session worktrees) are NOT dropped (#9529): the Claude Code desktop app runs whole
+sessions there. Every event is sent, attributed to the parent project, with
+`data.worktree = true` so the server can keep it registry-only and leave the per-project
+Discord embed alone (subagent events carry the flag too). The `Notification` emitter forwards `notification_type`
 (`idle_prompt` / `permission_prompt`) so the server can distinguish "ready for input"
 from "needs approval".
 
