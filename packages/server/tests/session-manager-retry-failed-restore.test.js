@@ -33,6 +33,8 @@ let failNextStart = false
 // promise that settles accordingly, which is what Codex app-server and
 // claude-tui do.
 let startMode = 'sync'
+// 'controlled': start() stays pending until the test calls controlledStart().
+let controlledStart = null
 class Retry7625 extends EventEmitter {
   constructor(opts) {
     super()
@@ -57,6 +59,7 @@ class Retry7625 extends EventEmitter {
       return Promise.resolve().then(() => { this.isRunning = true })
     }
     if (startMode === 'hang') return new Promise(() => {})
+    if (startMode === 'controlled') return new Promise((resolve) => { controlledStart = () => { this.isRunning = true; resolve() } })
     this.isRunning = true
   }
   destroy() {} sendMessage() {} interrupt() {} setModel() {} setPermissionMode() {}
@@ -502,6 +505,30 @@ describe('SessionManager.retryFailedRestore activity stamp (#8863)', () => {
     assert.equal(result.ok, false)
     assert.equal(sm._failedRestores.get(saved.id).saved.lastActivityAt, old, 'frozen')
     assert.equal(sm._sessionLastActivityAt.has(saved.id), false, 'no activity recorded for a session that is not live')
+  })
+
+  it('a retry whose session is destroyed while its start settles is not stamped or persisted', async () => {
+    const sm = makeSm()
+    const saved = park(sm, dir, { lastActivityAt: Date.now() - 25 * 60 * 60 * 1000 })
+    startMode = 'controlled'
+    controlledStart = null
+
+    const retry = sm.retryFailedRestore(saved.id, { settleTimeoutMs: 60_000 })
+    // The sync attempt maps the session and calls start(), which stays pending.
+    const deadline = Date.now() + 10_000
+    while (!controlledStart && Date.now() < deadline) await new Promise((r) => setImmediate(r))
+    assert.ok(controlledStart, 'CONTROL: start() is pending')
+    assert.equal(sm._sessions.has(saved.id), true, 'CONTROL: the session is live while the start is pending')
+
+    sm.destroySession(saved.id, { archive: false })
+    assert.equal(sm._sessions.has(saved.id), false, 'CONTROL: destroyed during the settle wait')
+    controlledStart()
+    const result = await retry
+
+    assert.equal(result.ok, true)
+    assert.equal(sm._sessionLastActivityAt.has(saved.id), false, 'no activity entry for a session that is gone')
+    const ids = (sm.serializeState()?.sessions ?? []).map((x) => x.id)
+    assert.equal(ids.includes(saved.id), false, 'the gone session is not in the serialized state')
   })
 
   it('an async start() rejection re-parks with the frozen lastActivityAt', async () => {
