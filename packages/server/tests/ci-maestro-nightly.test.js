@@ -27,7 +27,7 @@ const expectedInventory = [
   'ask-user-question-multi.yaml', 'ask-question-other-freeform.yaml',
   'chat-multi-question.yaml', 'key-exchange.yaml',
   'permission-disconnected-noop.yaml', 'diff-comment.yaml',
-  'compaction-marker.yaml', 'folder-trust.yaml', 'chat-composer-above-keyboard.yaml'
+  'compaction-marker.yaml', 'folder-trust.yaml', 'folder-trust-readonly.yaml', 'chat-composer-above-keyboard.yaml'
 ]
 
 function fixture() {

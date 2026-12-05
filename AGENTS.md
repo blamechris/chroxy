@@ -524,7 +524,7 @@ export PATH="$PATH:$HOME/.maestro/bin"
 
 # Full green gate (recommended) — each flow in its OWN maestro process (#6091).
 # Reliable on a single simulator over long runs: avoids the XCUITest instability
-# that accumulates when all 28 flows share one process (run-all.yaml). Parses the
+# that accumulates when all the flows share one process (run-all.yaml). Parses the
 # flow inventory from run-all.yaml, starts/reuses the mock server, retries a
 # failing flow once (env flakiness vs real defect), prints a pass/fail summary.
 bash packages/app/.maestro/scripts/run-all-sequential.sh --device <device-id>
@@ -558,7 +558,7 @@ When you modify app components (screens, UI elements, styling), verify with Maes
 | `chat-webfetch.yaml` | WebFetch structured renderer (`show-webfetch` trigger → source-URL link + markdown-formatted body) |
 | `compaction-marker.yaml` | CompactionMarker render (`show-compaction` trigger → `compact_boundary` system event → "Context compacted" headline + token delta + trigger) |
 | `folder-trust.yaml` | Per-folder trust (`show-folder-trust` trigger → untrusted strip → Review dialog lists the MCP server → Trust → trusted strip → Stop trusting → untrusted strip; the mock answers `trust_folder` / `untrust_folder`) |
-| `run-all.yaml` | Runs all 28 flows sequentially — see its commented list for the full per-flow inventory (session, plan approval, AskUserQuestion, terminal, reconnect, disconnected-permission no-op, diff inline-comment, WebSearch/WebFetch renderers, compaction marker, …) |
+| `run-all.yaml` | Runs every flow sequentially — see its commented list for the full per-flow inventory (session, plan approval, AskUserQuestion, terminal, reconnect, disconnected-permission no-op, diff inline-comment, WebSearch/WebFetch renderers, compaction marker, …) |
 
 ### Fixture Seeding for Structured Renderers
 

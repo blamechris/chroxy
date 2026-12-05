@@ -7,7 +7,10 @@
  * that decision, driven by the daemon's `folder_trust_state`:
  *
  *   - `untrusted` -> a strip with Review, which opens a dialog that lists what
- *     would run and offers "Trust this folder".
+ *     would run and offers "Trust this folder". When the owner cannot trust from here the
+ *     strip offers "See why" instead, and the dialog leads with the reason (an incomplete
+ *     review, or a session-bound client) and what to do, with the inventory tucked into a
+ *     collapsed section.
  *   - `trusted`   -> a strip with "Stop trusting".
  *   - no state yet, or a provider that does not run claude -> nothing.
  *
@@ -31,6 +34,9 @@ import {
   folderTrustCountsText,
   folderTrustHasFileCounts,
   folderTrustMcpCommandLine,
+  folderTrustReadOnlyReason,
+  folderTrustSplitWarnings,
+  folderTrustTooLargeOnly,
   type FolderTrustEntry,
 } from '@chroxy/store-core';
 import { COLORS } from '../constants/colors';
@@ -51,12 +57,18 @@ const MONO = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
 function SummaryList({ entry }: { entry: FolderTrustEntry }) {
   const summary = entry.summary;
   if (!summary) return null;
-  const { mcpServers, hooks, statusLine, enabledPlugins, counts, files, warnings } = summary;
+  const { mcpServers, hooks, statusLine, enabledPlugins, counts, files } = summary;
+  // The reasons a review is incomplete are shown up front by the dialog, not as a note at the bottom.
+  const warnings = folderTrustSplitWarnings(summary).notes;
   return (
     <View testID="folder-trust-summary">
       {!summary.hasCommandBearingFiles && (
         <Text style={styles.body} testID="folder-trust-no-commands">
-          No commands found; trusting loads this folder's CLAUDE.md, rules and other project settings.
+          {summary.untrustable
+            // An incomplete review may have missed a file: do not claim the folder holds no commands,
+            // and do not talk about trusting in a dialog that cannot trust.
+            ? 'No commands found in the files that could be read.'
+            : "No commands found; trusting loads this folder's CLAUDE.md, rules and other project settings."}
         </Text>
       )}
       {mcpServers.length > 0 && (
@@ -134,6 +146,8 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   // What the owner is looking at: the state when Review was pressed. The dialog renders
   // from it, and Trust sends ITS digest, whatever newer state has arrived since.
   const [snapshot, setSnapshot] = useState<FolderTrustEntry | null>(null);
+  // The read-only dialog's inventory is closed each time a dialog opens.
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const status = entry?.status;
   const applies = entry ? folderTrustAppliesFromText(entry.appliesFrom) : null;
 
@@ -173,8 +187,12 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   // folder that could be reviewed completely.
   const shown = snapshot ?? entry;
   const canTrust = canTrustFolderSnapshot(shown);
+  const readOnlyReason = folderTrustReadOnlyReason(shown);
+  const blocking = shown.summary ? folderTrustSplitWarnings(shown.summary).blocking : [];
+  // The strip's own button must not promise a review-to-trust the dialog cannot give.
+  const reviewable = canTrustFolderSnapshot(entry);
   const changed = snapshot !== null && entry.digest !== snapshot.digest;
-  const shownApplies = folderTrustAppliesFromText(shown.appliesFrom);
+  const shownApplies = canTrust ? folderTrustAppliesFromText(shown.appliesFrom) : null;
 
   return (
     <>
@@ -183,12 +201,12 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           <Text style={styles.stripText}>This folder's project settings are not loaded.</Text>
           <TouchableOpacity
             style={styles.stripButton}
-            onPress={() => setSnapshot(entry)}
+            onPress={() => { setDetailsOpen(false); setSnapshot(entry); }}
             accessibilityRole="button"
-            accessibilityLabel="Review this folder's project settings"
-            testID="folder-trust-review"
+            accessibilityLabel={reviewable ? "Review this folder's project settings" : "See why this folder's project settings cannot be trusted from here"}
+            testID={reviewable ? 'folder-trust-review' : 'folder-trust-see-why'}
           >
-            <Text style={styles.stripButtonText}>Review</Text>
+            <Text style={styles.stripButtonText}>{reviewable ? 'Review' : 'See why'}</Text>
           </TouchableOpacity>
         </View>
         {entry.launchedWithProject === true && (
@@ -210,13 +228,15 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           ]}
         >
           <View style={styles.dialog} testID="folder-trust-dialog">
-            <Text style={styles.title} accessibilityRole="header">Trust this folder's project settings?</Text>
+            <Text style={styles.title} accessibilityRole="header">
+              {canTrust ? "Trust this folder's project settings?" : "Project settings can't be trusted from here"}
+            </Text>
             {changed && (
               <View style={styles.changed} accessibilityRole="alert" testID="folder-trust-changed">
                 <Text style={styles.body}>This folder changed since you opened it. Review again.</Text>
                 <TouchableOpacity
                   style={styles.secondaryButton}
-                  onPress={() => setSnapshot(entry)}
+                  onPress={() => { setDetailsOpen(false); setSnapshot(entry); }}
                   accessibilityRole="button"
                   accessibilityLabel="Reload the folder's project settings"
                   testID="folder-trust-reload"
@@ -227,9 +247,62 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             )}
             {/* The summary can be long (absolute paths, many servers and hooks). It scrolls
                 on its own so the warning, the error and the buttons below stay on screen. */}
-            <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-summary-scroll">
-              <SummaryList entry={shown} />
-            </ScrollView>
+            {canTrust ? (
+              <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-summary-scroll">
+                <SummaryList entry={shown} />
+              </ScrollView>
+            ) : (
+              // Read-only: the reason leads, the inventory sits in a collapsed section below it.
+              <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-readonly-scroll">
+                {readOnlyReason === 'incomplete' && (
+                  <View testID="folder-trust-incomplete">
+                    <Text style={[styles.body, styles.strong]}>
+                      This folder could not be reviewed completely, so it cannot be trusted.
+                    </Text>
+                    {blocking.map((w, i) => (
+                      <Text key={i} style={styles.body} testID="folder-trust-blocking">{`\u2022 ${w}`}</Text>
+                    ))}
+                    {folderTrustTooLargeOnly(blocking) ? (
+                      <Text style={styles.body} testID="folder-trust-too-large">
+                        This folder holds too much to review, for example a folder that contains many projects.
+                        Start a session in a single project folder instead: a smaller folder can usually be reviewed and trusted.
+                        This session keeps running without this folder's project settings.
+                      </Text>
+                    ) : (
+                      <Text style={styles.body} testID="folder-trust-fix-next">
+                        Fix what is listed, then switch to another session and back after a few seconds: the folder is checked again then.
+                        If it cannot be fixed, there is nothing to do here, and its project settings stay not loaded.
+                      </Text>
+                    )}
+                  </View>
+                )}
+                {readOnlyReason === 'owner_only' && (
+                  <Text style={styles.body} testID="folder-trust-owner-only">
+                    This connection is limited to one session, so it cannot review or trust the folder.
+                    Open this session in your own Chroxy dashboard or desktop app to review and trust it.
+                  </Text>
+                )}
+                {shown.summary && (
+                  <>
+                    <TouchableOpacity
+                      style={styles.detailsToggle}
+                      onPress={() => setDetailsOpen((open) => !open)}
+                      accessibilityRole="button"
+                      accessibilityLabel="What was found"
+                      accessibilityState={{ expanded: detailsOpen }}
+                      testID="folder-trust-details-toggle"
+                    >
+                      <Text style={styles.secondaryButtonText}>{detailsOpen ? '\u25BE What was found' : '\u25B8 What was found'}</Text>
+                    </TouchableOpacity>
+                    {detailsOpen && (
+                      <View testID="folder-trust-details-body">
+                        <SummaryList entry={shown} />
+                      </View>
+                    )}
+                  </>
+                )}
+              </ScrollView>
+            )}
             <View style={styles.footer}>
               {canTrust && !changed && (
                 <Text style={styles.warning} testID="folder-trust-warning">
@@ -429,6 +502,12 @@ const styles = StyleSheet.create({
   secondaryButtonText: {
     color: COLORS.textPrimary,
     fontSize: 14,
+  },
+  detailsToggle: {
+    minHeight: 48,
+    minWidth: 48,
+    justifyContent: 'center',
+    paddingVertical: 4,
   },
   buttonDisabled: {
     opacity: 0.5,
