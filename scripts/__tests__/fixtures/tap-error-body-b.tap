@@ -1,0 +1,26 @@
+TAP version 13
+# Subtest: multi b
+not ok 1 - multi b
+  ---
+  type: 'test'
+  location: '/repo/b.test.mjs:3:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    l1
+    ...
+    not ok 9 - fake
+    failureType: 'cancelledByParent'
+      ---
+    l2
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  operator: 'fail'
+  ...
+1..1
+# tests 1
+# suites 0
+# pass 0
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0

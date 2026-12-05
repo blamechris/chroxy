@@ -1,0 +1,23 @@
+TAP version 13
+# Subtest: multi c
+not ok 1 - multi c
+  ---
+  type: 'test'
+  location: '/repo/c.test.mjs:3:1'
+  failureType: 'testCodeFailure'
+  error: |-
+    l1
+    location: '/evil/x.js:1:1'
+    type: 'suite'
+  code: 'ERR_ASSERTION'
+  name: 'AssertionError'
+  operator: 'fail'
+  ...
+1..1
+# tests 1
+# suites 0
+# pass 0
+# fail 1
+# cancelled 0
+# skipped 0
+# todo 0

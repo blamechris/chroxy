@@ -20,6 +20,7 @@ import { dirname, resolve, join } from 'node:path'
 import { writeFileSync, rmSync, readFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { escapeCommandData, escapeMarkdown } from '../lib/gha-annotations.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
@@ -32,7 +33,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 54
+const EXPECTED_CASES = 74
 
 let pass = 0
 let fail = 0
@@ -587,6 +588,204 @@ await test('the failure message names the offending lines and caps them at five 
   const ok = verdict.includes('7 `not ok` result line(s)') && verdict.includes('not ok 5 - suite5') &&
     !verdict.includes('not ok 6 - suite6') && verdict.includes('and 2 more')
   if (!ok) throw new Error(`unexpected message:\n${out.slice(-500)}`)
+})
+
+// --- Naming the failing tests (#8702) ------------------------------------------
+// The verdict is untouched; only the description of a failure is new. A stream is
+// fed to the wrapper through a child that prints it plus a summary claiming
+// `failed` failures.
+const tapFail = (body, failed) => [process.execPath, '-e',
+  `process.stdout.write(${JSON.stringify(body)} + '# tests 9\\n# fail ${failed}\\n# cancelled 0\\n')`]
+const leaf = (indent, n, name, file) =>
+  `${indent}not ok ${n} - ${name}\n${indent}  ---\n${indent}  type: 'test'\n${indent}  location: '${file}:5:3'\n` +
+  `${indent}  failureType: 'testCodeFailure'\n${indent}  ...\n`
+const nestedFixture =
+  '    ok 1 - fine\n' + leaf('        ', 1, 'inner bad', '/repo/x/a.test.js') +
+  '    not ok 2 - nested\n      ---\n      type: \'suite\'\n      location: \'/repo/x/a.test.js:4:1\'\n      failureType: \'subtestsFailed\'\n      ...\n' +
+  'not ok 1 - suite A\n  ---\n  type: \'suite\'\n  location: \'/repo/x/a.test.js:3:1\'\n  failureType: \'subtestsFailed\'\n  ...\n'
+const tmpFile = (name) => join(mkdtempSync(join(tmpdir(), 'assert-test-count-8702-')), name)
+
+await test('a failing nested test is named with its suite chain and file; parents are not (#8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(nestedFixture, 1)])
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const ok = verdict.includes('- suite A > nested > inner bad (/repo/x/a.test.js)') &&
+    !verdict.includes('- suite A (') && !verdict.includes('- nested')
+  if (!ok) throw new Error(`unexpected message:\n${verdict}`)
+})
+await test('a file that failed as a whole is named by the file (#8702)', async () => {
+  const { out } = await runCapture(['--min', '1', ...tapFail(leaf('', 1, 'b.test.mjs', '/repo/b.test.mjs'), 1)])
+  if (!out.includes('- b.test.mjs (/repo/b.test.mjs)')) throw new Error(out.slice(-400))
+})
+await test('more failures than the bound list the first 20 and "... and N more" (#8702)', async () => {
+  let body = ''
+  for (let i = 1; i <= 23; i++) body += leaf('', i, `bad${i}`, '/repo/c.test.js')
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(body, 23)], { GITHUB_ACTIONS: 'true' })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const ok = verdict.includes('- bad20 (') && !verdict.includes('- bad21 (') && verdict.includes('- ... and 3 more') &&
+    verdict.split('\n').filter((l) => l.startsWith('::error::')).length === 10 &&
+    verdict.includes('::error::... and 14 more (see the job summary)')
+  if (!ok) throw new Error(`unexpected message:\n${verdict.slice(-600)}`)
+})
+await test('GITHUB_ACTIONS unset: no ::error:: line, no summary write (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(nestedFixture, 1)], { GITHUB_ACTIONS: '' })
+  eq(code, 1, 'exit')
+  if (out.includes('::error::')) throw new Error('annotation emitted outside Actions')
+  let wrote = true
+  try { readFileSync(summary) } catch { wrote = false }
+  if (wrote) throw new Error('summary written without GITHUB_STEP_SUMMARY')
+})
+await test('GITHUB_STEP_SUMMARY receives a markdown list of the failing tests (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const { code } = await runCapture(['--min', '1', ...tapFail(nestedFixture, 1)], { GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const md = readFileSync(summary, 'utf8')
+  if (!md.includes('### Failing tests (1)') || !/^- suite A \\> nested \\> inner bad/m.test(md)) throw new Error(md)
+})
+await test('an all-pass stream: byte-identical success output, no annotation, no summary (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const { code, out } = await runCapture(['--min', '5', ...tap(5, 0)], { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 0, 'exit')
+  eq(out, '# tests 5\n# fail 0\n\n[assert-test-count] OK: 5 tests ran (floor 5).\n', 'output')
+  let wrote = true
+  try { readFileSync(summary) } catch { wrote = false }
+  if (wrote) throw new Error('summary written on a green run')
+})
+await test('INJECTION: a name with a CR + ::add-mask:: and a % yields one escaped ::error:: per test (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  // A lone CR survives the stream's line split, so it reaches the annotation path.
+  const body = leaf('', 1, 'evil\r::add-mask::x', '/repo/d.test.js') + leaf('', 2, '100% [link](http://x) <b>', '/repo/d.test.js')
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(body, 2)], { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const lines = verdict.split(/\r?\n/)
+  const errs = lines.filter((l) => l.startsWith('::error::'))
+  const ok = errs.length === 2 && !verdict.includes('\r') && errs.some((l) => l.includes('evil%0D::add-mask::x')) &&
+    errs.some((l) => l.includes('100%25 [link]')) && !lines.some((l) => /^\s*::(?!error::)/.test(l))
+  if (!ok) throw new Error(`unexpected output:\n${JSON.stringify(verdict)}`)
+  const md = readFileSync(summary, 'utf8')
+  if (!md.includes('100% \\[link\\]\\(http\\://x\\) \\<b\\>') || md.includes('\r') || md.includes('<b>')) {
+    throw new Error(`markdown not escaped:\n${md}`)
+  }
+})
+await test('escaping: data % \\r \\n are encoded exactly as the runner decodes them (#8702)', async () => {
+  const body = leaf('', 1, 'a%b', '/repo/e.test.js')
+  const { out } = await runCapture(['--min', '1', ...tapFail(body, 1)], { GITHUB_ACTIONS: 'true' })
+  if (!out.includes('::error::Test failed: a%25b (/repo/e.test.js)')) throw new Error(out.slice(-300))
+})
+
+await test('escapeCommandData: a newline + ::add-mask:: stays inside ONE line as %0A (#8702)', () => {
+  const out = escapeCommandData('a\n::add-mask::x')
+  eq(out.split('\n').length, 1, 'line count')
+  eq(out, 'a%0A::add-mask::x', 'escaped')
+})
+await test('escapeCommandData: CR and % are escaped, % first so no double-encoding (#8702)', () => {
+  eq(escapeCommandData('a\rb%c'), 'a%0Db%25c', 'escaped')
+  eq(escapeCommandData('%0A'), '%250A', 'a literal %0A is not a newline')
+})
+await test('escapeMarkdown neutralizes [ ] ( < | and a leading - (#8702)', () => {
+  eq(escapeMarkdown('[a](b) <i> | x'), '\\[a\\]\\(b\\) \\<i\\> \\| x', 'escaped')
+  eq(escapeMarkdown('- item'), '\\- item', 'leading dash')
+  eq(escapeMarkdown('$x$'), '\\$x\\$', 'math')
+})
+
+await test('TODO and SKIP `not ok` leaves are not named; only the real failure is (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const body = leaf('', 1, 'real bad', '/repo/f.test.js') +
+    leaf('', 2, 'later work # TODO', '/repo/f.test.js') + leaf('', 3, 'parked # SKIP', '/repo/f.test.js')
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(body, 1)], { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const md = readFileSync(summary, 'utf8')
+  const ok = verdict.includes('- real bad (/repo/f.test.js)') && !verdict.includes('later work') && !verdict.includes('parked') &&
+    verdict.split('\n').filter((l) => l.startsWith('::error::')).length === 1 &&
+    md.includes('### Failing tests (1)') && !md.includes('later') && !md.includes('parked')
+  if (!ok) throw new Error(`unexpected:\n${verdict}\n${md}`)
+})
+await test('annotations are capped at 10: 25 failures give 9 names plus the overflow line (#8702)', async () => {
+  let body = ''
+  for (let i = 1; i <= 25; i++) body += leaf('', i, `bad${i}`, '/repo/g.test.js')
+  const { out } = await runCapture(['--min', '1', ...tapFail(body, 25)], { GITHUB_ACTIONS: 'true' })
+  const errs = out.slice(out.indexOf('[assert-test-count] FAIL')).split('\n').filter((l) => l.startsWith('::error::'))
+  const ok = errs.length === 10 && errs[8].includes('bad9 (') && errs[9] === '::error::... and 16 more (see the job summary)'
+  if (!ok) throw new Error(errs.join('\n'))
+})
+await test('annotations: exactly 10 failures are all named, no overflow line (#8702)', async () => {
+  let body = ''
+  for (let i = 1; i <= 10; i++) body += leaf('', i, `bad${i}`, '/repo/g.test.js')
+  const { out } = await runCapture(['--min', '1', ...tapFail(body, 10)], { GITHUB_ACTIONS: 'true' })
+  const errs = out.slice(out.indexOf('[assert-test-count] FAIL')).split('\n').filter((l) => l.startsWith('::error::'))
+  if (errs.length !== 10 || !errs[9].includes('bad10 (')) throw new Error(errs.join('\n'))
+})
+const tapFileText = (name) => readFileSync(join(__dirname, 'fixtures', name), 'utf8')
+const tapFixture = (name) => [process.execPath, '-e', `process.stdout.write(${JSON.stringify(tapFileText(name))})`]
+await test('REAL TAP: a failed before() hook plus a real failure names the hook suite and the leaf, not the cancelled children (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-hook-failed-plus-real-failure.tap')],
+    { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const named = verdict.split('\n').filter((l) => l.startsWith('    - '))
+  const errs = verdict.split('\n').filter((l) => l.startsWith('::error::'))
+  const ok = named.length === 2 && named[0].startsWith('    - hooked (') && named[1].startsWith('    - plain > real bad (') &&
+    errs.length === 2 && !/\bt[12]\b/.test(`${named.join('\n')}${errs.join('\n')}${readFileSync(summary, 'utf8')}`)
+  if (!ok) throw new Error(`unexpected:\n${verdict}`)
+})
+await test('REAL TAP: a hook-only failure still takes the unchanged CANCELLED path (#7648, #8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-hook-failed-only.tap')], { GITHUB_ACTIONS: 'true' })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  if (!verdict.startsWith('[assert-test-count] FAIL: 1 test(s) were CANCELLED, not run.') || verdict.includes('Failing tests') || verdict.includes('::error::')) {
+    throw new Error(verdict)
+  }
+})
+
+// Real TAP from `node --test --test-reporter=tap` (stacks trimmed, paths set to /repo):
+// the failing test's multi-line `error: |-` body quotes TAP-looking lines.
+await test('REAL TAP: an error body quoting `failureType: cancelledByParent` does not hide the failing test (#8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-error-body-a.tap')])
+  eq(code, 1, 'exit')
+  if (!out.includes('    - multi a (/repo/a.test.mjs)')) throw new Error(out.slice(-400))
+})
+await test('REAL TAP: an error body quoting `...`, `not ok 9 - fake` and a failureType names the real test once, never the fake (#8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-error-body-b.tap')])
+  eq(code, 1, 'exit')
+  const named = out.slice(out.indexOf('[assert-test-count] FAIL')).split('\n').filter((l) => l.startsWith('    - '))
+  if (named.length !== 1 || !named[0].includes('multi b (/repo/b.test.mjs)') || out.includes('fake (')) throw new Error(out.slice(-500))
+})
+await test('REAL TAP: an error body quoting `location:` and `type:` does not override the real ones (#8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-error-body-c.tap')])
+  eq(code, 1, 'exit')
+  if (!out.includes('    - multi c (/repo/c.test.mjs)') || out.includes('/evil/x.js (')) throw new Error(out.slice(-400))
+})
+
+await test('a 500-character name and an over-long file path are clipped to 200 characters in all three outputs (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const name = 'n'.repeat(500)
+  const file = `/repo/${'d'.repeat(250)}/x.js`
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(leaf('', 1, name, file), 1)],
+    { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const bullet = verdict.split('\n').find((l) => l.startsWith('    - '))
+  const annotation = verdict.split('\n').find((l) => l.startsWith('::error::'))
+  const item = readFileSync(summary, 'utf8').split('\n').find((l) => l.startsWith('- '))
+  const clippedName = 'n'.repeat(200)
+  const clippedFile = file.slice(0, 200)
+  const longestRun = (text, ch) => Math.max(0, ...(text.match(new RegExp(`${ch}+`, 'g')) ?? []).map((m) => m.length))
+  for (const [label, line] of [['FAIL bullet', bullet], ['annotation', annotation], ['summary item', item]]) {
+    if (!line) throw new Error(`${label}: missing`)
+    if (!line.includes(clippedName)) throw new Error(`${label}: name not clipped to 200 characters`)
+    if (longestRun(line, 'n') !== 200) throw new Error(`${label}: name run is ${longestRun(line, 'n')}, want 200`)
+    // The path is clipped to 200 characters including its 6-character '/repo/' prefix, leaving a d-run of 194.
+    if (longestRun(line, 'd') !== clippedFile.replace(/^\/repo\//, '').length) throw new Error(`${label}: file path not clipped to 200 characters`)
+  }
+  // `out` above the FAIL line is the child's own TAP echoed unchanged, which legitimately holds the full name.
+  if (verdict.includes('n'.repeat(201)) || readFileSync(summary, 'utf8').includes('n'.repeat(201))) {
+    throw new Error('the full name appears in stderr or the summary')
+  }
 })
 
 await test('no command at all is a usage error', async () => {
