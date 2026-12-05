@@ -582,9 +582,17 @@ describe('store lock: never two holders', () => {
 
   it('a reclaim before the deadline does not use up the one post-deadline attempt (#9340)', { timeout: 5000 }, async () => {
     const clock = fakeClock()
-    setLockWaitForTest(100)
+    // The deadline is taken from the real clock, so "before the deadline" must not depend on how fast
+    // the host is: the wait is far beyond this test's own timeout, and the second reclaim moves the
+    // fake clock past it. The first reclaim also stalls for 150 ms of real time (a loaded host, #9565);
+    // with the old 100 ms wait that stall alone put it past the deadline.
+    setLockWaitForTest(60_000)
     let reclaims = 0
-    setReclaimHookForTest(() => { reclaims += 1; clock.advance(reclaims === 1 ? 0 : 500) })
+    setReclaimHookForTest(() => {
+      reclaims += 1
+      if (reclaims === 1) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150)
+      clock.advance(reclaims === 1 ? 0 : 120_000)
+    })
     let attempts = 0
     setLockLinkForTest((from, to) => {
       attempts += 1
