@@ -1313,5 +1313,7 @@ export {
   folderTrustCountsText,
   folderTrustHasFileCounts,
   canTrustFolderSnapshot,
+  folderTrustReadOnlyReason,
+  folderTrustSplitWarnings,
 } from './folder-trust'
-export type { FolderTrustEntry, FolderTrustRequest } from './folder-trust'
+export type { FolderTrustEntry, FolderTrustRequest, FolderTrustReadOnlyReason } from './folder-trust'

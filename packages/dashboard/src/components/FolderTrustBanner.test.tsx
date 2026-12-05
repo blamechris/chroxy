@@ -180,12 +180,12 @@ describe('<FolderTrustBanner> what can be trusted', () => {
   it('hides Trust this folder for a folder that could not be reviewed completely, and shows why', () => {
     open({ ...untrusted, summary: { ...summary, untrustable: true, warnings: ['Cannot review this folder: /p/x: not a regular file'] } })
     expect(screen.queryByTestId('folder-trust-confirm')).toBeNull()
-    expect(screen.getByTestId('folder-trust-warnings')).toHaveTextContent('not a regular file')
+    expect(screen.getByTestId('folder-trust-incomplete')).toHaveTextContent('not a regular file')
   })
 
   it('a folder too large to review says so', () => {
     open({ ...untrusted, summary: { ...summary, untrustable: true, warnings: ['This folder is too large to review (more than 20000 directories)'] } })
-    expect(screen.getByTestId('folder-trust-warnings')).toHaveTextContent('This folder is too large to review (more than 20000 directories)')
+    expect(screen.getByTestId('folder-trust-incomplete')).toHaveTextContent('This folder is too large to review (more than 20000 directories)')
     expect(screen.queryByTestId('folder-trust-confirm')).toBeNull()
   })
 
@@ -224,5 +224,116 @@ describe('FolderTrustBanner dialog layout', () => {
     // The buttons are outside the scrolling area.
     expect(within(scroll).queryByTestId('folder-trust-confirm')).toBeNull()
     expect(screen.getByTestId('folder-trust-confirm')).toBeInTheDocument()
+  })
+})
+
+describe('<FolderTrustBanner> read-only review (#9382)', () => {
+  const HARD = 'Cannot review this folder: /p/x: not a regular file'
+  const SOFT = '/p/.mcp.json: not valid JSON'
+  const incomplete: FolderTrustEntry = { ...untrusted, summary: { ...summary, untrustable: true, warnings: [HARD, SOFT] } }
+  const sessionBound: FolderTrustEntry = { status: 'untrusted', appliesFrom: 'restart' }
+  const openIt = (entry: FolderTrustEntry) => {
+    render(<FolderTrustBanner {...props({ entry })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    return screen.getByTestId('folder-trust-dialog')
+  }
+
+  it('does not promise a review-to-trust before opening a read-only state', () => {
+    for (const entry of [incomplete, sessionBound]) {
+      render(<FolderTrustBanner {...props({ entry })} />)
+      const button = screen.getByTestId('folder-trust-review')
+      expect(button).not.toHaveTextContent('Review')
+      expect(button.getAttribute('aria-label') ?? '').not.toMatch(/review/i)
+      cleanup()
+    }
+  })
+
+  it('keeps "Review" for a state that can be trusted', () => {
+    render(<FolderTrustBanner {...props()} />)
+    expect(screen.getByTestId('folder-trust-review')).toHaveTextContent('Review')
+    expect(screen.getByTestId('folder-trust-review').getAttribute('aria-label')).toBe("Review this folder's project settings")
+  })
+
+  it('the read-only dialog is not titled as a trust question; the actionable one is', () => {
+    for (const entry of [incomplete, sessionBound]) {
+      openIt(entry)
+      expect(screen.queryByText("Trust this folder's project settings?")).toBeNull()
+      cleanup()
+    }
+    openIt(untrusted)
+    expect(screen.getByText("Trust this folder's project settings?")).toBeInTheDocument()
+  })
+
+  it('an incomplete review says so before any inventory, lists the hard reasons, and names the next step', () => {
+    const dialog = openIt(incomplete)
+    const why = within(dialog).getByTestId('folder-trust-incomplete')
+    expect(why).toHaveTextContent('could not be reviewed completely')
+    expect(why).toHaveTextContent(HARD)
+    expect(why).not.toHaveTextContent(SOFT)
+    expect(why).toHaveTextContent('switch to another session and back after a few seconds')
+    // The explanation comes before the inventory in document order.
+    const details = within(dialog).getByTestId('folder-trust-details')
+    expect(why.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    // Soft notes stay with the inventory, in the details area.
+    expect(within(details).getByTestId('folder-trust-warnings')).toHaveTextContent(SOFT)
+    expect(within(details).getByTestId('folder-trust-warnings')).not.toHaveTextContent(HARD)
+    expect(within(dialog).queryByTestId('folder-trust-confirm')).toBeNull()
+  })
+
+  it('"N more problems not shown" is a hard reason; "N more MCP servers not shown" is a note', () => {
+    const dialog = openIt({ ...untrusted, summary: { ...summary, untrustable: true, warnings: ['3 more problems not shown', '10 more MCP servers not shown'] } })
+    expect(within(dialog).getByTestId('folder-trust-incomplete')).toHaveTextContent('3 more problems not shown')
+    expect(within(dialog).getByTestId('folder-trust-incomplete')).not.toHaveTextContent('MCP servers not shown')
+    expect(within(dialog).getByTestId('folder-trust-warnings')).toHaveTextContent('10 more MCP servers not shown')
+  })
+
+  it('a session-bound client is told trust is decided from the owner\'s own dashboard or desktop app, and has no inventory', () => {
+    const dialog = openIt(sessionBound)
+    expect(within(dialog).getByTestId('folder-trust-owner-only')).toHaveTextContent("your own Chroxy dashboard or desktop app")
+    expect(within(dialog).queryByTestId('folder-trust-incomplete')).toBeNull()
+    expect(within(dialog).queryByTestId('folder-trust-details')).toBeNull()
+    expect(within(dialog).queryByTestId('folder-trust-summary')).toBeNull()
+    expect(within(dialog).queryByTestId('folder-trust-confirm')).toBeNull()
+  })
+
+  it('the inventory sits in a bounded, closed details area; the explanation and footer are outside it', () => {
+    const dialog = openIt(incomplete)
+    const details = within(dialog).getByTestId('folder-trust-details')
+    expect(details.tagName).toBe('DETAILS')
+    expect(details.hasAttribute('open')).toBe(false)
+    expect(within(details).getByTestId('folder-trust-summary')).toBeInTheDocument()
+    expect(within(details).getByTestId('folder-trust-summary-scroll').style.overflowY).toBe('auto')
+    for (const id of ['folder-trust-incomplete', 'folder-trust-readonly', 'folder-trust-cancel']) {
+      expect(details.contains(within(dialog).getByTestId(id))).toBe(false)
+    }
+  })
+
+  it('the closed details row keeps its disclosure marker and a 44px floor', () => {
+    const dialog = openIt(incomplete)
+    const toggle = within(dialog).getByTestId('folder-trust-details-toggle')
+    expect(toggle.tagName).toBe('SUMMARY')
+    // Any other display value removes the triangle in Chromium and Safari.
+    expect(toggle.style.display).toBe('list-item')
+    expect(toggle).toHaveStyle({ minHeight: '44px' })
+  })
+
+  it('a read-only dialog does not say when a change applies', () => {
+    for (const entry of [incomplete, sessionBound]) {
+      const dialog = openIt(entry)
+      expect(within(dialog).queryByTestId('folder-trust-applies')).toBeNull()
+      cleanup()
+    }
+  })
+
+  it('the actionable dialog still has Trust this folder, the warning line and the timing text, and sends its digest', () => {
+    const onTrust = vi.fn()
+    render(<FolderTrustBanner {...props({ onTrust })} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    expect(screen.getByTestId('folder-trust-applies')).toBeInTheDocument()
+    expect(screen.queryByTestId('folder-trust-incomplete')).toBeNull()
+    expect(screen.queryByTestId('folder-trust-owner-only')).toBeNull()
+    expect(screen.queryByTestId('folder-trust-details')).toBeNull()
+    fireEvent.click(screen.getByTestId('folder-trust-confirm'))
+    expect(onTrust).toHaveBeenCalledWith(digest)
   })
 })

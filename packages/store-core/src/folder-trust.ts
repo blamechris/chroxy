@@ -119,3 +119,32 @@ export function folderTrustHasFileCounts(counts: FolderTrustSummary['counts']): 
 export function canTrustFolderSnapshot(entry: FolderTrustEntry): boolean {
   return Boolean(entry.summary && entry.digest && !entry.summary.untrustable)
 }
+
+/**
+ * Why a snapshot cannot be trusted from here, or null when it can (exactly when
+ * `canTrustFolderSnapshot` is true). Display only: it explains the refusal and never grants.
+ *  - `incomplete`: the scan could not review the folder completely (`summary.untrustable`).
+ *  - `owner_only`: no summary or no digest, which is what a session-bound client gets.
+ */
+export type FolderTrustReadOnlyReason = 'incomplete' | 'owner_only'
+
+export function folderTrustReadOnlyReason(entry: FolderTrustEntry): FolderTrustReadOnlyReason | null {
+  if (canTrustFolderSnapshot(entry)) return null
+  return entry.summary?.untrustable ? 'incomplete' : 'owner_only'
+}
+
+// The daemon's wording for a scan that could not finish (folder-trust.js: a hard problem,
+// a folder too large, a scan that timed out or failed), and "N more problems not shown".
+const BLOCKING_WARNING = /^(Cannot review this folder\b|This folder is too large to review\b|This folder could not be reviewed\b|This folder is not trusted\b|\d+ more problems not shown$)/
+
+/**
+ * Splits a summary's warnings into the reasons the review is incomplete (only for an
+ * untrustable summary) and the rest, which stay notes beside the inventory.
+ */
+export function folderTrustSplitWarnings(summary: FolderTrustSummary): { blocking: string[]; notes: string[] } {
+  if (!summary.untrustable) return { blocking: [], notes: summary.warnings }
+  return {
+    blocking: summary.warnings.filter((w) => BLOCKING_WARNING.test(w)),
+    notes: summary.warnings.filter((w) => !BLOCKING_WARNING.test(w)),
+  }
+}
