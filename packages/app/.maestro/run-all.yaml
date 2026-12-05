@@ -161,6 +161,11 @@ name: All E2E flows
 # 'show-folder-trust' trigger; trust_folder / untrust_folder answered by the mock.
 - runFlow: folder-trust.yaml
 
+# Flow 24c: Read-only folder trust (#9515) — mock-server
+# 'show-folder-trust-incomplete' trigger: "See why" strip, the reason-first dialog,
+# the collapsed inventory, Cancel.
+- runFlow: folder-trust-readonly.yaml
+
 # Flow 25: Composer stays above the keyboard (#8236) — expands the settings
 # bar (mock-server 'show-settings-bar' trigger), raises the keyboard and
 # asserts Send is reachable. Run again at an accessibility text size for the

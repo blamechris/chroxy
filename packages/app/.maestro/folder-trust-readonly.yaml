@@ -1,0 +1,74 @@
+appId: com.blamechris.chroxy
+name: Folder trust banner, read-only dialog explains why
+---
+
+# Read-only per-folder trust (#9515; mobile parity for the dashboard's #9514). When the
+# folder could not be reviewed completely the strip offers "See why" (not "Review"), and
+# the dialog leads with the reason and the next step, keeps the inventory in a collapsed
+# section, and offers no Trust button.
+#
+# Trigger: 'show-folder-trust-incomplete' user input -> mock-server.mjs emits an untrusted
+# `folder_trust_state` whose summary is untrustable (one blocking warning, built from the
+# @chroxy/protocol constants) and carries no digest. The fixture seeding pattern is
+# documented in AGENTS.md -> "Fixture Seeding for Structured Renderers".
+#
+# Tested devices: iPhone 16 Pro (iOS 18.6), portrait.
+# Requires: dev client installed + mock server on port 9876
+#   cd packages/app && npx expo run:ios
+#   bash packages/app/.maestro/scripts/start-mock-server.sh
+
+- runFlow: setup/ensure-session-screen.yaml
+
+# Make sure Chat tab is selected
+- tapOn: "Chat"
+- waitForAnimationToEnd
+
+- tapOn:
+    id: "chat-message-input"
+- inputText: "show-folder-trust-incomplete"
+- tapOn:
+    id: "chat-send-button"
+
+# The strip offers See why, not Review.
+- extendedWaitUntil:
+    visible:
+      id: "folder-trust-banner"
+    timeout: 10000
+- assertVisible:
+    id: "folder-trust-see-why"
+- assertNotVisible:
+    id: "folder-trust-review"
+
+# The dialog leads with the reason and the next step.
+- tapOn:
+    id: "folder-trust-see-why"
+- extendedWaitUntil:
+    visible:
+      id: "folder-trust-dialog"
+    timeout: 5000
+- assertVisible:
+    id: "folder-trust-incomplete"
+- assertVisible:
+    id: "folder-trust-fix-next"
+- assertNotVisible:
+    id: "folder-trust-confirm"
+- takeScreenshot: folder-trust-readonly
+
+# The inventory is closed until the toggle is pressed.
+- assertNotVisible:
+    id: "folder-trust-summary"
+- tapOn:
+    id: "folder-trust-details-toggle"
+- extendedWaitUntil:
+    visible:
+      id: "folder-trust-summary"
+    timeout: 5000
+- takeScreenshot: folder-trust-readonly-inventory
+
+# Cancel closes the dialog and leaves the strip.
+- tapOn:
+    id: "folder-trust-cancel"
+- assertNotVisible:
+    id: "folder-trust-dialog"
+- assertVisible:
+    id: "folder-trust-see-why"

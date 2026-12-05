@@ -9,6 +9,7 @@ import { createServer } from 'http'
 import { WebSocketServer } from 'ws'
 import nacl from 'tweetnacl'
 import naclUtil from 'tweetnacl-util'
+import { FOLDER_TRUST_WARNING_PREFIX } from '@chroxy/protocol/folder-trust-warnings'
 import { isMaestroControlPeer } from './scripts/maestro-control-loopback.mjs'
 const { encodeBase64, decodeBase64 } = naclUtil
 
@@ -44,6 +45,10 @@ let showCompactionCounter = 0
 // the current status so a trust / untrust round trip is observable.
 const FOLDER_TRUST_DIGEST = 'f'.repeat(64)
 let folderTrustStatus = 'untrusted'
+// 'show-folder-trust-incomplete': the folder could not be reviewed completely, so the daemon
+// sends an untrustable summary with NO digest. The wording comes from the protocol constants
+// the daemon builds its warnings from.
+let folderTrustIncomplete = false
 function folderTrustStateFrame(sessionId) {
   const frame = {
     type: 'folder_trust_state',
@@ -52,6 +57,22 @@ function folderTrustStateFrame(sessionId) {
     appliesFrom: 'next_turn',
   }
   if (folderTrustStatus === 'trusted') return frame
+  if (folderTrustIncomplete) {
+    return {
+      ...frame,
+      summary: {
+        files: [{ path: '/mock/project/.mcp.json' }],
+        mcpServers: [{ file: '/mock/project/.mcp.json', name: 'mock-mcp-server', command: 'npx', args: ['-y', 'mock-mcp'] }],
+        hooks: [],
+        statusLine: [],
+        enabledPlugins: [],
+        counts: { agents: 0, skills: 0, commands: 0 },
+        warnings: [`${FOLDER_TRUST_WARNING_PREFIX.cannotReview}: /mock/project/.claude: not a regular file`],
+        hasCommandBearingFiles: true,
+        untrustable: true,
+      },
+    }
+  }
   return {
     ...frame,
     summary: {
@@ -951,6 +972,17 @@ wss.on('connection', (ws) => {
         // `untrust_folder` are answered below.
         if (text.trim() === 'show-folder-trust') {
           folderTrustStatus = 'untrusted'
+          folderTrustIncomplete = false
+          secureSend(ws, folderTrustStateFrame('mock-sess-1'))
+          break
+        }
+
+        // Read-only folder trust (#9515): 'show-folder-trust-incomplete' emits an untrusted
+        // `folder_trust_state` whose summary is untrustable (one blocking warning) and has no
+        // digest, so the strip offers "See why" and the dialog cannot trust.
+        if (text.trim() === 'show-folder-trust-incomplete') {
+          folderTrustStatus = 'untrusted'
+          folderTrustIncomplete = true
           secureSend(ws, folderTrustStateFrame('mock-sess-1'))
           break
         }

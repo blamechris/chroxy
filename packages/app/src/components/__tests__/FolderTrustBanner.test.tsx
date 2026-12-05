@@ -6,6 +6,7 @@ import React from 'react';
 import renderer, { act, ReactTestInstance } from 'react-test-renderer';
 import { StyleSheet, Text } from 'react-native';
 import type { FolderTrustEntry } from '@chroxy/store-core';
+import { FOLDER_TRUST_WARNING_PREFIX, folderTrustMoreProblemsWarning } from '@chroxy/protocol';
 import { FolderTrustBanner } from '../FolderTrustBanner';
 
 jest.mock('react-native-safe-area-context', () => ({ useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) }));
@@ -154,7 +155,7 @@ describe('FolderTrustBanner', () => {
 
     it('is read-only without a summary and digest (a session-bound client)', () => {
       const m = mount({ entry: { status: 'untrusted', appliesFrom: 'next_turn' } });
-      m.press('folder-trust-review');
+      m.press('folder-trust-see-why');
       expect(m.find('folder-trust-readonly')).not.toBeNull();
       expect(m.find('folder-trust-confirm')).toBeNull();
       expect(m.find('folder-trust-warning')).toBeNull();
@@ -163,7 +164,7 @@ describe('FolderTrustBanner', () => {
 
     it('is read-only for an untrustable folder', () => {
       const m = mount({ entry: untrusted({ summary: summary({ untrustable: true }) }) });
-      m.press('folder-trust-review');
+      m.press('folder-trust-see-why');
       expect(m.find('folder-trust-readonly')).not.toBeNull();
       expect(m.find('folder-trust-confirm')).toBeNull();
     });
@@ -208,7 +209,7 @@ describe('FolderTrustBanner', () => {
   });
 
   describe('accessibility and tap targets', () => {
-    const buttonIds = ['folder-trust-review', 'folder-trust-reload', 'folder-trust-cancel', 'folder-trust-confirm', 'folder-trust-untrust'];
+    const buttonIds = ['folder-trust-review', 'folder-trust-reload', 'folder-trust-cancel', 'folder-trust-confirm', 'folder-trust-untrust', 'folder-trust-see-why', 'folder-trust-details-toggle'];
 
     it('every button has role, label and a tap target of at least 44pt', () => {
       const seen: string[] = [];
@@ -230,6 +231,10 @@ describe('FolderTrustBanner', () => {
       u.rerender({ entry: untrusted({ digest: D2 }) });
       check(u);
       check(mount({ entry: { status: 'trusted', appliesFrom: 'next_turn' } }));
+      const r = mount({ entry: untrusted({ summary: summary({ untrustable: true }) }) });
+      check(r);
+      r.press('folder-trust-see-why');
+      check(r);
       // control: every button was actually examined (a loop over nothing proves nothing)
       expect(new Set(seen)).toEqual(new Set(buttonIds));
     });
@@ -245,5 +250,123 @@ describe('FolderTrustBanner', () => {
       }
       expect(inside('folder-trust-summary')).toBe(true);
     });
+  });
+});
+
+describe('FolderTrustBanner read-only dialog (#9515)', () => {
+  const HARD = `${FOLDER_TRUST_WARNING_PREFIX.cannotReview}: /p/x: not a regular file`;
+  const SOFT = '/p/.mcp.json: not valid JSON';
+  const incomplete = (warnings: string[] = [HARD, SOFT], over: Record<string, unknown> = {}) =>
+    untrusted({ summary: summary({ untrustable: true, warnings, ...over }) });
+  const sessionBound: FolderTrustEntry = { status: 'untrusted', appliesFrom: 'restart' };
+  // The dialog's title is the one Text with the header role.
+  const dialogTitle = (m: ReturnType<typeof mount>): string => {
+    const header = m.tree.root.findAll((n) => n.type === Text && n.props.accessibilityRole === 'header')[0];
+    return header ? header.findAll((n) => typeof n.children[0] === 'string').map((n) => n.children.join('')).pop() ?? '' : '';
+  };
+  const openWhy = (entry: FolderTrustEntry) => {
+    const m = mount({ entry });
+    m.press('folder-trust-see-why');
+    return m;
+  };
+
+  it('an incomplete review offers See why, with its own label and testID, not Review', () => {
+    const m = mount({ entry: incomplete() });
+    const button = m.find('folder-trust-see-why')!;
+    expect(button).not.toBeNull();
+    expect(m.text('folder-trust-see-why')).toBe('See why');
+    expect(button.props.accessibilityLabel).toBe("See why this folder's project settings cannot be trusted from here");
+    expect(m.find('folder-trust-review')).toBeNull();
+  });
+
+  it('an actionable state keeps Review, its label, the old title, Trust and the snapshot digest', () => {
+    const m = mount({ entry: untrusted() });
+    expect(m.text('folder-trust-review')).toBe('Review');
+    expect(m.find('folder-trust-review')!.props.accessibilityLabel).toBe("Review this folder's project settings");
+    expect(m.find('folder-trust-see-why')).toBeNull();
+    m.press('folder-trust-review');
+    expect(dialogTitle(m)).toBe("Trust this folder's project settings?");
+    expect(m.find('folder-trust-details-toggle')).toBeNull();
+    m.press('folder-trust-confirm');
+    expect(m.onTrust).toHaveBeenCalledWith(D1);
+  });
+
+  it('the incomplete dialog has the read-only title, leads with the blocking reasons and the next step, and has no Trust or Applies from', () => {
+    const m = openWhy(incomplete());
+    expect(dialogTitle(m)).toBe("Project settings can't be trusted from here");
+    expect(m.text('folder-trust-incomplete')).toContain('could not be reviewed completely');
+    expect(m.text('folder-trust-incomplete')).toContain(HARD);
+    expect(m.text('folder-trust-incomplete')).not.toContain(SOFT);
+    expect(m.text('folder-trust-incomplete')).toContain('switch to another session and back after a few seconds');
+    expect(m.find('folder-trust-owner-only')).toBeNull();
+    expect(m.find('folder-trust-confirm')).toBeNull();
+    expect(m.find('folder-trust-warning')).toBeNull();
+    expect(m.find('folder-trust-applies')).toBeNull();
+    expect(m.find('folder-trust-cancel')).not.toBeNull();
+    // the reason comes before the inventory toggle in the rendered order
+    const flat = JSON.stringify(m.tree.toJSON());
+    expect(flat.indexOf('folder-trust-incomplete')).toBeLessThan(flat.indexOf('folder-trust-details-toggle'));
+  });
+
+  it('a too-large folder gets the single-project advice instead of the fix-and-switch step', () => {
+    const m = openWhy(incomplete([`${FOLDER_TRUST_WARNING_PREFIX.tooLarge} (more than 20000 directories)`]));
+    expect(m.find('folder-trust-too-large')).not.toBeNull();
+    expect(m.find('folder-trust-fix-next')).toBeNull();
+    const more = openWhy(incomplete([folderTrustMoreProblemsWarning(3), '10 more MCP servers not shown']));
+    expect(more.text('folder-trust-incomplete')).toContain('3 more problems not shown');
+    expect(more.text('folder-trust-incomplete')).not.toContain('MCP servers not shown');
+  });
+
+  it('the inventory is collapsed until the toggle is pressed, and the toggle reports expanded', () => {
+    const m = openWhy(incomplete());
+    expect(m.find('folder-trust-details-body')).toBeNull();
+    expect(m.find('folder-trust-summary')).toBeNull();
+    expect(m.find('folder-trust-details-toggle')!.props.accessibilityState).toEqual({ expanded: false });
+    m.press('folder-trust-details-toggle');
+    expect(m.find('folder-trust-summary')).not.toBeNull();
+    expect(m.text('folder-trust-mcp-server')).toContain('srv');
+    expect(m.find('folder-trust-details-toggle')!.props.accessibilityState).toEqual({ expanded: true });
+    // soft notes stay with the inventory; hard reasons are not repeated there
+    expect(m.text('folder-trust-warnings')).toContain(SOFT);
+    expect(m.text('folder-trust-warnings')).not.toContain(HARD);
+    m.press('folder-trust-details-toggle');
+    expect(m.find('folder-trust-summary')).toBeNull();
+  });
+
+  it('the toggle is a button with a tap target of at least 48', () => {
+    const m = openWhy(incomplete());
+    const toggle = m.find('folder-trust-details-toggle')!;
+    expect(toggle.props.accessibilityRole).toBe('button');
+    expect(typeof toggle.props.accessibilityLabel).toBe('string');
+    expect(toggle.props.accessibilityState).toHaveProperty('expanded');
+    const style = StyleSheet.flatten(toggle.props.style) as { minHeight?: number };
+    expect(style.minHeight).toBeGreaterThanOrEqual(48);
+  });
+
+  it('reopening the dialog starts with the inventory closed again', () => {
+    const m = openWhy(incomplete());
+    m.press('folder-trust-details-toggle');
+    m.press('folder-trust-cancel');
+    m.press('folder-trust-see-why');
+    expect(m.find('folder-trust-summary')).toBeNull();
+  });
+
+  it('a session-bound client is told trust is decided in the owner\'s own dashboard or desktop app', () => {
+    const m = openWhy(sessionBound);
+    expect(m.text('folder-trust-owner-only')).toContain('your own Chroxy dashboard or desktop app');
+    expect(m.find('folder-trust-incomplete')).toBeNull();
+    expect(m.find('folder-trust-details-toggle')).toBeNull();
+    expect(m.find('folder-trust-confirm')).toBeNull();
+    expect(m.find('folder-trust-applies')).toBeNull();
+  });
+
+  it('an untrustable summary with no commands uses the incomplete-review wording; a trustable one keeps the old text (#9519)', () => {
+    const empty = { mcpServers: [], hooks: [], statusLine: [], enabledPlugins: [], counts: { agents: 0, skills: 0, commands: 0 }, files: [], hasCommandBearingFiles: false };
+    const m = openWhy(incomplete([HARD], empty));
+    m.press('folder-trust-details-toggle');
+    expect(m.text('folder-trust-no-commands')).toBe('No commands found in the files that could be read.');
+    const t = mount({ entry: untrusted({ summary: summary(empty) }) });
+    t.press('folder-trust-review');
+    expect(t.text('folder-trust-no-commands')).toBe("No commands found; trusting loads this folder's CLAUDE.md, rules and other project settings.");
   });
 });
