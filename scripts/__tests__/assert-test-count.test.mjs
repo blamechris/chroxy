@@ -20,6 +20,7 @@ import { dirname, resolve, join } from 'node:path'
 import { writeFileSync, rmSync, readFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { escapeCommandData, escapeMarkdown } from '../lib/gha-annotations.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
@@ -32,7 +33,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 62
+const EXPECTED_CASES = 65
 
 let pass = 0
 let fail = 0
@@ -673,6 +674,20 @@ await test('escaping: data % \\r \\n are encoded exactly as the runner decodes t
   const body = leaf('', 1, 'a%b', '/repo/e.test.js')
   const { out } = await runCapture(['--min', '1', ...tapFail(body, 1)], { GITHUB_ACTIONS: 'true' })
   if (!out.includes('::error::Test failed: a%25b (/repo/e.test.js)')) throw new Error(out.slice(-300))
+})
+
+await test('escapeCommandData: a newline + ::add-mask:: stays inside ONE line as %0A (#8702)', () => {
+  const out = escapeCommandData('a\n::add-mask::x')
+  eq(out.split('\n').length, 1, 'line count')
+  eq(out, 'a%0A::add-mask::x', 'escaped')
+})
+await test('escapeCommandData: CR and % are escaped, % first so no double-encoding (#8702)', () => {
+  eq(escapeCommandData('a\rb%c'), 'a%0Db%25c', 'escaped')
+  eq(escapeCommandData('%0A'), '%250A', 'a literal %0A is not a newline')
+})
+await test('escapeMarkdown neutralizes [ ] ( < | and a leading - (#8702)', () => {
+  eq(escapeMarkdown('[a](b) <i> | x'), '\\[a\\]\\(b\\) \\<i\\> \\| x', 'escaped')
+  eq(escapeMarkdown('- item'), '\\- item', 'leading dash')
 })
 
 await test('no command at all is a usage error', async () => {

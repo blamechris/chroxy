@@ -60,6 +60,7 @@
 import { spawn } from 'node:child_process'
 import { constants as osConstants } from 'node:os'
 import fs from 'node:fs'
+import { escapeCommandData, escapeMarkdown } from './gha-annotations.mjs'
 
 // --- The documented floor -----------------------------------------------------
 // Set below the observed full-suite count with deliberate headroom for honest
@@ -255,13 +256,6 @@ const describeFailing = (f, flatten = true) => {
   const chain = f.names.map(clip).join(' > ')
   return where ? `${chain} (${where})` : chain
 }
-
-// Workflow-command data escaping (GitHub's toCommandValue/escapeData). A name
-// is attacker-influenced text; `\n::add-mask::x` must stay inside ONE command.
-const escapeCommandData = (s) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')
-// Markdown: backslash-escape every punctuation character that can start a link,
-// emphasis, HTML, a table cell, a mention or a list item.
-const escapeMarkdown = (s) => s.replace(/[\\`*_{}[\]()<>#+\-.!|~&:@]/g, '\\$&')
 
 /** Human lines for the FAIL message; bulleted so no line can start with `::`. */
 function failingTestsBlock(failing) {
