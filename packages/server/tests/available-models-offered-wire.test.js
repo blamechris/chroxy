@@ -239,4 +239,85 @@ describe('the offered marker is never put on a row the roster would show anyway 
     const saved = JSON.parse(readFileSync(cacheWith([BASE]), 'utf-8')).models.map((m) => m.fullId)
     assert.ok(saved.includes(SEED_ID), 'the seed-only row is persisted, so the next boot stamps it provider-reported')
   })
+
+  // #9513 item 1 — the `liveReportedFullIds` term of `isOffered`. Dropping it
+  // left every case above green, because nothing retained a base as
+  // earlier-live while its cached variant was in use.
+  it('(g) an in-use [1m] variant of a base retained as earlier-live stays, unmarked', () => {
+    const r = loaded(cacheWith([BASE, VARIANT]), [VARIANT])
+    r.updateModels([{ value: BASE, displayName: 'Opus 4.1' }]) // refresh 1: BASE is live
+    assert.ok(row(r, VARIANT), 'refresh 1 keeps the variant')
+    r.updateModels(OTHER_LIVE) // refresh 2: BASE absent, retained as earlier-live
+    const b = row(r, BASE)
+    assert.ok(b && !('offered' in b), 'the earlier-live base is retained, unmarked')
+    const v = row(r, VARIANT)
+    assert.ok(v, 'the in-use variant must stay in the roster')
+    assert.ok(!('offered' in v), 'its base is offered (earlier-live), so the variant must not carry offered')
+  })
+
+  // #9513 item 3 — `offered` is the registry's marker, never a provider claim.
+  it('(h) a provider-supplied offered (false or true) does not reach the registry rows', () => {
+    const r = createModelsRegistry()
+    r.updateModels([
+      { value: 'claude-opus-5-5', displayName: 'Opus 5.5', offered: false },
+      { value: 'claude-sonnet-5-5', displayName: 'Sonnet 5.5', offered: true },
+    ])
+    for (const id of ['claude-opus-5-5', 'claude-sonnet-5-5']) {
+      const m = row(r, id)
+      assert.ok(m, `${id} must be in the roster`)
+      assert.ok(!('offered' in m), `${id} must not carry a provider-supplied offered`)
+    }
+  })
+
+  it('(i) a provider-supplied offered does not reach the wire', () => {
+    resetModels()
+    updateModels([{ value: 'claude-opus-5-5', displayName: 'Opus 5.5', offered: false }])
+    const m = wireModels().find((x) => x.fullId === 'claude-opus-5-5')
+    assert.ok(m, 'the live row must be on the wire')
+    assert.ok(!('offered' in m), 'a live row never carries offered')
+  })
+
+  it('(j) a synthesized [1m] variant of a retained, marked base still inherits the marker', () => {
+    const r = loaded(cacheWith([BASE]), [BASE])
+    assert.equal(r.updateContextWindow(BASE, 1_000_000), true)
+    r.updateModels(OTHER_LIVE)
+    assert.strictEqual(row(r, BASE)?.offered, false, 'the in-use base is retained and marked')
+    assert.strictEqual(row(r, VARIANT)?.offered, false, 'the synthesized variant inherits the marker')
+  })
+})
+
+// #9513 item 2 — a window learned for a seed row survives a refresh.
+describe('an in-use static-seed row keeps its learned context window across a refresh (#9513)', () => {
+  const LEARNED = 123456
+  const seedRows = FALLBACK_MODELS.filter((m) => !m.fullId.endsWith('[1m]') && Number.isInteger(m.contextWindow))
+  const SEED = seedRows.find((m) => m.fullId.startsWith('claude-sonnet-5'))
+  const NEIGHBOUR = seedRows.find((m) => m.fullId !== SEED.fullId)
+
+  function refreshed() {
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-offered-window-9513-'))
+    const file = join(dir, 'models.json')
+    const seeded = createModelsRegistry()
+    seeded.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
+    assert.equal(seeded.saveCache(file), true)
+    const r = createModelsRegistry()
+    r.setInUseModelsProvider(() => [SEED.fullId])
+    assert.equal(r.loadCache(file), true)
+    assert.equal(r.updateContextWindow(SEED.fullId, LEARNED), true)
+    r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
+    return { r, out: join(dir, 'saved.json') }
+  }
+
+  it('the row and the written cache hold the learned window', () => {
+    assert.notEqual(SEED.contextWindow, LEARNED, 'fixture must differ from the seed')
+    const { r, out } = refreshed()
+    assert.strictEqual(r.getModels().find((m) => m.fullId === SEED.fullId)?.contextWindow, LEARNED)
+    assert.equal(r.saveCache(out), true)
+    const saved = JSON.parse(readFileSync(out, 'utf-8')).models.find((m) => m.fullId === SEED.fullId)
+    assert.strictEqual(saved?.contextWindow, LEARNED)
+  })
+
+  it('control: a seed row with no learned window keeps the seed value', () => {
+    const { r } = refreshed()
+    assert.strictEqual(r.getModels().find((m) => m.fullId === NEIGHBOUR.fullId)?.contextWindow, NEIGHBOUR.contextWindow)
+  })
 })
