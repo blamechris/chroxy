@@ -95,7 +95,7 @@ describe('codex-threads (#9527)', () => {
       let args = null
       const r = await findCodexThreadHolder(T1, { codexHome: home, runLsof: async (a) => { args = a; return { code: 0, stdout: `p2053\nccodex\nn${join(lockDir(), T1 + '.lock')}\n` } } })
       assert.deepEqual(r, { state: 'held', pid: 2053, host: 'codex' })
-      assert.deepEqual(args.slice(-2), ['--', join(lockDir(), `${T1}.lock`)])
+      assert.deepEqual(args, { file: join(lockDir(), `${T1}.lock`) })
     })
 
     it('is free when lsof finds nobody (exit 1, no output)', async () => {

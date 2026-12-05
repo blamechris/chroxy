@@ -27,6 +27,7 @@ import { basename, isAbsolute, join } from 'node:path'
 import { codexHomeDir } from './codex-model-catalog.js'
 import { readContainedBytes } from './utils/regular-file.js'
 import { runWithConcurrency } from './utils/concurrency.js'
+import { assertSafeArgvValue } from './utils/argv-safety.js'
 
 const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const ROLLOUT_RE = /^rollout-.*\.jsonl$/
@@ -139,9 +140,22 @@ export async function scanCodexThreads({ codexHome = codexHomeDir(), maxThreads 
     .sort((a, b) => b.modifiedAtMs - a.modifiedAtMs)
 }
 
-function defaultRunLsof(args) {
+/**
+ * Run lsof on one lock file (`{ file }`) or every file in one directory
+ * (`{ dir }`). Both are absolute paths under CODEX_HOME; a file goes after a
+ * `--` terminator, and a directory, which `+d` takes as its own argument, is
+ * checked not to read as an option.
+ */
+function defaultRunLsof({ file, dir }) {
   return new Promise((resolve) => {
-    execFile('lsof', args, { timeout: LSOF_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+    if (dir !== undefined) {
+      try { assertSafeArgvValue(dir, 'lock directory') } catch {
+        resolve({ code: null, stdout: '', stderr: '', spawnError: 'EINVAL' })
+        return
+      }
+    }
+    const argv = dir !== undefined ? ['-nP', '-F', 'pcn', '+d', dir] : ['-nP', '-F', 'pcn', '--', file]
+    execFile('lsof', argv, { timeout: LSOF_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
       resolve({ code: err ? (typeof err.code === 'number' ? err.code : null) : 0, stdout: String(stdout || ''), stderr: String(stderr || ''), spawnError: err && typeof err.code === 'string' ? err.code : null })
     })
   })
@@ -178,7 +192,7 @@ export async function findCodexThreadHolder(threadId, { codexHome = codexHomeDir
     if (err?.code === 'ENOENT') return { state: 'free' }
     return { state: 'unknown', reason: `the Codex writer lock could not be checked (${err?.code || 'error'})` }
   }
-  const r = await runLsof(['-nP', '-F', 'pcn', '--', lock])
+  const r = await runLsof({ file: lock })
   if (r.spawnError) return { state: 'unknown', reason: `lsof is unavailable (${r.spawnError})` }
   const holders = parseLsof(r.stdout)
   if (holders.length > 0) return { state: 'held', pid: holders[0].pid, host: 'codex' }
@@ -195,7 +209,7 @@ export async function findCodexThreadHolder(threadId, { codexHome = codexHomeDir
 export async function readHeldCodexThreads({ codexHome = codexHomeDir(), runLsof = defaultRunLsof } = {}) {
   const dir = locksDir(codexHome)
   try { await stat(dir) } catch (err) { return err?.code === 'ENOENT' ? { ok: true, held: new Set() } : { ok: false } }
-  const r = await runLsof(['-nP', '-F', 'pcn', '+d', dir])
+  const r = await runLsof({ dir })
   if (r.spawnError || (r.code !== 0 && r.code !== 1) || (r.code === 1 && !r.stdout && (r.stderr || '').trim())) return { ok: false }
   const held = new Set()
   for (const { name } of parseLsof(r.stdout)) {

@@ -97,7 +97,7 @@ describe('WelcomeScreen', () => {
     ]
     renderWelcome({ recentSessions: recent, onResumeSession })
     fireEvent.click(screen.getByText('Fix auth bug'))
-    expect(onResumeSession).toHaveBeenCalledWith('c1', '/projects/api')
+    expect(onResumeSession).toHaveBeenCalledWith('c1', '/projects/api', null)
   })
 
   it('shows relative timestamps for recent sessions', () => {
