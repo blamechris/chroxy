@@ -131,6 +131,10 @@ function newScan(limits = {}) {
     nested: { dirs: 0, entries: 0, maxDirs: limits.maxNestedDirs ?? MAX_NESTED_DIRS, maxEntries: limits.maxNestedEntries ?? MAX_NESTED_ENTRIES },
     bytes: 0,
     files: 0,
+    // Set once the scan-wide file or byte budget has been reported (#9528): the budget is
+    // spent for the WHOLE scan, so it is one note, and nothing more is read after it.
+    fileBudgetSpent: false,
+    byteBudgetSpent: false,
     hard: [],
     entries: [],
     config: [],
@@ -141,6 +145,13 @@ function newScan(limits = {}) {
 const hard = (scan, path, why) => { scan.hard.push(`${path}: ${why}`) }
 /** A whole-scan refusal whose text stands alone. */
 const hardNote = (scan, text) => { scan.hard.push(text) }
+
+/** `32 MB` for the default budget; a sub-megabyte test limit reads as bytes. */
+function budgetSizeText(bytes) {
+  const MB = 1024 * 1024
+  if (bytes < MB) return `${bytes} bytes`
+  return `${Number((bytes / MB).toFixed(2))} MB`
+}
 
 /** Real path inside a scan: any error but ENOENT is HARD. */
 function realOf(p, scan) {
@@ -226,8 +237,13 @@ function readRegular(path, scan) {
       hard(scan, path, 'file too large to review')
       return { hard: true }
     }
-    if (scan.bytes + st.size > scan.limits.maxTotalBytes) {
-      hard(scan, path, 'too many bytes to review')
+    if (scan.byteBudgetSpent || scan.bytes + st.size > scan.limits.maxTotalBytes) {
+      // The byte budget belongs to the whole scan, not to this file: one note, then no more
+      // files are read (the folder is untrustable already).
+      if (!scan.byteBudgetSpent) {
+        scan.byteBudgetSpent = true
+        hardNote(scan, `${TOO_LARGE} (more than ${budgetSizeText(scan.limits.maxTotalBytes)} of settings files)`)
+      }
       return { hard: true }
     }
     const buf = Buffer.allocUnsafe(Math.min(st.size, scan.limits.maxFileBytes) + 1)
@@ -271,6 +287,8 @@ function walkContent(dir, sub, scan, stack, visited, depth) {
     return
   }
   for (const dirent of listing.entries) {
+    // The file budget is spent and reported (once): the scan is untrustable, read nothing more.
+    if (scan.fileBudgetSpent) return
     const full = join(dir, dirent.name)
     let lst
     try {
@@ -314,7 +332,9 @@ function walkContent(dir, sub, scan, stack, visited, depth) {
       continue
     }
     if (scan.files >= scan.limits.maxFiles) {
-      hard(scan, dir, 'too many files to review')
+      // A budget for the whole scan, not a fault of this directory: one standalone note.
+      scan.fileBudgetSpent = true
+      hardNote(scan, `${TOO_LARGE} (more than ${scan.limits.maxFiles} settings files)`)
       return
     }
     scan.files += 1

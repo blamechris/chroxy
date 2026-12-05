@@ -23,7 +23,7 @@
  */
 import { useEffect, useState, type CSSProperties } from 'react'
 import { Modal } from './Modal'
-import { canTrustFolderSnapshot, folderTrustReadOnlyReason, folderTrustSplitWarnings, folderTrustAppliesFromText, folderTrustCountsText, folderTrustHasFileCounts, folderTrustMcpCommandLine } from '@chroxy/store-core'
+import { canTrustFolderSnapshot, folderTrustReadOnlyReason, folderTrustSplitWarnings, folderTrustTooLargeOnly, folderTrustAppliesFromText, folderTrustCountsText, folderTrustHasFileCounts, folderTrustMcpCommandLine } from '@chroxy/store-core'
 import type { FolderTrustEntry } from '../store/types'
 
 // The summary can be long (absolute paths, many servers and hooks). It scrolls
@@ -237,10 +237,18 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
                   {blocking.map((w, i) => <li key={i}>{w}</li>)}
                 </ul>
               )}
-              <p>
-                Fix what is listed, then switch to another session and back after a few seconds: the folder is checked again then.
-                If it cannot be fixed, there is nothing to do here, and its project settings stay not loaded.
-              </p>
+              {folderTrustTooLargeOnly(blocking) ? (
+                <p data-testid="folder-trust-too-large">
+                  This folder holds too much to review, for example a folder that contains many projects.
+                  Start a session in a single project folder instead: a smaller folder can usually be reviewed and trusted.
+                  This session keeps running without this folder's project settings.
+                </p>
+              ) : (
+                <p>
+                  Fix what is listed, then switch to another session and back after a few seconds: the folder is checked again then.
+                  If it cannot be fixed, there is nothing to do here, and its project settings stay not loaded.
+                </p>
+              )}
             </div>
           )}
           {readOnlyReason === 'owner_only' && (

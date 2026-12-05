@@ -189,6 +189,34 @@ describe('<FolderTrustBanner> what can be trusted', () => {
     expect(screen.queryByTestId('folder-trust-confirm')).toBeNull()
   })
 
+  it('a folder that is only too large to review says to start in a project folder, not "Fix what is listed" (#9528)', () => {
+    open({ ...untrusted, summary: { ...summary, untrustable: true, warnings: ['This folder is too large to review (more than 2000 settings files)'] } })
+    const why = screen.getByTestId('folder-trust-incomplete')
+    expect(why).toHaveTextContent('This folder is too large to review (more than 2000 settings files)')
+    expect(screen.getByTestId('folder-trust-too-large')).toHaveTextContent('Start a session in a single project folder instead: a smaller folder can usually be reviewed and trusted.')
+    expect(why.textContent?.includes('Fix what is listed')).toBe(false)
+    expect(screen.queryByTestId('folder-trust-confirm')).toBeNull()
+  })
+
+  it('a too-large note beside another blocking reason keeps the "Fix what is listed" text (#9528)', () => {
+    open({ ...untrusted, summary: { ...summary, untrustable: true, warnings: [
+      'This folder is too large to review (more than 2000 settings files)',
+      'Cannot review this folder: /p/x: not a regular file',
+    ] } })
+    const why = screen.getByTestId('folder-trust-incomplete')
+    expect(why.textContent?.includes('Fix what is listed')).toBe(true)
+    expect(screen.queryByTestId('folder-trust-too-large')).toBeNull()
+  })
+
+  it('a too-large note beside "N more problems not shown" keeps the "Fix what is listed" text (#9528)', () => {
+    open({ ...untrusted, summary: { ...summary, untrustable: true, warnings: [
+      'This folder is too large to review (more than 2000 settings files)',
+      '3 more problems not shown',
+    ] } })
+    expect(screen.getByTestId('folder-trust-incomplete').textContent?.includes('Fix what is listed')).toBe(true)
+    expect(screen.queryByTestId('folder-trust-too-large')).toBeNull()
+  })
+
   it('a folder with nothing command-bearing says so, and can still be trusted', () => {
     open({ ...untrusted, summary: { ...summary, files: [], mcpServers: [], hooks: [], statusLine: [], enabledPlugins: [], counts: { agents: 0, skills: 0, commands: 0 }, hasCommandBearingFiles: false } })
     expect(screen.getByTestId('folder-trust-no-commands')).toHaveTextContent("No commands found; trusting loads this folder's CLAUDE.md, rules and other project settings.")

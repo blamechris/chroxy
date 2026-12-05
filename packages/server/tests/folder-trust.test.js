@@ -20,6 +20,7 @@ import {
   MAX_SCANNED_FILES,
 } from '../src/folder-trust.js'
 import { projectSettingsAllowedAsync, claudeSettingSourcesFor } from '../src/claude-setting-sources.js'
+import { FOLDER_TRUST_BLOCKING_WARNING } from '@chroxy/protocol'
 
 /**
  * Per-folder trust. Every test runs in a temp CHROXY_CONFIG_DIR (the trust
@@ -206,6 +207,74 @@ describe('scanFolderSettings: what is considered', () => {
   it('the total byte budget is HARD', () => {
     for (let i = 0; i < 5; i++) write(join(cwd, '.claude', 'agents', `a${i}.md`), 'x'.repeat(400))
     assert.equal(scanFolderSettings(cwd, { maxTotalBytes: 1000 }).hardIncomplete, true)
+  })
+
+  // #9528: the file and byte budgets belong to the whole scan, so an exhausted one is ONE note,
+  // not one blame per directory (or per file) that happens to come after it.
+  describe('an exhausted scan-wide budget is reported once (#9528)', () => {
+    const parent = () => join(root, 'many')
+    const oneNote = (scan, re) => {
+      const notes = scan.summary.warnings.filter((w) => re.test(w))
+      assert.equal(notes.length, 1, `exactly one note, got ${notes.length}`)
+      return notes[0]
+    }
+    const assertUntrustable = (scan) => {
+      assert.equal(scan.summary.untrustable, true, 'untrustable')
+      assert.equal(scan.hardIncomplete, true, 'hardIncomplete')
+      for (const w of scan.summary.warnings) assert.ok(FOLDER_TRUST_BLOCKING_WARNING.test(w), `blocking: ${w}`)
+    }
+
+    it('the file budget is one standalone note that names no directory', () => {
+      for (const d of ['a', 'b', 'c', 'd', 'e', 'f']) {
+        write(join(parent(), d, '.claude', 'skills', 'one', 'SKILL.md'), 'x')
+        write(join(parent(), d, '.claude', 'skills', 'one', 'extra.md'), 'y')
+      }
+      const scan = scanFolderSettings(parent(), { maxFiles: 5 })
+      assert.equal(oneNote(scan, /settings files/), 'This folder is too large to review (more than 5 settings files)')
+      assert.equal(scan.summary.warnings.filter((w) => w.includes('too many files')).length, 0, 'no per-directory blame')
+      assertUntrustable(scan)
+    })
+
+    it('the byte budget is one standalone note that names no file', () => {
+      for (const d of ['a', 'b', 'c', 'd', 'e', 'f']) write(join(parent(), d, '.claude', 'agents', 'a.md'), 'x'.repeat(400))
+      const scan = scanFolderSettings(parent(), { maxTotalBytes: 1000 })
+      assert.equal(oneNote(scan, /of settings files/), 'This folder is too large to review (more than 1000 bytes of settings files)')
+      assert.equal(scan.summary.warnings.filter((w) => w.includes('too many bytes')).length, 0, 'no per-file blame')
+      assertUntrustable(scan)
+    })
+
+    it('no file is read once the byte budget is spent, even a small one that would still fit', () => {
+      // One directory, listed in name order: a-first.md fits (400 of 1000), b-big.md does not
+      // (400 + 800 > 1000) and spends the budget, c-small.md would fit (410) but must stay unread.
+      const dir = join(parent(), '.claude', 'agents')
+      write(join(dir, 'a-first.md'), 'x'.repeat(400))
+      write(join(dir, 'b-big.md'), 'x'.repeat(800))
+      write(join(dir, 'c-small.md'), 'x'.repeat(10))
+      const scan = scanFolderSettings(parent(), { maxTotalBytes: 1000 })
+      const read = scan.summary.files.map((f) => f.path)
+      assert.ok(read.some((p) => p.endsWith('a-first.md')), 'the file before the overrun was read')
+      assert.ok(!read.some((p) => p.endsWith('b-big.md')), 'the overrunning file was not read')
+      assert.ok(!read.some((p) => p.endsWith('c-small.md')), 'the small file after the overrun was not read')
+      assert.equal(oneNote(scan, /of settings files/), 'This folder is too large to review (more than 1000 bytes of settings files)')
+      assertUntrustable(scan)
+    })
+
+    it('a megabyte-sized budget reads in MB (the 32 MB default renders as "32 MB")', () => {
+      write(join(parent(), 'a', '.claude', 'agents', 'a.md'), 'x'.repeat(600 * 1024))
+      write(join(parent(), 'b', '.claude', 'agents', 'a.md'), 'x'.repeat(600 * 1024))
+      const scan = scanFolderSettings(parent(), { maxTotalBytes: 1024 * 1024 })
+      assert.equal(oneNote(scan, /of settings files/), 'This folder is too large to review (more than 1 MB of settings files)')
+      assertUntrustable(scan)
+    })
+
+    it('a folder over the per-file limit still names that file', () => {
+      write(join(cwd, '.claude', 'agents', 'big.md'), 'x'.repeat(2000))
+      const scan = scanFolderSettings(cwd, { maxFileBytes: 1000 })
+      const want = `Cannot review this folder: ${join(cwd, '.claude', 'agents', 'big.md')}: file too large to review`
+      assert.ok(scan.summary.warnings.includes(want), 'the per-file note keeps its path')
+      assert.equal(scan.summary.warnings.filter((w) => w.includes('settings files')).length, 0)
+      assertUntrustable(scan)
+    })
   })
 
   it('every file is hashed by content: same size and mtime, different bytes, different digest', () => {
