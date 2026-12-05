@@ -82,6 +82,11 @@ export { fetchWithRetry, FETCH_TIMEOUT_MS, MAX_RETRIES, BACKOFF_BASE_MS }
 // The owner recorded for a registration restored from disk (see _loadFromDisk).
 const RESTORED_OWNER = Symbol('restored-registration')
 
+// #9530: a durable owner is a stored credential, not a connection: `pair:<id>`
+// for a paired device's session token, `primary:<digest>` for the primary token.
+// Only these keys may be written to (or read back from) disk.
+const DURABLE_OWNER_RE = /^(pair|primary):[0-9a-f]{16}$/
+
 export class ExpoPushSink extends NotificationSink {
   constructor({ storagePath } = {}) {
     super({ name: 'expo-push' })
@@ -103,6 +108,11 @@ export class ExpoPushSink extends NotificationSink {
     // connection). An owner absent from the inner map registered it unscoped.
     // See `_sessionsFor`.
     this._ownerSessions = new Map()
+    // #9530: owners that are stored credentials rather than connections. A
+    // registration they hold outlives the connection that made it (a suspended
+    // phone keeps getting pushes) and is written to disk, and it ends only when
+    // the credential does (releaseOwner / pruneDurableOwners).
+    this._durableOwners = new Set()
     this._loadFromDisk()
   }
 
@@ -114,13 +124,53 @@ export class ExpoPushSink extends NotificationSink {
       // Support legacy format (plain array) and new format (object with keys)
       const pushTokens = Array.isArray(data) ? data : (data.tokens || [])
       const laTokens = Array.isArray(data) ? [] : (data.liveActivityTokens || [])
+      // #9530: registrations held by a stored credential, restored with that
+      // owner (and scope) so revoking the credential can still release them.
+      // Malformed entries are skipped, never trusted.
+      const durable = Array.isArray(data?.durable) ? data.durable : []
+      const durablyOwned = new Set()
+      for (const entry of durable) {
+        const token = entry?.token
+        const owner = entry?.owner
+        const sessionId = entry?.sessionId ?? null
+        if (typeof token !== 'string' || !ExpoPushSink.isValidPushTokenFormat(token)) continue
+        if (typeof owner !== 'string' || !DURABLE_OWNER_RE.test(owner)) continue
+        if (sessionId !== null && (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 256)) continue
+        this.tokens.add(token)
+        this._durableOwners.add(owner)
+        let owners = this._tokenOwners.get(token)
+        if (!owners) {
+          owners = new Set()
+          this._tokenOwners.set(token, owners)
+        }
+        owners.add(owner)
+        durablyOwned.add(token)
+        if (sessionId !== null) {
+          let scoped = this._ownerSessions.get(token)
+          if (!scoped) {
+            scoped = new Map()
+            this._ownerSessions.set(token, scoped)
+          }
+          scoped.set(owner, sessionId)
+        }
+      }
       for (const token of pushTokens) {
         if (typeof token === 'string' && token.length > 0) {
           this.tokens.add(token)
+          // A token a stored credential holds lasts as long as that credential and
+          // keeps that credential's scope. Whatever unscoped connection also held
+          // it when the file was written is gone now, so it must not come back as
+          // a permanent unscoped owner (#9530).
+          if (durablyOwned.has(token)) continue
           // A destination restored from disk was registered unscoped, by the host.
           // Record that as an owner so a session-scoped registration of the same
           // token can neither narrow it nor remove it when that connection leaves.
-          this._tokenOwners.set(token, new Set([RESTORED_OWNER]))
+          let owners = this._tokenOwners.get(token)
+          if (!owners) {
+            owners = new Set()
+            this._tokenOwners.set(token, owners)
+          }
+          owners.add(RESTORED_OWNER)
         }
       }
       for (const token of laTokens) {
@@ -144,10 +194,26 @@ export class ExpoPushSink extends NotificationSink {
         // restored from disk it would come back without its scope.
         tokens: [...this.tokens].filter((t) => this._sessionsFor(t) === null),
         liveActivityTokens: [...this._liveActivityTokens],
+        // #9530: each registration held by a stored credential, with its scope,
+        // so it survives a restart and can still be released by that credential.
+        durable: this._durableEntries(),
       }))
     } catch (err) {
       log.error(`Failed to persist tokens: ${err.message}`)
     }
+  }
+
+  /** #9530: the (token, durable owner, scope) triples to persist. */
+  _durableEntries() {
+    const out = []
+    for (const [token, owners] of this._tokenOwners) {
+      for (const owner of owners) {
+        if (typeof owner !== 'string' || !this._durableOwners.has(owner)) continue
+        const sessionId = this._ownerSessions.get(token)?.get(owner) ?? null
+        out.push({ token, owner, sessionId })
+      }
+    }
+    return out
   }
 
   /**
@@ -162,15 +228,22 @@ export class ExpoPushSink extends NotificationSink {
    * authenticated attacker register their own `ExponentPushToken[attacker]`
    * and intercept every future permission-prompt push notification. This
    * method now validates the format and (via the caller) binds each
-   * registered token to the connection that registered it, so tokens get
-   * pruned on client disconnect.
+   * registered token to an owner: the connection that registered it, so the
+   * token is pruned on disconnect, or (#9530, `durable`) the stored credential
+   * it was registered with, so it lasts exactly as long as that credential.
    */
-  registerToken(token, ownerId = null, { sessionId = null } = {}) {
+  registerToken(token, ownerId = null, { sessionId = null, durable = false } = {}) {
     // A registration made on behalf of one session (`sessionId`) needs an owner:
     // its scope is tracked per owner and ends with it. Without one there would be
     // nothing to release it, and it would outlive the connection unscoped.
     if (sessionId != null && ownerId == null) {
       log.warn('Rejected session-scoped push credential without an owner')
+      return false
+    }
+    // #9530: a durable owner must be a credential key, which is what gets written
+    // to disk; anything else would persist a connection id.
+    if (durable && (typeof ownerId !== 'string' || !DURABLE_OWNER_RE.test(ownerId))) {
+      log.warn('Rejected durable push registration without a credential owner')
       return false
     }
     if (typeof token !== 'string' || token.length === 0) {
@@ -186,6 +259,10 @@ export class ExpoPushSink extends NotificationSink {
     // An unscoped owner joining a token that only scoped owners held makes it
     // unscoped, which is what the persisted set is keyed on.
     const widens = sessionId == null && this._ownerSessions.has(token)
+    // #9530: a new durable claim (or a changed scope on one) changes what is on disk.
+    const priorScope = ownerId != null ? (this._ownerSessions.get(token)?.get(ownerId) ?? null) : null
+    const durableChange = durable && (!this._tokenOwners.get(token)?.has(ownerId) || priorScope !== (sessionId ?? null))
+    if (durable) this._durableOwners.add(ownerId)
     // Track ownership for ref-counted prune-on-disconnect (2026-04-11
     // audit blocker 6 + Copilot review on PR #2806). Multiple clients
     // may register the same token (reconnect race, multi-device); the
@@ -211,7 +288,7 @@ export class ExpoPushSink extends NotificationSink {
     }
     // After the owner and scope bookkeeping above: what is written to disk
     // depends on it (a session-scoped registration is never persisted).
-    if (isNew || widens) this._persistToDisk()
+    if (isNew || widens || durableChange) this._persistToDisk()
     log.info(`Registered push credential ${token.slice(0, 30)}...`)
     return true
   }
@@ -259,19 +336,57 @@ export class ExpoPushSink extends NotificationSink {
     }
     owners.delete(ownerId)
     const scoped = this._ownerSessions.get(token)
-    let hadScope = false
     if (scoped) {
-      hadScope = scoped.delete(ownerId)
+      scoped.delete(ownerId)
       if (scoped.size === 0) this._ownerSessions.delete(token)
     }
     if (owners.size === 0) {
       this._tokenOwners.delete(token)
       return this.removeToken(token)
     }
-    // The registration that was limited to a session may have been the only thing
-    // keeping the token off disk: persist now that it may be unscoped.
-    if (hadScope) this._persistToDisk()
+    // What is on disk depends on who still holds the token: a scoped claim leaving
+    // may make it unscoped, a durable claim is on disk itself, and an unscoped
+    // claim leaving may leave only scoped ones, which must not come back from disk
+    // as unscoped (#9530). Persist whenever a claim ends and the token remains.
+    this._persistToDisk()
     return false
+  }
+
+  /**
+   * #9530: end every registration a stored credential holds — the credential was
+   * revoked, expired or replaced. Returns the number of tokens pruned outright.
+   * @param {string} ownerId
+   * @returns {number}
+   */
+  releaseOwner(ownerId) {
+    let pruned = 0
+    for (const [token, owners] of [...this._tokenOwners]) {
+      if (owners.has(ownerId) && this.releaseTokenOwner(token, ownerId)) pruned++
+    }
+    this._durableOwners.delete(ownerId)
+    return pruned
+  }
+
+  /** #9530: whether any registration is held by a stored credential. */
+  hasDurableOwners() {
+    return this._durableOwners.size > 0
+  }
+
+  /**
+   * #9530: release every durable owner for which `isLive(ownerId)` is false. Run
+   * at startup (the credential may have been revoked or rotated while the daemon
+   * was down) and on primary-token rotation.
+   * @param {(ownerId: string) => boolean} isLive
+   * @returns {number} tokens pruned outright
+   */
+  pruneDurableOwners(isLive) {
+    let pruned = 0
+    for (const owner of [...this._durableOwners]) {
+      let live = false
+      try { live = isLive(owner) === true } catch { live = false }
+      if (!live) pruned += this.releaseOwner(owner)
+    }
+    return pruned
   }
 
   /**
@@ -279,9 +394,9 @@ export class ExpoPushSink extends NotificationSink {
    * obviously-malformed input (empty strings, whitespace, JSON
    * punctuation, URLs) so typos and automated fuzzers don't land in
    * the token set. The REAL defense against push-token hijack is the
-   * session-binding + prune-on-disconnect added in the same audit fix
-   * (blocker 6): any token registered by a client is tracked on that
-   * client's _ownedPushTokens and removed on disconnect.
+   * ownership added in the same audit fix (blocker 6): a token registered by
+   * a client is removed on disconnect, or, when it was registered with a
+   * durable credential (#9530), when that credential is revoked or expires.
    *
    * Policy: any non-empty string that is >= 20 characters, free of
    * whitespace/control characters, and free of JSON/URL punctuation

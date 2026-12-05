@@ -51,6 +51,7 @@ import { deriveWebhookPayloadUrl } from './github-webhook.js'
 import { isLocalOrLanPeer, isLoopbackPeer } from './connection-locality.js'
 import { configPath } from './config-dir.js'
 import { QuestionRouteMap } from './question-route-map.js'
+import { primaryOwnerId } from './utils/push-token-owner.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -1295,6 +1296,12 @@ export class WsServer {
     }
 
     this.pushManager = pushManager
+    // #9530: registrations restored from disk name the credential that made them;
+    // drop the ones whose credential was revoked, expired or rotated meanwhile.
+    this._pruneDurablePushOwners()
+    // And check again before every send: a pairing token's expiry is only noticed
+    // when the store next looks at it, which can be an hour away.
+    this.pushManager?.setDurableOwnerCheck?.(() => this._pruneDurablePushOwners())
 
     // Permission audit trail
     this._permissionAudit = new PermissionAuditLog()
@@ -1611,6 +1618,15 @@ export class WsServer {
             this._endCredentialConnection(ws, client, reason)
           }
         }
+        // #9530: the device's push registrations end with its credential. Not on
+        // teardown: the token is still valid on disk and comes back with the daemon.
+        if (reason !== 'destroyed' && this.pushManager?.releaseOwner && this._pairingManager?.credentialId) {
+          try {
+            this.pushManager.releaseOwner(`pair:${this._pairingManager.credentialId(token)}`)
+          } catch (err) {
+            log.error(`Failed to release push registrations of a removed pairing: ${err.message}`)
+          }
+        }
       }
       this._pairingManager.on('session_token_removed', this._sessionTokenRemovedHandler)
     }
@@ -1625,6 +1641,11 @@ export class WsServer {
       this._tokenRotatedHandler = ({ newToken, expiresAt, reason, persisted = null }) => {
         // Update our reference so subsequent auth checks use the new token
         this.apiToken = newToken
+
+        // #9530: push registrations held by a previous primary token end with it
+        // (scheduled rotation or revoke). A device that is told the new token
+        // re-registers under it when it reconnects.
+        this._pruneDurablePushOwners()
 
         if (reason === 'revoke') {
           // #6006 panic button. The old token is compromised and we cannot tell
@@ -3309,6 +3330,45 @@ export class WsServer {
   }
 
   /**
+   * #9530: is the stored credential behind a durable push owner still valid?
+   * `pair:<id>` must name a stored pairing token, `primary:<digest>` the current
+   * primary token. Anything else is not live. With no pairing manager wired, no
+   * `pair:` owner is live (fail closed).
+   * @param {string} ownerId
+   * @param {() => Set<string>} pairedIds - the stored pairing tokens' ids, built on first use
+   * @returns {boolean}
+   */
+  _isLivePushOwner(ownerId, pairedIds) {
+    if (typeof ownerId !== 'string') return false
+    if (ownerId.startsWith('primary:')) {
+      return this.authRequired && typeof this.apiToken === 'string' && this.apiToken.length > 0 &&
+        ownerId === primaryOwnerId(this.apiToken)
+    }
+    if (ownerId.startsWith('pair:')) return pairedIds().has(ownerId.slice('pair:'.length))
+    return false
+  }
+
+  /** #9530: release every durable push owner whose credential is gone. */
+  _pruneDurablePushOwners() {
+    if (!this.pushManager?.pruneDurableOwners) return
+    if (this.pushManager.hasDurableOwners?.() === false) return
+    // A destroyed pairing store is empty because the daemon is going down, not
+    // because every device was unpaired: the tokens are still valid on disk.
+    if (this._pairingManager?.destroyed === true) return
+    try {
+      let ids = null
+      const pairedIds = () => {
+        if (ids === null) ids = new Set((this._pairingManager?.listSessionTokens?.() ?? []).map((t) => t.id))
+        return ids
+      }
+      const pruned = this.pushManager.pruneDurableOwners((owner) => this._isLivePushOwner(owner, pairedIds))
+      if (pruned > 0) log.info(`Pruned ${pruned} push registration(s) whose credential is gone`)
+    } catch (err) {
+      log.error(`Failed to prune push registrations: ${err.message}`)
+    }
+  }
+
+  /**
    * True when the connection authenticated with the PRIMARY token (or auth is
    * disabled). Fails closed: any session binding, any recorded pairing
    * credential, or a primary flag that is not exactly `true` means "not primary".
@@ -3583,7 +3643,8 @@ export class WsServer {
     // otherwise keep receiving future permission prompts indefinitely.
     // Tokens are preserved across disconnect only if the client re-
     // registers them on reconnect, or if another active client still
-    // owns them.
+    // owns them. A registration made with a durable credential is not on
+    // this list: its credential owns it (#9530, see push-token-owner.js).
     if (departingClient._ownedPushTokens && this.pushManager) {
       for (const token of departingClient._ownedPushTokens) {
         this.pushManager.releaseTokenOwner(token, departingClient.id)
@@ -3842,6 +3903,8 @@ export class WsServer {
       this._pairingManager.off('session_token_removed', this._sessionTokenRemovedHandler)
       this._sessionTokenRemovedHandler = null
     }
+    // #9530: the pre-send credential check calls back into this server.
+    this.pushManager?.setDurableOwnerCheck?.(null)
     this._pairRequesters.clear()
 
     // Remove TokenManager listener to prevent post-shutdown broadcasts

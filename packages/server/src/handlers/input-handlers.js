@@ -15,6 +15,7 @@ import { isBoundClient } from '../environments/authority.js'
 import { isPrincipalClient, refusePrincipalHandler, sendPrincipalRefusal } from '../principal-policy.js'
 import { createLogger, sessionLogger } from '../logger.js'
 import { answerDigest } from '../question-route-map.js'
+import { pushTokenOwner } from '../utils/push-token-owner.js'
 import { INPUT_CONTEXT_CAPABILITIES, InputContextError, prepareInputContext } from '../input-context.js'
 
 const log = createLogger('ws')
@@ -1311,10 +1312,22 @@ function handleRegisterPushToken(ws, client, msg, ctx) {
   // active session.
   // A session-scoped connection registers a destination for ITS session's
   // notifications only; the sink delivers nothing else to it.
+  // #9530: a registration made with a durable credential (a paired device's
+  // session token, the current primary token) is owned by that credential, so it
+  // survives the phone's socket dropping and ends when the credential does. Any
+  // other registration is owned by this connection, as before.
+  const { ownerId, durable } = pushTokenOwner(client, {
+    pairingManager: ctx.services.pairingManager,
+    tokenManager: ctx.services.tokenManager,
+  })
+  const opts = {
+    ...(isBoundClient(client) ? { sessionId: client.boundSessionId } : {}),
+    ...(durable ? { durable: true } : {}),
+  }
   const ok = ctx.services.pushManager.registerToken(
     msg.token,
-    client.id,
-    isBoundClient(client) ? { sessionId: client.boundSessionId } : undefined,
+    ownerId,
+    Object.keys(opts).length > 0 ? opts : undefined,
   )
   if (!ok) {
     ctx.transport.send(ws, {
@@ -1333,10 +1346,13 @@ function handleRegisterPushToken(ws, client, msg, ctx) {
   // attacker who authenticated, registered their token, and
   // disconnected would leave their token in the registry forever,
   // continuing to receive every future permission prompt.
-  if (!client._ownedPushTokens) {
-    client._ownedPushTokens = new Set()
+  // A durable registration is released by its credential, not by departure.
+  if (!durable) {
+    if (!client._ownedPushTokens) {
+      client._ownedPushTokens = new Set()
+    }
+    client._ownedPushTokens.add(msg.token)
   }
-  client._ownedPushTokens.add(msg.token)
 
   // #4587: bump lastSeenAt + platform on the matching per-device entry
   // (if one exists) so the per-device list UI reflects last-connect time
