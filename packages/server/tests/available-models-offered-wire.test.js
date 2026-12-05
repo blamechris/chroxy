@@ -286,32 +286,83 @@ describe('the offered marker is never put on a row the roster would show anyway 
   })
 })
 
-// #9518 — a learned window is NOT applied to a seed row at a refresh: the SDK's
-// modelUsage window for a base model is the 200K tier, and `[1m]` synthesis
-// needs a base window of at least 1M, so keeping it would drop the 1M choice.
-describe('a base seed row that learned the 200K tier keeps its [1m] variant across a refresh (#9513)', () => {
+// #9518 — a learned window IS applied to a seed row at a refresh, and `[1m]`
+// synthesis is gated on the row's long-context capability (its declared / seed /
+// provider window), not on what a turn last measured: the SDK's modelUsage
+// window for a base model is the 200K tier, which must not drop the 1M choice.
+describe('a seed row keeps what it learned, and a base row keeps its [1m] variant (#9518)', () => {
   const SEED = FALLBACK_MODELS.find((m) => m.fullId.startsWith('claude-sonnet-5') && !m.fullId.endsWith('[1m]') && m.contextWindow >= 1_000_000)
+  const OTHER = [{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }]
+  const variantOf = (r) => r.getModels().find((m) => m.fullId === `${SEED.fullId}[1m]`)
+  const baseOf = (r) => r.getModels().find((m) => m.fullId === SEED.fullId)
 
-  it('the variant is still in the roster', () => {
+  it('the variant is still in the roster after the base learned the 200K tier', () => {
     assert.ok(SEED, 'fixture: a >=1M seed row must exist')
     const r = createModelsRegistry()
-    r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
-    assert.ok(r.getModels().some((m) => m.fullId === `${SEED.fullId}[1m]`), 'precondition: variant synthesized')
+    r.updateModels(OTHER)
+    assert.ok(variantOf(r), 'precondition: variant synthesized')
     assert.equal(r.updateContextWindow(SEED.fullId, 200000), true)
-    r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
-    assert.ok(r.getModels().some((m) => m.fullId === `${SEED.fullId}[1m]`), 'the [1m] choice must not leave the picker')
+    assert.equal(baseOf(r).contextWindow, 200000, 'precondition: 200,000 landed on the base row')
+    r.updateModels(OTHER)
+    assert.ok(variantOf(r), 'the [1m] choice must not leave the picker')
+    assert.equal(baseOf(r).contextWindow, 200000, 'the base row keeps what it learned')
+  })
+
+  it('a seed row that learned a window keeps it after a refresh, and the cache holds it', () => {
+    const r = createModelsRegistry()
+    r.updateModels(OTHER)
+    assert.equal(r.updateContextWindow(SEED.fullId, 123456), true)
+    r.updateModels(OTHER)
+    assert.equal(baseOf(r).contextWindow, 123456)
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-seed-window-9518-'))
+    const out = join(dir, 'models.json')
+    assert.equal(r.saveCache(out), true)
+    const saved = JSON.parse(readFileSync(out, 'utf-8')).models.find((m) => m.fullId === SEED.fullId)
+    assert.equal(saved?.contextWindow, 123456, 'the cache holds the learned window')
+  })
+
+  it('a seed row with no learned window keeps the seed value', () => {
+    const r = createModelsRegistry()
+    r.updateModels(OTHER)
+    assert.equal(baseOf(r).contextWindow, SEED.contextWindow)
+    assert.ok(variantOf(r), 'the variant of an unlearned base is synthesized')
+  })
+
+  it('a LIVE base row that learned the 200K tier keeps its [1m] variant across a refresh', () => {
+    const live = [...OTHER, { value: SEED.fullId, displayName: 'Sonnet' }]
+    const r = createModelsRegistry()
+    r.updateModels(live)
+    assert.ok(variantOf(r), 'precondition: variant synthesized')
+    assert.equal(r.updateContextWindow(SEED.fullId, 200000), true)
+    assert.equal(baseOf(r).contextWindow, 200000, 'precondition: 200,000 landed on the live row')
+    r.updateModels(live)
+    assert.equal(baseOf(r).contextWindow, 200000)
+    assert.ok(variantOf(r), 'a live base row keeps its [1m] chip')
+  })
+
+  it('a base the provider reports under 1M still gets no variant, learned window or not', () => {
+    const live = [...OTHER, { value: SEED.fullId, displayName: 'Sonnet', contextWindow: 200000 }]
+    const r = createModelsRegistry()
+    r.updateModels(live)
+    assert.equal(variantOf(r), undefined, 'precondition: a 200K provider window mints no variant')
+    assert.equal(r.updateContextWindow(SEED.fullId, 200000), false)
+    r.updateModels(live)
+    assert.equal(variantOf(r), undefined, 'the gate is still real')
   })
 })
 
-// #9513 — `offered` from the getModelMetadata hook never reaches a row.
+// #9513 — `offered` from the getModelMetadata hook never reaches a row, while
+// the hook's other fields (here `label`) still do.
 describe('a hook-supplied offered never reaches a row (#9513)', () => {
   it('no row carries offered, seed and synthesized [1m] rows included', () => {
     const r = createModelsRegistry({ getModelMetadata: () => ({ offered: false, label: 'Hooked' }) })
     r.updateModels([{ value: 'claude-opus-4-1', displayName: 'Opus 4.1' }])
     const rows = r.getModels()
-    assert.ok(rows.some((m) => m.fullId.endsWith('[1m]')), 'precondition: a synthesized variant exists')
+    const variants = rows.filter((m) => m.fullId.endsWith('[1m]'))
+    assert.ok(variants.length > 0, 'precondition: a synthesized variant exists')
     assert.ok(rows.length > 1, 'precondition: seed rows unioned')
     const marked = rows.filter((m) => 'offered' in m).map((m) => m.fullId)
     assert.deepEqual(marked, [])
+    assert.ok(variants.every((m) => m.label === 'Hooked'), 'the hook label still reaches a synthesized row')
   })
 })
