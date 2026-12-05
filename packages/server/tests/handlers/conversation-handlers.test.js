@@ -912,6 +912,19 @@ describe('conversation-handlers', () => {
       assert.equal(captured[0].cwd, HOME)
     })
 
+    it('takes over an uppercase spelling as the lowercase thread, and finds its cwd and holder', async () => {
+      const holder = createSpy(async (id) => (id === TID ? { state: 'held', pid: 9, host: 'codex' } : { state: 'free' }))
+      const held = codexCtx({ findCodexThreadHolder: holder })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID.toUpperCase(), provider: 'codex', cwd: HOME }, held.ctx)
+      assert.equal(held.captured.length, 0)
+      assert.equal(held.ctx._sent[0].inUseBy, 'codex')
+
+      const free = codexCtx({ scanCodexThreads: createSpy(async () => [{ conversationId: TID, cwd: HOME }]) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID.toUpperCase(), provider: 'codex' }, free.ctx)
+      assert.equal(free.captured[0]?.takeoverThreadId, TID)
+      assert.equal(free.captured[0]?.cwd, HOME)
+    })
+
     it('refuses a thread that is not in the Codex store when no cwd was sent', async () => {
       const { ctx, captured } = codexCtx()
       await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: TID, provider: 'codex' }, ctx)

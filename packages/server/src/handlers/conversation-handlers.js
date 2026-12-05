@@ -317,7 +317,7 @@ async function handleResumeConversation(ws, client, msg, ctx) {
   let resumeCwd = cwd
   if (target.provider === 'codex' && !resumeCwd) {
     const threads = await (ctx.scanCodexThreads || defaultScanCodexThreads)().catch(() => [])
-    resumeCwd = threads.find((t) => t.conversationId === conversationId)?.cwd
+    resumeCwd = threads.find((t) => t.conversationId?.toLowerCase() === conversationId)?.cwd
     if (!resumeCwd) {
       sendSessionError(ws, ctx, 'This Codex thread was not found in the Codex store')
       return

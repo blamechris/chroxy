@@ -42,6 +42,11 @@ describe('codex-threads (#9527)', () => {
       ])
     })
 
+    it('lists a thread id lowercased', async () => {
+      rollout(['2026', '12', '04'], 'rollout-up.jsonl', { id: T1.toUpperCase(), cwd: '/work/up' })
+      assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.conversationId), [T1])
+    })
+
     it('reads a session_meta line longer than the first head read', async () => {
       rollout(['2026', '12', '04'], 'rollout-long.jsonl', { id: T1, cwd: '/work/long', base_instructions: { text: 'y'.repeat(200 * 1024) } })
       assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.cwd), ['/work/long'])
@@ -127,6 +132,14 @@ describe('codex-threads (#9527)', () => {
       const out = `p1\nccodex\nn${join(dir, T1 + '.lock')}\nn${join(dir, '.coordination.lock')}\np2\nccodex\nn${join(dir, T2 + '.lock')}\n`
       const r = await readHeldCodexThreads({ codexHome: home, runLsof: async () => ({ code: 0, stdout: out }) })
       assert.deepEqual([...r.held].sort(), [T1, T2].sort())
+    })
+
+    it('reports thread ids lowercased, whatever the casing of the lock file', async () => {
+      const dir = join(home, 'thread-writer-locks')
+      mkdirSync(dir)
+      const out = `p1\nccodex\nn${join(dir, T1.toUpperCase() + '.lock')}\n`
+      const r = await readHeldCodexThreads({ codexHome: home, runLsof: async () => ({ code: 0, stdout: out }) })
+      assert.deepEqual([...r.held], [T1])
     })
 
     it('is ok and empty with no lock directory, and not ok when lsof fails', async () => {

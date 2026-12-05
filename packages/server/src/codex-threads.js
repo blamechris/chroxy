@@ -122,7 +122,7 @@ export async function scanCodexThreads({ codexHome = codexHomeDir(), maxThreads 
     let st
     try { st = await stat(file) } catch { return null }
     return {
-      conversationId: id,
+      conversationId: id.toLowerCase(),
       provider: 'codex',
       project: null,
       projectName: basename(meta.cwd) || meta.cwd,
@@ -216,7 +216,7 @@ export async function readHeldCodexThreads({ codexHome = codexHomeDir(), runLsof
     const file = basename(name)
     if (!file.endsWith('.lock')) continue
     const id = file.slice(0, -'.lock'.length)
-    if (THREAD_ID_RE.test(id)) held.add(id)
+    if (THREAD_ID_RE.test(id)) held.add(id.toLowerCase())
   }
   return { ok: true, held }
 }
