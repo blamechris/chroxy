@@ -260,6 +260,27 @@ describe('Modal', () => {
     expect(document.activeElement).toBe(screen.getByText('Last'))
   })
 
+  it('a <details> summary that is the last focusable element is part of the trap (#9516)', () => {
+    render(
+      <Modal open onClose={vi.fn()} title="Focus Trap">
+        <button>First</button>
+        <details>
+          <summary>Last</summary>
+          <p>body</p>
+        </details>
+      </Modal>
+    )
+    const first = screen.getByText('First')
+    const last = screen.getByText('Last')
+    last.focus()
+    expect(document.activeElement).toBe(last)
+    fireEvent.keyDown(document, { key: 'Tab' })
+    expect(document.activeElement).toBe(first)
+    first.focus()
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(last)
+  })
+
   it('restores focus to previously-focused element on close (#2659)', () => {
     const trigger = document.createElement('button')
     trigger.textContent = 'Trigger'

@@ -55,6 +55,10 @@ import { claudeConfigDir } from './utils/claude-config-dir.js'
 import { canonicalJson, sha256Hex, withTrustStoreLock, writeFileAtomic0600 } from './byok-mcp-trust.js'
 import { redactMcpUrl } from './byok-mcp-config.js'
 import { createLogger } from './logger.js'
+// Zod-free subpath: the scan worker's import graph stays free of Zod, as with mcp-validation (#9519).
+import { FOLDER_TRUST_WARNING_PREFIX, folderTrustMoreProblemsWarning } from '@chroxy/protocol/folder-trust-warnings'
+
+const TOO_LARGE = FOLDER_TRUST_WARNING_PREFIX.tooLarge
 
 const log = createLogger('folder-trust')
 /** On-disk record version. Other versions are dropped at load. */
@@ -160,14 +164,14 @@ function listDir(path, counter, deadline) {
   const out = []
   try {
     counter.dirs += 1
-    if (counter.dirs > counter.maxDirs) return { hard: `This folder is too large to review (more than ${counter.maxDirs} directories)` }
+    if (counter.dirs > counter.maxDirs) return { hard: `${TOO_LARGE} (more than ${counter.maxDirs} directories)` }
     for (;;) {
       const d = dir.readSync()
       if (!d) break
       counter.entries += 1
-      if (counter.entries > counter.maxEntries) return { hard: `This folder is too large to review (more than ${counter.maxEntries} entries)` }
+      if (counter.entries > counter.maxEntries) return { hard: `${TOO_LARGE} (more than ${counter.maxEntries} entries)` }
       if (deadline !== undefined && (counter.entries & 255) === 0 && Date.now() > deadline) {
-        return { hard: 'This folder is too large to review (the search took too long)' }
+        return { hard: `${TOO_LARGE} (the search took too long)` }
       }
       out.push(d)
     }
@@ -182,7 +186,7 @@ function listDir(path, counter, deadline) {
 
 /** Record a listDir refusal: budget notes stand alone, errors carry the path. */
 function listingHard(scan, path, listing) {
-  if (listing.hard.startsWith('This folder is too large')) hardNote(scan, listing.hard)
+  if (listing.hard.startsWith(TOO_LARGE)) hardNote(scan, listing.hard)
   else hard(scan, path, listing.hard)
 }
 
@@ -404,14 +408,14 @@ function findNestedDotClaude(root, rootReal, scan) {
   for (let head = 0; head < queue.length; head += 1) {
     const [dir, real, depth] = queue[head]
     if (Date.now() > deadline) {
-      hardNote(scan, 'This folder is too large to review (the search took too long)')
+      hardNote(scan, `${TOO_LARGE} (the search took too long)`)
       return found
     }
     const listing = listDir(dir, scan.nested, deadline)
     if (listing.absent) continue
     if (listing.hard) {
       listingHard(scan, dir, listing)
-      if (listing.hard.startsWith('This folder is too large')) return found
+      if (listing.hard.startsWith(TOO_LARGE)) return found
       continue
     }
     for (const d of listing.entries) {
@@ -443,7 +447,7 @@ function findNestedDotClaude(root, rootReal, scan) {
       if (visited.has(childReal)) continue
       visited.add(childReal)
       if (depth + 1 > MAX_NESTED_DEPTH) {
-        hardNote(scan, `This folder is too large to review (more than ${MAX_NESTED_DEPTH} levels deep)`)
+        hardNote(scan, `${TOO_LARGE} (more than ${MAX_NESTED_DEPTH} levels deep)`)
         return found
       }
       queue.push([child, childReal, depth + 1])
@@ -620,8 +624,8 @@ export function scanFolderSettings(cwd, limits) {
   const hardIncomplete = scan.hard.length > 0
   if (hardIncomplete) {
     summary.untrustable = true
-    for (const h of scan.hard.slice(0, 10)) summary.warnings.push(h.startsWith('This folder is too large') ? h : `Cannot review this folder: ${h}`)
-    if (scan.hard.length > 10) summary.warnings.push(`${scan.hard.length - 10} more problems not shown`)
+    for (const h of scan.hard.slice(0, 10)) summary.warnings.push(h.startsWith(TOO_LARGE) ? h : `${FOLDER_TRUST_WARNING_PREFIX.cannotReview}: ${h}`)
+    if (scan.hard.length > 10) summary.warnings.push(folderTrustMoreProblemsWarning(scan.hard.length - 10))
   }
   return {
     realPath: realPath || resolve(String(cwd ?? '')),
@@ -1375,7 +1379,7 @@ async function scanForDisplay(cwd) {
     const generation = cacheGeneration
     const promise = scanInWorker(displayLane, cwd, DISPLAY_LIMITS)
       .catch((err) => (err?.code === 'WORKER_TIMEOUT'
-        ? incompleteScan(cwd, 'This folder is too large to review (the search took too long)')
+        ? incompleteScan(cwd, `${TOO_LARGE} (the search took too long)`)
         : scanFolderSettings(cwd, DISPLAY_LIMITS)))
       .then((scan) => {
         // A trust change while this ran invalidated the cache: do not store a stale scan.
@@ -1402,7 +1406,7 @@ export async function getFolderTrustStateForLaunch(cwd) {
   // A folder with no trust record is untrusted whatever a scan would find: no scan.
   const real = resolveRealPath(cwd)
   if (real.error || !loadFolderTrustRecords().some((r) => r.path === real.path)) {
-    const none = incompleteScan(cwd, 'This folder is not trusted', false)
+    const none = incompleteScan(cwd, FOLDER_TRUST_WARNING_PREFIX.notTrusted, false)
     return { status: 'untrusted', realPath: none.realPath, digest: none.digest, summary: none.summary }
   }
   let scan
@@ -1415,7 +1419,7 @@ export async function getFolderTrustStateForLaunch(cwd) {
       scan = scanFolderSettings(cwd, DISPLAY_LIMITS)
     } else {
       // A timeout, a failed scan, or a worker that errored or exited mid-scan: not allowed.
-      scan = incompleteScan(cwd, 'This folder could not be reviewed')
+      scan = incompleteScan(cwd, FOLDER_TRUST_WARNING_PREFIX.couldNotReview)
     }
   }
   return { status: statusOf(scan), realPath: scan.realPath, digest: scan.digest, summary: scan.summary }

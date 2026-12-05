@@ -71,7 +71,11 @@ function SummaryList({ entry }: { entry: FolderTrustEntry }) {
     <div data-testid="folder-trust-summary">
       {!summary.hasCommandBearingFiles && (
         <p data-testid="folder-trust-no-commands">
-          No commands found; trusting loads this folder&apos;s CLAUDE.md, rules and other project settings.
+          {summary.untrustable
+            // An incomplete review may have missed a file: do not claim the folder holds no commands,
+            // and do not talk about trusting in a dialog that cannot trust.
+            ? 'No commands found in the files that could be read.'
+            : "No commands found; trusting loads this folder's CLAUDE.md, rules and other project settings."}
         </p>
       )}
       {mcpServers.length > 0 && (

@@ -155,3 +155,6 @@ export * from "./scheduled-task-health.js";
 // #7496: the replay back-pressure park ceiling and the dashboard transcript
 // watchdog derived above it, in one module so they cannot be moved independently.
 export * from "./replay-timing.js";
+// #9516: the folder-trust warnings that mean a review is incomplete: the daemon builds
+// them and the clients' warning split matches them, from this one module.
+export * from "./folder-trust-warnings.js";

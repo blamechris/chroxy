@@ -32,6 +32,10 @@
     "./mcp-validation": {
       "import": "./dist/mcp-validation.js",
       "types": "./dist/mcp-validation.d.ts"
+    },
+    "./folder-trust-warnings": {
+      "import": "./dist/folder-trust-warnings.js",
+      "types": "./dist/folder-trust-warnings.d.ts"
     }
   },
   "scripts": {

@@ -287,6 +287,22 @@ describe('<FolderTrustBanner> read-only review (#9382)', () => {
     expect(within(dialog).getByTestId('folder-trust-warnings')).toHaveTextContent('10 more MCP servers not shown')
   })
 
+  it('an incomplete review with no hooks does not claim there are no commands, and does not talk about trusting (#9516)', () => {
+    const empty = { ...summary, mcpServers: [], hooks: [], statusLine: [], enabledPlugins: [], hasCommandBearingFiles: false }
+    const dialog = openIt({ ...untrusted, summary: { ...empty, untrustable: true, warnings: [HARD] } })
+    const text = within(dialog).getByTestId('folder-trust-no-commands')
+    expect(text).toHaveTextContent('No commands found in the files that could be read.')
+    expect(text.textContent ?? '').not.toContain('trusting loads')
+    expect(text.textContent ?? '').not.toContain('CLAUDE.md')
+  })
+
+  it('a trustable review with no hooks keeps the original inventory text (#9516)', () => {
+    const empty = { ...summary, mcpServers: [], hooks: [], statusLine: [], enabledPlugins: [], hasCommandBearingFiles: false }
+    const dialog = openIt({ ...untrusted, summary: empty })
+    expect(within(dialog).getByTestId('folder-trust-no-commands').textContent)
+      .toBe("No commands found; trusting loads this folder's CLAUDE.md, rules and other project settings.")
+  })
+
   it('a session-bound client is told trust is decided from the owner\'s own dashboard or desktop app, and has no inventory', () => {
     const dialog = openIt(sessionBound)
     expect(within(dialog).getByTestId('folder-trust-owner-only')).toHaveTextContent("your own Chroxy dashboard or desktop app")
