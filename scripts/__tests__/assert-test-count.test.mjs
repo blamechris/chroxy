@@ -32,7 +32,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 54
+const EXPECTED_CASES = 62
 
 let pass = 0
 let fail = 0
@@ -587,6 +587,92 @@ await test('the failure message names the offending lines and caps them at five 
   const ok = verdict.includes('7 `not ok` result line(s)') && verdict.includes('not ok 5 - suite5') &&
     !verdict.includes('not ok 6 - suite6') && verdict.includes('and 2 more')
   if (!ok) throw new Error(`unexpected message:\n${out.slice(-500)}`)
+})
+
+// --- Naming the failing tests (#8702) ------------------------------------------
+// The verdict is untouched; only the description of a failure is new. A stream is
+// fed to the wrapper through a child that prints it plus a summary claiming
+// `failed` failures.
+const tapFail = (body, failed) => [process.execPath, '-e',
+  `process.stdout.write(${JSON.stringify(body)} + '# tests 9\\n# fail ${failed}\\n# cancelled 0\\n')`]
+const leaf = (indent, n, name, file) =>
+  `${indent}not ok ${n} - ${name}\n${indent}  ---\n${indent}  type: 'test'\n${indent}  location: '${file}:5:3'\n` +
+  `${indent}  failureType: 'testCodeFailure'\n${indent}  ...\n`
+const nestedFixture =
+  '    ok 1 - fine\n' + leaf('        ', 1, 'inner bad', '/repo/x/a.test.js') +
+  '    not ok 2 - nested\n      ---\n      type: \'suite\'\n      location: \'/repo/x/a.test.js:4:1\'\n      failureType: \'subtestsFailed\'\n      ...\n' +
+  'not ok 1 - suite A\n  ---\n  type: \'suite\'\n  location: \'/repo/x/a.test.js:3:1\'\n  failureType: \'subtestsFailed\'\n  ...\n'
+const tmpFile = (name) => join(mkdtempSync(join(tmpdir(), 'assert-test-count-8702-')), name)
+
+await test('a failing nested test is named with its suite chain and file; parents are not (#8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(nestedFixture, 1)])
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const ok = verdict.includes('- suite A > nested > inner bad (/repo/x/a.test.js)') &&
+    !verdict.includes('- suite A (') && !verdict.includes('- nested')
+  if (!ok) throw new Error(`unexpected message:\n${verdict}`)
+})
+await test('a file that failed as a whole is named by the file (#8702)', async () => {
+  const { out } = await runCapture(['--min', '1', ...tapFail(leaf('', 1, 'b.test.mjs', '/repo/b.test.mjs'), 1)])
+  if (!out.includes('- b.test.mjs (/repo/b.test.mjs)')) throw new Error(out.slice(-400))
+})
+await test('more failures than the bound list the first 20 and "... and N more" (#8702)', async () => {
+  let body = ''
+  for (let i = 1; i <= 23; i++) body += leaf('', i, `bad${i}`, '/repo/c.test.js')
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(body, 23)], { GITHUB_ACTIONS: 'true' })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const ok = verdict.includes('- bad20 (') && !verdict.includes('- bad21 (') && verdict.includes('- ... and 3 more') &&
+    verdict.split('\n').filter((l) => l.startsWith('::error::')).length === 21 &&
+    verdict.includes('::error::... and 3 more failing test(s)')
+  if (!ok) throw new Error(`unexpected message:\n${verdict.slice(-600)}`)
+})
+await test('GITHUB_ACTIONS unset: no ::error:: line, no summary write (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(nestedFixture, 1)], { GITHUB_ACTIONS: '' })
+  eq(code, 1, 'exit')
+  if (out.includes('::error::')) throw new Error('annotation emitted outside Actions')
+  let wrote = true
+  try { readFileSync(summary) } catch { wrote = false }
+  if (wrote) throw new Error('summary written without GITHUB_STEP_SUMMARY')
+})
+await test('GITHUB_STEP_SUMMARY receives a markdown list of the failing tests (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const { code } = await runCapture(['--min', '1', ...tapFail(nestedFixture, 1)], { GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const md = readFileSync(summary, 'utf8')
+  if (!md.includes('### Failing tests (1)') || !/^- suite A \\> nested \\> inner bad/m.test(md)) throw new Error(md)
+})
+await test('an all-pass stream: byte-identical success output, no annotation, no summary (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const { code, out } = await runCapture(['--min', '5', ...tap(5, 0)], { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 0, 'exit')
+  eq(out, '# tests 5\n# fail 0\n\n[assert-test-count] OK: 5 tests ran (floor 5).\n', 'output')
+  let wrote = true
+  try { readFileSync(summary) } catch { wrote = false }
+  if (wrote) throw new Error('summary written on a green run')
+})
+await test('INJECTION: a name with a CR + ::add-mask:: and a % yields one escaped ::error:: per test (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  // A lone CR survives the stream's line split, so it reaches the annotation path.
+  const body = leaf('', 1, 'evil\r::add-mask::x', '/repo/d.test.js') + leaf('', 2, '100% [link](http://x) <b>', '/repo/d.test.js')
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(body, 2)], { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const lines = verdict.split(/\r?\n/)
+  const errs = lines.filter((l) => l.startsWith('::error::'))
+  const ok = errs.length === 2 && !verdict.includes('\r') && errs.some((l) => l.includes('evil%0D::add-mask::x')) &&
+    errs.some((l) => l.includes('100%25 [link]')) && !lines.some((l) => /^\s*::(?!error::)/.test(l))
+  if (!ok) throw new Error(`unexpected output:\n${JSON.stringify(verdict)}`)
+  const md = readFileSync(summary, 'utf8')
+  if (!md.includes('100% \\[link\\]\\(http\\://x\\) \\<b\\>') || md.includes('\r') || md.includes('<b>')) {
+    throw new Error(`markdown not escaped:\n${md}`)
+  }
+})
+await test('escaping: data % \\r \\n are encoded exactly as the runner decodes them (#8702)', async () => {
+  const body = leaf('', 1, 'a%b', '/repo/e.test.js')
+  const { out } = await runCapture(['--min', '1', ...tapFail(body, 1)], { GITHUB_ACTIONS: 'true' })
+  if (!out.includes('::error::Test failed: a%25b (/repo/e.test.js)')) throw new Error(out.slice(-300))
 })
 
 await test('no command at all is a usage error', async () => {

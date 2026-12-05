@@ -176,6 +176,122 @@ function findUnreportedNotOk(tapText) {
   return { found, unterminatedAt: inYaml ? yamlStart : null }
 }
 
+// --- Naming the failing tests (#8702) -----------------------------------------
+// A failure used to print only a count, and in a CI log of 180k lines nothing in
+// the API-visible tail named the test. These helpers only DESCRIBE a failure the
+// verdict above has already reached: they never feed back into it, and the call
+// site swallows their errors, so no input can change an exit code.
+const MAX_FAILING_SHOWN = 20
+const MAX_NAME_LENGTH = 200
+
+/**
+ * The innermost failing test points in a TAP stream, each with the chain of
+ * enclosing names and the file where the TAP carries one.
+ *
+ * `node --test` nests subtests by indentation: a failing leaf test sits under
+ * `not ok` suites whose only message is "N subtest(s) failed" (failureType
+ * `subtestsFailed`). Naming those parents would name every ancestor and none of
+ * the culprits, so a point is reported only if no failing point sits beneath it.
+ * With several files the runner emits one flat point per file; a file that
+ * failed as a whole (it threw while loading) has no children and is named by
+ * its file. A `not ok` carrying a TODO/SKIP directive is not a failure.
+ */
+function findFailingTests(tapText) {
+  const points = []
+  const stack = [] // open points, by indent
+  let inYaml = false
+  let yamlIndent = 0
+  let current = null
+  for (const line of tapText.split(/\r?\n/)) {
+    if (inYaml) {
+      const m = /^(\s*)\.\.\.\s*$/.exec(line)
+      if (m && m[1].length === yamlIndent) { inYaml = false; continue }
+      const kv = /^\s*(location|type|failureType):\s*(.*)$/.exec(line)
+      if (kv && current) current[kv[1]] = kv[2].replace(/^'(.*)'$/, '$1')
+      continue
+    }
+    const open = /^(\s*)---\s*$/.exec(line)
+    if (open) { inYaml = true; yamlIndent = open[1].length; continue }
+    const r = /^(\s*)(not )?ok \d+(?: - ([^\n]*))?$/.exec(line) // [^\n]: a lone CR in a name must not hide the point
+    if (!r) continue
+    const indent = r[1].length
+    const raw = r[3] ?? ''
+    const directive = /(?<!\\)#\s*(TODO|SKIP)\b/i.test(raw)
+    const name = raw.replace(/\s+(?<!\\)#\s.*$/, '').replace(/\\#/g, '#')
+    // A point's children are printed BEFORE it, at deeper indent: the stack holds
+    // the not-yet-closed deeper points, which are exactly this point's children.
+    const children = []
+    while (stack.length && stack[stack.length - 1].indent > indent) children.push(stack.pop())
+    current = { indent, name, failed: !!r[2] && !directive, children, parent: null }
+    for (const c of children) c.parent = current
+    stack.push(current)
+    points.push(current)
+  }
+  const hasFailingDescendant = (p) => p.children.some((c) => c.failed || hasFailingDescendant(c))
+  const out = []
+  for (const p of points) {
+    if (!p.failed || hasFailingDescendant(p)) continue
+    const names = []
+    for (let q = p; q; q = q.parent) names.unshift(q.name)
+    let file = null
+    for (let q = p; q && !file; q = q.parent) if (q.location) file = q.location.replace(/^file:\/\//, '').replace(/:\d+(:\d+)?$/, '')
+    out.push({ names, file })
+  }
+  return out
+}
+
+/**
+ * One display line per failing test, bounded. `flatten` turns control characters
+ * into spaces (log lines, markdown); the annotation path keeps them and relies on
+ * `escapeCommandData`, so each layer is independently correct.
+ */
+const describeFailing = (f, flatten = true) => {
+  const clip = (t) => {
+    const flat = flatten ? String(t).replace(/[\x00-\x1f\x7f]+/g, ' ').trim() : String(t)
+    return flat.length > MAX_NAME_LENGTH ? `${flat.slice(0, MAX_NAME_LENGTH)}...` : flat
+  }
+  let where = f.file ? clip(f.file) : null
+  if (where && where.startsWith(process.cwd() + '/')) where = where.slice(process.cwd().length + 1)
+  const chain = f.names.map(clip).join(' > ')
+  return where ? `${chain} (${where})` : chain
+}
+
+// Workflow-command data escaping (GitHub's toCommandValue/escapeData). A name
+// is attacker-influenced text; `\n::add-mask::x` must stay inside ONE command.
+const escapeCommandData = (s) => s.replace(/%/g, '%25').replace(/\r/g, '%0D').replace(/\n/g, '%0A')
+// Markdown: backslash-escape every punctuation character that can start a link,
+// emphasis, HTML, a table cell, a mention or a list item.
+const escapeMarkdown = (s) => s.replace(/[\\`*_{}[\]()<>#+\-.!|~&:@]/g, '\\$&')
+
+/** Human lines for the FAIL message; bulleted so no line can start with `::`. */
+function failingTestsBlock(failing) {
+  if (failing.length === 0) return ''
+  const shown = failing.slice(0, MAX_FAILING_SHOWN)
+  const more = failing.length - shown.length
+  return '\n  Failing tests:\n' + shown.map((f) => `    - ${describeFailing(f)}`).join('\n') +
+    (more > 0 ? `\n    - ... and ${more} more` : '')
+}
+
+/** Annotations + job summary. Best effort: must never alter the verdict. */
+function reportFailingTests(failing) {
+  if (failing.length === 0) return
+  const shown = failing.slice(0, MAX_FAILING_SHOWN)
+  const more = failing.length - shown.length
+  if (process.env.GITHUB_ACTIONS === 'true') {
+    for (const f of shown) {
+      console.error(`::error::${escapeCommandData(`Test failed: ${describeFailing(f, false)}`)}`)
+    }
+    if (more > 0) console.error(`::error::${escapeCommandData(`... and ${more} more failing test(s)`)}`)
+  }
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY
+  if (summaryPath) {
+    const md = `### Failing tests (${failing.length})\n\n` +
+      shown.map((f) => `- ${escapeMarkdown(describeFailing(f))}`).join('\n') +
+      (more > 0 ? `\n- ... and ${more} more` : '') + '\n\n'
+    fs.appendFileSync(summaryPath, md)
+  }
+}
+
 const cmd = process.argv[argIdx]
 const args = process.argv.slice(argIdx + 1)
 
@@ -374,7 +490,10 @@ child.on('close', (code, signal) => {
   }
 
   if (failed > 0) {
-    console.error(`\n[assert-test-count] FAIL: ${failed} test(s) failed (see TAP output above).`)
+    let failing = []
+    try { failing = findFailingTests(captured) } catch {}
+    console.error(`\n[assert-test-count] FAIL: ${failed} test(s) failed (see TAP output above).${failingTestsBlock(failing)}`)
+    try { reportFailingTests(failing) } catch {}
     return fail()
   }
 
