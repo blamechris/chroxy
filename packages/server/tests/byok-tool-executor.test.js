@@ -7,7 +7,7 @@ import { join, resolve, sep } from 'node:path'
 import { createServer } from 'node:http'
 import fsPromises from 'node:fs/promises'
 import { syncBuiltinESMExports } from 'node:module'
-import { confirmEntryStillInside, executeBuiltinTool, compileCaseCheck, caseCheckPasses, segmentMatches, walkGlob, acquireGlobWalkSlot, globWalkSlotStats, expandBraces, __setGlobWalkStartHookForTest, parseRangeGroup, hasRangeBrace, hostBraceDepthExceeded, buildSafeBashEnv } from '../src/byok-tool-executor.js'
+import { confirmEntryStillInside, executeBuiltinTool, compileCaseCheck, caseCheckPasses, segmentMatches, walkGlob, acquireGlobWalkSlot, globWalkSlotStats, expandBraces, __setGlobWalkStartHookForTest, __setGlobWalkTrackingForTest, __settleGlobWalksForTest, parseRangeGroup, hasRangeBrace, hostBraceDepthExceeded, buildSafeBashEnv } from '../src/byok-tool-executor.js'
 import { globPatternComplexityReason } from '../src/built-in-tools/tool-transforms.js'
 
 /**
@@ -2353,8 +2353,21 @@ describe('executeBuiltinTool', () => {
       // which no test timeout covers, and each test's own timeout is a generous hang
       // backstop for the async walk it awaits.
       describe('large-tree walks (15,000 files, built outside the timed body)', () => {
+        const parkedGates = []
         beforeEach(() => {
           buildBigTree(dir, 15, 1000)
+          __setGlobWalkTrackingForTest(true)
+        })
+
+        afterEach(async () => {
+          // Open every gate a test parked an orphan on, so a failing assertion in the test body
+          // cannot leave the walk parked and wedge the settle below (cancelling the rest of the file).
+          for (const release of parkedGates.splice(0)) release()
+          try {
+            await __settleGlobWalksForTest()
+          } finally {
+            __setGlobWalkTrackingForTest(false)
+          }
         })
 
         // #7901's second acceptance bullet: the event loop must keep turning
@@ -2438,7 +2451,10 @@ describe('executeBuiltinTool', () => {
         // this 15,000-file tree; a signal applied only after the walk finished reads the whole
         // tree first. The count of real opendir calls (a spy on the builtin, synced into the ESM
         // binding) does not depend on host speed.
-        it('an abort raised before the walk starts reaches state.stop: no directory is read', { timeout: 120_000 }, async (t) => {
+        // #9560: the spy is global, so it must not be installed while an earlier call's orphaned
+        // walk (runGlob returns on abort without waiting for its walk) can still reach `opendir`.
+        // The describe's tracking seam lets this test settle every in-flight walk first.
+        async function countOpendirsOfAbortBeforeWalk(t) {
           const calls = []
           const original = fsPromises.opendir
           t.mock.method(fsPromises, 'opendir', (...args) => { calls.push(args[0]); return original(...args) })
@@ -2450,14 +2466,81 @@ describe('executeBuiltinTool', () => {
             aborted = await executeBuiltinTool({
               toolName: 'Glob', input: { pattern: '**/*.ts' }, signal: controller.signal, ...ctx(),
             })
+            // The call returns on the abort without waiting for its own walk, so let that walk
+            // finish before the spy is removed: a walk that ignored the abort reads the tree here.
+            await __settleGlobWalksForTest()
           } finally {
             __setGlobWalkStartHookForTest(null)
             t.mock.restoreAll()
             syncBuiltinESMExports()
           }
+          return { aborted, calls }
+        }
+
+        it('an abort raised before the walk starts reaches state.stop: no directory is read', { timeout: 120_000 }, async (t) => {
+          await __settleGlobWalksForTest()
+          const { aborted, calls } = await countOpendirsOfAbortBeforeWalk(t)
           assert.equal(aborted.isError, true)
           assert.match(aborted.content, /interrupted/i)
           assert.equal(calls.length, 0, `the walk must not read a directory after the abort (read ${calls.length})`)
+        })
+
+        // #9560 regression. Leaves a REAL orphan on purpose: a Glob call is aborted while its walk
+        // is parked in the root's pre-open lstat (a gate, not a timer), so the call returns while
+        // the walk is still alive and will call `opendir` once released. Releasing the gate and
+        // then installing the counting spy models "the previous test's orphan lands after the next
+        // test's spy"; the settle step is what keeps that orphan out of the count.
+        async function leaveOrphanedWalk(t) {
+          const original = fsPromises.lstat
+          let release
+          const gate = new Promise((resolve) => { release = resolve })
+          let parkedSignal
+          const parked = new Promise((resolve) => { parkedSignal = resolve })
+          let first = true
+          t.mock.method(fsPromises, 'lstat', (...args) => {
+            if (!first) return original(...args)
+            first = false
+            parkedSignal()
+            return gate.then(() => original(...args))
+          })
+          syncBuiltinESMExports()
+          const controller = new AbortController()
+          const call = executeBuiltinTool({
+            toolName: 'Glob', input: { pattern: '**/*.ts' }, signal: controller.signal, ...ctx(),
+          })
+          parkedGates.push(release)
+          await parked
+          controller.abort()
+          const result = await call
+          t.mock.restoreAll()
+          syncBuiltinESMExports()
+          return { result, release }
+        }
+
+        it('an orphaned walk left by an aborted call still reads a directory after the call returned (the #9560 hazard)', { timeout: 120_000 }, async (t) => {
+          const { result, release } = await leaveOrphanedWalk(t)
+          assert.match(result.content, /interrupted/i)
+          const calls = []
+          const original = fsPromises.opendir
+          t.mock.method(fsPromises, 'opendir', (...args) => { calls.push(args[0]); return original(...args) })
+          syncBuiltinESMExports()
+          release()
+          try {
+            await __settleGlobWalksForTest()
+          } finally {
+            t.mock.restoreAll()
+            syncBuiltinESMExports()
+          }
+          assert.ok(calls.length >= 1, `the orphan must reach opendir after the spy is installed (read ${calls.length})`)
+        })
+
+        it('settling in-flight walks before the spy keeps an orphan out of the abort-before-walk count', { timeout: 120_000 }, async (t) => {
+          const { release } = await leaveOrphanedWalk(t)
+          release()
+          await __settleGlobWalksForTest()
+          const { aborted, calls } = await countOpendirsOfAbortBeforeWalk(t)
+          assert.equal(aborted.isError, true)
+          assert.equal(calls.length, 0, `an orphan's opendir must not count against this walk (read ${calls.length})`)
         })
 
         // #7356 — THE test for the actual defect: does `walkGlob`'s own promise

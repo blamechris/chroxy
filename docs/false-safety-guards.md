@@ -3189,3 +3189,26 @@ evaluated.
 
 **Guard against it:** when a rule says "trust signal X over signal Y", find the
 case where X is the liar and write that case down next to the rule.
+
+### 41. The spy that was removed before the thing it counted could happen — `#9560`
+
+`byok-tool-executor.test.js` guarded "an abort before the walk starts reads no
+directory" by spying `opendir` and asserting 0 calls. Measured against the
+mutant it was written for (the abort applied only after `walkGlob` resolves) it
+stayed green: `runGlob` returns on abort without waiting for its walk, so the
+test restored the spy before the orphaned walk ever reached `opendir`. The count
+was 0 because nothing had been counted yet, not because nothing was read.
+
+The same global spy also went red the other way: an earlier test's orphan landed
+its `opendir` after the next test had installed the spy (ubuntu CI, and a loaded
+local full run), so the test failed with "read 1" for a walk it did not own.
+
+**The fix (#9563):** an inert-by-default tracking seam lets the test settle every
+in-flight walk before installing the spy and again before removing it, so the
+count covers the walk to its end and no foreign walk. The mutant now reads the
+tree inside the spy's lifetime and fails ("read 1"); a regression pair parks a
+real orphan on a gate to prove both directions.
+
+**Guard against it:** when a test counts calls to prove something did not
+happen, make sure the counting window outlives the work, and prove it by
+running the mutant that does the work late.

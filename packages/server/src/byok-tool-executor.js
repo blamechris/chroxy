@@ -164,6 +164,21 @@ function __setGlobWalkStartHookForTest(fn) {
   globWalkStartHook = fn || null
 }
 
+// Test-only (#9560): runGlob races its walk against the deadline/abort, so a call
+// that returns on abort leaves its walk running until the walk next sees
+// `state.stop`. A test that spies on filesystem calls needs that orphan settled
+// first. `null` (the production state) tracks nothing; `true` starts collecting
+// every call's walk promise and `__settleGlobWalksForTest` awaits them all.
+let trackedGlobWalks = null
+function __setGlobWalkTrackingForTest(on) {
+  trackedGlobWalks = on ? new Set() : null
+}
+async function __settleGlobWalksForTest() {
+  while (trackedGlobWalks && trackedGlobWalks.size > 0) {
+    await Promise.allSettled([...trackedGlobWalks])
+  }
+}
+
 // #8349 — the limiter's clock, injectable so the stuck-at-cap check is proven
 // without waiting real deadlines. null restores Date.now.
 let globLimiterNow = Date.now
@@ -750,6 +765,12 @@ async function runGlob({ input, cwd, cwdRealCache, cwdCacheTtl, signal }) {
     }
   }
   const collect = collectAll()
+  if (trackedGlobWalks) {
+    const tracked = trackedGlobWalks
+    tracked.add(collect)
+    const untrack = () => { tracked.delete(collect) }
+    collect.then(untrack, untrack)
+  }
   // Attach a catch BEFORE the race: if the walk rejects after the deadline has
   // already settled it, the rejection would otherwise be unhandled.
   let walkError = null
@@ -3528,6 +3549,8 @@ export {
   warnIfGlobWalksStuck,
   __setGlobLimiterClockForTest,
   __setGlobWalkStartHookForTest,
+  __setGlobWalkTrackingForTest,
+  __settleGlobWalksForTest,
   expandBraces,
   GLOB_BRACE_EXPANSION_CAP,
   parseRangeGroup,
