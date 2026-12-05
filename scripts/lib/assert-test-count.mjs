@@ -61,6 +61,7 @@ import { spawn } from 'node:child_process'
 import { constants as osConstants } from 'node:os'
 import fs from 'node:fs'
 import { escapeCommandData, escapeMarkdown } from './gha-annotations.mjs'
+import { stripDirective } from './strip-tap-directive.mjs'
 
 // --- The documented floor -----------------------------------------------------
 // Set below the observed full-suite count with deliberate headroom for honest
@@ -224,7 +225,7 @@ function findFailingTests(tapText) {
     const indent = r[1].length
     const raw = r[3] ?? ''
     const directive = /(?<!\\)#\s*(TODO|SKIP)\b/i.test(raw)
-    const name = raw.replace(/\s+(?<!\\)#\s.*$/, '').replace(/\\#/g, '#')
+    const name = stripDirective(raw).replace(/\\#/g, '#')
     // A point's children are printed BEFORE it, at deeper indent: the stack holds
     // the not-yet-closed deeper points, which are exactly this point's children.
     const children = []
