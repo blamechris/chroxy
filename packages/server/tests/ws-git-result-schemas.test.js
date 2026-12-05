@@ -11,6 +11,7 @@ import {
   ServerGitStageResultSchema,
   ServerGitUnstageResultSchema,
 } from '@chroxy/protocol'
+import { validateOutbound } from '../src/ws-outbound-schemas.js'
 import { createFileOps } from '../src/ws-file-ops/index.js'
 import { GIT } from '../src/git.js'
 import { disableRepoAutoGc, rmDirRobustAsync } from './test-helpers.js'
@@ -138,6 +139,23 @@ describe('#7085 git write-op result schemas', () => {
         `throw on real traffic:\n${JSON.stringify(msg)}\n${JSON.stringify(r.error?.issues ?? [])}`,
       )
     }
+  })
+
+  it('#7108: no real ack carries a key its schema does not declare', () => {
+    // The schemas strip unknown keys, so the parse test above cannot see a producer
+    // adding one. validateOutbound reports them (non-fatally). This is the machine
+    // form of the source-regex guard below, over the frames actually emitted; the
+    // regex is kept, since it also covers emit sites this fixture does not reach.
+    let checked = 0
+    for (const msg of captured) {
+      if (!SCHEMAS[msg.type]) continue
+      const r = validateOutbound(msg)
+      assert.equal(r.ok, true, `${msg.type} failed outbound validation: ${JSON.stringify(r)}`)
+      assert.equal(r.unknownKeys, undefined, `${msg.type} emitted undeclared keys ${JSON.stringify(r.unknownKeys)}: ${JSON.stringify(msg)}`)
+      assert.equal(r.unknownKeysUnchecked, undefined, `${msg.type}'s schema arm could not be diffed`)
+      checked++
+    }
+    assert.ok(checked > 0, 'CONTROL: no ack frames were checked')
   })
 
   it('CONTROL: the schemas are not blanket-permissive', () => {

@@ -30,6 +30,11 @@
  * registry stores a list per type and a message is valid if ANY arm accepts it.
  * Keying one-schema-per-type would silently validate half the `error` frames against
  * the wrong shape.
+ *
+ * Unknown top-level keys are REPORTED, never rejected (#7108): `z.object` strips them,
+ * so a producer quietly adding an unmodelled field would otherwise be invisible, but
+ * `strictObject` is not an option because the transport adds `sessionId` after every
+ * producer and 116 of 164 schemas do not declare it. See `TRANSPORT_ENVELOPE_KEYS`.
  */
 
 import * as protocol from '@chroxy/protocol'
@@ -185,10 +190,65 @@ export function outboundSchemasForType(type) {
 }
 
 /**
+ * Top-level keys the TRANSPORT adds after the producer built the frame, so no
+ * producer schema declares them and they are not "unknown" in the #7108 sense.
+ * Every entry names its injection site; add a key only with one.
+ */
+export const TRANSPORT_ENVELOPE_KEYS = Object.freeze([
+  // Session tag stamped onto every session-scoped frame:
+  //   packages/server/src/ws-broadcaster.js:235  `{ ...message, sessionId }`
+  //   packages/server/src/ws-forwarding.js:689   legacy dev_preview_status re-tag
+  'sessionId',
+  // Per-client monotonic sequence number, assigned at send time:
+  //   packages/server/src/ws-client-sender.js:75  `{ ...message, seq: client._seq }`
+  'seq',
+  // Wall-clock stamp on stream_start / stream_delta / stream_end only:
+  //   packages/server/src/ws-forwarding.js:27  `{ ...msg, serverTs: Date.now() }`
+  'serverTs',
+])
+
+const ENVELOPE_KEY_SET = new Set(TRANSPORT_ENVELOPE_KEYS)
+
+/**
+ * The top-level keys an arm declares, or null when it cannot be read as a plain
+ * object shape (union, intersection, effect/pipe, or an object that accepts extra
+ * keys via passthrough/catchall). Null means "cannot check", never "nothing unknown".
+ *
+ * @param {object} schema
+ * @returns {Set<string> | null}
+ */
+function declaredKeysOf(schema) {
+  const def = schema?._def
+  const kind = def?.type ?? def?.typeName
+  if (kind !== 'object' && kind !== 'ZodObject') return null
+  const catchall = def?.catchall
+  if (catchall) {
+    const catchKind = catchall?._def?.type ?? catchall?._def?.typeName
+    if (catchKind !== 'never' && catchKind !== 'ZodNever') return null
+  }
+  const shape = shapeOf(schema)
+  if (!shape || typeof shape !== 'object') return null
+  return new Set(Object.keys(shape))
+}
+
+/** How many registered arms have no readable object shape (so cannot be diffed). */
+export function shapelessArmCount() {
+  let n = 0
+  for (const arms of REGISTRY.values()) for (const { schema } of arms) if (declaredKeysOf(schema) === null) n++
+  return n
+}
+
+/**
  * Validate an outbound message against its registered schema(s).
  *
+ * Unknown top-level keys (own keys the matched arm does not declare, minus
+ * `TRANSPORT_ENVELOPE_KEYS`) are reported as `unknownKeys` (sorted) on an `ok: true`
+ * result. This is observability only: it never makes a result `ok: false` and never
+ * throws. When the matched arm has no readable object shape the result carries
+ * `unknownKeysUnchecked: true` instead, so "could not check" never reads as "none".
+ *
  * @param {unknown} message
- * @returns {{ ok: true } | { ok: false, reason: 'no-type' | 'no-schema' | 'invalid', type?: string, schema?: string, issue?: object }}
+ * @returns {{ ok: true, unknownKeys?: string[], unknownKeysUnchecked?: true } | { ok: false, reason: 'no-type' | 'no-schema' | 'invalid', type?: string, schema?: string, issue?: object }}
  */
 export function validateOutbound(message) {
   const type = message && typeof message === 'object' ? message.type : undefined
@@ -196,12 +256,29 @@ export function validateOutbound(message) {
   const arms = outboundSchemasForType(type)
   if (arms.length === 0) return { ok: false, reason: 'no-schema', type }
   let first = null
+  // Arms that ACCEPT the message. `type: 'error'` has two and the first one is looser
+  // (its `code` is any string), so it also accepts a frame meant for the second and
+  // would report that arm's own declared key as unknown. Judge the message against
+  // the accepting arm it fits best instead of whichever happens to be registered first.
+  let best = null
   for (const { name, schema } of arms) {
     const result = schema.safeParse(message)
-    if (result.success) return { ok: true }
+    if (result.success) {
+      const declared = declaredKeysOf(schema)
+      const unknownKeys = declared === null
+        ? null
+        : Object.keys(message).filter((k) => !declared.has(k) && !ENVELOPE_KEY_SET.has(k)).sort()
+      // Preference: a clean diff, then "cannot check", then the fewest unknown keys.
+      if (unknownKeys !== null && unknownKeys.length === 0) return { ok: true }
+      if (best === null || (best.unknownKeys !== null && (unknownKeys === null || unknownKeys.length < best.unknownKeys.length))) {
+        best = { unknownKeys }
+      }
+      continue
+    }
     // Report the FIRST arm's complaint. With multiple arms the others' errors are
     // noise — a message is meant to match exactly one shape.
     if (!first) first = { schema: name, issue: result.error.issues[0] }
   }
+  if (best) return best.unknownKeys === null ? { ok: true, unknownKeysUnchecked: true } : { ok: true, unknownKeys: best.unknownKeys }
   return { ok: false, reason: 'invalid', type, ...first }
 }
