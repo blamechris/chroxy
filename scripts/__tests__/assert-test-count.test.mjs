@@ -33,7 +33,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 65
+const EXPECTED_CASES = 70
 
 let pass = 0
 let fail = 0
@@ -624,8 +624,8 @@ await test('more failures than the bound list the first 20 and "... and N more" 
   eq(code, 1, 'exit')
   const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
   const ok = verdict.includes('- bad20 (') && !verdict.includes('- bad21 (') && verdict.includes('- ... and 3 more') &&
-    verdict.split('\n').filter((l) => l.startsWith('::error::')).length === 21 &&
-    verdict.includes('::error::... and 3 more failing test(s)')
+    verdict.split('\n').filter((l) => l.startsWith('::error::')).length === 10 &&
+    verdict.includes('::error::... and 14 more (see the job summary)')
   if (!ok) throw new Error(`unexpected message:\n${verdict.slice(-600)}`)
 })
 await test('GITHUB_ACTIONS unset: no ::error:: line, no summary write (#8702)', async () => {
@@ -688,6 +688,58 @@ await test('escapeCommandData: CR and % are escaped, % first so no double-encodi
 await test('escapeMarkdown neutralizes [ ] ( < | and a leading - (#8702)', () => {
   eq(escapeMarkdown('[a](b) <i> | x'), '\\[a\\]\\(b\\) \\<i\\> \\| x', 'escaped')
   eq(escapeMarkdown('- item'), '\\- item', 'leading dash')
+  eq(escapeMarkdown('$x$'), '\\$x\\$', 'math')
+})
+
+await test('TODO and SKIP `not ok` leaves are not named; only the real failure is (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const body = leaf('', 1, 'real bad', '/repo/f.test.js') +
+    leaf('', 2, 'later work # TODO', '/repo/f.test.js') + leaf('', 3, 'parked # SKIP', '/repo/f.test.js')
+  const { code, out } = await runCapture(['--min', '1', ...tapFail(body, 1)], { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const md = readFileSync(summary, 'utf8')
+  const ok = verdict.includes('- real bad (/repo/f.test.js)') && !verdict.includes('later work') && !verdict.includes('parked') &&
+    verdict.split('\n').filter((l) => l.startsWith('::error::')).length === 1 &&
+    md.includes('### Failing tests (1)') && !md.includes('later') && !md.includes('parked')
+  if (!ok) throw new Error(`unexpected:\n${verdict}\n${md}`)
+})
+await test('annotations are capped at 10: 25 failures give 9 names plus the overflow line (#8702)', async () => {
+  let body = ''
+  for (let i = 1; i <= 25; i++) body += leaf('', i, `bad${i}`, '/repo/g.test.js')
+  const { out } = await runCapture(['--min', '1', ...tapFail(body, 25)], { GITHUB_ACTIONS: 'true' })
+  const errs = out.slice(out.indexOf('[assert-test-count] FAIL')).split('\n').filter((l) => l.startsWith('::error::'))
+  const ok = errs.length === 10 && errs[8].includes('bad9 (') && errs[9] === '::error::... and 16 more (see the job summary)'
+  if (!ok) throw new Error(errs.join('\n'))
+})
+await test('annotations: exactly 10 failures are all named, no overflow line (#8702)', async () => {
+  let body = ''
+  for (let i = 1; i <= 10; i++) body += leaf('', i, `bad${i}`, '/repo/g.test.js')
+  const { out } = await runCapture(['--min', '1', ...tapFail(body, 10)], { GITHUB_ACTIONS: 'true' })
+  const errs = out.slice(out.indexOf('[assert-test-count] FAIL')).split('\n').filter((l) => l.startsWith('::error::'))
+  if (errs.length !== 10 || !errs[9].includes('bad10 (')) throw new Error(errs.join('\n'))
+})
+const tapFileText = (name) => readFileSync(join(__dirname, 'fixtures', name), 'utf8')
+const tapFixture = (name) => [process.execPath, '-e', `process.stdout.write(${JSON.stringify(tapFileText(name))})`]
+await test('REAL TAP: a failed before() hook plus a real failure names the hook suite and the leaf, not the cancelled children (#8702)', async () => {
+  const summary = tmpFile('summary.md')
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-hook-failed-plus-real-failure.tap')],
+    { GITHUB_ACTIONS: 'true', GITHUB_STEP_SUMMARY: summary })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  const named = verdict.split('\n').filter((l) => l.startsWith('    - '))
+  const errs = verdict.split('\n').filter((l) => l.startsWith('::error::'))
+  const ok = named.length === 2 && named[0].startsWith('    - hooked (') && named[1].startsWith('    - plain > real bad (') &&
+    errs.length === 2 && !/\bt[12]\b/.test(`${named.join('\n')}${errs.join('\n')}${readFileSync(summary, 'utf8')}`)
+  if (!ok) throw new Error(`unexpected:\n${verdict}`)
+})
+await test('REAL TAP: a hook-only failure still takes the unchanged CANCELLED path (#7648, #8702)', async () => {
+  const { code, out } = await runCapture(['--min', '1', ...tapFixture('tap-hook-failed-only.tap')], { GITHUB_ACTIONS: 'true' })
+  eq(code, 1, 'exit')
+  const verdict = out.slice(out.indexOf('[assert-test-count] FAIL'))
+  if (!verdict.startsWith('[assert-test-count] FAIL: 1 test(s) were CANCELLED, not run.') || verdict.includes('Failing tests') || verdict.includes('::error::')) {
+    throw new Error(verdict)
+  }
 })
 
 await test('no command at all is a usage error', async () => {

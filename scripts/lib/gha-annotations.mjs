@@ -9,4 +9,4 @@ export const escapeCommandData = (s) => String(s).replace(/%/g, '%25').replace(/
 
 // Markdown: backslash-escape every punctuation character that can start a link,
 // emphasis, HTML, a table cell, a mention or a list item.
-export const escapeMarkdown = (s) => String(s).replace(/[\\`*_{}[\]()<>#+\-.!|~&:@]/g, '\\$&')
+export const escapeMarkdown = (s) => String(s).replace(/[\\`*_{}[\]()<>#+\-.!|~&:@$]/g, '\\$&')

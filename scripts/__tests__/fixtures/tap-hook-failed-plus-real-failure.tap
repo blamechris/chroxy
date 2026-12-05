@@ -1,0 +1,61 @@
+TAP version 13
+# Subtest: hooked
+    # Subtest: t1
+    not ok 1 - t1
+      ---
+      duration_ms: 0
+      type: 'test'
+      location: '/repo/h.test.mjs:4:3'
+      failureType: 'cancelledByParent'
+      error: 'test did not finish before its parent and was cancelled'
+      code: 'ERR_TEST_FAILURE'
+      ...
+    # Subtest: t2
+    not ok 2 - t2
+      ---
+      duration_ms: 0
+      type: 'test'
+      location: '/repo/h.test.mjs:5:3'
+      failureType: 'cancelledByParent'
+      error: 'test did not finish before its parent and was cancelled'
+      code: 'ERR_TEST_FAILURE'
+      ...
+    1..2
+not ok 1 - hooked
+  ---
+  duration_ms: 0.52575
+  type: 'suite'
+  location: '/repo/h.test.mjs:2:1'
+  failureType: 'hookFailed'
+  error: 'hook boom'
+  code: 'ERR_TEST_FAILURE'
+  ...
+# Subtest: plain
+    # Subtest: real bad
+    not ok 1 - real bad
+      ---
+      duration_ms: 0.058
+      type: 'test'
+      location: '/repo/h.test.mjs:8:3'
+      failureType: 'testCodeFailure'
+      error: 'x'
+      code: 'ERR_TEST_FAILURE'
+      ...
+    1..1
+not ok 2 - plain
+  ---
+  duration_ms: 0.116834
+  type: 'suite'
+  location: '/repo/h.test.mjs:7:1'
+  failureType: 'subtestsFailed'
+  error: '1 subtest failed'
+  code: 'ERR_TEST_FAILURE'
+  ...
+1..2
+# tests 3
+# suites 2
+# pass 0
+# fail 1
+# cancelled 2
+# skipped 0
+# todo 0

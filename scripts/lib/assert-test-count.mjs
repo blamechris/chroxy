@@ -183,6 +183,10 @@ function findUnreportedNotOk(tapText) {
 // verdict above has already reached: they never feed back into it, and the call
 // site swallows their errors, so no input can change an exit code.
 const MAX_FAILING_SHOWN = 20
+// GitHub shows at most 10 error annotations per step and silently drops the rest
+// (limit as I recall it from GitHub's workflow-commands documentation; not
+// re-verified against the docs when written). The overflow line takes the 10th slot.
+const MAX_ANNOTATIONS = 10
 const MAX_NAME_LENGTH = 200
 
 /**
@@ -223,11 +227,14 @@ function findFailingTests(tapText) {
     // the not-yet-closed deeper points, which are exactly this point's children.
     const children = []
     while (stack.length && stack[stack.length - 1].indent > indent) children.push(stack.pop())
-    current = { indent, name, failed: !!r[2] && !directive, children, parent: null }
+    current = { indent, name, notOk: !!r[2] && !directive, failed: false, children, parent: null }
     for (const c of children) c.parent = current
     stack.push(current)
     points.push(current)
   }
+  // `cancelledByParent` children of a failed `before()` hook are not failures of
+  // their own: the hook's suite is the culprit and becomes the innermost point.
+  for (const p of points) p.failed = p.notOk && p.failureType !== 'cancelledByParent'
   const hasFailingDescendant = (p) => p.children.some((c) => c.failed || hasFailingDescendant(c))
   const out = []
   for (const p of points) {
@@ -272,10 +279,13 @@ function reportFailingTests(failing) {
   const shown = failing.slice(0, MAX_FAILING_SHOWN)
   const more = failing.length - shown.length
   if (process.env.GITHUB_ACTIONS === 'true') {
-    for (const f of shown) {
+    const named = failing.length <= MAX_ANNOTATIONS ? failing : failing.slice(0, MAX_ANNOTATIONS - 1)
+    for (const f of named) {
       console.error(`::error::${escapeCommandData(`Test failed: ${describeFailing(f, false)}`)}`)
     }
-    if (more > 0) console.error(`::error::${escapeCommandData(`... and ${more} more failing test(s)`)}`)
+    if (failing.length > named.length) {
+      console.error(`::error::${escapeCommandData(`... and ${failing.length - named.length} more (see the job summary)`)}`)
+    }
   }
   const summaryPath = process.env.GITHUB_STEP_SUMMARY
   if (summaryPath) {
@@ -485,8 +495,9 @@ child.on('close', (code, signal) => {
 
   if (failed > 0) {
     let failing = []
-    try { failing = findFailingTests(captured) } catch {}
-    console.error(`\n[assert-test-count] FAIL: ${failed} test(s) failed (see TAP output above).${failingTestsBlock(failing)}`)
+    let block = ''
+    try { failing = findFailingTests(captured); block = failingTestsBlock(failing) } catch {}
+    console.error(`\n[assert-test-count] FAIL: ${failed} test(s) failed (see TAP output above).${block}`)
     try { reportFailingTests(failing) } catch {}
     return fail()
   }
