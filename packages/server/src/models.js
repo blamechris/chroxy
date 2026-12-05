@@ -465,10 +465,9 @@ function usableContextWindow(source) {
  * trust that every byte on disk went through a well-behaved write path (a
  * hand-edit, an older/corrupted build, a partial write), so it re-validates
  * independently rather than passing the parsed value straight through — #7771
- * found `updateContextWindow`'s OWN input guard admits NaN (`typeof NaN ===
- * 'number'` and `NaN <= 0` is false, so the existing `contextWindow <= 0`
- * check never fires for it), which is exactly the kind of value this map
- * must not resurrect from disk. A missing/absent field (an old-format cache
+ * found `updateContextWindow`'s input guard once admitted NaN (now closed with
+ * `Number.isFinite`), which is exactly the kind of value this map must not
+ * resurrect from disk. A missing/absent field (an old-format cache
  * written before this key existed) and a non-object value both yield an
  * empty map rather than throwing — loadCache() must keep working with the
  * map absent.
@@ -1623,7 +1622,7 @@ export function createModelsRegistry(hooks = {}) {
      * or the reported value already matches.
      */
     updateContextWindow(modelId, contextWindow) {
-      if (typeof modelId !== 'string' || typeof contextWindow !== 'number' || contextWindow <= 0) {
+      if (typeof modelId !== 'string' || !Number.isFinite(contextWindow) || contextWindow <= 0) {
         return false
       }
       let changed = false
@@ -1647,10 +1646,8 @@ export function createModelsRegistry(hooks = {}) {
           // Record it under its own key so `saveCache`/`loadCache` can carry
           // the window without the row. Re-validated with the same
           // finite-positive-integer check the read side enforces — the guard
-          // above admits NaN (#7771: `typeof NaN === 'number'` and
-          // `NaN <= 0` is false, so it never fires), and this new
-          // persistence path must not write a value it would refuse to load
-          // back.
+          // above rejects non-finite values (#7771), and this persistence
+          // path must still not write a value it would refuse to load back.
           if (isUnpersistableDeclaredRow(m.fullId) && Number.isInteger(contextWindow) && contextWindow > 0) {
             learnedContextWindows.set(m.fullId, contextWindow)
           }
@@ -1831,7 +1828,7 @@ export function createModelsRegistry(hooks = {}) {
               label: typeof m.label === 'string' && m.label.length > 0
                 ? m.label
                 : (providerMeta?.label || humanizeModelId(m.id)),
-              contextWindow: typeof m.contextWindow === 'number' && m.contextWindow > 0
+              contextWindow: Number.isFinite(m.contextWindow) && m.contextWindow > 0
                 ? m.contextWindow
                 : resolveContextWindowFn(m.fullId),
             }, m, providerMeta)

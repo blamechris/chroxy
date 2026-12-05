@@ -1,6 +1,9 @@
 import { describe, it, before, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { FALLBACK_MODELS, ALLOWED_MODEL_IDS, resolveModelId, toShortModelId, getModels, updateModels, updateContextWindow, resetModels, getModelPricing, computePromptCostUsd, isClaudeProvider, registerProviderRegistry, resolveClaudeContextWindow, DEFAULT_CONTEXT_WINDOW, DISALLOWED_MODEL_IDS, isDisallowedModelId, getDefaultModelId } from '../src/models.js'
+import { FALLBACK_MODELS, ALLOWED_MODEL_IDS, resolveModelId, toShortModelId, getModels, updateModels, updateContextWindow, resetModels, getModelPricing, computePromptCostUsd, isClaudeProvider, registerProviderRegistry, resolveClaudeContextWindow, DEFAULT_CONTEXT_WINDOW, DISALLOWED_MODEL_IDS, isDisallowedModelId, getDefaultModelId, createModelsRegistry } from '../src/models.js'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { DEFAULT_PROVIDER } from '@chroxy/protocol'
 // #5858: membership is now derived from `static claudeFamily` on the registered
 // provider classes (no hand-authored name literal). Importing providers.js
@@ -546,6 +549,66 @@ describe('updateContextWindow (self-correcting from SDK usage)', () => {
     assert.equal(updateContextWindow('claude-opus-4-8', 0), false)
     assert.equal(updateContextWindow('claude-opus-4-8', -1), false)
     assert.equal(updateContextWindow('claude-opus-4-8', 'big'), false)
+  })
+
+  // #7771: `typeof NaN === 'number'` and `NaN <= 0` is false, so the old guard
+  // admitted every non-finite number. The override is observed through public
+  // surface only: the row, a later refresh, and a saveCache -> loadCache trip.
+  for (const [label, bad] of [['NaN', NaN], ['Infinity', Infinity], ['-Infinity', -Infinity]]) {
+    it(`rejects ${label} and leaves the row, the refresh and the persisted cache unchanged (#7771)`, () => {
+      const dir = mkdtempSync(join(tmpdir(), 'chroxy-models-7771-'))
+      try {
+        const list = [{ value: 'claude-opus-4-8', displayName: 'Opus 4.8', description: '' }]
+        const r = createModelsRegistry()
+        r.updateModels(list)
+        assert.equal(r.getModels()[0].contextWindow, 1_000_000)
+        assert.equal(r.updateContextWindow('claude-opus-4-8', bad), false)
+        assert.equal(r.getModels()[0].contextWindow, 1_000_000)
+        r.updateModels(list)
+        assert.equal(r.getModels()[0].contextWindow, 1_000_000, 'a refresh must not resurrect a rejected override')
+        const cachePath = join(dir, 'models-cache.json')
+        assert.equal(r.saveCache(cachePath), true)
+        const fresh = createModelsRegistry()
+        assert.equal(fresh.loadCache(cachePath), true)
+        const opus = fresh.getModels().find(m => m.fullId === 'claude-opus-4-8')
+        assert.equal(opus.contextWindow, 1_000_000)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
+  }
+
+  it('a positive finite update still lands, survives a refresh and a cache round trip (#7771 control)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-models-7771-'))
+    try {
+      const list = [{ value: 'claude-opus-4-8', displayName: 'Opus 4.8', description: '' }]
+      const r = createModelsRegistry()
+      r.updateModels(list)
+      assert.equal(r.updateContextWindow('claude-opus-4-8', 500_000), true)
+      r.updateModels(list)
+      assert.equal(r.getModels()[0].contextWindow, 500_000)
+      const cachePath = join(dir, 'models-cache.json')
+      assert.equal(r.saveCache(cachePath), true)
+      const fresh = createModelsRegistry()
+      assert.equal(fresh.loadCache(cachePath), true)
+      assert.equal(fresh.getModels().find(m => m.fullId === 'claude-opus-4-8').contextWindow, 500_000)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('loadCache ignores a cached window that JSON parses to Infinity (1e999) (#7771)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-models-7771-'))
+    try {
+      const cachePath = join(dir, 'models-cache.json')
+      writeFileSync(cachePath, '{"v":2,"models":[{"id":"opus-4-8","fullId":"claude-opus-4-8","label":"Opus 4.8","contextWindow":1e999}]}')
+      const r = createModelsRegistry()
+      assert.equal(r.loadCache(cachePath), true)
+      const row = r.getModels().find(m => m.fullId === 'claude-opus-4-8')
+      assert.ok(row && Number.isFinite(row.contextWindow) && row.contextWindow > 0, 'window must be finite and positive')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('override survives subsequent updateModels refreshes (regression for #2820)', () => {
