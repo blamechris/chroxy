@@ -29,6 +29,14 @@ describe('conversation-owners (#9527)', () => {
     assert.deepEqual(r, { state: 'held', pid: 101, host: 'claude-desktop' })
   })
 
+  it('matches any casing of the conversation id, in the row and in the lookup', () => {
+    const id = 'abcdef01-2222-3333-4444-5555555555ab'
+    row(101, { sessionId: id.toUpperCase(), entrypoint: 'cli' })
+    row(102, { sessionId: id.replace('ab', 'cd'), entrypoint: 'cli' })
+    assert.equal(findLiveClaudeHolder(id, { dir, isAlive: alive(101) }).state, 'held')
+    assert.equal(findLiveClaudeHolder(id.replace('ab', 'cd').toUpperCase(), { dir, isAlive: alive(102) }).state, 'held')
+  })
+
   it('ignores a row whose process is gone (a crashed claude leaves its file)', () => {
     row(101, { sessionId: CONV, entrypoint: 'cli' })
     assert.deepEqual(findLiveClaudeHolder(CONV, { dir, isAlive: alive() }), { state: 'free' })

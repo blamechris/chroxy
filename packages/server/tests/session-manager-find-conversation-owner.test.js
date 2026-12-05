@@ -25,6 +25,15 @@ describe('SessionManager.findConversationOwner (#9527)', () => {
     assert.equal(sm.findConversationOwner(CONV)?.sessionId, 's2')
   })
 
+  it('matches any casing of the conversation or thread id', () => {
+    const sm = fake({
+      sessions: [['s1', { name: 'One', session: { resumeSessionId: CONV } }]],
+      parked: [['s3', { saved: { name: 'Three', nativeResume: { threadId: CONV.replace('aa', 'bb').toUpperCase() } } }]],
+    })
+    assert.equal(sm.findConversationOwner(CONV.toUpperCase())?.sessionId, 's1')
+    assert.equal(sm.findConversationOwner(CONV.replace('aa', 'bb'))?.sessionId, 's3')
+  })
+
   it('finds a parked failed restore', () => {
     const sm = fake({ parked: [['s3', { saved: { name: 'Three', sdkSessionId: CONV } }]] })
     assert.deepEqual(sm.findConversationOwner(CONV), { sessionId: 's3', name: 'Three', parked: true })

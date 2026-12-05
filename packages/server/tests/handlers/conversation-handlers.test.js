@@ -49,6 +49,8 @@ function makeCtx(sessions = new Map(), overrides = {}) {
       // The conversation the daemon associates with a session (what a
       // session-scoped client is allowed to read).
       getConversationId: createSpy((id) => sessions.get(id)?.session?.resumeSessionId ?? null),
+      // #9527: no session of this daemon holds the conversation
+      findConversationOwner: createSpy(() => null),
       createSession: createSpy(() => 'new-id'),
       listSessions: createSpy(() => []),
       getFullHistoryAsync: createSpy(async () => ({ entries: [], source: 'ring', truncated: false })),
@@ -725,6 +727,28 @@ describe('conversation-handlers', () => {
       assert.equal(ctx.findLiveClaudeHolder.calls[0][0], CONV)
     })
 
+    it('matches an uppercase spelling of a held conversation, and resumes the lowercase id', async () => {
+      const held = createSpy((id) => (id === CONV ? { state: 'held', pid: 4242, host: 'cli' } : { state: 'free' }))
+      const { ctx, captured } = resumable({ findLiveClaudeHolder: held })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV.toUpperCase() }, ctx)
+      assert.equal(captured.length, 0, 'an uppercase id must not read as a different, free conversation')
+      assert.equal(ctx._sent[0].code, 'CONVERSATION_IN_USE')
+      assert.equal(ctx._sent[0].conversationId, CONV)
+
+      const free = resumable()
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV.toUpperCase() }, free.ctx)
+      assert.equal(free.captured[0]?.resumeSessionId, CONV)
+    })
+
+    it('refuses when this daemon cannot say whether it holds the conversation', async () => {
+      const { ctx, captured } = resumable()
+      delete ctx.sessions.sessionManager.findConversationOwner
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured.length, 0)
+      assert.equal(ctx._sent[0].code, 'CONVERSATION_IN_USE')
+      assert.ok(/cannot list its own conversations/.test(ctx._sent[0].message), ctx._sent[0].message)
+    })
+
     it('refuses when the registry cannot be read: unknown is never treated as free', async () => {
       const { ctx, captured } = resumable({ findLiveClaudeHolder: createSpy(() => ({ state: 'unknown', reason: 'the Claude session registry could not be listed (EACCES)' })) })
       await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
@@ -802,6 +826,17 @@ describe('conversation-handlers', () => {
       await conversationHandlers.list_conversations(makeWs(), makeClient(), {}, ctx)
       const list = ctx._sent.find(m => m.type === 'conversations_list').conversations
       assert.deepEqual(list.map(c => [c.inUse ?? false, c.inUseBy ?? null]), [[true, 'cli'], [true, 'chroxy'], [false, null], [false, null]])
+    })
+
+    it('list_conversations marks a held conversation whatever the casing of its id', async () => {
+      const id = '0a1b2c3d-0000-4000-8000-0000000000ab'
+      const ctx = makeCtx(new Map(), {
+        scanConversations: createSpy(async () => [{ conversationId: id.toUpperCase(), provider: 'claude', cwd: '/tmp' }]),
+        readLiveClaudeHolders: createSpy(() => ({ ok: true, holders: new Map([[id, { pid: 1, host: 'cli' }]]) })),
+      })
+      await conversationHandlers.list_conversations(makeWs(), makeClient(), {}, ctx)
+      const list = ctx._sent.find(m => m.type === 'conversations_list').conversations
+      assert.equal(list[0].inUseBy, 'cli')
     })
 
     it('list_conversations marks nothing when the registry cannot be read', async () => {

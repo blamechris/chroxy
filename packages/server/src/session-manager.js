@@ -5171,11 +5171,14 @@ export class SessionManager extends EventEmitter {
    */
   _findConversationOwner(saved) {
     const str = (v) => (typeof v === 'string' && v.length > 0 ? v : null)
+    // Conversation and thread ids are UUIDs, compared without case: a
+    // case-insensitive filesystem opens one transcript for every casing (#9527).
+    const uuid = (v) => str(v)?.toLowerCase() ?? null
     const savedId = str(saved?.id)
-    const conversationId = str(saved?.sdkSessionId)
-    const threadId = str(saved?.nativeResume?.threadId)
+    const conversationId = uuid(saved?.sdkSessionId)
+    const threadId = uuid(saved?.nativeResume?.threadId)
     const matches = (id, conv, thread) =>
-      (savedId && id === savedId) || (conversationId && conv === conversationId) || (threadId && thread === threadId)
+      (savedId && id === savedId) || (conversationId && uuid(conv) === conversationId) || (threadId && uuid(thread) === threadId)
     for (const [id, entry] of this._sessions) {
       const s = entry.session
       if (matches(id, str(s?.resumeSessionId), str(s?.nativeResumeState?.threadId))) {

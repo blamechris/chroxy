@@ -123,7 +123,9 @@ function resolveResumeProvider(requested, client, ctx) {
  */
 function findConversationHolder(conversationId, ctx) {
   try {
-    const own = ctx.sessions.sessionManager.findConversationOwner?.(conversationId)
+    const sm = ctx.sessions.sessionManager
+    if (typeof sm?.findConversationOwner !== 'function') return { state: 'unknown', reason: 'this daemon cannot list its own conversations' }
+    const own = sm.findConversationOwner(conversationId)
     if (own) return { state: 'held', host: 'chroxy', sessionId: own.sessionId, sessionName: own.name || null }
     const find = ctx.findLiveClaudeHolder || defaultFindLiveClaudeHolder
     return find(conversationId)
@@ -152,7 +154,7 @@ function markConversationsInUse(conversations, ctx) {
     if (c.provider != null && c.provider !== 'claude') return c
     const own = sm.findConversationOwner?.(c.conversationId)
     if (own) return { ...c, inUse: true, inUseBy: 'chroxy' }
-    const live = holders?.get(c.conversationId)
+    const live = holders?.get(c.conversationId.toLowerCase())
     if (live) return { ...c, inUse: true, inUseBy: live.host }
     return c
   })
@@ -214,16 +216,21 @@ async function handleResumeConversation(ws, client, msg, ctx) {
     return
   }
 
-  const { conversationId, cwd } = msg
-  if (!conversationId || typeof conversationId !== 'string') {
+  const { conversationId: rawConversationId, cwd } = msg
+  if (!rawConversationId || typeof rawConversationId !== 'string') {
     sendSessionError(ws, ctx, 'Missing conversationId')
     return
   }
   // Validate conversationId is a UUID to prevent path traversal
-  if (!CONVERSATION_ID_RE.test(conversationId)) {
+  if (!CONVERSATION_ID_RE.test(rawConversationId)) {
     sendSessionError(ws, ctx, 'Invalid conversationId format')
     return
   }
+  // #9527: one conversation, one spelling. The id is matched against the
+  // registry and this daemon's sessions by string, while a case-insensitive
+  // filesystem opens the same transcript for any casing — so an uppercase id
+  // must not read as a different, free conversation.
+  const conversationId = rawConversationId.toLowerCase()
   // #9527: the conversation is resumed on a provider that can read it. The
   // capability is checked on THAT provider, not on whatever session the client
   // happens to have focused.

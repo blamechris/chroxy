@@ -34,7 +34,11 @@
  *     conversations are also stored elsewhere, so they are not listed here
  *     either, but an id resumed by hand would not be protected;
  *   - a process that switches conversation (`/clear`, a fork) is seen under the
- *     new id only once `claude` rewrites its row.
+ *     new id only once `claude` rewrites its row;
+ *   - the check is a snapshot: a `claude` that opens the conversation after it
+ *     and before the takeover's own process has started is not seen;
+ *   - `claude` processes inside containers register in the container's config
+ *     dir, not this one.
  *
  * Read-only: the directory is listed and `<digits>.json` files are read. Nothing
  * is written, locked, renamed or deleted, and every other file (the `.key`
@@ -78,7 +82,7 @@ function hostOf(entrypoint) {
  * @param {string} [opts.dir]                 registry directory (default: claude's)
  * @param {(pid: number) => boolean} [opts.isAlive]
  * @param {number} [opts.maxRows]            refuse more live rows than this
- * @returns {{ ok: true, holders: Map<string, { pid: number, host: string }> } |
+ * @returns {{ ok: true, holders: Map<string, { pid: number, host: string }> } |   (keys lowercased)
  *           { ok: false, reason: string }}
  */
 export function readLiveClaudeHolders({ dir = claudeSessionRegistryDir(), isAlive = isPidAlive, maxRows = MAX_ROWS } = {}) {
@@ -113,9 +117,11 @@ export function readLiveClaudeHolders({ dir = claudeSessionRegistryDir(), isAliv
     }
     const sessionId = doc && typeof doc === 'object' && !Array.isArray(doc) ? doc.sessionId : undefined
     if (typeof sessionId !== 'string' || sessionId.length === 0 || sessionId.length > 128) return unreadable()
-    // Two live processes on one conversation is already the condition this
-    // module exists to report; the first one found is named.
-    if (!holders.has(sessionId)) holders.set(sessionId, { pid: row.pid, host: hostOf(doc.entrypoint) })
+    // Keyed lowercase: a case-insensitive filesystem opens one transcript for
+    // every casing of its id. Two live processes on one conversation is already
+    // the condition this module exists to report; the first one found is named.
+    const key = sessionId.toLowerCase()
+    if (!holders.has(key)) holders.set(key, { pid: row.pid, host: hostOf(doc.entrypoint) })
   }
   return { ok: true, holders }
 }
@@ -130,7 +136,7 @@ export function readLiveClaudeHolders({ dir = claudeSessionRegistryDir(), isAliv
 export function findLiveClaudeHolder(conversationId, opts) {
   const snap = readLiveClaudeHolders(opts)
   if (!snap.ok) return { state: 'unknown', reason: snap.reason }
-  const holder = snap.holders.get(conversationId)
+  const holder = typeof conversationId === 'string' ? snap.holders.get(conversationId.toLowerCase()) : undefined
   return holder ? { state: 'held', ...holder } : { state: 'free' }
 }
 
