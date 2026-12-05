@@ -1299,6 +1299,9 @@ export class WsServer {
     // #9530: registrations restored from disk name the credential that made them;
     // drop the ones whose credential was revoked, expired or rotated meanwhile.
     this._pruneDurablePushOwners()
+    // And check again before every send: a pairing token's expiry is only noticed
+    // when the store next looks at it, which can be an hour away.
+    this.pushManager?.setDurableOwnerCheck?.(() => this._pruneDurablePushOwners())
 
     // Permission audit trail
     this._permissionAudit = new PermissionAuditLog()
@@ -3893,6 +3896,8 @@ export class WsServer {
       this._pairingManager.off('session_token_removed', this._sessionTokenRemovedHandler)
       this._sessionTokenRemovedHandler = null
     }
+    // #9530: the pre-send credential check calls back into this server.
+    this.pushManager?.setDurableOwnerCheck?.(null)
     this._pairRequesters.clear()
 
     // Remove TokenManager listener to prevent post-shutdown broadcasts

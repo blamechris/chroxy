@@ -335,19 +335,19 @@ export class ExpoPushSink extends NotificationSink {
     }
     owners.delete(ownerId)
     const scoped = this._ownerSessions.get(token)
-    let hadScope = false
     if (scoped) {
-      hadScope = scoped.delete(ownerId)
+      scoped.delete(ownerId)
       if (scoped.size === 0) this._ownerSessions.delete(token)
     }
     if (owners.size === 0) {
       this._tokenOwners.delete(token)
       return this.removeToken(token)
     }
-    // The registration that was limited to a session may have been the only thing
-    // keeping the token off disk: persist now that it may be unscoped. A durable
-    // owner's claim is on disk itself (#9530).
-    if (hadScope || this._durableOwners.has(ownerId)) this._persistToDisk()
+    // What is on disk depends on who still holds the token: a scoped claim leaving
+    // may make it unscoped, a durable claim is on disk itself, and an unscoped
+    // claim leaving may leave only scoped ones, which must not come back from disk
+    // as unscoped (#9530). Persist whenever a claim ends and the token remains.
+    this._persistToDisk()
     return false
   }
 

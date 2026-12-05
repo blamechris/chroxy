@@ -478,6 +478,15 @@ export class PushManager {
     return this._expoSink.releaseOwner(ownerId)
   }
 
+  /**
+   * #9530: install the check `send()` runs first, which releases registrations
+   * whose credential is gone. Null to remove it.
+   * @param {(() => void)|null} fn
+   */
+  setDurableOwnerCheck(fn) {
+    this._durableOwnerCheck = typeof fn === 'function' ? fn : null
+  }
+
   /** #9530: release durable owners whose credential is no longer live. See ExpoPushSink.pruneDurableOwners. */
   pruneDurableOwners(isLive) {
     return this._expoSink.pruneDurableOwners(isLive)
@@ -543,6 +552,13 @@ export class PushManager {
    *   failure doesn't permanently suppress future notifications.
    */
   async send(category, title, body, data = {}, categoryId = undefined) {
+    // #9530: a registration owned by a stored credential must not outlive it by
+    // even one delivery. Expiry is noticed lazily by the pairing store, so ask the
+    // owner of the credentials (WsServer) to release dead ones before choosing
+    // recipients. A failing check never blocks the notification.
+    if (typeof this._durableOwnerCheck === 'function') {
+      try { this._durableOwnerCheck() } catch (err) { log.error(`Push credential check failed: ${err.message}`) }
+    }
     // No sink has anywhere to deliver to — silent no-op, and intentionally
     // BEFORE the rate-limit stamp (matching the pre-extraction
     // `tokens.size === 0` early return) so a tokenless send doesn't burn

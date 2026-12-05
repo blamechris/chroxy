@@ -145,6 +145,20 @@ describe('a push registration made with a durable credential (#9530)', () => {
     assert.equal(await pushReaches(manager, 'permission'), false)
   })
 
+  it('an expired pairing stops deliveries at once, with no lookup in between', async () => {
+    pm = new PairingManager({ wsUrl: 'wss://example.com' })
+    const sessionToken = pm.validatePairing(pm.currentPairingId).sessionToken
+    const port = await listen(makeServer({ authRequired: true, pairingManager: pm }))
+    const ws = await authedClient(port, sessionToken)
+    ws.send(JSON.stringify({ type: 'register_push_token', token: PHONE }))
+    await waitFor(() => manager.tokens.has(PHONE), 2000, 'registration')
+    await closeAndDepart(server, ws)
+
+    pm._sessionTokens.get(sessionToken).createdAt = 0
+    assert.equal(await pushReaches(manager, 'permission'), false, 'the next push does not reach it')
+    assert.equal(manager.tokens.has(PHONE), false)
+  })
+
   it('the primary token holds it across disconnect, and rotation ends it', async () => {
     tm = new TokenManager({ token: PRIMARY })
     const port = await listen(makeServer({ authRequired: true, tokenManager: tm }))
@@ -220,6 +234,27 @@ describe('durable registrations across a restart (#9530)', () => {
     } finally {
       mock.restoreAll()
     }
+  })
+
+  it('a scoped durable claim left alone by an unscoped connection is not widened by a restart', async () => {
+    pm = new PairingManager({ wsUrl: 'wss://example.com' })
+    const t = pm.validatePairing(pm.currentPairingId).sessionToken
+    const owner = `pair:${pm.credentialId(t)}`
+    const first = new PushManager({ storagePath: path() })
+    first.registerToken(PHONE, owner, { sessionId: 'sess-a', durable: true })
+    first.registerToken(PHONE, 'grace-connection')
+    first.releaseTokenOwner(PHONE, 'grace-connection')
+
+    const manager = boot(pm)
+    try {
+      const spy = stubFetch()
+      await manager.send('permission', 'T', 'B', { sessionId: 'sess-b' })
+      assert.deepEqual(recipients(spy), [], 'still limited to its session')
+    } finally {
+      mock.restoreAll()
+    }
+    pm.revokeSessionTokenById(pm.credentialId(t))
+    assert.equal(manager.tokens.has(PHONE), false, 'and its credential still ends it')
   })
 
   it('ignores malformed durable entries', () => {
