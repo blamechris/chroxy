@@ -483,20 +483,6 @@ const LEGIT_SKIP_REASONS = new Set([
   'super spreads an identifier',
 ])
 
-// #8274: the floor's INDEPENDENT count. A plain textual scan of the ORIGINAL
-// source — no comment stripper, no bracket matcher, nothing the analysis shares
-// — for `class X extends <session base>` at the start of a line (the anchor keeps
-// a doc comment that quotes the phrase from counting). Compared with what the
-// analysis actually visited, it catches a class the parser lost.
-function rawSessionClassNames(src, baseNames) {
-  const alt = [...baseNames].map(n => n.replace(/[$]/g, '\\$&')).join('|')
-  const re = new RegExp(`^[ \\t]*(?:export\\s+)?class\\s+([A-Za-z_$][\\w$]*)\\s+extends\\s+(?:${alt})\\b`, 'gm')
-  const names = []
-  let m
-  while ((m = re.exec(src)) !== null) names.push(m[1])
-  return names
-}
-
 function walk(dir, acc = []) {
   for (const ent of readdirSync(dir)) {
     const p = join(dir, ent)
@@ -576,14 +562,12 @@ function main() {
   const files = allFiles.filter(f => !f.endsWith('/base-session.js'))
   const offenders = []
   let analyzedCount = 0
-  // #8274 floor: every class the independent scan finds must be accounted for.
-  const expectedClasses = []   // `file::Class`, from the plain textual scan
-  const accountedClasses = new Set()  // visited AND (analyzed or legitimately skipped)
-  const unreadable = []        // visited but the parser could not read it
+  // #8274 floor: every class the matcher VISITS must be analyzed or skipped for a
+  // legitimate reason; one the parser could not read lands here.
+  const unreadable = []
 
   for (const file of files) {
     const origSrc = readFileSync(file, 'utf8')
-    for (const name of rawSessionClassNames(origSrc, sessionBases)) expectedClasses.push(`${file}::${name}`)
     if (!classRe.test(origSrc)) continue
     classRe.lastIndex = 0
     const strippedSrc = strip(origSrc, file)
@@ -595,11 +579,11 @@ function main() {
       const ignore = findIgnoreList(origSrc, declLine)
       const analysis = analyzeClass(file, origSrc, strippedSrc, classDeclIdx, className)
       if (analysis.skipped) {
-        if (LEGIT_SKIP_REASONS.has(analysis.reason)) accountedClasses.add(`${file}::${className}`)
-        else unreadable.push({ file, line: declLine, className, reason: analysis.reason })
+        if (!LEGIT_SKIP_REASONS.has(analysis.reason)) {
+          unreadable.push({ file, line: declLine, className, reason: analysis.reason })
+        }
         continue
       }
-      accountedClasses.add(`${file}::${className}`)
       analyzedCount++
 
       // #5367: `super(buildBaseSessionOpts(...))` — compliant by construction
@@ -659,17 +643,17 @@ function main() {
   }
 
   // #8274 floor. Exit 2 ("the lint could not do its job"), never 1 and never
-  // softened by --dry-run: a lint that read fewer classes than exist has said
-  // nothing about the ones it missed. An independent count, not a hardcoded one,
-  // so adding a provider cannot make the floor stale.
-  const unreadableKeys = new Set(unreadable.map(u => `${u.file}::${u.className}`))
-  const missed = expectedClasses.filter(k => !accountedClasses.has(k) && !unreadableKeys.has(k))
-  if (missed.length || unreadable.length) {
-    console.error('ERROR: the lint did not analyze every session subclass it was meant to (floor, #8274):')
-    for (const k of missed) {
-      const [f, c] = k.split('::')
-      console.error(`  ${f}  class ${c}  — found by a plain textual scan, never reached by the parser`)
-    }
+  // softened by --dry-run: a class the parser could not read is a class this lint
+  // did not check, and an OK over it says nothing.
+  //
+  // `unreadable` IS the whole floor, deliberately. An earlier draft also compared
+  // against an independent textual scan for classes the matcher never visited, and
+  // that half was removed because no input can reach it: `strip()` blanks comments
+  // and nothing else, so the stripped text and the raw text agree on every real
+  // declaration. The only shape on which they differ is a class named inside a block
+  // comment, where the scan would FAIL the lint on text that is not a class.
+  if (unreadable.length) {
+    console.error('ERROR: the lint could not read every session subclass it matched (floor, #8274):')
     for (const u of unreadable) {
       console.error(`  ${u.file}:${u.line}  class ${u.className}  — parser skipped it (${u.reason})`)
     }
@@ -677,8 +661,6 @@ function main() {
     console.error('do not lower this floor.')
     process.exit(2)
   }
-  // Zero classes read while the scan found some is the same condition: every one of
-  // them is in `missed` above, so no separate zero check is needed.
 
   if (offenders.length) {
     console.error('ERROR: the following session subclasses drop BaseSession opts on their way to super():')

@@ -668,8 +668,8 @@ export class TrimSession extends BaseSession {
 
   // #8274: the lint printed `OK: 10 session subclass(es)` over 11 because a nested
   // template literal in one constructor unbalanced the bracket matcher and the
-  // class was dropped. The floor compares the analysis with an independent textual
-  // scan, so a class the parser lost fails the run instead of vanishing from the count.
+  // class was dropped. The floor fails the run on any class the matcher visited but the
+  // parser could not read, instead of letting it vanish from the count.
   describe('floor: a class the parser lost fails the run (#8274)', () => {
     const GOOD = `
 import { BaseSession, buildBaseSessionOpts } from './base-session.js'
@@ -697,6 +697,7 @@ export class HiddenSession extends BaseSession {
       const { code, stdout, stderr } = runLint(srcDir)
       assert.equal(code, 2, `the lost class passed:\n${stdout}\n${stderr}`)
       assert.ok(/HiddenSession/.test(stderr), `must name the class:\n${stderr}`)
+      assert.ok(/parser skipped it \(unbalanced class body\)/.test(stderr), `must say why:\n${stderr}`)
       assert.ok(!/OK:/.test(stdout), 'must not print OK')
       assert.ok(Date.now() - t0 < 10000, 'the floor must fail quickly')
     })
@@ -724,6 +725,20 @@ export class HiddenSession extends BaseSession {
       cleanups.push(dir)
       const { code, stdout, stderr } = runLint(srcDir)
       assert.equal(code, 0, `${stdout}\n${stderr}`)
+    })
+
+    // Why the floor has no independent textual scan: `strip()` blanks comments only, so
+    // a class named in a block comment is the one place raw and stripped text differ,
+    // and it is not a class. It must not fail the lint.
+    test('a class declaration inside a block comment is not a session subclass', () => {
+      const { dir, srcDir } = setupFixtureTree({
+        'good.js': GOOD,
+        'commented.js': "/*\nclass GhostSession extends BaseSession {\n  constructor(opts = {}) { super({ cwd: opts.cwd }) }\n}\n*/\n",
+      })
+      cleanups.push(dir)
+      const { code, stdout, stderr } = runLint(srcDir)
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+      assert.ok(/OK: 1 session subclass/.test(stdout), stdout)
     })
 
     test('a tree with no session subclass at all is not a floor failure', () => {
