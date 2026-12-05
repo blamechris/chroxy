@@ -375,10 +375,14 @@ function findIgnoreList(origSrc, lineNo) {
 
 function findConstructorBlock(strippedSrc, classDeclIdx) {
   // Locate the `{` opening the class body, then the `constructor(` inside.
+  // #8274: "could not find the class body" and "the class has no constructor" are
+  // different facts. The first is the parser losing the class (a nested template
+  // literal unbalances findMatchingBracket) and must not read as the second, which
+  // is a legitimate skip.
   const classBodyOpen = strippedSrc.indexOf('{', classDeclIdx)
-  if (classBodyOpen === -1) return null
+  if (classBodyOpen === -1) return { unbalanced: true }
   const classBodyClose = findMatchingBracket(strippedSrc, classBodyOpen, '{', '}')
-  if (classBodyClose === -1) return null
+  if (classBodyClose === -1) return { unbalanced: true }
   const body = strippedSrc.slice(classBodyOpen, classBodyClose + 1)
   const ctorOffsetInBody = body.indexOf('constructor(')
   if (ctorOffsetInBody === -1) return null
@@ -388,6 +392,7 @@ function findConstructorBlock(strippedSrc, classDeclIdx) {
 
 function analyzeClass(filePath, origSrc, strippedSrc, classDeclIdx, className) {
   const block = findConstructorBlock(strippedSrc, classDeclIdx)
+  if (block && block.unbalanced) return { skipped: true, reason: 'unbalanced class body' }
   if (!block) {
     return { skipped: true, reason: 'no constructor found' }
   }
@@ -466,6 +471,30 @@ function analyzeClass(filePath, origSrc, strippedSrc, classDeclIdx, className) {
   // offense rather than skipping (the pre-#5367 lint skipped these, which is
   // exactly the hole the picker would have slipped through).
   return { className, unrecognizedSuper: superArgs.slice(0, 60), classDeclLine, ctorLine }
+}
+
+// #8274: skip reasons that mean "this class needs no per-key analysis" — it
+// inherits the parent constructor, or forwards every opt by spread/reference.
+// Every OTHER skip reason (unbalanced brackets, no super() call) means the
+// parser could not read the class, and the lint must not count it as checked.
+const LEGIT_SKIP_REASONS = new Set([
+  'no constructor found',
+  'super forwards rest-spread/positional',
+  'super spreads an identifier',
+])
+
+// #8274: the floor's INDEPENDENT count. A plain textual scan of the ORIGINAL
+// source — no comment stripper, no bracket matcher, nothing the analysis shares
+// — for `class X extends <session base>` at the start of a line (the anchor keeps
+// a doc comment that quotes the phrase from counting). Compared with what the
+// analysis actually visited, it catches a class the parser lost.
+function rawSessionClassNames(src, baseNames) {
+  const alt = [...baseNames].map(n => n.replace(/[$]/g, '\\$&')).join('|')
+  const re = new RegExp(`^[ \\t]*(?:export\\s+)?class\\s+([A-Za-z_$][\\w$]*)\\s+extends\\s+(?:${alt})\\b`, 'gm')
+  const names = []
+  let m
+  while ((m = re.exec(src)) !== null) names.push(m[1])
+  return names
 }
 
 function walk(dir, acc = []) {
@@ -547,9 +576,14 @@ function main() {
   const files = allFiles.filter(f => !f.endsWith('/base-session.js'))
   const offenders = []
   let analyzedCount = 0
+  // #8274 floor: every class the independent scan finds must be accounted for.
+  const expectedClasses = []   // `file::Class`, from the plain textual scan
+  const accountedClasses = new Set()  // visited AND (analyzed or legitimately skipped)
+  const unreadable = []        // visited but the parser could not read it
 
   for (const file of files) {
     const origSrc = readFileSync(file, 'utf8')
+    for (const name of rawSessionClassNames(origSrc, sessionBases)) expectedClasses.push(`${file}::${name}`)
     if (!classRe.test(origSrc)) continue
     classRe.lastIndex = 0
     const strippedSrc = strip(origSrc, file)
@@ -560,7 +594,12 @@ function main() {
       const declLine = lineOf(strippedSrc, classDeclIdx)
       const ignore = findIgnoreList(origSrc, declLine)
       const analysis = analyzeClass(file, origSrc, strippedSrc, classDeclIdx, className)
-      if (analysis.skipped) continue
+      if (analysis.skipped) {
+        if (LEGIT_SKIP_REASONS.has(analysis.reason)) accountedClasses.add(`${file}::${className}`)
+        else unreadable.push({ file, line: declLine, className, reason: analysis.reason })
+        continue
+      }
+      accountedClasses.add(`${file}::${className}`)
       analyzedCount++
 
       // #5367: `super(buildBaseSessionOpts(...))` — compliant by construction
@@ -618,6 +657,28 @@ function main() {
     }
     classRe.lastIndex = 0
   }
+
+  // #8274 floor. Exit 2 ("the lint could not do its job"), never 1 and never
+  // softened by --dry-run: a lint that read fewer classes than exist has said
+  // nothing about the ones it missed. An independent count, not a hardcoded one,
+  // so adding a provider cannot make the floor stale.
+  const unreadableKeys = new Set(unreadable.map(u => `${u.file}::${u.className}`))
+  const missed = expectedClasses.filter(k => !accountedClasses.has(k) && !unreadableKeys.has(k))
+  if (missed.length || unreadable.length) {
+    console.error('ERROR: the lint did not analyze every session subclass it was meant to (floor, #8274):')
+    for (const k of missed) {
+      const [f, c] = k.split('::')
+      console.error(`  ${f}  class ${c}  — found by a plain textual scan, never reached by the parser`)
+    }
+    for (const u of unreadable) {
+      console.error(`  ${u.file}:${u.line}  class ${u.className}  — parser skipped it (${u.reason})`)
+    }
+    console.error('A class the lint cannot read is a class it is not checking. Fix the parser or the source shape;')
+    console.error('do not lower this floor.')
+    process.exit(2)
+  }
+  // Zero classes read while the scan found some is the same condition: every one of
+  // them is in `missed` above, so no separate zero check is needed.
 
   if (offenders.length) {
     console.error('ERROR: the following session subclasses drop BaseSession opts on their way to super():')

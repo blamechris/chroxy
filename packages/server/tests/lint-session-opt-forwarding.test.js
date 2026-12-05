@@ -666,4 +666,72 @@ export class TrimSession extends BaseSession {
     })
   })
 
+  // #8274: the lint printed `OK: 10 session subclass(es)` over 11 because a nested
+  // template literal in one constructor unbalanced the bracket matcher and the
+  // class was dropped. The floor compares the analysis with an independent textual
+  // scan, so a class the parser lost fails the run instead of vanishing from the count.
+  describe('floor: a class the parser lost fails the run (#8274)', () => {
+    const GOOD = `
+import { BaseSession, buildBaseSessionOpts } from './base-session.js'
+
+export class GoodSession extends BaseSession {
+  constructor(opts = {}) {
+    super(buildBaseSessionOpts(opts))
+  }
+}
+`
+    const HIDDEN = `
+import { BaseSession, buildBaseSessionOpts } from './base-session.js'
+
+export class HiddenSession extends BaseSession {
+  constructor(opts = {}) {
+    const note = \`outer \${\`it's inner\`} tail\`
+    super(buildBaseSessionOpts(opts))
+  }
+}
+`
+    test('a class hidden by a nested template literal exits 2, names the class, and is fast', () => {
+      const { dir, srcDir } = setupFixtureTree({ 'good.js': GOOD, 'hidden.js': HIDDEN })
+      cleanups.push(dir)
+      const t0 = Date.now()
+      const { code, stdout, stderr } = runLint(srcDir)
+      assert.equal(code, 2, `the lost class passed:\n${stdout}\n${stderr}`)
+      assert.ok(/HiddenSession/.test(stderr), `must name the class:\n${stderr}`)
+      assert.ok(!/OK:/.test(stdout), 'must not print OK')
+      assert.ok(Date.now() - t0 < 10000, 'the floor must fail quickly')
+    })
+
+    test('control: the same tree without the hidden class passes and counts one class', () => {
+      const { dir, srcDir } = setupFixtureTree({ 'good.js': GOOD })
+      cleanups.push(dir)
+      const { code, stdout, stderr } = runLint(srcDir)
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+      assert.ok(/OK: 1 session subclass/.test(stdout), stdout)
+    })
+
+    test('--dry-run does not soften the floor', () => {
+      const { dir, srcDir } = setupFixtureTree({ 'hidden.js': HIDDEN })
+      cleanups.push(dir)
+      const result = spawnSync(process.execPath, [LINT_SCRIPT, '--src-dir', srcDir, '--dry-run'], { encoding: 'utf8' })
+      assert.equal(result.status, 2)
+    })
+
+    test('a class that legitimately has no constructor is not a floor failure', () => {
+      const { dir, srcDir } = setupFixtureTree({
+        'good.js': GOOD,
+        'inherit.js': "import { BaseSession } from './base-session.js'\nexport class InheritSession extends BaseSession {\n  hello() { return 1 }\n}\n",
+      })
+      cleanups.push(dir)
+      const { code, stdout, stderr } = runLint(srcDir)
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+    })
+
+    test('a tree with no session subclass at all is not a floor failure', () => {
+      const { dir, srcDir } = setupFixtureTree({})
+      cleanups.push(dir)
+      const { code, stdout, stderr } = runLint(srcDir)
+      assert.equal(code, 0, `${stdout}\n${stderr}`)
+    })
+  })
+
 })

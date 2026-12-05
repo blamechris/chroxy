@@ -411,6 +411,10 @@ describe('ClaudeTuiSession', () => {
         ['exit 0 with loggedIn:false (contradictory)', () => ({ status: 0, stdout: JSON.stringify({ loggedIn: false }) })],
         ['loggedIn is the string "false"', () => ({ status: 1, stdout: JSON.stringify({ loggedIn: 'false' }) })],
         ['the runner returns nothing', () => undefined],
+        // #8274: `logged_in` switches the warmup footer scan OFF, so it needs the strict
+        // answer. Both of these would flip to it under `!== false`.
+        ['exit 0 with JSON that omits loggedIn', () => ({ status: 0, stdout: '{}' })],
+        ['exit 0 with loggedIn as the string "true"', () => ({ status: 0, stdout: JSON.stringify({ loggedIn: 'true' }) })],
       ]) {
         it(`fails open when ${name}`, async () => {
           const { s, calls, spawns, errors } = probeSession(runner)
@@ -502,6 +506,20 @@ describe('ClaudeTuiSession', () => {
           assert.equal(warns.length, 1)
           assert.ok(!warns[0].includes('A'.repeat(20)), 'a token-shaped run must not reach the log')
           assert.ok(warns[0].length < 600, `warn stays bounded (${warns[0].length} chars)`)
+        })
+
+        // #8274: the logger redacts downstream too, so a call-site `redactSensitive` is
+        // invisible unless the token straddles the 200-character cut. Here it begins at
+        // character 185: cut first, the token is a 15-character stub no pattern matches;
+        // redacted first, the whole run is replaced before the cut.
+        it('redacts BEFORE it truncates: a token straddling the 200-character cut does not leak its head', async () => {
+          const stderr = `${'x'.repeat(184)} sk-ant-api03-${'A'.repeat(40)}`
+          assert.ok(stderr.indexOf('sk-ant') > 180 && stderr.indexOf('sk-ant') < 190, 'premise: the token starts near character 185')
+          const { s } = probeSession(() => ({ status: 2, stdout: 'not json', stderr }))
+          session = s
+          await s._spawnPty(true)
+          assert.equal(warns.length, 1)
+          assert.ok(!warns[0].includes('sk-ant'), `the token head leaked into the warning: ${warns[0].slice(0, 400)}`)
         })
 
         it('stays at debug for every other inconclusive path (no warn)', async () => {
@@ -2147,6 +2165,29 @@ describe('ClaudeTuiSession', () => {
         const tail = tailAfter(s, bytes)
         assert.ok(!s._scanOutputForLoginFooter(), `${name} must NOT match; stripped tail was ${JSON.stringify(tail)}`)
       }
+    })
+
+    // #8274: the required argument is what keeps a turn-time caller from scanning the
+    // whole tail (resumed history included). A whole-tail default would make a bare
+    // call match the banners below.
+    it('_scanOutputForAuthFailure takes its tail as a REQUIRED argument: a bare call matches nothing', () => {
+      const s = makeSession()
+      const tail = tailAfter(s, HISTORY_WITH_BANNERS + FOOTER_LOGGED_OUT)
+      assert.equal(s._scanOutputForAuthFailure(tail), true, 'control: handed the same tail, it matches')
+      assert.equal(s._scanOutputForAuthFailure(), false)
+    })
+
+    // #8274: the post-timeout fallback in _spawnPty, the warmup loop, start()'s re-scan
+    // and the no-turn _onPtyGone path must all reach the footer scan through
+    // `_scanWarmupOutputForAuthFailure`, which switches it off after a positive probe.
+    // A direct `_scanOutputForLoginFooter()` anywhere else is the bypass: the suite
+    // stayed green when the fallback made it.
+    it('_scanOutputForLoginFooter has exactly one call site, inside _scanWarmupOutputForAuthFailure', () => {
+      const src = readFileSync(fileURLToPath(new URL('../src/claude-tui-session.js', import.meta.url)), 'utf8')
+      const callSites = src.match(/[.\]]_scanOutputForLoginFooter\s*\(/g) || []
+      assert.equal(callSites.length, 1, `expected one call site, found ${callSites.length}`)
+      const inWrapper = /_scanWarmupOutputForAuthFailure\(\)\s*\{[^}]*\bthis\._scanOutputForLoginFooter\(\)/.test(src)
+      assert.ok(inWrapper, 'the one call must sit inside _scanWarmupOutputForAuthFailure')
     })
 
     it('start() rejects with AUTH_REQUIRED when the footer appears during warmup (#8223)', async () => {

@@ -111,7 +111,7 @@ describe('ClaudeChannelSession scaffold (#3953)', () => {
     it('credentials are optional and do NOT accept ANTHROPIC_API_KEY', () => {
       assert.deepEqual(pf.credentials.envVars, [])
       assert.equal(pf.credentials.optional, true)
-      assert.match(pf.credentials.hint, /claude login/)
+      assert.match(pf.credentials.hint, /claude auth login/)
       assert.match(pf.credentials.hint, /ANTHROPIC_API_KEY/)
     })
   })

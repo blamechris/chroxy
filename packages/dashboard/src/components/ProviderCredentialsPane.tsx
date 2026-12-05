@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useConnectionStore } from '../store/connection'
 import type { ProviderCredentialEntry } from '../store/types'
+import { CLAUDE_LOGIN_COMMAND } from '@chroxy/store-core'
 
 const WS_CLOSED_MESSAGE =
   'Not connected to the server — your change was not saved. Reconnect and try again.'
@@ -256,7 +257,7 @@ export function ProviderCredentialsPane({ isOpen }: { isOpen: boolean }) {
 
       <p className="settings-hint">
         OAuth status is read-only. To sign in with a Claude subscription, run{' '}
-        <code>claude login</code> in a terminal — see the providers docs.
+        <code>{CLAUDE_LOGIN_COMMAND}</code> in a terminal — see the providers docs.
       </p>
     </section>
   )
