@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, symlinkSync, existsSync, statSync, readdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, symlinkSync, existsSync, statSync, readdirSync, mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import {
@@ -278,14 +278,16 @@ test('replace validation failures throw, keep the old page served and leave no s
   try {
     const v1 = store.publish({ title: 'v1', files: [{ path: 'index.html', content: '<h1>old</h1>' }] })
     const treeBefore = snapshotTree(dir)
+    // Each case pins its own message: a bare Error check is satisfied by any
+    // throw at all (including a TypeError from a missing method).
     const bad = [
-      [{ path: '../escape.html', content: 'x' }, { path: 'index.html', content: 'x' }], // traversal
-      [{ path: 'other.html', content: 'x' }], // no index.html
-      [{ path: 'index.html', content: 'x'.repeat(65) }], // over the per-page cap
-      [], // empty
+      [[{ path: '../escape.html', content: 'x' }, { path: 'index.html', content: 'x' }], /Invalid page file path/], // traversal
+      [[{ path: 'other.html', content: 'x' }], /requires an "index\.html" file/], // no index.html
+      [[{ path: 'index.html', content: 'x'.repeat(65) }], /Page too large/], // over the per-page cap
+      [[], /non-empty files array/], // empty
     ]
-    for (const files of bad) {
-      assert.throws(() => store.replace(v1.slug, { title: 'v2', files }), Error)
+    for (const [files, re] of bad) {
+      assert.throws(() => store.replace(v1.slug, { title: 'v2', files }), re)
     }
     assert.equal(readFileSync(store.resolveFile(v1.slug, ''), 'utf8'), '<h1>old</h1>')
     assert.equal(store.get(v1.slug).title, 'v1')
@@ -329,4 +331,53 @@ test('replace leaves no staging or old dir behind on success, and keeps 0700/060
     assert.equal(statSync(join(dir, v1.slug, 'index.html')).mode & 0o777, 0o600)
     assert.equal(statSync(join(dir, v1.slug, 'sub', 'a.css')).mode & 0o777, 0o600)
   } finally { cleanup() }
+})
+
+test('replace without a title keeps the page\'s current title', () => {
+  const { store, cleanup } = freshStore()
+  try {
+    const v1 = publishTwoFiles(store)
+    const v2 = store.replace(v1.slug, { files: [{ path: 'index.html', content: '<p>n</p>' }] })
+    assert.equal(v2.title, 'v1')
+    assert.equal(store.get(v1.slug).title, 'v1')
+  } finally { cleanup() }
+})
+
+test('inherited property names are not pages: replace/get/remove/resolveFile treat them as unknown', () => {
+  const { store, dir, cleanup } = freshStore()
+  try {
+    publishTwoFiles(store)
+    const treeBefore = snapshotTree(dir)
+    // Both are valid slug shapes (16-64 base64url chars) that exist on Object.prototype.
+    for (const name of ['__defineGetter__', 'propertyIsEnumerable']) {
+      assert.equal(isValidSlug(name), true, name)
+      assert.equal(store.get(name), null, `get ${name}`)
+      assert.equal(store.remove(name), false, `remove ${name}`)
+      assert.equal(store.resolveFile(name, ''), null, `resolveFile ${name}`)
+      assert.equal(store.replace(name, { files: [{ path: 'index.html', content: 'x' }] }), null, `replace ${name}`)
+    }
+    assert.deepEqual(snapshotTree(dir), treeBefore)
+    assert.equal(store.list().length, 1)
+  } finally { cleanup() }
+})
+
+test('replace of an invalid slug is null even when the manifest holds an entry under that key', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'chroxy-pages-'))
+  try {
+    // A hand-edited / corrupted manifest with an entry under a non-slug key.
+    mkdirSync(join(dir, 'short'), { recursive: true })
+    writeFileSync(join(dir, 'short', 'index.html'), '<p>keep</p>')
+    writeFileSync(join(dir, 'index.json'), JSON.stringify({
+      version: 1, pages: { short: { slug: 'short', title: 't', createdAt: 1, bytes: 11, entry: 'index.html' } },
+    }))
+    const store = new PagesStore({ pagesDir: dir })
+    const treeBefore = snapshotTree(dir)
+    const manifestBefore = readFileSync(join(dir, 'index.json'), 'utf8')
+    assert.equal(store.replace('short', { files: [{ path: 'index.html', content: 'x' }] }), null)
+    assert.equal(store.get('short'), null)
+    assert.equal(store.remove('short'), false)
+    assert.equal(store.resolveFile('short', ''), null)
+    assert.deepEqual(snapshotTree(dir), treeBefore)
+    assert.equal(readFileSync(join(dir, 'index.json'), 'utf8'), manifestBefore)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

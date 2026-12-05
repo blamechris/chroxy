@@ -811,7 +811,11 @@ export function createHttpHandler(server, { dashboardDist } = {}) {
             res.end(JSON.stringify({ error: 'unauthorized' }))
             return
           }
-          const title = typeof parsed.title === 'string' ? parsed.title : 'Untitled'
+          // A replace with no title keeps the page's current one (store default);
+          // a fresh publish defaults to 'Untitled'.
+          const title = typeof parsed.title === 'string'
+            ? parsed.title
+            : (parsed.replace !== undefined ? undefined : 'Untitled')
           // Optional `replace: "<slug>"` republishes that page in place (same
           // slug, same share URL). Same primary-only gate as a fresh publish.
           const replaceSlug = parsed.replace

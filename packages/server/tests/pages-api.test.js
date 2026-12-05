@@ -249,3 +249,15 @@ test('POST replace needs the primary token (bound → 403, none → 403)', async
   assert.equal(noauth.status, 403)
   assert.match(await (await fetch(`${base}/p/${first.slug}/`)).text(), /<h1>safe<\/h1>/)
 })
+
+test('POST replace without a title keeps the old title; a fresh publish still defaults to Untitled', async () => {
+  const first = await publishVia('<h1>v1</h1>', 'v1')
+  const res = await fetch(`${base}/api/pages`, {
+    method: 'POST', headers: auth(), body: JSON.stringify({ html: '<h1>v2</h1>', replace: first.slug }),
+  })
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).title, 'v1')
+  assert.equal((await listPages()).find((p) => p.slug === first.slug).title, 'v1')
+  const fresh = await fetch(`${base}/api/pages`, { method: 'POST', headers: auth(), body: JSON.stringify({ html: '<p>x</p>' }) })
+  assert.equal((await fresh.json()).title, 'Untitled')
+})

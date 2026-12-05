@@ -115,6 +115,16 @@ export class PagesStore {
     }
   }
 
+  /**
+   * Manifest entry for a slug, or null. Own-property only: `pages` is a plain
+   * object, so a slug-shaped inherited name (`__defineGetter__`,
+   * `propertyIsEnumerable`) must not resolve to a prototype member.
+   */
+  _entry(slug) {
+    if (!isValidSlug(slug)) return null
+    return Object.hasOwn(this._manifest.pages, slug) ? this._manifest.pages[slug] : null
+  }
+
   /** Mint a fresh, unique, cryptographically-random base64url slug. */
   _mintSlug() {
     for (let i = 0; i < 8; i++) {
@@ -227,9 +237,8 @@ export class PagesStore {
    * validated before the live page is touched; the new files are staged under a
    * dot-prefixed name (never a valid slug, so never servable).
    */
-  replace(slug, { title = 'Untitled', files } = {}) {
-    if (!isValidSlug(slug)) return null
-    const old = this._manifest.pages[slug]
+  replace(slug, { title, files } = {}) {
+    const old = this._entry(slug)
     if (!old) return null
 
     const { prepared, bytes } = this._validateFiles(files)
@@ -268,7 +277,8 @@ export class PagesStore {
 
     const meta = {
       ...old,
-      title: String(title).slice(0, 200),
+      // No title supplied: keep the page's current one.
+      title: title === undefined ? old.title : String(title).slice(0, 200),
       bytes,
       updatedAt: Date.now(),
     }
@@ -296,8 +306,7 @@ export class PagesStore {
 
   /** Manifest entry for a slug, or null. */
   get(slug) {
-    if (!isValidSlug(slug)) return null
-    return this._manifest.pages[slug] || null
+    return this._entry(slug)
   }
 
   /** All published pages, newest first. */
@@ -307,7 +316,7 @@ export class PagesStore {
 
   /** Delete a page (revokes its share link). Returns true if it existed. */
   remove(slug) {
-    if (!isValidSlug(slug) || !this._manifest.pages[slug]) return false
+    if (!this._entry(slug)) return false
     delete this._manifest.pages[slug]
     this._saveManifest()
     try { rmSync(join(this._pagesDir, slug), { recursive: true, force: true }) } catch { /* best-effort */ }
@@ -321,8 +330,7 @@ export class PagesStore {
    * defence). An empty relPath resolves to the page's entry (index.html).
    */
   resolveFile(slug, relPath) {
-    if (!isValidSlug(slug)) return null
-    const meta = this._manifest.pages[slug]
+    const meta = this._entry(slug)
     if (!meta) return null
 
     const rel = (!relPath || relPath === '' || relPath === '/') ? meta.entry || DEFAULT_ENTRY : this._safeRelPath(relPath)

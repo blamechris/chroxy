@@ -183,3 +183,29 @@ test('publish --replace --json 404 prints the failure object', async () => {
   assert.equal(JSON.parse(s.out[0]).status, 404)
   assert.deepEqual(s.err, [])
 })
+
+test('publish --replace "" is sent to the server and fails; it never mints a page', async () => {
+  const { fetchFn, calls } = mockFetch(() => jsonRes(404, { error: 'no page with that slug' }))
+  const s = sink()
+  const res = await runPublishCmd('report.html', { replace: '' }, {
+    readConnectionInfo: () => CONN, readFile: () => '<h1>hi</h1>', fetchFn, write: s.write, writeErr: s.writeErr,
+  })
+  const sent = JSON.parse(calls[0].opts.body)
+  assert.equal('replace' in sent, true)
+  assert.equal(sent.replace, '')
+  assert.equal(res.ok, false)
+  assert.deepEqual(s.out, [])
+  assert.equal(s.err.some((l) => /Published/.test(l)), false)
+  assert.deepEqual(s.err, ['No page with slug ; nothing was published.'])
+})
+
+test('publish --replace: only the route\'s unknown-slug 404 gets the nothing-published message', async () => {
+  // A 404 from something else (e.g. a daemon with no pages store) is a generic failure.
+  const { fetchFn } = mockFetch(() => jsonRes(404, { error: 'Not found' }))
+  const s = sink()
+  const res = await runPublishCmd('report.html', { replace: 'Gone0000000000000000' }, {
+    readConnectionInfo: () => CONN, readFile: () => '<h1>hi</h1>', fetchFn, write: s.write, writeErr: s.writeErr,
+  })
+  assert.equal(res.ok, false)
+  assert.deepEqual(s.err, ['Request failed: Not found'])
+})

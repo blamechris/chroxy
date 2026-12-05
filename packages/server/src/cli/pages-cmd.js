@@ -88,12 +88,15 @@ export async function runPublishCmd(filePath, options = {}, deps = {}) {
   }
   const title = options.title || basename(filePath).replace(/\.[^.]+$/, '') || 'Untitled'
 
+  // `!== undefined`, not truthiness: an empty `--replace ""` (e.g. an unset
+  // $SLUG) must still be sent so the server rejects it, never mint a new page.
+  const replacing = options.replace !== undefined
   const replaceSlug = options.replace
-  const body = replaceSlug ? { title, html, replace: replaceSlug } : { title, html }
+  const body = replacing ? { title, html, replace: replaceSlug } : { title, html }
   const result = await daemonRequest('POST', '/api/pages', deps, { body })
   if (!result.ok) {
     if (options.json) write(JSON.stringify(result, null, 2))
-    else if (replaceSlug && result.reason === 'http_error' && result.status === 404) {
+    else if (replacing && result.reason === 'http_error' && result.status === 404 && result.message === 'no page with that slug') {
       writeErr(`No page with slug ${replaceSlug}; nothing was published.`)
     } else reportFailure(result, writeErr)
     return result
@@ -101,7 +104,7 @@ export async function runPublishCmd(filePath, options = {}, deps = {}) {
   const url = result.publicBase ? `${result.publicBase}${result.json.path}` : result.json.path
   const out = { ok: true, slug: result.json.slug, url, title: result.json.title }
   if (options.json) write(JSON.stringify(out, null, 2))
-  else write(`${replaceSlug ? 'Replaced' : 'Published'} "${out.title}" → ${url}`)
+  else write(`${replacing ? 'Replaced' : 'Published'} "${out.title}" → ${url}`)
   return out
 }
 
