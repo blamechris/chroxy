@@ -64,6 +64,20 @@ const STATUS_LABEL: Record<SessionDerivedStatus, string> = {
   idle: 'Idle',
 }
 
+/** External sessions add `waiting` (blocked on a permission prompt, #9529). */
+const EXTERNAL_STATUS_LABEL: Record<ExternalSessionEntry['status'], string> = {
+  running: 'Running',
+  idle: 'Idle',
+  waiting: 'Waiting for approval',
+}
+
+/** Human label for an external session's emitter source; unknown sources show raw. */
+export function externalSourceLabel(source: string): string {
+  if (source === 'claude-hooks') return 'Claude Code'
+  if (source === 'codex-hooks') return 'Codex'
+  return source
+}
+
 /** running/blocked/failed chips for a rollup (idle implied; omitted to cut noise). */
 function RollupChips({ rollup, testidPrefix }: {
   rollup: { running: number; blocked: number; failed: number; idle: number }
@@ -215,6 +229,9 @@ export function CrossSessionMissionControl({ activity, sessions, external = [], 
                     control affordance — render a static row, not a toggle. */}
                 <div className={`control-room-entry mission-control-session-row status-${s.status} is-readonly`} data-status={s.status}>
                   <span className="control-room-entry-label mission-control-session-name">{s.name}</span>
+                  <span className="mc-source" data-testid={`mission-control-external-source-${s.sessionId}`}>
+                    {externalSourceLabel(s.source)}
+                  </span>
                   {s.subagents > 0 && (
                     <span className="mc-subagents" data-testid={`mission-control-external-subagents-${s.sessionId}`}>
                       {s.subagents} subagent{s.subagents === 1 ? '' : 's'}
@@ -224,9 +241,9 @@ export function CrossSessionMissionControl({ activity, sessions, external = [], 
                     className={`control-room-status-badge status-${s.status}`}
                     data-testid={`mission-control-external-status-${s.sessionId}`}
                     role="status"
-                    aria-label={`Status: ${STATUS_LABEL[s.status]}`}
+                    aria-label={`Status: ${EXTERNAL_STATUS_LABEL[s.status]}`}
                   >
-                    {STATUS_LABEL[s.status]}
+                    {EXTERNAL_STATUS_LABEL[s.status]}
                   </span>
                 </div>
               </li>

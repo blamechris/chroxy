@@ -277,7 +277,11 @@ export const ExternalSessionEntrySchema = z.object({
   name: z.string().max(256),
   project: z.string().max(256).nullable(),
   cwd: z.string().max(4096).nullable(),
-  status: z.enum(['running', 'idle']),
+  /**
+   * 'waiting' = blocked on a permission prompt (a `notification` hook event);
+   * cleared by tool use, prompt submit, stop or an idle prompt.
+   */
+  status: z.enum(['running', 'idle', 'waiting']),
   /** Active subagent count folded from subagent_start/subagent_stop. */
   subagents: z.number().int().nonnegative(),
   /** Newest event time (epoch ms). */

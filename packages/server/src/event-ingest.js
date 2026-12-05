@@ -508,10 +508,6 @@ export function handleEventIngest(server, req, res) {
       }
 
       const pushManager = server.pushManager
-      if (!pushManager || typeof pushManager.send !== 'function') {
-        sendJson(res, 503, { error: 'notification pipeline unavailable' })
-        return
-      }
 
       let mapping = INGEST_CATEGORY_FOR_TYPE[event.type]
       // Schema enum and this map are kept in lockstep; belt-and-braces only.
@@ -525,22 +521,6 @@ export function handleEventIngest(server, req, res) {
       // is what keys the per-project status embed.
       const data = event.data || {}
 
-      if (event.type === 'wave_complete') {
-        const { duplicate } = recordContinuation(server, event)
-        if (!duplicate) {
-          Promise.resolve(pushManager.send('continuation', mapping.title, mapping.body,
-            { seedPath: data.seedPath, cwd: data.cwd }, 'continuation'))
-            .catch(() => log.warn('Continuation notification delivery failed'))
-        }
-        sendJson(res, 200, { ok: true, category: 'continuation' })
-        return
-      }
-
-      // #5439 GAP A: split the Notification hook by its discriminator —
-      // idle prompts are "ready for input" (idle embed), not approvals.
-      if (event.type === 'notification' && data.notificationType === 'idle_prompt') {
-        mapping = INGEST_IDLE_PROMPT_MAPPING
-      }
       // #7105: bound the derived project HERE, at the single site that mints
       // it, rather than per-consumer. An explicit `event.project` is already
       // wire-capped at 256 by IngestEventSchema, but the derived branch is a
@@ -558,6 +538,53 @@ export function handleEventIngest(server, req, res) {
         ? derivedProject.slice(0, MAX_EXTERNAL_PROJECT_CHARS)
         : derivedProject
 
+      // Registry-only events feed the external-session registry and nothing
+      // else (no push/Discord): (a) worktree-tagged events (the hooks emit them
+      // so Claude Code desktop sessions, which live under .claude/worktrees/,
+      // show up) — except subagent events, which keep the full path so the
+      // per-project embed still counts them; (b) every event but
+      // wave_complete/status when `notifications.ingest.forward` is false.
+      const isSubagentEvent = event.type === 'subagent_start' || event.type === 'subagent_stop'
+      const worktreeOnly = data.worktree === true && !isSubagentEvent
+      const forwardDisabled = server.config?.notifications?.ingest?.forward === false
+      const registryOnly = event.type !== 'wave_complete' && (worktreeOnly || forwardDisabled)
+
+      if (!registryOnly && (!pushManager || typeof pushManager.send !== 'function')) {
+        sendJson(res, 503, { error: 'notification pipeline unavailable' })
+        return
+      }
+
+      const registryMeta = {
+        project,
+        cwd: typeof data.cwd === 'string' ? data.cwd : null,
+        ts: typeof event.ts === 'number' ? event.ts : undefined,
+        ...(typeof data.notificationType === 'string' ? { notificationType: data.notificationType } : {}),
+      }
+
+      if (worktreeOnly) {
+        // Must not touch the per-project counters/tracker (they key the
+        // Discord embed): behave as if the event never arrived.
+        server.sessionManager?.recordExternalSessionEvent?.(event.type, event.source, event.sessionId, registryMeta)
+        sendJson(res, 200, { ok: true, category: null, registryOnly: true })
+        return
+      }
+
+      if (event.type === 'wave_complete') {
+        const { duplicate } = recordContinuation(server, event)
+        if (!duplicate) {
+          Promise.resolve(pushManager.send('continuation', mapping.title, mapping.body,
+            { seedPath: data.seedPath, cwd: data.cwd }, 'continuation'))
+            .catch(() => log.warn('Continuation notification delivery failed'))
+        }
+        sendJson(res, 200, { ok: true, category: 'continuation' })
+        return
+      }
+
+      // #5439 GAP A: split the Notification hook by its discriminator —
+      // idle prompts are "ready for input" (idle embed), not approvals.
+      if (event.type === 'notification' && data.notificationType === 'idle_prompt') {
+        mapping = INGEST_IDLE_PROMPT_MAPPING
+      }
       // Server-side subagent counting (#5413 Phase 4): fold subagent_start/
       // subagent_stop into the per-(source, sessionId) aggregate (session_end
       // clears it), and surface the active count on every event so the
@@ -606,11 +633,12 @@ export function handleEventIngest(server, req, res) {
       // read-only entries. Per-(source, sessionId), unlike the per-project
       // counters above — mission control lists individual sessions. Pure
       // observability; the SessionManager helper swallows its own errors.
-      server.sessionManager?.recordExternalSessionEvent?.(event.type, event.source, event.sessionId, {
-        project,
-        cwd: typeof data.cwd === 'string' ? data.cwd : null,
-        ts: typeof event.ts === 'number' ? event.ts : undefined,
-      })
+      server.sessionManager?.recordExternalSessionEvent?.(event.type, event.source, event.sessionId, registryMeta)
+
+      if (registryOnly) {
+        sendJson(res, 200, { ok: true, category: null, registryOnly: true })
+        return
+      }
 
       const title = typeof data.title === 'string' && data.title.length > 0 ? data.title : mapping.title
       let notifyBody = typeof data.message === 'string' && data.message.length > 0 ? data.message : mapping.body

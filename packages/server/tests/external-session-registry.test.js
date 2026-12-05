@@ -171,3 +171,78 @@ describe('ExternalSessionRegistry - composite key is unambiguous (#7103)', () =>
     assert.equal(r.getSessions()[0].source, `a${NUL}b`)
   })
 })
+
+// #9529 — `waiting` status (blocked on a permission prompt).
+describe('ExternalSessionRegistry waiting status (#9529)', () => {
+  const status = (r) => r.getSessions()[0].status
+
+  it('a permission_prompt notification sets waiting, winning over running', () => {
+    const r = new ExternalSessionRegistry()
+    r.record('user_prompt_submit', 'cli', 's1')
+    assert.equal(status(r), 'running')
+    r.record('notification', 'cli', 's1', { notificationType: 'permission_prompt' })
+    assert.equal(status(r), 'waiting')
+  })
+
+  it('a notification with no notificationType sets waiting', () => {
+    const r = new ExternalSessionRegistry()
+    r.record('notification', 'cli', 's1', {})
+    assert.equal(status(r), 'waiting')
+  })
+
+  it('waiting wins over idle (no turn in flight)', () => {
+    const r = new ExternalSessionRegistry()
+    r.record('session_start', 'cli', 's1')
+    r.record('notification', 'cli', 's1', { notificationType: 'permission_prompt' })
+    assert.equal(status(r), 'waiting')
+  })
+
+  for (const [clearer, meta, expected] of [
+    ['post_tool_use', {}, 'running'],
+    ['user_prompt_submit', {}, 'running'],
+    ['stop', {}, 'idle'],
+    ['notification', { notificationType: 'idle_prompt' }, 'running'],
+  ]) {
+    it(`${clearer}${meta.notificationType ? ` (${meta.notificationType})` : ''} clears waiting`, () => {
+      const r = new ExternalSessionRegistry()
+      r.record('user_prompt_submit', 'cli', 's1')
+      r.record('notification', 'cli', 's1', { notificationType: 'permission_prompt' })
+      assert.equal(status(r), 'waiting')
+      r.record(clearer, 'cli', 's1', meta)
+      assert.equal(status(r), expected)
+    })
+  }
+
+  it('subagent events do NOT clear waiting', () => {
+    const r = new ExternalSessionRegistry()
+    r.record('notification', 'cli', 's1', {})
+    r.record('subagent_start', 'cli', 's1')
+    assert.equal(status(r), 'waiting')
+    r.record('subagent_stop', 'cli', 's1')
+    assert.equal(status(r), 'waiting')
+  })
+
+  it('an unrelated notificationType neither sets nor clears waiting', () => {
+    const r = new ExternalSessionRegistry()
+    r.record('notification', 'cli', 's1', { notificationType: 'auth_success' })
+    assert.equal(status(r), 'idle')
+    r.record('notification', 'cli', 's1', {})
+    r.record('notification', 'cli', 's1', { notificationType: 'auth_success' })
+    assert.equal(status(r), 'waiting')
+  })
+
+  it('session_end removes a waiting entry', () => {
+    const r = new ExternalSessionRegistry()
+    r.record('notification', 'cli', 's1', {})
+    r.record('session_end', 'cli', 's1')
+    assert.equal(r.getSessions().length, 0)
+  })
+
+  it('waiting is per (source, sessionId)', () => {
+    const r = new ExternalSessionRegistry()
+    r.record('notification', 'a', 's1', {})
+    r.record('session_start', 'b', 's1')
+    const by = Object.fromEntries(r.getSessions().map((s) => [s.source, s.status]))
+    assert.deepEqual(by, { a: 'waiting', b: 'idle' })
+  })
+})

@@ -279,6 +279,7 @@ export declare const ExternalSessionEntrySchema: z.ZodObject<{
     status: z.ZodEnum<{
         running: "running";
         idle: "idle";
+        waiting: "waiting";
     }>;
     subagents: z.ZodNumber;
     lastActivityTs: z.ZodNumber;
@@ -296,6 +297,7 @@ export declare const ServerExternalSessionsSnapshotSchema: z.ZodObject<{
         status: z.ZodEnum<{
             running: "running";
             idle: "idle";
+            waiting: "waiting";
         }>;
         subagents: z.ZodNumber;
         lastActivityTs: z.ZodNumber;

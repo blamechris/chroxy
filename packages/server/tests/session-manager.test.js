@@ -4160,3 +4160,24 @@ describe('#5665 — monthly programmatic-credit budget meter', () => {
     assert.equal(status.exceeded, false)
   })
 })
+
+describe('SessionManager.getExternalSessions managed-id filter (#9529)', () => {
+  it('hides external entries whose id is a managed session conversation id, at read time', () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    mgr.recordExternalSessionEvent('user_prompt_submit', 'claude-hooks', 'conv-managed', { project: 'p' })
+    mgr.recordExternalSessionEvent('user_prompt_submit', 'claude-hooks', 'conv-external', { project: 'q' })
+    assert.deepEqual(mgr.getExternalSessions().map((s) => s.sessionId).sort(), ['conv-external', 'conv-managed'])
+
+    // The id becomes known only after the first event: the filter must apply late.
+    const session = new EventEmitter()
+    session.isRunning = false
+    session.destroy = () => {}
+    session.resumeSessionId = 'conv-managed'
+    mgr._sessions.set('s1', { session, type: 'cli', name: 'S1', cwd: '/tmp' })
+    assert.deepEqual(mgr.getExternalSessions().map((s) => s.sessionId), ['conv-external'])
+
+    // A managed session without a conversation id hides nothing.
+    session.resumeSessionId = null
+    assert.equal(mgr.getExternalSessions().length, 2)
+  })
+})

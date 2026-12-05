@@ -414,6 +414,9 @@ function isStale(generatedAt: string | undefined): boolean {
  * and latches the switching skeleton. The store action is only the fallback for a
  * caller that mounts the view without App (tests, storybook-style hosts).
  */
+/** How often the mission-control tab re-requests the external-session list. */
+export const EXTERNAL_SESSIONS_POLL_MS = 15_000
+
 function MissionControlTab({ onSwitchSession }: { onSwitchSession?: (sessionId: string) => void } = {}) {
   const activity = useConnectionStore((s) => s.activity)
   const sessions = useConnectionStore((s) => s.sessions)
@@ -421,8 +424,13 @@ function MissionControlTab({ onSwitchSession }: { onSwitchSession?: (sessionId: 
   // state: request a snapshot on open so they appear alongside managed ones.
   const externalSnapshot = useConnectionStore((s) => s.externalSessionsSnapshot)
   const requestExternalSessions = useConnectionStore((s) => s.requestExternalSessions)
+  // The external list is a pull survey, so re-request it while this tab is
+  // mounted (#9529). One interval per mount; cleared on unmount. When the
+  // socket is closed `requestExternalSessions` returns false and sends nothing.
   useEffect(() => {
     requestExternalSessions()
+    const timer = setInterval(() => { requestExternalSessions() }, EXTERNAL_SESSIONS_POLL_MS)
+    return () => clearInterval(timer)
   }, [requestExternalSessions])
   const metas = sessions.map((s) => ({
     sessionId: s.sessionId,

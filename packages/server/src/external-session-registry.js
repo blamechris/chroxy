@@ -12,9 +12,13 @@
  * Fidelity is whatever the hook stream provides — there is no PTY/control
  * handle for a session chroxy didn't launch, so entries carry only:
  *   - project / cwd (for grouping + display; latest non-empty wins)
- *   - status — 'running' while a turn is in flight (user_prompt_submit until
- *     stop/session_end), else 'idle'. External sessions can't surface
- *     'blocked'/'failed' (no permission/respawn signal crosses the hook wire).
+ *   - status — 'waiting' while the session is blocked on a permission prompt
+ *     (a `notification` event whose notificationType is 'permission_prompt' or
+ *     absent; wins over running/idle; cleared by post_tool_use,
+ *     user_prompt_submit, stop, or an 'idle_prompt' notification — subagent
+ *     events do NOT clear it), else 'running' while a turn is in flight
+ *     (user_prompt_submit until stop/session_end), else 'idle'. External
+ *     sessions can't surface 'failed' (no respawn signal crosses the hook wire).
  *   - subagents — active count, folded from subagent_start/subagent_stop
  *     exactly like {@link SubagentCounter} (floored at 0; stops can outnumber
  *     starts after a daemon restart)
@@ -90,7 +94,7 @@ export class ExternalSessionRegistry {
     this._ttlMs = ttlMs
     this._maxEntries = maxEntries
     this._now = now
-    /** @type {Map<string, { source: string, sessionId: string, project: string|null, cwd: string|null, turnInFlight: boolean, subagents: number, lastActivityTs: number, touchedAt: number }>} */
+    /** @type {Map<string, { source: string, sessionId: string, project: string|null, cwd: string|null, turnInFlight: boolean, awaitingPermission: boolean, subagents: number, lastActivityTs: number, touchedAt: number }>} */
     this._entries = new Map()
     this._lastSweepAt = 0
   }
@@ -126,7 +130,8 @@ export class ExternalSessionRegistry {
    * Fold one ingested event into the registry. No-ops (returns false) when the
    * event has no sessionId; otherwise updates/creates the entry and returns
    * true. `meta.project` / `meta.cwd` overwrite the entry's values only when
-   * non-empty (latest wins). `meta.ts` (epoch ms) sets lastActivityTs.
+   * non-empty (latest wins). `meta.ts` (epoch ms) sets lastActivityTs. `meta.notificationType`
+   * (string|undefined) discriminates a `notification` event.
    */
   record(type, source, sessionId, meta = {}) {
     if (typeof sessionId !== 'string' || sessionId.length === 0) return false
@@ -149,6 +154,14 @@ export class ExternalSessionRegistry {
     let turnInFlight = prev?.turnInFlight ?? false
     if (type === 'user_prompt_submit') turnInFlight = true
     else if (type === 'stop') turnInFlight = false
+    let awaitingPermission = prev?.awaitingPermission ?? false
+    if (type === 'notification') {
+      const nt = meta.notificationType
+      if (nt === 'idle_prompt') awaitingPermission = false
+      else if (nt === 'permission_prompt' || nt === undefined || nt === null || nt === '') awaitingPermission = true
+    } else if (type === 'post_tool_use' || type === 'user_prompt_submit' || type === 'stop') {
+      awaitingPermission = false
+    }
     let subagents = prev?.subagents ?? 0
     if (type === 'subagent_start') subagents += 1
     else if (type === 'subagent_stop') subagents = Math.max(0, subagents - 1)
@@ -162,6 +175,7 @@ export class ExternalSessionRegistry {
       project,
       cwd,
       turnInFlight,
+      awaitingPermission,
       subagents,
       lastActivityTs,
       touchedAt: now,
@@ -172,7 +186,7 @@ export class ExternalSessionRegistry {
   /**
    * Live external sessions, newest-activity first. Each is a plain object
    * shaped for the mission-control view's read-only section: a display `name`
-   * (project → cwd basename → short sessionId), `status` ('running' | 'idle'),
+   * (project → cwd basename → short sessionId), `status` ('running' | 'idle' | 'waiting'),
    * `cwd`, `subagents`, and `lastActivityTs`. Expired entries are dropped as
    * they're encountered.
    */
@@ -201,7 +215,7 @@ export class ExternalSessionRegistry {
         name,
         project: entry.project,
         cwd: entry.cwd,
-        status: entry.turnInFlight ? 'running' : 'idle',
+        status: entry.awaitingPermission ? 'waiting' : (entry.turnInFlight ? 'running' : 'idle'),
         subagents: entry.subagents,
         lastActivityTs: entry.lastActivityTs,
       })

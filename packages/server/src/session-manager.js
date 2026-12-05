@@ -1387,7 +1387,7 @@ export class SessionManager extends EventEmitter {
    * @param {string} type ingest event type (session_start, user_prompt_submit, stop, subagent_start, subagent_stop, session_end, …)
    * @param {string} source the emitter source from the event envelope
    * @param {string} sessionId the external session id
-   * @param {{ project?: string|null, cwd?: string|null, ts?: number }} [meta]
+   * @param {{ project?: string|null, cwd?: string|null, ts?: number, notificationType?: string }} [meta]
    */
   recordExternalSessionEvent(type, source, sessionId, meta) {
     try {
@@ -1397,7 +1397,17 @@ export class SessionManager extends EventEmitter {
 
   /** Live external (/api/events) sessions for mission control, newest-activity first. */
   getExternalSessions() {
-    return this._externalSessions.getSessions()
+    // Chroxy's own Claude/Codex children load the user-level hooks, so they
+    // emit /api/events too. Drop any entry whose conversation id belongs to a
+    // managed session. Filtered at READ time: the id is only learned after the
+    // first event/ready, so the entry may predate it.
+    const managedIds = new Set()
+    for (const entry of this._sessions.values()) {
+      const id = entry?.session?.resumeSessionId
+      if (typeof id === 'string' && id.length > 0) managedIds.add(id)
+    }
+    const all = this._externalSessions.getSessions()
+    return managedIds.size === 0 ? all : all.filter((s) => !managedIds.has(s.sessionId))
   }
 
   /**
