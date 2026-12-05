@@ -99,6 +99,36 @@ describe('Codex target registration', () => {
   })
 })
 
+describe('Codex handler timeouts', () => {
+  it('pins Interrupt at 3 s async and SessionEnd at 2 s sync (the Codex maxima)', () => {
+    const out = addOwnHooks({}, { nodePath: NODE, binPath: BIN, target: CODEX_TARGET })
+    const [interrupt] = out.hooks.Interrupt[0].hooks
+    assert.equal(interrupt.timeout, 3)
+    assert.equal(interrupt.async, true)
+    const [end] = out.hooks.SessionEnd[0].hooks
+    assert.equal(end.timeout, 2)
+    assert.equal('async' in end, false)
+    for (const event of CODEX_HOOK_EVENTS) {
+      const [entry] = out.hooks[event][0].hooks
+      assert.ok(entry.timeout <= (event === 'Interrupt' || event === 'SessionEnd' ? 3 : 5), event)
+    }
+  })
+})
+
+describe('pre-existing empty files', () => {
+  for (const [label, target, file] of [['Claude', CLAUDE_TARGET, 'settings.json'], ['Codex', CODEX_TARGET, 'hooks.json']]) {
+    for (const original of ['{}\n', '{"hooks":{}}\n']) {
+      it(`${label}: ${original.trim()} is deleted after install then uninstall (not restored)`, () => {
+        const path = join(tempDir('empty-'), file)
+        writeFileSync(path, original)
+        installHooks({ settingsPath: path, nodePath: NODE, binPath: BIN, target })
+        uninstallHooks({ settingsPath: path })
+        assert.equal(existsSync(path), false)
+      })
+    }
+  }
+})
+
 describe('defaultCodexHooksPath', () => {
   it('prefers CHROXY_HOOKS_CODEX_PATH, then $CODEX_HOME, then ~/.codex', () => {
     assert.equal(defaultCodexHooksPath({ CHROXY_HOOKS_CODEX_PATH: '/a/h.json', CODEX_HOME: '/b' }), '/a/h.json')
@@ -233,6 +263,55 @@ describe('bin (spawned) with a capturing daemon', () => {
         assert.equal(stdout, '', `${event}/${source} printed to stdout`)
       }
     }
+  })
+
+  it('stays silent with exit 0 on malformed stdin, an unreachable daemon, no secret, and suppressed cwds', async () => {
+    const emptyCfg = tempDir('codex-nosecret-')
+    const home = tempDir('codex-home-')
+    const tmpCwd = mkdtempSync('/tmp/codex-supp-')
+    const proj = join(tempDir('codex-ok-'), 'p')
+    mkdirSync(join(proj, '.' + 'git'), { recursive: true })
+    const good = JSON.stringify({ session_id: 's', cwd: proj, tool_name: 'shell' })
+    const scenarios = {
+      'malformed stdin': { stdin: '{not json', env: {} },
+      'empty stdin': { stdin: '', env: {} },
+      'unreachable daemon': { stdin: good, env: { CHROXY_INGEST_URL: 'http://127.0.0.1:1/api/events' } },
+      'no ingest secret': { stdin: good, env: { CHROXY_CONFIG_DIR: emptyCfg, CHROXY_INGEST_SECRET: '' } },
+      'tmp cwd': { stdin: JSON.stringify({ session_id: 's', cwd: tmpCwd }), env: { CHROXY_HOOKS_TMP_PREFIXES: '/tmp:/private/tmp' } },
+      'home cwd': { stdin: JSON.stringify({ session_id: 's', cwd: home }), env: { HOME: home } },
+    }
+    // Malformed/empty stdin still emit (the event comes from argv); the rest must not reach the daemon.
+    const mayReach = new Set(['malformed stdin', 'empty stdin'])
+    for (const [label, { stdin, env }] of Object.entries(scenarios)) {
+      const start = received.length
+      for (const source of ['codex-hooks', 'claude-hooks']) {
+        for (const event of ['permission_request', 'stop']) {
+          const { code, stdout } = await runBin(['emit', event, '--source', source], { stdin, env })
+          assert.equal(code, 0, `${label}/${source}/${event}`)
+          assert.equal(stdout, '', `${label}/${source}/${event} printed to stdout`)
+        }
+      }
+      if (!mayReach.has(label)) assert.equal(received.length, start, `${label} must not reach the daemon`)
+    }
+  })
+
+  it('install/uninstall refuse unknown flags (non-zero, usage, nothing written); emit stays exit 0', async () => {
+    const claudePath = join(tempDir('codex-typo-'), 'settings.json')
+    const codexPath = join(tempDir('codex-typo-'), 'hooks.json')
+    const env = { CHROXY_HOOKS_SETTINGS_PATH: claudePath, CHROXY_HOOKS_CODEX_PATH: codexPath }
+    for (const cmd of ['install', 'uninstall']) {
+      for (const args of [['--codx'], ['--codex', '--bogus'], ['stray']]) {
+        const r = await runBin([cmd, ...args], { env })
+        assert.notEqual(r.code, 0, `${cmd} ${args.join(' ')}`)
+        assert.match(r.stderr, /Usage: chroxy-hooks/)
+        assert.equal(r.stdout, '')
+      }
+    }
+    assert.equal(existsSync(claudePath), false, 'a typo must not install into Claude settings')
+    assert.equal(existsSync(codexPath), false)
+    const emit = await runBin(['emit', 'stop', '--bogus'], { stdin: '{}' })
+    assert.equal(emit.code, 0)
+    assert.equal(emit.stdout, '')
   })
 
   it('--source codex-hooks reaches the envelope; an unknown source falls back', async () => {

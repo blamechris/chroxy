@@ -42,8 +42,9 @@ node packages/claude-hooks/bin/chroxy-hooks.js uninstall --codex
 Registers `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `Stop`, `PermissionRequest`,
 `PostToolUse`, `SubagentStart`, `SubagentStop` and `Interrupt`, each running
 `emit <type> --source codex-hooks` (envelope `source: "codex-hooks"`). Handlers are
-`async: true` with a 5 s timeout, so they cannot block or decide anything; `SessionEnd`
-(which Codex runs synchronously) gets a 2 s timeout.
+`async: true` with a 5 s timeout (`Interrupt`: 3 s, the most Codex allows it), so they
+cannot block or decide anything; `SessionEnd` (which Codex runs synchronously) gets a 2 s
+timeout.
 
 **Trust step (required).** Codex only runs hooks you have trusted. After installing, open
 **Settings > Hooks** in the Codex desktop app (CLI: `/hooks`) and trust the chroxy-hooks
@@ -59,7 +60,7 @@ uninstall of a file formatted as `JSON.stringify(x, null, 2) + '\n'` restores it
 byte-for-byte, including other hooks on the same events. If nothing is left (`{}`), the
 file is deleted: statelessly we cannot tell "install created it" from "it held nothing
 else", and an empty file is inert either way. A symlinked file is rewritten as `{}`
-instead of deleted. A file with nothing of ours in it is never rewritten. (Edge: an
+instead of deleted. A file with nothing of ours in it is never rewritten. (Edges: a pre-existing `{}` or `{"hooks":{}}` file ends up deleted after install then uninstall, not restored; an
 original `"hooks": {}` or `[]` event array that held only our entry is not restored.)
 
 ### What each target sends, and never sends

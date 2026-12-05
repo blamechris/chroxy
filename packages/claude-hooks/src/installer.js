@@ -116,11 +116,12 @@ export const CODEX_TARGET = Object.freeze({
   sourceFlag: 'codex-hooks',
   // Background handlers cannot block or decide anything. SessionEnd is run
   // synchronously by Codex regardless, so it gets a short timeout instead.
-  entryFor: (command, event) => (
-    event === 'SessionEnd'
-      ? { type: 'command', command, timeout: 2 }
-      : { type: 'command', command, timeout: 5, async: true }
-  ),
+  // Codex caps SessionEnd and Interrupt at 3 s (default 1 s).
+  entryFor: (command, event) => {
+    if (event === 'SessionEnd') return { type: 'command', command, timeout: 2 }
+    if (event === 'Interrupt') return { type: 'command', command, timeout: 3, async: true }
+    return { type: 'command', command, timeout: 5, async: true }
+  },
   matchersFor: () => null,
 })
 

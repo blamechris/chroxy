@@ -90,6 +90,17 @@ async function main() {
     process.exit(0)
   }
 
+  // install/uninstall are interactive CLI commands (unlike emit): refuse
+  // anything but --codex so a typo like --codx cannot silently target Claude.
+  if (command === 'install' || command === 'uninstall') {
+    const unknown = rest.filter((a) => a !== '--codex')
+    if (unknown.length > 0) {
+      process.stderr.write(`chroxy-hooks: unknown argument(s): ${unknown.join(' ')}\n`)
+      usage()
+      process.exit(1)
+    }
+  }
+
   const codex = rest.includes('--codex')
 
   if (command === 'install') {
