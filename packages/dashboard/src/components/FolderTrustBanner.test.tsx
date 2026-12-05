@@ -193,7 +193,7 @@ describe('<FolderTrustBanner> what can be trusted', () => {
     open({ ...untrusted, summary: { ...summary, untrustable: true, warnings: ['This folder is too large to review (more than 2000 settings files)'] } })
     const why = screen.getByTestId('folder-trust-incomplete')
     expect(why).toHaveTextContent('This folder is too large to review (more than 2000 settings files)')
-    expect(screen.getByTestId('folder-trust-too-large')).toHaveTextContent('Start a session in a single project folder instead')
+    expect(screen.getByTestId('folder-trust-too-large')).toHaveTextContent('Start a session in a single project folder instead: a smaller folder can usually be reviewed and trusted.')
     expect(why.textContent?.includes('Fix what is listed')).toBe(false)
     expect(screen.queryByTestId('folder-trust-confirm')).toBeNull()
   })

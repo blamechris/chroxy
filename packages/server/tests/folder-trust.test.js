@@ -243,6 +243,22 @@ describe('scanFolderSettings: what is considered', () => {
       assertUntrustable(scan)
     })
 
+    it('no file is read once the byte budget is spent, even a small one that would still fit', () => {
+      // One directory, listed in name order: a-first.md fits (400 of 1000), b-big.md does not
+      // (400 + 800 > 1000) and spends the budget, c-small.md would fit (410) but must stay unread.
+      const dir = join(parent(), '.claude', 'agents')
+      write(join(dir, 'a-first.md'), 'x'.repeat(400))
+      write(join(dir, 'b-big.md'), 'x'.repeat(800))
+      write(join(dir, 'c-small.md'), 'x'.repeat(10))
+      const scan = scanFolderSettings(parent(), { maxTotalBytes: 1000 })
+      const read = scan.summary.files.map((f) => f.path)
+      assert.ok(read.some((p) => p.endsWith('a-first.md')), 'the file before the overrun was read')
+      assert.ok(!read.some((p) => p.endsWith('b-big.md')), 'the overrunning file was not read')
+      assert.ok(!read.some((p) => p.endsWith('c-small.md')), 'the small file after the overrun was not read')
+      assert.equal(oneNote(scan, /of settings files/), 'This folder is too large to review (more than 1000 bytes of settings files)')
+      assertUntrustable(scan)
+    })
+
     it('a megabyte-sized budget reads in MB (the 32 MB default renders as "32 MB")', () => {
       write(join(parent(), 'a', '.claude', 'agents', 'a.md'), 'x'.repeat(600 * 1024))
       write(join(parent(), 'b', '.claude', 'agents', 'a.md'), 'x'.repeat(600 * 1024))

@@ -240,7 +240,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
               {folderTrustTooLargeOnly(blocking) ? (
                 <p data-testid="folder-trust-too-large">
                   This folder holds too much to review, for example a folder that contains many projects.
-                  Start a session in a single project folder instead: that folder can be reviewed and trusted.
+                  Start a session in a single project folder instead: a smaller folder can usually be reviewed and trusted.
                   This session keeps running without this folder's project settings.
                 </p>
               ) : (
