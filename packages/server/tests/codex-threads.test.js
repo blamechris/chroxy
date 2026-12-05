@@ -42,6 +42,11 @@ describe('codex-threads (#9527)', () => {
       ])
     })
 
+    it('reads a session_meta line longer than the first head read', async () => {
+      rollout(['2026', '12', '04'], 'rollout-long.jsonl', { id: T1, cwd: '/work/long', base_instructions: { text: 'y'.repeat(200 * 1024) } })
+      assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.cwd), ['/work/long'])
+    })
+
     it('skips a rollout whose first line is not a session_meta record, has a bad id or a relative cwd', async () => {
       const day = ['2026', '12', '04']
       mkdirSync(join(home, 'sessions', ...day), { recursive: true })
@@ -96,6 +101,12 @@ describe('codex-threads (#9527)', () => {
     it('is free when lsof finds nobody (exit 1, no output)', async () => {
       lock(T1)
       assert.deepEqual(await findCodexThreadHolder(T1, { codexHome: home, runLsof: async () => ({ code: 1, stdout: '' }) }), { state: 'free' })
+    })
+
+    it('is unknown when lsof exits 1 with an error instead of an answer', async () => {
+      lock(T1)
+      const r = await findCodexThreadHolder(T1, { codexHome: home, runLsof: async () => ({ code: 1, stdout: '', stderr: 'lsof: WARNING: can\'t stat() nfs file system' }) })
+      assert.equal(r.state, 'unknown')
     })
 
     it('is unknown when lsof cannot run', async () => {

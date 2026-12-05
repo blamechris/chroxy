@@ -7,6 +7,8 @@
  *     rollout is a `session_meta` record naming the thread id, its working
  *     directory, when it started, and what created it;
  *   - `$CODEX_HOME/session_index.jsonl` — the thread's display name.
+ * Rollouts are taken newest-first by their file name (the thread's start date),
+ * so an old thread resumed recently can fall outside the cap.
  * Nothing under `$CODEX_HOME` is written, locked, renamed or deleted. Threads a
  * Codex agent spawned for itself (`thread_source: "subagent"`) are not listed:
  * they belong to their parent thread.
@@ -29,8 +31,9 @@ import { runWithConcurrency } from './utils/concurrency.js'
 const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const ROLLOUT_RE = /^rollout-.*\.jsonl$/
 const DATE_SEG_RE = /^[0-9]{2,4}$/
-// The session_meta line carries the thread's base instructions, so it can be large.
-const META_HEAD_BYTES = 512 * 1024
+// The session_meta line carries the thread's base instructions, so it can be
+// large: read a small head first and a larger one only when the line is longer.
+const META_HEAD_BYTES = [64 * 1024, 512 * 1024]
 const INDEX_MAX_BYTES = 8 * 1024 * 1024
 const DEFAULT_MAX_THREADS = 300
 const CONCURRENCY = 10
@@ -79,9 +82,14 @@ async function readThreadNames(codexHome) {
 
 /** The first line of a rollout, parsed, or null. */
 async function readSessionMeta(file, sessionsDir) {
-  const head = await readContainedBytes(file, sessionsDir, META_HEAD_BYTES, { head: true })
-  if (!head) return null
-  const nl = head.indexOf(0x0a)
+  let head = null
+  let nl = -1
+  for (const bytes of META_HEAD_BYTES) {
+    head = await readContainedBytes(file, sessionsDir, bytes, { head: true })
+    if (!head) return null
+    nl = head.indexOf(0x0a)
+    if (nl >= 0 || head.length < bytes) break
+  }
   if (nl <= 0) return null
   try {
     const rec = JSON.parse(head.subarray(0, nl).toString('utf8'))
@@ -133,8 +141,8 @@ export async function scanCodexThreads({ codexHome = codexHomeDir(), maxThreads 
 
 function defaultRunLsof(args) {
   return new Promise((resolve) => {
-    execFile('lsof', args, { timeout: LSOF_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, stdout) => {
-      resolve({ code: err ? (typeof err.code === 'number' ? err.code : null) : 0, stdout: String(stdout || ''), spawnError: err && typeof err.code === 'string' ? err.code : null })
+    execFile('lsof', args, { timeout: LSOF_TIMEOUT_MS, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({ code: err ? (typeof err.code === 'number' ? err.code : null) : 0, stdout: String(stdout || ''), stderr: String(stderr || ''), spawnError: err && typeof err.code === 'string' ? err.code : null })
     })
   })
 }
@@ -174,8 +182,9 @@ export async function findCodexThreadHolder(threadId, { codexHome = codexHomeDir
   if (r.spawnError) return { state: 'unknown', reason: `lsof is unavailable (${r.spawnError})` }
   const holders = parseLsof(r.stdout)
   if (holders.length > 0) return { state: 'held', pid: holders[0].pid, host: 'codex' }
-  // lsof exits 1 with no output when nobody has the file open.
-  if (r.code === 0 || r.code === 1) return { state: 'free' }
+  // lsof exits 1 with no output when nobody has the file open; exit 1 with an
+  // error message is a failed look, not an answer.
+  if (r.code === 0 || (r.code === 1 && !(r.stderr || '').trim())) return { state: 'free' }
   return { state: 'unknown', reason: 'lsof did not answer' }
 }
 
@@ -187,7 +196,7 @@ export async function readHeldCodexThreads({ codexHome = codexHomeDir(), runLsof
   const dir = locksDir(codexHome)
   try { await stat(dir) } catch (err) { return err?.code === 'ENOENT' ? { ok: true, held: new Set() } : { ok: false } }
   const r = await runLsof(['-nP', '-F', 'pcn', '+d', dir])
-  if (r.spawnError || (r.code !== 0 && r.code !== 1)) return { ok: false }
+  if (r.spawnError || (r.code !== 0 && r.code !== 1) || (r.code === 1 && !r.stdout && (r.stderr || '').trim())) return { ok: false }
   const held = new Set()
   for (const { name } of parseLsof(r.stdout)) {
     const file = basename(name)

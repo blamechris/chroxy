@@ -1,5 +1,5 @@
 import { assistantResponseText } from './assistant-response.js'
-import { mkdirSync, writeFileSync, rmSync } from 'fs'
+import { mkdirSync, writeFileSync, rmSync, realpathSync } from 'fs'
 import { randomUUID } from 'crypto'
 import { tmpdir } from 'os'
 import { join, basename, extname, posix as posixPath, win32 as win32Path } from 'path'
@@ -604,7 +604,8 @@ export class CodexAppServerSession extends BaseSession {
     this._noteNewerBundledClient()
     const actualAuthRoute = await this._verifyConnectionAuthRoute()
     this._observedAuthRoute = actualAuthRoute || null
-    if (!this._nativeRestore) this._avoidRejectedDefaultModel()
+    // A takeover sends no fallback model (it would switch the thread's model).
+    if (!this._nativeRestore && !this._takeoverThreadId) this._avoidRejectedDefaultModel()
     if (this._nativeRestore) this._verifyNativeOwnership(init)
     const started = await this._client.request(
       this._nativeRestore || this._takeoverThreadId ? 'thread/resume' : 'thread/start',
@@ -613,7 +614,7 @@ export class CodexAppServerSession extends BaseSession {
           : this._buildThreadParams(sandbox),
     )
     if (this._nativeRestore) this._verifyNativeResume(started, init)
-    if (this._takeoverThreadId) this._verifyTakeover(started)
+    if (this._takeoverThreadId) this._verifyTakeover(started, sandbox)
     if (typeof started?.thread?.id !== 'string' || !started.thread.id) throw nativeRestoreError('THREAD_INVALID', 'native thread identity was missing')
     this._verifyStartedConnectionRoute(started, actualAuthRoute)
     this._threadId = started?.thread?.id || null
@@ -663,6 +664,12 @@ export class CodexAppServerSession extends BaseSession {
    * would silently switch the thread's model.
    */
   _buildTakeoverParams(sandbox) {
+    const config = {
+      ...(this._reasoningEffortOverride ? { model_reasoning_effort: this._reasoningEffortOverride } : {}),
+      // The outside thread may carry extra writable roots or network access;
+      // a takeover gets none of them.
+      ...(sandbox === 'workspace-write' ? { sandbox_workspace_write: { writable_roots: [], network_access: false } } : {}),
+    }
     return {
       threadId: this._takeoverThreadId,
       excludeTurns: true,
@@ -671,17 +678,31 @@ export class CodexAppServerSession extends BaseSession {
       cwd: this.cwd,
       sandbox,
       ...(this.model ? { model: this.model } : {}),
-      ...(this._reasoningEffortOverride ? { config: { model_reasoning_effort: this._reasoningEffortOverride } } : {}),
+      ...(Object.keys(config).length > 0 ? { config } : {}),
     }
   }
 
-  /** #9527: the resumed thread must be the one asked for, under the policy asked for. */
-  _verifyTakeover(started) {
-    if (started?.thread?.id !== this._takeoverThreadId) {
-      throw new Error('Codex resumed a different thread than the one being taken over')
-    }
-    if (started?.approvalPolicy !== this._approvalPolicy() || started?.approvalsReviewer !== 'user') {
-      throw new Error('Codex did not confirm Chroxy\'s approval policy for the taken-over thread')
+  /**
+   * #9527: the resumed thread must be the one asked for, in this session's cwd,
+   * under the approval policy asked for, with a sandbox no broader than the one
+   * asked for. Any doubt fails the start; there is no fallback thread.
+   */
+  _verifyTakeover(started, sandbox) {
+    const fail = (why) => { throw new Error(`Codex takeover refused: ${why}`) }
+    let echo
+    try { echo = validateEcho(started) } catch { fail('the resumed thread did not confirm its identity, settings and approval policy') }
+    if (echo.thread.id !== this._takeoverThreadId) fail('Codex resumed a different thread')
+    if (echo.approvalPolicy !== this._approvalPolicy() || echo.approvalsReviewer !== 'user') fail('approvals would not be routed to Chroxy')
+    let sameCwd = false
+    try { sameCwd = realpathSync(echo.cwd) === realpathSync(this.cwd) } catch { /* unresolvable → not the same */ }
+    if (!sameCwd) fail('the thread did not move to this session\'s working directory')
+    const expected = {
+      'read-only': { type: 'readOnly', networkAccess: false },
+      'workspace-write': { type: 'workspaceWrite', networkAccess: false, writableRoots: [], excludeSlashTmp: false, excludeTmpdirEnvVar: false },
+      'danger-full-access': { type: 'dangerFullAccess' },
+    }[sandbox]
+    if (!expected || sandboxMode(echo.sandbox) !== sandbox || !policyNoBroader(echo.sandbox, expected, this.cwd)) {
+      fail('the thread\'s sandbox is broader than this session\'s')
     }
   }
 

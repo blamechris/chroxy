@@ -11,6 +11,7 @@ describe('conversationInUseLabel (#9527)', () => {
     expect(conversationInUseLabel({ inUse: true, inUseBy: 'claude-desktop' })).toBe('Open in Claude app')
     expect(conversationInUseLabel({ inUse: true, inUseBy: 'cli' })).toBe('Open in a terminal')
     expect(conversationInUseLabel({ inUse: true, inUseBy: 'chroxy' })).toBe('Open in Chroxy')
+    expect(conversationInUseLabel({ inUse: true, inUseBy: 'codex' })).toBe('Open in Codex')
   })
 
   it('falls back to a generic label for an unknown holder', () => {

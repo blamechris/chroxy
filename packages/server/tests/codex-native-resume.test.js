@@ -549,6 +549,23 @@ describe('Codex takeover of an outside thread (#9527)', () => {
     } finally { f.cleanup() }
   })
 
+  it('workspace-write takes over with no extra writable roots or network, and refuses an echo that keeps them', async () => {
+    const f = fixture()
+    try {
+      const ws = (extra = {}) => ({ ...takeoverEcho(f), sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [], excludeSlashTmp: false, excludeTmpdirEnvVar: false, ...extra } })
+      f.response(ws())
+      const s = f.session({ takeoverThreadId: 'outside-thread', codexSandbox: 'workspace-write' })
+      await s.start()
+      assert.deepEqual(rpc(f)[0][1].config?.sandbox_workspace_write, { writable_roots: [], network_access: false })
+      await s.destroy()
+      f.calls.length = 0
+      f.response(ws({ writableRoots: [f.home] }))
+      const broader = f.session({ takeoverThreadId: 'outside-thread', codexSandbox: 'workspace-write' })
+      await assert.rejects(broader.start(), /sandbox is broader/)
+      await broader.destroy()
+    } finally { f.cleanup() }
+  })
+
   it('sends an explicitly chosen model', async () => {
     const f = fixture()
     try {
@@ -565,6 +582,10 @@ describe('Codex takeover of an outside thread (#9527)', () => {
     ['another reviewer', f => f.response({ ...takeoverEcho(f), approvalsReviewer: 'auto_review' })],
     ['another approval policy', f => f.response({ ...takeoverEcho(f), approvalPolicy: 'never' })],
     ['an active writer elsewhere', f => { const e = new Error('thread outside-thread already has an active writer'); e.jsonRpcCode = -32600; f.reject(e) }],
+    ['a full-access sandbox kept from the outside thread', f => f.response({ ...takeoverEcho(f), sandbox: { type: 'dangerFullAccess' } })],
+    ['network access kept from the outside thread', f => f.response({ ...takeoverEcho(f), sandbox: { type: 'readOnly', networkAccess: true } })],
+    ['the thread staying in another working directory', f => f.response({ ...takeoverEcho(f), cwd: f.home, thread: { ...takeoverEcho(f).thread, cwd: f.home } })],
+    ['a missing sandbox echo', f => { const e = { ...takeoverEcho(f) }; delete e.sandbox; f.response(e) }],
   ]) it(`fails the start, without falling back to a fresh thread, on ${name}`, async () => {
     const f = fixture()
     try {
@@ -586,5 +607,34 @@ describe('Codex takeover of an outside thread (#9527)', () => {
       assert.equal(s.takenOverThreadId, null)
       await s.destroy()
     } finally { f.cleanup() }
+  })
+})
+
+// #9527: SessionManager forwards a takeover only to a fresh app-server session.
+describe('SessionManager takeoverThreadId guard (#9527)', () => {
+  it('forwards the takeover to a fresh app-server session', async () => {
+    const f = fixture(); let mgr
+    try {
+      f.response({ ...f.echo, thread: { ...f.echo.thread, id: 'outside-thread' } })
+      mgr = manager(f)
+      const id = mgr.createSession({ provider: 'test-native-resume', cwd: f.cwd, name: 'Takeover', codexSandbox: 'read-only', takeoverThreadId: 'outside-thread' })
+      await ManagedNativeFixture.last.startPromise
+      assert.equal(mgr.getSession(id).session.takenOverThreadId, 'outside-thread')
+      assert.equal(mgr.findConversationOwner('outside-thread')?.sessionId, id)
+    } finally { mgr?.destroyAll(); f.cleanup() }
+  })
+  it('refuses a takeover on a restore', () => {
+    const f = fixture(); let mgr
+    try {
+      mgr = manager(f)
+      assert.throws(() => mgr.createSession({ provider: 'test-native-resume', cwd: f.cwd, codexSandbox: 'read-only', takeoverThreadId: 'outside-thread', isRestore: true }), /app-server provider/)
+    } finally { mgr?.destroyAll(); f.cleanup() }
+  })
+  it('refuses a takeover on a provider without the app-server driver', () => {
+    const f = fixture(); let mgr
+    try {
+      mgr = manager(f)
+      assert.throws(() => mgr.createSession({ provider: 'claude-sdk', cwd: f.cwd, takeoverThreadId: 'outside-thread' }), /app-server provider/)
+    } finally { mgr?.destroyAll(); f.cleanup() }
   })
 })
