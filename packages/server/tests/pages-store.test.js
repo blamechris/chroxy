@@ -320,12 +320,20 @@ test('replace accounts for other pages when checking the total cap', () => {
   } finally { cleanup() }
 })
 
-test('replace leaves no staging or old dir behind on success, and keeps 0700/0600 modes', () => {
+test('replace leaves no staging or old dir behind on success', () => {
   const { store, dir, cleanup } = freshStore()
   try {
     const v1 = publishTwoFiles(store)
     store.replace(v1.slug, { files: [{ path: 'index.html', content: '<p>n</p>' }, { path: 'sub/a.css', content: 'p{}' }] })
     assert.deepEqual(readdirSync(dir).sort(), ['index.json', v1.slug].sort())
+  } finally { cleanup() }
+})
+
+test('replace keeps 0700 dirs / 0600 files (POSIX)', { skip: process.platform === 'win32' }, () => {
+  const { store, dir, cleanup } = freshStore()
+  try {
+    const v1 = publishTwoFiles(store)
+    store.replace(v1.slug, { files: [{ path: 'index.html', content: '<p>n</p>' }, { path: 'sub/a.css', content: 'p{}' }] })
     assert.equal(statSync(join(dir, v1.slug)).mode & 0o777, 0o700)
     assert.equal(statSync(join(dir, v1.slug, 'sub')).mode & 0o777, 0o700)
     assert.equal(statSync(join(dir, v1.slug, 'index.html')).mode & 0o777, 0o600)
