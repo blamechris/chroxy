@@ -13,6 +13,8 @@ import {
   UNREADABLE_FRAME_SCHEMA_NAMES,
   outboundSchemasForType,
   validateOutbound,
+  TRANSPORT_ENVELOPE_KEYS,
+  shapelessArmCount,
 } from '../src/ws-outbound-schemas.js'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -654,6 +656,74 @@ describe('#7085 outbound schema coverage', () => {
     it('reports a message with no type at all', () => {
       assert.equal(validateOutbound({ nope: 1 }).reason, 'no-type')
       assert.equal(validateOutbound(null).reason, 'no-type')
+    })
+
+    describe('unknown top-level keys (#7108)', () => {
+      const GOOD = { type: 'available_models', models: [], defaultModel: 'm', provider: null }
+
+      it('a conforming frame carries no unknown-key fields at all', () => {
+        assert.deepEqual(validateOutbound(GOOD), { ok: true })
+      })
+
+      it('reports the #7106 phantom `success` on a git ack, non-fatally', () => {
+        const r = validateOutbound({ type: 'git_stage_result', error: null, success: true })
+        assert.equal(r.ok, true, 'an unknown key must never reject the frame')
+        assert.deepEqual(r.unknownKeys, ['success'])
+      })
+
+      it('reports every unknown key, sorted', () => {
+        const r = validateOutbound({ ...GOOD, zeta: 1, alpha: 2 })
+        assert.equal(r.ok, true)
+        assert.deepEqual(r.unknownKeys, ['alpha', 'zeta'])
+      })
+
+      it('does not throw on an unknown key', () => {
+        assert.doesNotThrow(() => validateOutbound({ ...GOOD, surprise: { deep: true } }))
+      })
+
+      it('excludes every transport-envelope key on the types it is injected on', () => {
+        assert.ok(TRANSPORT_ENVELOPE_KEYS.some((e) => e.key === 'sessionId'), 'sessionId is the decision\'s named envelope key')
+        for (const e of TRANSPORT_ENVELOPE_KEYS) {
+          assert.ok(e.site && /:\d+$/.test(e.site), `${e.key} names its injection site`)
+        }
+        for (const key of ['sessionId', 'seq']) {
+          assert.deepEqual(validateOutbound({ ...GOOD, [key]: 'x' }), { ok: true }, `${key} is injected on every type`)
+        }
+        assert.deepEqual(validateOutbound({ ...GOOD, sessionId: 's', extra: 1 }).unknownKeys, ['extra'])
+      })
+
+      it('serverTs is an envelope key on stream frames only', () => {
+        const stream = validateOutbound({ type: 'stream_delta', messageId: 'm', delta: 'd', serverTs: 1 })
+        assert.equal(stream.ok, true, JSON.stringify(stream))
+        assert.equal(stream.unknownKeys, undefined, 'serverTs on a stream_delta is injected, not unknown')
+        const other = validateOutbound({ ...GOOD, serverTs: 1 })
+        assert.deepEqual(other.unknownKeys, ['serverTs'], 'serverTs on a non-stream frame is reported')
+      })
+
+      it('diffs a passthrough arm instead of calling it unchecked', () => {
+        const r = validateOutbound({ type: 'message_queued', sessionId: 's', text: 't', queueLength: 0, undeclaredExtra: 1 })
+        assert.equal(r.ok, true, JSON.stringify(r))
+        assert.equal(r.unknownKeysUnchecked, undefined, 'a passthrough object has a readable shape')
+        assert.ok(r.unknownKeys.includes('undeclaredExtra'), JSON.stringify(r))
+      })
+
+      it('judges a frame against the accepting arm that declares its keys, not the first arm', () => {
+        const [first, second] = outboundSchemasForType('error')
+        assert.ok(first && second, 'CONTROL: `error` has two arms')
+        const onlySecond = Object.keys(second.schema.shape).filter((k) => !(k in first.schema.shape))
+        assert.ok(onlySecond.length > 0, 'CONTROL: the second arm declares a key the first lacks')
+        // Build a frame only the second arm accepts, from its own declared fields.
+        const frame = { type: 'error', requestId: null, code: 'INVALID_AUTHOR', message: 'm', actualAuthor: 'a' }
+        assert.equal(first.schema.safeParse(frame).success, true, 'CONTROL: the looser first arm also accepts the fixture (it strips actualAuthor)')
+        assert.equal(second.schema.safeParse(frame).success, true, 'CONTROL: the second arm accepts the fixture')
+        assert.deepEqual(validateOutbound(frame), { ok: true }, 'actualAuthor is declared by the matching arm')
+      })
+
+      it('says "cannot check" for an arm with no object shape, never "none unknown"', () => {
+        const r = validateOutbound({ type: 'permission_input', requestId: 'r', found: true, input: {}, extra: 1 })
+        assert.deepEqual(r, { ok: true, unknownKeysUnchecked: true })
+        assert.ok(shapelessArmCount() > 0, 'CONTROL: the registry does hold shapeless arms')
+      })
     })
   })
 })
