@@ -7,10 +7,11 @@
  * `splits`; the server also records, on each split, the text length every later delta
  * arrived at (`boundaries`), and the layout applies the same rule at each, in order.
  *
- * Each case drives the real live handler (`sharedStreamDelta`) with a turn, records what a
- * server would record for it (the `record` helper below mirrors `SessionMessageHistory`;
- * the server's own test pins the same numbers), lays the one history entry out as a replay,
- * and requires the two layouts to be identical.
+ * Each case drives the real live handler (`sharedStreamDelta`) with a turn, takes what the
+ * server records for it from the shared case file (`response-splits-parity-data.ts`; the
+ * server's own test drives the same steps through the REAL `SessionMessageHistory` and
+ * requires that output to equal it, #9523), lays the one history entry out as a replay, and
+ * requires the two layouts to be identical.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { sharedStreamDelta } from './handlers/stream'
@@ -18,6 +19,7 @@ import type { PendingDelta, StreamDeltaContext } from './handlers/stream'
 import { layoutReplayedReplies } from './response-splits'
 import { resetReplayReconcile } from './replay-reconcile'
 import type { ChatMessage } from './types'
+import { RESPONSE_SPLITS_PARITY_DATA } from './contract-fixtures/response-splits-parity-data'
 
 const SID = 's1'
 type Step = string | { tool: string }
@@ -62,26 +64,12 @@ const rows = (messages: readonly ChatMessage[]): string[][] =>
     .map((m) => (m.type === 'response' ? [m.content] : [m.toolUseId ?? m.type]))
 
 type Recorded = { content: string; splits: Array<{ at: number; toolUseId: string; boundaries?: number[] }> }
-
-/** What the server records for the turn: the text, a split at each call that follows new text, and where each later delta arrived. */
-function record(steps: Step[]): Recorded {
-  let content = ''
-  const splits: Recorded['splits'] = []
-  for (const step of steps) {
-    if (typeof step === 'string') {
-      const last = splits.at(-1)
-      if (step.length > 0 && last && content.length > last.at) (last.boundaries ??= []).push(content.length)
-      content += step
-    } else if (content.length > (splits.at(-1)?.at ?? 0)) {
-      splits.push({ at: content.length, toolUseId: step.tool })
-    }
-  }
-  return { content, splits }
-}
+type ParityCase = { name: string; steps: Step[]; recorded: Recorded; rows: string[][] }
+const CASES = (RESPONSE_SPLITS_PARITY_DATA as unknown as { cases: ParityCase[] }).cases
 
 /** Replay: the entry arrives after its tool rows, carrying the recorded splits, and is laid out when the replay ends. */
-function replay(steps: Step[], strip = false): string[][] {
-  const { content, splits } = record(steps)
+function replay(steps: Step[], recorded: Recorded, strip = false): string[][] {
+  const { content, splits } = recorded
   const tools = steps.filter((s): s is { tool: string } => typeof s !== 'string').map((s) => s.tool)
   const carried = strip ? splits.map(({ at, toolUseId }) => ({ at, toolUseId })) : splits
   const input: ChatMessage[] = [
@@ -96,46 +84,25 @@ describe('a replayed reply splits where the live client split it (#9370)', () =>
   beforeEach(() => resetReplayReconcile({ clearCursors: true }))
   afterEach(() => resetReplayReconcile({ clearCursors: true }))
 
-  const T1 = { tool: 'tu1' }
-  const T2 = { tool: 'tu2' }
-  const cases: Array<[string, Step[], string[][]]> = [
-    ['the issue: "Let me", a tool, " finish." then " Next."',
-      ['Let me', T1, ' finish.', ' Next.'], [['Let me finish.'], ['tu1'], [' Next.']]],
-    ['accepted on the 2nd delta after the call',
-      ['Let me', T1, ' finish.', ' Next.', ' More.'], [['Let me finish.'], ['tu1'], [' Next. More.']]],
-    ['accepted on the 3rd delta after the call',
-      ['Let me', T1, ' fin', 'ish.', ' Next.'], [['Let me finish.'], ['tu1'], [' Next.']]],
-    ['accepted on the 4th delta after the call',
-      ['Let me', T1, ' fi', 'ni', 'sh.', ' Next.'], [['Let me finish.'], ['tu1'], [' Next.']]],
-    ['accepted on the 1st (the call itself ends a sentence)',
-      ['Done.', T1, ' Next.'], [['Done.'], ['tu1'], [' Next.']]],
-    ['no later delta is accepted: the whole reply stays above the card',
-      ['Let me', T1, ' keep', ' going', ' on'], [['Let me keep going on'], ['tu1']]],
-    ['the sentence ends on the last delta: nothing follows it, so nothing splits',
-      ['Let me', T1, ' finish.'], [['Let me finish.'], ['tu1']]],
-    ['two tools: the first splits on a later delta, the second sits below the new bubble',
-      ['Let me', T1, ' finish.', ' Next', T2, ' step.', ' Last.'], [['Let me finish.'], ['tu1'], [' Next step.'], ['tu2'], [' Last.']]],
-    ['two tools: the first never splits, the second splits on a later delta',
-      ['Let me', T1, ' go', T2, ' on.', ' Last.'], [['Let me go on.'], ['tu1'], ['tu2'], [' Last.']]],
-    ['two tools in a row (no text between): one split, below both',
-      ['Let me', T1, T2, ' finish.', ' Next.'], [['Let me finish.'], ['tu1'], ['tu2'], [' Next.']]],
-    ['a sentence-ending call, then a mid-sentence call, then the sentence ends on a later delta',
-      ['One.', T1, ' Two', T2, ' is', ' here.', ' Three.'], [['One.'], ['tu1'], [' Two is here.'], ['tu2'], [' Three.']]],
-  ]
+  it('has the cases it is named for', () => {
+    expect(CASES.length).toBeGreaterThanOrEqual(11)
+  })
 
-  it.each(cases)('%s', (_name, steps, expected) => {
-    expect(live(steps)).toEqual(expected)
-    expect(replay(steps)).toEqual(live(steps))
+  it.each(CASES.map((c): [string, ParityCase] => [c.name, c]))('%s', (_name, c) => {
+    expect(live(c.steps)).toEqual(c.rows)
+    expect(replay(c.steps, c.recorded)).toEqual(live(c.steps))
   })
 
   it('an older server\'s entry (no boundaries) still lays out as before: the sentence that finished after the call stays above it', () => {
-    const steps: Step[] = ['Let me', T1, ' finish.', ' Next.']
-    expect(live(steps)).toEqual([['Let me finish.'], ['tu1'], [' Next.']])
-    expect(replay(steps, true)).toEqual([['Let me finish. Next.'], ['tu1']])
+    const c = CASES[0]
+    expect(live(c.steps)).toEqual([['Let me finish.'], ['tu1'], [' Next.']])
+    expect(replay(c.steps, c.recorded, true)).toEqual([['Let me finish. Next.'], ['tu1']])
   })
 
   it('boundaries only add checkpoints: a split the call itself accepts is the same with or without them', () => {
-    const steps: Step[] = ['Done.', T1, ' Next.', ' More.']
-    expect(replay(steps, true)).toEqual(replay(steps))
+    const steps: Step[] = ['Done.', { tool: 'tu1' }, ' Next.', ' More.']
+    // what the server records for it: one split at the call, one boundary at the second delta
+    const recorded: Recorded = { content: 'Done. Next. More.', splits: [{ at: 5, toolUseId: 'tu1', boundaries: [11] }] }
+    expect(replay(steps, recorded, true)).toEqual(replay(steps, recorded))
   })
 })

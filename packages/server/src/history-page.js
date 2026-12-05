@@ -84,6 +84,19 @@ export function historyWireEntry(raw, history) {
       }
     }
   }
+  // #9523: `splits` is the one field that is never clipped to a size, only to the text, and a
+  // reply may carry MAX_REPLY_SPLITS of them with MAX_SPLIT_BOUNDARIES boundaries each (tens of KB).
+  // The text is what the entry is for, and a boundary only adds a checkpoint (a split keeps its own
+  // `at`), so shed those first rather than let the whole entry fall to the last resort: boundaries,
+  // then the splits themselves.
+  if (Array.isArray(entry.splits) && Buffer.byteLength(JSON.stringify(entry)) > HISTORY_ENTRY_BYTES) {
+    entry.splits = entry.splits.map((split) => {
+      if (!split || typeof split !== 'object') return split
+      const { boundaries: _boundaries, ...rest } = split
+      return rest
+    })
+    if (Buffer.byteLength(JSON.stringify(entry)) > HISTORY_ENTRY_BYTES) delete entry.splits
+  }
   if (Buffer.byteLength(JSON.stringify(entry)) <= HISTORY_ENTRY_BYTES) return entry
   // Last resort (escape-heavy text, or abnormal fields of a hand-edited file):
   // keep only small, typed metadata so this can never itself be large.
