@@ -66,6 +66,12 @@ export interface ResumableSessionNode {
   conversationId: string
   preview: string | null
   modifiedAt: string
+  /** #9546 — the conversation's project directory, sent back on resume. */
+  cwd?: string | null
+  /** #9546 — `codex` for an outside Codex thread; sent back on resume so it is taken over as Codex. */
+  provider?: string | null
+  /** #9546 — "Open in …" when another process holds it (same label as the Welcome screen). */
+  inUseLabel?: string | null
 }
 
 export interface RepoNode {
@@ -113,7 +119,8 @@ export interface SidebarProps {
   onTakeOverPrimary?: () => void
   onFilterChange: (value: string) => void
   onSessionClick: (sessionId: string) => void
-  onResumeSession: (conversationId: string, cwd?: string) => void
+  /** `provider` is set for a resumable row (#9546), so a Codex thread resumes as Codex. */
+  onResumeSession: (conversationId: string, cwd?: string, provider?: string | null) => void
   /**
    * #6863 (epic #6765) — open a read-only transcript viewer for a search
    * result instead of resuming it. Optional (like `searchConversations` /
@@ -1148,7 +1155,7 @@ export function Sidebar({
                             // outer repo's handleRepoDragStart.
                             draggable={false}
                             onDragStart={e => e.stopPropagation()}
-                            onClick={() => onResumeSession(conv.conversationId)}
+                            onClick={() => onResumeSession(conv.conversationId, conv.cwd ?? undefined, conv.provider ?? null)}
                             onContextMenu={e => {
                               // #4372: stopPropagation so the right-click does
                               // not bubble to the outer .sidebar-repo
@@ -1167,6 +1174,20 @@ export function Sidebar({
                             <span className="sidebar-session-name">
                               {conv.preview || 'Untitled conversation'}
                             </span>
+                            {conv.provider === 'codex' && (
+                              <span className="sidebar-resumable-provider" data-testid={`resumable-provider-${conv.conversationId}`}>
+                                Codex
+                              </span>
+                            )}
+                            {conv.inUseLabel && (
+                              <span
+                                className="sidebar-resumable-in-use"
+                                data-testid={`resumable-in-use-${conv.conversationId}`}
+                                title="Close it there before taking it over"
+                              >
+                                {conv.inUseLabel}
+                              </span>
+                            )}
                           </div>
                         ))}
 

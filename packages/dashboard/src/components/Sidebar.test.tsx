@@ -195,7 +195,20 @@ describe('Sidebar', () => {
     const onResumeSession = vi.fn()
     renderSidebar({ onResumeSession })
     fireEvent.click(screen.getByTestId('resumable-item-c1'))
-    expect(onResumeSession).toHaveBeenCalledWith('c1')
+    expect(onResumeSession).toHaveBeenCalledWith('c1', undefined, null)
+  })
+
+  it('#9546: a Codex resumable row shows its provider and in-use label and resumes with the provider and cwd', () => {
+    const onResumeSession = vi.fn()
+    const repos = makeRepos([{ resumableSessions: [{
+      conversationId: 'cx1', preview: 'Port parser', modifiedAt: '2026-12-05', cwd: '/home/user/projects/api',
+      provider: 'codex', inUseLabel: 'Open in Codex',
+    }] }])
+    renderSidebar({ repos, onResumeSession })
+    expect(screen.getByTestId('resumable-provider-cx1')).toHaveTextContent('Codex')
+    expect(screen.getByTestId('resumable-in-use-cx1')).toHaveTextContent('Open in Codex')
+    fireEvent.click(screen.getByTestId('resumable-item-cx1'))
+    expect(onResumeSession).toHaveBeenCalledWith('cx1', '/home/user/projects/api', 'codex')
   })
 
   it('#5200: shows a Control Room launcher in the panel slot that calls onOpenControlRoom', () => {

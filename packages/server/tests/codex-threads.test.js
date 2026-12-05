@@ -55,6 +55,20 @@ describe('codex-threads (#9527)', () => {
       assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.preview), ['Fix the flaky login test'])
     })
 
+    it('previews the typed text after an injected <system-reminder> block, and skips a message that is only one (#9546)', async () => {
+      const msg = (...texts) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: texts.map(text => ({ type: 'input_text', text })) } })
+      rollout(['2026', '12', '04'], 'rollout-r1.jsonl', { id: T1, cwd: '/work/r1' }, { extraLines: [
+        msg('<system-reminder>be brief</system-reminder>'),
+        msg('<system-reminder>x</system-reminder>\nPort the parser'),
+      ] })
+      rollout(['2026', '12', '03'], 'rollout-r2.jsonl', { id: T2, cwd: '/work/r2' }, { extraLines: [
+        msg('<system-reminder>x</system-reminder>', 'Second block is the typed one'),
+      ] })
+      const rows = await scanCodexThreads({ codexHome: home })
+      const byId = new Map(rows.map(r => [r.conversationId, r.preview]))
+      assert.deepEqual([byId.get(T1), byId.get(T2)], ['Port the parser', 'Second block is the typed one'])
+    })
+
     it('lists a thread id lowercased', async () => {
       rollout(['2026', '12', '04'], 'rollout-up.jsonl', { id: T1.toUpperCase(), cwd: '/work/up' })
       assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.conversationId), [T1])

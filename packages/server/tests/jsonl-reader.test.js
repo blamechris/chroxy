@@ -923,6 +923,29 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
       assert.equal(promptPreview(user([{ type: 'tool_result' }, { type: 'text', text: 'a' }])), null)
     })
 
+    it('removes injected blocks and keeps what the person typed (#9546)', () => {
+      assert.equal(promptPreview(user('<system-reminder>be brief</system-reminder>\nFix it')), 'Fix it')
+      assert.equal(promptPreview(user('Fix it <system-reminder>x\ny</system-reminder> now')), 'Fix it  now')
+      assert.equal(promptPreview(user([
+        { type: 'text', text: '<system-reminder>x</system-reminder>' },
+        { type: 'text', text: 'Typed after the reminder' },
+      ])), 'Typed after the reminder')
+      assert.equal(promptPreview(user('<ci-monitor-event name="a">green</ci-monitor-event>real')), 'real')
+    })
+
+    it('returns null for a turn of only injected blocks, array or string (#9546)', () => {
+      assert.equal(promptPreview(user('<system-reminder>a</system-reminder>\n<task-notification>b</task-notification>')), null)
+      assert.equal(promptPreview(user([{ type: 'text', text: '<system-reminder>a</system-reminder>' }])), null)
+    })
+
+    it('returns null when an injected block is never closed (#9546)', () => {
+      assert.equal(promptPreview(user('<system-reminder>cut off here')), null)
+    })
+
+    it('skips flagged array entries too (#9546)', () => {
+      assert.equal(promptPreview(user([{ type: 'text', text: 'skill text' }], { isMeta: true })), null)
+    })
+
     it('returns null for non-user entries and missing content', () => {
       assert.equal(promptPreview({ type: 'assistant', message: { content: 'hi' } }), null)
       assert.equal(promptPreview({ type: 'user' }), null)

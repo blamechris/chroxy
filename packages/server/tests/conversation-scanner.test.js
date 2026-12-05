@@ -118,6 +118,29 @@ describe('scanConversations', () => {
     assert.equal(result[0].preview, 'This is the actual first message')
   })
 
+  it('previews the typed text of a turn that opens with an injected <system-reminder> block (#9546)', async () => {
+    makeProject('test-project', {
+      'conv.jsonl': jsonlLines(
+        userEntry('<system-reminder>be brief</system-reminder>\nFix the login bug'),
+        assistantEntry('ok'),
+      ),
+    })
+    const result = await scanConversations({ projectsDir: tempDir })
+    assert.equal(result[0].preview, 'Fix the login bug')
+  })
+
+  it('falls through to the next turn when the first is only injected blocks (#9546)', async () => {
+    makeProject('test-project', {
+      'conv.jsonl': jsonlLines(
+        userEntry('<system-reminder>a</system-reminder>\n<system-reminder>b</system-reminder>'),
+        { type: 'user', uuid: 'u-arr', cwd: '/tmp/project', message: { content: [{ type: 'text', text: '<system-reminder>c</system-reminder>' }] } },
+        userEntry('The real first prompt'),
+      ),
+    })
+    const result = await scanConversations({ projectsDir: tempDir })
+    assert.equal(result[0].preview, 'The real first prompt')
+  })
+
   it('skips tool_result user entries for preview', async () => {
     makeProject('test-project', {
       'conv.jsonl': jsonlLines(
@@ -469,9 +492,9 @@ describe('scanConversations', () => {
       assert.equal(await previewOf(strUser(text)), text)
     })
 
-    it('leaves array content unchanged, even when its text looks like a wrapper', async () => {
-      const text = '<system-reminder>typed in a block</system-reminder>'
-      assert.equal(await previewOf(userEntry(text)), text)
+    it('hides an array entry that is only an injected wrapper block and previews the next real prompt (#9546)', async () => {
+      const text = '<system-reminder>injected in a block</system-reminder>'
+      assert.equal(await previewOf(userEntry(text), userEntry('the real prompt')), 'the real prompt')
     })
   })
 })

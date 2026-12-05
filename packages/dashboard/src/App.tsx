@@ -128,6 +128,7 @@ import { USER_SHELL_PROVIDER, thinkingLevelOptions } from '@chroxy/protocol'
 import { persistSidebarWidth, loadPersistedSidebarWidth, persistSplitMode, persistShowConsoleTab, loadPersistedShowConsoleTab, persistInterventionPing, loadPersistedInterventionPing, persistTurnCompleteNotification, loadPersistedTurnCompleteNotification, persistCompactChatFilter, loadPersistedCompactChatFilter, loadPersistedSidebarPanelHeight, loadPersistedSidebarPanelView, loadPersistedSidebarPanelCollapsed } from './store/persistence'
 import { applyOrderById } from './utils/reorderById'
 import { repoDisplayName, sessionGroupKey } from './utils/repoLabel'
+import { buildResumableGroups } from './utils/sidebarResumable'
 import { DiffViewerPanel } from './components/DiffViewerPanel'
 import { AgentMonitorPanel } from './components/AgentMonitorPanel'
 import { SessionLoadingSkeleton } from './components/SessionLoadingSkeleton'
@@ -1859,6 +1860,19 @@ export function App() {
       return []
     }
 
+    // #9546: outside conversations a user can take over, under the group of
+    // their project (same key rule as the sessions above). A project with no
+    // open session gets a group of its own, bounded in buildResumableGroups.
+    for (const g of buildResumableGroups(conversationHistory, sessions)) {
+      let repo = repoMap.get(g.key)
+      if (!repo) {
+        const defaultName = repoDisplayName(g.cwd, null)
+        repo = { path: g.key, name: sidebarRepoNames[g.key] || defaultName, defaultName, source: 'auto', exists: true, activeSessions: [], resumableSessions: [] }
+        repoMap.set(g.key, repo)
+      }
+      repo.resumableSessions = g.conversations
+    }
+
     // #4832 — apply user-defined ordering. Repo groups are reordered
     // by saved cwd order (unknown ids dropped, new repos appended at
     // tail). Sessions within each repo are reordered by the per-repo
@@ -1884,7 +1898,7 @@ export function App() {
         activeSessions: applyOrderById(repo.activeSessions, savedSessionOrder, s => s.sessionId),
       }
     })
-  }, [sessions, getSessionVisualStatus, sidebarCumulativeUsage, sidebarRepoOrder, sidebarSessionOrder, sidebarRepoNames])
+  }, [sessions, conversationHistory, getSessionVisualStatus, sidebarCumulativeUsage, sidebarRepoOrder, sidebarSessionOrder, sidebarRepoNames])
 
   // Known CWDs for CreateSessionModal suggestions
   const knownCwds = useMemo(
@@ -2798,6 +2812,15 @@ export function App() {
   useEffect(() => {
     if (showWelcome) fetchConversationHistory()
   }, [showWelcome, fetchConversationHistory])
+
+  // #9546: with sessions open the sidebar lists conversations to take over, so
+  // refresh the list when the connection comes up and whenever a session is
+  // created or closed (the open session's own conversation drops out, a closed
+  // one comes back). Not on a timer.
+  const openSessionCount = sessions.length
+  useEffect(() => {
+    if (isConnected && openSessionCount > 0) fetchConversationHistory()
+  }, [isConnected, openSessionCount, fetchConversationHistory])
 
   // Convert ConversationSummary[] to RecentSession[] for WelcomeScreen
   const recentSessions = useMemo(

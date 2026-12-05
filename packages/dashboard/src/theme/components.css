@@ -1312,6 +1312,21 @@ a.dev-preview-chip__link:focus-visible {
   flex-shrink: 0;
 }
 
+.sidebar-resumable-provider,
+.sidebar-resumable-in-use {
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sidebar-resumable-provider {
+  color: var(--text-dim);
+}
+
+.sidebar-resumable-in-use {
+  color: var(--accent-orange);
+}
+
 .sidebar-session-name {
   overflow: hidden;
   text-overflow: ellipsis;
