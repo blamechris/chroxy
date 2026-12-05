@@ -114,13 +114,14 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
   ]
 
   /** Create a live session, give it history, close it, and return its archive row. */
-  async function archived({ provider = 'test-restore-resume', conversationId = 'conv-1', permissionMode = 'acceptEdits', history = convo, cwd, model } = {}) {
+  async function archived({ provider = 'test-restore-resume', conversationId = 'conv-1', permissionMode = 'acceptEdits', history = convo, cwd, model, lastActivityAt } = {}) {
     const id = sm.createSession({ cwd: cwd ?? workDir, provider, name: 'Flag work' })
     const entry = sm._sessions.get(id)
     entry.session.resumeSessionId = conversationId
     entry.session.permissionMode = permissionMode
     if (model) entry.session.model = model
     sm._history.setHistory(id, history.map((e) => ({ ...e })))
+    if (lastActivityAt) sm._sessionLastActivityAt.set(id, lastActivityAt)
     sm.destroySession(id)
     await sm.whenArchiveIdle()
     const row = sm.listArchivedSessions().sessions.find((r) => r.sessionId === id)
@@ -295,6 +296,23 @@ describe('SessionManager.restoreArchivedSession (#8866)', () => {
       assert.equal(sm._sessions.size, before)
       assert.equal(sm.listArchivedSessions().sessions.length, 1, 'still archived')
       assert.equal(sm.getFailedRestores().length, 0, 'not parked either: nothing was lost')
+    })
+
+    // #8863: an archived session is stale by definition, and `_attemptRestoreOne`
+    // re-seeds the record's old lastActivityAt. A daemon restart before the user
+    // typed then set the restored session aside (and archived it again).
+    it('a native restore of a >24h-old archived session counts as activity: the next boot restores it LIVE', async () => {
+      makeSm()
+      const aged = Date.now() - 25 * 60 * 60 * 1000
+      const { id, row } = await archived({ lastActivityAt: aged })
+      const r = await sm.restoreArchivedSession(row.archiveId, 'native')
+      assert.equal(r.ok, true)
+      assert.equal(r.sessionId, id)
+      assert.ok(sm._sessionLastActivityAt.get(id) > aged + 60 * 60 * 1000, 'activity moved to the restore')
+
+      const sm2 = makeSm()
+      sm2.restoreState()
+      assert.equal(sm2._sessions.has(id), true, 'the next boot restores it live')
     })
 
     it('an ASYNC start failure re-parks the session in the failed restores with its history, and says so', async () => {
