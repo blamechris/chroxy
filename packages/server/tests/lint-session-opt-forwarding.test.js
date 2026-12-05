@@ -931,17 +931,23 @@ export const GoodExpr = class extends BaseSession {
     // The parse tree of a broken file omits whatever the error swallowed, so BOTH
     // the matcher's AST filter and the floor go blind to a class below it. Main
     // exited 1 naming the class; it must not become an OK.
-    for (const [label, broken] of [
-      ['an unterminated template literal', 'const s = `never closed'],
-      ['an unclosed JSX tag', 'const x = <div>'],
-      ['an unclosed JSX opening tag', 'const x = <T'],
+    // `line` is the line of the parser's FIRST diagnostic, which is what the lint
+    // reports. In the fixture below the broken statement is line 6 and the dropping
+    // class line 7. TypeScript does not report at line 6 for all of them: an
+    // unterminated template is reported at EOF (line 8, the empty line after the
+    // final newline), and an unclosed `<div>` / `<T` is first reported where the
+    // parser expected more input, on the next line (7). A wrong line must go red.
+    for (const [label, broken, line] of [
+      ['an unterminated template literal', 'const s = `never closed', 8],
+      ['an unclosed JSX tag', 'const x = <div>', 7],
+      ['an unclosed JSX opening tag', 'const x = <T', 7],
     ]) {
       test(`a file with ${label} before a dropping class exits 2 naming the file`, () => {
         const src = `${IMPORT}\nexport class Fine extends BaseSession {\n  constructor(opts = {}) { super(buildBaseSessionOpts(opts)) }\n}\n${broken}\nexport class Dr extends BaseSession { constructor(o) { super({ cwd: 1 }) } }\n`
         const { code, stdout, stderr } = run({ 'broken.js': src })
         assert.equal(code, 2, `${label}:\n${stdout}\n${stderr}`)
         assert.ok(/broken\.js/.test(stderr), `must name the file:\n${stderr}`)
-        assert.ok(/does not parse \(line \d+/.test(stderr), `must say why, with a line:\n${stderr}`)
+        assert.ok(stderr.includes(`broken.js: it does not parse (line ${line}:`), `must say why, at line ${line}:\n${stderr}`)
         assert.ok(!/OK:/.test(stdout), 'must not print OK')
       })
     }
