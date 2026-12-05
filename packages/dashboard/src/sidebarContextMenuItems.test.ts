@@ -158,7 +158,7 @@ describe('buildSidebarContextMenuItems', () => {
       )
       const resume = items.find(i => i.id === 'resume')
       resume?.onClick?.()
-      expect(resumeConversation).toHaveBeenCalledWith('conv-123', '/home/user/projects/web')
+      expect(resumeConversation).toHaveBeenCalledWith('conv-123', '/home/user/projects/web', null)
     })
 
     it('Resume passes undefined cwd when conversation is not in history', () => {
@@ -175,7 +175,7 @@ describe('buildSidebarContextMenuItems', () => {
       // can fall back to the cwd recorded in the JSONL transcript.
       expect(typeof resume?.onClick).toBe('function')
       resume?.onClick?.()
-      expect(resumeConversation).toHaveBeenCalledWith('unknown-conv', undefined)
+      expect(resumeConversation).toHaveBeenCalledWith('unknown-conv', undefined, null)
     })
 
     it('Resume passes undefined cwd when conversation record has null cwd', () => {
@@ -188,7 +188,7 @@ describe('buildSidebarContextMenuItems', () => {
         }),
       )
       items.find(i => i.id === 'resume')?.onClick?.()
-      expect(resumeConversation).toHaveBeenCalledWith('conv-123', undefined)
+      expect(resumeConversation).toHaveBeenCalledWith('conv-123', undefined, null)
     })
 
     it('Copy Conversation ID calls copyToClipboard with the conversationId', () => {
