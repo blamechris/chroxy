@@ -26,12 +26,11 @@ import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 
 const HANG_WORKER = new URL('./fixtures/folder-trust-hang-worker.mjs', import.meta.url)
 const CRASH_WORKER = new URL('./fixtures/folder-trust-crash-worker.mjs', import.meta.url)
-const NOT_ROOT = process.platform === 'win32' || process.getuid?.() === 0
+// chmod 000 cannot make a directory unreadable on Windows, or to a process running as root.
+const CANNOT_CHMOD_UNREADABLE = process.platform === 'win32' || process.getuid?.() === 0
 
 let root
 let saved
-// Which warning kinds the cases below produced: the coverage check at the end reads it.
-const seen = new Set()
 
 beforeEach(() => {
   root = realpathSync.native(mkdtempSync(join(tmpdir(), 'folder-trust-contract-')))
@@ -67,10 +66,16 @@ function assertAllBlocking(summary, label) {
   assert.ok(summary.warnings.length > 0, `${label}: has warnings`)
   const stray = summary.warnings.filter((w) => !FOLDER_TRUST_BLOCKING_WARNING.test(w))
   assert.deepEqual(stray, [], `${label}: every warning of an incomplete scan is a blocking reason`)
+}
+
+// The warning kinds a summary carries (the keys of the shared prefix table, plus 'moreProblems').
+function kindsOf(summary) {
+  const kinds = new Set()
   for (const w of summary.warnings) {
-    for (const [kind, prefix] of Object.entries(FOLDER_TRUST_WARNING_PREFIX)) if (w.startsWith(prefix)) seen.add(kind)
-    if (/^\d+ more problems not shown$/.test(w)) seen.add('moreProblems')
+    for (const [kind, prefix] of Object.entries(FOLDER_TRUST_WARNING_PREFIX)) if (w.startsWith(prefix)) kinds.add(kind)
+    if (/^\d+ more problems not shown$/.test(w)) kinds.add('moreProblems')
   }
+  return kinds
 }
 
 describe('the daemon\'s real incomplete-review warnings are the clients\' blocking warnings (#9516)', () => {
@@ -79,7 +84,7 @@ describe('the daemon\'s real incomplete-review warnings are the clients\' blocki
     assertAllBlocking(scanFolderSettings(join(root, 'big'), { maxFileBytes: 4 }).summary, 'file limit')
   })
 
-  it('an unreadable directory', { skip: NOT_ROOT }, () => {
+  it('an unreadable directory', { skip: CANNOT_CHMOD_UNREADABLE }, () => {
     const dir = folder('locked')
     mkdirSync(join(dir, '.claude', 'skills', 'locked'), { recursive: true })
     chmodSync(join(dir, '.claude', 'skills', 'locked'), 0o000)
@@ -149,7 +154,30 @@ describe('the daemon\'s real incomplete-review warnings are the clients\' blocki
     for (const w of summary.warnings) assert.equal(FOLDER_TRUST_BLOCKING_WARNING.test(w), false, w)
   })
 
-  it('every warning kind in the shared module was produced by a real scan above', () => {
+  it('every warning kind in the shared module is produced by a real scan', async () => {
+    // Builds its own scans, so it passes alone under --test-name-pattern.
+    const seen = new Set()
+    const record = (summary) => { for (const k of kindsOf(summary)) seen.add(k) }
+
+    file(join(folder('cov-big'), '.mcp.json'), '{"mcpServers":{}}')
+    record(scanFolderSettings(join(root, 'cov-big'), { maxFileBytes: 4 }).summary) // cannotReview
+
+    const dirs = folder('cov-dirs')
+    for (let i = 0; i < 6; i++) mkdirSync(join(dirs, `d${i}`), { recursive: true })
+    record(scanFolderSettings(dirs, { maxNestedDirs: 3 }).summary) // tooLarge
+
+    const many = folder('cov-many')
+    for (let i = 0; i < 13; i++) file(join(many, '.claude', 'commands', `c${i}.md`), 'long enough')
+    record(scanFolderSettings(many, { maxFileBytes: 2 }).summary) // moreProblems
+
+    record((await getFolderTrustStateForLaunch(folder('cov-never-trusted'))).summary) // notTrusted
+
+    setWorkerForTest({ url: CRASH_WORKER, timeoutMs: 30_000 })
+    // The folder name must contain "exit": fixtures/folder-trust-crash-worker.mjs ends the worker thread for such a path.
+    const crashing = folder('cov-exit')
+    assert.equal((await trustFolder(crashing, scanFolderSettings(crashing).digest)).ok, true)
+    record((await getFolderTrustStateForLaunch(crashing)).summary) // couldNotReview
+
     for (const kind of [...Object.keys(FOLDER_TRUST_WARNING_PREFIX), 'moreProblems']) {
       assert.ok(seen.has(kind), `no real scan produced the "${kind}" warning`)
     }

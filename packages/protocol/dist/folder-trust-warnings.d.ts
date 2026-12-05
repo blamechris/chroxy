@@ -10,5 +10,12 @@ export declare const FOLDER_TRUST_WARNING_PREFIX: {
 };
 /** The warning that says how many scan problems the summary left out. */
 export declare function folderTrustMoreProblemsWarning(count: number): string;
+/**
+ * Build the "this warning is a REASON the review is incomplete" pattern from a list of
+ * prefixes. Each prefix is matched literally (a regex metacharacter in a reworded prefix
+ * must not change what the pattern accepts), followed by a word boundary; the
+ * "N more problems not shown" line is always accepted.
+ */
+export declare function buildFolderTrustBlockingWarning(prefixes: readonly string[]): RegExp;
 /** True for a warning that is a REASON the review is incomplete (the rest are notes). */
 export declare const FOLDER_TRUST_BLOCKING_WARNING: RegExp;
