@@ -169,13 +169,20 @@ function commentRanges(text, fileName) {
  * JSX text is not a node, so it is not in the result — which is exactly what a raw
  * text scan cannot promise.
  *
- * Each entry is `{ name, parent, keywordPos, line }`:
+ * Returns `{ classes, diagnostics }`. `diagnostics` is the parser's own syntax
+ * errors (`{ line, message }`): a file that does not parse has a tree the roster
+ * cannot be trusted over (an unterminated template or an unclosed JSX tag swallows
+ * every class after it), so a caller must treat a non-empty list as "could not
+ * read this file", never as "no classes".
+ *
+ * Each entry of `classes` is `{ name, parent, keywordPos, line }`:
  *   - `name`: the declared name; for a class EXPRESSION the binding it is assigned
  *     to (`const X = class extends Y` → `X`, an assignment `X = class ...` too),
  *     else the expression's own inner name, else `null` (anonymous);
  *   - `parent`: the `extends` operand as an identifier name (`Y`), or the right-hand
- *     name of a property access (`ns.Y` → `Y`); `null` for anything else (a call,
- *     a parenthesised expression);
+ *     name of a property access (`ns.Y` → `Y`); `null` for anything else (a call such
+ *     as `mixin(Y)`, a conditional, a parenthesised expression) — such a class has no
+ *     parent here, so a closure over this roster cannot place it;
  *   - `keywordPos`: the offset of the `class` keyword — the same in the original
  *     text and in `stripComments(text)`, which preserves every offset;
  *   - `line`: the 1-based line of that keyword.
@@ -221,7 +228,13 @@ export function classRoster(text, fileName = 'input.js') {
     ts.forEachChild(node, visit)
   }
   visit(sourceFile)
-  return roster.sort((a, b) => a.keywordPos - b.keywordPos)
+  // `parseDiagnostics` is the parser's syntax-error list. It is not in the public
+  // typings but is a stable property of every SourceFile.
+  const diagnostics = (sourceFile.parseDiagnostics || []).map((d) => ({
+    line: sourceFile.getLineAndCharacterOfPosition(d.start || 0).line + 1,
+    message: ts.flattenDiagnosticMessageText(d.messageText, '\n'),
+  }))
+  return { classes: roster.sort((a, b) => a.keywordPos - b.keywordPos), diagnostics }
 }
 
 /**

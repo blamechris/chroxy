@@ -84,7 +84,17 @@ function strip(src, fileName) {
 // never an uncaught exception (exit 1 is reserved for "a subclass drops an opt").
 function rosterOf(src, fileName) {
   try {
-    return classRoster(src, fileName)
+    const { classes, diagnostics } = classRoster(src, fileName)
+    // A file that does not parse yields a tree that silently omits whatever the
+    // error swallowed (an unterminated template or unclosed JSX tag hides every
+    // class below it), so neither the matcher nor the floor could see it. That is
+    // "could not read", not "no classes".
+    if (diagnostics.length) {
+      console.error(`lint-session-opt-forwarding: cannot read ${fileName}: it does not parse `
+        + `(line ${diagnostics[0].line}: ${diagnostics[0].message}), so a session subclass below it could be hidden`)
+      process.exit(2)
+    }
+    return classes
   } catch (err) {
     console.error(`lint-session-opt-forwarding: cannot parse classes in ${fileName}: ${err.message}`)
     process.exit(2)
@@ -739,6 +749,13 @@ function main() {
   //      disagree. A JSX text node containing `/*` did — strip() is now JSX-aware,
   //      and this half is what catches the next such disagreement.)
   //   3. zero visits, below.
+  //
+  // What the floor does NOT cover, so nobody reads it as more: `base-session.js` is
+  // exempt from the matcher and so from part 2 (as it always was); a class whose
+  // `extends` operand is neither an identifier nor `a.b` — `mixin(BaseSession)`, a
+  // conditional — gets no parent in the roster and is not floor-checked (the matcher
+  // never saw those either); and a file that does not parse exits 2 in rosterOf
+  // before any of this runs, because its tree cannot be trusted to list its classes.
   if (missed.length) {
     console.error('ERROR: the lint did not reach every session subclass in the parse tree (floor, #9558):')
     for (const u of missed) {
