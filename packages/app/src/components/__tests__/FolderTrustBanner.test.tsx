@@ -369,4 +369,43 @@ describe('FolderTrustBanner read-only dialog (#9515)', () => {
     t.press('folder-trust-review');
     expect(t.text('folder-trust-no-commands')).toBe("No commands found; trusting loads this folder's CLAUDE.md, rules and other project settings.");
   });
+
+  describe('the trust state flips while the dialog is open', () => {
+    const readOnly = () => untrusted({ digest: undefined, summary: summary({ untrustable: true, warnings: [HARD] }) });
+
+    it('actionable -> read-only: keeps the reviewed snapshot, raises Reload, disables Trust, and Reload shows the read-only dialog', () => {
+      const m = mount({ entry: untrusted() });
+      m.press('folder-trust-review');
+      m.rerender({ entry: readOnly() });
+      expect(m.find('folder-trust-changed')).not.toBeNull();
+      expect(m.find('folder-trust-reload')).not.toBeNull();
+      expect(m.find('folder-trust-confirm')!.props.disabled).toBe(true);
+      expect(dialogTitle(m)).toBe("Trust this folder's project settings?");
+      expect(m.find('folder-trust-see-why')).not.toBeNull();
+      expect(m.find('folder-trust-review')).toBeNull();
+      m.press('folder-trust-reload');
+      expect(m.find('folder-trust-changed')).toBeNull();
+      expect(dialogTitle(m)).toBe("Project settings can't be trusted from here");
+      expect(m.find('folder-trust-incomplete')).not.toBeNull();
+      expect(m.find('folder-trust-confirm')).toBeNull();
+      expect(m.find('folder-trust-summary')).toBeNull();
+      expect(m.onTrust).not.toHaveBeenCalled();
+    });
+
+    it('read-only -> actionable: stays read-only with no Trust, raises Reload, and Reload then trusts the NEW digest', () => {
+      const m = mount({ entry: readOnly() });
+      m.press('folder-trust-see-why');
+      m.rerender({ entry: untrusted({ digest: D2 }) });
+      expect(m.find('folder-trust-changed')).not.toBeNull();
+      expect(dialogTitle(m)).toBe("Project settings can't be trusted from here");
+      expect(m.find('folder-trust-confirm')).toBeNull();
+      expect(m.find('folder-trust-review')).not.toBeNull();
+      m.press('folder-trust-reload');
+      expect(m.find('folder-trust-changed')).toBeNull();
+      expect(dialogTitle(m)).toBe("Trust this folder's project settings?");
+      expect(m.find('folder-trust-confirm')!.props.disabled).toBe(false);
+      m.press('folder-trust-confirm');
+      expect(m.onTrust).toHaveBeenCalledWith(D2);
+    });
+  });
 });
