@@ -21,6 +21,7 @@ import { writeFileSync, rmSync, readFileSync, mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { escapeCommandData, escapeMarkdown } from '../lib/gha-annotations.mjs'
+import { stripDirective } from '../lib/strip-tap-directive.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
@@ -33,7 +34,7 @@ const script = resolve(__dirname, '..', 'lib', 'assert-test-count.mjs')
 // literally, so the exact count is knowable here in a way it is not for a
 // runner that DISCOVERS tests (scripts/lib/assert-test-count.mjs is a lower
 // bound for exactly that reason).
-const EXPECTED_CASES = 74
+const EXPECTED_CASES = 77
 
 let pass = 0
 let fail = 0
@@ -785,6 +786,73 @@ await test('a 500-character name and an over-long file path are clipped to 200 c
   // `out` above the FAIL line is the child's own TAP echoed unchanged, which legitimately holds the full name.
   if (verdict.includes('n'.repeat(201)) || readFileSync(summary, 'utf8').includes('n'.repeat(201))) {
     throw new Error('the full name appears in stderr or the summary')
+  }
+})
+
+// ---- #9553: the directive strip is linear and still means what the old regex meant ----
+// The ORACLE is the regex stripDirective replaced, kept here only. It is quadratic on a long
+// whitespace run (the leading `\s+` is retried from every start), which is why it left the script.
+const oracleStrip = (raw) => raw.replace(/\s+(?<!\\)#\s.*$/, '')
+
+const equivalenceTable = [
+  'plain name', '', '   ', '\t', 'a \\# b', 'a \\# b # c', 'a #b', 'a# b', 'a#b', 'a # b # c # d',
+  'a\t#\tb', 'a \u00a0# b', 'a\u2003#\u3000b', 'a #', 'a # ', '#', '# x', ' # x', 'a # TODO later',
+  'a # SKIP', 'a #TODO', 'a  \t #\t TODO x', 'a # x\ry', 'a # x\u2028y', 'a # x\u2029y', 'a #\rb',
+  'a #\r', 'a # b\r', 'a # b # c\rd', 'a # b\r # c', 'x\r # y', 'a \\# b # c\rd # e', 'a ## b', 'a # # b',
+]
+
+await test('the directive strip equals the old regex on a fixed table (#9553)', () => {
+  for (const raw of equivalenceTable) {
+    eq(JSON.stringify(stripDirective(raw)), JSON.stringify(oracleStrip(raw)), `strip of ${JSON.stringify(raw)}`)
+  }
+})
+
+await test('the directive strip equals the old regex on 600 seeded generated names (#9553)', () => {
+  // Deterministic LCG: no run-time randomness, so a failure reproduces from the printed name.
+  let seed = 9553
+  const next = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed }
+  const alphabet = ['a', ' ', '\t', '#', '\\', '\r']
+  for (let n = 0; n < 600; n++) {
+    let raw = ''
+    const len = next() % 14
+    for (let i = 0; i < len; i++) raw += alphabet[next() % alphabet.length]
+    eq(JSON.stringify(stripDirective(raw)), JSON.stringify(oracleStrip(raw)), `strip of ${JSON.stringify(raw)}`)
+  }
+})
+
+await test('a failing point with a million spaces before its directive is named promptly (#9553)', async () => {
+  // DISPOSITION (#9553): CONTRACT. Time is the only observable of the regression: the old regex
+  // returns the same name, only after minutes (quadratic; 50,000 spaces took ~1.4 s, so 1,000,000
+  // take ~9 minutes). The shape is a whitespace run that is NOT followed by `#\s` (here `#x`), so
+  // every start position of the run is tried and fails; a run followed by ` # x` matches at once
+  // and would not show the regression. The ceiling is 15 s against well under 1 s of linear work
+  // (a wide margin for a loaded host) and minutes for the quadratic version (a wide margin the
+  // other way).
+  const dir = mkdtempSync(join(tmpdir(), 'assert-test-count-9553-'))
+  const fixture = join(dir, 'emit.mjs')
+  // Written to a file, not `-e`: a 1 MB argv would exceed macOS ARG_MAX.
+  writeFileSync(fixture,
+    `process.stdout.write('not ok 1 - a' + ' '.repeat(1000000) + '#x # y\\n  ---\\n  type: \\'test\\'\\n` +
+    `  location: \\'/repo/lin.test.js:1:1\\'\\n  failureType: \\'testCodeFailure\\'\\n  ...\\n` +
+    `# tests 9\\n# fail 1\\n# cancelled 0\\n')\n`)
+  try {
+    const started = Date.now()
+    // Killed at 30 s so a regression to the quadratic strip fails here, legibly, instead of
+    // holding the harness for minutes; 15 s is the ceiling, 30 s only bounds the wait.
+    const { code, out, killed } = await new Promise((done) => {
+      execFile(process.execPath, [script, '--min', '1', process.execPath, fixture],
+        { env: insulatedEnv, timeout: 30000, killSignal: 'SIGKILL' },
+        (err, stdout, stderr) => done({ code: err ? err.code ?? 1 : 0, out: `${stdout}${stderr}`, killed: !!(err && err.killed) }))
+    })
+    const elapsed = Date.now() - started
+    if (killed) throw new Error(`still running after ${elapsed} ms, ceiling 15000 ms`)
+    eq(code, 1, 'exit')
+    // The name is stripped at its ` # y` and then clipped to 200 characters: 'a' + 199 spaces + '...'.
+    const want = `    - a${' '.repeat(199)}... (/repo/lin.test.js)`
+    if (!out.split('\n').includes(want)) throw new Error(`name not stripped:\n${out.slice(-300)}`)
+    if (elapsed >= 15000) throw new Error(`took ${elapsed} ms, ceiling 15000 ms`)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
 
