@@ -1334,6 +1334,32 @@ describe('a declaration-only row\'s learned contextWindow survives a restart (#7
     assert.equal(row?.contextWindow, 4242, 'a restart falls back to the heuristic, never NaN')
   })
 
+  it('a finite fractional ratchet never reaches the learned map (#9526)', () => {
+    // Since #9525 NaN stops at updateContextWindow's input guard, so the NaN
+    // test above no longer reaches the learned-map `Number.isInteger` check.
+    // A finite non-integer window is the only value that does: it passes the
+    // input guard, and only the integer check keeps it out of the learned map
+    // (the read side, parseLearnedContextWindows, refuses a non-integer).
+    const reg = makeNoSeamRegistry(cachePath)
+    reg.applyOverlay(overlayMap({ 'my-model': {} }))
+    assert.equal(reg.updateContextWindow('my-model', 4242.5), true,
+      'the input guard admits a finite fractional window')
+    assert.equal(reg.getModels().find((m) => m.fullId === 'my-model')?.contextWindow, 4242.5,
+      'the live row takes the fractional value today')
+
+    assert.equal(reg.saveCache(cachePath), true)
+    const payload = JSON.parse(readFileSync(cachePath, 'utf8'))
+    assert.equal(Object.prototype.hasOwnProperty.call(payload.learnedContextWindows ?? {}, 'my-model'), false,
+      'the fractional ratchet must not reach the learned map on disk')
+
+    const restarted = makeNoSeamRegistry(cachePath)
+    restarted.applyOverlay(overlayMap({ 'my-model': {} }))
+    assert.equal(restarted.loadCache(cachePath), true)
+    const row = restarted.getModels().find((m) => m.fullId === 'my-model')
+    assert.notEqual(row?.contextWindow, 4242.5, 'a restart does not restore the fractional window')
+    assert.equal(row?.contextWindow, 4242, 'a restart falls back to the heuristic')
+  })
+
   // Review addendum (#7810) — `applyOverlay` is a THIRD place that rebuilds a
   // declaration-only row (`docs/false-safety-guards.md`'s "guard wired to only
   // some of its callers" shape, #7888's exact lesson for this same registry):
