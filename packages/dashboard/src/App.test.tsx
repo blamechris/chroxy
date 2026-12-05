@@ -2883,6 +2883,139 @@ describe('App', () => {
     })
   })
 
+  // #9546 — with sessions open the Welcome screen is gone, so outside
+  // conversations (Claude transcripts and Codex threads) are taken over from the
+  // sidebar's resumable rows, under the group of their project.
+  describe('sidebar resumable rows: take over a conversation while sessions are open (#9546)', () => {
+    const CONV_OPEN = '11111111-1111-4111-8111-111111111111'
+    const CONV_CLAUDE = '22222222-2222-4222-8222-222222222222'
+    const CONV_CODEX = '33333333-3333-4333-8333-333333333333'
+    const CONV_OTHER = '44444444-4444-4444-8444-444444444444'
+    const conv = (conversationId: string, cwd: string, extra: Record<string, unknown> = {}) => ({
+      conversationId, project: null, projectName: 'p', modifiedAt: '2026-12-05T00:00:00.000Z',
+      modifiedAtMs: Date.UTC(2026, 11, 5), sizeBytes: 1, preview: `preview ${conversationId.slice(0, 4)}`, cwd, ...extra,
+    })
+    const oneSession = (conversationId: string | null = CONV_OPEN) => ([{
+      sessionId: 's1', name: 'Alpha', cwd: '/tmp/repo', type: 'cli' as const, hasTerminal: true,
+      model: null, permissionMode: null, isBusy: false, createdAt: Date.now(), conversationId,
+    }])
+    const connected = (extra: Record<string, unknown> = {}) => ({
+      connectionPhase: 'connected' as const, sessions: oneSession(), activeSessionId: 's1', ...extra,
+    })
+
+    it('lists a project\'s conversations under its open session, leaving out the one open here, and marks provider and in-use', () => {
+      stateOverrides = connected({
+        conversationHistory: [
+          conv(CONV_OPEN, '/tmp/repo'),
+          conv(CONV_CLAUDE, '/tmp/repo'),
+          conv(CONV_CODEX, '/tmp/repo', { provider: 'codex', inUse: true, inUseBy: 'codex' }),
+        ],
+      })
+      render(<App />)
+      expect(screen.queryByTestId(`resumable-item-${CONV_OPEN}`)).not.toBeInTheDocument()
+      expect(screen.getByTestId(`resumable-item-${CONV_CLAUDE}`)).toBeInTheDocument()
+      expect(screen.getByTestId(`resumable-item-${CONV_CODEX}`)).toBeInTheDocument()
+      expect(screen.getByTestId(`resumable-provider-${CONV_CODEX}`)).toHaveTextContent('Codex')
+      expect(screen.getByTestId(`resumable-in-use-${CONV_CODEX}`)).toHaveTextContent('Open in Codex')
+      expect(screen.queryByTestId(`resumable-provider-${CONV_CLAUDE}`)).not.toBeInTheDocument()
+      expect(screen.queryByTestId(`resumable-in-use-${CONV_CLAUDE}`)).not.toBeInTheDocument()
+    })
+
+    it('gives a project with no open session its own group', () => {
+      stateOverrides = connected({ conversationHistory: [conv(CONV_OTHER, '/tmp/other')] })
+      render(<App />)
+      expect(screen.getByTestId('sidebar-repo-/tmp/other')).toBeInTheDocument()
+      expect(screen.getByTestId(`resumable-item-${CONV_OTHER}`)).toBeInTheDocument()
+    })
+
+    it('bounds the list: five per project, three projects without an open session', () => {
+      const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+      const history = [
+        ...Array.from({ length: 8 }, (_, i) => conv(id(i), '/tmp/repo', { modifiedAtMs: 9_000 - i })),
+        ...Array.from({ length: 5 }, (_, i) => conv(id(100 + i), `/tmp/extra-${i}`, { modifiedAtMs: 5_000 - i })),
+      ]
+      stateOverrides = connected({ conversationHistory: history })
+      const { container } = render(<App />)
+      expect(container.querySelectorAll('[data-testid^="resumable-item-"]').length).toBe(5 + 3)
+      expect(screen.getByTestId(`resumable-item-${id(0)}`)).toBeInTheDocument()
+      expect(screen.queryByTestId(`resumable-item-${id(5)}`)).not.toBeInTheDocument()
+      expect(screen.getByTestId('sidebar-repo-/tmp/extra-2')).toBeInTheDocument()
+      expect(screen.queryByTestId('sidebar-repo-/tmp/extra-3')).not.toBeInTheDocument()
+    })
+
+    it('clicking a Codex row resumes it WITH its provider and cwd', () => {
+      const resumeConversation = vi.fn()
+      stateOverrides = connected({
+        resumeConversation,
+        conversationHistory: [conv(CONV_CODEX, '/tmp/repo', { provider: 'codex' })],
+      })
+      render(<App />)
+      fireEvent.click(screen.getByTestId(`resumable-item-${CONV_CODEX}`))
+      expect(resumeConversation).toHaveBeenCalledWith(CONV_CODEX, '/tmp/repo', 'codex')
+    })
+
+    it('a Claude row resumes without a provider', () => {
+      const resumeConversation = vi.fn()
+      stateOverrides = connected({ resumeConversation, conversationHistory: [conv(CONV_CLAUDE, '/tmp/repo')] })
+      render(<App />)
+      fireEvent.click(screen.getByTestId(`resumable-item-${CONV_CLAUDE}`))
+      expect(resumeConversation).toHaveBeenCalledWith(CONV_CLAUDE, '/tmp/repo', null)
+    })
+
+    it('Enter on a focused row resumes it', () => {
+      const resumeConversation = vi.fn()
+      stateOverrides = connected({
+        resumeConversation,
+        conversationHistory: [conv(CONV_CODEX, '/tmp/repo', { provider: 'codex' })],
+      })
+      render(<App />)
+      const row = screen.getByTestId(`resumable-item-${CONV_CODEX}`)
+      row.focus()
+      fireEvent.keyDown(row, { key: 'Enter' })
+      expect(resumeConversation).toHaveBeenCalledWith(CONV_CODEX, '/tmp/repo', 'codex')
+    })
+
+    it('the context menu resumes a Codex row with its provider', () => {
+      const resumeConversation = vi.fn()
+      stateOverrides = connected({
+        resumeConversation,
+        conversationHistory: [conv(CONV_CODEX, '/tmp/repo', { provider: 'codex' })],
+      })
+      render(<App />)
+      fireEvent.contextMenu(screen.getByTestId(`resumable-item-${CONV_CODEX}`))
+      fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: /resume conversation/i }))
+      expect(resumeConversation).toHaveBeenCalledWith(CONV_CODEX, '/tmp/repo', 'codex')
+    })
+
+    it('re-requests the list on reconnect, and not while disconnected', () => {
+      const fetchConversationHistory = vi.fn()
+      stateOverrides = connected({ connectionPhase: 'disconnected', fetchConversationHistory })
+      const { rerender } = render(<App />)
+      expect(fetchConversationHistory).not.toHaveBeenCalled()
+      stateOverrides = connected({ fetchConversationHistory })
+      rerender(<App />)
+      expect(fetchConversationHistory).toHaveBeenCalledTimes(1)
+    })
+
+    it('re-requests the list when a session is created or closed, not on every render', () => {
+      const fetchConversationHistory = vi.fn()
+      stateOverrides = connected({ fetchConversationHistory })
+      const { rerender } = render(<App />)
+      expect(fetchConversationHistory).toHaveBeenCalledTimes(1)
+      rerender(<App />)
+      expect(fetchConversationHistory).toHaveBeenCalledTimes(1)
+      stateOverrides = connected({
+        fetchConversationHistory,
+        sessions: [...oneSession(), { ...oneSession()[0]!, sessionId: 's2', conversationId: null }],
+      })
+      rerender(<App />)
+      expect(fetchConversationHistory).toHaveBeenCalledTimes(2)
+      stateOverrides = connected({ fetchConversationHistory })
+      rerender(<App />)
+      expect(fetchConversationHistory).toHaveBeenCalledTimes(3)
+    })
+  })
+
   // #7329 — rename used to be double-click-on-the-tab only. The sidebar row's
   // context menu now offers Rename and drives the SAME inline editor in the
   // tab strip (one editor, two entry points).

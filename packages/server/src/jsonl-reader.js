@@ -233,6 +233,11 @@ const MACHINE_PROSE_PREFIXES = [
   '<command-args>',
 ]
 
+// Opening tag names from MACHINE_PROSE_PREFIXES, for block stripping (#9546).
+const INJECTED_TAGS = MACHINE_PROSE_PREFIXES.map((p) => p.slice(1).replace(/>$/, ''))
+const INJECTED_BLOCK_RE = new RegExp(`<(${INJECTED_TAGS.join('|')})(?:\\s[^>]*)?>[\\s\\S]*?</\\1>`, 'g')
+const INJECTED_SCAN_CHARS = 64 * 1024
+
 /**
  * True when a string-content `user` entry is a prompt a person typed.
  * `isMeta`, `isCompactSummary` and `isSidechain` entries are excluded by flag
@@ -249,30 +254,57 @@ export function isTypedPromptString(entry, content) {
 }
 
 /**
+ * Remove the wrapper blocks the harness injects into a user turn
+ * (`<system-reminder>…</system-reminder>` and the other MACHINE_PROSE tags), at
+ * the start, the end or the middle of the text. What a person typed alongside
+ * them survives. Only a CLOSED block is removed; an unclosed one is left for the
+ * caller's prefix check. Input is cut first, so a long run of unclosed openers
+ * cannot make the lazy match quadratic. (#9546)
+ * @param {string} text
+ * @returns {string} the remaining text, trimmed
+ */
+export function stripInjectedBlocks(text) {
+  return text.slice(0, INJECTED_SCAN_CHARS).replace(INJECTED_BLOCK_RE, '').trim()
+}
+
+/**
+ * The text a person typed in `raw`, or null when nothing is left once injected
+ * blocks are removed (or an unclosed injected block starts what remains).
+ */
+function typedTextOf(raw) {
+  const text = stripInjectedBlocks(raw)
+  if (!text || MACHINE_PROSE_PREFIXES.some((p) => text.startsWith(p))) return null
+  return text
+}
+
+/**
  * The first-prompt preview of one `user` entry, or null when it is not a typed
  * prompt (#9363). The one rule behind the conversation list and search previews:
- * string content must pass `isTypedPromptString`; array content is skipped when it
- * carries a tool_result, otherwise its text blocks are joined with a newline.
- * The result is cut to 200 characters.
+ * `isMeta`, `isCompactSummary` and `isSidechain` entries are skipped; a
+ * tool_result array is skipped; otherwise the typed text, with injected wrapper
+ * blocks removed (#9546), cut to 200 characters. A turn made only of injected
+ * blocks yields null, so the caller falls through to the next user turn.
  *
  * @param {object} entry - a parsed JSONL entry
  * @returns {string|null}
  */
 export function promptPreview(entry) {
   if (!entry || entry.type !== 'user') return null
+  if (entry.isMeta === true || entry.isCompactSummary === true || entry.isSidechain === true) return null
   const content = entry.message?.content
+  let raw = null
   if (typeof content === 'string') {
-    return isTypedPromptString(entry, content) ? content.slice(0, 200) : null
-  }
-  if (Array.isArray(content)) {
+    raw = content
+  } else if (Array.isArray(content)) {
     if (content.some((b) => b.type === 'tool_result')) return null
-    const text = content
-      .filter((b) => b.type === 'text')
+    raw = content
+      .filter((b) => b.type === 'text' && typeof b.text === 'string')
       .map((b) => b.text)
       .join('\n')
-    return text ? text.slice(0, 200) : null
   }
-  return null
+  if (typeof raw !== 'string') return null
+  const text = typedTextOf(raw)
+  return text ? text.slice(0, 200) : null
 }
 
 /**

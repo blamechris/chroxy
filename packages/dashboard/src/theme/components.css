@@ -1125,6 +1125,7 @@ a.dev-preview-chip__link:focus-visible {
 .sidebar-resumable-item {
   display: flex;
   align-items: center;
+  min-height: 44px; /* 44pt tap target (AGENTS.md) */
   gap: 6px;
   padding: 4px 8px 4px 20px;
   cursor: pointer;
@@ -1310,6 +1311,21 @@ a.dev-preview-chip__link:focus-visible {
   border: 1px solid var(--text-muted);
   background: transparent;
   flex-shrink: 0;
+}
+
+.sidebar-resumable-provider,
+.sidebar-resumable-in-use {
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.sidebar-resumable-provider {
+  color: var(--text-dim);
+}
+
+.sidebar-resumable-in-use {
+  color: var(--accent-orange);
 }
 
 .sidebar-session-name {
