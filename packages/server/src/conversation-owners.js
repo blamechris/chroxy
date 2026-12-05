@@ -28,6 +28,14 @@
  *   - a missing registry directory is `free`: no `claude` has ever run here;
  *   - any other failure to list the directory is `unknown`.
  *
+ * Limits, inherent to the registry:
+ *   - it is read from THIS daemon's Claude config dir. A `claude` started with
+ *     a different `CLAUDE_CONFIG_DIR` registers elsewhere and is not seen; its
+ *     conversations are also stored elsewhere, so they are not listed here
+ *     either, but an id resumed by hand would not be protected;
+ *   - a process that switches conversation (`/clear`, a fork) is seen under the
+ *     new id only once `claude` rewrites its row.
+ *
  * Read-only: the directory is listed and `<digits>.json` files are read. Nothing
  * is written, locked, renamed or deleted, and every other file (the `.key`
  * files beside the rows among them) is never opened.
@@ -69,10 +77,11 @@ function hostOf(entrypoint) {
  * @param {object} [opts]
  * @param {string} [opts.dir]                 registry directory (default: claude's)
  * @param {(pid: number) => boolean} [opts.isAlive]
+ * @param {number} [opts.maxRows]            refuse more live rows than this
  * @returns {{ ok: true, holders: Map<string, { pid: number, host: string }> } |
  *           { ok: false, reason: string }}
  */
-export function readLiveClaudeHolders({ dir = claudeSessionRegistryDir(), isAlive = isPidAlive } = {}) {
+export function readLiveClaudeHolders({ dir = claudeSessionRegistryDir(), isAlive = isPidAlive, maxRows = MAX_ROWS } = {}) {
   let entries
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -83,13 +92,13 @@ export function readLiveClaudeHolders({ dir = claudeSessionRegistryDir(), isAliv
   const rows = []
   for (const e of entries) {
     const m = ROW_FILE_RE.exec(e.name)
-    if (m) rows.push({ name: e.name, pid: Number(m[1]), isFile: e.isFile() })
+    // Rows a crashed `claude` left behind do not count toward the cap.
+    if (m && isAlive(Number(m[1]))) rows.push({ name: e.name, pid: Number(m[1]), isFile: e.isFile() })
   }
-  if (rows.length > MAX_ROWS) return { ok: false, reason: 'the Claude session registry is too large to read' }
+  if (rows.length > maxRows) return { ok: false, reason: 'the Claude session registry is too large to read' }
 
   const holders = new Map()
   for (const row of rows) {
-    if (!isAlive(row.pid)) continue
     const unreadable = () => ({ ok: false, reason: `the Claude session registry entry for live process ${row.pid} could not be read` })
     if (!row.isFile) return unreadable()
     let doc

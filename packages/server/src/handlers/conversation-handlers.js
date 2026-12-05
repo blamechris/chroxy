@@ -122,10 +122,14 @@ function resolveResumeProvider(requested, client, ctx) {
  * process, nobody, or unknown (which callers treat as held).
  */
 function findConversationHolder(conversationId, ctx) {
-  const own = ctx.sessions.sessionManager.findConversationOwner?.(conversationId)
-  if (own) return { state: 'held', host: 'chroxy', sessionId: own.sessionId, sessionName: own.name || null }
-  const find = ctx.findLiveClaudeHolder || defaultFindLiveClaudeHolder
-  return find(conversationId)
+  try {
+    const own = ctx.sessions.sessionManager.findConversationOwner?.(conversationId)
+    if (own) return { state: 'held', host: 'chroxy', sessionId: own.sessionId, sessionName: own.name || null }
+    const find = ctx.findLiveClaudeHolder || defaultFindLiveClaudeHolder
+    return find(conversationId)
+  } catch (err) {
+    return { state: 'unknown', reason: `the check failed (${err?.message || 'error'})` }
+  }
 }
 
 /**

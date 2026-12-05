@@ -747,6 +747,13 @@ describe('conversation-handlers', () => {
       assert.equal(ctx.findLiveClaudeHolder.callCount, 0, 'the daemon\'s own record answers first')
     })
 
+    it('a lookup that throws is treated as unknown and refused', async () => {
+      const { ctx, captured } = resumable({ findLiveClaudeHolder: createSpy(() => { throw new Error('boom') }) })
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
+      assert.equal(captured.length, 0)
+      assert.equal(ctx._sent[0].code, 'CONVERSATION_IN_USE')
+    })
+
     it('resumes when nobody holds it', async () => {
       const { ctx, captured } = resumable()
       await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId: CONV }, ctx)
