@@ -11,6 +11,8 @@ import {
   folderTrustCountsText,
   folderTrustHasFileCounts,
   canTrustFolderSnapshot,
+  folderTrustReadOnlyReason,
+  folderTrustSplitWarnings,
   type FolderTrustEntry,
 } from './folder-trust'
 
@@ -126,5 +128,47 @@ describe('display helpers', () => {
   })
   it('exposes the fallback error text', () => {
     expect(FOLDER_TRUST_FALLBACK_ERROR).toBe('The trust change could not be applied')
+  })
+})
+
+describe('folderTrustReadOnlyReason', () => {
+  const full = (over: Record<string, unknown> = {}): FolderTrustEntry => ({ status: 'untrusted', summary: summary(over), digest: DIGEST, appliesFrom: 'restart' })
+  it('is null when the snapshot can be trusted', () => {
+    expect(folderTrustReadOnlyReason(full())).toBeNull()
+  })
+  it('is "incomplete" for a summary that could not be reviewed completely', () => {
+    expect(folderTrustReadOnlyReason(full({ untrustable: true }))).toBe('incomplete')
+  })
+  it('is "owner_only" without a summary or without a digest (a session-bound client)', () => {
+    expect(folderTrustReadOnlyReason({ status: 'untrusted', appliesFrom: 'restart' })).toBe('owner_only')
+    expect(folderTrustReadOnlyReason({ status: 'untrusted', summary: summary(), appliesFrom: 'restart' })).toBe('owner_only')
+  })
+  it('is null exactly when canTrustFolderSnapshot is true', () => {
+    const entries: FolderTrustEntry[] = [
+      full(), full({ untrustable: true }), { status: 'untrusted', appliesFrom: 'restart' },
+      { status: 'untrusted', summary: summary(), appliesFrom: 'restart' },
+      { status: 'untrusted', digest: DIGEST, appliesFrom: 'restart' },
+    ]
+    for (const e of entries) expect(folderTrustReadOnlyReason(e) === null).toBe(canTrustFolderSnapshot(e))
+  })
+})
+
+describe('folderTrustSplitWarnings', () => {
+  const warnings = [
+    'Cannot review this folder: /p/x: not a regular file',
+    'This folder is too large to review (more than 20000 directories)',
+    '3 more problems not shown',
+    '/p/.mcp.json: not valid JSON',
+    '10 more MCP servers not shown',
+    'Folder tree too large to scan fully: nested skills beyond 5000 directories are not covered',
+  ]
+  it('separates the reasons the review is incomplete from the notes', () => {
+    expect(folderTrustSplitWarnings(summary({ untrustable: true, warnings }))).toEqual({
+      blocking: warnings.slice(0, 3),
+      notes: warnings.slice(3),
+    })
+  })
+  it('treats every warning as a note when the summary is reviewable', () => {
+    expect(folderTrustSplitWarnings(summary({ untrustable: false, warnings }))).toEqual({ blocking: [], notes: warnings })
   })
 })

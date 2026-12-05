@@ -7,7 +7,9 @@
  * for that decision, driven by the daemon's `folder_trust_state`:
  *
  *   - `untrusted` → a banner with Review, which opens a dialog that lists what
- *     would run and offers "Trust this folder".
+ *     would run and offers "Trust this folder". When the owner cannot trust from here the
+ *     banner offers "See why" instead, and the dialog says why (an incomplete review, or a
+ *     session-bound client) and what to do, with the inventory tucked in a closed details area.
  *   - `trusted`   → a small indicator with "Stop trusting".
  *   - no state yet, or a provider that does not run claude → nothing.
  *
@@ -21,7 +23,7 @@
  */
 import { useEffect, useState, type CSSProperties } from 'react'
 import { Modal } from './Modal'
-import { canTrustFolderSnapshot, folderTrustAppliesFromText, folderTrustCountsText, folderTrustHasFileCounts, folderTrustMcpCommandLine } from '@chroxy/store-core'
+import { canTrustFolderSnapshot, folderTrustReadOnlyReason, folderTrustSplitWarnings, folderTrustAppliesFromText, folderTrustCountsText, folderTrustHasFileCounts, folderTrustMcpCommandLine } from '@chroxy/store-core'
 import type { FolderTrustEntry } from '../store/types'
 
 // The summary can be long (absolute paths, many servers and hooks). It scrolls
@@ -58,7 +60,9 @@ const CODE_STYLE: CSSProperties = { fontFamily: 'monospace', fontSize: '0.9em' }
 function SummaryList({ entry }: { entry: FolderTrustEntry }) {
   const summary = entry.summary
   if (!summary) return null
-  const { mcpServers, hooks, statusLine, enabledPlugins, counts, files, warnings } = summary
+  const { mcpServers, hooks, statusLine, enabledPlugins, counts, files } = summary
+  // The reasons a review is incomplete are shown up front by the dialog, not as a note at the bottom.
+  const warnings = folderTrustSplitWarnings(summary).notes
   return (
     <div data-testid="folder-trust-summary">
       {!summary.hasCommandBearingFiles && (
@@ -182,6 +186,10 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   // folder that could be reviewed completely.
   const shown = snapshot ?? entry
   const canTrust = canTrustFolderSnapshot(shown)
+  const readOnlyReason = folderTrustReadOnlyReason(shown)
+  const blocking = shown.summary ? folderTrustSplitWarnings(shown.summary).blocking : []
+  // The banner's own button must not promise a review-to-trust the dialog cannot give.
+  const reviewable = canTrustFolderSnapshot(entry)
   const changed = snapshot !== null && entry.digest !== snapshot.digest
 
   return (
@@ -197,13 +205,13 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           type="button"
           onClick={() => setSnapshot(entry)}
           data-testid="folder-trust-review"
-          aria-label="Review this folder's project settings"
+          aria-label={reviewable ? "Review this folder's project settings" : "See why this folder's project settings cannot be trusted from here"}
           style={BUTTON_STYLE}
         >
-          Review
+          {reviewable ? 'Review' : 'See why'}
         </button>
       </div>
-      <Modal open={snapshot !== null} onClose={() => setSnapshot(null)} title="Trust this folder's project settings?">
+      <Modal open={snapshot !== null} onClose={() => setSnapshot(null)} title={canTrust ? "Trust this folder's project settings?" : "Project settings can't be trusted from here"}>
         <div data-testid="folder-trust-dialog">
           {changed && (
             <p data-testid="folder-trust-changed" role="alert">
@@ -213,12 +221,41 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
               </button>
             </p>
           )}
-          <div data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE}>
-            <SummaryList entry={shown} />
-          </div>
+          {readOnlyReason === 'incomplete' && (
+            <div data-testid="folder-trust-incomplete">
+              <p><strong>This folder could not be reviewed completely, so it cannot be trusted.</strong></p>
+              {blocking.length > 0 && (
+                <ul style={LIST_STYLE}>
+                  {blocking.map((w, i) => <li key={i}>{w}</li>)}
+                </ul>
+              )}
+              <p>
+                Fix what is listed, then switch to another session and back: the folder is checked again then.
+                If it cannot be fixed, there is nothing to do here, and its project settings stay not loaded.
+              </p>
+            </div>
+          )}
+          {readOnlyReason === 'owner_only' && (
+            <p data-testid="folder-trust-owner-only">
+              This connection is limited to one session, so it cannot review or trust the folder.
+              Open this session in your own Chroxy dashboard or desktop app to review and trust it.
+            </p>
+          )}
+          {canTrust ? (
+            <div data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE}>
+              <SummaryList entry={shown} />
+            </div>
+          ) : shown.summary && (
+            <details data-testid="folder-trust-details">
+              <summary style={{ cursor: 'pointer', minHeight: 44, display: 'flex', alignItems: 'center' }}>What was found</summary>
+              <div data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE}>
+                <SummaryList entry={shown} />
+              </div>
+            </details>
+          )}
           {canTrust && !changed && <p data-testid="folder-trust-warning">Trusting this folder lets these settings run, along with the code they point to.</p>}
           {!canTrust && <p data-testid="folder-trust-readonly">This folder's settings cannot be trusted from here.</p>}
-          {folderTrustAppliesFromText(shown.appliesFrom) && <p data-testid="folder-trust-applies">{folderTrustAppliesFromText(shown.appliesFrom)}</p>}
+          {canTrust && folderTrustAppliesFromText(shown.appliesFrom) && <p data-testid="folder-trust-applies">{folderTrustAppliesFromText(shown.appliesFrom)}</p>}
           {error && <p data-testid="folder-trust-error" role="alert">{error}</p>}
           <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
             <button type="button" onClick={() => setSnapshot(null)} data-testid="folder-trust-cancel" style={BUTTON_STYLE}>
