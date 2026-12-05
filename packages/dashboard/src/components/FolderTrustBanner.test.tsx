@@ -270,7 +270,7 @@ describe('<FolderTrustBanner> read-only review (#9382)', () => {
     expect(why).toHaveTextContent('could not be reviewed completely')
     expect(why).toHaveTextContent(HARD)
     expect(why).not.toHaveTextContent(SOFT)
-    expect(why).toHaveTextContent('switch to another session and back')
+    expect(why).toHaveTextContent('switch to another session and back after a few seconds')
     // The explanation comes before the inventory in document order.
     const details = within(dialog).getByTestId('folder-trust-details')
     expect(why.compareDocumentPosition(details) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
@@ -306,6 +306,15 @@ describe('<FolderTrustBanner> read-only review (#9382)', () => {
     for (const id of ['folder-trust-incomplete', 'folder-trust-readonly', 'folder-trust-cancel']) {
       expect(details.contains(within(dialog).getByTestId(id))).toBe(false)
     }
+  })
+
+  it('the closed details row keeps its disclosure marker and a 44px floor', () => {
+    const dialog = openIt(incomplete)
+    const toggle = within(dialog).getByTestId('folder-trust-details-toggle')
+    expect(toggle.tagName).toBe('SUMMARY')
+    // Any other display value removes the triangle in Chromium and Safari.
+    expect(toggle.style.display).toBe('list-item')
+    expect(toggle).toHaveStyle({ minHeight: '44px' })
   })
 
   it('a read-only dialog does not say when a change applies', () => {

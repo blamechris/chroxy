@@ -158,14 +158,16 @@ describe('folderTrustSplitWarnings', () => {
     'Cannot review this folder: /p/x: not a regular file',
     'This folder is too large to review (more than 20000 directories)',
     '3 more problems not shown',
+    'This folder could not be reviewed',
+    'This folder is not trusted',
     '/p/.mcp.json: not valid JSON',
     '10 more MCP servers not shown',
     'Folder tree too large to scan fully: nested skills beyond 5000 directories are not covered',
   ]
   it('separates the reasons the review is incomplete from the notes', () => {
     expect(folderTrustSplitWarnings(summary({ untrustable: true, warnings }))).toEqual({
-      blocking: warnings.slice(0, 3),
-      notes: warnings.slice(3),
+      blocking: warnings.slice(0, 5),
+      notes: warnings.slice(5),
     })
   })
   it('treats every warning as a note when the summary is reviewable', () => {

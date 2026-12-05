@@ -54,6 +54,10 @@ const BUTTON_STYLE: CSSProperties = {
   fontSize: '0.85em',
 }
 
+// display: list-item keeps the browser's disclosure triangle (flex would remove it); the
+// 44px floor comes from minHeight plus a matching line height.
+const DETAILS_TOGGLE_STYLE: CSSProperties = { display: 'list-item', cursor: 'pointer', minHeight: 44, lineHeight: '44px' }
+
 const LIST_STYLE: CSSProperties = { margin: '4px 0 12px', paddingLeft: 20, overflowWrap: 'anywhere' }
 const CODE_STYLE: CSSProperties = { fontFamily: 'monospace', fontSize: '0.9em' }
 
@@ -230,7 +234,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
                 </ul>
               )}
               <p>
-                Fix what is listed, then switch to another session and back: the folder is checked again then.
+                Fix what is listed, then switch to another session and back after a few seconds: the folder is checked again then.
                 If it cannot be fixed, there is nothing to do here, and its project settings stay not loaded.
               </p>
             </div>
@@ -247,7 +251,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             </div>
           ) : shown.summary && (
             <details data-testid="folder-trust-details">
-              <summary style={{ cursor: 'pointer', minHeight: 44, display: 'flex', alignItems: 'center' }}>What was found</summary>
+              <summary data-testid="folder-trust-details-toggle" style={DETAILS_TOGGLE_STYLE}>What was found</summary>
               <div data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE}>
                 <SummaryList entry={shown} />
               </div>
