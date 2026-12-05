@@ -280,7 +280,14 @@ export const ServerMessageSchema = z.object({
   // history entry recorded after its tool rows, so this is how a reload lays the text
   // out around them again. Absent on a reply no tool interrupted and on every live
   // frame; a client that does not read it shows the one entry, as before.
-  splits: z.array(z.object({ at: z.number().int().nonnegative(), toolUseId: z.string().min(1).max(256) })).max(64).optional(),
+  // #9370: a split may also list `boundaries` -- the text length each later delta arrived at
+  // (up to the next call), the points at which the live client re-checked the sentence rule
+  // while the card sat below the reply. Absent from an older server's entries.
+  splits: z.array(z.object({
+    at: z.number().int().nonnegative(),
+    toolUseId: z.string().min(1).max(256),
+    boundaries: z.array(z.number().int().positive()).max(64).optional(),
+  })).max(64).optional(),
   // #7454/#7458: present on REPLAYED frames only (both replay paths map the
   // server-internal `_seq` onto the wire; absent on live broadcasts). The
   // #5555.3 delta-replay cursor — and for user_question the #7420

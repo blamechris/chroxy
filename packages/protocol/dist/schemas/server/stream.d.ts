@@ -126,6 +126,7 @@ export declare const ServerMessageSchema: z.ZodObject<{
     splits: z.ZodOptional<z.ZodArray<z.ZodObject<{
         at: z.ZodNumber;
         toolUseId: z.ZodString;
+        boundaries: z.ZodOptional<z.ZodArray<z.ZodNumber>>;
     }, z.core.$strip>>>;
     historySeq: z.ZodOptional<z.ZodNumber>;
 }, z.core.$strip>;

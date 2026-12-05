@@ -3418,6 +3418,25 @@ describe('@chroxy/protocol schemas', () => {
         assert.ok(ServerMessageSchema.safeParse({ ...base, splits: [{ at: 1, toolUseId: 'x'.repeat(256) }] }).success)
       })
 
+      it('ServerMessageSchema carries the #9370 per-split boundaries and pins their bounds', async () => {
+        const { ServerMessageSchema } = await import('../src/schemas/server.ts')
+        const base = { type: 'message', messageType: 'response', content: 'x', timestamp: 1 }
+        const ok = ServerMessageSchema.safeParse({ ...base, splits: [{ at: 3, toolUseId: 'tu1', boundaries: [5, 9] }, { at: 12, toolUseId: 'tu2' }] })
+        assert.ok(ok.success, JSON.stringify(ok.error?.issues))
+        assert.deepEqual(ok.data.splits, [{ at: 3, toolUseId: 'tu1', boundaries: [5, 9] }, { at: 12, toolUseId: 'tu2' }], 'kept, not stripped')
+        for (const [label, boundaries] of [
+          ['a float', [1.5]],
+          ['zero', [0]],
+          ['a negative', [-1]],
+          ['a string', ['5']],
+          ['65 points', Array.from({ length: 65 }, (_, i) => i + 1)],
+          ['a non-array', 5],
+        ]) {
+          assert.ok(!ServerMessageSchema.safeParse({ ...base, splits: [{ at: 1, toolUseId: 'tu1', boundaries }] }).success, `${label} is rejected`)
+        }
+        assert.ok(ServerMessageSchema.safeParse({ ...base, splits: [{ at: 1, toolUseId: 'tu1', boundaries: Array.from({ length: 64 }, (_, i) => i + 2) }] }).success, '64 points are the most')
+      })
+
       it('ServerStreamEndSchema accepts the #6391 footer-stat thinkingDurationMs + thinkingTokens', async () => {
         const { ServerStreamEndSchema } = await import('../src/schemas/server.ts')
         // Both stats present (a provider that separates reasoning tokens).

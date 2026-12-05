@@ -111,6 +111,12 @@ export interface ResponseSplit {
   at: number;
   /** The tool row (`toolUseId`) the text above belongs before. */
   toolUseId: string;
+  /**
+   * #9370: the text lengths the live client re-checked the sentence rule at after this call:
+   * each later delta's arrival, strictly increasing, before the next recorded call. Absent on an
+   * older server's entry (the replay then checks `at` only).
+   */
+  boundaries?: number[];
 }
 
 export interface ChatMessage {

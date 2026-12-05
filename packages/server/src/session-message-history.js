@@ -5,6 +5,7 @@ import { redactBounded, sanitizeToolInput, isSanitizedToolInput, MAX_INPUT_CHARS
 import { MAX_SANE_DURATION_MS } from '@chroxy/protocol'
 import { boundedNonNegInt, boundedThinkingPrecedes, buildMessageWire, buildErrorWire } from './message-wire.js'
 import { turnOutcomeField } from './turn-outcome.js'
+import { clipReplySplits } from './history-page.js'
 
 /**
  * #8259: how far past the seq being issued a persisted reservation reaches. See
@@ -143,6 +144,12 @@ export function streamKindOf(entry) {
 /** #9024: the most tool-call split points one reply entry records, and the longest tool id one may name (the protocol's `splits` schema mirrors both). */
 export const MAX_REPLY_SPLITS = 64
 export const MAX_SPLIT_TOOL_ID_LENGTH = 256
+/**
+ * #9370: the most delta boundaries one split records after its tool call (the protocol's `splits[].boundaries` schema mirrors it).
+ * A boundary is where the reply's text ended when a later delta arrived, i.e. a point the live client re-checks the
+ * sentence rule at. Past the bound the entry simply stops listing them: the replay then lays out as it did before.
+ */
+export const MAX_SPLIT_BOUNDARIES = 64
 
 /** `{ input }` when there is one, else nothing: an absent input is an absent key. */
 function inputField(input) {
@@ -389,7 +396,10 @@ export class SessionMessageHistory extends EventEmitter {
         messageId: key.slice(prefix.length),
         content,
         startSeq: this._streamStartSeqs.get(key) ?? Infinity,
-        splits: (this._streamSplits.get(key) ?? []).map((split) => ({ ...split })),
+        splits: (this._streamSplits.get(key) ?? []).map((split) => ({
+          ...split,
+          ...(split.boundaries ? { boundaries: [...split.boundaries] } : {}),
+        })),
       })
     }
     return out
@@ -832,6 +842,21 @@ export class SessionMessageHistory extends EventEmitter {
           if (data.delta.length > 0 && !this._streamStartSeqs.has(key)) {
             this._streamStartSeqs.set(key, this._seqCounters.get(sessionId) || 1)
           }
+          // #9370: the live client re-checks the sentence rule on EVERY delta while a tool card
+          // sits below the reply's bubble, against the text so far. Note the text length each
+          // delta arrived at, on the latest split, so a replay can re-check it at the same points.
+          // Only the length is recorded (the rule itself lives in store-core, once). A delta
+          // arriving AT the split is the check the split's own `at` already stands for. Never
+          // between the halves of a surrogate pair (as for `at`; the rule rejects that point anyway).
+          if (data.delta.length > 0) {
+            const last = this._streamSplits.get(key)?.at(-1)
+            const lastUnit = existing.charCodeAt(existing.length - 1)
+            const midPair = lastUnit >= 0xd800 && lastUnit <= 0xdbff
+            if (last && !midPair && existing.length > last.at && (last.boundaries?.length ?? 0) < MAX_SPLIT_BOUNDARIES) {
+              if (!last.boundaries) last.boundaries = []
+              last.boundaries.push(existing.length)
+            }
+          }
           this._pendingStreams.set(key, existing + data.delta)
         }
         break
@@ -1223,8 +1248,8 @@ export class SessionMessageHistory extends EventEmitter {
       // marker). One out-of-range point makes a client drop the whole list, so keep only
       // those strictly inside what was kept (one AT the clip would leave the marker alone as a tail).
       if (Array.isArray(clone.splits)) {
-        const kept = clone.splits.filter((split) => split && typeof split.at === 'number' && split.at < MAX)
-        if (kept.length > 0) clone.splits = kept
+        const kept = clipReplySplits(clone.splits, MAX)
+        if (kept) clone.splits = kept
         else delete clone.splits
       }
     }
