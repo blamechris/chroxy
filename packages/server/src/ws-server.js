@@ -735,7 +735,8 @@ export class WsServer {
     // (assets + refreshes are more frequent than diagnostics, hence higher
     // than /diagnostics but still bounded to blunt slug-scanning). The store is
     // injectable for tests; the default is rooted at $CHROXY_CONFIG_DIR /
-    // ~/.chroxy/pages and only READS on construct (no sandbox write).
+    // ~/.chroxy/pages; constructing it may recover an interrupted page replace
+    // (renames/removes swap dirs under that dir), so tests pass a temp pagesDir.
     // Injectable so tests/deployments can override or DISABLE it (pass null).
     // `!== undefined` (not ||/??) so an explicit null genuinely disables the
     // limiter rather than falling back to the default.
