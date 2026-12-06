@@ -1674,9 +1674,9 @@ function broadcastQuestionAnswered(msg, hasFreeform, hasAnswers, questionSession
     ...(questionSessionId ? { sessionId: questionSessionId } : {}),
   }
   if (questionSessionId) {
-    ctx.transport.broadcastToSession?.(questionSessionId, frame)
+    ctx.transport?.broadcastToSession?.(questionSessionId, frame)
   } else {
-    ctx.transport.broadcast?.(frame)
+    ctx.transport?.broadcast?.(frame)
   }
 }
 
