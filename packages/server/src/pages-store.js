@@ -115,6 +115,17 @@ export class PagesStore {
     }
   }
 
+  /**
+   * Manifest entry for a slug, or null: an own-property lookup behind
+   * isValidSlug, shared by get, remove, resolveFile and replace. `pages` is a
+   * plain object, so without hasOwn a slug-shaped inherited name such as
+   * `__defineGetter__` would resolve to a prototype member.
+   */
+  _entry(slug) {
+    if (!isValidSlug(slug)) return null
+    return Object.hasOwn(this._manifest.pages, slug) ? this._manifest.pages[slug] : null
+  }
+
   /** Mint a fresh, unique, cryptographically-random base64url slug. */
   _mintSlug() {
     for (let i = 0; i < 8; i++) {
@@ -151,13 +162,13 @@ export class PagesStore {
   }
 
   /**
-   * Publish a page from an array of in-memory files.
-   * @param {object} opts
-   * @param {string} [opts.title]
-   * @param {Array<{path: string, content: Buffer|string}>} opts.files — must include `index.html`
-   * @returns {{ slug, title, createdAt, bytes, entry }}
+   * Validate a publisher-supplied file list and size it. Shared by publish and
+   * replace so the path / count / size / entry rules exist exactly once.
+   * Throws plain Errors for client faults. Does NOT apply the total-bytes cap,
+   * which differs between a new page and a replacement.
+   * @returns {{ prepared: Array<{rel: string, content: Buffer}>, bytes: number }}
    */
-  publish({ title = 'Untitled', files } = {}) {
+  _validateFiles(files) {
     if (!Array.isArray(files) || files.length === 0) {
       throw new Error('publish requires a non-empty files array')
     }
@@ -180,12 +191,11 @@ export class PagesStore {
     if (bytes > this._maxPageBytes) {
       throw new Error(`Page too large: ${bytes} bytes exceeds the ${this._maxPageBytes}-byte per-page cap`)
     }
-    if (this._totalBytes() + bytes > this._maxTotalBytes) {
-      throw new Error(`Publishing would exceed the ${this._maxTotalBytes}-byte total pages cap`)
-    }
+    return { prepared, bytes }
+  }
 
-    const slug = this._mintSlug()
-    const dir = join(this._pagesDir, slug)
+  /** Write validated files under `dir` (0700 dirs / 0600 files). */
+  _writeFiles(dir, prepared) {
     // 0700 dirs / 0600 files — page contents + slugs are sensitive (see
     // _saveManifest). A permissive umask can't widen these.
     mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -194,9 +204,99 @@ export class PagesStore {
       mkdirSync(resolve(dest, '..'), { recursive: true, mode: 0o700 })
       writeFileSync(dest, content, { mode: 0o600 })
     }
+  }
+
+  /**
+   * Publish a page from an array of in-memory files.
+   * @param {object} opts
+   * @param {string} [opts.title]
+   * @param {Array<{path: string, content: Buffer|string}>} opts.files — must include `index.html`
+   * @returns {{ slug, title, createdAt, bytes, entry }}
+   */
+  publish({ title = 'Untitled', files } = {}) {
+    const { prepared, bytes } = this._validateFiles(files)
+    if (this._totalBytes() + bytes > this._maxTotalBytes) {
+      throw new Error(`Publishing would exceed the ${this._maxTotalBytes}-byte total pages cap`)
+    }
+
+    const slug = this._mintSlug()
+    this._writeFiles(join(this._pagesDir, slug), prepared)
     const meta = { slug, title: String(title).slice(0, 200), createdAt: Date.now(), bytes, entry: DEFAULT_ENTRY }
     this._manifest.pages[slug] = meta
     this._saveManifest()
+    return meta
+  }
+
+  /**
+   * Replace a published page's content in place, keeping its slug (and so its
+   * share URL). Returns the updated manifest entry, or null when the slug is
+   * invalid or unknown (nothing is written). Validation errors are plain Errors
+   * and fs faults carry an errno `code`, exactly as in publish().
+   *
+   * The whole page dir is swapped, not overwritten file by file, so an asset
+   * that existed only in the old version stops being served. Everything is
+   * validated before the live page is touched; the new files are staged under a
+   * dot-prefixed name (never a valid slug, so never servable).
+   */
+  replace(slug, { title, files } = {}) {
+    const old = this._entry(slug)
+    if (!old) return null
+
+    const { prepared, bytes } = this._validateFiles(files)
+    // The page's new bytes stand in for its old bytes in the total cap.
+    if (this._totalBytes() - (old.bytes || 0) + bytes > this._maxTotalBytes) {
+      throw new Error(`Replacing would exceed the ${this._maxTotalBytes}-byte total pages cap`)
+    }
+
+    const liveDir = join(this._pagesDir, slug)
+    const nonce = randomBytes(6).toString('hex')
+    const stagingDir = join(this._pagesDir, `.staging-${nonce}`)
+    const asideDir = join(this._pagesDir, `.old-${nonce}`)
+
+    try {
+      this._writeFiles(stagingDir, prepared)
+    } catch (err) {
+      try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* best-effort */ }
+      throw err
+    }
+
+    // Swap: live → aside, staging → live. Roll back the first rename if the
+    // second fails so the old page keeps being served.
+    try {
+      renameSync(liveDir, asideDir)
+    } catch (err) {
+      try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* best-effort */ }
+      throw err
+    }
+    try {
+      renameSync(stagingDir, liveDir)
+    } catch (err) {
+      try { renameSync(asideDir, liveDir) } catch { /* nothing more to do */ }
+      try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* best-effort */ }
+      throw err
+    }
+
+    const meta = {
+      ...old,
+      // No title supplied: keep the page's current one.
+      title: title === undefined ? old.title : String(title).slice(0, 200),
+      bytes,
+      updatedAt: Date.now(),
+    }
+    this._manifest.pages[slug] = meta
+    try {
+      this._saveManifest()
+    } catch (err) {
+      // Manifest not updated: put the old page back so disk and manifest agree.
+      this._manifest.pages[slug] = old
+      try {
+        renameSync(liveDir, stagingDir)
+        renameSync(asideDir, liveDir)
+      } catch { /* best-effort */ }
+      try { rmSync(stagingDir, { recursive: true, force: true }) } catch { /* best-effort */ }
+      throw err
+    }
+    try { rmSync(asideDir, { recursive: true, force: true }) } catch { /* best-effort */ }
     return meta
   }
 
@@ -207,8 +307,7 @@ export class PagesStore {
 
   /** Manifest entry for a slug, or null. */
   get(slug) {
-    if (!isValidSlug(slug)) return null
-    return this._manifest.pages[slug] || null
+    return this._entry(slug)
   }
 
   /** All published pages, newest first. */
@@ -218,7 +317,7 @@ export class PagesStore {
 
   /** Delete a page (revokes its share link). Returns true if it existed. */
   remove(slug) {
-    if (!isValidSlug(slug) || !this._manifest.pages[slug]) return false
+    if (!this._entry(slug)) return false
     delete this._manifest.pages[slug]
     this._saveManifest()
     try { rmSync(join(this._pagesDir, slug), { recursive: true, force: true }) } catch { /* best-effort */ }
@@ -232,8 +331,7 @@ export class PagesStore {
    * defence). An empty relPath resolves to the page's entry (index.html).
    */
   resolveFile(slug, relPath) {
-    if (!isValidSlug(slug)) return null
-    const meta = this._manifest.pages[slug]
+    const meta = this._entry(slug)
     if (!meta) return null
 
     const rel = (!relPath || relPath === '' || relPath === '/') ? meta.entry || DEFAULT_ENTRY : this._safeRelPath(relPath)

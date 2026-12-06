@@ -75,9 +75,16 @@ accepted rather than masked.
 - **CLI:** `chroxy publish <file|dir> [--title "…"]` → copy in, mint slug, print
   the full tunnel URL (or the LAN/local URL with a note when no tunnel is up).
   `chroxy pages list` / `chroxy pages rm <slug>`.
+  `chroxy publish <file> --replace <slug>` republishes over an existing page: the
+  slug and share URL are kept and the old content (including assets absent from
+  the new version) stops being served. To rotate a link on purpose, publish new
+  and `rm` the old one.
 - **Server endpoint:** `POST /api/pages` (bearer-gated) `{ title, html | sourcePath }`
   → `{ slug, url }`, so the **agent** can publish from its own shell and the
-  dashboard can wire a "Publish" button to the same endpoint.
+  dashboard can wire a "Publish" button to the same endpoint. An optional
+  `replace: "<slug>"` in the body republishes that page in place (same slug and
+  share URL, response shape unchanged); an unknown slug is a 404 and nothing is
+  written.
 
 ## Scope
 

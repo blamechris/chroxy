@@ -156,3 +156,108 @@ test('GET + DELETE also require the primary token', async () => {
   assert.equal((await fetch(`${base}/api/pages`, { headers: auth('bound') })).status, 403)
   assert.equal((await fetch(`${base}/api/pages/whatever`, { method: 'DELETE' })).status, 403)
 })
+
+// ---- replace in place (#9366) ----------------------------------------------
+
+async function publishVia(html = '<h1>v1</h1>', title = 'v1') {
+  const res = await fetch(`${base}/api/pages`, { method: 'POST', headers: auth(), body: JSON.stringify({ title, html }) })
+  assert.equal(res.status, 200)
+  return res.json()
+}
+async function listPages() {
+  return (await (await fetch(`${base}/api/pages`, { headers: auth() })).json()).pages
+}
+
+test('POST with replace republishes in place: same slug, new content, one list entry', async () => {
+  const first = await publishVia('<h1>v1</h1>', 'before')
+  const countBefore = (await listPages()).length
+  const res = await fetch(`${base}/api/pages`, {
+    method: 'POST', headers: auth(), body: JSON.stringify({ title: 'after', html: '<h1>v2</h1>', replace: first.slug }),
+  })
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.deepEqual(Object.keys(body).sort(), ['bytes', 'createdAt', 'path', 'slug', 'title'])
+  assert.equal(body.slug, first.slug)
+  assert.equal(body.path, `/p/${first.slug}/`)
+  assert.equal(body.title, 'after')
+  assert.equal(body.createdAt, first.createdAt)
+  const page = await fetch(`${base}/p/${first.slug}/`)
+  assert.equal(page.status, 200)
+  assert.match(await page.text(), /<h1>v2<\/h1>/)
+  const pages = await listPages()
+  assert.equal(pages.length, countBefore)
+  assert.equal(pages.filter((p) => p.slug === first.slug).length, 1)
+})
+
+test('POST replace of a stale asset: the old-only file 404s afterwards', async () => {
+  const res1 = await fetch(`${base}/api/pages`, {
+    method: 'POST', headers: auth(),
+    body: JSON.stringify({ files: [{ path: 'index.html', content: '<p>i</p>' }, { path: 'gone.css', content: 'p{}' }] }),
+  })
+  const { slug } = await res1.json()
+  assert.equal((await fetch(`${base}/p/${slug}/gone.css`)).status, 200)
+  const res2 = await fetch(`${base}/api/pages`, {
+    method: 'POST', headers: auth(), body: JSON.stringify({ html: '<p>j</p>', replace: slug }),
+  })
+  assert.equal(res2.status, 200)
+  assert.equal((await fetch(`${base}/p/${slug}/gone.css`)).status, 404)
+})
+
+test('POST replace with an unknown or malformed slug is a 404 and mints nothing', async () => {
+  const countBefore = (await listPages()).length
+  for (const replace of ['A'.repeat(22), 'short', '../etc/passwd', '']) {
+    const res = await fetch(`${base}/api/pages`, {
+      method: 'POST', headers: auth(), body: JSON.stringify({ html: '<p>x</p>', replace }),
+    })
+    assert.equal(res.status, 404, `replace=${JSON.stringify(replace)}`)
+    assert.deepEqual(await res.json(), { error: 'no page with that slug' })
+  }
+  assert.equal((await listPages()).length, countBefore)
+})
+
+test('POST replace with a non-string value is a 400', async () => {
+  const countBefore = (await listPages()).length
+  for (const replace of [123, null, true, ['x'], { slug: 'x' }]) {
+    const res = await fetch(`${base}/api/pages`, {
+      method: 'POST', headers: auth(), body: JSON.stringify({ html: '<p>x</p>', replace }),
+    })
+    assert.equal(res.status, 400, `replace=${JSON.stringify(replace)}`)
+  }
+  assert.equal((await listPages()).length, countBefore)
+})
+
+test('POST replace with an invalid page body is a 400 and keeps the old page', async () => {
+  const first = await publishVia('<h1>keep</h1>')
+  const res = await fetch(`${base}/api/pages`, {
+    method: 'POST', headers: auth(),
+    body: JSON.stringify({ files: [{ path: 'other.html', content: 'x' }], replace: first.slug }),
+  })
+  assert.equal(res.status, 400)
+  assert.match(await (await fetch(`${base}/p/${first.slug}/`)).text(), /<h1>keep<\/h1>/)
+})
+
+test('POST replace needs the primary token (bound → 403, none → 403)', async () => {
+  const first = await publishVia('<h1>safe</h1>')
+  const bound = await fetch(`${base}/api/pages`, {
+    method: 'POST', headers: auth('bound'), body: JSON.stringify({ html: '<h1>evil</h1>', replace: first.slug }),
+  })
+  assert.equal(bound.status, 403)
+  assert.equal((await bound.json()).error, 'primary_token_required')
+  const noauth = await fetch(`${base}/api/pages`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ html: '<h1>evil</h1>', replace: first.slug }),
+  })
+  assert.equal(noauth.status, 403)
+  assert.match(await (await fetch(`${base}/p/${first.slug}/`)).text(), /<h1>safe<\/h1>/)
+})
+
+test('POST replace without a title keeps the old title; a fresh publish still defaults to Untitled', async () => {
+  const first = await publishVia('<h1>v1</h1>', 'v1')
+  const res = await fetch(`${base}/api/pages`, {
+    method: 'POST', headers: auth(), body: JSON.stringify({ html: '<h1>v2</h1>', replace: first.slug }),
+  })
+  assert.equal(res.status, 200)
+  assert.equal((await res.json()).title, 'v1')
+  assert.equal((await listPages()).find((p) => p.slug === first.slug).title, 'v1')
+  const fresh = await fetch(`${base}/api/pages`, { method: 'POST', headers: auth(), body: JSON.stringify({ html: '<p>x</p>' }) })
+  assert.equal((await fresh.json()).title, 'Untitled')
+})

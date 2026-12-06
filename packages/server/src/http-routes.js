@@ -811,7 +811,19 @@ export function createHttpHandler(server, { dashboardDist } = {}) {
             res.end(JSON.stringify({ error: 'unauthorized' }))
             return
           }
-          const title = typeof parsed.title === 'string' ? parsed.title : 'Untitled'
+          // A replace with no title keeps the page's current one (store default);
+          // a fresh publish defaults to 'Untitled'.
+          const title = typeof parsed.title === 'string'
+            ? parsed.title
+            : (parsed.replace !== undefined ? undefined : 'Untitled')
+          // Optional `replace: "<slug>"` republishes that page in place (same
+          // slug, same share URL). Same primary-only gate as a fresh publish.
+          const replaceSlug = parsed.replace
+          if (replaceSlug !== undefined && typeof replaceSlug !== 'string') {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: '`replace` must be a page slug string' }))
+            return
+          }
           // Accept either { html } (single self-contained page) or
           // { files: [{ path, content }] } (multi-file). `html` is shorthand.
           let files
@@ -835,7 +847,9 @@ export function createHttpHandler(server, { dashboardDist } = {}) {
           }
           let meta
           try {
-            meta = server.pagesStore.publish({ title, files })
+            meta = replaceSlug !== undefined
+              ? server.pagesStore.replace(replaceSlug, { title, files })
+              : server.pagesStore.publish({ title, files })
           } catch (err) {
             // publish() throws for BOTH client validation errors (plain Errors —
             // bad paths, missing index.html, size/count caps) AND server-side I/O
@@ -849,6 +863,12 @@ export function createHttpHandler(server, { dashboardDist } = {}) {
               res.writeHead(400, { 'Content-Type': 'application/json' })
               res.end(JSON.stringify({ error: err?.message || 'publish failed' }))
             }
+            return
+          }
+          if (meta === null) {
+            // replace() returns null for an invalid or unknown slug; nothing was written.
+            res.writeHead(404, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'no page with that slug' }))
             return
           }
           res.writeHead(200, { 'Content-Type': 'application/json' })
