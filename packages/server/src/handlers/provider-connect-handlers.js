@@ -22,6 +22,7 @@
  */
 import { sendError } from '../handler-utils.js'
 import { isBoundClient } from '../environments/authority.js'
+import { authorizedFor } from '../connection-authority.js'
 import { sessionLogger, createLogger } from '../logger.js'
 import {
   OPENROUTER_PROVIDER_ID,
@@ -73,7 +74,7 @@ async function handleProviderConnect(ws, client, msg, ctx) {
   if (msg?.provider !== OPENROUTER_PROVIDER_ID) { unsupported(ws, msg, ctx); return }
   let result
   try {
-    result = await connectOpenRouter(msg.apiKey, ctx.openRouterConnectDeps)
+    result = await connectOpenRouter(msg.apiKey, ctx.openRouterConnectDeps, { isAuthorized: authorizedFor(ctx, client) })
   } catch (err) {
     // Logged by message only: never the message body, which holds the key.
     log.warn(`provider_connect failed unexpectedly: ${err?.message}`)
@@ -92,7 +93,7 @@ async function handleProviderDisconnect(ws, client, msg, ctx) {
   if (msg?.provider !== OPENROUTER_PROVIDER_ID) { unsupported(ws, msg, ctx); return }
   let result
   try {
-    result = await disconnectOpenRouter(ctx.openRouterConnectDeps, { hasLiveSessions: () => hasLiveOpenRouterSession(ctx) })
+    result = await disconnectOpenRouter(ctx.openRouterConnectDeps, { isAuthorized: authorizedFor(ctx, client), hasLiveSessions: () => hasLiveOpenRouterSession(ctx) })
   } catch (err) {
     log.warn(`provider_disconnect failed unexpectedly: ${err?.message}`)
     sendError(ws, msg?.requestId, 'PROVIDER_DISCONNECT_FAILED', 'Removing OpenRouter failed unexpectedly.', undefined, ctx)

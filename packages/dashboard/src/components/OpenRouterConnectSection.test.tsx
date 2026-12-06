@@ -4,7 +4,7 @@
  * and disconnects. The key is never rendered back.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, cleanup, fireEvent } from '@testing-library/react'
+import { render, screen, cleanup, fireEvent, act } from '@testing-library/react'
 import { OpenRouterConnectSection } from './OpenRouterConnectSection'
 import type { ProviderConnectionEntry } from '../store/types'
 
@@ -62,8 +62,8 @@ describe('OpenRouterConnectSection', () => {
     expect(mockStatus).not.toHaveBeenCalled()
   })
 
-  it('Connect is disabled until a key is typed, sends the trimmed key, and clears the input', () => {
-    render(<OpenRouterConnectSection isOpen />)
+  it('Connect is disabled until a key is typed, sends the trimmed key, and keeps it until the daemon accepts', () => {
+    const { rerender } = render(<OpenRouterConnectSection isOpen />)
     const button = screen.getByTestId('openrouter-connect-button') as HTMLButtonElement
     expect(button.disabled).toBe(true)
     const input = screen.getByTestId('openrouter-key-input') as HTMLInputElement
@@ -71,7 +71,38 @@ describe('OpenRouterConnectSection', () => {
     expect(button.disabled).toBe(false)
     fireEvent.click(button)
     expect(mockConnect).toHaveBeenCalledWith('openrouter', KEY)
-    expect(input.value).toBe('')
+
+    // in flight: still there
+    setMockState(entry({ pendingRequestId: 'r1', pendingAction: 'connect' }))
+    rerender(<OpenRouterConnectSection isOpen />)
+    expect((screen.getByTestId('openrouter-key-input') as HTMLInputElement).value).toContain(KEY)
+
+    // rejected: still there, so it can be corrected
+    setMockState(entry({ error: { code: 'PROVIDER_KEY_REJECTED', message: 'OpenRouter rejected this key' } }))
+    rerender(<OpenRouterConnectSection isOpen />)
+    expect((screen.getByTestId('openrouter-key-input') as HTMLInputElement).value).toContain(KEY)
+
+    // retry then success: cleared
+    setMockState(entry({ pendingRequestId: 'r2', pendingAction: 'connect' }))
+    rerender(<OpenRouterConnectSection isOpen />)
+    setMockState(entry({ connected: true, keySource: 'store', modelCount: 3 }))
+    rerender(<OpenRouterConnectSection isOpen />)
+    expect((screen.getByTestId('openrouter-key-input') as HTMLInputElement).value).toBe('')
+  })
+
+  it('stops saying "Checking…" after the probe timeout when the daemon never answers', () => {
+    vi.useFakeTimers()
+    try {
+      setMockState(undefined)
+      render(<OpenRouterConnectSection isOpen />)
+      expect(screen.getByTestId('openrouter-status').textContent).toContain('Checking')
+      expect(screen.queryByTestId('openrouter-status-timeout')).toBeNull()
+      act(() => { vi.advanceTimersByTime(15_001) })
+      expect(screen.getByTestId('openrouter-status-timeout').textContent).toContain('Could not get the OpenRouter status from this daemon')
+      expect(screen.getByTestId('openrouter-status').textContent).not.toContain('Checking')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('shows an inline error and keeps the key out of the DOM when the socket is closed', () => {

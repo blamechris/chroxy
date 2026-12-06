@@ -24,8 +24,8 @@ const { useConnectionStore } = await import('./connection')
 // Assembled at run time so no key-shaped literal is committed.
 const KEY = 'sk-or-v1-' + 'c3'.repeat(32)
 
-function fakeSocket(readyState = 1) {
-  return { readyState, send: vi.fn<(data: string) => void>() }
+function fakeSocket(readyState = 1, throws = false) {
+  return { readyState, send: vi.fn<(data: string) => void>(() => { if (throws) throw new Error('send failed') }) }
 }
 
 function sentAt(socket: ReturnType<typeof fakeSocket>, i: number): Record<string, unknown> {
@@ -63,6 +63,14 @@ describe('provider connection actions (#9579)', () => {
   it('returns false and marks nothing pending when the socket is closed', () => {
     useConnectionStore.setState({ socket: fakeSocket(3) } as never)
     expect(useConnectionStore.getState().connectProvider('openrouter', KEY)).toBe(false)
+    expect(useConnectionStore.getState().providerConnections?.openrouter).toBeUndefined()
+  })
+
+  it('a send that does not go on the wire returns false and leaves nothing pending', () => {
+    useConnectionStore.setState({ socket: fakeSocket(1, true) } as never)
+    expect(useConnectionStore.getState().connectProvider('openrouter', KEY)).toBe(false)
+    expect(useConnectionStore.getState().disconnectProvider('openrouter')).toBe(false)
+    expect(useConnectionStore.getState().requestProviderConnectionStatus('openrouter')).toBe(false)
     expect(useConnectionStore.getState().providerConnections?.openrouter).toBeUndefined()
   })
 })

@@ -15,8 +15,9 @@
  *
  * The key is never logged, never returned, and never put in an error message.
  * Fetch response BODIES are never logged or relayed either — only a status
- * class decides the outcome. All URLs here are constants: nothing the client
- * sends can steer a request.
+ * class decides the outcome. No URL comes from the client message: the key check
+ * is a constant, and discovery uses the configured entry's `modelDiscovery` URL
+ * (admin-set config).
  */
 import { mkdirSync } from 'fs'
 import { dirname } from 'path'
@@ -29,6 +30,7 @@ import { fetchModelCatalog, resetModelDiscoverySlot } from './model-discovery.js
 import { registerAnthropicCompatibleProviders, resolveAnthropicCompatibleApiKey } from './anthropic-compatible-session.js'
 import { getRegisteredProviderNames, getProvider, unregisterConfigProvider } from './providers.js'
 import { createLogger } from './logger.js'
+import { stillAuthorized } from './connection-authority.js'
 
 const log = createLogger('openrouter-connect')
 
@@ -39,11 +41,14 @@ export const OPENROUTER_KEY_ENV = OPENROUTER_PRESET.apiKeyEnv
 export const OPENROUTER_KEY_CHECK_URL = 'https://openrouter.ai/api/v1/key'
 export const OPENROUTER_KEY_CHECK_TIMEOUT_MS = 8000
 const KEY_PREFIX = 'sk-or-'
+// A pasted newline, space or quote would otherwise reach the Authorization header.
+const KEY_SHAPE = /^sk-or-[A-Za-z0-9_-]+$/
 
 const KEYS_URL = 'https://openrouter.ai/settings/keys'
 const CREDITS_URL = 'https://openrouter.ai/settings/credits'
 
 const fail = (code, message) => ({ ok: false, code, message })
+const revoked = () => fail('PROVIDER_CONNECT_FORBIDDEN', 'Connecting or removing a provider needs the primary API token, and this connection is no longer authorized. Nothing was changed.')
 
 function envKeyIsSet() {
   const v = process.env[OPENROUTER_KEY_ENV]
@@ -82,18 +87,35 @@ function serialized(fn) {
 export async function validateOpenRouterKey(apiKey, { fetchFn, timeoutMs }) {
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
+  try {
+    return await _validate(apiKey, fetchFn, controller)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+// Races a promise against the abort signal, so a body that never arrives cannot
+// outlive the timeout even when the fetch implementation ignores the signal.
+function abortable(promise, signal) {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    if (signal.aborted) return onAbort()
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
+  })
+}
+
+async function _validate(apiKey, fetchFn, controller) {
   let res
   try {
-    res = await fetchFn(OPENROUTER_KEY_CHECK_URL, {
+    res = await abortable(fetchFn(OPENROUTER_KEY_CHECK_URL, {
       method: 'GET',
       signal: controller.signal,
       headers: { accept: 'application/json', authorization: `Bearer ${apiKey}` },
-    })
+    }), controller.signal)
   } catch (err) {
     log.warn(`OpenRouter key check failed: ${err?.name === 'AbortError' ? 'timeout' : 'network error'}`)
     return fail('PROVIDER_UNREACHABLE', 'Could not reach OpenRouter to check the key. Check this machine\'s network connection and try again.')
-  } finally {
-    clearTimeout(timer)
   }
   const status = res?.status
   if (status === 401 || status === 403) {
@@ -106,7 +128,15 @@ export async function validateOpenRouterKey(apiKey, { fetchFn, timeoutMs }) {
     return fail('PROVIDER_UNREACHABLE', `OpenRouter did not answer the key check (HTTP ${Number.isInteger(status) ? status : 'unknown'}). Try again in a moment.`)
   }
   let body = null
-  try { body = await res.json() } catch { /* a 200 with no readable body is still a live key */ }
+  try {
+    body = await abortable(Promise.resolve(res.json()), controller.signal)
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      log.warn('OpenRouter key check failed: timeout reading the response')
+      return fail('PROVIDER_UNREACHABLE', 'OpenRouter did not finish answering the key check. Try again in a moment.')
+    }
+    /* a 200 with no readable body is still a live key */
+  }
   const remaining = body?.data?.limit_remaining
   if (typeof remaining === 'number' && remaining <= 0) {
     return fail('PROVIDER_NO_CREDIT', `This OpenRouter key has no credit left — add credits at ${CREDITS_URL}`)
@@ -132,47 +162,64 @@ function allowedModelCount(ProviderClass) {
  * @param {object} [deps] - { fetchFn, configPath, writeConfig, timeoutMs }
  * @returns {Promise<{ ok: true, connection: object } | { ok: false, code: string, message: string }>}
  */
-export function connectOpenRouter(rawKey, deps) {
-  return serialized(() => _connect(rawKey, resolveDeps(deps)))
+export function connectOpenRouter(rawKey, deps, opts = {}) {
+  return serialized(() => _connect(rawKey, resolveDeps(deps), opts))
 }
 
-async function _connect(rawKey, d) {
+async function _connect(rawKey, d, opts = {}) {
+  // The queue wait is where a revoked connection's request used to survive.
+  if (!stillAuthorized(opts.isAuthorized)) return revoked()
   const key = typeof rawKey === 'string' ? rawKey.trim() : ''
   if (key.length === 0) return fail('INVALID_REQUEST', 'apiKey is required')
   if (!key.startsWith(KEY_PREFIX)) {
     return fail('INVALID_REQUEST', `An OpenRouter key starts with ${KEY_PREFIX} — copy it from ${KEYS_URL}`)
   }
 
+  if (!KEY_SHAPE.test(key)) {
+    return fail('INVALID_REQUEST', `That does not look like an OpenRouter key: it may contain a space, line break or other stray character. Copy it again from ${KEYS_URL}`)
+  }
+
   const verdict = await validateOpenRouterKey(key, d)
   if (!verdict.ok) return verdict
 
+  // The key check awaited the network: re-check immediately before the first mutation.
+  if (!stillAuthorized(opts.isAuthorized)) return revoked()
+
   // Remember what the store held so a failed config write restores it exactly.
   const prior = readStoredField(OPENROUTER_KEY_FIELD)
+  let durabilityUnconfirmed = null
   try {
-    setStoredField(OPENROUTER_KEY_FIELD, key, { durable: true })
+    durabilityUnconfirmed = setStoredField(OPENROUTER_KEY_FIELD, key, { durable: true })?.durabilityUnconfirmed ?? null
   } catch (err) {
     log.warn(`OpenRouter key could not be stored: ${err?.message}`)
-    return fail('PROVIDER_CONNECT_FAILED', 'The key is valid but could not be saved to the credential store. Check the permissions of the Chroxy config directory.')
+    return fail('PROVIDER_CONNECT_FAILED', `The key is valid but could not be saved to the credential store: ${err?.message || 'write failed'}. Check the permissions of the Chroxy config directory.`)
   }
 
   const rollbackKey = () => {
     try {
       if (prior.value) setStoredField(OPENROUTER_KEY_FIELD, prior.value, { durable: true })
       else deleteStoredField(OPENROUTER_KEY_FIELD, { durable: true })
+      return true
     } catch (err) {
       log.warn(`OpenRouter key rollback failed: ${err?.message}`)
+      return false
     }
   }
 
   let entry
+  let convertedLegacy = false
   try {
     const existing = readConfigForMerge(d.configPath)
-    const { config } = applyOpenRouterPreset(existing, { force: false })
+    const { config, convertedLegacyArray } = applyOpenRouterPreset(existing, { force: false })
+    convertedLegacy = convertedLegacyArray === true
     d.writeConfig(d.configPath, config)
     entry = config.providers.anthropicCompatible.find((e) => e && e.id === OPENROUTER_PROVIDER_ID)
   } catch (err) {
-    rollbackKey()
+    const rolledBack = rollbackKey()
     log.warn(`OpenRouter config write failed: ${err?.message}`)
+    if (!rolledBack) {
+      return fail('PROVIDER_CONNECT_FAILED', `The key is valid but config.json could not be updated (${err?.message || 'write failed'}), and the new key could NOT be taken back out of the credential store: it may still be stored. Remove it with Disconnect, or delete the openrouterApiKey field from credentials.json.`)
+    }
     return fail('PROVIDER_CONNECT_FAILED', `The key is valid but config.json could not be updated, so nothing was saved: ${err?.message || 'write failed'}`)
   }
 
@@ -200,6 +247,12 @@ async function _connect(rawKey, d) {
     }
   }
 
+  if (convertedLegacy) {
+    warning = [warning, "Converted the legacy 'providers' id-list in config.json to the object form to hold the OpenRouter entry. Provider selection still uses --provider / the 'provider' key."].filter(Boolean).join(' ')
+  }
+  if (durabilityUnconfirmed) {
+    warning = [warning, 'The key is saved, but the filesystem could not confirm it is durable; a power loss could lose it. Re-check after the next restart.'].filter(Boolean).join(' ')
+  }
   log.info(`OpenRouter connected (${modelCount ?? 'unknown'} models)`)
   return {
     ok: true,
@@ -226,6 +279,7 @@ export function disconnectOpenRouter(deps, opts = {}) {
 }
 
 async function _disconnect(d, opts) {
+  if (!stillAuthorized(opts.isAuthorized)) return revoked()
   try {
     const existing = readConfigForMerge(d.configPath)
     const { config, removed } = removeOpenRouterPreset(existing)
@@ -234,6 +288,10 @@ async function _disconnect(d, opts) {
     log.warn(`OpenRouter config update failed: ${err?.message}`)
     return fail('PROVIDER_DISCONNECT_FAILED', `config.json could not be updated, so OpenRouter was not removed: ${err?.message || 'write failed'}`)
   }
+  // Unregister BEFORE deleting the key: if the delete fails, the provider is
+  // already gone and only the named field is left behind, never a live provider.
+  unregisterConfigProvider(OPENROUTER_PROVIDER_ID)
+  resetModelDiscoverySlot(OPENROUTER_PROVIDER_ID)
   let durabilityUnconfirmed = null
   try {
     // No credentials file at all: nothing to delete, and a durable no-op would
@@ -244,10 +302,8 @@ async function _disconnect(d, opts) {
     }
   } catch (err) {
     log.warn(`OpenRouter key could not be removed: ${err?.message}`)
-    return fail('PROVIDER_DISCONNECT_FAILED', 'The OpenRouter entry was removed, but the stored key could not be deleted. Delete the openrouterApiKey field from credentials.json by hand.')
+    return fail('PROVIDER_DISCONNECT_FAILED', `OpenRouter was removed, but the stored key (the openrouterApiKey field in credentials.json) could not be deleted: ${err?.message || 'delete failed'}. Delete that field by hand.`)
   }
-  unregisterConfigProvider(OPENROUTER_PROVIDER_ID)
-  resetModelDiscoverySlot(OPENROUTER_PROVIDER_ID)
 
   const warnings = []
   if (envKeyIsSet()) {

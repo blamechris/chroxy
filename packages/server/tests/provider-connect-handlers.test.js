@@ -8,11 +8,13 @@ import { getRegisteredProviderNames, getProvider, unregisterConfigProvider } fro
 import { getRegistryForProvider } from '../src/models.js'
 import { resetModelDiscoverySlot, _resetModelDiscoveryStateForTests } from '../src/model-discovery.js'
 import { resolveAnthropicCompatibleApiKey } from '../src/anthropic-compatible-session.js'
-import { readStoredField, setStoredField, _setCredentialKeychainForTests } from '../src/credential-store.js'
+import { readStoredField, setStoredField, _setCredentialKeychainForTests, _setCredentialDurabilityForTests } from '../src/credential-store.js'
 import { addLogListener, removeLogListener } from '../src/logger.js'
 import { removeOpenRouterPreset, applyOpenRouterPreset } from '../src/cli/providers-cmd.js'
 import { redactSensitive } from '../src/logger.js'
 import { nsCtx } from './test-helpers.js'
+import { BOUND_DENIED_MESSAGE_TYPES, refuseBoundMessage } from '../src/bound-client-policy.js'
+import { PRINCIPAL_DENIED_MESSAGE_TYPES, dispatchPolicyFor } from '../src/principal-policy.js'
 import { principalClient } from './principal-test-helpers.js'
 
 const __sandboxConfigDir = process.env.CHROXY_CONFIG_DIR
@@ -85,6 +87,7 @@ describe('provider connect handlers (#9579)', () => {
     unregisterConfigProvider('openrouter')
     resetModelDiscoverySlot('openrouter')
     _setCredentialKeychainForTests(null)
+    _setCredentialDurabilityForTests(null)
     process.env.HOME = savedEnv.HOME
     process.env.CHROXY_CONFIG_DIR = __sandboxConfigDir
     if (savedEnv.OR === undefined) delete process.env.OPENROUTER_API_KEY
@@ -251,6 +254,145 @@ describe('provider connect handlers (#9579)', () => {
       const resolved = resolveAnthropicCompatibleApiKey(getProvider('openrouter').compatEntry)
       assert.equal(resolved.key, KEY)
       assert.equal(resolved.source, 'file')
+    })
+  })
+
+  describe('authority outlives the handler entry (#9579 review)', () => {
+    const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r }); return { promise, resolve } }
+
+    it('a connection revoked while the key check is in flight writes and registers nothing', async () => {
+      let authorized = true
+      ctx.transport.isConnectionAuthorized = () => authorized
+      const gate = deferred()
+      const started = deferred()
+      const base = makeFetch()
+      ctx.openRouterConnectDeps.fetchFn = async (url, init) => {
+        if (String(url).endsWith('/api/v1/key')) { started.resolve(); await gate.promise }
+        return base(url, init)
+      }
+      const pending = connect(ws, primary(), { type: 'provider_connect', requestId: 'rv', provider: 'openrouter', apiKey: KEY }, ctx)
+      await started.promise // the key check is in flight: queue entry already passed
+      authorized = false
+      gate.resolve()
+      await pending
+      assert.equal(last().code, 'PROVIDER_CONNECT_FORBIDDEN')
+      assert.equal(last().requestId, 'rv')
+      assert.equal(readStoredField('openrouterApiKey').value, null)
+      assert.equal(configBytes(), '')
+      assert.equal(getRegisteredProviderNames().includes('openrouter'), false)
+      assert.equal(everything().includes(KEY), false)
+    })
+
+    it('a disconnect revoked while waiting in the queue changes nothing', async () => {
+      await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: KEY }, ctx)
+      let authorized = true
+      ctx.transport.isConnectionAuthorized = () => authorized
+      const gate = deferred()
+      const base = makeFetch()
+      ctx.openRouterConnectDeps.fetchFn = async (url, init) => {
+        if (String(url).endsWith('/api/v1/key')) await gate.promise
+        return base(url, init)
+      }
+      const holder = connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: OTHER_KEY }, ctx)
+      const queued = disconnect(ws, primary(), { type: 'provider_disconnect', requestId: 'dq', provider: 'openrouter' }, ctx)
+      authorized = false
+      gate.resolve()
+      await holder
+      await queued
+      assert.equal(last().code, 'PROVIDER_CONNECT_FORBIDDEN')
+      assert.equal(JSON.parse(configBytes()).providers.anthropicCompatible.length, 1)
+      assert.ok(getRegisteredProviderNames().includes('openrouter'))
+    })
+  })
+
+  describe('robustness (#9579 review)', () => {
+    it('a stalled key-check body times out and the queue keeps moving', { timeout: 5000 }, async () => {
+      ctx.openRouterConnectDeps.timeoutMs = 40
+      ctx.openRouterConnectDeps.fetchFn = async () => ({ ok: true, status: 200, json: () => new Promise(() => {}) })
+      await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: KEY }, ctx)
+      assert.equal(last().code, 'PROVIDER_UNREACHABLE')
+      assert.equal(readStoredField('openrouterApiKey').value, null)
+      await disconnect(ws, primary(), { type: 'provider_disconnect', provider: 'openrouter' }, ctx)
+      assert.equal(last().type, 'provider_connection')
+      assert.equal(last().connected, false)
+    })
+
+    it('says plainly that the new key may remain when the rollback fails', async () => {
+      setStoredField('someOtherField', 'x') // siblings force the rollback to be a rewrite
+      let failNow = false
+      _setCredentialDurabilityForTests(() => { if (failNow) throw new Error('fsync boom') })
+      ctx.openRouterConnectDeps.writeConfig = () => { failNow = true; throw new Error('disk full') }
+      await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: KEY }, ctx)
+      assert.equal(last().code, 'PROVIDER_CONNECT_FAILED')
+      assert.match(last().message, /may still be stored/)
+      assert.match(last().message, /Disconnect/)
+      assert.doesNotMatch(last().message, /nothing was saved/)
+      assert.equal(everything().includes(KEY), false)
+    })
+
+    it('surfaces an unconfirmed durable write as a warning on success', async () => {
+      _setCredentialDurabilityForTests((_t, opts) => { if (opts?.isDir) throw new Error('dir fsync boom') })
+      await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: KEY }, ctx)
+      assert.equal(last().connected, true)
+      assert.match(last().warning, /could not confirm it is durable/)
+      assert.equal(everything().includes(KEY), false)
+    })
+  })
+
+  describe('review follow-ups (#9579)', () => {
+    it('disconnect unregisters the provider even when the key delete fails, and names the orphaned field', async () => {
+      setStoredField('someOtherField', 'x')
+      await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: KEY }, ctx)
+      assert.ok(getRegisteredProviderNames().includes('openrouter'))
+      _setCredentialDurabilityForTests(() => { throw new Error('fsync boom') })
+      await disconnect(ws, primary(), { type: 'provider_disconnect', requestId: 'da', provider: 'openrouter' }, ctx)
+      assert.equal(last().code, 'PROVIDER_DISCONNECT_FAILED')
+      assert.match(last().message, /openrouterApiKey/)
+      assert.equal(getRegisteredProviderNames().includes('openrouter'), false)
+      assert.deepEqual(JSON.parse(configBytes()).providers.anthropicCompatible, [])
+      assert.equal(everything().includes(KEY), false)
+    })
+
+    it('warns when the legacy providers id-list was converted', async () => {
+      mkdirSync(process.env.CHROXY_CONFIG_DIR, { recursive: true })
+      writeFileSync(cfgPath, JSON.stringify({ providers: ['claude-sdk'] }))
+      await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: KEY }, ctx)
+      assert.equal(last().connected, true)
+      assert.match(last().warning, /legacy 'providers' id-list/)
+    })
+
+    for (const [name, bad] of [['a space', `${KEY} x`], ['an embedded newline', `${KEY}\nINJECT`], ['a quote', `"${KEY}"`]]) {
+      it(`rejects a key with ${name} as INVALID_REQUEST before any network call`, async () => {
+        await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: bad }, ctx)
+        assert.equal(last().code, 'INVALID_REQUEST')
+        assert.equal(fetchFn.calls.length, 0)
+        assert.equal(everything().includes(KEY), false)
+      })
+    }
+
+    it('includes the credential store\'s own reason when saving the key fails', async () => {
+      _setCredentialDurabilityForTests(() => { throw new Error('fsync boom') })
+      await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: KEY }, ctx)
+      assert.equal(last().code, 'PROVIDER_CONNECT_FAILED')
+      assert.match(last().message, /fsync boom/)
+      assert.equal(configBytes(), '')
+      assert.equal(everything().includes(KEY), false)
+    })
+
+    it('the real dispatch gates refuse the three types for a bound client and a principal, and they stay classified', () => {
+      for (const type of ['provider_connect', 'provider_disconnect', 'provider_connection_status']) {
+        assert.ok(Object.hasOwn(BOUND_DENIED_MESSAGE_TYPES, type), `${type} must be classified in BOUND_DENIED_MESSAGE_TYPES`)
+        assert.ok(Object.hasOwn(PRINCIPAL_DENIED_MESSAGE_TYPES, type), `${type} must be classified in PRINCIPAL_DENIED_MESSAGE_TYPES`)
+        const msg = { type, requestId: 'r', provider: 'openrouter' }
+        for (const client of [bound(), principal()]) {
+          const out = []
+          const gateCtx = { transport: { send: (_w, m) => out.push(m) }, sessions: { sessionManager: { getSession: () => null } } }
+          const refused = dispatchPolicyFor(client)({ readyState: 1, send: (m) => out.push(JSON.parse(m)) }, client, msg, gateCtx)
+          assert.equal(refused, true, `${type} must be refused for ${client.id}`)
+        }
+        // A bound client the dispatch layer would let through is not asserted here: refuseBoundMessage is allowlist-closed.
+        assert.equal(refuseBoundMessage({ readyState: 1, send() {} }, bound(), msg, { transport: { send() {} }, sessions: { sessionManager: { getSession: () => null } } }), true)
+      }
     })
   })
 

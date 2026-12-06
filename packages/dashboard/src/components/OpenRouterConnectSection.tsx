@@ -6,15 +6,18 @@
  * before saving it, stores it in the credential store (never config.json), and
  * registers the provider live, so no restart or terminal is needed.
  *
- * The raw key lives only in this component's input state until Connect sends it,
- * and is cleared the moment it is sent. The store keeps the value-free reply only.
+ * The raw key lives only in this component's input state; it is cleared once the daemon
+ * accepts it (kept after a rejection so it can be corrected). The store keeps the value-free reply only.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useConnectionStore } from '../store/connection'
 
 const PROVIDER = 'openrouter'
 const WS_CLOSED_MESSAGE =
   'Not connected to the server — nothing was changed. Reconnect and try again.'
+// An older daemon answers an unknown message with INVALID_MESSAGE and no requestId,
+// which this section cannot correlate; stop saying "Checking…" after this long.
+const STATUS_PROBE_TIMEOUT_MS = 15000
 const MIN_TAP = { minHeight: 44, minWidth: 44 } as const
 
 export function OpenRouterConnectSection({ isOpen }: { isOpen: boolean }) {
@@ -27,26 +30,41 @@ export function OpenRouterConnectSection({ isOpen }: { isOpen: boolean }) {
   const [value, setValue] = useState('')
   const [wsClosed, setWsClosed] = useState<string | null>(null)
 
+  const [statusTimedOut, setStatusTimedOut] = useState(false)
+  const known = entry?.connected != null || !!entry?.error
+
   // Ask the daemon where OpenRouter stands whenever the panel opens on a live
   // handshake (the same pairing ProviderCredentialsPane uses).
   useEffect(() => {
     if (!isOpen || !connected) return
+    setStatusTimedOut(false)
     requestStatus?.(PROVIDER)
   }, [isOpen, connected, requestStatus])
 
+  useEffect(() => {
+    if (!isOpen || !connected || known) return
+    const timer = setTimeout(() => setStatusTimedOut(true), STATUS_PROBE_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [isOpen, connected, known])
+
   const pending = !!entry?.pendingRequestId
+
+  // Keep the typed key until the daemon accepts it, so a rejected key can be fixed
+  // rather than pasted again. Cleared only when a connect settles successfully.
+  const prevAction = useRef<string | null>(null)
+  useEffect(() => {
+    if (prevAction.current === 'connect' && !entry?.pendingAction && entry?.connected === true && !entry?.error) {
+      setValue('')
+    }
+    prevAction.current = entry?.pendingAction ?? null
+  }, [entry?.pendingAction, entry?.connected, entry?.error])
   const isConnected = entry?.connected === true
 
   const handleConnect = useCallback(() => {
     const key = value.trim()
     if (key.length === 0 || !connectProvider) return
     const sent = connectProvider(PROVIDER, key)
-    if (sent) {
-      setWsClosed(null)
-      setValue('')
-    } else {
-      setWsClosed(WS_CLOSED_MESSAGE)
-    }
+    setWsClosed(sent ? null : WS_CLOSED_MESSAGE)
   }, [value, connectProvider])
 
   const handleDisconnect = useCallback(() => {
@@ -60,7 +78,7 @@ export function OpenRouterConnectSection({ isOpen }: { isOpen: boolean }) {
     statusText = typeof entry?.modelCount === 'number'
       ? `Connected: ${entry.modelCount} models`
       : 'Connected'
-  } else if (entry?.connected == null) statusText = entry?.error ? 'Unavailable' : 'Checking…'
+  } else if (entry?.connected == null) statusText = entry?.error ? 'Unavailable' : statusTimedOut ? 'Unknown' : 'Checking…'
 
   return (
     <section className="settings-section" data-testid="openrouter-connect-section">
@@ -91,6 +109,12 @@ export function OpenRouterConnectSection({ isOpen }: { isOpen: boolean }) {
       {entry?.error && (
         <p className="settings-hint" role="alert" data-testid="openrouter-error" style={{ color: 'var(--accent-red)' }}>
           {entry.error.message}
+        </p>
+      )}
+
+      {statusTimedOut && !known && (
+        <p className="settings-hint" role="alert" data-testid="openrouter-status-timeout" style={{ color: 'var(--accent-red)' }}>
+          Could not get the OpenRouter status from this daemon
         </p>
       )}
 

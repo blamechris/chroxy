@@ -1709,13 +1709,15 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const { socket } = get();
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
     const requestId = `provider-connect-${nextMessageId()}`;
+    // Only a send that went on the wire may mark the request pending, so a failed
+    // send leaves nothing stuck and the caller keeps what the user typed.
+    if (!wsSend(socket, { type: 'provider_connect', requestId, provider, apiKey })) return false;
     set((state) => ({
       providerConnections: {
         ...(state.providerConnections ?? {}),
         [provider]: { ...emptyProviderConnection(state.providerConnections?.[provider]), pendingRequestId: requestId, pendingAction: 'connect', error: null },
       },
     }));
-    wsSend(socket, { type: 'provider_connect', requestId, provider, apiKey });
     return true;
   },
 
@@ -1723,21 +1725,20 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const { socket } = get();
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
     const requestId = `provider-disconnect-${nextMessageId()}`;
+    if (!wsSend(socket, { type: 'provider_disconnect', requestId, provider })) return false;
     set((state) => ({
       providerConnections: {
         ...(state.providerConnections ?? {}),
         [provider]: { ...emptyProviderConnection(state.providerConnections?.[provider]), pendingRequestId: requestId, pendingAction: 'disconnect', error: null },
       },
     }));
-    wsSend(socket, { type: 'provider_disconnect', requestId, provider });
     return true;
   },
 
   requestProviderConnectionStatus: (provider: string): boolean => {
     const { socket } = get();
     if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-    wsSend(socket, { type: 'provider_connection_status', requestId: `provider-status-${nextMessageId()}`, provider });
-    return true;
+    return wsSend(socket, { type: 'provider_connection_status', requestId: `provider-status-${nextMessageId()}`, provider });
   },
 
   testCredential: (key: string): boolean => {
