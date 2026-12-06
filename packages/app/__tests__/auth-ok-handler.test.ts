@@ -89,6 +89,7 @@ jest.mock('../src/store/connection-lifecycle', () => ({
       setConnectionError: mockSetConnectionError,
       setUserDisconnected: mockSetUserDisconnected,
       setSavedConnection: mockSetSavedConnection,
+      setRejectedCredentialToken: jest.fn(),
       // #5518 — active-transport badge + dual-endpoint persistence base.
       setActivePath: mockSetActivePath,
       savedConnection: null,

@@ -146,6 +146,7 @@ export function ConnectScreen() {
   const connectionError = useConnectionLifecycleStore((state) => state.connectionError);
   const connectionRetryCount = useConnectionLifecycleStore((state) => state.connectionRetryCount);
   const savedConnection = useConnectionLifecycleStore((state) => state.savedConnection);
+  const rejectedCredentialToken = useConnectionLifecycleStore((state) => state.rejectedCredentialToken);
   const loadSavedConnection = useConnectionStore((state) => state.loadSavedConnection);
   const clearSavedConnection = useConnectionStore((state) => state.clearSavedConnection);
   const viewCachedSession = useConnectionStore((state) => state.viewCachedSession);
@@ -244,8 +245,19 @@ export function ConnectScreen() {
     connect(wsUrl, trimmedToken);
   };
 
+  // #9595 — the server rejected this saved credential: it is no longer paired.
+  const notPaired = !!savedConnection && !!rejectedCredentialToken && savedConnection.token === rejectedCredentialToken;
+
+  // Escape hatch for a block set by one unauthenticated frame (e.g. a wrong host
+  // answered): lift it and try the saved credential once more.
+  const handleTryAgain = () => {
+    if (!savedConnection) return;
+    useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+    void useConnectionStore.getState().connectAuto(savedConnection);
+  };
+
   const handleReconnect = () => {
-    if (savedConnection) {
+    if (savedConnection && !notPaired) {
       // #5518 — re-select LAN vs tunnel for the saved record on reconnect.
       void useConnectionStore.getState().connectAuto(savedConnection);
     }
@@ -488,19 +500,38 @@ export function ConnectScreen() {
       </View>
 
       {/* Connection error banner */}
-      {connectionError && connectionPhase === 'disconnected' && (
+      {connectionError && connectionPhase === 'disconnected' && !notPaired && (
         <View style={styles.errorBanner}>
           <Text style={styles.errorBannerText}>{connectionError}</Text>
         </View>
       )}
 
       {/* Quick reconnect */}
+      {savedConnection && notPaired && (
+        <View style={styles.errorBanner} testID="not-paired-banner">
+          <Text style={styles.errorBannerText}>
+            {`This device is no longer paired with ${formatUrl(savedConnection.url)}. Scan the QR code on your Mac to pair again.`}
+          </Text>
+        </View>
+      )}
       {savedConnection && (
         <View style={styles.savedSection}>
+          {notPaired ? (
+            <TouchableOpacity style={styles.reconnectButton} onPress={handleScanQR} testID="not-paired-scan-qr" accessibilityRole="button" accessibilityLabel="Scan QR code to pair again">
+              <Text style={styles.reconnectButtonText}>Scan QR</Text>
+              <Text style={styles.reconnectUrl}>{formatUrl(savedConnection.url)}</Text>
+            </TouchableOpacity>
+          ) : (
           <TouchableOpacity style={styles.reconnectButton} onPress={handleReconnect} accessibilityRole="button" accessibilityLabel={`Reconnect to ${formatUrl(savedConnection.url)}`}>
             <Text style={styles.reconnectButtonText}>Reconnect</Text>
             <Text style={styles.reconnectUrl}>{formatUrl(savedConnection.url)}</Text>
           </TouchableOpacity>
+          )}
+          {notPaired && (
+            <TouchableOpacity style={styles.forgetButton} onPress={handleTryAgain} testID="not-paired-try-again" accessibilityRole="button" accessibilityLabel="Try the saved pairing again">
+              <Text style={styles.forgetButtonText}>Try again</Text>
+            </TouchableOpacity>
+          )}
           <TouchableOpacity style={styles.forgetButton} onPress={clearSavedConnection} accessibilityRole="button" accessibilityLabel="Remove saved server connection">
             <Text style={styles.forgetButtonText}>Forget</Text>
           </TouchableOpacity>

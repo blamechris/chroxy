@@ -868,6 +868,9 @@ export function setDisconnectedAttemptId(id: number): void {
 // `invalid_token` for that same token on a later attempt, forgets it.
 // Keyed per server so one server's drop or sign-in never touches another's.
 const suspectCredentials = new Map<string, string>();
+/** #9595 — shown when the server rejects this device's saved credential. */
+export const NOT_PAIRED_MESSAGE = 'This device is no longer paired. Scan the QR code on your Mac to pair again.';
+
 export function credentialKey(ctx: { serverId?: string | null; url: string }): string {
   return ctx.serverId ?? ctx.url;
 }
@@ -2125,6 +2128,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
 
     case 'auth_ok': {
       markCredentialSuspect(credentialKey(ctx), null);
+      useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
       // Direct auth completes here; pairing keeps its timeout until the
       // post-handshake bootstrap credential has been admitted.
       // Reset replay flags — fresh auth means clean slate (#4512/#7497: clear
@@ -2452,6 +2456,14 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
 
     case 'auth_fail': {
       const failedReason = sharedAuthFail(msg).reason;
+      // #9595 — only a rejection of the SAVED credential means "no longer paired"; a
+      // mistyped manual-entry token keeps the ordinary failure Alert.
+      const savedBefore = useConnectionLifecycleStore.getState().savedConnection;
+      // ctx.savedConnection is the record THIS dial belongs to (URL-matched), so a rejection
+      // by a different host never blocks the saved token. A plaintext auth_fail on a socket
+      // that already authenticated is forgeable, so it never marks the token dead.
+      const wasSavedToken = !!ctx.token && ctx.authReceived !== true
+        && ctx.savedConnection?.token === ctx.token && savedBefore?.token === ctx.token;
       if (shouldForgetOnAuthFail(failedReason, getSuspectCredential(credentialKey(ctx)), ctx.token)) {
         // The token a previous authenticated connection ended on is now refused
         // outright by the server: that is the confirmation a close code is not.
@@ -2464,9 +2476,32 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // Surface the failure reason so the banner appears even on silent
       // (auto-)reconnect attempts where no Alert is shown (#2770).
       const { reason: authFailReason } = sharedAuthFail(msg);
-      useConnectionLifecycleStore.getState().setConnectionError(`Auth failed: ${authFailReason}`, 0);
+      const lifecycle = useConnectionLifecycleStore.getState();
+      // #9595 — `invalid_token` on a saved (non-pairing) credential is the server
+      // saying this device is no longer paired. Stop for good after this first
+      // rejection: cancel any scheduled retry and remember the dead token so no
+      // reconnect path re-dials it. A `rate_limited` that follows a rejection of
+      // the SAME token is a symptom of retrying a dead credential, never the
+      // headline.
+      const deadToken = !ctx.isPairing && authFailReason === 'invalid_token' && wasSavedToken ? ctx.token : null;
+      const alreadyRejected = !!ctx.token && lifecycle.rejectedCredentialToken === ctx.token;
+      if (deadToken || (authFailReason === 'rate_limited' && alreadyRejected)) {
+        // Block only while the saved record still exists (the suspect path above may have
+        // forgotten it already, leaving nothing to block).
+        if (deadToken && lifecycle.savedConnection?.token === deadToken) lifecycle.setRejectedCredentialToken(deadToken);
+        bumpConnectionAttemptId();
+        setDisconnectedAttemptId(connectionAttemptId);
+        lifecycle.setConnectionError(NOT_PAIRED_MESSAGE, 0);
+        break;
+      }
+      lifecycle.setConnectionError(
+        authFailReason === 'rate_limited'
+          ? 'Too many connection attempts. Wait a minute, then try again.'
+          : `Auth failed: ${authFailReason}`,
+        0,
+      );
       if (!ctx.silent) {
-        Alert.alert('Auth Failed', authFailReason);
+        Alert.alert(authFailReason === 'rate_limited' ? 'Please wait' : 'Auth Failed', authFailReason === 'rate_limited' ? 'Too many connection attempts. Wait a minute, then try again.' : authFailReason);
       }
       break;
     }

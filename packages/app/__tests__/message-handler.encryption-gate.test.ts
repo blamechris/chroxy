@@ -103,6 +103,7 @@ jest.mock('../src/store/connection-lifecycle', () => ({
       setConnectionError: mockSetConnectionError,
       setUserDisconnected: mockSetUserDisconnected,
       setSavedConnection: mockSetSavedConnection,
+      setRejectedCredentialToken: jest.fn(),
       setActivePath: mockSetActivePath,
       savedConnection: mockSavedConnection,
     })),

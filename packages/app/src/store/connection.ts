@@ -112,6 +112,7 @@ import {
   disconnectedAttemptId,
   setDisconnectedAttemptId,
   markCredentialSuspect,
+  NOT_PAIRED_MESSAGE,
   credentialKey,
   lastConnectedUrl,
   setLastConnectedUrl,
@@ -432,6 +433,8 @@ export const selectQueuedMessages = (s: ConnectionState): QueuedSessionMessage[]
 // NEXT connection's state. `onmessage` drops any frame whose socket is not this
 // one, and `retireSocket` detaches the rest. Dashboard parity (connection.ts).
 let liveSocket: WebSocket | null = null;
+// #9595 — token of the saved record Forget is wiping; auto-dial paths refuse it meanwhile.
+let forgettingToken: string | null = null;
 
 /**
  * #8485 — detach every handler from a superseded socket and close it. Nulls all
@@ -1126,10 +1129,38 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   clearSavedConnection: async () => {
+    // #9595 — Forget cancels any in-flight or scheduled reconnect right away:
+    // bumping the attempt id makes every pending retry timer / health check stale,
+    // and the live socket is retired so nothing dials the credential being forgotten.
+    bumpConnectionAttemptId();
+    setDisconnectedAttemptId(connectionAttemptId);
+    stopHeartbeat();
+    clearHandshakeTimer();
+    const forgetSocket = get().socket;
+    retireSocket(forgetSocket);
+    if (liveSocket !== forgetSocket) retireSocket(liveSocket);
+    liveSocket = null;
+    set({ socket: null });
+    useConnectionLifecycleStore.getState().setConnectionError(null, 0);
+    const priorRejected = useConnectionLifecycleStore.getState().rejectedCredentialToken;
+    useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+    if (useConnectionLifecycleStore.getState().connectionPhase !== 'disconnected') {
+      useConnectionLifecycleStore.getState().setConnectionPhase('disconnected');
+    }
     // Only forget what was asked to be forgotten: a new pairing installed while the
     // storage wipe was pending must survive it.
     const clearing = useConnectionLifecycleStore.getState().savedConnection;
-    await clearSavedCredentials();
+    // While the wipe is pending the saved record is still set: refuse to auto-dial it.
+    forgettingToken = clearing?.token ?? null;
+    try {
+      await clearSavedCredentials();
+    } catch (e) {
+      // The wipe failed: the record survives, so a dead credential must stay blocked.
+      if (priorRejected) useConnectionLifecycleStore.getState().setRejectedCredentialToken(priorRejected);
+      forgettingToken = null;
+      throw e;
+    }
+    forgettingToken = null;
     const current = useConnectionLifecycleStore.getState().savedConnection;
     const stillSame = current === clearing
       || (current != null && clearing != null && current.url === clearing.url && current.token === clearing.token);
@@ -1147,7 +1178,15 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     saved: SavedConnection,
     options?: { silent?: boolean; preferTunnel?: boolean; force?: boolean },
   ) => {
+    // #9595 — a credential the server rejected is never re-dialed (resume,
+    // network change and the Reconnect button all route through here).
+    const blocked = (): boolean => !!saved.token && (
+      useConnectionLifecycleStore.getState().rejectedCredentialToken === saved.token || forgettingToken === saved.token);
+    if (blocked()) return;
+    const attemptAtStart = connectionAttemptId;
     const selection = await selectConnectEndpoint(saved, { preferTunnel: options?.preferTunnel });
+    // Forget (or a disconnect) while the endpoint probe was in flight: do not dial.
+    if (connectionAttemptId !== attemptAtStart || blocked()) return;
     console.log(`[ws] Endpoint selected: ${selection.path} (${selection.url})`);
     // No-op when the chosen endpoint matches the live connection. Without this
     // guard a network-change event that re-selects the *same* path (LAN probe
@@ -1208,6 +1247,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const _retryCount = options?._retryCount ?? 0;
     const silent = options?.silent ?? false;
     const pairingId = options?._pairingId ?? pendingPairingId;
+    // #9595 — an explicit dial (manual entry, "Try again") is the user's own retry
+    // of a credential that was rejected earlier: lift the block so it is actually
+    // tried. Automatic paths (resume, network change, Reconnect) go through
+    // connectAuto, which refuses a rejected token, and scheduled retries are
+    // cancelled by the attempt id.
+    if (_retryCount === 0 && token && useConnectionLifecycleStore.getState().rejectedCredentialToken === token) {
+      useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+    }
     const identityTarget = options?._identityTarget ?? captureConnectionIdentity(url, useConnectionLifecycleStore.getState().savedConnection, pendingPairingIdentityKey);
     setPendingPairingId(null);
     setPendingPairingIdentityKey(null);
