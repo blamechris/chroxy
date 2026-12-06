@@ -7496,6 +7496,61 @@ describe('dashboard message-handler dispatch', () => {
     })
   })
 
+  describe('provider_connection dispatch (#9579)', () => {
+    const pendingEntry = (over: Record<string, unknown> = {}) => ({
+      connected: null, keySource: null, modelCount: null, envOverrides: false, warning: null, error: null,
+      pendingRequestId: 'provider-connect-1', pendingAction: 'connect', ...over,
+    })
+
+    it('stores a value-free connected result and refreshes the provider list when it settles our request', () => {
+      const fetchProviders = vi.fn()
+      store = createMockStore(baseState({ providerConnections: { openrouter: pendingEntry() }, fetchProviders } as any))
+      setStore(store)
+      handleMessage(
+        { type: 'provider_connection', requestId: 'provider-connect-1', provider: 'openrouter', connected: true, keySource: 'store', modelCount: 312, envOverrides: false, restartRequired: false } as any,
+        ctx() as any,
+      )
+      const entry = (store.getState() as any).providerConnections.openrouter
+      expect(entry).toEqual({
+        connected: true, keySource: 'store', modelCount: 312, envOverrides: false, warning: null, error: null,
+        pendingRequestId: null, pendingAction: null,
+      })
+      expect(fetchProviders).toHaveBeenCalledTimes(1)
+    })
+
+    it('a status reply does not clear an unrelated in-flight request and does not refetch providers', () => {
+      const fetchProviders = vi.fn()
+      store = createMockStore(baseState({ providerConnections: { openrouter: pendingEntry() }, fetchProviders } as any))
+      setStore(store)
+      handleMessage(
+        { type: 'provider_connection', requestId: 'provider-status-9', provider: 'openrouter', connected: false, keySource: 'none' } as any,
+        ctx() as any,
+      )
+      const entry = (store.getState() as any).providerConnections.openrouter
+      expect(entry.pendingRequestId).toBe('provider-connect-1')
+      expect(fetchProviders).not.toHaveBeenCalled()
+    })
+
+    it('settles the pending marker on a matching error and keeps the actionable message', () => {
+      store = createMockStore(baseState({ providerConnections: { openrouter: pendingEntry() } } as any))
+      setStore(store)
+      handleMessage(
+        { type: 'error', requestId: 'provider-connect-1', code: 'PROVIDER_KEY_REJECTED', message: 'OpenRouter rejected this key — check it at https://openrouter.ai/settings/keys' } as any,
+        ctx() as any,
+      )
+      const entry = (store.getState() as any).providerConnections.openrouter
+      expect(entry.pendingRequestId).toBeNull()
+      expect(entry.error).toEqual({ code: 'PROVIDER_KEY_REJECTED', message: expect.stringContaining('rejected this key') })
+    })
+
+    it('ignores a malformed payload', () => {
+      store = createMockStore(baseState({ providerConnections: {} } as any))
+      setStore(store)
+      handleMessage({ type: 'provider_connection', provider: 'openrouter' } as any, ctx() as any)
+      expect((store.getState() as any).providerConnections).toEqual({})
+    })
+  })
+
   describe('git_create_pr_result dispatch (#6934)', () => {
     it('invokes the armed callback with the parsed fields on a valid payload', () => {
       const calls: Array<any> = []

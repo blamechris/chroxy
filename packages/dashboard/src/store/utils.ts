@@ -7,7 +7,7 @@
  * The pure helpers (stripAnsi, nextMessageId, withJitter, filterThinking)
  * live in @chroxy/store-core and are re-exported here for convenience.
  */
-import type { ConnectionState, SessionState } from './types';
+import type { ConnectionState, ProviderConnectionEntry, SessionState } from './types';
 import { createEmptyBaseSessionState } from '@chroxy/store-core';
 
 export {
@@ -460,6 +460,7 @@ export function createEmptyDaemonSnapshots() {
   return {
     credentialsStatus: null,
     byokCredentialsStatus: null,
+    providerConnections: null,
     orchestrationRuns: null,
     selectedRunId: null,
     scheduledTasks: null,
@@ -766,4 +767,21 @@ export function isClaudeTuiSession(
 ): boolean {
   if (sessionId === null) return false;
   return sessions.find((s) => s.sessionId === sessionId)?.provider === 'claude-tui';
+}
+
+/**
+ * #9579: a provider-connection entry carrying forward whatever the daemon last
+ * reported, with no request in flight. The base for every transition.
+ */
+export function emptyProviderConnection(prev?: ProviderConnectionEntry): ProviderConnectionEntry {
+  return {
+    connected: prev?.connected ?? null,
+    keySource: prev?.keySource ?? null,
+    modelCount: prev?.modelCount ?? null,
+    envOverrides: prev?.envOverrides ?? false,
+    warning: prev?.warning ?? null,
+    error: prev?.error ?? null,
+    pendingRequestId: null,
+    pendingAction: null,
+  };
 }

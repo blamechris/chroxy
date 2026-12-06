@@ -58,7 +58,7 @@ const FIELDS: readonly string[] = Object.keys(createEmptyDaemonSnapshots())
 
 const EXPECTED = [
   // the issue's named primaries and their selections / error
-  'credentialsStatus', 'byokCredentialsStatus',
+  'credentialsStatus', 'byokCredentialsStatus', 'providerConnections',
   'orchestrationRuns', 'selectedRunId',
   'scheduledTasks', 'selectedScheduledTaskId', 'scheduledTasksError',
   // the Control Room survey family

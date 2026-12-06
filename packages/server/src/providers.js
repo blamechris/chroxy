@@ -28,7 +28,7 @@ import { setAcpProviderRegistrar } from './acp-session.js'
 import { CodexSession } from './codex-session.js'
 import { CodexAppServerSession } from './codex-app-server-session.js'
 import { UserShellSession } from './user-shell-session.js'
-import { registerProviderRegistry, thinkingLevelLegacyFallbackApplies } from './models.js'
+import { registerProviderRegistry, unregisterProviderRegistry, thinkingLevelLegacyFallbackApplies } from './models.js'
 import { BILLING_CLASSES } from './billing-class.js'
 import {
   DEFAULT_PROVIDER,
@@ -292,6 +292,27 @@ export function registerProvider(name, ProviderClass, opts) {
   // (#2956) can source its fallback list and ID convention from the
   // provider itself instead of hard-coding Claude behaviour globally.
   registerProviderRegistry(name, ProviderClass)
+}
+
+/**
+ * Remove a provider registered from `providers.anthropicCompatible` config
+ * (#9579) — the live counterpart of `registerProvider` for "disconnect".
+ *
+ * Refuses anything that is not a config-driven anthropic-compatible class (those
+ * carry a `compatEntry`), so a stray call can never unregister a built-in
+ * provider. Also drops the models.js registry for the name.
+ *
+ * @param {string} name
+ * @returns {boolean} true when a provider was removed
+ */
+export function unregisterConfigProvider(name) {
+  if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(PROVIDERS, name)) return false
+  const cls = PROVIDERS[name]
+  if (!cls || typeof cls !== 'function' || !cls.compatEntry) return false
+  delete PROVIDERS[name]
+  HIDDEN.delete(name)
+  unregisterProviderRegistry(name)
+  return true
 }
 
 /**

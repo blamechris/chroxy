@@ -101,6 +101,7 @@ const GRAMMAR = [
     'ghp_' + 'a'.repeat(36) + '_', 'xghp_' + 'a'.repeat(36),
     'ghp_' + 'a'.repeat(35) + '-', 'ghp_' + 'a'.repeat(36) + ' ',
   ]],
+  [API_KEY_PATTERNS[8], ['sk-or-v1-' + 'a'.repeat(31) + ' ', 'sk-or-', ' sk-or-v1-' + 'a-'.repeat(15), 'sk-or-v1-v1-v1-v1-', 'sk-or-v' + '9'.repeat(40)]],
   // #9396: the PEM private-key block. Many BEGIN markers and no END, a label run at and past its
   // bound, a body that keeps going with single dashes, the newline-escaped form, a truncated END.
   [API_KEY_PATTERNS[7], [

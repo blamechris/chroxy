@@ -1291,6 +1291,7 @@ describe('#7470 roster coverage: every session-keyed collection is classified an
     wslActionResults: 'per distro name',
     serverCapabilities: 'keyed by feature name',
     credentialTestResults: 'keyed by credential key',
+    providerConnections: 'keyed by provider id (openrouter); a daemon-scoped snapshot cleared at the two full-reset sites (#9579)',
 
     // ---- #7527: the ARRAY members. -------------------------------------
     // Sixteen of the 24 (fifteen at first draft, plus `environments` after
@@ -3280,6 +3281,8 @@ describe('#7488 connection lifetime: a NOT_SESSION_KEYED member still needs one'
   const SNAPSHOT_PRESERVED_ON_RECONNECT: Record<string, string> = {
     credentialsStatus:
       'PRIMARY of credentialTestResults (#7557 keeps that across a reconnect): the same daemon\'s file still has these rows, and clearing the primary while its verdicts survive would invert the defect',
+    providerConnections:
+      'the same daemon\'s OpenRouter connection is still true after a Disconnect → Connect; the section re-requests it on every completed handshake (#9579)',
     byokCredentialsStatus:
       'the same daemon\'s BYOK key is still set or missing after a Disconnect → Connect; the masked preview is re-read on tab activation',
     orchestrationRuns:

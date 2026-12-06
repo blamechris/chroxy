@@ -293,6 +293,22 @@ export interface ProviderCredentialEntry {
 }
 
 // #3855: result of a `test_credential` ping for one key.
+/** #9579: what the dashboard knows about one UI-connectable provider. Value-free. */
+export interface ProviderConnectionEntry {
+  /** null until the daemon has answered a status/connect/disconnect request. */
+  connected: boolean | null;
+  keySource: 'store' | 'env' | 'none' | null;
+  modelCount: number | null;
+  /** true when the daemon's own environment supplies a key the UI cannot remove. */
+  envOverrides: boolean;
+  warning: string | null;
+  /** Last refusal/failure for this provider (code from the daemon + its message). */
+  error: { code: string; message: string } | null;
+  /** requestId of the connect/disconnect in flight, or null when idle. */
+  pendingRequestId: string | null;
+  pendingAction: 'connect' | 'disconnect' | null;
+}
+
 export interface ProviderCredentialTestResult {
   ok: boolean;
   error?: string;
@@ -2477,6 +2493,13 @@ export interface ConnectionState {
   // #3855: latest `credential_test_result` keyed by credential key, so each
   // row can render its own inline test outcome.
   credentialTestResults: Record<string, ProviderCredentialTestResult>;
+  // #9579: per-provider "connected" state for the UI-connectable providers
+  // (OpenRouter). Mirrors the value-free `provider_connection` reply; the API
+  // key is passed straight to the socket and is NEVER held here.
+  providerConnections: Record<string, ProviderConnectionEntry> | null;
+  connectProvider: (provider: string, apiKey: string) => boolean;
+  disconnectProvider: (provider: string) => boolean;
+  requestProviderConnectionStatus: (provider: string) => boolean;
   refreshCredentialsStatus: () => boolean;
   setCredential: (key: string, value: string) => boolean;
   deleteCredential: (key: string) => boolean;

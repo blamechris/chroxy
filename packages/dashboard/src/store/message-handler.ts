@@ -231,7 +231,7 @@ import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS } from '@chroxy/protocol'
 import type { ServerFailedRestoresListMessage, ServerFailedRestoreHistoryMessage, ServerArchivedSessionsListMessage, ServerArchivedSessionHistoryMessage, ServerDeleteArchivedSessionResultMessage, ServerRestoreArchivedSessionResultMessage, ServerSessionArchivePolicyResultMessage, ServerFolderTrustStateMessage, ServerFolderTrustResultMessage } from '@chroxy/protocol'
 import { applyHistoryReply, pruneHistoryViews } from './history-views'
 import { clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
-import { ServerByokCredentialsStatusSchema, ServerCredentialsStatusSchema, ServerCredentialTestResultSchema, ServerActivitySnapshotSchema, ServerActivityDeltaSchema, ServerCancelActivityAckSchema, ServerHostStatusSnapshotSchema, ServerRunnerStatusSnapshotSchema, ServerContainersStatusSnapshotSchema, ServerContainersActionAckSchema, ServerRepoRuntimeConfigSnapshotSchema, ServerByokPoolStatusSnapshotSchema, ServerByokPoolActionAckSchema, ServerHostPruneStatusSnapshotSchema, ServerHostPruneActionAckSchema, ServerSimulatorStatusSnapshotSchema, ServerSimulatorActionAckSchema, ServerEmulatorStatusSnapshotSchema, ServerEmulatorActionAckSchema, ServerWslStatusSnapshotSchema, ServerWslActionAckSchema, ServerIntegrationStatusSnapshotSchema, ServerSkillsInventorySnapshotSchema, ServerMailboxStatusSnapshotSchema, ServerExternalSessionsSnapshotSchema, ServerRepoEventsSnapshotSchema, ServerRepoEventsDeltaSchema, ServerSessionPrStatusSchema, ServerSessionPrThreadsSchema, ServerGithubWebhookConfigSchema, ServerPermissionInputSchema, ServerPermissionAuditResultSchema, ServerIntegrationActionAckSchema, ServerSummarizeSessionResultSchema, ServerSessionPresetSnapshotSchema, ServerPairPendingSchema, ServerPairResolvedSchema, ServerBillingCanarySchema, BillingCanarySnapshotSchema, ServerSymbolsSnapshotSchema, ServerSymbolLocationSchema, ServerSearchResultsSchema, ServerReferencesResultSchema, ServerOrchestrationRunsSnapshotSchema, ServerOrchestrationRunSnapshotSchema, ServerOrchestrationRunDeltaSchema, ServerOrchestrationActionAckSchema, ServerGitCreatePrResultSchema, ServerMemoryStackResultSchema, ServerScheduledTasksSchema, ServerDaemonUpdateStatusSchema, ServerDaemonUpdateConfirmRequiredSchema, ServerDaemonUpdateActionResultSchema } from '@chroxy/protocol/schemas'
+import { ServerByokCredentialsStatusSchema, ServerCredentialsStatusSchema, ServerProviderConnectionSchema, ServerCredentialTestResultSchema, ServerActivitySnapshotSchema, ServerActivityDeltaSchema, ServerCancelActivityAckSchema, ServerHostStatusSnapshotSchema, ServerRunnerStatusSnapshotSchema, ServerContainersStatusSnapshotSchema, ServerContainersActionAckSchema, ServerRepoRuntimeConfigSnapshotSchema, ServerByokPoolStatusSnapshotSchema, ServerByokPoolActionAckSchema, ServerHostPruneStatusSnapshotSchema, ServerHostPruneActionAckSchema, ServerSimulatorStatusSnapshotSchema, ServerSimulatorActionAckSchema, ServerEmulatorStatusSnapshotSchema, ServerEmulatorActionAckSchema, ServerWslStatusSnapshotSchema, ServerWslActionAckSchema, ServerIntegrationStatusSnapshotSchema, ServerSkillsInventorySnapshotSchema, ServerMailboxStatusSnapshotSchema, ServerExternalSessionsSnapshotSchema, ServerRepoEventsSnapshotSchema, ServerRepoEventsDeltaSchema, ServerSessionPrStatusSchema, ServerSessionPrThreadsSchema, ServerGithubWebhookConfigSchema, ServerPermissionInputSchema, ServerPermissionAuditResultSchema, ServerIntegrationActionAckSchema, ServerSummarizeSessionResultSchema, ServerSessionPresetSnapshotSchema, ServerPairPendingSchema, ServerPairResolvedSchema, ServerBillingCanarySchema, BillingCanarySnapshotSchema, ServerSymbolsSnapshotSchema, ServerSymbolLocationSchema, ServerSearchResultsSchema, ServerReferencesResultSchema, ServerOrchestrationRunsSnapshotSchema, ServerOrchestrationRunSnapshotSchema, ServerOrchestrationRunDeltaSchema, ServerOrchestrationActionAckSchema, ServerGitCreatePrResultSchema, ServerMemoryStackResultSchema, ServerScheduledTasksSchema, ServerDaemonUpdateStatusSchema, ServerDaemonUpdateConfirmRequiredSchema, ServerDaemonUpdateActionResultSchema } from '@chroxy/protocol/schemas'
 import { resolveSummarizeRequest, rejectSummarizeRequest } from './summarizeRequests'
 import { settleSchedulerRequest } from './scheduledTaskRequests'
 import {
@@ -243,7 +243,7 @@ import {
   type EncryptionState,
   type KeyPair,
 } from './crypto';
-import { filterThinking, nextMessageId, createEmptySessionPanels, isClaudeTuiSession } from './utils';
+import { filterThinking, nextMessageId, createEmptySessionPanels, emptyProviderConnection, isClaudeTuiSession } from './utils';
 import { calculateCost } from '../lib/model-pricing';
 import { CLIENT_ESTIMATED_COST_PROVIDERS } from '../lib/client-estimated-cost-providers';
 import { unwrapToolResultText } from '../lib/tool-result-text';
@@ -7100,6 +7100,40 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       break;
     }
 
+    case 'provider_connection': {
+      // #9579: value-free reply to provider_connect / provider_disconnect /
+      // provider_connection_status. A reply that settles a connect/disconnect
+      // we sent re-requests `list_providers` so the session-create provider list
+      // and the model picker follow the change without a reload.
+      const parsed = ServerProviderConnectionSchema.safeParse(msg);
+      if (!parsed.success) {
+        // eslint-disable-next-line no-console
+        console.warn('provider_connection: invalid payload from server', parsed.error.issues);
+        break;
+      }
+      const payload = parsed.data;
+      const prev = get().providerConnections?.[payload.provider];
+      const settled = !!prev?.pendingRequestId && payload.requestId === prev.pendingRequestId;
+      set((state) => ({
+        providerConnections: {
+          ...(state.providerConnections ?? {}),
+          [payload.provider]: {
+            connected: payload.connected,
+            keySource: payload.keySource ?? null,
+            modelCount: payload.modelCount ?? null,
+            envOverrides: payload.envOverrides === true,
+            warning: payload.warning ?? null,
+            error: null,
+            // A status reply must not clear an unrelated in-flight request.
+            pendingRequestId: settled ? null : (prev?.pendingRequestId ?? null),
+            pendingAction: settled ? null : (prev?.pendingAction ?? null),
+          },
+        },
+      }));
+      if (settled) get().fetchProviders();
+      break;
+    }
+
     case 'credential_test_result': {
       // #3855: per-key test outcome. Store keyed by credential key so each row
       // renders its own inline result.
@@ -7744,6 +7778,34 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // armMcpServerOpCallback should still flip this).
       if (errCode === 'MCP_CONFIG_FORBIDDEN_NON_PRIMARY_CLIENT') {
         set({ mcpConfigForbiddenNonPrimary: true });
+      }
+      // #9579: a refused/failed connect or disconnect echoes its requestId. Settle
+      // the in-flight marker and keep the reason, which is already written to be
+      // actionable (bad key, no credit, unreachable, wrong token).
+      if (errReqId) {
+        const connections = get().providerConnections ?? {};
+        for (const [provider, entry] of Object.entries(connections)) {
+          if (entry.pendingRequestId === errReqId) {
+            set({
+              providerConnections: {
+                ...connections,
+                [provider]: { ...entry, pendingRequestId: null, pendingAction: null, error: { code: errCode, message: errMsg } },
+              },
+            });
+            break;
+          }
+        }
+        // A refused status probe (a paired device) has no pending marker; surface
+        // the refusal on the one provider that can be probed.
+        if (errCode === 'PROVIDER_CONNECT_FORBIDDEN' && errReqId.startsWith('provider-status-')) {
+          const cur = get().providerConnections?.['openrouter'];
+          set({
+            providerConnections: {
+              ...(get().providerConnections ?? {}),
+              openrouter: { ...emptyProviderConnection(cur), error: { code: errCode, message: errMsg } },
+            },
+          });
+        }
       }
       // A trust change the daemon refused or could not apply arrives as an error
       // envelope (no `folder_trust_result`). It names no session, so every

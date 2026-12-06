@@ -11,6 +11,7 @@ import type { PermissionRule, PermissionAuditEntry } from '../store/types'
 import { ShortcutsSection } from '../shortcuts/ShortcutsSection'
 import { SessionDefaultsNoticeBanner } from './CreateSessionModal'
 import { ProviderCredentialsPane } from './ProviderCredentialsPane'
+import { OpenRouterConnectSection } from './OpenRouterConnectSection'
 import { SessionArchiveSettingsSection } from './SessionArchiveSettingsSection'
 import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection'
 import { getAvailableThemes, applyTheme } from '../theme/theme-engine'
@@ -1909,6 +1910,9 @@ export function SettingsContent({ active, showConsoleTab, onToggleConsoleTab, in
           {/* #3855: generalized Provider Credentials pane — manage API keys +
               OAuth status for every known provider from the dashboard. */}
           <ProviderCredentialsPane isOpen={isOpen} />
+
+          {/* #9579: connect OpenRouter (key + live provider registration) without a terminal. */}
+          <OpenRouterConnectSection isOpen={isOpen} />
 
           {/* #4542: per-category notification opt-in/out. Snapshot lands via
               `notification_prefs`; toggling a checkbox patches one category

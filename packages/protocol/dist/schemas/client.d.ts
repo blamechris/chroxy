@@ -482,6 +482,30 @@ export declare const SetCredentialSchema: z.ZodObject<{
     value: z.ZodString;
 }, z.core.$loose>;
 /**
+ * Connect OpenRouter from the UI (#9579). `apiKey` is the raw secret: validated
+ * against OpenRouter, then stored through the credential store; it is never
+ * echoed. PRIMARY-token only (a paired, session-bound or principal client gets
+ * PROVIDER_CONNECT_FORBIDDEN). Reply: `provider_connection`, or `error`.
+ */
+export declare const ProviderConnectSchema: z.ZodObject<{
+    type: z.ZodLiteral<"provider_connect">;
+    requestId: z.ZodOptional<z.ZodString>;
+    provider: z.ZodLiteral<"openrouter">;
+    apiKey: z.ZodString;
+}, z.core.$loose>;
+/** Remove a UI-connected provider and its stored key (#9579). Same gate as `provider_connect`. */
+export declare const ProviderDisconnectSchema: z.ZodObject<{
+    type: z.ZodLiteral<"provider_disconnect">;
+    requestId: z.ZodOptional<z.ZodString>;
+    provider: z.ZodLiteral<"openrouter">;
+}, z.core.$loose>;
+/** Ask whether a provider is connected (#9579). Same gate; the reply never carries a key. */
+export declare const ProviderConnectionStatusSchema: z.ZodObject<{
+    type: z.ZodLiteral<"provider_connection_status">;
+    requestId: z.ZodOptional<z.ZodString>;
+    provider: z.ZodLiteral<"openrouter">;
+}, z.core.$loose>;
+/**
  * Remove a single stored credential. No-op if not present.
  */
 export declare const DeleteCredentialSchema: z.ZodObject<{
@@ -2112,6 +2136,19 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     requestId: z.ZodOptional<z.ZodString>;
     key: z.ZodString;
     value: z.ZodString;
+}, z.core.$loose>, z.ZodObject<{
+    type: z.ZodLiteral<"provider_connect">;
+    requestId: z.ZodOptional<z.ZodString>;
+    provider: z.ZodLiteral<"openrouter">;
+    apiKey: z.ZodString;
+}, z.core.$loose>, z.ZodObject<{
+    type: z.ZodLiteral<"provider_disconnect">;
+    requestId: z.ZodOptional<z.ZodString>;
+    provider: z.ZodLiteral<"openrouter">;
+}, z.core.$loose>, z.ZodObject<{
+    type: z.ZodLiteral<"provider_connection_status">;
+    requestId: z.ZodOptional<z.ZodString>;
+    provider: z.ZodLiteral<"openrouter">;
 }, z.core.$loose>, z.ZodObject<{
     type: z.ZodLiteral<"delete_credential">;
     requestId: z.ZodOptional<z.ZodString>;

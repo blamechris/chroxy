@@ -2333,6 +2333,20 @@ export function registerProviderRegistry(providerName, ProviderClass) {
 }
 
 /**
+ * Undo `registerProviderRegistry` for a provider that is being disconnected
+ * (#9579): drops the name→class mapping and any registry built from it, so the
+ * picker no longer offers the provider's models.
+ *
+ * @param {string} providerName
+ * @returns {boolean} true when a registration was removed
+ */
+export function unregisterProviderRegistry(providerName) {
+  if (typeof providerName !== 'string' || providerName.length === 0) return false
+  providerRegistryCache.delete(providerName)
+  return nameToProviderClass.delete(providerName)
+}
+
+/**
  * Test helper (#4413). Drops the cached provider registries so the next
  * `getRegistryForProvider()` call rebuilds — and re-runs `loadCache()` —
  * from disk. Used by the persistence test suite to simulate "server

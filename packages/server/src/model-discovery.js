@@ -200,6 +200,15 @@ function slotFor(id) {
   return slot
 }
 
+/**
+ * Drop one entry's TTL/in-flight/change-detection slot (#9579) so the next
+ * `refreshDiscoveredModels` for that id probes immediately — used when a
+ * provider is connected or disconnected from the UI.
+ */
+export function resetModelDiscoverySlot(id) {
+  _slots.delete(id)
+}
+
 /** Test hook: drop all per-entry cache + change-detection state. */
 export function _resetModelDiscoveryStateForTests() {
   _slots.clear()

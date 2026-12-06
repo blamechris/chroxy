@@ -88,6 +88,33 @@ export function applyOpenRouterPreset(fileConfig, opts = {}) {
 }
 
 /**
+ * Pure counterpart of `applyOpenRouterPreset`: drop the entry whose id is the
+ * preset id from `providers.anthropicCompatible`, leaving every other entry and
+ * every other config key untouched. Returns `{ config, removed }`; `removed` is
+ * false (and the config is returned unchanged in shape) when there was no such
+ * entry, so a disconnect of a never-connected provider is a harmless no-op.
+ *
+ * @param {object} fileConfig - parsed config.json (may be {})
+ * @param {object} [opts]
+ * @param {object} [opts.preset] - override the preset (tests)
+ * @returns {{ config: object, removed: boolean }}
+ */
+export function removeOpenRouterPreset(fileConfig, opts = {}) {
+  const preset = opts.preset || OPENROUTER_PRESET
+  const config = { ...fileConfig }
+  const providers = config.providers
+  if (typeof providers !== 'object' || providers === null || Array.isArray(providers)) {
+    return { config, removed: false }
+  }
+  if (!Array.isArray(providers.anthropicCompatible)) return { config, removed: false }
+  const list = providers.anthropicCompatible
+  const kept = list.filter((e) => !(e && typeof e === 'object' && e.id === preset.id))
+  if (kept.length === list.length) return { config, removed: false }
+  config.providers = { ...providers, anthropicCompatible: kept }
+  return { config, removed: true }
+}
+
+/**
  * Run `chroxy providers add openrouter`. `deps` is a test seam
  * (readFileFn / writeFileFn / existsFn / configFilePath / logFn).
  *
