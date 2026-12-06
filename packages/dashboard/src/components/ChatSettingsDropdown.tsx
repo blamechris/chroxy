@@ -9,7 +9,7 @@
  * likewise clipping-immune.
  */
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { modelDisplayTarget, formatActiveModelLabel } from '@chroxy/store-core'
+import { modelDisplayTarget, describeActiveModel, describeModelPin, isPinnedModel, type ActiveModelPresentation } from '@chroxy/store-core'
 import type { ModelInfo } from '../store/types'
 import type { PermissionMode } from '@chroxy/store-core'
 // #6901: single-source the sandbox label/description from protocol's
@@ -25,6 +25,7 @@ import {
   type ThinkingLevelOption,
 } from '@chroxy/protocol'
 import { ModelPickerModal } from './ModelPickerModal'
+import { modelPickerGrouping } from '../lib/model-picker-grouping'
 import type { CollapsibleHeaderKind } from '../utils/header-collapse'
 
 /**
@@ -43,6 +44,7 @@ import type { CollapsibleHeaderKind } from '../utils/header-collapse'
 function buildActiveModelTooltip(
   availableModels: ModelInfo[],
   display: string | null,
+  presentation?: ActiveModelPresentation,
 ): string {
   const info = availableModels.find(m => m.id === display && (m.fullId || m.id) === display)
     ?? availableModels.find(m => (m.fullId || m.id) === display)
@@ -52,7 +54,12 @@ function buildActiveModelTooltip(
   const win = typeof info?.contextWindow === 'number' && info.contextWindow > 0
     ? ` Context window: ${info.contextWindow.toLocaleString()} tokens.`
     : ''
-  return `Active model: ${display}.${win}`
+  // #9580: the label says the model once; the tooltip carries what used to be
+  // folded into it — the exact target, whether it is the server default, and
+  // what its pin means.
+  const isDefault = presentation?.isDefault ? ' Server default for new sessions.' : ''
+  const pin = presentation?.pin ? ` ${describeModelPin(presentation.pin).explanation}` : ''
+  return `Active model: ${display}.${isDefault}${pin}${win}`
 }
 
 /**
@@ -85,7 +92,9 @@ export interface ChatSettingsDropdownProps {
   // same as today's "availableModels=[]" behaviour for the transient
   // provider-switch case where we don't want a flash of a stale label.
   readOnlyModel?: string | null
-  // #6220: active provider label, shown as the group header in the modal picker.
+  // #6220: active provider id. Named `providerLabel` for history; the picker
+  // renders its display name as the group header and looks up its grouping
+  // (lib/model-picker-grouping.ts, #9580) by it.
   providerLabel?: string | null
   // #4019: PermissionMode carries an optional `description` field server-side
   // (PERMISSION_MODES exports it for every mode). Use the typed import from
@@ -254,12 +263,33 @@ export function ChatSettingsDropdown({
 
   // #3888: hover tooltip on the active-model pill so users can see the full
   // model id and its context window without expanding the dropdown.
+  // #9580: one structured description drives the label, the tooltip and the
+  // pin badge, so they cannot disagree.
+  const presentation = useMemo(
+    () => describeActiveModel(availableModels, activeModel, defaultModelId, providerLabel),
+    [availableModels, activeModel, defaultModelId, providerLabel],
+  )
   const modelTitle = useMemo(
-    () => buildActiveModelTooltip(availableModels, modelTooltipTarget ?? modelDisplayTarget(availableModels, activeModel, defaultModelId, providerLabel)),
-    [availableModels, modelTooltipTarget, activeModel, defaultModelId, providerLabel],
+    () => buildActiveModelTooltip(availableModels, modelTooltipTarget ?? modelDisplayTarget(availableModels, activeModel, defaultModelId, providerLabel), presentation),
+    [availableModels, modelTooltipTarget, activeModel, defaultModelId, providerLabel, presentation],
   )
 
-  const activeLabel = formatActiveModelLabel(availableModels, activeModel, defaultModelId, providerLabel)
+  const activeLabel = presentation.label
+  // A version pin earns a header badge only when there is something to do
+  // about it (the roster has the family alias to unpin to); a dated snapshot
+  // always does. Otherwise the tooltip alone says it.
+  const unpinTo = presentation.unpinTo
+  const pinned = isPinnedModel(presentation.pin) && (unpinTo || presentation.pin.kind === 'snapshot') ? presentation.pin : null
+  const pinInfo = pinned ? describeModelPin(pinned) : null
+  // The badge is a static marker, not a button: the header row is 28px tall,
+  // so a control here could not present a 44px target, and a pill that
+  // silently switches the model on click would surprise. Unpinning is a
+  // labelled action at the top of the model picker instead.
+  const pinTitle = pinInfo
+    ? unpinTo
+      ? `${pinInfo.explanation} To unpin, open the model picker and choose "Follow the latest".`
+      : `${pinInfo.explanation} To follow the latest instead, choose a "Latest" model in the picker.`
+    : ''
 
   // #8619 + #8618: the permission <option>s as rendered — label, title and
   // disabled state — computed once, so the roster sizers (SelectFit) measure
@@ -317,6 +347,23 @@ export function ChatSettingsDropdown({
           {activeLabel}
         </button>
       ))}
+      {/* #9580: pinning made explicit. Shown only for a pinned target (an alias
+          that follows the latest needs no badge), with what the pin means in
+          the tooltip. Unpinning is the picker's "Follow the latest" action. */}
+      {availableModels.length > 0 && pinInfo && shows('model-pin') && row('model-pin', null, (
+        <span
+          data-testid="model-pin-badge"
+          data-kind="model-pin"
+          data-pin-kind={pinned!.kind}
+          className="chat-settings-pin chat-settings-pin--static"
+          title={pinTitle}
+          aria-label={pinTitle}
+          role="note"
+          {...hidden('model-pin')}
+        >
+          {pinInfo.badge}
+        </span>
+      ))}
       {/* #8629: the modal belongs to the inline instance only (see `pickerOpen`),
           and is mounted whether or not the button that opens it is collapsed. */}
       {availableModels.length > 0 && !inMenu && (
@@ -328,6 +375,7 @@ export function ChatSettingsDropdown({
           defaultModelId={defaultModelId}
           providerLabel={providerLabel}
           rejectedModelIds={rejectedModelIds}
+          grouping={modelPickerGrouping(providerLabel)}
           onSelect={onModelChange}
         />
       )}
@@ -352,10 +400,10 @@ export function ChatSettingsDropdown({
 
       {/* Permission Mode */}
       {showPermissionMode && availablePermissionModes.length > 0 && shows('permission') && row('permission', 'Permission mode', (
-        <SelectFit kind="permission" fit={!inMenu} rootProps={hidden('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)}>
+        <SelectFit kind="permission" caption="Permissions" fit={!inMenu} rootProps={hidden('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)}>
           <select
             data-kind="permission"
-            aria-label="Permission mode"
+            aria-label={inMenu ? 'Permission mode' : 'Permissions'}
             value={permissionMode || ''}
             onChange={e => onPermissionModeChange(e.target.value)}
             // #4019: server-side PERMISSION_MODES carries a `description` for
@@ -365,7 +413,10 @@ export function ChatSettingsDropdown({
             // they get at creation time. Each <option> also carries its own
             // title — most browsers don't show option tooltips reliably, but
             // it's harmless and feeds AT-friendly machinery for those that do.
-            title={availablePermissionModes.find(m => m.id === permissionMode)?.description}
+            title={(() => {
+              const mode = availablePermissionModes.find(m => m.id === permissionMode)
+              return `Permission mode: what the agent may do without asking. Now: ${mode?.label ?? permissionMode ?? 'unknown'}.${mode?.description ? ` ${mode.description}` : ''}`
+            })()}
           >
             {permissionOptions.map(o => (
               <option key={o.id} value={o.id} title={o.title} disabled={o.disabled}>{o.label}</option>
@@ -399,10 +450,12 @@ export function ChatSettingsDropdown({
 
       {/* Thinking Level */}
       {showThinkingLevel && shows('thinking') && row('thinking', 'Thinking level', (
-        <SelectFit kind="thinking" fit={!inMenu} rootProps={hidden('thinking')} labels={[...thinkingLevelChoices.options.map(o => o.label), ...(offersThinkingLevelClear ? ['Model default'] : [])]}>
+        <SelectFit kind="thinking" caption="Thinking" fit={!inMenu} rootProps={hidden('thinking')} labels={[...thinkingLevelChoices.options.map(o => o.label), ...(offersThinkingLevelClear ? ['Model default'] : [])]}>
           <select
             data-kind="thinking"
             aria-label="Thinking level"
+            // #9580: say what the control is, not only its value.
+            title={`Thinking level: how much reasoning effort the model spends each turn. Now: ${thinkingLevelChoices.options.find(o => o.id === thinkingLevelChoices.selected)?.label ?? thinkingLevelChoices.selected}.${thinkingLevelChoices.selected === LEGACY_DEFAULT_THINKING_LEVEL ? ' Auto lets the model decide.' : ''}`}
             value={thinkingLevelChoices.selected}
             onChange={e => {
               // '' is the clear entry's value; it cannot collide with a level
@@ -507,16 +560,23 @@ function EffectiveThinkingLevel({ requested, effective, rootProps }: { requested
  * mattering only on WebKit (the Tauri shell, where #5197 observed a
  * `width: auto` select collapsing to its floor).
  */
-function SelectFit({ kind, labels, children, fit = true, rootProps }: { kind: 'permission' | 'thinking'; labels: string[]; children: ReactNode; fit?: boolean; rootProps?: HiddenControlProps }) {
+function SelectFit({ kind, caption, labels, children, fit = true, rootProps }: { kind: 'permission' | 'thinking'; caption?: string; labels: string[]; children: ReactNode; fit?: boolean; rootProps?: HiddenControlProps }) {
   // #8629: in the overflow menu the select fills its row; there is no column
-  // to size a cell against, so it renders bare.
+  // to size a cell against, so it renders bare (the menu row has its own caption).
   if (!fit) return <>{children}</>
+  // #9580: a visible caption ("Permissions", "Thinking") so the header does not
+  // show two bare values. It sits beside the sized cell, inside the measured
+  // root, so the collapse logic counts its width; the select keeps its
+  // aria-label, so the caption is aria-hidden rather than a second name.
   return (
     <span className="header-select-fit" data-kind={kind} data-testid={`header-select-fit-${kind}`} {...rootProps}>
-      {labels.map((label, i) => (
-        <span key={`${i}:${label}`} className="header-select-fit-sizer" aria-hidden="true">{label}</span>
-      ))}
-      {children}
+      {caption && <span className="header-control-caption" aria-hidden="true">{caption}</span>}
+      <span className="header-select-fit-cell">
+        {labels.map((label, i) => (
+          <span key={`${i}:${label}`} className="header-select-fit-sizer" aria-hidden="true">{label}</span>
+        ))}
+        {children}
+      </span>
     </span>
   )
 }

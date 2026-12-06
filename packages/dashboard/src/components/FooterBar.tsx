@@ -2,19 +2,19 @@
  * FooterBar — VSCode-style status bar pinned to the bottom of the window.
  *
  * Left: version, connection status, session cwd breadcrumb.
- * Right: model, cost, context tokens, busy indicator, agent count,
- * intervention counter (#4653).
+ * Right: busy indicator, agent count, the /compact suggestion, intervention
+ * counter (#4653).
+ *
+ * #9580: the footer no longer repeats the model, cost or context. Each is shown
+ * once, in the header (the model button and the status row's cost badge and
+ * context meter). The footer keeps the context PERCENT only to decide when to
+ * offer /compact.
  * Spans full width across sidebar + main content (grid-column: 1 / -1).
  */
 
 import { useEffect, useState } from 'react'
 import type { SessionIntervention, ChatActivityState } from '@chroxy/store-core'
-import {
-  costTooltip,
-  contextTooltip,
-  modelTooltip,
-  agentCountTooltip,
-} from '../lib/status-tooltips'
+import { agentCountTooltip } from '../lib/status-tooltips'
 import { repoDisplayName } from '../utils/repoLabel'
 
 declare const __APP_VERSION__: string
@@ -36,31 +36,13 @@ export interface FooterBarProps {
    * basename.
    */
   repoCwd?: string | null
-  model?: string
-  /** Human-readable label; `model` remains the actual target in the tooltip. */
-  modelLabel?: string
-  cost?: number
-  context?: string
+  /** Context fill percent; drives only the /compact suggestion (#3857). */
   contextPercent?: number | null
-  /** #4205: raw input tokens billed for the most-recent turn (tooltip breakdown). */
-  inputTokens?: number
-  /** #4205: raw output tokens billed for the most-recent turn (tooltip breakdown). */
-  outputTokens?: number
-  /**
-   * #6769: true when the occupancy snapshot is byok's final-round estimate
-   * rather than the SDK's authoritative context-usage API — the tooltip
-   * flags it.
-   */
-  contextEstimated?: boolean
   isBusy?: boolean
   agentCount?: number
   onShowQr?: () => void
   /** #3070: per-session "Share this session" QR. Undefined hides the button. */
   onShareSession?: () => void
-  /** #3858: provider id so the cost tooltip can flag client-estimated values. */
-  provider?: string
-  /** #3858: model context window in tokens for the model tooltip. */
-  contextWindow?: number
   /**
    * #3857: invoked when the user clicks the high-utilization "/compact"
    * suggestion chip. Receives the literal text the chip would send (always
@@ -128,20 +110,11 @@ export function FooterBar({
   serverVersion,
   cwd,
   repoCwd,
-  model,
-  modelLabel,
-  cost,
-  context,
   contextPercent,
-  inputTokens,
-  outputTokens,
-  contextEstimated,
   isBusy,
   agentCount,
   onShowQr,
   onShareSession,
-  provider,
-  contextWindow,
   onCompact,
   interventions,
   activeSessionId,
@@ -174,19 +147,6 @@ export function FooterBar({
   }
   const dotClass = settingUpTunnel ? 'connecting' : connectionPhase
 
-  // #4204 Copilot review: compute each chip's tooltip once so the
-  // `title` + `aria-label` mirror pair stays in lockstep.
-  const costTip = costTooltip({ cost: cost ?? undefined, provider })
-  // #6769: occupancy-driven tooltip; the last-turn billing in/out counts ride
-  // along as a clearly-labelled secondary breakdown.
-  const contextTip = contextTooltip({
-    percent: contextPercent ?? null,
-    contextSummary: context,
-    inputTokens,
-    outputTokens,
-    estimated: contextEstimated,
-  })
-  const modelTip = modelTooltip({ model, contextWindow })
   const agentTip = agentCountTooltip(agentCount)
 
   // #4630 — chips and the QR button were missing one half of the
@@ -298,65 +258,6 @@ export function FooterBar({
             aria-label={agentTip}
           >
             {agentCount} {agentCount === 1 ? 'agent' : 'agents'}
-          </span>
-        )}
-        {model && (
-          <span
-            className="footer-model"
-            title={modelTip}
-            aria-label={modelTip}
-          >
-            {modelLabel || model}
-          </span>
-        )}
-        {cost != null && (
-          <span
-            className="footer-cost"
-            title={costTip}
-            aria-label={costTip}
-          >
-            ${cost.toFixed(4)}
-          </span>
-        )}
-        {context && (
-          <span
-            className="footer-context"
-            title={contextTip}
-            aria-label={contextTip}
-          >
-            {contextPercent != null ? (
-              <>
-                <span
-                  className={`footer-context-bar${
-                    contextPercent >= FOOTER_OVER_BUDGET_THRESHOLD
-                      ? ' high over-budget'
-                      : contextPercent >= FOOTER_COMPACT_SUGGEST_THRESHOLD
-                        ? ' high'
-                        : contextPercent >= 50
-                          ? ' medium'
-                          : ''
-                  }`}
-                  role="progressbar"
-                  aria-label="Context window usage"
-                  aria-valuenow={Math.min(Math.round(contextPercent), 100)}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <span className="footer-context-fill" style={{ width: `${Math.min(contextPercent, 100)}%` }} />
-                </span>
-                {/*
-                 * #3857: show the *true* percent in the label (not the clamped
-                 * value) once we cross 100% so the user gets a real over-budget
-                 * signal. The bar fill stays clamped at 100% width — a bar
-                 * wider than its container is just visual noise — but the
-                 * numeric label is what tells the user "you're 18% over".
-                 * Sub-100% renders unchanged (Math.min returns the original).
-                 */}
-                <span className="footer-context-label">
-                  {Math.round(contextPercent)}%
-                </span>
-              </>
-            ) : context}
           </span>
         )}
         {/*

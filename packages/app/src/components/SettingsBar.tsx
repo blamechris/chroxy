@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Platform, Animated, AccessibilityInfo, Alert, Modal, Pressable, ScrollView, Switch, TextInput, Linking } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
-import { findModelEntry, resolveCurrentModel, modelDisplayTarget, modelChoices, isRetainedModel, formatActiveModelLabel, resolveContextWindow, contextOccupancyTokens, contextFillPercent } from '@chroxy/store-core';
+import { findModelEntry, resolveCurrentModel, modelDisplayTarget, presentModelChoices, describeActiveModel, describeModelPin, isPinnedModel, showsPinBadge, isRetainedModel, resolveContextWindow, contextOccupancyTokens, contextFillPercent } from '@chroxy/store-core';
 import type { BillingClass, CumulativeUsage, PendingPermissionConfirm, SessionIntervention } from '@chroxy/store-core';
 import { describeCostFigure, formatSessionCostBadge, stripAnsi } from '@chroxy/store-core';
 // #6901: single-source the Codex sandbox label/description for the read-only
@@ -431,7 +431,11 @@ export function SettingsBar({
   }
 
   if (activeModel || defaultModelId) {
-    summaryParts.push(formatActiveModelLabel(availableModels, activeModel, defaultModelId, provider));
+    // #9580: the model's name once; a pin is a short separate marker, never
+    // folded into the name as `Default (Sonnet 5.5 (pinned 5.5))`.
+    const active = describeActiveModel(availableModels, activeModel, defaultModelId, provider);
+    const marked = isPinnedModel(active.pin) && (active.unpinTo || active.pin.kind === 'snapshot');
+    summaryParts.push(marked && active.pin ? `${active.label} · ${describeModelPin(active.pin).badge.toLowerCase()}` : active.label);
   }
   if (permissionMode) {
     const permInfo = availablePermissionModes.find((m) => m.id === permissionMode);
@@ -443,10 +447,11 @@ export function SettingsBar({
   // sessions and subscription-billed sessions (which never populate
   // cumulativeUsage.costUsd) keep their current display.
   if (!hasCumulativeCost) {
+    // #9580: a subscription's figure is an API-rate equivalent, marked `≈`.
     if (sessionCost != null) {
-      summaryParts.push(`$${sessionCost.toFixed(2)}`);
+      summaryParts.push(formatSessionCostBadge(sessionCost, costCtx));
     } else if (lastResultCost != null) {
-      summaryParts.push(`$${lastResultCost.toFixed(2)}`);
+      summaryParts.push(formatSessionCostBadge(lastResultCost, costCtx));
     }
   }
   if (contextOccupancy) {
@@ -472,7 +477,7 @@ export function SettingsBar({
     }
   }
 
-  const choices = modelChoices(availableModels);
+  const choices = presentModelChoices(availableModels);
   const rejectedSet = new Set(rejectedModelIds ?? []);
   const defaultEntry = findModelEntry(availableModels, defaultModelId);
   const activeEntry = findModelEntry(availableModels, resolveCurrentModel(activeModel, defaultModelId, provider));
@@ -627,11 +632,16 @@ export function SettingsBar({
                           ? `The backend refused ${m.fullId || m.id} for the client this session launched, so it cannot be used here.`
                           : retained
                             ? `Model target: ${m.fullId || m.id}. The provider no longer offers this model; this session still uses it.`
-                            : `Model target: ${m.fullId || m.id}`}
+                            : `Model target: ${m.fullId || m.id}${m.pin && showsPinBadge(m, choices) ? `. ${describeModelPin(m.pin).explanation}` : ''}`}
                         activeOpacity={0.7}
                       >
                         <Text style={[styles.chipText, isActive && styles.chipTextActive]}>
-                          {isActive || (m.fullId || m.id) === (defaultEntry?.fullId || defaultEntry?.id) ? formatActiveModelLabel(availableModels, m.id, defaultModelId, provider) : m.label}
+                          {/* #9580: name, then default and pin as short markers. A pin
+                              marker shows only where it tells two same-named rows
+                              apart, or for a dated snapshot (showsPinBadge). */}
+                          {m.plainLabel}
+                          {(m.fullId || m.id) === (defaultEntry?.fullId || defaultEntry?.id) ? ' · default' : ''}
+                          {m.pin && showsPinBadge(m, choices) ? ` · ${describeModelPin(m.pin).badge.toLowerCase()}` : ''}
                           {rejected ? ' · refused by this session\'s client' : ''}
                           {retained ? ' · no longer offered' : ''}
                         </Text>
@@ -647,7 +657,7 @@ export function SettingsBar({
                   <View style={styles.chipRow}>
                     <View style={[styles.chip, styles.chipReadOnly]} accessibilityRole="text" testID="settings-fixed-model"
                       accessibilityHint={displayTarget ? `Model target: ${displayTarget}` : undefined}>
-                      <Text style={styles.chipReadOnlyText}>{formatActiveModelLabel(availableModels, fixedId, defaultModelId, provider)} · fixed</Text>
+                      <Text style={styles.chipReadOnlyText}>{describeActiveModel(availableModels, fixedId, defaultModelId, provider).label} · fixed</Text>
                     </View>
                   </View>
                 );

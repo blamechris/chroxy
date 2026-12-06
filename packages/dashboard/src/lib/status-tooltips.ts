@@ -34,16 +34,24 @@ import { CLIENT_ESTIMATED_COST_PROVIDERS } from './client-estimated-cost-provide
 // #5094: canonical COMPACT token formatter (lowercase `k`, 1-decimal `M`,
 // correct rollover at 1M). Replaces the old file-private `formatTokens`
 // here that overflowed to "1000.0k" at exactly one million tokens.
-import { formatTokensCompact } from '@chroxy/store-core'
+import { formatTokensCompact, describeCostFigure, type BillingClass } from '@chroxy/store-core'
 
 export interface CostTooltipArgs {
   cost: number | undefined
   provider?: string
+  /** #9580: the session's billing class; `subscription` makes the figure an API-rate equivalent, not a charge. */
+  billingClass?: BillingClass | null
 }
 
-export function costTooltip({ cost, provider }: CostTooltipArgs): string {
+export function costTooltip({ cost, provider, billingClass }: CostTooltipArgs): string {
   if (cost == null) {
     return 'No usage yet — cost will appear after the first turn completes.'
+  }
+  // #9580: on a subscription the figure is what the session WOULD cost at API
+  // rates; say so first, in the store-core wording the mobile app shares.
+  if (billingClass === 'subscription') {
+    const d = describeCostFigure({ provider, billingClass })
+    return `API-rate equivalent so far: ≈$${cost.toFixed(4)}. Included in your subscription: you are not charged per turn. Source: ${d.sourceText}.`
   }
   const base = `Total session cost so far: $${cost.toFixed(4)}.`
   if (provider && CLIENT_ESTIMATED_COST_PROVIDERS.has(provider)) {

@@ -5279,14 +5279,17 @@ describe('#8123 — sidebar groups worktree sessions under their repo', () => {
   })
 })
 
-describe('model labels across actual dashboard callers (#8260)', () => {
+// #9580: the model is named ONCE per surface — the header's model control. The
+// status row and the footer no longer repeat it, so "consistent" now means
+// "only one copy", with the actual target in that copy's tooltip.
+describe('model labels across actual dashboard callers (#8260, #9580)', () => {
   const cases = [
-    { provider: 'claude-sdk', model: 'claude-haiku-4-5-20251101', label: 'Haiku 4.5 (pinned 20251101)', modelSwitch: true },
+    { provider: 'claude-sdk', model: 'claude-haiku-4-5-20251101', label: 'Haiku 4.5', modelSwitch: true },
     { provider: 'claude-sdk', model: 'default', label: 'Provider default', modelSwitch: true },
-    { provider: 'claude-tui', model: 'claude-haiku-4-5-20251101', label: 'Haiku 4.5 (pinned 20251101)', modelSwitch: false },
+    { provider: 'claude-tui', model: 'claude-haiku-4-5-20251101', label: 'Haiku 4.5', modelSwitch: false },
     { provider: 'claude-tui', model: 'default', label: 'Provider default', modelSwitch: false },
   ]
-  it.each(cases)('keeps header and footer consistent for $provider / $model with the actual target tooltip', ({ provider, model, label, modelSwitch }) => {
+  it.each(cases)('names the model once for $provider / $model with the actual target tooltip', ({ provider, model, label, modelSwitch }) => {
     stateOverrides = {
       connectionPhase: 'connected',
       sessions: [{ sessionId: 's1', name: 'Test', cwd: '/tmp', type: 'cli', hasTerminal: true, model, permissionMode: null, isBusy: false, createdAt: Date.now(), conversationId: null, provider }],
@@ -5300,17 +5303,16 @@ describe('model labels across actual dashboard callers (#8260)', () => {
     }
     const { container } = render(<App />)
     const header = screen.getByTestId(modelSwitch ? 'chat-settings-trigger' : 'active-model-badge')
-    const footer = container.querySelector('.footer-model')!
     expect(header.textContent).toBe(label)
-    expect(footer.textContent).toBe(label)
     expect(header.getAttribute('title')).toContain(model)
-    expect(footer.getAttribute('title')).toContain(model)
+    expect(container.querySelector('.footer-model')).toBeNull()
+    expect(container.querySelector('.status-model')).toBeNull()
     if (!modelSwitch) expect(screen.queryByTestId('chat-settings-trigger')).toBeNull()
   })
 })
 
 describe('null active-model default presentation (#8260)', () => {
-  it.each([true, false])('shows the same known default and target in header/footer when modelSwitch=%s without setting the model', (modelSwitch) => {
+  it.each([true, false])('shows the known default and its target in the header when modelSwitch=%s without setting the model', (modelSwitch) => {
     const provider = 'codex'
     const setModel = vi.fn()
     stateOverrides = { connectionPhase: 'connected', setModel,
@@ -5318,14 +5320,14 @@ describe('null active-model default presentation (#8260)', () => {
       activeSessionId: 's1', availableProviders: [{ name: provider, capabilities: { modelSwitch, permissionModeSwitch: false } }],
       modelsByProvider: { [provider]: { models: [{ id: 'haiku', fullId: 'claude-haiku-4-5', label: 'Haiku 4.5' }], defaultModelId: 'haiku' } },
       getActiveSessionState: () => ({ messages: [], streamingMessageId: null, activeModel: null, permissionMode: null, contextUsage: null, sessionCost: null, isIdle: true, activeAgents: [], isPlanPending: false }) }
-    const { container } = render(<App />)
+    render(<App />)
     const header = screen.getByTestId(modelSwitch ? 'chat-settings-trigger' : 'active-model-badge')
-    const footer = container.querySelector('.footer-model')!
-    expect(header.textContent).toBe('Default (Haiku 4.5)')
-    expect(footer, 'known default must remain visible in the footer').not.toBeNull()
-    expect(footer.textContent).toBe('Default (Haiku 4.5)')
+    // #9580: the name once; "server default" is stated in the tooltip.
+    expect(header.textContent).toBe('Haiku 4.5')
     expect(header.title).toContain('claude-haiku-4-5')
-    expect(footer.getAttribute('title')).toContain('claude-haiku-4-5')
+    // The read-only badge is handed no roster (the picker is hidden), so only the
+    // switchable control can say which row is the server default.
+    if (modelSwitch) expect(header.title).toContain('Server default for new sessions.')
     expect(setModel).not.toHaveBeenCalled()
   })
 })
@@ -5352,7 +5354,7 @@ describe('null active-model default presentation (#8603)', () => {
     rerender(<App />)
     expect(header().textContent).toBe('Fable 5.1')
     expect(header().title).toContain('claude-fable-5-1')
-    expect(container.querySelector('.footer-model')?.textContent).toBe('Fable 5.1')
+    expect(container.querySelector('.footer-model')).toBeNull()
     expect(setModel).not.toHaveBeenCalled()
   })
 })

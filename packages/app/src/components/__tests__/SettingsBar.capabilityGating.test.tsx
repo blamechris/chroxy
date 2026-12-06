@@ -124,10 +124,13 @@ describe('SettingsBar target identity (#8260)', () => {
   it('labels distinct aliases and pins, highlights exactly one, and sends the tapped selection ID', () => {
     const setModel = jest.fn();
     const tree = render(makeProps({ availableModels: aliases, activeModel: aliases[2].fullId, setModel, provider: 'claude-sdk' }));
-    const text = collectVisibleText(tree.root);
-    expect(text).toContain('Haiku 4.5 (provider alias)');
-    expect(text).toContain('Haiku 4.5 (pinned 4.5)');
-    expect(text).toContain('Haiku 4.5 (pinned 20251001)');
+    // #9580: the name once, with the pin as a short marker rather than a parenthetical.
+    const chipText = (id: string) => collectVisibleText(tree.root.findByProps({ testID: `settings-model-${id}` }));
+    expect(chipText('haiku')).toBe('Haiku 4.5 · latest');
+    expect(chipText('haiku-4-5')).toBe('Haiku 4.5 · pinned');
+    expect(chipText('haiku-4-5-20251001')).toBe('Haiku 4.5 · snapshot');
+    expect(tree.root.findByProps({ testID: 'settings-model-haiku-4-5' }).props.accessibilityHint)
+      .toBe('Model target: claude-haiku-4-5. Pinned to claude-haiku-4-5: stays on Haiku 4.5 when the haiku alias moves to a newer release.');
     const chips = tree.root.findAllByType(TouchableOpacity).filter(node => node.props.testID?.startsWith('settings-model-'));
     expect(chips.filter(node => node.props.accessibilityState.selected)).toHaveLength(1);
     act(() => chips[1].props.onPress());
@@ -136,7 +139,8 @@ describe('SettingsBar target identity (#8260)', () => {
   });
   it('uses display fallback without highlighting the family chip', () => {
     const tree = render(makeProps({ availableModels: aliases, activeModel: 'claude-haiku-4-5-20251101', provider: 'claude-sdk' }));
-    expect(collectVisibleText(tree.root)).toContain('Haiku 4.5 (pinned 20251101)');
+    expect(collectVisibleText(tree.root)).toContain('Haiku 4.5 · snapshot');
+    expect(collectVisibleText(tree.root)).not.toContain('pinned 20251101');
     const chips = tree.root.findAllByType(TouchableOpacity).filter(node => node.props.testID?.startsWith('settings-model-') && node.props.accessibilityState?.selected === true);
     expect(chips).toHaveLength(0);
     act(() => tree.unmount());
@@ -148,11 +152,13 @@ describe('SettingsBar null active-model default (#8260)', () => {
     const setModel = jest.fn();
     const props = makeProps({ activeModel: null, defaultModelId: 'haiku', availableModels: [{ id: 'haiku', fullId: 'claude-haiku-4-5', label: 'Haiku 4.5' }], modelSwitchSupported, setModel, provider: 'codex', expanded: false });
     const tree = render(props);
-    expect(collectVisibleText(tree.root)).toContain('Default (Haiku 4.5)');
+    expect(collectVisibleText(tree.root)).toContain('Haiku 4.5');
+    expect(collectVisibleText(tree.root)).not.toContain('Default (');
     expect(tree.root.findAll(node => node.props.accessibilityHint === 'Model target: claude-haiku-4-5').length).toBeGreaterThan(0);
     act(() => tree.update(<SettingsBar {...(props as unknown as React.ComponentProps<typeof SettingsBar>)} expanded />));
     const expandedModel = tree.root.findByProps({ testID: modelSwitchSupported ? 'settings-model-haiku' : 'settings-fixed-model' });
-    expect(collectVisibleText(expandedModel)).toContain('Default (Haiku 4.5)');
+    // #9580: the default is a marker on the switchable chip; the fixed badge names the model.
+    expect(collectVisibleText(expandedModel)).toBe(modelSwitchSupported ? 'Haiku 4.5 · default' : 'Haiku 4.5 · fixed');
     expect(expandedModel.props.accessibilityHint).toBe('Model target: claude-haiku-4-5');
     expect(setModel).not.toHaveBeenCalled();
     act(() => tree.unmount());
@@ -174,7 +180,7 @@ it('shows and selects Chroxy Sonnet 5.5 Default alongside upstream Default and F
     setModel,
   }));
   const chip = tree.root.findByProps({ testID: 'settings-model-sonnet-5-5' });
-  expect(collectVisibleText(chip)).toContain('Default (Sonnet 5.5)');
+  expect(collectVisibleText(chip)).toBe('Sonnet 5.5 · default');
   expect(chip.props.accessibilityHint).toBe('Model target: claude-sonnet-5-5');
   act(() => chip.props.onPress());
   expect(setModel).toHaveBeenCalledWith('sonnet-5-5');

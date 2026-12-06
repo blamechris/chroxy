@@ -146,8 +146,11 @@ describe('Header overflow prevention (#2297, #3705 follow-up)', () => {
     expect(css.match(/\.header-center select\[data-kind="thinking"\]\s*\{[^}]*\}/s)).toBeNull()
     const fit = css.match(/\.header-select-fit\s*\{[^}]*\}/s)
     expect(fit).toBeTruthy()
-    expect(fit![0]).toMatch(/display:\s*inline-grid/)
     expect(fit![0]).toMatch(/flex-shrink:\s*0/)
+    // #9580: the root holds the caption beside a one-cell grid; the grid is the cell.
+    const cell = css.match(/\.header-select-fit-cell\s*\{[^}]*\}/s)
+    expect(cell).toBeTruthy()
+    expect(cell![0]).toMatch(/display:\s*inline-grid/)
     const fitSelect = css.match(/\.header-center \.header-select-fit select\s*\{[^}]*\}/s)
     expect(fitSelect).toBeTruthy()
     // The select contributes nothing to the track (`width: 0`) and stretches

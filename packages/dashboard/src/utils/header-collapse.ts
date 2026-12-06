@@ -24,6 +24,8 @@
  */
 export const COLLAPSIBLE_HEADER_KINDS = [
   'model',
+  // #9580: the pin badge renders right after the model button.
+  'model-pin',
   'model-readonly',
   'permission',
   'codex-sandbox',
