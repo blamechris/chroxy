@@ -216,7 +216,7 @@ describe('PushManager', () => {
 
       const body = JSON.parse(fetchMock.mock.calls[0].arguments[1].body)
       assert.deepEqual(body.map((m) => m.to).sort(), [ANDROID_TOKEN, VALID_TOKEN].sort())
-      const strip = ({ to, ...rest }) => rest
+      const strip = ({ to: _to, ...rest }) => rest
       assert.deepEqual(strip(body[0]), strip(body[1]))
       for (const m of body) {
         assert.equal(m.priority, 'high')
