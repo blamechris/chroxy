@@ -7,7 +7,7 @@ import path from 'path';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const appConfig = require('../app.config.js');
-const { resolveGoogleServicesFile } = appConfig;
+const { resolveGoogleServicesFile, withGoogleServicesFile } = appConfig;
 
 const baseConfig = { name: 'Chroxy', android: { package: 'com.blamechris.chroxy' }, updates: { enabled: true } };
 const savedEnv = { ...process.env };
@@ -47,6 +47,27 @@ describe('google-services.json resolution', () => {
 });
 
 describe('app.config.js export', () => {
+  it('refuses an Android EAS build that has no google-services.json', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsf-eas-'));
+    try {
+      const env = { EAS_BUILD: 'true', EAS_BUILD_PLATFORM: 'android' };
+      expect(() => withGoogleServicesFile(baseConfig, env, dir)).toThrow(/GOOGLE_SERVICES_JSON/);
+      expect(withGoogleServicesFile(baseConfig, { ...env, GOOGLE_SERVICES_JSON: '/eas/gs.json' }, dir).android.googleServicesFile).toBe('/eas/gs.json');
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('lets an iOS EAS build and a local build go ahead without the file', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gsf-noeas-'));
+    try {
+      expect(withGoogleServicesFile(baseConfig, { EAS_BUILD: 'true', EAS_BUILD_PLATFORM: 'ios' }, dir)).toBe(baseConfig);
+      expect(withGoogleServicesFile(baseConfig, {}, dir)).toBe(baseConfig);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('sets android.googleServicesFile from GOOGLE_SERVICES_JSON and keeps the rest of android', () => {
     delete process.env.CHROXY_MAESTRO_BUILD_MODE;
     process.env.GOOGLE_SERVICES_JSON = '/eas/secret/gs.json';
@@ -66,12 +87,12 @@ describe('app.config.js export', () => {
 });
 
 describe('no Firebase config is tracked', () => {
-  it('google-services.json is not committed in packages/app', () => {
-    // The app directory must not hold a tracked copy; the ignore rule keeps a
-    // local one out of commits.
+  it('no Firebase config or service-account key is tracked anywhere in the repo', () => {
+    // Repository-wide: a key force-added at the root must fail this too. The
+    // ignore rule keeps a local copy out of ordinary commits.
     const { execFileSync } = require('child_process');
     const appDir = path.join(__dirname, '..');
-    const tracked = execFileSync('git', ['ls-files', '--', 'google-services.json', '*firebase-adminsdk*.json'], { cwd: appDir, encoding: 'utf8' });
+    const tracked = execFileSync('git', ['ls-files', '--', ':(top,glob)**/google-services.json', ':(top,glob)**/*firebase-adminsdk*.json'], { cwd: appDir, encoding: 'utf8' });
     expect(tracked.trim()).toBe('');
     // check-ignore exits 0 when the path is ignored.
     expect(() => execFileSync('git', ['check-ignore', '-q', 'google-services.json'], { cwd: appDir })).not.toThrow();

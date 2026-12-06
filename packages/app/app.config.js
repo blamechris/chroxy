@@ -7,7 +7,13 @@ const path = require('path')
 // get it from the `GOOGLE_SERVICES_JSON` file environment variable (EAS sets
 // the variable to the path of the uploaded file). A local Android build reads
 // an untracked `packages/app/google-services.json` when one is present. With
-// neither, the build still succeeds; it just cannot receive pushes.
+// neither, a local build still succeeds; it just cannot receive pushes.
+//
+// The file is kept out of the runtime fingerprint (.fingerprintignore), because
+// the local resolution cannot read the EAS secret. So the fingerprint cannot tell
+// an Android binary with FCM from one without it. An Android build on EAS
+// therefore refuses to start without the file: every EAS Android binary, the
+// only ones that receive OTA updates, carries FCM.
 function resolveGoogleServicesFile(env, appDir) {
   const fromEnv = env.GOOGLE_SERVICES_JSON
   if (fromEnv !== undefined && fromEnv !== '') return fromEnv
@@ -17,7 +23,12 @@ function resolveGoogleServicesFile(env, appDir) {
 
 function withGoogleServicesFile(config, env, appDir) {
   const googleServicesFile = resolveGoogleServicesFile(env, appDir)
-  if (googleServicesFile === undefined) return config
+  if (googleServicesFile === undefined) {
+    if (env.EAS_BUILD === 'true' && env.EAS_BUILD_PLATFORM === 'android') {
+      throw new Error('Android EAS builds need google-services.json: set the GOOGLE_SERVICES_JSON file variable for this environment')
+    }
+    return config
+  }
   return { ...config, android: { ...config.android, googleServicesFile } }
 }
 
@@ -38,3 +49,4 @@ module.exports = ({ config }) => {
 }
 
 module.exports.resolveGoogleServicesFile = resolveGoogleServicesFile
+module.exports.withGoogleServicesFile = withGoogleServicesFile
