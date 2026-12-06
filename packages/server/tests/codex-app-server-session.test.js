@@ -21,6 +21,7 @@ import {
 // registry (and passing for the wrong reason).
 import '../src/providers.js'
 import { getRegistryForProvider, DEFAULT_CONTEXT_WINDOW } from '../src/models.js'
+import { addLogListener, removeLogListener } from '../src/logger.js'
 import { setupForwarding } from '../src/ws-forwarding.js'
 import { EventNormalizer } from '../src/event-normalizer.js'
 
@@ -2192,6 +2193,182 @@ function mkStartedSession(extraOpts = {}, responses = {}) {
   return { s, cleanup, ...stub }
 }
 
+// Codex offers its question tool outside Plan mode only behind an experimental
+// feature, so every thread asks for it. The feature must never cost a session:
+// a Codex that refuses the override starts without it, and one that ignores it
+// is caught by the check after start. Each case logs exactly one line.
+describe('CodexAppServerSession — Codex question tool feature', () => {
+  const FLAG = 'features.default_mode_request_user_input'
+  const configError = () => Object.assign(new Error('failed to load configuration: unknown variant\nin `features`\n'), { jsonRpcCode: -32600 })
+  let lines = []
+  const listen = (entry) => { if (entry.component === 'codex-app-server' || entry.component?.startsWith('codex-app-server')) lines.push(entry) }
+  beforeEach(() => { lines = []; addLogListener(listen) })
+  afterEach(() => removeLogListener(listen))
+  const featureLines = () => lines.filter((e) => e.message.includes('default_mode_request_user_input'))
+  // The check is fire-and-forget; let its stub promise chain settle.
+  const settle = async (s) => { for (let i = 0; i < 50 && ['requested', null].includes(s._questionToolState); i++) await new Promise((r) => setImmediate(r)) }
+
+  // A stub whose thread/start and experimentalFeature/list are scripted.
+  function scripted({ start, list }) {
+    const stub = stubClient({})
+    const plain = stub.client.request
+    stub.client.request = async (method, params) => {
+      if (method === 'thread/start') { stub.calls.push([method, params]); return start(params) }
+      if (method === 'experimentalFeature/list') { stub.calls.push([method, params]); return list(params) }
+      return plain(method, params)
+    }
+    const { s, cleanup } = mkSession({ clientFactory: () => stub.client })
+    return { s, cleanup, calls: stub.calls }
+  }
+  const starts = (calls) => calls.filter(([m]) => m === 'thread/start').map(([, p]) => p)
+  const featureList = (enabled) => async () => ({ data: [{ name: 'other_feature', enabled: true, defaultEnabled: false, stage: 'beta' }, ...(enabled === undefined ? [] : [{ name: 'default_mode_request_user_input', enabled, defaultEnabled: false, stage: 'underDevelopment' }])], nextCursor: null })
+
+  it('asks for the feature on thread/start, alongside any other config override', async () => {
+    const { s, cleanup, calls } = scripted({ start: async () => THREAD_START_ECHO, list: featureList(true) })
+    try {
+      await s.start()
+      const [params] = starts(calls)
+      assert.equal(params.config[FLAG], true)
+      await settle(s)
+      assert.equal(s._questionToolState, 'on')
+      const list = calls.find(([m]) => m === 'experimentalFeature/list')
+      assert.equal(list[1].threadId, THREAD_START_ECHO.thread.id, 'the check reads THIS thread\'s feature state')
+      assert.equal(featureLines().length, 1)
+      assert.equal(featureLines()[0].level, 'info')
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('keeps the operator\'s effort override when it adds the feature', async () => {
+    const { s, cleanup, calls } = scripted({ start: async () => THREAD_START_ECHO, list: featureList(true) })
+    try {
+      s._reasoningEffortOverride = 'xhigh'
+      await s.start()
+      assert.deepEqual(starts(calls)[0].config, { model_reasoning_effort: 'xhigh', [FLAG]: true })
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('a Codex that refuses the feature still starts the thread, without it, and logs one line', async () => {
+    const { s, cleanup, calls } = scripted({
+      start: async (params) => { if (params.config?.[FLAG]) throw configError(); return THREAD_START_ECHO },
+      list: featureList(true),
+    })
+    const ready = []
+    s.on('ready', (p) => ready.push(p))
+    try {
+      await s.start()
+      const sent = starts(calls)
+      assert.equal(sent.length, 2, 'one retry')
+      assert.equal(sent[0].config[FLAG], true)
+      assert.equal(sent[1].config, undefined, 'the retry carries exactly the params it would have without the feature')
+      assert.deepEqual({ ...sent[0], config: undefined }, { ...sent[1], config: undefined })
+      assert.equal(ready.length, 1)
+      assert.equal(s._threadId, THREAD_START_ECHO.thread.id)
+      assert.equal(s._questionToolState, 'refused')
+      await settle(s)
+      assert.equal(calls.some(([m]) => m === 'experimentalFeature/list'), false, 'nothing to check once refused')
+      assert.equal(featureLines().length, 1)
+      assert.equal(featureLines()[0].level, 'warn')
+      assert.ok(featureLines()[0].message.includes('plain chat'), 'the line says what the user will see')
+    } finally { s.destroy(); cleanup() }
+  })
+
+  for (const [name, err] of [
+    ['an error without a JSON-RPC code', new Error('failed to load configuration: bad')],
+    ['an internal error that mentions config', Object.assign(new Error('config store locked'), { jsonRpcCode: -32603 })],
+  ]) {
+    it(`does not retry ${name}`, async () => {
+      const { s, cleanup, calls } = scripted({ start: async () => { throw err }, list: featureList(true) })
+      s.on('error', () => {})
+      try {
+        await assert.rejects(s.start())
+        assert.equal(starts(calls).length, 1)
+      } finally { s.destroy(); cleanup() }
+    })
+  }
+
+  it('logs nothing about the feature once the session is destroyed', async () => {
+    let answer
+    const { s, cleanup } = scripted({ start: async () => THREAD_START_ECHO, list: () => new Promise((resolve, reject) => { answer = reject }) })
+    try {
+      await s.start()
+      s.destroy()
+      answer(Object.assign(new Error('codex app-server is closed'), { jsonRpcCode: -32603 }))
+      for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+      assert.equal(featureLines().length, 0)
+    } finally { cleanup() }
+  })
+
+  it('does not retry an error that is not a configuration rejection', async () => {
+    const { s, cleanup, calls } = scripted({
+      start: async () => { throw Object.assign(new Error('thread store unavailable'), { jsonRpcCode: -32603 }) },
+      list: featureList(true),
+    })
+    s.on('error', () => {})
+    try {
+      await assert.rejects(s.start(), /thread store unavailable/)
+      assert.equal(starts(calls).length, 1)
+      assert.equal(featureLines().length, 0)
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('a retry that fails too throws its own error and blames nothing on the feature', async () => {
+    const { s, cleanup, calls } = scripted({
+      start: async (params) => { if (params.config?.[FLAG]) throw configError(); throw Object.assign(new Error('failed to load configuration: bad config.toml'), { jsonRpcCode: -32600 }) },
+      list: featureList(true),
+    })
+    s.on('error', () => {})
+    try {
+      await assert.rejects(s.start(), /bad config\.toml/)
+      assert.equal(starts(calls).length, 2)
+      assert.equal(featureLines().length, 0)
+    } finally { s.destroy(); cleanup() }
+  })
+
+  for (const [name, list, state] of [
+    ['does not know the feature', featureList(undefined), 'off'],
+    ['reports it off', featureList(false), 'off'],
+    ['cannot list features', async () => { throw Object.assign(new Error('method not found'), { jsonRpcCode: -32601 }) }, 'unconfirmed'],
+  ]) {
+    it(`a Codex that ${name} still starts, and logs one warning`, async () => {
+      const { s, cleanup } = scripted({ start: async () => THREAD_START_ECHO, list })
+      try {
+        await s.start()
+        assert.equal(s._threadId, THREAD_START_ECHO.thread.id)
+        await settle(s)
+        assert.equal(s._questionToolState, state)
+        assert.equal(featureLines().length, 1)
+        assert.equal(featureLines()[0].level, 'warn')
+        assert.ok(featureLines()[0].message.includes('plain chat'))
+      } finally { s.destroy(); cleanup() }
+    })
+  }
+
+  it('follows the feature list across pages', async () => {
+    const pages = [
+      { data: [{ name: 'a', enabled: true, defaultEnabled: true, stage: 'stable' }], nextCursor: 'p2' },
+      { data: [{ name: 'default_mode_request_user_input', enabled: true, defaultEnabled: false, stage: 'underDevelopment' }], nextCursor: null },
+    ]
+    const { s, cleanup, calls } = scripted({ start: async () => THREAD_START_ECHO, list: async (p) => (p.cursor === 'p2' ? pages[1] : pages[0]) })
+    try {
+      await s.start()
+      await settle(s)
+      assert.equal(s._questionToolState, 'on')
+      assert.deepEqual(calls.filter(([m]) => m === 'experimentalFeature/list').map(([, p]) => p.cursor ?? null), [null, 'p2'])
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('a feature check that never answers does not hold up the session', async () => {
+    const { s, cleanup } = scripted({ start: async () => THREAD_START_ECHO, list: () => new Promise(() => {}) })
+    const ready = []
+    s.on('ready', (p) => ready.push(p))
+    try {
+      await s.start()
+      assert.equal(ready.length, 1)
+      assert.equal(s._questionToolState, 'requested')
+    } finally { s.destroy(); cleanup() }
+  })
+})
+
 describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
   it('#8593 keeps inputReady false through native startup and never auto-dispatches a refused first prompt', async () => {
     let resolveInitialize
@@ -2410,8 +2587,9 @@ describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
         approvalsReviewer: 'user',
         cwd: '/tmp',
         sandbox: CODEX_DEFAULT_SANDBOX,
+        config: { 'features.default_mode_request_user_input': true },
       }, 'no `model` key when the operator set none — codex falls back to ~/.codex/config.toml')
-      assert.deepEqual(Object.keys(threadCall[1]), ['approvalPolicy', 'approvalsReviewer', 'cwd', 'sandbox'])
+      assert.deepEqual(Object.keys(threadCall[1]), ['approvalPolicy', 'approvalsReviewer', 'cwd', 'sandbox', 'config'])
     } finally {
       s.destroy()
       cleanup()
@@ -2426,7 +2604,7 @@ describe('CodexAppServerSession — start() over a stub client (#7729)', () => {
       await s.start()
       const params = calls.find(([m]) => m === 'thread/start')[1]
       assert.equal(params.model, 'gpt-5-codex')
-      assert.deepEqual(Object.keys(params), ['approvalPolicy', 'approvalsReviewer', 'cwd', 'sandbox', 'model'])
+      assert.deepEqual(Object.keys(params), ['approvalPolicy', 'approvalsReviewer', 'cwd', 'sandbox', 'model', 'config'])
     } finally {
       s.destroy()
       cleanup()
@@ -2880,7 +3058,7 @@ describe('CodexAppServerSession — the effort reaches the wire (#7730)', () => 
       // field (verified live on codex-cli 0.154.0), so a symmetrical
       // `effort: 'xhigh'` here is accepted and silently ignored.
       assert.equal('effort' in params, false, 'thread/start takes no top-level effort field')
-      assert.deepEqual(params.config, { model_reasoning_effort: 'xhigh' })
+      assert.deepEqual(params.config, { model_reasoning_effort: 'xhigh', 'features.default_mode_request_user_input': true })
     } finally {
       s.destroy()
       cleanup()
@@ -2889,15 +3067,15 @@ describe('CodexAppServerSession — the effort reaches the wire (#7730)', () => 
     }
   })
 
-  it('thread/start carries NO config key when the operator chose nothing', async () => {
+  it('thread/start carries no effort override when the operator chose nothing', async () => {
     const prev = process.env.CHROXY_CODEX_SANDBOX
     delete process.env.CHROXY_CODEX_SANDBOX
     const { s, cleanup, calls } = mkStartedSession({}, { 'thread/start': THREAD_START_ECHO })
     try {
       await s.start()
       const params = calls.find(([m]) => m === 'thread/start')[1]
-      assert.equal('config' in params, false,
-        'codex must be left to resolve its own effort from ~/.codex/config.toml')
+      assert.deepEqual(params.config, { 'features.default_mode_request_user_input': true },
+        'codex must be left to resolve its own effort from ~/.codex/config.toml; only the question-tool feature rides along')
     } finally {
       s.destroy()
       cleanup()

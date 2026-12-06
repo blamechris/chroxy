@@ -519,6 +519,16 @@ never hears about it (#9532). Chroxy never edits your codex config. Auto is no
 exception: deferring to codex's reviewer there would skip Chroxy's
 protected-path floor.
 
+Codex offers its question tool (`request_user_input`) outside its Plan mode
+only when the experimental `default_mode_request_user_input` feature is on,
+and it is off by default. Chroxy asks for it on every thread it starts, resumes
+or takes over, through the thread's config overrides (never your
+`~/.codex/config.toml`), so Codex's questions arrive as question cards. The
+feature is experimental, so it never costs a session. If Codex refuses the
+override, the thread starts without it. If Codex ignores it, a check after
+start (`experimentalFeature/list`) sees that. Either way the daemon log gets
+one warning, and Codex asks its questions in plain chat instead.
+
 Which codex actions prompt:
 
 - **Prompts:** an action codex wants to run outside the sandbox, such as a

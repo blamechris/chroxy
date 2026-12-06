@@ -31,6 +31,29 @@ import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_VERSION, nativeRestoreError, native
 // question (store-core OTHER_OPTION_VALUE). Never a real answer.
 const OTHER_SENTINEL = '__chroxy_other__'
 
+// Codex offers its question tool (`request_user_input`, which reaches Chroxy as
+// `item/tool/requestUserInput`) outside Plan mode only when this experimental
+// feature is on, and it is off by default. Every thread Chroxy starts, resumes
+// or takes over asks for it through the per-thread config overrides. Without
+// it Codex asks its questions in plain chat and the #9533 card never appears.
+export const QUESTION_TOOL_FEATURE = 'default_mode_request_user_input'
+const QUESTION_TOOL_CONFIG_KEY = `features.${QUESTION_TOOL_FEATURE}`
+
+/** The same params with the question-tool feature added to their config overrides. */
+function withQuestionTool(params) {
+  return { ...params, config: { ...(params.config || {}), [QUESTION_TOOL_CONFIG_KEY]: true } }
+}
+
+// Codex answers a config override it cannot load with JSON-RPC -32600
+// "failed to load configuration: ..." (seen on 0.163.0), and a param it
+// refuses outright with -32602. An unknown feature name is ignored silently
+// instead; the feature check after start covers that case.
+function isConfigRejection(err) {
+  const code = err?.jsonRpcCode
+  if (code !== -32600 && code !== -32602) return false
+  return /configuration|config\b|feature/i.test(String(err.message || ''))
+}
+
 // Image extensions codex can attach for VISION via a `localImage` input item.
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg'])
 
@@ -329,6 +352,8 @@ export class CodexAppServerSession extends BaseSession {
       : null
     this._client = null
     this._threadId = null
+    // Codex's question tool: null until start, then see _openThreadWithQuestionTool / _checkQuestionTool.
+    this._questionToolState = null
     // #7730 — the reasoning effort, split in two on PURPOSE.
     //
     // `_reasoningEffortOverride` is the operator's explicit choice (a
@@ -611,7 +636,7 @@ export class CodexAppServerSession extends BaseSession {
     // A takeover sends no fallback model (it would switch the thread's model).
     if (!this._nativeRestore && !this._takeoverThreadId) this._avoidRejectedDefaultModel()
     if (this._nativeRestore) this._verifyNativeOwnership(init)
-    const started = await this._client.request(
+    const started = await this._openThreadWithQuestionTool(
       this._nativeRestore || this._takeoverThreadId ? 'thread/resume' : 'thread/start',
       this._nativeRestore ? this._buildResumeParams()
         : this._takeoverThreadId ? this._buildTakeoverParams(sandbox)
@@ -650,6 +675,8 @@ export class CodexAppServerSession extends BaseSession {
     // untouched. Deliberately AFTER thread/start, so a catalog probe can never
     // be what breaks session creation.
     this._refreshModelCatalog()
+    // Same fire-and-forget rule: the question-tool check only logs.
+    if (this._questionToolState === 'requested') this._checkQuestionTool()
     // #7729 — report the model this thread is REALLY running. `this.model` is
     // the operator's explicit override and is null whenever codex was left to
     // pick; `bootedModel` is what it picked. Same precedence as
@@ -658,6 +685,67 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   _buildResumeParams() { return resumeParams(this._nativeResumeSaved) }
+
+  /**
+   * Open the thread with Codex's question tool turned on (QUESTION_TOOL_FEATURE).
+   * The feature is experimental, so it must never cost a session: when Codex
+   * refuses the override, the same request goes again without it and the
+   * thread starts with questions in plain chat. A failure of that second
+   * request is the real start failure and is thrown as it is.
+   *
+   * Sets `_questionToolState` to 'requested' or 'refused'.
+   */
+  async _openThreadWithQuestionTool(method, params) {
+    try {
+      const started = await this._client.request(method, withQuestionTool(params))
+      this._questionToolState = 'requested'
+      return started
+    } catch (err) {
+      if (!isConfigRejection(err)) throw err
+      const started = await this._client.request(method, params)
+      this._questionToolState = 'refused'
+      ;(this._log || log).warn(`codex ${this.codexVersion || '(unknown version)'} refused the ${QUESTION_TOOL_FEATURE} feature (${String(err.message).split('\n')[0].slice(0, 200)}); the thread started without it, so Codex questions arrive as plain chat`)
+      return started
+    }
+  }
+
+  /**
+   * After start: ask Codex whether the question tool is really on for this
+   * thread. A Codex that does not know the feature ignores the override
+   * without an error, and this check is the only way to see it. Logs exactly
+   * one line, never throws, and never delays or fails the session.
+   *
+   * Sets `_questionToolState` to 'on', 'off' or 'unconfirmed'.
+   *
+   * @returns {Promise<void>}
+   */
+  _checkQuestionTool() {
+    const threadId = this._threadId
+    const client = this._client
+    if (!client) return Promise.resolve()
+    const say = (level, line) => { ;(this._log || log)[level](line) }
+    const version = this.codexVersion || '(unknown version)'
+    return (async () => {
+      let cursor = null
+      for (let page = 0; page < 10; page++) {
+        const res = await client.request('experimentalFeature/list', { threadId, limit: 200, ...(cursor ? { cursor } : {}) })
+        const entry = Array.isArray(res?.data) ? res.data.find((f) => f?.name === QUESTION_TOOL_FEATURE) : undefined
+        if (entry) return entry.enabled === true
+        cursor = typeof res?.nextCursor === 'string' && res.nextCursor ? res.nextCursor : null
+        if (!cursor) return false
+      }
+      return false
+    })().then((on) => {
+      if (this._destroying) return
+      this._questionToolState = on ? 'on' : 'off'
+      if (on) say('info', `codex question tool on (${QUESTION_TOOL_FEATURE}, thread=${threadId})`)
+      else say('warn', `codex ${version} does not offer the ${QUESTION_TOOL_FEATURE} feature; Codex questions arrive as plain chat`)
+    }, (err) => {
+      if (this._destroying) return
+      this._questionToolState = 'unconfirmed'
+      say('warn', `codex ${version} could not confirm the ${QUESTION_TOOL_FEATURE} feature (${String(err?.message || err).split('\n')[0].slice(0, 200)}); if it is off, Codex questions arrive as plain chat`)
+    })
+  }
 
   /**
    * #9527: resume an outside thread under THIS session's authority: Chroxy's
