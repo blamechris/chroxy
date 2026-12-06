@@ -86,7 +86,7 @@ import {
   markServerConnected,
 } from './server-registry';
 import { armDaemonUpdateWatchdog, clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
-import { stripAnsi, filterThinking, nextMessageId, createEmptyConnectionScope, createEmptySessionPanels, createEmptyConnectionReadings, createEmptyDaemonSnapshots, createEmptyInFlightMarkers, getOwn, createEmptyFlatSessionMirror, createEmptySessionState, isSessionListed, isClaudeTuiSession } from './utils';
+import { stripAnsi, filterThinking, nextMessageId, createEmptyConnectionScope, createEmptySessionPanels, createEmptyConnectionReadings, createEmptyDaemonSnapshots, emptyProviderConnection, createEmptyInFlightMarkers, getOwn, createEmptyFlatSessionMirror, createEmptySessionState, isSessionListed, isClaudeTuiSession } from './utils';
 import { isSessionStarting, buildFolderTrustRequest } from '@chroxy/store-core';
 import { registerSummarizeRequest, cancelSummarizeRequest, rejectAllSummarizeRequests } from './summarizeRequests';
 import { armSchedulerRequest, failAllSchedulerRequests, SCHEDULER_DISCONNECT_ERROR } from './scheduledTaskRequests';
@@ -1326,6 +1326,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // mirrors the masked status snapshot. The raw value is never stored.
   credentialsStatus: null,
   credentialTestResults: {},
+  providerConnections: null,
   // #4542: per-category notification prefs. Server-of-truth lives in
   // ~/.chroxy/notification-prefs.json; the dashboard mirrors the latest
   // `notification_prefs` snapshot. The Settings panel sends
@@ -1699,6 +1700,45 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       return true;
     }
     return false;
+  },
+
+  // #9579: connect / disconnect / probe a UI-connectable provider (OpenRouter).
+  // The apiKey is handed to the socket and nowhere else — the store keeps only the
+  // value-free reply. Each returns whether the message went on the wire.
+  connectProvider: (provider: string, apiKey: string): boolean => {
+    const { socket } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    const requestId = `provider-connect-${nextMessageId()}`;
+    // Only a send that went on the wire may mark the request pending, so a failed
+    // send leaves nothing stuck and the caller keeps what the user typed.
+    if (!wsSend(socket, { type: 'provider_connect', requestId, provider, apiKey })) return false;
+    set((state) => ({
+      providerConnections: {
+        ...(state.providerConnections ?? {}),
+        [provider]: { ...emptyProviderConnection(state.providerConnections?.[provider]), pendingRequestId: requestId, pendingAction: 'connect', error: null },
+      },
+    }));
+    return true;
+  },
+
+  disconnectProvider: (provider: string): boolean => {
+    const { socket } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    const requestId = `provider-disconnect-${nextMessageId()}`;
+    if (!wsSend(socket, { type: 'provider_disconnect', requestId, provider })) return false;
+    set((state) => ({
+      providerConnections: {
+        ...(state.providerConnections ?? {}),
+        [provider]: { ...emptyProviderConnection(state.providerConnections?.[provider]), pendingRequestId: requestId, pendingAction: 'disconnect', error: null },
+      },
+    }));
+    return true;
+  },
+
+  requestProviderConnectionStatus: (provider: string): boolean => {
+    const { socket } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    return wsSend(socket, { type: 'provider_connection_status', requestId: `provider-status-${nextMessageId()}`, provider });
   },
 
   testCredential: (key: string): boolean => {

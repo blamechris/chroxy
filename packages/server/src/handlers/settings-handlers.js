@@ -37,6 +37,7 @@ import { isPrincipalClient, refusePrincipalHandler, sendPrincipalRefusal } from 
 import { credentialHandlers } from './credential-handlers.js'
 import { skillsHandlers } from './skills-handlers.js'
 import { folderTrustHandlers } from './folder-trust-handlers.js'
+import { providerConnectHandlers } from './provider-connect-handlers.js'
 import {
   PER_SESSION_SETTINGS,
   buildPerSessionSettingHandler,
@@ -1635,6 +1636,8 @@ export const settingsHandlers = {
   ...credentialHandlers,
   // Per-folder trust for project settings (primary-only; see folder-trust-handlers.js).
   ...folderTrustHandlers,
+  // Connect/disconnect OpenRouter from the dashboard (primary-only; #9579).
+  ...providerConnectHandlers,
 }
 
 export { ELIGIBLE_TOOLS, NEVER_AUTO_ALLOW }

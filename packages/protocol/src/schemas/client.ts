@@ -380,6 +380,33 @@ export const SetCredentialSchema = z.object({
 }).passthrough()
 
 /**
+ * Connect OpenRouter from the UI (#9579). `apiKey` is the raw secret: validated
+ * against OpenRouter, then stored through the credential store; it is never
+ * echoed. PRIMARY-token only (a paired, session-bound or principal client gets
+ * PROVIDER_CONNECT_FORBIDDEN). Reply: `provider_connection`, or `error`.
+ */
+export const ProviderConnectSchema = z.object({
+  type: z.literal('provider_connect'),
+  requestId: z.string().max(128).optional(),
+  provider: z.literal('openrouter'),
+  apiKey: z.string().min(1),
+}).passthrough()
+
+/** Remove a UI-connected provider and its stored key (#9579). Same gate as `provider_connect`. */
+export const ProviderDisconnectSchema = z.object({
+  type: z.literal('provider_disconnect'),
+  requestId: z.string().max(128).optional(),
+  provider: z.literal('openrouter'),
+}).passthrough()
+
+/** Ask whether a provider is connected (#9579). Same gate; the reply never carries a key. */
+export const ProviderConnectionStatusSchema = z.object({
+  type: z.literal('provider_connection_status'),
+  requestId: z.string().max(128).optional(),
+  provider: z.literal('openrouter'),
+}).passthrough()
+
+/**
  * Remove a single stored credential. No-op if not present.
  */
 export const DeleteCredentialSchema = z.object({
@@ -2421,6 +2448,9 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   ByokClearCredentialsSchema,
   GetCredentialsStatusSchema,
   SetCredentialSchema,
+  ProviderConnectSchema,
+  ProviderDisconnectSchema,
+  ProviderConnectionStatusSchema,
   DeleteCredentialSchema,
   TestCredentialSchema,
   ListSkillsSchema,

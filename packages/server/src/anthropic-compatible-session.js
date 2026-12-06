@@ -36,7 +36,7 @@
  * site.
  */
 
-import { readCredentialJsonField } from './credentials-file.js'
+import { readStoredField } from './credential-store.js'
 import Anthropic from '@anthropic-ai/sdk'
 import { ClaudeByokSession, buildByokSessionOpts } from './byok-session.js'
 import { validateAnthropicCompatibleProviders } from './anthropic-compatible-config.js'
@@ -70,16 +70,23 @@ function credentialsFilePath() {
 
 /**
  * Read one field out of ~/.chroxy/credentials.json with 0600 enforcement.
- * Thin wrapper over the shared reader (P2-9); its reason strings match this
- * caller's prior format 1:1 (no env-var ENOENT prefix here), so the `code` is
- * not consulted.
+ *
+ * Goes through the credential store's `readStoredField` (not the plain-JSON
+ * `readCredentialJsonField`) so an ENCRYPTED store (#5154, keychain hosts) is
+ * decrypted: a key saved through the store — as the dashboard "Connect
+ * OpenRouter" flow does (#9579) — is otherwise unreadable here. The 0600 refusal
+ * and the value-free reasons come from the store.
  *
  * @param {string} field - Field name (e.g. 'zaiApiKey')
  * @returns {{ key: string } | { key: null, reason: string }}
  */
 function readCredentialsField(field) {
-  const { key, reason } = readCredentialJsonField(credentialsFilePath(), field)
-  return key !== null ? { key } : { key: null, reason }
+  const path = credentialsFilePath()
+  const { value, fileExists, error } = readStoredField(field)
+  if (error) return { key: null, reason: error }
+  if (value !== null) return { key: value }
+  if (!fileExists) return { key: null, reason: `${path} does not exist` }
+  return { key: null, reason: `${path} missing or empty "${field}" field` }
 }
 
 /**

@@ -81,6 +81,13 @@ const KNOWN_PROVIDERS: Record<string, ProviderDisplayInfo> = {
     tooltip: 'Codex CLI — uses OpenAI API credits',
     type: 'other',
   },
+  // #9579: the id the OpenRouter preset (CLI or dashboard Connect) registers.
+  'openrouter': {
+    short: 'OpenRouter',
+    label: 'OpenRouter',
+    tooltip: 'OpenRouter — per-token billing against your OpenRouter key and credits',
+    type: 'other',
+  },
 }
 
 const FALLBACK: Omit<ProviderDisplayInfo, 'label'> = {

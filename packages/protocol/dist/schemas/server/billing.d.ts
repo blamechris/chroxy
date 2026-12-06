@@ -57,6 +57,21 @@ export declare const ServerCredentialsStatusSchema: z.ZodObject<{
     fileExists: z.ZodOptional<z.ZodBoolean>;
     fileError: z.ZodOptional<z.ZodNullable<z.ZodString>>;
 }, z.core.$loose>;
+export declare const ServerProviderConnectionSchema: z.ZodObject<{
+    type: z.ZodLiteral<"provider_connection">;
+    requestId: z.ZodOptional<z.ZodNullable<z.ZodString>>;
+    provider: z.ZodString;
+    connected: z.ZodBoolean;
+    keySource: z.ZodOptional<z.ZodEnum<{
+        none: "none";
+        env: "env";
+        store: "store";
+    }>>;
+    modelCount: z.ZodOptional<z.ZodNullable<z.ZodNumber>>;
+    envOverrides: z.ZodOptional<z.ZodBoolean>;
+    restartRequired: z.ZodOptional<z.ZodBoolean>;
+    warning: z.ZodOptional<z.ZodString>;
+}, z.core.$loose>;
 export declare const ServerCredentialTestResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"credential_test_result">;
     requestId: z.ZodOptional<z.ZodNullable<z.ZodString>>;

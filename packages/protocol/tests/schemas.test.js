@@ -2242,6 +2242,34 @@ describe('@chroxy/protocol schemas', () => {
     })
   })
 
+  describe('provider connection messages (#9579)', () => {
+    it('provider_connect needs provider openrouter and a non-empty apiKey, and is in ClientMessageSchema', async () => {
+      const { ClientMessageSchema } = await import('../src/schemas/index.ts')
+      const key = 'sk-or-v1-' + 'a'.repeat(64)
+      assert.ok(ClientMessageSchema.safeParse({ type: 'provider_connect', provider: 'openrouter', apiKey: key, requestId: 'r1' }).success)
+      assert.equal(ClientMessageSchema.safeParse({ type: 'provider_connect', provider: 'openrouter', apiKey: '' }).success, false)
+      assert.equal(ClientMessageSchema.safeParse({ type: 'provider_connect', provider: 'openrouter' }).success, false)
+      assert.equal(ClientMessageSchema.safeParse({ type: 'provider_connect', provider: 'evil', apiKey: key }).success, false)
+    })
+
+    it('provider_disconnect and provider_connection_status take only a provider', async () => {
+      const { ClientMessageSchema } = await import('../src/schemas/index.ts')
+      assert.ok(ClientMessageSchema.safeParse({ type: 'provider_disconnect', provider: 'openrouter' }).success)
+      assert.ok(ClientMessageSchema.safeParse({ type: 'provider_connection_status', provider: 'openrouter', requestId: 'r' }).success)
+      assert.equal(ClientMessageSchema.safeParse({ type: 'provider_disconnect' }).success, false)
+    })
+
+    it('ServerProviderConnectionSchema accepts the value-free reply', async () => {
+      const { ServerProviderConnectionSchema } = await import('../src/schemas/server/billing.ts')
+      assert.ok(ServerProviderConnectionSchema.safeParse({
+        type: 'provider_connection', requestId: 'r', provider: 'openrouter', connected: true,
+        keySource: 'store', modelCount: 312, envOverrides: false, restartRequired: false,
+      }).success)
+      assert.ok(ServerProviderConnectionSchema.safeParse({ type: 'provider_connection', requestId: null, provider: 'openrouter', connected: false, modelCount: null }).success)
+      assert.equal(ServerProviderConnectionSchema.safeParse({ type: 'provider_connection', provider: 'openrouter' }).success, false)
+    })
+  })
+
   describe('BYOK credential client messages (#4052)', () => {
     it('ByokGetCredentialsStatusSchema accepts type only', async () => {
       const { ByokGetCredentialsStatusSchema } = await import('../src/schemas/client.ts')

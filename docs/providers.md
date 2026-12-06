@@ -965,6 +965,19 @@ export OPENROUTER_API_KEY=sk-or-...           # or save it as "openrouterApiKey"
 chroxy start --provider openrouter
 ```
 
+### From the dashboard
+
+No terminal or restart needed: open **Settings → OpenRouter**, paste your key (`sk-or-…`) and press **Connect**. The daemon:
+
+1. checks the key with OpenRouter first (`GET https://openrouter.ai/api/v1/key`) — a rejected key, a key with no credit left, or an unreachable OpenRouter each show an actionable message and **nothing is saved**;
+2. stores the key through the credential store (`openrouterApiKey`, mode 0600, encrypted at rest where the OS keychain is available — never in `config.json`, logs or any WebSocket reply);
+3. writes the same `providers.anthropicCompatible` entry that `chroxy providers add openrouter` writes (one shared preset, so the two paths cannot drift);
+4. registers the provider live and loads its catalog, then shows **Connected: N models**.
+
+Start a session with the OpenRouter provider and pick a model from the model picker. **Disconnect** removes the config entry, the stored key and the live provider (the models leave the picker). A running OpenRouter session keeps the key it started with until it is closed.
+
+Connecting, disconnecting and checking status are **primary-token only**: a paired phone, a session-bound token or an agent principal is refused (`PROVIDER_CONNECT_FORBIDDEN`). If `OPENROUTER_API_KEY` is set in the daemon's environment it still takes precedence over the stored key; the section says so, and the variable cannot be removed from the UI.
+
 ### Model discovery
 
 On session start (and on every `available_models` push) Chroxy probes `GET https://openrouter.ai/api/v1/models` and feeds the live catalog into the model picker — exactly like Ollama's `/api/tags` discovery. Results (success *and* failure) are cached for 5 minutes and concurrent callers share one in-flight request, so a reconnecting dashboard never hammers the endpoint. The catalog is large (hundreds of models); the dashboard picker supports filter/search to navigate it.

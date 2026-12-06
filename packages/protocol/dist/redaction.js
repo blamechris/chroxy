@@ -242,6 +242,10 @@ const API_KEY_PATTERNS = [
     /ghp_[A-Za-z0-9]{36}\b/g,
     // #9396: a PEM private-key block with no key name in front of it (see PEM_PRIVATE_KEY_SOURCE).
     new RegExp(PEM_PRIVATE_KEY_SOURCE, 'g'),
+    // OpenRouter: sk-or-v1-<64 hex> (#9579). The generic sk- rule above needs an
+    // alphanumeric right after `sk-`, so it never matched these. Appended (not
+    // inserted) so the bounded-time table's index-keyed rows stay aligned.
+    /sk-or-(?:v\d+-)?[A-Za-z0-9_-]{32,}/g,
 ];
 /**
  * Key NAMES whose VALUE is always a secret (the broadcast sanitizer redacts

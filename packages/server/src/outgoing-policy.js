@@ -43,7 +43,7 @@ export const BOUND_OUTGOING_DENIED = Object.freeze([
   'simulator_status_snapshot', 'skill_trust_accepted', 'skill_trust_grant_ok',
   'skill_trust_granted', 'skill_trust_request', 'skills_inventory_snapshot', 'statusline_output',
   'web_feature_status', 'web_task_created', 'web_task_error', 'web_task_list', 'web_task_updated',
-  'wsl_action_ack', 'wsl_status_snapshot', 'provider_list',
+  'wsl_action_ack', 'wsl_status_snapshot', 'provider_list', 'provider_connection',
 ])
 
 /** @type {readonly string[]} */

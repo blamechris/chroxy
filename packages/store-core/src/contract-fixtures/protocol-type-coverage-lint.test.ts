@@ -200,6 +200,7 @@ const DASHBOARD_ONLY = new Set<string>([
   'wsl_status_snapshot',        // Control Room WSL2 distro survey (#6138, epic #5530) — dashboard-only (Device runtimes WSL panel)
   'wsl_action_ack',             // Control Room WSL2 start/terminate action ack (#6138, epic #5530) — dashboard-only
   'chroxy_context_hint_changed',// per-session context-hint toggle (#3805) — dashboard-only for v1
+  'provider_connection',        // OpenRouter connect section (#9579) — dashboard-only; phone key entry is out of scope
   'credential_test_result',     // Provider Credentials "Test" result (#3855) — dashboard-only
   'credentials_status',         // Provider Credentials pane (#3855) — dashboard-only
   'evaluate_draft_result',      // manual prompt evaluator (#3068) — dashboard-only for v1

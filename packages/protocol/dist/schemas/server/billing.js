@@ -78,6 +78,21 @@ export const ServerCredentialsStatusSchema = z.object({
     fileExists: z.boolean().optional(),
     fileError: z.string().nullable().optional(),
 }).passthrough();
+// #9579: reply to provider_connect / provider_disconnect / provider_connection_status.
+// Value-free by construction: no key, masked or not. `keySource` says where the
+// effective key lives ('env' wins over 'store'); `envOverrides` is true when the
+// OPENROUTER_API_KEY env var is set in the daemon, which the UI cannot remove.
+export const ServerProviderConnectionSchema = z.object({
+    type: z.literal('provider_connection'),
+    requestId: z.string().nullable().optional(),
+    provider: z.string(),
+    connected: z.boolean(),
+    keySource: z.enum(['store', 'env', 'none']).optional(),
+    modelCount: z.number().int().nonnegative().nullable().optional(),
+    envOverrides: z.boolean().optional(),
+    restartRequired: z.boolean().optional(),
+    warning: z.string().optional(),
+}).passthrough();
 // #3855: result of a `test_credential` ping. `ok` true means the provider
 // accepted the credential. Never carries the raw value.
 export const ServerCredentialTestResultSchema = z.object({
