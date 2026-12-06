@@ -77,3 +77,29 @@ describe('no Firebase config is tracked', () => {
     expect(() => execFileSync('git', ['check-ignore', '-q', 'google-services.json'], { cwd: appDir })).not.toThrow();
   });
 });
+
+describe('fingerprint ignores the Firebase config (#9583)', () => {
+  // EAS builds compute the runtime fingerprint on the builder (with the secret
+  // file) and compare it with the local one (without it). If the file were
+  // hashed, the two would differ and the build would fail.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { isIgnoredPath } = require('@expo/fingerprint/build/utils/Path');
+  const patterns = fs
+    .readFileSync(path.join(__dirname, '..', '.fingerprintignore'), 'utf8')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l !== '' && !l.startsWith('#'));
+
+  it('ignores the EAS secret-file path the builder hands to app.config.js', () => {
+    expect(isIgnoredPath('../../../eas-environment-secrets/87fdae616546', patterns)).toBe(true);
+  });
+
+  it('ignores an untracked local google-services.json', () => {
+    expect(isIgnoredPath('google-services.json', patterns)).toBe(true);
+  });
+
+  it('still hashes ordinary app sources', () => {
+    expect(isIgnoredPath('app.json', patterns)).toBe(false);
+    expect(isIgnoredPath('plugins/withAndroidDevMenu.js', patterns)).toBe(false);
+  });
+});
