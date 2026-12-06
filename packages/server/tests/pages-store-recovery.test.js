@@ -338,6 +338,8 @@ test('logs never carry a full slug or a full swap-dir name', () => {
 // ── failure injection: a renameSync that throws during recovery ──────────────
 let failRename = false
 let failMeasure = false
+let failSave = false
+let manifestRenames = 0
 mock.module('node:fs', {
   namedExports: {
     ...realFs,
@@ -349,7 +351,16 @@ mock.module('node:fs', {
       }
       return realFs.readdirSync(path, opts)
     },
+    writeFileSync(path, ...rest) {
+      if (failSave && String(path).includes('index.json')) {
+        const e = new Error('ENOSPC: injected')
+        e.code = 'ENOSPC'
+        throw e
+      }
+      return realFs.writeFileSync(path, ...rest)
+    },
     renameSync(from, to) {
+      if (String(to).endsWith('index.json')) manifestRenames += 1
       if (failRename && String(from).includes('.old-')) {
         const e = new Error('EXDEV: injected')
         e.code = 'EXDEV'
@@ -391,4 +402,115 @@ test('legacy crash where measurement fails: the legacy .old is kept', () => {
     assert.deepEqual(listing(dir), ['.old-cccccccccccc', 'index.json', SLUG].sort())
     assert.equal(readFileSync(join(dir, '.old-cccccccccccc', 'index.html'), 'utf8'), OLD_HTML)
   } finally { failMeasure = false; cleanup() }
+})
+
+test('(b) the live dir has no REGULAR entry file (missing, or a directory) though other files have bytes: both kept, manifest unchanged', () => {
+  for (const variant of ['missing', 'directory']) {
+    const { dir, cleanup } = pagesDir()
+    try {
+      writeManifest(dir, { [SLUG]: {} })
+      mkdirSync(join(dir, SLUG))
+      writeFileSync(join(dir, SLUG, 'other.css'), 'p{color:red}')
+      if (variant === 'directory') {
+        mkdirSync(join(dir, SLUG, 'index.html'))
+        writeFileSync(join(dir, SLUG, 'index.html', 'inner.txt'), 'inner bytes')
+      }
+      writePage(dir, `.old-${SLUG}-aaaaaaaaaaaa`, OLD_HTML)
+      const before = readFileSync(join(dir, 'index.json'), 'utf8')
+      void new PagesStore({ pagesDir: dir })
+      assert.deepEqual(listing(dir), ['.old-' + SLUG + '-aaaaaaaaaaaa', 'index.json', SLUG].sort(), variant)
+      assert.equal(readFileSync(join(dir, `.old-${SLUG}-aaaaaaaaaaaa`, 'index.html'), 'utf8'), OLD_HTML, variant)
+      assert.equal(readFileSync(join(dir, 'index.json'), 'utf8'), before, variant)
+    } finally { cleanup() }
+  }
+})
+
+test('(b) the live entry file is 0 bytes though another file has bytes: both kept', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writeManifest(dir, { [SLUG]: {} })
+    mkdirSync(join(dir, SLUG))
+    writeFileSync(join(dir, SLUG, 'index.html'), '')
+    writeFileSync(join(dir, SLUG, 'other.css'), 'p{color:red}')
+    writePage(dir, `.old-${SLUG}-aaaaaaaaaaaa`, OLD_HTML)
+    const before = readFileSync(join(dir, 'index.json'), 'utf8')
+    void new PagesStore({ pagesDir: dir })
+    assert.deepEqual(listing(dir), ['.old-' + SLUG + '-aaaaaaaaaaaa', 'index.json', SLUG].sort())
+    assert.equal(readFileSync(join(dir, `.old-${SLUG}-aaaaaaaaaaaa`, 'index.html'), 'utf8'), OLD_HTML)
+    assert.equal(readFileSync(join(dir, 'index.json'), 'utf8'), before)
+  } finally { cleanup() }
+})
+
+test('(b) the manifest save fails: the slug\'s .old is kept, manifest on disk byte-identical, no throw', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writeManifest(dir, { [SLUG]: {} }) // bytes 13, live is 18 so a save is needed
+    writePage(dir, SLUG, NEW_HTML)
+    writePage(dir, `.old-${SLUG}-aaaaaaaaaaaa`, OLD_HTML)
+    const before = readFileSync(join(dir, 'index.json'), 'utf8')
+    failSave = true
+    let store
+    assert.doesNotThrow(() => { store = new MockedStore({ pagesDir: dir }) })
+    failSave = false
+    assert.deepEqual(listing(dir), ['.old-' + SLUG + '-aaaaaaaaaaaa', 'index.json', SLUG].sort())
+    assert.equal(readFileSync(join(dir, 'index.json'), 'utf8'), before)
+    assert.equal(store.get(SLUG).bytes, OLD_HTML.length) // in-memory entry restored
+  } finally { failSave = false; cleanup() }
+})
+
+test('the same save failure with a legacy .old present and every slug usable: the legacy .old is kept', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writeManifest(dir, { [SLUG]: {} })
+    writePage(dir, SLUG, NEW_HTML)
+    writePage(dir, '.old-cccccccccccc', OLD_HTML)
+    const before = readFileSync(join(dir, 'index.json'), 'utf8')
+    failSave = true
+    assert.doesNotThrow(() => { void new MockedStore({ pagesDir: dir }) })
+    failSave = false
+    assert.deepEqual(listing(dir), ['.old-cccccccccccc', 'index.json', SLUG].sort())
+    assert.equal(readFileSync(join(dir, 'index.json'), 'utf8'), before)
+  } finally { failSave = false; cleanup() }
+})
+
+test('(b) measuring the live dir fails with NO legacy dir: the slug\'s .old is kept', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writeManifest(dir, { [SLUG]: {} })
+    writePage(dir, SLUG, NEW_HTML)
+    writePage(dir, `.old-${SLUG}-aaaaaaaaaaaa`, OLD_HTML)
+    failMeasure = true
+    assert.doesNotThrow(() => { void new MockedStore({ pagesDir: dir }) })
+    failMeasure = false
+    assert.deepEqual(listing(dir), ['.old-' + SLUG + '-aaaaaaaaaaaa', 'index.json', SLUG].sort())
+  } finally { failMeasure = false; cleanup() }
+})
+
+test('(a) restore where the manifest says 3 bytes and the .old holds 11: served, bytes reconciled to 11', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writeManifest(dir, { [SLUG]: { bytes: 3 } })
+    writePage(dir, `.old-${SLUG}-aaaaaaaaaaaa`, '<h1>hi</h1>')
+    const store = new PagesStore({ pagesDir: dir })
+    assert.equal(served(store, SLUG), '<h1>hi</h1>')
+    assert.equal(store.get(SLUG).bytes, 11)
+    assert.equal(JSON.parse(readFileSync(join(dir, 'index.json'), 'utf8')).pages[SLUG].bytes, 11)
+  } finally { cleanup() }
+})
+
+test('two pages that both need reconciliation cost exactly ONE manifest save', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writeManifest(dir, { [SLUG]: { bytes: 3 }, [SLUG2]: { bytes: 3 } })
+    for (const slug of [SLUG, SLUG2]) {
+      writePage(dir, slug, NEW_HTML)
+      writePage(dir, `.old-${slug}-aaaaaaaaaaaa`, OLD_HTML)
+    }
+    manifestRenames = 0
+    const store = new MockedStore({ pagesDir: dir })
+    assert.equal(manifestRenames, 1)
+    assert.equal(store.get(SLUG).bytes, NEW_HTML.length)
+    assert.equal(store.get(SLUG2).bytes, NEW_HTML.length)
+    assert.deepEqual(listing(dir), ['index.json', SLUG, SLUG2].sort())
+  } finally { cleanup() }
 })

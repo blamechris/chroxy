@@ -182,9 +182,9 @@ export class PagesStore {
    *      re-measured bytes already equal the manifest's, so (c) rewrites bytes
    *      only when they differ.
    * The live dir in (b)/(c) is trusted only if it is "usable": the entry file is
-   * a regular file and the measured total is above 0. A power loss can keep the
-   * rename yet lose the contents, leaving .old as the only good copy; then
-   * nothing is touched for that slug.
+   * a regular file with size above 0 (a non-empty entry file also implies a
+   * positive total). A power loss can keep the rename yet lose the contents,
+   * leaving .old as the only good copy; then nothing is touched for that slug.
    * bytes are reconciled from disk, with ONE manifest save, for (i) a slug
    * restored in (a), (ii) a slug with a swap dir of its own, and (iii) every
    * listed slug when ANY legacy swap dir exists (a crash under #9576's code left
@@ -289,8 +289,8 @@ export class PagesStore {
             log.warn(`page ${short(slug)}: could not measure its live dir, keeping its .old dirs`)
             keptSlugs.add(slug)
             allUsable = false
-          } else if (!entrySt || !entrySt.isFile() || total <= 0) {
-            log.warn(`page ${short(slug)}: live dir is not usable (missing entry file or empty), keeping its .old dirs`)
+          } else if (!entrySt || !entrySt.isFile() || entrySt.size <= 0) {
+            log.warn(`page ${short(slug)}: live dir is not usable (entry file missing, not a regular file or empty), keeping its .old dirs`)
             keptSlugs.add(slug)
             allUsable = false
           } else {
