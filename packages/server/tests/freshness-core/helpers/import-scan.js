@@ -78,8 +78,7 @@ const FS_MODULES = new Set(['fs', 'node:fs'])
  * `node:fs`, a `.promises` / `['promises']` member access, and a destructured `promises` key. The freshness code is
  * synchronous and the dynamic trap patches only the synchronous entry points, so the promises API is excluded here
  * instead. It reads LITERAL spellings only (a template literal with no expressions counts). A computed key that is not a
- * literal (`fs[k]`, `'prom' + 'ises'`) or `Reflect.get(fs, 'promises')` cannot be read statically. An import of `fs/promises` is a bare specifier the builtins allow-list already rejects. A computed key that is
-
+ * literal (`fs[k]`, `'prom' + 'ises'`) or `Reflect.get(fs, 'promises')` cannot be read statically. An import of `fs/promises` is a bare specifier the builtins allow-list already rejects.
  */
 export function promisesUses(text) {
   const out = []

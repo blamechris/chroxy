@@ -2,13 +2,13 @@
  * The mutation harness counts a mutant as killed only when the check fails its OWN assertion (#9313). A mutant
  * whose edit merely makes the code throw (a TypeError from a broken edit) used to pass as killed, because
  * `must()`, `rig().ticks()` and `xrig().tick()` turned any throw into an AssertionError. They now mark what they
- * convert (`crashed`), and `mustKill` / `mustKillTree` reject a marked error as a survivor. Shown both ways here.
+ * convert (`crashed`), and `mustKill` / `mustKillTree` reject a marked error as a survivor, with no opt-in. Shown both ways here.
  */
 
 import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { cleanupVariants as cleanupRunnerVariants, must as runnerMust, mustKillRunner } from '../freshness-runner/helpers/runner-harness.js'
-import { REAL, cleanupTmp, cleanupVariants, crashAsFailure, crashKills, expectKilled, must, mustKill, rig, xrig } from './helpers/harness.js'
+import { REAL, cleanupTmp, cleanupVariants, crashAsFailure, expectKilled, must, mustKill, rig, xrig } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -55,15 +55,9 @@ describe('a crash is not a kill', () => {
     await expectKilled(() => assert.fail('x'), REAL, 'assert.fail')
   })
 
-  it('crashKills is the explicit opt-in for a mutant whose throw is the property', async () => {
-    await expectKilled(() => must(crashing), REAL, 'an opted-in crash', { crashKills: 'the throw is the property under test' })
-    await assert.rejects(() => expectKilled(() => must(crashing), REAL, 'a crash without the opt-in'), /survived \(crash only\)/)
-  })
-
-  it('crashKills tags an edit list with its reason, and mustKill honours the tag only on that list', async () => {
-    assert.throws(() => crashKills('', harmless), /needs a reason/)
-    await mustKill(() => must(crashing), 'a tagged crash', crashKills('the throw is the property', harmless))
-    await assert.rejects(() => mustKill(() => must(crashing), 'an untagged crash', harmless), /survived \(crash only\)/)
+  it('there is no opt-in: a marked crash is always a survivor', async () => {
+    await assert.rejects(() => expectKilled(() => must(crashing), REAL, 'a crash'), /survived \(crash only\)/)
+    await assert.rejects(() => mustKill(() => must(crashing), 'a crash through mustKill', harmless), /survived \(crash only\)/)
   })
 
   it('the runner harness holds to the same rule: a crash through its must() is a survivor, a real assertion a kill', async () => {

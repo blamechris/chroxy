@@ -79,9 +79,9 @@ export async function loadTreeVariant(edits) {
   return { ...core, ...sources }
 }
 
-export async function mustKillTree(check, label, edits, opts = {}) {
+export async function mustKillTree(check, label, edits) {
   const M = await loadTreeVariant(edits)
-  await expectKilled(check, M, label, { crashKills: edits.crashKills, ...opts })
+  await expectKilled(check, M, label)
 }
 
 export function cleanupVariants() {
@@ -102,22 +102,12 @@ export function crashAsFailure(what, err) {
 }
 
 /**
- * Mark a mutant's edit list as one that a crash may kill, with the reason (#9313): `crashKills('why', [edit(...)])`.
- * The reason is required, and it stays at the mutant's own site. Use it only where the throw IS what the mutant
- * changes (a refusal, a corrupted chain that the next open rejects) and there is no assertion left to reach.
- */
-export function crashKills(reason, edits) {
-  assert.ok(typeof reason === 'string' && reason.length > 0, 'crashKills needs a reason')
-  return Object.assign([...edits], { crashKills: reason })
-}
-
-/**
  * Run `check(M)` against a mutant and require that it FAILS ITS OWN ASSERTION. A pass is a survivor; so is a crash
  * (a TypeError from a broken edit, converted by `must()` / `ticks()` / `tick()` into a marked failure), because the
- * check never got to say what it was written to say. `opts.crashKills` is an explicit per-mutant opt-in, with a
- * reason, for the rare mutant whose thrown error IS the property under test.
+ * check never got to say what it was written to say. A mutant whose throw is the property is killed by an assertion on that
+ * property (`assert.throws`, `assert.doesNotThrow`), never by the crash itself.
  */
-export async function expectKilled(check, M, label, opts = {}) {
+export async function expectKilled(check, M, label) {
   let err
   try {
     await check(M)
@@ -126,7 +116,7 @@ export async function expectKilled(check, M, label, opts = {}) {
   }
   if (err === undefined) assert.fail(`the "${label}" mutant survived`)
   if (!(err instanceof assert.AssertionError)) assert.fail(`the "${label}" mutant survived (crash only): the check threw ${err?.name}: ${err?.message}`)
-  if (err.crashed && !opts.crashKills) assert.fail(`the "${label}" mutant survived (crash only): ${err.message}`)
+  if (err.crashed) assert.fail(`the "${label}" mutant survived (crash only): ${err.message}`)
 }
 
 /**
@@ -136,9 +126,9 @@ export async function expectKilled(check, M, label, opts = {}) {
  * `*.test.js` file calls describe/it itself (see `proves` there), so the
  * Windows runner's derived file set is the test files alone.
  */
-export async function mustKill(check, label, edits, opts = {}) {
+export async function mustKill(check, label, edits) {
   const M = await loadVariant(edits)
-  await expectKilled(check, M, label, { crashKills: edits.crashKills, ...opts })
+  await expectKilled(check, M, label)
 }
 
 const tmpDirs = []

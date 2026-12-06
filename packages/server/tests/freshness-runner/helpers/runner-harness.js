@@ -70,7 +70,7 @@ export async function loadRunnerVariant(edits) {
 
 export async function mustKillRunner(check, label, edits) {
   const M = await loadRunnerVariant(edits)
-  await expectKilled(check, M, label, { crashKills: edits.crashKills })
+  await expectKilled(check, M, label)
 }
 
 export function cleanupVariants() {
