@@ -131,9 +131,42 @@ describe('a rejected saved credential (#9595)', () => {
     frame(socket, { type: 'auth_fail', reason: 'invalid_token' });
     const dialed = ws.instances.length;
     await useConnectionStore.getState().connectAuto(SAVED);
-    useConnectionStore.getState().connect(SAVED.url, SAVED.token);
     await flushPromises();
     expect(ws.instances.length).toBe(dialed);
+    ws.restore();
+  });
+
+  it('an explicit connect() of the same token is the user\'s retry and lifts the block', async () => {
+    const ws = installMockWebSocket();
+    const socket = await openConnectedSocket(ws, false);
+    frame(socket, { type: 'auth_fail', reason: 'invalid_token' });
+    const dialed = ws.instances.length;
+    useConnectionStore.getState().connect(SAVED.url, SAVED.token);
+    await flushPromises();
+    expect(ws.instances.length).toBeGreaterThan(dialed);
+    expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
+    ws.restore();
+  });
+
+  it('a mistyped manual-entry token (not the saved one) is not marked "no longer paired"', async () => {
+    const ws = installMockWebSocket();
+    const socket = await openConnectedSocket(ws, false, SAVED.url, 'typo-token');
+    frame(socket, { type: 'auth_fail', reason: 'invalid_token' });
+    const l = useConnectionLifecycleStore.getState();
+    expect(l.rejectedCredentialToken).toBeNull();
+    expect(l.connectionError).toMatch(/auth failed/i);
+    ws.restore();
+  });
+
+  it('Forget while connectAuto is probing the endpoint does not dial afterward', async () => {
+    const ws = installMockWebSocket();
+    const dialedBefore = ws.instances.length;
+    const pending = useConnectionStore.getState().connectAuto(SAVED);
+    await useConnectionStore.getState().clearSavedConnection();
+    await pending;
+    await jest.advanceTimersByTimeAsync(60_000);
+    await flushPromises();
+    expect(ws.instances.length).toBe(dialedBefore);
     ws.restore();
   });
 

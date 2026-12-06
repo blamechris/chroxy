@@ -2456,6 +2456,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
 
     case 'auth_fail': {
       const failedReason = sharedAuthFail(msg).reason;
+      // #9595 — only a rejection of the SAVED credential means "no longer paired"; a
+      // mistyped manual-entry token keeps the ordinary failure Alert.
+      const savedBefore = useConnectionLifecycleStore.getState().savedConnection;
+      const wasSavedToken = !!ctx.token && savedBefore?.token === ctx.token;
       if (shouldForgetOnAuthFail(failedReason, getSuspectCredential(credentialKey(ctx)), ctx.token)) {
         // The token a previous authenticated connection ended on is now refused
         // outright by the server: that is the confirmation a close code is not.
@@ -2475,10 +2479,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // reconnect path re-dials it. A `rate_limited` that follows a rejection of
       // the SAME token is a symptom of retrying a dead credential, never the
       // headline.
-      const deadToken = !ctx.isPairing && authFailReason === 'invalid_token' ? ctx.token : null;
+      const deadToken = !ctx.isPairing && authFailReason === 'invalid_token' && wasSavedToken ? ctx.token : null;
       const alreadyRejected = !!ctx.token && lifecycle.rejectedCredentialToken === ctx.token;
       if (deadToken || (authFailReason === 'rate_limited' && alreadyRejected)) {
-        if (deadToken) lifecycle.setRejectedCredentialToken(deadToken);
+        // Block only while the saved record still exists (the suspect path above may have
+        // forgotten it already, leaving nothing to block).
+        if (deadToken && lifecycle.savedConnection?.token === deadToken) lifecycle.setRejectedCredentialToken(deadToken);
         bumpConnectionAttemptId();
         setDisconnectedAttemptId(connectionAttemptId);
         lifecycle.setConnectionError(NOT_PAIRED_MESSAGE, 0);

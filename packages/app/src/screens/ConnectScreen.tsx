@@ -248,6 +248,14 @@ export function ConnectScreen() {
   // #9595 — the server rejected this saved credential: it is no longer paired.
   const notPaired = !!savedConnection && !!rejectedCredentialToken && savedConnection.token === rejectedCredentialToken;
 
+  // Escape hatch for a block set by one unauthenticated frame (e.g. a wrong host
+  // answered): lift it and try the saved credential once more.
+  const handleTryAgain = () => {
+    if (!savedConnection) return;
+    useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+    void useConnectionStore.getState().connectAuto(savedConnection);
+  };
+
   const handleReconnect = () => {
     if (savedConnection && !notPaired) {
       // #5518 — re-select LAN vs tunnel for the saved record on reconnect.
@@ -518,6 +526,11 @@ export function ConnectScreen() {
             <Text style={styles.reconnectButtonText}>Reconnect</Text>
             <Text style={styles.reconnectUrl}>{formatUrl(savedConnection.url)}</Text>
           </TouchableOpacity>
+          )}
+          {notPaired && (
+            <TouchableOpacity style={styles.forgetButton} onPress={handleTryAgain} testID="not-paired-try-again" accessibilityRole="button" accessibilityLabel="Try the saved pairing again">
+              <Text style={styles.forgetButtonText}>Try again</Text>
+            </TouchableOpacity>
           )}
           <TouchableOpacity style={styles.forgetButton} onPress={clearSavedConnection} accessibilityRole="button" accessibilityLabel="Remove saved server connection">
             <Text style={styles.forgetButtonText}>Forget</Text>
