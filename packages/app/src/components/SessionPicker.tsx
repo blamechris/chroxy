@@ -18,6 +18,7 @@ import type { SessionInfo, SessionHealth } from '../store/connection';
 import { countLivePermissionPrompts } from '@chroxy/store-core';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
+import { HintPressable } from './HintPressable';
 import { getProviderInfo } from '../constants/providers';
 import { hapticMedium } from '../utils/haptics';
 import { isSessionBusy } from '../utils/sessionBusy';
@@ -366,7 +367,7 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
             onLayout={(e) => handlePillLayout(session.sessionId, e)}
           />
         ))}
-        <TouchableOpacity
+        <HintPressable
           style={styles.addButton}
           onPress={onCreatePress}
           activeOpacity={0.7}
@@ -375,7 +376,7 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
           accessibilityLabel="Create new session"
         >
           <Icon name="plus" size={20} color={COLORS.textPrimary} />
-        </TouchableOpacity>
+        </HintPressable>
       </ScrollView>
       {edges.left && (
         <View pointerEvents="none" style={[styles.edgeHint, styles.edgeHintLeft]} testID="session-tabs-more-left">
@@ -389,7 +390,7 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
       )}
       </View>
       {connectedClients.some((c) => !c.isSelf) && (
-        <TouchableOpacity
+        <HintPressable
           style={[styles.followButton, followMode && styles.followButtonActive]}
           onPress={() => setFollowMode(!followMode)}
           activeOpacity={0.7}
@@ -399,7 +400,7 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
           hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
         >
           <Text style={styles.followButtonText}>{'\u{1F517}'}</Text>
-        </TouchableOpacity>
+        </HintPressable>
       )}
       <Modal
         visible={renameTarget !== null}
