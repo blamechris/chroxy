@@ -12,7 +12,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { SRC, cleanupTmp, cleanupVariants, mustKillTree, rig } from '../freshness-core/helpers/harness.js'
+import { SRC, cleanupTmp, cleanupVariants, crashKills, mustKillTree, rig } from '../freshness-core/helpers/harness.js'
 import { REAL_TREE } from './helpers/real-tree.js'
 import { MIN, SRC_NAME, T0, assistant, assistantBlocks, block, iso, jsonl, store, toolResult, user } from './helpers/transcripts.js'
 
@@ -467,7 +467,7 @@ proves(
   },
   {
     'the reader writes to the transcript': [edit(A, 'constants as fsConstants, fstatSync, openSync, readSync, readdirSync', 'constants as fsConstants, fstatSync, openSync, readSync, readdirSync, writeSync'), edit(A, 'fsConstants.O_RDONLY |', 'fsConstants.O_RDWR |'), edit(A, 'return readTail(fd, found.identity, maxTailBytes)', "writeSync(fd, ' ', 0)\n        return readTail(fd, found.identity, maxTailBytes)")],
-    'the adapter has a send member': [edit(A, '    source,\n    list() {', '    source,\n    send() {},\n    list() {')],
+    'the adapter has a send member': crashKills('the seal refuses an adapter with a member beyond source, list and read, and the refusal is a throw at open', [edit(A, '    source,\n    list() {', '    source,\n    send() {},\n    list() {')]),
   },
 )
 

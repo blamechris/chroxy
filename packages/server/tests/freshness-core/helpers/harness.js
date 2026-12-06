@@ -3,9 +3,10 @@
  *
  * A mutant is the real source with ONE edit applied to a copy of
  * src/freshness, loaded as its own module graph. `proves` runs a check against
- * the real modules (it must pass) and against each mutant (it must fail with
- * an assertion, not with some other error, so a mutant that merely breaks the
- * module cannot pass as "caught"). Every edit's `from` text must occur
+ * the real modules (it must pass) and against each mutant (it must fail its own
+ * assertion: a crash, whether a raw error or one `must()` / `ticks()` / `tick()`
+ * converted and marked, is a survivor, so a mutant that merely breaks the module
+ * cannot pass as "caught"). Every edit's `from` text must occur
  * exactly once, so a mutant that no longer applies is itself a failure.
  */
 
@@ -78,16 +79,54 @@ export async function loadTreeVariant(edits) {
   return { ...core, ...sources }
 }
 
-export async function mustKillTree(check, label, edits) {
+export async function mustKillTree(check, label, edits, opts = {}) {
   const M = await loadTreeVariant(edits)
-  await assert.rejects(async () => check(M), isAssertion, `the "${label}" mutant survived`)
+  await expectKilled(check, M, label, { crashKills: edits.crashKills, ...opts })
 }
 
 export function cleanupVariants() {
   for (const d of variantDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true })
 }
 
-const isAssertion = (e) => e instanceof assert.AssertionError
+/**
+ * A thrown error that is not an assertion, turned into one so the harness can report it cleanly. It is MARKED
+ * (`crashed`): a mutant that only makes the code throw has not failed the check's own assertion, so
+ * `expectKilled` does not count it as killed (#9313). Every wrapper that converts a crash uses this one helper.
+ */
+export function crashAsFailure(what, err) {
+  if (err instanceof assert.AssertionError) return err
+  const failure = new assert.AssertionError({ message: `${what} threw ${err?.name}: ${err?.message}`, operator: 'fail' })
+  failure.crashed = true
+  return failure
+}
+
+/**
+ * Mark a mutant's edit list as one that a crash may kill, with the reason (#9313): `crashKills('why', [edit(...)])`.
+ * The reason is required, and it stays at the mutant's own site. Use it only where the throw IS what the mutant
+ * changes (a refusal, a corrupted chain that the next open rejects) and there is no assertion left to reach.
+ */
+export function crashKills(reason, edits) {
+  assert.ok(typeof reason === 'string' && reason.length > 0, 'crashKills needs a reason')
+  return Object.assign([...edits], { crashKills: reason })
+}
+
+/**
+ * Run `check(M)` against a mutant and require that it FAILS ITS OWN ASSERTION. A pass is a survivor; so is a crash
+ * (a TypeError from a broken edit, converted by `must()` / `ticks()` / `tick()` into a marked failure), because the
+ * check never got to say what it was written to say. `opts.crashKills` is an explicit per-mutant opt-in, with a
+ * reason, for the rare mutant whose thrown error IS the property under test.
+ */
+export async function expectKilled(check, M, label, opts = {}) {
+  let err
+  try {
+    await check(M)
+  } catch (e) {
+    err = e
+  }
+  if (err === undefined) assert.fail(`the "${label}" mutant survived`)
+  if (!(err instanceof assert.AssertionError)) assert.fail(`the "${label}" mutant survived (crash only): the check threw ${err?.name}: ${err?.message}`)
+  if (err.crashed && !opts.crashKills) assert.fail(`the "${label}" mutant survived (crash only): ${err.message}`)
+}
 
 /**
  * Prove that `check` fails on a mutant. The check runs against the variant
@@ -96,9 +135,9 @@ const isAssertion = (e) => e instanceof assert.AssertionError
  * `*.test.js` file calls describe/it itself (see `proves` there), so the
  * Windows runner's derived file set is the test files alone.
  */
-export async function mustKill(check, label, edits) {
+export async function mustKill(check, label, edits, opts = {}) {
   const M = await loadVariant(edits)
-  await assert.rejects(async () => check(M), isAssertion, `the "${label}" mutant survived`)
+  await expectKilled(check, M, label, { crashKills: edits.crashKills, ...opts })
 }
 
 const tmpDirs = []
@@ -144,8 +183,7 @@ export function rig(M) {
         rec = r.open({ now: times[0], ...opts })
         for (const at of times) last = rec.tick({ source: opts.source ?? STATE_SOURCE, slotStart: at, now: at })
       } catch (err) {
-        if (err instanceof assert.AssertionError) throw err
-        assert.fail(`a tick threw ${err.name}: ${err.message}`)
+        throw crashAsFailure('a tick', err)
       } finally {
         rec?.close()
       }
@@ -173,13 +211,12 @@ export function fixtureSession(id, source = 'fixture') {
   return { session: { source, native_id: id, incarnation: null }, scope: null }
 }
 
-/** Run `fn`; anything it throws that is not an assertion becomes one, so a mutant that breaks it is caught cleanly. */
+/** Run `fn`; anything it throws that is not an assertion becomes a MARKED one (`crashed`), which `mustKill` does not count as a kill. */
 export function must(fn, what = 'the step') {
   try {
     return fn()
   } catch (err) {
-    if (err instanceof assert.AssertionError) throw err
-    return assert.fail(`${what} threw ${err.name}: ${err.message}`)
+    throw crashAsFailure(what, err)
   }
 }
 
@@ -200,8 +237,7 @@ export function xrig(M, configOverrides = {}) {
       rec = r.open({ now: at, config: r.cfg, exchangeDir: r.exchangeDir, ...opts })
       return rec.tick({ source: STATE_SOURCE, slotStart: at, now: at })
     } catch (err) {
-      if (err instanceof assert.AssertionError) throw err
-      return assert.fail(`a tick threw ${err.name}: ${err.message}`)
+      throw crashAsFailure('a tick', err)
     } finally {
       rec?.close()
     }

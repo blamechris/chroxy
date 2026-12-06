@@ -71,6 +71,34 @@ export function parsedSpecifiers(text) {
   return out
 }
 
+const FS_MODULES = new Set(['fs', 'node:fs'])
+
+/**
+ * Every use of the promises API of `fs`, read off the parse tree (#9313): a named import of `promises` from `fs` or
+ * `node:fs`, a `.promises` / `['promises']` member access, and a destructured `promises` key. The freshness code is
+ * synchronous and the dynamic trap patches only the synchronous entry points, so the promises API is excluded here
+ * instead. An import of `fs/promises` is a bare specifier the builtins allow-list already rejects. A computed key that is
+ * not a string literal is outside this reader.
+ */
+export function promisesUses(text) {
+  const out = []
+  const ast = acornParse(text, { ecmaVersion: 'latest', sourceType: 'module', allowHashBang: true })
+  const keyName = (n, computed) => (!computed && n.type === 'Identifier' ? n.name : n.type === 'Literal' ? n.value : null)
+  const walk = (n) => {
+    if (!n || typeof n.type !== 'string') return
+    if (n.type === 'ImportDeclaration' && FS_MODULES.has(n.source.value)) {
+      for (const sp of n.specifiers) if (sp.type === 'ImportSpecifier' && keyName(sp.imported, false) === 'promises') out.push("a named import of 'promises' from fs")
+    } else if (n.type === 'MemberExpression' && keyName(n.property, n.computed) === 'promises') out.push('a .promises member access')
+    else if (n.type === 'Property' && keyName(n.key, n.computed) === 'promises') out.push("a 'promises' key")
+    for (const v of Object.values(n)) {
+      if (Array.isArray(v)) v.forEach(walk)
+      else if (v && typeof v === 'object') walk(v)
+    }
+  }
+  walk(ast)
+  return out
+}
+
 /** The specifiers the parser finds that the scanner does not, and the reverse; both empty when the scanner sees every import. */
 export function scannerGaps(text) {
   const sorted = (a) => [...a].sort()
@@ -125,6 +153,7 @@ export function scanSource(file, text, rules) {
     const v = checkSpecifier(file, spec, rules)
     if (v) violations.push(v)
   }
+  for (const use of promisesUses(text)) violations.push(`uses the promises API: ${use}`)
   const word = forbiddenWord(stripCommentsParsed(text), rules)
   if (word) violations.push(`uses ${word}`)
   return violations
@@ -137,6 +166,7 @@ export function scanParsed(file, text, rules) {
     const v = checkSpecifier(file, spec, rules)
     if (v) violations.push(v)
   }
+  for (const use of promisesUses(text)) violations.push(`uses the promises API: ${use}`)
   const word = forbiddenWord(stripCommentsParsed(text), rules)
   if (word) violations.push(`uses ${word}`)
   return violations

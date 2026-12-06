@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { SKIP_NO_SYMLINK } from '../helpers/symlink-support.js'
-import { MIN, REAL, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, entry, rig, mustKill } from './helpers/harness.js'
+import { MIN, REAL, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, crashKills, entry, rig, mustKill } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -251,7 +251,7 @@ proves(
     assert.equal(r.kinds('check', (x) => x.body.trigger === 'tick').length, 3)
     assert.equal(r.kinds('tick').length, 6)
   },
-  { 'the index is not rebuilt from the file': [edit('file-ledger.js', 'const ledger = loadLedger({ ledgerId, records })', 'const ledger = loadLedger({ ledgerId, records: [] })')] },
+  { 'the index is not rebuilt from the file': crashKills('an index that is not rebuilt appends a record that breaks the hash chain, and the next open refuses it (LedgerCorruptError): the refusal is the observable', [edit('file-ledger.js', 'const ledger = loadLedger({ ledgerId, records })', 'const ledger = loadLedger({ ledgerId, records: [] })')]) },
 )
 
 proves(

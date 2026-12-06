@@ -9,7 +9,7 @@ import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { MIN, REAL, T0, cleanupTmp, cleanupVariants, rig, mustKill } from './helpers/harness.js'
+import { MIN, REAL, T0, cleanupTmp, cleanupVariants, crashKills, rig, mustKill } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -73,7 +73,7 @@ proves(
   {
     'a row is reported as a fresh running status': [edit(ADAPTER, "return { outcome: 'no_report', native:", "return { outcome: 'ok', report: { state: 'running', last_report_at: row.since, declared_via: 'marker' }, native:")],
     'no native activity is returned': [edit(ADAPTER, 'native: { turn_in_flight: row.busy, events: [{ basis, ref: row.app, activity_at: row.since }] } }', 'native: undefined }')],
-    'the source has no capabilities in the configuration': [edit('core.js', '[REGISTRY_SOURCE]: REGISTRY_CAPS, ', '')],
+    'the source has no capabilities in the configuration': crashKills('the reconciler refuses to tick a source with no declared capabilities; that refusal is the observable', [edit('core.js', '[REGISTRY_SOURCE]: REGISTRY_CAPS, ', '')]),
   },
 )
 
