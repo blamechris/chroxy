@@ -3,6 +3,7 @@ import { View, Text, TextInput, TouchableOpacity, ScrollView, Image, StyleSheet,
 import { ICON_RETURN, ICON_PARAGRAPH } from '../constants/icons';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
+import { HintPressable } from './HintPressable';
 import type { SlashCommand } from '../store/connection';
 import type { Attachment } from '../utils/attachments';
 import { formatFileSize } from '../utils/attachments';
@@ -388,7 +389,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
                 <Text style={styles.pastedTextChipIcon} accessibilityElementsHidden>📋</Text>
                 <Text style={styles.pastedTextChipLabel}>{label}</Text>
                 {onRemovePastedText && (
-                  <TouchableOpacity
+                  <HintPressable
                     style={styles.pastedTextChipRemove}
                     onPress={() => onRemovePastedText(block.id)}
                     hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
@@ -397,7 +398,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
                     testID={`pasted-text-chip-remove-${block.id}`}
                   >
                     <Icon name="close" size={12} color={COLORS.textPrimary} />
-                  </TouchableOpacity>
+                  </HintPressable>
                 )}
               </TouchableOpacity>
             );
@@ -424,7 +425,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
               )}
               <Text style={styles.attachmentSize}>{formatFileSize(att.size)}</Text>
               {onRemoveAttachment && (
-                <TouchableOpacity
+                <HintPressable
                   style={styles.attachmentRemove}
                   onPress={() => onRemoveAttachment(att.id)}
                   hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
@@ -432,7 +433,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
                   accessibilityLabel={`Remove ${att.name}`}
                 >
                   <Icon name="close" size={10} color={COLORS.textPrimary} />
-                </TouchableOpacity>
+                </HintPressable>
               )}
             </View>
           ))}
@@ -444,15 +445,18 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
         </Text>
       ) : null}
       <View style={styles.inputRow}>
-        <TouchableOpacity
+        <HintPressable
           style={styles.enterModeToggle}
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           accessibilityRole="button"
           accessibilityLabel={enterToSend ? 'Enter key sends message. Tap to switch to newline mode.' : 'Enter key inserts newline. Tap to switch to send mode.'}
           onPress={onToggleEnterMode}
+          // The tap flips the mode, so name the OPPOSITE of the current one.
+          tapHint={() => (enterToSend ? 'Enter = new line' : 'Enter sends')}
+          testID="enter-mode-toggle"
         >
           <Text style={styles.enterModeText}>{enterToSend ? ICON_RETURN : ICON_PARAGRAPH}</Text>
-        </TouchableOpacity>
+        </HintPressable>
         <TextInput
           ref={textInputRef}
           style={[styles.input, !enterToSend && styles.inputMultiline, disabled && styles.inputDisabled]}
@@ -474,7 +478,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           testID="chat-message-input"
         />
         {showCameraButton && (
-          <TouchableOpacity
+          <HintPressable
             onPress={onCamera}
             accessibilityRole="button"
             accessibilityLabel="Take photo"
@@ -483,10 +487,10 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
             <View style={styles.cameraButton}>
               <Icon name="camera" size={20} color={COLORS.textMuted} />
             </View>
-          </TouchableOpacity>
+          </HintPressable>
         )}
         {showAttachButton && (
-          <TouchableOpacity
+          <HintPressable
             onPress={onAttach}
             accessibilityRole="button"
             accessibilityLabel="Attach file"
@@ -495,10 +499,10 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
             <View style={styles.attachButton}>
               <Icon name="paperclip" size={20} color={COLORS.textMuted} />
             </View>
-          </TouchableOpacity>
+          </HintPressable>
         )}
         {showMicButton && (
-          <TouchableOpacity
+          <HintPressable
             onPress={onMicPress ?? (() => {
               Alert.alert(
                 'Voice Input Unavailable',
@@ -519,13 +523,13 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
             >
               <Icon name="mic" size={18} color={COLORS.textMuted} />
             </Animated.View>
-          </TouchableOpacity>
+          </HintPressable>
         )}
         {/* #5938/#6116 — during an active turn (streaming OR busy pre-stream),
             BOTH controls show: Stop interrupts the turn, Send queues a follow-up
             that flushes when the turn completes. When idle, only Send renders. */}
         {turnActive && (
-          <TouchableOpacity
+          <HintPressable
             style={[styles.interruptButton, disabled && styles.interruptButtonDisabled]}
             onPress={onInterrupt}
             disabled={disabled}
@@ -535,9 +539,9 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
             testID="chat-stop-button"
           >
             <Icon name="stop" size={16} color={COLORS.textPrimary} />
-          </TouchableOpacity>
+          </HintPressable>
         )}
-        <TouchableOpacity
+        <HintPressable
           style={[styles.sendButton, (disabled || sendInhibited) && styles.sendButtonDisabled]}
           onPress={onSend}
           disabled={disabled || sendInhibited}
@@ -547,7 +551,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           testID="chat-send-button"
         >
           <Icon name="arrowUp" size={20} color={COLORS.textPrimary} />
-        </TouchableOpacity>
+        </HintPressable>
       </View>
     </View>
   );

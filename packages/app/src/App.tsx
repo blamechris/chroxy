@@ -16,6 +16,7 @@ import ActivityScreen from './screens/ActivityScreen';
 import { MissionControlScreen } from './screens/MissionControlScreen';
 import { LockScreen } from './components/LockScreen';
 import { ConnectionAnnouncer } from './components/ConnectionAnnouncer';
+import { HintHost } from './components/HintPressable';
 import { useConnectionStore } from './store/connection';
 import { disconnectWithQueueGuard } from './store/disconnectWithQueueGuard';
 import { useConnectionLifecycleStore } from './store/connection-lifecycle';
@@ -226,6 +227,8 @@ export default function App() {
           options={{ title: 'Mission Control' }}
         />
       </Stack.Navigator>
+      {/* #9596 — long-press hint overlay for icon-only buttons. */}
+      <HintHost />
       {isLocked && <LockScreen onUnlock={unlock} />}
     </NavigationContainer>
   );
