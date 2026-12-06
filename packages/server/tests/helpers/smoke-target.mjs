@@ -132,9 +132,13 @@ function parsePort(value) {
  */
 function sameDir(a, b, { realpath, stat }) {
   try {
-    const sa = stat(a)
-    const sb = stat(b)
-    if (sa.dev === sb.dev && sa.ino === sb.ino) return true
+    // BigInt, so two directories whose 64-bit file IDs a Number would round to one
+    // value do not read as the same directory (#9351, a Windows CI flake). An ino of
+    // 0n means the filesystem has no inode numbers: that proves nothing, so it falls
+    // through to the spelling check rather than matching every directory to every other.
+    const sa = stat(a, { bigint: true })
+    const sb = stat(b, { bigint: true })
+    if (sa.ino !== 0n && sb.ino !== 0n && sa.dev === sb.dev && sa.ino === sb.ino) return true
   } catch { /* one of them does not exist: fall through to the spelling check */ }
   const real = (p) => { try { return realpath(p) } catch { return resolve(p) } }
   return real(a) === real(b)
@@ -150,7 +154,7 @@ function osHome() {
  * @param {object} args From parseSmokeArgs.
  * @param {{ home: string, userHome?: string|null, env?: Record<string, string|undefined>,
  *   readFile?: (p: string, enc: string) => string, realpath?: (p: string) => string,
- *   stat?: (p: string) => { dev: number, ino: number|bigint } }} deps
+ *   stat?: (p: string, opts: { bigint: true }) => { dev: bigint, ino: bigint } }} deps
  * @returns {{ ok: true, origin: string, port: number, token: string, source: string }
  *         | { ok: false, kind: 'usage'|'refused', error: string }}
  */
