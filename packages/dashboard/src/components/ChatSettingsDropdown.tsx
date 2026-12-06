@@ -281,9 +281,13 @@ export function ChatSettingsDropdown({
   const unpinTo = presentation.unpinTo
   const pinned = isPinnedModel(presentation.pin) && (unpinTo || presentation.pin.kind === 'snapshot') ? presentation.pin : null
   const pinInfo = pinned ? describeModelPin(pinned) : null
+  // The badge is a static marker, not a button: the header row is 28px tall,
+  // so a control here could not present a 44px target, and a pill that
+  // silently switches the model on click would surprise. Unpinning is a
+  // labelled action at the top of the model picker instead.
   const pinTitle = pinInfo
     ? unpinTo
-      ? `${pinInfo.explanation} Click to unpin: switch to ${unpinTo.fullId || unpinTo.id}, which follows the latest ${pinned!.family}.`
+      ? `${pinInfo.explanation} To unpin, open the model picker and choose "Follow the latest".`
       : `${pinInfo.explanation} To follow the latest instead, choose a "Latest" model in the picker.`
     : ''
 
@@ -345,22 +349,8 @@ export function ChatSettingsDropdown({
       ))}
       {/* #9580: pinning made explicit. Shown only for a pinned target (an alias
           that follows the latest needs no badge), with what the pin means in
-          the tooltip and, when the roster has the family alias, one-click unpin. */}
-      {availableModels.length > 0 && pinInfo && shows('model-pin') && row('model-pin', null, unpinTo ? (
-        <button
-          type="button"
-          data-testid="model-pin-badge"
-          data-kind="model-pin"
-          data-pin-kind={pinned!.kind}
-          className="chat-settings-pin"
-          onClick={() => onModelChange(unpinTo.id)}
-          title={pinTitle}
-          aria-label={pinTitle}
-          {...hidden('model-pin')}
-        >
-          {pinInfo.badge}
-        </button>
-      ) : (
+          the tooltip. Unpinning is the picker's "Follow the latest" action. */}
+      {availableModels.length > 0 && pinInfo && shows('model-pin') && row('model-pin', null, (
         <span
           data-testid="model-pin-badge"
           data-kind="model-pin"
@@ -413,7 +403,7 @@ export function ChatSettingsDropdown({
         <SelectFit kind="permission" caption="Permissions" fit={!inMenu} rootProps={hidden('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)}>
           <select
             data-kind="permission"
-            aria-label="Permission mode"
+            aria-label={inMenu ? 'Permission mode' : 'Permissions'}
             value={permissionMode || ''}
             onChange={e => onPermissionModeChange(e.target.value)}
             // #4019: server-side PERMISSION_MODES carries a `description` for

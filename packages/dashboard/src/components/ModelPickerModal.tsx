@@ -23,6 +23,8 @@ import {
   groupModelsForPicker,
   modelMatchesQuery,
   describeModelPin,
+  describeActiveModel,
+  isPinnedModel,
   isRetainedModel,
   showsPinBadge,
   getProviderInfo,
@@ -79,6 +81,12 @@ export function ModelPickerModal({
   const defaultEntry = findModelEntry(availableModels, defaultModelId)
   const activeTarget = activeEntry ? activeEntry.fullId || activeEntry.id : null
   const defaultTarget = defaultEntry ? defaultEntry.fullId || defaultEntry.id : null
+  // #9580: when the active model is a pin and the roster has the family's
+  // alias, offer an explicit, labelled unpin at the top of the picker.
+  const unpin = useMemo(() => {
+    const p = describeActiveModel(availableModels, activeModel, defaultModelId, providerLabel)
+    return p.unpinTo && isPinnedModel(p.pin) ? { to: p.unpinTo, pin: p.pin, label: p.label } : null
+  }, [availableModels, activeModel, defaultModelId, providerLabel])
   const rejectedSet = useMemo(() => new Set(rejectedModelIds ?? []), [rejectedModelIds])
   const isRejected = useCallback(
     (m: ModelInfo) => rejectedSet.size > 0 && (rejectedSet.has(m.id) || (m.fullId != null && rejectedSet.has(m.fullId))),
@@ -220,6 +228,20 @@ export function ModelPickerModal({
           aria-label="Search models"
           data-testid="model-picker-search"
         />
+        {unpin ? (
+          <div className="model-picker-unpin" data-testid="model-picker-unpin-row">
+            <span className="model-picker-unpin-text">{describeModelPin(unpin.pin).explanation}</span>
+            <button
+              type="button"
+              className="model-picker-unpin-btn"
+              data-testid="model-picker-unpin"
+              onClick={() => handleSelect(unpin.to.id)}
+              title={`Switch to ${unpin.to.fullId || unpin.to.id}, which moves to the newest ${unpin.pin.family} when one is released.`}
+            >
+              Follow the latest {unpin.pin.family.charAt(0).toUpperCase() + unpin.pin.family.slice(1)}
+            </button>
+          </div>
+        ) : null}
         <div
           ref={listRef}
           className="model-picker-list"

@@ -45,7 +45,8 @@ const sessions: SessionTabData[] = [{
 }]
 // Two sessions when asked: the second is a plain tab beside the active one.
 if (params.get('sessions') === '2') {
-  sessions.push({ sessionId: 's2', name: 'Second', isBusy: false, isActive: false, provider: 'codex' })
+  // #9580: it carries a model so the inactive tab's chip (the active tab has none) is measurable.
+  sessions.push({ sessionId: 's2', name: 'Second', isBusy: false, isActive: false, model: 'gpt-5.5', provider: 'codex' })
 }
 
 function Fixture() {
@@ -93,14 +94,12 @@ function Fixture() {
         />
         <div style={{ flex: 1 }} />
       </div>
-      {/* The real footer: a grid item spanning both tracks, with a long cwd, model and cost. */}
+      {/* The real footer: a grid item spanning both tracks, with a long cwd. #9580: the
+          footer no longer repeats the model, cost or context; the header owns them. */}
       <FooterBar
         connectionPhase="connected"
         serverVersion="0.11.10"
         cwd="/Users/someone/Projects/a-repository-with-a-very-long-working-directory-name/packages/server"
-        model="claude-sonnet-4-5-20250929"
-        modelLabel="Claude Sonnet 4.5 (1M context)"
-        cost={123.4567}
         isBusy={false}
         agentCount={0}
         serverPhase={WARMING ? 'tunnel_warming' : undefined}

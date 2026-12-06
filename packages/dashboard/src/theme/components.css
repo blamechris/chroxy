@@ -349,6 +349,8 @@
 
 /* #9580: pin badge beside the model button. A pinned target says so; clicking
    unpins (switches to the family alias) when the roster has one. */
+/* #9580: a static marker (the unpin action lives in the model picker), so the
+   44px tap-target floor does not apply to it. */
 .chat-settings-pin {
   display: inline-flex;
   align-items: center;
@@ -361,34 +363,43 @@
   font-size: var(--text-xs);
   font-family: inherit;
   white-space: nowrap;
-  cursor: pointer;
-}
-.chat-settings-pin:hover {
-  color: var(--text-primary);
-  border-color: var(--text-secondary);
-}
-.chat-settings-pin:focus-visible {
-  outline: none;
-  border-color: var(--accent-blue);
-}
-.chat-settings-pin--static {
   cursor: help;
 }
-/* 44px tap target (AGENTS.md "Tap targets") without growing the header row:
-   an invisible hit area centred on the pill. */
-.chat-settings-pin {
-  position: relative;
-  min-width: 44px;
-  justify-content: center;
+
+/* #9580: the picker's explicit unpin action. */
+.model-picker-unpin {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--scrollbar-thumb);
+  border-radius: 6px;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
 }
-.chat-settings-pin::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 50%;
-  height: 44px;
-  transform: translateY(-50%);
+.model-picker-unpin-text {
+  flex: 1;
+  min-width: 0;
+}
+.model-picker-unpin-btn {
+  flex-shrink: 0;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 4px 12px;
+  border: 1px solid var(--scrollbar-thumb);
+  border-radius: 6px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  cursor: pointer;
+}
+.model-picker-unpin-btn:hover {
+  border-color: var(--text-secondary);
+}
+.model-picker-unpin-btn:focus-visible {
+  outline: none;
+  border-color: var(--accent-blue);
 }
 
 /* #6220 — modal model picker body (rendered inside the shared .modal-content). */

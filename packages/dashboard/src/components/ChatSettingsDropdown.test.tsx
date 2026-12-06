@@ -853,7 +853,7 @@ describe('ChatSettingsDropdown collapse placement (#8629)', () => {
 })
 
 // #9580: the header names the model once, makes pinning explicit (badge +
-// explanation + one-click unpin), and captions the two selects.
+// explanation; unpin from the picker), and captions the two selects.
 describe('model header clarity (#9580)', () => {
   const ROSTER = [
     { id: 'sonnet', fullId: 'sonnet', label: 'Sonnet 5.5' },
@@ -868,15 +868,34 @@ describe('model header clarity (#9580)', () => {
     expect(trigger.getAttribute('title')).toMatch(/^Active model: claude-sonnet-5-5\. Server default for new sessions\. Pinned to claude-sonnet-5-5/)
   })
 
-  it('shows a Pinned badge that explains the pin and unpins to the family alias in one click', () => {
+  // The badge is a static marker (a 28px header row cannot hold a 44px
+  // target, and a pill that switches models on click would surprise); the
+  // labelled unpin action lives at the top of the picker.
+  it('shows a static Pinned badge that explains the pin, and the picker offers the unpin', () => {
     const onModelChange = vi.fn()
     renderDropdown({ availableModels: ROSTER, activeModel: 'sonnet-5-5', defaultModelId: null, providerLabel: 'claude-sdk', onModelChange })
     const badge = screen.getByTestId('model-pin-badge')
     expect(badge.textContent).toBe('Pinned')
-    expect(badge.tagName).toBe('BUTTON')
-    expect(badge.getAttribute('title')).toMatch(/stays on Sonnet 5\.5 when the sonnet alias moves.*Click to unpin: switch to sonnet/)
+    expect(badge.tagName).toBe('SPAN')
+    expect(badge.getAttribute('title')).toMatch(/stays on Sonnet 5\.5 when the sonnet alias moves.*open the model picker and choose "Follow the latest"/)
     fireEvent.click(badge)
+    expect(onModelChange).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId('chat-settings-trigger'))
+    const unpin = screen.getByTestId('model-picker-unpin')
+    expect(unpin.textContent).toBe('Follow the latest Sonnet')
+    fireEvent.click(unpin)
     expect(onModelChange).toHaveBeenCalledWith('sonnet')
+  })
+
+  it('offers no unpin in the picker when the active model already follows the alias', () => {
+    renderDropdown({ availableModels: ROSTER, activeModel: 'sonnet', defaultModelId: null, providerLabel: 'claude-sdk' })
+    fireEvent.click(screen.getByTestId('chat-settings-trigger'))
+    expect(screen.queryByTestId('model-picker-unpin')).toBeNull()
+  })
+
+  it('names the permission select by its visible caption in the header', () => {
+    renderDropdown({ availableModels: ROSTER, activeModel: 'sonnet', defaultModelId: null, providerLabel: 'claude-sdk' })
+    expect(screen.getByRole('combobox', { name: 'Permissions' })).toBeInTheDocument()
   })
 
   it('renders a static, explained badge for a dated snapshot with no alias to unpin to', () => {
