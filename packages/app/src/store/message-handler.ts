@@ -2459,7 +2459,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // #9595 — only a rejection of the SAVED credential means "no longer paired"; a
       // mistyped manual-entry token keeps the ordinary failure Alert.
       const savedBefore = useConnectionLifecycleStore.getState().savedConnection;
-      const wasSavedToken = !!ctx.token && savedBefore?.token === ctx.token;
+      // ctx.savedConnection is the record THIS dial belongs to (URL-matched), so a rejection
+      // by a different host never blocks the saved token. A plaintext auth_fail on a socket
+      // that already authenticated is forgeable, so it never marks the token dead.
+      const wasSavedToken = !!ctx.token && ctx.authReceived !== true
+        && ctx.savedConnection?.token === ctx.token && savedBefore?.token === ctx.token;
       if (shouldForgetOnAuthFail(failedReason, getSuspectCredential(credentialKey(ctx)), ctx.token)) {
         // The token a previous authenticated connection ended on is now refused
         // outright by the server: that is the confirmation a close code is not.

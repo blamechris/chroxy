@@ -158,6 +158,22 @@ describe('a rejected saved credential (#9595)', () => {
     ws.restore();
   });
 
+  it('an invalid_token on an already-authenticated socket (forgeable plaintext) blocks nothing', async () => {
+    const ws = installMockWebSocket();
+    const socket = await openConnectedSocket(ws);
+    frame(socket, { type: 'auth_fail', reason: 'invalid_token' });
+    expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
+    ws.restore();
+  });
+
+  it('a rejection from a host that is not the saved server blocks nothing', async () => {
+    const ws = installMockWebSocket();
+    const socket = await openConnectedSocket(ws, false, 'wss://other.example.com', 'tok');
+    frame(socket, { type: 'auth_fail', reason: 'invalid_token' });
+    expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
+    ws.restore();
+  });
+
   it('Forget while connectAuto is probing the endpoint does not dial afterward', async () => {
     const ws = installMockWebSocket();
     const dialedBefore = ws.instances.length;
