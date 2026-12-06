@@ -25,7 +25,7 @@
  * `packages/dashboard/src/components/FolderTrustBanner.tsx`; the shared text and
  * rules live in `@chroxy/store-core`.
  */
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Modal, View, Text, ScrollView, TouchableOpacity, StyleSheet, Platform } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
@@ -50,6 +50,15 @@ export interface FolderTrustBannerProps {
   /** Called with the digest of the SNAPSHOT the owner reviewed, never the latest one. */
   onTrust: (digest: string) => void;
   onUntrust: () => void;
+  /**
+   * #9594: the owner has seen this exact state on this device. The strip is then hidden
+   * (the screen shows a status-row icon instead); the dialog stays reachable.
+   */
+  acknowledged?: boolean;
+  /** Called by the strip's dismiss button; absent means the strip cannot be dismissed. */
+  onAcknowledge?: () => void;
+  /** Bump to open the review/see-why dialog from outside (the status-row icon). */
+  openRequest?: number;
 }
 
 const MONO = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
@@ -141,7 +150,7 @@ function SummaryList({ entry }: { entry: FolderTrustEntry }) {
   );
 }
 
-export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust }: FolderTrustBannerProps) {
+export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, acknowledged = false, onAcknowledge, openRequest = 0 }: FolderTrustBannerProps) {
   const insets = useSafeAreaInsets();
   // What the owner is looking at: the state when Review was pressed. The dialog renders
   // from it, and Trust sends ITS digest, whatever newer state has arrived since.
@@ -156,9 +165,21 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
     if (status !== 'untrusted') setSnapshot(null);
   }, [status]);
 
+  // The icon in the status row asks for the dialog by bumping `openRequest`.
+  const lastOpenRequest = useRef(openRequest);
+  useEffect(() => {
+    if (openRequest === lastOpenRequest.current) return;
+    lastOpenRequest.current = openRequest;
+    if (entry && entry.status === 'untrusted' && entry.appliesFrom !== 'n/a') {
+      setDetailsOpen(false);
+      setSnapshot(entry);
+    }
+  }, [openRequest, entry]);
+
   if (!entry || entry.appliesFrom === 'n/a') return null;
 
   if (status === 'trusted') {
+    if (acknowledged) return null;
     return (
       <View style={[styles.strip, styles.stripTrusted]} accessibilityRole="summary" testID="folder-trust-trusted">
         <View style={styles.stripRow}>
@@ -174,6 +195,17 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           >
             <Text style={styles.stripButtonText}>Stop trusting</Text>
           </TouchableOpacity>
+          {onAcknowledge && (
+            <TouchableOpacity
+              style={styles.dismissButton}
+              onPress={onAcknowledge}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss project settings notice"
+              testID="folder-trust-dismiss"
+            >
+              <Text style={styles.stripButtonText}>{'\u2715'}</Text>
+            </TouchableOpacity>
+          )}
         </View>
         {applies && <Text style={styles.note} testID="folder-trust-applies">{applies}</Text>}
         {error && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
@@ -196,6 +228,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
 
   return (
     <>
+      {!acknowledged && (
       <View style={[styles.strip, styles.stripUntrusted]} accessibilityRole="summary" testID="folder-trust-banner">
         <View style={styles.stripRow}>
           <Text style={styles.stripText}>This folder's project settings are not loaded.</Text>
@@ -208,6 +241,17 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           >
             <Text style={styles.stripButtonText}>{reviewable ? 'Review' : 'See why'}</Text>
           </TouchableOpacity>
+          {onAcknowledge && (
+            <TouchableOpacity
+              style={styles.dismissButton}
+              onPress={onAcknowledge}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss project settings notice"
+              testID="folder-trust-dismiss"
+            >
+              <Text style={styles.stripButtonText}>{'\u2715'}</Text>
+            </TouchableOpacity>
+          )}
         </View>
         {entry.launchedWithProject === true && (
           <Text style={styles.note} testID="folder-trust-still-loaded">
@@ -215,6 +259,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
           </Text>
         )}
       </View>
+      )}
       <Modal
         visible={snapshot !== null}
         transparent
@@ -349,6 +394,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
 }
 
 const styles = StyleSheet.create({
+  dismissButton: { minWidth: 44, minHeight: 44, alignItems: 'center', justifyContent: 'center' },
   strip: {
     paddingHorizontal: 12,
     paddingVertical: 6,

@@ -30,7 +30,7 @@ const untrusted = (over: Partial<FolderTrustEntry> = {}): FolderTrustEntry => ({
   status: 'untrusted', appliesFrom: 'next_turn', summary: summary(), digest: D1, ...over,
 });
 
-interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null }
+interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number }
 function mount(props: Props) {
   const onTrust = jest.fn();
   const onUntrust = jest.fn();
@@ -407,5 +407,33 @@ describe('FolderTrustBanner read-only dialog (#9515)', () => {
       m.press('folder-trust-confirm');
       expect(m.onTrust).toHaveBeenCalledWith(D2);
     });
+  });
+});
+
+describe('FolderTrustBanner acknowledgement (#9594)', () => {
+  it('hides the strip once acknowledged and shows it again when not', () => {
+    const m = mount({ entry: untrusted(), acknowledged: true });
+    expect(m.find('folder-trust-banner')).toBeNull();
+    m.rerender({ entry: untrusted(), acknowledged: false });
+    expect(m.find('folder-trust-banner')).not.toBeNull();
+  });
+
+  it('the dismiss button reports the acknowledgement', () => {
+    const onAcknowledge = jest.fn();
+    const m = mount({ entry: untrusted(), onAcknowledge });
+    m.press('folder-trust-dismiss');
+    expect(onAcknowledge).toHaveBeenCalledTimes(1);
+  });
+
+  it('an acknowledged untrusted folder still opens its dialog from the status-row icon', () => {
+    const m = mount({ entry: untrusted(), acknowledged: true, openRequest: 0 });
+    expect(m.find('folder-trust-dialog')).toBeNull();
+    m.rerender({ entry: untrusted(), acknowledged: true, openRequest: 1 });
+    expect(m.find('folder-trust-dialog')).not.toBeNull();
+  });
+
+  it('hides the trusted strip when acknowledged', () => {
+    const m = mount({ entry: { status: 'trusted', appliesFrom: 'next_turn' }, acknowledged: true });
+    expect(m.find('folder-trust-trusted')).toBeNull();
   });
 });

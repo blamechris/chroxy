@@ -1,5 +1,5 @@
 import React, { forwardRef, useMemo, useRef, useEffect, useState, useImperativeHandle, useCallback } from 'react';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, Image, StyleSheet, Platform, Animated, Alert } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, ScrollView, Image, StyleSheet, Platform, Animated, Alert, useWindowDimensions } from 'react-native';
 import { ICON_RETURN, ICON_PARAGRAPH } from '../constants/icons';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
@@ -8,6 +8,7 @@ import type { Attachment } from '../utils/attachments';
 import { formatFileSize } from '../utils/attachments';
 import type { ActivityState } from '../store/session-activity';
 import { formatComposerLozenge } from '@chroxy/store-core';
+import { composerPlaceholder, isNarrowWidth } from '../utils/sessionChromeLayout';
 
 
 // -- Props --
@@ -181,6 +182,8 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   // pre-stream (isBusy). Both states queue a send (#6113), so both show the
   // Stop button + "Queue message" affordance + follow-up placeholder.
   const turnActive = isStreaming || isBusy;
+  // #9594: a long placeholder wraps beside the four buttons at 360dp.
+  const { width: windowWidth } = useWindowDimensions();
 
   // #5556 — InputBar owns the composer draft internally so that streaming
   // re-renders in SessionScreen don't re-render the TextInput on every delta.
@@ -453,7 +456,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
         <TextInput
           ref={textInputRef}
           style={[styles.input, !enterToSend && styles.inputMultiline, disabled && styles.inputDisabled]}
-          placeholder={disabled ? (disabledPlaceholder || 'Reconnecting...') : !claudeReady ? 'Connecting to Claude...' : turnActive ? 'Type to send follow-up…' : 'Message Claude...'}
+          placeholder={composerPlaceholder({ disabled: !!disabled, disabledPlaceholder, claudeReady: !!claudeReady, turnActive: !!turnActive, narrow: isNarrowWidth(windowWidth) })}
           placeholderTextColor={COLORS.textDim}
           value={value}
           onChangeText={handleChangeText}
@@ -777,6 +780,7 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
+    minWidth: 0,
     backgroundColor: COLORS.backgroundPrimary,
     borderRadius: 20,
     paddingHorizontal: 16,

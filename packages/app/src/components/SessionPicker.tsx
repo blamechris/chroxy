@@ -21,6 +21,7 @@ import { COLORS } from '../constants/colors';
 import { getProviderInfo } from '../constants/providers';
 import { hapticMedium } from '../utils/haptics';
 import { isSessionBusy } from '../utils/sessionBusy';
+import { scrollEdges } from '../utils/sessionChromeLayout';
 
 /** Pulsing dot for busy sessions */
 function PulsingDot() {
@@ -292,7 +293,13 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
     );
   };
 
-  const handleContentSizeChange = useCallback(() => {
+  // #9594: show that the strip scrolls — a chevron on each edge that hides more tabs.
+  const [scrollOffset, setScrollOffset] = useState(0);
+  const [contentWidth, setContentWidth] = useState(0);
+  const edges = scrollEdges({ offset: scrollOffset, viewport: viewportWidth, content: contentWidth });
+
+  const handleContentSizeChange = useCallback((w?: number) => {
+    if (typeof w === 'number') setContentWidth(w);
     // When content size changes (e.g., new session added), scroll to show the active session
     if (activeSessionId) {
       scrollToSession(activeSessionId);
@@ -327,6 +334,7 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
 
   return (
     <View style={styles.container}>
+      <View style={styles.scrollWrap}>
       <ScrollView
         ref={scrollViewRef}
         horizontal
@@ -334,7 +342,9 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
         style={styles.scrollView}
         contentContainerStyle={styles.scrollContent}
         onLayout={(e) => setViewportWidth(e.nativeEvent.layout.width)}
-        onContentSizeChange={handleContentSizeChange}
+        onContentSizeChange={(w) => handleContentSizeChange(w)}
+        onScroll={(e) => setScrollOffset(e.nativeEvent.contentOffset.x)}
+        scrollEventThrottle={32}
       >
         {sessions.map((session) => (
           <SessionPill
@@ -367,6 +377,17 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
           <Icon name="plus" size={20} color={COLORS.textPrimary} />
         </TouchableOpacity>
       </ScrollView>
+      {edges.left && (
+        <View pointerEvents="none" style={[styles.edgeHint, styles.edgeHintLeft]} testID="session-tabs-more-left">
+          <Text style={styles.edgeHintText}>{'\u2039'}</Text>
+        </View>
+      )}
+      {edges.right && (
+        <View pointerEvents="none" style={[styles.edgeHint, styles.edgeHintRight]} testID="session-tabs-more-right">
+          <Text style={styles.edgeHintText}>{'\u203A'}</Text>
+        </View>
+      )}
+      </View>
       {connectedClients.some((c) => !c.isSelf) && (
         <TouchableOpacity
           style={[styles.followButton, followMode && styles.followButtonActive]}
@@ -437,8 +458,31 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: COLORS.backgroundCard,
   },
+  // The strip clips at its own edge, so a tab never slides under the link button.
+  scrollWrap: {
+    flex: 1,
+    minWidth: 0,
+    overflow: 'hidden',
+  },
   scrollView: {
     flex: 1,
+  },
+  edgeHint: {
+    position: 'absolute',
+    top: 0,
+    bottom: 0,
+    width: 22,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: COLORS.backgroundSecondary,
+    opacity: 0.92,
+  },
+  edgeHintLeft: { left: 0 },
+  edgeHintRight: { right: 0 },
+  edgeHintText: {
+    color: COLORS.textSecondary,
+    fontSize: 22,
+    lineHeight: 24,
   },
   scrollContent: {
     paddingHorizontal: 8,
@@ -585,6 +629,7 @@ const styles = StyleSheet.create({
     lineHeight: 20,
   },
   followButton: {
+    flexShrink: 0,
     width: 32,
     height: 32,
     borderRadius: 16,

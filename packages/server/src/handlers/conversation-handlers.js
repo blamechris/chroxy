@@ -20,6 +20,7 @@ import { createLogger, loggerForSession } from '../logger.js'
 import { getProvider, resolveDaemonDefaultProvider, transcriptProviderOf } from '../providers.js'
 import { findLiveClaudeHolder as defaultFindLiveClaudeHolder, readLiveClaudeHolders as defaultReadLiveClaudeHolders, describeHolderHost } from '../conversation-owners.js'
 import { scanCodexThreads as defaultScanCodexThreads, findCodexThreadHolder as defaultFindCodexThreadHolder, readHeldCodexThreads as defaultReadHeldCodexThreads } from '../codex-threads.js'
+import { deriveTakeoverName, firstPromptOf } from '../takeover-name.js'
 import { NATIVE_RESUME_DRIVER } from '../codex-native-resume.js'
 
 const log = createLogger('ws')
@@ -315,9 +316,12 @@ async function handleResumeConversation(ws, client, msg, ctx) {
   // A Codex thread resumes in its own working directory. With no hint from the
   // client it is looked up in Codex's store, and validated like any other cwd.
   let resumeCwd = cwd
+  let threadPreview = null
   if (target.provider === 'codex' && !resumeCwd) {
     const threads = await (ctx.scanCodexThreads || defaultScanCodexThreads)().catch(() => [])
-    resumeCwd = threads.find((t) => t.conversationId?.toLowerCase() === conversationId)?.cwd
+    const thread = threads.find((t) => t.conversationId?.toLowerCase() === conversationId)
+    resumeCwd = thread?.cwd
+    threadPreview = thread?.preview ?? null
     if (!resumeCwd) {
       sendSessionError(ws, ctx, 'This Codex thread was not found in the Codex store')
       return
@@ -365,7 +369,13 @@ async function handleResumeConversation(ws, client, msg, ctx) {
     return
   }
   try {
-    const name = (typeof msg.name === 'string' && msg.name.trim()) ? msg.name.trim() : 'Resumed'
+    // Distinct tab names: the first prompt, the thread's title, or the folder.
+    const name = deriveTakeoverName({
+      explicit: msg.name,
+      firstPrompt: firstPromptOf(earlier?.entries),
+      preview: threadPreview,
+      cwd: resumeCwd,
+    })
     const sessionId = ctx.sessions.sessionManager.createSession({
       ...(target.provider === 'codex' ? { takeoverThreadId: conversationId } : { resumeSessionId: conversationId }),
       cwd: resumeCwd || undefined,

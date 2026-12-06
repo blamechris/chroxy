@@ -23,3 +23,32 @@ describe('chromeMaxHeight (#8236)', () => {
     expect(chromeMaxHeight({ containerHeight: 200, keyboardHeight: 500, bottomPadding: 500 })).toBe(0)
   })
 })
+
+import { composerPlaceholder, isNarrowWidth, scrollEdges } from '../sessionChromeLayout';
+
+describe('narrow chrome helpers (#9594)', () => {
+  it('treats a 360dp phone as narrow and a tablet as not', () => {
+    expect(isNarrowWidth(360)).toBe(true);
+    expect(isNarrowWidth(820)).toBe(false);
+    expect(isNarrowWidth(0)).toBe(false);
+  });
+
+  it('reports which edge of the tab strip hides more tabs', () => {
+    expect(scrollEdges({ offset: 0, viewport: 300, content: 280 })).toEqual({ left: false, right: false });
+    expect(scrollEdges({ offset: 0, viewport: 300, content: 500 })).toEqual({ left: false, right: true });
+    expect(scrollEdges({ offset: 100, viewport: 300, content: 500 })).toEqual({ left: true, right: true });
+    expect(scrollEdges({ offset: 200, viewport: 300, content: 500 })).toEqual({ left: true, right: false });
+  });
+
+  it('uses a short single-line placeholder on narrow screens only', () => {
+    const base = { disabled: false, claudeReady: true, turnActive: false };
+    expect(composerPlaceholder({ ...base, narrow: true })).toBe('Message…');
+    expect(composerPlaceholder({ ...base, narrow: false })).toBe('Message Claude...');
+    for (const p of [
+      composerPlaceholder({ ...base, narrow: true }),
+      composerPlaceholder({ ...base, narrow: true, turnActive: true }),
+      composerPlaceholder({ ...base, narrow: true, claudeReady: false }),
+      composerPlaceholder({ ...base, narrow: true, disabled: true }),
+    ]) expect(p.length).toBeLessThanOrEqual(14);
+  });
+});

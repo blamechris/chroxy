@@ -1,0 +1,141 @@
+/**
+ * Once-per-device acknowledgement of informational banners (#9594).
+ *
+ * Banners that only inform (the restore-failure notice, the folder project-settings
+ * strip) used to come back on every reconnect and every session switch. An
+ * acknowledgement is stored on the device and survives restarts:
+ *
+ *   - `dismissed`: banner ids the owner closed (restore failures key on session + text,
+ *     so a different failure still shows).
+ *   - `folders`: per folder, the fingerprint of the trust state that was acknowledged.
+ *     The banner stays collapsed only while the fingerprint matches, so a change to the
+ *     folder's trust or settings (a new digest or a flipped status) brings it back.
+ */
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useSyncExternalStore } from 'react';
+
+export const BANNER_ACKS_KEY = 'chroxy_banner_acks';
+
+export interface BannerAcks {
+  dismissed: Record<string, true>;
+  folders: Record<string, string>;
+}
+
+const EMPTY: BannerAcks = { dismissed: {}, folders: {} };
+
+let current: BannerAcks = EMPTY;
+let loaded: Promise<void> | null = null;
+const listeners = new Set<() => void>();
+
+function emit() {
+  listeners.forEach((l) => l());
+}
+
+function parse(raw: string | null): BannerAcks {
+  if (!raw) return EMPTY;
+  try {
+    const v = JSON.parse(raw) as Partial<BannerAcks> | null;
+    const dismissed: Record<string, true> = {};
+    const folders: Record<string, string> = {};
+    if (v && typeof v.dismissed === 'object' && v.dismissed) {
+      for (const [k, val] of Object.entries(v.dismissed)) if (val === true) dismissed[k] = true;
+    }
+    if (v && typeof v.folders === 'object' && v.folders) {
+      for (const [k, val] of Object.entries(v.folders)) if (typeof val === 'string') folders[k] = val;
+    }
+    return { dismissed, folders };
+  } catch {
+    return EMPTY;
+  }
+}
+
+async function save(): Promise<void> {
+  try {
+    await AsyncStorage.setItem(BANNER_ACKS_KEY, JSON.stringify(current));
+  } catch {
+    // Not persisted: the acknowledgement still holds for this run.
+  }
+}
+
+/** Read the stored acknowledgements once per run (also the test reset hook when `force`). */
+export function loadBannerAcks(force = false): Promise<void> {
+  if (!loaded || force) {
+    loaded = AsyncStorage.getItem(BANNER_ACKS_KEY)
+      .then((raw) => {
+        // Acks made before the read finished win over the stored copy.
+        const stored = parse(raw);
+        current = {
+          dismissed: { ...stored.dismissed, ...current.dismissed },
+          folders: { ...stored.folders, ...current.folders },
+        };
+        emit();
+      })
+      .catch(() => {});
+  }
+  return loaded;
+}
+
+export function getBannerAcks(): BannerAcks {
+  return current;
+}
+
+export function dismissBanner(id: string): void {
+  if (current.dismissed[id]) return;
+  current = { ...current, dismissed: { ...current.dismissed, [id]: true } };
+  emit();
+  void save();
+}
+
+export function acknowledgeFolderTrust(folderKey: string, fingerprint: string): void {
+  if (current.folders[folderKey] === fingerprint) return;
+  current = { ...current, folders: { ...current.folders, [folderKey]: fingerprint } };
+  emit();
+  void save();
+}
+
+/** Bring the full strip back for a folder (the owner tapped the status-row icon on a trusted folder). */
+export function clearFolderTrustAck(folderKey: string): void {
+  if (!(folderKey in current.folders)) return;
+  const { [folderKey]: _gone, ...rest } = current.folders;
+  current = { ...current, folders: rest };
+  emit();
+  void save();
+}
+
+/** Test hook: forget everything in memory (storage is the caller's to clear). */
+export function resetBannerAcksForTests(): void {
+  current = EMPTY;
+  loaded = null;
+  emit();
+}
+
+/** What an acknowledgement of this trust state is bound to: a new digest or status voids it. */
+export function folderTrustFingerprint(entry: { status?: string; digest?: string | null } | null | undefined): string {
+  return `${entry?.status ?? ''}:${entry?.digest ?? ''}`;
+}
+
+export function isFolderTrustAcknowledged(
+  acks: BannerAcks,
+  folderKey: string | null | undefined,
+  fingerprint: string,
+): boolean {
+  return !!folderKey && acks.folders[folderKey] === fingerprint;
+}
+
+/** Restore failures are the only server errors acknowledged once per device. */
+export function restoreFailureAckKey(err: { message: string; sessionId?: string }): string | null {
+  return err.message.startsWith('Failed to restore ') ? `restore-failed:${err.sessionId ?? ''}:${err.message}` : null;
+}
+
+function subscribe(l: () => void) {
+  listeners.add(l);
+  return () => {
+    listeners.delete(l);
+  };
+}
+
+/** Live view of the acknowledgements; triggers the one-time load. */
+export function useBannerAcks(): BannerAcks {
+  void loadBannerAcks();
+  return useSyncExternalStore(subscribe, getBannerAcks, getBannerAcks);
+}

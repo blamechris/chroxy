@@ -977,6 +977,42 @@ wss.on('connection', (ws) => {
           break
         }
 
+        // #9594: 'show-crowded' / 'show-crowded-legacy' lay out the phone screen the issue
+        // describes: three sessions (two taken over from outside Chroxy), a restore failure,
+        // an untrusted folder and a no-repo PR chip. The legacy variant names both taken-over
+        // sessions "Resumed" as the daemon did before it derived a name.
+        if (text.trim() === 'show-crowded' || text.trim() === 'show-crowded-legacy') {
+          const legacy = text.trim() === 'show-crowded-legacy'
+          const mk = (id, name, cwd) => ({
+            sessionId: id, name, cwd, type: 'cli', hasTerminal: false, model: 'sonnet',
+            permissionMode: 'approve', isBusy: false, createdAt: Date.now(), conversationId: null,
+            provider: 'claude-sdk', capabilities: {},
+          })
+          secureSend(ws, {
+            type: 'session_list',
+            sessions: [
+              mk('mock-sess-1', 'Mock Session', '/tmp/mock-project'),
+              mk('mock-sess-2', legacy ? 'Resumed' : 'Polish the mobile tabs', '/tmp/mock-project'),
+              mk('mock-sess-3', legacy ? 'Resumed' : 'Audit the daemon', '/tmp/other-project'),
+            ],
+          })
+          secureSend(ws, { type: 'agent_idle', sessionId: 'mock-sess-1' })
+          secureSend(ws, {
+            type: 'session_restore_failed', sessionId: 'mock-sess-3', name: 'codex', provider: 'codex',
+            errorCode: 'NO_LOCATOR', errorMessage: 'this saved session has no native locator',
+            originalHistoryPreserved: true,
+          })
+          folderTrustStatus = 'untrusted'
+          folderTrustIncomplete = false
+          secureSend(ws, folderTrustStateFrame('mock-sess-1'))
+          secureSend(ws, {
+            type: 'session_pr_status', sessionId: 'mock-sess-1', generatedAt: new Date().toISOString(),
+            branch: null, repo: null, pr: null, checks: null, merge: null,
+            reason: 'session working directory is not a git repository',
+          })
+          break
+        }
+
         // Read-only folder trust (#9515): 'show-folder-trust-incomplete' emits an untrusted
         // `folder_trust_state` whose summary is untrustable (one blocking warning) and has no
         // digest, so the strip offers "See why" and the dialog cannot trust.

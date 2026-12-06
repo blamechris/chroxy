@@ -303,7 +303,7 @@ describe('callers that must not consume a number', () => {
       ['scheduler.js', /createSession\(\{\s*name: task\.name \|\| `Scheduled:/],
       ['orchestration/orchestration-manager.js', /name: `orch:\$\{run\.runId\}:\$\{role\}/],
       ['handlers/checkpoint-handlers.js', /name: `Rewind: \$\{checkpoint\.name\}`/],
-      ['handlers/conversation-handlers.js', /name\s*=\s*\(typeof msg\.name === 'string' && msg\.name\.trim\(\)\) \? msg\.name\.trim\(\) : 'Resumed'/],
+      ['handlers/conversation-handlers.js', /const name = deriveTakeoverName\(\{\s*explicit: msg\.name/],
     ]
     for (const [file, re] of sites) assert.ok(re.test(readFileSync(join(SRC, file), 'utf8')), `${file} names its sessions`)
   })
