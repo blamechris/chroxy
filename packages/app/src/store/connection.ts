@@ -112,6 +112,7 @@ import {
   disconnectedAttemptId,
   setDisconnectedAttemptId,
   markCredentialSuspect,
+  NOT_PAIRED_MESSAGE,
   credentialKey,
   lastConnectedUrl,
   setLastConnectedUrl,
@@ -1126,6 +1127,23 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   clearSavedConnection: async () => {
+    // #9595 — Forget cancels any in-flight or scheduled reconnect right away:
+    // bumping the attempt id makes every pending retry timer / health check stale,
+    // and the live socket is retired so nothing dials the credential being forgotten.
+    bumpConnectionAttemptId();
+    setDisconnectedAttemptId(connectionAttemptId);
+    stopHeartbeat();
+    clearHandshakeTimer();
+    const forgetSocket = get().socket;
+    retireSocket(forgetSocket);
+    if (liveSocket !== forgetSocket) retireSocket(liveSocket);
+    liveSocket = null;
+    set({ socket: null });
+    useConnectionLifecycleStore.getState().setConnectionError(null, 0);
+    useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+    if (useConnectionLifecycleStore.getState().connectionPhase !== 'disconnected') {
+      useConnectionLifecycleStore.getState().setConnectionPhase('disconnected');
+    }
     // Only forget what was asked to be forgotten: a new pairing installed while the
     // storage wipe was pending must survive it.
     const clearing = useConnectionLifecycleStore.getState().savedConnection;
@@ -1147,6 +1165,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     saved: SavedConnection,
     options?: { silent?: boolean; preferTunnel?: boolean; force?: boolean },
   ) => {
+    // #9595 — a credential the server rejected is never re-dialed (resume,
+    // network change and the Reconnect button all route through here).
+    if (saved.token && useConnectionLifecycleStore.getState().rejectedCredentialToken === saved.token) return;
     const selection = await selectConnectEndpoint(saved, { preferTunnel: options?.preferTunnel });
     console.log(`[ws] Endpoint selected: ${selection.path} (${selection.url})`);
     // No-op when the chosen endpoint matches the live connection. Without this
@@ -1208,6 +1229,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const _retryCount = options?._retryCount ?? 0;
     const silent = options?.silent ?? false;
     const pairingId = options?._pairingId ?? pendingPairingId;
+    // #9595 — this exact credential was rejected by the server: re-dialing it
+    // can only add auth failures (and trip the rate limiter). A fresh pairing
+    // carries a pairing id and a new token, so it is never blocked here.
+    if (!pairingId && token && useConnectionLifecycleStore.getState().rejectedCredentialToken === token) {
+      console.log('[ws] Not connecting: the saved credential was rejected by the server');
+      useConnectionLifecycleStore.getState().setConnectionError(NOT_PAIRED_MESSAGE, 0);
+      return;
+    }
     const identityTarget = options?._identityTarget ?? captureConnectionIdentity(url, useConnectionLifecycleStore.getState().savedConnection, pendingPairingIdentityKey);
     setPendingPairingId(null);
     setPendingPairingIdentityKey(null);

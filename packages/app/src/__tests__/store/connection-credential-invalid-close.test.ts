@@ -78,6 +78,7 @@ beforeEach(() => {
     connectionRetryCount: 0,
     wsUrl: null,
     userDisconnected: false,
+    rejectedCredentialToken: null,
     savedConnection: { url: 'wss://tunnel.example.com', token: 'tok' },
   });
 });

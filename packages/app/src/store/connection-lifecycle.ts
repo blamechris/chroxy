@@ -156,6 +156,15 @@ interface ConnectionLifecycleState {
   // Saved connection for quick reconnect
   savedConnection: SavedConnection | null;
   userDisconnected: boolean;
+  /**
+   * #9595 — the saved token the server rejected outright (`auth_fail`
+   * `invalid_token`). While `savedConnection.token` equals this, the device is
+   * no longer paired: no automatic or manual re-dial is attempted (each one only
+   * adds a server-side auth failure and trips the rate limiter), and the
+   * ConnectScreen asks for a fresh QR scan instead. Cleared by a successful
+   * auth, Forget, or any new pairing (the token no longer matches).
+   */
+  rejectedCredentialToken: string | null;
 
   // Actions
   setConnectionPhase: (phase: ConnectionPhase) => void;
@@ -167,6 +176,7 @@ interface ConnectionLifecycleState {
   setActivePath: (path: 'lan' | 'tunnel' | null) => void;
   setSavedConnection: (connection: SavedConnection | null) => void;
   setUserDisconnected: (disconnected: boolean) => void;
+  setRejectedCredentialToken: (token: string | null) => void;
   reset: () => void;
 }
 
@@ -194,6 +204,7 @@ const initialState = {
   activePath: null as 'lan' | 'tunnel' | null,
   savedConnection: null as SavedConnection | null,
   userDisconnected: false,
+  rejectedCredentialToken: null as string | null,
 };
 
 export const useConnectionLifecycleStore = create<ConnectionLifecycleState>((set, get) => ({
@@ -244,11 +255,14 @@ export const useConnectionLifecycleStore = create<ConnectionLifecycleState>((set
 
   setUserDisconnected: (disconnected) => set({ userDisconnected: disconnected }),
 
+  setRejectedCredentialToken: (token) => set({ rejectedCredentialToken: token }),
+
   reset: () => set((state) => ({
     ...initialState,
     // Preserve saved connection and user disconnect flag across resets
     // (both survive disconnect/reconnect cycles — cleared explicitly when needed)
     savedConnection: state.savedConnection,
     userDisconnected: state.userDisconnected,
+    rejectedCredentialToken: state.rejectedCredentialToken,
   })),
 }));
