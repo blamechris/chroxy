@@ -700,7 +700,10 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               </span>
             )}
 
-            {session.model && (
+            {/* #9580: the active tab's model is named in the header's model
+                button; repeating it here (as a bare alias like "sonnet") was a
+                second, differently-spelled copy. Background tabs keep the chip. */}
+            {session.model && !session.isActive && (
               <span
                 className="tab-model"
                 title={`Model: ${session.model}`}

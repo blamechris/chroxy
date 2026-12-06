@@ -1,9 +1,14 @@
 /**
  * ModelPickerModal (#6220) — modal model picker that replaces the cramped inline
- * model <select>. Lists the active provider's selectable models (grouped under a
- * provider header), marks the default + the active selection, supports a search
- * filter, and is keyboard-navigable (Esc/Tab via the shared Modal; Arrow keys to
+ * model <select>. Keyboard-navigable (Esc/Tab via the shared Modal; Arrow keys to
  * move between options, Enter/click to select).
+ *
+ * #9580: rows are grouped (`groupModelsForPicker` in store-core). Each group lists
+ * the default, then the active model, then the rest; older, snapshot-pinned and
+ * no-longer-offered rows fold under "More". Pinning and the default are badges
+ * with explanations rather than parentheses in the label. A search spans every
+ * group and opens "More", so a large catalog (OpenRouter, #9579) stays usable.
+ * How a provider groups its catalog is registered in lib/model-picker-grouping.ts.
  *
  * Disallowed models (via `DISALLOWED_MODEL_IDS`) are excluded upstream in the
  * server registry so they never reach `availableModels`; as a defensive
@@ -11,10 +16,22 @@
  * non-selectable row.
  */
 import { useMemo, useState, useRef, useEffect, useCallback } from 'react'
-import { findModelEntry, resolveCurrentModel, modelChoices, isRetainedModel } from '@chroxy/store-core'
+import {
+  findModelEntry,
+  resolveCurrentModel,
+  presentModelChoices,
+  groupModelsForPicker,
+  modelMatchesQuery,
+  describeModelPin,
+  isRetainedModel,
+  showsPinBadge,
+  getProviderInfo,
+  type ModelChoice,
+} from '@chroxy/store-core'
 import { Modal } from './Modal'
 import type { ModelInfo } from '../store/types'
 import { isImeComposing } from '../utils/ime'
+import type { ModelPickerGrouping } from '../lib/model-picker-grouping'
 
 export interface ModelPickerModalProps {
   open: boolean
@@ -22,18 +39,20 @@ export interface ModelPickerModalProps {
   availableModels: ModelInfo[]
   activeModel: string | null
   defaultModelId: string | null
-  /** Active provider label used as the group header (e.g. "claude-cli"). */
+  /** Active provider id; its display name heads the default group (e.g. "Claude Code (SDK)"). */
   providerLabel?: string | null
   /**
    * #8909 — model ids the backend refused for the client this session launched.
    * Matching rows render disabled and marked; the active one keeps its checkmark.
    */
   rejectedModelIds?: readonly string[]
+  /** #9580 — how this provider groups its catalog (lib/model-picker-grouping.ts). */
+  grouping?: ModelPickerGrouping
   onSelect: (id: string) => void
 }
 
 /** An entry that may carry a forward-compat `disabled` flag (not yet on ModelInfo). */
-type PickerModel = ModelInfo & { disabled?: boolean }
+type PickerModel = ModelChoice & { disabled?: boolean }
 
 export function ModelPickerModal({
   open,
@@ -43,6 +62,7 @@ export function ModelPickerModal({
   defaultModelId,
   providerLabel,
   rejectedModelIds,
+  grouping,
   onSelect,
 }: ModelPickerModalProps) {
   const [query, setQuery] = useState('')
@@ -54,20 +74,45 @@ export function ModelPickerModal({
     if (open) setQuery('')
   }, [open])
 
-  const choices = useMemo(() => modelChoices(availableModels), [availableModels])
+  const choices = useMemo(() => presentModelChoices(availableModels), [availableModels])
   const activeEntry = findModelEntry(availableModels, resolveCurrentModel(activeModel, defaultModelId, providerLabel))
   const defaultEntry = findModelEntry(availableModels, defaultModelId)
+  const activeTarget = activeEntry ? activeEntry.fullId || activeEntry.id : null
+  const defaultTarget = defaultEntry ? defaultEntry.fullId || defaultEntry.id : null
   const rejectedSet = useMemo(() => new Set(rejectedModelIds ?? []), [rejectedModelIds])
   const isRejected = useCallback(
     (m: ModelInfo) => rejectedSet.size > 0 && (rejectedSet.has(m.id) || (m.fullId != null && rejectedSet.has(m.fullId))),
     [rejectedSet],
   )
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    if (!q) return choices
-    return choices.filter(m => m.label.toLowerCase().includes(q)
-      || m.id.toLowerCase().includes(q) || m.fullId?.toLowerCase().includes(q))
-  }, [choices, query])
+  const groups = useMemo(() => groupModelsForPicker(choices, {
+    activeTarget,
+    defaultTarget,
+    fallbackGroup: providerLabel
+      ? { id: providerLabel, label: getProviderInfo(providerLabel).label }
+      : { id: 'models', label: 'Models' },
+    groupOf: grouping?.groupOf,
+    isSecondary: grouping?.isSecondary,
+  }), [choices, activeTarget, defaultTarget, providerLabel, grouping])
+
+  // #9580: a search spans every group and shows matching "More" rows inline,
+  // so a match is never hidden behind a collapsed toggle.
+  const searching = query.trim().length > 0
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
+  useEffect(() => {
+    if (open) setExpanded(new Set())
+  }, [open])
+  const visibleGroups = useMemo(() => groups.map(g => {
+    const match = (m: ModelChoice) => modelMatchesQuery(m, query, g.label)
+    return {
+      ...g,
+      primary: g.primary.filter(match),
+      more: g.more.filter(match),
+    }
+  }).filter(g => g.primary.length + g.more.length > 0), [groups, query])
+  // Rows currently rendered, in order (drives type-to-pick).
+  const filtered = useMemo(() => visibleGroups.flatMap(g => (
+    searching || expanded.has(g.id) ? [...g.primary, ...g.more] : g.primary
+  )), [visibleGroups, searching, expanded])
 
   const handleSelect = useCallback(
     (id: string) => {
@@ -122,6 +167,46 @@ export function ModelPickerModal({
     [filtered, handleSelect, isRejected],
   )
 
+  const renderRow = (m: PickerModel) => {
+    const isDefault = defaultTarget != null && (m.fullId || m.id) === defaultTarget
+    const isActive = activeTarget != null && (m.fullId || m.id) === activeTarget
+    const rejected = isRejected(m)
+    const disabled = m.disabled === true || rejected
+    const pin = m.pin ? describeModelPin(m.pin) : null
+    const showPin = pin != null && showsPinBadge(m, choices)
+    const target = m.fullId || m.id
+    return (
+      <button
+        key={m.id}
+        type="button"
+        role="option"
+        aria-selected={isActive}
+        disabled={disabled}
+        className={`model-picker-item${isActive ? ' model-picker-item-active' : ''}`}
+        data-testid={`model-picker-item-${m.id}`}
+        title={rejected
+          ? `The backend rejected ${target} for the client this session launched, so it cannot be used here.`
+          : [target, isDefault ? 'Server default for new sessions.' : '', pin ? pin.explanation : ''].filter(Boolean).join(' — ')}
+        onClick={() => {
+          if (!disabled) handleSelect(m.id)
+        }}
+      >
+        <span className="model-picker-item-label">
+          <span>{m.plainLabel || m.id}</span>
+          {isDefault ? <span className="model-picker-badge model-picker-badge--default">Default</span> : null}
+          {showPin ? <span className="model-picker-badge" data-pin-kind={m.pin!.kind}>{pin!.badge}</span> : null}
+          {rejected ? <span className="model-picker-note">refused by this session&apos;s client</span> : null}
+          {isRetainedModel(m) ? <span className="model-picker-note">no longer offered</span> : null}
+        </span>
+        {isActive ? (
+          <span className="model-picker-item-check" aria-hidden="true">
+            ✓
+          </span>
+        ) : null}
+      </button>
+    )
+  }
+
   return (
     <Modal open={open} onClose={onClose} title="Select model" maxWidth="520px" closeOnBackdrop>
       <div className="model-picker" data-testid="model-picker">
@@ -143,49 +228,37 @@ export function ModelPickerModal({
           data-testid="model-picker-list"
           onKeyDown={handleListKeyDown}
         >
-          {providerLabel ? (
-            <div className="model-picker-group" data-testid="model-picker-group">
-              {providerLabel}
-            </div>
-          ) : null}
-          {filtered.length === 0 ? (
+          {visibleGroups.length === 0 ? (
             <div className="model-picker-empty" data-testid="model-picker-empty">
               No models match “{query}”.
             </div>
           ) : (
-            filtered.map((m) => {
-              const isDefault = defaultEntry != null && (m.fullId || m.id) === (defaultEntry.fullId || defaultEntry.id)
-              const isActive = activeEntry != null && (m.fullId || m.id) === (activeEntry.fullId || activeEntry.id)
-              const rejected = isRejected(m)
-              const disabled = (m as PickerModel).disabled === true || rejected
+            visibleGroups.map((g) => {
+              const showMore = searching || expanded.has(g.id)
               return (
-                <button
-                  key={m.id}
-                  type="button"
-                  role="option"
-                  aria-selected={isActive}
-                  disabled={disabled}
-                  className={`model-picker-item${isActive ? ' model-picker-item-active' : ''}`}
-                  data-testid={`model-picker-item-${m.id}`}
-                  title={rejected
-                    ? `The backend rejected ${m.fullId || m.id} for the client this session launched, so it cannot be used here.`
-                    : (m.fullId || m.id)}
-                  onClick={() => {
-                    if (!disabled) handleSelect(m.id)
-                  }}
-                >
-                  <span className="model-picker-item-label">
-                    {m.label || m.id}
-                    {isDefault ? ' (default)' : ''}
-                    {rejected ? ' — refused by this session\'s client' : ''}
-                    {isRetainedModel(m) ? ' — no longer offered' : ''}
-                  </span>
-                  {isActive ? (
-                    <span className="model-picker-item-check" aria-hidden="true">
-                      ✓
-                    </span>
-                  ) : null}
-                </button>
+                <div key={g.id} role="group" aria-label={g.label} data-testid={`model-picker-section-${g.id}`}>
+                  <div className="model-picker-group" data-testid="model-picker-group" aria-hidden="true">
+                    {g.label}
+                  </div>
+                  {g.primary.map(renderRow)}
+                  {g.more.length > 0 && !searching && (
+                    <button
+                      type="button"
+                      className="model-picker-more-toggle"
+                      data-testid="model-picker-more-toggle"
+                      aria-expanded={showMore}
+                      onClick={() => setExpanded(prev => {
+                        const next = new Set(prev)
+                        if (next.has(g.id)) next.delete(g.id)
+                        else next.add(g.id)
+                        return next
+                      })}
+                    >
+                      {showMore ? `Fewer ${g.label} models` : `More ${g.label} models (${g.more.length}): older, pinned and retired`}
+                    </button>
+                  )}
+                  {showMore && g.more.map(renderRow)}
+                </div>
               )
             })
           )}

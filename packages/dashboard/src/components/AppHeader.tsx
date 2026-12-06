@@ -131,6 +131,8 @@ export interface AppHeaderProps {
   rejectedModelIds?: readonly string[]
   modelLabel?: string
   costBadgeMode: ComponentProps<typeof StatusBar>['costBadgeMode']
+  /** #9580: the active session's billing class, so a subscription's cost reads as included. */
+  billingClass?: ComponentProps<typeof StatusBar>['billingClass']
   // Dev-server preview tunnels (#6790) — active session's live devPreviews
   // (explicitly requested and approved HTTP services). Empty array
   // renders nothing; DevPreviewChip self-gates.
@@ -465,6 +467,7 @@ export function AppHeader(props: AppHeaderProps) {
           // StatusBar always renders the configurable badge in the app.
           model={props.modelLabel}
           costBadgeMode={props.costBadgeMode}
+          billingClass={props.billingClass}
         />
       </div>
     </header>

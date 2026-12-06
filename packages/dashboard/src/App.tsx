@@ -3004,6 +3004,7 @@ export function App() {
         rejectedModelIds={activeProviderRuntimeInfo?.rejectedModels}
         modelLabel={activeModelLabel}
         costBadgeMode={costBadgeMode}
+        billingClass={sessions.find(s => s.sessionId === activeSessionId)?.billingClass ?? null}
         devPreviews={devPreviews}
         devPreviewRequests={devPreviewRequests}
         previewSessionId={activeSessionId}
@@ -3602,24 +3603,13 @@ export function App() {
         // #8123: only meaningful for the active-session cwd above (no
         // equivalent field on the auth_ok-time `sessionCwd` fallback).
         repoCwd={activeSessionCwd != null ? activeSessionRepoCwd : undefined}
-        model={activeModelDisplayTarget || undefined}
-        modelLabel={activeModelLabel}
-        cost={sessionCost ?? undefined}
-        context={formatContext(contextOccupancy)}
+        // #9580: model, cost and context are shown once, in the header; the
+        // footer keeps the percent only to offer /compact.
         contextPercent={contextPercent}
-        contextEstimated={contextOccupancy?.source === 'final-round-prompt'}
-        inputTokens={contextUsage?.inputTokens}
-        outputTokens={contextUsage?.outputTokens}
         isBusy={busyProps.isBusy}
         agentCount={activeAgents.length}
         onShowQr={isConnected ? handleShowQr : undefined}
         onShareSession={isConnected && activeSessionId ? handleShareSession : undefined}
-        provider={sessions.find(s => s.sessionId === activeSessionId)?.provider}
-        // #5424: null when the window is genuinely unknown (e.g. ollama) —
-        // the model tooltip then omits the context-window sentence instead
-        // of claiming a fabricated 200k. #6769: prefers the snapshot's own
-        // maxTokens (authoritative) when a snapshot carries one.
-        contextWindow={contextWindowForMeter ?? undefined}
         // #3857: surface a clickable "/compact" suggestion past 80% so the
         // user gets a remedy hint rather than just a red bar. Only enabled
         // when there's an active session to route the input through — without

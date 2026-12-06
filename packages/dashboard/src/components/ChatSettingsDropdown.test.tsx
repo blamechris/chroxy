@@ -6,7 +6,6 @@ import { describe, it, expect, afterEach, vi } from 'vitest'
 import { render, screen, cleanup, fireEvent } from '@testing-library/react'
 import { ChatSettingsDropdown, type ChatSettingsDropdownProps } from './ChatSettingsDropdown'
 import { modelDisplayTarget } from '@chroxy/store-core'
-import { FooterBar } from './FooterBar'
 import { COLLAPSIBLE_HEADER_KINDS } from '../utils/header-collapse'
 
 afterEach(cleanup)
@@ -114,9 +113,12 @@ describe('ChatSettingsDropdown', () => {
       expect(screen.getByTestId('chat-settings-trigger').textContent).toContain('Sonnet')
     })
 
-    it('shows "Default (<label>)" when the active model is the server default', () => {
+    // #9580: the label is the model's name once; "server default" is in the tooltip.
+    it('names the server-default model once and says it is the default in the tooltip', () => {
       renderDropdown({ defaultModelId: 'sonnet', activeModel: 'sonnet' })
-      expect(screen.getByTestId('chat-settings-trigger').textContent).toMatch(/Default \(Sonnet\)/)
+      const trigger = screen.getByTestId('chat-settings-trigger')
+      expect(trigger.textContent).toBe('Sonnet')
+      expect(trigger.getAttribute('title')).toContain('Server default for new sessions.')
     })
 
     it('resolves a full-id activeModel to its label, not "Default" (#5628)', () => {
@@ -335,9 +337,10 @@ describe('ChatSettingsDropdown', () => {
       ]
 
       it.each([
-        { activeModel: 'chosen', defaultModelId: 'model-one', label: 'First' },
-        { activeModel: null, defaultModelId: 'chosen', label: 'Default (First)' },
-      ])('keeps the accepted target, row and opaque selection for $label', ({ activeModel, defaultModelId, label }) => {
+        // #9580: the label is the model's name once; "server default" moved to the tooltip.
+        { activeModel: 'chosen', defaultModelId: 'model-one', label: 'First', isDefault: false },
+        { activeModel: null, defaultModelId: 'chosen', label: 'First', isDefault: true },
+      ])('keeps the accepted target, row and opaque selection for $label (default: $isDefault)', ({ activeModel, defaultModelId, label, isDefault }) => {
         const onModelChange = vi.fn()
         // Native Storage is a proxy: spying on the instance can silently
         // store a key instead of replacing its method. Cover the polyfill too.
@@ -357,14 +360,11 @@ describe('ChatSettingsDropdown', () => {
             modelTooltipTarget: callerResolves ? target : undefined,
             onModelChange,
           })
-          render(<FooterBar connectionPhase="connected" model={target!} modelLabel={label} contextWindow={200000} />)
-
           const trigger = screen.getByTestId('chat-settings-trigger')
-          const title = 'Active model: model-one. Context window: 200,000 tokens.'
+          const title = `Active model: model-one.${isDefault ? ' Server default for new sessions.' : ''} Context window: 200,000 tokens.`
           expect(trigger.textContent).toBe(label)
           expect(trigger).toHaveAttribute('title', title)
           expect(trigger).toHaveAttribute('aria-label', title)
-          expect(screen.getByTestId('footer-bar').querySelector('.footer-model')).toHaveAttribute('title', title)
           expect(onModelChange).not.toHaveBeenCalled()
           expect(setPreference).not.toHaveBeenCalled()
           expect(removePreference).not.toHaveBeenCalled()
@@ -374,10 +374,13 @@ describe('ChatSettingsDropdown', () => {
           const chosen = screen.getByTestId('model-picker-item-chosen')
           const second = screen.getByTestId('model-picker-item-model-one')
           expect(chosen).toHaveAttribute('aria-selected', 'true')
-          expect(chosen).toHaveAttribute('title', 'model-one')
+          // #9580: the default is a badge and a tooltip sentence, not "(default)" in the label.
+          const defaultNote = ' — Server default for new sessions.'
+          expect(chosen).toHaveAttribute('title', `model-one${isDefault ? defaultNote : ''}`)
           expect(second).toHaveAttribute('aria-selected', 'false')
-          expect(second).toHaveAttribute('title', 'model-two')
-          expect(screen.getByText(activeModel ? 'Second (default)' : 'First (default)')).toBeInTheDocument()
+          expect(second).toHaveAttribute('title', `model-two${isDefault ? '' : defaultNote}`)
+          expect((isDefault ? chosen : second).textContent).toMatch(/Default/)
+          expect((isDefault ? second : chosen).textContent).not.toMatch(/Default/)
           expect(onModelChange).not.toHaveBeenCalled()
           fireEvent.click(chosen)
           expect(onModelChange.mock.calls).toEqual([['chosen']])
@@ -551,6 +554,8 @@ describe('ChatSettingsDropdown', () => {
       expect(sel()!.getAttribute('title')).toMatch(/Plan mode/i)
     })
 
+    // #9580: the select always says what it is; an old server's missing
+    // description just leaves the mode's own sentence off.
     it('falls back gracefully when the selected mode has no description (old server)', () => {
       const { container } = renderDropdown({
         availablePermissionModes: [
@@ -560,8 +565,7 @@ describe('ChatSettingsDropdown', () => {
         permissionMode: 'auto',
       })
       const permSelect = container.querySelector('select[data-kind="permission"]')
-      const title = permSelect!.getAttribute('title')
-      expect(title === null || title === '' || title === undefined).toBe(true)
+      expect(permSelect!.getAttribute('title')).toBe('Permission mode: what the agent may do without asking. Now: Auto.')
     })
 
     it('each <option> carries its mode description as title (and omits it when missing)', () => {
@@ -710,8 +714,11 @@ describe('model presentation (#8260)', () => {
   })
   it('shows a dated running model using a display-only family label', () => {
     renderDropdown({ availableModels: [{ id: 'haiku-4-5', fullId: 'claude-haiku-4-5', label: 'Haiku 4.5' }], activeModel: 'claude-haiku-4-5-20251101', providerLabel: 'claude-sdk' })
-    expect(screen.getByTestId('chat-settings-trigger').textContent).toBe('Haiku 4.5 (pinned 20251101)')
+    // #9580: the date is pin data (a Snapshot badge + tooltip), not label text.
+    expect(screen.getByTestId('chat-settings-trigger').textContent).toBe('Haiku 4.5')
     expect(screen.getByTestId('chat-settings-trigger').title).toContain('claude-haiku-4-5-20251101')
+    expect(screen.getByTestId('model-pin-badge').textContent).toBe('Snapshot')
+    expect(screen.getByTestId('model-pin-badge').title).toContain('2025-11-01 snapshot')
   })
 })
 
@@ -731,8 +738,9 @@ it('shows neutral unknown Claude label and tooltip, then exact observed model', 
 })
 it('keeps a named non-Claude producer default label and target', () => {
   renderDropdown({ activeModel: null, defaultModelId: 'sonnet', providerLabel: 'codex' })
-  expect(screen.getByTestId('chat-settings-trigger').textContent).toBe('Default (Sonnet)')
+  expect(screen.getByTestId('chat-settings-trigger').textContent).toBe('Sonnet')
   expect(screen.getByTestId('chat-settings-trigger').title).toContain('claude-sonnet-4')
+  expect(screen.getByTestId('chat-settings-trigger').title).toContain('Server default for new sessions.')
 })
 
 // #8629: the header measures its column and moves the controls that do not fit
@@ -807,6 +815,16 @@ describe('ChatSettingsDropdown collapse placement (#8629)', () => {
     const full = { ...sharedProps, thinkingLevels: [{ id: 'low', label: 'Low' }, { id: 'high', label: 'High' }] }
     const withModelSwitch = { ...full, readOnlyModel: null }
     const readOnly = { ...full, availableModels: [], readOnlyModel: 'Provider default' }
+    // #9580: the pin badge renders only for a pinned target the roster can unpin.
+    const pinned = {
+      ...withModelSwitch,
+      availableModels: [
+        { id: 'sonnet', fullId: 'sonnet', label: 'Sonnet 5.5' },
+        { id: 'sonnet-5-5', fullId: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+      ],
+      activeModel: 'sonnet-5-5',
+      providerLabel: 'claude-sdk',
+    }
 
     it('is the whole set of root controls the inline row renders', () => {
       const rootKinds = (props: Partial<ChatSettingsDropdownProps>) => {
@@ -815,12 +833,12 @@ describe('ChatSettingsDropdown collapse placement (#8629)', () => {
         unmount()
         return kinds
       }
-      const seen = new Set([...rootKinds(withModelSwitch), ...rootKinds(readOnly)])
+      const seen = new Set([...rootKinds(withModelSwitch), ...rootKinds(readOnly), ...rootKinds(pinned)])
       expect([...seen].sort()).toEqual([...COLLAPSIBLE_HEADER_KINDS].sort())
     })
 
     it.each([...COLLAPSIBLE_HEADER_KINDS])('%s renders in the menu when collapsed, and not inline-live', kind => {
-      const props = kind === 'model-readonly' ? readOnly : withModelSwitch
+      const props = kind === 'model-readonly' ? readOnly : kind === 'model-pin' ? pinned : withModelSwitch
       const menu = renderDropdown({ ...props, placement: 'menu', collapsedKinds: new Set([kind]) })
       const rows = menu.container.querySelectorAll('[data-control]')
       expect(Array.from(rows).map(r => r.getAttribute('data-control')), kind).toEqual([kind])
@@ -831,5 +849,71 @@ describe('ChatSettingsDropdown collapse placement (#8629)', () => {
       const hiddenKinds = Array.from(inline.container.querySelectorAll('[data-collapsed]')).map(el => el.getAttribute('data-kind'))
       expect(hiddenKinds, kind).toEqual([kind])
     })
+  })
+})
+
+// #9580: the header names the model once, makes pinning explicit (badge +
+// explanation + one-click unpin), and captions the two selects.
+describe('model header clarity (#9580)', () => {
+  const ROSTER = [
+    { id: 'sonnet', fullId: 'sonnet', label: 'Sonnet 5.5' },
+    { id: 'sonnet-5-5', fullId: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+    { id: 'fable-5-2', fullId: 'claude-fable-5-2', label: 'Fable 5.2' },
+  ]
+
+  it('labels the button with the model name only, for the pinned server default', () => {
+    renderDropdown({ availableModels: ROSTER, activeModel: 'sonnet-5-5', defaultModelId: 'sonnet-5-5', providerLabel: 'claude-sdk' })
+    const trigger = screen.getByTestId('chat-settings-trigger')
+    expect(trigger.textContent).toBe('Sonnet 5.5')
+    expect(trigger.getAttribute('title')).toMatch(/^Active model: claude-sonnet-5-5\. Server default for new sessions\. Pinned to claude-sonnet-5-5/)
+  })
+
+  it('shows a Pinned badge that explains the pin and unpins to the family alias in one click', () => {
+    const onModelChange = vi.fn()
+    renderDropdown({ availableModels: ROSTER, activeModel: 'sonnet-5-5', defaultModelId: null, providerLabel: 'claude-sdk', onModelChange })
+    const badge = screen.getByTestId('model-pin-badge')
+    expect(badge.textContent).toBe('Pinned')
+    expect(badge.tagName).toBe('BUTTON')
+    expect(badge.getAttribute('title')).toMatch(/stays on Sonnet 5\.5 when the sonnet alias moves.*Click to unpin: switch to sonnet/)
+    fireEvent.click(badge)
+    expect(onModelChange).toHaveBeenCalledWith('sonnet')
+  })
+
+  it('renders a static, explained badge for a dated snapshot with no alias to unpin to', () => {
+    renderDropdown({ availableModels: [{ id: 'h', fullId: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' }], activeModel: 'h', defaultModelId: null, providerLabel: 'claude-sdk' })
+    const badge = screen.getByTestId('model-pin-badge')
+    expect(badge.tagName).toBe('SPAN')
+    expect(badge.textContent).toBe('Snapshot')
+    expect(badge.getAttribute('title')).toMatch(/2025-10-01 snapshot.*choose a "Latest" model in the picker/)
+  })
+
+  it('shows no badge for a version pin with nothing to unpin to; the tooltip still says it', () => {
+    renderDropdown({ availableModels: ROSTER, activeModel: 'fable-5-2', defaultModelId: null, providerLabel: 'claude-sdk' })
+    expect(screen.queryByTestId('model-pin-badge')).toBeNull()
+    expect(screen.getByTestId('chat-settings-trigger').getAttribute('title')).toMatch(/Pinned to claude-fable-5-2/)
+  })
+
+  it('shows no pin badge for an alias or a provider without pins', () => {
+    renderDropdown({ availableModels: ROSTER, activeModel: 'sonnet', defaultModelId: null, providerLabel: 'claude-sdk' })
+    expect(screen.queryByTestId('model-pin-badge')).toBeNull()
+    cleanup()
+    renderDropdown({ availableModels: [{ id: 'gpt-5.5', fullId: 'gpt-5.5', label: 'GPT-5.5' }], activeModel: 'gpt-5.5', defaultModelId: null, providerLabel: 'codex' })
+    expect(screen.queryByTestId('model-pin-badge')).toBeNull()
+  })
+
+  it('captions the permission and thinking selects and explains them on hover', () => {
+    const { container } = renderDropdown({
+      showThinkingLevel: true,
+      thinkingLevel: 'default',
+      thinkingLevels: [{ id: 'default', label: 'Auto' }, { id: 'high', label: 'High' }],
+    })
+    const captions = Array.from(container.querySelectorAll('.header-control-caption')).map(el => el.textContent)
+    expect(captions).toEqual(['Permissions', 'Thinking'])
+    expect(container.querySelector('select[data-kind="permission"]')!.getAttribute('title')).toMatch(/^Permission mode: what the agent may do without asking\. Now: /)
+    expect(container.querySelector('select[data-kind="thinking"]')!.getAttribute('title')).toMatch(/^Thinking level: .*Now: Auto\. Auto lets the model decide\./)
+  })
+
+  it('lists model-pin as a collapsible kind right after model', () => {
+    expect(COLLAPSIBLE_HEADER_KINDS.slice(0, 2)).toEqual(['model', 'model-pin'])
   })
 })

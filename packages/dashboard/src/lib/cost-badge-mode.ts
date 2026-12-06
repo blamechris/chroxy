@@ -15,7 +15,7 @@
  *   - `context-pct`     — percent of the model context window used ("45%")
  *   - `session-type`    — the SDK/CLI/TUI/BYOK session-type tag ("SDK")
  */
-import { formatTokensCompact, getProviderInfo } from '@chroxy/store-core'
+import { formatTokensCompact, getProviderInfo, formatSessionCostBadge, type BillingClass } from '@chroxy/store-core'
 
 /**
  * Display modes for the header cost badge. Paired with the matching runtime
@@ -92,6 +92,11 @@ export interface CostBadgeContentInput {
   outputTokens?: number | null
   /** Percent of the model context window used (drives `context-pct`). */
   contextPercent?: number | null
+  /**
+   * #9580: the session's billing class. On `subscription` the `cost` mode reads
+   * `≈$0.112 · included`, so an API-rate equivalent never reads as a charge.
+   */
+  billingClass?: BillingClass | null
 }
 
 /**
@@ -108,11 +113,15 @@ export function formatCostBadgeContent(input: CostBadgeContentInput): string {
     inputTokens,
     outputTokens,
     contextPercent,
+    billingClass,
   } = input
 
   switch (mode) {
     case 'cost':
-      return cost != null && Number.isFinite(cost) ? `$${cost.toFixed(4)}` : NBSP
+      if (cost == null || !Number.isFinite(cost)) return NBSP
+      return billingClass === 'subscription'
+        ? `${formatSessionCostBadge(cost, { billingClass })} · included`
+        : `$${cost.toFixed(4)}`
     case 'tokens': {
       const total = (inputTokens ?? 0) + (outputTokens ?? 0)
       return total > 0 ? `${formatTokensCompact(total)} tokens` : NBSP
