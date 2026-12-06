@@ -30,6 +30,32 @@ describe('deriveTakeoverName', () => {
   })
 })
 
+describe('deriveTakeoverName edge cases', () => {
+  it('uses a client-chosen name as sent, however long', () => {
+    const long = 'x'.repeat(120)
+    assert.equal(deriveTakeoverName({ explicit: ` ${long} `, firstPrompt: 'p' }), long)
+  })
+
+  it('strips control characters from derived names', () => {
+    assert.equal(deriveTakeoverName({ firstPrompt: 'a\u001b[31mred\u0007b' }), 'a [31mred b')
+  })
+
+  it('never splits a surrogate pair when truncating', () => {
+    const name = deriveTakeoverName({ firstPrompt: '\u{1F600}'.repeat(60) })
+    assert.ok(!/[\ud800-\udbff]$/.test(name.slice(0, -1)))
+    assert.equal(Array.from(name).length, TAKEOVER_NAME_MAX)
+  })
+
+  it('takes the last segment of a Windows or POSIX folder', () => {
+    assert.equal(deriveTakeoverName({ cwd: 'C:\\Users\\x\\proj\\' }), 'proj')
+    assert.equal(deriveTakeoverName({ cwd: '/a/b/c' }), 'c')
+  })
+
+  it('uses the thread preview when there is no prompt', () => {
+    assert.equal(deriveTakeoverName({ preview: 'Codex thread title', cwd: '/a/b' }), 'Codex thread title')
+  })
+})
+
 describe('firstPromptOf', () => {
   it('returns the first user_input and ignores responses', () => {
     const entries = [

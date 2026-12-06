@@ -74,3 +74,21 @@ describe('banner acknowledgements (#9594)', () => {
     expect(getBannerAcks()).toEqual({ dismissed: {}, folders: {} });
   });
 });
+
+describe('banner acknowledgement edge cases', () => {
+  it('a clear made before the stored copy loads is not undone by it', async () => {
+    const print = folderTrustFingerprint({ status: 'trusted' });
+    await AsyncStorage.setItem(BANNER_ACKS_KEY, JSON.stringify({ dismissed: {}, folders: { '/proj/a': print } }));
+    resetBannerAcksForTests();
+    const loading = loadBannerAcks();
+    clearFolderTrustAck('/proj/a');
+    await loading;
+    expect(isFolderTrustAcknowledged(getBannerAcks(), '/proj/a', print)).toBe(false);
+  });
+
+  it('a change to appliesFrom or launchedWithProject voids an acknowledgement', () => {
+    const base = { status: 'untrusted', digest: 'd', appliesFrom: 'next_turn' };
+    expect(folderTrustFingerprint(base)).not.toEqual(folderTrustFingerprint({ ...base, appliesFrom: 'restart' }));
+    expect(folderTrustFingerprint(base)).not.toEqual(folderTrustFingerprint({ ...base, launchedWithProject: true }));
+  });
+});

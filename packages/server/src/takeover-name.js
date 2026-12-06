@@ -1,13 +1,14 @@
-import { basename } from 'path'
-
 /** Longest tab label a taken-over session gets; the app truncates further to fit. */
 export const TAKEOVER_NAME_MAX = 40
 
+/** Derived text only: control characters out, whitespace flattened, bounded by code points. */
 function clean(text) {
   if (typeof text !== 'string') return null
-  const flat = text.replace(/\s+/g, ' ').trim()
+  // eslint-disable-next-line no-control-regex
+  const flat = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (!flat) return null
-  return flat.length > TAKEOVER_NAME_MAX ? `${flat.slice(0, TAKEOVER_NAME_MAX - 1).trimEnd()}…` : flat
+  const chars = Array.from(flat)
+  return chars.length > TAKEOVER_NAME_MAX ? `${chars.slice(0, TAKEOVER_NAME_MAX - 1).join('').trimEnd()}…` : flat
 }
 
 /** First user prompt of a transcript slice (`entries` oldest first), or null. */
@@ -23,9 +24,11 @@ export function firstPromptOf(entries) {
  * thread's own title/preview, else the folder, and only then the generic word.
  */
 export function deriveTakeoverName({ explicit, firstPrompt, preview, cwd } = {}) {
-  return clean(explicit)
+  // A name the client chose is used as sent; only derived names are cleaned and bounded.
+  const chosen = typeof explicit === 'string' && explicit.trim() ? explicit.trim() : null
+  return chosen
     ?? clean(firstPrompt)
     ?? clean(preview)
-    ?? clean(cwd ? basename(String(cwd).replace(/[\\/]+$/, '')) : null)
+    ?? clean(cwd ? String(cwd).replace(/[\\/]+$/, '').split(/[\\/]/).pop() : null)
     ?? 'Resumed'
 }

@@ -25,7 +25,16 @@ const EMPTY: BannerAcks = { dismissed: {}, folders: {} };
 
 let current: BannerAcks = EMPTY;
 let loaded: Promise<void> | null = null;
+let loadDone = false;
 const listeners = new Set<() => void>();
+const clearedBeforeLoad = new Set<string>();
+const MAX_DISMISSED = 100;
+
+/** Keep the newest entries so the stored set cannot grow without bound. */
+function capDismissed(d: Record<string, true>): Record<string, true> {
+  const keys = Object.keys(d);
+  return keys.length <= MAX_DISMISSED ? d : Object.fromEntries(keys.slice(-MAX_DISMISSED).map((k) => [k, true as const]));
+}
 
 function emit() {
   listeners.forEach((l) => l());
@@ -50,6 +59,8 @@ function parse(raw: string | null): BannerAcks {
 }
 
 async function save(): Promise<void> {
+  // Writing before the stored copy is merged would overwrite it.
+  if (!loadDone) await loadBannerAcks();
   try {
     await AsyncStorage.setItem(BANNER_ACKS_KEY, JSON.stringify(current));
   } catch {
@@ -65,9 +76,14 @@ export function loadBannerAcks(force = false): Promise<void> {
         // Acks made before the read finished win over the stored copy.
         const stored = parse(raw);
         current = {
-          dismissed: { ...stored.dismissed, ...current.dismissed },
-          folders: { ...stored.folders, ...current.folders },
+          dismissed: capDismissed({ ...stored.dismissed, ...current.dismissed }),
+          // Acks and clears made before the read finished win over the stored copy.
+          folders: Object.fromEntries(
+            Object.entries({ ...stored.folders, ...current.folders }).filter(([k]) => !clearedBeforeLoad.has(k)),
+          ),
         };
+        loadDone = true;
+        clearedBeforeLoad.clear();
         emit();
       })
       .catch(() => {});
@@ -81,7 +97,7 @@ export function getBannerAcks(): BannerAcks {
 
 export function dismissBanner(id: string): void {
   if (current.dismissed[id]) return;
-  current = { ...current, dismissed: { ...current.dismissed, [id]: true } };
+  current = { ...current, dismissed: capDismissed({ ...current.dismissed, [id]: true }) };
   emit();
   void save();
 }
@@ -95,7 +111,11 @@ export function acknowledgeFolderTrust(folderKey: string, fingerprint: string): 
 
 /** Bring the full strip back for a folder (the owner tapped the status-row icon on a trusted folder). */
 export function clearFolderTrustAck(folderKey: string): void {
-  if (!(folderKey in current.folders)) return;
+  if (!loadDone) clearedBeforeLoad.add(folderKey);
+  if (!(folderKey in current.folders)) {
+    if (!loadDone) void save();
+    return;
+  }
   const { [folderKey]: _gone, ...rest } = current.folders;
   current = { ...current, folders: rest };
   emit();
@@ -106,12 +126,16 @@ export function clearFolderTrustAck(folderKey: string): void {
 export function resetBannerAcksForTests(): void {
   current = EMPTY;
   loaded = null;
+  loadDone = false;
+  clearedBeforeLoad.clear();
   emit();
 }
 
 /** What an acknowledgement of this trust state is bound to: a new digest or status voids it. */
-export function folderTrustFingerprint(entry: { status?: string; digest?: string | null } | null | undefined): string {
-  return `${entry?.status ?? ''}:${entry?.digest ?? ''}`;
+export function folderTrustFingerprint(
+  entry: { status?: string; digest?: string | null; appliesFrom?: string; launchedWithProject?: boolean } | null | undefined,
+): string {
+  return [entry?.status ?? '', entry?.digest ?? '', entry?.appliesFrom ?? '', entry?.launchedWithProject === true ? 'live' : ''].join(':');
 }
 
 export function isFolderTrustAcknowledged(

@@ -1969,7 +1969,7 @@ export function SessionScreen() {
             onTrust={(digest) => trustFolder(activeSessionId, digest)}
             onUntrust={() => untrustFolder(activeSessionId)}
             acknowledged={folderTrustAcknowledged}
-            onAcknowledge={() => { if (folderTrustKey) acknowledgeFolderTrust(folderTrustKey, folderTrustPrint); }}
+            onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
             openRequest={folderTrustOpenRequest}
           />
         )}
@@ -2025,7 +2025,7 @@ export function SessionScreen() {
             previews={devPreviews}
             onClose={closeDevPreview}
             onOpen={openDevPreview}
-            leading={<SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} />}
+            leading={prStatus ? <SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} /> : undefined}
           />
         ) : (
           <>
