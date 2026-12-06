@@ -461,6 +461,7 @@ const styles = StyleSheet.create({
   // The strip clips at its own edge, so a tab never slides under the link button.
   scrollWrap: {
     flex: 1,
+    flexDirection: 'row',
     minWidth: 0,
     overflow: 'hidden',
   },
