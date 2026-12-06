@@ -99,6 +99,7 @@ jest.mock('../src/store/connection-lifecycle', () => ({
       setConnectionError: jest.fn(),
       setUserDisconnected: jest.fn(),
       setSavedConnection: jest.fn(),
+      setRejectedCredentialToken: jest.fn(),
       savedConnection: null,
     })),
     setState: jest.fn(),
