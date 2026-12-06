@@ -91,7 +91,8 @@ export function cleanupVariants() {
 /**
  * A thrown error that is not an assertion, turned into one so the harness can report it cleanly. It is MARKED
  * (`crashed`): a mutant that only makes the code throw has not failed the check's own assertion, so
- * `expectKilled` does not count it as killed (#9313). Every wrapper that converts a crash uses this one helper.
+ * `expectKilled` does not count it as killed (#9313). Every wrapper that converts a crash uses this one helper: the three
+ * here, `mustOpen` (ledger), `drive` (investigation), the outbox `tick`, the front-door parse, and the runner harness's `must`.
  */
 export function crashAsFailure(what, err) {
   if (err instanceof assert.AssertionError) return err

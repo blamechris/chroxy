@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { SKIP_NO_SYMLINK } from '../helpers/symlink-support.js'
-import { MIN, REAL, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, crashKills, entry, rig, mustKill } from './helpers/harness.js'
+import { MIN, REAL, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, crashAsFailure, entry, rig, mustKill } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -32,7 +32,9 @@ function mustOpen(M, r, opts = {}) {
   try {
     return M.openFileLedger({ dir: r.ledgerDir, ledgerId: 'ledger-test', now: T0, ...opts })
   } catch (err) {
-    return assert.fail(`open was refused: ${err.name}: ${err.message}`)
+    // A refusal as held is the specific outcome the takeover checks assert against; any other throw is a marked crash.
+    if (err instanceof M.LedgerHeldError) assert.fail(`open was refused as held: ${err.message}`)
+    throw crashAsFailure('open', err)
   }
 }
 const mustRefuse = (M, r, opts = {}) => assert.throws(() => M.openFileLedger({ dir: r.ledgerDir, ledgerId: 'ledger-test', now: T0, ...opts }), (e) => e instanceof M.LedgerHeldError)
@@ -244,14 +246,12 @@ proves(
   (M) => {
     const r = rig(M)
     r.writeState([entry('s1', { state: 'running', updatedAt: T0 - 5 * MIN })])
-    r.ticks([T0])
-    r.ticks([T0 + 30 * MIN])
-    r.ticks([T0 + 60 * MIN])
+    for (const at of [T0, T0 + 30 * MIN, T0 + 60 * MIN]) assert.doesNotThrow(() => r.ticks([at]), 'a restart reopens the ledger it wrote (the index is rebuilt from the file)')
     assert.equal(r.kinds('report').length, 1)
     assert.equal(r.kinds('check', (x) => x.body.trigger === 'tick').length, 3)
     assert.equal(r.kinds('tick').length, 6)
   },
-  { 'the index is not rebuilt from the file': crashKills('an index that is not rebuilt appends a record that breaks the hash chain, and the next open refuses it (LedgerCorruptError): the refusal is the observable', [edit('file-ledger.js', 'const ledger = loadLedger({ ledgerId, records })', 'const ledger = loadLedger({ ledgerId, records: [] })')]) },
+  { 'the index is not rebuilt from the file': [edit('file-ledger.js', 'const ledger = loadLedger({ ledgerId, records })', 'const ledger = loadLedger({ ledgerId, records: [] })')] },
 )
 
 proves(

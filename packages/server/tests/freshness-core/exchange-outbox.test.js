@@ -11,7 +11,7 @@ import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { FIXTURE_CAPS, HOUR, MIN, REAL, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, entry, fixtureAdapter, mustKill, rig, tmp, xrig } from './helpers/harness.js'
+import { FIXTURE_CAPS, HOUR, MIN, REAL, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, crashAsFailure, entry, fixtureAdapter, mustKill, rig, tmp, xrig } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -146,8 +146,7 @@ proves(
         rec = r.open({ now: at, config: r.cfg, adapters: [adapter], exchangeDir: r.exchangeDir })
         rec.tick({ source: 'fixture', slotStart: at, now: at })
       } catch (err) {
-        if (err instanceof assert.AssertionError) throw err
-        assert.fail(`a tick threw ${err.name}: ${err.message}`)
+        throw crashAsFailure('a tick', err)
       } finally {
         rec?.close()
       }

@@ -7,10 +7,12 @@
 
 import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { cleanupVariants as cleanupRunnerVariants, must as runnerMust, mustKillRunner } from '../freshness-runner/helpers/runner-harness.js'
 import { REAL, cleanupTmp, cleanupVariants, crashAsFailure, crashKills, expectKilled, must, mustKill, rig, xrig } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
+process.on('exit', cleanupRunnerVariants)
 
 const crashing = () => {
   throw new TypeError('boom')
@@ -62,6 +64,12 @@ describe('a crash is not a kill', () => {
     assert.throws(() => crashKills('', harmless), /needs a reason/)
     await mustKill(() => must(crashing), 'a tagged crash', crashKills('the throw is the property', harmless))
     await assert.rejects(() => mustKill(() => must(crashing), 'an untagged crash', harmless), /survived \(crash only\)/)
+  })
+
+  it('the runner harness holds to the same rule: a crash through its must() is a survivor, a real assertion a kill', async () => {
+    const probe = [{ file: 'freshness-runner/stamp.js', from: 'export function stampBuild', to: '// probe\nexport function stampBuild' }]
+    await assert.rejects(() => mustKillRunner(() => runnerMust(crashing, 'the step'), 'a runner crash', probe), /"a runner crash" mutant survived \(crash only\)/)
+    await mustKillRunner(() => assert.equal(1, 2), 'a runner assertion', probe)
   })
 
   it('crashAsFailure leaves a real assertion unmarked and marks anything else', () => {

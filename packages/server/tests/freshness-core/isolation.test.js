@@ -6,9 +6,12 @@
  *    src/freshness-sources, whether or not a test ever runs it, for imports,
  *    names and the promises API. A forbidden import or name is flagged wherever it
  *    sits. It is the only proof that covers the whole shipped surface, and the
- *    only one that covers `fs.promises` (a named import of `promises`, a
- *    `.promises` member, a destructured `promises` key, `fs/promises`), which the
- *    freshness code never uses and the dynamic trap does not patch.
+ *    only one that covers `fs.promises`, which the freshness code never uses and the
+ *    dynamic trap does not patch: it flags LITERAL spellings of the promises API
+ *    (a named import or re-export of `promises`, a `.promises` or `['promises']`
+ *    member, a destructured `promises` key, `fs/promises`). A computed key that is
+ *    not a literal (`fs[k]`, `'prom' + 'ises'`) and `Reflect.get(fs, 'promises')`
+ *    cannot be read statically and are not covered.
  * 2. The DYNAMIC trap runs the scenarios below with every network, process and
  *    synchronous file entry point replaced, and covers ONLY the code paths those
  *    scenarios execute. A forbidden call on a path no scenario reaches is not seen
@@ -112,6 +115,8 @@ const INJECTED = {
   'a .promises member access': 'const p = fs.promises',
   'a computed promises member access': "const p = fs['promises']",
   'a destructured promises key': 'const { promises } = fs',
+  'a re-export of promises from node:fs': "export { promises } from 'node:fs'",
+  'a template-literal promises member': 'const p = fs[`promises`]',
 }
 for (const [label, line] of Object.entries(INJECTED)) {
   proves(`static: the scan flags ${label}`, () => {
@@ -155,6 +160,8 @@ const SOURCES_INJECTED = {
   'a named import of promises from node:fs': ['codex-transcript-adapter.js', "import { promises as fsp } from 'node:fs'"],
   'a .promises member access': ['index.js', "import * as nfs from 'node:fs'\nconst p = nfs.promises"],
   'a destructured promises key': ['codex-transcript-adapter.js', "import nfs from 'node:fs'\nconst { promises } = nfs"],
+  'a re-export of promises from node:fs': ['index.js', "export { promises } from 'node:fs'"],
+  'a template-literal promises member': ['index.js', "import nfs from 'node:fs'\nconst p = nfs[`promises`]"],
 }
 for (const [label, [name, line]] of Object.entries(SOURCES_INJECTED)) {
   proves(`static: the freshness-sources scan flags ${label}`, () => {

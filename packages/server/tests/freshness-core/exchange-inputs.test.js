@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
-import { HOUR, MIN, REAL, T0, cleanupTmp, cleanupVariants, crashKills, entry, mustKill, tmp, xrig } from './helpers/harness.js'
+import { HOUR, MIN, REAL, T0, cleanupTmp, cleanupVariants, entry, mustKill, tmp, xrig } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -140,7 +140,7 @@ proves(
     assert.equal(delivered.length, 1, 'a reminder is now the current message')
     const current = delivered[0]
     r.add('acks.jsonl', ack(first, 'done'), ack({ key: current.key, rec: 'a'.repeat(32) }, 'done'), { ...ack(current, 'done'), key: 'b'.repeat(32) })
-    r.tick(T0 + 65 * MIN)
+    assert.doesNotThrow(() => r.tick(T0 + 65 * MIN), 'an acknowledgement naming an unknown message is a recorded disposition, not a crash')
     assert.deepEqual(reasons(r, 'acks'), ['ignored:not_current_message', 'ignored:unknown_message', 'ignored:key_mismatch'])
     assert.equal(r.kinds('owner_ack').length, 0, 'none of them was applied')
     assert.equal(r.lines('echo').length, 0)
@@ -152,8 +152,7 @@ proves(
   {
     'any delivered message of the item': [edit('exchange.js', 'else if (currentMessage(st, it)?.id !== att.id) ignored', 'else if (false) ignored')],
     'a key that is not the message\'s': [edit('exchange.js', 'else if (itemKey(att.itemId, att.body.episode) !== a.key) ignored', 'else if (false) ignored')],
-    // crashKills: with the unknown-message guard gone, the code dereferences the missing message and the tick throws before any disposition is recorded, so the throw is the only trace.
-    'a message that is not known': crashKills('the unguarded dereference of the missing message throws before any disposition is recorded', [edit('exchange.js', "if (!att) ignored = 'unknown_message'", 'if (false) ignored = null')]),
+    'a message that is not known': [edit('exchange.js', "if (!att) ignored = 'unknown_message'", 'if (false) ignored = null')],
   },
 )
 
