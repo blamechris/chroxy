@@ -330,7 +330,9 @@ describe('provider connect handlers (#9579)', () => {
       assert.equal(everything().includes(KEY), false)
     })
 
-    it('surfaces an unconfirmed durable write as a warning on success', async () => {
+    // Windows has no directory fsync (confirmRenameDurable skips it there), so a
+    // durable write can never come back unconfirmed on win32.
+    it('surfaces an unconfirmed durable write as a warning on success', { skip: process.platform === 'win32' ? 'no directory fsync on Windows, so durability is never unconfirmed' : false }, async () => {
       _setCredentialDurabilityForTests((_t, opts) => { if (opts?.isDir) throw new Error('dir fsync boom') })
       await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: KEY }, ctx)
       assert.equal(last().connected, true)
