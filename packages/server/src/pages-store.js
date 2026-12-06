@@ -16,9 +16,12 @@
 import { randomBytes } from 'node:crypto'
 import {
   readFileSync, writeFileSync, renameSync, mkdirSync, rmSync,
-  existsSync, realpathSync,
+  existsSync, realpathSync, readdirSync, lstatSync,
 } from 'node:fs'
 import { join, resolve, sep, posix } from 'node:path'
+import { createLogger } from './logger.js'
+
+const log = createLogger('pages-store')
 
 export const MANIFEST_VERSION = 1
 export const DEFAULT_MAX_PAGE_BYTES = 5 * 1024 * 1024 //  5 MB per page
@@ -38,6 +41,39 @@ const SLUG_RE = /^[A-Za-z0-9_-]{16,64}$/
 export function isValidSlug(slug) {
   return typeof slug === 'string' && SLUG_RE.test(slug)
 }
+
+// #9577 — names of the temporary dirs `replace` swaps through. A leading dot can
+// never pass isValidSlug, so such a dir is never served. The slug is part of the
+// name so a crashed replace can be put back at load (see
+// PagesStore._recoverInterruptedReplaces). This pair of helpers is the ONLY place
+// the shape is built or read.
+const NONCE_HEX_LEN = 12 // randomBytes(6) as hex
+const SWAP_NAME_RE = new RegExp(`^\\.(staging|old)-(.+)-([0-9a-f]{${NONCE_HEX_LEN}})$`)
+// Written by the first replace (#9576), before the slug was part of the name.
+const LEGACY_SWAP_NAME_RE = new RegExp(`^\\.(staging|old)-([0-9a-f]{${NONCE_HEX_LEN}})$`)
+
+/** Build a swap dir name: kind is 'staging' or 'old'. */
+export function swapDirName(kind, slug, nonce) {
+  return `.${kind}-${slug}-${nonce}`
+}
+
+/**
+ * Parse a swap dir name, exactly: `{ kind, slug, nonce }` (slug passes
+ * isValidSlug), `{ kind, slug: null, nonce, legacy: true }` for the pre-slug
+ * names, or null for anything else (including a well-shaped name whose slug
+ * part is not a valid slug or whose nonce is not hex).
+ */
+export function parseSwapDirName(name) {
+  if (typeof name !== 'string') return null
+  const m = SWAP_NAME_RE.exec(name)
+  if (m) return isValidSlug(m[2]) ? { kind: m[1], slug: m[2], nonce: m[3] } : null
+  const l = LEGACY_SWAP_NAME_RE.exec(name)
+  if (l) return { kind: l[1], slug: null, nonce: l[2], legacy: true }
+  return null
+}
+
+// Upper bound on entries visited when re-measuring a page dir at load.
+const MAX_MEASURE_ENTRIES = 10000
 
 const EXT_MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -79,6 +115,145 @@ export class PagesStore {
     this._maxTotalBytes = maxTotalBytes
     this._manifestPath = join(this._pagesDir, 'index.json')
     this._manifest = this._loadManifest()
+    this._recoverInterruptedReplaces()
+  }
+
+  /** lstat that never throws and never follows a symlink: stat or null. */
+  _lstat(path) {
+    try { return lstatSync(path) } catch { return null }
+  }
+
+  /** Sum of regular-file sizes under `dir` (symlinks not followed), or null if unbounded/unreadable. */
+  _measureDir(dir) {
+    let total = 0
+    let visited = 0
+    const walk = (d) => {
+      for (const ent of readdirSync(d, { withFileTypes: true })) {
+        if (++visited > MAX_MEASURE_ENTRIES) throw new Error('too many entries')
+        const p = join(d, ent.name)
+        if (ent.isDirectory()) walk(p)
+        else if (ent.isFile()) total += lstatSync(p).size
+      }
+    }
+    try { walk(dir) } catch { return null }
+    return total
+  }
+
+  /**
+   * #9577 — put the pages dir back in a consistent state after a `replace` that
+   * was interrupted by a crash, and sweep stray swap dirs. Synchronous, run once
+   * from the constructor, and best-effort: it never throws, and a step that
+   * fails leaves the disk as it was for that entry.
+   *
+   * The manifest is the commit point: a replace is committed once its manifest
+   * save succeeded. The swap is live → .old-<slug>-<nonce>, .staging-<slug>-<nonce>
+   * → live, save manifest, remove .old. A crash leaves one of:
+   *  (a) between the renames: manifest lists the slug, live dir is missing, an
+   *      .old holds the previous page. Nothing newer was ever served, so rename
+   *      the .old back. With several (repeated crashes) take the newest by mtime.
+   *  (b) after the second rename, before the manifest save: the live dir holds
+   *      the NEW content and is already being served; the replace was requested
+   *      and nothing reverted it, so keep the live dir, drop the .old, and
+   *      refresh the entry's bytes from disk so the total cap stays honest.
+   *      The title was never saved, so it stays as it was.
+   *  (c) after the manifest save, before the .old removal failed or ran: on disk
+   *      identical to (b), and also resolved by keeping the live dir. The
+   *      re-measured bytes already equal the manifest's, so nothing is saved.
+   * Any remaining recognised swap dir is swept. Never touched: a dir whose name
+   * passes isValidSlug, index.json, unknown names, and any symlink (lstat).
+   * A legacy .staging-<nonce> (no slug in the name) was never committed and is
+   * always swept; a legacy .old-<nonce> may be the only copy of a page whose slug
+   * cannot be known, so it is swept only when every manifest slug has its dir.
+   */
+  _recoverInterruptedReplaces() {
+    try {
+      let names
+      try { names = readdirSync(this._pagesDir) } catch { return }
+      const olds = new Map() // slug → [{ path, name, mtimeMs }]
+      const sweepable = [] // { path, name, kind, slug|null }
+      for (const name of names) {
+        const parsed = parseSwapDirName(name)
+        if (!parsed) continue
+        const path = join(this._pagesDir, name)
+        const st = this._lstat(path)
+        if (!st || !st.isDirectory()) continue // symlink / file: leave alone
+        const item = { path, name, kind: parsed.kind, slug: parsed.slug, mtimeMs: st.mtimeMs }
+        if (parsed.kind === 'old' && parsed.slug) {
+          if (!olds.has(parsed.slug)) olds.set(parsed.slug, [])
+          olds.get(parsed.slug).push(item)
+        } else {
+          sweepable.push(item)
+        }
+      }
+
+      const remove = (item, why) => {
+        try {
+          rmSync(item.path, { recursive: true, force: true })
+          log.info(`${why}: removed ${item.name}`)
+        } catch (err) {
+          log.warn(`${why}: could not remove ${item.name}: ${err?.message}`)
+        }
+      }
+
+      const liveIsDir = (slug) => !!this._lstat(join(this._pagesDir, slug))?.isDirectory()
+      const keep = new Set() // .old dirs that must survive (only copy of a missing page)
+      for (const slug of Object.keys(this._manifest.pages)) {
+        const group = olds.get(slug)
+        if (!group || !isValidSlug(slug)) continue
+        const livePath = join(this._pagesDir, slug)
+        const liveSt = this._lstat(livePath)
+        if (!liveSt) {
+          // (a) newest by mtime wins; name breaks a tie so the pick is stable.
+          group.sort((x, y) => (y.mtimeMs - x.mtimeMs) || (x.name < y.name ? -1 : 1))
+          const [best] = group
+          try {
+            renameSync(best.path, livePath)
+            olds.set(slug, group.slice(1))
+            log.info(`recovered page ${slug}: restored ${best.name}`)
+          } catch (err) {
+            log.warn(`could not restore ${best.name}: ${err?.message}`)
+            for (const g of group) keep.add(g.path)
+          }
+        } else if (liveSt.isDirectory()) {
+          // (b)/(c): keep the live dir; refresh bytes if they differ.
+          const measured = this._measureDir(livePath)
+          const entry = this._manifest.pages[slug]
+          if (measured !== null && entry && measured !== entry.bytes) {
+            const before = entry
+            this._manifest.pages[slug] = { ...entry, bytes: measured }
+            try {
+              this._saveManifest()
+              log.info(`recovered page ${slug}: bytes ${before.bytes} → ${measured}`)
+            } catch (err) {
+              this._manifest.pages[slug] = before
+              log.warn(`could not save recovered page ${slug}: ${err?.message}`)
+              for (const g of group) keep.add(g.path)
+            }
+          }
+        } else {
+          for (const g of group) keep.add(g.path) // a file/symlink sits at the slug: do not guess
+        }
+      }
+
+      // Every manifest slug has its live dir? (gates legacy .old removal)
+      const allLive = Object.keys(this._manifest.pages).every((s) => !isValidSlug(s) || liveIsDir(s))
+
+      for (const group of olds.values()) {
+        for (const g of group) {
+          if (keep.has(g.path)) continue
+          remove(g, 'swept stray')
+        }
+      }
+      for (const item of sweepable) {
+        if (item.kind === 'old' && !item.slug && !allLive) {
+          log.warn(`kept legacy ${item.name}: a manifest page is missing its directory`)
+          continue
+        }
+        remove(item, 'swept stray')
+      }
+    } catch (err) {
+      try { log.warn(`page replace recovery failed: ${err?.message}`) } catch { /* never throw */ }
+    }
   }
 
   /** Per-page byte cap — also used as a serve-side ceiling (defence-in-depth). */
@@ -250,8 +425,8 @@ export class PagesStore {
 
     const liveDir = join(this._pagesDir, slug)
     const nonce = randomBytes(6).toString('hex')
-    const stagingDir = join(this._pagesDir, `.staging-${nonce}`)
-    const asideDir = join(this._pagesDir, `.old-${nonce}`)
+    const stagingDir = join(this._pagesDir, swapDirName('staging', slug, nonce))
+    const asideDir = join(this._pagesDir, swapDirName('old', slug, nonce))
 
     try {
       this._writeFiles(stagingDir, prepared)
