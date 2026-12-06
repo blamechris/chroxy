@@ -116,8 +116,11 @@ import {
   // #8470 — a question that ended with no answer: replaced by a newer one
   // (permission_resolved, question variant) or answered into nothing (error).
   QUESTION_SUPERSEDED_REASON,
+  QUESTION_ANSWERED_REASON,
   handleQuestionNotDelivered,
   endQuestionInSessions,
+  answerQuestionInSessions,
+  isQuestionAnswerConfirmed,
   handlePermissionExpired as sharedPermissionExpired,
   // #7380 — one wording for the #2833 already-answered race, shared with the
   // dashboard (which surfaces the same words as an info toast).
@@ -3704,6 +3707,16 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         endQuestionCard(resolved.toolUseId, 'superseded', get);
         break;
       }
+      // #9582: a question answered (on this device or another). Every client
+      // watching the session marks its card answered with the answer that landed.
+      if (!resolvedRequestId && resolved.toolUseId && resolved.reason === QUESTION_ANSWERED_REASON) {
+        const hit = answerQuestionInSessions(
+          get().sessionStates, resolved.toolUseId, resolved, Date.now(),
+          typeof msg.sessionId === 'string' ? msg.sessionId : null,
+        );
+        if (hit) updateSession(hit.sessionId, () => ({ messages: hit.messages }));
+        break;
+      }
       if (resolvedRequestId) {
         // #8374: a prompt Stop cancelled becomes a `stopped` record, not an
         // answered deny. Shared with the dashboard, so the two cannot disagree.
@@ -4344,6 +4357,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // below only when it is not, so the news is never lost.
       const notDelivered = handleQuestionNotDelivered(msg);
       if (notDelivered && endQuestionCard(notDelivered.toolUseId, 'notDelivered', get)) break;
+      // #9582: another device's answer landed first and the card already shows it.
+      if (notDelivered && isQuestionAnswerConfirmed(get().sessionStates, notDelivered.toolUseId)) break;
 
       // A trust change the daemon refused or could not apply arrives as an error
       // envelope (no `folder_trust_result`). The banner / dialog shows the reason, so

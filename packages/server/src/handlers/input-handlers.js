@@ -15,6 +15,7 @@ import { isBoundClient } from '../environments/authority.js'
 import { isPrincipalClient, refusePrincipalHandler, sendPrincipalRefusal } from '../principal-policy.js'
 import { createLogger, sessionLogger } from '../logger.js'
 import { answerDigest } from '../question-route-map.js'
+import { RESOLVED_BY } from '../permission-resolved-by.js'
 import { pushTokenOwner } from '../utils/push-token-owner.js'
 import { INPUT_CONTEXT_CAPABILITIES, InputContextError, prepareInputContext } from '../input-context.js'
 
@@ -1633,8 +1634,51 @@ function handleUserQuestionResponse(ws, client, msg, ctx) {
     } else if (msg.answer.length > 0 || hasAnswers) {
       ctx.sessions.sessionManager.recordQuestionAnswered?.(questionSessionId, msg.toolUseId)
       // #8470: remember WHAT landed, so a duplicate of it is not called lost.
-      if (typeof msg.toolUseId === 'string') ctx.permissions.questionSessionMap.noteAnswered?.(msg.toolUseId, answerDigest(msg))
+      if (typeof msg.toolUseId === 'string') {
+        ctx.permissions.questionSessionMap.noteAnswered?.(msg.toolUseId, answerDigest(msg))
+        broadcastQuestionAnswered(msg, hasFreeform, hasAnswers, questionSessionId, ctx)
+      }
     }
+  }
+}
+
+/**
+ * #9582: tell EVERY client watching the session that this question was answered,
+ * so a second device marks its card answered instead of leaving live buttons on a
+ * question that is no longer waiting. The answering client marked its own card
+ * when it sent, and applies this echo idempotently.
+ *
+ * Reuses the question variant of `permission_resolved` (keyed by `toolUseId`, no
+ * `requestId`), which #8470 introduced for a superseded question: clients already
+ * route it by toolUseId, and one that predates this reason ignores it. Carries the
+ * answer as the answering client recorded it: the typed text for an "Other"
+ * answer, otherwise the flat `answer` summary, plus the multi-question map.
+ *
+ * `resolvedBy` is the class only (`user`): #9119 never puts a client id or device
+ * name on the wire.
+ *
+ * Only an answer the provider accepted reaches here, so a stale or refused one is
+ * never announced. An answer without a `toolUseId` (the legacy single-question
+ * path) is not announced either: no client could key a card by it, which is the
+ * behaviour before #9582. Sent to the session's viewers (the same set that may answer,
+ * `isSessionViewer`); legacy single-session mode has no session id and one
+ * audience, so it broadcasts.
+ */
+function broadcastQuestionAnswered(msg, hasFreeform, hasAnswers, questionSessionId, ctx) {
+  const frame = {
+    type: 'permission_resolved',
+    toolUseId: msg.toolUseId,
+    decision: 'answered',
+    reason: 'answered',
+    resolvedBy: RESOLVED_BY.user,
+    answer: hasFreeform ? msg.freeformText : msg.answer,
+    ...(hasAnswers ? { answers: msg.answers } : {}),
+    ...(questionSessionId ? { sessionId: questionSessionId } : {}),
+  }
+  if (questionSessionId) {
+    ctx.transport?.broadcastToSession?.(questionSessionId, frame)
+  } else {
+    ctx.transport?.broadcast?.(frame)
   }
 }
 

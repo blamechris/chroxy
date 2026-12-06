@@ -832,6 +832,8 @@ export {
   PERMISSION_ABORTED_REASON,
   // #8470 — a question a newer one replaced (the question variant of the frame).
   QUESTION_SUPERSEDED_REASON,
+  // #9582 — a question someone answered (the question variant of the frame).
+  QUESTION_ANSWERED_REASON,
   // #7380 — the one wording for the #2833 already-answered race, shared because
   // the two clients surface it through different channels (toast vs transcript).
   PERMISSION_ALREADY_ANSWERED_NOTICE,
@@ -908,6 +910,11 @@ export {
   markQuestionEnded,
   endQuestionInSessions,
   questionEndedNotice,
+  // #9582 — a question answered on another client.
+  markQuestionAnswered,
+  answerQuestionInSessions,
+  isQuestionAnswerConfirmed,
+  QUESTION_ANSWERED_ELSEWHERE_FALLBACK,
   handleUserInput,
   handleMessage,
   handleToolStart,

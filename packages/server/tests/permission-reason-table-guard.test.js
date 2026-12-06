@@ -58,6 +58,8 @@ const KNOWN_USES = posixKeys({
   'byok-session.js': 'comparison,emit,listener,relay',
   'dev-preview.js': 'frame,listener',
   'event-normalizer.js': 'comparison,frame',
+  // #9582: the answered-question frame sent to the session's viewers (reason 'answered')
+  'handlers/input-handlers.js': 'frame',
   'outgoing-policy.js': 'roster',
   'permission-manager.js': 'emit,listener',
   'permission-resolver.js': 'frame',

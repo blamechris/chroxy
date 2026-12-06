@@ -1064,7 +1064,7 @@ export const NotificationPrefsSetSchema = z.object({
  *     JSON-stringified-array shape sent by pre-#4621 dashboards (and is
  *     itself bounded by the top-level CHROXY_MAX_PAYLOAD).
  */
-const UserQuestionAnswerValueSchema = z.union([
+export const UserQuestionAnswerValueSchema = z.union([
   z.string().max(100_000),
   z.array(z.string().max(10_000)).max(100),
 ])

@@ -3250,7 +3250,7 @@ describe('handlePermissionResolved', () => {
   it('extracts requestId and decision', () => {
     expect(
       handlePermissionResolved({ requestId: 'req-1', decision: 'allow' }),
-    ).toEqual({ requestId: 'req-1', toolUseId: null, decision: 'allow', reason: null, scope: null })
+    ).toEqual({ requestId: 'req-1', toolUseId: null, decision: 'allow', reason: null, scope: null, answer: null, answers: null })
   })
 
   it('#8374: extracts the reason when the frame carries one, null otherwise', () => {

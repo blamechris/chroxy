@@ -336,6 +336,15 @@ export interface ChatMessage {
   answeredAnswers?: Record<string, string | string[]>;
   /** Timestamp when the user answered a permission prompt */
   answeredAt?: number;
+  /**
+   * #9582 — on a question card, `true` once the SERVER has announced that an
+   * answer to this question landed (`permission_resolved { toolUseId, reason:
+   * 'answered' }`, broadcast to every client watching the session). `answered`
+   * then holds the answer that landed, whichever device sent it, and a later
+   * `QUESTION_NOT_DELIVERED` for a losing concurrent answer from this client
+   * does not retract it.
+   */
+  answerConfirmed?: boolean;
   expiresAt?: number;
   /**
    * #8348 — set on a `type: 'prompt'` message that is the DURABLE RECORD of how a

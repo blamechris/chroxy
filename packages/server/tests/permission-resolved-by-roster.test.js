@@ -35,6 +35,8 @@ const EXPECTED = {
   'dev-preview.js': { 'frame-literal': 1 },
   // a BYOK subagent's event, relayed to the parent's agent_event channel unchanged
   'byok-session.js': { 'emit-relay': 1 },
+  // the answered question (#9582), announced to the session's viewers once an answer lands
+  'handlers/input-handlers.js': { 'frame-literal': 1 },
 }
 
 // Every OTHER place the string appears, with why it is not an announcement. A mention outside

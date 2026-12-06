@@ -825,11 +825,12 @@ Object.assign(EVENT_MAP, {
       })
       out.registrations = [{ map: 'permission', key: data.requestId, action: 'delete' }]
     } else if (data.toolUseId) {
-      // AskUserQuestion variant — there is no `permission_resolved` wire
-      // contract for questions (clients dismiss the prompt via the
-      // user_question_response round-trip, not via a broadcast), so don't
-      // synthesise a bogus message with `requestId`/`decision` both
-      // undefined. Only emit the cleanup registration so questionSessionMap
+      // AskUserQuestion variant — this provider event carries neither a
+      // `requestId` nor the answer, so don't synthesise a bogus message from
+      // it. An ANSWERED question is announced to the session's viewers by
+      // `broadcastQuestionAnswered` (handlers/input-handlers.js, #9582), the
+      // one place the answer text is known; emitting a frame here too would
+      // double-announce it. Only emit the cleanup registration so questionSessionMap
       // is pruned. Pre-#3736 the sdk-session re-emit was gated on
       // `requestId` and dropped the question variant entirely, so the
       // normalizer never saw it; widening the gate would now have emitted
@@ -838,7 +839,8 @@ Object.assign(EVENT_MAP, {
       // #8470: the one exception. A question a NEWER one replaced was not
       // answered by anyone, so no round-trip is coming to dismiss its card on any
       // client: say so, keyed by the question's `toolUseId`. Every other reason
-      // (answered / timeout / aborted / cleared) still emits nothing here.
+      // (answered / timeout / aborted / cleared) still emits nothing here
+      // ('answered' is announced by the WS handler, see above).
       if (data.reason === 'superseded') {
         out.messages.push({
           msg: {

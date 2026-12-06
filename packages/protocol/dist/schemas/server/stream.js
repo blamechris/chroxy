@@ -7,7 +7,7 @@
 import { z } from 'zod';
 import { MAX_SANE_DURATION_MS } from "./connection.js";
 import { TURN_OUTCOMES } from "../../turn-outcome.js";
-import { PermissionScopeSchema, CreateSessionRequestIdSchema } from "../client.js";
+import { PermissionScopeSchema, CreateSessionRequestIdSchema, UserQuestionAnswerValueSchema } from "../client.js";
 // #5515 (epic #5514): optional, additive wall-clock (ms epoch) timestamp
 // stamped on stream messages and the pong reply at broadcast time. Clients use
 // it to measure server→render latency (token-to-render) and to split RTT into
@@ -855,6 +855,13 @@ export const ServerPermissionResolvedSchema = z.object({
     // taught to say; a client reads the decision and `reason` as before.
     resolvedBy: PermissionResolvedBySchema.optional(),
     sessionId: z.string().optional(),
+    // #9582: on the ANSWERED question variant only, what was answered, so a client
+    // that did not answer shows the same answer the answering one does. `answer` is
+    // the flat summary (the typed text for an "Other" answer); `answers` is the
+    // multi-question map, when the answer carried one. Same caps as the inbound
+    // `user_question_response`.
+    answer: z.string().max(100_000).optional(),
+    answers: z.record(z.string(), UserQuestionAnswerValueSchema).refine((obj) => Object.keys(obj).length <= 100, { message: 'Too many answers (max 100)' }).optional(),
 }).superRefine((m, ctx) => {
     // Exactly one non-empty id: a permission prompt names a `requestId`, a
     // superseded question a `toolUseId`, and a frame naming both (or an empty one)
@@ -864,10 +871,18 @@ export const ServerPermissionResolvedSchema = z.object({
         ctx.addIssue({ code: 'custom', message: 'permission_resolved needs exactly one non-empty id: a requestId (permission prompt) or a toolUseId (question)' });
         return;
     }
-    // The question variant exists for ONE case (#8470); any other shape keyed by a
-    // toolUseId is not something the server sends.
-    if (m.toolUseId !== undefined && !(m.decision === 'deny' && m.reason === 'superseded')) {
-        ctx.addIssue({ code: 'custom', message: "the toolUseId variant of permission_resolved is only the superseded question: decision 'deny', reason 'superseded'" });
+    // The question variant exists for TWO cases: a question a newer one superseded
+    // (#8470), and a question someone answered (#9582), broadcast so every OTHER
+    // client watching the session marks its card answered too. Any other shape keyed
+    // by a toolUseId is not something the server sends.
+    const superseded = m.decision === 'deny' && m.reason === 'superseded';
+    const answered = m.decision === 'answered' && m.reason === 'answered';
+    if (m.toolUseId !== undefined && !superseded && !answered) {
+        ctx.addIssue({ code: 'custom', message: "the toolUseId variant of permission_resolved is a superseded question (decision 'deny', reason 'superseded') or an answered one (decision 'answered', reason 'answered')" });
+    }
+    // The answer rides only on the answered question variant.
+    if ((m.answer !== undefined || m.answers !== undefined) && !(m.toolUseId !== undefined && answered)) {
+        ctx.addIssue({ code: 'custom', message: 'answer / answers ride only on the answered question variant of permission_resolved' });
     }
 });
 /**
