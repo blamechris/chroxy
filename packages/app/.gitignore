@@ -8,6 +8,11 @@ web-build/
 *.p12
 *.key
 *.mobileprovision
+# Firebase config (carries a Google API key) and FCM service-account keys.
+# EAS supplies google-services.json through the GOOGLE_SERVICES_JSON file
+# environment variable; see app.config.js (#9583).
+google-services.json
+*firebase-adminsdk*.json
 *.orig.*
 .env
 
