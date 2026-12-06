@@ -1974,7 +1974,7 @@ describe('ClaudeTuiSession', () => {
         assert.equal(typeof session._sinkBaseFd, 'number', 'an open fd was captured')
         assert.ok(session._sinkBaseFd >= 0, 'the fd looks valid')
         assert.ok(session._sinkBaseIdentity, 'identity was recorded')
-        const live = statSync(clean)
+        const live = statSync(clean, { bigint: true })
         assert.equal(session._sinkBaseIdentity.dev, live.dev, 'captured dev matches the live base')
         assert.equal(session._sinkBaseIdentity.ino, live.ino, 'captured ino matches the live base')
         // The check this identity feeds must pass immediately after start(),
@@ -9473,7 +9473,8 @@ describe('ClaudeTuiSession — hook-sink vanish recovery (#5329)', () => {
     // Simulate what start() captured: identity of the ORIGINAL base.
     const fd0 = openSync(vanishedBase, 'r')
     session._sinkBaseFd = fd0
-    session._sinkBaseIdentity = { dev: fstatSync(fd0).dev, ino: fstatSync(fd0).ino }
+    const st0 = fstatSync(fd0, { bigint: true })
+    session._sinkBaseIdentity = { dev: st0.dev, ino: st0.ino }
 
     // Both the base AND the session dir vanish (not just the session dir).
     rmSync(vanishedBase, { recursive: true, force: true })
@@ -9589,7 +9590,7 @@ describe('ClaudeTuiSession — sink base re-validation on the poll read path (#7
     s._waitForPrompt = async () => true
     const fd = openSync(baseDir, 'r')
     s._sinkBaseFd = fd
-    const st = fstatSync(fd)
+    const st = fstatSync(fd, { bigint: true })
     s._sinkBaseIdentity = { dev: st.dev, ino: st.ino }
     return s
   }
@@ -9738,7 +9739,7 @@ describe('ClaudeTuiSession — sink base re-validation on the poll read path (#7
       // session, bound to the OWNED base — not the shared root.
       const fd = openSync(ownedBase, 'r')
       session._sinkBaseFd = fd
-      const st = fstatSync(fd)
+      const st = fstatSync(fd, { bigint: true })
       session._sinkBaseIdentity = { dev: st.dev, ino: st.ino }
 
       const errors = []
@@ -9931,7 +9932,7 @@ describe('ClaudeTuiSession — sink base re-validation on the poll read path (#7
     session._waitForPrompt = async () => true
     const fd = openSync(baseDir, 'r')
     session._sinkBaseFd = fd
-    const st = fstatSync(fd)
+    const st = fstatSync(fd, { bigint: true })
     session._sinkBaseIdentity = { dev: st.dev, ino: st.ino }
     session._hookFsTimeoutMs = 40
     const errors = []
@@ -10046,7 +10047,7 @@ describe('ClaudeTuiSession — sink base re-validation on the poll read path (#7
     session._waitForPrompt = async () => true
     const fd = openSync(baseDir, 'r')
     session._sinkBaseFd = fd
-    const st = fstatSync(fd)
+    const st = fstatSync(fd, { bigint: true })
     session._sinkBaseIdentity = { dev: st.dev, ino: st.ino }
     session._hookFsTimeoutMs = 40
 
@@ -10330,5 +10331,88 @@ describe('ClaudeTuiSession — monotonic watchdog clocks (#5332)', () => {
         else process.env.CHROXY_TUI_ENV_PASSTHROUGH = prev
       }
     })
+  })
+})
+
+// #9351 — the sink base identity is an exact BigInt (dev, ino). A Number `ino`
+// rounds everything above 2^53, so on a filesystem with 64-bit file IDs (NTFS) two
+// different directories can read as one and the swap check passes. The fake stat
+// models that: it hands back Number(id) for a plain stat and the exact BigInt for
+// `{ bigint: true }`, with two IDs that collide only as Numbers.
+describe('ClaudeTuiSession — sink base identity is compared as exact BigInts (#9351)', () => {
+  const ID_A = (1n << 60n) + 1n
+  const ID_B = (1n << 60n) + 2n
+  let base, skillsDir, session
+  beforeEach(() => {
+    base = mkdtempSync(join(tmpdir(), 'chroxy-tui-bigid-base-'))
+    chmodSync(base, 0o700)
+    skillsDir = mkdtempSync(join(tmpdir(), 'chroxy-tui-bigid-skills-'))
+    session = new ClaudeTuiSession({ cwd: '/tmp', skillsDir, repoSkillsDir: null })
+    session._sinkDir = join(base, 's-bigid')
+  })
+  afterEach(() => {
+    mock.restoreAll()
+    syncBuiltinESMExports()
+    if (session?._sinkBaseFd != null) { try { fs.closeSync(session._sinkBaseFd) } catch { /* best effort */ } }
+    rmSync(base, { recursive: true, force: true })
+    rmSync(skillsDir, { recursive: true, force: true })
+  })
+
+  const withId = (real, opts, id) => {
+    const st = Object.assign(Object.create(Object.getPrototypeOf(real)), real)
+    st.ino = opts?.bigint ? id : Number(id)
+    return st
+  }
+  const fakeFstatAs = (id) => {
+    const real = fs.fstatSync
+    mock.method(fs, 'fstatSync', (fd, opts) => withId(real(fd, opts), opts, id))
+    syncBuiltinESMExports()
+  }
+  const fakeLstatAs = (id) => {
+    const real = fs.lstatSync
+    mock.method(fs, 'lstatSync', (p, opts) => withId(real(p, opts), opts, id))
+    const realP = fs.promises.lstat
+    mock.method(fs.promises, 'lstat', async (p, opts) => withId(await realP(p, opts), opts, id))
+    syncBuiltinESMExports()
+  }
+
+  it('captures the identity as exact BigInts', () => {
+    fakeFstatAs(ID_A)
+    session._captureSinkBaseIdentity(base)
+    assert.ok(session._sinkBaseIdentity.ino === ID_A, 'the captured ino is the exact BigInt, not a rounded Number')
+    assert.equal(typeof session._sinkBaseIdentity.dev, 'bigint')
+  })
+
+  it('treats two IDs that collide only as Numbers as a different directory (sync base check)', () => {
+    fakeFstatAs(ID_A)
+    session._captureSinkBaseIdentity(base)
+    fakeLstatAs(ID_B)
+    const verdict = session._validateSinkBase()
+    assert.equal(verdict.ok, false, 'a swapped base whose ino differs only past 2^53 is caught')
+    assert.ok(/dev\/ino changed/.test(verdict.reason), 'the reason names the identity change')
+  })
+
+  it('treats two IDs that collide only as Numbers as a different directory (async base check)', async () => {
+    fakeFstatAs(ID_A)
+    session._captureSinkBaseIdentity(base)
+    fakeLstatAs(ID_B)
+    const verdict = await session._validateSinkBaseAsync()
+    assert.equal(verdict.ok, false)
+    assert.ok(/dev\/ino changed/.test(verdict.reason), 'the reason names the identity change')
+  })
+
+  it('CONTROL: the same exact ID is the same directory, sync and async', async () => {
+    fakeFstatAs(ID_A)
+    session._captureSinkBaseIdentity(base)
+    fakeLstatAs(ID_A)
+    assert.deepEqual(session._validateSinkBase(), { ok: true })
+    assert.deepEqual(await session._validateSinkBaseAsync(), { ok: true })
+  })
+
+  it('an ino of 0n (no inode numbers) still matches itself, as 0 === 0 did', () => {
+    fakeFstatAs(0n)
+    session._captureSinkBaseIdentity(base)
+    fakeLstatAs(0n)
+    assert.deepEqual(session._validateSinkBase(), { ok: true })
   })
 })

@@ -618,7 +618,7 @@ export class ClaudeTuiSession extends BaseSession {
     // SAME directory ensureOwnedBaseDir validated, not merely one that
     // currently resolves to the same path. See _validateSinkBase().
     this._sinkBaseFd = null
-    this._sinkBaseIdentity = null  // { dev, ino }
+    this._sinkBaseIdentity = null  // { dev, ino } as BigInts (#9351)
     this._sinkBaseCompromiseWarnLoggedMs = 0  // throttle the compromised-base error log
     this._term = null        // persistent PTY for the session's lifetime
     this._settingsPath = null
@@ -1221,7 +1221,7 @@ export class ClaudeTuiSession extends BaseSession {
   // per-poll base re-check (~7/s during an active turn) can't block the
   // shared event loop the same way readdir/readFile/unlink already can't.
   // See _boundedHookFs's kind switch and _validateSinkBaseAsync().
-  _hookLstat(path) { return lstat(path) }
+  _hookLstat(path) { return lstat(path, { bigint: true }) }
 
   /**
    * #7875 — bind an fd to the validated sink BASE dir and record its identity
@@ -1267,7 +1267,11 @@ export class ClaudeTuiSession extends BaseSession {
     const fd = openSync(base, flags)
     let st
     try {
-      st = fstatSync(fd)
+      // BigInt: a 64-bit file ID read as a Number loses everything above 2^53, so two
+      // different directories can compare equal (#9351). An ino of 0n (a filesystem
+      // with no inode numbers) compares equal to itself, exactly as 0 === 0 did, so
+      // that case is accepted as before and never refused.
+      st = fstatSync(fd, { bigint: true })
       if (!st.isDirectory()) {
         throw new Error(`${base} is not a directory`)
       }
@@ -1326,7 +1330,7 @@ export class ClaudeTuiSession extends BaseSession {
     const base = dirname(this._sinkDir)
     let st
     try {
-      st = lstatSync(base)
+      st = lstatSync(base, { bigint: true })
     } catch (err) {
       return { ok: false, reason: `${base} is missing or unstat-able (${err.code || err.message})` }
     }
@@ -1383,7 +1387,7 @@ export class ClaudeTuiSession extends BaseSession {
    * `ensureOwnedBaseDir` itself would enforce.
    *
    * @param {string} base
-   * @param {import('fs').Stats} st
+   * @param {import('fs').BigIntStats} st
    * @returns {{ok: true} | {ok: false, reason: string}}
    */
   _evaluateSinkBaseStat(base, st) {
@@ -1393,11 +1397,15 @@ export class ClaudeTuiSession extends BaseSession {
     // per-user profile tmpdir already provides the isolation these checks
     // stand in for. The symlink/is-a-directory checks above and the identity
     // comparison below apply everywhere.
+    // `st` is a BigInt stat (see _captureSinkBaseIdentity), so uid/mode come back
+    // as BigInts too; bring them back to Numbers for the Number arithmetic here.
     const uid = process.getuid?.()
     if (uid !== undefined) {
-      if (st.uid !== uid) return { ok: false, reason: `${base} is now owned by uid ${st.uid}, not ${uid}` }
-      if (st.mode & 0o077) {
-        return { ok: false, reason: `${base} is now group/other-accessible (mode ${(st.mode & 0o777).toString(8)})` }
+      const stUid = Number(st.uid)
+      const stMode = Number(st.mode)
+      if (stUid !== uid) return { ok: false, reason: `${base} is now owned by uid ${stUid}, not ${uid}` }
+      if (stMode & 0o077) {
+        return { ok: false, reason: `${base} is now group/other-accessible (mode ${(stMode & 0o777).toString(8)})` }
       }
     }
     if (this._sinkBaseIdentity && (st.dev !== this._sinkBaseIdentity.dev || st.ino !== this._sinkBaseIdentity.ino)) {

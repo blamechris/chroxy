@@ -172,6 +172,39 @@ describe('smoke target: resolution and refusals (#8225)', () => {
     assert.equal(other.ok, true)
   })
 
+  // #9351 — a Windows CI flake: two directories made moments apart can have 64-bit
+  // file IDs that round to one Number, so a Number (dev, ino) compare called the
+  // preview's config dir the real one and refused it. The fake stat hands back
+  // Number(id) for a plain stat and the exact BigInt for `{ bigint: true }`.
+  it('does not take a preview config dir for the real one when their file IDs collide only as Numbers (#9351)', () => {
+    const ID_REAL = (1n << 60n) + 1n
+    const ID_PREVIEW = (1n << 60n) + 2n
+    const real = join(home, '.chroxy')
+    const stat = (p, opts) => {
+      const id = p === real ? ID_REAL : ID_PREVIEW
+      return { dev: opts?.bigint ? 7n : 7, ino: opts?.bigint ? id : Number(id) }
+    }
+    const r = resolveFrom(['--preview', join(preview, 'preview.json')], {}, { stat, realpath: (p) => p })
+    assert.equal(r.ok, true, 'the preview is a different directory, so it is accepted')
+    // CONTROL: the same exact ID is the same directory and is refused.
+    const same = (p, opts) => ({ dev: opts?.bigint ? 7n : 7, ino: opts?.bigint ? ID_REAL : Number(ID_REAL) })
+    const refused = resolveFrom(['--preview', join(preview, 'preview.json')], {}, { stat: same, realpath: (p) => p })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.kind, 'refused')
+  })
+
+  it('an ino of 0n (no inode numbers) proves nothing, so the spelling check decides (#9351)', () => {
+    const zero = () => ({ dev: 7n, ino: 0n })
+    const accepted = resolveFrom(['--preview', join(preview, 'preview.json')], {}, { stat: zero, realpath: (p) => p })
+    assert.equal(accepted.ok, true, 'a different directory is not every directory just because inodes are 0')
+    // CONTROL: the real dir under its own spelling is still refused by the spelling check.
+    const rec = join(root, 'zero-real.json')
+    writeFileSync(rec, JSON.stringify({ port: 9444, configDir: join(home, '.chroxy') }))
+    const refused = resolveFrom(['--preview', rec], {}, { stat: zero, realpath: (p) => p })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.kind, 'refused')
+  })
+
   it('on the real filesystem, a differently-cased spelling of the real dir is refused when the volume folds case', (t) => {
     const probe = join(root, 'CasE-probe')
     mkdirSync(probe)

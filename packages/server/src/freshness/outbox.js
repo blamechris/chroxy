@@ -107,7 +107,10 @@ export function openOutbox(file) {
       // A consumer that rotated or truncated the file: what was read of it is stale.
       let seen = null
       try {
-        seen = fs.statSync(file)
+        // BigInt, so a 64-bit file ID that a Number would round cannot make two
+        // different files read as one (#9351). An ino of 0n (no inode numbers) equals
+        // itself, as 0 === 0 did, so there rotation is still caught by the size check only.
+        seen = fs.statSync(file, { bigint: true })
       } catch {
         seen = null
       }
@@ -123,7 +126,7 @@ export function openOutbox(file) {
       }
       tail.open = false
       tail.recs.add(record.rec)
-      const after = fs.statSync(file)
+      const after = fs.statSync(file, { bigint: true })
       known = { ino: after.ino, size: after.size }
       return 'written'
     },

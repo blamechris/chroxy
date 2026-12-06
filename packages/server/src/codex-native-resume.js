@@ -28,12 +28,17 @@ export function nativeMachineId() {
   } catch { /* unverified ownership refuses resume */ }
   return null
 }
+// The digest is persisted (saved ownership is compared on restore), so an ID that a
+// Number holds exactly keeps its Number form: JSON.stringify(1234) is not "1234". An ID
+// that does not round-trip exactly was rounded by the old Number stat and could collide
+// (#9351), so its exact decimal string is used instead. 0n (no inode numbers) stays 0.
+const exactId = v => (BigInt(Number(v)) === v ? Number(v) : String(v))
 function directoryBinding(path) {
   if (!text(path) || !isAbsolute(path)) fail('OWNERSHIP_UNKNOWN', 'directory ownership cannot be verified')
   try {
-    const canonical = realpathSync(path), stat = statSync(canonical)
+    const canonical = realpathSync(path), stat = statSync(canonical, { bigint: true })
     if (!stat.isDirectory()) throw new Error('not directory')
-    return { path: canonical, binding: digest([canonical, stat.dev, stat.ino, stat.uid]) }
+    return { path: canonical, binding: digest([canonical, exactId(stat.dev), exactId(stat.ino), Number(stat.uid)]) }
   } catch { return fail('DIRECTORY_UNAVAILABLE', 'the original working directory or native store is unavailable') }
 }
 export function bindNativeOwnership({ cwd, codexHome, machineId = nativeMachineId(), ownerId = process.getuid?.() } = {}) {
