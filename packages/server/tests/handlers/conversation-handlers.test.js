@@ -304,6 +304,28 @@ describe('conversation-handlers', () => {
       assert.ok(switched, 'session_switched not sent')
     })
 
+    it('names a taken-over session after its first prompt instead of "Resumed"', async () => {
+      const sessions = new Map()
+      const session = createMockSession()
+      session.resumeSessionId = '00000000-0000-0000-0000-000000000001'
+      sessions.set('new-id', { session, name: 'x', cwd: '/home/user' })
+      const ctx = makeCtx(sessions)
+      ctx.sessions.sessionManager.createSession = createSpy(() => 'new-id')
+      ctx.sessions.sessionManager.readEarlierTurns = async () => ({
+        entries: [{ type: 'user_input', content: 'Polish the mobile tabs' }],
+        truncated: false,
+        unavailable: null,
+      })
+
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), {
+        conversationId: '00000000-0000-0000-0000-000000000001',
+        cwd: homedir(),
+      }, ctx)
+
+      assert.deepEqual(ctx._sent.filter(m => m.type === 'session_error'), [])
+      assert.equal(ctx.sessions.sessionManager.createSession.lastCall[0].name, 'Polish the mobile tabs')
+    })
+
     // Issue #2904: bound-token clients get SESSION_TOKEN_MISMATCH when they
     // try to resume a conversation (which creates a new session). The error
     // payload must include the bound session's id + name so the client can

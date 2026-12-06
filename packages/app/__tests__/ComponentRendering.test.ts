@@ -86,9 +86,8 @@ describe('InputBar component', () => {
 
   test('shows placeholder text for different states', () => {
     expect(inputBarSrc).toMatch(/placeholder=\{/)
-    expect(inputBarSrc).toMatch(/Message Claude/)
-    expect(inputBarSrc).toMatch(/Connecting to Claude/)
-    expect(inputBarSrc).toMatch(/Reconnecting/)
+    // The wording lives in composerPlaceholder (asserted by value in sessionChromeLayout.test.ts).
+    expect(inputBarSrc).toMatch(/placeholder=\{composerPlaceholder\(/)
   })
 
   test('supports slash command dropdown', () => {

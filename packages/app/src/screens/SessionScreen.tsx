@@ -15,9 +15,19 @@ import {
   LayoutAnimation,
   ScrollView,
   ActivityIndicator as RNActivityIndicator,
+  useWindowDimensions,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
-import { chromeMaxHeight } from '../utils/sessionChromeLayout';
+import { chromeMaxHeight, isNarrowWidth } from '../utils/sessionChromeLayout';
+import {
+  useBannerAcks,
+  dismissBanner,
+  acknowledgeFolderTrust,
+  clearFolderTrustAck,
+  folderTrustFingerprint,
+  isFolderTrustAcknowledged,
+  restoreFailureAckKey,
+} from '../utils/bannerAcks';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useConnectionStore, selectMessages, selectClaudeReady, selectStreamingMessageId, selectActiveModel, selectActiveProviderModels, selectActivePermissionModes, selectPermissionMode, selectContextOccupancy, selectLastResultCost, selectLastResultDuration, selectIsIdle, selectQueuedMessages, stripAnsi, nextMessageId } from '../store/connection';
 import type { ChatMessage, ConnectionPhase, AgentInfo, McpServer, DevPreview } from '../store/connection';
@@ -160,6 +170,11 @@ export function SessionScreen() {
   const keyboardHeight = useKeyboardHeight();
   const [containerHeight, setContainerHeight] = useState(0);
   const layout = useLayout();
+  // #9594: compact chrome on phones in portrait.
+  const { width: windowWidth } = useWindowDimensions();
+  const narrow = isNarrowWidth(windowWidth);
+  const bannerAcks = useBannerAcks();
+  const [folderTrustOpenRequest, setFolderTrustOpenRequest] = useState(0);
   useAndroidSessionNotification();
 
   // Individual selectors for state values — avoids subscribing to every store change
@@ -655,6 +670,14 @@ export function SessionScreen() {
 
   // Determine if the active session has a terminal (PTY sessions do, CLI sessions don't)
   const activeSession = sessions.find((s) => s.sessionId === activeSessionId);
+  // #9594: the project-settings notice is acknowledged once per folder per device and
+  // returns only when the folder's trust status or settings digest changes.
+  const folderTrustKey = activeSession ? (activeSession.repoCwd ?? activeSession.cwd ?? null) : null;
+  const folderTrustPrint = folderTrustFingerprint(folderTrust);
+  const folderTrustVisible = !!folderTrust && folderTrust.appliesFrom !== 'n/a'
+    && (folderTrust.status === 'trusted' || folderTrust.status === 'untrusted');
+  const folderTrustAcknowledged = folderTrustVisible
+    && isFolderTrustAcknowledged(bannerAcks, folderTrustKey, folderTrustPrint);
   // #5987 — a user-shell ($SHELL PTY) session is terminal-only and drives the
   // #5835 mirror channel (terminal_subscribe / terminal_output / terminal_resize)
   // instead of claude-tui's legacy 'raw' + `resize` path. isPtyMirror gates the
@@ -1495,6 +1518,20 @@ export function SessionScreen() {
             </Text>
           </TouchableOpacity>
           <View style={{ flex: 1 }} />
+          {folderTrustAcknowledged && folderTrust && (
+            <TouchableOpacity
+              style={styles.diffButton}
+              testID="folder-trust-status-icon"
+              onPress={() => {
+                if (folderTrust.status === 'untrusted') setFolderTrustOpenRequest((n) => n + 1);
+                else if (folderTrustKey) clearFolderTrustAck(folderTrustKey);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={folderTrust.status === 'untrusted' ? "Project settings are not loaded. See why" : 'Project settings are trusted. Show details'}
+            >
+              <Icon name="folder" size={16} color={folderTrust.status === 'untrusted' ? COLORS.accentOrange : COLORS.textMuted} />
+            </TouchableOpacity>
+          )}
           <TouchableOpacity
             style={styles.diffButton}
             onPress={() => setShowMoreTools((prev) => !prev)}
@@ -1845,7 +1882,7 @@ export function SessionScreen() {
         )}
 
         {/* Server error banners */}
-        {serverErrors.map((err) => (
+        {serverErrors.filter((err) => { const k = restoreFailureAckKey(err); return !(k && bannerAcks.dismissed[k]); }).map((err) => (
           <View
             key={err.id}
             style={[
@@ -1864,7 +1901,12 @@ export function SessionScreen() {
                 {err.message}
               </Text>
               <TouchableOpacity
-                onPress={() => dismissServerError(err.id)}
+                onPress={() => {
+                  // #9594: a restore failure stays dismissed on this device across reconnects.
+                  const ackKey = restoreFailureAckKey(err);
+                  if (ackKey) dismissBanner(ackKey);
+                  dismissServerError(err.id);
+                }}
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 accessibilityRole="button"
                 accessibilityLabel="Dismiss server error"
@@ -1926,6 +1968,9 @@ export function SessionScreen() {
             error={folderTrustError}
             onTrust={(digest) => trustFolder(activeSessionId, digest)}
             onUntrust={() => untrustFolder(activeSessionId)}
+            acknowledged={folderTrustAcknowledged}
+            onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
+            openRequest={folderTrustOpenRequest}
           />
         )}
 
@@ -1971,9 +2016,24 @@ export function SessionScreen() {
         )}
 
         {/* Pull-request and CI status */}
-        <SessionCiChip status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} />
-        {/* Dev server preview banner */}
-        <DevPreviewBanner key={activeSessionId} requests={devPreviewRequests} previews={devPreviews} onClose={closeDevPreview} onOpen={openDevPreview} />
+        {narrow ? (
+          // #9594: on a phone the PR chip and the preview control share one row.
+          <DevPreviewBanner
+            key={activeSessionId}
+            compact
+            requests={devPreviewRequests}
+            previews={devPreviews}
+            onClose={closeDevPreview}
+            onOpen={openDevPreview}
+            leading={prStatus ? <SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} /> : undefined}
+          />
+        ) : (
+          <>
+            <SessionCiChip status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} />
+            {/* Dev server preview banner */}
+            <DevPreviewBanner key={activeSessionId} requests={devPreviewRequests} previews={devPreviews} onClose={closeDevPreview} onOpen={openDevPreview} />
+          </>
+        )}
 
         {/* Web tasks panel (Claude Code Web cloud delegation) */}
         {webTasks.length > 0 && (

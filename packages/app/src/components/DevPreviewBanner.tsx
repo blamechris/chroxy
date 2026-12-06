@@ -9,9 +9,12 @@ interface DevPreviewBannerProps {
   onClose: (port: number) => void;
   onOpen?: (port: number) => boolean;
   requests?: DevPreviewRequestState[];
+  /** #9594: narrow screens — a short label, and `leading` shares the button's row. */
+  compact?: boolean;
+  leading?: React.ReactNode;
 }
 
-export function DevPreviewBanner({ previews, onClose, onOpen, requests }: DevPreviewBannerProps) {
+export function DevPreviewBanner({ previews, onClose, onOpen, requests, compact = false, leading }: DevPreviewBannerProps) {
   const [expanded, setExpanded] = useState(false);
   const [port, setPort] = useState('');
   const [sentPort, setSentPort] = useState<number | null>(null);
@@ -20,11 +23,15 @@ export function DevPreviewBanner({ previews, onClose, onOpen, requests }: DevPre
   const valid = /^\d+$/.test(port) && value >= 1024 && value <= 65535;
   const status = requests?.find(request => request.port === sentPort);
   const pending = sentPort !== null && (status ? isDevPreviewPending(status) : requests === undefined);
-  if (previews.length === 0 && !onOpen) return null;
+  if (previews.length === 0 && !onOpen && !leading) return null;
 
   return (
     <View style={styles.container}>
-      {onOpen && <TouchableOpacity style={styles.requestButton} accessibilityLabel="Preview HTTP service" testID="dev-preview-request-toggle" onPress={() => setExpanded(!expanded)}><Text style={styles.label}>Preview HTTP service</Text></TouchableOpacity>}
+      <View style={styles.toolsRow}>
+        {leading}
+        <View style={styles.spacer} />
+        {onOpen && <TouchableOpacity style={styles.requestButton} accessibilityLabel="Preview HTTP service" testID="dev-preview-request-toggle" onPress={() => setExpanded(!expanded)}><Text style={styles.label}>{compact ? 'Preview' : 'Preview HTTP service'}</Text></TouchableOpacity>}
+      </View>
       {expanded && <View>
         <Text style={styles.url}>HTTP only; no WebSockets or reconnect. Service must run in this session directory on 127.0.0.1. Primary token required.</Text>
         <Text style={styles.url}>Public URL; Chroxy adds no authentication. Review the service and Allow once in the consent prompt.</Text>
@@ -66,6 +73,8 @@ export function DevPreviewBanner({ previews, onClose, onOpen, requests }: DevPre
 }
 
 const styles = StyleSheet.create({
+  toolsRow: { flexDirection: 'row', alignItems: 'center' },
+  spacer: { flex: 1 },
   requestButton: { minHeight: 48, minWidth: 48, justifyContent: 'center', padding: 8 },
   portInput: { minHeight: 48, color: COLORS.textPrimary, borderWidth: 1, borderColor: COLORS.accentBlueBorder, padding: 8 },
   container: {
