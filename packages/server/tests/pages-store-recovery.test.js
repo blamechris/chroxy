@@ -196,6 +196,44 @@ test('round trip: replace writes slug-bearing names and leaves no dot-dir', () =
   } finally { cleanup() }
 })
 
+test('unreadable manifest (malformed index.json): every .old is kept, .staging still swept, no throw', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writeFileSync(join(dir, 'index.json'), '{not json')
+    writePage(dir, swapDirName('old', SLUG, N1), OLD_HTML)
+    writePage(dir, `.old-${N2}`, '<h1>legacy old</h1>')
+    writePage(dir, swapDirName('staging', SLUG, N2), NEW_HTML)
+    assert.doesNotThrow(() => new PagesStore({ pagesDir: dir }))
+    assert.deepEqual(listing(dir), [swapDirName('old', SLUG, N1), `.old-${N2}`, 'index.json'].sort())
+    assert.equal(readFileSync(join(dir, swapDirName('old', SLUG, N1), 'index.html'), 'utf8'), OLD_HTML)
+    assert.equal(readFileSync(join(dir, `.old-${N2}`, 'index.html'), 'utf8'), '<h1>legacy old</h1>')
+  } finally { cleanup() }
+})
+
+test('unreadable manifest (no index.json): every .old is kept, .staging still swept', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writePage(dir, swapDirName('old', SLUG, N1), OLD_HTML)
+    writePage(dir, `.old-${N2}`, '<h1>legacy old</h1>')
+    writePage(dir, `.staging-${N1}`, NEW_HTML)
+    void new PagesStore({ pagesDir: dir })
+    assert.deepEqual(listing(dir), [swapDirName('old', SLUG, N1), `.old-${N2}`].sort())
+    assert.equal(readFileSync(join(dir, swapDirName('old', SLUG, N1), 'index.html'), 'utf8'), OLD_HTML)
+    assert.equal(readFileSync(join(dir, `.old-${N2}`, 'index.html'), 'utf8'), '<h1>legacy old</h1>')
+  } finally { cleanup() }
+})
+
+test('control: a valid manifest does not list the slug, so its orphan .old is swept', () => {
+  const { dir, cleanup } = pagesDir()
+  try {
+    writeManifest(dir, { [SLUG2]: {} })
+    writePage(dir, SLUG2, OLD_HTML)
+    writePage(dir, swapDirName('old', SLUG, N1), OLD_HTML)
+    void new PagesStore({ pagesDir: dir })
+    assert.deepEqual(listing(dir), ['index.json', SLUG2].sort())
+  } finally { cleanup() }
+})
+
 // ── failure injection: a renameSync that throws during recovery ──────────────
 let failRename = false
 mock.module('node:fs', {

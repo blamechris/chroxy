@@ -164,6 +164,9 @@ export class PagesStore {
    * A legacy .staging-<nonce> (no slug in the name) was never committed and is
    * always swept; a legacy .old-<nonce> may be the only copy of a page whose slug
    * cannot be known, so it is swept only when every manifest slug has its dir.
+   * When the manifest could not be read (missing or malformed index.json) no .old
+   * dir is removed at all, since it may be the only copy of a page; .staging dirs
+   * are still swept because they are never committed content.
    */
   _recoverInterruptedReplaces() {
     try {
@@ -238,18 +241,24 @@ export class PagesStore {
       // Every manifest slug has its live dir? (gates legacy .old removal)
       const allLive = Object.keys(this._manifest.pages).every((s) => !isValidSlug(s) || liveIsDir(s))
 
+      let keptUnreadable = 0
       for (const group of olds.values()) {
         for (const g of group) {
           if (keep.has(g.path)) continue
+          if (!this._manifestFromDisk) { keptUnreadable += 1; continue }
           remove(g, 'swept stray')
         }
       }
       for (const item of sweepable) {
+        if (item.kind === 'old' && !this._manifestFromDisk) { keptUnreadable += 1; continue }
         if (item.kind === 'old' && !item.slug && !allLive) {
           log.warn(`kept legacy ${item.name}: a manifest page is missing its directory`)
           continue
         }
         remove(item, 'swept stray')
+      }
+      if (keptUnreadable > 0) {
+        log.warn(`kept ${keptUnreadable} .old dir(s): the pages manifest could not be read, so they may hold the only copy of a page`)
       }
     } catch (err) {
       try { log.warn(`page replace recovery failed: ${err?.message}`) } catch { /* never throw */ }
@@ -262,9 +271,14 @@ export class PagesStore {
   }
 
   _loadManifest() {
+    // True only when index.json was read, parsed and had the valid shape. Read
+    // solely by _recoverInterruptedReplaces: an empty manifest from a failed read
+    // is not evidence that nothing needs keeping.
+    this._manifestFromDisk = false
     try {
       const raw = JSON.parse(readFileSync(this._manifestPath, 'utf8'))
       if (raw && typeof raw === 'object' && raw.pages && typeof raw.pages === 'object') {
+        this._manifestFromDisk = true
         return { version: MANIFEST_VERSION, pages: raw.pages }
       }
     } catch {
