@@ -182,6 +182,9 @@ export function checkProjectRules({ root = ROOT, machinePath, cwd } = {}) {
   }
 }
 
+// One AGENTS.md byte costs exactly one chain byte (measured: +1/+10/+100 bytes
+// moved the margin by -1/-10/-100; the CLAUDE.md/GEMINI.md adapters are not
+// counted), so margin minus the floor is the AGENTS.md growth still allowed.
 if (isEntryPoint(import.meta.url)) {
   try {
     const options = {}
@@ -194,7 +197,7 @@ if (isEntryPoint(import.meta.url)) {
       options[key] = args.shift()
     }
     const result = checkProjectRules(options)
-    for (const chain of result.chains) console.log(`project-rules: ${chain.directory} ${chain.bytes}/${DOC_CAP_BYTES} bytes; margin=${chain.margin}`)
+    for (const chain of result.chains) console.log(`project-rules: ${chain.directory} ${chain.bytes}/${DOC_CAP_BYTES} bytes; margin=${chain.margin}; agents-md headroom=${chain.margin - MIN_MARGIN_BYTES} bytes`)
     console.log(`PROJECT_RULES_OK: authored source and adapters verified; ${result.chains.length} chain(s); coverage=${result.coverage}; machine=${result.machineBytes} bytes (${result.machineMeasured ? 'measured' : 'portable budget'}); separators=${Buffer.byteLength(DOC_SEPARATOR)} bytes`)
   } catch (err) {
     console.error(`::error::project-rules: ${err.message}`)
