@@ -361,7 +361,7 @@ describe('provider connect handlers (#9579)', () => {
       assert.match(last().warning, /legacy 'providers' id-list/)
     })
 
-    for (const [name, bad] of [['a space', `${KEY} x`], ['an embedded newline', `${KEY}\nINJECT`], ['a quote', `"${KEY}"`]]) {
+    for (const [name, bad] of [['a space', `${KEY} x`], ['an embedded newline', `${KEY}\nINJECT`], ['a quote', `${KEY}"`]]) {
       it(`rejects a key with ${name} as INVALID_REQUEST before any network call`, async () => {
         await connect(ws, primary(), { type: 'provider_connect', provider: 'openrouter', apiKey: bad }, ctx)
         assert.equal(last().code, 'INVALID_REQUEST')

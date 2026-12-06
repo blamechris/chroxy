@@ -99,7 +99,11 @@ export async function validateOpenRouterKey(apiKey, { fetchFn, timeoutMs }) {
 function abortable(promise, signal) {
   return new Promise((resolve, reject) => {
     const onAbort = () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
-    if (signal.aborted) return onAbort()
+    if (signal.aborted) {
+      // Observe the abandoned promise so its later rejection is not unhandled.
+      promise.catch(() => {})
+      return onAbort()
+    }
     signal.addEventListener('abort', onAbort, { once: true })
     promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort))
   })
