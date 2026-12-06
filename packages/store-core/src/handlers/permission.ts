@@ -147,6 +147,25 @@ export interface PermissionResolvedPayload {
    * and a daemon older than the field. Only `'session'` is acted on.
    */
   scope: string | null
+  /**
+   * #9582: on the ANSWERED question variant (`reason: 'answered'`), the flat answer
+   * that landed (the typed text for an "Other" answer), or null.
+   */
+  answer: string | null
+  /** #9582: the multi-question answers map on the answered question variant, or null. */
+  answers: Record<string, string | string[]> | null
+}
+
+/** #9582: keep only the well-formed entries of a wire `answers` map. */
+function parseAnswersField(msg: Record<string, unknown>): Record<string, string | string[]> | null {
+  const raw = msg.answers
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const out: Record<string, string | string[]> = {}
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof v === 'string') out[k] = v
+    else if (Array.isArray(v) && v.every((x) => typeof x === 'string')) out[k] = v as string[]
+  }
+  return Object.keys(out).length > 0 ? out : null
 }
 
 export function handlePermissionResolved(
@@ -158,6 +177,8 @@ export function handlePermissionResolved(
     decision: parseRawStringField(msg, 'decision'),
     reason: parseRawStringField(msg, 'reason'),
     scope: parseRawStringField(msg, 'scope'),
+    answer: parseRawStringField(msg, 'answer'),
+    answers: parseAnswersField(msg),
   }
 }
 
@@ -222,6 +243,14 @@ export const PERMISSION_TIMEOUT_REASON = 'timeout'
  * (`toolUseId`, no `requestId`).
  */
 export const QUESTION_SUPERSEDED_REASON = 'superseded'
+
+/**
+ * #9582: the `permission_resolved` reason for a QUESTION someone answered. The
+ * server broadcasts it to every client watching the session once an answer lands,
+ * so a client that did not answer marks its card answered too. Acted on only on
+ * the question variant (`toolUseId`, no `requestId`).
+ */
+export const QUESTION_ANSWERED_REASON = 'answered'
 
 /**
  * Apply a `permission_resolved` frame to the prompt message it resolves. The one

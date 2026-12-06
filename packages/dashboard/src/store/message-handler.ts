@@ -120,8 +120,12 @@ import {
   // #8470 — a question that ended with no answer: replaced by a newer one
   // (permission_resolved, question variant) or answered into nothing (error).
   QUESTION_SUPERSEDED_REASON,
+  QUESTION_ANSWERED_REASON,
   handleQuestionNotDelivered,
   endQuestionInSessions,
+  answerQuestionInSessions,
+  markQuestionAnswered,
+  isQuestionAnswerConfirmed,
   markQuestionEnded,
   handlePermissionTimeout as sharedPermissionTimeout,
   handleTokenRotated as sharedTokenRotated,
@@ -3181,6 +3185,26 @@ function endQuestionCard(toolUseId: string, kind: 'superseded' | 'notDelivered',
   return false;
 }
 
+/**
+ * #9582: mark a question card answered with the answer the server says landed,
+ * wherever it sits: every session state, then the flat `messages`.
+ */
+function answerQuestionCard(
+  toolUseId: string,
+  payload: { answer: string | null; answers: Record<string, string | string[]> | null },
+  get: MsgGet,
+  set: MsgSet,
+): void {
+  const now = Date.now();
+  const hit = answerQuestionInSessions(get().sessionStates, toolUseId, payload, now);
+  if (hit) {
+    updateSession(hit.sessionId, () => ({ messages: hit.messages }));
+    return;
+  }
+  const flat = markQuestionAnswered(get().messages, toolUseId, payload, now);
+  if (flat) set({ messages: flat });
+}
+
 function handlePermissionResolved(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
   // Another client resolved this permission — dismiss the prompt on this client.
   // The permission_request may have been stored in ANY session state (whichever tab
@@ -3195,6 +3219,13 @@ function handlePermissionResolved(msg: Record<string, unknown>, get: MsgGet, set
   // and no requestId.
   if (!resolvedRequestId && resolved.toolUseId && resolved.reason === QUESTION_SUPERSEDED_REASON) {
     endQuestionCard(resolved.toolUseId, 'superseded', get, set);
+    return;
+  }
+  // #9582: a question answered (on this client or another). Every client watching
+  // the session marks its card answered with the answer that landed, so a second
+  // device does not keep live buttons on a question nobody is asking any more.
+  if (!resolvedRequestId && resolved.toolUseId && resolved.reason === QUESTION_ANSWERED_REASON) {
+    answerQuestionCard(resolved.toolUseId, resolved, get, set);
     return;
   }
   if (resolvedRequestId) {
@@ -7717,6 +7748,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // is the signal); a toast only when it is not, so the news is never lost.
       const notDelivered = handleQuestionNotDelivered(msg);
       if (notDelivered && endQuestionCard(notDelivered.toolUseId, 'notDelivered', get, set)) break;
+      // #9582: another client's answer landed first and the card already shows it.
+      if (notDelivered && isQuestionAnswerConfirmed(get().sessionStates, notDelivered.toolUseId, get().messages)) break;
       // #3588: clear any in-flight skill_trust_grant whose requestId
       // matches this error envelope so the SkillsPanel "Pending review"
       // row's disabled state lifts. Without this, an INVALID_AUTHOR /

@@ -447,6 +447,8 @@ export declare const ServerPermissionResolvedSchema: z.ZodObject<{
         label: z.ZodOptional<z.ZodString>;
     }, z.core.$strip>>;
     sessionId: z.ZodOptional<z.ZodString>;
+    answer: z.ZodOptional<z.ZodString>;
+    answers: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodUnion<readonly [z.ZodString, z.ZodArray<z.ZodString>]>>>;
 }, z.core.$strip>;
 /**
  * #8348: how a permission prompt ENDED, as a durable history entry.

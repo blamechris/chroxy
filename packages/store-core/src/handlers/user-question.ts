@@ -14,6 +14,7 @@
 import type { ChatMessage, ChatMessageQuestion } from '../types'
 import { nextMessageId } from '../utils'
 import { parseUserInputMessage } from '../user-input-handler'
+import { formatQuestionAnswerSummary } from '../question-answer-summary'
 import {
   QUESTION_INTERRUPTED_PLACEHOLDER,
   QUESTION_SUPERSEDED_PLACEHOLDER,
@@ -263,6 +264,8 @@ export function markQuestionEnded(
   let changed = false
   const next = messages.map((m) => {
     if (m.type !== 'prompt' || m.requestId || m.toolUseId !== toolUseId) return m
+    // #9582: the server announced the answer that landed; nothing retracts it.
+    if (m.answerConfirmed) return m
     if (isQuestionNoAnswerToken(m.answered)) return m
     if (kind === 'superseded' && m.answered != null && m.answered !== REPLAY_RESOLVED_PLACEHOLDER) return m
     changed = true
@@ -295,6 +298,106 @@ export function endQuestionInSessions(
     if (messages) return { sessionId, messages }
   }
   return null
+}
+
+// ---------------------------------------------------------------------------
+// A question answered on another client (#9582)
+//
+// `permission_resolved { toolUseId, reason: 'answered', answer, answers? }` is
+// broadcast to every client watching the session once an answer lands. The
+// answering client already marked its card when it sent; every other client's
+// card was still waiting, with live buttons, on a question nobody is asking any
+// more. Both clients apply the frame through `answerQuestionInSessions`.
+// ---------------------------------------------------------------------------
+
+/** The answer an answered-question frame carries (see `PermissionResolvedPayload`). */
+export interface QuestionAnsweredPayload {
+  answer: string | null
+  answers: Record<string, string | string[]> | null
+}
+
+/** What a card says once answered without a readable answer (an older daemon's frame). */
+export const QUESTION_ANSWERED_ELSEWHERE_FALLBACK = 'Answered'
+
+/**
+ * Mark a question card answered with the answer the server says landed. Returns a
+ * new messages array, or `null` when no card changed.
+ *
+ * The answer is recorded exactly as the answering client records its own: the
+ * multi-question map's summary (`formatQuestionAnswerSummary`) plus the map in
+ * `answeredAnswers`, or else the flat answer. The server's word wins over
+ * anything this client holds: a pending card, the replay sweep's '(resolved)', a
+ * no-answer token ("not delivered" from a concurrent answer of this client's that
+ * lost the race), or this client's own different answer that lost. A card that
+ * already holds the same answer only gains `answerConfirmed`, so the echo to the
+ * answering client changes nothing it shows. A card already confirmed is left
+ * alone: the server announces one answer per question.
+ */
+export function markQuestionAnswered(
+  messages: ChatMessage[],
+  toolUseId: string,
+  payload: QuestionAnsweredPayload,
+  now: number,
+): ChatMessage[] | null {
+  const answers = payload.answers && Object.keys(payload.answers).length > 0 ? payload.answers : null
+  const summary = answers
+    ? formatQuestionAnswerSummary(answers)
+    : payload.answer || QUESTION_ANSWERED_ELSEWHERE_FALLBACK
+  let changed = false
+  const next = messages.map((m) => {
+    if (m.type !== 'prompt' || m.requestId || m.toolUseId !== toolUseId) return m
+    if (m.answerConfirmed) return m
+    changed = true
+    if (m.answered === summary) return { ...m, answerConfirmed: true }
+    const { answeredAnswers: _dropped, ...rest } = m
+    return {
+      ...rest,
+      answered: summary,
+      ...(answers ? { answeredAnswers: answers } : {}),
+      answeredAt: now,
+      answerConfirmed: true,
+    }
+  })
+  return changed ? next : null
+}
+
+/**
+ * {@link markQuestionAnswered} over every session a client holds (the card may sit
+ * in a background session's transcript). Returns the session that changed and its
+ * new messages, or `null`. The caller owns the store write.
+ */
+export function answerQuestionInSessions(
+  sessions: Record<string, { messages: ChatMessage[] } | undefined>,
+  toolUseId: string,
+  payload: QuestionAnsweredPayload,
+  now: number,
+): { sessionId: string; messages: ChatMessage[] } | null {
+  for (const sessionId of Object.keys(sessions)) {
+    const ss = sessions[sessionId]
+    if (!ss) continue
+    const messages = markQuestionAnswered(ss.messages, toolUseId, payload, now)
+    if (messages) return { sessionId, messages }
+  }
+  return null
+}
+
+/**
+ * Whether a question card for `toolUseId` already holds a server-confirmed answer,
+ * in any session or in `flat` (the dashboard's flat message list). A
+ * `QUESTION_NOT_DELIVERED` for such a question is fully handled: the card already
+ * shows the answer that landed, so neither client raises its fallback toast.
+ */
+export function isQuestionAnswerConfirmed(
+  sessions: Record<string, { messages: ChatMessage[] } | undefined>,
+  toolUseId: string,
+  flat?: readonly ChatMessage[],
+): boolean {
+  const confirmed = (m: ChatMessage) =>
+    m.type === 'prompt' && !m.requestId && m.toolUseId === toolUseId && m.answerConfirmed === true
+  for (const ss of Object.values(sessions)) {
+    if (ss?.messages.some(confirmed)) return true
+  }
+  return flat ? flat.some(confirmed) : false
 }
 
 /**
