@@ -57,6 +57,7 @@ describe('a question answered on another client (#9582)', () => {
   let store: ReturnType<typeof createMockStore>
   const messages = () =>
     (store.getState().sessionStates['sess-1'] as unknown as { messages: Array<Record<string, unknown>> }).messages
+  const at = (i: number) => messages()[i] as Record<string, unknown>
   const seed = (msgs: Array<Record<string, unknown>>) => {
     store = createMockStore({
       activeSessionId: 'sess-1',
@@ -75,7 +76,8 @@ describe('a question answered on another client (#9582)', () => {
 
   it('the waiting card reads answered with the other client\'s answer; other cards are untouched', () => {
     handleMessage(answeredFrame())
-    const [m, other] = messages()
+    const m = at(0)
+    const other = at(1)
     expect(m.answered).toBe('Yes')
     expect(m.answerConfirmed).toBe(true)
     expect(typeof m.answeredAt).toBe('number')
@@ -84,7 +86,7 @@ describe('a question answered on another client (#9582)', () => {
 
   it('a multi-question answer is recorded as the answering client records it: summary plus map', () => {
     handleMessage(answeredFrame({ answer: 'ignored summary', answers: { 'Push test?': 'Yes', 'Which?': ['A', 'B'] } }))
-    const m = messages()[0]
+    const m = at(0)
     expect(m.answered).toBe('Push test?: Yes | Which?: A, B')
     expect(m.answeredAnswers).toEqual({ 'Push test?': 'Yes', 'Which?': ['A', 'B'] })
   })
@@ -92,7 +94,7 @@ describe('a question answered on another client (#9582)', () => {
   it('the echo to the answering client changes nothing it shows', () => {
     seed([card({ answered: 'Yes', answeredAt: 5 })])
     handleMessage(answeredFrame())
-    const m = messages()[0]
+    const m = at(0)
     expect(m.answered).toBe('Yes')
     expect(m.answeredAt).toBe(5)
     expect(m.answerConfirmed).toBe(true)
@@ -102,7 +104,7 @@ describe('a question answered on another client (#9582)', () => {
     seed([card({ answered: 'No', answeredAt: 5 })])
     handleMessage(answeredFrame())
     handleMessage({ type: 'error', requestId: null, code: 'QUESTION_NOT_DELIVERED', message: 'Your answer was not delivered', toolUseId: 'ask-1', sessionId: 'sess-1', fatal: false })
-    const m = messages()[0]
+    const m = at(0)
     expect(m.answered).toBe('Yes')
     expect(m.answerConfirmed).toBe(true)
     expect(store.getState().addServerError).not.toHaveBeenCalled()
@@ -111,7 +113,7 @@ describe('a question answered on another client (#9582)', () => {
   it('replaces a "not delivered" verdict that arrived first', () => {
     seed([card({ answered: '(not delivered)' })])
     handleMessage(answeredFrame())
-    expect(messages()[0].answered).toBe('Yes')
+    expect(at(0).answered).toBe('Yes')
   })
 
   it('finds the card in the flat messages when no session state holds it', () => {
