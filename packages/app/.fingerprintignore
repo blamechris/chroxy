@@ -1,0 +1,5 @@
+# google-services.json reaches EAS builds as a secret file (GOOGLE_SERVICES_JSON),
+# which a local machine cannot read. Hashing it would give local and EAS builds
+# different runtime versions and fail the build (#9583).
+**/eas-environment-secrets/**
+google-services.json

@@ -202,6 +202,30 @@ describe('PushManager', () => {
       assert.equal(body[0].data.category, 'permission')
     })
 
+    // #9583: tokens carry no platform. An Android Expo token is registered and
+    // sent exactly like an iOS one, and every notification is high priority on
+    // the app's HIGH-importance `default` channel so a locked Android phone
+    // (Doze) gets it at once.
+    it('sends Android and iOS Expo tokens the same high-priority message', async () => {
+      const ANDROID_TOKEN = 'ExponentPushToken[aNdRoIdFcMbAcKeDtOkEn01]'
+      assert.equal(manager.registerToken(ANDROID_TOKEN), true)
+      manager.registerToken(VALID_TOKEN)
+      const fetchMock = mockFetchOk()
+      globalThis.fetch = fetchMock
+      await manager.send('user_question', 'Claude Code has a question', 'Push test?', { sessionId: 's1' }, 'permission')
+
+      const body = JSON.parse(fetchMock.mock.calls[0].arguments[1].body)
+      assert.deepEqual(body.map((m) => m.to).sort(), [ANDROID_TOKEN, VALID_TOKEN].sort())
+      const strip = ({ to: _to, ...rest }) => rest
+      assert.deepEqual(strip(body[0]), strip(body[1]))
+      for (const m of body) {
+        assert.equal(m.priority, 'high')
+        assert.equal(m.channelId, 'default')
+        assert.equal(m.sound, 'default')
+        assert.equal(m.categoryId, 'permission')
+      }
+    })
+
     it('sends to all registered tokens', async () => {
       manager.registerToken(VALID_TOKEN)
       manager.registerToken(VALID_TOKEN_2)

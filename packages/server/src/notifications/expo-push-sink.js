@@ -519,9 +519,18 @@ export class ExpoPushSink extends NotificationSink {
       return true
     }
 
+    // Expo tokens look the same on both platforms, so one message shape serves
+    // iOS and Android. `priority: 'high'` matters on Android: Expo's default
+    // there is FCM "normal", which Doze holds back on a locked, idle phone, and
+    // these pushes exist to reach a locked phone. `channelId: 'default'` is the
+    // HIGH-importance channel the app creates before it fetches a token
+    // (registerForPushNotifications), so the push sounds and shows on the lock
+    // screen. iOS ignores channelId and already sends alerts at APNs priority 10.
     const messages = eligibleTokens.map((token) => ({
       to: token,
       sound: 'default',
+      priority: 'high',
+      channelId: 'default',
       title,
       body,
       data: { ...data, category },

@@ -39,6 +39,9 @@ npm-debug.log*
 .expo/
 *.jks
 *.p8
+# Firebase/FCM credentials (#9583)
+google-services.json
+*firebase-adminsdk*.json
 *.p12
 *.key
 *.mobileprovision
