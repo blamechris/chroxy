@@ -4,7 +4,6 @@ export const TAKEOVER_NAME_MAX = 40
 /** Derived text only: control characters out, whitespace flattened, bounded by code points. */
 function clean(text) {
   if (typeof text !== 'string') return null
-  // eslint-disable-next-line no-control-regex
   const flat = text.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim()
   if (!flat) return null
   const chars = Array.from(flat)
