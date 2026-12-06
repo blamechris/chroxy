@@ -29,10 +29,10 @@ export function nativeMachineId() {
   return null
 }
 // The digest is persisted (saved ownership is compared on restore), so an ID that a
-// Number holds exactly must keep its Number form: JSON.stringify(1234) is not "1234".
-// Above 2^53 the Number was a rounded value that could collide (#9351), so the exact
-// decimal string is used instead. 0n (no inode numbers) stays 0, as before.
-const exactId = v => (v <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(v) : String(v))
+// Number holds exactly keeps its Number form: JSON.stringify(1234) is not "1234". An ID
+// that does not round-trip exactly was rounded by the old Number stat and could collide
+// (#9351), so its exact decimal string is used instead. 0n (no inode numbers) stays 0.
+const exactId = v => (BigInt(Number(v)) === v ? Number(v) : String(v))
 function directoryBinding(path) {
   if (!text(path) || !isAbsolute(path)) fail('OWNERSHIP_UNKNOWN', 'directory ownership cannot be verified')
   try {
