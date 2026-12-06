@@ -13,13 +13,17 @@
  * A row the `groupOf` leaves unplaced (returns null) stays in the provider's
  * own group, so a mixed catalog never loses a row.
  */
+import { groupByIdPrefix } from '@chroxy/store-core'
 import type { GroupModelsOptions, ModelChoice } from '@chroxy/store-core'
 
 export type ModelPickerGrouping = Pick<GroupModelsOptions<ModelChoice>, 'groupOf' | 'isSecondary'>
 
 const NONE: ModelPickerGrouping = Object.freeze({})
 
-const GROUPINGS: Readonly<Record<string, ModelPickerGrouping>> = Object.freeze({})
+const GROUPINGS: Readonly<Record<string, ModelPickerGrouping>> = Object.freeze({
+  // #9579: OpenRouter ids are `vendor/model`, hundreds of them; group by vendor.
+  'openrouter': Object.freeze({ groupOf: groupByIdPrefix }),
+})
 
 /** Grouping for a provider id; the default (one group, default "More" rule) when unregistered. */
 export function modelPickerGrouping(provider: string | null | undefined): ModelPickerGrouping {

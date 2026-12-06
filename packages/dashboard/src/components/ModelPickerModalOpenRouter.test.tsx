@@ -1,17 +1,13 @@
 /**
- * #9579 — an OpenRouter session's discovered catalog shows up in the existing model
- * picker, searchable, under the provider's group header. (Kept out of
- * ModelPickerModal.test.tsx, which the picker rework owns.)
- *
- * What the header shows is exactly the `providerLabel` the call site passes. AppHeader
- * passes the session's provider id, and the same prop also decides Claude-backed
- * defaulting inside the modal, so it cannot be swapped for a display label at the call
- * site without changing that logic; a separate display-label prop belongs to the picker
- * rework.
+ * #9579 — an OpenRouter session's discovered catalog shows up in the model picker
+ * (#9580's grouped picker): titled "OpenRouter", grouped by vendor through the
+ * grouping registered in lib/model-picker-grouping.ts, and searchable across groups.
+ * (Kept out of ModelPickerModal.test.tsx, which the picker rework owns.)
  */
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { render, screen, cleanup, fireEvent } from '@testing-library/react'
 import { ModelPickerModal } from './ModelPickerModal'
+import { modelPickerGrouping } from '../lib/model-picker-grouping'
 
 afterEach(cleanup)
 
@@ -21,8 +17,25 @@ const OPENROUTER_MODELS = [
   { id: 'deepseek/deepseek-chat', label: 'DeepSeek Chat', fullId: 'deepseek/deepseek-chat', contextWindow: 64000 },
 ]
 
+const headers = () => screen.getAllByTestId('model-picker-group').map((el) => el.textContent)
+
 describe('ModelPickerModal with an OpenRouter session (#9579)', () => {
-  it('lists non-Anthropic discovered models under the provider group and filters them by search', () => {
+  it('titles an ungrouped OpenRouter catalog "OpenRouter", not the raw id', () => {
+    render(
+      <ModelPickerModal
+        open
+        onClose={vi.fn()}
+        availableModels={[{ id: 'auto', label: 'Auto', fullId: 'auto', contextWindow: 128000 }]}
+        activeModel="auto"
+        defaultModelId="auto"
+        providerLabel="openrouter"
+        onSelect={vi.fn()}
+      />,
+    )
+    expect(headers()).toEqual(['OpenRouter'])
+  })
+
+  it('groups the catalog by vendor, filters across groups by search, and selects', () => {
     const onSelect = vi.fn()
     render(
       <ModelPickerModal
@@ -32,10 +45,11 @@ describe('ModelPickerModal with an OpenRouter session (#9579)', () => {
         activeModel="anthropic/claude-sonnet-4"
         defaultModelId="anthropic/claude-sonnet-4"
         providerLabel="openrouter"
+        grouping={modelPickerGrouping('openrouter')}
         onSelect={onSelect}
       />,
     )
-    expect(screen.getByTestId('model-picker-group').textContent).toBe('openrouter')
+    expect([...headers()].sort()).toEqual(['anthropic', 'deepseek', 'meta-llama'])
     expect(screen.getByTestId('model-picker-item-meta-llama/llama-4')).toBeInTheDocument()
 
     fireEvent.change(screen.getByLabelText('Search models'), { target: { value: 'llama' } })
