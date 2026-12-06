@@ -2272,6 +2272,32 @@ describe('CodexAppServerSession — Codex question tool feature', () => {
     } finally { s.destroy(); cleanup() }
   })
 
+  for (const [name, err] of [
+    ['an error without a JSON-RPC code', new Error('failed to load configuration: bad')],
+    ['an internal error that mentions config', Object.assign(new Error('config store locked'), { jsonRpcCode: -32603 })],
+  ]) {
+    it(`does not retry ${name}`, async () => {
+      const { s, cleanup, calls } = scripted({ start: async () => { throw err }, list: featureList(true) })
+      s.on('error', () => {})
+      try {
+        await assert.rejects(s.start())
+        assert.equal(starts(calls).length, 1)
+      } finally { s.destroy(); cleanup() }
+    })
+  }
+
+  it('logs nothing about the feature once the session is destroyed', async () => {
+    let answer
+    const { s, cleanup } = scripted({ start: async () => THREAD_START_ECHO, list: () => new Promise((resolve, reject) => { answer = reject }) })
+    try {
+      await s.start()
+      s.destroy()
+      answer(Object.assign(new Error('codex app-server is closed'), { jsonRpcCode: -32603 }))
+      for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r))
+      assert.equal(featureLines().length, 0)
+    } finally { cleanup() }
+  })
+
   it('does not retry an error that is not a configuration rejection', async () => {
     const { s, cleanup, calls } = scripted({
       start: async () => { throw Object.assign(new Error('thread store unavailable'), { jsonRpcCode: -32603 }) },

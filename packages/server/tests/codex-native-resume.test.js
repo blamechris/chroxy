@@ -524,6 +524,55 @@ describe('native checkpoint files-only fallback keeps the production session and
   }
 })
 
+// A Codex that refuses the question-tool feature still restores and takes over
+// its threads: the same resume goes again without the feature.
+describe('Codex resume paths survive a refused question-tool feature', () => {
+  const FLAG = 'features.default_mode_request_user_input'
+  function refusing(f) {
+    const make = f.opts.clientFactory
+    return () => {
+      const c = make()
+      const plain = c.request
+      c.request = async (method, params) => {
+        if (method === 'thread/resume' && params.config?.[FLAG]) {
+          f.calls.push([method, params])
+          throw Object.assign(new Error('failed to load configuration: unknown field\nin `features`\n'), { jsonRpcCode: -32600 })
+        }
+        return plain(method, params)
+      }
+      return c
+    }
+  }
+  it('native restore', async () => {
+    const f = fixture()
+    try {
+      const locator = await saved(f)
+      const s = f.session({ nativeResume: locator, isRestore: true, clientFactory: refusing(f) })
+      await s.start()
+      const resumes = rpc(f).filter(([m]) => m === 'thread/resume').map(([, p]) => p)
+      assert.equal(resumes.length, 2)
+      assert.equal(resumes[0].config[FLAG], true)
+      assert.equal(resumes[1].config?.[FLAG], undefined)
+      assert.equal(s.resumeSessionId, 'native-original')
+      assert.equal(s._questionToolState, 'refused')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+  it('takeover, keeping the workspace-write sandbox override on the retry', async () => {
+    const f = fixture()
+    try {
+      f.response({ ...f.echo, thread: { ...f.echo.thread, id: 'outside-thread' }, sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [], excludeSlashTmp: false, excludeTmpdirEnvVar: false } })
+      const s = f.session({ takeoverThreadId: 'outside-thread', codexSandbox: 'workspace-write', clientFactory: refusing(f) })
+      await s.start()
+      const resumes = rpc(f).filter(([m]) => m === 'thread/resume').map(([, p]) => p)
+      assert.equal(resumes.length, 2)
+      assert.deepEqual(resumes[1].config, { sandbox_workspace_write: { writable_roots: [], network_access: false } })
+      assert.equal(s.takenOverThreadId, 'outside-thread')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+})
+
 // #9527: taking over a thread another app started. The new session resumes it
 // under Chroxy's own approval policy, reviewer, sandbox and cwd.
 describe('Codex takeover of an outside thread (#9527)', () => {

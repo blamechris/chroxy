@@ -44,11 +44,14 @@ function withQuestionTool(params) {
   return { ...params, config: { ...(params.config || {}), [QUESTION_TOOL_CONFIG_KEY]: true } }
 }
 
-// Codex answers a config override it cannot load with a JSON-RPC error such as
-// -32600 "failed to load configuration: ...". An unknown feature name is
-// ignored silently instead; the feature check after start covers that case.
+// Codex answers a config override it cannot load with JSON-RPC -32600
+// "failed to load configuration: ..." (seen on 0.163.0), and a param it
+// refuses outright with -32602. An unknown feature name is ignored silently
+// instead; the feature check after start covers that case.
 function isConfigRejection(err) {
-  return typeof err?.jsonRpcCode === 'number' && /config|feature/i.test(String(err.message || ''))
+  const code = err?.jsonRpcCode
+  if (code !== -32600 && code !== -32602) return false
+  return /configuration|config\b|feature/i.test(String(err.message || ''))
 }
 
 // Image extensions codex can attach for VISION via a `localImage` input item.
@@ -733,10 +736,12 @@ export class CodexAppServerSession extends BaseSession {
       }
       return false
     })().then((on) => {
+      if (this._destroying) return
       this._questionToolState = on ? 'on' : 'off'
       if (on) say('info', `codex question tool on (${QUESTION_TOOL_FEATURE}, thread=${threadId})`)
       else say('warn', `codex ${version} does not offer the ${QUESTION_TOOL_FEATURE} feature; Codex questions arrive as plain chat`)
     }, (err) => {
+      if (this._destroying) return
       this._questionToolState = 'unconfirmed'
       say('warn', `codex ${version} could not confirm the ${QUESTION_TOOL_FEATURE} feature (${String(err?.message || err).split('\n')[0].slice(0, 200)}); if it is off, Codex questions arrive as plain chat`)
     })
