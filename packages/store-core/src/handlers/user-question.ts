@@ -363,16 +363,25 @@ export function markQuestionAnswered(
 
 /**
  * {@link markQuestionAnswered} over every session a client holds (the card may sit
- * in a background session's transcript). Returns the session that changed and its
- * new messages, or `null`. The caller owns the store write.
+ * in a background session's transcript), the frame's own `sessionId` first.
+ * Returns the session that changed and its new messages, or `null`. The caller
+ * owns the store write.
  */
 export function answerQuestionInSessions(
   sessions: Record<string, { messages: ChatMessage[] } | undefined>,
   toolUseId: string,
   payload: QuestionAnsweredPayload,
   now: number,
+  preferredSessionId?: string | null,
 ): { sessionId: string; messages: ChatMessage[] } | null {
-  for (const sessionId of Object.keys(sessions)) {
+  // The frame names the question's session: look there first, so a copy of the
+  // same id elsewhere is never stamped in its place.
+  const order = Object.keys(sessions)
+  if (preferredSessionId && order.includes(preferredSessionId)) {
+    order.splice(order.indexOf(preferredSessionId), 1)
+    order.unshift(preferredSessionId)
+  }
+  for (const sessionId of order) {
     const ss = sessions[sessionId]
     if (!ss) continue
     const messages = markQuestionAnswered(ss.messages, toolUseId, payload, now)

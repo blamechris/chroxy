@@ -58,4 +58,10 @@ describe('reviveHeldPrompt (#7509 F5)', () => {
     reviveHeldPrompt(held, { content: 'x', answered: undefined })
     expect(held).toEqual(copy)
   })
+
+  it('drops a server confirmation together with the answer it confirmed, and keeps it with a kept answer (#9582)', () => {
+    const confirmed = { ...held, answered: 'Yes', answerConfirmed: true } as ChatMessage
+    expect(reviveHeldPrompt(confirmed, {}).answerConfirmed).toBeUndefined()
+    expect(reviveHeldPrompt(confirmed, {}, { keepAnswered: true })).toMatchObject({ answered: 'Yes', answerConfirmed: true })
+  })
 })

@@ -328,6 +328,8 @@ export function reviveHeldPrompt(
     id: held.id,
     timestamp: held.timestamp,
     answered: options.keepAnswered ? held.answered : incoming.answered,
+    // #9582: the confirmation belongs to the answer it confirms; it never outlives it.
+    answerConfirmed: options.keepAnswered ? held.answerConfirmed : incoming.answerConfirmed,
   }
 }
 

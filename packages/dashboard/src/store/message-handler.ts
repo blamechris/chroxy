@@ -3192,11 +3192,12 @@ function endQuestionCard(toolUseId: string, kind: 'superseded' | 'notDelivered',
 function answerQuestionCard(
   toolUseId: string,
   payload: { answer: string | null; answers: Record<string, string | string[]> | null },
+  sessionId: string | null,
   get: MsgGet,
   set: MsgSet,
 ): void {
   const now = Date.now();
-  const hit = answerQuestionInSessions(get().sessionStates, toolUseId, payload, now);
+  const hit = answerQuestionInSessions(get().sessionStates, toolUseId, payload, now, sessionId);
   if (hit) {
     updateSession(hit.sessionId, () => ({ messages: hit.messages }));
     return;
@@ -3225,7 +3226,7 @@ function handlePermissionResolved(msg: Record<string, unknown>, get: MsgGet, set
   // the session marks its card answered with the answer that landed, so a second
   // device does not keep live buttons on a question nobody is asking any more.
   if (!resolvedRequestId && resolved.toolUseId && resolved.reason === QUESTION_ANSWERED_REASON) {
-    answerQuestionCard(resolved.toolUseId, resolved, get, set);
+    answerQuestionCard(resolved.toolUseId, resolved, typeof msg.sessionId === 'string' ? msg.sessionId : null, get, set);
     return;
   }
   if (resolvedRequestId) {

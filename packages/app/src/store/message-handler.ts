@@ -3710,7 +3710,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // #9582: a question answered (on this device or another). Every client
       // watching the session marks its card answered with the answer that landed.
       if (!resolvedRequestId && resolved.toolUseId && resolved.reason === QUESTION_ANSWERED_REASON) {
-        const hit = answerQuestionInSessions(get().sessionStates, resolved.toolUseId, resolved, Date.now());
+        const hit = answerQuestionInSessions(
+          get().sessionStates, resolved.toolUseId, resolved, Date.now(),
+          typeof msg.sessionId === 'string' ? msg.sessionId : null,
+        );
         if (hit) updateSession(hit.sessionId, () => ({ messages: hit.messages }));
         break;
       }

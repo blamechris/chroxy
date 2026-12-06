@@ -98,4 +98,10 @@ describe('markQuestionAnswered (#9582)', () => {
     expect(isQuestionAnswerConfirmed({ a: { messages: [q({ answerConfirmed: true })] } }, 'ask-2')).toBe(false)
     expect(isQuestionAnswerConfirmed({}, 'ask-1', [q({ answerConfirmed: true })])).toBe(true)
   })
+
+  it('answerQuestionInSessions stamps the frame\'s own session first', () => {
+    const hit = answerQuestionInSessions({ a: { messages: [q()] }, b: { messages: [q()] } }, 'ask-1', yes, 1, 'b')
+    expect(hit?.sessionId).toBe('b')
+    expect(answerQuestionInSessions({ a: { messages: [q()] } }, 'ask-1', yes, 1, 'gone')?.sessionId).toBe('a')
+  })
 })
