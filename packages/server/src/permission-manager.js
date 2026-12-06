@@ -1412,6 +1412,9 @@ export class PermissionManager extends EventEmitter {
     // Emit before resolve() so listeners (e.g. the SdkSession
     // inactivity-timer resumer, #2831) see the state flip before any
     // downstream synchronous work runs.
+    // Route cleanup only: the normalizer emits no frame for this. The clients learn
+    // of the answer from `broadcastQuestionAnswered` (handlers/input-handlers.js,
+    // #9582), the sole announcer, which carries the answer text this event lacks.
     this.emit('permission_resolved', { toolUseId: pendingToolUseId, reason: 'answered', resolvedBy: RESOLVED_BY.user })
 
     // Build structured answers map: SDK expects { [questionText]: selectedLabel }.

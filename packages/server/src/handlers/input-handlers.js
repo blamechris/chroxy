@@ -1658,7 +1658,9 @@ function handleUserQuestionResponse(ws, client, msg, ctx) {
  * name on the wire.
  *
  * Only an answer the provider accepted reaches here, so a stale or refused one is
- * never announced. Sent to the session's viewers (the same set that may answer,
+ * never announced. An answer without a `toolUseId` (the legacy single-question
+ * path) is not announced either: no client could key a card by it, which is the
+ * behaviour before #9582. Sent to the session's viewers (the same set that may answer,
  * `isSessionViewer`); legacy single-session mode has no session id and one
  * audience, so it broadcasts.
  */
