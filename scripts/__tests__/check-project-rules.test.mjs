@@ -15,19 +15,25 @@ import { stageScript } from './helpers/stage-script.mjs'
 //
 // The padded-source guard re-runs this file with the real AGENTS.md inflated
 // until its chain sits exactly on the size floor (CHROXY_RULES_TEST_PAD = the
-// bytes added). In that mode only the cases tagged `nested` are registered, so
-// a nested-chain case that goes back to building on SOURCE fails there.
+// bytes added). In that mode only the cases tagged `minimalRoot` are registered,
+// so a case that goes back to building on SOURCE fails there. The tag and the
+// use are tied together: fixture() refuses MINIMAL_ROOT for an untagged case,
+// and a tagged case that never builds a MINIMAL_ROOT fixture fails.
 const PAD_ENV = 'CHROXY_RULES_TEST_PAD'
 const PADDED_RUN = process.env[PAD_ENV] !== undefined
-const NESTED_CASES = 4
-const EXPECTED_CASES = PADDED_RUN ? NESTED_CASES : 21
+const MINIMAL_ROOT_CASES = 9
+const EXPECTED_CASES = PADDED_RUN ? MINIMAL_ROOT_CASES : 21
 let pass = 0
 let fail = 0
-function test(name, fn, { nested = false } = {}) {
-  if (PADDED_RUN && !nested) return nodeTest(name, { skip: 'covered by the unpadded run' }, () => {})
+// node:test runs a file's top-level cases one at a time, so one slot is enough.
+let currentCase = null
+function test(name, fn, { minimalRoot = false } = {}) {
+  if (PADDED_RUN && !minimalRoot) return nodeTest(name, { skip: 'covered by the unpadded run' }, () => {})
   return nodeTest(name, async t => {
+    currentCase = { name, minimalRoot, builtMinimalRoot: false }
     try {
       await fn(t)
+      if (minimalRoot && !currentCase.builtMinimalRoot) throw new Error(`case '${name}' is tagged minimalRoot but never builds a MINIMAL_ROOT fixture`)
       pass++
     } catch (err) {
       fail++
@@ -65,6 +71,10 @@ const MINIMAL_ROOT = '# Chroxy Development Notes\n\n' + CONTRACT_SECTIONS.map((n
 const SCRIPT = join(REPO, 'scripts/check-project-rules.mjs')
 
 function fixture(t, { agents = SOURCE } = {}) {
+  if (agents === MINIMAL_ROOT) {
+    assert.ok(currentCase?.minimalRoot, `case '${currentCase?.name}' builds on MINIMAL_ROOT but is not tagged minimalRoot, so the padded-floor guard would not watch it`)
+    currentCase.builtMinimalRoot = true
+  }
   const root = mkdtempSync(join(tmpdir(), 'chroxy-project-rules-'))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   const init = spawnSync('git', ['init', '--quiet', root], { encoding: 'utf8', timeout: 10000 })
@@ -169,7 +179,7 @@ test('unsupported layers fail even when root settings are Git-ignored', t => {
     red(root, 'unsupported project instruction layer')
     rmSync(file)
   }
-})
+}, { minimalRoot: true })
 
 test('ignored nested instructions are still checked in inventoried project directories', t => {
   const root = fixture(t, { agents: MINIMAL_ROOT })
@@ -186,7 +196,7 @@ test('ignored nested instructions are still checked in inventoried project direc
   mkdirSync(join(directory, '.codex'))
   writeFileSync(join(directory, '.codex/config.toml'), 'project_doc_max_bytes = 32\n')
   red(root, 'unsupported project instruction layer')
-})
+}, { minimalRoot: true })
 
 test('nested chains include all ancestor files and the shared 23-byte separator', t => {
   const root = fixture(t, { agents: MINIMAL_ROOT })
@@ -201,7 +211,7 @@ test('nested chains include all ancestor files and the shared 23-byte separator'
   assert.ok(nested.margin >= MIN_MARGIN_BYTES)
   writeFileSync(join(directory, 'AGENTS.md'), 'x'.repeat(DOC_CAP_BYTES))
   red(root, "source 'project:packages/nested/AGENTS.md'")
-}, { nested: true })
+}, { minimalRoot: true })
 
 test('lexically early nested rules are compiled in root-to-target directory order', t => {
   const root = fixture(t, { agents: MINIMAL_ROOT })
@@ -222,7 +232,7 @@ test('lexically early nested rules are compiled in root-to-target directory orde
   assert.deepEqual(childChain.files, ['AGENTS.md', 'AAA/AGENTS.md', 'AAA/deeper/AGENTS.md'])
   assert.deepEqual(childChain.sourceIds, ['project:AGENTS.md', 'project:AAA/AGENTS.md', 'project:AAA/deeper/AGENTS.md'])
   assert.ok(childChain.bytes > parentChain.bytes + Buffer.byteLength(childText))
-}, { nested: true })
+}, { minimalRoot: true })
 
 test('portable chains use bounded collision-resistant ids for space, Unicode, and long paths', t => {
   const root = fixture(t, { agents: MINIMAL_ROOT })
@@ -263,7 +273,7 @@ test('portable chains use bounded collision-resistant ids for space, Unicode, an
   assert.notEqual(unicodeTarget, literalHashTarget)
   assert.ok(unicodeTarget.startsWith('native:sha256-'))
   assert.ok(literalHashTarget.startsWith('native:sha256-'))
-}, { nested: true })
+}, { minimalRoot: true })
 
 test('explicit cwd checks a wholly ignored root-to-nested chain and refuses unsafe selections', t => {
   const root = fixture(t, { agents: MINIMAL_ROOT })
@@ -294,7 +304,7 @@ test('explicit cwd checks a wholly ignored root-to-nested chain and refuses unsa
   symlinkSync(ignored, join(root, 'linked-cwd'))
   red(root, 'uses a symlink', { args: ['--cwd', 'linked-cwd'] })
   red(root, 'ENOENT', { args: ['--cwd', 'missing-cwd'] })
-}, { nested: true })
+}, { minimalRoot: true })
 
 test('portable source validation preserves and counts a UTF-8 BOM', t => {
   const root = fixture(t, { agents: MINIMAL_ROOT })
@@ -306,14 +316,14 @@ test('portable source validation preserves and counts a UTF-8 BOM', t => {
   const withBom = checkProjectRules({ root }).chains.find(chain => chain.directory === '.')
   assert.equal(withBom.bytes, plain.bytes + 3)
   assert.deepEqual(withBom.sourceIds, ['project:AGENTS.md'])
-})
+}, { minimalRoot: true })
 
 test('UTF-8 bytes, rather than JavaScript string length, consume the byte budget', t => {
   const root = fixture(t, { agents: MINIMAL_ROOT })
   const spare = DOC_CAP_BYTES - MACHINE_BUDGET_BYTES - Buffer.byteLength(MINIMAL_ROOT) - Buffer.byteLength(DOC_SEPARATOR) - MIN_MARGIN_BYTES
   writeFileSync(join(root, 'AGENTS.md'), MINIMAL_ROOT + 'é'.repeat(Math.floor(spare / 2) + 1))
   red(root, 'below 2048')
-})
+}, { minimalRoot: true })
 
 test('measured machine input is counted and refuses oversize or unreadable roots', t => {
   const root = fixture(t)
@@ -367,7 +377,7 @@ test('dangling nested rule and override symlinks cannot disappear from discovery
       rmSync(path)
     }
   }
-})
+}, { minimalRoot: true })
 
 test('discovery errors other than ENOENT fail rather than meaning an absent layer', t => {
   const root = fixture(t)
@@ -397,12 +407,12 @@ test('nested-chain cases keep passing when the real AGENTS.md sits exactly on th
   // against the padded real AGENTS.md: building on SOURCE again would put their
   // chains under the floor, so this goes red the day one of them re-couples.
   const rerun = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
-    encoding: 'utf8', timeout: 60000, maxBuffer: 4 * 1024 * 1024,
+    encoding: 'utf8', timeout: 120000, maxBuffer: 4 * 1024 * 1024,
     env: { ...process.env, [PAD_ENV]: String(pad) },
   })
   assert.equal(rerun.error, undefined, rerun.error?.message)
   assert.equal(rerun.signal, null, 'padded re-run must finish, not time out or crash')
   const tail = `${rerun.stderr}`.slice(-2000)
-  assert.ok(tail.includes(`PADDED_RUN_CASES=${NESTED_CASES} FAILED=0`), `padded re-run did not pass every nested case; stderr tail: ${tail}`)
+  assert.ok(tail.includes(`PADDED_RUN_CASES=${MINIMAL_ROOT_CASES} FAILED=0`), `padded re-run did not pass every nested case; stderr tail: ${tail}`)
   assert.equal(rerun.status, 0, `padded re-run exited ${rerun.status}; stderr tail: ${tail}`)
 })
