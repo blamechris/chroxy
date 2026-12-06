@@ -8,8 +8,9 @@ import {
   contextTooltip,
   agentCountTooltip,
 } from '../lib/status-tooltips'
-import { SidebarCostBadge, type CostBadgeMode } from './SidebarCostBadge'
+import { SidebarCostBadge, formatCostBadgeContent, type CostBadgeMode } from './SidebarCostBadge'
 import type { ProviderRuntimeInfo } from '@chroxy/protocol'
+import type { BillingClass } from '@chroxy/store-core'
 
 export interface StatusBarProps {
   cost?: number
@@ -76,6 +77,8 @@ export interface StatusBarProps {
    * own default is `cost` (#5203).
    */
   costBadgeMode?: CostBadgeMode
+  /** #9580: the active session's billing class (cost wording + tooltip). */
+  billingClass?: BillingClass | null
 }
 
 // #4204 Copilot review: explicit non-breaking-space escape so the
@@ -113,7 +116,7 @@ export const STATUS_OVER_BUDGET_THRESHOLD = 100
 export function StatusBar({
   cost, context, statusLine, contextPercent, contextTokens, contextEstimated,
   inputTokens, outputTokens, contextWindow,
-  isBusy, agentCount, provider, providerRuntimeInfo, model, costBadgeMode,
+  isBusy, agentCount, provider, providerRuntimeInfo, model, costBadgeMode, billingClass,
 }: StatusBarProps) {
   const prov = provider ? getProviderInfo(provider) : null
   // #6791: the user's own statusLine script output, ANSI-stripped and collapsed
@@ -124,7 +127,7 @@ export function StatusBar({
   // #4204 Copilot review: compute each chip's tooltip once so the
   // `title` + `aria-label` mirror pair can't drift if the formatter
   // ever takes a code path with side effects.
-  const costTip = costTooltip({ cost, provider })
+  const costTip = costTooltip({ cost, provider, billingClass })
   // #6769: occupancy-driven tooltip; the last-turn billing in/out counts ride
   // along as a clearly-labelled secondary breakdown.
   const contextTip = contextTooltip({
@@ -188,11 +191,9 @@ export function StatusBar({
           </div>
         </details>
       )}
-      {model && (
-        <span className="status-model" data-testid="status-model" title={model}>
-          {model}
-        </span>
-      )}
+      {/* #9580: the model is named once, in the header's model button. This row
+          used to repeat it; it keeps only the provider badge. `model` still
+          feeds the `provider-model` cost-badge mode below. */}
       {statusLineText && (
         // #6791: additive strip for the user's own statusLine script output.
         // Truncates with an ellipsis (CSS); the full text is in the title.
@@ -227,6 +228,7 @@ export function StatusBar({
           inputTokens={inputTokens}
           outputTokens={outputTokens}
           contextPercent={contextPercent}
+          billingClass={billingClass}
           title={costTip}
           className="status-cost"
         />
@@ -236,7 +238,7 @@ export function StatusBar({
           title={costTip}
           aria-label={costTip}
         >
-          {cost != null ? `$${cost.toFixed(4)}` : NBSP}
+          {cost != null ? formatCostBadgeContent({ mode: 'cost', cost, billingClass }) : NBSP}
         </span>
       )}
       {showMeter ? (

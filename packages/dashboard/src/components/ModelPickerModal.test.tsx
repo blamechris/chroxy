@@ -37,16 +37,18 @@ describe('ModelPickerModal (#6220)', () => {
 
   it('lists every available model under the provider group header', () => {
     renderModal()
-    expect(screen.getByTestId('model-picker-group').textContent).toBe('claude-cli')
+    // #9580: the provider's display name, not its id.
+    expect(screen.getByTestId('model-picker-group').textContent).toBe('Claude Code (CLI)')
     expect(screen.getByTestId('model-picker-item-sonnet')).toBeInTheDocument()
     expect(screen.getByTestId('model-picker-item-opus')).toBeInTheDocument()
     expect(screen.getByTestId('model-picker-item-haiku')).toBeInTheDocument()
   })
 
-  it('marks the default model with "(default)"', () => {
+  // #9580: a "Default" badge, not "(default)" folded into the label.
+  it('marks the default model with a Default badge', () => {
     renderModal({ defaultModelId: 'opus' })
-    expect(screen.getByTestId('model-picker-item-opus').textContent).toMatch(/Opus \(default\)/)
-    expect(screen.getByTestId('model-picker-item-sonnet').textContent).not.toMatch(/default/)
+    expect(screen.getByTestId('model-picker-item-opus').textContent).toBe('OpusDefault')
+    expect(screen.getByTestId('model-picker-item-sonnet').textContent).not.toMatch(/default/i)
   })
 
   it('marks the active model as aria-selected', () => {
@@ -98,8 +100,9 @@ describe('ModelPickerModal (#6220)', () => {
     const sonnet = screen.getByTestId('model-picker-item-sonnet')
     sonnet.focus()
     expect(document.activeElement).toBe(sonnet)
+    // #9580: the default (opus) is listed first, then the active (sonnet), then haiku.
     fireEvent.keyDown(screen.getByTestId('model-picker-list'), { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(screen.getByTestId('model-picker-item-opus'))
+    expect(document.activeElement).toBe(screen.getByTestId('model-picker-item-haiku'))
     fireEvent.keyDown(screen.getByTestId('model-picker-list'), { key: 'ArrowUp' })
     expect(document.activeElement).toBe(sonnet)
   })
@@ -111,7 +114,8 @@ describe('ModelPickerModal (#6220)', () => {
     const search = screen.getByTestId('model-picker-search')
     search.focus()
     fireEvent.keyDown(search, { key: 'ArrowDown' })
-    expect(document.activeElement).toBe(screen.getByTestId('model-picker-item-sonnet'))
+    // #9580: the default is listed first.
+    expect(document.activeElement).toBe(screen.getByTestId('model-picker-item-opus'))
   })
 
   it('ArrowDown from search skips a disabled first row to the first enabled one', () => {
@@ -170,9 +174,11 @@ describe('model target identity (#8260)', () => {
   it('names every distinct target and sends its original selection ID', () => {
     const onSelect = vi.fn()
     renderModal({ availableModels: aliases, activeModel: aliases[2]!.fullId, defaultModelId: null, onSelect })
-    expect(screen.getByTestId('model-picker-item-haiku').textContent).toContain('provider alias')
-    expect(screen.getByTestId('model-picker-item-haiku-4-5').textContent).toContain('pinned 4.5')
-    expect(screen.getByTestId('model-picker-item-haiku-4-5-20251001').textContent).toContain('pinned 20251001')
+    // #9580: the version pin is redundant with the alias, so it sits under "More".
+    fireEvent.click(screen.getByTestId('model-picker-more-toggle'))
+    expect(screen.getByTestId('model-picker-item-haiku').textContent).toBe('Haiku 4.5Latest')
+    expect(screen.getByTestId('model-picker-item-haiku-4-5').textContent).toBe('Haiku 4.5Pinned')
+    expect(screen.getByTestId('model-picker-item-haiku-4-5-20251001').textContent).toBe('Haiku 4.5Snapshot✓')
     expect(screen.getAllByRole('option').filter(row => row.getAttribute('aria-selected') === 'true')).toHaveLength(1)
     expect(screen.getByTestId('model-picker-item-haiku-4-5-20251001').getAttribute('aria-selected')).toBe('true')
     fireEvent.click(screen.getByTestId('model-picker-item-haiku-4-5'))
@@ -189,7 +195,7 @@ it('marks one shared-target row as active and default when different accepted al
   expect(screen.getAllByRole('option')).toHaveLength(1)
   const row = screen.getByTestId('model-picker-item-a')
   expect(row.getAttribute('aria-selected')).toBe('true')
-  expect(row.textContent).toContain('Shared (default)')
+  expect(row.textContent).toBe('SharedDefault✓')
 })
 
 it('selects Chroxy Sonnet 5.5 Default while keeping the upstream Default and Fable choices (#8603)', () => {
@@ -204,7 +210,7 @@ it('selects Chroxy Sonnet 5.5 Default while keeping the upstream Default and Fab
     defaultModelId: 'sonnet-5-5',
     onSelect,
   })
-  expect(screen.getByTestId('model-picker-item-sonnet-5-5').textContent).toContain('Sonnet 5.5 (default)')
+  expect(screen.getByTestId('model-picker-item-sonnet-5-5').textContent).toBe('Sonnet 5.5Default✓')
   fireEvent.click(screen.getByTestId('model-picker-item-sonnet-5-5'))
   expect(onSelect).toHaveBeenCalledWith('sonnet-5-5')
   expect(screen.getByTestId('model-picker-item-default')).toBeInTheDocument()
@@ -215,7 +221,7 @@ it('keeps unknown Claude unselected while retaining the selectable recommendatio
   const onSelect = vi.fn()
   renderModal({ activeModel: null, onSelect })
   expect(screen.getAllByRole('option').filter(row => row.getAttribute('aria-selected') === 'true')).toHaveLength(0)
-  expect(screen.getByTestId('model-picker-item-opus').textContent).toContain('(default)')
+  expect(screen.getByTestId('model-picker-item-opus').textContent).toContain('Default')
   fireEvent.click(screen.getByTestId('model-picker-item-opus'))
   expect(onSelect).toHaveBeenCalledWith('opus')
 })
@@ -287,5 +293,71 @@ describe('ModelPickerModal retained rows (#9013)', () => {
     renderModal({ availableModels: [...MODELS, RETAINED] })
     expect(screen.getByTestId('model-picker-item-sonnet').textContent).not.toMatch(/no longer offered/)
     expect(screen.getByTestId('model-picker-item-opus').textContent).not.toMatch(/no longer offered/)
+  })
+})
+
+// #9580: the picker groups rows, lists recommended rows first, folds older and
+// pinned rows under "More", shows pinning and the default as badges, and its
+// search spans every group (including "More").
+describe('ModelPickerModal grouping (#9580)', () => {
+  const ROSTER = [
+    { id: 'sonnet', fullId: 'sonnet', label: 'Sonnet 5.5' },
+    { id: 'sonnet-5-5', fullId: 'claude-sonnet-5-5', label: 'Sonnet 5.5' },
+    { id: 'opus', fullId: 'opus', label: 'Opus 5.5' },
+    { id: 'sonnet-4-6', fullId: 'claude-sonnet-4-6', label: 'Sonnet 4.6' },
+    { id: 'haiku-4-5-20251001', fullId: 'claude-haiku-4-5-20251001', label: 'Haiku 4.5' },
+  ]
+  const rowIds = () => Array.from(document.querySelectorAll('[role="option"]')).map(el => el.getAttribute('data-testid')!.replace('model-picker-item-', ''))
+
+  it('heads the group with the provider display name and lists the default first', () => {
+    renderModal({ availableModels: ROSTER, activeModel: 'opus', defaultModelId: 'sonnet-5-5', providerLabel: 'claude-sdk' })
+    expect(screen.getByTestId('model-picker-group').textContent).toBe('Claude Code (SDK)')
+    expect(rowIds()).toEqual(['sonnet-5-5', 'opus', 'sonnet'])
+  })
+
+  it('folds older, redundant-pinned and snapshot rows under More until expanded', () => {
+    renderModal({ availableModels: ROSTER, activeModel: 'opus', defaultModelId: 'opus', providerLabel: 'claude-sdk' })
+    expect(rowIds()).toEqual(['opus', 'sonnet'])
+    const toggle = screen.getByTestId('model-picker-more-toggle')
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    expect(toggle.textContent).toMatch(/\(3\)/)
+    fireEvent.click(toggle)
+    expect(toggle).toHaveAttribute('aria-expanded', 'true')
+    expect(rowIds()).toEqual(['opus', 'sonnet', 'sonnet-5-5', 'sonnet-4-6', 'haiku-4-5-20251001'])
+  })
+
+  it('shows default and pin as badges, never as parenthesised label text', () => {
+    renderModal({ availableModels: ROSTER, activeModel: 'opus', defaultModelId: 'sonnet-5-5', providerLabel: 'claude-sdk' })
+    const pinned = screen.getByTestId('model-picker-item-sonnet-5-5')
+    expect(pinned.textContent).not.toMatch(/\(/)
+    expect(pinned.textContent).toMatch(/Sonnet 5\.5.*Default.*Pinned/)
+    expect(pinned.getAttribute('title')).toMatch(/stays on Sonnet 5\.5 when the sonnet alias moves/)
+    // The alias shares the name with a pinned row, so it says "Latest"; Opus alias has no twin and no badge.
+    expect(screen.getByTestId('model-picker-item-sonnet').textContent).toMatch(/Latest/)
+    expect(screen.getByTestId('model-picker-item-opus').textContent).toBe('Opus 5.5✓')
+  })
+
+  it('searches every row, including folded ones, without the More toggle', () => {
+    renderModal({ availableModels: ROSTER, activeModel: 'opus', defaultModelId: 'opus', providerLabel: 'claude-sdk' })
+    fireEvent.change(screen.getByTestId('model-picker-search'), { target: { value: 'haiku' } })
+    expect(rowIds()).toEqual(['haiku-4-5-20251001'])
+    expect(screen.queryByTestId('model-picker-more-toggle')).toBeNull()
+  })
+
+  it('takes a provider grouping, rendering one section per group', () => {
+    const catalog = [
+      { id: 'anthropic/claude-sonnet-5.5', fullId: 'anthropic/claude-sonnet-5.5', label: 'Claude Sonnet 5.5' },
+      { id: 'openai/gpt-5.5', fullId: 'openai/gpt-5.5', label: 'GPT-5.5' },
+    ]
+    renderModal({
+      availableModels: catalog,
+      activeModel: 'openai/gpt-5.5',
+      defaultModelId: null,
+      providerLabel: 'openrouter',
+      grouping: { groupOf: m => ({ id: m.id.split('/')[0]!, label: m.id.split('/')[0]! }) },
+    })
+    expect(screen.getAllByTestId('model-picker-group').map(el => el.textContent)).toEqual(['anthropic', 'openai'])
+    fireEvent.change(screen.getByTestId('model-picker-search'), { target: { value: 'openai' } })
+    expect(rowIds()).toEqual(['openai/gpt-5.5'])
   })
 })

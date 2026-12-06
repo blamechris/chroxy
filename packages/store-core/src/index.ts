@@ -10,7 +10,8 @@
  */
 
 export { DEFAULT_CONTEXT_WINDOW } from './types'
-export { findModelEntry, resolveCurrentModel, modelChoices, formatActiveModelLabel, modelDisplayTarget, isRetainedModel, modelsForNewSession } from './model-display'
+export { findModelEntry, resolveCurrentModel, modelChoices, formatActiveModelLabel, modelDisplayTarget, isRetainedModel, modelsForNewSession, modelPin, isPinnedModel, describeModelPin, presentModelChoices, unpinnedAlternative, describeActiveModel, isSecondaryModelChoice, groupByIdPrefix, groupModelsForPicker, modelMatchesQuery, showsPinBadge } from './model-display'
+export type { ModelPin, ModelPinKind, ModelChoice, ActiveModelPresentation, ModelGroupKey, ModelPickerGroup, GroupModelsOptions } from './model-display'
 
 // #5424: shared context-window resolution. The 200k default is a Claude
 // default — for providers that legitimately report no window (ollama sends

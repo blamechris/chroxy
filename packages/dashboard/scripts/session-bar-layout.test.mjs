@@ -142,15 +142,15 @@ describe('session tab bar layout at phone width (#9422)', () => {
   // nothing, so at 390px the connection dot, label and cwd were clipped away (0..5px) and at
   // 320px the model chip wrapped and the footer grew to two rows. The status must stay, the
   // model chip must give way first (ellipsis, full name in its tooltip), and one row is one row.
+  // #9580: the footer no longer carries the model or cost chips (the header names the model and
+  // shows the cost once), so this asserts they are gone and the rest still fits.
   for (const width of [390, 320]) {
-    test(`${width}px: the footer keeps its connection status, one row high; the model chip shortens first`, async () => {
+    test(`${width}px: the footer keeps its connection status, one row high, without model or cost chips`, async () => {
       const page = await openPage(width)
       try {
         const m = await page.evaluate(() => {
           const el = sel => document.querySelector(sel)
           const box = sel => { const r = el(sel).getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height } }
-          const model = el('.footer-model')
-          const mcs = getComputedStyle(model)
           const cwd = el('.footer-cwd')
           return {
             vw: innerWidth,
@@ -161,8 +161,8 @@ describe('session tab bar layout at phone width (#9422)', () => {
             label: box('.footer-status-label'),
             labelText: el('.footer-status-label').textContent,
             labelTitle: el('.footer-status-label').getAttribute('title'),
-            model: { ...box('.footer-model'), overflow: mcs.overflow, textOverflow: mcs.textOverflow, whiteSpace: mcs.whiteSpace, scrollWidth: model.scrollWidth, clientWidth: model.clientWidth, title: model.getAttribute('title'), text: model.textContent },
-            cost: box('.footer-cost'),
+            hasModel: !!el('.footer-model'),
+            hasCost: !!el('.footer-cost'),
             cwdTitle: cwd.getAttribute('title'),
             qr: box('[aria-label="Show QR code"]'),
             share: box('[aria-label="Share this session"]'),
@@ -177,13 +177,8 @@ describe('session tab bar layout at phone width (#9422)', () => {
         }
         assert.ok(m.label.width >= 20, `the status label ("${m.labelText}") is readable, ${m.label.width.toFixed(1)}px`)
         assert.ok(m.labelTitle.includes(m.cwdTitle), 'the full working directory stays reachable from the visible status label even when the cwd itself is hidden')
-        assert.equal(m.model.whiteSpace, 'nowrap')
-        assert.equal(m.model.overflow, 'hidden')
-        assert.equal(m.model.textOverflow, 'ellipsis')
-        assert.ok(m.model.height <= 30, `the model chip is ${m.model.height.toFixed(1)}px high, not wrapped`)
-        assert.ok(m.model.scrollWidth > m.model.clientWidth, `the chip is shortened (${m.model.clientWidth}px of ${m.model.scrollWidth}px), so the case is not vacuous`)
-        assert.ok(m.model.title.includes('claude-sonnet-4-5-20250929'), `its tooltip carries the full model id (${m.model.title})`)
-        assert.ok(m.cost.width > 0 && m.cost.right <= m.vw + 0.5, 'the cost is on screen')
+        assert.equal(m.hasModel, false, 'the footer does not repeat the model (#9580)')
+        assert.equal(m.hasCost, false, 'the footer does not repeat the cost (#9580)')
         for (const name of ['qr', 'share']) {
           const b = m[name]
           assert.ok(b.left >= -0.5 && b.right <= m.vw + 0.5 && b.width >= 44 - 0.5 && b.height >= 44 - 0.5, `${name} is ${b.width.toFixed(1)}x${b.height.toFixed(1)} at ${b.left.toFixed(1)}..${b.right.toFixed(1)} of ${m.vw}`)
@@ -194,9 +189,10 @@ describe('session tab bar layout at phone width (#9422)', () => {
     })
   }
 
-  // #9425 review: the longest status label must shorten rather than push the cost out of the footer.
+  // #9425 review: the longest status label must shorten rather than push QR and Share out of the
+  // footer. (#9580 moved the cost out of the footer; the header shows it.)
   for (const width of [360, 320]) {
-    test(`${width}px: the longest status label ends in an ellipsis, and the cost, QR and Share stay on screen`, async () => {
+    test(`${width}px: the longest status label ends in an ellipsis, and QR and Share stay on screen`, async () => {
       const page = await openPage(width, '?tunnel=warming')
       try {
         const m = await page.evaluate(() => {
@@ -209,7 +205,6 @@ describe('session tab bar layout at phone width (#9422)', () => {
             footer: box('[data-testid="footer-bar"]'),
             dot: box('.footer-status-dot'),
             label: { ...box('.footer-status-label'), text: label.textContent, title: label.getAttribute('title'), overflow: cs.overflow, textOverflow: cs.textOverflow, whiteSpace: cs.whiteSpace, scrollWidth: label.scrollWidth, clientWidth: label.clientWidth },
-            cost: box('.footer-cost'),
             qr: box('[aria-label="Show QR code"]'),
             share: box('[aria-label="Share this session"]'),
           }
@@ -223,7 +218,6 @@ describe('session tab bar layout at phone width (#9422)', () => {
         assert.ok(m.label.height <= 30, `the label is ${m.label.height.toFixed(1)}px high, not wrapped`)
         assert.ok(m.label.scrollWidth > m.label.clientWidth, `the label is shortened (${m.label.clientWidth}px of ${m.label.scrollWidth}px)`)
         assert.ok(m.label.title.includes(m.label.text), 'its tooltip carries the full text')
-        assert.ok(m.cost.width > 0 && m.cost.left >= -0.5 && m.cost.right <= m.vw + 0.5 && m.cost.right <= m.footer.right + 0.5, `the cost spans ${m.cost.left.toFixed(1)}..${m.cost.right.toFixed(1)} of ${m.vw}`)
         for (const name of ['qr', 'share']) {
           const b = m[name]
           assert.ok(b.left >= -0.5 && b.right <= m.vw + 0.5 && b.width >= 44 - 0.5 && b.height >= 44 - 0.5, `${name} is ${b.width.toFixed(1)}x${b.height.toFixed(1)} at ${b.left.toFixed(1)}..${b.right.toFixed(1)} of ${m.vw}`)
@@ -234,11 +228,20 @@ describe('session tab bar layout at phone width (#9422)', () => {
     })
   }
 
+  // #9580: the ACTIVE tab never renders its model chip (the header names the model), so the
+  // phone-width hide rule is checked on the inactive tab, which still carries one.
   test('390px: the working-directory and model chips are hidden on the tab', async () => {
     const page = await openPage(390, '?sessions=2')
     try {
-      const m = await page.evaluate(() => ['.tab-cwd', '.tab-model'].map(sel => { const el = document.querySelector(`.session-tab.active ${sel}`); return { sel, found: !!el, display: el && getComputedStyle(el).display } }))
-      assert.deepEqual(m, [{ sel: '.tab-cwd', found: true, display: 'none' }, { sel: '.tab-model', found: true, display: 'none' }])
+      const m = await page.evaluate(() => [['active', '.tab-cwd'], ['active', '.tab-model'], ['inactive', '.tab-model']].map(([which, sel]) => {
+        const el = document.querySelector(`.session-tab${which === 'active' ? '.active' : ':not(.active)'} ${sel}`)
+        return { which, sel, found: !!el, display: el && getComputedStyle(el).display }
+      }))
+      assert.deepEqual(m, [
+        { which: 'active', sel: '.tab-cwd', found: true, display: 'none' },
+        { which: 'active', sel: '.tab-model', found: false, display: null },
+        { which: 'inactive', sel: '.tab-model', found: true, display: 'none' },
+      ])
     } finally {
       await page.close()
     }

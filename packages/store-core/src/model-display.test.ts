@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { findModelEntry, modelChoices, formatActiveModelLabel, modelDisplayTarget, isRetainedModel, modelsForNewSession } from './model-display'
+import { findModelEntry, modelChoices, formatActiveModelLabel, modelDisplayTarget, isRetainedModel, modelsForNewSession, describeActiveModel } from './model-display'
 import { mergeModelsByProvider, selectModelsForProvider } from './models-by-provider'
 
 const models = [
@@ -91,35 +91,39 @@ describe('model presentation (#8260)', () => {
   })
   it('labels unresolved provider defaults without Default(Default)', () => {
     expect(formatActiveModelLabel([{ id: 'default', fullId: 'default', label: 'Default' }], 'default', 'default')).toBe('Provider default')
-    expect(formatActiveModelLabel([{ id: 'default', fullId: 'default', label: 'Opus 4.7' }], 'default', 'default')).toBe('Default (Opus 4.7)')
+    expect(formatActiveModelLabel([{ id: 'default', fullId: 'default', label: 'Opus 4.7' }], 'default', 'default')).toBe('Opus 4.7')
     expect(formatActiveModelLabel([{ id: 'default', fullId: 'claude-opus-4-7', label: 'Operator label' }], 'default')).toBe('Operator label')
     expect(formatActiveModelLabel(models, 'default')).toBe('Provider default')
     expect(formatActiveModelLabel(models, null)).toBe('Provider default')
-    expect(formatActiveModelLabel(models, null, 'haiku', 'codex')).toBe('Default (Haiku 4.5 (provider alias))')
+    expect(formatActiveModelLabel(models, null, 'haiku', 'codex')).toBe('Haiku 4.5')
   })
   it('matches the default by provider target when accepted aliases share a target', () => {
     const shared = [{ id: 'a', fullId: 'same-target', label: 'Shared' }, { id: 'b', fullId: 'same-target', label: 'Shared' }]
-    expect(formatActiveModelLabel(shared, 'b', 'a')).toBe('Default (Shared)')
-    expect(formatActiveModelLabel(shared, 'same-target', 'a')).toBe('Default (Shared)')
+    expect(formatActiveModelLabel(shared, 'b', 'a')).toBe('Shared')
+    expect(describeActiveModel(shared, 'b', 'a').isDefault).toBe(true)
+    expect(describeActiveModel(shared, 'same-target', 'a').isDefault).toBe(true)
     expect(modelChoices(shared)).toHaveLength(1)
   })
   it('resolves a null active model to the known default target for display only', () => {
     const roster = [{ id: 'haiku', fullId: 'claude-haiku-4-5', label: 'Haiku 4.5' }]
     expect(modelDisplayTarget(roster, null, 'haiku', 'codex')).toBe('claude-haiku-4-5')
-    expect(formatActiveModelLabel(roster, null, 'haiku', 'codex')).toBe('Default (Haiku 4.5)')
+    expect(formatActiveModelLabel(roster, null, 'haiku', 'codex')).toBe('Haiku 4.5')
+    expect(describeActiveModel(roster, null, 'haiku', 'codex').isDefault).toBe(true)
     expect(findModelEntry(roster, null)).toBeUndefined()
   })
   it('formats absent dated running IDs without selecting an undated row', () => {
     const dated = 'claude-haiku-4-5-20251101'
     expect(findModelEntry(models, dated)).toBeUndefined()
-    expect(formatActiveModelLabel(models, dated, null, 'claude-sdk')).toBe('Haiku 4.5 (pinned 20251101)')
+    expect(formatActiveModelLabel(models, dated, null, 'claude-sdk')).toBe('Haiku 4.5')
+    expect(describeActiveModel(models, dated, null, 'claude-sdk').pin).toMatchObject({ kind: 'snapshot', date: '20251101' })
     expect(formatActiveModelLabel(models, dated, null, 'codex')).toBe(dated)
     expect(formatActiveModelLabel(models, 'claude-haiku-4-6', null, 'claude-sdk')).toBe('claude-haiku-4-6')
   })
   it('retains 1M targets separately and never borrows a base window label', () => {
     const long = { id: 'haiku-4-5[1m]', fullId: 'claude-haiku-4-5[1m]', label: 'Haiku 4.5' }
     expect(modelChoices([...models, long]).map(m => m.label)).toContain('Haiku 4.5 (pinned 4.5, 1M)')
-    expect(formatActiveModelLabel(models, 'claude-haiku-4-5-20251101[1m]', null, 'claude-sdk')).toBe('Haiku 4.5 (pinned 20251101, 1M)')
+    expect(formatActiveModelLabel(models, 'claude-haiku-4-5-20251101[1m]', null, 'claude-sdk')).toBe('Haiku 4.5 (1M)')
+    expect(describeActiveModel(models, 'claude-haiku-4-5-20251101[1m]', null, 'claude-sdk').pin).toMatchObject({ kind: 'snapshot', oneM: true })
   })
   it('uses only the selected provider roster', () => {
     let map = mergeModelsByProvider({}, 'claude-sdk', { models, defaultModelId: 'haiku' })
@@ -140,12 +144,14 @@ describe('current model versus new-session recommendation (#8603)', () => {
     expect(modelDisplayTarget(roster, null, 'sonnet-5-5', provider)).toBeNull()
   })
   it.each(['codex', 'gemini', 'custom', 'docker-ollama'])('retains named producer fallback for %s', provider => {
-    expect(formatActiveModelLabel(roster, null, 'sonnet-5-5', provider)).toBe('Default (Sonnet 5.5)')
+    expect(formatActiveModelLabel(roster, null, 'sonnet-5-5', provider)).toBe('Sonnet 5.5')
+    expect(describeActiveModel(roster, null, 'sonnet-5-5', provider).isDefault).toBe(true)
     expect(modelDisplayTarget(roster, null, 'sonnet-5-5', provider)).toBe('claude-sonnet-5-5')
   })
   it('preserves concrete observations, fresh pinned Sonnet and explicit upstream sentinel', () => {
     expect(formatActiveModelLabel(roster, 'claude-fable-5-1', 'sonnet-5-5', 'claude-sdk')).toBe('Fable 5.1')
-    expect(formatActiveModelLabel(roster, 'claude-sonnet-5-5', 'sonnet-5-5', 'claude-sdk')).toBe('Default (Sonnet 5.5)')
+    expect(formatActiveModelLabel(roster, 'claude-sonnet-5-5', 'sonnet-5-5', 'claude-sdk')).toBe('Sonnet 5.5')
+    expect(describeActiveModel(roster, 'claude-sonnet-5-5', 'sonnet-5-5', 'claude-sdk').isDefault).toBe(true)
     expect(modelDisplayTarget(roster, 'default', 'sonnet-5-5', 'claude-sdk')).toBe('default')
   })
 })

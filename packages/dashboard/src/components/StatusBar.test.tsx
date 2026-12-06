@@ -35,18 +35,16 @@ describe('StatusBar', () => {
     expect(container.querySelector('.status-model')).toBeNull()
   })
 
-  it('#5203: renders the model in the left identity group, metrics on the right', () => {
+  it('#5203: renders the provider in the left identity group, metrics on the right', () => {
     const { container } = render(<StatusBar provider="claude-sdk" model="Sonnet 4.6" cost={0.29} />)
     const left = container.querySelector('.status-bar-left')
     const right = container.querySelector('.status-bar-right')
     expect(left).toBeTruthy()
     expect(right).toBeTruthy()
-    // identity (provider badge + model) sits in the LEFT group
+    // identity (provider badge) sits in the LEFT group; #9580: the model is
+    // named once, in the header's model button, not repeated here.
     expect(left?.querySelector('.status-provider')).toBeTruthy()
-    const modelEl = left?.querySelector('.status-model')
-    expect(modelEl).toBeTruthy()
-    expect(modelEl).toHaveTextContent('Sonnet 4.6')
-    expect(modelEl).toHaveAttribute('title', 'Sonnet 4.6')
+    expect(left?.querySelector('.status-model')).toBeNull()
     // metrics (cost badge) sit in the RIGHT group, not the left
     expect(right?.querySelector('.status-cost')).toBeTruthy()
     expect(left?.querySelector('.status-cost')).toBeNull()
@@ -505,5 +503,32 @@ describe('StatusBar', () => {
       expect(title).toContain('25.0k input')
       expect(title).toContain('5.0k output')
     })
+  })
+})
+
+// #9580: the status row no longer repeats the model (the header's model button
+// names it), and a subscription's cost reads as an included API-rate equivalent.
+describe('StatusBar clarity (#9580)', () => {
+  it('does not render the model label beside the provider badge', () => {
+    render(<StatusBar provider="claude-sdk" model="Sonnet 5.5" />)
+    expect(screen.queryByTestId('status-model')).toBeNull()
+    expect(screen.queryByText('Sonnet 5.5')).toBeNull()
+  })
+
+  it.each([
+    ['cost badge', { costBadgeMode: 'cost' as const }],
+    ['legacy span', {}],
+  ])('marks a subscription cost as approximate and included (%s)', (_name, extra) => {
+    const { container } = render(<StatusBar provider="claude-sdk" cost={0.112} billingClass="subscription" {...extra} />)
+    const cost = container.querySelector('.status-cost')!
+    expect(cost.textContent).toBe('≈$0.112 · included')
+    expect(cost.getAttribute('title')).toMatch(/^API-rate equivalent so far: ≈\$0\.1120\. Included in your subscription: you are not charged per turn\./)
+  })
+
+  it('keeps the plain dollar figure for an API-key session', () => {
+    const { container } = render(<StatusBar provider="claude-byok" cost={0.112} billingClass="api-key" costBadgeMode="cost" />)
+    const cost = container.querySelector('.status-cost')!
+    expect(cost.textContent).toBe('$0.1120')
+    expect(cost.getAttribute('title')).toMatch(/^Total session cost so far: \$0\.1120\./)
   })
 })

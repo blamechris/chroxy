@@ -535,10 +535,10 @@ describe('SessionBar', () => {
   // the contract so the New-session button + per-tab status dot, cwd,
   // model, and provider chips all stay discoverable.
   describe('#4630 tab chips have both title and aria-label', () => {
-    function renderRichTab() {
+    function renderRichTab({ isActive = true }: { isActive?: boolean } = {}) {
       const sessions: SessionTabData[] = [
         {
-          sessionId: 's1', name: 'Rich', isBusy: false, isActive: true,
+          sessionId: 's1', name: 'Rich', isBusy: false, isActive,
           cwd: '/home/user/projects/api', model: 'claude-opus-4-6', provider: 'claude-sdk',
         },
       ]
@@ -576,8 +576,9 @@ describe('SessionBar', () => {
       expect(cwd!.getAttribute('aria-label'), 'cwd needs aria-label').toBeTruthy()
     })
 
+    // #9580: the ACTIVE tab no longer repeats the model (the header names it).
     it('tab model chip has both title and aria-label', () => {
-      const { container } = renderRichTab()
+      const { container } = renderRichTab({ isActive: false })
       const m = container.querySelector('.tab-model')
       expect(m, 'tab-model must exist').toBeTruthy()
       expect(m!.getAttribute('title'), 'model needs title').toBeTruthy()
@@ -1750,5 +1751,21 @@ describe('#7329 session tab rename entry points', () => {
     renderBar({ renameRequest: { sessionId: 'ghost', nonce: 1 }, onRenameRequestHandled })
     expect(document.querySelector('.tab-rename-input')).toBeNull()
     expect(onRenameRequestHandled).toHaveBeenCalledTimes(1)
+  })
+})
+
+// #9580: the active tab's model is named by the header's model button; the
+// tab must not repeat it as a second, differently-spelled copy ("sonnet").
+describe('SessionBar active-tab model chip (#9580)', () => {
+  it('shows the model chip on background tabs only', () => {
+    const sessions: SessionTabData[] = [
+      { sessionId: 'a', name: 'Active', isBusy: false, isActive: true, model: 'claude-sonnet-5-5', provider: 'claude-sdk' },
+      { sessionId: 'b', name: 'Background', isBusy: false, isActive: false, model: 'gpt-5.5', provider: 'codex' },
+    ]
+    const { container } = render(
+      <SessionBar sessions={sessions} onSwitch={vi.fn()} onClose={vi.fn()} onRename={vi.fn()} onNewSession={vi.fn()} />,
+    )
+    const chips = Array.from(container.querySelectorAll('.tab-model')).map(el => el.textContent)
+    expect(chips).toEqual(['gpt'])
   })
 })
