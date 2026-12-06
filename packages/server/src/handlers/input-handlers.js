@@ -1671,9 +1671,10 @@ function broadcastQuestionAnswered(msg, hasFreeform, hasAnswers, questionSession
     resolvedBy: RESOLVED_BY.user,
     answer: hasFreeform ? msg.freeformText : msg.answer,
     ...(hasAnswers ? { answers: msg.answers } : {}),
+    ...(questionSessionId ? { sessionId: questionSessionId } : {}),
   }
   if (questionSessionId) {
-    ctx.transport.broadcastToSession?.(questionSessionId, { ...frame, sessionId: questionSessionId })
+    ctx.transport.broadcastToSession?.(questionSessionId, frame)
   } else {
     ctx.transport.broadcast?.(frame)
   }
