@@ -7,12 +7,12 @@ describe('SessionPicker follow button accessibility', () => {
     'utf-8',
   );
 
-  // Extract the followButton TouchableOpacity section with validation
+  // Extract the followButton HintPressable section with validation
   const followButtonIdx = source.indexOf('styles.followButton');
-  const followButtonEndIdx = source.indexOf('</TouchableOpacity>', followButtonIdx);
+  const followButtonEndIdx = source.indexOf('</HintPressable>', followButtonIdx);
   if (followButtonIdx < 0 || followButtonEndIdx < 0 || followButtonEndIdx <= followButtonIdx) {
     throw new Error(
-      'Unable to locate a valid follow button <TouchableOpacity> section in SessionPicker.tsx',
+      'Unable to locate a valid follow button <HintPressable> section in SessionPicker.tsx',
     );
   }
   const followButtonSection = source.slice(followButtonIdx, followButtonEndIdx);

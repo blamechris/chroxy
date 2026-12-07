@@ -73,6 +73,7 @@ import { NativeStackNavigationProp } from '@react-navigation/native-stack';
 import type { RootStackParamList } from '../App';
 import { Icon } from '../components/Icon';
 import { COLORS } from '../constants/colors';
+import { HintPressable } from '../components/HintPressable';
 import { useLayout } from '../hooks/useLayout';
 import { useSessionViewState } from '../hooks/useSessionViewState';
 import { useSpeechRecognition } from '../hooks/useSpeechRecognition';
@@ -1423,7 +1424,7 @@ export function SessionScreen() {
               <Text style={styles.overviewButtonText}>{'>_'}</Text>
             </TouchableOpacity>
           )}
-          <TouchableOpacity
+          <HintPressable
             style={styles.overviewButton}
             onPress={() => setShowSessionOverview(!showSessionOverview)}
             hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
@@ -1433,7 +1434,7 @@ export function SessionScreen() {
             <Text style={[styles.overviewButtonText, showSessionOverview && styles.overviewButtonTextActive]}>
               {'☰'}
             </Text>
-          </TouchableOpacity>
+          </HintPressable>
         </View>
       )}
 
@@ -1456,9 +1457,9 @@ export function SessionScreen() {
             <TouchableOpacity style={styles.selectionButton} onPress={handleExport}>
               <Text style={styles.selectionButtonText}>Share</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={styles.selectionCancelButton} onPress={clearSelection} accessibilityRole="button" accessibilityLabel="Cancel selection">
+            <HintPressable style={styles.selectionCancelButton} onPress={clearSelection} accessibilityRole="button" accessibilityLabel="Cancel selection">
               <Icon name="close" size={16} color={COLORS.accentRed} />
-            </TouchableOpacity>
+            </HintPressable>
           </View>
         </View>
       ) : (
@@ -1519,7 +1520,7 @@ export function SessionScreen() {
           </TouchableOpacity>
           <View style={{ flex: 1 }} />
           {folderTrustAcknowledged && folderTrust && (
-            <TouchableOpacity
+            <HintPressable
               style={styles.diffButton}
               testID="folder-trust-status-icon"
               onPress={() => {
@@ -1530,19 +1531,19 @@ export function SessionScreen() {
               accessibilityLabel={folderTrust.status === 'untrusted' ? "Project settings are not loaded. See why" : 'Project settings are trusted. Show details'}
             >
               <Icon name="folder" size={16} color={folderTrust.status === 'untrusted' ? COLORS.accentOrange : COLORS.textMuted} />
-            </TouchableOpacity>
+            </HintPressable>
           )}
-          <TouchableOpacity
+          <HintPressable
             style={styles.diffButton}
             onPress={() => setShowMoreTools((prev) => !prev)}
             accessibilityRole="button"
             accessibilityLabel={showMoreTools ? 'Hide tools' : 'Show tools'}
           >
             <Icon name={showMoreTools ? 'chevronUp' : 'chevronDown'} size={16} color={COLORS.textMuted} />
-          </TouchableOpacity>
-          <TouchableOpacity style={styles.settingsButton} onPress={() => navigation.navigate('Settings')} accessibilityRole="button" accessibilityLabel="Open settings">
+          </HintPressable>
+          <HintPressable style={styles.settingsButton} onPress={() => navigation.navigate('Settings')} accessibilityRole="button" accessibilityLabel="Open settings">
             <Icon name="settings" size={16} color={COLORS.textMuted} />
-          </TouchableOpacity>
+          </HintPressable>
         </View>
       )}
 
@@ -1557,29 +1558,29 @@ export function SessionScreen() {
         {/* Secondary tools row (collapsed by default) */}
         {showMoreTools && (
           <View style={styles.secondaryToolsRow}>
-            <TouchableOpacity style={styles.diffButton} onPress={() => setShowDiffViewer(true)} accessibilityRole="button" accessibilityLabel="View changes">
+            <HintPressable style={styles.diffButton} onPress={() => setShowDiffViewer(true)} accessibilityRole="button" accessibilityLabel="View changes">
               <Icon name="diff" size={16} color={COLORS.textMuted} />
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.diffButton} onPress={() => setShowCheckpoints(true)} accessibilityRole="button" accessibilityLabel="View checkpoints">
+            </HintPressable>
+            <HintPressable style={styles.diffButton} onPress={() => setShowCheckpoints(true)} accessibilityRole="button" accessibilityLabel="View checkpoints">
               <Icon name="clock" size={16} color={COLORS.textMuted} />
-            </TouchableOpacity>
-            <TouchableOpacity style={styles.diffButton} onPress={() => setShowGitView(true)} accessibilityRole="button" accessibilityLabel="Git operations">
+            </HintPressable>
+            <HintPressable style={styles.diffButton} onPress={() => setShowGitView(true)} accessibilityRole="button" accessibilityLabel="Git operations">
               <Icon name="gitBranch" size={16} color={COLORS.textMuted} />
-            </TouchableOpacity>
+            </HintPressable>
             {(viewMode === 'chat' || viewMode === 'system' || (layout.isSplitView && viewMode !== 'files')) && (
-              <TouchableOpacity style={styles.diffButton} onPress={handleSearchOpen} accessibilityRole="button" accessibilityLabel="Search messages">
+              <HintPressable style={styles.diffButton} onPress={handleSearchOpen} accessibilityRole="button" accessibilityLabel="Search messages">
                 <Icon name="search" size={16} color={COLORS.textMuted} />
-              </TouchableOpacity>
+              </HintPressable>
             )}
             {(viewMode === 'terminal' || (layout.isSplitView && hasTerminal && viewMode !== 'files')) && (
-              <TouchableOpacity style={styles.diffButton} onPress={handleExportTerminal} accessibilityRole="button" accessibilityLabel="Export terminal output">
+              <HintPressable style={styles.diffButton} onPress={handleExportTerminal} accessibilityRole="button" accessibilityLabel="Export terminal output">
                 <Icon name="export" size={16} color={COLORS.textMuted} />
-              </TouchableOpacity>
+              </HintPressable>
             )}
-            <TouchableOpacity style={styles.diffButton} onPress={() => navigation.navigate('History')} accessibilityRole="button" accessibilityLabel="Conversation history">
+            <HintPressable style={styles.diffButton} onPress={() => navigation.navigate('History')} accessibilityRole="button" accessibilityLabel="Conversation history">
               <Icon name="clock" size={16} color={COLORS.textMuted} />
-            </TouchableOpacity>
-            <TouchableOpacity
+            </HintPressable>
+            <HintPressable
               style={styles.diffButton}
               onPress={() => setViewMode('system')}
               accessibilityRole="button"
@@ -1591,7 +1592,7 @@ export function SessionScreen() {
                   <Text style={styles.systemBadgeText}>{unreadSystemCount > 99 ? '99+' : unreadSystemCount}</Text>
                 </View>
               )}
-            </TouchableOpacity>
+            </HintPressable>
           </View>
         )}
 

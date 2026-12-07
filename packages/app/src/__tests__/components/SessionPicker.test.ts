@@ -13,7 +13,7 @@ describe('SessionPicker touch targets', () => {
     expect(addButtonSection).toMatch(/addButton[\s\S]*?hitSlop/);
   });
 
-  it('followButton TouchableOpacity has hitSlop for 44pt touch target', () => {
+  it('followButton HintPressable has hitSlop for 44pt touch target', () => {
     // Match followButton style ref through to hitSlop
     const followButtonSection = source.slice(source.indexOf('followButton'));
     expect(followButtonSection).toMatch(/followButton[\s\S]*?hitSlop/);
