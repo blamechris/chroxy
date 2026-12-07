@@ -25,6 +25,10 @@
  * Credentials marked `optional: true` (e.g. Claude — login subscription is a
  * valid alternative to ANTHROPIC_API_KEY) do NOT throw when no env var is set.
  *
+ * A required credential can declare `isAvailable(env)` to use the provider's
+ * startup credential resolution. The callback returns a boolean. Otherwise
+ * preflight checks the named environment variables.
+ *
  * Containerised providers (`capabilities.containerized === true`) are skipped
  * entirely — the binary lives inside the container and the host preflight
  * cannot meaningfully check it.
@@ -582,16 +586,19 @@ export function runProviderPreflight(ProviderClass, {
     }
   }
 
-  if (spec.credentials && Array.isArray(spec.credentials.envVars) && spec.credentials.envVars.length > 0) {
+  const credentials = spec.credentials
+  if (credentials && Array.isArray(credentials.envVars) && credentials.envVars.length > 0) {
     // Optional credentials never block creation — Claude can authenticate
     // via a prior `claude login` subscription instead of ANTHROPIC_API_KEY.
-    if (spec.credentials.optional) return { binaryPath, versionAdvisory }
-    const matched = spec.credentials.envVars.find(v => env[v])
-    if (!matched) {
+    if (credentials.optional) return { binaryPath, versionAdvisory }
+    const available = typeof credentials.isAvailable === 'function'
+      ? credentials.isAvailable(env) === true
+      : credentials.envVars.some(v => env[v])
+    if (!available) {
       throw new ProviderCredentialMissingError({
         provider: providerLabel,
-        envVars: spec.credentials.envVars,
-        hint: spec.credentials.hint,
+        envVars: credentials.envVars,
+        hint: credentials.hint,
       })
     }
   }

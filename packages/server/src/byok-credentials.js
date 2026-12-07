@@ -34,10 +34,11 @@ function credentialsFilePath() {
  * store's read distinctions: bad mode, keychain-locked, corrupt envelope,
  * file-absent, or present-but-no-Anthropic-credential.
  *
+ * @param {NodeJS.ProcessEnv} [env=process.env]
  * @returns {{ key: string, source: 'env' | 'file' } | { key: null, source: 'none', reason: string }}
  */
-export function resolveAnthropicApiKey() {
-  const envKey = process.env.ANTHROPIC_API_KEY
+export function resolveAnthropicApiKey(env = process.env) {
+  const envKey = env.ANTHROPIC_API_KEY
   if (typeof envKey === 'string' && envKey.length > 0) {
     return { key: envKey, source: 'env' }
   }
