@@ -127,6 +127,11 @@ async function requireMessage(page, text) {
   assert.equal(await message.count(), 1, `expected one conversation entry containing "${text}"`)
 }
 
+async function requireCompletedReply(page, text) {
+  await requireMessage(page, text)
+  await page.getByRole('button', { name: 'Send message', exact: true }).waitFor()
+}
+
 test('dashboard creates a session, sends a turn, and retains it when reconnecting', browserTestOptions, async t => {
   const sessionName = 'Dashboard reconnect workflow'
   const prompt = 'Dashboard workflow first turn'
@@ -135,13 +140,13 @@ test('dashboard creates a session, sends a turn, and retains it when reconnectin
   const tab = await createSession(page, sessionName)
 
   await sendPrompt(page, prompt)
-  await requireMessage(page, 'Hello world')
+  await requireCompletedReply(page, 'Hello world')
   await requireMessage(page, prompt)
 
   await reconnect()
   await tab.waitFor()
   await sendPrompt(page, followUp)
-  await requireMessage(page, 'Done.')
+  await requireCompletedReply(page, 'Done.')
   await requireMessage(page, prompt)
   await requireMessage(page, 'Hello world')
 
@@ -168,5 +173,5 @@ test('dashboard can stop a held provider turn and send a new prompt', browserTes
   await stop.waitFor({ state: 'hidden' })
 
   await sendPrompt(page, 'Dashboard workflow after Stop')
-  await requireMessage(page, 'Hello world')
+  await requireCompletedReply(page, 'Hello world')
 })

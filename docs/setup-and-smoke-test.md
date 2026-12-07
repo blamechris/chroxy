@@ -291,7 +291,7 @@ credentials. Both cases must pass.
 
 | Case | Product behavior exercised |
 | --- | --- |
-| Create, send, and reconnect | Submit the dashboard form, render the scripted response, force a WebSocket close, and complete a follow-up through the dashboard's automatic reconnect. Open the same session in a fresh browser context and verify that each message appears once. |
+| Create, send, and reconnect | Submit the dashboard form, render the scripted response, force a WebSocket close, and complete a follow-up through the dashboard's automatic reconnect while the daemon stays up. Open the same session in a fresh browser context and verify that each message appears once. |
 | Stop and continue | Wait for the provider's visible hold marker, click Stop, and verify that a new prompt receives a reply. |
 
 **Proposed CI gate.** Run this command as a separately reported step on the
