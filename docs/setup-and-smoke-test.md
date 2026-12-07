@@ -272,7 +272,38 @@ them if a check fails to see exactly what rendered. The script never starts or
 stops a server; stop the throwaway daemon you started with `SIGTERM` to its PID so
 the session-state flush isn't lost.
 
-### 7d. Can a client actually connect and start a session?
+### 7d. Does the dashboard complete a session workflow?
+
+From the repository root, use Node 22 and install the workspace dependencies
+and Playwright Chromium first. The preview helper also requires Bash, Git,
+`lsof`, `curl`, and `ps`.
+
+```bash
+npm exec -w @chroxy/server -- playwright install chromium
+npm run test:dashboard-workflow -w @chroxy/server
+```
+
+The command builds the protocol and dashboard and starts an isolated loopback
+daemon in a temporary home with a synthetic workspace and the scripted ACP
+provider. It launches headless Chromium and cleans up the browser, daemon, and
+temporary state. It takes no target arguments and requires no provider
+credentials. Both cases must pass.
+
+| Case | Product behavior exercised |
+| --- | --- |
+| Create, send, and reconnect | Submit the dashboard form, render the scripted response, force a WebSocket close, and complete a follow-up through the dashboard's automatic reconnect. Open the same session in a fresh browser context and verify that each message appears once. |
+| Stop and continue | Wait for the provider's visible hold marker, click Stop, and verify that a new prompt receives a reply. |
+
+**Proposed CI gate.** Run this command as a separately reported step on the
+hosted Chromium runner, with the browser and system libraries installed and
+the two passing cases required. Record setup failures separately from test
+failures and measure first-attempt reliability before promoting it to a
+required check. The existing dashboard smoke still covers navigation and
+layout. This workflow covers the local dashboard, daemon, and ACP adapter
+with a scripted provider.
+
+### 7e. Can a client connect to the installed AI provider?
+
 
 Open the dashboard URL from step 6, then:
 
@@ -280,7 +311,7 @@ Open the dashboard URL from step 6, then:
 - [ ] Creating a new session preselects the provider (default `claude-sdk`, labelled "Server default" under the picker) and opens a chat view; a `claude-tui` session additionally shows a live terminal.
 - [ ] Sending a message produces a response (the AI CLI is wired up correctly).
 
-If 7a–7c pass but 7d doesn't, it's almost always the **AI CLI**, not chroxy — run
+If 7a–7d pass but 7e doesn't, it's almost always the **AI CLI**, not chroxy — run
 `chroxy doctor` again and confirm the `Provider:` block is `OK`.
 
 ---
