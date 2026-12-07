@@ -27,6 +27,17 @@ function handleListSessions(ws, client, _msg, ctx) {
   ctx.transport.send(ws, { type: 'session_list', sessions })
 }
 
+function activateSessionForClient(client, sessionId, ctx) {
+  ctx.transport.setActiveSession(client, sessionId)
+  ctx.transport.subscribeClient(client, sessionId)
+  // #4835: reconnect restores the device's active session. Bound clients
+  // already resume their fixed session and have no preference to write.
+  const deviceId = client.deviceInfo?.deviceId
+  if (!client.boundSessionId && deviceId) {
+    ctx.services?.devicePreferences?.setActiveSessionId(deviceId, sessionId)
+  }
+}
+
 function handleSwitchSession(ws, client, msg, ctx) {
   const targetId = msg.sessionId
 
@@ -57,20 +68,7 @@ function handleSwitchSession(ws, client, msg, ctx) {
     sendSessionError(ws, ctx, `Session not found: ${targetId}`)
     return
   }
-  // #5563: route active-session + subscription through the index-maintaining
-  // helpers so the sessionId→clients reverse index stays in sync.
-  ctx.transport.setActiveSession(client, targetId)
-  ctx.transport.subscribeClient(client, targetId)
-  // #4835: persist the chosen session for this device so the next reconnect
-  // restores it instead of snapping back to defaultSessionId. Bound
-  // clients are excluded — their activeSessionId is locked to
-  // boundSessionId, so writing it would just churn the file without
-  // affecting behaviour. devicePreferences is optional on ctx so tests
-  // that don't wire it through (and pre-#4835 callers in general)
-  // continue to work.
-  if (ctx.services.devicePreferences && !client.boundSessionId && client.deviceInfo?.deviceId) {
-    ctx.services.devicePreferences.setActiveSessionId(client.deviceInfo.deviceId, targetId)
-  }
+  activateSessionForClient(client, targetId, ctx)
   // #4828: session-scoped — the switch is into `targetId`.
   loggerForSession('ws', targetId).info(`Client ${client.id} switched to session ${targetId}`)
   ctx.transport.send(ws, { type: 'session_switched', sessionId: targetId, name: entry.name, cwd: entry.cwd, conversationId: entry.session.resumeSessionId || null })
@@ -338,11 +336,7 @@ function handleCreateSession(ws, client, msg, ctx) {
  */
 export function finalizeShellCreate(ws, client, createOptions, ctx, audit) {
   const sessionId = ctx.sessions.sessionManager.createSession(createOptions)
-  // #5563: index-maintaining helpers (skipped if the requester socket is gone).
-  if (client) {
-    ctx.transport.setActiveSession(client, sessionId)
-    ctx.transport.subscribeClient(client, sessionId)
-  }
+  if (client) activateSessionForClient(client, sessionId, ctx)
   const entry = ctx.sessions.sessionManager.getSession(sessionId)
   // #5985 audit — a user-shell spawn is host code execution; record who opened
   // it (token class + client id/device), where, and which shell, so shell usage

@@ -112,7 +112,8 @@ async function createSession(page, sessionName) {
   await dialog.getByLabel('Select provider').selectOption('smoke-acp')
   await dialog.getByRole('button', { name: 'Create', exact: true }).click()
   const tab = page.getByRole('tab', { selected: true }).filter({ hasText: sessionName })
-  await tab.waitFor()
+  // Creating a tab and finishing the ACP handshake are separate events.
+  await tab.getByLabel('Session idle — ready for input').waitFor()
   return tab
 }
 
@@ -121,8 +122,14 @@ async function sendPrompt(page, text) {
   await page.getByRole('button', { name: 'Send message', exact: true }).click()
 }
 
-async function requireMessage(page, text) {
-  const message = page.getByRole('region', { name: 'Conversation' }).getByText(text, { exact: true })
+async function requireMessage(page, text, sender = 'assistant') {
+  const conversation = page.getByRole('region', { name: 'Conversation' })
+  const bubbles = conversation.locator(`.msg.${sender}`)
+  // A user bubble includes its timestamp in the same element as the prompt.
+  // Assistant Markdown has its own text element, so its reply can match exactly.
+  const message = sender === 'user'
+    ? bubbles.filter({ hasText: text })
+    : bubbles.getByText(text, { exact: true })
   await message.waitFor()
   assert.equal(await message.count(), 1, `expected one conversation entry containing "${text}"`)
 }
@@ -141,22 +148,23 @@ test('dashboard creates a session, sends a turn, and retains it when reconnectin
 
   await sendPrompt(page, prompt)
   await requireCompletedReply(page, 'Hello world')
-  await requireMessage(page, prompt)
+  await requireMessage(page, prompt, 'user')
 
   await reconnect()
   await tab.waitFor()
   await sendPrompt(page, followUp)
   await requireCompletedReply(page, 'Done.')
-  await requireMessage(page, prompt)
+  await tab.waitFor()
+  await requireMessage(page, prompt, 'user')
   await requireMessage(page, 'Hello world')
 
   // A separate context has no UI transcript to carry over from the first page.
   const { page: freshPage } = await openDashboard(t)
   const sessionId = (await tab.getAttribute('data-testid')).slice('session-tab-'.length)
   await freshPage.getByTestId(`session-item-${sessionId}`).click()
-  await requireMessage(freshPage, prompt)
+  await requireMessage(freshPage, prompt, 'user')
   await requireMessage(freshPage, 'Hello world')
-  await requireMessage(freshPage, followUp)
+  await requireMessage(freshPage, followUp, 'user')
   await requireMessage(freshPage, 'Done.')
 })
 
