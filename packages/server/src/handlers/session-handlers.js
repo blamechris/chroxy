@@ -27,15 +27,40 @@ function handleListSessions(ws, client, _msg, ctx) {
   ctx.transport.send(ws, { type: 'session_list', sessions })
 }
 
-function activateSessionForClient(client, sessionId, ctx) {
+const pendingDeviceSelections = new WeakMap()
+
+function activateSessionForClient(client, sessionId, ctx, startingEntry) {
   ctx.transport.setActiveSession(client, sessionId)
   ctx.transport.subscribeClient(client, sessionId)
   // #4835: reconnect restores the device's active session. Bound clients
   // already resume their fixed session and have no preference to write.
   const deviceId = client.deviceInfo?.deviceId
-  if (!client.boundSessionId && deviceId) {
-    ctx.services?.devicePreferences?.setActiveSessionId(deviceId, sessionId)
+  const preferences = ctx.services?.devicePreferences
+  if (client.boundSessionId || !deviceId || !preferences) return
+
+  let pending = pendingDeviceSelections.get(preferences)
+  if (!startingEntry?._starting) {
+    pending?.delete(deviceId)
+    preferences.setActiveSessionId(deviceId, sessionId)
+    return
   }
+
+  // Keep the last usable choice while a new provider starts. A later switch
+  // or create from any socket for this device supersedes this pending choice.
+  if (!pending) {
+    pending = new Map()
+    pendingDeviceSelections.set(preferences, pending)
+  }
+  const selection = Symbol()
+  pending.set(deviceId, selection)
+  const manager = ctx.sessions.sessionManager
+  void manager.awaitSessionStart(sessionId, null).then(({ ok }) => {
+    if (pending.get(deviceId) !== selection) return
+    pending.delete(deviceId)
+    if (ok && client.activeSessionId === sessionId && manager.getSession(sessionId) === startingEntry) {
+      preferences.setActiveSessionId(deviceId, sessionId)
+    }
+  })
 }
 
 function handleSwitchSession(ws, client, msg, ctx) {
@@ -336,8 +361,8 @@ function handleCreateSession(ws, client, msg, ctx) {
  */
 export function finalizeShellCreate(ws, client, createOptions, ctx, audit) {
   const sessionId = ctx.sessions.sessionManager.createSession(createOptions)
-  if (client) activateSessionForClient(client, sessionId, ctx)
   const entry = ctx.sessions.sessionManager.getSession(sessionId)
+  if (client) activateSessionForClient(client, sessionId, ctx, entry)
   // #5985 audit — a user-shell spawn is host code execution; record who opened
   // it (token class + client id/device), where, and which shell, so shell usage
   // is traceable. The matching destroy entry is emitted by SessionManager.
