@@ -451,6 +451,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           accessibilityRole="button"
           accessibilityLabel={enterToSend ? 'Enter key sends message. Tap to switch to newline mode.' : 'Enter key inserts newline. Tap to switch to send mode.'}
           onPress={onToggleEnterMode}
+          hint={enterToSend ? 'Enter sends' : 'Enter adds a new line'}
           // The tap flips the mode, so name the OPPOSITE of the current one.
           tapHint={() => (enterToSend ? 'Enter = new line' : 'Enter sends')}
           testID="enter-mode-toggle"

@@ -1,6 +1,6 @@
 import React from 'react';
 import TestRenderer, { act, ReactTestRenderer } from 'react-test-renderer';
-import { Text, View, Pressable } from 'react-native';
+import { Text, View } from 'react-native';
 import {
   HintPressable,
   HintHost,
@@ -116,6 +116,52 @@ describe('HintPressable', () => {
     act(() => { button().props.onLongPress({}); });
     expect(onLongPress).toHaveBeenCalledTimes(1);
     expect(hintText()).toBeUndefined();
+  });
+});
+
+describe('HintPressable press handling and races', () => {
+  const pressable = button;
+
+  it('passes no onLongPress to Pressable when there is no label, hint or caller handler', () => {
+    mount(<HintPressable testID="btn" onPress={jest.fn()}><Text>x</Text></HintPressable>);
+    expect(pressable().props.onLongPress).toBeUndefined();
+  });
+
+  it('defaults delayLongPress to 500', () => {
+    mount(<HintPressable testID="btn" accessibilityLabel="Thing" onPress={jest.fn()}><Text>x</Text></HintPressable>);
+    expect(pressable().props.delayLongPress).toBe(500);
+  });
+
+  it('release before the measure callback still hides after the linger', () => {
+    let pending: ((...a: number[]) => void) | null = null;
+    (View.prototype as unknown as Record<string, unknown>).measureInWindow = (cb: (...a: number[]) => void) => { pending = cb; };
+    try {
+      mount(<HintPressable testID="btn" accessibilityLabel="Attach file" onPress={jest.fn()}><Text>x</Text></HintPressable>);
+      act(() => { button().props.onLongPress({}); });
+      act(() => { button().props.onPressOut({}); });
+      act(() => { pending!(100, 400, 40, 40); });
+      expect(hintText()).toBe('Attach file');
+      act(() => { jest.advanceTimersByTime(HINT_LINGER_MS + 1); });
+      expect(hintText()).toBeUndefined();
+    } finally {
+      (View.prototype as unknown as Record<string, unknown>).measureInWindow = (cb: (...a: number[]) => void) => cb(100, 400, 40, 40);
+    }
+  });
+
+  it('unmounting before the measure callback shows no hint', () => {
+    let pending: ((...a: number[]) => void) | null = null;
+    (View.prototype as unknown as Record<string, unknown>).measureInWindow = (cb: (...a: number[]) => void) => { pending = cb; };
+    try {
+      mount(<HintPressable testID="btn" accessibilityLabel="Attach file" onPress={jest.fn()}><Text>x</Text></HintPressable>);
+      act(() => { button().props.onLongPress({}); });
+      act(() => { renderer.unmount(); });
+      act(() => { pending!(100, 400, 40, 40); });
+      expect(useHintStore.getState().text).toBeNull();
+      // afterEach unmounts again; remount a throwaway so it has something to unmount.
+      mount(<Text>y</Text>);
+    } finally {
+      (View.prototype as unknown as Record<string, unknown>).measureInWindow = (cb: (...a: number[]) => void) => cb(100, 400, 40, 40);
+    }
   });
 });
 

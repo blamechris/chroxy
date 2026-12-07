@@ -114,6 +114,11 @@ export function HintPressable({
 }: HintPressableProps) {
   const ref = useRef<View>(null);
   const tokenRef = useRef<number | null>(null);
+  const toastTokenRef = useRef<number | null>(null);
+  // Press-out can land before the async measure callback; track it so the
+  // callback can schedule the linger-hide itself. mountedRef guards orphans.
+  const releasedRef = useRef(false);
+  const mountedRef = useRef(true);
   const text = resolveHintText(hint, accessibilityLabel);
 
   const withAnchor = useCallback((cb: (anchor: HintAnchor) => void) => {
@@ -127,17 +132,28 @@ export function HintPressable({
     if (onLongPress) { onLongPress(e); return; }
     if (!text) return;
     hapticLight();
-    withAnchor((anchor) => { tokenRef.current = showHint(text, anchor); });
+    releasedRef.current = false;
+    withAnchor((anchor) => {
+      if (!mountedRef.current) return;
+      const token = showHint(text, anchor);
+      if (releasedRef.current) scheduleHide(token, HINT_LINGER_MS);
+      else tokenRef.current = token;
+    });
   }, [onLongPress, text, withAnchor]);
 
   const handlePress = useCallback((e: GestureResponderEvent) => {
     onPress?.(e);
     const toast = typeof tapHint === 'function' ? tapHint() : tapHint;
-    if (toast) withAnchor((anchor) => { showHint(toast, anchor, HINT_TOAST_MS); });
+    if (toast) {
+      withAnchor((anchor) => {
+        if (mountedRef.current) toastTokenRef.current = showHint(toast, anchor, HINT_TOAST_MS);
+      });
+    }
   }, [onPress, tapHint, withAnchor]);
 
   const handlePressOut = useCallback((e: GestureResponderEvent) => {
     onPressOut?.(e);
+    releasedRef.current = true;
     // Release dismisses a long-press hint (after a short readable linger).
     const token = tokenRef.current;
     if (token !== null) {
@@ -146,9 +162,14 @@ export function HintPressable({
     }
   }, [onPressOut]);
 
-  useEffect(() => () => {
-    const token = tokenRef.current;
-    if (token !== null) useHintStore.getState().hide(token);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      for (const token of [tokenRef.current, toastTokenRef.current]) {
+        if (token !== null) useHintStore.getState().hide(token);
+      }
+    };
   }, []);
 
   return (
@@ -158,9 +179,11 @@ export function HintPressable({
       style={({ pressed }) => [style, pressed && { opacity: activeOpacity }]}
       accessibilityLabel={accessibilityLabel}
       onPress={handlePress}
-      onLongPress={handleLongPress}
+      // Only intercept long presses when there is something to do: Pressable
+      // suppresses onPress once onLongPress fires.
+      onLongPress={onLongPress || text ? handleLongPress : undefined}
       onPressOut={handlePressOut}
-      delayLongPress={rest.delayLongPress ?? 350}
+      delayLongPress={rest.delayLongPress ?? 500}
     >
       {children}
     </Pressable>
