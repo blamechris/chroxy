@@ -23,7 +23,7 @@ import childProcess from 'node:child_process'
 import { syncBuiltinESMExports } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { FS_PATH_MUTATORS, FS_STREAM_MUTATORS, isWriteIntent } from '../../../../../scripts/lib/test-fs-sandbox.mjs'
-import { SRC, T0, MIN, tmp, entry } from '../../freshness-core/helpers/harness.js'
+import { SRC, T0, MIN, tmp, entry, crashAsFailure, expectKilled } from '../../freshness-core/helpers/harness.js'
 import { store, assistant, block, jsonl } from '../../freshness-sources/helpers/transcripts.js'
 
 export { SRC, T0, MIN, tmp }
@@ -70,20 +70,19 @@ export async function loadRunnerVariant(edits) {
 
 export async function mustKillRunner(check, label, edits) {
   const M = await loadRunnerVariant(edits)
-  await assert.rejects(async () => check(M), (e) => e instanceof assert.AssertionError, `the "${label}" mutant survived`)
+  await expectKilled(check, M, label)
 }
 
 export function cleanupVariants() {
   for (const d of variantDirs.splice(0)) fs.rmSync(d, { recursive: true, force: true })
 }
 
-/** Run `fn`; a non-assertion error becomes an assertion failure, so a mutant that breaks it is caught cleanly. */
+/** Run `fn`; a non-assertion error becomes a MARKED assertion failure (`crashed`), which `mustKillRunner` does not count as a kill. */
 export function must(fn, what = 'the step') {
   try {
     return fn()
   } catch (err) {
-    if (err instanceof assert.AssertionError) throw err
-    return assert.fail(`${what} threw ${err.name}: ${err.message}`)
+    throw crashAsFailure(what, err)
   }
 }
 

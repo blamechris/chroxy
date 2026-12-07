@@ -45,6 +45,7 @@ const ticks = (r, g, times) => r.ticks(times, { source: REG, adapters: g.adapter
 proves(
   'activity only: a registry session carries activity evidence and is never graded fresh',
   (M) => {
+    assert.ok(M.coreConfig().sources?.[REG], 'the default configuration carries the registry source\'s capabilities')
     const r = rig(M)
     const g = registry(r, M)
     g.put(11, row('busy-1', { status: 'busy', statusUpdatedAt: T0 - MIN, entrypoint: 'desktop' }))

@@ -140,7 +140,7 @@ proves(
     assert.equal(delivered.length, 1, 'a reminder is now the current message')
     const current = delivered[0]
     r.add('acks.jsonl', ack(first, 'done'), ack({ key: current.key, rec: 'a'.repeat(32) }, 'done'), { ...ack(current, 'done'), key: 'b'.repeat(32) })
-    r.tick(T0 + 65 * MIN)
+    assert.doesNotThrow(() => r.tick(T0 + 65 * MIN), 'an acknowledgement naming an unknown message is a recorded disposition, not a crash')
     assert.deepEqual(reasons(r, 'acks'), ['ignored:not_current_message', 'ignored:unknown_message', 'ignored:key_mismatch'])
     assert.equal(r.kinds('owner_ack').length, 0, 'none of them was applied')
     assert.equal(r.lines('echo').length, 0)
@@ -446,7 +446,7 @@ proves(
     for (const at of [5, 6, 7]) r.tick(T0 + at * MIN)
     assert.deepEqual(r.events('input_limit').map((x) => x.body.detail.problem), ['oversize'])
   },
-  { 'one record per tick': [edit('exchange.js', '[input, problem, lines[0]?.id ?? inputIdentity(ex.files[input])]', '[input, problem, tickId]')] },
+  { 'one record per tick': [edit('exchange.js', '[input, problem, lines[0]?.id ?? inputIdentity(ex.files[input])]', '[input, problem, ex.now]')] },
 )
 
 /**

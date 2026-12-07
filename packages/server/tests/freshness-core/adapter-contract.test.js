@@ -7,7 +7,7 @@ import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
-import { FIXTURE_CAPS, MIN, REAL, SRC, T0, cleanupTmp, cleanupVariants, entry, fixtureAdapter, fixtureSession, must, rig, mustKill } from './helpers/harness.js'
+import { FIXTURE_CAPS, MIN, REAL, SRC, T0, cleanupTmp, cleanupVariants, entry, fixtureAdapter, fixtureSession, rig, mustKill } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -130,7 +130,7 @@ proves(
     assert.equal(c.error_code, 'adapter_fault')
     const noList = { source: 'fixture', list: () => { throw new Error('CANARY-LIST-88') }, read: () => ({ outcome: 'error', error_code: 'unreachable' }) }
     rec = r.open({ now: T0 + 30 * MIN, adapters: [noList], config: f })
-    must(() => rec.tick({ source: 'fixture', slotStart: T0 + 30 * MIN, now: T0 + 30 * MIN }), 'the tick')
+    assert.doesNotThrow(() => rec.tick({ source: 'fixture', slotStart: T0 + 30 * MIN, now: T0 + 30 * MIN }), 'a list that throws is caught, not propagated')
     rec.close()
     assert.equal(r.kinds('system', (x) => x.body.event === 'source_unreadable').length, 1)
     const second = r.kinds('check').at(-1).body

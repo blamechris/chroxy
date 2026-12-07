@@ -104,7 +104,8 @@ proves(
     // The second sample is in the day, so the session is live in it; of the first span only the part after midnight counts.
     assert.deepEqual(rec.apps, [{ app: 'cli', live_sessions: 1, active_ms: 10 * MIN, active_hours: 0.17 }])
     const mixed = [{ at: T0, sessions: [s('a', 'cli', true), null, 'x', { id: 3, app: 'cli' }, { id: 'b' }, undefined] }, { at: T0 + 10 * MIN, sessions: [] }]
-    const out = must(() => M.dailyActivity({ samples: mixed, day: '2026-01-05' }))
+    let out
+    assert.doesNotThrow(() => { out = M.dailyActivity({ samples: mixed, day: '2026-01-05' }) }, 'a malformed entry is dropped, not thrown on')
     assert.deepEqual(out.apps, [{ app: 'cli', live_sessions: 1, active_ms: 10 * MIN, active_hours: 0.17 }])
   },
   {

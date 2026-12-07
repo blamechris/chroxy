@@ -14,7 +14,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { parsedSpecifiers, stripCommentsParsed } from './helpers/import-scan.js'
-import { FIXTURE_CAPS, HOUR, MIN, REAL, SRC, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, entry, must, mustKill, rig } from './helpers/harness.js'
+import { FIXTURE_CAPS, HOUR, MIN, REAL, SRC, STATE_SOURCE, T0, cleanupTmp, cleanupVariants, crashAsFailure, entry, must, mustKill, rig } from './helpers/harness.js'
 
 afterEach(() => cleanupTmp())
 process.on('exit', cleanupVariants)
@@ -89,8 +89,9 @@ function drive(M, { caps = PLAIN, w, times, hook, config = {} }) {
       ticks.push(rec.tick({ source: SOURCE, slotStart: time, now: time }))
     }
   } catch (err) {
-    if (err instanceof assert.AssertionError) throw err
-    assert.fail(`a tick threw ${err.name}: ${err.message}`)
+    // The core refusing to deliver is the property the read-only check asserts: a send reaching it is a failure of that check, not a crash.
+    if (/the reconciler core cannot deliver/.test(err?.message)) assert.fail(`the core was asked to deliver: ${err.message}`)
+    throw crashAsFailure('a tick', err)
   } finally {
     rec?.close()
   }

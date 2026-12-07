@@ -454,6 +454,7 @@ proves(
   'read-only: ticks leave every file and directory as it was, and the adapter has no member but list and read',
   (M) => {
     const st = store()
+    assert.deepEqual(Object.keys(adapterOf(M, st)).sort(), ['list', 'read', 'source'], 'the adapter has no member but source, list and read')
     st.write('s1', jsonl([assistant(block(), T0 - MIN)]))
     const file = st.file('s1')
     const before = { bytes: fs.readFileSync(file), mtime: fs.statSync(file).mtimeMs, tree: fs.readdirSync(st.projects, { recursive: true }).sort() }

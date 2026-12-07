@@ -149,7 +149,7 @@ proves(
     const i = install({ stamp: false })
     const other = 'b'.repeat(40)
     must(() => M.stampBuild(i.pkg, COMMIT))
-    must(() => M.stampBuild(i.pkg, COMMIT)) // the same commit again is not a change
+    assert.doesNotThrow(() => M.stampBuild(i.pkg, COMMIT), 'the same commit again is not a change')
     assert.equal(codeOf(() => M.stampBuild(i.pkg, other)), 'already_stamped')
     assert.equal(must(() => M.readBuild(i.pkg)).commit, COMMIT)
     must(() => M.stampBuild(i.pkg, other, { force: true }))

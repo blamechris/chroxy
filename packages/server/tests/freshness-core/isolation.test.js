@@ -1,15 +1,38 @@
 /**
  * The reconciler opens no credential store, holds no secret and makes no
- * network call. Asserted three ways: the source it ships is scanned for
- * imports and names that would do any of those, a full run (ticks, takeover,
- * a failing adapter) is made with every network, process and file entry point
- * trapped, and the configuration carries no secret-shaped field. Each is
- * shown to fail on a mutant that does the forbidden thing.
+ * network call. Asserted three ways, and each covers a different thing:
+ *
+ * 1. The STATIC scan reads every shipped file under src/freshness and
+ *    src/freshness-sources, whether or not a test ever runs it, for imports,
+ *    names and the promises API. A forbidden import or name is flagged wherever it
+ *    sits. It is the only proof that covers the whole shipped surface, and the
+ *    only one that covers `fs.promises`, which the freshness code never uses and the
+ *    dynamic trap does not patch: it flags LITERAL spellings of the promises API
+ *    (a named import or re-export of `promises`, a `.promises` or `['promises']`
+ *    member, a destructured `promises` key, `fs/promises`). A computed key that is
+ *    not a literal (`fs[k]`, `'prom' + 'ises'`) and `Reflect.get(fs, 'promises')`
+ *    cannot be read statically and are not covered.
+ * 2. The DYNAMIC trap runs the scenarios below with every network, process and
+ *    synchronous file entry point replaced, and covers ONLY the code paths those
+ *    scenarios execute. A forbidden call on a path no scenario reaches is not seen
+ *    here. The file entry points are patched on the default `fs` export, which a
+ *    named ESM import (`import { openSync } from 'node:fs'`, as the transcript
+ *    reader writes) does not see by itself, so `trapped()` calls
+ *    `syncBuiltinESMExports()` after patching and again after restoring, and a named
+ *    binding is trapped exactly like `fs.x`.
+ * 3. The CONFIGURATION check asserts the config and the ledger records carry no
+ *    secret-shaped key.
+ *
+ * Each is shown to fail on a mutant (or an injected line) that does the forbidden
+ * thing, and a mutant counts as killed only when the check fails its own assertion,
+ * not when the edit merely makes the code throw (#9313).
  */
 
 import { afterEach, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { statSync as namedStatSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import net from 'node:net'
@@ -87,6 +110,13 @@ const INJECTED = {
   'an env read': 'const e = process.env.X',
   'a websocket': 'const w = new WebSocket("ws://x")',
   'a home directory': 'const h = os.homedir()',
+  'an import of fs/promises': "import { readFile } from 'node:fs/promises'",
+  'a named import of promises from node:fs': "import { promises as fsp } from 'node:fs'",
+  'a .promises member access': 'const p = fs.promises',
+  'a computed promises member access': "const p = fs['promises']",
+  'a destructured promises key': 'const { promises } = fs',
+  'a re-export of promises from node:fs': "export { promises } from 'node:fs'",
+  'a template-literal promises member': 'const p = fs[`promises`]',
 }
 for (const [label, line] of Object.entries(INJECTED)) {
   proves(`static: the scan flags ${label}`, () => {
@@ -126,6 +156,12 @@ const SOURCES_INJECTED = {
   'a package import': ['codex-transcript-adapter.js', "import keytar from 'keytar'"],
   'an env read': ['codex-transcript-adapter.js', 'const e = process.env.X'],
   'a bare fetch': ['claude-transcript-adapter.js', "const f = () => fetch('http://example.invalid')"],
+  'an import of fs/promises': ['claude-transcript-adapter.js', "import { readFile } from 'node:fs/promises'"],
+  'a named import of promises from node:fs': ['codex-transcript-adapter.js', "import { promises as fsp } from 'node:fs'"],
+  'a .promises member access': ['index.js', "import * as nfs from 'node:fs'\nconst p = nfs.promises"],
+  'a destructured promises key': ['codex-transcript-adapter.js', "import nfs from 'node:fs'\nconst { promises } = nfs"],
+  'a re-export of promises from node:fs': ['index.js', "export { promises } from 'node:fs'"],
+  'a template-literal promises member': ['index.js', "import nfs from 'node:fs'\nconst p = nfs[`promises`]"],
 }
 for (const [label, [name, line]] of Object.entries(SOURCES_INJECTED)) {
   proves(`static: the freshness-sources scan flags ${label}`, () => {
@@ -242,10 +278,13 @@ function trapped(fn) {
     }
     restore.push(() => { fs[name] = real })
   }
+  // A named ESM import of a builtin is its own live binding: it sees the patches above only after a sync.
+  syncBuiltinESMExports()
   try {
     fn()
   } finally {
     for (const r of restore.reverse()) r()
+    syncBuiltinESMExports()
   }
   return { hits, paths, writes }
 }
@@ -287,6 +326,10 @@ proves(
   },
   {
     'a fetch is made': [edit('core.js', 'const sealed = new Map()', "try { fetch('http://127.0.0.1:9/') } catch {}\n  const sealed = new Map()")],
+    'a credential file is read through a named import': [
+      edit('file-ledger.js', "import fs from 'node:fs'\n", "import fs from 'node:fs'\nimport { statSync as namedStat } from 'node:fs'\n"),
+      edit('file-ledger.js', "fs.mkdirSync(dir, { recursive: true, mode: 0o700 })", "try { namedStat(path.join(os.homedir(), '.chroxy', 'credentials.json')) } catch {}\n  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })"),
+    ],
     'a credential file is read': [edit('file-ledger.js', "fs.mkdirSync(dir, { recursive: true, mode: 0o700 })", "try { fs.readFileSync(path.join(os.homedir(), '.chroxy', 'credentials.json')) } catch {}\n  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })")],
     'a keychain is queried': [
       edit('adapter.js', 'export const ADAPTER_MEMBERS =', "import cp from 'node:child_process'\nexport const ADAPTER_MEMBERS ="),
@@ -328,10 +371,27 @@ proves(
   },
   {
     'a fetch is made': [edit('exchange.js', 'ex.now = now', "ex.now = now\n  try { fetch('http://127.0.0.1:9/') } catch {}")],
+    'a file outside is read through a named import': [
+      edit('inbox.js', "import fs from 'node:fs'\n", "import fs from 'node:fs'\nimport { statSync as namedStat } from 'node:fs'\n"),
+      edit('inbox.js', 'let st\n  try {\n    st = fs.lstatSync(file)', "let st\n  try {\n    try { namedStat('/etc/hosts') } catch {}\n    st = fs.lstatSync(file)"),
+    ],
     'a file outside is read': [edit('inbox.js', 'let st\n  try {\n    st = fs.lstatSync(file)', "let st\n  try {\n    try { fs.readFileSync('/etc/hosts') } catch {}\n    st = fs.lstatSync(file)")],
     'an input file is written': [edit('inbox.js', 'const complete = buf.subarray', "try { fs.appendFileSync(file, '') } catch {}\n  const complete = buf.subarray")],
   },
 )
+
+// The trap itself, shown on a NAMED import: it sees the call while the trap is up, and the binding is the real one again after.
+it('dynamic: trapped() sees a call through a named fs import, and leaves the named binding restored', () => {
+  const real = fs.statSync
+  assert.equal(namedStatSync, real, 'the named binding starts as the real function')
+  const out = trapped(() => {
+    assert.notEqual(namedStatSync, real, 'the named binding is the trap while it is up')
+    namedStatSync(import.meta.filename)
+  })
+  assert.ok(out.paths.includes(import.meta.filename), 'the call made through the named binding was recorded')
+  assert.equal(fs.statSync, real, 'the default export is restored')
+  assert.equal(namedStatSync, real, 'the named binding is restored')
+})
 
 function keysDeep(v, out = []) {
   if (v && typeof v === 'object') {

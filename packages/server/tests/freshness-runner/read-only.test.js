@@ -270,7 +270,8 @@ proves(
     assert.equal(ledgerRecords(w).filter((r) => r.kind === 'tick').length, 6)
     // A source with no adapter fails its tick; the other two still ran.
     const w2 = world()
-    const run = must(() => M.runTick({ ledgerDir: w2.ledgerDir, build: { install: 'pinned', commit: 'a'.repeat(40), daemon_version: '0.11.10' }, stateFile: w2.stateFile, registryDir: w2.registryDir, projectsDir: w2.projectsDir, now: T0, adapters: [M.createStateFileAdapter({ path: w2.stateFile })] }))
+    let run
+    assert.doesNotThrow(() => { run = M.runTick({ ledgerDir: w2.ledgerDir, build: { install: 'pinned', commit: 'a'.repeat(40), daemon_version: '0.11.10' }, stateFile: w2.stateFile, registryDir: w2.registryDir, projectsDir: w2.projectsDir, now: T0, adapters: [M.createStateFileAdapter({ path: w2.stateFile })] }) }, 'a source whose tick fails is recorded as failed, and does not stop the others')
     assert.deepEqual(run.failed, ['claude-session-registry', 'claude-transcript'])
     assert.deepEqual(run.sources.filter((s) => s.ok).map((s) => s.source), ['chroxy-state-file'])
     assert.deepEqual(run.sources.filter((s) => !s.ok).map((s) => [s.error, s.code]), [['Error', null], ['Error', null]])

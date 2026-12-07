@@ -7,7 +7,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { Command } from 'commander'
-import { REAL_RUNNER, cleanupVariants, must, mustKillRunner } from './helpers/runner-harness.js'
+import { REAL_RUNNER, cleanupVariants, mustKillRunner } from './helpers/runner-harness.js'
 
 process.on('exit', cleanupVariants)
 
@@ -31,11 +31,12 @@ async function exitCodeOf(M, argv) {
   process.exitCode = undefined
   process.stderr.write = () => true
   try {
-    await must(() => program.parseAsync(['node', 'chroxy', 'freshness', ...argv]), 'the parse')
+    await program.parseAsync(['node', 'chroxy', 'freshness', ...argv])
     return process.exitCode
   } catch (err) {
     if (err instanceof assert.AssertionError) throw err
-    return assert.fail(`the command threw ${err.name}: ${err.message}`)
+    // A throw is a result the assertions name (the exit code must be 2), not a pass for a mutant: it is returned, not converted.
+    return `threw ${err?.name}: ${err?.message}`
   } finally {
     process.stderr.write = realWrite
     process.exitCode = before
