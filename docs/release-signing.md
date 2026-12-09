@@ -1,6 +1,6 @@
 # Release Signing
 
-The release workflow requires a notarized macOS app with a Developer ID signature, a valid Windows Authenticode signature, and a verified updater feed before it publishes a tagged release. A manual branch dispatch builds and uploads diagnostic artifacts and smoke-tests the container locally on the runner. The signing steps report which credentials were available.
+The release workflow requires a notarized macOS app and a DMG, both signed with Developer ID, a valid Windows Authenticode signature, and a verified updater feed before it publishes a tagged release. A manual branch dispatch builds and uploads diagnostic artifacts and smoke-tests the container locally on the runner. The signing steps report which credentials were available.
 
 ## Tauri updater signing (cross-platform)
 

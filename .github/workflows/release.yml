@@ -428,20 +428,25 @@ jobs:
         shell: bash
         working-directory: packages/desktop
         run: |
-          BUNDLE_DIR=src-tauri/target/universal-apple-darwin/release/bundle/macos
+          BUNDLE_DIR=src-tauri/target/universal-apple-darwin/release/bundle
           shopt -s nullglob
-          APPS=("$BUNDLE_DIR"/*.app)
-          if [ "${#APPS[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one macOS app bundle, found ${#APPS[@]}"
+          APPS=("$BUNDLE_DIR"/macos/*.app)
+          DMGS=("$BUNDLE_DIR"/dmg/*.dmg)
+          if [ "${#APPS[@]}" -ne 1 ] || [ "${#DMGS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one macOS app bundle and one DMG"
             exit 1
           fi
           APP_PATH="${APPS[0]}"
+          DMG_PATH="${DMGS[0]}"
           codesign --verify --deep --strict "$APP_PATH"
-          SIGNATURE=$(codesign --display --verbose=4 "$APP_PATH" 2>&1)
-          if ! grep -q '^Authority=Developer ID Application: ' <<< "$SIGNATURE"; then
-            echo "::error::The macOS app must be signed with a Developer ID Application certificate"
-            exit 1
-          fi
+          codesign --verify --strict "$DMG_PATH"
+          for ARTIFACT in "$APP_PATH" "$DMG_PATH"; do
+            SIGNATURE=$(codesign --display --verbose=4 "$ARTIFACT" 2>&1)
+            if ! grep -q '^Authority=Developer ID Application: ' <<< "$SIGNATURE"; then
+              echo "::error::$ARTIFACT must be signed with a Developer ID Application certificate"
+              exit 1
+            fi
+          done
           xcrun stapler validate "$APP_PATH"
 
       - name: Write and verify updater feed (macOS)
@@ -767,15 +772,17 @@ jobs:
 
       - name: Download macOS artifact
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          digest-mismatch: error
           name: chroxy-macos
           path: artifacts/macos
 
       - name: Download Windows artifact
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          digest-mismatch: error
           name: chroxy-windows
           path: artifacts/windows
 
@@ -783,15 +790,19 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          shopt -s globstar nullglob
-          DMGS=(artifacts/macos/**/*.dmg)
-          MAC_PAYLOADS=(artifacts/macos/**/*.app.tar.gz)
-          MSIS=(artifacts/windows/**/*.msi)
-          if [ "${#DMGS[@]}" -ne 1 ] || [ "${#MAC_PAYLOADS[@]}" -ne 1 ] || [ "${#MSIS[@]}" -ne 1 ]; then
-            echo "::error::Expected exactly one DMG, macOS updater archive, and MSI"
-            exit 1
-          fi
-          if [ ! -f "${MAC_PAYLOADS[0]}.sig" ] || [ ! -f "${MSIS[0]}.sig" ]; then
+          require_asset() {
+            local asset
+            asset=$(find "$1" -type d -name '*.app' -prune -o -type f -name "$2" -print) || return 1
+            if [[ "$asset" == *$'\n'* || ! -f "$asset" ]]; then
+              echo "::error::Expected exactly one $2 in $1" >&2
+              return 1
+            fi
+            printf '%s\n' "$asset"
+          }
+          require_asset artifacts/macos '*.dmg' >/dev/null
+          MAC_PAYLOAD=$(require_asset artifacts/macos '*.app.tar.gz')
+          WINDOWS_PAYLOAD=$(require_asset artifacts/windows '*.msi')
+          if [ ! -f "$MAC_PAYLOAD.sig" ] || [ ! -f "$WINDOWS_PAYLOAD.sig" ]; then
             echo "::error::Both updater payloads must have detached signature files"
             exit 1
           fi
@@ -860,20 +871,23 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
 
       - name: Download macOS artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          digest-mismatch: error
           name: chroxy-macos
-          path: artifacts/
+          path: artifacts/macos
 
       - name: Download Windows artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          digest-mismatch: error
           name: chroxy-windows
-          path: artifacts/
+          path: artifacts/windows
 
       - name: Download verified updater feed
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          digest-mismatch: error
           name: chroxy-updater
           path: artifacts/updater
 
@@ -882,10 +896,11 @@ jobs:
         with:
           body: ${{ steps.changelog.outputs.body }}
           files: |
-            artifacts/**/*.dmg
-            artifacts/**/*.msi
-            artifacts/**/*.tar.gz
-            artifacts/**/*.sig
+            artifacts/macos/**/*.dmg
+            artifacts/macos/**/*.app.tar.gz
+            artifacts/macos/**/*.app.tar.gz.sig
+            artifacts/windows/**/*.msi
+            artifacts/windows/**/*.msi.sig
             artifacts/updater/latest.json
           fail_on_unmatched_files: true
           draft: false

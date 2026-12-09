@@ -205,6 +205,19 @@ export function issuesFor(jobs) {
     if (!transitiveNeeds(byId, publisher.id).has(gate.id)) issues.push(`${publisher.id} must need ${gate.id}`)
   }
 
+  for (const [job, stepNames] of [
+    [gate, [STEP_NAMES.fetchMac, STEP_NAMES.fetchWin]],
+    [rel, [STEP_NAMES.fetchMac, STEP_NAMES.fetchWin, STEP_NAMES.fetchVerified]],
+  ]) {
+    for (const name of stepNames) {
+      const step = stepNamed(job, name)
+      if (!step || stepInput(step, 'uses') !== 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333' ||
+          stepInput(step, 'digest-mismatch') !== 'error') {
+        issues.push(`${job.id}: "${name}" must fail on an artifact digest mismatch`)
+      }
+    }
+  }
+
   const feedUpload = stepNamed(gate, STEP_NAMES.uploadVerified)
   const feedDownload = stepNamed(rel, STEP_NAMES.fetchVerified)
   if (!feedUpload.some((line) => line.trim() === 'name: chroxy-updater') ||
@@ -403,6 +416,109 @@ describe('release.yml updater feed wiring (#8906, #8917)', { skip: process.platf
     assert.ok(!gate.body.some((line) => /secrets\./.test(line)), 'feed verification must not read signing secrets')
   })
 
+
+  it('verifies the macOS app and the downloadable disk image', () => {
+    const job = jobs.find((entry) => entry.id === 'desktop-macos')
+    const step = stepNamed(job, STEP_NAMES.macSignature)
+    const sb = sandbox()
+    try {
+      sb.touch(`${MAC_DIR}/Chroxy.app/Contents/Info.plist`)
+      sb.touch(`${MAC_DIR}/../dmg/Chroxy Universal.dmg`)
+      const codesign = `#!/bin/bash
+for last; do :; done
+case "$1" in
+  --verify) case "$last" in *.dmg) [ "$DMG_SIGNATURE" != invalid ] ;; esac ;;
+  --display)
+    if [[ "$last" == *.dmg && "$DMG_SIGNATURE" == adhoc ]]; then
+      echo 'Signature=adhoc'
+    else
+      echo 'Authority=Developer ID Application: Fixture'
+    fi ;;
+  *) exit 1 ;;
+esac
+`
+      writeFileSync(join(sb.bin, 'codesign'), codesign, { mode: 0o755 })
+      writeFileSync(join(sb.bin, 'xcrun'), '#!/bin/bash\n[ "$*" = "stapler validate $APP_PATH" ] && [ "$NOTARIZATION" = yes ]\n', { mode: 0o755 })
+      const run = (dmg, notarized) => exec(step, sb, {
+        cwd: 'packages/desktop',
+        env: {
+          DMG_SIGNATURE: dmg,
+          NOTARIZATION: notarized,
+          APP_PATH: 'src-tauri/target/universal-apple-darwin/release/bundle/macos/Chroxy.app',
+        },
+      })
+      assert.equal(run('valid', 'yes').status, 0)
+      assert.notEqual(run('invalid', 'yes').status, 0)
+      assert.notEqual(run('adhoc', 'yes').status, 0)
+      assert.notEqual(run('valid', 'no').status, 0)
+    } finally {
+      rmSync(sb.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('requires an Authenticode-valid MSI when PowerShell is available', (t) => {
+    const job = jobs.find((entry) => entry.id === 'desktop-windows')
+    const step = stepNamed(job, STEP_NAMES.winSignature)
+    const sb = sandbox()
+    try {
+      sb.touch(`${WIN_DIR}/Chroxy [fixture].msi`)
+      const check = join(sb.dir, 'verify-msi.ps1')
+      const fixture = `$ErrorActionPreference = 'Stop'
+function Get-AuthenticodeSignature {
+  param([string]$LiteralPath)
+  if (!(Test-Path -LiteralPath $LiteralPath -PathType Leaf)) { throw 'Missing MSI' }
+  [pscustomobject]@{ Status = $env:FIXTURE_SIGNATURE }
+}
+`
+      writeFileSync(check, fixture + stepRun(step))
+      const run = (status) => spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', check], {
+        cwd: join(sb.dir, 'packages', 'desktop'),
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { PATH: process.env.PATH, HOME: sb.dir, FIXTURE_SIGNATURE: status },
+      })
+      const signed = run('Valid')
+      if (signed.error?.code === 'ENOENT') {
+        t.skip('PowerShell is unavailable on this test host')
+        return
+      }
+      assert.ifError(signed.error)
+      assert.equal(signed.status, 0, signed.stderr)
+      const unsigned = run('NotSigned')
+      assert.ifError(unsigned.error)
+      assert.equal(unsigned.status, 1)
+      sb.touch(`${WIN_DIR}/duplicate.msi`)
+      const duplicate = run('Valid')
+      assert.ifError(duplicate.error)
+      assert.equal(duplicate.status, 1)
+    } finally {
+      rmSync(sb.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('requires both signed updater payloads and the downloadable DMG', () => {
+    const gate = jobs.find((entry) => entry.id === 'verify-updater')
+    const expected = [
+      'artifacts/macos/dmg/Chroxy Universal.dmg',
+      'artifacts/macos/macos/Chroxy.app.tar.gz',
+      'artifacts/macos/macos/Chroxy.app.tar.gz.sig',
+      'artifacts/windows/msi/Chroxy.msi',
+      'artifacts/windows/msi/Chroxy.msi.sig',
+    ]
+    const run = (paths) => {
+      const sb = sandbox()
+      try {
+        for (const file of paths) sb.touch(file)
+        return exec(stepNamed(gate, STEP_NAMES.inventory), sb)
+      } finally {
+        rmSync(sb.dir, { recursive: true, force: true })
+      }
+    }
+    assert.equal(run(expected).status, 0)
+    for (const missing of expected) assert.equal(run(expected.filter((file) => file !== missing)).status, 1, missing)
+    assert.equal(run([...expected, 'artifacts/macos/dmg/Another.dmg']).status, 1)
+  })
+
   const issuesAfter = async (mutate) => {
     const dir = mkdtempSync(join(tmpdir(), 'release-wiring-wf-'))
     try {
@@ -459,6 +575,7 @@ describe('release.yml updater feed wiring (#8906, #8917)', { skip: process.platf
     ['docker can publish without waiting for verification', (t) => replaceAfter(t, '  docker:', ', verify-updater]', ']'), /docker must need verify-updater/],
     ['the verifier can be skipped for tags', (t) => inVerifyStep(t, TAG_ONLY, 'false'), /Verify merged updater feed.*must run only for release tags/],
     ['the verifier can swallow failure', (t) => inVerifyStep(t, '            --require-platform windows-x86_64', '            --require-platform windows-x86_64 || true'), /a failing verifier must fail the step/],
+    ['final release downloads can ignore a digest mismatch', (t) => replaceAfter(t, '  github-release:', 'digest-mismatch: error', 'digest-mismatch: warn'), /github-release:.*must fail on an artifact digest mismatch/],
     ['the image push runs on branch rehearsals', (t) => replaceAfter(t, '- name: Push the smoked image', TAG_ONLY, 'true'), /Push the smoked image.*must run only for release tags/],
     ['re-sign step guard replaced by if: false', (t) => inResign(t, "if: env.UPDATER_SIGN_ENABLED == 'true' && env.SIGN_ENABLED == 'true'", 'if: false'), /must be guarded by/],
     ['--app-version removed from the re-sign', (t) => inResign(t, 'SIGN_ARGS+=(--app-version "$VERSION")', ': keep'), /re-sign \(supported=true\)/],
