@@ -5871,10 +5871,11 @@ export class SessionManager extends EventEmitter {
    * synchronously after the session was created or looked up.
    *
    * @param {string} sessionId
-   * @param {number} timeoutMs
+   * @param {number|null} timeoutMs Extra wait budget, or null to follow the provider's start deadline.
    * @returns {Promise<{ok: true} | {ok: false, error: any} | {ok: true, pending: true}>}
    */
   awaitSessionStart(sessionId, timeoutMs) {
+    if (timeoutMs === null) return this._sessions.get(sessionId)?._startSettled ?? Promise.resolve({ ok: true })
     return this._awaitStartSettled(sessionId, timeoutMs)
   }
 

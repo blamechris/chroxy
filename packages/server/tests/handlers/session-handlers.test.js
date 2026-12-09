@@ -312,6 +312,58 @@ describe('session-handlers', () => {
       assert.equal(sent.sessionId, 'new-id')
     })
 
+    describe('reconnect preference during provider startup', () => {
+      function startPendingSession() {
+        const deviceId = 'laptop'
+        let preferredSessionId = 'previous'
+        const devicePreferences = {
+          getActiveSessionId: () => preferredSessionId,
+          setActiveSessionId: (_deviceId, sessionId) => { preferredSessionId = sessionId },
+        }
+        const ctx = makeCtx({ devicePreferences })
+        const startup = Promise.withResolvers()
+        ctx.sessions.sessionManager.awaitSessionStart = () => startup.promise
+        ctx._sessions.set('previous', { session: createMockSession(), name: 'Previous', cwd: '/tmp' })
+        ctx._sessions.set('new-session-id', { session: createMockSession(), name: 'New', cwd: '/tmp', _starting: true })
+
+        sessionHandlers.create_session(makeWs(), makeClient({ deviceInfo: { deviceId } }), { name: 'New' }, ctx)
+        return { ctx, deviceId, devicePreferences, startup }
+      }
+
+      it('remembers the new session once startup succeeds', async () => {
+        const { devicePreferences, startup } = startPendingSession()
+        assert.equal(devicePreferences.getActiveSessionId(), 'previous')
+        startup.resolve({ ok: true })
+        await startup.promise
+        assert.equal(devicePreferences.getActiveSessionId(), 'new-session-id')
+      })
+
+      it('keeps the previous session if startup fails', async () => {
+        const { ctx, devicePreferences, startup } = startPendingSession()
+        ctx._sessions.delete('new-session-id')
+        startup.resolve({ ok: false })
+        await startup.promise
+        assert.equal(devicePreferences.getActiveSessionId(), 'previous')
+      })
+
+      it('ignores late startup success for a removed session', async () => {
+        const { ctx, devicePreferences, startup } = startPendingSession()
+        ctx._sessions.delete('new-session-id')
+        startup.resolve({ ok: true })
+        await startup.promise
+        assert.equal(devicePreferences.getActiveSessionId(), 'previous')
+      })
+
+      it('honors an explicit re-selection of the prior session from another socket for the same device', async () => {
+        const { ctx, deviceId, devicePreferences, startup } = startPendingSession()
+        const otherClient = makeClient({ id: 'client-2', deviceInfo: { deviceId } })
+        sessionHandlers.switch_session(makeWs(), otherClient, { sessionId: 'previous' }, ctx)
+        startup.resolve({ ok: true })
+        await startup.promise
+        assert.equal(devicePreferences.getActiveSessionId(), 'previous')
+      })
+    })
+
     it('threads a valid codexSandbox to createSession and drops an invalid one (#6638)', () => {
       const ctx = makeCtx()
       const session = createMockSession()

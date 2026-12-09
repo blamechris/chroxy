@@ -20,6 +20,7 @@
     "test": "node ../../scripts/lib/assert-test-count.mjs c8 node --import ./tests/_setup.mjs --experimental-test-module-mocks --test './tests/**/*.test.js'",
     "test:raw": "c8 node --import ./tests/_setup.mjs --experimental-test-module-mocks --test './tests/**/*.test.js'",
     "test:coverage": "c8 --reporter=text --reporter=html --reporter=lcov --reporter=json-summary node --import ./tests/_setup.mjs --experimental-test-module-mocks --test './tests/**/*.test.js'",
+    "test:dashboard-workflow": "node ../../scripts/lib/assert-test-count.mjs --min 2 --min-passed 2 node --import ../../scripts/lib/no-test-force-exit-hook.mjs --test tests/dashboard-workflow.browser.mjs",
     "test:integration": "node --import ./tests/_setup.mjs --test ./tests/*.integration.test.js",
     "test:integration:k8s": "RUN_K8S_INTEGRATION=1 node ../../scripts/lib/assert-test-count.mjs --min 4 --min-passed 4 node --import ./tests/_setup.mjs --test-timeout=840000 --test ./tests/integration/k8s-sidecar-roundtrip.test.js",
     "lint": "eslint src/ tests/ scripts/",

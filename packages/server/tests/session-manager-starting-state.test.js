@@ -138,8 +138,15 @@ describe('session_list starting state (#8872)', () => {
     startMode = 'async'
     const sessionId = sm.createSession({ cwd: dir, name: 'fails' })
     assert.equal(rowOf(sm, sessionId).starting, true)
+    const started = sm.awaitSessionStart(sessionId, null)
+    let waitReturned = false
+    void started.then(() => { waitReturned = true })
+    // With an extra zero-budget timer, it would have fired on this timer turn.
+    await new Promise(resolve => setTimeout(resolve, 0))
+    assert.equal(waitReturned, false, 'the waiter follows the provider outcome')
 
     await settle('reject')
+    assert.equal((await started).ok, false)
 
     assert.equal(rowOf(sm, sessionId), undefined, 'destroyed after the rejection')
   })
