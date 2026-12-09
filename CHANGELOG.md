@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.12] - 2026-12-09
+
+### Added
+
+- Connect OpenRouter from the dashboard (#9585).
+- Take over existing Claude and Codex conversations from the sidebar, with earlier Claude turns available in the resumed session (#9537, #9544, #9568, #9570). The mobile app can also show outside conversations read-only (#9539).
+- Support the persistent Gemini ACP CLI driver and surface ACP permission prompts (#9413).
+- Republish a Chroxy Page while keeping its existing slug (#9576).
+- Long-press mobile icon buttons to see what they do (#9601).
+
+### Changed
+
+- Show when a model is no longer offered and keep it out of new sessions (#9510).
+- Clarify the selected model, pinning, and dashboard header controls (#9584). Improve mobile chat layout and explain read-only folder trust in the dashboard and app (#9514, #9573, #9599).
+- Document where core workflows are tested, how to add regressions, and which upgrade checks are still missing (#9613).
+
+### Fixed
+
+- Claude BYOK session creation accepts stored Anthropic keys for regular and isolated worktree sessions. Environment keys still take precedence, and missing or unreadable keys stop creation (#9611).
+- The Anthropic credential test uses Claude Haiku 5.5 and reports rejected requests and unavailable models as failures (#9612).
+- Preserve the selected session across dashboard reconnect after startup succeeds. Add scripted coverage for sending a prompt, replaying history, and stopping a turn (#9607).
+- Preserve restored sessions across restart and keep streamed replies aligned with their tool cards after replay (#9490, #9522, #9550).
+- Deliver Android push notifications through FCM, retain a paired phone's registration across socket closes, and prompt users to re-pair when the server rejects a saved credential (#9540, #9593, #9597).
+- Keep answers and permission prompts consistent across clients, including free-form answers and Codex questions (#9535, #9547, #9587, #9591).
+- Recover an interrupted Page replacement at daemon start (#9598).
+
 ## [0.11.11] - 2026-12-01
 
 ### Added
