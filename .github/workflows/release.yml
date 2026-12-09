@@ -147,6 +147,8 @@ jobs:
 
   docker:
     name: Docker Image
+    # Tagged releases wait for verified desktop artifacts and updater feeds
+    # before GHCR publication. Branch dispatches build and smoke the image.
     # #8150 — this job PUSHES to GHCR and moves the floating :{major}.{minor}
     # tag, so it must never start before verify-artifacts has passed (#8165),
     # and it must never push an image that has not been smoke-started first
@@ -177,7 +179,7 @@ jobs:
     # statically; packages/server/tests/release-verify-artifacts-gate.test.js
     # still covers this job's verify-artifacts gating and if:/permissions
     # safety independently.
-    needs: [test, verify-artifacts]
+    needs: [test, verify-artifacts, verify-updater]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -219,6 +221,7 @@ jobs:
 
       # Deliberately AFTER the smoke — see the job header comment.
       - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ${{ env.REGISTRY }}
@@ -233,6 +236,7 @@ jobs:
       # regression that yields zero tags fails loudly here instead of
       # silently pushing nothing.
       - name: Push the smoked image
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
@@ -419,6 +423,27 @@ jobs:
           echo "Verifying entitlements on $APP_PATH"
           bash scripts/verify-entitlements.sh "$APP_PATH"
 
+      - name: Verify macOS Developer ID signature and notarization
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        working-directory: packages/desktop
+        run: |
+          BUNDLE_DIR=src-tauri/target/universal-apple-darwin/release/bundle/macos
+          shopt -s nullglob
+          APPS=("$BUNDLE_DIR"/*.app)
+          if [ "${#APPS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one macOS app bundle, found ${#APPS[@]}"
+            exit 1
+          fi
+          APP_PATH="${APPS[0]}"
+          codesign --verify --deep --strict "$APP_PATH"
+          SIGNATURE=$(codesign --display --verbose=4 "$APP_PATH" 2>&1)
+          if ! grep -q '^Authority=Developer ID Application: ' <<< "$SIGNATURE"; then
+            echo "::error::The macOS app must be signed with a Developer ID Application certificate"
+            exit 1
+          fi
+          xcrun stapler validate "$APP_PATH"
+
       - name: Write and verify updater feed (macOS)
         if: env.UPDATER_SIGN_ENABLED == 'true'
         shell: bash
@@ -426,7 +451,7 @@ jobs:
           # `cargo tauri build` writes the .app.tar.gz + .sig but never a
           # latest.json (#8917), so build this job's fragment here. Both darwin
           # keys point at the one universal archive. The in-job verification
-          # fails the build now rather than at github-release.
+          # fails the build before the merged updater feed is assembled.
           BUNDLE_DIR=packages/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos
           shopt -s nullglob
           PAYLOADS=("$BUNDLE_DIR"/*.app.tar.gz)
@@ -646,6 +671,20 @@ jobs:
           files-folder-filter: msi
           files-folder-recurse: false
 
+      - name: Verify Windows Authenticode signature
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        working-directory: packages/desktop
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi' -Filter '*.msi' -File)
+          if ($installers.Count -ne 1) {
+            throw "Expected exactly one Windows MSI, found $($installers.Count)"
+          }
+          $signature = Get-AuthenticodeSignature -LiteralPath $installers[0].FullName
+          if (($null -eq $signature) -or ($signature.Status -ne 'Valid')) {
+            throw "The Windows MSI must have a valid Authenticode signature. Status: $($signature.Status)"
+          }
+
       - name: Re-sign MSI for the updater (after Authenticode)
         if: env.UPDATER_SIGN_ENABLED == 'true' && env.SIGN_ENABLED == 'true'
         shell: bash
@@ -709,13 +748,99 @@ jobs:
             packages/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi.sig
             packages/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/**/latest.json
 
+  verify-updater:
+    name: Verify signed updater feed
+    needs: [desktop-macos, desktop-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          node-version: 22
+
+      - name: Download macOS artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chroxy-macos
+          path: artifacts/macos
+
+      - name: Download Windows artifact
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chroxy-windows
+          path: artifacts/windows
+
+      - name: Verify release asset inventory
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          shopt -s globstar nullglob
+          DMGS=(artifacts/macos/**/*.dmg)
+          MAC_PAYLOADS=(artifacts/macos/**/*.app.tar.gz)
+          MSIS=(artifacts/windows/**/*.msi)
+          if [ "${#DMGS[@]}" -ne 1 ] || [ "${#MAC_PAYLOADS[@]}" -ne 1 ] || [ "${#MSIS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one DMG, macOS updater archive, and MSI"
+            exit 1
+          fi
+          if [ ! -f "${MAC_PAYLOADS[0]}.sig" ] || [ ! -f "${MSIS[0]}.sig" ]; then
+            echo "::error::Both updater payloads must have detached signature files"
+            exit 1
+          fi
+
+      - name: Merge Tauri updater feeds
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          # The artifact downloads are kept separate so each desktop job has
+          # to contribute exactly one feed before either publisher can run.
+          MACOS_FEED=$(find artifacts/macos -type d -name '*.app' -prune -o -type f -name latest.json -print)
+          WINDOWS_FEED=$(find artifacts/windows -type f -name latest.json)
+          if [[ "$MACOS_FEED" == *$'\n'* || "$WINDOWS_FEED" == *$'\n'* ||
+                ! -f "$MACOS_FEED" || ! -f "$WINDOWS_FEED" ]]; then
+            echo "::error::Expected exactly one updater feed from each desktop job"
+            exit 1
+          fi
+          mkdir -p artifacts/updater
+          node scripts/merge-updater-feeds.mjs --output artifacts/updater/latest.json "$MACOS_FEED" "$WINDOWS_FEED"
+
+      - name: Verify merged updater feed
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          node scripts/verify-updater-feed.mjs \
+            --feed artifacts/updater/latest.json \
+            --pubkey-from packages/desktop/src-tauri/tauri.conf.json \
+            --assets artifacts \
+            --expect-version "${GITHUB_REF_NAME#v}" \
+            --expect-url-prefix "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/" \
+            --require-platform darwin-aarch64 \
+            --require-platform darwin-x86_64 \
+            --require-platform windows-x86_64
+
+      - name: Upload verified updater feed
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: chroxy-updater
+          path: artifacts/updater/latest.json
+          if-no-files-found: error
+
   github-release:
     name: GitHub Release
     # verify-artifacts gates this deliberately: the npm publish is a manual step
     # that happens AFTER this release exists, so if the packed tarballs are
     # broken the release should not be declared good and then quietly followed
     # by an irreversible bad publish (#7189).
-    needs: [validate, docker, desktop-macos, desktop-windows, verify-artifacts]
+    needs: [validate, docker, desktop-macos, desktop-windows, verify-artifacts, verify-updater]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
@@ -746,72 +871,11 @@ jobs:
           name: chroxy-windows
           path: artifacts/
 
-      - name: Merge Tauri updater feeds
-        shell: bash
-        run: |
-          # Each desktop job emits its own latest.json with only the
-          # platforms it built (darwin-* from macOS, windows-* from
-          # Windows). Tauri's auto-updater expects a single feed with all
-          # `platforms` entries merged, so combine them into one file
-          # before attaching to the release.
-          #
-          # When updater signing is disabled for a job (no
-          # TAURI_SIGNING_PRIVATE_KEY), that job won't have produced a
-          # latest.json; the merge script tolerates missing inputs and
-          # exits non-zero only if NO inputs contributed platforms.
-          mkdir -p artifacts/updater
-          # Newline-separated list — safe because no path in artifacts/ can
-          # contain a newline (download-artifact preserves the on-runner
-          # paths, all of which are inside the workflow workspace).
-          FEEDS=$(find artifacts -type f -name latest.json -not -path 'artifacts/updater/*' | sort)
-          if [ -z "$FEEDS" ]; then
-            echo "::notice::No latest.json fragments found — auto-updater feed will not be published this release"
-            exit 0
-          fi
-          echo "Merging updater feeds:"
-          printf '  %s\n' "$FEEDS"
-          # shellcheck disable=SC2086 # intentional word-splitting to expand FEEDS into argv
-          node scripts/merge-updater-feeds.mjs --output artifacts/updater/latest.json $FEEDS
-          cat artifacts/updater/latest.json
-
-      - name: Verify merged updater feed
-        shell: bash
-        env:
-          # A boolean, never the secrets themselves: the step only needs to know
-          # whether updater signing was configured for this release.
-          UPDATER_SIGNING_CONFIGURED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD != '' }}
-        run: |
-          # Release gate (#8917): every platform entry must name an asset that is
-          # in this release and verify against the pubkey committed in
-          # tauri.conf.json, exactly as an installed client will check it. A feed
-          # clients would reject fails the release instead of shipping.
-          #
-          # Fail closed: when updater signing is configured, the desktop jobs
-          # MUST have produced a feed covering every platform, so a missing or
-          # partial feed is an error. Without signing configured, there is
-          # legitimately no feed and the step is a notice.
-          EXTRA=()
-          if [ "$UPDATER_SIGNING_CONFIGURED" = "true" ]; then
-            if [ ! -f artifacts/updater/latest.json ]; then
-              echo "::error::Updater signing is configured but no merged updater feed exists (artifacts/updater/latest.json)"
-              exit 1
-            fi
-            EXTRA=(
-              --require-platform darwin-aarch64
-              --require-platform darwin-x86_64
-              --require-platform windows-x86_64
-              --expect-url-prefix "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/"
-            )
-          elif [ ! -f artifacts/updater/latest.json ]; then
-            echo "::notice::No merged updater feed (updater signing not configured) — nothing to verify"
-            exit 0
-          fi
-          node scripts/verify-updater-feed.mjs \
-            --feed artifacts/updater/latest.json \
-            --pubkey-from packages/desktop/src-tauri/tauri.conf.json \
-            --assets artifacts \
-            --expect-version "${GITHUB_REF_NAME#v}" \
-            ${EXTRA[@]+"${EXTRA[@]}"}
+      - name: Download verified updater feed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: chroxy-updater
+          path: artifacts/updater
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -823,5 +887,6 @@ jobs:
             artifacts/**/*.tar.gz
             artifacts/**/*.sig
             artifacts/updater/latest.json
+          fail_on_unmatched_files: true
           draft: false
           prerelease: false
