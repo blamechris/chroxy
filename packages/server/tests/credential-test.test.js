@@ -72,12 +72,65 @@ describe('credential-test (#3855)', () => {
     assert.match(r.error, /Authentication failed/)
   })
 
-  it('treats a non-auth Anthropic 4xx as a passing auth test', async () => {
-    setStoredCredential('ANTHROPIC_API_KEY', 'sk-ant-test')
-    // 400 = the key authenticated but the 1-token ping was rejected on content.
-    const r = await testCredential('ANTHROPIC_API_KEY', { fetchImpl: fakeFetch(400) })
-    assert.equal(r.ok, true)
-  })
+  for (const [key, credential, authHeaders] of [
+    ['ANTHROPIC_API_KEY', 'sk-ant-fixture-key', { 'x-api-key': 'sk-ant-fixture-key' }],
+    ['CLAUDE_CODE_OAUTH_TOKEN', 'fixture-oauth-token', { authorization: 'Bearer fixture-oauth-token' }],
+  ]) {
+    describe(key, () => {
+      it('sends a minimal Haiku 5.5 request using the existing auth header', async () => {
+        setStoredCredential(key, credential)
+        let request
+        const result = await testCredential(key, {
+          fetchImpl: fakeFetch(200, { capture: (url, init) => { request = { url, ...init } } }),
+        })
+
+        assert.equal(request.url, 'https://api.anthropic.com/v1/messages')
+        assert.equal(request.method, 'POST')
+        assert.deepEqual(request.headers, {
+          ...authHeaders,
+          'anthropic-version': '2023-06-01',
+          'content-type': 'application/json',
+        })
+        assert.deepEqual(JSON.parse(request.body), {
+          model: 'claude-haiku-5-5',
+          max_tokens: 1,
+          thinking: { type: 'disabled' },
+          messages: [{ role: 'user', content: 'ping' }],
+        })
+        assert.equal(result.ok, true)
+        assert.equal(result.model, 'claude-haiku-5-5')
+      })
+
+      for (const [status, message] of [
+        [400, 'Provider rejected the credential test request (HTTP 400).'],
+        [401, 'Authentication failed (HTTP 401).'],
+        [403, 'Authentication failed (HTTP 403).'],
+        [404, 'Probe model claude-haiku-5-5 is unavailable (HTTP 404).'],
+        [429, 'Provider rate or usage limit reached (HTTP 429).'],
+        [529, 'Provider error (HTTP 529).'],
+      ]) {
+        it(`reports HTTP ${status} as a failure without surfacing the response body`, async () => {
+          setStoredCredential(key, credential)
+          const result = await testCredential(key, {
+            fetchImpl: async () => new Response(`Synthetic response for ${credential}`, { status }),
+          })
+          assert.equal(result.ok, false)
+          assert.equal(result.error, message)
+          assert.equal(result.model, undefined)
+        })
+      }
+
+      it('redacts the credential if a transport error contains it', async () => {
+        setStoredCredential(key, credential)
+        const result = await testCredential(key, {
+          fetchImpl: async () => { throw new Error(`Probe failed for ${credential}`) },
+        })
+        assert.equal(result.ok, false)
+        assert.ok(!result.error.includes(credential))
+        assert.equal(result.error, 'Probe failed for [redacted]')
+      })
+    })
+  }
 
   it('sends the OpenAI key via the Authorization header, never the URL', async () => {
     setStoredCredential('OPENAI_API_KEY', 'sk-openai-secret')

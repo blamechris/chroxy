@@ -7,12 +7,13 @@
  *
  * The raw value is used only to build the outbound request and is NEVER
  * returned, logged, or surfaced. Results carry only { ok, error?, model?,
- * latencyMs? }. Error strings are provider-supplied status text, sanitized to
- * a short summary so a verbose error body can't leak the key back.
+ * latencyMs? }. HTTP errors use status-based messages. Thrown errors are
+ * redacted and shortened before they are returned.
  */
 import { resolveCredential } from './credential-store.js'
 
 const DEFAULT_TIMEOUT_MS = 10_000
+const ANTHROPIC_PROBE_MODEL = 'claude-haiku-5-5'
 
 /**
  * Pings the provider that owns `key`. Uses the global fetch (Node 18+).
@@ -50,16 +51,15 @@ export async function testCredential(key, opts = {}) {
     if (err?.name === 'AbortError') {
       return { ok: false, error: `Request timed out after ${timeoutMs}ms.`, latencyMs: Date.now() - startedAt }
     }
-    // Never interpolate the raw value; err.message is provider/network text.
-    return { ok: false, error: sanitizeError(err?.message || String(err)), latencyMs: Date.now() - startedAt }
+    const error = sanitizeError(err?.message || String(err), value)
+    return { ok: false, error, latencyMs: Date.now() - startedAt }
   } finally {
     clearTimeout(timer)
   }
 }
 
-/** Truncate provider error text so a verbose body can't smuggle the key back. */
-function sanitizeError(msg) {
-  const s = String(msg).replace(/\s+/g, ' ').trim()
+function sanitizeError(message, credential) {
+  const s = String(message).replaceAll(credential, '[redacted]').replace(/\s+/g, ' ').trim()
   return s.length > 200 ? `${s.slice(0, 200)}…` : s
 }
 
@@ -75,43 +75,39 @@ const PROBES = {
   OPENAI_API_KEY: openaiProbe,
 }
 
-async function anthropicProbe(value, fetchImpl, signal) {
-  const model = 'claude-3-5-haiku-latest'
+function anthropicProbe(value, fetchImpl, signal) {
+  return anthropicMessagesProbe({ 'x-api-key': value }, fetchImpl, signal)
+}
+
+function claudeOauthProbe(value, fetchImpl, signal) {
+  return anthropicMessagesProbe({ authorization: `Bearer ${value}` }, fetchImpl, signal)
+}
+
+async function anthropicMessagesProbe(authHeaders, fetchImpl, signal) {
   const res = await fetchImpl('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     signal,
     headers: {
-      'x-api-key': value,
+      ...authHeaders,
       'anthropic-version': '2023-06-01',
       'content-type': 'application/json',
     },
-    body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] }),
+    body: JSON.stringify({
+      model: ANTHROPIC_PROBE_MODEL,
+      max_tokens: 1,
+      // Haiku 5.5 defaults to adaptive thinking, which shares the output budget.
+      thinking: { type: 'disabled' },
+      messages: [{ role: 'user', content: 'ping' }],
+    }),
   })
-  return mapAnthropic(res, model)
-}
 
-async function claudeOauthProbe(value, fetchImpl, signal) {
-  const model = 'claude-3-5-haiku-latest'
-  const res = await fetchImpl('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    signal,
-    headers: {
-      authorization: `Bearer ${value}`,
-      'anthropic-version': '2023-06-01',
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({ model, max_tokens: 1, messages: [{ role: 'user', content: 'ping' }] }),
-  })
-  return mapAnthropic(res, model)
-}
-
-function mapAnthropic(res, model) {
-  // 200 = key works. 400 can still mean the key authenticated (e.g. a content
-  // policy rejection of a 1-token ping) — treat 4xx that ISN'T 401/403 as
-  // "credential accepted, request rejected", which is a passing auth test.
-  if (res.ok) return { ok: true, model }
+  if (res.ok) return { ok: true, model: ANTHROPIC_PROBE_MODEL }
   if (res.status === 401 || res.status === 403) return { ok: false, error: `Authentication failed (HTTP ${res.status}).` }
-  if (res.status < 500) return { ok: true, model }
+  if (res.status === 404) return { ok: false, error: `Probe model ${ANTHROPIC_PROBE_MODEL} is unavailable (HTTP 404).` }
+  if (res.status === 429) return { ok: false, error: 'Provider rate or usage limit reached (HTTP 429).' }
+  if (res.status >= 400 && res.status < 500) {
+    return { ok: false, error: `Provider rejected the credential test request (HTTP ${res.status}).` }
+  }
   return { ok: false, error: `Provider error (HTTP ${res.status}).` }
 }
 
