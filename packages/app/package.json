@@ -1,6 +1,6 @@
 {
   "name": "@chroxy/app",
-  "version": "0.11.11",
+  "version": "0.11.12",
   "description": "Chroxy mobile app",
   "main": "index.js",
   "scripts": {
@@ -44,8 +44,8 @@
     ]
   },
   "dependencies": {
-    "@chroxy/protocol": "^0.11.11",
-    "@chroxy/store-core": "^0.11.11",
+    "@chroxy/protocol": "^0.11.12",
+    "@chroxy/store-core": "^0.11.12",
     "@expo/vector-icons": "^15.0.2",
     "@react-native-async-storage/async-storage": "2.2.0",
     "@react-navigation/native": "^7.0.0",

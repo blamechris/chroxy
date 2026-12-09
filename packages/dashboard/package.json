@@ -1,6 +1,6 @@
 {
   "name": "@chroxy/dashboard",
-  "version": "0.11.11",
+  "version": "0.11.12",
   "private": true,
   "type": "module",
   "scripts": {
@@ -12,9 +12,9 @@
     "generate-tokens": "node scripts/generate-theme-tokens.mjs"
   },
   "dependencies": {
-    "@chroxy/design-tokens": "^0.11.11",
-    "@chroxy/protocol": "^0.11.11",
-    "@chroxy/store-core": "^0.11.11",
+    "@chroxy/design-tokens": "^0.11.12",
+    "@chroxy/protocol": "^0.11.12",
+    "@chroxy/store-core": "^0.11.12",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
     "dompurify": "^3.4.17",
