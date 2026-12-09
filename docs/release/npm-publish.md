@@ -29,6 +29,9 @@ shipped a package that installed cleanly and crashed on first import (#7187).
 
 ## Procedure
 
+The [regression catalog](../regression-catalog.md#installation-and-release-checks)
+links the artifact checks and records which upgrade scenarios still need coverage.
+
 ### 0. Preconditions
 
 - On `main` (or a clean detached checkout of the `vX.Y.Z` tag; see "Before you start" below), clean tree, at the release commit (the `chore(release): cut vX.Y.Z` merge).

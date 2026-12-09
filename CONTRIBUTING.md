@@ -55,6 +55,9 @@ Thanks for your interest in contributing! This document covers how to get starte
 5. Commit with a clear message
 6. Push and open a PR
 
+Use the [regression catalog](docs/regression-catalog.md) to find the tests for
+the workflow you changed and verify which CI jobs run them.
+
 ## Branch protection & CI policy
 
 `main` is protected. Every PR is expected to clear these gates before merging:
