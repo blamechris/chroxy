@@ -299,6 +299,7 @@ export class ClaudeByokSession extends BaseSession {
         envVars: ['ANTHROPIC_API_KEY'],
         hint: `set ANTHROPIC_API_KEY or save it in ${configPath('credentials.json')} (mode 0600)`,
         optional: false,
+        isAvailable: (env) => Boolean(resolveAnthropicApiKey(env).key),
       },
     }
   }
