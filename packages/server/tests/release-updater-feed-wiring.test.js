@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { readWorkflows, stepInput, stepRun } from './helpers/workflow-reader.js'
-import { isPublishingJob, jobIf, stepPublishesImage, transitiveNeeds } from './helpers/release-publish.js'
+import { isPublishingJob, jobIf, stepPublishesImage, stepWithInput, transitiveNeeds } from './helpers/release-publish.js'
 
 /**
  * release.yml: the updater feed is built, re-signed and verified correctly
@@ -425,32 +425,40 @@ describe('release.yml updater feed wiring (#8906, #8917)', { skip: process.platf
       sb.touch(`${MAC_DIR}/Chroxy.app/Contents/Info.plist`)
       sb.touch(`${MAC_DIR}/../dmg/Chroxy Universal.dmg`)
       const codesign = `#!/bin/bash
-for last; do :; done
-case "$1" in
-  --verify) case "$last" in *.dmg) [ "$DMG_SIGNATURE" != invalid ] ;; esac ;;
-  --display)
-    if [[ "$last" == *.dmg && "$DMG_SIGNATURE" == adhoc ]]; then
-      echo 'Signature=adhoc'
-    else
-      echo 'Authority=Developer ID Application: Fixture'
-    fi ;;
+[ "$1" = --verify ] || exit 1
+for arg; do
+  last="$arg"
+  case "$arg" in
+    "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists") requirement=developer-id ;;
+  esac
+done
+case "$last" in
+  *.app) signature="$APP_SIGNATURE" ;;
+  *.dmg) signature="$DMG_SIGNATURE" ;;
   *) exit 1 ;;
 esac
+[ "$signature" != invalid ] || exit 1
+if [ "$requirement" = developer-id ]; then
+  [ "$signature" = valid ] || exit 1
+fi
 `
       writeFileSync(join(sb.bin, 'codesign'), codesign, { mode: 0o755 })
       writeFileSync(join(sb.bin, 'xcrun'), '#!/bin/bash\n[ "$*" = "stapler validate $APP_PATH" ] && [ "$NOTARIZATION" = yes ]\n', { mode: 0o755 })
-      const run = (dmg, notarized) => exec(step, sb, {
+      const run = ({ app = 'valid', dmg = 'valid', notarized = 'yes' } = {}) => exec(step, sb, {
         cwd: 'packages/desktop',
         env: {
+          APP_SIGNATURE: app,
           DMG_SIGNATURE: dmg,
           NOTARIZATION: notarized,
           APP_PATH: 'src-tauri/target/universal-apple-darwin/release/bundle/macos/Chroxy.app',
         },
       })
-      assert.equal(run('valid', 'yes').status, 0)
-      assert.notEqual(run('invalid', 'yes').status, 0)
-      assert.notEqual(run('adhoc', 'yes').status, 0)
-      assert.notEqual(run('valid', 'no').status, 0)
+      assert.equal(run().status, 0)
+      for (const signature of ['invalid', 'adhoc']) {
+        assert.equal(run({ app: signature }).status, 1, `app signature: ${signature}`)
+        assert.equal(run({ dmg: signature }).status, 1, `DMG signature: ${signature}`)
+      }
+      assert.equal(run({ notarized: 'no' }).status, 1)
     } finally {
       rmSync(sb.dir, { recursive: true, force: true })
     }
@@ -517,6 +525,19 @@ function Get-AuthenticodeSignature {
     assert.equal(run(expected).status, 0)
     for (const missing of expected) assert.equal(run(expected.filter((file) => file !== missing)).status, 1, missing)
     assert.equal(run([...expected, 'artifacts/macos/dmg/Another.dmg']).status, 1)
+    assert.equal(run([...expected, 'artifacts/macos/macos/Extra.app.tar.gz.sig']).status, 1)
+    const nestedDmg = 'artifacts/macos/macos/Chroxy.app/Contents/Resources/Another.dmg'
+    assert.equal(run([...expected, nestedDmg]).status, 0)
+    assert.equal(run([...expected.slice(1), nestedDmg]).status, 1)
+    const release = jobs.find((entry) => entry.id === 'github-release')
+    assert.equal(stepWithInput(stepNamed(release, STEP_NAMES.release), 'files'), [
+      'artifacts/macos/dmg/*.dmg',
+      'artifacts/macos/macos/*.app.tar.gz',
+      'artifacts/macos/macos/*.app.tar.gz.sig',
+      'artifacts/windows/msi/*.msi',
+      'artifacts/windows/msi/*.msi.sig',
+      'artifacts/updater/latest.json',
+    ].join('\n'))
   })
 
   const issuesAfter = async (mutate) => {

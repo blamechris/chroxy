@@ -438,15 +438,11 @@ jobs:
           fi
           APP_PATH="${APPS[0]}"
           DMG_PATH="${DMGS[0]}"
+          # Apple TN3127 defines the issuer and leaf markers for Developer ID Application.
+          DEVELOPER_ID='=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
           codesign --verify --deep --strict "$APP_PATH"
-          codesign --verify --strict "$DMG_PATH"
-          for ARTIFACT in "$APP_PATH" "$DMG_PATH"; do
-            SIGNATURE=$(codesign --display --verbose=4 "$ARTIFACT" 2>&1)
-            if ! grep -q '^Authority=Developer ID Application: ' <<< "$SIGNATURE"; then
-              echo "::error::$ARTIFACT must be signed with a Developer ID Application certificate"
-              exit 1
-            fi
-          done
+          codesign --verify --strict -R "$DEVELOPER_ID" "$APP_PATH"
+          codesign --verify --strict -R "$DEVELOPER_ID" "$DMG_PATH"
           xcrun stapler validate "$APP_PATH"
 
       - name: Write and verify updater feed (macOS)
@@ -790,22 +786,29 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          require_asset() {
-            local asset
-            asset=$(find "$1" -type d -name '*.app' -prune -o -type f -name "$2" -print) || return 1
-            if [[ "$asset" == *$'\n'* || ! -f "$asset" ]]; then
-              echo "::error::Expected exactly one $2 in $1" >&2
-              return 1
-            fi
-            printf '%s\n' "$asset"
-          }
-          require_asset artifacts/macos '*.dmg' >/dev/null
-          MAC_PAYLOAD=$(require_asset artifacts/macos '*.app.tar.gz')
-          WINDOWS_PAYLOAD=$(require_asset artifacts/windows '*.msi')
-          if [ ! -f "$MAC_PAYLOAD.sig" ] || [ ! -f "$WINDOWS_PAYLOAD.sig" ]; then
-            echo "::error::Both updater payloads must have detached signature files"
+          # The upload action preserves paths relative to the common bundle directory.
+          # These patterns match the files passed to Create GitHub Release below.
+          shopt -s nullglob
+          DMGS=(artifacts/macos/dmg/*.dmg)
+          MAC_PAYLOADS=(artifacts/macos/macos/*.app.tar.gz)
+          MAC_SIGS=(artifacts/macos/macos/*.app.tar.gz.sig)
+          MSIS=(artifacts/windows/msi/*.msi)
+          MSI_SIGS=(artifacts/windows/msi/*.msi.sig)
+          if [ "${#DMGS[@]}" -ne 1 ] || [ "${#MAC_PAYLOADS[@]}" -ne 1 ] || [ "${#MSIS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly one DMG, macOS updater archive, and MSI"
             exit 1
           fi
+          if [ "${#MAC_SIGS[@]}" -ne 1 ] || [ "${#MSI_SIGS[@]}" -ne 1 ] ||
+             [ "${MAC_SIGS[0]}" != "${MAC_PAYLOADS[0]}.sig" ] || [ "${MSI_SIGS[0]}" != "${MSIS[0]}.sig" ]; then
+            echo "::error::Expected exactly one matching detached signature for each updater payload"
+            exit 1
+          fi
+          for ASSET in "${DMGS[0]}" "${MAC_PAYLOADS[0]}" "${MAC_SIGS[0]}" "${MSIS[0]}" "${MSI_SIGS[0]}"; do
+            if [ ! -f "$ASSET" ] || [ -L "$ASSET" ]; then
+              echo "::error::Expected a regular release asset at $ASSET"
+              exit 1
+            fi
+          done
 
       - name: Merge Tauri updater feeds
         if: startsWith(github.ref, 'refs/tags/v')
@@ -896,11 +899,11 @@ jobs:
         with:
           body: ${{ steps.changelog.outputs.body }}
           files: |
-            artifacts/macos/**/*.dmg
-            artifacts/macos/**/*.app.tar.gz
-            artifacts/macos/**/*.app.tar.gz.sig
-            artifacts/windows/**/*.msi
-            artifacts/windows/**/*.msi.sig
+            artifacts/macos/dmg/*.dmg
+            artifacts/macos/macos/*.app.tar.gz
+            artifacts/macos/macos/*.app.tar.gz.sig
+            artifacts/windows/msi/*.msi
+            artifacts/windows/msi/*.msi.sig
             artifacts/updater/latest.json
           fail_on_unmatched_files: true
           draft: false
