@@ -746,7 +746,7 @@ describe('the rule reads the real release.yml (mutation proof, #8165)', () => {
     cpSync(REAL, dir, { recursive: true })
     const target = join(dir, 'release.yml')
     const text = readFileSync(target, 'utf8')
-    const find = '    needs: [test, verify-artifacts]\n    runs-on: ubuntu-24.04'
+    const find = '    needs: [test, verify-artifacts, verify-updater]\n    runs-on: ubuntu-24.04'
     const occurrences = text.split(find).length - 1
     assert.equal(
       occurrences, 1,
@@ -773,10 +773,10 @@ describe('the rule reads the real release.yml (mutation proof, #8165)', () => {
     const target = join(dir, 'release.yml')
     let text = readFileSync(target, 'utf8')
     const edits = [
-      ['    needs: [test, verify-artifacts]\n    runs-on: ubuntu-24.04', '    needs: test\n    runs-on: ubuntu-24.04'],
+      ['    needs: [test, verify-artifacts, verify-updater]\n    runs-on: ubuntu-24.04', '    needs: test\n    runs-on: ubuntu-24.04'],
       ['    needs: [test, verify-artifacts]\n    runs-on: macos-latest', '    needs: test\n    runs-on: macos-latest'],
       ['    needs: [test, verify-artifacts]\n    runs-on: windows-latest', '    needs: test\n    runs-on: windows-latest'],
-      ['    needs: [validate, docker, desktop-macos, desktop-windows, verify-artifacts]', '    needs: [validate, docker, desktop-macos, desktop-windows]'],
+      ['    needs: [validate, docker, desktop-macos, desktop-windows, verify-artifacts, verify-updater]', '    needs: [validate, docker, desktop-macos, desktop-windows]'],
     ]
     for (const [find, replace] of edits) {
       const occurrences = text.split(find).length - 1
@@ -795,7 +795,7 @@ describe('the rule reads the real release.yml (mutation proof, #8165)', () => {
     cpSync(REAL, dir, { recursive: true })
     const target = join(dir, 'release.yml')
     const text = readFileSync(target, 'utf8')
-    const find = '    needs: [test, verify-artifacts]\n    runs-on: ubuntu-24.04'
+    const find = '    needs: [test, verify-artifacts, verify-updater]\n    runs-on: ubuntu-24.04'
     const occurrences = text.split(find).length - 1
     assert.equal(occurrences, 1, `expected exactly 1 occurrence, found ${occurrences} — release.yml has drifted from what this case edits`)
     writeFileSync(target, text.replace(find, '    needs: [test, verify-artifacts]\n    if: always()\n    runs-on: ubuntu-24.04'))

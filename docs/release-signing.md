@@ -1,6 +1,6 @@
 # Release Signing
 
-This document describes the GitHub Actions secrets used by `release.yml` to sign, notarize, and publish the Tauri desktop builds. The release workflow is designed to **degrade gracefully** — if a given secret is unset, the corresponding signing/notarization step is skipped automatically and the build still produces an unsigned artifact.
+The release workflow requires a notarized macOS app and a DMG, both signed with Developer ID, a valid Windows Authenticode signature, and a verified updater feed before it publishes a tagged release. A manual branch dispatch builds and uploads diagnostic artifacts and smoke-tests the container locally on the runner. The signing steps report which credentials were available.
 
 ## Tauri updater signing (cross-platform)
 
@@ -11,7 +11,7 @@ Used by both macOS and Windows desktop jobs to sign the auto-update payloads and
 | `TAURI_SIGNING_PRIVATE_KEY` | Required (paired with password) | The full minisign-style private key as emitted by `cargo tauri signer generate -w` |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Required (paired with key) | **Must be non-empty.** Empty-password keys trip Windows `minisign-verify` on `windows-latest` runners. |
 
-Both must be set and non-empty for signing to run. If either is missing, the workflow passes `-c '{"bundle":{"createUpdaterArtifacts":false}}'` to `cargo tauri build` to suppress the updater bundle entirely. The MSI / DMG / `.app` still build and upload; the `.sig` / `latest.json` outputs do not. The committed `plugins.updater.pubkey` in `tauri.conf.json` remains untouched — only the runtime artifact generation is skipped.
+Both must be set and non-empty for signing to run. If either is missing, the workflow passes `-c '{"bundle":{"createUpdaterArtifacts":false}}'` to `cargo tauri build` to suppress the updater bundle entirely. A branch rehearsal can still upload installers as workflow artifacts. A tagged release fails when the signed updater outputs are missing.
 
 ### Artifact layout (Tauri v2, `createUpdaterArtifacts: true`)
 
@@ -26,7 +26,7 @@ There is no `.msi.zip` (that is the `"v1Compatible"` layout). A `.sig` file is t
 
 ### Cross-platform feed assembly
 
-`cargo tauri build` writes the payload and its `.sig` but **never** a `latest.json` (that file comes from `tauri-action` or by hand). So each desktop job builds its own fragment with `scripts/build-updater-feed.mjs` from the payload and `.sig`, pointing at the tag's release asset (`https://github.com/<repo>/releases/download/v<version>/<file>`), then verifies it in-job (see below). Asset file names must stay within `[A-Za-z0-9._-]`: GitHub renames other characters on upload, which would make the feed URL a 404, and `build-updater-feed.mjs` refuses them. Each fragment contains only the platform entries that job built. The `github-release` job then downloads both artifacts and runs `scripts/merge-updater-feeds.mjs` to combine them into a single `artifacts/updater/latest.json` whose `platforms` map covers `darwin-aarch64`, `darwin-x86_64`, and `windows-x86_64`. The merged file is what gets attached to the GitHub Release and consumed by the auto-updater endpoint configured in `tauri.conf.json`. If updater signing is disabled for one of the jobs (e.g. signing secrets are only configured for macOS), the merge step still publishes the surviving platform; if neither job produced a feed, no `latest.json` is attached and installed clients keep their existing update endpoint until the next release.
+`cargo tauri build` writes the payload and its `.sig` but **never** a `latest.json` (that file comes from `tauri-action` or by hand). So each desktop job builds its own fragment with `scripts/build-updater-feed.mjs` from the payload and `.sig`, pointing at the tag's release asset (`https://github.com/<repo>/releases/download/v<version>/<file>`), then verifies it in-job (see below). Asset file names must stay within `[A-Za-z0-9._-]`: GitHub renames other characters on upload, which would make the feed URL a 404, and `build-updater-feed.mjs` refuses them. Each fragment contains only the platform entries that job built. The `verify-updater` job downloads the two platform artifacts from the same run. It requires one feed from each build and merges them into `latest.json` with the `darwin-aarch64`, `darwin-x86_64`, and `windows-x86_64` entries. The GitHub release attaches that verified feed for installed clients.
 
 ### Release-time verification gate
 
@@ -43,7 +43,7 @@ Options used by the release:
 
 **Version binding.** tauri-cli 2.12 and later write `version:<app version>` into the signature's trusted comment, which stops a validly signed old payload from being replayed under a new version number. `cargo tauri signer sign` drops it unless given `--app-version`. Each desktop job probes the installed CLI once (`Detect signed-version support`), records `SIGNED_VERSION_SUPPORTED`, passes `--app-version` to the Windows re-sign when supported, and adds `--require-signed-version` to its in-job verification only when supported. With an older CLI the signature carries no signed version and the check is skipped (the feed version is still compared to the tag).
 
-**Fail closed.** In `github-release`, when `TAURI_SIGNING_PRIVATE_KEY` and its password are both configured, a missing merged `latest.json` is an error (not a notice) and the verify step adds the required platforms and URL prefix above. Without those secrets there legitimately is no feed, and the step stays a notice. The verification runs in each desktop job right after the fragment is written, and again on the merged feed before the release is created (`scripts/__tests__/updater-feed.test.mjs`, with wiring pinned by `packages/server/tests/release-updater-feed-wiring.test.js`).
+Each desktop job verifies its own fragment against the committed public key. On a release tag, the shared verification job checks the merged feed and the required release assets before the GHCR push or GitHub Release can start. It requires all three platform entries and binds the feed to the release tag and asset URL prefix. The publication jobs depend on its success. The [updater tests](../scripts/__tests__/updater-feed.test.mjs) exercise signature verification, and the [workflow tests](../packages/server/tests/release-updater-feed-wiring.test.js) exercise the release gate.
 
 ### Generating a new key
 
@@ -190,7 +190,7 @@ Nothing in the repo changes.
 
 ### Verifying
 
-After approval + secrets are set, dispatch a release and confirm the
+Dispatch a branch rehearsal and confirm the
 `Detect Authenticode signing` step logs `signing enabled`. On a clean Windows 11
 box, download the released `.msi` and confirm it installs without the SmartScreen
 "Windows protected your PC" dialog; `signtool verify /pa chroxy_*.msi` (or
@@ -210,10 +210,10 @@ Used by `repo-relay.yml` to mirror PR / issue / release events to Discord.
 
 ## Verifying the setup
 
-After setting any secrets, dispatch the release workflow manually to verify:
+Dispatch the workflow against a branch to rehearse the builds:
 
 ```bash
 gh workflow run release.yml --ref main -f confirm=release
 ```
 
-Then watch the run and look for the "Configure signing env" step output. It logs which signing/notarization paths are enabled or disabled, with the reason if disabled.
+The configuration steps report whether each signing path is available. For a tagged release, the native verification steps check the signatures and the shared job verifies the merged updater feed before publication.

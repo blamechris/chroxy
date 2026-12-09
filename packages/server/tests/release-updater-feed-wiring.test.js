@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { readWorkflows, stepInput, stepRun } from './helpers/workflow-reader.js'
+import { isPublishingJob, jobIf, stepPublishesImage, stepWithInput, transitiveNeeds } from './helpers/release-publish.js'
 
 /**
  * release.yml: the updater feed is built, re-signed and verified correctly
@@ -16,9 +17,9 @@ import { readWorkflows, stepInput, stepRun } from './helpers/workflow-reader.js'
  * Two layers:
  *
  *  1. ORDER (structural): Sign MSI < re-sign < write-feed < upload on Windows,
- *     write-feed < upload on macOS, merge < verify < create-release in
- *     github-release, and the `if:` guards on the steps that must only run when
- *     updater signing is on.
+ *     native signature checks before either upload, and merge < verify <
+ *     upload in the job that gates both publication jobs. Ref guards keep
+ *     branch rehearsals out of publication.
  *  2. BEHAVIOUR (executed): each updater step's `run:` block is extracted with
  *     the workflow reader and EXECUTED in bash against stub `cargo` / `node`
  *     commands that record their argv. A substring check cannot tell
@@ -38,13 +39,22 @@ const STEP_NAMES = {
   resign: 'Re-sign MSI for the updater (after Authenticode)',
   winFeed: 'Write and verify updater feed (Windows)',
   macFeed: 'Write and verify updater feed (macOS)',
+  macSignature: 'Verify macOS Developer ID signature and notarization',
+  winSignature: 'Verify Windows Authenticode signature',
   upload: 'Upload artifact',
+  fetchMac: 'Download macOS artifact',
+  fetchWin: 'Download Windows artifact',
+  uploadVerified: 'Upload verified updater feed',
+  fetchVerified: 'Download verified updater feed',
+  login: 'Log in to GHCR',
+  inventory: 'Verify release asset inventory',
   merge: 'Merge Tauri updater feeds',
   verify: 'Verify merged updater feed',
   release: 'Create GitHub Release',
 }
 
 const REPO = 'octo/chroxy'
+const TAG_ONLY = "startsWith(github.ref, 'refs/tags/v')"
 const MAC_DIR = 'packages/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos'
 const WIN_REL = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi'
 const WIN_DIR = `packages/desktop/${WIN_REL}`
@@ -132,12 +142,14 @@ const hasPair = (args, flag, value) => args.some((a, i) => a === flag && args[i 
 /** Pure rule over parsed release jobs: returns a list of problems (empty = correct). */
 export function issuesFor(jobs) {
   const issues = []
-  const job = (id) => jobs.find((j) => j.id === id)
-  const win = job('desktop-windows')
-  const mac = job('desktop-macos')
-  const rel = job('github-release')
-  for (const [id, j] of [['desktop-windows', win], ['desktop-macos', mac], ['github-release', rel]]) {
-    if (!j) issues.push(`job ${id} not found`)
+  const byId = new Map(jobs.map((job) => [job.id, job]))
+  const win = byId.get('desktop-windows')
+  const mac = byId.get('desktop-macos')
+  const gate = byId.get('verify-updater')
+  const docker = byId.get('docker')
+  const rel = byId.get('github-release')
+  for (const [id, job] of Object.entries({ 'desktop-windows': win, 'desktop-macos': mac, 'verify-updater': gate, docker, 'github-release': rel })) {
+    if (!job) issues.push(`job ${id} not found`)
   }
   if (issues.length) return issues
 
@@ -150,9 +162,10 @@ export function issuesFor(jobs) {
       if (!(idx[i - 1] < idx[i])) issues.push(`${label}: "${stepNames[i - 1]}" must come before "${stepNames[i]}"`)
     }
   }
-  order(win, 'desktop-windows', STEP_NAMES.sign, STEP_NAMES.resign, STEP_NAMES.winFeed, STEP_NAMES.upload)
-  order(mac, 'desktop-macos', STEP_NAMES.macFeed, STEP_NAMES.upload)
-  order(rel, 'github-release', STEP_NAMES.merge, STEP_NAMES.verify, STEP_NAMES.release)
+  order(win, win.id, STEP_NAMES.sign, STEP_NAMES.winSignature, STEP_NAMES.resign, STEP_NAMES.winFeed, STEP_NAMES.upload)
+  order(mac, mac.id, 'Build Tauri app (universal)', STEP_NAMES.macSignature, STEP_NAMES.macFeed, STEP_NAMES.upload)
+  order(gate, gate.id, STEP_NAMES.fetchMac, STEP_NAMES.fetchWin, STEP_NAMES.inventory, STEP_NAMES.merge, STEP_NAMES.verify, STEP_NAMES.uploadVerified)
+  order(rel, rel.id, STEP_NAMES.fetchVerified, STEP_NAMES.release)
   if (issues.length) return issues
 
   // ---- guards
@@ -163,6 +176,57 @@ export function issuesFor(jobs) {
   guard(win, 'desktop-windows', STEP_NAMES.resign, "env.UPDATER_SIGN_ENABLED == 'true'", "env.SIGN_ENABLED == 'true'")
   guard(win, 'desktop-windows', STEP_NAMES.winFeed, "env.UPDATER_SIGN_ENABLED == 'true'")
   guard(mac, 'desktop-macos', STEP_NAMES.macFeed, "env.UPDATER_SIGN_ENABLED == 'true'")
+
+  const requireTagCondition = (job, name, condition) => {
+    if (condition !== TAG_ONLY) issues.push(`${job.id}: "${name}" must run only for release tags`)
+  }
+  for (const [job, stepNames] of [
+    [mac, [STEP_NAMES.macSignature]],
+    [win, [STEP_NAMES.winSignature]],
+    [gate, [STEP_NAMES.fetchMac, STEP_NAMES.fetchWin, STEP_NAMES.inventory, STEP_NAMES.merge, STEP_NAMES.verify, STEP_NAMES.uploadVerified]],
+    [docker, [STEP_NAMES.login]],
+  ]) {
+    for (const name of stepNames) {
+      const step = stepNamed(job, name)
+      requireTagCondition(job, name, step && stepInput(step, 'if'))
+      const ignoreErrors = step && stepInput(step, 'continue-on-error')
+      if (ignoreErrors && ignoreErrors !== 'false') issues.push(`${job.id}: "${name}" must fail the job on error`)
+    }
+  }
+  const imagePushes = docker.steps.filter(stepPublishesImage)
+  if (imagePushes.length === 0) issues.push('docker: no publishing step found')
+  for (const step of imagePushes) requireTagCondition(docker, stepInput(step, 'name'), stepInput(step, 'if'))
+  requireTagCondition(rel, 'GitHub Release job', jobIf(rel.body))
+
+  for (const desktop of [mac, win]) {
+    if (!transitiveNeeds(byId, gate.id).has(desktop.id)) issues.push(`${gate.id} must need ${desktop.id}`)
+  }
+  for (const publisher of jobs.filter(isPublishingJob)) {
+    if (!transitiveNeeds(byId, publisher.id).has(gate.id)) issues.push(`${publisher.id} must need ${gate.id}`)
+  }
+
+  for (const [job, stepNames] of [
+    [gate, [STEP_NAMES.fetchMac, STEP_NAMES.fetchWin]],
+    [rel, [STEP_NAMES.fetchMac, STEP_NAMES.fetchWin, STEP_NAMES.fetchVerified]],
+  ]) {
+    for (const name of stepNames) {
+      const step = stepNamed(job, name)
+      if (!step || stepInput(step, 'uses') !== 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333' ||
+          stepInput(step, 'digest-mismatch') !== 'error') {
+        issues.push(`${job.id}: "${name}" must fail on an artifact digest mismatch`)
+      }
+    }
+  }
+
+  const feedUpload = stepNamed(gate, STEP_NAMES.uploadVerified)
+  const feedDownload = stepNamed(rel, STEP_NAMES.fetchVerified)
+  if (!feedUpload.some((line) => line.trim() === 'name: chroxy-updater') ||
+      stepInput(feedUpload, 'path') !== 'artifacts/updater/latest.json' ||
+      stepInput(feedUpload, 'if-no-files-found') !== 'error' ||
+      !feedDownload.some((line) => line.trim() === 'name: chroxy-updater') ||
+      stepInput(feedDownload, 'path') !== 'artifacts/updater') {
+    issues.push('the release must consume the verified updater artifact')
+  }
 
   // ---- detect (both jobs)
   for (const [label, j] of [['desktop-windows', win], ['desktop-macos', mac]]) {
@@ -272,64 +336,61 @@ export function issuesFor(jobs) {
     }
   }
 
-  // ---- github-release verify step
+  // ---- downloaded fragments
   {
-    const step = stepNamed(rel, STEP_NAMES.verify)
-    const env = { GITHUB_REF_NAME: 'v1.2.3' }
-    const run = (configured, withFeed) => {
+    const step = stepNamed(gate, STEP_NAMES.merge)
+    const macFeed = 'artifacts/macos/macos/latest.json'
+    const windowsFeed = 'artifacts/windows/msi/latest.json'
+    const merge = (paths) => {
       const sb = sandbox()
       try {
-        if (withFeed) sb.touch('artifacts/updater/latest.json', '{}')
-        return exec(step, sb, { env: { ...env, ...(configured === null ? {} : { UPDATER_SIGNING_CONFIGURED: configured }) } })
+        for (const platform of ['macos', 'windows']) mkdirSync(join(sb.dir, 'artifacts', platform), { recursive: true })
+        for (const path of paths) sb.touch(path)
+        return exec(step, sb)
       } finally {
         rmSync(sb.dir, { recursive: true, force: true })
       }
     }
-    const missing = run('true', false)
-    if (missing.status === 0) issues.push('release verify: configured + no feed must fail')
-    if (!/::error::/.test(missing.stdout + missing.stderr)) issues.push('release verify: configured + no feed must print ::error::')
-    if (missing.calls.length !== 0) issues.push('release verify: configured + no feed must not run the verifier')
+    const both = merge([macFeed, windowsFeed])
+    if (both.status !== 0 || JSON.stringify(both.calls) !== JSON.stringify([
+      ['scripts/merge-updater-feeds.mjs', '--output', 'artifacts/updater/latest.json', macFeed, windowsFeed],
+    ])) issues.push('updater merge must read the two platform fragments')
+    for (const paths of [[], [macFeed], [windowsFeed], [macFeed, windowsFeed, 'artifacts/macos/duplicate/latest.json']]) {
+      const failed = merge(paths)
+      if (failed.status === 0 || failed.calls.length !== 0) issues.push('updater merge must fail unless each platform supplied exactly one fragment')
+    }
+  }
 
-    const ok = run('true', true)
-    if (ok.status !== 0) issues.push(`release verify: configured + feed exited ${ok.status}: ${ok.stderr}`)
+  // ---- merged feed verification
+  {
+    const step = stepNamed(gate, STEP_NAMES.verify)
+    const run = (nodeExit = '0') => {
+      const sb = sandbox()
+      try {
+        sb.touch('artifacts/updater/latest.json', '{}')
+        return exec(step, sb, { env: { GITHUB_REF_NAME: 'v1.2.3', STUB_NODE_EXIT: nodeExit } })
+      } finally {
+        rmSync(sb.dir, { recursive: true, force: true })
+      }
+    }
+    const ok = run()
+    if (ok.status !== 0) issues.push(`release verify: feed exited ${ok.status}: ${ok.stderr}`)
     const v = ok.calls.find((c) => c[0].endsWith('verify-updater-feed.mjs'))
-    if (!v) issues.push('release verify: configured + feed did not run verify-updater-feed.mjs')
+    if (!v) issues.push('release verify: did not run verify-updater-feed.mjs')
     else {
       for (const k of ['darwin-aarch64', 'darwin-x86_64', 'windows-x86_64']) {
         if (!hasPair(v, '--require-platform', k)) issues.push(`release verify: missing --require-platform ${k}`)
       }
-      if (!hasPair(v, '--expect-url-prefix', `https://github.com/${REPO}/releases/download/v1.2.3/`)) issues.push(`release verify: wrong --expect-url-prefix ${JSON.stringify(v)}`)
+      if (!hasPair(v, '--expect-url-prefix', `https://github.com/${REPO}/releases/download/v1.2.3/`)) issues.push('release verify: wrong --expect-url-prefix')
       if (!hasPair(v, '--expect-version', '1.2.3')) issues.push('release verify: missing --expect-version 1.2.3')
       if (!hasPair(v, '--feed', 'artifacts/updater/latest.json')) issues.push('release verify: wrong --feed')
       if (!hasPair(v, '--assets', 'artifacts')) issues.push('release verify: wrong --assets')
       if (!hasPair(v, '--pubkey-from', 'packages/desktop/src-tauri/tauri.conf.json')) issues.push('release verify: wrong --pubkey-from')
     }
-    if (ok.calls.some((c) => c[0].endsWith('verify-updater-feed.mjs') && c.includes('--require-signed-version'))) {
-      issues.push('release verify: must not require a signed version (desktop jobs already checked per CLI support)')
+    if (v?.includes('--require-signed-version')) {
+      issues.push('release verify: desktop jobs enforce the signed version when supported')
     }
-
-    for (const flag of ['false', '', null]) {
-      const none = run(flag, false)
-      if (none.status !== 0) issues.push(`release verify: unconfigured (${JSON.stringify(flag)}) + no feed must exit 0, got ${none.status}`)
-      if (!/::notice::/.test(none.stdout)) issues.push('release verify: unconfigured + no feed must print ::notice::')
-      if (none.calls.length !== 0) issues.push('release verify: unconfigured + no feed must not run the verifier')
-    }
-    const unconf = run('false', true)
-    const uv = unconf.calls.find((c) => c[0].endsWith('verify-updater-feed.mjs'))
-    if (!uv) issues.push('release verify: unconfigured + feed must still verify it')
-    else if (uv.includes('--require-platform') || uv.includes('--expect-url-prefix')) {
-      issues.push('release verify: unconfigured + feed must not demand platforms/prefix')
-    }
-    if (!stepInput(step, 'name')) issues.push('release verify: step has no name')
-    // the verifier's own failure must fail the step
-    const sb = sandbox()
-    try {
-      sb.touch('artifacts/updater/latest.json', '{}')
-      const failing = exec(step, sb, { env: { ...env, UPDATER_SIGNING_CONFIGURED: 'true', STUB_NODE_EXIT: '1' } })
-      if (failing.status === 0) issues.push('release verify: a failing verifier must fail the step')
-    } finally {
-      rmSync(sb.dir, { recursive: true, force: true })
-    }
+    if (run('1').status === 0) issues.push('release verify: a failing verifier must fail the step')
   }
   return issues
 }
@@ -350,12 +411,133 @@ describe('release.yml updater feed wiring (#8906, #8917)', { skip: process.platf
     assert.deepEqual(issuesFor(jobs), [])
   })
 
-  it('does not put the signing secrets in the github-release verify step env', () => {
-    const step = stepNamed(jobs.find((j) => j.id === 'github-release'), STEP_NAMES.verify)
-    const stepText = step.join('\n')
-    assert.ok(!/secrets\.TAURI_SIGNING_PRIVATE_KEY_PASSWORD\s*\}\}/.test(stepText), 'password secret must not be passed as a value')
-    assert.ok(!/TAURI_KEY|TAURI_PWD/.test(stepText))
-    assert.ok(/UPDATER_SIGNING_CONFIGURED: \$\{\{ secrets\.TAURI_SIGNING_PRIVATE_KEY != '' && secrets\.TAURI_SIGNING_PRIVATE_KEY_PASSWORD != '' \}\}/.test(stepText))
+  it('uses only the committed public key to verify the merged feed', () => {
+    const gate = jobs.find((job) => job.id === 'verify-updater')
+    assert.ok(!gate.body.some((line) => /secrets\./.test(line)), 'feed verification must not read signing secrets')
+  })
+
+
+  it('verifies the macOS app and the downloadable disk image', () => {
+    const job = jobs.find((entry) => entry.id === 'desktop-macos')
+    const step = stepNamed(job, STEP_NAMES.macSignature)
+    const sb = sandbox()
+    try {
+      sb.touch(`${MAC_DIR}/Chroxy.app/Contents/Info.plist`)
+      sb.touch(`${MAC_DIR}/../dmg/Chroxy Universal.dmg`)
+      const codesign = `#!/bin/bash
+[ "$1" = --verify ] || exit 1
+for arg; do
+  last="$arg"
+  case "$arg" in
+    "=anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists") requirement=developer-id ;;
+  esac
+done
+case "$last" in
+  *.app) signature="$APP_SIGNATURE" ;;
+  *.dmg) signature="$DMG_SIGNATURE" ;;
+  *) exit 1 ;;
+esac
+[ "$signature" != invalid ] || exit 1
+if [ "$requirement" = developer-id ]; then
+  [ "$signature" = valid ] || exit 1
+fi
+`
+      writeFileSync(join(sb.bin, 'codesign'), codesign, { mode: 0o755 })
+      writeFileSync(join(sb.bin, 'xcrun'), '#!/bin/bash\n[ "$*" = "stapler validate $APP_PATH" ] && [ "$NOTARIZATION" = yes ]\n', { mode: 0o755 })
+      const run = ({ app = 'valid', dmg = 'valid', notarized = 'yes' } = {}) => exec(step, sb, {
+        cwd: 'packages/desktop',
+        env: {
+          APP_SIGNATURE: app,
+          DMG_SIGNATURE: dmg,
+          NOTARIZATION: notarized,
+          APP_PATH: 'src-tauri/target/universal-apple-darwin/release/bundle/macos/Chroxy.app',
+        },
+      })
+      assert.equal(run().status, 0)
+      for (const signature of ['invalid', 'adhoc']) {
+        assert.equal(run({ app: signature }).status, 1, `app signature: ${signature}`)
+        assert.equal(run({ dmg: signature }).status, 1, `DMG signature: ${signature}`)
+      }
+      assert.equal(run({ notarized: 'no' }).status, 1)
+    } finally {
+      rmSync(sb.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('requires an Authenticode-valid MSI when PowerShell is available', (t) => {
+    const job = jobs.find((entry) => entry.id === 'desktop-windows')
+    const step = stepNamed(job, STEP_NAMES.winSignature)
+    const sb = sandbox()
+    try {
+      sb.touch(`${WIN_DIR}/Chroxy [fixture].msi`)
+      const check = join(sb.dir, 'verify-msi.ps1')
+      const fixture = `$ErrorActionPreference = 'Stop'
+function Get-AuthenticodeSignature {
+  param([string]$LiteralPath)
+  if (!(Test-Path -LiteralPath $LiteralPath -PathType Leaf)) { throw 'Missing MSI' }
+  [pscustomobject]@{ Status = $env:FIXTURE_SIGNATURE }
+}
+`
+      writeFileSync(check, fixture + stepRun(step))
+      const run = (status) => spawnSync('pwsh', ['-NoProfile', '-NonInteractive', '-File', check], {
+        cwd: join(sb.dir, 'packages', 'desktop'),
+        encoding: 'utf8',
+        timeout: 10000,
+        env: { PATH: process.env.PATH, HOME: sb.dir, FIXTURE_SIGNATURE: status },
+      })
+      const signed = run('Valid')
+      if (signed.error?.code === 'ENOENT') {
+        t.skip('PowerShell is unavailable on this test host')
+        return
+      }
+      assert.ifError(signed.error)
+      assert.equal(signed.status, 0, signed.stderr)
+      const unsigned = run('NotSigned')
+      assert.ifError(unsigned.error)
+      assert.equal(unsigned.status, 1)
+      sb.touch(`${WIN_DIR}/duplicate.msi`)
+      const duplicate = run('Valid')
+      assert.ifError(duplicate.error)
+      assert.equal(duplicate.status, 1)
+    } finally {
+      rmSync(sb.dir, { recursive: true, force: true })
+    }
+  })
+
+  it('requires both signed updater payloads and the downloadable DMG', () => {
+    const gate = jobs.find((entry) => entry.id === 'verify-updater')
+    const expected = [
+      'artifacts/macos/dmg/Chroxy Universal.dmg',
+      'artifacts/macos/macos/Chroxy.app.tar.gz',
+      'artifacts/macos/macos/Chroxy.app.tar.gz.sig',
+      'artifacts/windows/msi/Chroxy.msi',
+      'artifacts/windows/msi/Chroxy.msi.sig',
+    ]
+    const run = (paths) => {
+      const sb = sandbox()
+      try {
+        for (const file of paths) sb.touch(file)
+        return exec(stepNamed(gate, STEP_NAMES.inventory), sb)
+      } finally {
+        rmSync(sb.dir, { recursive: true, force: true })
+      }
+    }
+    assert.equal(run(expected).status, 0)
+    for (const missing of expected) assert.equal(run(expected.filter((file) => file !== missing)).status, 1, missing)
+    assert.equal(run([...expected, 'artifacts/macos/dmg/Another.dmg']).status, 1)
+    assert.equal(run([...expected, 'artifacts/macos/macos/Extra.app.tar.gz.sig']).status, 1)
+    const nestedDmg = 'artifacts/macos/macos/Chroxy.app/Contents/Resources/Another.dmg'
+    assert.equal(run([...expected, nestedDmg]).status, 0)
+    assert.equal(run([...expected.slice(1), nestedDmg]).status, 1)
+    const release = jobs.find((entry) => entry.id === 'github-release')
+    assert.equal(stepWithInput(stepNamed(release, STEP_NAMES.release), 'files'), [
+      'artifacts/macos/dmg/*.dmg',
+      'artifacts/macos/macos/*.app.tar.gz',
+      'artifacts/macos/macos/*.app.tar.gz.sig',
+      'artifacts/windows/msi/*.msi',
+      'artifacts/windows/msi/*.msi.sig',
+      'artifacts/updater/latest.json',
+    ].join('\n'))
   })
 
   const issuesAfter = async (mutate) => {
@@ -409,9 +591,13 @@ describe('release.yml updater feed wiring (#8906, #8917)', { skip: process.platf
 
   // [label, mutate(text), regex that at least one reported issue must match]
   const MUTATIONS = [
-    ['drops --require-platform windows-x86_64 from the release verify', (t) => inVerifyStep(t, '              --require-platform windows-x86_64\n', ''), /--require-platform windows-x86_64/],
-    ['missing-feed branch exits 0', (t) => inVerifyStep(t, 'exit 1', 'exit 0'), /configured \+ no feed must fail/],
-    ['release verify signing test replaced by false', (t) => inVerifyStep(t, '[ "$UPDATER_SIGNING_CONFIGURED" = "true" ]', 'false'), /configured \+ no feed must fail/],
+    ['drops --require-platform windows-x86_64 from the release verify', (t) => inVerifyStep(t, '--require-platform windows-x86_64', '--require-platform wrong-platform'), /--require-platform windows-x86_64/],
+    ['the merge accepts missing or duplicate fragments', (t) => replaceAfter(t, '- name: Merge Tauri updater feeds', 'exit 1', 'exit 0'), /updater merge must fail unless each platform/],
+    ['docker can publish without waiting for verification', (t) => replaceAfter(t, '  docker:', ', verify-updater]', ']'), /docker must need verify-updater/],
+    ['the verifier can be skipped for tags', (t) => inVerifyStep(t, TAG_ONLY, 'false'), /Verify merged updater feed.*must run only for release tags/],
+    ['the verifier can swallow failure', (t) => inVerifyStep(t, '            --require-platform windows-x86_64', '            --require-platform windows-x86_64 || true'), /a failing verifier must fail the step/],
+    ['final release downloads can ignore a digest mismatch', (t) => replaceAfter(t, '  github-release:', 'digest-mismatch: error', 'digest-mismatch: warn'), /github-release:.*must fail on an artifact digest mismatch/],
+    ['the image push runs on branch rehearsals', (t) => replaceAfter(t, '- name: Push the smoked image', TAG_ONLY, 'true'), /Push the smoked image.*must run only for release tags/],
     ['re-sign step guard replaced by if: false', (t) => inResign(t, "if: env.UPDATER_SIGN_ENABLED == 'true' && env.SIGN_ENABLED == 'true'", 'if: false'), /must be guarded by/],
     ['--app-version removed from the re-sign', (t) => inResign(t, 'SIGN_ARGS+=(--app-version "$VERSION")', ': keep'), /re-sign \(supported=true\)/],
     ['detect marks support false even when declared', (t) => inDetect(t, '--app-version|--app-version\\ *|--app-version=*) SUPPORTED=true', '--app-version|--app-version\\ *|--app-version=*) SUPPORTED=false'), /option declared/],
@@ -424,7 +610,8 @@ describe('release.yml updater feed wiring (#8906, #8917)', { skip: process.platf
     ['macOS feed step drops the url prefix', (t) => replaceAfter(t, `- name: ${STEP_NAMES.macFeed}`, '            --expect-url-prefix "${BASE_URL}/" \\\n', ''), /desktop-macos verify step: missing\/incorrect --expect-url-prefix/],
     ['updater re-sign moved before Sign MSI', (t) => swapSteps(t, STEP_NAMES.sign, STEP_NAMES.resign), /must come before/],
     ['feed written after the artifact upload', (t) => swapSteps(t, STEP_NAMES.winFeed, STEP_NAMES.upload), /must come before/],
-    ['release created before the merged feed is verified', (t) => swapSteps(t, STEP_NAMES.verify, STEP_NAMES.release), /must come before/],
+    ['verified feed uploaded before the verifier', (t) => swapSteps(t, STEP_NAMES.verify, STEP_NAMES.uploadVerified), /must come before/],
+    ['the Windows signature check is disabled for tags', (t) => replaceAfter(t, `- name: ${STEP_NAMES.winSignature}`, TAG_ONLY, 'false'), /Verify Windows Authenticode signature.*must run only for release tags/],
     ['verify step renamed away', (t) => t.replace(`- name: ${STEP_NAMES.resign}`, '- name: Something else'), /not found/],
   ]
 

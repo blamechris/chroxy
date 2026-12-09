@@ -812,7 +812,7 @@ describe('the rule reads the real release.yml (mutation proof, #8150)', () => {
     it(`C3: goes RED when the push step's if: is unsafe by operand order (${label})`, async () => {
       const dir = freshCopy()
       const target = join(dir, 'release.yml')
-      mutate(target, '      - name: Push the smoked image\n        env:', `      - name: Push the smoked image\n        if: ${expr}\n        env:`)
+      mutate(target, "      - name: Push the smoked image\n        if: startsWith(github.ref, 'refs/tags/v')\n        env:", `      - name: Push the smoked image\n        if: ${expr}\n        env:`)
       const { job } = await loadDockerJob(dir)
       const issues = dockerSmokeGateIssues(job)
       assert.ok(issues.some((i) => /dangerous if:/.test(i)), `${label}: ${JSON.stringify(issues)}`)
@@ -872,7 +872,7 @@ describe('the rule reads the real release.yml (mutation proof, #8150)', () => {
   it('finding 2: goes RED when the docker job itself gains continue-on-error: true', async () => {
     const dir = freshCopy()
     const target = join(dir, 'release.yml')
-    mutate(target, '    needs: [test, verify-artifacts]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n', '    needs: [test, verify-artifacts]\n    continue-on-error: true\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n')
+    mutate(target, '    needs: [test, verify-artifacts, verify-updater]\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n', '    needs: [test, verify-artifacts, verify-updater]\n    continue-on-error: true\n    runs-on: ubuntu-24.04\n    timeout-minutes: 30\n')
     const workflows = await readWorkflows(pathToFileURL(`${dir}/`))
     const release = workflows.find((w) => w.name === 'release.yml')
     const findings = allDockerSmokeGateIssues(release.jobs)
