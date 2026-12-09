@@ -1,6 +1,7 @@
 # Chroxy Feature Matrix
 
 Cross-platform feature availability for Mobile App, Desktop Dashboard, and Server.
+See the [regression catalog](regression-catalog.md) for test coverage and CI jobs.
 For per-provider feature support (Claude Agent SDK, legacy `claude -p`, Gemini, Codex) see the [Providers](#providers) section below or [docs/providers.md](providers.md).
 
 **Legend:** Y = available, — = not available
