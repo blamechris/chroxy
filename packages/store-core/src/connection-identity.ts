@@ -22,6 +22,8 @@ function canonicalDaemonEndpoint(raw: string): string | null {
   } catch {
     return null
   }
+  // Userinfo is a credential: never canonicalise it away (fall back to raw equality).
+  if (u.username || u.password) return null
   const port = u.port === DEFAULT_PORTS[u.protocol] ? '' : u.port
   const path = u.pathname.replace(/\/+$/, '')
   return `${u.protocol}//${u.hostname}${port ? `:${port}` : ''}${path}${u.search}${u.hash}`

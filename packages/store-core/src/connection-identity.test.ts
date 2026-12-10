@@ -55,6 +55,12 @@ describe('daemon endpoint canonicalisation (#9486)', () => {
     expect(isSameDaemonEndpoint('not a url', 'not a url/')).toBe(false)
     expect(isSameDaemonEndpoint('not a url', 'wss://host')).toBe(false)
   })
+  it('never treats URLs with userinfo as equivalent unless identical', () => {
+    expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://b:pw2@host/ws')).toBe(false)
+    expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://host/ws')).toBe(false)
+    expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://a:pw1@host/ws')).toBe(true)
+    expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://a:pw1@host/ws/')).toBe(false)
+  })
   it('connectionMatchesEndpoint uses the same compare', () => {
     expect(connectionMatchesEndpoint({ url: 'wss://Own.test/ws/', token: 't' }, 'wss://own.test/ws')).toBe(true)
     expect(connectionMatchesEndpoint({ url: 'wss://own.test/ws', token: 't' }, 'wss://other.test/ws')).toBe(false)
