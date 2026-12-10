@@ -1693,7 +1693,7 @@ export class PermissionManager extends EventEmitter {
         this.emit('permission_resolved', { requestId, decision: allowed ? 'allow' : 'deny', reason, resolvedBy: resolvedByForReason(reason) })
         resolve(allowed)
       }
-      const abort = () => finish(false, 'cancelled')
+      const abort = () => finish(false, 'aborted')
       const payload = {
         requestId, tool, input: sanitizeToolInput(input), description: describeComposedText(description),
         remainingMs: this._timeoutMs, createdAt: Date.now(), floored: true,

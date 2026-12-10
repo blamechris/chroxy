@@ -34,10 +34,10 @@ const SM_PATH = join(SRC, 'session-manager.js')
 const REAL_DECISIONS = ['user', 'auto_mode', 'auto_mode_mcp_trust_bypass']
 // `toolUseId`-only events (no requestId): they never reach the requestId-keyed journal map.
 const TOOL_USE_ID_ONLY = ['superseded', 'answered']
-// Emitted today with a requestId and decision 'deny', NOT in the table, so the journal
-// records it `denied`. Listed (not hidden) so this guard is honest about it; remove the
-// entry when it is tabled or deliberately ruled a refusal. Tracking issue: #9372.
-const KNOWN_UNTABLED = ['cancelled']
+// Emitted with a requestId and decision 'deny', NOT in the table. Empty since #9372 (the
+// aborted consent prompt now emits the tabled 'aborted'); an entry here records a prompt the
+// journal reads as denied, so add one only deliberately.
+const KNOWN_UNTABLED = []
 
 /** Roster keys, normalised the same way the scanned paths are, so neither side depends on a separator. */
 const posixKeys = o => Object.fromEntries(Object.entries(o).map(([k, v]) => [toPosixRel(k), v]))

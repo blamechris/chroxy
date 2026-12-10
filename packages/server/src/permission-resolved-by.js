@@ -11,7 +11,7 @@
 //              prompt exists and emits no `permission_resolved`, #6842, so it never shows here.)
 //   timeout    nobody answered in time
 //   auto_mode  the session's auto mode resolved a pending prompt
-//   abort      the turn was stopped or aborted, or the request was cancelled
+//   abort      the turn was stopped or aborted, or the request was aborted
 //   cleared    the daemon drained it (message completion, session teardown, a newer
 //              question superseding an older one)
 //
@@ -48,8 +48,7 @@ export function resolvedByForReason(reason) {
     case 'user': return RESOLVED_BY.user
     case 'timeout': return RESOLVED_BY.timeout
     case 'stopped':
-    case 'aborted':
-    case 'cancelled': return RESOLVED_BY.abort
+    case 'aborted': return RESOLVED_BY.abort
     case 'auto_mode':
     case 'auto_mode_mcp_trust_bypass': return RESOLVED_BY.auto_mode
     default: return RESOLVED_BY.cleared

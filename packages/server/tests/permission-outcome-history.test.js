@@ -618,6 +618,27 @@ describe('SessionManager records permission outcomes: in-process providers (#834
     }
   })
 
+  it('#9372: an explicit-consent prompt whose signal aborts journals expired (nobody refused it); an operator Deny journals denied', async () => {
+    const consent = (pm, requestId, signal) => pm.requestExplicitConsent({
+      requestId, clientId: 'client-1', tool: 'dev_preview', input: { target: 'x' }, description: 'Publish a preview', signal,
+    })
+    const { pm: pmAbort } = makeInProcessSession(mgr, 's-consent-abort')
+    pms.push(pmAbort)
+    const ac = new AbortController()
+    const aborted = consent(pmAbort, 'consent-abort', ac.signal)
+    ac.abort()
+    assert.equal(await aborted, false)
+    assert.equal(outcomes(mgr, 's-consent-abort').length, 1)
+    assert.equal(outcomes(mgr, 's-consent-abort')[0].outcome, 'expired')
+
+    const { pm: pmDeny } = makeInProcessSession(mgr, 's-consent-deny')
+    pms.push(pmDeny)
+    const denied = consent(pmDeny, 'consent-deny')
+    assert.equal(pmDeny.respondToExplicitConsent('consent-deny', 'deny', { clientId: 'client-1' }), true)
+    assert.equal(await denied, false)
+    assert.equal(outcomes(mgr, 's-consent-deny')[0].outcome, 'denied')
+  })
+
   it('#9368: an auto-mode MCP trust-bypass deny is a decision, not a no-decision: it journals denied', () => {
     const { session } = makeInProcessSession(mgr, 's-bypass')
     session.emit('permission_request', { requestId: 'p1', tool: 'mcp__foo__bar', description: 'x', input: {} })
