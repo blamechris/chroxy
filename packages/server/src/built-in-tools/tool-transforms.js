@@ -712,7 +712,7 @@ export function buildConfinedContainerCommand({ target, body, setup = '', worksp
  * `$__cx_target` is withheld exactly like any other escaping symlink target,
  * so this only closes an undermatch, never opens an escape.
  */
-export function buildConfinedGlobBody(pattern) {
+export function buildConfinedGlobBody(pattern, utf8Locales = ['C.UTF-8', 'C.utf8']) {
   return [
     // Two statements, not `shopt -s nullglob globstar`: an image whose bash
     // predates globstar (3.2, still the system bash on macOS) makes the
@@ -734,14 +734,18 @@ export function buildConfinedGlobBody(pattern) {
     // ASCII names; en_US et al. would reorder. Availability is PROBED, never
     // assumed: a locale bash cannot load leaves a 2-byte "é" with length 2,
     // and then the prior LC_ALL is restored, i.e. today's byte behaviour.
-    // The candidates are fixed literals — no pattern text reaches this line.
+    // bash 4/5 on glibc WARNS on stderr when an assignment names an unloadable
+    // locale, and the caller turns "no stdout + stderr" into `Glob failed`, so
+    // every LC_ALL assignment is wrapped in a `{ ...; } 2>/dev/null` group (it
+    // runs in the current shell, so the assignment persists).
+    // The candidates are fixed literals — no pattern text reaches these lines.
     '__cx_hadlc=${LC_ALL+y}; __cx_oldlc=${LC_ALL-}; __cx_u8=n',
-    'for __cx_l in C.UTF-8 C.utf8; do',
-    '  LC_ALL=$__cx_l; __cx_t=$\'\\303\\251\'',
+    `for __cx_l in ${utf8Locales.join(' ')}; do`,
+    '  { LC_ALL=$__cx_l; } 2>/dev/null; __cx_t=$\'\\303\\251\'',
     '  if [ "${#__cx_t}" = 1 ]; then __cx_u8=y; break; fi',
     'done',
     'if [ "$__cx_u8" != y ]; then',
-    '  if [ "$__cx_hadlc" = y ]; then LC_ALL=$__cx_oldlc; else unset LC_ALL; fi',
+    '  if [ "$__cx_hadlc" = y ]; then { LC_ALL=$__cx_oldlc; } 2>/dev/null; else unset LC_ALL; fi',
     'fi',
     // \x01 cannot appear in a path, so the first iteration always misses.
     '__cx_lastd=$\'\\001\'; __cx_lastv=n; __cx_withheld=0',

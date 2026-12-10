@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 
 import { DockerByokSession, CONTAINER_WORKSPACE } from '../src/docker-byok-session.js'
+import { buildConfinedGlobBody, buildConfinedContainerCommand, parseConfinedContainerStdout, splitWithheldTrailer } from '../src/built-in-tools/tool-transforms.js'
 import { executeBuiltinTool } from '../src/byok-tool-executor.js'
 
 const pexec = promisify(execFile)
@@ -213,8 +214,27 @@ describe('Glob negated-class host/container parity (#7899)', { skip: POSIX_ONLY 
   })
 
   it('container: ASCII result order stays codepoint order under the UTF-8 locale (#9020)', async () => {
-    seed(['c.ts', 'B.ts', 'a.ts'])
+    seed(['c.ts', 'B.ts', 'a.ts', 'z.ts', 'é.ts'])
     const raw = (await containerGlob('*.ts')).content.split('\n')
-    assert.deepEqual(raw, ['B.ts', 'a.ts', 'c.ts'])
+    assert.deepEqual(raw, ['B.ts', 'a.ts', 'c.ts', 'z.ts', 'é.ts'])
+  })
+
+  it('container: an unloadable UTF-8 locale falls back silently (no stderr, "No matches") (#9020)', async () => {
+    const body = buildConfinedGlobBody('*.nomatch', ['xx_XX.UTF-8'])
+    assert.match(body, /\{ LC_ALL=\$__cx_l; \} 2>\/dev\/null/, 'probe assignment must be stderr-guarded')
+    assert.match(body, /\{ LC_ALL=\$__cx_oldlc; \} 2>\/dev\/null/, 'restore must be stderr-guarded')
+    seed(['a.ts'])
+    const cmd = buildConfinedContainerCommand({
+      target: CONTAINER_WORKSPACE,
+      setup: '{ unset CDPATH; cd -P -- "$__cx_target"; }',
+      body,
+    })
+    const { stdout, stderr } = await pexec('bash', ['-c', cmd.split(CONTAINER_WORKSPACE).join(workspaceDir)])
+    assert.equal(stderr, '', 'fallback must not write to stderr')
+    const confined = parseConfinedContainerStdout(stdout)
+    assert.equal(confined.ok, true)
+    assert.equal(splitWithheldTrailer(confined.body).body, '')
+    // Same classification the caller uses: empty body + empty stderr => No matches.
+    assert.equal(matchesOf(await containerGlob('*.nomatch')).length, 0)
   })
 })
