@@ -1149,7 +1149,9 @@ export function SettingsContent({ active, showConsoleTab, onToggleConsoleTab, in
     }
   }, [])
 
-  // Normalize: if persisted defaultProvider isn't in server's list, use first available
+  // Display-side normalisation only: if the persisted defaultProvider isn't in the
+  // server's list, show the first available. The New Session form does NOT
+  // substitute (#8704): it asks the user to choose.
   const effectiveProvider = useMemo(
     () => resolveEffectiveProvider(defaultProvider, availableProviders),
     [availableProviders, defaultProvider],
@@ -1157,7 +1159,7 @@ export function SettingsContent({ active, showConsoleTab, onToggleConsoleTab, in
 
   // #8277: the saved override is origin-global, so it can name a provider this
   // server does not offer. It stays stored and the select must say so rather
-  // than show another provider; new sessions here use `effectiveProvider`.
+  // than show another provider; the New Session form asks the user to choose rather than using `effectiveProvider` (#8704).
   const dormantProvider =
     defaultProviderSource === 'user' && availableProviders.length > 0 && effectiveProvider !== defaultProvider
       ? defaultProvider

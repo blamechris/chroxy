@@ -1133,8 +1133,9 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           {provider === 'claude-cli' ? (
             <span className="provider-fix-hint" data-testid="provider-user-settings-warning">
               <span className="provider-fix-hint-body">
-                Registers Chroxy's permission hook in your user-level Claude settings
+                On a standard server this registers Chroxy's permission hook in your user-level Claude settings
                 (<code>~/.claude/settings.json</code>), which affects Claude sessions outside Chroxy too.
+                A server started with its own config directory keeps the hook inside that directory instead.
               </span>
             </span>
           ) : null}
