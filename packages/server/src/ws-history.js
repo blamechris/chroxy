@@ -235,6 +235,10 @@ const REPLAY_CHUNK_SIZE = 20
  *    first chunk and including the empty slice, which never enters a chunk
  *    body. A hook that only fired after a real pause would leave the
  *    empty-queue case latched.
+ *  - `onError(err, entry, index)` — #9021: when given, a throw from `emit` STOPS
+ *    the loop (no later entry is sent) and is handed here instead of propagating,
+ *    so the caller can end the stream with an explicit incomplete marker. Without
+ *    it the throw propagates, as it always did.
  *  - `onAbort()` — fires instead of `onDone` when the loop stops because
  *    `ws.readyState` left OPEN. It does NOT fire when the socket dies while
  *    parked inside `scheduleAfterDrain` (that chain exits silently, as it
@@ -242,9 +246,9 @@ const REPLAY_CHUNK_SIZE = 20
  *
  * @param {WebSocket} ws - The client socket.
  * @param {Array} entries - The full slice to deliver.
- * @param {{startOffset?: number, emit: (entry: any, index: number) => void, onDone: () => void, onPause?: () => void, onResume?: () => void, onAbort?: () => void}} opts
+ * @param {{startOffset?: number, emit: (entry: any, index: number) => void, onDone: () => void, onPause?: () => void, onResume?: () => void, onAbort?: () => void, onError?: (err: unknown, entry: any, index: number) => void}} opts
  */
-export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit, onDone, onPause, onResume, onAbort }) {
+export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit, onDone, onPause, onResume, onAbort, onError }) {
   const park = (offset) => {
     if (onPause) onPause()
     scheduleAfterDrain(ws, () => sendChunk(offset))
@@ -263,7 +267,16 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
     const end = Math.min(offset + REPLAY_CHUNK_SIZE, entries.length)
     let nextOffset = end
     for (let i = offset; i < end; i++) {
-      emit(entries[i], i)
+      if (onError) {
+        try {
+          emit(entries[i], i)
+        } catch (err) {
+          onError(err, entries[i], i)
+          return
+        }
+      } else {
+        emit(entries[i], i)
+      }
       if (i + 1 < end && (ws.bufferedAmount || 0) > BACKPRESSURE_PAUSE_THRESHOLD) {
         nextOffset = i + 1
         break
@@ -1962,7 +1975,7 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // Two `history_replay_end` sends with the follow-up bolted onto only one of
   // them leaves the empty-slice path — the quick reconnect, the most common
   // replay of all — silently unfixed.
-  const finishReplay = () => {
+  const finishReplay = (incompleteInfo = null) => {
     // #9015: the permission re-send is the ONLY delivery of the active
     // session's pending prompt on connect (the post-auth resend excludes it), so
     // it runs in a `finally`: a throw from the end frame or the agent re-seed
@@ -1975,7 +1988,13 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     // it, and can show and answer it before the permission lands: not a
     // millisecond race, a whole resend apart.
     try {
-      send(ws, { type: 'history_replay_end', sessionId, latestSeq })
+      // #9021: an INCOMPLETE end names the gap and carries NO `latestSeq`. The
+      // client leaves "replaying" but must not adopt a cursor past an entry it
+      // never received (a later delta reconnect would skip it for good); with no
+      // `latestSeq` an older client advances nothing either. Pairs with
+      // `handleHistoryReplayEnd` in store-core.
+      // ONE producer site: `pending-question-resend.test.js` pins the count.
+      send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? { incomplete: true, ...incompleteInfo } : { latestSeq }) })
       reseedActiveAgents(ctx, ws, sessionId)
     } finally {
       try {
@@ -2038,24 +2057,18 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     : history
   sendChunkedWithBackpressure(ws, replayEntries, {
     startOffset: pending.length > 0 || backfills.length > 0 ? 0 : startOffset,
-    // #9015: a throwing entry ABORTS the replay and never claims completion (no
-    // `history_replay_end` carrying `latestSeq` — the client would commit a
-    // partial transcript and its cursor). Permission recovery is independent of
-    // replay success, though: the connect-time resend excludes the active
-    // session, so this abort path delivers its pending prompt (once — the loop
-    // stops and `finishReplay` never runs) and then rethrows, as before.
+    // #9021: a throwing entry STOPS the replay (no later entry is sent, so the
+    // client's per-entry cursor cannot move past the gap) and ends it with an
+    // explicit `incomplete: true` end frame instead of never ending. #9015's
+    // permission re-send still runs, via `finishReplay`'s own `finally`, once.
     emit: (entry) => {
-      try {
-        if (entry[TOOL_INPUT_BACKFILL_FRAME]) send(ws, entry[TOOL_INPUT_BACKFILL_FRAME])
-        else sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy)
-      } catch (err) {
-        try {
-          resendPendingPermissionsForSession(ctx, ws, sessionId)
-        } catch (resendErr) {
-          log.warn(`Permission re-send after an aborted replay of ${sessionId} failed: ${resendErr?.message ?? resendErr}`)
-        }
-        throw err
-      }
+      if (entry[TOOL_INPUT_BACKFILL_FRAME]) send(ws, entry[TOOL_INPUT_BACKFILL_FRAME])
+      else sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy)
+    },
+    onError: (err, entry) => {
+      log.warn(`Replay of ${sessionId} stopped at a history entry that failed to send: ${err?.message ?? err}`)
+      const failedSeq = entry && typeof entry._seq === 'number' ? entry._seq : undefined
+      finishReplay(failedSeq === undefined ? {} : { failedSeq })
     },
     onDone: finishReplay,
   })

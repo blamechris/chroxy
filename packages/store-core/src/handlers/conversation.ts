@@ -156,15 +156,37 @@ export function handleHistoryReplayStart(
 export interface HistoryReplayEndPayload {
   /** Always `false` — the flag value the client should set on exit. */
   receivingHistoryReplay: false
+  /** #9021: the server could not send every entry; the transcript has a gap. */
+  incomplete: boolean
+  /**
+   * The seq to hand `reconcileReplayEnd` as `latestSeq`. `undefined` when the
+   * replay was incomplete (or the server sent none), so the per-session cursor
+   * stays where the last applied entry left it and the next reconnect refetches
+   * the missing entry.
+   */
+  cursorSeq: number | undefined
 }
 
 /**
  * Parse a `history_replay_end` message.
  *
- * Returns the new flag value (`receivingHistoryReplay: false`). Module-level
- * flag mutation and the post-replay prompt-cleanup pass stay at the call site
- * (they touch session state via the consumer's update helper).
+ * Returns the new flag value (`receivingHistoryReplay: false`) and the cursor
+ * the end frame may advance to. Module-level flag mutation and the post-replay
+ * prompt-cleanup pass stay at the call site (they touch session state via the
+ * consumer's update helper).
+ *
+ * #9021: `incomplete: true` is the server's explicit "I could not send every
+ * entry" signal. The replay still ENDS (the client leaves "replaying"), but the
+ * end frame's `latestSeq` is ignored even if present: adopting it would record
+ * a cursor past the gap and a later delta reconnect would never refetch it. An
+ * older server never sends the field, so `incomplete` is false and nothing
+ * changes.
  */
-export function handleHistoryReplayEnd(): HistoryReplayEndPayload {
-  return { receivingHistoryReplay: false }
+export function handleHistoryReplayEnd(msg: Record<string, unknown> = {}): HistoryReplayEndPayload {
+  const incomplete = msg.incomplete === true
+  const cursorSeq =
+    !incomplete && typeof msg.latestSeq === 'number' && Number.isFinite(msg.latestSeq)
+      ? msg.latestSeq
+      : undefined
+  return { receivingHistoryReplay: false, incomplete, cursorSeq }
 }

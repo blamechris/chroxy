@@ -6182,7 +6182,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
 
     case 'history_replay_end':
       // Parser is shared via store-core; flag mutation stays here.
-      sharedHistoryReplayEnd();
+      sharedHistoryReplayEnd(msg);
       // #4493/#7497 — the window is closed by `reconcileReplayEnd` below, which
       // DECREMENTS: with two replays of this session in flight the window stays
       // open until the last end. `endTargetId` falls back to activeSessionId to
@@ -6194,10 +6194,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // appended replayed tail in ONE update (old prefix dropped here, not at
         // start → no blank flash). reconcileReplayEnd also advances the cursor
         // from `latestSeq`. Returns null for a delta replay (nothing to swap).
-        const endLatestSeq =
-          typeof msg.latestSeq === 'number' && Number.isFinite(msg.latestSeq)
-            ? msg.latestSeq
-            : undefined;
+        // #9021: undefined for an incomplete replay, so the cursor is not advanced.
+        const endLatestSeq = sharedHistoryReplayEnd(msg).cursorSeq;
         if (endTargetId && get().sessionStates[endTargetId]) {
           const endSession = get().sessionStates[endTargetId]!;
           // #8960 — hand over the live stream id so the swap keeps a response

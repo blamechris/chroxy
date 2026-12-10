@@ -265,7 +265,7 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 | `git_stage_result` | Result of a `git_stage` operation |
 | `git_status_result` | Git status response (branch, staged, unstaged, untracked) |
 | `git_unstage_result` | Result of a `git_unstage` operation |
-| `history_replay_end` | End of session history replay |
+| `history_replay_end` | End of session history replay. Carries `latestSeq` (the cursor to adopt) when complete; `incomplete: true` + optional `failedSeq` and no `latestSeq` when an entry could not be sent (#9021): the client leaves replaying but keeps its previous cursor |
 | `history_replay_start` | Beginning of session history replay |
 | `key_exchange_ok` | Server X25519 public key for encryption |
 | `mcp_servers` | Connected MCP servers list |
