@@ -232,7 +232,12 @@ import {
   persistTerminalBuffer,
   persistSessionList,
   clearPersistedState,
+  loadRejectedCredential,
+  persistRejectedCredential,
 } from './persistence';
+import { installRejectedCredentialPersistence, markRejectedCredential, tokenFingerprint } from './rejected-credential';
+
+installRejectedCredentialPersistence();
 
 const STORAGE_KEY_INPUT_SETTINGS = 'chroxy_input_settings';
 
@@ -1057,7 +1062,26 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   loadSavedConnection: async () => {
-    const saved = await loadConnection();
+    let saved = await loadConnection();
+    // #9600 — a credential the server rejected before the restart stays blocked.
+    const marker = await loadRejectedCredential();
+    if (marker) {
+      const rejected = saved;
+      if (!rejected || tokenFingerprint(rejected.token) !== marker.fp) {
+        // A new pairing replaced it (or nothing is saved): the marker is stale.
+        void persistRejectedCredential(null);
+      } else if (marker.kind === 'forget') {
+        try {
+          await clearSavedCredentials();
+          saved = null;
+          void persistRejectedCredential(null);
+        } catch {
+          markRejectedCredential(rejected.token, 'forget');
+        }
+      } else {
+        markRejectedCredential(rejected.token, 'blocked');
+      }
+    }
     if (saved) {
       useConnectionLifecycleStore.getState().setSavedConnection(saved);
     }

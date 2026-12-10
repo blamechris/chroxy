@@ -242,6 +242,7 @@ import type {
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
+import { markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
 import type { CallbackName } from './imperative-callbacks';
 import { useMultiClientStore } from './multi-client';
@@ -854,7 +855,12 @@ function forgetSavedConnectionFor(ctx: ConnectionContext, get: () => { clearSave
   const own = ctx.savedConnection;
   const sameRecord = !!own && own.token === saved.token && own.url === saved.url;
   if (!sameRecord && saved.url !== ctx.url && saved.tunnelUrl !== ctx.url) return false;
-  void get().clearSavedConnection?.();
+  // #9600 — a failed wipe leaves the dead credential on disk: block it, in memory and
+  // across a restart, as long as the record still holds it.
+  const forgotten = saved.token;
+  void Promise.resolve(get().clearSavedConnection?.()).catch(() => {
+    if (useConnectionLifecycleStore.getState().savedConnection?.token === forgotten) markRejectedCredential(forgotten, 'forget');
+  });
   return true;
 }
 
@@ -1715,9 +1721,11 @@ export type SavedConnectionExtras = Pick<
 let connectionStorageWrite: Promise<void> | null = null;
 
 function serializeConnectionWrite(write: () => Promise<void>): Promise<void> {
-  const run = connectionStorageWrite ? connectionStorageWrite.then(write) : write();
+  // #9600 — a failed write rejects its own caller only; it must not poison the queue.
+  const run = connectionStorageWrite ? connectionStorageWrite.catch(() => {}).then(write) : write();
   connectionStorageWrite = run;
-  void run.then(() => { if (connectionStorageWrite === run) connectionStorageWrite = null; });
+  const settle = () => { if (connectionStorageWrite === run) connectionStorageWrite = null; };
+  void run.then(settle, settle);
   return run;
 }
 
@@ -1884,13 +1892,10 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
  */
 export async function clearSavedCredentials(): Promise<void> {
   return serializeConnectionWrite(async () => {
-    try {
-      await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
-      await SecureStore.deleteItemAsync(STORAGE_KEY_TOKEN);
-      await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
-    } catch {
-      // Storage not available
-    }
+    // #9600 — a failed delete throws: the record survives and the caller must know.
+    await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
+    await SecureStore.deleteItemAsync(STORAGE_KEY_TOKEN);
+    await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
   });
 }
 
@@ -2488,7 +2493,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (deadToken || (authFailReason === 'rate_limited' && alreadyRejected)) {
         // Block only while the saved record still exists (the suspect path above may have
         // forgotten it already, leaving nothing to block).
-        if (deadToken && lifecycle.savedConnection?.token === deadToken) lifecycle.setRejectedCredentialToken(deadToken);
+        if (deadToken && lifecycle.savedConnection?.token === deadToken) markRejectedCredential(deadToken);
         bumpConnectionAttemptId();
         setDisconnectedAttemptId(connectionAttemptId);
         lifecycle.setConnectionError(NOT_PAIRED_MESSAGE, 0);

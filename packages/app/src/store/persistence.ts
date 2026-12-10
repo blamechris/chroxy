@@ -23,6 +23,7 @@ const KEY_ACTIVE_SESSION = `${KEY_PREFIX}active_session_id`;
 const KEY_TERMINAL_BUFFER = `${KEY_PREFIX}terminal_buffer`;
 const KEY_SESSION_LIST = `${KEY_PREFIX}session_list`;
 const KEY_LAST_CONVERSATION_ID = `${KEY_PREFIX}last_conversation_id`;
+const KEY_REJECTED_CREDENTIAL = `${KEY_PREFIX}rejected_credential`;
 
 /** Max messages to persist per session (keeps storage bounded) */
 const MAX_MESSAGES = 100;
@@ -170,6 +171,42 @@ export async function loadLastConversationId(): Promise<string | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * #9600 — marker for a credential the server rejected, so a restart does not re-dial it.
+ * Holds a fingerprint of the token (never the token); `forget` means the wipe of the
+ * saved record failed and must be retried.
+ */
+export interface RejectedCredentialMarker {
+  fp: string;
+  kind: 'blocked' | 'forget';
+}
+
+export async function persistRejectedCredential(marker: RejectedCredentialMarker | null): Promise<void> {
+  try {
+    if (marker) {
+      await AsyncStorage.setItem(KEY_REJECTED_CREDENTIAL, JSON.stringify(marker));
+    } else {
+      await AsyncStorage.removeItem(KEY_REJECTED_CREDENTIAL);
+    }
+  } catch {
+    // Storage not available
+  }
+}
+
+export async function loadRejectedCredential(): Promise<RejectedCredentialMarker | null> {
+  try {
+    const raw = await AsyncStorage.getItem(KEY_REJECTED_CREDENTIAL);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.fp === 'string' && (parsed.kind === 'blocked' || parsed.kind === 'forget')) {
+      return { fp: parsed.fp, kind: parsed.kind };
+    }
+  } catch {
+    // Storage not available or corrupt
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
