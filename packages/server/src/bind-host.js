@@ -12,6 +12,8 @@
 import { isIPv4, isIPv6 } from 'node:net'
 
 const LOOPBACK_HOSTS = new Set(['localhost', '::1'])
+const MAPPED_PREFIX = '::ffff:'
+const MAPPED_HEX_LOOPBACK = /^7f[0-9a-f]{2}:[0-9a-f]{1,4}$/
 
 /**
  * True for any loopback bind address (127.0.0.0/8, ::1, localhost).
@@ -28,7 +30,14 @@ export function isLoopbackHost(host) {
   // 127.0.0.0/8, but only for real IPv4 literals.
   if (isIPv4(h) && h.startsWith('127.')) return true
   // IPv4-mapped IPv6 loopback, e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1.
-  if (h.startsWith('::ffff:127.') || h.startsWith('::ffff:7f')) return true
+  if (h.startsWith(MAPPED_PREFIX)) {
+    const rest = h.slice(MAPPED_PREFIX.length)
+    // Dotted form: a valid IPv4 literal in 127.0.0.0/8.
+    if (rest.includes('.')) return isIPv4(rest) && rest.startsWith('127.')
+    // Hex form: first hextet exactly four digits in 7f00-7fff (127.x.y.z),
+    // then a second hextet of 1-4 hex digits. `7f:1` is 0.127.0.1, not loopback.
+    return MAPPED_HEX_LOOPBACK.test(rest)
+  }
   return false
 }
 
