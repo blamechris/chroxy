@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useContext } from 'react';
 import {
   View,
   Text,
@@ -11,6 +11,7 @@ import {
   Platform,
   ScrollView,
 } from 'react-native';
+import { initialWindowMetrics, SafeAreaInsetsContext } from 'react-native-safe-area-context';
 import { useConnectionStore } from '../store/connection';
 import { FolderBrowser } from './FolderBrowser';
 import { COLORS } from '../constants/colors';
@@ -70,6 +71,9 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
   const serverDefaultProvider = useConnectionStore((s) => s.serverDefaultProvider);
   const fetchProviders = useConnectionStore((s) => s.fetchProviders);
   const [showBrowser, setShowBrowser] = useState(false);
+  // #9624: <Modal> can render outside the app's SafeAreaProvider, so fall back
+  // to the window metrics captured at startup (same pattern as HintPressable).
+  const insets = useContext(SafeAreaInsetsContext) ?? initialWindowMetrics?.insets;
   const [providersLoading, setProvidersLoading] = useState(false);
   const [providersTimedOut, setProvidersTimedOut] = useState(false);
   const providersTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -253,7 +257,13 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
         behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
       >
         {showBrowser ? (
-          <View style={styles.modal}>
+          <View
+            testID="browse-directory-sheet"
+            style={[
+              styles.modal,
+              { marginTop: insets?.top ?? 0, marginBottom: insets?.bottom ?? 0 },
+            ]}
+          >
             <Text style={styles.title}>Select Directory</Text>
             <FolderBrowser
               visible={showBrowser}
