@@ -1648,7 +1648,7 @@ export async function startCliServer(config) {
   // default 0.0.0.0 included) — LAN peers can reach the unauthenticated
   // surface (/health fingerprint, dashboard assets, rate-limited auth and
   // pairing attempts). No default change; points at --host 127.0.0.1.
-  maybeWarnNonLoopbackBind({ bindHost, log })
+  maybeWarnNonLoopbackBind({ bindHost, log, port: config.port })
   wsServer.start(bindHost)
 
   // #5932: hot-reload the ~/.chroxy/models.json overlay on edit — surfacing a

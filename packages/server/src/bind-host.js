@@ -79,13 +79,35 @@ export function resolveBindHost({ noAuth, host } = {}) {
  * @param {{ warn: (msg: string) => void }} opts.log - logger to warn through.
  * @returns {boolean} true when the warning was emitted.
  */
-export function maybeWarnNonLoopbackBind({ bindHost, log }) {
+export function maybeWarnNonLoopbackBind({ bindHost, log, port, env = process.env }) {
   if (isLoopbackHost(bindHost)) return false
   const shown = bindHost || '0.0.0.0 (all interfaces)'
+  if (isRunningInContainer(env)) {
+    // #8235: inside a container the all-interfaces bind is required — loopback in
+    // the container's own network namespace is unreachable through `-p`. The
+    // restriction lives on the host side of the port mapping instead.
+    const p = Number.isInteger(port) && port > 0 ? port : (parseInt(env.PORT, 10) || 8765)
+    log.warn(
+      `Listening on ${shown} inside a container — this is required for the published port to work. ` +
+      'To restrict access to this machine only, publish the port on loopback on the host: ' +
+      `docker run -p 127.0.0.1:${p}:${p} ... or, in docker-compose.yml, ports: "127.0.0.1:\${PORT:-${p}}:\${PORT:-${p}}" ` +
+      '(do not use --host 127.0.0.1 inside the container; it would make the server unreachable)'
+    )
+    return true
+  }
   log.warn(
     `Listening on ${shown} — devices on your local network can reach this server's ` +
     'auth and pairing endpoints (bearer-token gated, but the server is fingerprintable via /health). ' +
     'To restrict to this machine only, start with --host 127.0.0.1, set CHROXY_HOST=127.0.0.1, or set "host": "127.0.0.1" in ~/.chroxy/config.json'
   )
   return true
+}
+
+/**
+ * #8235: true when running inside the official Docker image. The Dockerfile sets
+ * CHROXY_IN_CONTAINER=1 explicitly rather than guessing from /.dockerenv.
+ */
+export function isRunningInContainer(env = process.env) {
+  const v = env.CHROXY_IN_CONTAINER
+  return v === '1' || v === 'true'
 }

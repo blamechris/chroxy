@@ -25,9 +25,12 @@ services:
     security_opt:
       - no-new-privileges:true
     ports:
+      # Reachable from the LAN as written. To keep it on this machine only, publish
+      # on loopback instead: "127.0.0.1:${PORT:-8765}:${PORT:-8765}" (do NOT set
+      # CHROXY_HOST=127.0.0.1 — loopback inside the container is unreachable via -p).
       - "${PORT:-8765}:${PORT:-8765}"
     environment:
-      - ANTHROPIC_API_KEY          # REQUIRED — set in .env or shell
+      - ANTHROPIC_API_KEY          # set in .env or shell; claude-sdk needs it, or CLAUDE_CODE_OAUTH_TOKEN, or a mounted logged-in ~/.claude (`doctor` reports which)
       - PORT=${PORT:-8765}
       - API_TOKEN                  # optional, auto-generated if missing
       - CHROXY_CWD=/workspace
