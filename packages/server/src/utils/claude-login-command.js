@@ -14,3 +14,11 @@
  * exactly one definition.
  */
 export const CLAUDE_LOGIN_COMMAND = 'claude auth login'
+
+/**
+ * #8235 — what to do instead of `claude auth login` when the daemon runs inside
+ * the Docker image: there is no terminal on "the host" to run it in. Shared by
+ * the AUTH_REQUIRED text (sdk-session.js) and doctor's rows so the two cannot
+ * drift. Mentions no value.
+ */
+export const CLAUDE_CONTAINER_CREDENTIAL_ADVICE = 'pass -e ANTHROPIC_API_KEY or -e CLAUDE_CODE_OAUTH_TOKEN to `docker run` (or list it under `environment:` in docker-compose.yml), or mount a logged-in ~/.claude into the container'

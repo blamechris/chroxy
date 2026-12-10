@@ -115,3 +115,40 @@ describe('AUTH_REQUIRED cause roster, server side (#8970)', () => {
     assert.ok(!('authCause' in dropped))
   })
 })
+
+describe('AUTH_REQUIRED wording inside the Docker image (#8235)', () => {
+  function withContainerEnv(value, fn) {
+    const saved = process.env.CHROXY_IN_CONTAINER
+    if (value === undefined) delete process.env.CHROXY_IN_CONTAINER; else process.env.CHROXY_IN_CONTAINER = value
+    try { fn() } finally {
+      if (saved === undefined) delete process.env.CHROXY_IN_CONTAINER; else process.env.CHROXY_IN_CONTAINER = saved
+    }
+  }
+
+  it('login cause in the image says how to pass a credential, not to log in on the host', () => {
+    withContainerEnv('1', () => {
+      const s = new SdkSession({ cwd: '/tmp' })
+      const msg = s._authRequiredMessage('login')
+      assert.match(msg, /docker run/)
+      assert.match(msg, /CLAUDE_CODE_OAUTH_TOKEN/)
+      assert.doesNotMatch(msg, /auth login/)
+      s.destroy()
+    })
+  })
+
+  it('login cause outside the image keeps the host-login wording', () => {
+    withContainerEnv(undefined, () => {
+      const s = new SdkSession({ cwd: '/tmp' })
+      assert.match(s._authRequiredMessage('login'), /auth login/)
+      s.destroy()
+    })
+  })
+
+  it('a rejected explicit credential keeps its own message in the image', () => {
+    withContainerEnv('1', () => {
+      const s = new SdkSession({ cwd: '/tmp' })
+      assert.match(s._authRequiredMessage('api_key'), /was rejected/)
+      s.destroy()
+    })
+  })
+})

@@ -158,6 +158,7 @@ describe('maybeWarnNonLoopbackBind inside a container (#8235)', () => {
     assert.equal(warns.length, 1)
     assert.match(warns[0], /-p 127\.0\.0\.1:8765:8765/)
     assert.match(warns[0], /do not use --host 127\.0\.0\.1/)
+    assert.ok(warns[0].includes('ports: "127.0.0.1:${PORT:-8765}:${PORT:-8765}"'), warns[0])
     assert.doesNotMatch(warns[0], /Restrict|start with --host|CHROXY_HOST/)
   })
 

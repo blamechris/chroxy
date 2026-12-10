@@ -90,7 +90,8 @@ export function maybeWarnNonLoopbackBind({ bindHost, log, port, env = process.en
     log.warn(
       `Listening on ${shown} inside a container — this is required for the published port to work. ` +
       'To restrict access to this machine only, publish the port on loopback on the host: ' +
-      `docker run -p 127.0.0.1:${p}:${p} ... (do not use --host 127.0.0.1 inside the container; it would make the server unreachable)`
+      `docker run -p 127.0.0.1:${p}:${p} ... or, in docker-compose.yml, ports: "127.0.0.1:\${PORT:-${p}}:\${PORT:-${p}}" ` +
+      '(do not use --host 127.0.0.1 inside the container; it would make the server unreachable)'
     )
     return true
   }

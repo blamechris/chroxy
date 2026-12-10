@@ -11,6 +11,7 @@ import { SdkSession } from '../src/sdk-session.js'
 import { sdkClaudeCodeVersion, CLAUDE_SDK_MIN_CLI_VERSION } from '../src/utils/agent-sdk-version.js'
 import { resolveDeclaredMinVersion, probeBinaryVersion, _resetProbeCacheForTest } from '../src/utils/binary-version.js'
 import { runProviderPreflight, ProviderBinaryUnsupportedError, ProviderCredentialMissingError } from '../src/utils/preflight.js'
+import { setStoredCredential } from '../src/credential-store.js'
 import { BINARY_STATUS } from '../src/utils/verify-binary.js'
 
 /**
@@ -1762,6 +1763,38 @@ describe('doctor and start agree on missing credentials (#8235)', () => {
       process.env.ANTHROPIC_API_KEY = 'sk-ant-fake-not-a-real-key'
       assert.equal(preflightThrowsMissing('claude-byok'), false)
       assert.equal(credentialRow('claude-byok').status, 'pass')
+    })
+  })
+  it('a credential stored in credentials.json with no env var: start proceeds and doctor passes (the isAvailable branch)', () => {
+    withoutKeys(() => {
+      // withoutKeys pointed CHROXY_CONFIG_DIR at an empty temp dir; store a fake key there.
+      setStoredCredential('ANTHROPIC_API_KEY', 'sk-ant-api03-fake-not-a-real-key-0000000000')
+      assert.equal(process.env.ANTHROPIC_API_KEY, undefined)
+      assert.equal(preflightThrowsMissing('claude-byok'), false)
+      const row = credentialRow('claude-byok')
+      assert.equal(row.status, 'pass')
+      assert.match(row.message, /stored/)
+    })
+  })
+
+  it('doctor credential and login rows give container wording inside the image, host wording outside', () => {
+    withoutKeys(() => {
+      const saved = process.env.CHROXY_IN_CONTAINER
+      try {
+        process.env.CHROXY_IN_CONTAINER = '1'
+        assert.match(credentialRow('claude-sdk').message, /docker run/)
+        assert.doesNotMatch(credentialRow('claude-sdk').message, /claude auth login/)
+        const inImage = checkClaudeLogin({
+          exec: () => JSON.stringify({ loggedIn: false }),
+          candidates: ['/x/claude'], resolveBinary: () => '/x/claude', verify: () => ({ ok: true, path: '/x/claude' }),
+        })
+        assert.match(inImage.message, /docker run/)
+        assert.doesNotMatch(inImage.message, /on this host/)
+        delete process.env.CHROXY_IN_CONTAINER
+        assert.match(credentialRow('claude-sdk').message, /claude auth login/)
+      } finally {
+        if (saved === undefined) delete process.env.CHROXY_IN_CONTAINER; else process.env.CHROXY_IN_CONTAINER = saved
+      }
     })
   })
 })
