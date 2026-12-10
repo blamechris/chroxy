@@ -123,6 +123,50 @@ describe('deriveGatedQuestionIds, paired by id (#4685)', () => {
   })
 })
 
+describe('deriveGatedQuestionIds, a question whose permission is on its way (#9072)', () => {
+  const waiting = (n: string, o: Partial<ChatMessage> = {}) => card(n, { awaitingPermission: true, ...o })
+
+  it('hides the card before its permission has arrived', () => {
+    expect(gated([waiting('1')])).toEqual(['c1'])
+  })
+
+  it('hides it while the permission is pending, in either arrival order', () => {
+    expect(gated([waiting('1'), perm('1')])).toEqual(['c1'])
+    expect(gated([perm('1'), waiting('1')])).toEqual(['c1'])
+  })
+
+  it.each(['allow', 'allowSession', 'allowAlways'])('shows it once the permission is answered %s, in either order', (answered) => {
+    expect(gated([waiting('1'), perm('1', { answered })])).toEqual([])
+    expect(gated([perm('1', { answered }), waiting('1')])).toEqual([])
+  })
+
+  it('keeps a denied question hidden', () => {
+    expect(gated([waiting('1'), perm('1', { answered: 'deny' })])).toEqual(['c1'])
+  })
+
+  it('releases it when the permission ended with no decision', () => {
+    expect(gated([waiting('1'), perm('1', { permissionOutcome: 'expired', expiresAt: undefined })])).toEqual([])
+    expect(gated([waiting('1'), perm('1', { expiresAt: NOW - 1 })])).toEqual([])
+  })
+
+  it('never hides an answered card', () => {
+    expect(gated([waiting('1', { answered: 'A' })])).toEqual([])
+  })
+
+  it('a question that gets no permission (no flag) still shows', () => {
+    expect(gated([card('1')])).toEqual([])
+    expect(gated([card('1'), perm('2')])).toEqual([])
+  })
+
+  it('the flag holds only its own card, not a neighbour with none', () => {
+    expect(gated([waiting('1'), card('2')])).toEqual(['c1'])
+  })
+
+  it('a flagged card is not released by another call\'s allowed permission', () => {
+    expect(gated([waiting('1'), perm('2', { answered: 'allow' }), card('2')])).toEqual(['c1'])
+  })
+})
+
 describe('deriveGatedQuestionIds, ownership is the id and only the id (#4685)', () => {
   it('a DECIDED or ended id-less permission gates nothing, however close its card sits (an older daemon)', () => {
     expect(gated([bare('1', { answered: 'deny' }), card('1')])).toEqual([])

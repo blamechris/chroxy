@@ -128,10 +128,14 @@ const isCard = (m: ChatMessage): boolean => m.type === 'prompt' && !m.requestId
  * is not guaranteed unique, and one pending or denied permission among several
  * for the same id is enough to keep the card hidden.
  *
- * A card with no permission yet is shown: the two are raised at the same instant
- * (a window of milliseconds, and on a reconnect the server re-sends permissions
- * before questions), and auto / bypass modes, and a hook that denies a
- * multi-question or multiSelect form before any prompt, never raise one.
+ * A card with no permission yet is shown, UNLESS the server marked it
+ * `awaitingPermission` (#9072): the two are raised at the same instant and the
+ * question can arrive first, so a question whose permission the server knows is
+ * on its way is held until that permission has arrived and been allowed. The
+ * server sets the flag only where the hook will prompt, so auto / bypass modes,
+ * and a form the hook denies before any prompt, never carry it and are shown.
+ * (On a reconnect the server re-sends permissions before questions, and a replayed
+ * question carries no flag.)
  *
  * Only `refused` and `pending` hide a card, and only one still awaiting an answer
  * (the replay placeholder counts as awaiting: after a reload a card whose own
@@ -164,9 +168,16 @@ export function deriveGatedQuestionIds(
     owned.add(m.permissionToolUseId)
     if (state === 'pending' || state === 'refused') holding.add(m.permissionToolUseId)
   }
-  if (holding.size === 0 && !unnamedPending) return gated
   for (const m of messages) {
     if (!isCard(m) || !awaitingAnswer(m)) continue
+    // #9072: the server said a permission is on its way for this call. Until one
+    // that carries the id has arrived (`owned`) the card is held, so it cannot be
+    // answered in the window before the permission lands. Once it has, the
+    // decision rules above apply (an ended permission releases it).
+    if (m.awaitingPermission && !(m.toolUseId && owned.has(m.toolUseId))) {
+      gated.add(m.id)
+      continue
+    }
     const own = m.toolUseId ? holding.has(m.toolUseId) : false
     // While an id-less permission is awaiting a decision (the hook payload named
     // no call, so it cannot be tied to one card), a card with no permission of its

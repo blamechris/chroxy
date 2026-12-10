@@ -698,7 +698,14 @@ Object.assign(EVENT_MAP, {
 
   user_question: (data, ctx) => ({
     messages: [{
-      msg: { type: 'user_question', toolUseId: data.toolUseId, questions: data.questions },
+      msg: {
+        type: 'user_question',
+        toolUseId: data.toolUseId,
+        questions: data.questions,
+        // #9072: a permission_request for this call is on its way; clients hold the
+        // card until it is decided. Forwarded only when the session set it.
+        ...(data.awaitingPermission === true ? { awaitingPermission: true } : {}),
+      },
     }],
     registrations: [{ map: 'question', key: data.toolUseId, value: ctx.sessionId }],
   }),

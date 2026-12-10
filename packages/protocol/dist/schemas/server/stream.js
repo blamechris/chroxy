@@ -1133,6 +1133,14 @@ export const ServerUserQuestionSchema = z.object({
     // history when it supersedes it); absent on live frames. Clients render it as
     // "replaced by a newer question" rather than "(resolved)".
     superseded: z.boolean().optional(),
+    // #9072: a permission_request for this same tool call is on its way (the server
+    // knows the permission mode and that the question's shape is one the hook
+    // prompts for). A client holds the card back until that permission is decided,
+    // so a question can no longer be answered in the window before the permission
+    // arrives. Set on LIVE frames only, and only when true; absent otherwise
+    // (Auto / bypass / plan, or a form the hook denies before any prompt). Older
+    // clients ignore it.
+    awaitingPermission: z.boolean().optional(),
 });
 export const ServerAgentBusySchema = z.object({
     type: z.literal('agent_busy'),

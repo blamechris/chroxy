@@ -454,7 +454,7 @@ function _isSecureRequest(req) {
  *   { type: 'history_replay_end', sessionId, latestSeq? }         — end of history replay
  *   { type: 'tool_input_backfill', sessionId, messageId, toolUseId?, input } — delta replay only, capability history_tool_input_backfill_v1: the input of a held tool card that has none (no historySeq; reconcile-only)
  *   { type: 'conversation_id', sessionId, conversationId } — SDK conversation ID for session portability
- *   { type: 'user_question', toolUseId, questions, timestamp?, historySeq?, interrupted?, superseded? }   — AskUserQuestion prompt from Claude
+ *   { type: 'user_question', toolUseId, questions, timestamp?, historySeq?, interrupted?, superseded?, awaitingPermission? }   — AskUserQuestion prompt from Claude; awaitingPermission: true (live only) means a permission_request for the same toolUseId is on its way, so clients hold the card until it is decided
  *   { type: 'agent_busy' }                           — agent started processing (per-session)
  *   { type: 'agent_idle' }                           — agent finished processing (per-session)
  *   { type: 'plan_started' }                         — Claude entered plan mode (transient)

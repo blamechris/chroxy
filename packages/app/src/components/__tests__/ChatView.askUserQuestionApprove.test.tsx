@@ -297,6 +297,21 @@ describe('AskUserQuestion consent gate (#8357, rule 2 / #4685)', () => {
     act(() => tree.unmount());
   });
 
+  // #9072 -- the question can reach the client BEFORE its permission does. The
+  // server marks it `awaitingPermission`; until the permission arrives and is
+  // allowed the card is not on screen. An unmarked card stays answerable.
+  it('withholds a question marked awaitingPermission before its permission has arrived (#9072)', () => {
+    const tree = renderFeed([questionCard({ awaitingPermission: true })]);
+    expect(questionCardShown(tree)).toBe(false);
+    act(() => tree.unmount());
+  });
+
+  it('opens a marked question once its permission lands and is allowed (#9072)', () => {
+    const tree = renderFeed([questionCard({ awaitingPermission: true }), permissionPrompt({ answered: 'allow' })]);
+    expect(questionCardShown(tree)).toBe(true);
+    act(() => tree.unmount());
+  });
+
   it('does not gate a question when no AskUserQuestion permission is pending (auto / bypass modes)', () => {
     const tree = renderFeed([questionCard()]);
     expect(questionCardShown(tree)).toBe(true);

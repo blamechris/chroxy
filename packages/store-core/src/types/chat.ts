@@ -368,6 +368,13 @@ export interface ChatMessage {
    * send one (an older daemon, or a hook payload that names no call).
    */
   permissionToolUseId?: string;
+  /**
+   * #9072 — on a QUESTION card: the server said a permission prompt for this same
+   * call is on its way (set from `user_question.awaitingPermission`). The card's
+   * consent gate holds it back until that permission is decided, even before the
+   * permission itself has arrived. Absent when no permission will follow.
+   */
+  awaitingPermission?: boolean;
   timestamp: number;
   /** Attachments on user_input messages (images, documents) */
   attachments?: MessageAttachment[];
