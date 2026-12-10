@@ -97,7 +97,7 @@ describe('discoverContainerClaude (#9003)', () => {
     const { exec, calls } = fakeContainer({ prefix: '/weird; rm -rf /', files: [] })
     await discoverContainerClaude({ exec, configuredPath: '/c; echo hi' }).catch(() => {})
     for (const argv of calls) {
-      if (argv[0] === 'sh') assert.deepEqual(argv, ['sh', '-c', 'command -v claude'])
+      if (argv[0] === 'sh') assert.deepEqual(argv, ['sh', '-c', 'command -v claude || exit 1'])
       else assert.ok(['npm', 'test'].includes(argv[0]))
     }
   })
