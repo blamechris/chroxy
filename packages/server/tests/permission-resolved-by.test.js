@@ -85,7 +85,7 @@ describe('the vocabulary', () => {
 
   it('maps the manager reasons to a kind, and anything unknown to cleared (never to a person)', () => {
     const ORACLE = {
-      user: 'user', timeout: 'timeout', stopped: 'abort', aborted: 'abort', cancelled: 'abort',
+      user: 'user', timeout: 'timeout', stopped: 'abort', aborted: 'abort',
       auto_mode: 'auto_mode', auto_mode_mcp_trust_bypass: 'auto_mode', cleared: 'cleared', superseded: 'cleared',
     }
     for (const [reason, kind] of Object.entries(ORACLE)) assert.equal(resolvedByForReason(reason).kind, kind, reason)
@@ -177,7 +177,7 @@ describe('every resolution path says who resolved it (real manager, real normali
     pm.destroy()
   })
 
-  it('abort: an explicit-consent request cancelled by its signal', async () => {
+  it('abort: an explicit-consent request aborted by its signal', async () => {
     const pm = mk()
     const events = collect(pm)
     const controller = new AbortController()
@@ -187,7 +187,7 @@ describe('every resolution path says who resolved it (real manager, real normali
     })
     controller.abort()
     assert.equal(await consent, false)
-    assert.deepEqual(events.map((e) => [e.reason, e.resolvedBy]), [['cancelled', { kind: 'abort' }]])
+    assert.deepEqual(events.map((e) => [e.reason, e.resolvedBy]), [['aborted', { kind: 'abort' }]])
     assertIdentifiesNobody(events[0])
     pm.destroy()
   })
