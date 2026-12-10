@@ -442,3 +442,46 @@ describe('#7466 — a permission banner over a dead socket is VISIBLY inert', ()
     expect(onApprove).not.toHaveBeenCalled()
   })
 })
+
+describe('#9222 — a permission banner for a session that is no longer open is inert', () => {
+  function renderRow(opts: { listed: boolean; starting?: boolean }) {
+    const onApprove = vi.fn()
+    const onDeny = vi.fn()
+    const onMarkRead = vi.fn()
+    render(
+      <NotificationBanners
+        notifications={[notification()]}
+        onApprove={onApprove}
+        onDeny={onDeny}
+        onDismiss={vi.fn()}
+        onSwitchSession={vi.fn()}
+        onMarkRead={onMarkRead}
+        permissionStatus={() => 'actionable'}
+        isSessionListed={() => opts.listed}
+        isSessionStarting={() => opts.starting ?? false}
+      />,
+    )
+    return { onApprove, onDeny, onMarkRead }
+  }
+
+  it('shows NO Allow/Deny when the session left the roster, even if the prompt looks pending', () => {
+    const { onMarkRead } = renderRow({ listed: false })
+    expect(screen.getByTestId('notification-banner-session-gone')).toHaveTextContent('No longer open')
+    expect(screen.queryByLabelText('Allow')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Deny')).not.toBeInTheDocument()
+    expect(screen.getByTestId('notification-banner-stale')).toBeInTheDocument()
+    fireEvent.click(screen.getByLabelText('Dismiss'))
+    expect(onMarkRead).toHaveBeenCalledWith('n-1')
+  })
+
+  it('keeps Allow/Deny for a live session whose prompt is simply not loaded yet', () => {
+    renderRow({ listed: true })
+    expect(screen.getByLabelText('Allow')).toBeEnabled()
+    expect(screen.getByLabelText('Deny')).toBeEnabled()
+  })
+
+  it('keeps Allow/Deny for a listed session that is still starting', () => {
+    renderRow({ listed: true, starting: true })
+    expect(screen.getByLabelText('Allow')).toBeEnabled()
+  })
+})
