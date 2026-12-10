@@ -1,0 +1,129 @@
+import { describe, it, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, realpath, writeFile, chmod, mkdir } from 'fs/promises'
+import { join } from 'path'
+import { tmpdir, homedir } from 'os'
+import { execFileSync } from 'child_process'
+import { createGitOps } from '../src/ws-file-ops/git.js'
+import { GIT } from '../src/git.js'
+import { rmDirRobustAsync } from './test-helpers.js'
+
+/**
+ * #8996 — `git_commit`, `git_create_pr` and its push/gh mappers kept the
+ * actionable reason (hook rejection, remote rejection, gh failure) but must not
+ * hand the client the command line, the git binary path, the temp root or the
+ * home dir. Failures are forced for real (hooks, a rejecting remote) wherever
+ * git is the process; gh goes through the injected exec seam.
+ */
+
+const git = (cwd, ...args) => execFileSync(GIT, args, { cwd, stdio: 'pipe' })
+
+function assertNoLeak(text, roots) {
+  assert.equal(typeof text, 'string')
+  for (const root of [...roots, homedir(), GIT]) {
+    assert.ok(!text.includes(root), `client text leaked ${root}: ${text}`)
+  }
+  assert.ok(!/Command failed/.test(text), `client text carries the command line: ${text}`)
+  assert.ok(!/\s-m\s/.test(text), `client text carries argv: ${text}`)
+}
+
+describe('git failure reasons reach the client without paths (#8996)', () => {
+  let root, repo, remoteDir
+  const responses = []
+
+  function makeGit(exec, resolveSessionCwd = async (p) => realpath(p)) {
+    const send = (_ws, m) => responses.push(m)
+    return createGitOps(send, resolveSessionCwd, async () => ({ valid: true }), root, exec)
+  }
+
+  before(async () => {
+    root = await realpath(await mkdtemp(join(tmpdir(), 'chroxy-git-redact-')))
+    repo = join(root, 'repo')
+    remoteDir = join(root, 'remote.git')
+    await mkdir(repo)
+    git(repo, 'init', '-q', '-b', 'feat/x')
+    git(repo, 'config', 'user.email', 't@example.com')
+    git(repo, 'config', 'user.name', 'T')
+    git(repo, 'config', 'commit.gpgsign', 'false')
+    await writeFile(join(repo, 'a.txt'), 'a')
+    git(repo, 'add', 'a.txt')
+    git(repo, 'commit', '-q', '-m', 'init')
+    git(root, 'init', '-q', '--bare', remoteDir)
+  })
+
+  after(async () => {
+    await rmDirRobustAsync(root)
+  })
+
+  it('git_commit: a pre-commit hook rejection keeps its reason, loses the path and command line', async () => {
+    const hook = join(repo, '.git', 'hooks', 'pre-commit')
+    await writeFile(hook, '#!/bin/sh\necho "hook rejected: no WIP commits in $PWD/a.txt" >&2\nexit 1\n')
+    await chmod(hook, 0o755)
+    await writeFile(join(repo, 'a.txt'), 'changed')
+    git(repo, 'add', 'a.txt')
+
+    responses.length = 0
+    await makeGit().gitCommit({}, 'my message', repo)
+    const res = responses[0]
+    assert.equal(res.type, 'git_commit_result')
+    assert.match(res.error, /hook rejected: no WIP commits in a\.txt/)
+    assertNoLeak(res.error, [root, repo])
+    await chmod(hook, 0o644)
+  })
+
+  it('git_commit: output-less failure falls back to a fixed text, not err.message', async () => {
+    responses.length = 0
+    const g = makeGit(undefined, async () => { throw Object.assign(new Error(`Command failed: ${GIT} commit -m x in ${repo}`), { code: 'ENOENT' }) })
+    await g.gitCommit({}, 'my message', repo)
+    assert.equal(responses[0].error, 'Not found')
+    assertNoLeak(responses[0].error, [root, repo])
+  })
+
+  it('git_create_pr push: a rejecting remote keeps its reason, loses the path', async () => {
+    const hook = join(remoteDir, 'hooks', 'pre-receive')
+    await writeFile(hook, `#!/bin/sh\necho "branch policy: refusing push to ${remoteDir}" >&2\nexit 1\n`)
+    await chmod(hook, 0o755)
+    git(repo, 'remote', 'add', 'origin', remoteDir)
+
+    responses.length = 0
+    await makeGit().gitCreatePR({}, { title: 't' }, repo)
+    const res = responses[0]
+    assert.match(res.error, /^Failed to push branch: /)
+    assert.match(res.error, /branch policy: refusing push to remote\.git/)
+    assertNoLeak(res.error, [root, repo, remoteDir])
+  })
+
+  it('git_create_pr gh: an unmapped gh failure keeps its line, loses paths and the command line', async () => {
+    const exec = async (file, args) => {
+      if (file === 'gh') {
+        throw Object.assign(new Error(`Command failed: /opt/homebrew/bin/gh ${args.join(' ')}\nGraphQL: boom in ${repo}/x`), {
+          stderr: `GraphQL: head branch rejected for ${repo}/x\nsecond line\n`,
+        })
+      }
+      return { stdout: file === GIT && args[0] === 'rev-parse' ? (args[2] === 'HEAD' ? 'feat/x\n' : 'origin/main\n') : '', stderr: '' }
+    }
+    responses.length = 0
+    await makeGit(exec).gitCreatePR({}, { title: 't' }, repo)
+    const res = responses[0]
+    assert.match(res.error, /GraphQL: head branch rejected for x/)
+    assertNoLeak(res.error, [root, repo])
+    assert.ok(!res.error.includes('/opt/homebrew'))
+  })
+
+  it('git_create_pr gh: a stderr-less gh failure does not fall back to err.message', async () => {
+    const exec = async (file, args) => {
+      if (file === 'gh') throw new Error(`Command failed: /opt/homebrew/bin/gh pr create --body-file ${repo}/b.md`)
+      return { stdout: file === GIT && args[0] === 'rev-parse' ? (args[2] === 'HEAD' ? 'feat/x\n' : 'origin/main\n') : '', stderr: '' }
+    }
+    responses.length = 0
+    await makeGit(exec).gitCreatePR({}, { title: 't' }, repo)
+    assert.equal(responses[0].error, 'Failed to create pull request')
+  })
+
+  it('git_create_pr outer catch: an unexpected throw does not forward err.message', async () => {
+    responses.length = 0
+    const g = makeGit(undefined, async () => { throw new Error(`weird failure at ${repo}/secret in ${homedir()}`) })
+    await g.gitCreatePR({}, { title: 't' }, repo)
+    assert.equal(responses[0].error, 'Failed to create pull request')
+  })
+})

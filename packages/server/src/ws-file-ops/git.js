@@ -46,6 +46,7 @@ import { randomBytes } from 'crypto'
 import { GIT } from '../git.js'
 import { validateGitPath, unresolvablePathError, fileOpErrorMessage } from './common.js'
 import { truncateForLog } from './reader.js'
+import { redactAbsolutePaths } from '../session-pr-status.js'
 import { isPathWithin } from '../utils/path-containment.js'
 import { createLogger } from '../logger.js'
 
@@ -124,10 +125,24 @@ function firstLine(text) {
     .filter(Boolean)[0] || ''
 }
 
+/**
+ * #8996 — the client text for a git/gh failure. An `execFile` error's `message`
+ * is `Command failed: <binary> <argv…>` plus stderr, so it is never used. The
+ * actionable reason is the first line of the process's own stderr (a hook's
+ * rejection, a missing upstream), or of stdout (`nothing to commit` goes
+ * there), with every absolute path reduced to its basename by the shared
+ * `redactAbsolutePaths`. With no process output the reason falls back to the
+ * code-keyed `fileOpErrorMessage` text.
+ */
+function gitFailureReason(err, fallback) {
+  const line = firstLine(err && err.stderr) || firstLine(err && err.stdout)
+  return line ? redactAbsolutePaths(line) : fileOpErrorMessage(err, fallback)
+}
+
 /** Map a `git push` failure to an operator-actionable message. */
 function mapPushError(err) {
   if (err && err.code === 'ENOENT') return 'git is not available on the daemon host'
-  const stderr = String((err && (err.stderr || err.message)) || '')
+  const stderr = String((err && err.stderr) || '')
   const lower = stderr.toLowerCase()
   if (/does not appear to be a git repository|no configured push destination|no such remote|no remote/.test(lower)) {
     return 'Cannot push — no `origin` remote is configured for this repository'
@@ -136,7 +151,7 @@ function mapPushError(err) {
     return 'Cannot push — the daemon is not authorized to push to origin (check its git credentials)'
   }
   const line = firstLine(stderr)
-  return line ? `Failed to push branch: ${line}` : 'Failed to push the current branch to origin'
+  return line ? `Failed to push branch: ${redactAbsolutePaths(line)}` : 'Failed to push the current branch to origin'
 }
 
 /**
@@ -154,7 +169,7 @@ function mapGhCreateError(err) {
       existingUrl: null,
     }
   }
-  const stderr = String((err && (err.stderr || err.message)) || '')
+  const stderr = String((err && err.stderr) || '')
   const lower = stderr.toLowerCase()
   if (/already exists|a pull request for branch/.test(lower)) {
     // gh sometimes writes the existing-PR URL to stdout rather than stderr —
@@ -178,7 +193,7 @@ function mapGhCreateError(err) {
     return { message: 'No GitHub remote is configured for this repository', existingUrl: null }
   }
   const line = firstLine(stderr)
-  return { message: line || (err && err.message) || 'Failed to create pull request', existingUrl: null }
+  return { message: line ? redactAbsolutePaths(line) : fileOpErrorMessage(err, 'Failed to create pull request'), existingUrl: null }
 }
 
 /**
@@ -746,7 +761,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
         type: 'git_commit_result',
         hash: null,
         message: null,
-        error: err.message || 'Failed to create commit',
+        error: gitFailureReason(err, 'Failed to create commit'),
       })
     }
   }
@@ -854,7 +869,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
       }
       sendFn(ws, prResult({ url, number: extractPrNumber(url), branch, base: base || null, error: null }))
     } catch (err) {
-      sendFn(ws, prResult({ error: err.message || 'Failed to create pull request' }))
+      sendFn(ws, prResult({ error: fileOpErrorMessage(err, 'Failed to create pull request') }))
     }
   }
 
