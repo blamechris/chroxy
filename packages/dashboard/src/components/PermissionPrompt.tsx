@@ -59,6 +59,8 @@ const MCP_SOURCE_LABELS: Record<string, string> = {
 const FLOORED_EXPLANATION =
   'This request touches a protected path (repo hooks, agent settings or a secret file), so it always needs a human decision.'
 
+const NO_REASON_TOOLS = new Set([ASK_USER_QUESTION_TOOL, 'mcp_spawn', 'dev_preview'])
+
 export interface PermissionPromptProps {
   requestId: string
   tool: string
@@ -270,6 +272,18 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
   // #6771 — "Always allow (this project)" shares the same eligibility gate as
   // "Allow for Session" (rule-eligible tool + provider that supports rules).
   const showAllowAlways = showAllowSession
+  // #8230 — why session approval is withheld on a live card, derived from the
+  // SAME inputs as `showAllowSession` so the line shows exactly when the buttons
+  // are live but the session options are not. Cards with their own bespoke body
+  // (a question, MCP spawn-trust, dev_preview consent) get no line.
+  const sessionApprovalReason: string | null =
+    showButtons && !showAllowSession && !NO_REASON_TOOLS.has(tool)
+      ? !isRuleEligibleTool(tool)
+        ? tool === 'Bash'
+          ? "Session-wide approval isn't offered for shell commands."
+          : "Session-wide approval isn't offered for this tool."
+        : "This provider doesn't support session-wide approval."
+      : null
   // #7353: dismissal lives in the store (not component state) so it survives a
   // remount, and it COLLAPSES the card to a record instead of removing it.
   const dismissed = useConnectionStore((s) => Boolean(s.dismissedExpiredPermissions?.[requestId]))
@@ -417,9 +431,10 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
           // from announcements while the container still announces the request
           // ONCE on appearance. The visual urgent styling is unaffected.
           aria-live="off"
-          // #8230: say what the number is and what happens at zero (the server
-          // auto-denies on timeout), instead of a bare "1:59".
-          aria-label={`Expires in ${formatCountdown(remaining)}; the request is denied automatically at zero`}
+          // #8230: say what the number is and what happens at zero, instead of a bare
+          // "1:59". Worded as what the dashboard observes (the request expires and
+          // can no longer be approved), not the per-provider outcome.
+          aria-label={`Expires in ${formatCountdown(remaining)}; at zero this request can no longer be approved`}
           role="timer"
         >
           <span className="perm-countdown-label">Expires in </span>
@@ -498,15 +513,12 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
               Deny
             </button>
           </div>
-          {!isRuleEligibleTool(tool) && (
-            // #8230 — session / always-allow approval is deliberately not offered
-            // for this tool (shell commands etc. are not rule-eligible, see
-            // RULE_ELIGIBLE_TOOLS), so say so rather than leave the card looking
-            // inconsistent with Write/Edit.
+          {sessionApprovalReason && (
+            // #8230 — session / always-allow approval is withheld on this live
+            // card (same condition `showAllowSession` uses), so say why rather
+            // than leave it looking inconsistent with Write/Edit.
             <div className="perm-no-session-reason" data-testid="perm-no-session-reason">
-              {tool === 'Bash'
-                ? "Session-wide approval isn't offered for shell commands."
-                : "Session-wide approval isn't offered for this tool."}
+              {sessionApprovalReason}
             </div>
           )}
           {!connected && (

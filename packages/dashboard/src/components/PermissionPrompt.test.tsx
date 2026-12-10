@@ -10,6 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { PermissionPrompt } from './PermissionPrompt'
 import { PlanApproval } from './PlanApproval'
+import { PermissionOutcomeRecord } from './PermissionOutcomeRecord'
 import type { PermissionDecision } from '../store/types'
 
 // Mock the store so the component can read `resolvedPermissions[requestId]`
@@ -165,7 +166,7 @@ describe('PermissionPrompt card consistency (#8230)', () => {
     renderTool('Bash')
     const countdown = screen.getByTestId('perm-countdown')
     expect(countdown).toHaveTextContent('Expires in 1:59')
-    expect(countdown).toHaveAttribute('aria-label', expect.stringContaining('denied automatically at zero'))
+    expect(countdown).toHaveAttribute('aria-label', expect.stringContaining('can no longer be approved'))
   })
 
   it('uses a short placeholder that fits the note field', () => {
@@ -173,14 +174,37 @@ describe('PermissionPrompt card consistency (#8230)', () => {
     expect(screen.getByTestId('perm-deny-reason')).toHaveAttribute('placeholder', 'Optional note, sent with Deny')
   })
 
-  it('gives Bash and Write cards the same fixed width rule', () => {
+  // Real layout (Bash vs Write measured at 1280 and 375 in a browser) is covered by
+  // the dashboard smoke record; jsdom has no layout, so these pin the RULES that
+  // make the widths equal: live cards get a definite width, and the shrink-wrapped
+  // `.msg-row` that holds one gets a definite width too (a % of a shrink-wrapped
+  // row is what made the cards differ).
+  const LIVE = '.permission-prompt:not(.answered):not(.permission-prompt-dropped):not(.perm-record-expandable)'
+  const css = () => fs.readFileSync(path.resolve(__dirname, '../theme/components.css'), 'utf-8')
+  const block = (css: string, selector: string) => {
+    const i = css.indexOf(`${selector} {`)
+    expect(i, `no rule for ${selector}`).toBeGreaterThan(-1)
+    return css.slice(i, css.indexOf('}', i))
+  }
+
+  it('sizes the row that holds a live card, and the live card, definitely', () => {
+    const c = css()
+    expect(block(c, LIVE)).toMatch(/width:\s*85%/)
+    expect(block(c, `.msg-row:has(${LIVE.slice(0)})`)).toMatch(/width:\s*88%/)
+    expect(block(c, `.msg-row ${LIVE}`)).toMatch(/flex:\s*1 1 0/)
+    // the base rule must not carry a width (it would hit compact records too)
+    expect(block(c, '.permission-prompt')).not.toMatch(/(?<!-)\bwidth:/)
+  })
+
+  it('applies the fixed width to Bash and Write cards alike', () => {
     const style = document.createElement('style')
-    style.textContent = fs.readFileSync(path.resolve(__dirname, '../theme/components.css'), 'utf-8')
+    style.textContent = css()
     document.head.appendChild(style)
     try {
       const widths = ['Bash', 'Write'].map((tool) => {
         const { unmount } = renderTool(tool)
         const card = screen.getByTestId('permission-prompt')
+        expect(card.matches(LIVE)).toBe(true)
         const w = getComputedStyle(card).width
         unmount()
         return w
@@ -190,6 +214,48 @@ describe('PermissionPrompt card consistency (#8230)', () => {
     } finally {
       style.remove()
     }
+  })
+
+  it('does not give a dropped / outcome record the fixed width', () => {
+    const style = document.createElement('style')
+    style.textContent = css()
+    document.head.appendChild(style)
+    try {
+      render(<PermissionOutcomeRecord requestId="r1" tool="Bash" description="mkdir x" outcome="expired" />)
+      const rec = screen.getByTestId('perm-dropped-record')
+      expect(rec.matches(LIVE)).toBe(false)
+      expect(getComputedStyle(rec).width).not.toBe('85%')
+    } finally {
+      style.remove()
+    }
+  })
+
+  it('wraps a long unbroken description inside the fixed width', () => {
+    expect(block(css(), '.perm-desc')).toMatch(/overflow-wrap:\s*anywhere/)
+  })
+
+  describe('session-approval reason follows the same condition as the buttons', () => {
+    const none = () => expect(screen.queryByTestId('perm-no-session-reason')).not.toBeInTheDocument()
+    it('names the provider when a rule-eligible tool lacks provider support', () => {
+      mockStoreState.availableProviders = [{ name: 'claude-sdk', capabilities: { sessionRules: false } }]
+      renderTool('Write')
+      expect(screen.queryByTestId('btn-allow-session')).not.toBeInTheDocument()
+      expect(screen.getByTestId('perm-no-session-reason')).toHaveTextContent(
+        "This provider doesn't support session-wide approval."
+      )
+    })
+    it('uses the generic tool wording for other non-eligible tools', () => {
+      renderTool('WebFetch')
+      expect(screen.getByTestId('perm-no-session-reason')).toHaveTextContent("isn't offered for this tool")
+    })
+    it.each(['AskUserQuestion', 'mcp_spawn', 'dev_preview'])('shows no reason on %s cards', (tool) => {
+      renderTool(tool)
+      none()
+    })
+    it('shows no reason once the card is answered or expired', () => {
+      render(<PermissionPrompt requestId="rx" tool="Bash" description="d" remainingMs={0} onRespond={vi.fn()} />)
+      none()
+    })
   })
 })
 
