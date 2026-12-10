@@ -139,6 +139,16 @@ export function auditSource(file: string, source: string): Finding[] {
         }
       }
     }
+    // #9605 — a hint rendered by the root HintHost sits under RN Modal content.
+    if (isFull ? n.openingElement.tagName.getText() === 'HintPressable' : ts.isJsxSelfClosingElement(n) && n.tagName.getText() === 'HintPressable') {
+      for (let p: ts.Node | undefined = n.parent; p; p = p.parent) {
+        if (ts.isJsxElement(p) && p.openingElement.tagName.getText() === 'Modal') {
+          const line = sf.getLineAndCharacterOfPosition(n.getStart()).line + 1;
+          findings.push({ file, line, tag: 'HintPressable', why: 'HintPressable inside <Modal> shows its hint under the modal; use <HintModal>' });
+          break;
+        }
+      }
+    }
     ts.forEachChild(n, visit);
   };
   visit(sf);
@@ -231,6 +241,17 @@ describe('icon-only button hint audit (#9596)', () => {
     const findings = auditSource(file, mutated);
     const expectedLine = original.slice(0, original.search(open)).split('\n').length;
     expect(findings.map((f) => `${f.line} ${f.tag}`)).toEqual([`${expectedLine} TouchableOpacity`]);
+  });
+
+  it('flags a HintPressable lexically inside a Modal, not inside a HintModal (self-test, #9605)', () => {
+    const inModal = `export const A = () => (<Modal visible><View><HintPressable accessibilityLabel="Go"><Icon name="x" /></HintPressable></View></Modal>);`;
+    const f = auditSource('x.tsx', inModal);
+    expect(f).toHaveLength(1);
+    expect(f[0].why).toMatch(/HintModal/);
+    const inHintModal = inModal.replace(/Modal/g, 'HintModal');
+    expect(auditSource('x.tsx', inHintModal)).toHaveLength(0);
+    const outside = `export const A = () => (<View><HintPressable accessibilityLabel="Go"><Text>Go</Text></HintPressable></View>);`;
+    expect(auditSource('x.tsx', outside)).toHaveLength(0);
   });
 
   it('scans a non-trivial number of source files', () => {
