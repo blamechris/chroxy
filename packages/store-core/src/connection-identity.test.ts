@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { captureConnectionIdentity, reconnectConnectionIdentity, effectiveConnectionIdentity } from './connection-identity'
+import { captureConnectionIdentity, reconnectConnectionIdentity, effectiveConnectionIdentity, connectionMatchesEndpoint, isSameDaemonEndpoint } from './connection-identity'
 
 const saved = { url: 'wss://own.example.test/ws', token: 'fixture-original', pinnedIdentityKey: 'fixture-pin', lanUrl: 'ws://192.168.1.50/ws', tunnelUrl: 'wss://own.example.test/ws' }
 
@@ -30,5 +30,39 @@ describe('socket identity targets', () => {
     const next = reconnectConnectionIdentity(target, pin)
     expect(next.pinnedIdentityKey).toBe('fixture-current-pin')
     expect(next.pairingIdentityKey).toBeNull()
+  })
+})
+
+describe('daemon endpoint canonicalisation (#9486)', () => {
+  it('treats equivalent spellings as the same daemon', () => {
+    expect(isSameDaemonEndpoint('wss://host', 'wss://host/')).toBe(true)
+    expect(isSameDaemonEndpoint('wss://Host.Example.TEST/ws', 'wss://host.example.test/ws')).toBe(true)
+    expect(isSameDaemonEndpoint('WSS://host', 'wss://host')).toBe(true)
+    expect(isSameDaemonEndpoint('wss://host:443/ws', 'wss://host/ws')).toBe(true)
+    expect(isSameDaemonEndpoint('ws://host:80', 'ws://host/')).toBe(true)
+    expect(isSameDaemonEndpoint('wss://host/ws/', 'wss://host/ws')).toBe(true)
+  })
+  it('keeps genuinely different endpoints distinct', () => {
+    expect(isSameDaemonEndpoint('wss://a.test', 'wss://b.test')).toBe(false)
+    expect(isSameDaemonEndpoint('wss://host:8443', 'wss://host')).toBe(false)
+    expect(isSameDaemonEndpoint('ws://host', 'wss://host')).toBe(false)
+    expect(isSameDaemonEndpoint('wss://host/a', 'wss://host/b')).toBe(false)
+    expect(isSameDaemonEndpoint('wss://host/ws?token=a', 'wss://host/ws?token=b')).toBe(false)
+    expect(isSameDaemonEndpoint('wss://host/ws?token=a', 'wss://host/ws')).toBe(false)
+  })
+  it('falls back to raw comparison when unparseable', () => {
+    expect(isSameDaemonEndpoint('not a url', 'not a url')).toBe(true)
+    expect(isSameDaemonEndpoint('not a url', 'not a url/')).toBe(false)
+    expect(isSameDaemonEndpoint('not a url', 'wss://host')).toBe(false)
+  })
+  it('never treats URLs with userinfo as equivalent unless identical', () => {
+    expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://b:pw2@host/ws')).toBe(false)
+    expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://host/ws')).toBe(false)
+    expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://a:pw1@host/ws')).toBe(true)
+    expect(isSameDaemonEndpoint('wss://a:pw1@host/ws', 'wss://a:pw1@host/ws/')).toBe(false)
+  })
+  it('connectionMatchesEndpoint uses the same compare', () => {
+    expect(connectionMatchesEndpoint({ url: 'wss://Own.test/ws/', token: 't' }, 'wss://own.test/ws')).toBe(true)
+    expect(connectionMatchesEndpoint({ url: 'wss://own.test/ws', token: 't' }, 'wss://other.test/ws')).toBe(false)
   })
 })

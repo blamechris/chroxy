@@ -1,4 +1,4 @@
-import { reconnectConnectionIdentity, captureConnectionIdentity, connectionMatchesEndpoint, type ConnectionIdentityTarget } from '@chroxy/store-core';
+import { reconnectConnectionIdentity, captureConnectionIdentity, connectionMatchesEndpoint, isSameDaemonEndpoint, type ConnectionIdentityTarget } from '@chroxy/store-core';
 /**
  * Connection store — Zustand store managing WebSocket connection,
  * session state, and all server communication.
@@ -1038,13 +1038,13 @@ function retargetToServer(
  *
  * `current` is the store's `wsUrl` (recorded at `auth_ok`, nulled by the
  * teardown): `null` means "never connected" — a fresh page, or right after a
- * teardown — and is NOT a different daemon. The comparison is the raw strict
- * inequality both sites always used; no trailing-slash, scheme or case
- * normalisation (the registry only `.trim()`s at write), so a URL that differs
- * only by a trailing slash IS different, here and at both call sites alike.
+ * teardown — and is NOT a different daemon. #9486: the comparison is the
+ * canonical `isSameDaemonEndpoint` (case, default port, trailing slash), shared
+ * with registry ownership matching and reconnect detection; real path/query/
+ * scheme/port differences still count as different.
  */
 function isDifferentDaemonUrl(current: string | null, target: string): boolean {
-  return current !== null && current !== target;
+  return current !== null && !isSameDaemonEndpoint(current, target);
 }
 
 /**
@@ -3205,7 +3205,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     }
 
     // Robust reconnect detection: check if we've successfully connected to this URL before
-    const isReconnect = lastConnectedUrl === url;
+    const isReconnect = lastConnectedUrl !== null && isSameDaemonEndpoint(lastConnectedUrl, url);
 
     // New top-level connect call (not a retry) — bump attempt ID to cancel any pending retries
     if (_retryCount === 0) {

@@ -64,6 +64,7 @@ vi.mock('../utils/auth', () => ({ getAuthToken: () => 'local-token' }))
 
 const { useConnectionStore } = await import('./connection')
 const { createEmptyConnectionScope } = await import('./utils')
+const { setLastConnectedUrl } = await import('./message-handler')
 
 /**
  * The roster the fix spreads, derived from the factory itself. The independent
@@ -1131,22 +1132,25 @@ describe('#7570 connect() and connectToServer() share ONE "different daemon" com
   // spoke to?" — `connect()`'s url-differs self-clear and `connectToServer`'s
   // retarget branch. They were two hand-written copies of the same comparison,
   // and a comparator loosened in ONE of them passed every test. They now call
-  // `isDifferentDaemonUrl`, and these cells hold both call sites to it with an
-  // input where a loosened comparator disagrees with the raw `!==` both sites
-  // have always used: a URL that differs only by a trailing slash. No
-  // normalisation is the contract — the registry only `.trim()`s on write.
+  // `isDifferentDaemonUrl`, and these cells hold both call sites to it. #9486:
+  // the comparison is canonical (case, default port, trailing slash are the same
+  // daemon); a different port is the positive control that still tears down.
   const realActions = {
     connect: useConnectionStore.getState().connect,
     forgetSession: useConnectionStore.getState().forgetSession,
     _resetSessionMemory: useConnectionStore.getState()._resetSessionMemory,
   }
   const SLASH_URL = `${SERVER_A_URL}/`
+  const CASE_URL = 'WSS://Server-A/ws'
+  const PORT_URL = 'wss://server-a:8443/ws'
   let aId = ''
   let slashId = ''
+  let portId = ''
 
   beforeEach(() => {
     aId = useConnectionStore.getState().addServer('A', SERVER_A_URL, 'tok-a').id
     slashId = useConnectionStore.getState().addServer('A-slash', SLASH_URL, 'tok-slash').id
+    portId = useConnectionStore.getState().addServer('A-port', PORT_URL, 'tok-port').id
     seedServerA({
       activeServerId: aId,
       wsUrl: SERVER_A_URL,
@@ -1163,17 +1167,28 @@ describe('#7570 connect() and connectToServer() share ONE "different daemon" com
     resetReplayReconcile({ clearCursors: true })
   })
 
-  it('connectToServer: a target differing only by a trailing slash IS a different daemon', () => {
+  it('connectToServer: a target differing only by a trailing slash is the SAME daemon (#9486): no teardown, roster survives', () => {
     const resetSpy = vi.fn(realActions._resetSessionMemory)
     useConnectionStore.setState({ connect: vi.fn(), _resetSessionMemory: resetSpy } as unknown as Partial<State>)
     expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => !populated(f)), 'control: roster populated first').toEqual([])
     useConnectionStore.getState().connectToServer(slashId)
+    expect(resetSpy).not.toHaveBeenCalled()
+    expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => !populated(f))).toEqual([])
+  })
+
+  it('connectToServer: a target on a different port IS a different daemon (positive control)', () => {
+    const resetSpy = vi.fn(realActions._resetSessionMemory)
+    useConnectionStore.setState({ connect: vi.fn(), _resetSessionMemory: resetSpy } as unknown as Partial<State>)
+    expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => !populated(f)), 'control: roster populated first').toEqual([])
+    useConnectionStore.getState().connectToServer(portId)
     expect(resetSpy, 'the teardown did not run — the comparison was loosened at this site').toHaveBeenCalledTimes(1)
     expect(CONNECTION_SCOPED_RESET_FIELDS.filter((f) => populated(f))).toEqual([])
   })
 
   it.each([
-    ['a trailing-slash variant', SLASH_URL, true],
+    ['a trailing-slash variant (same daemon, #9486)', SLASH_URL, false],
+    ['a case/scheme-case variant (same daemon, #9486)', CASE_URL, false],
+    ['a different port (positive control)', PORT_URL, true],
     ['the identical URL (control: the spy is wired, and nothing fires for the same daemon)', SERVER_A_URL, false],
   ] as const)('connect(): %s', (_label, url, expectSelfClear) => {
     // The REAL `connect()`, with its network edge cut: `fetch` never settles and
@@ -1188,6 +1203,32 @@ describe('#7570 connect() and connectToServer() share ONE "different daemon" com
       expect(forgetSpy).toHaveBeenCalledTimes(expectSelfClear ? 1 : 0)
     } finally {
       // Cancel the attempt this call armed, so no retry timer outlives the cell.
+      useConnectionStore.getState().disconnect()
+    }
+  })
+})
+
+describe('#9486 reconnect detection uses the same canonical compare', () => {
+  const realConnect = useConnectionStore.getState().connect
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    useConnectionStore.setState({ connect: realConnect } as unknown as Partial<State>)
+    setLastConnectedUrl(null)
+  })
+
+  it.each([
+    ['an equivalent spelling', 'WSS://Server-A/ws/', 'reconnecting'],
+    ['a different port (positive control)', 'wss://server-a:8443/ws', 'connecting'],
+  ] as const)('connect() to %s -> phase %s', (_label, url, phase) => {
+    vi.useFakeTimers()
+    vi.stubGlobal('fetch', vi.fn(() => new Promise(() => {})))
+    setLastConnectedUrl(SERVER_A_URL)
+    useConnectionStore.setState({ wsUrl: SERVER_A_URL, connectionPhase: 'disconnected', socket: null } as unknown as Partial<State>)
+    useConnectionStore.getState().connect(url, 'tok')
+    try {
+      expect(useConnectionStore.getState().connectionPhase).toBe(phase)
+    } finally {
       useConnectionStore.getState().disconnect()
     }
   })

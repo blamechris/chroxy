@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Equivalent spellings of one daemon endpoint no longer count as a different daemon, so reconnecting no longer wipes the session list, cache and queued input (#9486). Scheme and host case, default ports and a trailing slash are ignored; path, query and `ws` vs `wss` still differ. This supersedes the "no normalisation" rule from #8206.
+
 ## [0.11.12] - 2026-12-09
 
 ### Added
