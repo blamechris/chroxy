@@ -1413,7 +1413,7 @@ export function SessionScreen() {
               Gated on the server's userShell capability; renders nothing when
               the server doesn't advertise it. */}
           {userShellSupported && (
-            <TouchableOpacity
+            <HintPressable
               testID="new-shell-button"
               style={styles.overviewButton}
               onPress={() => createSession({ name: 'Shell', provider: USER_SHELL_PROVIDER })}
@@ -1422,7 +1422,7 @@ export function SessionScreen() {
               accessibilityLabel="New shell session"
             >
               <Text style={styles.overviewButtonText}>{'>_'}</Text>
-            </TouchableOpacity>
+            </HintPressable>
           )}
           <HintPressable
             style={styles.overviewButton}
@@ -1615,15 +1615,15 @@ export function SessionScreen() {
                 {currentMatchIndex + 1}/{searchMatchArray.length}
               </Text>
             )}
-            <TouchableOpacity onPress={handleSearchPrev} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Previous match">
+            <HintPressable onPress={handleSearchPrev} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Previous match">
               <Icon name="arrowUp" size={16} color={COLORS.textSecondary} />
-            </TouchableOpacity>
-            <TouchableOpacity onPress={handleSearchNext} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Next match">
+            </HintPressable>
+            <HintPressable onPress={handleSearchNext} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Next match">
               <Icon name="arrowDown" size={16} color={COLORS.textSecondary} />
-            </TouchableOpacity>
-            <TouchableOpacity onPress={handleSearchClose} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Close search">
+            </HintPressable>
+            <HintPressable onPress={handleSearchClose} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Close search">
               <Icon name="close" size={16} color={COLORS.textSecondary} />
-            </TouchableOpacity>
+            </HintPressable>
           </View>
         )}
 
@@ -1779,7 +1779,7 @@ export function SessionScreen() {
               <Text style={styles.errorBannerText} numberOfLines={2}>
                 Session crashed. Delete this session to free resources.
               </Text>
-              <TouchableOpacity
+              <HintPressable
                 onPress={() => {
                   if (sessions.length <= 1) {
                     Alert.alert('Cannot Delete', 'You must have at least one session.');
@@ -1803,7 +1803,7 @@ export function SessionScreen() {
                 accessibilityLabel="Delete crashed session"
               >
                 <Icon name="close" size={14} color={COLORS.accentRed} />
-              </TouchableOpacity>
+              </HintPressable>
             </View>
           </View>
         )}
@@ -1842,7 +1842,7 @@ export function SessionScreen() {
                   ? 'Container stopped — chroxy could not re-enter it. Needs attention.'
                   : "Container stopped — this session will re-enter it automatically once it's running again."}
               </Text>
-              <TouchableOpacity
+              <HintPressable
                 testID="container-lost-banner-dismiss"
                 onPress={() => {
                   if (activeSessionId) dismissContainerLost(activeSessionId);
@@ -1856,7 +1856,7 @@ export function SessionScreen() {
                 accessibilityLabel="Dismiss container-stopped notice"
               >
                 <Icon name="close" size={14} color={COLORS.accentOrange} />
-              </TouchableOpacity>
+              </HintPressable>
             </View>
           </View>
         )}
@@ -1901,7 +1901,7 @@ export function SessionScreen() {
               >
                 {err.message}
               </Text>
-              <TouchableOpacity
+              <HintPressable
                 onPress={() => {
                   // #9594: a restore failure stays dismissed on this device across reconnects.
                   const ackKey = restoreFailureAckKey(err);
@@ -1913,7 +1913,7 @@ export function SessionScreen() {
                 accessibilityLabel="Dismiss server error"
               >
                 <Icon name="close" size={14} color={err.recoverable ? COLORS.accentOrange : COLORS.accentRed} />
-              </TouchableOpacity>
+              </HintPressable>
             </View>
           </View>
         ))}

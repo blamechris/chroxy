@@ -10,7 +10,7 @@ import ts from 'typescript';
 
 const SRC = path.resolve(__dirname, '../..');
 const BUTTONS = new Set(['TouchableOpacity', 'Pressable', 'HintPressable']);
-const MUST_BE_HINT = new Set(['components/InputBar.tsx', 'components/SessionPicker.tsx']);
+const MUST_BE_HINT = new Set(['components/InputBar.tsx', 'components/SessionPicker.tsx', 'screens/SessionScreen.tsx']);
 
 interface Finding { file: string; line: number; tag: string; why: string }
 
@@ -28,7 +28,10 @@ const hasLetters = (s: string) => /[A-Za-z]/.test(s);
 
 /** Collects what a button visibly shows: icon components and static/dynamic text. */
 function inspectChildren(node: ts.Node, acc: { icon: boolean; text: boolean }): void {
-  ts.forEachChild(node, (c) => {
+  // #9603 — for a JSX element visit only its children, never its opening tag: a
+  // nested `<Text style={s}>` attribute expression is not visible text.
+  const each = (cb: (c: ts.Node) => void) => (ts.isJsxElement(node) ? node.children.forEach(cb) : ts.forEachChild(node, cb));
+  each((c) => {
     if (ts.isJsxText(c)) { if (hasLetters(c.text)) acc.text = true; return; }
     if (ts.isJsxExpression(c)) {
       const e = c.expression;
@@ -75,20 +78,62 @@ function glyphOnly(el: ts.JsxElement): boolean {
   return /\{'[^A-Za-z]+'\}|\{`[^A-Za-z$]+`\}/.test(raw) || /\{ICON_[A-Z_]+\}|\{enterToSend \? ICON_/.test(raw);
 }
 
+/**
+ * #9603 — the escape hatch. An element is exempt only when a
+ * `lint-ignore-hint: <reason>` comment is tied to *that element*: either a
+ * leading `//` / block comment on the element itself, or the immediately
+ * preceding JSX child that is solely `{/* lint-ignore-hint: <reason> *\/}`.
+ * A non-empty reason is required. A comment on a neighbouring element or a
+ * loose nearby mention does not count.
+ */
+const ESCAPE_RE = /^lint-ignore-hint:\s*(\S[\s\S]*)$/;
+function commentBody(raw: string): string {
+  return raw.replace(/^\/\*+|\*+\/$/g, '').replace(/^\/\//, '').trim();
+}
+function hasEscape(sf: ts.SourceFile, n: ts.JsxElement | ts.JsxSelfClosingElement): boolean {
+  const isEscape = (raw: string) => ESCAPE_RE.test(commentBody(raw));
+  const ranges = ts.getLeadingCommentRanges(sf.text, n.getFullStart()) ?? [];
+  if (ranges.some((r) => isEscape(sf.text.slice(r.pos, r.end)))) return true;
+  const parent = n.parent;
+  if (ts.isJsxElement(parent) || ts.isJsxFragment(parent)) {
+    const kids = parent.children;
+    let i = kids.indexOf(n as ts.JsxChild) - 1;
+    while (i >= 0 && ts.isJsxText(kids[i]) && !kids[i].getText().trim()) i--;
+    const prev = kids[i];
+    if (prev && ts.isJsxExpression(prev) && !prev.expression) {
+      // `{/* ... */}` parses as an expression-less JsxExpression holding only the comment.
+      const inner = prev.getText().replace(/^\{|\}$/g, '').trim();
+      return /^\/\*[\s\S]*\*\/$/.test(inner) && isEscape(inner);
+    }
+  }
+  return false;
+}
+
+/**
+ * Self-closing buttons have no children, so they can only be "icon-only" in the
+ * sense that nothing visible labels them. Treat one as unlabelled when it has no
+ * `children` attribute (a render-prop / explicit children could draw text) and
+ * no label/hint/title prop. A spread never counts as a label.
+ */
+const LABEL_PROPS = ['accessibilityLabel', 'hint', 'title'];
+
 export function auditSource(file: string, source: string): Finding[] {
   const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const findings: Finding[] = [];
+  const rel = file.replace(/\\/g, '/');
+  const onHintSurface = [...MUST_BE_HINT].some((m) => rel.endsWith(m));
   const visit = (n: ts.Node) => {
-    if (ts.isJsxElement(n)) {
-      const tag = n.openingElement.tagName.getText();
-      if (BUTTONS.has(tag) && glyphOnly(n)) {
-        const attrs = n.openingElement.attributes;
-        const names = attrs.properties.map((p) => (ts.isJsxAttribute(p) ? p.name.getText() : '...spread'));
+    const isFull = ts.isJsxElement(n);
+    if (isFull || ts.isJsxSelfClosingElement(n)) {
+      const open = isFull ? n.openingElement : n;
+      const tag = open.tagName.getText();
+      const names = open.attributes.properties.map((p) => (ts.isJsxAttribute(p) ? p.name.getText() : '...spread'));
+      const labelled = LABEL_PROPS.some((l) => names.includes(l));
+      const iconOnly = isFull ? glyphOnly(n) : !names.includes('children') && !labelled;
+      if (BUTTONS.has(tag) && iconOnly && !hasEscape(sf, n)) {
         const line = sf.getLineAndCharacterOfPosition(n.getStart()).line + 1;
-        const labelled = names.includes('accessibilityLabel') || names.includes('hint') || names.includes('...spread');
         if (!labelled) findings.push({ file, line, tag, why: 'icon-only with no accessibilityLabel or hint' });
-        const rel = file.replace(/\\/g, '/');
-        if (labelled && tag !== 'HintPressable' && [...MUST_BE_HINT].some((m) => rel.endsWith(m)) && !/lint-ignore-hint/.test(n.getFullText().split('\n')[0] + sf.text.slice(Math.max(0, n.getFullStart() - 120), n.getStart()))) {
+        else if (tag !== 'HintPressable' && onHintSurface) {
           findings.push({ file, line, tag, why: `icon-only ${tag} should be a HintPressable` });
         }
       }
@@ -117,6 +162,67 @@ describe('icon-only button hint audit (#9596)', () => {
   it('flags a non-HintPressable icon-only button on hint surfaces (self-test)', () => {
     const src = `export const A = () => <TouchableOpacity accessibilityLabel="Go"><Icon name="x" /></TouchableOpacity>;`;
     expect(auditSource('components/InputBar.tsx', src)).toHaveLength(1);
+  });
+
+  it('flags a self-closing unlabelled button, not a labelled or children-prop one (self-test, #9603)', () => {
+    expect(auditSource('x.tsx', `export const A = () => <Pressable onPress={f} />;`)).toHaveLength(1);
+    expect(auditSource('x.tsx', `export const A = () => <HintPressable onPress={f} />;`)).toHaveLength(1);
+    expect(auditSource('x.tsx', `export const A = () => <Pressable accessibilityLabel="Close" onPress={f} />;`)).toHaveLength(0);
+    expect(auditSource('x.tsx', `export const A = () => <Pressable children={render()} onPress={f} />;`)).toHaveLength(0);
+  });
+
+  it('does not treat a JSX spread as a label (self-test, #9603)', () => {
+    const full = `export const A = (p) => <TouchableOpacity {...p}><Icon name="x" /></TouchableOpacity>;`;
+    expect(auditSource('x.tsx', full)).toHaveLength(1);
+    const selfClosing = `export const A = (p) => <Pressable {...p} />;`;
+    expect(auditSource('x.tsx', selfClosing)).toHaveLength(1);
+  });
+
+  it('accepts an element-tied lint-ignore-hint escape only (self-test, #9603)', () => {
+    const bad = `<TouchableOpacity onPress={f}><Icon name="x" /></TouchableOpacity>`;
+    const jsxComment = `export const A = () => (<View>
+      {/* lint-ignore-hint: label comes from the parent a11y group */}
+      ${bad}
+    </View>);`;
+    expect(auditSource('x.tsx', jsxComment)).toHaveLength(0);
+    const lineComment = `export const A = () => (
+      // lint-ignore-hint: decorative, parent is the control
+      ${bad}
+    );`;
+    expect(auditSource('x.tsx', lineComment)).toHaveLength(0);
+    // The escape belongs to the first button; the second, unescaped one is still flagged.
+    const neighbour = `export const A = () => (<View>
+      {/* lint-ignore-hint: only for the first button */}
+      ${bad}
+      ${bad}
+    </View>);`;
+    expect(auditSource('x.tsx', neighbour)).toHaveLength(1);
+    // A loose mention near the element (the old 120-char window) no longer counts.
+    const loose = `// lint-ignore-hint: stray
+      const x = 1;
+      export const A = () => ${bad};`;
+    expect(auditSource('x.tsx', loose)).toHaveLength(1);
+    // A reason is required.
+    const noReason = `export const A = () => (<View>
+      {/* lint-ignore-hint: */}
+      ${bad}
+    </View>);`;
+    expect(auditSource('x.tsx', noReason)).toHaveLength(1);
+  });
+
+  it('mutation proof: reverting a HintPressable conversion is caught (#9603)', () => {
+    const file = 'screens/SessionScreen.tsx';
+    const original = fs.readFileSync(path.join(SRC, file), 'utf8');
+    expect(auditSource(file, original)).toEqual([]);
+    const open = /<HintPressable(\s+testID="new-shell-button")/;
+    const close = /(\{'>_'\}<\/Text>\s*)<\/HintPressable>/;
+    expect(open.test(original)).toBe(true);
+    expect(close.test(original)).toBe(true);
+    const mutated = original.replace(open, '<TouchableOpacity$1').replace(close, '$1</TouchableOpacity>');
+    expect(mutated).not.toBe(original); // the revert must really have happened
+    const findings = auditSource(file, mutated);
+    const expectedLine = mutated.slice(0, mutated.indexOf('<TouchableOpacity\n              testID="new-shell-button"')).split('\n').length;
+    expect(findings.map((f) => `${f.line} ${f.tag}`)).toEqual([`${expectedLine} TouchableOpacity`]);
   });
 
   it('scans a non-trivial number of source files', () => {
