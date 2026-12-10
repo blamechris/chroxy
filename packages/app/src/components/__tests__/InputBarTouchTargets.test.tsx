@@ -1,16 +1,14 @@
 /**
  * Touch-target tests for the InputBar remove buttons (#9606).
  *
- * The attachment remove and pasted-text chip remove buttons keep a compact
- * 20pt visual box, so hitSlop must bring the effective target to >= 44pt on
- * both axes (Apple HIG).
+ * The attachment and pasted-text chip remove buttons must be real >= 44pt
+ * pressable boxes (Apple HIG), not small boxes relying on hitSlop, and must not
+ * sit under an overflow:hidden ancestor that clamps touches.
  */
 import React from 'react';
 import renderer, { act, ReactTestInstance } from 'react-test-renderer';
-import { StyleSheet } from 'react-native';
+import { ScrollView, StyleSheet } from 'react-native';
 import { InputBar } from '../InputBar';
-
-type HitSlop = { top?: number; bottom?: number; left?: number; right?: number };
 
 const noop = () => {};
 
@@ -29,15 +27,31 @@ const baseProps = {
   bottomPadding: 0,
 };
 
-function effectiveSize(node: ReactTestInstance) {
-  const style = StyleSheet.flatten(node.props.style) ?? {};
-  const slop = (node.props.hitSlop as HitSlop) ?? {};
-  const width = Math.max(Number(style.width ?? 0), Number(style.minWidth ?? 0));
-  const height = Math.max(Number(style.height ?? 0), Number(style.minHeight ?? 0));
+function flat(node: ReactTestInstance) {
+  return (StyleSheet.flatten(node.props.style) ?? {}) as Record<string, unknown>;
+}
+
+/** The pressable's own box. hitSlop is deliberately NOT counted: it is not
+ * reliably hit-testable outside a parent's bounds (esp. Android) and is
+ * clipped by overflow: 'hidden' ancestors. */
+function ownSize(node: ReactTestInstance) {
+  const st = flat(node);
   return {
-    width: width + (slop.left ?? 0) + (slop.right ?? 0),
-    height: height + (slop.top ?? 0) + (slop.bottom ?? 0),
+    width: Math.max(Number(st.width ?? 0), Number(st.minWidth ?? 0)),
+    height: Math.max(Number(st.height ?? 0), Number(st.minHeight ?? 0)),
   };
+}
+
+/** Ancestors from the node up to (not including) the strip ScrollView. */
+function ancestorsUpToStrip(node: ReactTestInstance) {
+  const out: ReactTestInstance[] = [];
+  let cur = node.parent;
+  while (cur && cur.type !== ScrollView) {
+    out.push(cur);
+    cur = cur.parent;
+  }
+  expect(cur).not.toBeNull(); // reached the strip
+  return out;
 }
 
 describe('InputBar remove buttons hit a 44pt touch target (#9606)', () => {
@@ -66,13 +80,29 @@ describe('InputBar remove buttons hit a 44pt touch target (#9606)', () => {
     });
   });
 
-  it.each([
+  const cases = [
     ['attachment remove', 'attachment-remove-att1'],
     ['pasted-text chip remove', 'pasted-text-chip-remove-7'],
-  ])('%s has effective size >= 44x44', (_label, testID) => {
+  ] as const;
+
+  it.each(cases)('%s has its own box >= 44x44 (no hitSlop)', (_label, testID) => {
     const node = tree.root.findByProps({ testID });
-    const { width, height } = effectiveSize(node);
+    const { width, height } = ownSize(node);
     expect(width).toBeGreaterThanOrEqual(44);
     expect(height).toBeGreaterThanOrEqual(44);
+    expect(node.props.hitSlop).toBeUndefined();
+  });
+
+  it.each(cases)('%s has no overflow:hidden ancestor before the strip', (_label, testID) => {
+    const node = tree.root.findByProps({ testID });
+    for (const anc of ancestorsUpToStrip(node)) {
+      expect(flat(anc).overflow).not.toBe('hidden');
+    }
+  });
+
+  it('pasted-text chip is at least as tall as its remove button', () => {
+    const node = tree.root.findByProps({ testID: 'pasted-text-chip-remove-7' });
+    const chip = tree.root.findByProps({ testID: 'pasted-text-chip-7' });
+    expect(ownSize(chip).height).toBeGreaterThanOrEqual(ownSize(node).height);
   });
 });
