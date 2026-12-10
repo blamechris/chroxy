@@ -164,7 +164,7 @@ export function stderrIndicatesUnknownResumeCompacted(lines, windowLines = 10) {
  * @param {boolean} [opts.projectAllowed] - the launch decision for the session folder (claude-setting-sources.js); absent means not allowed
  * @returns {string[]}
  */
-export function buildClaudeCliArgs({ model, permissionMode, allowedTools, skillsText, resumeSessionId, projectAllowed } = {}) {
+export function buildClaudeCliArgs({ model, permissionMode, allowedTools, skillsText, resumeSessionId, projectAllowed, hookSettingsPath } = {}) {
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -174,6 +174,12 @@ export function buildClaudeCliArgs({ model, permissionMode, allowedTools, skills
   ]
   const allowed = projectAllowed === true
   args.push('--setting-sources', claudeSettingSourcesValueFor(allowed))
+  // #8704: a relocated (preview/test) daemon carries its permission hook in a
+  // per-daemon file passed here, never in the user-global settings.json.
+  if (typeof hookSettingsPath === 'string' && hookSettingsPath.length > 0) {
+    assertSafeArgvValue(hookSettingsPath, 'hookSettingsPath')
+    args.push('--settings', hookSettingsPath)
+  }
 
   if (model) {
     args.push('--model', model)
@@ -591,6 +597,25 @@ export class CliSession extends BaseSession {
       this._hookManager.register()
     }
 
+    // #8704: a relocated daemon's hook lives in a per-daemon --settings file.
+    // It is (re)written on EVERY start, respawns included, and a failure stops
+    // the start: claude must never run with --settings missing or stale, which
+    // would leave the session with no permission hook at all.
+    this._hookSettingsPath = null
+    if (this._hookManager?.scopedSettingsPath && this._usesScopedHookSettings()) {
+      try {
+        this._hookSettingsPath = this._hookManager.prepareScopedSettings()
+      } catch (err) {
+        const message = `Failed to write the permission hook settings: ${err.message}. The session was not started.`
+        ;(this._log || log).error(message)
+        this.emit('error', { message })
+        // Latch like a user Stop: the next input re-runs start() (and so the
+        // write) instead of sitting in the pending queue forever (#7438).
+        this._stoppedByUser = true
+        return
+      }
+    }
+
     // #7337: must run BEFORE _spawnPersistentProcess, which is where
     // _buildChildEnv() reads `_permissionModeFile` to point the child at it.
     this._ensurePermissionModeSidecar()
@@ -620,6 +645,15 @@ export class CliSession extends BaseSession {
     })
   }
 
+  /**
+   * Whether this session carries its permission hook in the per-daemon
+   * `--settings` file (#8704). A subclass whose claude runs where that host path
+   * is not visible (DockerSession) returns false and gets neither the flag nor the file.
+   */
+  _usesScopedHookSettings() {
+    return true
+  }
+
   /** Build the argv for the decided project-settings scope and spawn the persistent process. */
   _launchPersistent(projectAllowed) {
     // Skills MVP (#2957) — append shared skills to the Claude CLI system prompt.
@@ -639,6 +673,7 @@ export class CliSession extends BaseSession {
       skillsText,
       resumeSessionId: this._sessionId,
       projectAllowed,
+      hookSettingsPath: this._hookSettingsPath || undefined,
     })
 
     const resumeNote = this._sessionId ? ` (resume ${this._sessionId})` : ''
@@ -678,6 +713,10 @@ export class CliSession extends BaseSession {
       // This limits the blast radius if a tool reads process.env — the hook secret
       // only authorises POST /permission, not the WebSocket API.
       ...(this._port ? { CHROXY_HOOK_SECRET: this._hookSecret } : {}),
+      // #8704: tells permission-hook.sh a per-daemon --settings copy is in play,
+      // so a user-level chroxy entry (unmarked) stays inert instead of doubling
+      // every prompt. Only in scoped mode; stripped from ambient env by buildSpawnEnv.
+      ...(this._hookSettingsPath ? { CHROXY_SCOPED_HOOK: '1' } : {}),
     }
     return buildSpawnEnv('claude', extras)
   }

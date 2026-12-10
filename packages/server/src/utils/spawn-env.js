@@ -156,6 +156,8 @@ export const CHROXY_INHERITED_SESSION_ENV = [
   // would make a claude-cli child's legitimate user-level permission hook
   // inert, so every builder strips it and ClaudeTuiSession re-adds its own.
   'CHROXY_TUI_CHILD',
+  // #8704: per-session too: set only by a claude-cli session using a per-daemon --settings file.
+  'CHROXY_SCOPED_HOOK',
 ]
 
 /**

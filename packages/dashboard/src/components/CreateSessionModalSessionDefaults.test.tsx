@@ -231,15 +231,31 @@ describe('CreateSessionModal select styling (#8611)', () => {
 })
 
 describe('CreateSessionModal effective provider (#8277)', () => {
-  it('falls back to the first offered provider when the saved default is not offered', () => {
+  it('selects nothing and shows a notice when the saved default is not offered (#8704)', () => {
     mockStoreState.availableProviders = [{ name: 'codex', capabilities: {}, auth: READY }, { name: 'claude-sdk', capabilities: {}, auth: READY }]
     mockStoreState.defaultProvider = 'claude-tui'
-    // The notice only applies to Claude-family providers, so its absence proves
-    // the form's provider STATE is codex, not just what the select displays.
     mockStoreState.sessionDefaultsNotice = { model: 'opus-4-6' }
     renderModal()
-    expect((screen.getByLabelText('Select provider') as HTMLSelectElement).value).toBe('codex')
-    expect(screen.queryByTestId('session-defaults-notice')).not.toBeInTheDocument()
+    expect((screen.getByLabelText('Select provider') as HTMLSelectElement).value).toBe('')
+    const notice = screen.getByTestId('provider-not-offered-notice')
+    expect(notice.textContent).toContain('not offered by this server')
+    expect(notice.textContent).toContain('Claude Code (TUI)')
+    expect((screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
+  it('creates with the provider the user chose after the notice (#8704)', () => {
+    mockStoreState.availableProviders = [{ name: 'codex', capabilities: {}, auth: READY }, { name: 'claude-sdk', capabilities: {}, auth: READY }]
+    mockStoreState.defaultProvider = 'claude-tui'
+    const onCreate = vi.fn()
+    render(
+      <CreateSessionModal open onClose={vi.fn()} onCreate={onCreate} initialCwd="/tmp/x" knownCwds={[]} existingNames={[]} />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    expect(onCreate).not.toHaveBeenCalled()
+    fireEvent.change(screen.getByLabelText('Select provider'), { target: { value: 'claude-sdk' } })
+    expect(screen.queryByTestId('provider-not-offered-notice')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+    expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({ provider: 'claude-sdk' }))
   })
 })
 
@@ -264,13 +280,13 @@ describe('CreateSessionModal first open after the saved default changes (#9181)'
     expect((screen.getByLabelText('Select provider') as HTMLSelectElement).value).toBe('gemini')
   })
 
-  it('still falls back to the first offered provider when the saved default is not offered', () => {
+  it('still selects nothing when the saved default is not offered', () => {
     mockStoreState.availableProviders = [
       { name: 'codex', capabilities: {}, auth: READY },
       { name: 'gemini', capabilities: {}, auth: READY },
     ]
     mockStoreState.defaultProvider = 'docker-cli'
     renderModal()
-    expect((screen.getByLabelText('Select provider') as HTMLSelectElement).value).toBe('codex')
+    expect((screen.getByLabelText('Select provider') as HTMLSelectElement).value).toBe('')
   })
 })

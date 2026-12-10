@@ -1,6 +1,6 @@
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'fs'
-import { join, resolve } from 'path'
-import { configDir, defaultConfigDir } from './config-dir.js'
+import { join } from 'path'
+import { configDir, defaultConfigDir, sameDir } from './config-dir.js'
 import { writeFileRestricted } from './platform.js'
 
 /**
@@ -58,38 +58,6 @@ export const EPHEMERAL_ENTRIES = new Set(['supervisor.pid', 'update.lock'])
  * copy. If this drifts, the message is less pointed; nothing goes unreported.
  */
 export const HIGH_CONSEQUENCE_ENTRIES = ['config.json', 'server-identity.json', 'credentials.json']
-
-/**
- * Do two paths name the same directory?
- *
- * Compared by device + inode, not by string. A string compare has to get
- * symlinks, bind mounts, case-insensitive filesystems, trailing slashes and
- * `..` spellings all right at once, and the repo has been bitten by exactly
- * that class before (#6928's separator handling, and a case-insensitive
- * `~/Projects` path that compared unequal to its own realpath). dev+ino is
- * true identity and sidesteps every one of them.
- *
- * Windows reports `ino` as 0 on some filesystems, so fall back to a normalized
- * (case-insensitive there) path compare when either inode is unusable.
- *
- * The stat is `{ bigint: true }` on purpose: an NTFS file ID is 64 bits, and a
- * plain stat hands it back as a double that loses everything above 2^53, so two
- * different directories created back to back can round to the same Number and
- * read as one (#8750). BigInt `dev`/`ino` are exact.
- */
-function sameDir(a, b, statImpl = statSync) {
-  try {
-    const sa = statImpl(a, { bigint: true })
-    const sb = statImpl(b, { bigint: true })
-    if (sa.ino && sb.ino) return sa.dev === sb.dev && sa.ino === sb.ino
-  } catch {
-    // One side is missing or unreadable — fall through to the path compare,
-    // which correctly reports two different paths as different.
-  }
-  const na = resolve(a)
-  const nb = resolve(b)
-  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb
-}
 
 /**
  * @typedef {object} StrandedState
