@@ -147,8 +147,9 @@ describe('CreateSessionModal fresh-open guard (#2679)', () => {
       />,
     )
 
-    // Provider should fall back to first available
-    expect(screen.getByLabelText(/select provider/i)).toHaveValue('claude-sdk')
+    // #8704: no silent substitution; the user is asked to choose
+    expect(screen.getByLabelText(/select provider/i)).toHaveValue('')
+    expect(screen.getByTestId('provider-not-offered-notice')).toBeInTheDocument()
   })
 
   it('does not pass the persisted Claude default model when creating a Codex session', () => {

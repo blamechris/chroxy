@@ -20,7 +20,7 @@ import {
 } from '@chroxy/protocol'
 import type { DirectoryListing, DirectoryEntry } from '../store/types'
 import { PROVIDER_LABELS, getProviderInfo } from '../lib/provider-labels'
-import { resolveEffectiveProvider } from '../lib/effective-provider'
+import { resolveOfferedProvider } from '../lib/effective-provider'
 import type { SessionDefaultsNotice } from '../store/session-defaults'
 import { isImeComposing } from '../utils/ime'
 
@@ -178,6 +178,16 @@ function selectedProviderPermissionModeDescription(
 // `auth.detail` — which does know the flag — takes precedence at the render
 // site, exactly as before. The fallback now states the billing that is
 // actually in force.
+
+/** #8704: why the provider field is empty, and what to do. */
+function providerNotOfferedText(saved: string, available: ReadonlyArray<{ name: string }>): string {
+  const offered = available.map(p => PROVIDER_LABELS[p.name] || p.name).join(', ')
+  const label = PROVIDER_LABELS[saved] || saved
+  const lead = saved && !available.some(p => p.name === saved)
+    ? `Your saved provider (${label}) is not offered by this server.`
+    : 'The provider you had selected is no longer offered by this server.'
+  return `${lead} Choose one to continue: ${offered}.`
+}
 
 /**
  * Billing context per provider — helps users understand cost implications.
@@ -570,9 +580,10 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     cwdValRef.current = cwdValue
     setNameManuallyEdited(false)
     setNameError('')
-    // Normalize provider: if server has responded with available providers and
-    // the persisted default isn't in the list, fall back to first available
-    const resolvedProvider = resolveEffectiveProvider(defaultProvider, availableProviders)
+    // #8704: if the server has responded with its providers and the saved default
+    // is not among them, select nothing (the notice asks the user to choose)
+    // instead of silently substituting another provider.
+    const resolvedProvider = resolveOfferedProvider(defaultProvider, availableProviders)
     setProvider(resolvedProvider)
     setShowAdvanced(false)
     const initialProvider = availableProviders.find(p => p.name === resolvedProvider)
@@ -600,13 +611,14 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   }, [open, initialCwd, existingNames, availableProviders, defaultProvider, projectNaming])
 
   // Keep provider in sync while modal is open: if availableProviders changes
-  // and the current provider is no longer valid, fall back to first available.
+  // and the current provider is no longer offered, clear it (#8704) so the user
+  // chooses; never swap in another provider silently.
   // This runs independently of the fresh-open guard above (#2679).
   useEffect(() => {
     if (!open || availableProviders.length === 0) return
     // Functional update: it applies on top of a fresh-open resolution queued in
     // the same commit instead of overriding it with the stale `provider` (#9181).
-    setProvider(current => resolveEffectiveProvider(current, availableProviders))
+    setProvider(current => (current === '' ? current : resolveOfferedProvider(current, availableProviders)))
   }, [open, availableProviders])
 
   useEffect(() => {
@@ -639,6 +651,9 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // resolve `selectedProviderUnready` once and reuse it for the panel +
   // submit gate + button disabled state.
   const selectedProviderInfo = availableProviders.find(p => p.name === provider)
+  // #8704: the saved/previous provider is not offered by this server and the
+  // user has not chosen another one yet. Create stays disabled until they do.
+  const providerNotChosen = availableProviders.length > 0 && provider === ''
   const selectedConnection = selectedProviderInfo?.connections?.find(connection => connection.id === connectionId)
   const selectedConnectionUnready = selectedConnection?.readiness.state === 'blocked' || selectedConnection?.readiness.state === 'unsupported'
   const selectedProviderUnready = selectedConnection
@@ -705,6 +720,8 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     // visually disabled, but the click path checks here for defence in
     // depth (e.g. keyboard activation racing a store update).
     if (selectedProviderUnready) return
+    // #8704: no provider chosen (the saved one is not offered): never guess.
+    if (!provider) return
     if (permissionMode === 'auto' && selectedProviderAutoBlocked) return
     const model = resolveCreateSessionModel(provider, defaultModel, modelsByProvider)
     onCreate({ name: trimmed || undefined, cwd: cwdValRef.current.trim(), provider, connectionId: connectionId || undefined, model, ...advancedChoices })
@@ -1061,6 +1078,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
             onChange={e => setProvider(e.target.value)}
             aria-label="Select provider"
           >
+            {provider === '' && <option value="" disabled>Choose a provider</option>}
             {availableProviders.length > 0
               ? availableProviders.map(p => {
                   const unready = p.auth?.ready === false
@@ -1096,6 +1114,13 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 </>
             }
           </select>
+          {providerNotChosen && (
+            <span className="provider-fix-hint" role="alert" data-testid="provider-not-offered-notice">
+              <span className="provider-fix-hint-body">
+                {providerNotOfferedText(defaultProvider, availableProviders)}
+              </span>
+            </span>
+          )}
           {/* #8265: say where the preselection came from, so a saved
               override is never mistaken for the daemon's default. */}
           {provider === defaultProvider && defaultProviderSource !== 'builtin' ? (
@@ -1514,8 +1539,8 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           className="btn-modal-create"
           onClick={submit}
           type="button"
-          disabled={isCreating || selectedProviderUnready}
-          title={selectedProviderUnready ? 'Selected provider is not configured — see fix-hint above' : undefined}
+          disabled={isCreating || selectedProviderUnready || providerNotChosen}
+          title={providerNotChosen ? 'Choose a provider first' : selectedProviderUnready ? 'Selected provider is not configured — see fix-hint above' : undefined}
         >
           {isCreating ? 'Creating...' : 'Create'}
         </button>
