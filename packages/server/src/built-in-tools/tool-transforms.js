@@ -906,6 +906,15 @@ const GREP_FALLBACK_BATCH_CHARS = 32768
 export const GREP_NOTE_PREFIX = 'chroxy-grep-note: '
 
 /**
+ * `git ls-files --others` warns (exit 0) about an untracked directory it cannot
+ * open. It is the same skip the find lister notes, written by git on the script's
+ * stderr with no prefix, so it is recognised by shape. Anchored on both ends and
+ * on the exact "Permission denied" tail: any other warning, and `fatal:` lines,
+ * stay errors (#9005).
+ */
+const GIT_UNREADABLE_DIR_WARNING = /^warning: could not open directory '.*': Permission denied$/
+
+/**
  * Split fallback stderr into the lines that mean failure and the informational
  * notes. `errors` is empty when nothing but notes was written.
  *
@@ -916,7 +925,7 @@ export function splitGrepNotes(stderr) {
   const errors = []
   const notes = []
   for (const line of String(stderr ?? '').split('\n')) {
-    if (line.startsWith(GREP_NOTE_PREFIX)) notes.push(line)
+    if (line.startsWith(GREP_NOTE_PREFIX) || GIT_UNREADABLE_DIR_WARNING.test(line)) notes.push(line)
     else errors.push(line)
   }
   return { errors: errors.join('\n').trim(), notes: notes.join('\n') }
@@ -1199,7 +1208,9 @@ function buildGrepFallbackFunctions({ pattern, ci, ln, grepGlob }) {
     '    if [ -z "$f" ]; then ok=1; continue; fi',
     '    f=${f#./}',
     '    if [ -d "$1/$f" ] && [ ! -L "$1/$f" ]; then',
-    `      printf '%s%s: Permission denied (skipped)\\n' ${shellQuote(GREP_NOTE_PREFIX)} "$__gx_root/$2$f" >&2`,
+    // %q (bash) escapes control characters, so a newline in a directory name
+    // cannot split the one-line note (#9005).
+    `      printf '%s%q: Permission denied (skipped)\\n' ${shellQuote(GREP_NOTE_PREFIX)} "$__gx_root/$2$f" >&2`,
     '      continue',
     '    fi',
     '    __gx_consider "$2$f"',
