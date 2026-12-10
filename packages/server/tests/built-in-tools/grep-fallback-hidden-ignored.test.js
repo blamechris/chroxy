@@ -655,6 +655,40 @@ describe('Grep grep-fallback skips hidden and ignored files (#7981)', { skip: SK
         }
       })
 
+      it('git\'s unreadable-directory warning on a no-match search is NOT an error (#9005)', { skip: POSIX_PERMS || SKIP_GIT }, () => {
+        const root = path.join(base, 'conf-gitwarn')
+        write(path.join(root, 'a.txt'), 'nothing here\n')
+        write(path.join(root, 'priv', 'p.txt'), 'NEEDLE x\n')
+        const g = gitInit(root)
+        g('add', 'a.txt')
+        chmodSync(path.join(root, 'priv'), 0o000)
+        try {
+          const r = runConfined(root, binGit)
+          assert.equal(r.body, '')
+          assert.ok(r.stderr.includes('could not open directory'), `git should have warned: ${r.stderr}`)
+          assert.equal(r.errors, '', 'the git warning alone must not turn "No matches" into "Grep failed"')
+        } finally {
+          chmodSync(path.join(root, 'priv'), 0o755)
+        }
+      })
+
+      it('a skip note neutralises control characters in the directory name (#9005)', { skip: POSIX_PERMS }, () => {
+        const root = path.join(base, 'conf-nl')
+        write(path.join(root, 'a.txt'), 'nothing here\n')
+        const odd = path.join(root, 'bad\nname')
+        write(path.join(odd, 'p.txt'), 'NEEDLE x\n')
+        chmodSync(odd, 0o000)
+        try {
+          const bin = makeBin('bin-conf-nl', [['grep', GREP], ['find', FIND], ...(TEST_BIN ? [['test', TEST_BIN]] : [])])
+          const r = runConfined(root, bin)
+          assert.equal(r.body, '')
+          assert.equal(r.stderr.trim().split('\n').length, 1, `the note must stay one line: ${JSON.stringify(r.stderr)}`)
+          assert.equal(r.errors, '')
+        } finally {
+          chmodSync(odd, 0o755)
+        }
+      })
+
       it('a refusal under maskExit is still an error through the wrapper', () => {
         const root = path.join(base, 'conf-refuse')
         write(path.join(root, 'a.txt'), 'NEEDLE a\n')
@@ -684,6 +718,12 @@ describe('Grep grep-fallback skips hidden and ignored files (#7981)', { skip: SK
         assert.equal(splitGrepNotes(`${n}\ngrep: x: gone\n`).errors, 'grep: x: gone')
         assert.equal(splitGrepNotes('Grep failed: boom\n').errors, 'Grep failed: boom')
         assert.deepEqual(splitGrepNotes(undefined), { errors: '', notes: '' })
+        // git's own warning for an unreadable untracked directory (#9005)
+        const w = "warning: could not open directory 'priv/': Permission denied"
+        assert.deepEqual(splitGrepNotes(`${w}\n`), { errors: '', notes: w })
+        assert.equal(splitGrepNotes(`${w}\ngrep: x: gone\n`).errors, 'grep: x: gone')
+        assert.equal(splitGrepNotes('warning: something else\n').errors, 'warning: something else')
+        assert.equal(splitGrepNotes("fatal: could not open directory 'x/': Permission denied\n").errors.startsWith('fatal'), true)
       })
     })
 
