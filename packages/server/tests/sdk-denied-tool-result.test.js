@@ -102,6 +102,27 @@ describe('SdkSession -- denied tool result (#8936)', () => {
     })
   }
 
+  // #9630: the SDK's cancelled sentence is its echo of a denial, not unknown text.
+  const warnsFor = async (sentence) => {
+    const h = harness(deniedWith(sentence))
+    const warns = []
+    h.session._log = { warn: (m) => warns.push(m), info() {}, debug() {}, error() {} }
+    await h.session.sendMessage('go')
+    h.session.destroy()
+    return { warns, results: h.results }
+  }
+
+  it('a recorded denial echoed as the SDK cancelled sentence does not warn (#9630)', async () => {
+    const { warns, results } = await warnsFor(OTHER_SENTENCES[0])
+    assert.equal(results[0].result, 'User denied')
+    assert.deepEqual(warns.filter((m) => /unrecognised refusal/.test(m)), [])
+  })
+
+  it('CONTROL: genuinely unknown text on a recorded denial still warns (#9630)', async () => {
+    const { warns } = await warnsFor(OTHER_SENTENCES[4])
+    assert.equal(warns.filter((m) => /unrecognised refusal/.test(m)).length, 1)
+  })
+
   it('CONTROL: an unrecorded error that is not a known refusal stays as is', async () => {
     const results = await run(() => (async function* () {
       yield writeStart
