@@ -998,6 +998,7 @@ export class CliSession extends BaseSession {
    */
   daemonTurnRefusal() {
     if (this._processReady) return null
+    // `_stoppedByUser` is also the "retired by a watchdog (#9287) or the Stop timer, revivable by the next send" latch.
     return (this._stoppedByUser || this._spawnRefusal) ? 'stopped' : 'not-ready'
   }
 
@@ -1203,7 +1204,8 @@ export class CliSession extends BaseSession {
    * hardTimeoutMs / streamStallTimeoutMs (#3749 / #3899 / #4467).
    *
    * Stall timer is only armed when `_streamStallTimeoutMs > 0` —
-   * operators can disable the active-recovery path via config 0.
+   * operators can disable the active-recovery path via config 0 — and
+   * while no foreground tool call of this turn is in flight (#9287).
    *
    * All timers are cleared at the top of every call, so any activity-
    * triggered reset (`_handleStdoutLine`) restarts the silence windows
@@ -1227,11 +1229,44 @@ export class CliSession extends BaseSession {
       this._handleHardTimeout()
     }, this._hardTimeoutMs)
     // #4467: only arm if configured > 0 (operators can disable).
-    if (this._streamStallTimeoutMs > 0) {
+    // #9287: NOT while a foreground tool is in flight. The stall timer resets only on child
+    // stdout and a running Bash build/test is silent for as long as it runs; the stall path
+    // now retires the child (killing that tool), and it exists to catch a dead API stream,
+    // not a working tool. The soft warning and the hard cap stay armed as the backstops.
+    if (this._streamStallTimeoutMs > 0 && this._turnToolIds.size === 0) {
       this._streamStallTimeout = setTimeout(() => {
         this._streamStallTimeout = null
         this._handleStreamStall()
       }, this._streamStallTimeoutMs)
+    }
+  }
+
+  /**
+   * #9287: the tools this turn started and has not yet had a result for. Kept beside
+   * BaseSession's `_inFlightToolStarts` (which a confirmed-backgrounded subagent leaves
+   * populated past its turn) so that only THIS turn's tools gate the stall timer; it is
+   * emptied at every turn end.
+   */
+  get _turnToolIds() {
+    return this.__turnToolIds || (this.__turnToolIds = new Set())
+  }
+
+  _trackToolStart(toolUseId, tool) {
+    super._trackToolStart(toolUseId, tool)
+    if (typeof toolUseId !== 'string' || toolUseId.length === 0) return
+    const wasEmpty = this._turnToolIds.size === 0
+    this._turnToolIds.add(toolUseId)
+    // The line carrying this start armed the timers before it was handled: drop the
+    // stall timer now rather than at the next line.
+    if (wasEmpty && this._isBusy) this._armResultTimeout()
+  }
+
+  _trackToolResult(toolUseId) {
+    super._trackToolResult(toolUseId)
+    if (this._turnToolIds.delete(toolUseId) && this._turnToolIds.size === 0 && this._isBusy) {
+      // Drained: the tool_result line armed the timers BEFORE it was handled (no stall timer,
+      // the tool was still in flight), so re-arm for the silence that follows it.
+      this._armResultTimeout()
     }
   }
 
@@ -2076,6 +2111,7 @@ export class CliSession extends BaseSession {
   // an override that drops it silently disables the exemption.
   _clearMessageState(opts) {
     super._clearMessageState(opts)
+    this._turnToolIds.clear() // #9287: nothing of this turn gates the next turn's stall timer
     this._waitingForAnswer = false
     this._pendingQuestion = null // #7457 -- co-located with the flag.
     this._currentCtx = null

@@ -283,4 +283,69 @@ if (typeof mock.module !== 'function') {
       })
     })
   }
+
+  // #9287 follow-up: the stall timer must not retire a child that is silently running a foreground tool.
+  const line = (o) => JSON.stringify(o)
+  const toolStart = (id) => line({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id, name: 'Bash', input: {} } } })
+  const toolResult = (id) => line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } })
+
+  describe('claude-cli: stream-stall timer vs a silent foreground tool (#9287)', { skip: SKIP_WIN }, () => {
+    const wd = WATCHDOGS[0]
+    const hard = WATCHDOGS[1]
+
+    async function busyWithTool(t, opts) {
+      const session = await startedSession(opts)
+      for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout']) {
+        if (session[k]) { clearTimeout(session[k]); session[k] = null }
+      }
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      await session.sendMessage('run the build')
+      session._rl.emit('line', toolStart('tool-1'))
+      assert.equal(session._turnToolIds.size, 1, 'positive control: the tool is in flight')
+      return session
+    }
+
+    it('does not fire (or retire) while a tool runs silently past streamStallTimeoutMs', async (t) => {
+      const session = await busyWithTool(t, wd.opts)
+      const child = session._child
+      const w = watch(session)
+      t.mock.timers.tick(STALL_MS * 4)
+      assert.equal(session._isBusy, true)
+      assert.equal(session._child, child, 'the child is not retired')
+      assert.equal(w.results.length, 0)
+      assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 0)
+    })
+
+    it('re-arms once the tool_result arrives and fires on the silence after it', async (t) => {
+      const session = await busyWithTool(t, wd.opts)
+      const child = session._child
+      const w = watch(session)
+      t.mock.timers.tick(STALL_MS * 3)
+      session._rl.emit('line', toolResult('tool-1'))
+      assert.equal(session._turnToolIds.size, 0)
+      t.mock.timers.tick(STALL_MS - 1)
+      assert.equal(session._isBusy, true, 'a full window of silence has not passed yet')
+      t.mock.timers.tick(1)
+      assert.equal(session._isBusy, false)
+      assert.equal(session._child, null)
+      assert.notEqual(session._child, child)
+      assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 1)
+    })
+
+    it('the hard timeout still fires during a long tool and retires the child', async (t) => {
+      const session = await busyWithTool(t, hard.opts)
+      const w = watch(session)
+      t.mock.timers.tick(HARD_MS)
+      assert.equal(session._isBusy, false)
+      assert.equal(session._child, null)
+      assert.equal(w.results.length, 1)
+      assert.equal(w.results[0].interrupted, true)
+    })
+
+    it('a turn end forgets its tools: the next turn\'s stall timer is armed', async (t) => {
+      const session = await busyWithTool(t, wd.opts)
+      session._clearMessageState()
+      assert.equal(session._turnToolIds.size, 0)
+    })
+  })
 }
