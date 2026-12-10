@@ -392,6 +392,28 @@ describe('computeHintPosition placement (#9605)', () => {
     expect(short.bottom).toBe(206);
   });
 
+  it('flips in host-local space: a sheet below the status bar is not covered by the top inset', () => {
+    const sheet = { x: 0, y: 200, width: 400, height: 600 };
+    // anchor 10pt from the sheet's top edge (window y 210), inset 59 < frame.y so no overlap,
+    // but there is no room for the bubble above -> flip below.
+    expect(computeHintPosition({ x: 0, y: 210, width: 40, height: 40 }, sheet, { ...ZERO, top: 59 }).top).toBe(10 + 40 + 6);
+    // 60pt from the top edge: 60 - 6 - 32 = 22 >= 8, and the inset does not overlap -> stays above.
+    expect(computeHintPosition({ x: 0, y: 260, width: 40, height: 40 }, sheet, { ...ZERO, top: 59 }).top).toBeUndefined();
+  });
+
+  it('does not double count an inset a window already starts below', () => {
+    const win = { x: 0, y: 24, width: 400, height: 776 };
+    // localY 50: 50 - 6 - 32 = 12 >= max(0, 24 - 24) + 8 -> above. Counting the full inset (24 + 8 = 32) would flip.
+    expect(computeHintPosition({ x: 0, y: 74, width: 40, height: 40 }, win, { ...ZERO, top: 24 }).top).toBeUndefined();
+  });
+
+  it('counts only the bottom inset that overlaps the host', () => {
+    const frame = { x: 0, y: 0, width: 400, height: 120 };
+    // window is 220 tall: 100pt below the host swallows the 34pt inset entirely.
+    const pos = computeHintPosition({ x: 0, y: 10, width: 40, height: 80 }, frame, { ...ZERO, bottom: 34 }, 220);
+    expect(pos.top).toBe(120 - 0 - 8 - HINT_EST_HEIGHT);
+  });
+
   it('keeps a below-placed hint clear of the bottom inset', () => {
     const frame = { x: 0, y: 0, width: 400, height: 100 };
     const pos = computeHintPosition({ x: 0, y: 10, width: 40, height: 80 }, frame, { ...ZERO, bottom: 34 });
@@ -420,6 +442,15 @@ describe('HintHost frame, insets and host stack (#9605)', () => {
     act(() => { button().props.onLongPress({}); });
     // anchor window y 400 -> host-local 376; bottom = hostHeight(1000) - 376 + gap.
     expect(slotStyle().bottom).toBe(1000 - 376 + 6);
+  });
+
+  it('re-measures the host when a hint shows, picking up a moved window position', () => {
+    mount(<HintPressable testID="btn" accessibilityLabel="Attach file" onPress={jest.fn()}><Text>x</Text></HintPressable>);
+    layoutHost();
+    // The host moves without any onLayout (sheet animated into place).
+    hostFrame = { x: 0, y: 100, width: 750, height: 1000 };
+    act(() => { button().props.onLongPress({}); });
+    expect(slotStyle().bottom).toBe(1000 - 300 + 6);
   });
 
   it('flips below using the safe-area top inset from context', () => {

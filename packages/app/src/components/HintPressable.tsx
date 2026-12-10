@@ -224,15 +224,20 @@ export function computeHintPosition(
   anchor: HintAnchor,
   frame: HintFrame,
   insets: EdgeInsets = ZERO_INSETS,
+  windowHeight: number = frame.y + frame.height,
 ): { left: number; top?: number; bottom?: number } {
   const width = Math.min(HINT_MAX_WIDTH, frame.width - HINT_EDGE * 2);
   const localX = anchor.x - frame.x;
   const localY = anchor.y - frame.y;
   const centre = localX + anchor.width / 2;
   const left = Math.max(HINT_EDGE, Math.min(centre - width / 2, frame.width - width - HINT_EDGE));
-  if (anchor.y - HINT_GAP - HINT_EST_HEIGHT < insets.top + HINT_EDGE) {
+  // Only the part of each inset that overlaps the host counts: a sheet or
+  // modal window that already starts below the status bar is not covered by it.
+  const topInset = Math.max(0, insets.top - frame.y);
+  const bottomInset = Math.max(0, insets.bottom - (windowHeight - (frame.y + frame.height)));
+  if (localY - HINT_GAP - HINT_EST_HEIGHT < topInset + HINT_EDGE) {
     const top = localY + anchor.height + HINT_GAP;
-    const maxTop = frame.height - insets.bottom - HINT_EDGE - HINT_EST_HEIGHT;
+    const maxTop = frame.height - bottomInset - HINT_EDGE - HINT_EST_HEIGHT;
     return { left, top: Math.min(top, maxTop) };
   }
   return { left, bottom: frame.height - localY + HINT_GAP };
@@ -262,7 +267,7 @@ export function HintHost() {
     return () => useHintStore.getState().unregisterHost(id);
   }, []);
 
-  const onLayout = useCallback(() => {
+  const measure = useCallback(() => {
     const node = rootRef.current;
     if (!node || typeof node.measureInWindow !== 'function') return;
     node.measureInWindow((x, y, width, height) => {
@@ -273,13 +278,19 @@ export function HintHost() {
     });
   }, []);
 
+  const show = Boolean(isActive && text && anchor);
+  // onLayout does not fire when only the host's window position changes (sheet
+  // moved, presentation animation), so re-measure when a hint is about to show.
+  useEffect(() => {
+    if (show) measure();
+  }, [show, text, anchor, measure]);
+
   const host = frame ?? { x: 0, y: 0, width: window.width, height: window.height };
-  const show = isActive && text && anchor;
   const width = Math.min(HINT_MAX_WIDTH, host.width - HINT_EDGE * 2);
   return (
-    <View ref={rootRef} onLayout={onLayout} pointerEvents="none" style={StyleSheet.absoluteFill} testID="hint-host">
-      {show ? (
-        <View style={[styles.slot, { width }, computeHintPosition(anchor, host, insets)]}>
+    <View ref={rootRef} onLayout={measure} pointerEvents="none" style={StyleSheet.absoluteFill} testID="hint-host">
+      {show && anchor ? (
+        <View style={[styles.slot, { width }, computeHintPosition(anchor, host, insets, window.height)]}>
           <View style={styles.bubble} accessible={false} importantForAccessibility="no-hide-descendants">
             <Text style={styles.text} testID="hint-text">{text}</Text>
           </View>
