@@ -293,7 +293,19 @@ export function NotificationBanners({
         // `permissionStatus` again rather than closing over this value, because
         // the socket can drop (or the deadline pass) between the render and the
         // click and nothing re-renders on either — the #6308 TOCTOU.
-        const status: PermissionBannerStatus = isPermission ? permissionStatus(n) : 'actionable'
+        //
+        // #9222 — a session that left the roster never comes back under the same
+        // id, so its permission can no longer be answered whatever the prompt
+        // message says (or fails to say: absence is read as "pending" by
+        // `permissionNotificationStatus`). The row already labels such a session
+        // "No longer open"; it must not also offer live Allow/Deny. Only
+        // UNLISTED forces `not-pending`: a listed session (including one still
+        // starting) keeps the conservative store-driven status.
+        const status: PermissionBannerStatus = !isPermission
+          ? 'actionable'
+          : isSessionListed(n.sessionId)
+            ? permissionStatus(n)
+            : 'not-pending'
         return (
         <div
           key={n.id}
