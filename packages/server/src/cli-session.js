@@ -602,13 +602,16 @@ export class CliSession extends BaseSession {
     // the start: claude must never run with --settings missing or stale, which
     // would leave the session with no permission hook at all.
     this._hookSettingsPath = null
-    if (this._hookManager?.scopedSettingsPath) {
+    if (this._hookManager?.scopedSettingsPath && this._usesScopedHookSettings()) {
       try {
         this._hookSettingsPath = this._hookManager.prepareScopedSettings()
       } catch (err) {
         const message = `Failed to write the permission hook settings: ${err.message}. The session was not started.`
         ;(this._log || log).error(message)
         this.emit('error', { message })
+        // Latch like a user Stop: the next input re-runs start() (and so the
+        // write) instead of sitting in the pending queue forever (#7438).
+        this._stoppedByUser = true
         return
       }
     }
@@ -640,6 +643,15 @@ export class CliSession extends BaseSession {
         this.emit('error', { message: `Failed to start the Claude process: ${err.message}` })
       }
     })
+  }
+
+  /**
+   * Whether this session carries its permission hook in the per-daemon
+   * `--settings` file (#8704). A subclass whose claude runs where that host path
+   * is not visible (DockerSession) returns false and gets neither the flag nor the file.
+   */
+  _usesScopedHookSettings() {
+    return true
   }
 
   /** Build the argv for the decided project-settings scope and spawn the persistent process. */

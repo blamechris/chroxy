@@ -374,6 +374,11 @@ export class DockerSession extends CliSession {
    * Start the container asynchronously, then call super.start() which invokes
    * _spawnPersistentProcess() with the built Claude args.
    */
+  // The per-daemon --settings file is a host path the container cannot see (#8704).
+  _usesScopedHookSettings() {
+    return false
+  }
+
   start() {
     if (this._containerId) {
       super.start()

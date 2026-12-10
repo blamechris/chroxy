@@ -248,6 +248,31 @@ describe('permission hook scope under CHROXY_CONFIG_DIR (#8704)', () => {
       s.destroy()
     })
 
+    it('a failed start is retried by the next message and then spawns with --settings (#7438)', async () => {
+      if (process.platform === 'win32' || process.getuid?.() === 0) return
+      process.env.CHROXY_CONFIG_DIR = cfg
+      const { s, spawns, errors } = session()
+      chmodSync(cfg, 0o500)
+      s.start()
+      await settle()
+      chmodSync(cfg, 0o700)
+      assert.equal(spawns.length, 0)
+      assert.equal(errors.length, 1)
+      s._restartAfterStop()
+      await settle()
+      assert.equal(spawns.length, 1)
+      assert.ok(spawns[0].includes('--settings'))
+      s.destroy()
+    })
+
+    it('a DockerSession never gets the host-path --settings', async () => {
+      process.env.CHROXY_CONFIG_DIR = cfg
+      const { DockerSession } = await import('../src/docker-session.js')
+      const s = Object.create(DockerSession.prototype)
+      assert.equal(s._usesScopedHookSettings(), false)
+      assert.equal(CliSession.prototype._usesScopedHookSettings.call({}), true)
+    })
+
     it('a default daemon sets neither --settings nor CHROXY_SCOPED_HOOK', async () => {
       delete process.env.CHROXY_CONFIG_DIR
       const { s, spawns } = session()

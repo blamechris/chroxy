@@ -75,6 +75,9 @@ fi
 # per-daemon --settings file whose command carries `--scoped-settings`. That copy
 # alone decides; an unmarked copy (an orphan in the user-level settings) would
 # post the same request to the same daemon a second time, so it exits silently.
+# A nested claude launched by a tool inside a scoped session inherits
+# CHROXY_SCOPED_HOOK=1, so its unmarked user-level hook also exits 0: the same
+# posture as the CHROXY_TUI_CHILD precedent above.
 if [ "$CHROXY_SCOPED_HOOK" = "1" ]; then
   SCOPED_COPY=0
   for hook_arg in "$@"; do

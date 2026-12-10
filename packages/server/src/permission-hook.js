@@ -236,6 +236,7 @@ export function scopedHookCommand(hookScript) {
 function writeScopedHookSettings(filePath, hookScript = DEFAULT_HOOK_SCRIPT) {
   const root = configDir()
   mkdirSync(root, { recursive: true, mode: 0o700 })
+  // Kept as a guard against a caller passing a path outside the config dir.
   if (realpathSync(dirname(filePath)) !== realpathSync(root)) {
     throw new Error(`Refusing to write hook settings: ${filePath} is not inside the config dir`)
   }
