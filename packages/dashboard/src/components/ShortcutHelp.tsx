@@ -4,7 +4,7 @@
  * Triggered by pressing '?'. Shows all available shortcuts grouped by section.
  */
 import { useEffect } from 'react'
-import { useModalOverlay } from '../hooks/useModalOverlay'
+import { useModalOverlay, isEscapeConsumed } from '../hooks/useModalOverlay'
 
 export interface ShortcutEntry {
   keys: string
@@ -25,6 +25,7 @@ export function ShortcutHelp({ isOpen, onClose, shortcuts }: ShortcutHelpProps) 
     if (!isOpen) return
     const handler = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (isEscapeConsumed(e)) return
         const overlays = document.querySelectorAll('[data-modal-overlay]')
         if (overlays.length > 0 && overlays[overlays.length - 1] === backdropRef.current) {
           e.preventDefault()

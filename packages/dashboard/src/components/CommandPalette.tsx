@@ -2,7 +2,7 @@
  * CommandPalette — searchable command list overlay with keyboard navigation.
  */
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { useModalOverlay } from '../hooks/useModalOverlay'
+import { useModalOverlay, getTopmostOverlay, consumeEscape, restoreFocusToTopmostOverlay } from '../hooks/useModalOverlay'
 import { formatShortcutKeys } from '../utils/platform'
 import { isImeComposing } from '../utils/ime'
 
@@ -73,6 +73,30 @@ export function CommandPalette({ commands, isOpen, onClose, mruList }: CommandPa
     }
   }, [isOpen])
 
+  // #9206 — when opened over a modal, remember what held focus and give it
+  // back on close (Escape, action, backdrop). The capture happens during the
+  // closed->open render because the palette's own `autoFocus` input takes focus
+  // in the commit, before any effect could read the previous element. The
+  // restore runs in the effect cleanup, after the palette's DOM is gone, so an
+  // action that opened another modal has already placed focus and is left alone.
+  const capturedRef = useRef(false)
+  const underModalRef = useRef(false)
+  const savedFocusRef = useRef<HTMLElement | null>(null)
+  if (isOpen && !capturedRef.current) {
+    capturedRef.current = true
+    underModalRef.current = getTopmostOverlay() !== null
+    savedFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  }
+  useEffect(() => {
+    if (!isOpen) {
+      capturedRef.current = false
+      return
+    }
+    return () => {
+      if (underModalRef.current) restoreFocusToTopmostOverlay(savedFocusRef.current)
+    }
+  }, [isOpen])
+
   useEffect(() => {
     setSelectedIndex(0)
   }, [query])
@@ -106,6 +130,7 @@ export function CommandPalette({ commands, isOpen, onClose, mruList }: CommandPa
         break
       case 'Escape':
         e.preventDefault()
+        consumeEscape(e.nativeEvent)
         onClose()
         break
     }
