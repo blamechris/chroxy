@@ -7,6 +7,7 @@ import React from 'react';
 import TestRenderer, { act, ReactTestRenderer } from 'react-test-renderer';
 import { View } from 'react-native';
 import { InputBar } from '../../components/InputBar';
+import { realTouch } from '../../test-utils/realTouch';
 import { HintHost, useHintStore, HINT_TOAST_MS } from '../../components/HintPressable';
 
 jest.mock('../../utils/haptics', () => ({ hapticLight: jest.fn() }));
@@ -31,14 +32,9 @@ function mount(enterToSend: boolean, onToggleEnterMode: () => void = noop) {
 /** Short real tap on the toggle: grant then release through Pressability. */
 function tapToggle() {
   const host = renderer.root.findAll((n) => typeof n.type === 'string' && n.props?.testID === 'enter-mode-toggle')[0];
-  const evt = () => ({
-    persist: () => {},
-    currentTarget: { measure: (cb: (...a: number[]) => void) => cb(0, 0, 40, 40, 100, 400) },
-    timeStamp: Date.now(),
-    nativeEvent: { pageX: 0, pageY: 0, locationX: 0, locationY: 0, timestamp: Date.now(), touches: [] },
-  });
-  act(() => { host.props.onResponderGrant(evt()); });
-  act(() => { host.props.onResponderRelease(evt()); });
+  const touch = realTouch(host);
+  touch.start();
+  touch.end();
 }
 
 beforeAll(() => {

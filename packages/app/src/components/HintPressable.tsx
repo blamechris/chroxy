@@ -65,6 +65,8 @@ export const useHintStore = create<HintState>((set, get) => ({
 let hideTimer: ReturnType<typeof setTimeout> | null = null;
 
 function scheduleHide(token: number, ms: number): void {
+  // A stale token (a newer hint superseded it) must not replace the current hint's timer.
+  if (token !== useHintStore.getState().token) return;
   if (hideTimer) clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
     hideTimer = null;

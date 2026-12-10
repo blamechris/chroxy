@@ -8,8 +8,11 @@ import {
   computeHintPosition,
   resolveHintText,
   HINT_LINGER_MS,
+  HINT_MAX_MS,
   HINT_TOAST_MS,
 } from '../../components/HintPressable';
+
+import { realTouch } from '../../test-utils/realTouch';
 
 jest.mock('../../utils/haptics', () => ({ hapticLight: jest.fn() }));
 import { hapticLight } from '../../utils/haptics';
@@ -32,36 +35,6 @@ function mount(ui: React.ReactElement) {
 const hintText = () => renderer.root.findAllByProps({ testID: 'hint-text' }).map((n) => n.props.children)[0];
 const button = () => { const all = renderer.root.findAll((n) => n.props?.testID === 'btn' && typeof n.props?.onPress === 'function'); return all[all.length - 1]; };
 
-
-/**
- * Drive the host View's real Pressability responder handlers (grant/release)
- * so Pressable's own long-press timer and press suppression run for real.
- */
-function realTouch(host: ReactTestRenderer['root']) {
-  let active = false;
-  const evt = () => ({
-    persist: () => {},
-    // Pressability stores event.currentTarget as the responder and measures it.
-    currentTarget: { measure: (cb: (...a: number[]) => void) => cb(0, 0, 40, 40, 100, 400) },
-    target: {},
-    timeStamp: Date.now(),
-    nativeEvent: { pageX: 0, pageY: 0, locationX: 0, locationY: 0, timestamp: Date.now(), touches: [] },
-  });
-  return {
-    start: () => act(() => {
-      // The responder system only grants when the view agrees to respond
-      // (Pressability returns false while disabled).
-      if (host.props.onStartShouldSetResponder?.() === false) return;
-      host.props.onResponderGrant?.(evt());
-      active = true;
-    }),
-    end: () => act(() => {
-      if (!active) return;
-      active = false;
-      host.props.onResponderRelease?.(evt());
-    }),
-  };
-}
 
 beforeAll(() => {
   // jest-expo mocks View as a plain class with no native measure methods.
@@ -218,16 +191,17 @@ describe('HintPressable supersede, disabled, pressed opacity (#9604)', () => {
     act(() => { byId('b').props.onLongPress({}); });
     expect(textNow()).toBe('Second');
     expect(useHintStore.getState().token).toBe(tokenA + 1);
-    // A's original 4000ms timer would have fired at t=4000; it was replaced, so B survives past it.
-    act(() => { jest.advanceTimersByTime(3500); });
-    expect(textNow()).toBe('Second');
     // A stale token (A's) must be ignored by the store.
     act(() => { useHintStore.getState().hide(tokenA); });
     expect(textNow()).toBe('Second');
-    // Releasing A must not clear B.
+    // Releasing A (stale) must neither clear B nor cancel B's own auto-hide timer.
     act(() => { byId('a').props.onPressOut({}); });
-    act(() => { jest.advanceTimersByTime(HINT_LINGER_MS - 1); });
+    // t=4500: past A's original 4000ms timer and A's release linger; B survives.
+    act(() => { jest.advanceTimersByTime(3500); });
     expect(textNow()).toBe('Second');
+    // B's own timer (t=1000 + HINT_MAX_MS) still fires.
+    act(() => { jest.advanceTimersByTime(HINT_MAX_MS - 3500 + 1); });
+    expect(textNow()).toBeNull();
   });
 
   it('unmounting the first button while a second hint is up does not clear the second', () => {
