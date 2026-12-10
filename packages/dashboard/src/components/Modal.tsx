@@ -2,7 +2,7 @@
  * Modal — generic modal overlay with backdrop close and Escape key.
  */
 import { useId, useRef, useEffect, useCallback, type ReactNode } from 'react'
-import { useModalOverlay } from '../hooks/useModalOverlay'
+import { useModalOverlay, FOCUSABLE_SELECTOR } from '../hooks/useModalOverlay'
 import { isFreshKeyPress } from '../utils/keyboard'
 
 export interface ModalProps {
@@ -23,9 +23,6 @@ export interface ModalProps {
   /** Extra class on the dialog box, for a modal that needs its own sizing (#8611). */
   contentClassName?: string
 }
-
-const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), details > summary, [tabindex]:not([tabindex="-1"])'
 
 export function Modal({ open, onClose, title, children, maxWidth, closeOnBackdrop = true, contentClassName }: ModalProps) {
   const titleId = useId()

@@ -62,3 +62,109 @@ describe('Escape with a palette open over a Modal (#9198)', () => {
     expect(onModalClose).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('focus after the palette closes over a Modal (#9206)', () => {
+  function Harness({ paletteOpen, onModalClose = vi.fn(), cmds = commands, onPaletteClose = vi.fn(), modalOpen = true }: {
+    paletteOpen: boolean; onModalClose?: () => void; cmds?: Command[]; onPaletteClose?: () => void; modalOpen?: boolean
+  }) {
+    return (
+      <>
+        <Modal open={modalOpen} onClose={onModalClose} title="M">
+          <input data-testid="first" />
+          <input data-testid="second" />
+        </Modal>
+        <CommandPalette commands={cmds} isOpen={paletteOpen} onClose={onPaletteClose} />
+      </>
+    )
+  }
+
+  async function openOver(second = true) {
+    const utils = render(<Harness paletteOpen={false} />)
+    if (second) screen.getByTestId('second').focus()
+    utils.rerender(<Harness paletteOpen />)
+    // let the palette's own input take focus, as it does in the app
+    await new Promise(r => requestAnimationFrame(() => r(null)))
+    expect(document.activeElement).toBe(screen.getByRole('combobox'))
+    return utils
+  }
+
+  it('Escape restores the field that held focus and Tab stays in the modal', async () => {
+    const { rerender } = await openOver()
+    rerender(<Harness paletteOpen={false} />)
+    expect(document.activeElement).toBe(screen.getByTestId('second'))
+    fireEvent.keyDown(document.activeElement as Element, { key: 'Tab' })
+    expect(screen.getByTestId('modal-overlay').contains(document.activeElement)).toBe(true)
+    expect(document.activeElement).toBe(screen.getByTestId('first'))
+  })
+
+  it('selecting an action restores focus after it runs', async () => {
+    const action = vi.fn()
+    const cmds: Command[] = [{ id: 'a', name: 'Alpha', category: 'Cat', action }]
+    const { rerender } = render(<Harness paletteOpen={false} cmds={cmds} />)
+    screen.getByTestId('second').focus()
+    rerender(<Harness paletteOpen cmds={cmds} onPaletteClose={() => rerender(<Harness paletteOpen={false} cmds={cmds} />)} />)
+    fireEvent.click(screen.getByText('Alpha'))
+    expect(action).toHaveBeenCalled()
+    expect(document.activeElement).toBe(screen.getByTestId('second'))
+  })
+
+  it('clicking outside (backdrop) restores focus', async () => {
+    const { rerender } = render(<Harness paletteOpen={false} />)
+    screen.getByTestId('second').focus()
+    const close = () => rerender(<Harness paletteOpen={false} />)
+    rerender(<Harness paletteOpen onPaletteClose={close} />)
+    fireEvent.click(screen.getByTestId('command-palette-backdrop'))
+    expect(document.activeElement).toBe(screen.getByTestId('second'))
+  })
+
+  it('falls back to the topmost modal first focusable when the saved element is gone', async () => {
+    function Swap({ show, paletteOpen }: { show: boolean; paletteOpen: boolean }) {
+      return (
+        <>
+          <Modal open onClose={vi.fn()} title="M">
+            <input data-testid="first" />
+            {show && <input data-testid="gone" />}
+          </Modal>
+          <CommandPalette commands={commands} isOpen={paletteOpen} onClose={vi.fn()} />
+        </>
+      )
+    }
+    const { rerender } = render(<Swap show paletteOpen={false} />)
+    screen.getByTestId('gone').focus()
+    rerender(<Swap show paletteOpen />)
+    rerender(<Swap show={false} paletteOpen={false} />)
+    expect(document.activeElement).toBe(screen.getByTestId('first'))
+  })
+
+  it('does not steal focus from an element the action focused elsewhere', async () => {
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    const { rerender } = render(<Harness paletteOpen={false} />)
+    screen.getByTestId('second').focus()
+    rerender(<Harness paletteOpen />)
+    outside.focus()
+    rerender(<Harness paletteOpen={false} />)
+    expect(document.activeElement).toBe(outside)
+    outside.remove()
+  })
+
+  it('a modal that closes with the palette is not refocused', async () => {
+    const { rerender } = render(<Harness paletteOpen={false} />)
+    screen.getByTestId('second').focus()
+    rerender(<Harness paletteOpen />)
+    rerender(<Harness paletteOpen={false} modalOpen={false} />)
+    expect(screen.queryByTestId('second')).toBeNull()
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('with no modal underneath, focus handling is unchanged', async () => {
+    const btn = document.createElement('button')
+    document.body.appendChild(btn)
+    btn.focus()
+    const { rerender } = render(<CommandPalette commands={commands} isOpen onClose={vi.fn()} />)
+    await new Promise(r => requestAnimationFrame(() => r(null)))
+    rerender(<CommandPalette commands={commands} isOpen={false} onClose={vi.fn()} />)
+    expect(document.activeElement).toBe(document.body)
+    btn.remove()
+  })
+})
