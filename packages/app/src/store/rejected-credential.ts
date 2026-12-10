@@ -1,14 +1,21 @@
 /**
  * #9600 — persist the "server rejected this credential" block so it survives a
- * restart. The in-memory `rejectedCredentialToken` is the source of truth; every
- * change to it is mirrored into a fingerprint-only marker in AsyncStorage.
+ * restart. The in-memory `rejectedCredentialToken` is the source of truth for
+ * dialing; a fingerprint-only marker in AsyncStorage mirrors it. The marker is
+ * written whenever a token is blocked but removed ONLY by an explicit lift
+ * (auth_ok, Try again, manual connect) or once the saved record is really gone:
+ * it must never disappear before the credential does.
  */
+import { Alert } from 'react-native';
 import nacl from 'tweetnacl';
 import { decodeUTF8, encodeBase64 } from 'tweetnacl-util';
 import { useConnectionLifecycleStore } from './connection-lifecycle';
-import { persistRejectedCredential, type RejectedCredentialMarker } from './persistence';
+import { loadRejectedCredential, persistRejectedCredential, type RejectedCredentialMarker } from './persistence';
 
-/** Fingerprint of a token: truncated SHA-512, base64. Never reversible to the token. */
+/**
+ * Fingerprint of a token: truncated SHA-512, base64. Assumes high-entropy tokens
+ * (random API tokens), so the fingerprint cannot practically be brute-forced.
+ */
 export function tokenFingerprint(token: string): string {
   return encodeBase64(nacl.hash(decodeUTF8(token)).subarray(0, 24));
 }
@@ -17,27 +24,64 @@ export function tokenFingerprint(token: string): string {
 // null/restore round trip (clearSavedConnection) so a restore keeps its kind.
 let rejectedKind: RejectedCredentialMarker['kind'] = 'blocked';
 
-/** Mark `token` rejected in memory and (via the subscription below) in storage. */
-export function markRejectedCredential(token: string, kind: RejectedCredentialMarker['kind'] = 'blocked'): void {
-  const lifecycle = useConnectionLifecycleStore.getState();
-  const kindChanged = rejectedKind !== kind;
+/**
+ * Mark `token` rejected in memory and persist the marker. The returned promise
+ * settles once the marker is written, so a caller can order it before a delete.
+ */
+export function markRejectedCredential(token: string, kind: RejectedCredentialMarker['kind'] = 'blocked'): Promise<void> {
   rejectedKind = kind;
-  if (lifecycle.rejectedCredentialToken === token) {
-    if (kindChanged) void persistRejectedCredential({ fp: tokenFingerprint(token), kind });
-  } else {
-    lifecycle.setRejectedCredentialToken(token);
+  const lifecycle = useConnectionLifecycleStore.getState();
+  if (lifecycle.rejectedCredentialToken !== token) lifecycle.setRejectedCredentialToken(token);
+  lastMarkerWrite = persistRejectedCredential({ fp: tokenFingerprint(token), kind });
+  return lastMarkerWrite;
+}
+
+let lastMarkerWrite: Promise<void> = Promise.resolve();
+
+/** Settles once the latest marker write has landed (order a delete after it). */
+export function markerWritten(): Promise<void> {
+  return lastMarkerWrite;
+}
+
+/** Lift the block (auth_ok, Try again, manual connect) and drop its marker. */
+export function liftRejectedCredential(): void {
+  useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+  void persistRejectedCredential(null);
+}
+
+/** Drop the marker if it belongs to `token` (the credential is gone from storage). */
+export async function dropRejectedMarkerFor(token: string): Promise<void> {
+  const marker = await loadRejectedCredential();
+  if (marker && marker.fp === tokenFingerprint(token)) await persistRejectedCredential(null);
+}
+
+/** True if `token` is blocked in memory or by the persisted marker. */
+export async function isCredentialRejected(token: string): Promise<boolean> {
+  if (useConnectionLifecycleStore.getState().rejectedCredentialToken === token) return true;
+  const marker = await loadRejectedCredential();
+  return !!marker && marker.fp === tokenFingerprint(token);
+}
+
+/** Run a forget; on failure tell the user instead of leaving an unhandled rejection. */
+export async function forgetWithFailureAlert(forget: () => Promise<void>): Promise<boolean> {
+  try {
+    await forget();
+    return true;
+  } catch {
+    Alert.alert('Could not remove', "Couldn't remove the saved connection. Try again.");
+    return false;
   }
 }
 
 let installed = false;
 
-/** Mirror every change of `rejectedCredentialToken` into storage. Call once at startup. */
+/** Mirror a newly blocked token into storage. Call once at startup. */
 export function installRejectedCredentialPersistence(): void {
   if (installed) return;
   installed = true;
   useConnectionLifecycleStore.subscribe((state, prev) => {
-    if (state.rejectedCredentialToken === prev.rejectedCredentialToken) return;
     const token = state.rejectedCredentialToken;
-    void persistRejectedCredential(token ? { fp: tokenFingerprint(token), kind: rejectedKind } : null);
+    if (!token || token === prev.rejectedCredentialToken) return;
+    void persistRejectedCredential({ fp: tokenFingerprint(token), kind: rejectedKind });
   });
 }

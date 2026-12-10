@@ -18,6 +18,7 @@ import * as Network from 'expo-network';
 import { useConnectionStore } from '../store/connection';
 import { disconnectWithQueueGuard } from '../store/disconnectWithQueueGuard';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
+import { forgetWithFailureAlert, liftRejectedCredential } from '../store/rejected-credential';
 import { setPendingPairingId, setPendingPairingIdentityKey } from '../store/message-handler';
 import { Icon } from '../components/Icon';
 import { ICON_TRIANGLE_DOWN, ICON_TRIANGLE_RIGHT, ICON_BULLET } from '../constants/icons';
@@ -252,7 +253,7 @@ export function ConnectScreen() {
   // answered): lift it and try the saved credential once more.
   const handleTryAgain = () => {
     if (!savedConnection) return;
-    useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+    liftRejectedCredential();
     void useConnectionStore.getState().connectAuto(savedConnection);
   };
 
@@ -532,7 +533,7 @@ export function ConnectScreen() {
               <Text style={styles.forgetButtonText}>Try again</Text>
             </TouchableOpacity>
           )}
-          <TouchableOpacity style={styles.forgetButton} onPress={clearSavedConnection} accessibilityRole="button" accessibilityLabel="Remove saved server connection">
+          <TouchableOpacity style={styles.forgetButton} onPress={() => { void forgetWithFailureAlert(clearSavedConnection); }} accessibilityRole="button" accessibilityLabel="Remove saved server connection">
             <Text style={styles.forgetButtonText}>Forget</Text>
           </TouchableOpacity>
         </View>

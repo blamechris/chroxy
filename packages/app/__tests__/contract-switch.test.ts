@@ -47,6 +47,8 @@ jest.mock('../src/utils/haptics', () => ({
 }));
 
 jest.mock('../src/store/persistence', () => ({
+  persistRejectedCredential: jest.fn(() => Promise.resolve()),
+  loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   clearPersistedSession: jest.fn(),
   // #6325: session_list persists the active conversation id as a side effect.
   persistLastConversationId: jest.fn(),

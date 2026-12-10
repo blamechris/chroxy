@@ -235,7 +235,15 @@ import {
   loadRejectedCredential,
   persistRejectedCredential,
 } from './persistence';
-import { installRejectedCredentialPersistence, markRejectedCredential, tokenFingerprint } from './rejected-credential';
+import {
+  dropRejectedMarkerFor,
+  forgetWithFailureAlert,
+  installRejectedCredentialPersistence,
+  liftRejectedCredential,
+  markerWritten,
+  markRejectedCredential,
+  tokenFingerprint,
+} from './rejected-credential';
 
 installRejectedCredentialPersistence();
 
@@ -1072,14 +1080,19 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         void persistRejectedCredential(null);
       } else if (marker.kind === 'forget') {
         try {
-          await clearSavedCredentials();
-          saved = null;
+          // Only if the record still holds the rejected token when the wipe runs.
+          await clearSavedCredentials({ onlyIfToken: rejected.token });
+          // Wiped, or a new pairing replaced it meanwhile: either way the marker is spent.
           void persistRejectedCredential(null);
+          const lifecycle = useConnectionLifecycleStore.getState();
+          if (lifecycle.savedConnection?.token === rejected.token) lifecycle.setSavedConnection(null);
+          if (lifecycle.rejectedCredentialToken === rejected.token) lifecycle.setRejectedCredentialToken(null);
+          saved = await loadConnection();
         } catch {
-          markRejectedCredential(rejected.token, 'forget');
+          void markRejectedCredential(rejected.token, 'forget');
         }
       } else {
-        markRejectedCredential(rejected.token, 'blocked');
+        void markRejectedCredential(rejected.token, 'blocked');
       }
     }
     if (saved) {
@@ -1177,7 +1190,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // While the wipe is pending the saved record is still set: refuse to auto-dial it.
     forgettingToken = clearing?.token ?? null;
     try {
-      await clearSavedCredentials();
+      // Ownership is re-checked inside the write; the marker (if any) stays until the
+      // delete has landed, so a kill mid-wipe still leaves the record blocked.
+      await markerWritten();
+      await clearSavedCredentials(clearing ? { onlyIfToken: clearing.token } : undefined);
+      if (clearing) await dropRejectedMarkerFor(clearing.token);
     } catch (e) {
       // The wipe failed: the record survives, so a dead credential must stay blocked.
       if (priorRejected) useConnectionLifecycleStore.getState().setRejectedCredentialToken(priorRejected);
@@ -1277,7 +1294,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // connectAuto, which refuses a rejected token, and scheduled retries are
     // cancelled by the attempt id.
     if (_retryCount === 0 && token && useConnectionLifecycleStore.getState().rejectedCredentialToken === token) {
-      useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+      liftRejectedCredential();
     }
     const identityTarget = options?._identityTarget ?? captureConnectionIdentity(url, useConnectionLifecycleStore.getState().savedConnection, pendingPairingIdentityKey);
     setPendingPairingId(null);
@@ -1513,7 +1530,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
             'Could not reach the Chroxy server. Make sure it\'s running.',
             [
               { text: 'OK' },
-              { text: 'Forget Server', style: 'destructive', onPress: () => { void get().clearSavedConnection(); } },
+              { text: 'Forget Server', style: 'destructive', onPress: () => { void forgetWithFailureAlert(() => get().clearSavedConnection()); } },
               { text: 'Retry', onPress: () => retryFromGiveUpAlert(() => redialFromGiveUpAlert(get, url, token)) },
             ],
           );

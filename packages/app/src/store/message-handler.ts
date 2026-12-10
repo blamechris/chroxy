@@ -242,7 +242,7 @@ import type {
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
-import { markRejectedCredential } from './rejected-credential';
+import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
 import type { CallbackName } from './imperative-callbacks';
 import { useMultiClientStore } from './multi-client';
@@ -842,6 +842,20 @@ export function resetReconnectAttempt(): void {
 }
 
 /**
+ * #9600 — forget a credential the server rejected. The 'forget' marker is persisted
+ * BEFORE the wipe starts, so a kill (or a failed delete) mid-wipe still leaves the
+ * record blocked; a failed wipe restores the block (clearSavedConnection).
+ */
+function forgetRejectedToken(get: () => { clearSavedConnection?: () => Promise<void> }, token: string): void {
+  // The wipe starts synchronously (so Forget's state reset precedes the caller's error
+  // banner) but clearSavedConnection awaits the marker write before it deletes.
+  void markRejectedCredential(token, 'forget');
+  void Promise.resolve(get().clearSavedConnection?.()).catch(() => {
+    // Record survives and stays blocked; the marker is retried at startup.
+  });
+}
+
+/**
  * Forget the saved connection only if it is the one this connection used (same
  * token, and the url or tunnel url it connected to), so a notice for an old
  * connection can never wipe a connection saved since.
@@ -855,12 +869,7 @@ function forgetSavedConnectionFor(ctx: ConnectionContext, get: () => { clearSave
   const own = ctx.savedConnection;
   const sameRecord = !!own && own.token === saved.token && own.url === saved.url;
   if (!sameRecord && saved.url !== ctx.url && saved.tunnelUrl !== ctx.url) return false;
-  // #9600 — a failed wipe leaves the dead credential on disk: block it, in memory and
-  // across a restart, as long as the record still holds it.
-  const forgotten = saved.token;
-  void Promise.resolve(get().clearSavedConnection?.()).catch(() => {
-    if (useConnectionLifecycleStore.getState().savedConnection?.token === forgotten) markRejectedCredential(forgotten, 'forget');
-  });
+  forgetRejectedToken(get, saved.token);
   return true;
 }
 
@@ -1890,13 +1899,22 @@ export function applyRotatedTunnelUrl(newTunnelUrl: string): boolean {
  * for the full "forget this server" flow (storage + state), or `disconnect()`
  * to close the live socket + reset in-memory state.
  */
-export async function clearSavedCredentials(): Promise<void> {
-  return serializeConnectionWrite(async () => {
-    // #9600 — a failed delete throws: the record survives and the caller must know.
+export async function clearSavedCredentials(opts?: { onlyIfToken?: string }): Promise<boolean> {
+  let deleted = false;
+  await serializeConnectionWrite(async () => {
+    // #9600 — with `onlyIfToken`, re-check ownership inside the serialized write: a
+    // pairing saved since the caller decided must survive. No-op (false) otherwise.
+    if (opts?.onlyIfToken !== undefined) {
+      const current = await SecureStore.getItemAsync(STORAGE_KEY_TOKEN);
+      if (current !== opts.onlyIfToken) return;
+    }
+    // A failed delete throws: the record survives and the caller must know.
     await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
     await SecureStore.deleteItemAsync(STORAGE_KEY_TOKEN);
     await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
+    deleted = true;
   });
+  return deleted;
 }
 
 /**
@@ -2133,7 +2151,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
 
     case 'auth_ok': {
       markCredentialSuspect(credentialKey(ctx), null);
-      useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
+      liftRejectedCredential();
       // Direct auth completes here; pairing keeps its timeout until the
       // post-handshake bootstrap credential has been admitted.
       // Reset replay flags — fresh auth means clean slate (#4512/#7497: clear
@@ -2493,7 +2511,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (deadToken || (authFailReason === 'rate_limited' && alreadyRejected)) {
         // Block only while the saved record still exists (the suspect path above may have
         // forgotten it already, leaving nothing to block).
-        if (deadToken && lifecycle.savedConnection?.token === deadToken) markRejectedCredential(deadToken);
+        if (deadToken && lifecycle.savedConnection?.token === deadToken) void markRejectedCredential(deadToken);
         bumpConnectionAttemptId();
         setDisconnectedAttemptId(connectionAttemptId);
         lifecycle.setConnectionError(NOT_PAIRED_MESSAGE, 0);
@@ -4283,7 +4301,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       } else {
         // Legacy: server didn't include new token — disconnect and prompt re-auth
         console.log('[ws] Server token rotated — re-authentication required');
-        void get().clearSavedConnection();
+        // #9600: the rotated-away token is dead; a failed wipe must not leave it dialable.
+        const rotatedAway = useConnectionLifecycleStore.getState().savedConnection?.token;
+        if (rotatedAway) forgetRejectedToken(get, rotatedAway);
+        else void get().clearSavedConnection().catch(() => {});
         get().disconnect();
         setTimeout(() => {
           Alert.alert(

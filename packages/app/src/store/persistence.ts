@@ -191,7 +191,8 @@ export async function persistRejectedCredential(marker: RejectedCredentialMarker
       await AsyncStorage.removeItem(KEY_REJECTED_CREDENTIAL);
     }
   } catch {
-    // Storage not available
+    // Never log the marker: it carries a token fingerprint.
+    console.warn('[persist] Could not update the rejected-credential marker');
   }
 }
 

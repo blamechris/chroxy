@@ -792,3 +792,41 @@ describe('handleColdStartNotificationResponse', () => {
     expect(mockSwitchSession).not.toHaveBeenCalled();
   });
 });
+
+// #9600 — the HTTP fallback never POSTs a credential the server rejected.
+describe('permission HTTP fallback with a rejected credential (#9600)', () => {
+  const { useConnectionLifecycleStore } = require('../store/connection-lifecycle');
+  const { tokenFingerprint } = require('../store/rejected-credential');
+  const asyncStore = () => (global as unknown as { __asyncStorageBackingStore: Record<string, string> }).__asyncStorageBackingStore;
+  const approve = {
+    actionIdentifier: 'approve',
+    notification: { request: { content: { data: { category: 'permission', requestId: 'perm-rej' } } } },
+  };
+
+  beforeEach(() => {
+    mockSocket.readyState = 3;
+    useConnectionLifecycleStore.setState({ rejectedCredentialToken: null });
+    Object.keys(asyncStore()).forEach((k) => delete asyncStore()[k]);
+  });
+  afterEach(() => {
+    useConnectionLifecycleStore.setState({ rejectedCredentialToken: null });
+  });
+
+  it('refuses a token blocked in memory', async () => {
+    const mockFetch = jest.fn(() => Promise.resolve({ ok: true, status: 200 })) as jest.Mock;
+    global.fetch = mockFetch;
+    useConnectionLifecycleStore.setState({ rejectedCredentialToken: 'test-token' });
+    setupNotificationResponseListener();
+    await mockAddListener.mock.calls[0][0](approve);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it('refuses a token that matches the persisted marker', async () => {
+    const mockFetch = jest.fn(() => Promise.resolve({ ok: true, status: 200 })) as jest.Mock;
+    global.fetch = mockFetch;
+    asyncStore().chroxy_persist_rejected_credential = JSON.stringify({ fp: tokenFingerprint('test-token'), kind: 'forget' });
+    setupNotificationResponseListener();
+    await mockAddListener.mock.calls[0][0](approve);
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+});

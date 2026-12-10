@@ -42,6 +42,8 @@ jest.mock('../src/utils/haptics', () => ({
 }));
 
 jest.mock('../src/store/persistence', () => ({
+  persistRejectedCredential: jest.fn(() => Promise.resolve()),
+  loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   clearPersistedSession: jest.fn(),
   persistLastConversationId: jest.fn(),
   loadLastConversationId: jest.fn(() => Promise.resolve(null)),

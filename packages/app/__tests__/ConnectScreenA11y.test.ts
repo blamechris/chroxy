@@ -24,8 +24,8 @@ describe('ConnectScreen accessibility', () => {
   })
 
   test('forget button has descriptive a11y label', () => {
-    expect(src).toMatch(/onPress=\{clearSavedConnection\}[\s\S]*?accessibilityRole=["']button["']/)
-    expect(src).toMatch(/onPress=\{clearSavedConnection\}[\s\S]*?accessibilityLabel=["']Remove saved server connection["']/)
+    expect(src).toMatch(/forgetWithFailureAlert\(clearSavedConnection\)[\s\S]*?accessibilityRole=["']button["']/)
+    expect(src).toMatch(/forgetWithFailureAlert\(clearSavedConnection\)[\s\S]*?accessibilityLabel=["']Remove saved server connection["']/)
   })
 
   test('QR scan button has descriptive a11y label', () => {

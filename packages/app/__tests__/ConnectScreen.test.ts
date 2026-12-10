@@ -43,7 +43,7 @@ describe('ConnectScreen component structure', () => {
   })
 
   test('shows forget button for saved connection', () => {
-    expect(src).toMatch(/onPress=\{clearSavedConnection\}/)
+    expect(src).toMatch(/forgetWithFailureAlert\(clearSavedConnection\)/)
     expect(src).toMatch(/Forget/)
   })
 

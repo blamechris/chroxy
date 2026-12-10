@@ -15,6 +15,7 @@ import Constants from 'expo-constants';
 import * as Clipboard from 'expo-clipboard';
 import { useConnectionStore } from '../store/connection';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
+import { forgetWithFailureAlert } from '../store/rejected-credential';
 import { COLORS } from '../constants/colors';
 import type { PermissionRule } from '../store/types';
 import type { RootStackParamList } from '../App';
@@ -295,8 +296,9 @@ export function SettingsScreen() {
           text: 'Clear',
           style: 'destructive',
           onPress: async () => {
-            await clearSavedConnection();
-            Alert.alert('Done', 'Saved connection has been cleared.');
+            if (await forgetWithFailureAlert(clearSavedConnection)) {
+              Alert.alert('Done', 'Saved connection has been cleared.');
+            }
           },
         },
       ],

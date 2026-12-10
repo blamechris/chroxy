@@ -51,6 +51,8 @@ import type { ConnectionContext, ConnectionState } from '../../store/types';
 
 // Mock persistence to track calls
 jest.mock('../../store/persistence', () => ({
+  persistRejectedCredential: jest.fn(() => Promise.resolve()),
+  loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
   clearPersistedSession: jest.fn(() => Promise.resolve()),
   persistSessionMessages: jest.fn(),
   persistViewMode: jest.fn(),
