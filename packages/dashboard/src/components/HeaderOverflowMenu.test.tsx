@@ -20,6 +20,7 @@ import { useState } from 'react'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, act } from '@testing-library/react'
 import { HeaderOverflowMenu, type HeaderOverflowItem } from './HeaderOverflowMenu'
+import { consumeEscape } from '../hooks/useModalOverlay'
 
 afterEach(cleanup)
 
@@ -95,6 +96,15 @@ describe('HeaderOverflowMenu (#4974)', () => {
     expect(screen.getByTestId('header-overflow-menu')).toBeInTheDocument()
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByTestId('header-overflow-menu')).not.toBeInTheDocument()
+  })
+
+  it('stays open when an overlay already consumed the Escape (#9639)', () => {
+    render(<HeaderOverflowMenu items={baseItems} />)
+    fireEvent.click(screen.getByTestId('header-overflow-trigger'))
+    const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    consumeEscape(ev)
+    act(() => { document.dispatchEvent(ev) })
+    expect(screen.getByTestId('header-overflow-menu')).toBeInTheDocument()
   })
 
   it('dismisses on outside click (capturing-phase mousedown)', () => {

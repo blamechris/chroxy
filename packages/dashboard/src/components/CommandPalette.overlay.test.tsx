@@ -212,22 +212,30 @@ describe('Escape in the palette must not also close the Modal beneath (#9206)', 
 })
 
 describe('Escape closing the palette with a pending permission (#9639)', () => {
-  it('closes the palette and sends no deny', () => {
+  const pending = [{
+    id: 'm1', type: 'prompt', content: 'Bash permission', timestamp: 0,
+    requestId: 'req-1', tool: 'Bash', expiresAt: Date.now() + 60_000,
+  }] as ChatMessage[]
+  function Harness({ send }: { send: () => void }) {
+    const [open, setOpen] = useState(true)
+    useChatKeyboard({
+      storeMessages: pending, resolvedPermissions: {}, sendPermissionResponse: send,
+      activeSessionProvider: 'claude-sdk', availableProviders: [], connected: true,
+    })
+    // flushSync mirrors a real browser, where a discrete event's update is
+    // flushed (palette unmounted) before the event reaches `document`.
+    return <CommandPalette commands={commands} isOpen={open} onClose={() => flushSync(() => setOpen(false))} />
+  }
+
+  // The palette's Escape normally originates in its input, which the hook
+  // already skips; dispatch from a non-input target so only the consumed-Escape
+  // guard stands between the palette's Escape and a deny.
+  it('closes the palette and sends no deny when the Escape target is not an input', () => {
     const send = vi.fn()
-    const pending = [{
-      id: 'm1', type: 'prompt', content: 'Bash permission', timestamp: 0,
-      requestId: 'req-1', tool: 'Bash', expiresAt: Date.now() + 60_000,
-    }] as ChatMessage[]
-    function Harness() {
-      const [open, setOpen] = useState(true)
-      useChatKeyboard({
-        storeMessages: pending, resolvedPermissions: {}, sendPermissionResponse: send,
-        activeSessionProvider: 'claude-sdk', availableProviders: [], connected: true,
-      })
-      return <CommandPalette commands={commands} isOpen={open} onClose={() => setOpen(false)} />
-    }
-    render(<Harness />)
-    fireEvent.keyDown(screen.getByRole('combobox'), { key: 'Escape' })
+    render(<Harness send={send} />)
+    const input = screen.getByRole('combobox')
+    Object.defineProperty(input, 'tagName', { value: 'DIV' })
+    fireEvent.keyDown(input, { key: 'Escape' })
     expect(screen.queryByTestId('command-palette')).toBeNull()
     expect(send).not.toHaveBeenCalled()
   })
