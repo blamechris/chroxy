@@ -1141,3 +1141,20 @@ describe('ServerUserQuestionSchema interrupted flag (#8336)', () => {
     assert.equal(ServerUserQuestionSchema.safeParse({ ...base, interrupted: 'yes' }).success, false)
   })
 })
+
+// #9072 — the server marks a question whose permission prompt is on its way. A
+// strip-on-parse schema without the field would silently drop it.
+describe('ServerUserQuestionSchema awaitingPermission flag (#9072)', () => {
+  const base = { type: 'user_question', toolUseId: 'tu1', questions: [{ question: 'Which?' }] }
+
+  it('keeps awaitingPermission: true on parse', () => {
+    const parsed = ServerUserQuestionSchema.safeParse({ ...base, awaitingPermission: true })
+    assert.equal(parsed.success, true)
+    assert.equal(parsed.data.awaitingPermission, true)
+  })
+
+  it('is optional (older servers omit it), and rejects a non-boolean', () => {
+    assert.equal(ServerUserQuestionSchema.safeParse(base).success, true)
+    assert.equal(ServerUserQuestionSchema.safeParse({ ...base, awaitingPermission: 'yes' }).success, false)
+  })
+})

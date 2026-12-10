@@ -64,4 +64,13 @@ describe('reviveHeldPrompt (#7509 F5)', () => {
     expect(reviveHeldPrompt(confirmed, {}).answerConfirmed).toBeUndefined()
     expect(reviveHeldPrompt(confirmed, {}, { keepAnswered: true })).toMatchObject({ answered: 'Yes', answerConfirmed: true })
   })
+
+  // #9072: the "permission on its way" mark belongs to the arrival it came with. A
+  // re-delivery that omits it proves nothing is on its way now (the permission may
+  // have resolved while the client was away), so a stale mark must not survive.
+  it('clears a stale awaitingPermission when the re-delivery omits it (#9072)', () => {
+    const flagged = { ...held, awaitingPermission: true } as ChatMessage
+    expect(reviveHeldPrompt(flagged, {}).awaitingPermission).toBeUndefined()
+    expect(reviveHeldPrompt(flagged, { awaitingPermission: true }).awaitingPermission).toBe(true)
+  })
 })

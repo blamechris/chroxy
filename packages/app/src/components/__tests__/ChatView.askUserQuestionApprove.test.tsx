@@ -23,6 +23,7 @@ jest.mock('../../store/connection', () => ({
 import { ChatView } from '../ChatView';
 import { renderPermissionDetail } from '../PermissionDetail';
 import type { ChatMessage } from '../../store/types';
+import { AWAITING_PERMISSION_GRACE_MS } from '@chroxy/store-core';
 
 beforeAll(() => {
   jest.spyOn(AccessibilityInfo, 'addEventListener').mockReturnValue({ remove: () => {} } as never);
@@ -293,6 +294,53 @@ describe('AskUserQuestion consent gate (#8357, rule 2 / #4685)', () => {
 
   it('does not gate a question the user already answered', () => {
     const tree = renderFeed([permissionPrompt(), questionCard({ answered: 'Teal' })]);
+    expect(questionCardShown(tree)).toBe(true);
+    act(() => tree.unmount());
+  });
+
+  // #9072 -- the question can reach the client BEFORE its permission does. The
+  // server marks it `awaitingPermission`; until the permission arrives and is
+  // allowed the card is a disabled "Waiting for permission" placeholder, with no
+  // question content. An unmarked card stays answerable. If no permission ever
+  // comes (mode switched to auto) the card opens after the bound.
+  const waitingCard = (o: Partial<ChatMessage> = {}) =>
+    questionCard({ awaitingPermission: true, timestamp: Date.now(), ...o });
+  const placeholder = (tree: renderer.ReactTestRenderer) =>
+    tree.root.findAll((n) => n.props?.testID === 'question-awaiting-permission' && typeof n.type === 'string').length > 0;
+
+  it('shows a disabled waiting placeholder for a marked question before its permission arrives (#9072)', () => {
+    const tree = renderFeed([waitingCard()]);
+    expect(placeholder(tree)).toBe(true);
+    expect(allText(tree)).toContain('Waiting for permission');
+    expect(questionCardShown(tree)).toBe(false);
+    expect(tree.root.findAll((n) => n.props?.testID === 'approval-button-Crimson').length).toBe(0);
+    act(() => tree.unmount());
+  });
+
+  it('hides the marked question while its permission is pending, permission-first order (#9072)', () => {
+    const tree = renderFeed([permissionPrompt(), waitingCard()]);
+    expect(placeholder(tree)).toBe(false);
+    expect(questionCardShown(tree)).toBe(false);
+    act(() => tree.unmount());
+  });
+
+  it('opens a marked question once its permission lands and is allowed, either order (#9072)', () => {
+    for (const feed of [
+      [waitingCard(), permissionPrompt({ answered: 'allow' })],
+      [permissionPrompt({ answered: 'allow' }), waitingCard()],
+    ]) {
+      const tree = renderFeed(feed);
+      expect(placeholder(tree)).toBe(false);
+      expect(questionCardShown(tree)).toBe(true);
+      act(() => tree.unmount());
+    }
+  });
+
+  it('opens the question after the bound when no permission ever arrives (#9072)', () => {
+    const tree = renderFeed([waitingCard()]);
+    expect(placeholder(tree)).toBe(true);
+    act(() => { jest.advanceTimersByTime(AWAITING_PERMISSION_GRACE_MS + 100); });
+    expect(placeholder(tree)).toBe(false);
     expect(questionCardShown(tree)).toBe(true);
     act(() => tree.unmount());
   });

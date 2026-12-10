@@ -126,7 +126,7 @@ function ThinkingBubble({ content, streaming, truncated, durationMs, tokens }: {
   );
 }
 
-function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
+function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSelectOption, onSubmitMultiQuestion, allowMultiQuestion, allowSingleMultiSelect, questionGated, questionWaiting, isSelected, isSelecting, onLongPress, onPress, onOpenDetail, onImagePress, onRetryStreamStall, getInitialExpanded, onExpandedChange }: {
   message: ChatMessage;
   /**
    * #5938 — true when this `user_input` bubble was sent mid-turn and is sitting
@@ -178,6 +178,12 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
    * to false so a caller that omits it keeps the old behaviour.
    */
   questionGated?: boolean;
+  /**
+   * #9072 -- the server said a permission is on its way for this question and it
+   * has not arrived (store-core `deriveAwaitingPermissionQuestionIds`; released
+   * after a bound). Renders a disabled placeholder with no question content.
+   */
+  questionWaiting?: boolean;
   isSelected: boolean;
   isSelecting: boolean;
   onLongPress: () => void;
@@ -528,6 +534,15 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
   // here: one would un-hide a card after a reload while its permission is pending.
   if (isPrompt && !message.requestId && questionGated) {
     return null;
+  }
+
+  // #9072: visible but disabled, and content-free, until its permission arrives.
+  if (isPrompt && !message.requestId && questionWaiting) {
+    return (
+      <View testID="question-awaiting-permission" accessibilityRole="text" accessibilityState={{ disabled: true }}>
+        <Text style={styles.thinkingToggle}>Waiting for permission…</Text>
+      </View>
+    );
   }
 
   // #8348: a permission prompt that has ENDED, rebuilt from the server's durable
@@ -940,6 +955,7 @@ export const MessageBubble = React.memo(MessageBubbleImpl, (prev, next) => {
     // allowed; a question bubble must re-render then. The message object itself
     // does not change, so without this the memo would keep it blank.
     prev.questionGated === next.questionGated &&
+    prev.questionWaiting === next.questionWaiting &&
     // #5938 — re-render when the queued flag flips (badge appears/clears on
     // enqueue/flush) or the cancel handler's presence changes.
     // #6628 — likewise for the edit handler's presence.

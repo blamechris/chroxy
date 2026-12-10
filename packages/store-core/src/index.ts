@@ -1241,6 +1241,9 @@ export {
   askUserQuestionHeadline,
   askUserQuestionSummary,
   deriveGatedQuestionIds,
+  deriveAwaitingPermissionQuestionIds,
+  msUntilAwaitingPermissionRelease,
+  AWAITING_PERMISSION_GRACE_MS,
 } from './ask-user-question-permission'
 
 // #7365 — position-independent turn-end marking. `markTurnBoundary` is

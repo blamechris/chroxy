@@ -189,6 +189,11 @@ export function handleUserQuestion(
   if (typeof msg.toolUseId === 'string') {
     chatMessage.toolUseId = msg.toolUseId
   }
+  // #9072: the server says a permission prompt for this call is on its way.
+  // Strict `=== true`; anything else is an ordinary question.
+  if (msg.awaitingPermission === true) {
+    chatMessage.awaitingPermission = true
+  }
   // #8336: a question the daemon cut off (its tool was in flight at shutdown)
   // arrives replayed with `interrupted: true`. Build it already marked, so
   // `history_replay_end`'s sweep (which only stamps an UNanswered prompt) never

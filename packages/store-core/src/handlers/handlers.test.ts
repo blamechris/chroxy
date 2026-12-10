@@ -6467,6 +6467,15 @@ describe('handleUserQuestion', () => {
     expect(typeof out!.chatMessage.timestamp).toBe('number')
   })
 
+  // #9072 — the server says a permission prompt is on its way for this call.
+  it('carries awaitingPermission onto the card only when the wire says so (#9072)', () => {
+    const base = { questions: [{ question: 'Pick', options: [{ label: 'a' }] }], toolUseId: 'tu-1' }
+    expect(handleUserQuestion({ ...base, awaitingPermission: true }, 's')!.chatMessage.awaitingPermission).toBe(true)
+    expect('awaitingPermission' in handleUserQuestion(base, 's')!.chatMessage).toBe(false)
+    expect('awaitingPermission' in handleUserQuestion({ ...base, awaitingPermission: 'yes' }, 's')!.chatMessage).toBe(false)
+    expect('awaitingPermission' in handleUserQuestion({ ...base, awaitingPermission: false }, 's')!.chatMessage).toBe(false)
+  })
+
   // #4613 — mirrors the #4607 fix for handleToolStart. The server's history
   // ring buffer stamps `timestamp: Date.now()` at append time and forwards it
   // on every replay (session-message-history.js:208-216). When the dashboard

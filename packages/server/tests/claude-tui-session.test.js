@@ -7234,6 +7234,65 @@ describe('ClaudeTuiSession', () => {
       assert.equal(toolStartEvents[0].tool, 'AskUserQuestion')
     })
 
+    // #9072: the question and its permission are raised at the same PreToolUse and
+    // the question can reach a client first. The server knows whether the hook will
+    // prompt, so it says so on the question: `awaitingPermission: true` only when a
+    // permission_request for this tool id is on its way.
+    describe('awaitingPermission on user_question (#9072)', () => {
+      const single = [{ question: 'Pick?', options: [{ label: 'A' }, { label: 'B' }] }]
+      const ask = (s, questions = single, id = 'toolu_ap_1') => {
+        const events = []
+        s.on('user_question', (e) => events.push(e))
+        s._activeTurn = { uuid: 'test', synthSeq: 0 }
+        s._emitToolHookEvent('PreToolUse', { tool_use_id: id, tool_name: 'AskUserQuestion', tool_input: { questions } }, 'msg-ap')
+        return events
+      }
+      const mk = (opts = {}) => new ClaudeTuiSession({ cwd: '/tmp', port: 12345, skillsDir: emptySkillsDir, repoSkillsDir: null, ...opts })
+
+      it('is set in Approve mode for a single single-select question', () => {
+        const s = mk({ permissionMode: 'approve' })
+        assert.equal(ask(s)[0].awaitingPermission, true)
+      })
+
+      it('is set in acceptEdits mode (a non-file tool is routed to the phone)', () => {
+        const s = mk({ permissionMode: 'acceptEdits' })
+        assert.equal(ask(s)[0].awaitingPermission, true)
+      })
+
+      it('is NOT set in auto mode (the hook allows without a prompt)', () => {
+        const s = mk({ permissionMode: 'auto' })
+        assert.equal(ask(s)[0].awaitingPermission, undefined)
+      })
+
+      it('is NOT set in plan mode (claude asks for itself)', () => {
+        const s = mk({ permissionMode: 'plan' })
+        assert.equal(ask(s)[0].awaitingPermission, undefined)
+      })
+
+      it('is NOT set when skipPermissions or no hook is installed', () => {
+        assert.equal(ask(mk({ skipPermissions: true }))[0].awaitingPermission, undefined)
+        const noHook = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
+        assert.equal(ask(noHook)[0].awaitingPermission, undefined)
+      })
+
+      it('is NOT set for forms the hook denies before any prompt', () => {
+        const s = mk()
+        const two = [single[0], { question: 'Second?', options: [{ label: 'X' }] }]
+        assert.equal(ask(s, two, 'toolu_ap_multi')[0].awaitingPermission, undefined)
+        const s2 = mk()
+        const ms = [{ question: 'Pick many?', multiSelect: true, options: [{ label: 'A' }] }]
+        assert.equal(ask(s2, ms, 'toolu_ap_ms')[0].awaitingPermission, undefined)
+      })
+
+      it('is NOT set for a second question while one is already pending (the sibling lock denies it)', () => {
+        const s = mk()
+        ask(s, single, 'toolu_ap_first')
+        const second = ask(s, single, 'toolu_ap_second')
+        assert.equal(second[second.length - 1].toolUseId, 'toolu_ap_second')
+        assert.equal(second[second.length - 1].awaitingPermission, undefined)
+      })
+    })
+
     it('tracks _pendingUserAnswer with toolUseId AND the options array (#4290)', () => {
       // The options array is needed at respondToQuestion time so we can
       // look up the chosen label's index and write the numbered shortcut

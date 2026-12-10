@@ -10,7 +10,7 @@
  */
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { render, screen, cleanup, renderHook, fireEvent, within } from '@testing-library/react'
-import { deriveGatedQuestionIds, type ChatMessage } from '@chroxy/store-core'
+import { deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, AWAITING_PERMISSION_GRACE_MS, type ChatMessage } from '@chroxy/store-core'
 import { useMessageRenderer, permissionPromptDescription, type UseMessageRendererArgs } from './useMessageRenderer'
 import type { ChatViewMessage } from '../components/ChatView'
 
@@ -465,6 +465,58 @@ describe('useMessageRenderer — pending AskUserQuestion permission (#8264)', ()
     render(<div>{node(question)}{node(question2)}</div>)
     expect(screen.queryByText('Red or blue?')).not.toBeInTheDocument()
     expect(screen.getByText('Left or right?')).toBeInTheDocument()
+  })
+
+  // #9072 — the question can arrive BEFORE its permission. The server marks it
+  // `awaitingPermission`, the shared gate holds it, and it opens only once the
+  // permission it is waiting for has been allowed. A card with no mark and no
+  // permission (Auto / bypass) stays visible and answerable.
+  describe('question arriving before its permission (#9072)', () => {
+    const FRESH = Date.now() - 1_000
+    const waiting = { ...question, toolUseId: 't1', awaitingPermission: true, timestamp: FRESH } as ChatMessage
+    const own = { ...perm, permissionToolUseId: 't1' } as ChatMessage
+    function renderQuestion(messages: ChatMessage[], now = Date.now()) {
+      const args = makeArgs({
+        storeMsgMap: new Map(messages.map((m) => [m.id, m])),
+        storeMessages: messages,
+        gatedQuestionIds: deriveGatedQuestionIds(messages, {}, now),
+        waitingQuestionIds: deriveAwaitingPermissionQuestionIds(messages, {}, now),
+      })
+      const { result } = renderHook(() => useMessageRenderer(args))
+      return render(<>{result.current({ id: 'q1', type: 'prompt', content: question.content, timestamp: 0 } as unknown as ChatViewMessage)}</>)
+    }
+
+    it('shows a disabled "Waiting for permission" card before the permission arrives, with no question content', () => {
+      renderQuestion([waiting])
+      expect(screen.getByTestId('question-prompt-awaiting-permission')).toHaveTextContent('Waiting for permission')
+      expect(screen.queryByText('Red or blue?')).not.toBeInTheDocument()
+      expect(screen.queryAllByRole('button')).toHaveLength(0)
+    })
+
+    it('is hidden while the permission is pending, in either arrival order', () => {
+      renderQuestion([waiting, own])
+      expect(screen.queryByText('Red or blue?')).not.toBeInTheDocument()
+      expect(screen.queryByTestId('question-prompt-awaiting-permission')).not.toBeInTheDocument()
+    })
+
+    it('opens once the permission is allowed', () => {
+      renderQuestion([waiting, { ...own, answered: 'allow' } as ChatMessage])
+      expect(screen.getByText('Red or blue?')).toBeInTheDocument()
+      expect(screen.getByText('Red')).toBeInTheDocument()
+    })
+
+    it('becomes actionable after the bound when no permission ever comes (mode switched to auto)', () => {
+      renderQuestion([waiting], FRESH + AWAITING_PERMISSION_GRACE_MS + 1)
+      expect(screen.queryByTestId('question-prompt-awaiting-permission')).not.toBeInTheDocument()
+      expect(screen.getByText('Red or blue?')).toBeInTheDocument()
+      expect(screen.getByText('Red')).toBeInTheDocument()
+    })
+
+    it('a question that gets no permission (no mark) still shows and is actionable', () => {
+      renderQuestion([{ ...question, toolUseId: 't1' } as ChatMessage])
+      expect(screen.getByText('Red or blue?')).toBeInTheDocument()
+      expect(screen.getByText('Red')).toBeInTheDocument()
+    })
   })
 
   it('reveals the interactive question card once the permission is no longer pending', () => {

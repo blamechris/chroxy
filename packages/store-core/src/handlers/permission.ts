@@ -330,6 +330,10 @@ export function reviveHeldPrompt(
     answered: options.keepAnswered ? held.answered : incoming.answered,
     // #9582: the confirmation belongs to the answer it confirms; it never outlives it.
     answerConfirmed: options.keepAnswered ? held.answerConfirmed : incoming.answerConfirmed,
+    // #9072: "a permission is on its way" belongs to the arrival it came with. A
+    // re-delivery that omits it proves nothing is on its way now (the permission
+    // may have resolved while the client was away), so a stale mark never survives.
+    awaitingPermission: incoming.awaitingPermission,
   }
 }
 

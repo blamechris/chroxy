@@ -1067,6 +1067,9 @@ export interface DispatchMessageMap {
     // #8336 — set on a REPLAYED question whose tool was in flight when the
     // daemon shut down (see `handleUserQuestion`). Never on a live frame.
     interrupted?: boolean
+    // #9072 — a permission prompt for this call is on its way; read by
+    // `handleUserQuestion`. Live frames only.
+    awaitingPermission?: boolean
   }
   // --- permission_outcome (#8348) ---
   // How a permission prompt ended, recorded by the server in history and

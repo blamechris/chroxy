@@ -55,6 +55,8 @@ export interface UseMessageRendererArgs {
   setViewMode: ConnectionState['setViewMode']
   stalledPromptIds: Set<string>
   gatedQuestionIds: ReadonlySet<string>
+  /** #9072 — question cards to show as a disabled "Waiting for permission" placeholder. */
+  waitingQuestionIds?: ReadonlySet<string>
   /**
    * #5667 — all connected sessions, used to label a permission prompt with the
    * session that asked (from the message's `originSessionId`). Only consulted
@@ -178,6 +180,7 @@ export function useMessageRenderer(args: UseMessageRendererArgs): (msg: ChatView
     setViewMode,
     stalledPromptIds,
     gatedQuestionIds,
+    waitingQuestionIds,
     sessions,
   } = args
 
@@ -337,6 +340,7 @@ export function useMessageRenderer(args: UseMessageRendererArgs): (msg: ChatView
           // permission no longer hides a later question. Already-answered
           // prompts skip the gate so post-answer history renders normally.
           pendingPermission={gatedQuestionIds.has(storeMsg.id)}
+          awaitingPermission={waitingQuestionIds?.has(storeMsg.id) ?? false}
           onSelect={(answer) => {
             // #4604 Chunk B / #4735 — answer is `string` for
             // single-question / free-text paths and
@@ -518,5 +522,5 @@ export function useMessageRenderer(args: UseMessageRendererArgs): (msg: ChatView
 
     // Default rendering
     return null
-  }, [storeMsgMap, chatToolGroupPayloads, permissionExpiredSummaries, permissionPromptGroups, chatTailMessageId, sendPermissionResponse, sendUserQuestionResponse, markPromptAnswered, storeMessages, sendInput, streamStallTimeoutMs, allowMultiQuestionForm, activeSessionProvider, activeSessionCaps, setViewMode, stalledPromptIds, gatedQuestionIds, sessions])
+  }, [storeMsgMap, chatToolGroupPayloads, permissionExpiredSummaries, permissionPromptGroups, chatTailMessageId, sendPermissionResponse, sendUserQuestionResponse, markPromptAnswered, storeMessages, sendInput, streamStallTimeoutMs, allowMultiQuestionForm, activeSessionProvider, activeSessionCaps, setViewMode, stalledPromptIds, gatedQuestionIds, waitingQuestionIds, sessions])
 }

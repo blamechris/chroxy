@@ -1092,6 +1092,29 @@ export class ClaudeTuiSession extends BaseSession {
   }
 
   /**
+   * #9072: will chroxy's PreToolUse hook route THIS AskUserQuestion to a
+   * `permission_request`? Mirrors hooks/permission-hook.sh, which is the only
+   * authority; keep the two in step. True only when ALL hold:
+   *   - the hook is installed (a port + secret, and not skipPermissions);
+   *   - the mode routes a non-file tool to the phone: `approve` (default, and
+   *     what the hook falls back to for an unknown value) or `acceptEdits`.
+   *     `auto` allows with no prompt and `plan` defers to claude's own;
+   *   - the shape is one the hook prompts for: a single question, none multiSelect
+   *     (anything else is denied before any prompt);
+   *   - no other AskUserQuestion is already pending (the hook's sibling lock denies
+   *     a second one). Call BEFORE this call's own entry is added to the map.
+   */
+  _permissionWillFollowQuestion(questions) {
+    if (!(this._port && this._hookSecret) || this.skipPermissions) return false
+    const mode = this.permissionMode || 'approve'
+    if (mode === 'auto' || mode === 'plan') return false
+    if (!Array.isArray(questions) || questions.length !== 1) return false
+    if (questions.some((q) => q && q.multiSelect === true)) return false
+    if (this._pendingUserAnswers.size > 0) return false
+    return true
+  }
+
+  /**
    * #5792: arm (or re-arm) the denied-shape reaper for one toolUseId. Called
    * from `_emitToolHookEvent` ONLY when the AskUserQuestion payload is a denied
    * shape (multi-question or multi-select) — a legitimate single single-select
@@ -5688,6 +5711,8 @@ export class ClaudeTuiSession extends BaseSession {
         const options = (questions[0] && Array.isArray(questions[0].options))
           ? questions[0].options
           : []
+        // #9072: decided before this call's own entry joins the map.
+        const willAwaitPermission = this._permissionWillFollowQuestion(questions)
         this._pendingUserAnswer = { toolUseId, questions, options }
         // #4604: surface the AskUserQuestion shape in chroxy.log so the
         // multi-question wedge condition is greppable. The bug was
@@ -5733,7 +5758,16 @@ export class ClaudeTuiSession extends BaseSession {
             ;(this._log || log).warn(`multi_question_intervention listener threw (continuing): ${err?.message || err}`)
           }
         }
-        this.emit('user_question', { toolUseId, questions })
+        // #9072: this question and its permission_request are raised at the same
+        // PreToolUse, and the question can reach a client first. Say so when the
+        // hook WILL prompt, so the client holds the card until the permission is
+        // decided instead of guessing from its absence. Computed BEFORE the pending
+        // entry above is counted (see `_permissionWillFollowQuestion`).
+        this.emit('user_question', {
+          toolUseId,
+          questions,
+          ...(willAwaitPermission ? { awaitingPermission: true } : {}),
+        })
         // #5318 (WP-3.1) — we're now blocked on a human answer. Suspend the
         // turn backstops immediately rather than waiting for the next drain-loop
         // _armResultTimeout(); the _armResultTimeout() guard keeps them suspended

@@ -1134,6 +1134,14 @@ describe('EventNormalizer', () => {
       assert.equal(result.registrations[0].key, 'tu1')
       assert.equal(result.registrations[0].value, 'sess-1')
     })
+
+    it('forwards awaitingPermission only when the session set it (#9072)', () => {
+      const base = { toolUseId: 'tu1', questions: [{ question: 'Pick one', options: [] }] }
+      const withFlag = normalizer.normalize('user_question', { ...base, awaitingPermission: true }, makeCtx())
+      assert.equal(withFlag.messages[0].msg.awaitingPermission, true)
+      const without = normalizer.normalize('user_question', base, makeCtx())
+      assert.equal('awaitingPermission' in without.messages[0].msg, false)
+    })
   })
 
   // ---- EVENT_MAP: permission_request ----
