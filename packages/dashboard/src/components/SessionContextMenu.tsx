@@ -21,6 +21,7 @@
  * single `useEffect` that wires the dismiss listeners.
  */
 import { useEffect, useRef, useState } from 'react'
+import { isEscapeConsumed } from '../hooks/useModalOverlay'
 
 export interface ContextMenuItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -103,7 +104,7 @@ export function SessionContextMenu({
       }
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isEscapeConsumed(e)) {
         e.stopPropagation()
         onDismiss()
       }

@@ -21,6 +21,7 @@
  * `session_usage` event stream).
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { isEscapeConsumed } from '../hooks/useModalOverlay'
 import type { BillingClass, CumulativeUsage, SessionInfo } from '@chroxy/store-core'
 import { formatCostBadge, formatTokens, getProviderLabel } from '@chroxy/store-core'
 import type { MonthlyBudgetState } from '../store/types'
@@ -339,7 +340,7 @@ function InfoDisclosure({
   useEffect(() => {
     if (!open) return
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isEscapeConsumed(e)) {
         setOpen(false)
         // #4539 — WAI-ARIA APG: a disclosure-triggered popover dismissed
         // via Escape should return focus to the invoker so keyboard users

@@ -77,6 +77,7 @@
  * jsdom performs no layout and nothing else in the suite could go red for it.
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { isEscapeConsumed } from '../hooks/useModalOverlay'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
 import type { SessionNotification } from '../store/types'
 
@@ -229,7 +230,7 @@ export function NotificationsWidget({
       setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isEscapeConsumed(e)) {
         e.stopPropagation()
         setOpen(false)
       }

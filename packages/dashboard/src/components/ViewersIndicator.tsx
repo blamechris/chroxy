@@ -19,6 +19,7 @@
  * session is genuinely shared (≥2 devices).
  */
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
+import { isEscapeConsumed } from '../hooks/useModalOverlay'
 import type { SessionRole } from '@chroxy/store-core'
 import type { ConnectedClient } from '../store/types'
 
@@ -166,7 +167,7 @@ export function ViewersIndicator({ clients, primaryClientId, connected, sessionR
       setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isEscapeConsumed(e)) {
         e.stopPropagation()
         setOpen(false)
         // Restore focus to the trigger so a keyboard user isn't dropped to

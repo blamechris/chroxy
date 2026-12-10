@@ -37,6 +37,7 @@
  * now satisfy the same WAI-ARIA acceptance set.
  */
 import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { isEscapeConsumed } from '../hooks/useModalOverlay'
 
 export interface HeaderOverflowItem {
   /** Stable id used as React key and `data-testid` suffix. */
@@ -146,7 +147,7 @@ export function HeaderOverflowMenu({
       setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !isEscapeConsumed(e)) {
         e.stopPropagation()
         setOpen(false)
       }

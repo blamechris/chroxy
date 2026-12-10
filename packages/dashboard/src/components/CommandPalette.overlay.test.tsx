@@ -9,6 +9,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, cleanup, fireEvent, act } from '@testing-library/react'
 import { CommandPalette, type Command } from './CommandPalette'
 import { Modal } from './Modal'
+import { useChatKeyboard } from '../hooks/useChatKeyboard'
+import type { ChatMessage } from '@chroxy/store-core'
 import { getModalOverlayCount } from '../hooks/useModalOverlay'
 
 afterEach(cleanup)
@@ -206,5 +208,35 @@ describe('Escape in the palette must not also close the Modal beneath (#9206)', 
     expect(onModalClose).not.toHaveBeenCalled()
     expect(screen.getByTestId('modal-overlay')).toBeTruthy()
     expect(document.activeElement).toBe(field)
+  })
+})
+
+describe('Escape closing the palette with a pending permission (#9639)', () => {
+  const pending = [{
+    id: 'm1', type: 'prompt', content: 'Bash permission', timestamp: 0,
+    requestId: 'req-1', tool: 'Bash', expiresAt: Date.now() + 60_000,
+  }] as ChatMessage[]
+  function Harness({ send }: { send: () => void }) {
+    const [open, setOpen] = useState(true)
+    useChatKeyboard({
+      storeMessages: pending, resolvedPermissions: {}, sendPermissionResponse: send,
+      activeSessionProvider: 'claude-sdk', availableProviders: [], connected: true,
+    })
+    // flushSync mirrors a real browser, where a discrete event's update is
+    // flushed (palette unmounted) before the event reaches `document`.
+    return <CommandPalette commands={commands} isOpen={open} onClose={() => flushSync(() => setOpen(false))} />
+  }
+
+  // The palette's Escape normally originates in its input, which the hook
+  // already skips; dispatch from a non-input target so only the consumed-Escape
+  // guard stands between the palette's Escape and a deny.
+  it('closes the palette and sends no deny when the Escape target is not an input', () => {
+    const send = vi.fn()
+    render(<Harness send={send} />)
+    const input = screen.getByRole('combobox')
+    Object.defineProperty(input, 'tagName', { value: 'DIV' })
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByTestId('command-palette')).toBeNull()
+    expect(send).not.toHaveBeenCalled()
   })
 })

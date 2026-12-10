@@ -21,6 +21,7 @@ vi.mock('../store/connection', () => ({
 }))
 
 import { useChatKeyboard, type UseChatKeyboardArgs } from './useChatKeyboard'
+import { consumeEscape } from './useModalOverlay'
 
 afterEach(cleanup)
 
@@ -357,5 +358,37 @@ describe('useChatKeyboard held key (#9270)', () => {
     const ev = fireKey({ key: 'y', metaKey: true, repeat: true })
     expect(ev.defaultPrevented).toBe(true)
     expect(send).not.toHaveBeenCalled()
+  })
+})
+
+describe('useChatKeyboard consumed Escape (#9639)', () => {
+  it('does not deny when an overlay already consumed the Escape', () => {
+    const send = vi.fn()
+    renderHook(() =>
+      useChatKeyboard(
+        baseArgs({
+          sendPermissionResponse: send,
+          storeMessages: [promptMsg('m1', 'req-1', 'Bash')],
+        }),
+      ),
+    )
+    const ev = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+    consumeEscape(ev)
+    document.dispatchEvent(ev)
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('still denies on an unconsumed Escape with no overlay', () => {
+    const send = vi.fn()
+    renderHook(() =>
+      useChatKeyboard(
+        baseArgs({
+          sendPermissionResponse: send,
+          storeMessages: [promptMsg('m1', 'req-1', 'Bash')],
+        }),
+      ),
+    )
+    fireKey({ key: 'Escape' })
+    expect(send).toHaveBeenCalledWith('req-1', 'deny')
   })
 })
