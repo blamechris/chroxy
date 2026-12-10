@@ -7,8 +7,38 @@ export interface ConnectionIdentityTarget {
   savedConnection: SavedConnection | null
 }
 
+const DEFAULT_PORTS: Record<string, string> = { 'ws:': '80', 'wss:': '443', 'http:': '80', 'https:': '443' }
+
+/**
+ * #9486 — canonical form of a daemon endpoint, or null when unparseable.
+ * `URL` lowercases scheme and host and drops default ports; an empty path and
+ * a trailing slash are treated alike. Path and query stay significant (a token
+ * query param identifies a distinct credential), and `ws`/`wss` stay distinct.
+ */
+function canonicalDaemonEndpoint(raw: string): string | null {
+  let u: URL
+  try {
+    u = new URL(raw)
+  } catch {
+    return null
+  }
+  const port = u.port === DEFAULT_PORTS[u.protocol] ? '' : u.port
+  const path = u.pathname.replace(/\/+$/, '')
+  return `${u.protocol}//${u.hostname}${port ? `:${port}` : ''}${path}${u.search}${u.hash}`
+}
+
+/** The one "same daemon" compare; unparseable input falls back to raw equality. */
+export function isSameDaemonEndpoint(a: string, b: string): boolean {
+  if (a === b) return true
+  const ca = canonicalDaemonEndpoint(a)
+  const cb = canonicalDaemonEndpoint(b)
+  return ca !== null && cb !== null && ca === cb
+}
+
 export function connectionMatchesEndpoint(saved: SavedConnection | null | undefined, url: string): boolean {
-  return !!saved && [saved.url, saved.lanUrl, saved.tunnelUrl].includes(url)
+  return !!saved && [saved.url, saved.lanUrl, saved.tunnelUrl].some(
+    (candidate) => typeof candidate === 'string' && isSameDaemonEndpoint(candidate, url),
+  )
 }
 
 /** Snapshot the record and trusted pairing identity belonging to this dial. */

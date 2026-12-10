@@ -864,7 +864,7 @@ describe('#8488 derived roster of activeSessionId writers', () => {
 // ---------------------------------------------------------------------------
 // #8488 the auth_ok route probe: can a REAL route reach the non-reconnect branch with
 // populated panels? `connect()` computes `isReconnect = lastConnectedUrl === url` but only
-// tears down when `isDifferentDaemonUrl(wsUrl, url)`. Both are the raw string comparison, and
+// tears down when `isDifferentDaemonUrl(wsUrl, url)`. Both are the canonical `isSameDaemonEndpoint` comparison (#9486), and
 // `wsUrl` / `lastConnectedUrl` are written together at auth_ok and cleared together by every
 // teardown, so a URL that makes `isReconnect` false also makes the self-clear fire. These
 // cells drive that route and record that it arrives at `auth_ok` with the panels ALREADY
@@ -895,8 +895,8 @@ describe('#8488 auth_ok route probe: non-reconnect connects arrive with the pane
   }
 
   it.each([
-    ['a trailing-slash variant of the same daemon (raw !== so it self-clears)', `${A_URL}/`],
     ['a different daemon', 'wss://server-b/ws'],
+    ['a different port', 'wss://server-a:8443/ws'],
   ])('connect() to %s clears the panels before auth_ok can run', (_label, url) => {
     setLastConnectedUrl(A_URL)
     seed({ wsUrl: A_URL, connectionPhase: 'connected' } as unknown as Partial<State>)

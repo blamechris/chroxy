@@ -1310,7 +1310,7 @@ export { describeNoPrStatus, formatChecks, formatMergeState } from './ci-present
 export { CredentialSettlement } from './credential-settlement'
 export type { SettledCredential } from './credential-settlement'
 
-export { captureConnectionIdentity, reconnectConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity } from './connection-identity'
+export { captureConnectionIdentity, reconnectConnectionIdentity, connectionMatchesEndpoint, isSameDaemonEndpoint, effectiveConnectionIdentity } from './connection-identity'
 export type { ConnectionIdentityTarget } from './connection-identity'
 
 // Per-folder trust of project settings: the pure logic both clients share.
