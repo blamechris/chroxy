@@ -164,7 +164,7 @@ export function stderrIndicatesUnknownResumeCompacted(lines, windowLines = 10) {
  * @param {boolean} [opts.projectAllowed] - the launch decision for the session folder (claude-setting-sources.js); absent means not allowed
  * @returns {string[]}
  */
-export function buildClaudeCliArgs({ model, permissionMode, allowedTools, skillsText, resumeSessionId, projectAllowed } = {}) {
+export function buildClaudeCliArgs({ model, permissionMode, allowedTools, skillsText, resumeSessionId, projectAllowed, hookSettingsPath } = {}) {
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -174,6 +174,12 @@ export function buildClaudeCliArgs({ model, permissionMode, allowedTools, skills
   ]
   const allowed = projectAllowed === true
   args.push('--setting-sources', claudeSettingSourcesValueFor(allowed))
+  // #8704: a relocated (preview/test) daemon carries its permission hook in a
+  // per-daemon file passed here, never in the user-global settings.json.
+  if (typeof hookSettingsPath === 'string' && hookSettingsPath.length > 0) {
+    assertSafeArgvValue(hookSettingsPath, 'hookSettingsPath')
+    args.push('--settings', hookSettingsPath)
+  }
 
   if (model) {
     args.push('--model', model)
@@ -588,6 +594,11 @@ export class CliSession extends BaseSession {
 
     // Register permission hook before starting the process (only once, not on respawn)
     if (this._hookManager && this._respawnCount === 0) {
+      try {
+        this._hookManager.prepareScopedSettings()
+      } catch (err) {
+        ;(this._log || log).error(`Failed to write the per-daemon hook settings: ${err.message}`)
+      }
       this._hookManager.register()
     }
 
@@ -639,6 +650,7 @@ export class CliSession extends BaseSession {
       skillsText,
       resumeSessionId: this._sessionId,
       projectAllowed,
+      hookSettingsPath: this._hookManager?.scopedSettingsPath || undefined,
     })
 
     const resumeNote = this._sessionId ? ` (resume ${this._sessionId})` : ''

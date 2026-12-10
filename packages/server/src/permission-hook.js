@@ -5,6 +5,7 @@ import { createLogger } from './logger.js'
 import { shellQuotePath } from './utils/verify-binary.js'
 import { claudeConfigDir } from './utils/claude-config-dir.js'
 import { updateClaudeConfig } from './byok-mcp-config.js'
+import { configDir, configPath, defaultConfigDir } from './config-dir.js'
 import { HOOK_HOST_TIMEOUT_S } from './permission-deadlines.js'
 
 const log = createLogger('permission-hook')
@@ -257,8 +258,30 @@ export function countUserLevelChroxyHooks({ settingsPath } = {}) {
   }
 }
 
+// File name of the per-daemon settings a relocated daemon passes to claude with
+// `--settings` (#8704). Lives in the daemon's own config dir.
+const SCOPED_SETTINGS_FILE = 'claude-cli-hook-settings.json'
+
+/**
+ * Is this daemon relocated with CHROXY_CONFIG_DIR (a preview or test daemon)?
+ * Evaluated per call, like configDir() itself.
+ */
+function isRelocatedDaemon() {
+  return configDir() !== defaultConfigDir()
+}
+
 /**
  * Create a permission hook manager that handles registration, retry, and cleanup.
+ *
+ * Scope (#8704): by default the hook is registered in the user-level Claude
+ * settings. When the daemon is relocated with CHROXY_CONFIG_DIR, and no explicit
+ * `settingsPath` is given, the hook is instead written to a per-daemon file in
+ * the config dir (`scopedSettingsPath`) which the session hands to claude with
+ * `--settings`. The user-level file is then never read, written or cleaned up
+ * by this daemon. Claude Code merges `--settings` hooks with the user's own.
+ * The scoped file is left in place on destroy: it holds only chroxy's hook,
+ * which is inert without CHROXY_PORT, and sibling sessions of the same daemon
+ * share it.
  *
  * @param {EventEmitter} emitter - Used to emit 'error' events on failure
  * @param {{ settingsPath?: string, hookScript?: string }} [options] - Optional settings path for test
@@ -277,7 +300,10 @@ export function createPermissionHookManager(emitter, { settingsPath, hookScript 
   // act on the SAME file, so an env change or a retargeted override link after
   // registration cannot send cleanup to a different profile.
   let pinnedPath = null
-  const targetPath = () => (pinnedPath ??= settingsPath || defaultSettingsPath())
+  const scopedSettingsPath = (!settingsPath && isRelocatedDaemon())
+    ? configPath(SCOPED_SETTINGS_FILE)
+    : null
+  const targetPath = () => (pinnedPath ??= settingsPath || scopedSettingsPath || defaultSettingsPath())
   // The file the registration actually landed in (a symlinked settings.json
   // resolved to its target). Cleanup acts on THIS, so retargeting the link
   // afterwards strands nothing and never touches the new target.
@@ -341,7 +367,18 @@ export function createPermissionHookManager(emitter, { settingsPath, hookScript 
     return p
   }
 
+  // Write the scoped file synchronously so it exists when claude is spawned and
+  // loads `--settings` (register() is queued behind the settings lock). No-op
+  // for the user-level scope.
+  function prepareScopedSettings() {
+    if (!scopedSettingsPath) return null
+    registeredTarget = registerPermissionHookSync(targetPath(), hookScript)
+    return scopedSettingsPath
+  }
+
   function unregister() {
+    // Scoped file stays (see the doc above): nothing user-level to clean up.
+    if (scopedSettingsPath) return Promise.resolve()
     return withSettingsLock(() => {
       try {
         unregisterPermissionHookSync(registeredTarget ?? targetPath())
@@ -364,5 +401,5 @@ export function createPermissionHookManager(emitter, { settingsPath, hookScript 
     return pending.then(() => unregister())
   }
 
-  return { register, unregister, destroy }
+  return { register, unregister, destroy, scopedSettingsPath, prepareScopedSettings }
 }
