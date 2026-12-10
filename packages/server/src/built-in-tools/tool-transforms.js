@@ -1209,8 +1209,8 @@ function buildGrepFallbackFunctions({ pattern, ci, ln, grepGlob }) {
     '    f=${f#./}',
     '    if [ -d "$1/$f" ] && [ ! -L "$1/$f" ]; then',
     // %q (bash) escapes control characters, so a newline in a directory name
-      // cannot split the one-line note (#9005).
-      `      printf '%s%q: Permission denied (skipped)\\n' ${shellQuote(GREP_NOTE_PREFIX)} "$__gx_root/$2$f" >&2`,
+    // cannot split the one-line note (#9005).
+    `      printf '%s%q: Permission denied (skipped)\\n' ${shellQuote(GREP_NOTE_PREFIX)} "$__gx_root/$2$f" >&2`,
     '      continue',
     '    fi',
     '    __gx_consider "$2$f"',
