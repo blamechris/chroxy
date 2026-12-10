@@ -6131,6 +6131,15 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           parsed.message || 'Your message wasn’t sent — the session is busy. Wait for it to finish, or interrupt the current run.',
         );
       } else if (parsed.message) {
+        // #9649: an uncoded resume refusal (provider cannot resume, cwd not
+        // allowed, createSession threw) carries no correlation, so the toast
+        // stays; but a viewer waiting on its takeover has been answered, so it
+        // shows the reason instead of timing out with a false "no answer".
+        const waiting = get().transcriptViewer;
+        if (waiting?.takeoverPending) {
+          clearTakeoverTimer();
+          set({ transcriptViewer: { ...waiting, takeoverPending: false, takeoverRefusal: parsed.message } });
+        }
         _adapters.alert.alert('Session Error', parsed.message);
         get().addServerError(parsed.message);
       }

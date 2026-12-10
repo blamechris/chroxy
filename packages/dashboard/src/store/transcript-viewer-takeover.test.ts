@@ -121,6 +121,32 @@ describe('takeOverViewedConversation (#9649)', () => {
     expect(store.getState().transcriptViewer.takeoverRefusal).toBe('Held.')
   })
 
+  it('an uncoded session_error while pending ends the takeover with the server text, keeping the toast', async () => {
+    const { store, handleMessage } = await openViewer()
+    store.setState({ serverErrors: [] })
+    store.getState().takeOverViewedConversation()
+    const before = vi.getTimerCount()
+    handleMessage({ type: 'session_error', message: 'Provider cannot resume.' }, ctx() as never)
+    const v = store.getState().transcriptViewer
+    expect(v.takeoverPending).toBe(false)
+    expect(v.takeoverRefusal).toBe('Provider cannot resume.')
+    expect(vi.getTimerCount()).toBe(before - 1)
+    vi.advanceTimersByTime(30_000)
+    expect(store.getState().transcriptViewer.takeoverRefusal).toBe('Provider cannot resume.')
+    expect(store.getState().serverErrors.length).toBeGreaterThan(0)
+    store.setState({ serverErrors: [] })
+  })
+
+  it('the same uncoded error with no takeover pending leaves the viewer slice untouched', async () => {
+    const { store, handleMessage } = await openViewer()
+    store.setState({ serverErrors: [] })
+    const before = store.getState().transcriptViewer
+    handleMessage({ type: 'session_error', message: 'Provider cannot resume.' }, ctx() as never)
+    expect(store.getState().transcriptViewer).toBe(before)
+    expect(store.getState().serverErrors.length).toBeGreaterThan(0)
+    store.setState({ serverErrors: [] })
+  })
+
   it('close and a new fetch both disarm the timer', async () => {
     const { store } = await openViewer()
     store.getState().closeTranscriptViewer()
