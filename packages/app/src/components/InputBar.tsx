@@ -12,6 +12,13 @@ import { formatComposerLozenge } from '@chroxy/store-core';
 import { composerPlaceholder, isNarrowWidth } from '../utils/sessionChromeLayout';
 
 
+/**
+ * The attachment / pasted-text chip remove buttons are 20pt visual boxes.
+ * 12pt of hitSlop per side brings the effective target to 44x44pt (Apple HIG)
+ * without growing the chip layout (#9606).
+ */
+export const REMOVE_BUTTON_HIT_SLOP = { top: 12, bottom: 12, left: 12, right: 12 } as const;
+
 // -- Props --
 
 export interface PastedTextBlockChip {
@@ -392,7 +399,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
                   <HintPressable
                     style={styles.pastedTextChipRemove}
                     onPress={() => onRemovePastedText(block.id)}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    hitSlop={REMOVE_BUTTON_HIT_SLOP}
                     accessibilityRole="button"
                     accessibilityLabel={`Remove ${label}`}
                     testID={`pasted-text-chip-remove-${block.id}`}
@@ -428,9 +435,10 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
                 <HintPressable
                   style={styles.attachmentRemove}
                   onPress={() => onRemoveAttachment(att.id)}
-                  hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
+                  hitSlop={REMOVE_BUTTON_HIT_SLOP}
                   accessibilityRole="button"
                   accessibilityLabel={`Remove ${att.name}`}
+                  testID={`attachment-remove-${att.id}`}
                 >
                   <Icon name="close" size={10} color={COLORS.textPrimary} />
                 </HintPressable>
