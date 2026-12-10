@@ -46,6 +46,7 @@ import { randomBytes } from 'crypto'
 import { GIT } from '../git.js'
 import { validateGitPath, unresolvablePathError, fileOpErrorMessage } from './common.js'
 import { truncateForLog } from './reader.js'
+import { redactAbsolutePaths } from '../session-pr-status.js'
 import { isPathWithin } from '../utils/path-containment.js'
 import { createLogger } from '../logger.js'
 
@@ -116,18 +117,54 @@ async function resolveDefaultBase(execImpl, cwdReal) {
   return ''
 }
 
-/** First non-empty trimmed line of a multi-line error string. */
+const MAX_REASON_CHARS = 500
+const ACTIONABLE_LINE = /^(remote:\s*)?(error|fatal|hint):/i
+// Git's own transfer progress, which a remote can echo ahead of the reason.
+const REMOTE_PROGRESS = /^remote:\s*(Resolving deltas|Counting objects|Compressing objects|Enumerating objects|Total \d)/i
+const REMOTE_WITH_CONTENT = /^remote:\s*\S/i
+const REF_REJECTED = /^\s*! \[/
+
+/**
+ * #8996 — the line of a git/gh failure that says WHY. Git prints the push
+ * target (`To <url>`) before the rejection and ends with the generic
+ * `error: failed to push some refs`, so neither end is the reason. In order:
+ * the first `remote: <text>` line that is not transfer progress (a server
+ * hook's own words), then a `! [rejected]` ref line, then an
+ * `error:`/`fatal:`/`hint:` line, else the first line that is not `To ...`.
+ * Capped so a chatty hook cannot flood the reply.
+ */
 function firstLine(text) {
-  return String(text || '')
-    .split('\n')
-    .map(s => s.trim())
-    .filter(Boolean)[0] || ''
+  const lines = String(text || '').split('\n').map(s => s.trim()).filter(Boolean)
+  const line = lines.find(l => REMOTE_WITH_CONTENT.test(l) && !REMOTE_PROGRESS.test(l)) ||
+    lines.find(l => REF_REJECTED.test(l)) ||
+    lines.find(l => ACTIONABLE_LINE.test(l)) ||
+    lines.find(l => !/^To\s/.test(l)) || ''
+  return line
+}
+
+/** Redact (shared redactor) then cap, so a cap never cuts a path mid-token. */
+function clientLine(line) {
+  return redactAbsolutePaths(line).slice(0, MAX_REASON_CHARS)
+}
+
+/**
+ * #8996 — the client text for a git/gh failure. An `execFile` error's `message`
+ * is `Command failed: <binary> <argv…>` plus stderr, so it is never used. The
+ * actionable reason is the first line of the process's own stderr (a hook's
+ * rejection, a missing upstream), or of stdout (`nothing to commit` goes
+ * there), with every absolute path reduced to its basename by the shared
+ * `redactAbsolutePaths`. With no process output the reason falls back to the
+ * code-keyed `fileOpErrorMessage` text.
+ */
+function gitFailureReason(err, fallback) {
+  const line = firstLine(err && err.stderr) || firstLine(err && err.stdout)
+  return line ? clientLine(line) : fileOpErrorMessage(err, fallback)
 }
 
 /** Map a `git push` failure to an operator-actionable message. */
 function mapPushError(err) {
   if (err && err.code === 'ENOENT') return 'git is not available on the daemon host'
-  const stderr = String((err && (err.stderr || err.message)) || '')
+  const stderr = String((err && err.stderr) || '')
   const lower = stderr.toLowerCase()
   if (/does not appear to be a git repository|no configured push destination|no such remote|no remote/.test(lower)) {
     return 'Cannot push — no `origin` remote is configured for this repository'
@@ -136,7 +173,7 @@ function mapPushError(err) {
     return 'Cannot push — the daemon is not authorized to push to origin (check its git credentials)'
   }
   const line = firstLine(stderr)
-  return line ? `Failed to push branch: ${line}` : 'Failed to push the current branch to origin'
+  return line ? `Failed to push branch: ${clientLine(line)}` : 'Failed to push the current branch to origin'
 }
 
 /**
@@ -154,7 +191,7 @@ function mapGhCreateError(err) {
       existingUrl: null,
     }
   }
-  const stderr = String((err && (err.stderr || err.message)) || '')
+  const stderr = String((err && err.stderr) || '')
   const lower = stderr.toLowerCase()
   if (/already exists|a pull request for branch/.test(lower)) {
     // gh sometimes writes the existing-PR URL to stdout rather than stderr —
@@ -178,7 +215,7 @@ function mapGhCreateError(err) {
     return { message: 'No GitHub remote is configured for this repository', existingUrl: null }
   }
   const line = firstLine(stderr)
-  return { message: line || (err && err.message) || 'Failed to create pull request', existingUrl: null }
+  return { message: line ? clientLine(line) : fileOpErrorMessage(err, 'Failed to create pull request'), existingUrl: null }
 }
 
 /**
@@ -746,7 +783,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
         type: 'git_commit_result',
         hash: null,
         message: null,
-        error: err.message || 'Failed to create commit',
+        error: gitFailureReason(err, 'Failed to create commit'),
       })
     }
   }
@@ -854,7 +891,7 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
       }
       sendFn(ws, prResult({ url, number: extractPrNumber(url), branch, base: base || null, error: null }))
     } catch (err) {
-      sendFn(ws, prResult({ error: err.message || 'Failed to create pull request' }))
+      sendFn(ws, prResult({ error: fileOpErrorMessage(err, 'Failed to create pull request') }))
     }
   }
 
