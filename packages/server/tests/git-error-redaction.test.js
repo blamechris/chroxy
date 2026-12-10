@@ -18,10 +18,17 @@ import { rmDirRobustAsync } from './test-helpers.js'
 
 const git = (cwd, ...args) => execFileSync(GIT, args, { cwd, stdio: 'pipe' })
 
+// Hooks are shell scripts (git runs them through its own sh, also on Windows),
+// so a path written into one uses forward slashes: a `\U` or `\r` in
+// `C:\Users\...` would be read as an escape by `echo`.
+const shPath = (p) => p.replaceAll('\\', '/')
+
 function assertNoLeak(text, roots) {
   assert.equal(typeof text, 'string')
   for (const root of [...roots, homedir(), GIT]) {
-    assert.ok(!text.includes(root), `client text leaked ${root}: ${text}`)
+    for (const form of new Set([root, shPath(root)])) {
+      assert.ok(!text.includes(form), `client text leaked ${form}: ${text}`)
+    }
   }
   assert.ok(!/Command failed/.test(text), `client text carries the command line: ${text}`)
   assert.ok(!/\s-m\s/.test(text), `client text carries argv: ${text}`)
@@ -81,7 +88,7 @@ describe('git failure reasons reach the client without paths (#8996)', () => {
 
   it('git_create_pr push: a rejecting remote keeps its reason, loses the path', async () => {
     const hook = join(remoteDir, 'hooks', 'pre-receive')
-    await writeFile(hook, `#!/bin/sh\necho "branch policy: refusing push to ${remoteDir}" >&2\nexit 1\n`)
+    await writeFile(hook, `#!/bin/sh\necho "branch policy: refusing push to ${shPath(remoteDir)}" >&2\nexit 1\n`)
     await chmod(hook, 0o755)
     git(repo, 'remote', 'add', 'origin', remoteDir)
 
@@ -91,6 +98,31 @@ describe('git failure reasons reach the client without paths (#8996)', () => {
     assert.match(res.error, /^Failed to push branch: /)
     assert.match(res.error, /branch policy: refusing push to remote\.git/)
     assertNoLeak(res.error, [root, repo, remoteDir])
+  })
+
+  it('git_create_pr push: a silent rejection surfaces the rejection line, not the `To <remote>` line', async () => {
+    const hook = join(remoteDir, 'hooks', 'pre-receive')
+    await writeFile(hook, '#!/bin/sh\nexit 1\n')
+    await chmod(hook, 0o755)
+
+    responses.length = 0
+    await makeGit().gitCreatePR({}, { title: 't' }, repo)
+    const res = responses[0]
+    assert.match(res.error, /^Failed to push branch: /)
+    assert.match(res.error, /remote rejected/)
+    assert.match(res.error, /pre-receive hook declined/)
+    assert.ok(!/^Failed to push branch: To /.test(res.error), res.error)
+    assertNoLeak(res.error, [root, repo, remoteDir])
+  })
+
+  it('caps the kept line at 500 characters', async () => {
+    const exec = async (file, args) => {
+      if (file === 'gh') throw Object.assign(new Error('x'), { stderr: `${'a'.repeat(2000)}\n` })
+      return { stdout: file === GIT && args[0] === 'rev-parse' ? (args[2] === 'HEAD' ? 'feat/x\n' : 'origin/main\n') : '', stderr: '' }
+    }
+    responses.length = 0
+    await makeGit(exec).gitCreatePR({}, { title: 't' }, repo)
+    assert.equal(responses[0].error.length, 500)
   })
 
   it('git_create_pr gh: an unmapped gh failure keeps its line, loses paths and the command line', async () => {

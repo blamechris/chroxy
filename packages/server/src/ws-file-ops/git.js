@@ -117,12 +117,27 @@ async function resolveDefaultBase(execImpl, cwdReal) {
   return ''
 }
 
-/** First non-empty trimmed line of a multi-line error string. */
+const MAX_REASON_CHARS = 500
+const ACTIONABLE_LINE = /^(remote:\s*)?(error|fatal|hint|! \[)/i
+const REMOTE_WITH_CONTENT = /^remote:\s*\S/i
+
+/**
+ * #8996 — the line of a git/gh failure that says WHY. Git prints the push
+ * target (`To <url>`) before the rejection, so the first line is often not the
+ * reason: prefer the first `error:`/`fatal:`/`hint:`/`! [rejected]` or
+ * `remote: <text>` line, else the first non-empty line that is not `To ...`.
+ * Capped so a chatty hook cannot flood the reply.
+ */
 function firstLine(text) {
-  return String(text || '')
-    .split('\n')
-    .map(s => s.trim())
-    .filter(Boolean)[0] || ''
+  const lines = String(text || '').split('\n').map(s => s.trim()).filter(Boolean)
+  const line = lines.find(l => ACTIONABLE_LINE.test(l) || REMOTE_WITH_CONTENT.test(l)) ||
+    lines.find(l => !/^To\s/.test(l)) || ''
+  return line
+}
+
+/** Redact (shared redactor) then cap, so a cap never cuts a path mid-token. */
+function clientLine(line) {
+  return redactAbsolutePaths(line).slice(0, MAX_REASON_CHARS)
 }
 
 /**
@@ -136,7 +151,7 @@ function firstLine(text) {
  */
 function gitFailureReason(err, fallback) {
   const line = firstLine(err && err.stderr) || firstLine(err && err.stdout)
-  return line ? redactAbsolutePaths(line) : fileOpErrorMessage(err, fallback)
+  return line ? clientLine(line) : fileOpErrorMessage(err, fallback)
 }
 
 /** Map a `git push` failure to an operator-actionable message. */
@@ -151,7 +166,7 @@ function mapPushError(err) {
     return 'Cannot push — the daemon is not authorized to push to origin (check its git credentials)'
   }
   const line = firstLine(stderr)
-  return line ? `Failed to push branch: ${redactAbsolutePaths(line)}` : 'Failed to push the current branch to origin'
+  return line ? `Failed to push branch: ${clientLine(line)}` : 'Failed to push the current branch to origin'
 }
 
 /**
@@ -193,7 +208,7 @@ function mapGhCreateError(err) {
     return { message: 'No GitHub remote is configured for this repository', existingUrl: null }
   }
   const line = firstLine(stderr)
-  return { message: line ? redactAbsolutePaths(line) : fileOpErrorMessage(err, 'Failed to create pull request'), existingUrl: null }
+  return { message: line ? clientLine(line) : fileOpErrorMessage(err, 'Failed to create pull request'), existingUrl: null }
 }
 
 /**

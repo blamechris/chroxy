@@ -639,3 +639,27 @@ describe('#7344 — session PR/CI status survey', () => {
     })
   })
 })
+
+describe('redactAbsolutePaths hardening (#8996)', () => {
+  it('strips URL credentials but keeps host and path', () => {
+    assert.equal(redactAbsolutePaths('To https://user:tok@github.com/o/r.git'), 'To https://github.com/o/r.git')
+    assert.equal(redactAbsolutePaths('https://tok@github.com'), 'https://github.com')
+  })
+
+  it('reduces Windows drive paths (backslash and forward slash) to basename', () => {
+    assert.equal(redactAbsolutePaths('C:\\Users\\bob\\repo\\.git\\hooks\\pre-commit'), 'pre-commit')
+    assert.equal(redactAbsolutePaths('failed at C:/Users/bob/repo/a.txt now'), 'failed at a.txt now')
+  })
+
+  it('leaves ref and branch names alone', () => {
+    const line = 'remote: error: hook declined to update refs/heads/feat/x'
+    assert.equal(redactAbsolutePaths(line), line)
+    assert.equal(redactAbsolutePaths('origin/main'), 'origin/main')
+  })
+
+  it('still reduces a POSIX absolute path, including after a quote or =', () => {
+    assert.equal(redactAbsolutePaths('/Users/bob/proj/a.txt'), 'a.txt')
+    assert.equal(redactAbsolutePaths("fatal: '/Users/bob/proj/r.git' bad"), "fatal: 'r.git' bad")
+    assert.equal(redactAbsolutePaths('--file=/Users/bob/x.md'), '--file=x.md')
+  })
+})

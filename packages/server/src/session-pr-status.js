@@ -166,12 +166,23 @@ export const PR_JSON_FIELDS = [
  */
 export function redactAbsolutePaths(reason) {
   if (typeof reason !== 'string') return reason
-  // Any run of non-space characters containing a '/' after a leading '/' —
-  // i.e. an absolute path with at least one directory — collapses to its
-  // basename. A bare '/' or a lone segment is left alone.
-  return reason.replace(/\/\S*\/\S*/g, match => {
-    const base = match.slice(match.lastIndexOf('/') + 1)
-    return base.length > 0 ? base : '/'
+  // (a) URL credentials (`//user:pass@host`, `//token@host`) are dropped; the
+  // host and path of the URL stay, they are not host filesystem layout.
+  let out = reason.replace(/\/\/[^\s/@]+@/g, '//')
+  // (b) Windows drive paths (`C:\Users\x`, `C:/Users/x`) collapse to basename.
+  // A path starts at a boundary, so a URL scheme such as `https:` is untouched.
+  out = out.replace(/(^|[\s"'=(])[A-Za-z]:[\\/]\S*/g, (m, lead) => {
+    const match = m.slice(lead.length)
+    return lead + (match.slice(Math.max(match.lastIndexOf('\\'), match.lastIndexOf('/')) + 1) || match.slice(0, 2))
+  })
+  // (c) POSIX: a run of non-space characters starting with '/' and containing
+  // another '/' — an absolute path with at least one directory — collapses to
+  // its basename. It must start at a boundary (start, whitespace, quote, `=`,
+  // `(`), so `refs/heads/feat/x` and `origin/main` survive and so do the
+  // `//host/path` parts of a URL. A bare '/' or a lone segment is left alone.
+  return out.replace(/(^|[\s"'=(])(\/\S*\/\S*)/g, (_m, lead, path) => {
+    const base = path.slice(path.lastIndexOf('/') + 1)
+    return lead + (base.length > 0 ? base : '/')
   })
 }
 
