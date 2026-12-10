@@ -910,6 +910,27 @@ describe('SdkSession turn input (#8300)', () => {
       assert.equal(errs[0].toolUseId, 'tu-2')
     })
 
+    it('raises no banner after a deny that went through the real canUseTool path (#9068)', async () => {
+      const events = capture(session)
+      wire(session, [
+        init(),
+        toolUseStart('tu-1', 'Bash'),
+        async () => {
+          const pending = state.args.options.canUseTool('Bash', { command: 'x' }, { signal: new AbortController().signal, suggestions: [], toolUseID: 'tu-1' })
+          await until(() => events.some((e) => e.name === 'permission_request'))
+          const req = events.find((e) => e.name === 'permission_request')
+          session.respondToPermission(req.requestId, 'deny')
+          await pending
+        },
+        toolResult('tu-1', CANCELLED_TEXT, true),
+        promptResult(2),
+      ], state)
+      await session.sendMessage('run it')
+      assert.equal(events.filter((e) => e.name === 'error' && e.code === 'tool_cancelled_by_provider').length, 0)
+      const tr = events.find((e) => e.name === 'tool_result' && e.toolUseId === 'tu-1')
+      assert.equal(tr.isError, true)
+    })
+
     it('matches on the content-block spelling too', async () => {
       const events = capture(session)
       wire(session, [
