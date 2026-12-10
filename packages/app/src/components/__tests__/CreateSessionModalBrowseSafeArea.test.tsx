@@ -61,6 +61,10 @@ describe('CreateSessionModal Browse directory sheet safe area (#9624)', () => {
     const style = StyleSheet.flatten(sheet.props.style);
     expect(style.marginTop).toBe(59);
     expect(style.marginBottom).toBe(34);
+    // The browse branch has no centering wrapper: the card must fill the
+    // height (so FolderBrowser's flex:1 list stays inside it) and centre itself.
+    expect(style.flex).toBe(1);
+    expect(style.alignSelf).toBe('center');
   });
 
   it('adds no extra inset when the safe area is zero', () => {

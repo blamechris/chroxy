@@ -261,6 +261,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
             testID="browse-directory-sheet"
             style={[
               styles.modal,
+              styles.browseSheet,
               { marginTop: insets?.top ?? 0, marginBottom: insets?.bottom ?? 0 },
             ]}
           >
@@ -530,6 +531,13 @@ const styles = StyleSheet.create({
     padding: 20,
     borderWidth: 1,
     borderColor: COLORS.borderPrimary,
+  },
+  // #9624: the browse branch renders straight in the overlay, without the
+  // form branch's centering ScrollView. Fill the height so FolderBrowser's
+  // flex:1 list lives inside the card, and centre it horizontally.
+  browseSheet: {
+    flex: 1,
+    alignSelf: 'center',
   },
   title: {
     color: COLORS.textPrimary,
