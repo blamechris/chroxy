@@ -1,6 +1,6 @@
 import { describe, it, before, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { promisify } from 'node:util'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -183,11 +183,15 @@ describe('Glob negated-class host/container parity (#7899)', { skip: POSIX_ONLY 
     assert.equal(container.content.split(':')[0], host.content.split(':')[0], 'same error class on both sides')
   })
 
-  // Host-only: character semantics for a negated class naming a multibyte
-  // character. The container (bash, C locale unless the image sets one)
-  // compares BYTES — `[^É]` is the byte set {C3, 89}, so `élan.ts` (leading
-  // byte C3) is wrongly excluded there. That divergence is locale-driven, is
-  // not a case-folding problem, and is reported on #7899 rather than pinned.
+  // Multibyte class AND multibyte name (#9020). Bash compares bytes in the C
+  // locale, so the container probes for C.UTF-8 and matches per character like
+  // the host. Skipped where the local bash has no C.UTF-8 (the container then
+  // keeps today's byte behaviour by design).
+  const HAS_UTF8 = !POSIX_ONLY && (() => {
+    try {
+      return execFileSync('bash', ['-c', "LC_ALL=C.UTF-8; t=$'\\303\\251'; printf %s ${#t}"]).toString() === '1'
+    } catch { return false }
+  })()
   it('host: a negated class naming a multibyte character is case-sensitive per character', async () => {
     seed(['élan.ts'])
     assert.deepEqual(matchesOf(await hostGlob('[^É]*.ts')), ['élan.ts'])
@@ -195,5 +199,22 @@ describe('Glob negated-class host/container parity (#7899)', { skip: POSIX_ONLY 
     seed(['Élan.ts'])
     assert.deepEqual(matchesOf(await hostGlob('[^É]*.ts')), [])
     assert.deepEqual(matchesOf(await hostGlob('[!é]*.ts')), ['Élan.ts'])
+  })
+
+  it('container: multibyte negated class matches per character (#9020)', { skip: !HAS_UTF8 }, async () => {
+    seed(['élan.ts'])
+    assert.deepEqual(matchesOf(await containerGlob('[^É]*.ts')), ['élan.ts'])
+    assert.deepEqual(matchesOf(await containerGlob('[!é]*.ts')), [])
+    assert.deepEqual(matchesOf(await containerGlob('[é]*.ts')), ['élan.ts'])
+    rmSync(join(workspaceDir, 'élan.ts'))
+    seed(['Élan.ts'])
+    assert.deepEqual(matchesOf(await containerGlob('[^É]*.ts')), [])
+    assert.deepEqual(matchesOf(await containerGlob('[!é]*.ts')), ['Élan.ts'])
+  })
+
+  it('container: ASCII result order stays codepoint order under the UTF-8 locale (#9020)', async () => {
+    seed(['c.ts', 'B.ts', 'a.ts'])
+    const raw = (await containerGlob('*.ts')).content.split('\n')
+    assert.deepEqual(raw, ['B.ts', 'a.ts', 'c.ts'])
   })
 })

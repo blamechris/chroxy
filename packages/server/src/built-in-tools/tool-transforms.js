@@ -726,6 +726,23 @@ export function buildConfinedGlobBody(pattern) {
     // Losing globstar degrades `**` to `*`, which is the intended degradation;
     // turning containment into a container error is not.
     'shopt -s globstar 2>/dev/null',
+    // #9020 — match bracket classes per CHARACTER, as the host Glob does. Under
+    // the container's default C locale bash compares bytes, so `[^É]*.ts`
+    // wrongly excludes `élan.ts` (shared leading byte). Switch to a UTF-8
+    // locale for the expansion, but only one whose collation is codepoint order
+    // (C.UTF-8 / C.utf8) so result ORDER stays identical to the C locale for
+    // ASCII names; en_US et al. would reorder. Availability is PROBED, never
+    // assumed: a locale bash cannot load leaves a 2-byte "é" with length 2,
+    // and then the prior LC_ALL is restored, i.e. today's byte behaviour.
+    // The candidates are fixed literals — no pattern text reaches this line.
+    '__cx_hadlc=${LC_ALL+y}; __cx_oldlc=${LC_ALL-}; __cx_u8=n',
+    'for __cx_l in C.UTF-8 C.utf8; do',
+    '  LC_ALL=$__cx_l; __cx_t=$\'\\303\\251\'',
+    '  if [ "${#__cx_t}" = 1 ]; then __cx_u8=y; break; fi',
+    'done',
+    'if [ "$__cx_u8" != y ]; then',
+    '  if [ "$__cx_hadlc" = y ]; then LC_ALL=$__cx_oldlc; else unset LC_ALL; fi',
+    'fi',
     // \x01 cannot appear in a path, so the first iteration always misses.
     '__cx_lastd=$\'\\001\'; __cx_lastv=n; __cx_withheld=0',
     `for f in ${pattern}; do`,
