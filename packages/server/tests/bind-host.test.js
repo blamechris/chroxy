@@ -19,6 +19,31 @@ describe('isLoopbackHost', () => {
     assert.equal(isLoopbackHost('::ffff:7f00:1'), true)
   })
 
+  it('accepts the mapped hex form only for a full 7f00-7fff hextet (#8215)', () => {
+    assert.equal(isLoopbackHost('::ffff:7fff:ffff'), true)
+    assert.equal(isLoopbackHost('::ffff:7F00:1'), true)
+    assert.equal(isLoopbackHost('::FFFF:7f01:0001'), true)
+    assert.equal(isLoopbackHost('::ffff:7f:1'), false) // 0.127.0.1
+    assert.equal(isLoopbackHost('::ffff:7f'), false)
+    assert.equal(isLoopbackHost('::ffff:7f0:1'), false)
+    assert.equal(isLoopbackHost('::ffff:7f000:1'), false)
+    assert.equal(isLoopbackHost('::ffff:7f00'), false)
+    assert.equal(isLoopbackHost('::ffff:7f00:'), false)
+    assert.equal(isLoopbackHost('::ffff:7f00:1:2'), false)
+    assert.equal(isLoopbackHost('::ffff:7f00:zzzz'), false)
+    assert.equal(isLoopbackHost('::ffff:7f00:10000'), false)
+    assert.equal(isLoopbackHost('::ffff:7e00:1'), false)
+    assert.equal(isLoopbackHost('::ffff:8000:1'), false)
+  })
+
+  it('accepts the mapped dotted form only for a valid 127.x IPv4 (#8215)', () => {
+    assert.equal(isLoopbackHost('::ffff:127.1.2.3'), true)
+    assert.equal(isLoopbackHost('::ffff:127.0.0.1.evil'), false)
+    assert.equal(isLoopbackHost('::ffff:127.0.0'), false)
+    assert.equal(isLoopbackHost('::ffff:127.0.0.999'), false)
+    assert.equal(isLoopbackHost('::ffff:10.0.0.1'), false)
+  })
+
   it('matches localhost case-insensitively', () => {
     assert.equal(isLoopbackHost('LocalHost'), true)
     assert.equal(isLoopbackHost('LOCALHOST'), true)
