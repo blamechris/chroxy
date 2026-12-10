@@ -4728,6 +4728,26 @@ button.sidebar-token-view-session-row:hover {
   max-width: 85%;
 }
 
+/* #8230: LIVE cards only (not answered / dropped / expandable records, which stay
+   compact) get one definite width, so Bash and Write cards match. A card in an
+   icon-less row is sized against the full chat column; a card in a `.msg-row`
+   (shrink-wrapped, align-self flex-start) is sized by giving THAT row a definite
+   width and letting the card fill it -- a % of the shrink-wrapped row resolves
+   against its content, which is what made Bash and Write differ. */
+.permission-prompt:not(.answered):not(.permission-prompt-dropped):not(.perm-record-expandable) {
+  box-sizing: border-box;
+  width: 85%;
+}
+.msg-row:has(.permission-prompt:not(.answered):not(.permission-prompt-dropped):not(.perm-record-expandable)) {
+  width: 88%;
+}
+.msg-row .permission-prompt:not(.answered):not(.permission-prompt-dropped):not(.perm-record-expandable) {
+  flex: 1 1 0;
+  width: auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
 /* #5667 — session-origin badge so multi-agent operators see which session asks. */
 .perm-session {
   display: inline-block;
@@ -4746,6 +4766,7 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .perm-desc {
+  overflow-wrap: anywhere;
   font-size: var(--text-base);
   color: #c0b8e0;
   margin-bottom: 8px;
@@ -5541,6 +5562,12 @@ button.sidebar-token-view-session-row:hover {
   color: var(--text-muted);
   margin-top: 4px;
   font-variant-numeric: tabular-nums;
+}
+
+.perm-no-session-reason {
+  font-size: var(--text-xs, 11px);
+  color: var(--text-muted);
+  margin-top: 4px;
 }
 
 .perm-countdown.urgent { color: var(--accent-red); font-weight: bold; }
@@ -8989,6 +9016,9 @@ button.sidebar-token-view-session-row:hover {
   .msg, .msg-row, .tool-bubble, .permission-prompt, .question-prompt { max-width: 92%; font-size: var(--text-base); }
   /* The dropped record's own rule (0,2,0) outranks the line above (0,1,0). */
   .permission-prompt.permission-prompt-dropped { max-width: 92%; }
+  .permission-prompt:not(.answered):not(.permission-prompt-dropped):not(.perm-record-expandable) { width: 92%; }
+  .msg-row:has(.permission-prompt:not(.answered):not(.permission-prompt-dropped):not(.perm-record-expandable)) { width: 92%; }
+  .msg-row .permission-prompt:not(.answered):not(.permission-prompt-dropped):not(.perm-record-expandable) { width: auto; max-width: 100%; }
   .perm-group { max-width: 92%; }
   .input-bar { padding: 8px 10px; gap: 6px; }
   .input-bar textarea { padding: 8px 10px; font-size: var(--text-base); }
