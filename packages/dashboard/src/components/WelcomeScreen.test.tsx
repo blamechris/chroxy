@@ -5,7 +5,7 @@
  * new session, recent sessions resume, keyboard shortcut hints.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { render, screen, cleanup, fireEvent } from '@testing-library/react'
+import { render, screen, cleanup, fireEvent, within } from '@testing-library/react'
 import { WelcomeScreen, type WelcomeScreenProps } from './WelcomeScreen'
 
 const ORIGINAL_NAVIGATOR = globalThis.navigator
@@ -149,5 +149,27 @@ describe('WelcomeScreen', () => {
     })
     expect(screen.getByTestId('welcome-recent-in-use-held')).toHaveTextContent('Open in Claude app')
     expect(screen.queryByTestId('welcome-recent-in-use-free')).toBeNull()
+  })
+
+  // #9649: a held conversation is viewed read-only; resuming it is always refused.
+  it('clicking a held recent conversation opens the viewer and does not resume', () => {
+    const onResumeSession = vi.fn()
+    const onViewConversation = vi.fn()
+    renderWelcome({
+      onResumeSession,
+      onViewConversation,
+      recentSessions: [
+        { conversationId: 'held', preview: 'Held', cwd: '/a/b', updatedAt: Date.now(), inUseLabel: 'Open in Claude app', provider: 'codex' },
+        { conversationId: 'free', preview: 'Free', cwd: '/a/b', updatedAt: Date.now(), inUseLabel: null },
+      ],
+    })
+    fireEvent.click(within(screen.getByTestId('welcome-recent-item-held')).getByRole('button'))
+    expect(onViewConversation).toHaveBeenCalledWith('held', '/a/b', 'codex')
+    expect(onResumeSession).not.toHaveBeenCalled()
+
+    // CONTROL: a free row still resumes, so the silence above is the routing.
+    fireEvent.click(within(screen.getByTestId('welcome-recent-item-free')).getByRole('button'))
+    expect(onResumeSession).toHaveBeenCalledWith('free', '/a/b', null)
+    expect(onViewConversation).toHaveBeenCalledTimes(1)
   })
 })

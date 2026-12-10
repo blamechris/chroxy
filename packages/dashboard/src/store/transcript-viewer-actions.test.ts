@@ -72,7 +72,7 @@ describe('requestConversationTranscript / closeTranscriptViewer (#6863)', () => 
     const socket = createMockSocket()
     useConnectionStore.setState({
       socket,
-      transcriptViewer: { conversationId: null, status: 'idle', messages: [], error: null },
+      transcriptViewer: { conversationId: null, status: 'idle', messages: [], error: null, takeoverPending: false, takeoverRefusal: null },
     })
 
     useConnectionStore.getState().requestConversationTranscript('conv-1')
@@ -261,7 +261,7 @@ describe('transcript frames stay intercepted until their own history_replay_end 
         },
       },
       messages: [],
-      transcriptViewer: { conversationId: null, status: 'idle', messages: [], error: null },
+      transcriptViewer: { conversationId: null, status: 'idle', messages: [], error: null, takeoverPending: false, takeoverRefusal: null },
     } as never)
     return { useConnectionStore, handleMessage }
   }
@@ -436,7 +436,7 @@ describe('transcript watchdog is inactivity-based (#7000 C3)', () => {
     const { handleMessage } = await import('./message-handler')
     useConnectionStore.setState({
       socket: createMockSocket(),
-      transcriptViewer: { conversationId: null, status: 'idle', messages: [], error: null },
+      transcriptViewer: { conversationId: null, status: 'idle', messages: [], error: null, takeoverPending: false, takeoverRefusal: null },
     } as never)
     useConnectionStore.getState().requestConversationTranscript(CONV_ID)
     return { useConnectionStore, handleMessage }
@@ -556,7 +556,7 @@ describe('transcript watchdog is inactivity-based (#7000 C3)', () => {
     const { useConnectionStore } = await import('./connection')
     useConnectionStore.setState({
       socket: null,
-      transcriptViewer: { conversationId: null, status: 'idle', messages: [], error: null },
+      transcriptViewer: { conversationId: null, status: 'idle', messages: [], error: null, takeoverPending: false, takeoverRefusal: null },
     } as never)
 
     useConnectionStore.getState().requestConversationTranscript(CONV_ID)

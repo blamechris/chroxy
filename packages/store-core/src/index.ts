@@ -390,7 +390,7 @@ export {
 } from './cost-format'
 export type { ErrorPartialCost, CostFigureContext, CostFigureDescription, CostFigureSource } from './cost-format'
 // #9527: badge for a past conversation another process still has open
-export { conversationInUseLabel } from './conversation-in-use'
+export { conversationInUseLabel, conversationHolderName } from './conversation-in-use'
 
 // #6201: shared duration formatters used by the app + dashboard activity
 // indicators (terse "Running Bash · 12s") and stream-stall chip (verbose

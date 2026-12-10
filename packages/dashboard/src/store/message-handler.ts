@@ -233,6 +233,7 @@ import {
 } from '@chroxy/store-core'
 import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS } from '@chroxy/protocol'
 import { transcriptUnsupportedMessage } from '../lib/conversation-provider'
+import { clearTakeoverTimer } from './takeover-timer';
 import type { ServerFailedRestoresListMessage, ServerFailedRestoreHistoryMessage, ServerArchivedSessionsListMessage, ServerArchivedSessionHistoryMessage, ServerDeleteArchivedSessionResultMessage, ServerRestoreArchivedSessionResultMessage, ServerSessionArchivePolicyResultMessage, ServerFolderTrustStateMessage, ServerFolderTrustResultMessage } from '@chroxy/protocol'
 import { applyHistoryReply, pruneHistoryViews } from './history-views'
 import { clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
@@ -2570,10 +2571,53 @@ function clearPendingTrustGrantByRequestId(requestId: string, get: MsgGet): bool
 // available_permission_modes + session_updated migrated to the shared
 // store-core dispatch table (#5556)
 
+/**
+ * #9649 — a coded `CONVERSATION_IN_USE` refusal. Returns true when handled (the
+ * caller returns, no toast or alert); false to fall through to the generic path
+ * (a conversation held by one of this daemon's own sessions, with no viewer open
+ * on it — the sidebar already offers that session).
+ */
+function handleConversationInUse(msg: Record<string, unknown>, conversationId: string, get: MsgGet, set: MsgSet): boolean {
+  const lowered = conversationId.toLowerCase();
+  const text = typeof msg.message === 'string' && msg.message
+    ? msg.message
+    : 'This conversation is open in another app.';
+  const viewer = get().transcriptViewer;
+  if (viewer.conversationId && viewer.conversationId.toLowerCase() === lowered) {
+    clearTakeoverTimer();
+    set({ transcriptViewer: { ...viewer, takeoverPending: false, takeoverRefusal: text } });
+    get().fetchConversationHistory();
+    return true;
+  }
+  if (msg.inUseBy === 'chroxy') return false;
+  const listed = get().conversationHistory.find(c => c.conversationId.toLowerCase() === lowered);
+  get().requestConversationTranscript(
+    listed?.conversationId ?? conversationId,
+    listed?.cwd ?? undefined,
+    listed?.provider ?? undefined,
+  );
+  const opened = get().transcriptViewer;
+  set({ transcriptViewer: { ...opened, takeoverRefusal: text } });
+  get().fetchConversationHistory();
+  return true;
+}
+
 function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
   const switched = sharedSessionSwitched(msg);
   if (!switched) return;
   const { newSessionId: sessionId, conversationId: switchConvId } = switched;
+  // #9649: the takeover the viewer asked for has succeeded — the conversation is
+  // now a live session, so the read-only view of it goes away. Any other switch
+  // leaves the viewer alone.
+  const viewerNow = get().transcriptViewer;
+  if (
+    viewerNow?.takeoverPending
+    && viewerNow.conversationId
+    && switchConvId
+    && viewerNow.conversationId.toLowerCase() === switchConvId.toLowerCase()
+  ) {
+    get().closeTranscriptViewer();
+  }
   // #5553: a create-confirm may carry the resolved repo preset. When it carries
   // a SEED, stash it keyed by sessionId so App's create-confirm effect can stage
   // it EDITABLE into the new session's composer (never auto-sent — same path as
@@ -5775,6 +5819,13 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     }
 
     case 'session_error': {
+      // #9649: the server refuses to resume a conversation another process still
+      // has open and says so with a code and the (lower-cased) conversation id.
+      // Keyed on the code, never the text. Handled before the generic path so the
+      // refusal lands in the read-only viewer instead of a self-dismissing toast.
+      if (msg.code === 'CONVERSATION_IN_USE' && typeof msg.conversationId === 'string') {
+        if (handleConversationInUse(msg, msg.conversationId, get, set)) return;
+      }
       // A refused transcript request names the conversation it answers (the
       // server's TRANSCRIPT_UNAVAILABLE code + conversationId): end that viewer's
       // loading state with the server's reason now, rather than leaving it to the

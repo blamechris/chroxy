@@ -6,6 +6,7 @@
  * main-content area when session list is empty.
  */
 import { formatShortcutKeys } from '../utils/platform'
+import { outsideConversationAction } from '../utils/outsideConversationAction'
 
 export interface RecentSession {
   conversationId: string
@@ -22,6 +23,12 @@ export interface WelcomeScreenProps {
   onNewSession: () => void
   recentSessions: RecentSession[]
   onResumeSession: (conversationId: string, cwd: string, provider?: string | null) => void
+  /**
+   * #9649: open the read-only transcript viewer. A recent conversation another
+   * app holds is viewed instead of resumed (the server always refuses that).
+   * When omitted, a held row does nothing.
+   */
+  onViewConversation?: (conversationId: string, cwd: string, provider?: string | null) => void
   className?: string
 }
 
@@ -63,6 +70,7 @@ export function WelcomeScreen({
   onNewSession,
   recentSessions,
   onResumeSession,
+  onViewConversation,
   className,
 }: WelcomeScreenProps) {
   const recent = recentSessions.slice(0, MAX_RECENT)
@@ -103,7 +111,13 @@ export function WelcomeScreen({
                   <button
                     type="button"
                     className="welcome-recent-btn"
-                    onClick={() => onResumeSession(session.conversationId, session.cwd, session.provider ?? null)}
+                    onClick={() => {
+                      if (outsideConversationAction(session) === 'view') {
+                        onViewConversation?.(session.conversationId, session.cwd, session.provider ?? null)
+                      } else {
+                        onResumeSession(session.conversationId, session.cwd, session.provider ?? null)
+                      }
+                    }}
                   >
                     <span className="welcome-recent-preview">{session.preview}</span>
                     <span className="welcome-recent-meta">
@@ -117,7 +131,7 @@ export function WelcomeScreen({
                         <span
                           className="welcome-recent-in-use"
                           data-testid={`welcome-recent-in-use-${session.conversationId}`}
-                          title="Close it there before taking it over"
+                          title="Opens read-only. Close it there to take it over"
                         >
                           {session.inUseLabel}
                         </span>

@@ -2,7 +2,7 @@ import type { UseNotificationPermissionResult } from '../hooks/useNotificationPe
 import type { ComponentProps } from 'react'
 import type { TranscriptViewerState } from '../store/types'
 import { SettingsPanel } from './SettingsPanel'
-import { TranscriptViewer } from './TranscriptViewer'
+import { TranscriptViewer, type TranscriptViewerProps } from './TranscriptViewer'
 import { ShortcutHelp } from './ShortcutHelp'
 import { PastedTextModal } from './PastedTextModal'
 import { QrModal } from './QrModal'
@@ -79,6 +79,14 @@ export interface AppModalsProps {
   // the store's `TranscriptViewerState` verbatim; rendered only while
   // `conversationId` is non-null.
   transcriptViewer: TranscriptViewerState
+  /**
+   * #9649 — holder banner / Take over wiring, computed by App from the viewed
+   * conversation's list entry. Omitted: the plain read-only viewer.
+   */
+  transcriptViewerTakeover?: Pick<
+    TranscriptViewerProps,
+    'canTakeOver' | 'held' | 'holderName' | 'takeoverPending' | 'takeoverRefusal' | 'onTakeOver' | 'onRecheck'
+  >
   onTranscriptViewerClose: () => void
   onTranscriptViewerRetry: (conversationId: string) => void
   // Create-session modal
@@ -200,6 +208,9 @@ export function AppModals(props: AppModalsProps) {
           onRetry re-sends the SAME request for the same conversationId. */}
       {props.transcriptViewer.conversationId && (
         <TranscriptViewer
+          // #9649: per-conversation local state (the "no longer open elsewhere" memory).
+          key={props.transcriptViewer.conversationId}
+          {...props.transcriptViewerTakeover}
           conversationId={props.transcriptViewer.conversationId}
           status={props.transcriptViewer.status}
           messages={props.transcriptViewer.messages}

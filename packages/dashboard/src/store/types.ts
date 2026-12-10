@@ -708,6 +708,17 @@ export interface TranscriptViewerState {
   error: string | null;
   /** #7828: the conversation's provider, sent with the request and used to word a refusal. */
   provider?: string | null;
+  /**
+   * #9649: a "Take over" (`resume_conversation`) for the conversation shown is in
+   * flight. Cleared by the outcome, a 30 s safety timer, a new fetch or close.
+   */
+  takeoverPending: boolean;
+  /**
+   * #9649: why the server (or the transport) refused the last takeover of the
+   * conversation shown; null when there is none. Persists until the next
+   * attempt, a new fetch or close.
+   */
+  takeoverRefusal: string | null;
 }
 
 /**
@@ -2346,6 +2357,9 @@ export interface ConnectionState {
   // `createSession` / spawns a provider — reading is the entire contract.
   requestConversationTranscript: (conversationId: string, cwd?: string, provider?: string | null) => void;
   closeTranscriptViewer: () => void;
+  // #9649 — resume the conversation the viewer shows (the read-only view's
+  // "Take over"); the outcome arrives as session_switched or CONVERSATION_IN_USE.
+  takeOverViewedConversation: () => void;
 
   // Cross-session search
   searchConversations: (query: string) => void;

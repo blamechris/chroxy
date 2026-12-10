@@ -39,6 +39,7 @@ import {
   deriveAwaitingPermissionQuestionIds,
   msUntilAwaitingPermissionRelease,
   conversationInUseLabel,
+  conversationHolderName,
   type SessionInfo,
 } from '@chroxy/store-core'
 import { useConnectionStore } from './store/connection'
@@ -58,6 +59,7 @@ import { MultiTerminalView } from './components/MultiTerminalView'
 import { InputBar, type FileAttachment, type ImageAttachment } from './components/InputBar'
 import { useVoiceInput } from './hooks/useVoiceInput'
 import { useReplayInProgress } from './hooks/useReplayInProgress'
+import { useHeldConversationRecheck } from './hooks/useHeldConversationRecheck'
 import { toWireAttachments } from './utils/attachment-utils'
 import { toMessageAttachments } from './utils/attachment-preview'
 import { totalPendingPermissions, selectNextPendingSession } from './utils/pendingPermissions'
@@ -935,6 +937,7 @@ export function App() {
   const transcriptViewer = useConnectionStore(s => s.transcriptViewer)
   const requestConversationTranscript = useConnectionStore(s => s.requestConversationTranscript)
   const closeTranscriptViewer = useConnectionStore(s => s.closeTranscriptViewer)
+  const takeOverViewedConversation = useConnectionStore(s => s.takeOverViewedConversation)
   const sendUserQuestionResponse = useConnectionStore(s => s.sendUserQuestionResponse)
   const markPromptAnswered = useConnectionStore(s => s.markPromptAnswered)
   const fetchFileList = useConnectionStore(s => s.fetchFileList)
@@ -2841,6 +2844,28 @@ export function App() {
     if (isConnected && openSessionCount > 0) fetchConversationHistory()
   }, [isConnected, openSessionCount, fetchConversationHistory])
 
+  // #9649: the read-only viewer's holder banner / Take over control come from the
+  // viewed conversation's list entry. While it is held by another process the
+  // list is re-checked (focus, visibility, every 15 s) so the viewer notices
+  // when the holder lets go.
+  const viewedConversationId = transcriptViewer.conversationId
+  const viewedConversation = useMemo(() => {
+    if (!viewedConversationId) return undefined
+    const lowered = viewedConversationId.toLowerCase()
+    return conversationHistory.find(c => c.conversationId.toLowerCase() === lowered)
+  }, [viewedConversationId, conversationHistory])
+  const viewedConversationHeld = viewedConversation?.inUse === true
+  useHeldConversationRecheck(!!viewedConversationId && viewedConversationHeld, fetchConversationHistory)
+  const transcriptViewerTakeover = useMemo(() => ({
+    canTakeOver: !!viewedConversation,
+    held: viewedConversationHeld,
+    holderName: conversationHolderName(viewedConversation?.inUseBy),
+    takeoverPending: transcriptViewer.takeoverPending,
+    takeoverRefusal: transcriptViewer.takeoverRefusal,
+    onTakeOver: takeOverViewedConversation,
+    onRecheck: fetchConversationHistory,
+  }), [viewedConversation, viewedConversationHeld, transcriptViewer.takeoverPending, transcriptViewer.takeoverRefusal, takeOverViewedConversation, fetchConversationHistory])
+
   // Convert ConversationSummary[] to RecentSession[] for WelcomeScreen
   const recentSessions = useMemo(
     () => conversationHistory
@@ -3214,6 +3239,7 @@ export function App() {
             onNewSession={handleNewSession}
             recentSessions={recentSessions}
             onResumeSession={resumeConversation}
+            onViewConversation={requestConversationTranscript}
             className="main-content"
           />
         )}
@@ -3687,6 +3713,7 @@ export function App() {
         sidebarContextMenuItems={sidebarContextMenuItems}
         onDismissSidebarContextMenu={dismissSidebarContextMenu}
         transcriptViewer={transcriptViewer}
+        transcriptViewerTakeover={transcriptViewerTakeover}
         onTranscriptViewerClose={closeTranscriptViewer}
         onTranscriptViewerRetry={requestConversationTranscript}
         showCreateSession={showCreateSession}

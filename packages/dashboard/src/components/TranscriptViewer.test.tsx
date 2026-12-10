@@ -9,6 +9,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup } from '@testing-library/react'
 import { TranscriptViewer } from './TranscriptViewer'
 import type { ChatMessage } from '@chroxy/store-core'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 
 afterEach(cleanup)
 
@@ -306,5 +308,115 @@ describe('TranscriptViewer (#6863)', () => {
       expect(screen.queryByTestId('perm-group')).not.toBeInTheDocument()
       expect(screen.getAllByText(/unique-marker/)).toHaveLength(2)
     })
+  })
+})
+
+// #9649 — holder banner, Take over control, refusal.
+describe('TranscriptViewer takeover (#9649)', () => {
+  const base = {
+    conversationId: 'conv-1',
+    status: 'ready' as const,
+    messages: [makeMessage()],
+    error: null,
+    onClose: vi.fn(),
+    onRetry: vi.fn(),
+  }
+
+  it('a caller passing none of the new props renders no banner, control, reason or refusal', () => {
+    const { unmount } = render(<TranscriptViewer {...base} />)
+    for (const id of [
+      'transcript-viewer-holder-banner', 'transcript-viewer-holder-free', 'transcript-viewer-take-over',
+      'transcript-viewer-take-over-reason', 'transcript-viewer-recheck', 'transcript-viewer-takeover-refusal',
+    ]) {
+      expect(screen.queryByTestId(id)).toBeNull()
+    }
+    unmount()
+  })
+
+  it('held: banner naming the holder, disabled Take over with its reason, and a working Check again', () => {
+    const onTakeOver = vi.fn()
+    const onRecheck = vi.fn()
+    const { unmount } = render(
+      <TranscriptViewer {...base} canTakeOver held holderName="the Claude desktop app" onTakeOver={onTakeOver} onRecheck={onRecheck} />,
+    )
+    const banner = screen.getByTestId('transcript-viewer-holder-banner')
+    expect(banner).toHaveTextContent('Open in the Claude desktop app. Read-only here until it is closed there.')
+    expect(banner).toHaveAttribute('role', 'status')
+    const take = screen.getByTestId('transcript-viewer-take-over')
+    expect(take).toBeDisabled()
+    expect(screen.getByTestId('transcript-viewer-take-over-reason')).toHaveTextContent('Close it in the Claude desktop app to take over.')
+    fireEvent.click(take)
+    expect(onTakeOver).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId('transcript-viewer-recheck'))
+    expect(onRecheck).toHaveBeenCalledTimes(1)
+    unmount()
+  })
+
+  it('not held: Take over is enabled and calls onTakeOver; no banner, no reason, no recheck', () => {
+    const onTakeOver = vi.fn()
+    const { unmount } = render(<TranscriptViewer {...base} canTakeOver onTakeOver={onTakeOver} onRecheck={vi.fn()} />)
+    const take = screen.getByTestId('transcript-viewer-take-over')
+    expect(take).toBeEnabled()
+    expect(take).toHaveTextContent('Take over')
+    fireEvent.click(take)
+    expect(onTakeOver).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('transcript-viewer-holder-banner')).toBeNull()
+    expect(screen.queryByTestId('transcript-viewer-take-over-reason')).toBeNull()
+    expect(screen.queryByTestId('transcript-viewer-recheck')).toBeNull()
+    expect(screen.queryByTestId('transcript-viewer-holder-free')).toBeNull()
+    unmount()
+  })
+
+  it('once the holder lets go, "No longer open elsewhere." replaces the banner', () => {
+    const props = { ...base, canTakeOver: true, onTakeOver: vi.fn(), holderName: 'a terminal' }
+    const { rerender, unmount } = render(<TranscriptViewer {...props} held />)
+    expect(screen.getByTestId('transcript-viewer-holder-banner')).toBeInTheDocument()
+    rerender(<TranscriptViewer {...props} held={false} />)
+    expect(screen.queryByTestId('transcript-viewer-holder-banner')).toBeNull()
+    expect(screen.getByTestId('transcript-viewer-holder-free')).toHaveTextContent('No longer open elsewhere.')
+    expect(screen.getByTestId('transcript-viewer-take-over')).toBeEnabled()
+    unmount()
+  })
+
+  it('a refusal on a conversation that reads as free also says it is no longer open elsewhere', () => {
+    const { unmount } = render(<TranscriptViewer {...base} canTakeOver onTakeOver={vi.fn()} takeoverRefusal="Still open." />)
+    expect(screen.getByTestId('transcript-viewer-holder-free')).toBeInTheDocument()
+    unmount()
+  })
+
+  it('pending: disabled with the Taking over label', () => {
+    const { unmount } = render(<TranscriptViewer {...base} canTakeOver takeoverPending onTakeOver={vi.fn()} />)
+    const take = screen.getByTestId('transcript-viewer-take-over')
+    expect(take).toBeDisabled()
+    expect(take).toHaveTextContent('Taking over…')
+    unmount()
+  })
+
+  it('shows the refusal as a persistent alert', () => {
+    const { unmount } = render(
+      <TranscriptViewer {...base} canTakeOver held holderName="a terminal" onTakeOver={vi.fn()} takeoverRefusal="Close it, then take it over." />,
+    )
+    const alert = screen.getByTestId('transcript-viewer-takeover-refusal')
+    expect(alert).toHaveAttribute('role', 'alert')
+    expect(alert).toHaveTextContent('Close it, then take it over.')
+    unmount()
+  })
+
+  it('has no Take over control when the conversation is not listed (canTakeOver false)', () => {
+    const { unmount } = render(<TranscriptViewer {...base} held holderName="a terminal" onTakeOver={vi.fn()} onRecheck={vi.fn()} />)
+    expect(screen.getByTestId('transcript-viewer-holder-banner')).toBeInTheDocument()
+    expect(screen.queryByTestId('transcript-viewer-take-over')).toBeNull()
+    expect(screen.queryByTestId('transcript-viewer-recheck')).toBeNull()
+    unmount()
+  })
+
+  it('keeps every new button at a 44px minimum', () => {
+    const src = readFileSync(resolve(__dirname, 'TranscriptViewer.css'), 'utf8')
+    const tall = /\.transcript-viewer-button-tall\s*\{[^}]*min-height:\s*44px/.test(src)
+    expect(tall).toBe(true)
+    const { unmount } = render(<TranscriptViewer {...base} canTakeOver held onTakeOver={vi.fn()} onRecheck={vi.fn()} />)
+    expect(screen.getByTestId('transcript-viewer-take-over')).toHaveClass('transcript-viewer-button-tall')
+    expect(screen.getByTestId('transcript-viewer-recheck')).toHaveClass('transcript-viewer-button-tall')
+    unmount()
   })
 })

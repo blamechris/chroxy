@@ -15,3 +15,19 @@ export function conversationInUseLabel(conv: Pick<ConversationSummary, 'inUse' |
     default: return 'Open elsewhere'
   }
 }
+
+/**
+ * #9649: the holder's name for use inside a sentence ("Open in <holder>.",
+ * "Close it in <holder>"), from the server's `inUseBy` token. Anything the
+ * client does not recognise, or a missing token (the server could tell it is
+ * held but not by whom), reads as "another app".
+ */
+export function conversationHolderName(inUseBy: string | null | undefined): string {
+  switch (inUseBy) {
+    case 'claude-desktop': return 'the Claude desktop app'
+    case 'cli': return 'a terminal'
+    case 'codex': return 'Codex'
+    case 'chroxy': return 'another Chroxy session'
+    default: return 'another app'
+  }
+}
