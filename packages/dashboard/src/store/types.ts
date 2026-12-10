@@ -706,6 +706,8 @@ export interface TranscriptViewerState {
   messages: ChatMessage[];
   /** Human-readable failure reason, set only when `status === 'error'`. */
   error: string | null;
+  /** #7828: the conversation's provider, sent with the request and used to word a refusal. */
+  provider?: string | null;
 }
 
 /**
@@ -2342,7 +2344,7 @@ export interface ConnectionState {
   // `loading` state; `closeTranscriptViewer` resets it to `idle` and discards
   // any in-flight fetch's late frames (see message-handler.ts). NEVER calls
   // `createSession` / spawns a provider — reading is the entire contract.
-  requestConversationTranscript: (conversationId: string, cwd?: string) => void;
+  requestConversationTranscript: (conversationId: string, cwd?: string, provider?: string | null) => void;
   closeTranscriptViewer: () => void;
 
   // Cross-session search

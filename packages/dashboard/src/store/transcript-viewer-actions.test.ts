@@ -34,6 +34,39 @@ describe('requestConversationTranscript / closeTranscriptViewer (#6863)', () => 
     vi.useRealTimers()
   })
 
+  it('sends the conversation provider with the request and remembers it on the viewer (#7828)', async () => {
+    const { useConnectionStore } = await import('./connection')
+    const socket = createMockSocket()
+    useConnectionStore.setState({ socket })
+    useConnectionStore.getState().requestConversationTranscript('conv-p', '/repo', 'codex')
+    const payload = JSON.parse((socket.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as string)
+    expect(payload.provider).toBe('codex')
+    expect(payload.cwd).toBe('/repo')
+    expect(useConnectionStore.getState().transcriptViewer.provider).toBe('codex')
+    useConnectionStore.getState().closeTranscriptViewer()
+  })
+
+  it('a retry for the same conversation keeps the provider it was opened with (#7828)', async () => {
+    const { useConnectionStore } = await import('./connection')
+    const socket = createMockSocket()
+    useConnectionStore.setState({ socket })
+    useConnectionStore.getState().requestConversationTranscript('conv-r', undefined, 'codex')
+    useConnectionStore.getState().requestConversationTranscript('conv-r')
+    const second = JSON.parse((socket.send as ReturnType<typeof vi.fn>).mock.calls[1]![0] as string)
+    expect(second.provider).toBe('codex')
+    useConnectionStore.getState().closeTranscriptViewer()
+  })
+
+  it('omits provider when the conversation has none recorded (#7828)', async () => {
+    const { useConnectionStore } = await import('./connection')
+    const socket = createMockSocket()
+    useConnectionStore.setState({ socket })
+    useConnectionStore.getState().requestConversationTranscript('conv-np', undefined, null)
+    const payload = JSON.parse((socket.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as string)
+    expect('provider' in payload).toBe(false)
+    useConnectionStore.getState().closeTranscriptViewer()
+  })
+
   it('sends request_conversation_transcript with the conversationId and opens the viewer in loading state', async () => {
     const { useConnectionStore } = await import('./connection')
     const socket = createMockSocket()

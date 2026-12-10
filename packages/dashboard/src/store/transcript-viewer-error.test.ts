@@ -36,6 +36,36 @@ describe('transcript request refusal (#7828)', () => {
     expect(useConnectionStore.getState().transcriptViewer.error).toBe('Transcript file not found')
   })
 
+  it('words an unsupported-provider refusal per provider, not as a generic error (#7828)', async () => {
+    vi.useFakeTimers()
+    const { useConnectionStore } = await import('./connection')
+    const { handleMessage } = await import('./message-handler')
+    useConnectionStore.setState({ socket: sock() })
+    useConnectionStore.getState().requestConversationTranscript('conv-u1', undefined, 'codex')
+    handleMessage({
+      type: 'session_error', code: 'TRANSCRIPT_UNAVAILABLE', reason: 'unsupported', conversationId: 'conv-u1',
+      message: 'Transcript view is not supported for codex: long server detail',
+    }, ctx() as never)
+    const viewer = useConnectionStore.getState().transcriptViewer
+    expect(viewer.status).toBe('error')
+    expect(viewer.error).toBe("Transcript viewing isn't available for Codex conversations yet.")
+    useConnectionStore.getState().closeTranscriptViewer()
+  })
+
+  it('an unsupported refusal for an untagged conversation keeps the server reason (#7828)', async () => {
+    vi.useFakeTimers()
+    const { useConnectionStore } = await import('./connection')
+    const { handleMessage } = await import('./message-handler')
+    useConnectionStore.setState({ socket: sock() })
+    useConnectionStore.getState().requestConversationTranscript('conv-u2')
+    handleMessage({
+      type: 'session_error', code: 'TRANSCRIPT_UNAVAILABLE', reason: 'unsupported', conversationId: 'conv-u2',
+      message: 'Transcript view is not supported for gemini: detail',
+    }, ctx() as never)
+    expect(useConnectionStore.getState().transcriptViewer.error).toBe('Transcript view is not supported for gemini: detail')
+    useConnectionStore.getState().closeTranscriptViewer()
+  })
+
   it('an unrelated session_error leaves the viewer loading', async () => {
     vi.useFakeTimers()
     const { useConnectionStore } = await import('./connection')

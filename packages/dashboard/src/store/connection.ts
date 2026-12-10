@@ -6319,14 +6319,19 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // spawn. `beginTranscriptFetch` registers the conversationId BEFORE the
   // send so message-handler.ts's interception guard is armed the instant a
   // reply could arrive (see applyTranscriptFrame's doc comment there).
-  requestConversationTranscript: (conversationId: string, cwd?: string) => {
+  requestConversationTranscript: (conversationId: string, cwd?: string, provider?: string | null) => {
     const { socket } = get();
+    // #7828: a Retry re-sends by id alone; keep the provider this viewer was
+    // opened with rather than silently dropping it.
+    const prior = get().transcriptViewer;
+    const effectiveProvider = provider ?? (prior.conversationId === conversationId ? prior.provider ?? null : null);
     set({
       transcriptViewer: {
         conversationId,
         status: 'loading',
         messages: [],
         error: null,
+        provider: effectiveProvider,
       },
     });
     // The inactivity watchdog is armed by the same call that arms
@@ -6347,6 +6352,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const isOpen = !!socket && socket.readyState === WebSocket.OPEN;
     const payload: Record<string, unknown> = { type: 'request_conversation_transcript', conversationId };
     if (cwd) payload.cwd = cwd;
+    // #7828: name the provider's store to read; the server never guesses one.
+    if (effectiveProvider) payload.provider = effectiveProvider;
     // #6308/#6309 — wsSend's return value MUST be checked at every
     // side-effecting call site; a false result (queued/dropped, not an open
     // socket write) must not leave the viewer stuck in `loading`.

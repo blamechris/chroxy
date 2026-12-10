@@ -166,7 +166,7 @@ export function ConversationSearch({
                     onViewConversation(result.conversationId, result.cwd ?? '')
                   }}
                 >
-                  View
+                  View transcript
                 </button>
                 <button
                   type="button"

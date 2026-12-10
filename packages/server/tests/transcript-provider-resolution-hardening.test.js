@@ -208,6 +208,12 @@ describe('#7828 follow-ups', () => {
       assert.equal(sends[0].code, 'TRANSCRIPT_UNAVAILABLE')
       assert.equal(sends[0].conversationId, ID)
     })
+
+    it('a refusal that is not an unsupported provider carries no reason', async () => {
+      const { ctx, sends } = makeCtx({ scanConversations: createSpy(async () => []) })
+      await handler(ws(), client(), { type: 'request_conversation_transcript', conversationId: ID }, ctx)
+      assert.equal(sends[0].reason, undefined)
+    })
   })
 
   describe('the provider selector survives the public request schema', () => {
@@ -222,6 +228,9 @@ describe('#7828 follow-ups', () => {
       // The selector reached the handler: it chose codex (explicitly
       // unsupported) instead of refusing as ambiguous or reading Claude.
       assert.match(sends[0].message, /not supported for codex/)
+      // A stable machine-readable reason so clients can word it per provider
+      // without parsing the message text (#7828).
+      assert.equal(sends[0].reason, 'unsupported')
       assert.deepEqual(texts(sends), [])
     })
   })

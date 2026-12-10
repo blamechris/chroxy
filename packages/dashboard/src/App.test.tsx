@@ -2983,7 +2983,7 @@ describe('App', () => {
       })
       render(<App />)
       fireEvent.contextMenu(screen.getByTestId(`resumable-item-${CONV_CODEX}`))
-      fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: /resume conversation/i }))
+      fireEvent.click(within(screen.getByRole('menu')).getByRole('menuitem', { name: /resume codex thread/i }))
       expect(resumeConversation).toHaveBeenCalledWith(CONV_CODEX, '/tmp/repo', 'codex')
     })
 

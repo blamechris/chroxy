@@ -128,7 +128,7 @@ export interface SidebarProps {
    * search don't need to wire it; when omitted, ConversationSearch's View
    * button (which requires a handler) gets a no-op.
    */
-  onViewConversation?: (conversationId: string, cwd?: string) => void
+  onViewConversation?: (conversationId: string, cwd?: string, provider?: string | null) => void
   onNewSession: (cwd: string) => void
   onToggle: () => void
   onContextMenu: (target: ContextMenuTarget, event: React.MouseEvent) => void

@@ -219,6 +219,23 @@ describe('ConversationSearch (#1077)', () => {
       expect(mockOnResumeSession).not.toHaveBeenCalled()
     })
 
+    // #7828 — search is Claude-only server-side (no provider on results), so
+    // View is the read-only transcript action and neither action sends a provider.
+    it('labels View as a transcript and sends no provider (search is Claude-only)', () => {
+      render(
+        <ConversationSearch
+          searchResults={sampleResults}
+          searchLoading={false}
+          searchQuery="auth"
+          searchConversations={mockSearchConversations}
+          clearSearchResults={mockClearSearchResults}
+          onResumeSession={mockOnResumeSession}
+          onViewConversation={mockOnViewConversation}
+        />,
+      )
+      expect(screen.getByTestId('conversation-search-view-conv-1')).toHaveTextContent('View transcript')
+    })
+
     it('clicking the Resume button calls onResumeSession, and does NOT view', () => {
       render(
         <ConversationSearch

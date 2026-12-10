@@ -24,6 +24,7 @@ import type { SessionInfo, ConversationSummary } from '@chroxy/store-core'
 import type { ContextMenuItem } from './components/SessionContextMenu'
 import type { ContextMenuTarget } from './components/Sidebar'
 import { sessionGroupKey } from './utils/repoLabel'
+import { resumeConversationLabel } from './lib/conversation-provider'
 
 export interface BuildSidebarContextMenuItemsArgs {
   /** Current right-click target. */
@@ -55,7 +56,7 @@ export interface BuildSidebarContextMenuItemsArgs {
    * for conversations whose provider has `capabilities.resume === false`
    * (BYOK, Codex, Gemini, user-shell), for which Resume is refused outright.
    */
-  viewConversation: (conversationId: string, cwd?: string) => void
+  viewConversation: (conversationId: string, cwd?: string, provider?: string | null) => void
   revealInFinder: (path: string) => Promise<unknown>
   /** Surface a Rust-side reveal failure as a toast (matches App.tsx pattern). */
   onRevealError: (message: string) => void
@@ -263,7 +264,9 @@ export function buildSidebarContextMenuItems(
     return [
       {
         id: 'resume',
-        label: 'Resume Conversation',
+        // #7828: worded per provider — a Claude conversation resumes its native
+        // context, a Codex thread is taken over by Codex.
+        label: resumeConversationLabel(conv?.provider),
         onClick: () => resumeConversation(conversationId, cwd, conv?.provider ?? null),
       },
       {
@@ -272,8 +275,8 @@ export function buildSidebarContextMenuItems(
         // capability-gated provider) since the endpoint it drives reads
         // straight off disk and works for every provider.
         id: 'view',
-        label: 'View Conversation',
-        onClick: () => viewConversation(conversationId, cwd),
+        label: 'View Transcript (read-only)',
+        onClick: () => viewConversation(conversationId, cwd, conv?.provider ?? undefined),
       },
       {
         id: 'copy-id',
