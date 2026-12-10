@@ -166,21 +166,34 @@ export const PR_JSON_FIELDS = [
  */
 export function redactAbsolutePaths(reason) {
   if (typeof reason !== 'string') return reason
-  // (a) URL credentials (`//user:pass@host`, `//token@host`) are dropped; the
-  // host and path of the URL stay, they are not host filesystem layout.
-  let out = reason.replace(/\/\/[^\s/@]+@/g, '//')
-  // (b) Windows drive paths (`C:\Users\x`, `C:/Users/x`) collapse to basename.
-  // A path starts at a boundary, so a URL scheme such as `https:` is untouched.
-  out = out.replace(/(^|[\s"'=(])[A-Za-z]:[\\/]\S*/g, (m, lead) => {
-    const match = m.slice(lead.length)
-    return lead + (match.slice(Math.max(match.lastIndexOf('\\'), match.lastIndexOf('/')) + 1) || match.slice(0, 2))
+  // (a) URL credentials (`//user:pass@host`, `//token@host`) are dropped up to
+  // the LAST `@` of the authority, so a password holding `@` leaves nothing.
+  // The host and path of the URL stay; they are not host filesystem layout.
+  let out = reason.replace(/\/\/[^\s/]*@/g, '//')
+  // (b) `file://` URLs lose their `//` so the path inside is redacted below.
+  out = out.replace(/\bfile:\/\/(?=\/|[A-Za-z]:)/gi, 'file:')
+  // A path starts at a boundary: start of text or any character that is not a
+  // word character, '/', '.' or '-'. That keeps `refs/heads/feat/x`,
+  // `origin/main` and relative paths intact while catching paths after
+  // punctuation (`:`, `[`, `<`, `,`, `;`, `|`, backtick, braces, quotes).
+  const basename = (p) => p.slice(Math.max(p.lastIndexOf('\\'), p.lastIndexOf('/')) + 1)
+  // (c) Windows drive paths (`C:\Users\x`, `C:/Users/x`) collapse to basename.
+  // A quoted one runs to its closing quote, so a directory with a space is
+  // covered whole.
+  out = out.replace(/(["'])[A-Za-z]:[\\/][^"'\n]*\1/g, (m, q) => {
+    const path = m.slice(1, -1)
+    return q + (basename(path) || path.slice(0, 2)) + q
   })
-  // (c) POSIX: a run of non-space characters starting with '/' and containing
-  // another '/' — an absolute path with at least one directory — collapses to
-  // its basename. It must start at a boundary (start, whitespace, quote, `=`,
-  // `(`), so `refs/heads/feat/x` and `origin/main` survive and so do the
-  // `//host/path` parts of a URL. A bare '/' or a lone segment is left alone.
-  return out.replace(/(^|[\s"'=(])(\/\S*\/\S*)/g, (_m, lead, path) => {
+  out = out.replace(/(^|[^\w/.-])([A-Za-z]:[\\/]\S*)/g, (_m, lead, path) =>
+    lead + (basename(path) || path.slice(0, 2)))
+  // (d) UNC paths (`\\server\share\dir`) collapse to basename.
+  out = out.replace(/(^|[^\w\\])(\\\\[^\\\s]+\\\S*)/g, (_m, lead, path) =>
+    lead + (basename(path) || '\\'))
+  // (e) POSIX: a lone '/' (not `//`, the authority of a URL) starting a run of
+  // non-space characters with another '/' is an absolute path with at least
+  // one directory and collapses to its basename. A bare '/' or a lone segment
+  // is left alone.
+  return out.replace(/(^|[^\w/.-])(\/(?!\/)\S*\/\S*)/g, (_m, lead, path) => {
     const base = path.slice(path.lastIndexOf('/') + 1)
     return lead + (base.length > 0 ? base : '/')
   })

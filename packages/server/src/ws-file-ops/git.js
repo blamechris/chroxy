@@ -118,19 +118,26 @@ async function resolveDefaultBase(execImpl, cwdReal) {
 }
 
 const MAX_REASON_CHARS = 500
-const ACTIONABLE_LINE = /^(remote:\s*)?(error|fatal|hint|! \[)/i
+const ACTIONABLE_LINE = /^(remote:\s*)?(error|fatal|hint):/i
+// Git's own transfer progress, which a remote can echo ahead of the reason.
+const REMOTE_PROGRESS = /^remote:\s*(Resolving deltas|Counting objects|Compressing objects|Enumerating objects|Total \d)/i
 const REMOTE_WITH_CONTENT = /^remote:\s*\S/i
+const REF_REJECTED = /^\s*! \[/
 
 /**
  * #8996 — the line of a git/gh failure that says WHY. Git prints the push
- * target (`To <url>`) before the rejection, so the first line is often not the
- * reason: prefer the first `error:`/`fatal:`/`hint:`/`! [rejected]` or
- * `remote: <text>` line, else the first non-empty line that is not `To ...`.
+ * target (`To <url>`) before the rejection and ends with the generic
+ * `error: failed to push some refs`, so neither end is the reason. In order:
+ * the first `remote: <text>` line that is not transfer progress (a server
+ * hook's own words), then a `! [rejected]` ref line, then an
+ * `error:`/`fatal:`/`hint:` line, else the first line that is not `To ...`.
  * Capped so a chatty hook cannot flood the reply.
  */
 function firstLine(text) {
   const lines = String(text || '').split('\n').map(s => s.trim()).filter(Boolean)
-  const line = lines.find(l => ACTIONABLE_LINE.test(l) || REMOTE_WITH_CONTENT.test(l)) ||
+  const line = lines.find(l => REMOTE_WITH_CONTENT.test(l) && !REMOTE_PROGRESS.test(l)) ||
+    lines.find(l => REF_REJECTED.test(l)) ||
+    lines.find(l => ACTIONABLE_LINE.test(l)) ||
     lines.find(l => !/^To\s/.test(l)) || ''
   return line
 }

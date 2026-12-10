@@ -662,4 +662,33 @@ describe('redactAbsolutePaths hardening (#8996)', () => {
     assert.equal(redactAbsolutePaths("fatal: '/Users/bob/proj/r.git' bad"), "fatal: 'r.git' bad")
     assert.equal(redactAbsolutePaths('--file=/Users/bob/x.md'), '--file=x.md')
   })
+
+  it('reduces a path after any punctuation lead and inside file: URLs', () => {
+    const cases = [
+      ['file:/Users/x/repo/a.js', 'file:a.js'],
+      ['file:///Users/x/repo/a.js', 'file:a.js'],
+      ['file:///C:/Users/x/r/a.js', 'file:a.js'],
+      ['path:/Users/x/repo', 'path:repo'],
+      ['[/Users/x/repo]', '[repo]'],
+      ['</Users/x/repo/a>', '<a>'],
+      ['a,/Users/x/repo/a', 'a,a'],
+      ['a;/Users/x/repo/a', 'a;a'],
+      ['a|/Users/x/r/b', 'a|b'],
+      ['`/Users/x/repo/a`', '`a`'],
+      ['{/Users/x/repo/a}', '{a}'],
+      ['[C:\\Users\\x\\y]', '[y]'],
+    ]
+    for (const [input, want] of cases) assert.equal(redactAbsolutePaths(input), want, input)
+    assert.equal(redactAbsolutePaths('https://github.com/o/r/pull/1'), 'https://github.com/o/r/pull/1')
+    assert.equal(redactAbsolutePaths('git@github.com:o/r.git'), 'git@github.com:o/r.git')
+  })
+
+  it('drops a credential whose password holds an `@`', () => {
+    assert.equal(redactAbsolutePaths('https://user:p@ss@github.com/o/r.git'), 'https://github.com/o/r.git')
+  })
+
+  it('reduces a quoted Windows path with spaces and a UNC path to basename', () => {
+    assert.equal(redactAbsolutePaths('"C:\\Program Files\\Git\\cmd\\git.exe" failed'), '"git.exe" failed')
+    assert.equal(redactAbsolutePaths('at \\\\server\\share\\dir\\f now'), 'at f now')
+  })
 })

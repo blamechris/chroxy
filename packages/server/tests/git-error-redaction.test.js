@@ -158,4 +158,16 @@ describe('git failure reasons reach the client without paths (#8996)', () => {
     await g.gitCreatePR({}, { title: 't' }, repo)
     assert.equal(responses[0].error, 'Failed to create pull request')
   })
+  it('git_commit: an `error:`/`fatal:` line beats a progress-style line and a word that merely starts with "error"', async () => {
+    const hook = join(repo, '.git', 'hooks', 'pre-commit')
+    await writeFile(hook, '#!/bin/sh\necho "errors in foo are not reasons" >&2\necho "fatal: policy: no WIP" >&2\nexit 1\n')
+    await chmod(hook, 0o755)
+    await writeFile(join(repo, 'a.txt'), 'changed again')
+    git(repo, 'add', 'a.txt')
+
+    responses.length = 0
+    await makeGit().gitCommit({}, 'my message', repo)
+    assert.match(responses[0].error, /fatal: policy: no WIP/)
+    await chmod(hook, 0o644)
+  })
 })
