@@ -1,5 +1,6 @@
 import { homedir } from 'os'
-import { join, isAbsolute } from 'path'
+import { statSync, realpathSync } from 'fs'
+import { join, isAbsolute, resolve, dirname, basename } from 'path'
 
 // Warn once per process, not per call — this is on the hot path for every path
 // resolution in the daemon. `console.warn` rather than the logger because
@@ -105,4 +106,57 @@ export function _resetConfigDirWarningForTest() {
  */
 export function configPath(...segments) {
   return join(configDir(), ...segments)
+}
+
+/**
+ * `resolve(p)` with symlinks followed through the deepest EXISTING ancestor, so
+ * a path that does not exist yet still compares equal to its other spellings
+ * (`/var` vs `/private/var`, a symlinked home). Never throws.
+ */
+function canonicalPath(p) {
+  let current = resolve(p)
+  const tail = []
+  for (;;) {
+    try {
+      const real = realpathSync(current)
+      return tail.length ? join(real, ...tail.reverse()) : real
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return resolve(p)
+      tail.push(basename(current))
+      current = parent
+    }
+  }
+}
+
+/**
+ * Do two paths name the same directory?
+ *
+ * Compared by device + inode, not by string. A string compare has to get
+ * symlinks, bind mounts, case-insensitive filesystems, trailing slashes and
+ * `..` spellings all right at once, and the repo has been bitten by exactly
+ * that class before (#6928's separator handling, and a case-insensitive
+ * `~/Projects` path that compared unequal to its own realpath). dev+ino is
+ * true identity and sidesteps every one of them.
+ *
+ * Windows reports `ino` as 0 on some filesystems, so fall back to a normalized
+ * (case-insensitive there) path compare when either inode is unusable.
+ *
+ * The stat is `{ bigint: true }` on purpose: an NTFS file ID is 64 bits, and a
+ * plain stat hands it back as a double that loses everything above 2^53, so two
+ * different directories created back to back can round to the same Number and
+ * read as one (#8750). BigInt `dev`/`ino` are exact.
+ */
+export function sameDir(a, b, statImpl = statSync) {
+  try {
+    const sa = statImpl(a, { bigint: true })
+    const sb = statImpl(b, { bigint: true })
+    if (sa.ino && sb.ino) return sa.dev === sb.dev && sa.ino === sb.ino
+  } catch {
+    // One side is missing or unreadable — fall through to the path compare,
+    // which correctly reports two different paths as different.
+  }
+  const na = canonicalPath(a)
+  const nb = canonicalPath(b)
+  return process.platform === 'win32' ? na.toLowerCase() === nb.toLowerCase() : na === nb
 }

@@ -71,6 +71,22 @@ if [ "$CHROXY_TUI_CHILD" = "1" ]; then
   fi
 fi
 
+# #8704: a claude-cli session of a relocated daemon registers its hook in a
+# per-daemon --settings file whose command carries `--scoped-settings`. That copy
+# alone decides; an unmarked copy (an orphan in the user-level settings) would
+# post the same request to the same daemon a second time, so it exits silently.
+if [ "$CHROXY_SCOPED_HOOK" = "1" ]; then
+  SCOPED_COPY=0
+  for hook_arg in "$@"; do
+    if [ "$hook_arg" = "--scoped-settings" ]; then
+      SCOPED_COPY=1
+    fi
+  done
+  if [ "$SCOPED_COPY" != "1" ]; then
+    exit 0
+  fi
+fi
+
 PORT="$CHROXY_PORT"
 TOKEN="$CHROXY_HOOK_SECRET"
 # Where the daemon's HTTP endpoints live, from this process's point of view.

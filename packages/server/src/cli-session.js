@@ -594,12 +594,23 @@ export class CliSession extends BaseSession {
 
     // Register permission hook before starting the process (only once, not on respawn)
     if (this._hookManager && this._respawnCount === 0) {
-      try {
-        this._hookManager.prepareScopedSettings()
-      } catch (err) {
-        ;(this._log || log).error(`Failed to write the per-daemon hook settings: ${err.message}`)
-      }
       this._hookManager.register()
+    }
+
+    // #8704: a relocated daemon's hook lives in a per-daemon --settings file.
+    // It is (re)written on EVERY start, respawns included, and a failure stops
+    // the start: claude must never run with --settings missing or stale, which
+    // would leave the session with no permission hook at all.
+    this._hookSettingsPath = null
+    if (this._hookManager?.scopedSettingsPath) {
+      try {
+        this._hookSettingsPath = this._hookManager.prepareScopedSettings()
+      } catch (err) {
+        const message = `Failed to write the permission hook settings: ${err.message}. The session was not started.`
+        ;(this._log || log).error(message)
+        this.emit('error', { message })
+        return
+      }
     }
 
     // #7337: must run BEFORE _spawnPersistentProcess, which is where
@@ -650,7 +661,7 @@ export class CliSession extends BaseSession {
       skillsText,
       resumeSessionId: this._sessionId,
       projectAllowed,
-      hookSettingsPath: this._hookManager?.scopedSettingsPath || undefined,
+      hookSettingsPath: this._hookSettingsPath || undefined,
     })
 
     const resumeNote = this._sessionId ? ` (resume ${this._sessionId})` : ''
@@ -690,6 +701,10 @@ export class CliSession extends BaseSession {
       // This limits the blast radius if a tool reads process.env — the hook secret
       // only authorises POST /permission, not the WebSocket API.
       ...(this._port ? { CHROXY_HOOK_SECRET: this._hookSecret } : {}),
+      // #8704: tells permission-hook.sh a per-daemon --settings copy is in play,
+      // so a user-level chroxy entry (unmarked) stays inert instead of doubling
+      // every prompt. Only in scoped mode; stripped from ambient env by buildSpawnEnv.
+      ...(this._hookSettingsPath ? { CHROXY_SCOPED_HOOK: '1' } : {}),
     }
     return buildSpawnEnv('claude', extras)
   }

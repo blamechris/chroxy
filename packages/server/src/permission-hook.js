@@ -1,11 +1,11 @@
-import { readFileSync } from 'fs'
+import { readFileSync, lstatSync, mkdirSync, realpathSync, writeFileSync, renameSync, unlinkSync, statSync } from 'fs'
 import { resolve, dirname } from 'path'
 import { fileURLToPath } from 'url'
 import { createLogger } from './logger.js'
 import { shellQuotePath } from './utils/verify-binary.js'
 import { claudeConfigDir } from './utils/claude-config-dir.js'
 import { updateClaudeConfig } from './byok-mcp-config.js'
-import { configDir, configPath, defaultConfigDir } from './config-dir.js'
+import { configDir, configPath, defaultConfigDir, sameDir } from './config-dir.js'
 import { HOOK_HOST_TIMEOUT_S } from './permission-deadlines.js'
 
 const log = createLogger('permission-hook')
@@ -176,29 +176,7 @@ function registerPermissionHookSync(settingsPath, hookScript = DEFAULT_HOOK_SCRI
       log.warn(`Removed ${removed} chroxy permission-hook entries from ${settingsPath} (>1 indicates leaked orphans from a prior install — see #3714)`)
     }
 
-    // Add our hook — script reads CHROXY_PORT and CHROXY_TOKEN from env vars
-    settings.hooks.PreToolUse.push({
-      _chroxy: true,
-      matcher: '',
-      hooks: [
-        {
-          type: 'command',
-          // Claude runs this string through a shell, so the script path is
-          // shell-quoted when it needs it (an install path with a space would
-          // otherwise split into words). See userLevelHookCommand for the rest.
-          command: userLevelHookCommand(hookScript),
-          // Longer than the script's budgeted envelope, so that within it the
-          // daemon's answer (a decision, or its no-answer deny) is what ends the
-          // wait and not the host cancelling the hook. A budget, not a
-          // guarantee: see permission-deadlines.js.
-          timeout: HOOK_HOST_TIMEOUT_S,
-          // A hook that Claude Code cancels at that timeout, or that cannot run
-          // in a claude-cli session, blocks the tool call rather than being
-          // skipped. Claude Code builds that predate the option ignore the key.
-          onFailure: 'block',
-        },
-      ],
-    })
+    settings.hooks.PreToolUse.push(chroxyHookEntry(userLevelHookCommand(hookScript)))
 
     return {}
   })
@@ -206,6 +184,87 @@ function registerPermissionHookSync(settingsPath, hookScript = DEFAULT_HOOK_SCRI
   if (modeWarning) log.warn(modeWarning)
   log.info(`Registered hook in ${settingsPath}`)
   return updated.path
+}
+
+/** The one hook entry chroxy registers (user-level or scoped); only the command differs. */
+function chroxyHookEntry(command) {
+  return {
+    _chroxy: true,
+    matcher: '',
+    hooks: [
+      {
+        type: 'command',
+        // Claude runs this string through a shell, so the script path is
+        // shell-quoted when it needs it (an install path with a space would
+        // otherwise split into words).
+        command,
+        // Longer than the script's budgeted envelope, so that within it the
+        // daemon's answer (a decision, or its no-answer deny) is what ends the
+        // wait and not the host cancelling the hook. A budget, not a
+        // guarantee: see permission-deadlines.js.
+        timeout: HOOK_HOST_TIMEOUT_S,
+        // A hook that Claude Code cancels at that timeout, or that cannot run
+        // in a claude-cli session, blocks the tool call rather than being
+        // skipped. Claude Code builds that predate the option ignore the key.
+        onFailure: 'block',
+      },
+    ],
+  }
+}
+
+/** Marker argument of the per-daemon (scoped) hook copy; see CHROXY_SCOPED_HOOK in permission-hook.sh. */
+export const SCOPED_HOOK_MARKER = '--scoped-settings'
+
+/**
+ * The command of the scoped registration (#8704). Same CHROXY_PORT gate as the
+ * user-level one, plus the marker that tells permission-hook.sh this is the copy
+ * a scoped session's own --settings file registers (a stray user-level copy runs
+ * unmarked and stays inert there).
+ */
+export function scopedHookCommand(hookScript) {
+  return `[ -n "\${CHROXY_PORT-}" ] || exit 0; exec ${shellQuotePath(hookScript)} ${SCOPED_HOOK_MARKER}`
+}
+
+/**
+ * Write the per-daemon settings file (#8704): exactly chroxy's hook and nothing
+ * else (foreign content is ignored, never merged), mode 0600, via temp + rename.
+ * The rename replaces a symlink at the destination rather than following it, and
+ * a symlink, a hard link to the user's settings, or a parent outside the daemon's
+ * config dir is refused before anything is written.
+ * @returns {string} the path written
+ */
+function writeScopedHookSettings(filePath, hookScript = DEFAULT_HOOK_SCRIPT) {
+  const root = configDir()
+  mkdirSync(root, { recursive: true, mode: 0o700 })
+  if (realpathSync(dirname(filePath)) !== realpathSync(root)) {
+    throw new Error(`Refusing to write hook settings: ${filePath} is not inside the config dir`)
+  }
+  let existing = null
+  try {
+    existing = lstatSync(filePath)
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err
+  }
+  if (existing?.isSymbolicLink()) {
+    throw new Error(`Refusing to write hook settings: ${filePath} is a symlink`)
+  }
+  const userFile = defaultSettingsPath()
+  let userStat = null
+  try { userStat = statSync(userFile) } catch { /* no user file */ }
+  if (resolve(filePath) === userFile || (existing && userStat && existing.dev === userStat.dev && existing.ino === userStat.ino)) {
+    throw new Error('Refusing to write hook settings: the path is the user-level Claude settings file')
+  }
+  const body = JSON.stringify({ hooks: { PreToolUse: [chroxyHookEntry(scopedHookCommand(hookScript))] } }, null, 2) + '\n'
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`
+  try {
+    writeFileSync(tmp, body, { mode: 0o600, flag: 'wx' })
+    renameSync(tmp, filePath)
+  } catch (err) {
+    try { unlinkSync(tmp) } catch { /* nothing to clean */ }
+    throw err
+  }
+  log.info(`Wrote per-daemon hook settings ${filePath}`)
+  return filePath
 }
 
 /**
@@ -267,7 +326,9 @@ const SCOPED_SETTINGS_FILE = 'claude-cli-hook-settings.json'
  * Evaluated per call, like configDir() itself.
  */
 function isRelocatedDaemon() {
-  return configDir() !== defaultConfigDir()
+  // By identity, not by string: the daemon is handed CHROXY_CONFIG_DIR verbatim,
+  // so a trailing slash, `..`, or a symlinked home must not read as relocated.
+  return !sameDir(configDir(), defaultConfigDir())
 }
 
 /**
@@ -335,6 +396,8 @@ export function createPermissionHookManager(emitter, { settingsPath, hookScript 
   }
 
   function register() {
+    // Scoped: prepareScopedSettings() is the registration (and is what fails closed).
+    if (scopedSettingsPath) return Promise.resolve()
     const p = withSettingsLock(() => {
       // Guard: if destroy() was called while we were waiting for the lock,
       // skip the write so we don't leave a dead hook behind.
@@ -372,7 +435,7 @@ export function createPermissionHookManager(emitter, { settingsPath, hookScript 
   // for the user-level scope.
   function prepareScopedSettings() {
     if (!scopedSettingsPath) return null
-    registeredTarget = registerPermissionHookSync(targetPath(), hookScript)
+    writeScopedHookSettings(scopedSettingsPath, hookScript)
     return scopedSettingsPath
   }
 
