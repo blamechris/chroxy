@@ -2273,6 +2273,10 @@ export class SdkSession extends BaseSession {
                 // #8363: Stop cancelled this tool's pending prompt; the result is
                 // tagged as a Stop below, and is not a provider-side fault.
                 if (this._stopCancelledToolUseIds.has(block.tool_use_id)) continue
+                // #9068: a decision this session took for the call reached the
+                // pipeline; the CLI's sentence is only its model-facing echo of
+                // that denial (emitToolResults swaps in our text), not a fault.
+                if (this._deniedToolMessages.has(block.tool_use_id)) continue
                 const text = toolResultText(block)
                 if (!isSdkToolCancellationText(text)) continue
                 const tool = this._inFlightToolStarts.get(block.tool_use_id)?.tool || 'unknown'

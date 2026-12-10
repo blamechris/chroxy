@@ -878,6 +878,38 @@ describe('SdkSession turn input (#8300)', () => {
       assert.equal(tr.isError, undefined)
     })
 
+    it('raises no banner for a tool this session denied (#9068)', async () => {
+      const events = capture(session)
+      wire(session, [
+        init(),
+        toolUseStart('tu-1', 'Bash'),
+        () => { session._deniedToolMessages.set('tu-1', 'Denied by the operator') },
+        toolResult('tu-1', CANCELLED_TEXT, true),
+        promptResult(2),
+      ], state)
+      await session.sendMessage('run it')
+      assert.equal(events.filter((e) => e.name === 'error' && e.code === 'tool_cancelled_by_provider').length, 0)
+      const tr = events.find((e) => e.name === 'tool_result' && e.toolUseId === 'tu-1')
+      assert.equal(tr.isError, true)
+    })
+
+    it('still raises the banner for a different tool with no recorded denial (#9068)', async () => {
+      const events = capture(session)
+      wire(session, [
+        init(),
+        toolUseStart('tu-1', 'Bash'),
+        toolUseStart('tu-2', 'Read'),
+        () => { session._deniedToolMessages.set('tu-1', 'Denied by the operator') },
+        toolResult('tu-1', CANCELLED_TEXT, true),
+        toolResult('tu-2', CANCELLED_TEXT, true),
+        promptResult(2),
+      ], state)
+      await session.sendMessage('run both')
+      const errs = events.filter((e) => e.name === 'error' && e.code === 'tool_cancelled_by_provider')
+      assert.equal(errs.length, 1)
+      assert.equal(errs[0].toolUseId, 'tu-2')
+    })
+
     it('matches on the content-block spelling too', async () => {
       const events = capture(session)
       wire(session, [
