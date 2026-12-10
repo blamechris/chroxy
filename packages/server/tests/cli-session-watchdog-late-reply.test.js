@@ -287,13 +287,16 @@ if (typeof mock.module !== 'function') {
   // #9287 follow-up: the stall timer must not retire a child that is silently running a foreground tool.
   const line = (o) => JSON.stringify(o)
   const toolStart = (id) => line({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id, name: 'Bash', input: {} } } })
+  const toolStop = () => line({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
+  const assistantWithTool = (id) => line({ type: 'assistant', message: { id: 'm-1', role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'make' } }] } })
   const toolResult = (id) => line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } })
 
   describe('claude-cli: stream-stall timer vs a silent foreground tool (#9287)', { skip: SKIP_WIN }, () => {
     const wd = WATCHDOGS[0]
     const hard = WATCHDOGS[1]
 
-    async function busyWithTool(t, opts) {
+    /** Busy turn whose tool_use block has STARTED streaming (no stop yet), unless `complete`. */
+    async function busyWithTool(t, opts, { complete = true } = {}) {
       const session = await startedSession(opts)
       for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout']) {
         if (session[k]) { clearTimeout(session[k]); session[k] = null }
@@ -301,7 +304,10 @@ if (typeof mock.module !== 'function') {
       t.mock.timers.enable({ apis: ['setTimeout'] })
       await session.sendMessage('run the build')
       session._rl.emit('line', toolStart('tool-1'))
-      assert.equal(session._turnToolIds.size, 1, 'positive control: the tool is in flight')
+      if (complete) {
+        session._rl.emit('line', toolStop())
+        assert.equal(session._turnToolIds.size, 1, 'positive control: the tool is executing')
+      }
       return session
     }
 
@@ -342,10 +348,54 @@ if (typeof mock.module !== 'function') {
       assert.equal(w.results[0].interrupted, true)
     })
 
-    it('a turn end forgets its tools: the next turn\'s stall timer is armed', async (t) => {
-      const session = await busyWithTool(t, wd.opts)
-      session._clearMessageState()
+    it('silence while the tool_use block is still streaming (no stop yet) IS a stall: fires and retires', async (t) => {
+      const session = await busyWithTool(t, wd.opts, { complete: false })
+      assert.equal(session._turnToolIds.size, 0, 'the half-streamed call is not executing')
+      const w = watch(session)
+      t.mock.timers.tick(STALL_MS)
+      assert.equal(session._isBusy, false)
+      assert.equal(session._child, null, 'retired')
+      assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 1)
+    })
+
+    it('a stream without partial events: the full assistant message starts the execution window, once', async (t) => {
+      const session = await startedSession(wd.opts)
+      for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout']) {
+        if (session[k]) { clearTimeout(session[k]); session[k] = null }
+      }
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      await session.sendMessage('run the build')
+      session._rl.emit('line', assistantWithTool('tool-9'))
+      session._rl.emit('line', assistantWithTool('tool-9')) // a repeated partial message: no double add
+      assert.equal(session._turnToolIds.size, 1)
+      t.mock.timers.tick(STALL_MS * 3)
+      assert.equal(session._isBusy, true, 'the tool is executing, not stalled')
+      session._rl.emit('line', toolResult('tool-9'))
+      session._rl.emit('line', assistantWithTool('tool-9')) // late repeat after the result: not re-added
       assert.equal(session._turnToolIds.size, 0)
+      t.mock.timers.tick(STALL_MS)
+      assert.equal(session._isBusy, false, 'stall re-armed after the result')
+    })
+
+    it('content_block_stop then the full assistant message does not double-add', async (t) => {
+      const session = await busyWithTool(t, wd.opts)
+      session._rl.emit('line', assistantWithTool('tool-1'))
+      assert.equal(session._turnToolIds.size, 1)
+      session._rl.emit('line', toolResult('tool-1'))
+      assert.equal(session._turnToolIds.size, 0, 'one result drains it')
+    })
+
+    it('a real turn end (a result line) empties the set and the next turn arms the stall timer', async (t) => {
+      const session = await busyWithTool(t, wd.opts)
+      session._rl.emit('line', reply('done').trim()) // the child ends the turn with the tool unresolved
+      assert.equal(session._isBusy, false)
+      assert.equal(session._turnToolIds.size, 0)
+      await session.sendMessage('next turn')
+      assert.equal(session._isBusy, true)
+      assert.notEqual(session._streamStallTimeout, null, 'the stall timer is armed again')
+      const w = watch(session)
+      t.mock.timers.tick(STALL_MS)
+      assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 1)
     })
   })
 }
