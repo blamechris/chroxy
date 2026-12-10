@@ -137,6 +137,22 @@ describe('takeOverViewedConversation (#9649)', () => {
     store.setState({ serverErrors: [] })
   })
 
+  it('a coded refusal with no branch of its own (scope_denied) also ends a pending takeover, keeping the toast', async () => {
+    const { store, handleMessage } = await openViewer()
+    store.setState({ serverErrors: [] })
+    store.getState().takeOverViewedConversation()
+    const before = vi.getTimerCount()
+    handleMessage({ type: 'session_error', code: 'scope_denied', message: 'Not allowed for this client.' }, ctx() as never)
+    const v = store.getState().transcriptViewer
+    expect(v.takeoverPending).toBe(false)
+    expect(v.takeoverRefusal).toBe('Not allowed for this client.')
+    expect(vi.getTimerCount()).toBe(before - 1)
+    vi.advanceTimersByTime(30_000)
+    expect(store.getState().transcriptViewer.takeoverRefusal).toBe('Not allowed for this client.')
+    expect(store.getState().serverErrors.length).toBeGreaterThan(0)
+    store.setState({ serverErrors: [] })
+  })
+
   it('the same uncoded error with no takeover pending leaves the viewer slice untouched', async () => {
     const { store, handleMessage } = await openViewer()
     store.setState({ serverErrors: [] })
@@ -188,7 +204,7 @@ describe('takeOverViewedConversation (#9649)', () => {
     expect(vi.getTimerCount()).toBe(withTimer - 1)
   })
 
-  it('session_switched for another conversation, or with no takeover pending, leaves the viewer alone', async () => {
+  it('session_switched for a different conversation id, or with no conversation id, leaves the viewer alone', async () => {
     const { store, handleMessage } = await openViewer()
     store.getState().takeOverViewedConversation()
     handleMessage({ type: 'session_switched', sessionId: 's-1', name: 'n', cwd: '/x', conversationId: OTHER }, ctx() as never)

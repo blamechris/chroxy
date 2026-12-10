@@ -6138,9 +6138,9 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // stays; but a viewer waiting on its takeover has been answered, so it
         // shows the reason instead of timing out with a false "no answer".
         const waiting = get().transcriptViewer;
-        // A coded error (e.g. a refusal for some OTHER conversation) is not the
-        // answer to this takeover.
-        if (waiting?.takeoverPending && typeof msg.code !== 'string') {
+        // Every error ends the wait except a CONVERSATION_IN_USE refusal: reaching
+        // this tail, that one is about a DIFFERENT conversation than the viewer's.
+        if (waiting?.takeoverPending && msg.code !== 'CONVERSATION_IN_USE') {
           clearTakeoverTimer();
           set({ transcriptViewer: { ...waiting, takeoverPending: false, takeoverRefusal: parsed.message } });
         }

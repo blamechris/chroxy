@@ -620,7 +620,9 @@ function buildResumePayload(conversationId: string, cwd?: string, provider?: str
   return payload;
 }
 
-// #9649 — every full reset of the viewer slice also disarms the takeover timer.
+// #9649 — reset the viewer slice and disarm the takeover timer. `disconnect()` and
+// `_resetSessionMemory()` disarm it through `clearConnectionScopedTrackers()`; this
+// is for the resets that do not run that helper (`forgetSession`, closing the viewer).
 function resetTranscriptViewer(): TranscriptViewerState {
   clearTakeoverTimer();
   return EMPTY_TRANSCRIPT_VIEWER;

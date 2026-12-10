@@ -27,7 +27,7 @@
  *  - ROSTER pin: the helper's call set equals a literal list written out here,
  *    so deleting a call from the helper is red rather than silently shrinking
  *    the derived set the other cells iterate.
- *  - BEHAVIOURAL cells: with every function export of the two tracker modules
+ *  - BEHAVIOURAL cells: with every function export of the tracker modules
  *    wrapped in a pass-through spy, a real `disconnect()` and a real
  *    `_resetSessionMemory()` each call every tracker in the derived set, with
  *    the same arguments — and `resetReplayReconcile` with `clearCursors: true`,
