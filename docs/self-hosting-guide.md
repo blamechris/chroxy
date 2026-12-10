@@ -34,7 +34,7 @@ The server prints a QR code. Scan it with the Chroxy app to connect.
 The root `Dockerfile` builds a self-contained image of the chroxy daemon. It
 supports exactly two things (an owner decision, #8151):
 
-- the **headless `claude-sdk` provider** (needs `ANTHROPIC_API_KEY`);
+- the **headless `claude-sdk` provider** (needs a Claude credential: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, or a `claude` login in a mounted `~/.claude`). `chroxy start` and `chroxy doctor` use the same check; with none found, both WARN and the server still starts, but sessions fail to authenticate;
 - the **web dashboard**, served at `/dashboard`.
 
 It does **not** support the embedded user-shell terminal or the `claude-tui`

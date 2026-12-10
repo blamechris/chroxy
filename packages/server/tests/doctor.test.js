@@ -1752,16 +1752,16 @@ describe('doctor and start agree on missing credentials (#8235)', () => {
 
   it('a provider whose credential is required: start refuses and doctor fails', () => {
     withoutKeys(() => {
-      assert.equal(preflightThrowsMissing('byok'), true)
-      assert.equal(credentialRow('byok').status, 'fail')
+      assert.equal(preflightThrowsMissing('claude-byok'), true)
+      assert.equal(credentialRow('claude-byok').status, 'fail')
     })
   })
 
   it('a key present: start proceeds and doctor passes', () => {
     withoutKeys(() => {
       process.env.ANTHROPIC_API_KEY = 'sk-ant-fake-not-a-real-key'
-      assert.equal(preflightThrowsMissing('byok'), false)
-      assert.equal(credentialRow('byok').status, 'pass')
+      assert.equal(preflightThrowsMissing('claude-byok'), false)
+      assert.equal(credentialRow('claude-byok').status, 'pass')
     })
   })
 })
