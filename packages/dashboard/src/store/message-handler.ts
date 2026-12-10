@@ -232,6 +232,7 @@ import {
   FOLDER_TRUST_FALLBACK_ERROR,
 } from '@chroxy/store-core'
 import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS } from '@chroxy/protocol'
+import { transcriptUnsupportedMessage } from '../lib/conversation-provider'
 import type { ServerFailedRestoresListMessage, ServerFailedRestoreHistoryMessage, ServerArchivedSessionsListMessage, ServerArchivedSessionHistoryMessage, ServerDeleteArchivedSessionResultMessage, ServerRestoreArchivedSessionResultMessage, ServerSessionArchivePolicyResultMessage, ServerFolderTrustStateMessage, ServerFolderTrustResultMessage } from '@chroxy/protocol'
 import { applyHistoryReply, pruneHistoryViews } from './history-views'
 import { clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
@@ -5790,7 +5791,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
             transcriptViewer: {
               ...viewer,
               status: 'error',
-              error: typeof msg.message === 'string' && msg.message ? msg.message : 'Could not load transcript.',
+              // #7828: an `unsupported` provider gets a provider-specific message
+              // (keyed on the stable `reason`, never the text); anything else, or an
+              // untagged conversation, keeps the server's own reason.
+              error: (msg.reason === 'unsupported' ? transcriptUnsupportedMessage(viewer.provider) : null)
+                ?? (typeof msg.message === 'string' && msg.message ? msg.message : 'Could not load transcript.'),
             },
           });
         }

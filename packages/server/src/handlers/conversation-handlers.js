@@ -454,11 +454,14 @@ async function handleRequestConversationTranscript(ws, client, msg, ctx) {
   // Every failure from here on names the conversation it answers, with a
   // stable code, so a viewer waiting on THIS conversation can settle on the
   // reason instead of waiting out its inactivity timer.
-  const fail = (message) => ctx.transport.send(ws, {
+  const fail = (message, reason) => ctx.transport.send(ws, {
     type: 'session_error',
     message,
     code: 'TRANSCRIPT_UNAVAILABLE',
     conversationId,
+    // `reason` is the stable, machine-readable cause (#7828); only set where a
+    // client acts on it, so the message text is never parsed.
+    ...(reason ? { reason } : {}),
   })
 
   // A session-scoped connection may read only the conversation its own session
@@ -577,7 +580,7 @@ async function handleRequestConversationTranscript(ws, client, msg, ctx) {
     sources: ctx.runtime.transcriptSources,
   })
   if (!source.ok) {
-    fail(source.reason)
+    fail(source.reason, source.code === 'unsupported' ? 'unsupported' : undefined)
     return
   }
   const readTranscript = ctx.readConversationTranscript || defaultReadConversationTranscript

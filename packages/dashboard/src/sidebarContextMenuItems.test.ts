@@ -92,7 +92,7 @@ describe('buildSidebarContextMenuItems', () => {
       const items = buildSidebarContextMenuItems(makeArgs({ isTauri: true }))
       const labels = items.map(i => i.label)
       expect(labels).toContain('Resume Conversation')
-      expect(labels).toContain('View Conversation')
+      expect(labels).toContain('View Transcript (read-only)')
       expect(labels).toContain('Copy Conversation ID')
       expect(labels).toContain('Open in Finder')
     })
@@ -111,10 +111,27 @@ describe('buildSidebarContextMenuItems', () => {
         }),
       )
       const view = items.find(i => i.id === 'view')
-      expect(view?.label).toBe('View Conversation')
+      expect(view?.label).toBe('View Transcript (read-only)')
       view?.onClick?.()
-      expect(viewConversation).toHaveBeenCalledWith('conv-123', '/home/user/projects/web')
+      expect(viewConversation).toHaveBeenCalledWith('conv-123', '/home/user/projects/web', undefined)
       expect(resumeConversation).not.toHaveBeenCalled()
+    })
+
+    // #7828 — the provider rides with the view request, and the Resume label
+    // says what it actually does for that provider.
+    it('View passes the conversation provider; Resume is labelled per provider', () => {
+      const viewConversation = vi.fn()
+      const items = buildSidebarContextMenuItems(
+        makeArgs({
+          target: { type: 'resumable', conversationId: 'conv-123' },
+          conversationHistory: [makeConversation({ provider: 'codex' })],
+          viewConversation,
+        }),
+      )
+      items.find(i => i.id === 'view')?.onClick?.()
+      expect(viewConversation).toHaveBeenCalledWith('conv-123', '/home/user/projects/api', 'codex')
+      expect(items.find(i => i.id === 'resume')?.label).toBe('Resume Codex Thread')
+      expect(items.find(i => i.id === 'view')?.label).toBe('View Transcript (read-only)')
     })
 
     it('Resume does not call viewConversation', () => {
@@ -144,7 +161,7 @@ describe('buildSidebarContextMenuItems', () => {
       const view = items.find(i => i.id === 'view')
       expect(typeof view?.onClick).toBe('function')
       view?.onClick?.()
-      expect(viewConversation).toHaveBeenCalledWith('unknown-conv', undefined)
+      expect(viewConversation).toHaveBeenCalledWith('unknown-conv', undefined, undefined)
     })
 
     it('Resume calls resumeConversation with the conversationId and cwd from history', () => {

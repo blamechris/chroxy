@@ -1,5 +1,6 @@
 import { useState, useCallback, useRef, useEffect, useId } from 'react'
 import type { SearchResult } from '../store/types'
+import { resumeConversationLabel } from '../lib/conversation-provider'
 
 export interface ConversationSearchProps {
   searchResults: SearchResult[]
@@ -7,7 +8,7 @@ export interface ConversationSearchProps {
   searchQuery: string
   searchConversations: (query: string) => void
   clearSearchResults: () => void
-  onResumeSession: (conversationId: string, cwd: string) => void
+  onResumeSession: (conversationId: string, cwd: string, provider?: string) => void
   /**
    * #6863 (epic #6765) — open a read-only transcript viewer for this
    * conversation instead of resuming it. NEVER calls `createSession` /
@@ -15,10 +16,22 @@ export interface ConversationSearchProps {
    * `onResumeSession`. Additive: the row's existing click/Enter → Resume
    * behavior is unchanged; View is only reachable via its own button.
    */
-  onViewConversation: (conversationId: string, cwd: string) => void
+  onViewConversation: (conversationId: string, cwd: string, provider?: string) => void
 }
 
 const DEBOUNCE_MS = 300
+
+// #7828: a result carries the provider of the store it came from; pass it on so
+// View and Resume address that provider. Untagged results keep the two-argument
+// call.
+function callForRow(
+  fn: (conversationId: string, cwd: string, provider?: string) => void,
+  result: SearchResult,
+): void {
+  const cwd = result.cwd ?? ''
+  if (result.provider) fn(result.conversationId, cwd, result.provider)
+  else fn(result.conversationId, cwd)
+}
 
 export function ConversationSearch({
   searchResults,
@@ -97,7 +110,7 @@ export function ConversationSearch({
       case 'Enter':
       case ' ': {
         e.preventDefault()
-        onResumeSession(result.conversationId, result.cwd ?? '')
+        callForRow(onResumeSession, result)
         break
       }
     }
@@ -140,7 +153,7 @@ export function ConversationSearch({
               role="option"
               tabIndex={-1}
               aria-selected={false}
-              onClick={() => onResumeSession(result.conversationId, result.cwd ?? '')}
+              onClick={() => callForRow(onResumeSession, result)}
               onKeyDown={e => handleOptionKeyDown(e, index, result)}
             >
               <div className="conversation-search-result-title">
@@ -163,10 +176,10 @@ export function ConversationSearch({
                   data-testid={`conversation-search-view-${result.conversationId}`}
                   onClick={(e) => {
                     e.stopPropagation()
-                    onViewConversation(result.conversationId, result.cwd ?? '')
+                    callForRow(onViewConversation, result)
                   }}
                 >
-                  View
+                  View transcript
                 </button>
                 <button
                   type="button"
@@ -174,10 +187,10 @@ export function ConversationSearch({
                   data-testid={`conversation-search-resume-${result.conversationId}`}
                   onClick={(e) => {
                     e.stopPropagation()
-                    onResumeSession(result.conversationId, result.cwd ?? '')
+                    callForRow(onResumeSession, result)
                   }}
                 >
-                  Resume
+                  {resumeConversationLabel(result.provider)}
                 </button>
               </div>
             </li>

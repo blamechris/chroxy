@@ -29,6 +29,8 @@ export interface SearchResult {
   preview: string | null;
   snippet: string;
   matchCount: number;
+  /** #7828: the store the conversation was found in (`claude`, `codex`); absent when untagged. */
+  provider?: string | null;
 }
 
 export interface SlashCommand {

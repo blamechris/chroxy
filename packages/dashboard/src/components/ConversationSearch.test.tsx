@@ -219,6 +219,30 @@ describe('ConversationSearch (#1077)', () => {
       expect(mockOnResumeSession).not.toHaveBeenCalled()
     })
 
+    // #7828 — a Codex result carries its provider to both actions, and the
+    // buttons say what they do for that provider.
+    it('passes a result\'s provider to View and Resume and labels the actions per provider', () => {
+      render(
+        <ConversationSearch
+          searchResults={[{ ...sampleResults[0]!, provider: 'codex' }]}
+          searchLoading={false}
+          searchQuery="auth"
+          searchConversations={mockSearchConversations}
+          clearSearchResults={mockClearSearchResults}
+          onResumeSession={mockOnResumeSession}
+          onViewConversation={mockOnViewConversation}
+        />,
+      )
+      const view = screen.getByTestId('conversation-search-view-conv-1')
+      const resume = screen.getByTestId('conversation-search-resume-conv-1')
+      expect(view).toHaveTextContent('View transcript')
+      expect(resume).toHaveTextContent('Resume Codex Thread')
+      fireEvent.click(view)
+      expect(mockOnViewConversation).toHaveBeenCalledWith('conv-1', '/home/user/my-project', 'codex')
+      fireEvent.click(resume)
+      expect(mockOnResumeSession).toHaveBeenCalledWith('conv-1', '/home/user/my-project', 'codex')
+    })
+
     it('clicking the Resume button calls onResumeSession, and does NOT view', () => {
       render(
         <ConversationSearch
