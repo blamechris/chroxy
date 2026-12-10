@@ -337,10 +337,11 @@ export async function clearPersistedSession(sessionId: string): Promise<void> {
 }
 
 /** Clear all persisted session data (e.g., on "Clear Session History") */
+// #9600: the rejected-credential marker is not session history; it outlives this wipe.
 export async function clearPersistedState(): Promise<void> {
   try {
     const allKeys = await AsyncStorage.getAllKeys();
-    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX));
+    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL);
     if (persistKeys.length > 0) {
       await AsyncStorage.multiRemove(persistKeys);
     }

@@ -22,7 +22,7 @@ import { forgetWithFailureAlert, isCredentialRejected } from '../../store/reject
 import { useConnectionStore, __resetDeviceIdCacheForTests } from '../../store/connection';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { resetReconnectAttempt, setLastConnectedUrl, handleMessage } from '../../store/message-handler';
-import { loadRejectedCredential } from '../../store/persistence';
+import { clearPersistedState, loadRejectedCredential } from '../../store/persistence';
 import { _resetRejectedCredentialForTests, liftRejectedCredential, markRejectedCredential, tokenFingerprint } from '../../store/rejected-credential';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 
@@ -418,7 +418,8 @@ describe('rejected credential across a restart (#9600)', () => {
     useConnectionLifecycleStore.setState({ apiToken: TOKEN, wsUrl: URL });
     await markRejectedCredential(TOKEN, 'forget');
     expect(useConnectionLifecycleStore.getState().apiToken).toBeNull();
-    expect(useConnectionLifecycleStore.getState().wsUrl).toBeNull();
+    // wsUrl stays so connect() can still detect a different server.
+    expect(useConnectionLifecycleStore.getState().wsUrl).toBe(URL);
     useConnectionLifecycleStore.setState({ apiToken: 'other', wsUrl: URL });
     await markRejectedCredential(TOKEN, 'forget');
     expect(useConnectionLifecycleStore.getState().apiToken).toBe('other');
@@ -428,5 +429,27 @@ describe('rejected credential across a restart (#9600)', () => {
     await markRejectedCredential(TOKEN, 'forget');
     await markRejectedCredential(TOKEN, 'blocked');
     expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
+  });
+
+  // F1 — after A is rejected, pairing server B still resets A's sessions and queue.
+  it('connecting to a different server after a rejection still clears the old session state', async () => {
+    const ws = installMockWebSocket();
+    useConnectionLifecycleStore.setState({ apiToken: TOKEN, wsUrl: URL });
+    useConnectionStore.setState({ sessionStates: { s1: {} as never }, sessions: [{ sessionId: 's1' } as never] });
+    await markRejectedCredential(TOKEN, 'forget');
+    useConnectionStore.getState().connect('wss://server-b.example.com', 'tok-b', { silent: true });
+    await flushPromises();
+    expect(useConnectionStore.getState().sessionStates).toEqual({});
+    expect(useConnectionStore.getState().sessions).toEqual([]);
+    ws.restore();
+  });
+
+  // F2 — clearing session history never erases the durable block.
+  it('clearPersistedState leaves the rejected-credential marker', async () => {
+    await markRejectedCredential(TOKEN, 'forget');
+    asyncStore()['chroxy_persist_view_mode'] = 'chat';
+    await clearPersistedState();
+    expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
+    expect(asyncStore()['chroxy_persist_view_mode']).toBeUndefined();
   });
 });

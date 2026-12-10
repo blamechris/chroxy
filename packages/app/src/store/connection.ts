@@ -233,9 +233,9 @@ import {
   persistSessionList,
   clearPersistedState,
   loadRejectedCredential,
-  removeRejectedCredentialIf,
 } from './persistence';
 import {
+  dropRejectedMarkerByFp,
   dropRejectedMarkerFor,
   forgetWithFailureAlert,
   installRejectedCredentialPersistence,
@@ -1077,13 +1077,13 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       const rejected = saved;
       if (!rejected || tokenFingerprint(rejected.token) !== marker.fp) {
         // A new pairing replaced it (or nothing is saved): the marker is stale.
-        void removeRejectedCredentialIf(marker.fp);
+        void dropRejectedMarkerByFp(marker.fp);
       } else if (marker.kind === 'forget') {
         try {
           // Only if the record still holds the rejected token when the wipe runs.
           await clearSavedCredentials({ onlyIfToken: rejected.token });
           // Wiped, or a new pairing replaced it meanwhile: either way the marker is spent.
-          await removeRejectedCredentialIf(marker.fp);
+          await dropRejectedMarkerByFp(marker.fp);
           const lifecycle = useConnectionLifecycleStore.getState();
           if (lifecycle.savedConnection?.token === rejected.token) lifecycle.setSavedConnection(null);
           if (lifecycle.rejectedCredentialToken === rejected.token) lifecycle.setRejectedCredentialToken(null);
@@ -1200,7 +1200,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         await dropRejectedMarkerFor(clearing.token);
         // Once forgotten, the live connection details must not hand the token out either.
         if (useConnectionLifecycleStore.getState().apiToken === clearing.token) {
-          useConnectionLifecycleStore.setState({ wsUrl: null, apiToken: null });
+          useConnectionLifecycleStore.setState({ apiToken: null });
         }
       }
     } catch (e) {

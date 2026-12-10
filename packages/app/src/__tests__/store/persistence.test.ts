@@ -252,6 +252,15 @@ describe('clearPersistedState', () => {
     expect(allKeys).not.toContain('chroxy_persist_active_session_id');
   });
 
+  it('keeps the rejected-credential marker (#9600)', async () => {
+    await AsyncStorage.setItem('chroxy_persist_rejected_credential', '{"fp":"x","kind":"forget"}');
+    await AsyncStorage.setItem('chroxy_persist_view_mode', 'chat');
+    await clearPersistedState();
+    const allKeys = await AsyncStorage.getAllKeys();
+    expect(allKeys).toContain('chroxy_persist_rejected_credential');
+    expect(allKeys).not.toContain('chroxy_persist_view_mode');
+  });
+
   it('does not fail when no persist keys exist', async () => {
     await expect(clearPersistedState()).resolves.not.toThrow();
   });

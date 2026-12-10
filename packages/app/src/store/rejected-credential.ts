@@ -20,16 +20,12 @@ export function tokenFingerprint(token: string): string {
   return encodeBase64(nacl.hash(decodeUTF8(token)).subarray(0, 24));
 }
 
-// Kind written with the marker; set by markRejectedCredential, kept across a
-// null/restore round trip (clearSavedConnection) so a restore keeps its kind.
-let rejectedKind: RejectedCredentialMarker['kind'] = 'blocked';
 // Fingerprint whose marker is a 'forget' this session: never downgraded to 'blocked'.
 let forgetFp: string | null = null;
 
 /** Test hook: forget in-module state a previous test left behind. */
 export function _resetRejectedCredentialForTests(): void {
   forgetFp = null;
-  rejectedKind = 'blocked';
 }
 
 let lastMarkerWrite: Promise<boolean> = Promise.resolve(true);
@@ -48,11 +44,11 @@ export function markRejectedCredential(token: string, kind: RejectedCredentialMa
   // A pending/failed forget must not be weakened to a plain block.
   if (kind === 'blocked' && forgetFp === fp) kind = 'forget';
   if (kind === 'forget') forgetFp = fp;
-  rejectedKind = kind;
   const lifecycle = useConnectionLifecycleStore.getState();
   if (lifecycle.rejectedCredentialToken !== token) lifecycle.setRejectedCredentialToken(token);
   // The dead token must not stay dialable through the live connection details either.
-  if (lifecycle.apiToken === token) useConnectionLifecycleStore.setState({ wsUrl: null, apiToken: null });
+  // wsUrl stays: connect() compares it to detect a different server and reset A's state.
+  if (lifecycle.apiToken === token) useConnectionLifecycleStore.setState({ apiToken: null });
   lastMarkerWrite = persistRejectedCredential({ fp, kind });
   return lastMarkerWrite;
 }
@@ -71,8 +67,12 @@ export function liftRejectedCredential(token: string | null | undefined): void {
 }
 
 /** Drop the marker if it belongs to `token` (the credential is gone from storage). */
-export async function dropRejectedMarkerFor(token: string): Promise<void> {
-  const fp = tokenFingerprint(token);
+export function dropRejectedMarkerFor(token: string): Promise<void> {
+  return dropRejectedMarkerByFp(tokenFingerprint(token));
+}
+
+/** Same, by fingerprint (startup, where only the persisted marker is known). */
+export async function dropRejectedMarkerByFp(fp: string): Promise<void> {
   if (forgetFp === fp) forgetFp = null;
   await removeRejectedCredentialIf(fp);
 }
@@ -104,6 +104,6 @@ export function installRejectedCredentialPersistence(): void {
   useConnectionLifecycleStore.subscribe((state, prev) => {
     const token = state.rejectedCredentialToken;
     if (!token || token === prev.rejectedCredentialToken) return;
-    void persistRejectedCredential({ fp: tokenFingerprint(token), kind: rejectedKind });
+    void persistRejectedCredential({ fp: tokenFingerprint(token), kind: forgetFp === tokenFingerprint(token) ? 'forget' : 'blocked' });
   });
 }
