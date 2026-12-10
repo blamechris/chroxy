@@ -4,13 +4,13 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { createServer } from 'node:net'
 import { join, relative } from 'node:path'
-import { runDoctorChecks, checkBinary, isBundledOrSupervisedContext, parseLeadingSemver, compareSemver, checkClaudeTuiCliVersion, checkClaudeLogin, checkTunnelRoutability } from '../src/doctor.js'
+import { runDoctorChecks, checkProvider, checkBinary, isBundledOrSupervisedContext, parseLeadingSemver, compareSemver, checkClaudeTuiCliVersion, checkClaudeLogin, checkTunnelRoutability } from '../src/doctor.js'
 import { TESTED_CLAUDE_TUI_CLI_VERSION } from '../src/claude-tui/tested-cli-version.js'
-import { registerProvider, DEFAULT_PROVIDER } from '../src/providers.js'
+import { registerProvider, getProvider, DEFAULT_PROVIDER } from '../src/providers.js'
 import { SdkSession } from '../src/sdk-session.js'
 import { sdkClaudeCodeVersion, CLAUDE_SDK_MIN_CLI_VERSION } from '../src/utils/agent-sdk-version.js'
 import { resolveDeclaredMinVersion, probeBinaryVersion, _resetProbeCacheForTest } from '../src/utils/binary-version.js'
-import { runProviderPreflight, ProviderBinaryUnsupportedError } from '../src/utils/preflight.js'
+import { runProviderPreflight, ProviderBinaryUnsupportedError, ProviderCredentialMissingError } from '../src/utils/preflight.js'
 import { BINARY_STATUS } from '../src/utils/verify-binary.js'
 
 /**
@@ -1707,5 +1707,61 @@ describe('checkTunnelRoutability (#5328 WP-5.6)', () => {
     } finally {
       rmSync(cfgPath, { force: true })
     }
+  })
+})
+
+describe('doctor and start agree on missing credentials (#8235)', () => {
+  const KEYS = ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN']
+
+  function withoutKeys(fn) {
+    const saved = Object.fromEntries(KEYS.map(k => [k, process.env[k]]))
+    // Keep a stored credentials.json out of the picture too.
+    const dir = mkdtempSync(join(tmpdir(), 'chroxy-8235-'))
+    const savedDir = process.env.CHROXY_CONFIG_DIR
+    for (const k of KEYS) delete process.env[k]
+    process.env.CHROXY_CONFIG_DIR = dir
+    try { return fn() } finally {
+      for (const k of KEYS) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k] }
+      if (savedDir === undefined) delete process.env.CHROXY_CONFIG_DIR; else process.env.CHROXY_CONFIG_DIR = savedDir
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+
+  function credentialRow(provider) {
+    return checkProvider(provider).find(c => /credentials$/.test(c.name))
+  }
+
+  function preflightThrowsMissing(provider) {
+    const ProviderClass = getProvider(provider)
+    // Skip the binary gate: only the credential decision is under test.
+    const stub = class extends ProviderClass {
+      static get preflight() { const { binary, ...rest } = ProviderClass.preflight; return rest }
+    }
+    try { runProviderPreflight(stub); return false } catch (err) {
+      if (err instanceof ProviderCredentialMissingError) return true
+      throw err
+    }
+  }
+
+  it('claude-sdk with no key: start proceeds and doctor does not fail', () => {
+    withoutKeys(() => {
+      assert.equal(preflightThrowsMissing('claude-sdk'), false)
+      assert.equal(credentialRow('claude-sdk').status, 'warn')
+    })
+  })
+
+  it('a provider whose credential is required: start refuses and doctor fails', () => {
+    withoutKeys(() => {
+      assert.equal(preflightThrowsMissing('byok'), true)
+      assert.equal(credentialRow('byok').status, 'fail')
+    })
+  })
+
+  it('a key present: start proceeds and doctor passes', () => {
+    withoutKeys(() => {
+      process.env.ANTHROPIC_API_KEY = 'sk-ant-fake-not-a-real-key'
+      assert.equal(preflightThrowsMissing('byok'), false)
+      assert.equal(credentialRow('byok').status, 'pass')
+    })
   })
 })

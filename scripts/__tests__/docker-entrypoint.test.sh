@@ -42,7 +42,7 @@ ENTRYPOINT="$REPO_ROOT/scripts/docker-entrypoint.sh"
 # executed" are the same observable outcome, the second recurring cause in
 # docs/false-safety-guards.md (#7653). Asserted EQUAL, not -ge, so removing a
 # case is as loud as skipping one.
-EXPECTED_CASES=7
+EXPECTED_CASES=9
 
 PASS=0
 FAIL=0
@@ -221,6 +221,32 @@ if grep -qF "resolves to a system directory" <<<"$out"; then
 else
   fail "#7907 — WORKSPACE_PATH containment survives pipefail+SIGPIPE on a >64KB value" \
        "the system-directory path was NOT blocked — guard silently skipped"
+fi
+rm -rf "$tmp"
+
+# --- 8. #8235: a missing ANTHROPIC_API_KEY no longer stops `start` here -----
+# The entrypoint used to exit 1 before preflight while `doctor` reported "All
+# checks passed". The credential decision now lives in doctor's preflight (which
+# `chroxy start` also runs), so the entrypoint must carry on and write config.
+tmp="$(mktemp -d)"
+out=$(
+  export HOME="$tmp/home"
+  mkdir -p "$HOME"
+  unset ANTHROPIC_API_KEY
+  unset CHROXY_CONFIG_DIR
+  bash "$ENTRYPOINT" start 2>&1
+)
+if [ -f "$tmp/home/.chroxy/config.json" ]; then
+  pass "#8235 — start without ANTHROPIC_API_KEY still reaches config write (preflight decides)"
+else
+  fail "#8235 — start without ANTHROPIC_API_KEY still reaches config write (preflight decides)" \
+       "entrypoint stopped before writing config: $out"
+fi
+if ! grep -qF "ANTHROPIC_API_KEY is required" <<<"$out"; then
+  pass "#8235 — entrypoint no longer prints its own ANTHROPIC_API_KEY-required error"
+else
+  fail "#8235 — entrypoint no longer prints its own ANTHROPIC_API_KEY-required error" \
+       "$out"
 fi
 rm -rf "$tmp"
 

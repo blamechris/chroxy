@@ -273,6 +273,11 @@ LABEL org.chroxy.claude-code.version=$CLAUDE_CODE_VERSION
 # here keeps the image working whatever the default is.
 ENV CHROXY_PROVIDER=claude-sdk
 
+# #8235: tell the server it runs in this image, so the startup banner advises the
+# host-side `-p 127.0.0.1:<port>:<port>` mapping instead of `--host 127.0.0.1`
+# (loopback inside the container is unreachable through the port mapping).
+ENV CHROXY_IN_CONTAINER=1
+
 # Create non-root user with home directory for config
 RUN useradd -m -s /bin/bash chroxy && \
     mkdir -p /home/chroxy/.chroxy /home/chroxy/.claude /workspace && \

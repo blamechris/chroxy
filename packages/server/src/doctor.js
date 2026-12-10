@@ -1093,7 +1093,7 @@ export async function runDoctorChecks({
  * @param {Function} [opts.verifyProvenance] - provenance checker (injected in tests)
  * @returns {Array<{ name: string, status: 'pass'|'warn'|'fail', message: string, provider: string }>}
  */
-function checkProvider(providerName, { platform = process.platform, provenance = null, verifyProvenance = defaultVerifyProvenance } = {}) {
+export function checkProvider(providerName, { platform = process.platform, provenance = null, verifyProvenance = defaultVerifyProvenance } = {}) {
   let ProviderClass
   try {
     ProviderClass = getProvider(providerName)
@@ -1174,8 +1174,17 @@ function checkProvider(providerName, { platform = process.platform, provenance =
   if (spec.credentials && Array.isArray(spec.credentials.envVars) && spec.credentials.envVars.length > 0) {
     const matched = spec.credentials.envVars.find(v => process.env[v])
     const credName = `${spec.label || providerName} credentials`
+    // #8235: the same availability rule runProviderPreflight (what `start`
+    // enforces) applies — a provider that declares `isAvailable` (e.g. BYOK
+    // reading ~/.chroxy/credentials.json) may be usable with no env var set, so
+    // doctor must not fail where start would proceed.
+    const viaIsAvailable = !matched
+      && typeof spec.credentials.isAvailable === 'function'
+      && spec.credentials.isAvailable(process.env) === true
     if (matched) {
       out.push({ name: credName, status: 'pass', message: `${matched} is set`, provider: providerName })
+    } else if (viaIsAvailable) {
+      out.push({ name: credName, status: 'pass', message: 'credential available (stored credentials)', provider: providerName })
     } else {
       const joined = spec.credentials.envVars.join(' or ')
       const hint = spec.credentials.hint || `set ${joined}`

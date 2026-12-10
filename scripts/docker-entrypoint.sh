@@ -19,13 +19,13 @@ CONFIG_FILE="$CONFIG_DIR/config.json"
 
 # --- Helper: prepare config for server start ---
 prepare_config() {
-  # Validate ANTHROPIC_API_KEY
-  if [ -z "${ANTHROPIC_API_KEY:-}" ]; then
-    echo "ERROR: ANTHROPIC_API_KEY is required."
-    echo "  docker run -e ANTHROPIC_API_KEY=sk-ant-... chroxy"
-    echo "  Or set it in your .env file."
-    exit 1
-  fi
+  # #8235: no credential check here. Whether the configured provider can
+  # authenticate is decided in ONE place — doctor's preflight, which `chroxy
+  # start` runs too — so `start` and `doctor` report the same thing. The
+  # entrypoint used to hard-fail on a missing ANTHROPIC_API_KEY, which both
+  # contradicted `doctor` and wrongly refused hosts that authenticate another
+  # way (mounted ~/.claude login, CLAUDE_CODE_OAUTH_TOKEN, Bedrock/Vertex, or a
+  # non-Anthropic provider).
 
   # Security: block noAuth + tunnel combination.
   # Running without authentication while exposing a public tunnel URL would

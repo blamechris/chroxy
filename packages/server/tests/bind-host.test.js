@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveBindHost, isLoopbackHost, formatHostForUrl, maybeWarnNonLoopbackBind } from '../src/bind-host.js'
+import { resolveBindHost, isLoopbackHost, formatHostForUrl, maybeWarnNonLoopbackBind, isRunningInContainer } from '../src/bind-host.js'
 
 describe('isLoopbackHost', () => {
   it('treats 127.0.0.1 and the 127.0.0.0/8 range as loopback', () => {
@@ -135,5 +135,48 @@ describe('maybeWarnNonLoopbackBind', () => {
       assert.equal(maybeWarnNonLoopbackBind({ bindHost, log }), false)
       assert.equal(warns.length, 0, `no warning for ${bindHost}`)
     }
+  })
+})
+
+describe('maybeWarnNonLoopbackBind inside a container (#8235)', () => {
+  function captureLogger() {
+    const warns = []
+    return { warns, log: { warn: (msg) => warns.push(msg) } }
+  }
+
+  it('isRunningInContainer reads the explicit image env var only', () => {
+    assert.equal(isRunningInContainer({ CHROXY_IN_CONTAINER: '1' }), true)
+    assert.equal(isRunningInContainer({ CHROXY_IN_CONTAINER: 'true' }), true)
+    assert.equal(isRunningInContainer({}), false)
+    assert.equal(isRunningInContainer({ CHROXY_IN_CONTAINER: '0' }), false)
+  })
+
+  it('advises the host-side port mapping, not --host 127.0.0.1', () => {
+    const { warns, log } = captureLogger()
+    const env = { CHROXY_IN_CONTAINER: '1' }
+    assert.equal(maybeWarnNonLoopbackBind({ bindHost: undefined, log, port: 8765, env }), true)
+    assert.equal(warns.length, 1)
+    assert.match(warns[0], /-p 127\.0\.0\.1:8765:8765/)
+    assert.match(warns[0], /do not use --host 127\.0\.0\.1/)
+    assert.doesNotMatch(warns[0], /Restrict|start with --host|CHROXY_HOST/)
+  })
+
+  it('uses the configured port in the suggested mapping', () => {
+    const { warns, log } = captureLogger()
+    maybeWarnNonLoopbackBind({ bindHost: undefined, log, port: 9000, env: { CHROXY_IN_CONTAINER: '1' } })
+    assert.match(warns[0], /-p 127\.0\.0\.1:9000:9000/)
+  })
+
+  it('outside a container keeps the --host advice', () => {
+    const { warns, log } = captureLogger()
+    maybeWarnNonLoopbackBind({ bindHost: undefined, log, port: 8765, env: {} })
+    assert.match(warns[0], /--host 127\.0\.0\.1/)
+    assert.doesNotMatch(warns[0], /docker run/)
+  })
+
+  it('stays silent for a loopback bind even in a container', () => {
+    const { warns, log } = captureLogger()
+    assert.equal(maybeWarnNonLoopbackBind({ bindHost: '127.0.0.1', log, env: { CHROXY_IN_CONTAINER: '1' } }), false)
+    assert.equal(warns.length, 0)
   })
 })
