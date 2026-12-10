@@ -2,7 +2,7 @@
  * CommandPalette — searchable command list overlay with keyboard navigation.
  */
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { useModalOverlay, getTopmostOverlay, restoreFocusToTopmostOverlay } from '../hooks/useModalOverlay'
+import { useModalOverlay, getTopmostOverlay, consumeEscape, restoreFocusToTopmostOverlay } from '../hooks/useModalOverlay'
 import { formatShortcutKeys } from '../utils/platform'
 import { isImeComposing } from '../utils/ime'
 
@@ -130,6 +130,7 @@ export function CommandPalette({ commands, isOpen, onClose, mruList }: CommandPa
         break
       case 'Escape':
         e.preventDefault()
+        consumeEscape(e.nativeEvent)
         onClose()
         break
     }

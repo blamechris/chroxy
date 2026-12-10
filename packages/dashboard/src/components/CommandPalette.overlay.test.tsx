@@ -3,8 +3,10 @@
  * Modal closes only the palette (the Modal's topmost-overlay check must see the
  * palette, which is later in the DOM).
  */
+import { useState } from 'react'
+import { flushSync } from 'react-dom'
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { render, screen, cleanup, fireEvent } from '@testing-library/react'
+import { render, screen, cleanup, fireEvent, act } from '@testing-library/react'
 import { CommandPalette, type Command } from './CommandPalette'
 import { Modal } from './Modal'
 import { getModalOverlayCount } from '../hooks/useModalOverlay'
@@ -166,5 +168,43 @@ describe('focus after the palette closes over a Modal (#9206)', () => {
     rerender(<CommandPalette commands={commands} isOpen={false} onClose={vi.fn()} />)
     expect(document.activeElement).toBe(document.body)
     btn.remove()
+  })
+})
+
+describe('Escape in the palette must not also close the Modal beneath (#9206)', () => {
+  // React flushes a discrete event's update before the event reaches `document`,
+  // unmounting the palette first. flushSync in onClose reproduces that ordering,
+  // which a plain fireEvent + batched act() hides.
+  let openPalette: () => void = () => {}
+  function App({ onModalClose }: { onModalClose: () => void }) {
+    const [palette, setPalette] = useState(false)
+    openPalette = () => setPalette(true)
+    return (
+      <>
+        <Modal open onClose={onModalClose} title="M">
+          <input data-testid="first" />
+          <input data-testid="second" />
+        </Modal>
+        <CommandPalette commands={commands} isOpen={palette} onClose={() => flushSync(() => setPalette(false))} />
+      </>
+    )
+  }
+
+  it('keeps the Modal open and returns focus to its field', async () => {
+    const onModalClose = vi.fn()
+    render(<App onModalClose={onModalClose} />)
+    const field = screen.getByTestId('second')
+    field.focus()
+    act(() => openPalette())
+    await act(async () => { await new Promise(r => requestAnimationFrame(() => r(null))) })
+    const input = screen.getByRole('combobox')
+    expect(document.activeElement).toBe(input)
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(screen.queryByTestId('command-palette')).toBeNull()
+    expect(onModalClose).not.toHaveBeenCalled()
+    expect(screen.getByTestId('modal-overlay')).toBeTruthy()
+    expect(document.activeElement).toBe(field)
   })
 })

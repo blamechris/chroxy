@@ -63,6 +63,23 @@ export function useModalOverlay<T extends HTMLElement = HTMLDivElement>(): Modal
 export const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), details > summary, [tabindex]:not([tabindex="-1"])'
 
+const consumedEscapes = new WeakSet<Event>()
+
+/**
+ * Mark an Escape keydown as already handled by an overlay (#9206). React
+ * flushes a discrete event's state update (unmounting that overlay) before the
+ * event reaches `document`, where the overlays below it re-check "am I
+ * topmost?" and would wrongly answer yes. The document-level Escape handlers
+ * therefore skip an event for which this was called.
+ */
+export function consumeEscape(e: Event): void {
+  consumedEscapes.add(e)
+}
+
+export function isEscapeConsumed(e: Event): boolean {
+  return consumedEscapes.has(e)
+}
+
 /** The topmost (last in DOM order) registered overlay element, if any. */
 export function getTopmostOverlay(): HTMLElement | null {
   const all = document.querySelectorAll<HTMLElement>('[data-modal-overlay]')

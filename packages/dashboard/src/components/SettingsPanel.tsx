@@ -58,7 +58,7 @@ import {
   setAllowAutoPermissionMode,
 } from '../hooks/useTauriIPC'
 import { useDebouncedSetter } from '../hooks/useDebouncedSetter'
-import { useModalOverlay } from '../hooks/useModalOverlay'
+import { useModalOverlay, isEscapeConsumed } from '../hooks/useModalOverlay'
 
 /** Confirmation copy from issue #3077 — keep verbatim. */
 const AUTO_PERMISSION_CONFIRM_MESSAGE =
@@ -2407,6 +2407,7 @@ export function SettingsPanel({ isOpen, onClose, showConsoleTab, onToggleConsole
     if (!isOpen) return
     const handler = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (isEscapeConsumed(e)) return
         const overlays = document.querySelectorAll('[data-modal-overlay]')
         if (overlays.length > 0 && overlays[overlays.length - 1] === backdropRef.current) {
           e.preventDefault()

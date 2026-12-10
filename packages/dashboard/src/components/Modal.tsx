@@ -2,7 +2,7 @@
  * Modal — generic modal overlay with backdrop close and Escape key.
  */
 import { useId, useRef, useEffect, useCallback, type ReactNode } from 'react'
-import { useModalOverlay, FOCUSABLE_SELECTOR } from '../hooks/useModalOverlay'
+import { useModalOverlay, isEscapeConsumed, FOCUSABLE_SELECTOR } from '../hooks/useModalOverlay'
 import { isFreshKeyPress } from '../utils/keyboard'
 
 export interface ModalProps {
@@ -62,6 +62,7 @@ export function Modal({ open, onClose, title, children, maxWidth, closeOnBackdro
       // #9243 — a held Escape auto-repeats; a repeat must not dismiss the dialog
       // (nor re-open one through the composer), so one press closes once.
       if (!isFreshKeyPress(e)) return
+      if (isEscapeConsumed(e)) return
       // Only close if this is the topmost modal (#1179)
       const overlays = document.querySelectorAll('[data-modal-overlay]')
       if (overlays.length > 0 && overlays[overlays.length - 1] === overlayRef.current) {
