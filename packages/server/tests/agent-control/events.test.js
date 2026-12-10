@@ -288,6 +288,12 @@ describe('thinking_level_changed: applied effort metadata is retained (#9075)', 
     assert.equal(log.read('synthetic-session', { cursor: read.cursor }).gapReason, 'connection_reset')
   })
 
+  it('carries only level/effective: extra fields such as thinking text never pass through', () => {
+    const a = new StreamAccumulator()
+    const [e] = classifyBroadcast(effort({ level: 'high', effective: 'high', text: 'private', thinking: 'private', content: 'private' }), a)
+    assert.deepEqual(e.data, { level: 'high', effective: 'high' })
+  })
+
   it('thinking TEXT stays excluded: effort metadata is forwarded, reasoning is not', () => {
     const a = new StreamAccumulator()
     assert.equal(classifyBroadcast(effort({ level: 'high', effective: 'high' }), a).length, 1)

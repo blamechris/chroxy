@@ -203,6 +203,93 @@ describe('ownership gate extends to every mutation targeting an existing session
     assert.equal(sessionsMap.get('owned-a').session.interrupt.callCount, 1)
   })
 
+  async function thinkingFixture(ownedIds, sessionOpts = {}) {
+    const { manager, sessionsMap } = createMockSessionManager([{ id: 'owned-a', cwd: '/tmp', provider: 'claude-sdk' }, { id: 'human-a', cwd: '/tmp', provider: 'claude-sdk' }])
+    for (const { session } of sessionsMap.values()) {
+      session.thinkingLevel = 'default'
+      session.setThinkingLevel = createSpy(async (level) => { session.thinkingLevel = level === null ? 'default' : (sessionOpts.applyAs || level) })
+    }
+    server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 1000, silent: true, ownedSessions: new Set(ownedIds) })
+    await client.connect()
+    return { sessionsMap }
+  }
+
+  it('setThinkingLevel refuses a session this process did not create (not_owned), before any network I/O', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    const result = await client.setThinkingLevel('human-a', 'high')
+    assert.equal(result.status, 'rejected', JSON.stringify(result))
+    assert.equal(result.reason, 'not_owned')
+    assert.equal(sessionsMap.get('human-a').session.setThinkingLevel.callCount, 0)
+  })
+
+  it('setThinkingLevel on an owned session reports the applied level and the daemon-reported effective', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    const result = await client.setThinkingLevel('owned-a', 'high')
+    assert.equal(result.status, 'applied', JSON.stringify(result))
+    assert.equal(result.requestedLevel, 'high')
+    assert.equal(result.level, 'high')
+    assert.equal('effective' in result, false, 'a provider that reports no effective effort must not gain one')
+    assert.equal(sessionsMap.get('owned-a').session.setThinkingLevel.callCount, 1)
+  })
+
+  it('setThinkingLevel never accepts a different level as confirmation: timeout is uncertain with lastObservedLevel', async () => {
+    await thinkingFixture(['owned-a'], { applyAs: 'max' })
+    client._requestTimeoutMs = 300
+    const result = await client.setThinkingLevel('owned-a', 'high')
+    assert.equal(result.status, 'uncertain', JSON.stringify(result))
+    assert.equal(result.lastObservedLevel, 'max')
+  })
+
+  it('setThinkingLevel with no reply at all is uncertain', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    sessionsMap.get('owned-a').session.setThinkingLevel = createSpy(() => new Promise(() => {}))
+    client._requestTimeoutMs = 200
+    const result = await client.setThinkingLevel('owned-a', 'high')
+    assert.equal(result.status, 'uncertain', JSON.stringify(result))
+    assert.equal('lastObservedLevel' in result, false)
+  })
+
+  it('setThinkingLevel ignores a concurrent mismatched broadcast, then applies on the matching one', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    const session = sessionsMap.get('owned-a').session
+    session.setThinkingLevel = createSpy(async (level) => { await new Promise((r) => setTimeout(r, 200)); session.thinkingLevel = level })
+    const pending = client.setThinkingLevel('owned-a', 'high')
+    await new Promise((r) => setTimeout(r, 80))
+    client.emit('message', { type: 'thinking_level_changed', sessionId: 'owned-a', level: 'default' })
+    const result = await pending
+    assert.equal(result.status, 'applied', JSON.stringify(result))
+    assert.equal(result.level, 'high')
+  })
+
+  it('setThinkingLevel ignores a concurrent mismatched broadcast, then reports the daemon rejection', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    const session = sessionsMap.get('owned-a').session
+    session.setThinkingLevel = createSpy(async () => { await new Promise((r) => setTimeout(r, 200)); throw new Error('boom') })
+    const pending = client.setThinkingLevel('owned-a', 'high')
+    await new Promise((r) => setTimeout(r, 80))
+    client.emit('message', { type: 'thinking_level_changed', sessionId: 'owned-a', level: 'default' })
+    const result = await pending
+    assert.equal(result.status, 'rejected', JSON.stringify(result))
+    assert.equal(result.code, 'THINKING_LEVEL_NOT_APPLIED')
+  })
+
+  it('setThinkingLevel surfaces the daemon rejection for a level outside the roster', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    const result = await client.setThinkingLevel('owned-a', 'not-a-level')
+    assert.equal(result.status, 'rejected', JSON.stringify(result))
+    assert.equal(result.reason, 'not_applied')
+    assert.equal(result.code, 'THINKING_LEVEL_NOT_APPLIED')
+    assert.equal(sessionsMap.get('owned-a').session.setThinkingLevel.callCount, 0)
+  })
+
+  it('setThinkingLevel is refused in read-only mode', async () => {
+    await thinkingFixture(['owned-a'])
+    client.readOnly = true
+    await assert.rejects(() => client.setThinkingLevel('owned-a', 'high'), /read-only/i)
+  })
+
   it('createSession is exempt from the ownership gate (it is the ownership SOURCE, not a session-targeting mutation) and its own session is immediately owned', async () => {
     const homeCwd = homedir()
     const { manager, sessionsMap } = createMockSessionManager([])

@@ -86,7 +86,7 @@ describe('MCP stdio: real `chroxy agent-control --stdio` CLI entrypoint', () => 
     }
   })
 
-  it('read-write mode: lists all seven tools and round-trips a daemon_info + list_sessions call', async () => {
+  it('read-write mode: lists all eight tools and round-trips a daemon_info + list_sessions call', async () => {
     const { client, transport } = await connectSdkClient()
     try {
       const { tools } = await client.listTools()
@@ -99,6 +99,7 @@ describe('MCP stdio: real `chroxy agent-control --stdio` CLI entrypoint', () => 
         'chroxy_list_sessions',
         'chroxy_respond_permission',
         'chroxy_send_input',
+        'chroxy_set_thinking_level',
       ])
 
       const info = await client.callTool({ name: 'chroxy_daemon_info', arguments: {} })

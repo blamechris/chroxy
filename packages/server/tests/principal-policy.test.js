@@ -743,7 +743,7 @@ const NOT_CLIENT_FRAMES_LOCAL = [
   'auth', 'drain', 'drain_complete', 'input', 'interrupt', 'key_exchange', 'list_sessions',
   'permission_response', 'ping', 'ready', 'shutdown', 'stdin', 'stdin_end', 'subscribe_sessions',
   // agent-control's client-to-server sessions and the provider-process plumbing:
-  'create_session', 'resume', 'spawn',
+  'create_session', 'resume', 'set_thinking_level', 'spawn',
 ]
 
 describe('outgoing roster is exhaustive: every real server frame is classified exactly once', () => {

@@ -166,7 +166,7 @@ describe('chroxy agent-control --stdio --allow-insecure-ws (#7969)', () => {
     )
     try {
       const { tools } = await client.listTools()
-      assert.equal(tools.length, 7, 'tools/list works: nothing here dials the remote host')
+      assert.equal(tools.length, 8, 'tools/list works: nothing here dials the remote host')
       assert.ok(await waitFor(() => /WARNING:/.test(readStderr())), 'stderr must carry a WARNING line')
       const stderr = readStderr()
       assert.ok(/WARNING:[^\n]*cleartext/i.test(stderr), 'the WARNING says the token will travel in cleartext')
@@ -186,7 +186,7 @@ describe('chroxy agent-control --stdio --allow-insecure-ws (#7969)', () => {
     )
     try {
       const { tools } = await client.listTools()
-      assert.equal(tools.length, 7)
+      assert.equal(tools.length, 8)
       assert.ok(await waitFor(() => /WARNING:[^\n]*cleartext/i.test(readStderr())))
     } finally {
       await client.close().catch(() => {})
@@ -203,7 +203,7 @@ describe('chroxy agent-control --stdio --allow-insecure-ws (#7969)', () => {
       const { client, transport, readStderr } = await startWithSdkClient(args, childEnv(env))
       try {
         const { tools } = await client.listTools()
-        assert.equal(tools.length, 7)
+        assert.equal(tools.length, 8)
         assert.ok(await waitFor(() => /has no effect/.test(readStderr())), 'stderr must carry the "has no effect" line')
         assert.equal(/WARNING:[^\n]*cleartext/i.test(readStderr()), false, 'a moot flag must not raise the cleartext WARNING')
         assert.equal(readStderr().includes(TOKEN), false)
@@ -225,7 +225,7 @@ describe('chroxy agent-control --stdio: no refusal where the transport is not in
       const { client, transport, readStderr } = await startWithSdkClient(args, childEnv({ CHROXY_AGENT_CONTROL_TOKEN: TOKEN }))
       try {
         const { tools } = await client.listTools()
-        assert.equal(tools.length, 7)
+        assert.equal(tools.length, 8)
         assert.ok(await waitFor(() => /ready \(/.test(readStderr())), 'the server reports ready')
         assert.equal(/WARNING:[^\n]*cleartext/i.test(readStderr()), false)
         assert.equal(/has no effect/.test(readStderr()), false)
@@ -274,7 +274,7 @@ describe('chroxy agent-control --stdio: a stray value after a boolean flag is an
     )
     try {
       const { tools } = await client.listTools()
-      assert.equal(tools.length, 7)
+      assert.equal(tools.length, 8)
       assert.ok(await waitFor(() => /ready \(/.test(readStderr())), 'the server reports ready')
       assert.ok(/WARNING: --allow-insecure-ws is ENABLED/.test(readStderr()))
       assert.ok(/WARNING: --allow-command-approvals is ENABLED/.test(readStderr()))
@@ -343,7 +343,7 @@ describe('chroxy agent-control --stdio --allow-insecure-ws with a URL that fails
       )
       try {
         const { tools } = await client.listTools()
-        assert.equal(tools.length, 7, 'the process still starts')
+        assert.equal(tools.length, 8, 'the process still starts')
         assert.ok(await waitFor(() => /ready \(/.test(readStderr())), 'the server reports ready')
         assert.equal(/has no effect/.test(readStderr()), false, 'must not claim the flag is moot for a URL it has not been judged against')
         assert.equal(/WARNING:[^\n]*cleartext/i.test(readStderr()), false, 'must not claim cleartext transport is in play')

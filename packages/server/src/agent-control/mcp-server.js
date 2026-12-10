@@ -41,7 +41,7 @@ export const SERVER_VERSION = '0.1.0'
 // when readOnly, so "read-only" is enforced by the dispatch gate, not merely
 // by which tools got advertised (an MCP host could in principle call an
 // un-advertised tool name).
-const MUTATION_TOOL_NAMES = new Set(['chroxy_create_session', 'chroxy_send_input', 'chroxy_interrupt_session', 'chroxy_respond_permission'])
+const MUTATION_TOOL_NAMES = new Set(['chroxy_create_session', 'chroxy_send_input', 'chroxy_interrupt_session', 'chroxy_set_thinking_level', 'chroxy_respond_permission'])
 
 function logToStderr(...args) {
   console.error(`[${SERVER_NAME}]`, ...args)
@@ -154,6 +154,18 @@ const TOOLS = {
     argsSchema: z.object({ sessionId: SessionId }).strict(),
     async handler(client, args) {
       const result = await client.interrupt(args.sessionId)
+      return textResult(result)
+    },
+  },
+
+  chroxy_set_thinking_level: {
+    description: "Request a thinking/effort level on a running session (the native `set_thinking_level` message; the daemon validates the level against the session's model roster). Only a session created by chroxy_create_session in this same MCP-server process can be changed — a session created elsewhere is refused with `status: 'rejected', reason: 'not_owned'`, before any network I/O. Pass `level: null` to clear the override back to the provider/model default. `status: 'applied'` reports the level the session now says it requested (`level`, always the requested level: a broadcast for a different level is not accepted as confirmation) and `effective` ONLY when the daemon reported one (a string; null means not reported yet; absent means this provider makes no such report) — it does not prove a turn ran at that effort; verify applied effort from the `thinking_level_changed` events in chroxy_get_events (metadata only: level/effective, never thinking text). `status: 'rejected', reason: 'not_applied'` carries the daemon's code/message. `status: 'uncertain'` means no matching reply arrived in time (`lastObservedLevel` shows a different level seen meanwhile) — do not assume either way. `level: null` (clear) is best-effort: any thinking_level_changed for the session confirms it, since a clear names no level to match.",
+    argsSchema: z.object({
+      sessionId: SessionId,
+      level: z.union([z.string().min(1).max(32).regex(/^[A-Za-z0-9_-]+$/), z.null()]).describe("Requested level id (e.g. 'high'), or null to clear the override"),
+    }).strict(),
+    async handler(client, args) {
+      const result = await client.setThinkingLevel(args.sessionId, args.level)
       return textResult(result)
     },
   },

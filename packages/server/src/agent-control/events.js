@@ -303,6 +303,14 @@ export function classifyBroadcast(msg, accumulator, opts = {}) {
   }
 
   const { type, sessionId, ...rest } = msg
+  // #9075: effort is applied-settings METADATA. Explicit field allowlist, so a future
+  // or malformed frame can never carry thinking text (or anything else) through here.
+  if (type === 'thinking_level_changed') {
+    const meta = {}
+    if ('level' in rest) meta.level = rest.level
+    if ('effective' in rest) meta.effective = rest.effective
+    return [{ sessionId: sessionId ?? null, type, data: boundFields(meta) }]
+  }
   return [{
     sessionId: sessionId ?? null,
     type,
