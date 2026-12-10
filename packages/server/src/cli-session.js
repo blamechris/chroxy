@@ -535,8 +535,15 @@ export class CliSession extends BaseSession {
     // destroy() can still reap a tree whose parent already exited. `_treeDeps`
     // is the test seam for the ps / process.kill the tree operations use.
     this._retiredChildren = new Set()
-    // #9287: this turn's executing tool calls / those already given a result. See _markToolExecuting.
+    // #9287: the tool calls of THIS turn whose input is complete and which have no result
+    // yet, i.e. that are executing. Only these gate the stall timer: while a `tool_use`
+    // block is still being streamed the model is producing output and a silent half-open
+    // stream is exactly what the watchdog is for. Kept beside BaseSession's
+    // `_inFlightToolStarts` (which a confirmed-backgrounded subagent leaves populated past
+    // its turn) so a previous turn's tools never gate this one; emptied at every turn start
+    // and end. See _markToolExecuting.
     this._turnToolIds = new Set()
+    // #9287: ids already given a result this turn: a late or repeated block must not re-add them.
     this._turnToolsResolved = new Set()
     this._drainOutgoingFirst = false
     this._treeDeps = {}
@@ -1255,25 +1262,18 @@ export class CliSession extends BaseSession {
   }
 
   /**
-   * #9287: the tool calls of THIS turn whose input is complete and which have no result
-   * yet, i.e. that are executing. Only these gate the stall timer: while a `tool_use`
-   * block is still being streamed the model is producing output and a silent half-open
-   * stream is exactly what the watchdog is for. Kept beside BaseSession's
-   * `_inFlightToolStarts` (which a confirmed-backgrounded subagent leaves populated past
-   * its turn) so a previous turn's tools never gate this one; emptied at every turn end.
-   */
-  /** Ids already given a result this turn: a late or repeated block must not re-add them. */
-  /**
    * A `tool_use` block is complete: the tool is now executing. Called from whichever comes
-   * first of `content_block_stop` and the full `assistant` message carrying the block;
-   * idempotent, so the second is a no-op.
+   * first of `content_block_stop` and the full `assistant` message carrying the block.
+   * The add is idempotent, but the re-arm is not skipped on the second call: when the
+   * `assistant` message comes first the block is still mid-stream (stall stays armed), and
+   * only the later `content_block_stop` -- after it clears the streaming id -- can drop it.
    */
   _markToolExecuting(toolUseId) {
     if (typeof toolUseId !== 'string' || toolUseId.length === 0) return
     // Idle: a backgrounded subagent's sidechain can emit tool_use after the turn ended, and
     // nothing would drain it before the next turn.
     if (!this._isBusy) return
-    if (this._turnToolIds.has(toolUseId) || this._turnToolsResolved.has(toolUseId)) return
+    if (this._turnToolsResolved.has(toolUseId)) return
     this._turnToolIds.add(toolUseId)
     // The line that completed the block armed the timers before it was handled: re-arm now
     // rather than at the next line, so the stall gate sees the new set.

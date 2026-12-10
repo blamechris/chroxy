@@ -415,6 +415,19 @@ if (typeof mock.module !== 'function') {
       assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 1)
     })
 
+    it('the full assistant message before content_block_stop: stall is dropped once the block stops', async (t) => {
+      const session = await busyWithTool(t, wd.opts, { complete: false }) // block streaming
+      assert.notEqual(session._streamStallTimeout, null, 'mid-stream: armed')
+      session._rl.emit('line', assistantWithTool('tool-1')) // arrives before the stop
+      assert.equal(session._turnToolIds.size, 1)
+      assert.notEqual(session._streamStallTimeout, null, 'block still streaming: still armed')
+      session._rl.emit('line', toolStop())
+      assert.equal(session._streamStallTimeout, null, 'block stopped, tool executing: disarmed')
+      t.mock.timers.tick(STALL_MS * 3)
+      assert.equal(session._isBusy, true, 'a silent tool is not a stall')
+      assert.notEqual(session._child, null)
+    })
+
     it('parallel tool_use: one block\'s stop does not silence the stall timer while another is still streaming', async (t) => {
       const session = await busyWithTool(t, wd.opts) // block A started and stopped: executing
       assert.equal(session._streamStallTimeout, null, 'positive control: A executing disables stall')
