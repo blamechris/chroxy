@@ -4,6 +4,9 @@ import {
   askUserQuestionHeadline,
   askUserQuestionSummary,
   deriveGatedQuestionIds,
+  deriveAwaitingPermissionQuestionIds,
+  msUntilAwaitingPermissionRelease,
+  AWAITING_PERMISSION_GRACE_MS,
 } from './ask-user-question-permission'
 import type { ChatMessage } from './types'
 
@@ -123,21 +126,30 @@ describe('deriveGatedQuestionIds, paired by id (#4685)', () => {
   })
 })
 
-describe('deriveGatedQuestionIds, a question whose permission is on its way (#9072)', () => {
-  const waiting = (n: string, o: Partial<ChatMessage> = {}) => card(n, { awaitingPermission: true, ...o })
+describe('a question whose permission is on its way (#9072)', () => {
+  const FRESH = NOW - 1_000
+  const waiting = (n: string, o: Partial<ChatMessage> = {}) => card(n, { awaitingPermission: true, timestamp: FRESH, ...o })
+  const waitingIds = (msgs: ChatMessage[], resolved?: Record<string, string>, now = NOW) =>
+    [...deriveAwaitingPermissionQuestionIds(msgs, resolved, now)].sort()
+  const gatedAt = (msgs: ChatMessage[], now: number) => [...deriveGatedQuestionIds(msgs, undefined, now)].sort()
 
-  it('hides the card before its permission has arrived', () => {
-    expect(gated([waiting('1')])).toEqual(['c1'])
+  it('shows the card as WAITING (not hidden, not actionable) before its permission arrives', () => {
+    expect(waitingIds([waiting('1')])).toEqual(['c1'])
+    expect(gated([waiting('1')])).toEqual([])
   })
 
-  it('hides it while the permission is pending, in either arrival order', () => {
-    expect(gated([waiting('1'), perm('1')])).toEqual(['c1'])
-    expect(gated([perm('1'), waiting('1')])).toEqual(['c1'])
+  it('hides it (no longer waiting) while the permission is pending, in either arrival order', () => {
+    for (const msgs of [[waiting('1'), perm('1')], [perm('1'), waiting('1')]]) {
+      expect(gated(msgs)).toEqual(['c1'])
+      expect(waitingIds(msgs)).toEqual([])
+    }
   })
 
-  it.each(['allow', 'allowSession', 'allowAlways'])('shows it once the permission is answered %s, in either order', (answered) => {
-    expect(gated([waiting('1'), perm('1', { answered })])).toEqual([])
-    expect(gated([perm('1', { answered }), waiting('1')])).toEqual([])
+  it.each(['allow', 'allowSession', 'allowAlways'])('opens it once the permission is answered %s, in either order', (answered) => {
+    for (const msgs of [[waiting('1'), perm('1', { answered })], [perm('1', { answered }), waiting('1')]]) {
+      expect(gated(msgs)).toEqual([])
+      expect(waitingIds(msgs)).toEqual([])
+    }
   })
 
   it('keeps a denied question hidden', () => {
@@ -149,21 +161,36 @@ describe('deriveGatedQuestionIds, a question whose permission is on its way (#90
     expect(gated([waiting('1'), perm('1', { expiresAt: NOW - 1 })])).toEqual([])
   })
 
-  it('never hides an answered card', () => {
+  it('releases it once the bound passes with no permission (mode switched to auto between the question and the hook)', () => {
+    const c = waiting('1')
+    expect(waitingIds([c], undefined, FRESH + AWAITING_PERMISSION_GRACE_MS - 1)).toEqual(['c1'])
+    expect(waitingIds([c], undefined, FRESH + AWAITING_PERMISSION_GRACE_MS)).toEqual([])
+    expect(gatedAt([c], FRESH + AWAITING_PERMISSION_GRACE_MS)).toEqual([])
+  })
+
+  it('reports how long until the earliest release, or null when nothing waits', () => {
+    expect(msUntilAwaitingPermissionRelease([waiting('1')], undefined, NOW)).toBe(AWAITING_PERMISSION_GRACE_MS - 1_000)
+    expect(msUntilAwaitingPermissionRelease([waiting('1', { timestamp: NOW - 3_000 }), waiting('2')], undefined, NOW)).toBe(AWAITING_PERMISSION_GRACE_MS - 3_000)
+    expect(msUntilAwaitingPermissionRelease([card('1'), waiting('2', { answered: 'A' })], undefined, NOW)).toBeNull()
+    expect(msUntilAwaitingPermissionRelease([waiting('1'), perm('1')], undefined, NOW)).toBeNull()
+  })
+
+  it('never holds or waits on an answered card', () => {
     expect(gated([waiting('1', { answered: 'A' })])).toEqual([])
+    expect(waitingIds([waiting('1', { answered: 'A' })])).toEqual([])
   })
 
-  it('a question that gets no permission (no flag) still shows', () => {
+  it('a question that gets no permission (no flag) is neither hidden nor waiting', () => {
     expect(gated([card('1')])).toEqual([])
-    expect(gated([card('1'), perm('2')])).toEqual([])
+    expect(waitingIds([card('1'), perm('2')])).toEqual([])
   })
 
-  it('the flag holds only its own card, not a neighbour with none', () => {
-    expect(gated([waiting('1'), card('2')])).toEqual(['c1'])
+  it('the flag covers only its own card', () => {
+    expect(waitingIds([waiting('1'), card('2')])).toEqual(['c1'])
   })
 
-  it('a flagged card is not released by another call\'s allowed permission', () => {
-    expect(gated([waiting('1'), perm('2', { answered: 'allow' }), card('2')])).toEqual(['c1'])
+  it('a flagged card is not opened by another call\'s allowed permission', () => {
+    expect(waitingIds([waiting('1'), perm('2', { answered: 'allow' }), card('2')])).toEqual(['c1'])
   })
 })
 

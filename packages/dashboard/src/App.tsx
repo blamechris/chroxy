@@ -36,6 +36,8 @@ import {
   nextMessageId,
   isSessionStarting,
   deriveGatedQuestionIds,
+  deriveAwaitingPermissionQuestionIds,
+  msUntilAwaitingPermissionRelease,
   conversationInUseLabel,
   type SessionInfo,
 } from '@chroxy/store-core'
@@ -525,9 +527,25 @@ export function App() {
   // (store-core): each question card is paired with its own permission, so one
   // denied or expired permission no longer hides every later question. The
   // allow-only rule above still holds for the paired permission.
+  // #9072 — a question the server marked `awaitingPermission` waits for its
+  // permission only for a bounded time; both derivations are pure in `now`, so a
+  // timer bumps `questionClock` when the earliest wait ends and they re-run.
+  const [questionClock, setQuestionClock] = useState(0)
+  useEffect(() => {
+    const ms = msUntilAwaitingPermissionRelease(storeMessages, resolvedPermissions, Date.now())
+    if (ms === null) return
+    const t = setTimeout(() => setQuestionClock((n) => n + 1), ms + 20)
+    return () => clearTimeout(t)
+  }, [storeMessages, resolvedPermissions, questionClock])
   const gatedQuestionIds = useMemo(
     () => deriveGatedQuestionIds(storeMessages, resolvedPermissions, Date.now()),
-    [storeMessages, resolvedPermissions],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [storeMessages, resolvedPermissions, questionClock],
+  )
+  const waitingQuestionIds = useMemo(
+    () => deriveAwaitingPermissionQuestionIds(storeMessages, resolvedPermissions, Date.now()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [storeMessages, resolvedPermissions, questionClock],
   )
 
   // #7730: the thinking levels the ACTIVE MODEL offers, from its own roster row
@@ -2679,6 +2697,7 @@ export function App() {
     setViewMode,
     stalledPromptIds,
     gatedQuestionIds,
+    waitingQuestionIds,
     sessions,
   })
 

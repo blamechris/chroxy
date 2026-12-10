@@ -101,6 +101,14 @@ export interface QuestionPromptProps {
    */
   pendingPermission?: boolean
   /**
+   * #9072 — the server said a permission prompt for this call is on its way, and
+   * it has not arrived yet (store-core `deriveAwaitingPermissionQuestionIds`, which
+   * releases the card after a bound if none ever does). Renders a disabled
+   * "Waiting for permission…" placeholder with NO question content and no
+   * controls, so the card is visible but cannot be answered early.
+   */
+  awaitingPermission?: boolean
+  /**
    * #4604 Chunk B — full per-question payload for multi-question forms.
    * Always populated by store-core handleUserQuestion (questions[0]
    * mirrors the top-level `question` + `options`). When length > 1 the
@@ -146,7 +154,7 @@ export interface QuestionPromptProps {
   onSelect: (answer: string | MultiQuestionAnswersMap | OtherFreeformAnswer) => void
 }
 
-export function QuestionPrompt({ question, options, answered, questions, allowMultiQuestion, allowSingleMultiSelect, pendingPermission, onSelect }: QuestionPromptProps) {
+export function QuestionPrompt({ question, options, answered, questions, allowMultiQuestion, allowSingleMultiSelect, pendingPermission, awaitingPermission, onSelect }: QuestionPromptProps) {
   // #4685 — gate ALL interactive question content (text, options, multi-question
   // form, deferred notice, free-text input) behind the `pendingPermission`
   // flag: nothing of the question can be answered until the user has clicked
@@ -164,6 +172,16 @@ export function QuestionPrompt({ question, options, answered, questions, allowMu
   // guarantee — this component still emits no question content — without
   // doubling up the pending state.
   if (pendingPermission) return null
+
+  // #9072 — visible, disabled, content-free until the permission it is waiting
+  // for arrives (then the gate above takes over) or the bound passes.
+  if (awaitingPermission && answered == null) {
+    return (
+      <div className="question-prompt question-prompt--awaiting" data-testid="question-prompt-awaiting-permission" role="status" aria-disabled="true">
+        Waiting for permission…
+      </div>
+    )
+  }
 
   const isMultiQuestion = Array.isArray(questions) && questions.length > 1
 

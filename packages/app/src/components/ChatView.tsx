@@ -27,7 +27,7 @@ import { CompactionMarker } from './CompactionMarker';
 import { TurnOutcomeMarker } from './TurnOutcomeMarker';
 import { EarlierHistoryNote } from './EarlierHistoryNote';
 import { insertCompactionMarkers } from './insertCompactionMarkers';
-import { buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds } from '@chroxy/store-core';
+import { buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
 import { usePermissionAnnouncer } from '../hooks/usePermissionAnnouncer';
 import type { PermissionEditedInput } from '@chroxy/store-core';
@@ -531,9 +531,25 @@ function ChatViewForSession({
   // #8357 / #4685 -- which question cards are still waiting on THEIR OWN
   // AskUserQuestion permission (pending or denied)? One scan per messages
   // change; each row asks the set about itself. Shared with the dashboard.
+  // #9072: a question marked `awaitingPermission` waits for its permission for a
+  // bounded time only. Both derivations are pure in `now`; a timer bumps
+  // `questionClock` when the earliest wait ends so they re-run.
+  const [questionClock, setQuestionClock] = useState(0);
+  useEffect(() => {
+    const ms = msUntilAwaitingPermissionRelease(messages, null, Date.now());
+    if (ms === null) return;
+    const t = setTimeout(() => setQuestionClock((n) => n + 1), ms + 20);
+    return () => clearTimeout(t);
+  }, [messages, questionClock]);
   const gatedQuestionIds = useMemo(
     () => deriveGatedQuestionIds(messages, null, Date.now()),
-    [messages],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [messages, questionClock],
+  );
+  const waitingQuestionIds = useMemo(
+    () => deriveAwaitingPermissionQuestionIds(messages, null, Date.now()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [messages, questionClock],
   );
 
   // #5517: stable per-row key. Activity groups carry a synthetic
@@ -651,6 +667,7 @@ function ChatViewForSession({
             <MessageBubble
               allowSingleMultiSelect={allowSingleMultiSelect}
               questionGated={gatedQuestionIds.has(msg.id)}
+              questionWaiting={waitingQuestionIds.has(msg.id)}
               message={msg}
               queued={msg.type === 'user_input' && (queuedIds?.has(msg.id) ?? false)}
               onCancelQueued={onCancelQueued}
@@ -698,6 +715,7 @@ function ChatViewForSession({
       allowMultiQuestion,
       allowSingleMultiSelect,
       gatedQuestionIds,
+      waitingQuestionIds,
       queuedIds,
       onCancelQueued,
       onEditQueued,

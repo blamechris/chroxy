@@ -153,8 +153,65 @@ export function deriveGatedQuestionIds(
   resolvedPermissions: Record<string, string> | undefined | null,
   now: number,
 ): Set<string> {
+  return scanQuestionCards(messages, resolvedPermissions, now).gated
+}
+
+/**
+ * How long a question the server marked `awaitingPermission` (#9072) waits for its
+ * permission to arrive before the card is released anyway. The two are raised at
+ * the same PreToolUse, so a healthy permission lands within milliseconds; the
+ * bound exists for the cases where the server's expectation was wrong -- the mode
+ * was switched to auto between the question and the hook, which then allows with
+ * no prompt -- so the agent is never left blocked on a question nobody can see.
+ */
+export const AWAITING_PERMISSION_GRACE_MS = 8_000
+
+/**
+ * The ids of the question cards to show as a disabled "Waiting for permission"
+ * placeholder (#9072): marked `awaitingPermission` by the server, still
+ * unanswered, no permission for their call has arrived yet, and still inside
+ * `AWAITING_PERMISSION_GRACE_MS` of the card's arrival. Disjoint from
+ * `deriveGatedQuestionIds`: a card is hidden (its permission is pending or
+ * denied) or waiting, never both. A placeholder carries no question content.
+ */
+export function deriveAwaitingPermissionQuestionIds(
+  messages: readonly ChatMessage[] | undefined | null,
+  resolvedPermissions: Record<string, string> | undefined | null,
+  now: number,
+): Set<string> {
+  return scanQuestionCards(messages, resolvedPermissions, now).waiting
+}
+
+/**
+ * Milliseconds until the earliest waiting card is released (#9072), or `null`
+ * when none is waiting. The derivations above are pure functions of `now`, so a
+ * client that memoises them on its messages needs to re-run them when this
+ * elapses; this is what it sets its timer from.
+ */
+export function msUntilAwaitingPermissionRelease(
+  messages: readonly ChatMessage[] | undefined | null,
+  resolvedPermissions: Record<string, string> | undefined | null,
+  now: number,
+): number | null {
+  const waiting = scanQuestionCards(messages, resolvedPermissions, now).waiting
+  if (waiting.size === 0 || !messages) return null
+  let soonest: number | null = null
+  for (const m of messages) {
+    if (!waiting.has(m.id)) continue
+    const left = Math.max(0, m.timestamp + AWAITING_PERMISSION_GRACE_MS - now)
+    if (soonest === null || left < soonest) soonest = left
+  }
+  return soonest
+}
+
+function scanQuestionCards(
+  messages: readonly ChatMessage[] | undefined | null,
+  resolvedPermissions: Record<string, string> | undefined | null,
+  now: number,
+): { gated: Set<string>; waiting: Set<string> } {
   const gated = new Set<string>()
-  if (!messages) return gated
+  const waiting = new Set<string>()
+  if (!messages) return { gated, waiting }
   const holding = new Set<string>() // call ids with a pending or refused permission
   const owned = new Set<string>() // call ids that have any permission at all
   let unnamedPending = false // an AskUserQuestion permission with no id is awaiting a decision
@@ -170,12 +227,13 @@ export function deriveGatedQuestionIds(
   }
   for (const m of messages) {
     if (!isCard(m) || !awaitingAnswer(m)) continue
-    // #9072: the server said a permission is on its way for this call. Until one
-    // that carries the id has arrived (`owned`) the card is held, so it cannot be
-    // answered in the window before the permission lands. Once it has, the
-    // decision rules above apply (an ended permission releases it).
-    if (m.awaitingPermission && !(m.toolUseId && owned.has(m.toolUseId))) {
-      gated.add(m.id)
+    // #9072: the server said a permission is on its way for this call and none
+    // that carries the id has arrived (`owned`). Show a disabled placeholder, not
+    // the question, until it does -- but only for a bounded time, so a permission
+    // that never comes cannot strand the card. Once one has arrived, or the bound
+    // has passed, the decision rules below apply.
+    if (m.awaitingPermission && !(m.toolUseId && owned.has(m.toolUseId)) && now - m.timestamp < AWAITING_PERMISSION_GRACE_MS) {
+      waiting.add(m.id)
       continue
     }
     const own = m.toolUseId ? holding.has(m.toolUseId) : false
@@ -187,5 +245,5 @@ export function deriveGatedQuestionIds(
     const maybeUnnamed = unnamedPending && !(m.toolUseId && owned.has(m.toolUseId))
     if (own || maybeUnnamed) gated.add(m.id)
   }
-  return gated
+  return { gated, waiting }
 }
