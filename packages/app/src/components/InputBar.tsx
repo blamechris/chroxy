@@ -12,6 +12,9 @@ import { formatComposerLozenge } from '@chroxy/store-core';
 import { composerPlaceholder, isNarrowWidth } from '../utils/sessionChromeLayout';
 
 
+/** Minimum interactive target (Apple HIG), taken from real box size, not hitSlop (#9606). */
+export const MIN_TAP_TARGET = 44;
+
 // -- Props --
 
 export interface PastedTextBlockChip {
@@ -392,7 +395,6 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
                   <HintPressable
                     style={styles.pastedTextChipRemove}
                     onPress={() => onRemovePastedText(block.id)}
-                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                     accessibilityRole="button"
                     accessibilityLabel={`Remove ${label}`}
                     testID={`pasted-text-chip-remove-${block.id}`}
@@ -414,25 +416,29 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           showsHorizontalScrollIndicator={false}
         >
           {attachments.map((att) => (
-            <View key={att.id} style={styles.attachmentThumb}>
-              {att.type === 'image' ? (
-                <Image source={{ uri: att.uri }} style={styles.attachmentImage} />
-              ) : (
-                <View style={styles.attachmentDoc}>
-                  <Icon name="document" size={20} color={COLORS.textMuted} />
-                  <Text style={styles.attachmentDocName} numberOfLines={1}>{att.name}</Text>
-                </View>
-              )}
-              <Text style={styles.attachmentSize}>{formatFileSize(att.size)}</Text>
+            <View key={att.id} style={styles.attachmentThumbWrap}>
+              <View style={styles.attachmentThumb}>
+                {att.type === 'image' ? (
+                  <Image source={{ uri: att.uri }} style={styles.attachmentImage} />
+                ) : (
+                  <View style={styles.attachmentDoc}>
+                    <Icon name="document" size={20} color={COLORS.textMuted} />
+                    <Text style={styles.attachmentDocName} numberOfLines={1}>{att.name}</Text>
+                  </View>
+                )}
+                <Text style={styles.attachmentSize}>{formatFileSize(att.size)}</Text>
+              </View>
               {onRemoveAttachment && (
                 <HintPressable
                   style={styles.attachmentRemove}
                   onPress={() => onRemoveAttachment(att.id)}
-                  hitSlop={{ top: 4, bottom: 4, left: 4, right: 4 }}
                   accessibilityRole="button"
                   accessibilityLabel={`Remove ${att.name}`}
+                  testID={`attachment-remove-${att.id}`}
                 >
-                  <Icon name="close" size={10} color={COLORS.textPrimary} />
+                  <View style={styles.attachmentRemoveBadge}>
+                    <Icon name="close" size={10} color={COLORS.textPrimary} />
+                  </View>
                 </HintPressable>
               )}
             </View>
@@ -672,7 +678,7 @@ const styles = StyleSheet.create({
     borderBottomColor: COLORS.borderPrimary,
   },
   pastedTextStrip: {
-    maxHeight: 56,
+    maxHeight: 64, // 44pt chip + 2 * 6 strip padding + hairline border
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: COLORS.borderPrimary,
   },
@@ -686,10 +692,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
-    minHeight: 36,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 14,
+    minHeight: MIN_TAP_TARGET,
+    paddingLeft: 10,
+    paddingRight: 0, // the 44pt remove button sits flush with the chip's right edge
+    paddingVertical: 0,
+    borderRadius: 22,
     backgroundColor: COLORS.backgroundCard,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: COLORS.borderPrimary,
@@ -703,8 +710,8 @@ const styles = StyleSheet.create({
   },
   pastedTextChipRemove: {
     marginLeft: 2,
-    minWidth: 20,
-    minHeight: 20,
+    width: MIN_TAP_TARGET,
+    height: MIN_TAP_TARGET,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -712,6 +719,12 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     paddingVertical: 8,
     gap: 8,
+  },
+  // Non-clipping wrapper: the 44pt remove pressable lives here (inside its
+  // bounds) so touches are not clamped by the thumb's overflow: 'hidden'.
+  attachmentThumbWrap: {
+    width: 64,
+    height: 64,
   },
   attachmentThumb: {
     width: 64,
@@ -750,8 +763,14 @@ const styles = StyleSheet.create({
   },
   attachmentRemove: {
     position: 'absolute',
-    top: -2,
-    right: -2,
+    top: 0,
+    right: 0,
+    width: MIN_TAP_TARGET,
+    height: MIN_TAP_TARGET,
+    alignItems: 'flex-end',
+    justifyContent: 'flex-start',
+  },
+  attachmentRemoveBadge: {
     width: 20,
     height: 20,
     borderRadius: 10,
