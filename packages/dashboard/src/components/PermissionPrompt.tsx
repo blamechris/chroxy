@@ -417,7 +417,12 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
           // from announcements while the container still announces the request
           // ONCE on appearance. The visual urgent styling is unaffected.
           aria-live="off"
+          // #8230: say what the number is and what happens at zero (the server
+          // auto-denies on timeout), instead of a bare "1:59".
+          aria-label={`Expires in ${formatCountdown(remaining)}; the request is denied automatically at zero`}
+          role="timer"
         >
+          <span className="perm-countdown-label">Expires in </span>
           {formatCountdown(remaining)}
         </div>
       )}
@@ -440,7 +445,7 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
               value={denyReason}
               rows={2}
               maxLength={DENY_REASON_MAX_LENGTH}
-              placeholder="Optional: tell the agent what to do differently (sent with Deny)"
+              placeholder="Optional note, sent with Deny"
               aria-label="Deny reason (optional)"
               onChange={(e) => setDenyReason(e.target.value)}
               disabled={submitting || !connected}
@@ -493,6 +498,17 @@ export function PermissionPrompt({ requestId, tool, description, remainingMs, on
               Deny
             </button>
           </div>
+          {!isRuleEligibleTool(tool) && (
+            // #8230 — session / always-allow approval is deliberately not offered
+            // for this tool (shell commands etc. are not rule-eligible, see
+            // RULE_ELIGIBLE_TOOLS), so say so rather than leave the card looking
+            // inconsistent with Write/Edit.
+            <div className="perm-no-session-reason" data-testid="perm-no-session-reason">
+              {tool === 'Bash'
+                ? "Session-wide approval isn't offered for shell commands."
+                : "Session-wide approval isn't offered for this tool."}
+            </div>
+          )}
           {!connected && (
             // #5699 — explain why the buttons are disabled so a disconnected tap
             // isn't a silent no-op. The prompt stays actionable once reconnected.

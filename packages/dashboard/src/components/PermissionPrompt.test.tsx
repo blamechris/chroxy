@@ -141,6 +141,58 @@ describe('PermissionPrompt action layout (#8587)', () => {
   })
 })
 
+describe('PermissionPrompt card consistency (#8230)', () => {
+  const renderTool = (tool: string) =>
+    render(
+      <PermissionPrompt requestId={`req-${tool}`} tool={tool} description="do it" remainingMs={119000} onRespond={vi.fn()} />
+    )
+
+  it('explains why a Bash card has no session / always-allow options', () => {
+    renderTool('Bash')
+    expect(screen.queryByTestId('btn-allow-session')).not.toBeInTheDocument()
+    expect(screen.getByTestId('perm-no-session-reason')).toHaveTextContent(
+      "Session-wide approval isn't offered for shell commands."
+    )
+  })
+
+  it('shows no withheld-reason where session approval is offered', () => {
+    renderTool('Write')
+    expect(screen.getByTestId('btn-allow-session')).toBeInTheDocument()
+    expect(screen.queryByTestId('perm-no-session-reason')).not.toBeInTheDocument()
+  })
+
+  it('labels the countdown and states what happens at zero', () => {
+    renderTool('Bash')
+    const countdown = screen.getByTestId('perm-countdown')
+    expect(countdown).toHaveTextContent('Expires in 1:59')
+    expect(countdown).toHaveAttribute('aria-label', expect.stringContaining('denied automatically at zero'))
+  })
+
+  it('uses a short placeholder that fits the note field', () => {
+    renderTool('Bash')
+    expect(screen.getByTestId('perm-deny-reason')).toHaveAttribute('placeholder', 'Optional note, sent with Deny')
+  })
+
+  it('gives Bash and Write cards the same fixed width rule', () => {
+    const style = document.createElement('style')
+    style.textContent = fs.readFileSync(path.resolve(__dirname, '../theme/components.css'), 'utf-8')
+    document.head.appendChild(style)
+    try {
+      const widths = ['Bash', 'Write'].map((tool) => {
+        const { unmount } = renderTool(tool)
+        const card = screen.getByTestId('permission-prompt')
+        const w = getComputedStyle(card).width
+        unmount()
+        return w
+      })
+      expect(widths[0]).toBe('85%')
+      expect(widths[1]).toBe(widths[0])
+    } finally {
+      style.remove()
+    }
+  })
+})
+
 describe('PermissionPrompt', () => {
   beforeEach(() => {
     vi.useFakeTimers()

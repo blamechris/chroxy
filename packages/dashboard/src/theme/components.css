@@ -4725,6 +4725,10 @@ button.sidebar-token-view-session-row:hover {
   border-radius: 10px;
   padding: 12px 14px;
   align-self: flex-start;
+  /* #8230: fixed share of the row (not shrink-to-content) so every tool's card
+     has the same width; max-width keeps the narrow-viewport override working. */
+  box-sizing: border-box;
+  width: 85%;
   max-width: 85%;
 }
 
@@ -5541,6 +5545,12 @@ button.sidebar-token-view-session-row:hover {
   color: var(--text-muted);
   margin-top: 4px;
   font-variant-numeric: tabular-nums;
+}
+
+.perm-no-session-reason {
+  font-size: var(--text-xs, 11px);
+  color: var(--text-muted);
+  margin-top: 4px;
 }
 
 .perm-countdown.urgent { color: var(--accent-red); font-weight: bold; }
@@ -8989,6 +8999,7 @@ button.sidebar-token-view-session-row:hover {
   .msg, .msg-row, .tool-bubble, .permission-prompt, .question-prompt { max-width: 92%; font-size: var(--text-base); }
   /* The dropped record's own rule (0,2,0) outranks the line above (0,1,0). */
   .permission-prompt.permission-prompt-dropped { max-width: 92%; }
+  .permission-prompt { width: 92%; }
   .perm-group { max-width: 92%; }
   .input-bar { padding: 8px 10px; gap: 6px; }
   .input-bar textarea { padding: 8px 10px; font-size: var(--text-base); }
