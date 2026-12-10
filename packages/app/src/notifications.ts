@@ -137,6 +137,13 @@ async function sendPermissionResponseHttp(
     return false;
   }
 
+  // #9600 — never POST a credential the server rejected (in memory or persisted);
+  // re-checked before every attempt, since a rejection can land during the backoff.
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { isCredentialRejected }: {
+    isCredentialRejected: typeof import('./store/rejected-credential')['isCredentialRejected'];
+  } = require('./store/rejected-credential');
+
   // Convert wss://host → https://host
   const httpsUrl = wsUrl.replace(/^wss:\/\//, 'https://').replace(/^ws:\/\//, 'http://');
   const url = `${httpsUrl}/permission-response`;
@@ -147,6 +154,11 @@ async function sendPermissionResponseHttp(
     if (attempt > 0) {
       console.log(`[push] Retry ${attempt}/${delays.length - 1} after ${delays[attempt]}ms...`);
       await new Promise((r) => setTimeout(r, delays[attempt]));
+    }
+
+    if (await isCredentialRejected(apiToken)) {
+      console.warn('[push] Saved credential was rejected; skipping HTTP fallback');
+      return false;
     }
 
     const controller = new AbortController();

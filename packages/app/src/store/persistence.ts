@@ -23,6 +23,7 @@ const KEY_ACTIVE_SESSION = `${KEY_PREFIX}active_session_id`;
 const KEY_TERMINAL_BUFFER = `${KEY_PREFIX}terminal_buffer`;
 const KEY_SESSION_LIST = `${KEY_PREFIX}session_list`;
 const KEY_LAST_CONVERSATION_ID = `${KEY_PREFIX}last_conversation_id`;
+const KEY_REJECTED_CREDENTIAL = `${KEY_PREFIX}rejected_credential`;
 
 /** Max messages to persist per session (keeps storage bounded) */
 const MAX_MESSAGES = 100;
@@ -172,6 +173,76 @@ export async function loadLastConversationId(): Promise<string | null> {
   }
 }
 
+/**
+ * #9600 — marker for a credential the server rejected, so a restart does not re-dial it.
+ * Holds a fingerprint of the token (never the token); `forget` means the wipe of the
+ * saved record failed and must be retried.
+ */
+export interface RejectedCredentialMarker {
+  fp: string;
+  kind: 'blocked' | 'forget';
+}
+
+// Every marker read/write/remove runs through one chain, so a compare-then-remove can
+// never interleave with a newer write.
+let markerChain: Promise<unknown> = Promise.resolve();
+function withMarkerChain<T>(fn: () => Promise<T>): Promise<T> {
+  const run = markerChain.then(fn, fn);
+  markerChain = run.catch(() => undefined);
+  return run;
+}
+
+/** Write (or with null, remove) the marker. Resolves true when storage accepted it. */
+export function persistRejectedCredential(marker: RejectedCredentialMarker | null): Promise<boolean> {
+  return withMarkerChain(async () => {
+    try {
+      if (marker) {
+        await AsyncStorage.setItem(KEY_REJECTED_CREDENTIAL, JSON.stringify(marker));
+      } else {
+        await AsyncStorage.removeItem(KEY_REJECTED_CREDENTIAL);
+      }
+      return true;
+    } catch {
+      // Never log the marker: it carries a token fingerprint.
+      console.warn('[persist] Could not update the rejected-credential marker');
+      return false;
+    }
+  });
+}
+
+async function readRejectedCredential(): Promise<RejectedCredentialMarker | null> {
+  try {
+    const raw = await AsyncStorage.getItem(KEY_REJECTED_CREDENTIAL);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.fp === 'string' && (parsed.kind === 'blocked' || parsed.kind === 'forget')) {
+      return { fp: parsed.fp, kind: parsed.kind };
+    }
+  } catch {
+    // Storage not available or corrupt
+  }
+  return null;
+}
+
+export function loadRejectedCredential(): Promise<RejectedCredentialMarker | null> {
+  return withMarkerChain(readRejectedCredential);
+}
+
+/** Remove the marker only if it still belongs to `fp` (a newer marker survives). */
+export function removeRejectedCredentialIf(fp: string): Promise<boolean> {
+  return withMarkerChain(async () => {
+    const marker = await readRejectedCredential();
+    if (!marker || marker.fp !== fp) return false;
+    try {
+      await AsyncStorage.removeItem(KEY_REJECTED_CREDENTIAL);
+      return true;
+    } catch {
+      console.warn('[persist] Could not update the rejected-credential marker');
+      return false;
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Load helpers
 // ---------------------------------------------------------------------------
@@ -266,10 +337,11 @@ export async function clearPersistedSession(sessionId: string): Promise<void> {
 }
 
 /** Clear all persisted session data (e.g., on "Clear Session History") */
+// #9600: the rejected-credential marker is not session history; it outlives this wipe.
 export async function clearPersistedState(): Promise<void> {
   try {
     const allKeys = await AsyncStorage.getAllKeys();
-    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX));
+    const persistKeys = allKeys.filter(k => k.startsWith(KEY_PREFIX) && k !== KEY_REJECTED_CREDENTIAL);
     if (persistKeys.length > 0) {
       await AsyncStorage.multiRemove(persistKeys);
     }

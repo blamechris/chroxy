@@ -41,6 +41,9 @@ jest.mock('../../store/persistence', () => ({
   persistTerminalBuffer: jest.fn(),
   persistSessionList: jest.fn(),
   clearPersistedState: jest.fn().mockResolvedValue(undefined),
+  loadRejectedCredential: jest.fn().mockResolvedValue(null),
+  removeRejectedCredentialIf: jest.fn().mockResolvedValue(false),
+  persistRejectedCredential: jest.fn().mockResolvedValue(undefined),
 }));
 
 import * as SecureStore from 'expo-secure-store';

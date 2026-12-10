@@ -65,7 +65,7 @@ jest.mock('../src/store/conversations', () => ({
 }));
 
 jest.mock('../src/store/connection-lifecycle', () => ({
-  useConnectionLifecycleStore: { getState: jest.fn(() => ({})), setState: jest.fn() },
+  useConnectionLifecycleStore: { getState: jest.fn(() => ({})), setState: jest.fn(), subscribe: jest.fn() },
 }));
 
 jest.mock('expo-secure-store', () => ({
