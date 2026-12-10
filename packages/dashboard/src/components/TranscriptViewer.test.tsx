@@ -357,7 +357,7 @@ describe('TranscriptViewer takeover (#9649)', () => {
     const { unmount } = render(<TranscriptViewer {...base} canTakeOver onTakeOver={onTakeOver} onRecheck={vi.fn()} />)
     const take = screen.getByTestId('transcript-viewer-take-over')
     expect(take).toBeEnabled()
-    expect(take).toHaveTextContent('Take over')
+    expect(take).toHaveTextContent('Resume')
     fireEvent.click(take)
     expect(onTakeOver).toHaveBeenCalledTimes(1)
     expect(screen.queryByTestId('transcript-viewer-holder-banner')).toBeNull()
@@ -375,7 +375,29 @@ describe('TranscriptViewer takeover (#9649)', () => {
     expect(screen.queryByTestId('transcript-viewer-holder-banner')).toBeNull()
     expect(screen.getByTestId('transcript-viewer-holder-free')).toHaveTextContent('No longer open elsewhere.')
     expect(screen.getByTestId('transcript-viewer-take-over')).toBeEnabled()
+    expect(screen.getByTestId('transcript-viewer-take-over')).toHaveTextContent('Take over')
     unmount()
+  })
+
+  it('labels the control by what it does: Resume when never held, Take over otherwise', () => {
+    const props = { ...base, canTakeOver: true, onTakeOver: vi.fn() }
+    const label = () => screen.getByTestId('transcript-viewer-take-over').textContent
+    const a = render(<TranscriptViewer {...props} />)
+    expect(label()).toBe('Resume')
+    a.rerender(<TranscriptViewer {...props} takeoverPending />)
+    expect(label()).toBe('Resuming…')
+    a.unmount()
+
+    const b = render(<TranscriptViewer {...props} held />)
+    expect(label()).toBe('Take over')
+    expect(screen.getByTestId('transcript-viewer-take-over')).toHaveAttribute('aria-describedby', 'transcript-viewer-take-over-reason')
+    b.rerender(<TranscriptViewer {...props} takeoverPending held />)
+    expect(label()).toBe('Taking over…')
+    b.unmount()
+
+    const c = render(<TranscriptViewer {...props} takeoverRefusal="Nope." />)
+    expect(label()).toBe('Take over')
+    c.unmount()
   })
 
   it('a refusal on a conversation that reads as free also says it is no longer open elsewhere', () => {
@@ -388,7 +410,9 @@ describe('TranscriptViewer takeover (#9649)', () => {
     const { unmount } = render(<TranscriptViewer {...base} canTakeOver takeoverPending onTakeOver={vi.fn()} />)
     const take = screen.getByTestId('transcript-viewer-take-over')
     expect(take).toBeDisabled()
-    expect(take).toHaveTextContent('Taking over…')
+    expect(take).toHaveTextContent('Resuming…')
+    // The reason element is not rendered while pending, so nothing may point at it.
+    expect(take).not.toHaveAttribute('aria-describedby')
     unmount()
   })
 

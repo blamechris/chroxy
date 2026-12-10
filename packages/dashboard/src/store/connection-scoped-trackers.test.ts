@@ -68,6 +68,8 @@ vi.mock('./message-handler', async (importOriginal) =>
   spyOnFunctionExports(await importOriginal<Record<string, unknown>>()))
 vi.mock('./directory-listing-requests', async (importOriginal) =>
   spyOnFunctionExports(await importOriginal<Record<string, unknown>>()))
+vi.mock('./takeover-timer', async (importOriginal) =>
+  spyOnFunctionExports(await importOriginal<Record<string, unknown>>()))
 vi.mock('@chroxy/store-core', async (importOriginal) =>
   spyOnFunctionExports(await importOriginal<Record<string, unknown>>()))
 
@@ -75,6 +77,7 @@ const { useConnectionStore } = await import('./connection')
 const messageHandler = (await import('./message-handler')) as unknown as Record<string, unknown>
 const storeCore = (await import('@chroxy/store-core')) as unknown as Record<string, unknown>
 const directoryListingRequests = (await import('./directory-listing-requests')) as unknown as Record<string, unknown>
+const takeoverTimer = (await import('./takeover-timer')) as unknown as Record<string, unknown>
 
 // ---- the source, parsed -----------------------------------------------------------
 
@@ -154,6 +157,8 @@ const TRACKERS_EXPECTED = [
   'cancelAllEnvironmentDestroyTimers',
   // #8303: id-correlated list_directory registrations belong to the connection.
   'clearDirectoryListingRequests',
+  // #9649: the transcript viewer's takeover safety timer.
+  'clearTakeoverTimer',
 ] as const
 
 /**
@@ -245,6 +250,7 @@ describe('#7592 behaviour: a real disconnect() and _resetSessionMemory() each cl
     if (from === './message-handler') return messageHandler
     if (from === '@chroxy/store-core') return storeCore
     if (from === './directory-listing-requests') return directoryListingRequests
+    if (from === './takeover-timer') return takeoverTimer
     throw new Error(
       `${name} is imported from ${String(from)}, which this test does not spy on. Add a vi.mock for that module ` +
       'with spyOnFunctionExports, or the behavioural cells below would prove nothing about it.',

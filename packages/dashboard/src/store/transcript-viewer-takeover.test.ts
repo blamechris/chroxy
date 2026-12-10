@@ -195,10 +195,31 @@ describe('takeOverViewedConversation (#9649)', () => {
     handleMessage({ type: 'session_switched', sessionId: 's-2', name: 'n', cwd: '/x' }, ctx() as never)
     expect(store.getState().transcriptViewer.conversationId).toBe(ID)
     expect(store.getState().transcriptViewer.takeoverPending).toBe(true)
+  })
 
-    store.getState().requestConversationTranscript(ID)
+  it('a matching session_switched closes the viewer even when the wait already ended with a refusal', async () => {
+    const { store, handleMessage } = await openViewer()
+    store.getState().takeOverViewedConversation()
+    handleMessage({ type: 'session_error', code: 'CONVERSATION_IN_USE', conversationId: ID, message: 'Held.' }, ctx() as never)
+    expect(store.getState().transcriptViewer.takeoverPending).toBe(false)
+    expect(store.getState().transcriptViewer.takeoverRefusal).toBe('Held.')
     handleMessage({ type: 'session_switched', sessionId: 's-3', name: 'n', cwd: '/x', conversationId: ID }, ctx() as never)
-    expect(store.getState().transcriptViewer.conversationId).toBe(ID)
+    expect(store.getState().transcriptViewer.conversationId).toBeNull()
+    expect(store.getState().transcriptViewer.takeoverRefusal).toBeNull()
+  })
+
+  it('a refusal for another conversation leaves an open viewer (and its pending takeover) alone', async () => {
+    const { store, handleMessage, socket } = await openViewer({}, [conv(ID), conv(OTHER)])
+    store.setState({ serverErrors: [] })
+    store.getState().takeOverViewedConversation()
+    ;(socket.send as ReturnType<typeof vi.fn>).mockClear()
+    const before = store.getState().transcriptViewer
+    handleMessage({ type: 'session_error', code: 'CONVERSATION_IN_USE', conversationId: OTHER, inUseBy: 'cli', message: 'Other is held.' }, ctx() as never)
+    expect(store.getState().transcriptViewer).toBe(before)
+    expect(before.takeoverPending).toBe(true)
+    expect(socket.send).not.toHaveBeenCalled()
+    expect(store.getState().serverErrors.length).toBeGreaterThan(0)
+    store.setState({ serverErrors: [] })
   })
 })
 

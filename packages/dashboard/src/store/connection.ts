@@ -581,6 +581,9 @@ function clearConnectionScopedTrackers(): void {
   cancelAllEnvironmentDestroyTimers();
   // #8303: id-correlated listing requests belong to the connection being torn down.
   clearDirectoryListingRequests();
+  // #9649: the transcript viewer's takeover safety timer belongs to the
+  // connection; `disconnect()` / `_resetSessionMemory()` then reset the slice itself.
+  clearTakeoverTimer();
 }
 
 export const selectShowSession = (s: ConnectionState): boolean =>
@@ -606,6 +609,16 @@ const EMPTY_TRANSCRIPT_VIEWER: TranscriptViewerState = {
   takeoverPending: false,
   takeoverRefusal: null,
 };
+
+// #9649 — the one place a `resume_conversation` request is built (the sidebar /
+// welcome resume and the viewer's Take over both send it).
+function buildResumePayload(conversationId: string, cwd?: string, provider?: string | null): Record<string, unknown> {
+  const payload: Record<string, unknown> = { type: 'resume_conversation', conversationId };
+  if (cwd) payload.cwd = cwd;
+  // #9527: a listed Codex thread is taken over by the Codex provider.
+  if (provider === 'codex') payload.provider = provider;
+  return payload;
+}
 
 // #9649 — every full reset of the viewer slice also disarms the takeover timer.
 function resetTranscriptViewer(): TranscriptViewerState {
@@ -3912,7 +3925,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       savedConnection: null,
       userDisconnected: true,
       viewingCachedSession: false,
-      transcriptViewer: resetTranscriptViewer(),
+      transcriptViewer: EMPTY_TRANSCRIPT_VIEWER,
       searchQuery: '',
     });
   },
@@ -4343,7 +4356,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // Record/Set/array, so `createEmptyConnectionScope()`'s roster does not
       // reach it (it is a single `TranscriptViewerState`); this explicit literal
       // matches disconnect()'s value and mechanism.
-      transcriptViewer: resetTranscriptViewer(),
+      transcriptViewer: EMPTY_TRANSCRIPT_VIEWER,
       wsUrl: null,
       apiToken: null,
       serverMode: null,
@@ -6313,11 +6326,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   resumeConversation: (conversationId: string, cwd?: string, provider?: string | null) => {
     const { socket } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
-      const payload: Record<string, unknown> = { type: 'resume_conversation', conversationId };
-      if (cwd) payload.cwd = cwd;
-      // #9527: a listed Codex thread is taken over by the Codex provider.
-      if (provider === 'codex') payload.provider = provider;
-      wsSend(socket, payload);
+      wsSend(socket, buildResumePayload(conversationId, cwd, provider));
     }
   },
 
@@ -6413,10 +6422,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (!viewedId || viewer.takeoverPending) return;
     const lowered = viewedId.toLowerCase();
     const listed = get().conversationHistory.find(c => c.conversationId.toLowerCase() === lowered);
-    const payload: Record<string, unknown> = { type: 'resume_conversation', conversationId: viewedId };
-    if (listed?.cwd) payload.cwd = listed.cwd;
-    const provider = listed?.provider ?? viewer.provider;
-    if (provider === 'codex') payload.provider = provider;
+    const payload = buildResumePayload(viewedId, listed?.cwd ?? undefined, listed?.provider ?? viewer.provider);
     const { socket } = get();
     // wsSend's result must be checked: a false return reached no wire, so
     // nothing can answer and the viewer must not wait on it.

@@ -2590,6 +2590,9 @@ function handleConversationInUse(msg: Record<string, unknown>, conversationId: s
     return true;
   }
   if (msg.inUseBy === 'chroxy') return false;
+  // A viewer already open on a DIFFERENT conversation is not replaced (that would
+  // drop its pending takeover): the refusal gets the generic handling instead.
+  if (viewer.conversationId) return false;
   const listed = get().conversationHistory.find(c => c.conversationId.toLowerCase() === lowered);
   get().requestConversationTranscript(
     listed?.conversationId ?? conversationId,
@@ -2606,13 +2609,12 @@ function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: M
   const switched = sharedSessionSwitched(msg);
   if (!switched) return;
   const { newSessionId: sessionId, conversationId: switchConvId } = switched;
-  // #9649: the takeover the viewer asked for has succeeded — the conversation is
-  // now a live session, so the read-only view of it goes away. Any other switch
-  // leaves the viewer alone.
+  // #9649: the conversation the viewer shows is now a live session (its takeover,
+  // or one started elsewhere), so the read-only view of it goes away whatever the
+  // wait's state. Any other switch leaves the viewer alone.
   const viewerNow = get().transcriptViewer;
   if (
-    viewerNow?.takeoverPending
-    && viewerNow.conversationId
+    viewerNow?.conversationId
     && switchConvId
     && viewerNow.conversationId.toLowerCase() === switchConvId.toLowerCase()
   ) {
@@ -6136,7 +6138,9 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         // stays; but a viewer waiting on its takeover has been answered, so it
         // shows the reason instead of timing out with a false "no answer".
         const waiting = get().transcriptViewer;
-        if (waiting?.takeoverPending) {
+        // A coded error (e.g. a refusal for some OTHER conversation) is not the
+        // answer to this takeover.
+        if (waiting?.takeoverPending && typeof msg.code !== 'string') {
           clearTakeoverTimer();
           set({ transcriptViewer: { ...waiting, takeoverPending: false, takeoverRefusal: parsed.message } });
         }

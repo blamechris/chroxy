@@ -33,7 +33,9 @@
  * open cannot be resumed, so it can only be read here. Once it is free, the
  * optional `onTakeOver` prop lets the user resume it as a live session — a
  * single, explicit, user-initiated button press that sends nothing but the
- * server's own `resume_conversation` for the conversation being viewed. It is
+ * server's own `resume_conversation` for the conversation being viewed. The
+ * button reads "Resume" for a conversation nobody held during this view, and
+ * "Take over" once a holder was seen (or a refusal came back). It is
  * disabled while another process holds the conversation, and it is absent
  * unless the caller passes `canTakeOver` (so every existing caller renders
  * exactly as before). Nothing else in this tree can spawn a session.
@@ -164,6 +166,10 @@ export function TranscriptViewer({
   const [sawHolder, setSawHolder] = useState(held)
   if (held && !sawHolder) setSawHolder(true)
   const showTakeOver = canTakeOver && !!onTakeOver
+  // "Resume" for a conversation nobody held during this view (opened from search
+  // or the menu); "Take over" once a holder was seen or a refusal came back.
+  const neverHeld = !held && !sawHolder && !takeoverRefusal
+  const showReason = held && !takeoverPending
 
   // Same pure pipeline the live session view uses (filter system events,
   // group contiguous tool runs, flatten) — reuse, not a fork.
@@ -244,12 +250,14 @@ export function TranscriptViewer({
               className="transcript-viewer-button transcript-viewer-button-tall"
               data-testid="transcript-viewer-take-over"
               disabled={held || takeoverPending}
-              aria-describedby={held ? 'transcript-viewer-take-over-reason' : undefined}
+              aria-describedby={showReason ? 'transcript-viewer-take-over-reason' : undefined}
               onClick={onTakeOver}
             >
-              {takeoverPending ? 'Taking over…' : 'Take over'}
+              {neverHeld
+                ? (takeoverPending ? 'Resuming…' : 'Resume')
+                : (takeoverPending ? 'Taking over…' : 'Take over')}
             </button>
-            {held && !takeoverPending && (
+            {showReason && (
               <span
                 id="transcript-viewer-take-over-reason"
                 className="transcript-viewer-takeover-reason"
