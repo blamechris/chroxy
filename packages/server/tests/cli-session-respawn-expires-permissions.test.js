@@ -253,6 +253,10 @@ describe('CliSession — respawn expires pending permissions (#7335)', () => {
     // The hard-cap path emits `error` by design; sink it so node:test does not
     // rethrow an EventEmitter unhandled-'error'.
     s.on('error', () => {})
+    // #9287: the hard cap now RETIRES the child, so the respawn below has no child to kill
+    // and goes straight to start(). Stub both seams: no real spawn, no signal to the mock pid.
+    s._killChildTree = () => {}
+    s.start = () => {}
 
     await s.sendMessage('do something')
     // Registered without the pause side effect, so the hard timer stays armed —

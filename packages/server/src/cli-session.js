@@ -1278,7 +1278,9 @@ export class CliSession extends BaseSession {
     // #4828: session-scoped (hard-cap fires from active turn).
     ;(this._log || log).warn(`Hard-cap timeout (${friendly}) — force-clearing busy state`)
     this._expirePendingPermissions('Permission request expired (session timeout)')
-    this._emitInterruptedTurnResult(this._hardTimeoutMs, 'hard_timeout')
+    // #9287: the child is abandoned, not kept: the turn is reported failed, so a late
+    // reply from it must not land on it, and a retry must not queue behind it.
+    this._endTurnRetiringChild(this._child, this._hardTimeoutMs, 'hard_timeout', 'hit the hard timeout')
     this.emit('error', { message: `Response timed out after ${friendly}` })
   }
 
@@ -1322,6 +1324,8 @@ export class CliSession extends BaseSession {
    * `_handleStreamStall` is genuinely unreachable with a permission pending —
    * `notifyPermissionPending` clears the stall timer and `_armResultTimeout`
    * bails on `_resultTimeoutPaused` — and it routes through the funnel anyway.
+   * `_handleHardTimeout` expires first and then retires the child (#9287), whose
+   * own call is a no-op: the set is already empty.
    *
    * NOT a full solution on its own: this retires the prompt in the CLIENTS. The
    * daemon's own `pendingPermissions` entry (ws-permissions.js) is still
@@ -1339,7 +1343,9 @@ export class CliSession extends BaseSession {
   // a half-open TCP to the Anthropic API that the OS hasn't surfaced yet.
   // Logs with context, emits `error` with `code: 'stream_stall'` so the
   // dashboard can show a distinct "Stream stalled — retry?" affordance,
-  // then clears busy state so the user CAN actually retry.
+  // then clears busy state so the user CAN actually retry. #9287: the stalled child
+  // is retired too (not kept), so its late output cannot reach the session and the
+  // retry runs on a fresh child resumed from the same conversation.
   _handleStreamStall() {
     if (!this._isBusy) return
     const friendly = formatIdleDuration(this._streamStallTimeoutMs)
@@ -1347,7 +1353,9 @@ export class CliSession extends BaseSession {
     ;(this._log || log).warn(
       `Stream stalled (${friendly}, messageId=${this._currentMessageId}) — clearing busy state for retry`,
     )
-    this._emitInterruptedTurnResult(this._streamStallTimeoutMs, 'stream_stall')
+    // #9287: retire the stalled child (see _handleHardTimeout). The retry the user is told
+    // to make starts a fresh child with `--resume`, instead of writing to the stuck one.
+    this._endTurnRetiringChild(this._child, this._streamStallTimeoutMs, 'stream_stall', 'stalled')
     this.emit('error', {
       code: 'stream_stall',
       message: `Stream stalled — no response for ${friendly}. Try sending again.`,
@@ -2822,6 +2830,34 @@ export class CliSession extends BaseSession {
   }
 
   /**
+   * #9267 / #9287: end the busy turn by retiring `child` (the Stop safety timer, the
+   * stream-stall watchdog and the hard-timeout watchdog all do exactly this). Order is
+   * load-bearing: retire BEFORE the emit, so nothing the child says later grows a reply
+   * onto the ended turn and a send from a `result` listener starts a fresh child; decide
+   * `_drainOutgoingFirst` BEFORE the emit, so the follow-ups accepted before the turn
+   * ended go first whichever restart happens; restart AFTER for what is already queued.
+   * A `child` that is no longer current (it closed meanwhile) is not retired, and the
+   * turn is still ended.
+   *
+   * @param {object|null} child the child that owns the turn
+   * @param {number} duration reported on the interrupted `result`
+   * @param {string} terminatedReason #7376 reason for the tools left in flight
+   * @param {string} retireReason log wording: "the claude process that <retireReason>"
+   */
+  _endTurnRetiringChild(child, duration, terminatedReason, retireReason) {
+    const retired = !!child && this._child === child
+    if (retired) this._retireUnresponsiveChild(child, retireReason)
+    if (retired && this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
+    this._emitInterruptedTurnResult(duration, terminatedReason)
+    // A follow-up accepted meanwhile is parked behind a child that is gone; start the
+    // fresh one now (the path a new send takes) rather than waiting for another message.
+    if (this._stoppedByUser) {
+      if (this._outgoingQueue.length > 0) this._restartAfterStop()
+      else this._drainOutgoingFirst = false // nothing left to put first, and no restart is coming
+    }
+  }
+
+  /**
    * #9267: the Stop safety timer fired and the child had not answered SIGINT.
    * The turn is being reported as stopped, so the child is abandoned like a
    * respawn abandons one, minus the immediate respawn: its readlines are closed,
@@ -2837,12 +2873,12 @@ export class CliSession extends BaseSession {
    * are signalled only while their start time still matches (never a recycled
    * pid), and the escalation is NOT cancelled by the parent's close.
    */
-  _retireUnresponsiveChild(child) {
+  _retireUnresponsiveChild(child, reason = 'ignored the Stop signal') {
     this._cleanupReadlines()
     this._processReady = false
     this._child = null
     this._stoppedByUser = true
-    ;(this._log || log).warn('Retiring the claude process that ignored the Stop signal; the next message starts a fresh one')
+    ;(this._log || log).warn(`Retiring the claude process that ${reason}; the next message starts a fresh one`)
     this._expirePendingPermissions('Permission request expired (the session process was stopped before it could be answered)')
     this._completeAgents()
     this._clearPendingBackgroundShells() // the shells died with the child, as on a respawn
@@ -2924,23 +2960,9 @@ export class CliSession extends BaseSession {
       if (this._isBusy) {
         // #4828: session-scoped.
         ;(this._log || log).warn('Interrupt safety timeout — force-clearing busy state')
-        // #9267: the child ignored SIGINT and the turn is being reported as
-        // stopped. Retire THAT child first, so nothing it says later can grow a
-        // reply onto the ended turn, and so a send from the result listener
-        // starts a fresh child instead of writing to this one.
-        const retired = this._child === interruptedChild
-        if (retired) this._retireUnresponsiveChild(interruptedChild)
-        // The follow-ups accepted in the window must go first whichever restart happens, the
-        // timer's or a synchronous `result` listener's send, so decide BEFORE the emit.
-        if (retired && this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
-        this._emitInterruptedTurnResult(0, 'user_stop')
-        // #9267: a follow-up accepted during the window is parked behind a child that
-        // is gone; start the fresh one now (the path a new send takes) rather than
-        // leaving it to wait for yet another message.
-        if (this._stoppedByUser) {
-          if (this._outgoingQueue.length > 0) this._restartAfterStop()
-          else this._drainOutgoingFirst = false // nothing left to put first, and no restart is coming
-        }
+        // #9267: the child ignored SIGINT and the turn is being reported as stopped:
+        // retire THAT child (if it is still current) and end the turn.
+        this._endTurnRetiringChild(interruptedChild, 0, 'user_stop', 'ignored the Stop signal')
       }
     }, 5000)
     // #6043: fire-and-forget busy-state safety net — never gate process exit on
