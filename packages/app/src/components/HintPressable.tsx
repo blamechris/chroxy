@@ -1,15 +1,18 @@
-import React, { useCallback, useEffect, useRef } from 'react';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
+  Modal,
   Pressable,
   View,
   Text,
   StyleSheet,
   useWindowDimensions,
+  type ModalProps,
   type PressableProps,
   type StyleProp,
   type ViewStyle,
   type GestureResponderEvent,
 } from 'react-native';
+import { initialWindowMetrics, SafeAreaInsetsContext, type EdgeInsets } from 'react-native-safe-area-context';
 import { create } from 'zustand';
 import { COLORS } from '../constants/colors';
 import { hapticLight } from '../utils/haptics';
@@ -24,6 +27,8 @@ import { hapticLight } from '../utils/haptics';
 
 export const HINT_MAX_WIDTH = 260;
 const HINT_GAP = 6;
+/** Estimated height of a one-line hint bubble, used to decide whether it fits above the anchor. */
+export const HINT_EST_HEIGHT = 32;
 const HINT_EDGE = 8;
 /** Max time a hint stays up with no release (long-press held / tap toast). */
 export const HINT_MAX_MS = 4000;
@@ -43,6 +48,10 @@ interface HintState {
   text: string | null;
   anchor: HintAnchor | null;
   token: number;
+  /** Mounted HintHost ids, oldest first. Only the last one renders the hint. */
+  hosts: string[];
+  registerHost: (id: string) => void;
+  unregisterHost: (id: string) => void;
   show: (text: string, anchor: HintAnchor) => number;
   hide: (token?: number) => void;
 }
@@ -51,6 +60,9 @@ export const useHintStore = create<HintState>((set, get) => ({
   text: null,
   anchor: null,
   token: 0,
+  hosts: [],
+  registerHost: (id) => set((s) => ({ hosts: [...s.hosts.filter((h) => h !== id), id] })),
+  unregisterHost: (id) => set((s) => ({ hosts: s.hosts.filter((h) => h !== id) })),
   show: (text, anchor) => {
     const token = get().token + 1;
     set({ text, anchor, token });
@@ -192,34 +204,104 @@ export function HintPressable({
   );
 }
 
-/** Pure placement: centred over the anchor, clamped to the screen, flipped below near the top. */
-export function computeHintPosition(
-  anchor: HintAnchor,
-  screen: { width: number; height: number },
-): { left: number; top?: number; bottom?: number } {
-  const width = Math.min(HINT_MAX_WIDTH, screen.width - HINT_EDGE * 2);
-  const centre = anchor.x + anchor.width / 2;
-  const left = Math.max(HINT_EDGE, Math.min(centre - width / 2, screen.width - width - HINT_EDGE));
-  if (anchor.y < 72) return { left, top: anchor.y + anchor.height + HINT_GAP };
-  return { left, bottom: screen.height - anchor.y + HINT_GAP };
+export interface HintFrame {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
-/** Renders the active hint. Mount once, above the navigator. */
+const ZERO_INSETS: EdgeInsets = { top: 0, bottom: 0, left: 0, right: 0 };
+
+/**
+ * Pure placement. `anchor` is in window coordinates; `frame` is the host's own
+ * rectangle in window coordinates (so a host that does not start at the window
+ * origin — Android translucent status bar, or inside a Modal window — still
+ * places correctly). The result is in host-local coordinates. The hint sits
+ * above the anchor unless there is no room above it below the top inset.
+ */
+export function computeHintPosition(
+  anchor: HintAnchor,
+  frame: HintFrame,
+  insets: EdgeInsets = ZERO_INSETS,
+): { left: number; top?: number; bottom?: number } {
+  const width = Math.min(HINT_MAX_WIDTH, frame.width - HINT_EDGE * 2);
+  const localX = anchor.x - frame.x;
+  const localY = anchor.y - frame.y;
+  const centre = localX + anchor.width / 2;
+  const left = Math.max(HINT_EDGE, Math.min(centre - width / 2, frame.width - width - HINT_EDGE));
+  if (anchor.y - HINT_GAP - HINT_EST_HEIGHT < insets.top + HINT_EDGE) {
+    const top = localY + anchor.height + HINT_GAP;
+    const maxTop = frame.height - insets.bottom - HINT_EDGE - HINT_EST_HEIGHT;
+    return { left, top: Math.min(top, maxTop) };
+  }
+  return { left, bottom: frame.height - localY + HINT_GAP };
+}
+
+let hostSeq = 0;
+
+/**
+ * Renders the active hint. Mount once above the navigator; a Modal's content
+ * lives in its own window, so use `HintModal` there. When several hosts are
+ * mounted only the most recently mounted one renders.
+ */
 export function HintHost() {
   const text = useHintStore((s) => s.text);
   const anchor = useHintStore((s) => s.anchor);
-  const screen = useWindowDimensions();
-  if (!text || !anchor) return null;
-  const pos = computeHintPosition(anchor, screen);
-  const width = Math.min(HINT_MAX_WIDTH, screen.width - HINT_EDGE * 2);
+  const idRef = useRef<string>('');
+  if (!idRef.current) idRef.current = `hint-host-${++hostSeq}`;
+  const isActive = useHintStore((s) => s.hosts[s.hosts.length - 1] === idRef.current);
+  const window = useWindowDimensions();
+  const insets = useContext(SafeAreaInsetsContext) ?? initialWindowMetrics?.insets ?? ZERO_INSETS;
+  const rootRef = useRef<View>(null);
+  const [frame, setFrame] = useState<HintFrame | null>(null);
+
+  useEffect(() => {
+    const id = idRef.current;
+    useHintStore.getState().registerHost(id);
+    return () => useHintStore.getState().unregisterHost(id);
+  }, []);
+
+  const onLayout = useCallback(() => {
+    const node = rootRef.current;
+    if (!node || typeof node.measureInWindow !== 'function') return;
+    node.measureInWindow((x, y, width, height) => {
+      setFrame((prev) =>
+        prev && prev.x === x && prev.y === y && prev.width === width && prev.height === height
+          ? prev
+          : { x, y, width, height });
+    });
+  }, []);
+
+  const host = frame ?? { x: 0, y: 0, width: window.width, height: window.height };
+  const show = isActive && text && anchor;
+  const width = Math.min(HINT_MAX_WIDTH, host.width - HINT_EDGE * 2);
   return (
-    <View pointerEvents="none" style={StyleSheet.absoluteFill} testID="hint-host">
-      <View style={[styles.slot, { width }, pos]}>
-        <View style={styles.bubble} accessible={false} importantForAccessibility="no-hide-descendants">
-          <Text style={styles.text} testID="hint-text">{text}</Text>
+    <View ref={rootRef} onLayout={onLayout} pointerEvents="none" style={StyleSheet.absoluteFill} testID="hint-host">
+      {show ? (
+        <View style={[styles.slot, { width }, computeHintPosition(anchor, host, insets)]}>
+          <View style={styles.bubble} accessible={false} importantForAccessibility="no-hide-descendants">
+            <Text style={styles.text} testID="hint-text">{text}</Text>
+          </View>
         </View>
-      </View>
+      ) : null}
     </View>
+  );
+}
+
+/**
+ * Drop-in for RN `Modal` whose content can show long-press hints. Modal content
+ * renders in its own native window above the app root, so the root HintHost is
+ * hidden behind it; this adds a HintHost as the last child, inside the modal.
+ * RN mounts Modal children only while visible, so the host registers on open
+ * and the root host takes over again on close.
+ */
+export function HintModal({ children, ...props }: ModalProps) {
+  return (
+    <Modal {...props}>
+      {children}
+      <HintHost />
+    </Modal>
   );
 }
 
