@@ -962,3 +962,37 @@ describe('#7521 review — the busy guard is READ at onDone, not cached across t
       'a read cached before the drain would have suppressed this heal')
   })
 })
+
+/**
+ * #9021 — a throwing entry in a "Sync Full History" replay used to leave the
+ * client "replaying" for good (no end frame). It now stops the replay and ends it
+ * with `incomplete: true` and no `latestSeq`.
+ */
+describe('#9021 — request_full_history ends an unsendable replay with an incomplete end frame', () => {
+  it('sends history_replay_end { incomplete: true, failedSeq } with no latestSeq, stops, and still runs the repairs once', async () => {
+    const bad = { _seq: 2 }
+    Object.defineProperty(bad, 'type', { get() { throw new Error('boom') }, enumerable: true })
+    const { ctx, sends, ws, reseeds, resends } = build([
+      { type: 'response', content: 'ok', timestamp: 1, _seq: 1 },
+      bad,
+      { type: 'response', content: 'never sent', timestamp: 3, _seq: 3 },
+    ])
+    await handler(ws, client(), { type: 'request_full_history' }, ctx)
+    await new Promise(r => setImmediate(r))
+    const ends = sends.filter(m => m.type === 'history_replay_end')
+    assert.equal(ends.length, 1)
+    assert.equal(ends[0].incomplete, true)
+    assert.equal(ends[0].failedSeq, 2)
+    assert.equal('latestSeq' in ends[0], false)
+    assert.equal(sends.some(m => m.content === 'never sent'), false)
+    assert.equal(reseeds.length, 1)
+    assert.equal(resends.length, 1)
+  })
+
+  it('a complete replay carries no incomplete flag', async () => {
+    const { ctx, sends, ws } = build([{ type: 'response', content: 'ok', timestamp: 1, _seq: 1 }])
+    await handler(ws, client(), { type: 'request_full_history' }, ctx)
+    await new Promise(r => setImmediate(r))
+    assert.equal('incomplete' in sends.find(m => m.type === 'history_replay_end'), false)
+  })
+})

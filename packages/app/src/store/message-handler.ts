@@ -3008,17 +3008,15 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // DECREMENTS: with two replays of this session in flight the window stays
       // open until the last end. `endTargetId` falls back to activeSessionId to
       // mirror sharedHistoryReplayStart's resolution.
-      sharedHistoryReplayEnd();
+      const replayEnd = sharedHistoryReplayEnd(msg);
       {
         const endTargetId =
           (typeof msg.sessionId === 'string' && msg.sessionId) || get().activeSessionId;
         // #5555.4 — atomic swap for a full rebuild: replace messages with the
         // appended replayed tail in ONE update (no blank flash). reconcileReplayEnd
         // also advances the cursor from `latestSeq`; returns null for delta replay.
-        const endLatestSeq =
-          typeof msg.latestSeq === 'number' && Number.isFinite(msg.latestSeq)
-            ? msg.latestSeq
-            : undefined;
+        // #9021: undefined for an incomplete replay, so the cursor is not advanced.
+        const endLatestSeq = replayEnd.cursorSeq;
         if (endTargetId && get().sessionStates[endTargetId]) {
           const endSession = get().sessionStates[endTargetId]!;
           // #8960 — hand over the live stream id so the swap keeps a response

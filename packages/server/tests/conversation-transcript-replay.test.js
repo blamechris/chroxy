@@ -509,3 +509,24 @@ describe('#7501 — the DEFAULT reader reports the transcript\'s own MAX_MESSAGE
     assert.equal(start.truncated, false)
   })
 })
+
+/** #9021 — a throwing transcript entry ends the replay with an incomplete end frame. */
+describe('#9021 — request_conversation_transcript ends an unsendable replay with an incomplete end frame', () => {
+  it('sends history_replay_end { incomplete: true } with no latestSeq and stops', async () => {
+    const bad = { timestamp: 2 }
+    Object.defineProperty(bad, 'type', { get() { throw new Error('boom') }, enumerable: true })
+    const ws = { readyState: 1, bufferedAmount: 0 }
+    const { ctx, sends } = build([
+      { type: 'response', content: 'ok', timestamp: 1 },
+      bad,
+      { type: 'response', content: 'never sent', timestamp: 3 },
+    ], { ws })
+    await handler(ws, client(), request(), ctx)
+    await turn(3)
+    const ends = sends.filter(m => m.type === 'history_replay_end')
+    assert.equal(ends.length, 1)
+    assert.equal(ends[0].incomplete, true)
+    assert.equal('latestSeq' in ends[0], false)
+    assert.equal(sends.some(m => m.content === 'never sent'), false)
+  })
+})

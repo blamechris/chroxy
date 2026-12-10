@@ -194,16 +194,37 @@ describe('replayHistory — pending permission re-send (#8328)', () => {
     assert.equal(permFrames(ctx._sends).length, 1)
   })
 
-  it('a throwing history entry aborts the replay with NO completion frame, yet the prompt is delivered exactly once (#9015)', async () => {
+  it('a throwing history entry ends the replay with history_replay_end { incomplete: true } and NO latestSeq, and the prompt is delivered exactly once (#9015, #9021)', async () => {
     const bad = { _seq: 2 }
     Object.defineProperty(bad, 'type', { get() { throw new Error('boom') }, enumerable: true })
-    const ctx = makeCtx({ sdk: { 'sess-b': [sdkEntry('perm-abort')] }, history: [{ type: 'response', content: 'hi', _seq: 1 }, bad] })
+    const after = { type: 'response', content: 'never sent', _seq: 3 }
+    const ctx = makeCtx({ sdk: { 'sess-b': [sdkEntry('perm-abort')] }, history: [{ type: 'response', content: 'hi', _seq: 1 }, bad, after] })
     const ws = makeFakeWs()
     registerClient(ctx, ws)
-    assert.throws(() => replayHistory(ctx, ws, 'sess-b', { forceFull: true }), /boom/)
+    replayHistory(ctx, ws, 'sess-b', { forceFull: true })
     await settle()
-    assert.equal(ctx._sends.some((m) => m.type === 'history_replay_end'), false, 'no completion claimed')
+    const ends = ctx._sends.filter((m) => m.type === 'history_replay_end')
+    assert.equal(ends.length, 1, 'exactly one end frame, so the client leaves "replaying"')
+    assert.equal(ends[0].incomplete, true)
+    assert.equal(ends[0].failedSeq, 2, 'names the first entry that could not be sent')
+    assert.equal('latestSeq' in ends[0], false, 'the end frame must not offer a cursor to advance to')
+    assert.equal(ctx._sends.some((m) => m.content === 'never sent'), false, 'the replay stops at the failure, so no later seq can advance the cursor past the gap')
     assert.equal(permFrames(ctx._sends).length, 1)
+    const { endIdx, tail } = afterEnd(ctx._sends)
+    assert.ok(endIdx >= 0)
+    assert.equal(permFrames(tail).length, 1, 'the prompt still follows the end frame')
+  })
+
+  it('a complete replay carries no incomplete flag and still reports latestSeq (#9021)', async () => {
+    const ctx = makeCtx({ history: [{ type: 'response', content: 'hi', _seq: 1 }] })
+    const ws = makeFakeWs()
+    registerClient(ctx, ws)
+    replayHistory(ctx, ws, 'sess-b', { forceFull: true })
+    await settle()
+    const end = ctx._sends.find((m) => m.type === 'history_replay_end')
+    assert.ok(end)
+    assert.equal('incomplete' in end, false)
+    assert.equal(end.latestSeq, 1)
   })
 
   it('re-sends on an already-current (empty-slice) delta replay too', async () => {

@@ -142,7 +142,9 @@ import {
 } from './index'
 import type { StreamDeltaContext, PendingDelta } from './index'
 import {
+  getHistoryCursor,
   getReplayWindowDepth,
+  recordHistorySeq,
   reconcileReplayEnd,
   reconcileReplayStart,
   resetReplayReconcile,
@@ -3236,10 +3238,40 @@ describe('handleSessionTimeout', () => {
 // handleHistoryReplayEnd
 // ---------------------------------------------------------------------------
 describe('handleHistoryReplayEnd', () => {
-  it('returns receivingHistoryReplay=false', () => {
+  it('returns receivingHistoryReplay=false and a complete replay offers its latestSeq as the cursor', () => {
     expect(handleHistoryReplayEnd()).toEqual({
       receivingHistoryReplay: false,
+      incomplete: false,
+      cursorSeq: undefined,
     })
+    expect(handleHistoryReplayEnd({ type: 'history_replay_end', latestSeq: 12 })).toEqual({
+      receivingHistoryReplay: false,
+      incomplete: false,
+      cursorSeq: 12,
+    })
+  })
+
+  it('an incomplete replay still exits replaying but offers NO cursor to advance (#9021)', () => {
+    expect(
+      handleHistoryReplayEnd({ type: 'history_replay_end', incomplete: true, failedSeq: 5, latestSeq: 12 }),
+    ).toEqual({ receivingHistoryReplay: false, incomplete: true, cursorSeq: undefined })
+  })
+
+  it('only a literal true marks a replay incomplete (older servers never send it)', () => {
+    expect(handleHistoryReplayEnd({ incomplete: 'yes', latestSeq: 3 }).incomplete).toBe(false)
+    expect(handleHistoryReplayEnd({ incomplete: 'yes', latestSeq: 3 }).cursorSeq).toBe(3)
+  })
+
+  it('an incomplete end keeps the previous cursor through reconcileReplayEnd (#9021)', () => {
+    resetReplayReconcile({ clearCursors: true })
+    recordHistorySeq('s9', 4)
+    const end = handleHistoryReplayEnd({ type: 'history_replay_end', incomplete: true, failedSeq: 5 })
+    reconcileReplayEnd('s9', [], end.cursorSeq)
+    expect(getHistoryCursor('s9')).toBe(4)
+    const ok = handleHistoryReplayEnd({ type: 'history_replay_end', latestSeq: 9 })
+    reconcileReplayEnd('s9', [], ok.cursorSeq)
+    expect(getHistoryCursor('s9')).toBe(9)
+    resetReplayReconcile({ clearCursors: true })
   })
 })
 
