@@ -79,7 +79,8 @@ function glyphOnly(el: ts.JsxElement): boolean {
 }
 
 /**
- * #9603 — the escape hatch. An element is exempt only when a
+ * #9603 — the escape hatch. It waives only the "should be a HintPressable"
+ * rule (never the missing-label finding). An element is exempt only when a
  * `lint-ignore-hint: <reason>` comment is tied to *that element*: either a
  * leading `//` / block comment on the element itself, or the immediately
  * preceding JSX child that is solely `{/* lint-ignore-hint: <reason> *\/}`.
@@ -130,10 +131,10 @@ export function auditSource(file: string, source: string): Finding[] {
       const names = open.attributes.properties.map((p) => (ts.isJsxAttribute(p) ? p.name.getText() : '...spread'));
       const labelled = LABEL_PROPS.some((l) => names.includes(l));
       const iconOnly = isFull ? glyphOnly(n) : !names.includes('children') && !labelled;
-      if (BUTTONS.has(tag) && iconOnly && !hasEscape(sf, n)) {
+      if (BUTTONS.has(tag) && iconOnly) {
         const line = sf.getLineAndCharacterOfPosition(n.getStart()).line + 1;
         if (!labelled) findings.push({ file, line, tag, why: 'icon-only with no accessibilityLabel or hint' });
-        else if (tag !== 'HintPressable' && onHintSurface) {
+        else if (tag !== 'HintPressable' && onHintSurface && !hasEscape(sf, n)) {
           findings.push({ file, line, tag, why: `icon-only ${tag} should be a HintPressable` });
         }
       }
@@ -179,35 +180,42 @@ describe('icon-only button hint audit (#9596)', () => {
   });
 
   it('accepts an element-tied lint-ignore-hint escape only (self-test, #9603)', () => {
-    const bad = `<TouchableOpacity onPress={f}><Icon name="x" /></TouchableOpacity>`;
+    const F = 'components/InputBar.tsx';
+    const ok = `<TouchableOpacity accessibilityLabel="Go" onPress={f}><Icon name="x" /></TouchableOpacity>`;
     const jsxComment = `export const A = () => (<View>
       {/* lint-ignore-hint: label comes from the parent a11y group */}
-      ${bad}
+      ${ok}
     </View>);`;
-    expect(auditSource('x.tsx', jsxComment)).toHaveLength(0);
+    expect(auditSource(F, jsxComment)).toHaveLength(0);
     const lineComment = `export const A = () => (
       // lint-ignore-hint: decorative, parent is the control
-      ${bad}
+      ${ok}
     );`;
-    expect(auditSource('x.tsx', lineComment)).toHaveLength(0);
+    expect(auditSource(F, lineComment)).toHaveLength(0);
     // The escape belongs to the first button; the second, unescaped one is still flagged.
     const neighbour = `export const A = () => (<View>
       {/* lint-ignore-hint: only for the first button */}
-      ${bad}
-      ${bad}
+      ${ok}
+      ${ok}
     </View>);`;
-    expect(auditSource('x.tsx', neighbour)).toHaveLength(1);
+    expect(auditSource(F, neighbour)).toHaveLength(1);
     // A loose mention near the element (the old 120-char window) no longer counts.
     const loose = `// lint-ignore-hint: stray
       const x = 1;
-      export const A = () => ${bad};`;
-    expect(auditSource('x.tsx', loose)).toHaveLength(1);
+      export const A = () => ${ok};`;
+    expect(auditSource(F, loose)).toHaveLength(1);
     // A reason is required.
     const noReason = `export const A = () => (<View>
       {/* lint-ignore-hint: */}
-      ${bad}
+      ${ok}
     </View>);`;
-    expect(auditSource('x.tsx', noReason)).toHaveLength(1);
+    expect(auditSource(F, noReason)).toHaveLength(1);
+    // The escape never waives the missing-label finding.
+    const unlabelled = `export const A = () => (<View>
+      {/* lint-ignore-hint: not a label waiver */}
+      <TouchableOpacity onPress={f}><Icon name="x" /></TouchableOpacity>
+    </View>);`;
+    expect(auditSource(F, unlabelled).map((f) => f.why)).toEqual(['icon-only with no accessibilityLabel or hint']);
   });
 
   it('mutation proof: reverting a HintPressable conversion is caught (#9603)', () => {
@@ -221,7 +229,7 @@ describe('icon-only button hint audit (#9596)', () => {
     const mutated = original.replace(open, '<TouchableOpacity$1').replace(close, '$1</TouchableOpacity>');
     expect(mutated).not.toBe(original); // the revert must really have happened
     const findings = auditSource(file, mutated);
-    const expectedLine = mutated.slice(0, mutated.indexOf('<TouchableOpacity\n              testID="new-shell-button"')).split('\n').length;
+    const expectedLine = original.slice(0, original.search(open)).split('\n').length;
     expect(findings.map((f) => `${f.line} ${f.tag}`)).toEqual([`${expectedLine} TouchableOpacity`]);
   });
 
