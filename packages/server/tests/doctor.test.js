@@ -1736,7 +1736,7 @@ describe('doctor and start agree on missing credentials (#8235)', () => {
     const ProviderClass = getProvider(provider)
     // Skip the binary gate: only the credential decision is under test.
     const stub = class extends ProviderClass {
-      static get preflight() { const { binary, ...rest } = ProviderClass.preflight; return rest }
+      static get preflight() { const { binary: _binary, ...rest } = ProviderClass.preflight; return rest }
     }
     try { runProviderPreflight(stub); return false } catch (err) {
       if (err instanceof ProviderCredentialMissingError) return true
