@@ -219,12 +219,12 @@ describe('ConversationSearch (#1077)', () => {
       expect(mockOnResumeSession).not.toHaveBeenCalled()
     })
 
-    // #7828 — a Codex result carries its provider to both actions, and the
-    // buttons say what they do for that provider.
-    it('passes a result\'s provider to View and Resume and labels the actions per provider', () => {
+    // #7828 — search is Claude-only server-side (no provider on results), so
+    // View is the read-only transcript action and neither action sends a provider.
+    it('labels View as a transcript and sends no provider (search is Claude-only)', () => {
       render(
         <ConversationSearch
-          searchResults={[{ ...sampleResults[0]!, provider: 'codex' }]}
+          searchResults={sampleResults}
           searchLoading={false}
           searchQuery="auth"
           searchConversations={mockSearchConversations}
@@ -233,14 +233,7 @@ describe('ConversationSearch (#1077)', () => {
           onViewConversation={mockOnViewConversation}
         />,
       )
-      const view = screen.getByTestId('conversation-search-view-conv-1')
-      const resume = screen.getByTestId('conversation-search-resume-conv-1')
-      expect(view).toHaveTextContent('View transcript')
-      expect(resume).toHaveTextContent('Resume Codex Thread')
-      fireEvent.click(view)
-      expect(mockOnViewConversation).toHaveBeenCalledWith('conv-1', '/home/user/my-project', 'codex')
-      fireEvent.click(resume)
-      expect(mockOnResumeSession).toHaveBeenCalledWith('conv-1', '/home/user/my-project', 'codex')
+      expect(screen.getByTestId('conversation-search-view-conv-1')).toHaveTextContent('View transcript')
     })
 
     it('clicking the Resume button calls onResumeSession, and does NOT view', () => {

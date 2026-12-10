@@ -837,8 +837,8 @@ export function Sidebar({
               searchQuery={searchQuery}
               searchConversations={searchConversations}
               clearSearchResults={clearSearchResults}
-              onResumeSession={(convId, cwd, provider) => onResumeSession(convId, cwd, provider)}
-              onViewConversation={(convId, cwd, provider) => onViewConversation?.(convId, cwd, provider)}
+              onResumeSession={(convId, cwd) => onResumeSession(convId, cwd)}
+              onViewConversation={(convId, cwd) => onViewConversation?.(convId, cwd)}
             />
           )}
 

@@ -12,16 +12,16 @@
  * another provider.
  */
 
-const PROVIDER_LABELS: Record<string, string> = {
-  claude: 'Claude',
-  codex: 'Codex',
-  gemini: 'Gemini',
-}
+import { PROVIDER_LABELS, getProviderInfo } from '@chroxy/store-core'
 
 /** Display name for a conversation's provider, or null when none is recorded. */
 export function conversationProviderLabel(provider: string | null | undefined): string | null {
   if (!provider) return null
-  return PROVIDER_LABELS[provider] ?? provider
+  // A conversation's provider is the store it was found in: `claude` is not a
+  // session-provider id, so it is named here; every other known provider uses the
+  // shared short name (the full label, "Codex (CLI)", reads badly in a sentence).
+  if (provider === 'claude') return 'Claude'
+  return provider in PROVIDER_LABELS ? getProviderInfo(provider).short : provider
 }
 
 /** Message for a transcript the server reported `unsupported`; null when the provider is unknown. */

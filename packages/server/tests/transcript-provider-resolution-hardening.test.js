@@ -209,10 +209,10 @@ describe('#7828 follow-ups', () => {
       assert.equal(sends[0].conversationId, ID)
     })
 
-    it('a refusal that is not an unsupported provider carries no `unsupported` reason', async () => {
+    it('a refusal that is not an unsupported provider carries no reason', async () => {
       const { ctx, sends } = makeCtx({ scanConversations: createSpy(async () => []) })
       await handler(ws(), client(), { type: 'request_conversation_transcript', conversationId: ID }, ctx)
-      assert.notEqual(sends[0].reason, 'unsupported')
+      assert.equal(sends[0].reason, undefined)
     })
   })
 
