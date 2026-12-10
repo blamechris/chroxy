@@ -58,7 +58,7 @@ const AUTH_REQUIRED_MESSAGE = `Claude authentication failed on this host. If you
 // DockerSdkSession.preflight): its credentials are the container's env.
 // #8235: the daemon itself runs in the Docker image, where the host-login advice
 // above cannot be followed. Used for the no-explicit-credential causes only.
-const AUTH_REQUIRED_IN_IMAGE_MESSAGE = `Claude authentication failed inside this container: no usable Claude credential was found. To fix it, ${CLAUDE_CONTAINER_CREDENTIAL_ADVICE}. Then retry.`
+const AUTH_REQUIRED_IN_IMAGE_MESSAGE = `Claude authentication failed inside this container: no working Claude credential was found. To fix it, ${CLAUDE_CONTAINER_CREDENTIAL_ADVICE}. Then retry.`
 
 /** #8235: the missing-credential hint, worded for the Docker image when running in it. */
 function credentialHint() {

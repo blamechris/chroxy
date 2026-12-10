@@ -147,14 +147,16 @@ describe('AUTH_REQUIRED wording inside the Docker image (#8235)', () => {
   it('an unclassified cause (e.g. a rejected CLAUDE_CODE_OAUTH_TOKEN) gets the image wording in the image', () => {
     withContainerEnv('1', () => {
       const s = new SdkSession({ cwd: '/tmp' })
-      const msg = s._authRequiredMessage(undefined)
+      // An explicit value outside the enum: undefined would run the default
+      // parameter and classify the ambient environment instead.
+      const msg = s._authRequiredMessage('unclassified')
       assert.match(msg, /docker run/)
       assert.doesNotMatch(msg, /auth login/)
       s.destroy()
     })
     withContainerEnv(undefined, () => {
       const s = new SdkSession({ cwd: '/tmp' })
-      assert.match(s._authRequiredMessage(undefined), /auth login/)
+      assert.match(s._authRequiredMessage('unclassified'), /auth login/)
       s.destroy()
     })
   })
