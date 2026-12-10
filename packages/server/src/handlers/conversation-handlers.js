@@ -15,7 +15,7 @@ import { validateCwdAllowed, broadcastFocusChanged, resolveSession, autoSubscrib
 import { scopeConversationsToClient, boundConversationId } from '../conversation-scope.js'
 import { isBoundClient, markConversationFrame } from '../environments/authority.js'
 import { ReadLimitError, ReadCancelledError, admissionFor } from '../utils/read-limiter.js'
-import { sendChunkedWithBackpressure, sendHistoryEntry } from '../ws-history.js'
+import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields } from '../ws-history.js'
 import { createLogger, loggerForSession } from '../logger.js'
 import { getProvider, resolveDaemonDefaultProvider, transcriptProviderOf } from '../providers.js'
 import { findLiveClaudeHolder as defaultFindLiveClaudeHolder, readLiveClaudeHolders as defaultReadLiveClaudeHolders, describeHolderHost } from '../conversation-owners.js'
@@ -663,8 +663,12 @@ async function handleRequestConversationTranscript(ws, client, msg, ctx) {
         sessionId: conversationId,
       })
     },
-    onDone: () => {
-      send(ws, { type: 'history_replay_end', sessionId: conversationId })
+    // #9021: a throwing entry stops the replay and ends it with an incomplete end.
+    onError: (err, entry) => finishTranscript(incompleteReplayEndFields(conversationId, err, entry)),
+    onDone: () => finishTranscript(),
+  })
+  function finishTranscript(endFields = {}) {
+      send(ws, { type: 'history_replay_end', sessionId: conversationId, ...endFields })
       // #7340: defence-in-depth. The dashboard normally DIVERTS this frame — it
       // routes `history_replay_start`/`message`/`history_replay_end` for a pending
       // transcript id into the transcript viewer, which never touches
@@ -682,8 +686,7 @@ async function handleRequestConversationTranscript(ws, client, msg, ctx) {
       if (client?.activeSessionId) {
         ctx.transport.reseedActiveAgents(ws, client.activeSessionId)
       }
-    },
-  })
+  }
 }
 
 async function handleRequestFullHistory(ws, client, msg, ctx) {
@@ -797,7 +800,12 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
         sendHistoryEntry(send, ws, targetId, entry, client, replayBusy)
       }
     },
-    onDone: () => {
+    // #9021: a throwing entry stops the replay and ends it with an incomplete end
+    // (no latestSeq); the same closing steps follow, minus the JSONL idle heal.
+    onError: (err, entry) => finishFullHistory(incompleteReplayEndFields(targetId, err, entry)),
+    onDone: () => finishFullHistory(),
+  })
+  function finishFullHistory(endFields = null) {
       // #7484 — the JSONL path's heal. `sendHistoryEntry` synthesizes
       // `agent_idle` from a replayed `result`, and a JSONL slice has none:
       // jsonl-reader.js emits user_input/response/tool_use only. Since
@@ -865,10 +873,10 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
       const busy = typeof sessionManager.isSessionBusy === 'function'
         ? sessionManager.isSessionBusy(targetId)
         : false
-      if (source === 'jsonl' && !busy) {
+      if (source === 'jsonl' && !busy && !endFields) {
         send(ws, { type: 'agent_idle', sessionId: targetId })
       }
-      send(ws, { type: 'history_replay_end', sessionId: targetId, ...seqFrame })
+      send(ws, { type: 'history_replay_end', sessionId: targetId, ...(endFields ?? seqFrame) })
       // #7340: same wipe, same repair — `request_full_history` targets a LIVE
       // session, so its confirmed-backgrounded subagents must be re-asserted
       // after the replay that cleared them.
@@ -895,8 +903,7 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
       } finally {
         ctx.transport.resendPendingQuestions(ws, targetId)
       }
-    },
-  })
+  }
 }
 
 async function handleRequestSessionContext(ws, client, msg, ctx) {

@@ -312,6 +312,23 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
 }
 
 /**
+ * #9021: what a replay's end frame carries when an entry could not be sent. The
+ * ONE definition, shared by `replayHistory` and the two conversation-handler
+ * replays: `incomplete: true`, the seq of the entry that failed when it has one,
+ * and deliberately NO `latestSeq`, so the client leaves "replaying" without
+ * adopting a cursor past the gap. Logs the failure.
+ *
+ * @param {string} sessionId
+ * @param {unknown} err
+ * @param {any} entry - the entry whose emit threw
+ * @returns {{incomplete: true, failedSeq?: number}}
+ */
+export function incompleteReplayEndFields(sessionId, err, entry) {
+  log.warn(`Replay of ${sessionId} stopped at a history entry that failed to send: ${err?.message ?? err}`)
+  return typeof entry?._seq === 'number' ? { incomplete: true, failedSeq: entry._seq } : { incomplete: true }
+}
+
+/**
  * #8374: the client capability that says "I can label a `permission_outcome` whose
  * outcome is `stopped`". Advertised in the auth handshake (CLIENT_CAPABILITIES in
  * @chroxy/protocol).
@@ -1994,7 +2011,7 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
       // `latestSeq` an older client advances nothing either. Pairs with
       // `handleHistoryReplayEnd` in store-core.
       // ONE producer site: `pending-question-resend.test.js` pins the count.
-      send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? { incomplete: true, ...incompleteInfo } : { latestSeq }) })
+      send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? incompleteInfo : { latestSeq }) })
       reseedActiveAgents(ctx, ws, sessionId)
     } finally {
       try {
@@ -2065,11 +2082,7 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
       if (entry[TOOL_INPUT_BACKFILL_FRAME]) send(ws, entry[TOOL_INPUT_BACKFILL_FRAME])
       else sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy)
     },
-    onError: (err, entry) => {
-      log.warn(`Replay of ${sessionId} stopped at a history entry that failed to send: ${err?.message ?? err}`)
-      const failedSeq = entry && typeof entry._seq === 'number' ? entry._seq : undefined
-      finishReplay(failedSeq === undefined ? {} : { failedSeq })
-    },
+    onError: (err, entry) => finishReplay(incompleteReplayEndFields(sessionId, err, entry)),
     onDone: finishReplay,
   })
 }
