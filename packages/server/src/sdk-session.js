@@ -59,6 +59,13 @@ const AUTH_REQUIRED_MESSAGE = `Claude authentication failed on this host. If you
 // #8235: the daemon itself runs in the Docker image, where the host-login advice
 // above cannot be followed. Used for the no-explicit-credential causes only.
 const AUTH_REQUIRED_IN_IMAGE_MESSAGE = `Claude authentication failed inside this container: no usable Claude credential was found. To fix it, ${CLAUDE_CONTAINER_CREDENTIAL_ADVICE}. Then retry.`
+
+/** #8235: the missing-credential hint, worded for the Docker image when running in it. */
+function credentialHint() {
+  return isRunningInContainer()
+    ? CLAUDE_CONTAINER_CREDENTIAL_ADVICE
+    : `run \`${CLAUDE_LOGIN_COMMAND}\` or set ANTHROPIC_API_KEY`
+}
 const AUTH_REQUIRED_CONTAINER_MESSAGE = 'Claude authentication failed inside the session container. Check that ANTHROPIC_API_KEY is set for it, then retry.'
 // #8273: the session authenticates with ANTHROPIC_API_KEY, so a host login is not
 // the fix. Never interpolates the key.
@@ -504,9 +511,7 @@ export class SdkSession extends BaseSession {
       },
       credentials: {
         envVars: ['ANTHROPIC_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'],
-        hint: isRunningInContainer()
-          ? CLAUDE_CONTAINER_CREDENTIAL_ADVICE
-          : `run \`${CLAUDE_LOGIN_COMMAND}\` or set ANTHROPIC_API_KEY`,
+        hint: credentialHint(),
         optional: true,
       },
     }
@@ -532,9 +537,7 @@ export class SdkSession extends BaseSession {
     // scripts/lint-session-opt-forwarding.mjs finds class bodies with a bracket matcher
     // that does not understand a template nested in a `${}`, and one went blind to this
     // class (the session-subclass count dropped from 11 to 10) while that was written.
-    const fallbackHint = isRunningInContainer()
-      ? CLAUDE_CONTAINER_CREDENTIAL_ADVICE
-      : `run \`${CLAUDE_LOGIN_COMMAND}\` or set ANTHROPIC_API_KEY`
+    const fallbackHint = credentialHint()
     // Era read at call time so a long-running daemon flips OAuth/credit-pool
     // copy at the 2026-06-15 boundary without a restart (#5629).
     const era = isProgrammaticCreditEra()
@@ -703,8 +706,11 @@ export class SdkSession extends BaseSession {
       case 'vertex': return AUTH_REQUIRED_VERTEX_MESSAGE
       case 'auth_token': return AUTH_REQUIRED_AUTH_TOKEN_MESSAGE
       case 'api_key_helper': return AUTH_REQUIRED_API_KEY_HELPER_MESSAGE
-      case 'login': return isRunningInContainer() ? AUTH_REQUIRED_IN_IMAGE_MESSAGE : AUTH_REQUIRED_MESSAGE
-      default: return AUTH_REQUIRED_MESSAGE
+      // #8235: 'login' and an unclassified cause (e.g. only CLAUDE_CODE_OAUTH_TOKEN
+      // set, and it was rejected) both point at the host login, which cannot be
+      // followed inside the image.
+      case 'login':
+      default: return isRunningInContainer() ? AUTH_REQUIRED_IN_IMAGE_MESSAGE : AUTH_REQUIRED_MESSAGE
     }
   }
 
