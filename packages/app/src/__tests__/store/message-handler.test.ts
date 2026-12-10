@@ -53,6 +53,7 @@ import type { ConnectionContext, ConnectionState } from '../../store/types';
 jest.mock('../../store/persistence', () => ({
   persistRejectedCredential: jest.fn(() => Promise.resolve()),
   loadRejectedCredential: jest.fn(() => Promise.resolve(null)),
+  removeRejectedCredentialIf: jest.fn(() => Promise.resolve(false)),
   clearPersistedSession: jest.fn(() => Promise.resolve()),
   persistSessionMessages: jest.fn(),
   persistViewMode: jest.fn(),

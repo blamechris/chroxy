@@ -829,4 +829,20 @@ describe('permission HTTP fallback with a rejected credential (#9600)', () => {
     await mockAddListener.mock.calls[0][0](approve);
     expect(mockFetch).not.toHaveBeenCalled();
   });
+
+  it('re-checks the rejection before each retry attempt', async () => {
+    jest.useFakeTimers();
+    const mockFetch = jest.fn(() => Promise.resolve({ ok: false, status: 503 })) as jest.Mock;
+    global.fetch = mockFetch;
+    setupNotificationResponseListener();
+    const pending = mockAddListener.mock.calls[0][0](approve);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    // The credential is rejected during the backoff: no further POST.
+    useConnectionLifecycleStore.setState({ rejectedCredentialToken: 'test-token' });
+    await jest.advanceTimersByTimeAsync(10_000);
+    await pending;
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    jest.useRealTimers();
+  });
 });

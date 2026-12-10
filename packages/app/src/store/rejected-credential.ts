@@ -10,7 +10,7 @@ import { Alert } from 'react-native';
 import nacl from 'tweetnacl';
 import { decodeUTF8, encodeBase64 } from 'tweetnacl-util';
 import { useConnectionLifecycleStore } from './connection-lifecycle';
-import { loadRejectedCredential, persistRejectedCredential, type RejectedCredentialMarker } from './persistence';
+import { loadRejectedCredential, persistRejectedCredential, removeRejectedCredentialIf, type RejectedCredentialMarker } from './persistence';
 
 /**
  * Fingerprint of a token: truncated SHA-512, base64. Assumes high-entropy tokens
@@ -23,36 +23,58 @@ export function tokenFingerprint(token: string): string {
 // Kind written with the marker; set by markRejectedCredential, kept across a
 // null/restore round trip (clearSavedConnection) so a restore keeps its kind.
 let rejectedKind: RejectedCredentialMarker['kind'] = 'blocked';
+// Fingerprint whose marker is a 'forget' this session: never downgraded to 'blocked'.
+let forgetFp: string | null = null;
+
+/** Test hook: forget in-module state a previous test left behind. */
+export function _resetRejectedCredentialForTests(): void {
+  forgetFp = null;
+  rejectedKind = 'blocked';
+}
+
+let lastMarkerWrite: Promise<boolean> = Promise.resolve(true);
+
+/** Settles once the latest marker write has landed (order a delete after it). */
+export function markerWritten(): Promise<boolean> {
+  return lastMarkerWrite;
+}
 
 /**
  * Mark `token` rejected in memory and persist the marker. The returned promise
  * settles once the marker is written, so a caller can order it before a delete.
  */
-export function markRejectedCredential(token: string, kind: RejectedCredentialMarker['kind'] = 'blocked'): Promise<void> {
+export function markRejectedCredential(token: string, kind: RejectedCredentialMarker['kind'] = 'blocked'): Promise<boolean> {
+  const fp = tokenFingerprint(token);
+  // A pending/failed forget must not be weakened to a plain block.
+  if (kind === 'blocked' && forgetFp === fp) kind = 'forget';
+  if (kind === 'forget') forgetFp = fp;
   rejectedKind = kind;
   const lifecycle = useConnectionLifecycleStore.getState();
   if (lifecycle.rejectedCredentialToken !== token) lifecycle.setRejectedCredentialToken(token);
-  lastMarkerWrite = persistRejectedCredential({ fp: tokenFingerprint(token), kind });
+  // The dead token must not stay dialable through the live connection details either.
+  if (lifecycle.apiToken === token) useConnectionLifecycleStore.setState({ wsUrl: null, apiToken: null });
+  lastMarkerWrite = persistRejectedCredential({ fp, kind });
   return lastMarkerWrite;
 }
 
-let lastMarkerWrite: Promise<void> = Promise.resolve();
-
-/** Settles once the latest marker write has landed (order a delete after it). */
-export function markerWritten(): Promise<void> {
-  return lastMarkerWrite;
-}
-
-/** Lift the block (auth_ok, Try again, manual connect) and drop its marker. */
-export function liftRejectedCredential(): void {
-  useConnectionLifecycleStore.getState().setRejectedCredentialToken(null);
-  void persistRejectedCredential(null);
+/**
+ * Lift the block for `token` (auth_ok, Try again, manual connect) and drop its marker.
+ * Another token's block and marker are left alone.
+ */
+export function liftRejectedCredential(token: string | null | undefined): void {
+  if (!token) return;
+  const lifecycle = useConnectionLifecycleStore.getState();
+  if (lifecycle.rejectedCredentialToken === token) lifecycle.setRejectedCredentialToken(null);
+  const fp = tokenFingerprint(token);
+  if (forgetFp === fp) forgetFp = null;
+  void removeRejectedCredentialIf(fp);
 }
 
 /** Drop the marker if it belongs to `token` (the credential is gone from storage). */
 export async function dropRejectedMarkerFor(token: string): Promise<void> {
-  const marker = await loadRejectedCredential();
-  if (marker && marker.fp === tokenFingerprint(token)) await persistRejectedCredential(null);
+  const fp = tokenFingerprint(token);
+  if (forgetFp === fp) forgetFp = null;
+  await removeRejectedCredentialIf(fp);
 }
 
 /** True if `token` is blocked in memory or by the persisted marker. */

@@ -183,20 +183,34 @@ export interface RejectedCredentialMarker {
   kind: 'blocked' | 'forget';
 }
 
-export async function persistRejectedCredential(marker: RejectedCredentialMarker | null): Promise<void> {
-  try {
-    if (marker) {
-      await AsyncStorage.setItem(KEY_REJECTED_CREDENTIAL, JSON.stringify(marker));
-    } else {
-      await AsyncStorage.removeItem(KEY_REJECTED_CREDENTIAL);
-    }
-  } catch {
-    // Never log the marker: it carries a token fingerprint.
-    console.warn('[persist] Could not update the rejected-credential marker');
-  }
+// Every marker read/write/remove runs through one chain, so a compare-then-remove can
+// never interleave with a newer write.
+let markerChain: Promise<unknown> = Promise.resolve();
+function withMarkerChain<T>(fn: () => Promise<T>): Promise<T> {
+  const run = markerChain.then(fn, fn);
+  markerChain = run.catch(() => undefined);
+  return run;
 }
 
-export async function loadRejectedCredential(): Promise<RejectedCredentialMarker | null> {
+/** Write (or with null, remove) the marker. Resolves true when storage accepted it. */
+export function persistRejectedCredential(marker: RejectedCredentialMarker | null): Promise<boolean> {
+  return withMarkerChain(async () => {
+    try {
+      if (marker) {
+        await AsyncStorage.setItem(KEY_REJECTED_CREDENTIAL, JSON.stringify(marker));
+      } else {
+        await AsyncStorage.removeItem(KEY_REJECTED_CREDENTIAL);
+      }
+      return true;
+    } catch {
+      // Never log the marker: it carries a token fingerprint.
+      console.warn('[persist] Could not update the rejected-credential marker');
+      return false;
+    }
+  });
+}
+
+async function readRejectedCredential(): Promise<RejectedCredentialMarker | null> {
   try {
     const raw = await AsyncStorage.getItem(KEY_REJECTED_CREDENTIAL);
     if (!raw) return null;
@@ -208,6 +222,25 @@ export async function loadRejectedCredential(): Promise<RejectedCredentialMarker
     // Storage not available or corrupt
   }
   return null;
+}
+
+export function loadRejectedCredential(): Promise<RejectedCredentialMarker | null> {
+  return withMarkerChain(readRejectedCredential);
+}
+
+/** Remove the marker only if it still belongs to `fp` (a newer marker survives). */
+export function removeRejectedCredentialIf(fp: string): Promise<boolean> {
+  return withMarkerChain(async () => {
+    const marker = await readRejectedCredential();
+    if (!marker || marker.fp !== fp) return false;
+    try {
+      await AsyncStorage.removeItem(KEY_REJECTED_CREDENTIAL);
+      return true;
+    } catch {
+      console.warn('[persist] Could not update the rejected-credential marker');
+      return false;
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------

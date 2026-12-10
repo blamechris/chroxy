@@ -2,11 +2,13 @@
  * #9600 — a credential the server rejected stays blocked across an app restart,
  * even when the SecureStore delete of the saved record fails.
  */
+const mockOrder: string[] = [];
 const mockSecure: { items: Record<string, string>; failDelete: boolean; deleteGate: Promise<void> | null } = { items: {}, failDelete: false, deleteGate: null };
 jest.mock('expo-secure-store', () => ({
   getItemAsync: jest.fn((key: string) => Promise.resolve(mockSecure.items[key] ?? (key.includes('device') ? 'dev-id-123' : null))),
   setItemAsync: jest.fn((key: string, value: string) => { mockSecure.items[key] = value; return Promise.resolve(); }),
   deleteItemAsync: jest.fn(async (key: string) => {
+    mockOrder.push('delete');
     if (mockSecure.deleteGate) await mockSecure.deleteGate;
     if (mockSecure.failDelete) return Promise.reject(new Error('keychain locked'));
     delete mockSecure.items[key];
@@ -21,7 +23,7 @@ import { useConnectionStore, __resetDeviceIdCacheForTests } from '../../store/co
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import { resetReconnectAttempt, setLastConnectedUrl, handleMessage } from '../../store/message-handler';
 import { loadRejectedCredential } from '../../store/persistence';
-import { liftRejectedCredential, tokenFingerprint } from '../../store/rejected-credential';
+import { _resetRejectedCredentialForTests, liftRejectedCredential, markRejectedCredential, tokenFingerprint } from '../../store/rejected-credential';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
 
 const URL = 'wss://tunnel.example.com';
@@ -76,6 +78,8 @@ beforeEach(() => {
   mockSecure.items = { chroxy_last_url: URL, chroxy_last_token: TOKEN };
   mockSecure.failDelete = false;
   mockSecure.deleteGate = null;
+  mockOrder.length = 0;
+  _resetRejectedCredentialForTests();
   global.fetch = jest.fn().mockResolvedValue({
     ok: true, status: 200, json: () => Promise.resolve({ status: 'ok' }), text: () => Promise.resolve('{}'),
   }) as unknown as typeof fetch;
@@ -200,17 +204,33 @@ describe('rejected credential across a restart (#9600)', () => {
     ws.restore();
   });
 
-  it('auth_ok clears the persisted marker', async () => {
+  it('auth_ok for the blocked token clears its marker (no explicit lift first)', async () => {
     const ws = installMockWebSocket();
-    const socket = await openAuthedSocket(ws, false);
-    socket.onmessage?.({ data: JSON.stringify({ type: 'auth_fail', reason: 'invalid_token' }) });
-    await settle();
+    useConnectionStore.getState().connect(URL, TOKEN, { silent: true });
+    await flushPromises();
+    const socket = ws.instances[ws.instances.length - 1];
+    socket.onopen?.();
+    // A block lands while the handshake is in flight; auth_ok for the same token lifts it.
+    await markRejectedCredential(TOKEN, 'blocked');
     expect(await loadRejectedCredential()).not.toBeNull();
-    // The user lifts the block by dialing explicitly; the server then accepts it.
-    const s2 = await openAuthedSocket(ws);
-    expect(s2).toBeDefined();
+    socket.onmessage?.({ data: JSON.stringify({ type: 'auth_ok', serverMode: 'cli' }) });
+    await settle();
     expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
     expect(await loadRejectedCredential()).toBeNull();
+    ws.restore();
+  });
+
+  it('auth_ok for ANOTHER token leaves a rejected token marker alone', async () => {
+    const ws = installMockWebSocket();
+    await markRejectedCredential('tok-A-rejected', 'forget');
+    useConnectionStore.getState().connect(URL, 'tok-B-good', { silent: true });
+    await flushPromises();
+    const socket = ws.instances[ws.instances.length - 1];
+    socket.onopen?.();
+    socket.onmessage?.({ data: JSON.stringify({ type: 'auth_ok', serverMode: 'cli' }) });
+    await settle();
+    expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint('tok-A-rejected'), kind: 'forget' });
+    expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBe('tok-A-rejected');
     ws.restore();
   });
 
@@ -221,7 +241,7 @@ describe('rejected credential across a restart (#9600)', () => {
     await settle();
     const dialed = ws.instances.length;
     // What ConnectScreen's handleTryAgain does.
-    liftRejectedCredential();
+    liftRejectedCredential(TOKEN);
     await useConnectionStore.getState().connectAuto(SAVED, { silent: true });
     await settle();
     expect(await loadRejectedCredential()).toBeNull();
@@ -229,22 +249,37 @@ describe('rejected credential across a restart (#9600)', () => {
     ws.restore();
   });
 
-  // B1 — the marker is on disk before the delete starts and while it is pending.
+  // B1 — the marker write has RESOLVED before the first delete is called.
   it('persists the forget marker before the delete runs and keeps it while pending', async () => {
     const ws = installMockWebSocket();
     const socket = await openAuthedSocket(ws);
+    const setItem = AsyncStorage.setItem as jest.Mock;
+    const original = setItem.getMockImplementation();
+    setItem.mockImplementation(async (key: string, value: string) => {
+      if (key === 'chroxy_persist_rejected_credential') {
+        mockOrder.push('marker:start');
+        await new Promise((r) => jest.requireActual<typeof globalThis>('timers').setImmediate(r));
+        asyncStore()[key] = value;
+        mockOrder.push('marker:done');
+        return;
+      }
+      asyncStore()[key] = value;
+    });
     let release!: () => void;
     mockSecure.deleteGate = new Promise<void>((r) => { release = r; });
     mockSecure.failDelete = true;
     handleMessage({ type: 'credential_invalidated', reason: 'revoked' }, undefined, true);
     socket.onclose?.({ code: 4401 });
     await settle();
+    expect(mockOrder.indexOf('marker:done')).toBeGreaterThanOrEqual(0);
+    expect(mockOrder.indexOf('delete')).toBeGreaterThan(mockOrder.indexOf('marker:done'));
     // Delete is mid-flight (a kill here leaves the record): the marker must be there.
     expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
     expect(mockSecure.items.chroxy_last_token).toBe(TOKEN);
     release();
     await settle();
     expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
+    if (original) setItem.mockImplementation(original);
     ws.restore();
   });
 
@@ -314,8 +349,10 @@ describe('rejected credential across a restart (#9600)', () => {
 
   // M2
   it('a successful startup retry clears the lifecycle record and block left by an earlier load', async () => {
-    asyncStore()['chroxy_persist_rejected_credential'] = JSON.stringify({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
     useConnectionLifecycleStore.setState({ savedConnection: SAVED, rejectedCredentialToken: TOKEN });
+    await settle();
+    // Seed after the block's own write has landed: this is the marker an earlier run left.
+    asyncStore()['chroxy_persist_rejected_credential'] = JSON.stringify({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
     await useConnectionStore.getState().loadSavedConnection();
     expect(useConnectionLifecycleStore.getState().savedConnection).toBeNull();
     expect(useConnectionLifecycleStore.getState().rejectedCredentialToken).toBeNull();
@@ -331,5 +368,65 @@ describe('rejected credential across a restart (#9600)', () => {
     delete asyncStore()['chroxy_persist_rejected_credential'];
     useConnectionLifecycleStore.setState({ rejectedCredentialToken: 'another' });
     expect(await isCredentialRejected('another')).toBe(true);
+  });
+
+  // D1 — a suspect credential, then auth_fail invalid_token: the forget marker is not
+  // downgraded to a plain block, and the startup retry of the delete runs.
+  it('suspect token then invalid_token with a failed delete keeps a forget marker; startup retries the delete', async () => {
+    const ws = installMockWebSocket();
+    const first = await openAuthedSocket(ws);
+    // A bare 4401 close marks the token suspect and erases nothing.
+    first.onclose?.({ code: 4401 });
+    await settle();
+    expect(mockSecure.items.chroxy_last_token).toBe(TOKEN);
+    mockSecure.failDelete = true;
+    // A later attempt on the same token is refused outright.
+    useConnectionStore.getState().connect(URL, TOKEN, { silent: true });
+    await flushPromises();
+    const second = ws.instances[ws.instances.length - 1];
+    second.onopen?.();
+    second.onmessage?.({ data: JSON.stringify({ type: 'auth_fail', reason: 'invalid_token' }) });
+    await settle();
+    expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
+    await restartApp();
+    mockSecure.failDelete = false;
+    const dialedBefore = ws.instances.length;
+    await startupAutoConnect();
+    expect(ws.instances.length).toBe(dialedBefore);
+    // The startup retry deleted the record.
+    expect(mockSecure.items.chroxy_last_token).toBeUndefined();
+    expect(await loadRejectedCredential()).toBeNull();
+    ws.restore();
+  });
+
+  // D3 — a newer marker written while the startup delete is queued survives.
+  it('startup cleanup of A does not remove a marker for B written meanwhile', async () => {
+    asyncStore()['chroxy_persist_rejected_credential'] = JSON.stringify({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
+    let release!: () => void;
+    mockSecure.deleteGate = new Promise<void>((r) => { release = r; });
+    const loading = useConnectionStore.getState().loadSavedConnection();
+    await settle();
+    await markRejectedCredential('tok-B', 'blocked');
+    release();
+    await loading;
+    await settle();
+    expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint('tok-B'), kind: 'blocked' });
+  });
+
+  // D4a — the dead token no longer lingers in the live connection details.
+  it('marking a token rejected clears matching lifecycle apiToken and wsUrl', async () => {
+    useConnectionLifecycleStore.setState({ apiToken: TOKEN, wsUrl: URL });
+    await markRejectedCredential(TOKEN, 'forget');
+    expect(useConnectionLifecycleStore.getState().apiToken).toBeNull();
+    expect(useConnectionLifecycleStore.getState().wsUrl).toBeNull();
+    useConnectionLifecycleStore.setState({ apiToken: 'other', wsUrl: URL });
+    await markRejectedCredential(TOKEN, 'forget');
+    expect(useConnectionLifecycleStore.getState().apiToken).toBe('other');
+  });
+
+  it('markRejectedCredential never downgrades a forget marker to blocked', async () => {
+    await markRejectedCredential(TOKEN, 'forget');
+    await markRejectedCredential(TOKEN, 'blocked');
+    expect(await loadRejectedCredential()).toEqual({ fp: tokenFingerprint(TOKEN), kind: 'forget' });
   });
 });

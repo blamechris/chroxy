@@ -1909,8 +1909,9 @@ export async function clearSavedCredentials(opts?: { onlyIfToken?: string }): Pr
       if (current !== opts.onlyIfToken) return;
     }
     // A failed delete throws: the record survives and the caller must know.
-    await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
+    // Token first: a partial failure then leaves no dialable record behind.
     await SecureStore.deleteItemAsync(STORAGE_KEY_TOKEN);
+    await SecureStore.deleteItemAsync(STORAGE_KEY_URL);
     await SecureStore.deleteItemAsync(STORAGE_KEY_LAN_META);
     deleted = true;
   });
@@ -2151,7 +2152,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
 
     case 'auth_ok': {
       markCredentialSuspect(credentialKey(ctx), null);
-      liftRejectedCredential();
+      liftRejectedCredential(ctx.token);
       // Direct auth completes here; pairing keeps its timeout until the
       // post-handshake bootstrap credential has been admitted.
       // Reset replay flags — fresh auth means clean slate (#4512/#7497: clear
@@ -2487,11 +2488,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // that already authenticated is forgeable, so it never marks the token dead.
       const wasSavedToken = !!ctx.token && ctx.authReceived !== true
         && ctx.savedConnection?.token === ctx.token && savedBefore?.token === ctx.token;
+      let forgetStarted = false;
       if (shouldForgetOnAuthFail(failedReason, getSuspectCredential(credentialKey(ctx)), ctx.token)) {
         // The token a previous authenticated connection ended on is now refused
         // outright by the server: that is the confirmation a close code is not.
         markCredentialSuspect(credentialKey(ctx), null);
-        forgetSavedConnectionFor(ctx, get);
+        forgetStarted = forgetSavedConnectionFor(ctx, get);
       }
       ctx.socket.close();
       set({ socket: null, serverDefaultProvider: null });
@@ -2511,7 +2513,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       if (deadToken || (authFailReason === 'rate_limited' && alreadyRejected)) {
         // Block only while the saved record still exists (the suspect path above may have
         // forgotten it already, leaving nothing to block).
-        if (deadToken && lifecycle.savedConnection?.token === deadToken) void markRejectedCredential(deadToken);
+        // A forget already in flight owns the 'forget' marker: never overwrite it with a plain block.
+        if (deadToken && !forgetStarted && lifecycle.savedConnection?.token === deadToken) void markRejectedCredential(deadToken);
         bumpConnectionAttemptId();
         setDisconnectedAttemptId(connectionAttemptId);
         lifecycle.setConnectionError(NOT_PAIRED_MESSAGE, 0);

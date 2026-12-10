@@ -42,6 +42,7 @@ jest.mock('../../store/persistence', () => ({
   persistSessionList: jest.fn(),
   clearPersistedState: jest.fn().mockResolvedValue(undefined),
   loadRejectedCredential: jest.fn().mockResolvedValue(null),
+  removeRejectedCredentialIf: jest.fn().mockResolvedValue(false),
   persistRejectedCredential: jest.fn().mockResolvedValue(undefined),
 }));
 

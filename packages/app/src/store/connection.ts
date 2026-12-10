@@ -233,7 +233,7 @@ import {
   persistSessionList,
   clearPersistedState,
   loadRejectedCredential,
-  persistRejectedCredential,
+  removeRejectedCredentialIf,
 } from './persistence';
 import {
   dropRejectedMarkerFor,
@@ -1077,13 +1077,13 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       const rejected = saved;
       if (!rejected || tokenFingerprint(rejected.token) !== marker.fp) {
         // A new pairing replaced it (or nothing is saved): the marker is stale.
-        void persistRejectedCredential(null);
+        void removeRejectedCredentialIf(marker.fp);
       } else if (marker.kind === 'forget') {
         try {
           // Only if the record still holds the rejected token when the wipe runs.
           await clearSavedCredentials({ onlyIfToken: rejected.token });
           // Wiped, or a new pairing replaced it meanwhile: either way the marker is spent.
-          void persistRejectedCredential(null);
+          await removeRejectedCredentialIf(marker.fp);
           const lifecycle = useConnectionLifecycleStore.getState();
           if (lifecycle.savedConnection?.token === rejected.token) lifecycle.setSavedConnection(null);
           if (lifecycle.rejectedCredentialToken === rejected.token) lifecycle.setRejectedCredentialToken(null);
@@ -1192,9 +1192,17 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     try {
       // Ownership is re-checked inside the write; the marker (if any) stays until the
       // delete has landed, so a kill mid-wipe still leaves the record blocked.
-      await markerWritten();
+      // The marker write precedes the delete; if it failed, proceed anyway (a failed
+      // delete then still keeps the in-memory block) but say the ordering did not hold.
+      if (!(await markerWritten())) console.warn('[persist] Rejected-credential marker was not written before the delete');
       await clearSavedCredentials(clearing ? { onlyIfToken: clearing.token } : undefined);
-      if (clearing) await dropRejectedMarkerFor(clearing.token);
+      if (clearing) {
+        await dropRejectedMarkerFor(clearing.token);
+        // Once forgotten, the live connection details must not hand the token out either.
+        if (useConnectionLifecycleStore.getState().apiToken === clearing.token) {
+          useConnectionLifecycleStore.setState({ wsUrl: null, apiToken: null });
+        }
+      }
     } catch (e) {
       // The wipe failed: the record survives, so a dead credential must stay blocked.
       if (priorRejected) useConnectionLifecycleStore.getState().setRejectedCredentialToken(priorRejected);
@@ -1294,7 +1302,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // connectAuto, which refuses a rejected token, and scheduled retries are
     // cancelled by the attempt id.
     if (_retryCount === 0 && token && useConnectionLifecycleStore.getState().rejectedCredentialToken === token) {
-      liftRejectedCredential();
+      liftRejectedCredential(token);
     }
     const identityTarget = options?._identityTarget ?? captureConnectionIdentity(url, useConnectionLifecycleStore.getState().savedConnection, pendingPairingIdentityKey);
     setPendingPairingId(null);

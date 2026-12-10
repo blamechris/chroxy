@@ -253,7 +253,7 @@ export function ConnectScreen() {
   // answered): lift it and try the saved credential once more.
   const handleTryAgain = () => {
     if (!savedConnection) return;
-    liftRejectedCredential();
+    liftRejectedCredential(savedConnection.token);
     void useConnectionStore.getState().connectAuto(savedConnection);
   };
 
