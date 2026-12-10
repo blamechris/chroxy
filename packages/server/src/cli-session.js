@@ -535,6 +535,9 @@ export class CliSession extends BaseSession {
     // destroy() can still reap a tree whose parent already exited. `_treeDeps`
     // is the test seam for the ps / process.kill the tree operations use.
     this._retiredChildren = new Set()
+    // #9287: this turn's executing tool calls / those already given a result. See _markToolExecuting.
+    this._turnToolIds = new Set()
+    this._turnToolsResolved = new Set()
     this._drainOutgoingFirst = false
     this._treeDeps = {}
 
@@ -1142,6 +1145,9 @@ export class CliSession extends BaseSession {
     }
 
     this._isBusy = true
+    // #9287: a turn starts with no tool executing, whatever an idle-time event left behind.
+    this._turnToolIds.clear()
+    this._turnToolsResolved.clear()
     // #7376: a turn starts with no Stop requested, whatever the last one did.
     this._stopRequestedThisTurn = false
     this._messageCounter++
@@ -1234,7 +1240,13 @@ export class CliSession extends BaseSession {
     // stdout and a running Bash build/test is silent for as long as it runs; the stall path
     // now retires the child (killing that tool), and it exists to catch a dead API stream,
     // not a working tool. The soft warning and the hard cap stay armed as the backstops.
-    if (this._streamStallTimeoutMs > 0 && this._turnToolIds.size === 0) {
+    //
+    // The stall timer is armed iff no tool is executing OR a tool_use block is mid-stream
+    // (parallel tool calls: another block's stop must not silence a stream still being written).
+    // A foreground Task/subagent therefore disables stall for its whole run (its sidechain
+    // tool ids add and drain consistently); the hard cap bounds it.
+    const blockStreaming = !!this._currentCtx?.currentToolUseId
+    if (this._streamStallTimeoutMs > 0 && (this._turnToolIds.size === 0 || blockStreaming)) {
       this._streamStallTimeout = setTimeout(() => {
         this._streamStallTimeout = null
         this._handleStreamStall()
@@ -1250,15 +1262,7 @@ export class CliSession extends BaseSession {
    * `_inFlightToolStarts` (which a confirmed-backgrounded subagent leaves populated past
    * its turn) so a previous turn's tools never gate this one; emptied at every turn end.
    */
-  get _turnToolIds() {
-    return this.__turnToolIds || (this.__turnToolIds = new Set())
-  }
-
   /** Ids already given a result this turn: a late or repeated block must not re-add them. */
-  get _turnToolsResolved() {
-    return this.__turnToolsResolved || (this.__turnToolsResolved = new Set())
-  }
-
   /**
    * A `tool_use` block is complete: the tool is now executing. Called from whichever comes
    * first of `content_block_stop` and the full `assistant` message carrying the block;
@@ -1266,12 +1270,24 @@ export class CliSession extends BaseSession {
    */
   _markToolExecuting(toolUseId) {
     if (typeof toolUseId !== 'string' || toolUseId.length === 0) return
+    // Idle: a backgrounded subagent's sidechain can emit tool_use after the turn ended, and
+    // nothing would drain it before the next turn.
+    if (!this._isBusy) return
     if (this._turnToolIds.has(toolUseId) || this._turnToolsResolved.has(toolUseId)) return
-    const wasEmpty = this._turnToolIds.size === 0
     this._turnToolIds.add(toolUseId)
-    // The line that completed the block armed the timers before it was handled: drop the
-    // stall timer now rather than at the next line.
-    if (wasEmpty && this._isBusy) this._armResultTimeout()
+    // The line that completed the block armed the timers before it was handled: re-arm now
+    // rather than at the next line, so the stall gate sees the new set.
+    this._armResultTimeout()
+  }
+
+  /**
+   * #9287: a tool_use block started streaming. The timers were armed before the line was
+   * handled; with other tools executing (parallel tool_use) the stall timer must come back
+   * for the block that is mid-stream.
+   */
+  _trackToolStart(toolUseId, tool) {
+    super._trackToolStart(toolUseId, tool)
+    if (this._isBusy && this._turnToolIds.size > 0) this._armResultTimeout()
   }
 
   _trackToolResult(toolUseId) {
@@ -1748,8 +1764,7 @@ export class CliSession extends BaseSession {
               const key = event.index ?? 0
               ctx.thinking.close(key, { redacted: ctx.redactedThinking?.delete(key) === true })
             }
-            // #9287: the block is complete, so the tool starts executing (silence is now the tool's).
-            if (ctx?.currentToolUseId) this._markToolExecuting(ctx.currentToolUseId)
+            const stoppedToolUseId = ctx?.currentToolUseId // #9287: marked executing below, after the reset
             if (ctx && ctx.currentToolName) {
               // #7346: backfill EVERY tool's finalized input (not just the
               // four special-cased by _applyToolInputSemantics below) so a
@@ -1769,6 +1784,9 @@ export class CliSession extends BaseSession {
               ctx.currentToolUseId = null
               ctx.toolInputChunks = ''
             }
+            // #9287: the block is complete, so the tool starts executing (silence is now the tool's).
+            // After the reset above: the re-arm must not see this block as still streaming.
+            if (stoppedToolUseId) this._markToolExecuting(stoppedToolUseId)
             break
           }
         }

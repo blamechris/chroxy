@@ -289,7 +289,7 @@ if (typeof mock.module !== 'function') {
   const toolStart = (id) => line({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id, name: 'Bash', input: {} } } })
   const toolStop = () => line({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } })
   const assistantWithTool = (id) => line({ type: 'assistant', message: { id: 'm-1', role: 'assistant', content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'make' } }] } })
-  const toolResult = (id) => line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'ok' }] } })
+  const toolResult = (id, isError = false) => line({ type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: isError ? 'denied' : 'ok', ...(isError ? { is_error: true } : {}) }] } })
 
   describe('claude-cli: stream-stall timer vs a silent foreground tool (#9287)', { skip: SKIP_WIN }, () => {
     const wd = WATCHDOGS[0]
@@ -393,6 +393,56 @@ if (typeof mock.module !== 'function') {
       await session.sendMessage('next turn')
       assert.equal(session._isBusy, true)
       assert.notEqual(session._streamStallTimeout, null, 'the stall timer is armed again')
+      const w = watch(session)
+      t.mock.timers.tick(STALL_MS)
+      assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 1)
+    })
+    it('an idle-time tool_use (a backgrounded subagent\'s sidechain) leaves nothing behind for the next turn', async (t) => {
+      const session = await startedSession(wd.opts)
+      for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout']) {
+        if (session[k]) { clearTimeout(session[k]); session[k] = null }
+      }
+      assert.equal(session._isBusy, false)
+      session._rl.emit('line', assistantWithTool('side-1'))
+      assert.equal(session._turnToolIds.size, 0, 'not tracked while idle')
+      session._turnToolIds.add('stale') // and whatever else got in is dropped when a turn starts
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      await session.sendMessage('new turn')
+      assert.equal(session._turnToolIds.size, 0)
+      assert.notEqual(session._streamStallTimeout, null)
+      const w = watch(session)
+      t.mock.timers.tick(STALL_MS)
+      assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 1)
+    })
+
+    it('parallel tool_use: one block\'s stop does not silence the stall timer while another is still streaming', async (t) => {
+      const session = await busyWithTool(t, wd.opts) // block A started and stopped: executing
+      assert.equal(session._streamStallTimeout, null, 'positive control: A executing disables stall')
+      session._rl.emit('line', toolStart('tool-2')) // block B starts streaming
+      assert.notEqual(session._streamStallTimeout, null, 'B mid-stream: stall is armed')
+      const w = watch(session)
+      t.mock.timers.tick(STALL_MS)
+      assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 1)
+      assert.equal(session._child, null)
+    })
+
+    it('parallel tool_use: once B stops too, both are executing and stall is disarmed', async (t) => {
+      const session = await busyWithTool(t, wd.opts)
+      session._rl.emit('line', toolStart('tool-2'))
+      session._rl.emit('line', toolStop())
+      assert.equal(session._turnToolIds.size, 2)
+      assert.equal(session._streamStallTimeout, null)
+      session._rl.emit('line', toolResult('tool-1'))
+      assert.equal(session._streamStallTimeout, null, 'B still executing')
+      session._rl.emit('line', toolResult('tool-2'))
+      assert.notEqual(session._streamStallTimeout, null, 'drained: re-armed')
+    })
+
+    it('an error / denied tool_result drains the set and re-arms stall', async (t) => {
+      const session = await busyWithTool(t, wd.opts)
+      session._rl.emit('line', toolResult('tool-1', true))
+      assert.equal(session._turnToolIds.size, 0)
+      assert.notEqual(session._streamStallTimeout, null)
       const w = watch(session)
       t.mock.timers.tick(STALL_MS)
       assert.equal(w.errors.filter((e) => e.code === 'stream_stall').length, 1)
