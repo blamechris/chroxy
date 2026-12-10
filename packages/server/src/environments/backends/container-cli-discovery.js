@@ -33,16 +33,17 @@ function isAbsoluteClaudePath(p) {
   return base === 'claude' || base === 'claude.exe'
 }
 
-async function tryExec(exec, argv) {
+/**
+ * Run a probe. `ran` is true only when the command demonstrably executed and
+ * answered with exit status 1 ("no"). Anything else (the tooling missing, exit
+ * 126/127, a timeout, a docker error) is inconclusive: the probe could not say.
+ */
+async function probe(exec, argv) {
   try {
-    return await exec(argv)
-  } catch {
-    return null
+    return { ok: true, out: await exec(argv) }
+  } catch (err) {
+    return { ok: false, ran: typeof err?.code === 'number' && err.code === 1 }
   }
-}
-
-async function fileExists(exec, path) {
-  return (await tryExec(exec, ['test', '-f', path])) !== null
 }
 
 /**
@@ -54,21 +55,34 @@ async function fileExists(exec, path) {
  * @returns {Promise<string>} path of the container's claude
  * @throws {Error} naming the locations tried when none exists
  */
-export async function discoverContainerClaude({ exec, configuredPath, cacheKey, cache }) {
+export async function discoverContainerClaude({ exec, configuredPath, cacheKey, cache, warn }) {
   if (cache && cacheKey && cache.has(cacheKey)) return cache.get(cacheKey)
 
   const tried = []
   let found = null
+  let inconclusive = false
 
-  const onPath = (await tryExec(exec, COMMAND_V_ARGV))?.trim().split('\n')[0]?.trim()
+  const checkFile = async (path) => {
+    const r = await probe(exec, ['test', '-f', path])
+    if (r.ok) return true
+    if (!r.ran) inconclusive = true
+    return false
+  }
+
+  const pathProbe = await probe(exec, COMMAND_V_ARGV)
+  const onPath = pathProbe.ok ? pathProbe.out?.trim().split('\n')[0]?.trim() : null
   if (isAbsoluteClaudePath(onPath)) found = onPath
-  else tried.push('`command -v claude` (PATH)')
+  else {
+    if (!pathProbe.ok && !pathProbe.ran) inconclusive = true
+    tried.push('`command -v claude` (PATH)')
+  }
 
   if (!found) {
-    const prefix = (await tryExec(exec, ['npm', 'prefix', '-g']))?.trim()
+    const prefixProbe = await probe(exec, ['npm', 'prefix', '-g'])
+    const prefix = prefixProbe.ok ? prefixProbe.out?.trim() : null
     if (prefix && prefix.startsWith('/')) {
       const npmCli = `${prefix.replace(/\/+$/, '')}/${NPM_CLAUDE_CLI_SUFFIX}`
-      if (await fileExists(exec, npmCli)) found = npmCli
+      if (await checkFile(npmCli)) found = npmCli
       else tried.push(npmCli)
     } else {
       tried.push(`npm global cli.js (<npm prefix -g>/${NPM_CLAUDE_CLI_SUFFIX}; npm prefix unavailable)`)
@@ -76,11 +90,17 @@ export async function discoverContainerClaude({ exec, configuredPath, cacheKey, 
   }
 
   if (!found && configuredPath) {
-    if (await fileExists(exec, configuredPath)) found = configuredPath
+    if (await checkFile(configuredPath)) found = configuredPath
     else tried.push(configuredPath)
   }
 
   if (!found) {
+    if (inconclusive && configuredPath) {
+      // The probe tooling itself could not run (no sh/test in a minimal image,
+      // exec timeout, ...): use the configured path unprobed, as before #9003.
+      warn?.(`Could not probe container for claude (${tried.join(', ')}); using configured path ${configuredPath}`)
+      return configuredPath
+    }
     throw new Error(`Claude Code not found in container. Looked in: ${tried.join(', ')}`)
   }
   if (cache && cacheKey) cache.set(cacheKey, found)

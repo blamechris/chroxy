@@ -749,6 +749,7 @@ export class DockerBackend {
       configuredPath: DEFAULT_CONTAINER_CLI_PATH,
       cacheKey: containerId,
       cache: this._cliPathCache,
+      warn: (m) => log.warn(m),
     })
   }
 

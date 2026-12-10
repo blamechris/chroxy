@@ -184,6 +184,7 @@ export class DockerSdkSession extends SdkSession {
           this._discoverCliPath((discoverErr) => {
             if (discoverErr) {
               log.warn(`CLI path discovery failed on external container: ${discoverErr.message}`)
+              externalCliPathCache.delete(this._containerId)
               this.emit('error', { code: 'cli_not_found', message: discoverErr.message })
               this.destroy()
               return
@@ -245,6 +246,7 @@ export class DockerSdkSession extends SdkSession {
       configuredPath: DEFAULT_CONTAINER_CLI_PATH,
       cacheKey: this._containerId,
       cache: externalCliPathCache,
+      warn: (m) => log.warn(m),
     }).then((path) => {
       this._containerCliPath = path
       log.info(`Discovered container CLI path: ${path}`)
@@ -406,6 +408,11 @@ export class DockerSdkSession extends SdkSession {
       // spawn path — the helper lives on SdkSession precisely so any
       // subclass can reuse it.
       this._attachSidecarProcessListeners(proc)
+      // 126/127: the cached claude path no longer runs (container re-created or
+      // upgraded), so re-probe on the next session.
+      proc.once?.('exit', (code) => {
+        if (code === 126 || code === 127) externalCliPathCache.delete(containerId)
+      })
       return proc
     }
   }
@@ -569,11 +576,11 @@ export class DockerSdkSession extends SdkSession {
   destroy() {
     const containerId = this._containerId
     this._containerId = null
+    if (containerId) externalCliPathCache.delete(containerId)
 
     super.destroy()
 
     if (containerId && this._containerOwned) {
-      externalCliPathCache.delete(containerId)
       log.info(`Removing container ${containerId.slice(0, 12)}`)
       execFile('docker', ['rm', '-f', containerId], { stdio: 'ignore' }, (err) => {
         if (err) log.warn(`Failed to remove container ${containerId.slice(0, 12)}: ${err.message}`)

@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,21 +17,24 @@ const NPM_CLI = `/usr/local/${NPM_CLAUDE_CLI_SUFFIX}`
  * Fake container filesystem: `files` is the set of existing paths, `onPath` is
  * what `command -v claude` resolves (null: not found), `prefix` is `npm prefix -g`.
  */
-function fakeContainer({ files = [], onPath = null, prefix = '/usr/local' } = {}) {
+const exitErr = (code) => Object.assign(new Error(`exit ${code}`), { code })
+
+function fakeContainer({ files = [], onPath = null, prefix = '/usr/local', noTooling = false } = {}) {
   const calls = []
   const exec = async (argv) => {
     calls.push(argv)
+    if (noTooling && argv[0] !== 'npm') throw Object.assign(new Error('executable file not found'), { code: 'ENOENT' })
     if (argv[0] === 'sh') {
       if (onPath) return `${onPath}\n`
-      throw new Error('exit 1')
+      throw exitErr(1)
     }
     if (argv[0] === 'npm') {
       if (prefix) return `${prefix}\n`
-      throw new Error('npm: not found')
+      throw exitErr(127)
     }
     if (argv[0] === 'test') {
       if (files.includes(argv[2])) return ''
-      throw new Error('exit 1')
+      throw exitErr(1)
     }
     throw new Error(`unexpected ${argv.join(' ')}`)
   }
@@ -117,6 +121,38 @@ describe('discoverContainerClaude (#9003)', () => {
   })
 })
 
+describe('inconclusive probes fall back to the configured path (#9003)', () => {
+  it('distroless image (no sh/test): returns the default path, no throw', async () => {
+    const { exec } = fakeContainer({ noTooling: true })
+    const warnings = []
+    const path = await discoverContainerClaude({ exec, configuredPath: DEFAULT_CONTAINER_CLI_PATH, warn: (m) => warnings.push(m) })
+    assert.equal(path, DEFAULT_CONTAINER_CLI_PATH)
+    assert.equal(warnings.length, 1)
+  })
+
+  it('a timed-out probe is inconclusive, not a "missing" verdict', async () => {
+    const exec = async () => { throw Object.assign(new Error('timed out'), { killed: true, code: null }) }
+    assert.equal(await discoverContainerClaude({ exec, configuredPath: '/c.js' }), '/c.js')
+  })
+
+  it('exit 127 from the probes is inconclusive', async () => {
+    const exec = async () => { throw exitErr(127) }
+    assert.equal(await discoverContainerClaude({ exec, configuredPath: '/c.js' }), '/c.js')
+  })
+
+  it('does not cache an unprobed fallback', async () => {
+    const { exec } = fakeContainer({ noTooling: true })
+    const cache = new Map()
+    await discoverContainerClaude({ exec, configuredPath: '/c.js', cacheKey: 'k', cache })
+    assert.equal(cache.size, 0)
+  })
+
+  it('all probes ran and said no: throws with the locations', async () => {
+    const { exec } = fakeContainer({ files: [] })
+    await assert.rejects(discoverContainerClaude({ exec, configuredPath: DEFAULT_CONTAINER_CLI_PATH }), /Looked in: .*command -v claude/)
+  })
+})
+
 describe('DockerBackend._discoverCliPath (#9003)', () => {
   function backendFor(container) {
     const execFile = (_cmd, args, opts, cb) => {
@@ -195,5 +231,47 @@ describe('DockerSdkSession external-container discovery (#9003)', () => {
     assert.equal(container.calls.length, probes)
     first.removeAllListeners()
     second.removeAllListeners()
+  })
+
+  it('start() on an external container with nothing installed emits cli_not_found and destroys', async () => {
+    const session = sessionFor(fakeContainer({ files: [] }), 'ext-start-none')
+    session._verifyContainer = (cb) => cb(null)
+    const errors = []
+    session.on('error', (e) => errors.push(e))
+    let destroyed = false
+    session.destroy = () => { destroyed = true }
+    session.start()
+    await new Promise((resolve) => setImmediate(resolve))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0].code, 'cli_not_found')
+    assert.match(errors[0].message, /Looked in:/)
+    assert.ok(destroyed)
+  })
+
+  it('destroy() evicts the cache for an external container, so it is re-probed', async () => {
+    const container = fakeContainer({ onPath: '/usr/local/bin/claude' })
+    const first = sessionFor(container, 'ext-evict')
+    await discover(first)
+    first.destroy()
+    const probes = container.calls.length
+    const second = sessionFor(container, 'ext-evict')
+    await discover(second)
+    assert.ok(container.calls.length > probes)
+    second.destroy()
+  })
+
+  it('a 127 exit from the spawned claude evicts the cache', async () => {
+    const container = fakeContainer({ onPath: '/usr/local/bin/claude' })
+    const session = sessionFor(container, 'ext-spawn-fail')
+    await discover(session)
+    const proc = new EventEmitter()
+    session._backend = { streamCliInEnvironment: () => proc }
+    session._createSpawnCallback()({ command: 'claude', args: [], cwd: '/tmp', env: {} })
+    proc.emit('exit', 127)
+    const probes = container.calls.length
+    await discover(sessionFor(container, 'ext-spawn-fail'))
+    assert.ok(container.calls.length > probes)
+    session.removeAllListeners()
   })
 })
