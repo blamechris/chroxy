@@ -3115,7 +3115,8 @@ export class SdkSession extends BaseSession {
     const message = this._deniedToolMessages.get(toolUseId)
     if (message !== undefined) {
       this._deniedToolMessages.delete(toolUseId)
-      if (!isSdkToolRejectionText(text)) {
+      // #9630: the CLI's cancelled sentence is also its echo of a recorded denial.
+      if (!isSdkToolRejectionText(text) && !isSdkToolCancellationText(text)) {
         ;(this._log || log).warn(
           `Denied ${toolUseId} came back with an unrecognised refusal text: ${text.trim().split('\n')[0].slice(0, 120)}`,
         )
