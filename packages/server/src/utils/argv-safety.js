@@ -419,6 +419,14 @@ export const AUDITED_SINKS = [
     reason: 'local var captured from this._containerId before nulling in destroy(); same chroxy/docker-generated origin as above.',
   },
   {
+    file: 'docker-sdk-session.js',
+    // #9003: _execInContainer's argv is spread in from discoverContainerClaude
+    // (environments/backends/container-cli-discovery.js), so it cannot be
+    // resolved statically.
+    match: "execFile('docker', ['exec', this._containerId, ...argv], { encoding: 'utf-8', timeout: 10_000 }, (err, stdout) => { if (err) reject(err) else resolve(stdout) })",
+    reason: 'argv comes only from discoverContainerClaude: constant probes (`sh -c "command -v claude || exit 1"`, `npm prefix -g`) and `test -f <path>` where <path> is a fixed default or container output validated to be absolute (leading "/"), so no element can be read as a docker or test option; no shell interpolates it. this._containerId is the catalogued daemon-generated id.',
+  },
+  {
     file: 'docker-session.js',
     match: 'this._memoryLimit',
     reason: "opts.memoryLimit || '2g' — never populated by the live create_session wiring, always the hardcoded literal default.",

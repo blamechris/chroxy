@@ -3,10 +3,15 @@ import { SdkSession } from './sdk-session.js'
 import { createLogger } from './logger.js'
 import { classifyDockerError, CONTAINER_VANISHED, CONTAINER_VANISHED_MESSAGE, probeContainerGone, surfaceContainerVanished } from './docker-session.js'
 import { DockerBackend, FORWARDED_ENV_KEYS, DEFAULT_CONTAINER_CLI_PATH } from './environments/backends/docker.js'
+import { discoverContainerClaude } from './environments/backends/container-cli-discovery.js'
 import { BILLING_CLASSES } from './billing-class.js'
 import { VALID_USERNAME_RE } from './utils/validation-patterns.js'
 
 const log = createLogger('docker-sdk')
+
+// #9003: discovered claude path per external container, shared across sessions
+// so a second session on the same container does not re-probe it.
+const externalCliPathCache = new Map()
 
 /**
  * DockerSdkSession runs Claude Code inside an isolated Docker container
@@ -178,8 +183,11 @@ export class DockerSdkSession extends SdkSession {
         if (!this._containerCliPath) {
           this._discoverCliPath((discoverErr) => {
             if (discoverErr) {
-              this._containerCliPath = DEFAULT_CONTAINER_CLI_PATH
-              log.warn(`CLI path discovery failed on external container, using default: ${discoverErr.message}`)
+              log.warn(`CLI path discovery failed on external container: ${discoverErr.message}`)
+              externalCliPathCache.delete(this._containerId)
+              this.emit('error', { code: 'cli_not_found', message: discoverErr.message })
+              this.destroy()
+              return
             }
             super.start()
           })
@@ -218,23 +226,32 @@ export class DockerSdkSession extends SdkSession {
     })
   }
 
+  /** Run argv inside the container (no shell); resolves stdout, rejects on failure. */
+  _execInContainer(argv) {
+    return new Promise((resolve, reject) => {
+      execFile('docker', ['exec', this._containerId, ...argv], { encoding: 'utf-8', timeout: 10_000 }, (err, stdout) => {
+        if (err) reject(err)
+        else resolve(stdout)
+      })
+    })
+  }
+
   /**
-   * Discover the CLI path on an existing container via npm prefix -g.
-   * Used when connecting to an externally-managed container.
+   * Locate the container's claude (#9003): `command -v claude`, then the npm
+   * cli.js, then the configured/default path. Cached per container id.
    */
   _discoverCliPath(callback) {
-    execFile('docker', [
-      'exec', this._containerId,
-      'npm', 'prefix', '-g',
-    ], { encoding: 'utf-8', timeout: 10_000 }, (prefixErr, prefixOut) => {
-      if (!prefixErr && prefixOut) {
-        this._containerCliPath = `${prefixOut.trim()}/lib/node_modules/@anthropic-ai/claude-code/cli.js`
-        log.info(`Discovered container CLI path: ${this._containerCliPath}`)
-        callback(null)
-      } else {
-        callback(prefixErr || new Error('Empty npm prefix output'))
-      }
-    })
+    discoverContainerClaude({
+      exec: (argv) => this._execInContainer(argv),
+      configuredPath: DEFAULT_CONTAINER_CLI_PATH,
+      cacheKey: this._containerId,
+      cache: externalCliPathCache,
+      warn: (m) => log.warn(m),
+    }).then((path) => {
+      this._containerCliPath = path
+      log.info(`Discovered container CLI path: ${path}`)
+      callback(null)
+    }, (err) => callback(err))
   }
 
   /**
@@ -324,18 +341,12 @@ export class DockerSdkSession extends SdkSession {
       }
       log.info('Claude Code installed in container')
 
-      // Discover the container's CLI path
-      execFile('docker', [
-        'exec', this._containerId,
-        'npm', 'prefix', '-g',
-      ], { encoding: 'utf-8', timeout: 10_000 }, (prefixErr, prefixOut) => {
-        if (!prefixErr && prefixOut) {
-          this._containerCliPath = `${prefixOut.trim()}/lib/node_modules/@anthropic-ai/claude-code/cli.js`
-          log.info(`Container CLI path: ${this._containerCliPath}`)
-        } else {
-          this._containerCliPath = DEFAULT_CONTAINER_CLI_PATH
-          log.warn(`Could not determine CLI path, using default: ${this._containerCliPath}`)
+      this._discoverCliPath((discoverErr) => {
+        if (discoverErr) {
+          callback(discoverErr)
+          return
         }
+        log.info(`Container CLI path: ${this._containerCliPath}`)
         callback(null)
       })
     })
@@ -397,6 +408,11 @@ export class DockerSdkSession extends SdkSession {
       // spawn path — the helper lives on SdkSession precisely so any
       // subclass can reuse it.
       this._attachSidecarProcessListeners(proc)
+      // 126/127: the cached claude path no longer runs (container re-created or
+      // upgraded), so re-probe on the next session.
+      proc.once?.('exit', (code) => {
+        if (code === 126 || code === 127) externalCliPathCache.delete(containerId)
+      })
       return proc
     }
   }
@@ -560,6 +576,7 @@ export class DockerSdkSession extends SdkSession {
   destroy() {
     const containerId = this._containerId
     this._containerId = null
+    if (containerId) externalCliPathCache.delete(containerId)
 
     super.destroy()
 
