@@ -3,6 +3,7 @@ import { createLogger } from '../../logger.js'
 import { VALID_USERNAME_RE } from '../../utils/validation-patterns.js'
 import { getChroxyHostEnv } from '../../chroxy-host-metadata.js'
 import { remapClaudeSpawn } from './container-claude-spawn.js'
+import { discoverContainerClaude } from './container-cli-discovery.js'
 import { containerUnsetEnvPrefix } from './container-claude-spawn.js'
 
 const log = createLogger('docker-backend')
@@ -89,6 +90,7 @@ const FORWARDED_ENV_KEYS = [
 export class DockerBackend {
   constructor({ _execFile: injectedExecFile, _spawn: injectedSpawn } = {}) {
     this._execFile = injectedExecFile || execFile
+    this._cliPathCache = new Map()
     this._spawn = injectedSpawn || spawn
   }
 
@@ -725,20 +727,28 @@ export class DockerBackend {
     })
   }
 
+  /** Run argv inside the container (no shell); resolves stdout, rejects on failure. */
+  _execInContainer(containerId, argv) {
+    return new Promise((resolve, reject) => {
+      this._execFile('docker', ['exec', containerId, ...argv], { encoding: 'utf-8', timeout: 10_000 }, (err, stdout) => {
+        if (err) reject(err)
+        else resolve(typeof stdout === 'string' ? stdout : String(stdout ?? ''))
+      })
+    })
+  }
+
+  /**
+   * Install claude-code, then locate its claude in the container (#9003): PATH,
+   * then the npm cli.js, then DEFAULT_CONTAINER_CLI_PATH. Cached per container.
+   * Throws (naming the locations tried) when none exists.
+   */
   async _discoverCliPath(containerId) {
     await this._installClaudeCode(containerId)
-
-    return new Promise((resolve) => {
-      this._execFile('docker', [
-        'exec', containerId, 'npm', 'prefix', '-g',
-      ], { encoding: 'utf-8', timeout: 10_000 }, (err, stdout) => {
-        if (!err && stdout?.trim()) {
-          resolve(`${stdout.trim()}/lib/node_modules/@anthropic-ai/claude-code/cli.js`)
-        } else {
-          log.warn('Could not determine CLI path, using default')
-          resolve(DEFAULT_CONTAINER_CLI_PATH)
-        }
-      })
+    return discoverContainerClaude({
+      exec: (argv) => this._execInContainer(containerId, argv),
+      configuredPath: DEFAULT_CONTAINER_CLI_PATH,
+      cacheKey: containerId,
+      cache: this._cliPathCache,
     })
   }
 
@@ -773,6 +783,7 @@ export class DockerBackend {
   }
 
   _removeContainer(containerId) {
+    this._cliPathCache.delete(containerId)
     return new Promise((resolve) => {
       this._execFile('docker', ['rm', '-f', containerId], { stdio: 'ignore' }, (err) => {
         if (err) log.warn(`Failed to remove container ${containerId.slice(0, 12)}: ${err.message}`)
