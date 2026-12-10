@@ -44,7 +44,7 @@ different problem this adapter deliberately does not solve:
   implementation detail of this one connection, not a "one session at a time" limit on what
   the adapter can drive.
 
-## The seven tools
+## The eight tools
 
 | Tool | Mutates? | What it does |
 |---|---|---|
@@ -54,9 +54,10 @@ different problem this adapter deliberately does not solve:
 | `chroxy_send_input` | **yes** | Sends text input, returns the daemon's correlated `input_ack` verbatim. *Session-owned* (see below): a session this process did not create is refused with `reason: 'not_owned'`, before any network I/O. Gated on a fresh model-status check when the session has a recorded model expectation (see "Model truth" below). |
 | `chroxy_get_events` | no | Bounded, cursor-based read of a session's retained, normalized event log. Observing is unrestricted — any session this connection can subscribe to, not only ones this process created. |
 | `chroxy_interrupt_session` | **yes** | Best-effort interrupt (the protocol has no correlated ack for this). *Session-owned*: same `not_owned` refusal as `chroxy_send_input`. |
+| `chroxy_set_thinking_level` | **yes** | Requests a thinking/effort level (or `null` to clear) through the native `set_thinking_level` message; the daemon validates against the model roster. *Session-owned*: same `not_owned` refusal. Returns `applied` (with `level`, `levelMatchesRequest`, and `effective` only when the daemon reported it), `rejected` (daemon code/message) or `uncertain`. Verify applied effort via `thinking_level_changed` events in `chroxy_get_events` (level/effective metadata only; thinking text stays excluded). |
 | `chroxy_respond_permission` | **yes** | Answers an *observed, session-owned* pending permission request with `allow`/`deny` — never `allowAlways`. "Session-owned" means **created by `chroxy_create_session` in this same MCP-server process**; a prompt in any other session (one a human is driving, say) is refused with `reason: 'not_owned'` and left for its owner. `allow` is additionally refused for a never-delegable tool (`mcp_spawn`/`request_permissions`), a tool not on the allowlist (`reason: 'not_allowlisted'` — an MCP tool, `WebFetch`/`WebSearch`, `Task`/`Agent`, codex `mcp_elicitation`, or any tool this adapter doesn't recognize), a command-style tool without `--allow-command-approvals`, or a floor-forced request — see "Answering permissions is a human-level decision" below. |
 
-**Session-owned, uniformly.** `chroxy_send_input`, `chroxy_interrupt_session`, and
+**Session-owned, uniformly.** `chroxy_send_input`, `chroxy_interrupt_session`, `chroxy_set_thinking_level`, and
 `chroxy_respond_permission` all gate on the SAME ownership set (`_ownedSessions` in
 `client.js`, via one shared `_ownershipRejection` check) — only a session this MCP-server
 process created with `chroxy_create_session` may be mutated. `chroxy_create_session` itself
@@ -65,8 +66,8 @@ is exempt (it is the ownership *source*, not a session-targeting mutation), and
 is never restricted — a planner may always see any session it can subscribe to; it may only
 *change* one it created.
 
-Under `--read-only`, the four mutation tools (`chroxy_create_session`, `chroxy_send_input`,
-`chroxy_interrupt_session`, `chroxy_respond_permission`) are both **absent from the tool
+Under `--read-only`, the five mutation tools (`chroxy_create_session`, `chroxy_send_input`,
+`chroxy_interrupt_session`, `chroxy_set_thinking_level`, `chroxy_respond_permission`) are both **absent from the tool
 list** and **hard-refused if called directly** — the gate is enforced at dispatch time, not
 merely by omission from `tools/list`.
 

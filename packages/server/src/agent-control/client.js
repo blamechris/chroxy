@@ -879,6 +879,70 @@ export class AgentControlClient extends EventEmitter {
   }
 
   /**
+   * Request a thinking/effort level on an OWNED session (#9075) through the existing
+   * native `set_thinking_level` protocol message, and report what the daemon OBSERVABLY
+   * did. The daemon's validation (roster, form, provider support) is authoritative and
+   * is not duplicated here; this client only narrows (ownership, read-only).
+   *
+   * The reply is correlated two ways: an `error` frame echoing our `requestId` (the
+   * daemon's THINKING_LEVEL_NOT_APPLIED rejection) resolves `status: 'rejected'`; the
+   * session-scoped `thinking_level_changed` broadcast resolves `status: 'applied'`.
+   * That frame carries no requestId, so it is matched by session only. `level` is what
+   * the session now REPORTS as requested, which can differ from `requestedLevel`
+   * (`levelMatchesRequest: false`); `effective` is copied only when the frame carried it
+   * (string / null / absent keep their meanings). Neither is a claim that a turn ran at
+   * that effort: verify with `chroxy_get_events`. No reply in time is `uncertain`.
+   *
+   * @param {string} sessionId
+   * @param {string|null} level - a level id, or null to clear the override
+   */
+  async setThinkingLevel(sessionId, level) {
+    this._assertMutationAllowed('set_thinking_level')
+    this._assertReady()
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error('setThinkingLevel requires sessionId')
+    if (level !== null && (typeof level !== 'string' || !level)) throw new Error('setThinkingLevel requires a level string or null')
+    const ownershipRejection = this._ownershipRejection(sessionId, 'have its thinking level changed')
+    if (ownershipRejection) return ownershipRejection
+
+    await this._ensureSubscribed(sessionId)
+    this._assertReady()
+
+    const requestId = `ac-${randomUUID()}`
+    return new Promise((resolve) => {
+      let settled = false
+      const base = { sessionId, requestedLevel: level }
+      const onMessage = (msg) => {
+        if (msg.type === 'error' && msg.requestId === requestId) {
+          settle({ status: 'rejected', ...base, reason: 'not_applied', code: msg.code, message: msg.message })
+        } else if (msg.type === 'thinking_level_changed' && msg.sessionId === sessionId) {
+          const result = { status: 'applied', ...base, level: msg.level, levelMatchesRequest: level === null || msg.level === level }
+          if ('effective' in msg) result.effective = msg.effective
+          settle(result)
+        }
+      }
+      const onClose = () => settle({ status: 'uncertain', ...base, disconnected: true })
+      const timer = setTimeout(() => settle({ status: 'uncertain', ...base }), this._requestTimeoutMs)
+      const settle = (result) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.removeListener('message', onMessage)
+        this.removeListener('close', onClose)
+        this.removeListener('error', onClose)
+        resolve(result)
+      }
+      this.on('message', onMessage)
+      this.on('close', onClose)
+      this.on('error', onClose)
+      try {
+        this._send({ type: 'set_thinking_level', sessionId, level, requestId })
+      } catch (err) {
+        settle({ status: 'uncertain', ...base, error: { message: err.message } })
+      }
+    })
+  }
+
+  /**
    * Answer an OBSERVED, session-owned pending permission request with
    * `allow` or `deny` — never `allowAlways` (that persists a durable project
    * rule; out of scope for an external planner relay). Refuses, before any
