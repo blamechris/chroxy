@@ -24,7 +24,10 @@
 export const NPM_CLAUDE_CLI_SUFFIX = 'lib/node_modules/@anthropic-ai/claude-code/cli.js'
 
 // Constant script text: `command -v` is a shell builtin, so it needs `sh -c`.
-const COMMAND_V_ARGV = ['sh', '-c', 'command -v claude']
+// `|| exit 1` makes "not found" exit 1 on every shell (dash exits 127 for a
+// failed `command -v`, which would read as "tooling missing"); a missing sh
+// still surfaces as docker's own 126/127.
+const COMMAND_V_ARGV = ['sh', '-c', 'command -v claude || exit 1']
 
 /** An absolute path whose basename is `claude` (or `claude.exe`). */
 function isAbsoluteClaudePath(p) {
@@ -42,7 +45,7 @@ async function probe(exec, argv) {
   try {
     return { ok: true, out: await exec(argv) }
   } catch (err) {
-    return { ok: false, ran: typeof err?.code === 'number' && err.code === 1 }
+    return { ok: false, code: err?.code, ran: typeof err?.code === 'number' && err.code === 1 }
   }
 }
 
@@ -80,6 +83,15 @@ export async function discoverContainerClaude({ exec, configuredPath, cacheKey, 
   if (!found) {
     const prefixProbe = await probe(exec, ['npm', 'prefix', '-g'])
     const prefix = prefixProbe.ok ? prefixProbe.out?.trim() : null
+    // npm rule: a failed `npm prefix -g` counts as a definitive "no npm" only when
+    // sh demonstrably ran (so the container can exec) and npm exited 1 or was
+    // not found (127). A timeout, docker error, or any failure in a container
+    // whose sh did not run is inconclusive and must not contribute to a throw.
+    if (!prefixProbe.ok) {
+      const shRan = pathProbe.ok || pathProbe.ran
+      const noNpm = prefixProbe.code === 1 || prefixProbe.code === 127
+      if (!(shRan && noNpm)) inconclusive = true
+    }
     if (prefix && prefix.startsWith('/')) {
       const npmCli = `${prefix.replace(/\/+$/, '')}/${NPM_CLAUDE_CLI_SUFFIX}`
       if (await checkFile(npmCli)) found = npmCli

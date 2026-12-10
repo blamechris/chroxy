@@ -25,6 +25,7 @@ function fakeContainer({ files = [], onPath = null, prefix = '/usr/local', noToo
     calls.push(argv)
     if (noTooling && argv[0] !== 'npm') throw Object.assign(new Error('executable file not found'), { code: 'ENOENT' })
     if (argv[0] === 'sh') {
+      assert.equal(argv[2], 'command -v claude || exit 1')
       if (onPath) return `${onPath}\n`
       throw exitErr(1)
     }
@@ -150,6 +151,37 @@ describe('inconclusive probes fall back to the configured path (#9003)', () => {
   it('all probes ran and said no: throws with the locations', async () => {
     const { exec } = fakeContainer({ files: [] })
     await assert.rejects(discoverContainerClaude({ exec, configuredPath: DEFAULT_CONTAINER_CLI_PATH }), /Looked in: .*command -v claude/)
+  })
+})
+
+describe('dash and npm probe semantics (#9003)', () => {
+  // dash: `command -v claude` alone exits 127; the script's `|| exit 1` makes it 1.
+  function dashContainer({ npmError = exitErr(127) } = {}) {
+    return async (argv) => {
+      if (argv[0] === 'sh') throw exitErr(1)
+      if (argv[0] === 'npm') throw npmError
+      if (argv[0] === 'test') throw exitErr(1)
+      throw new Error('unexpected')
+    }
+  }
+
+  it('sh present, no claude, no npm: throws (definitive miss)', async () => {
+    await assert.rejects(
+      discoverContainerClaude({ exec: dashContainer(), configuredPath: DEFAULT_CONTAINER_CLI_PATH }),
+      /Looked in: .*command -v claude/,
+    )
+  })
+
+  it('sh present but npm prefix times out: inconclusive, falls back', async () => {
+    const exec = dashContainer({ npmError: Object.assign(new Error('timed out'), { killed: true, code: null }) })
+    const warnings = []
+    assert.equal(await discoverContainerClaude({ exec, configuredPath: '/c.js', warn: (m) => warnings.push(m) }), '/c.js')
+    assert.equal(warnings.length, 1)
+  })
+
+  it('missing sh (docker 127) stays inconclusive even when npm also 127s', async () => {
+    const exec = async () => { throw exitErr(127) }
+    assert.equal(await discoverContainerClaude({ exec, configuredPath: '/c.js' }), '/c.js')
   })
 })
 
