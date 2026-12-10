@@ -230,17 +230,49 @@ describe('ownership gate extends to every mutation targeting an existing session
     assert.equal(result.status, 'applied', JSON.stringify(result))
     assert.equal(result.requestedLevel, 'high')
     assert.equal(result.level, 'high')
-    assert.equal(result.levelMatchesRequest, true)
     assert.equal('effective' in result, false, 'a provider that reports no effective effort must not gain one')
     assert.equal(sessionsMap.get('owned-a').session.setThinkingLevel.callCount, 1)
   })
 
-  it('setThinkingLevel reports an applied level that differs from the requested one', async () => {
+  it('setThinkingLevel never accepts a different level as confirmation: timeout is uncertain with lastObservedLevel', async () => {
     await thinkingFixture(['owned-a'], { applyAs: 'max' })
+    client._requestTimeoutMs = 300
     const result = await client.setThinkingLevel('owned-a', 'high')
+    assert.equal(result.status, 'uncertain', JSON.stringify(result))
+    assert.equal(result.lastObservedLevel, 'max')
+  })
+
+  it('setThinkingLevel with no reply at all is uncertain', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    sessionsMap.get('owned-a').session.setThinkingLevel = createSpy(() => new Promise(() => {}))
+    client._requestTimeoutMs = 200
+    const result = await client.setThinkingLevel('owned-a', 'high')
+    assert.equal(result.status, 'uncertain', JSON.stringify(result))
+    assert.equal('lastObservedLevel' in result, false)
+  })
+
+  it('setThinkingLevel ignores a concurrent mismatched broadcast, then applies on the matching one', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    const session = sessionsMap.get('owned-a').session
+    session.setThinkingLevel = createSpy(async (level) => { await new Promise((r) => setTimeout(r, 200)); session.thinkingLevel = level })
+    const pending = client.setThinkingLevel('owned-a', 'high')
+    await new Promise((r) => setTimeout(r, 80))
+    client.emit('message', { type: 'thinking_level_changed', sessionId: 'owned-a', level: 'default' })
+    const result = await pending
     assert.equal(result.status, 'applied', JSON.stringify(result))
-    assert.equal(result.level, 'max')
-    assert.equal(result.levelMatchesRequest, false)
+    assert.equal(result.level, 'high')
+  })
+
+  it('setThinkingLevel ignores a concurrent mismatched broadcast, then reports the daemon rejection', async () => {
+    const { sessionsMap } = await thinkingFixture(['owned-a'])
+    const session = sessionsMap.get('owned-a').session
+    session.setThinkingLevel = createSpy(async () => { await new Promise((r) => setTimeout(r, 200)); throw new Error('boom') })
+    const pending = client.setThinkingLevel('owned-a', 'high')
+    await new Promise((r) => setTimeout(r, 80))
+    client.emit('message', { type: 'thinking_level_changed', sessionId: 'owned-a', level: 'default' })
+    const result = await pending
+    assert.equal(result.status, 'rejected', JSON.stringify(result))
+    assert.equal(result.code, 'THINKING_LEVEL_NOT_APPLIED')
   })
 
   it('setThinkingLevel surfaces the daemon rejection for a level outside the roster', async () => {

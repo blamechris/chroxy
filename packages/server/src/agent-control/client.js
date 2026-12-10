@@ -886,10 +886,11 @@ export class AgentControlClient extends EventEmitter {
    *
    * The reply is correlated two ways: an `error` frame echoing our `requestId` (the
    * daemon's THINKING_LEVEL_NOT_APPLIED rejection) resolves `status: 'rejected'`; the
-   * session-scoped `thinking_level_changed` broadcast resolves `status: 'applied'`.
-   * That frame carries no requestId, so it is matched by session only. `level` is what
-   * the session now REPORTS as requested, which can differ from `requestedLevel`
-   * (`levelMatchesRequest: false`); `effective` is copied only when the frame carried it
+   * session-scoped `thinking_level_changed` broadcast naming the requested level resolves
+   * `status: 'applied'`. That frame carries no requestId, so it is matched by session and
+   * level; a broadcast for another level is ignored (the wait continues) and, if nothing
+   * matches in time, the result is `uncertain` with `lastObservedLevel`. A `null` (clear)
+   * request is best-effort: any broadcast for the session is accepted. `effective` is copied only when the frame carried it
    * (string / null / absent keep their meanings). Neither is a claim that a turn ran at
    * that effort: verify with `chroxy_get_events`. No reply in time is `uncertain`.
    *
@@ -911,17 +912,23 @@ export class AgentControlClient extends EventEmitter {
     return new Promise((resolve) => {
       let settled = false
       const base = { sessionId, requestedLevel: level }
+      let lastObserved
       const onMessage = (msg) => {
         if (msg.type === 'error' && msg.requestId === requestId) {
           settle({ status: 'rejected', ...base, reason: 'not_applied', code: msg.code, message: msg.message })
         } else if (msg.type === 'thinking_level_changed' && msg.sessionId === sessionId) {
-          const result = { status: 'applied', ...base, level: msg.level, levelMatchesRequest: level === null || msg.level === level }
+          // The frame carries no requestId: a non-null request is confirmed only by a
+          // broadcast naming that level. A different level (a model-change reset, a human's
+          // change, a replay) is remembered and the wait continues. A CLEAR (null) names no
+          // level, so any broadcast is accepted: best-effort, it cannot be told apart.
+          if (level !== null && msg.level !== level) { lastObserved = msg.level; return }
+          const result = { status: 'applied', ...base, level: msg.level }
           if ('effective' in msg) result.effective = msg.effective
           settle(result)
         }
       }
       const onClose = () => settle({ status: 'uncertain', ...base, disconnected: true })
-      const timer = setTimeout(() => settle({ status: 'uncertain', ...base }), this._requestTimeoutMs)
+      const timer = setTimeout(() => settle({ status: 'uncertain', ...base, ...(lastObserved === undefined ? {} : { lastObservedLevel: lastObserved }) }), this._requestTimeoutMs)
       const settle = (result) => {
         if (settled) return
         settled = true
