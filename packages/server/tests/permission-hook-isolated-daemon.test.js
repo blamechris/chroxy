@@ -286,7 +286,8 @@ describe('permission hook scope under CHROXY_CONFIG_DIR (#8704)', () => {
   })
 
   // ---- S1: no doubled prompts ----
-  describe('permission-hook.sh scoped marker', () => {
+  // Spawns /bin/bash, which the Windows runner does not have (see WINDOWS_EXEMPT in scripts/lib/windows-test-set.mjs).
+  describe('permission-hook.sh scoped marker', { skip: process.platform === 'win32' && 'spawns /bin/bash' }, () => {
     const script = join(fileURLToPath(new URL('.', import.meta.url)), '..', 'hooks', 'permission-hook.sh')
     const run = (args, env) => spawnSync('/bin/bash', [script, ...args], {
       input: '{"tool_name":"Read","tool_input":{}}',
