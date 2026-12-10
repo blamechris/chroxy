@@ -27,6 +27,7 @@ import type { ChatMessage } from '@chroxy/store-core'
 import { isRuleEligibleTool, isRuleEligibleProvider } from '../store/connection'
 import type { PermissionDecision, ProviderInfo } from '../store/types'
 import { isFreshKeyPress } from '../utils/keyboard'
+import { isEscapeConsumed } from './useModalOverlay'
 
 export interface UseChatKeyboardArgs {
   /** The active session's messages, in render order. */
@@ -133,6 +134,8 @@ export function useChatKeyboard(args: UseChatKeyboardArgs): void {
         }
       } else if (e.key === 'Escape') {
         if (!stateRef.current.primary) return
+        // An overlay (e.g. the Command Palette) already handled this Escape (#9639).
+        if (isEscapeConsumed(e)) return
         // Skip if a modal overlay is open — let the Modal handle Escape (#1230).
         if (document.querySelector('[data-modal-overlay]')) return
         if (!fresh) return

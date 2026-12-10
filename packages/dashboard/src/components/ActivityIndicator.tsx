@@ -22,6 +22,7 @@
  * (30 min) when connected to an older server that doesn't broadcast it.
  */
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
+import { isEscapeConsumed } from '../hooks/useModalOverlay'
 import { useShallow } from 'zustand/react/shallow'
 import { formatDurationTerse, formatElapsedAgo, formatToolName } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
@@ -260,7 +261,7 @@ export function ActivityIndicator() {
       setPopoverOpen(false)
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !isEscapeConsumed(event)) {
         setPopoverOpen(false)
         // #4445 — WAI-ARIA APG: a disclosure-triggered dialog dismissed
         // via Escape should return focus to the invoker so keyboard users
