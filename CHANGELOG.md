@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Select text in a dashboard terminal and use Send to agent (button, or Cmd/Ctrl+Shift+E) to add it to a chat composer as an excerpt chip labelled with the terminal's name and capture time. The text goes out inside your own message, so it works on every provider and writes nothing to the terminal. From a shell tab you pick which open chat session receives it; a selection over 50,000 characters is refused with the reason, and text that looks like a secret gets a warning on the chip but is never altered (#8312).
+- The dashboard sidebar panel has an Agents tab listing the project's and your own custom agents with a one-line description; click or press Enter on one to insert `@name` at the caret in the composer. Agent and slash-command descriptions now come from the file's header instead of showing `---`.
 
 ### Changed
 
