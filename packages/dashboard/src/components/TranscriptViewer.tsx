@@ -62,6 +62,8 @@ export interface TranscriptViewerProps {
   error: string | null
   onClose: () => void
   onRetry: () => void
+  /** False when the answer was "unsupported": retrying cannot change it, so no Retry. */
+  canRetry?: boolean
   /**
    * #9649 — everything below is optional and computed by the caller (this
    * component stays presentational). A caller passing none of it renders the
@@ -206,7 +208,7 @@ export function withTranscriptToolFields(messages: ChatMessage[]): ChatMessage[]
 const NO_MESSAGES: ChatMessage[] = []
 
 export function TranscriptViewer({
-  conversationId, status, messages, error, onClose, onRetry,
+  conversationId, status, messages, error, onClose, onRetry, canRetry = true,
   canTakeOver = false, held = false, holderName = 'another app',
   takeoverPending = false, takeoverRefusal = null, onTakeOver, onRecheck, provider = null,
 }: TranscriptViewerProps) {
@@ -268,7 +270,9 @@ export function TranscriptViewer({
       </p>
       {held && (
         <p className="transcript-viewer-holder-banner" role="status" data-testid="transcript-viewer-holder-banner">
-          Open in {holderName}. Read-only here until it is closed there.
+          {resumeBlocked
+            ? `Open in ${holderName}. Read-only here.`
+            : `Open in ${holderName}. Read-only here until it is closed there.`}
         </p>
       )}
       {!held && showTakeOver && (sawHolder || !!takeoverRefusal) && (
@@ -319,7 +323,7 @@ export function TranscriptViewer({
               aria-describedby={showAnyReason ? 'transcript-viewer-take-over-reason' : undefined}
               onClick={onTakeOver}
             >
-              {neverHeld
+              {neverHeld || resumeBlocked
                 ? (takeoverPending ? 'Resuming…' : resumeConversationLabel(provider))
                 : (takeoverPending ? 'Taking over…' : 'Take over')}
             </button>
@@ -332,7 +336,7 @@ export function TranscriptViewer({
                 {reasonText}
               </span>
             )}
-            {held && onRecheck && (
+            {held && onRecheck && !resumeBlocked && (
               <button
                 type="button"
                 className="transcript-viewer-button transcript-viewer-button-tall"
@@ -344,7 +348,7 @@ export function TranscriptViewer({
             )}
           </div>
         )}
-        {status === 'error' && (
+        {status === 'error' && canRetry && (
           <button
             type="button"
             className="transcript-viewer-button"

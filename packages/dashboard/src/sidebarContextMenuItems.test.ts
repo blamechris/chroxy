@@ -150,6 +150,35 @@ describe('buildSidebarContextMenuItems', () => {
       expect(viewConversation).toHaveBeenCalledWith('conv-123', '/home/user/projects/api', 'gemini')
     })
 
+    // #7828 — one id listed under two providers: the menu acts on the row it was
+    // opened from, by id AND provider.
+    it('with the same id under claude and codex, each row\'s menu is its own', () => {
+      const history = [
+        makeConversation({ provider: 'claude', preview: 'claude copy' }),
+        makeConversation({ provider: 'codex', preview: 'codex copy', cwd: '/codex/cwd' }),
+      ]
+      for (const [provider, label, cwd] of [
+        ['claude', 'Resume Conversation', '/home/user/projects/api'],
+        ['codex', 'Resume Codex Thread', '/codex/cwd'],
+      ] as const) {
+        const viewConversation = vi.fn()
+        const resumeConversation = vi.fn()
+        const items = buildSidebarContextMenuItems(
+          makeArgs({
+            target: { type: 'resumable', conversationId: 'conv-123', provider },
+            conversationHistory: history,
+            viewConversation,
+            resumeConversation,
+          }),
+        )
+        expect(items.find(i => i.id === 'resume')?.label).toBe(label)
+        items.find(i => i.id === 'view')?.onClick?.()
+        expect(viewConversation).toHaveBeenCalledWith('conv-123', cwd, provider)
+        items.find(i => i.id === 'resume')?.onClick?.()
+        expect(resumeConversation).toHaveBeenCalledWith('conv-123', cwd, provider)
+      }
+    })
+
     it('Resume does not call viewConversation', () => {
       const viewConversation = vi.fn()
       const resumeConversation = vi.fn()

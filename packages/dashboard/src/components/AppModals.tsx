@@ -215,6 +215,7 @@ export function AppModals(props: AppModalsProps) {
           status={props.transcriptViewer.status}
           messages={props.transcriptViewer.messages}
           error={props.transcriptViewer.error}
+          canRetry={!props.transcriptViewer.unsupported}
           onClose={props.onTranscriptViewerClose}
           onRetry={() => {
             if (props.transcriptViewer.conversationId) {

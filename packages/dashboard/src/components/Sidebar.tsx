@@ -26,7 +26,7 @@ import {
 } from '../store/persistence'
 import { moveItem, orderToIds } from '../utils/reorderById'
 import { isImeComposing } from '../utils/ime'
-import { outsideConversationAction } from '../utils/outsideConversationAction'
+import { outsideConversationAction, outsideConversationCue } from '../utils/outsideConversationAction'
 import { useShortcutRegistry } from '../shortcuts/useShortcutRegistry'
 import { formatBindingForAria } from '../shortcuts/registry'
 
@@ -95,6 +95,8 @@ export interface ContextMenuTarget {
   path?: string
   sessionId?: string
   conversationId?: string
+  /** #7828: for a resumable row, the provider its listing recorded (null when none). */
+  provider?: string | null
 }
 
 export interface SidebarProps {
@@ -788,7 +790,7 @@ export function Sidebar({
       const isCollapsed = filter ? false : (collapsed[repo.path] ?? false)
       if (!isCollapsed) {
         for (const s of repo.activeSessions) ids.push(`session:${s.sessionId}`)
-        for (const c of repo.resumableSessions) ids.push(`resumable:${c.conversationId}`)
+        for (const c of repo.resumableSessions) ids.push(`resumable:${c.provider ?? ''}:${c.conversationId}`)
       }
     }
     return ids
@@ -1138,10 +1140,10 @@ export function Sidebar({
                         {/* Resumable sessions */}
                         {repo.resumableSessions.map(conv => (
                           <div
-                            key={conv.conversationId}
+                            key={`${conv.provider ?? ''}:${conv.conversationId}`}
                             role="treeitem"
                             aria-selected={false}
-                            tabIndex={visibleIds.indexOf(`resumable:${conv.conversationId}`) === focusedIndex ? 0 : -1}
+                            tabIndex={visibleIds.indexOf(`resumable:${conv.provider ?? ''}:${conv.conversationId}`) === focusedIndex ? 0 : -1}
                             className="sidebar-resumable-item"
                             data-testid={`resumable-item-${conv.conversationId}`}
                             // #4939: resumable rows sit inside the outer
@@ -1174,16 +1176,16 @@ export function Sidebar({
                               // rows above).
                               e.preventDefault()
                               e.stopPropagation()
-                              onContextMenu({ type: 'resumable', conversationId: conv.conversationId }, e)
+                              onContextMenu({ type: 'resumable', conversationId: conv.conversationId, provider: conv.provider ?? null }, e)
                             }}
                             // #4392: keyboard invocation (ContextMenu /
                             // Shift+F10), see matching binding on session
                             // rows above.
-                            onKeyDown={e => invokeContextMenuFromKey(e, { type: 'resumable', conversationId: conv.conversationId })}
+                            onKeyDown={e => invokeContextMenuFromKey(e, { type: 'resumable', conversationId: conv.conversationId, provider: conv.provider ?? null })}
                           >
                             <span
                               className="sidebar-resumable-dot"
-                              title={outsideConversationAction(conv) === 'view' ? 'Opens as a read-only transcript' : 'Resumable conversation'}
+                              title={outsideConversationAction(conv) === 'view' ? 'Opens read-only' : 'Resumable conversation'}
                             />
                             <span className="sidebar-session-name">
                               {conv.preview || 'Untitled conversation'}
@@ -1191,6 +1193,14 @@ export function Sidebar({
                             {conv.provider === 'codex' && (
                               <span className="sidebar-resumable-provider" data-testid={`resumable-provider-${conv.conversationId}`}>
                                 Codex
+                              </span>
+                            )}
+                            {outsideConversationCue(conv) && (
+                              <span
+                                className="sidebar-resumable-in-use"
+                                data-testid={`resumable-view-only-${conv.conversationId}`}
+                              >
+                                {outsideConversationCue(conv)}
                               </span>
                             )}
                             {conv.inUseLabel && (

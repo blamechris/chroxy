@@ -15,3 +15,13 @@ export function outsideConversationAction(row: { inUseLabel?: string | null; pro
   // #7828: a conversation whose provider cannot be resumed from here is read-only too.
   return row.inUseLabel || !conversationCanResume(row.provider) ? 'view' : 'resume'
 }
+
+/**
+ * Short visible cue for a row that opens the read-only viewer only because its
+ * provider cannot be resumed from here. A row another app holds shows its own
+ * "Open in …" label instead, so it gets no cue (null). Shared by the sidebar and
+ * the Welcome screen.
+ */
+export function outsideConversationCue(row: { inUseLabel?: string | null; provider?: string | null }): string | null {
+  return !row.inUseLabel && !conversationCanResume(row.provider) ? 'View only' : null
+}

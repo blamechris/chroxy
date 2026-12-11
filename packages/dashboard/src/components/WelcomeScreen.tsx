@@ -6,7 +6,7 @@
  * main-content area when session list is empty.
  */
 import { formatShortcutKeys } from '../utils/platform'
-import { outsideConversationAction } from '../utils/outsideConversationAction'
+import { outsideConversationAction, outsideConversationCue } from '../utils/outsideConversationAction'
 
 export interface RecentSession {
   conversationId: string
@@ -107,7 +107,7 @@ export function WelcomeScreen({
             <h2 className="welcome-section-title">Recent Sessions</h2>
             <ul className="welcome-recent-items">
               {recent.map(session => (
-                <li key={session.conversationId} data-testid={`welcome-recent-item-${session.conversationId}`}>
+                <li key={`${session.provider ?? ''}:${session.conversationId}`} data-testid={`welcome-recent-item-${session.conversationId}`}>
                   <button
                     type="button"
                     className="welcome-recent-btn"
@@ -127,6 +127,14 @@ export function WelcomeScreen({
                       >
                         {abbreviatePath(session.cwd)}
                       </span>
+                      {outsideConversationCue(session) && (
+                        <span
+                          className="welcome-recent-in-use"
+                          data-testid={`welcome-recent-view-only-${session.conversationId}`}
+                        >
+                          {outsideConversationCue(session)}
+                        </span>
+                      )}
                       {session.inUseLabel && (
                         <span
                           className="welcome-recent-in-use"

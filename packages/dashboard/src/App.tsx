@@ -48,6 +48,7 @@ import type { ContextOccupancy } from '@chroxy/store-core'
 import type { SessionNotification } from './store/types'
 import { isSessionListed } from './store/utils'
 
+import { findConversation } from './utils/findConversation'
 import { Sidebar, type RepoNode, type ContextMenuTarget } from './components/Sidebar'
 import { toActiveSessionNode } from './lib/sidebar-session-node'
 import { resolveActivePrimaryClientId } from './components/ViewersIndicator'
@@ -2923,11 +2924,11 @@ export function App() {
   // list is re-checked (focus, visibility, every 15 s) so the viewer notices
   // when the holder lets go.
   const viewedConversationId = transcriptViewer.conversationId
+  const viewedProvider = transcriptViewer.provider ?? null
   const viewedConversation = useMemo(() => {
     if (!viewedConversationId) return undefined
-    const lowered = viewedConversationId.toLowerCase()
-    return conversationHistory.find(c => c.conversationId.toLowerCase() === lowered)
-  }, [viewedConversationId, conversationHistory])
+    return findConversation(conversationHistory, viewedConversationId, viewedProvider)
+  }, [viewedConversationId, viewedProvider, conversationHistory])
   const viewedConversationHeld = viewedConversation?.inUse === true
   useHeldConversationRecheck(!!viewedConversationId && viewedConversationHeld, fetchConversationHistory)
   const transcriptViewerTakeover = useMemo(() => ({

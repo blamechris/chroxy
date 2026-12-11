@@ -76,6 +76,15 @@ describe('takeOverViewedConversation (#9649)', () => {
     expect('provider' in payload).toBe(false)
   })
 
+  it('a takeover for one of two rows sharing an id uses that row\'s cwd and provider (#7828)', async () => {
+    const { store, socket } = await openViewer({ provider: 'codex' }, [
+      conv(ID, { provider: 'claude', cwd: '/claude/cwd' }),
+      conv(ID, { provider: 'codex', cwd: '/codex/cwd' }),
+    ])
+    store.getState().takeOverViewedConversation()
+    expect(sentPayloads(socket)).toEqual([{ type: 'resume_conversation', conversationId: ID, cwd: '/codex/cwd', provider: 'codex' }])
+  })
+
   it('does not send twice while a takeover is pending', async () => {
     const { store, socket } = await openViewer()
     store.getState().takeOverViewedConversation()

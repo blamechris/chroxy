@@ -633,19 +633,17 @@ describe('TranscriptViewer failure states and Resume wording (#7828)', () => {
     ['Not authorized to view this conversation'],
     ['Unknown transcript provider: acme'],
   ])('renders the reason as plain words and no transcript body: %s', (reason) => {
-    const { unmount } = render(<TranscriptViewer {...base} error={reason} />)
+    render(<TranscriptViewer {...base} error={reason} />)
     expect(screen.getByTestId('transcript-viewer-error')).toHaveTextContent(reason)
     expect(screen.queryByTestId('transcript-viewer-empty')).toBeNull()
     expect(screen.queryByText('Hello from the transcript')).toBeNull()
-    unmount()
   })
 
   it('renders markup in a server reason as text, not as elements', () => {
-    const { unmount } = render(<TranscriptViewer {...base} error="<b>bold</b> reason" />)
+    render(<TranscriptViewer {...base} error="<b>bold</b> reason" />)
     const box = screen.getByTestId('transcript-viewer-error')
     expect(box.textContent).toBe('<b>bold</b> reason')
     expect(box.querySelector('b')).toBeNull()
-    unmount()
   })
 
   it('names Resume per provider and says it is not the read-only view', () => {
@@ -654,14 +652,13 @@ describe('TranscriptViewer failure states and Resume wording (#7828)', () => {
     expect(screen.getByTestId('transcript-viewer-take-over')).toHaveTextContent('Resume Codex Thread')
     expect(screen.getByTestId('transcript-viewer-readonly-badge')).toHaveTextContent('viewing does not resume')
     a.unmount()
-    const b = render(<TranscriptViewer {...props} provider="claude" />)
+    render(<TranscriptViewer {...props} provider="claude" />)
     expect(screen.getByTestId('transcript-viewer-take-over')).toHaveTextContent('Resume Conversation')
-    b.unmount()
   })
 
   it('a provider that cannot be resumed gets a disabled Resume with its reason tied by aria-describedby', () => {
     const onTakeOver = vi.fn()
-    const { unmount } = render(
+    render(
       <TranscriptViewer {...base} status="ready" error={null} canTakeOver onTakeOver={onTakeOver} provider="gemini" />,
     )
     const btn = screen.getByTestId('transcript-viewer-take-over')
@@ -671,6 +668,41 @@ describe('TranscriptViewer failure states and Resume wording (#7828)', () => {
     expect(btn.getAttribute('aria-describedby')).toBe(reason.id)
     fireEvent.click(btn)
     expect(onTakeOver).not.toHaveBeenCalled()
-    unmount()
+  })
+
+  it('cannot resume AND held: resume label, disabled, cannot-resume reason, no Check again, no promise of taking over', () => {
+    render(
+      <TranscriptViewer
+        {...base} status="ready" error={null} canTakeOver held provider="gemini"
+        holderName="a terminal" onTakeOver={vi.fn()} onRecheck={vi.fn()}
+      />,
+    )
+    const btn = screen.getByTestId('transcript-viewer-take-over')
+    expect(btn).toHaveTextContent('Resume Conversation')
+    expect(btn).toBeDisabled()
+    const reason = document.getElementById(btn.getAttribute('aria-describedby') ?? '')
+    expect(reason).not.toBeNull()
+    expect(reason!.textContent).toBe("Gemini conversations can't be resumed from here.")
+    expect(screen.queryByTestId('transcript-viewer-recheck')).toBeNull()
+    expect(screen.getByTestId('transcript-viewer-holder-banner').textContent).toBe('Open in a terminal. Read-only here.')
+  })
+
+  it('cannot resume after a refused takeover: still no Take over label and no Check again', () => {
+    render(
+      <TranscriptViewer
+        {...base} status="ready" error={null} canTakeOver provider="gemini" takeoverRefusal="Held."
+        onTakeOver={vi.fn()} onRecheck={vi.fn()}
+      />,
+    )
+    expect(screen.getByTestId('transcript-viewer-take-over')).toHaveTextContent('Resume Conversation')
+    expect(screen.queryByTestId('transcript-viewer-recheck')).toBeNull()
+  })
+
+  it('Retry is offered for an ordinary error and withheld when retrying cannot help', () => {
+    const a = render(<TranscriptViewer {...base} error="Transcript file not found" />)
+    expect(screen.getByTestId('transcript-viewer-retry')).toBeInTheDocument()
+    a.unmount()
+    render(<TranscriptViewer {...base} error="Not available" canRetry={false} />)
+    expect(screen.queryByTestId('transcript-viewer-retry')).toBeNull()
   })
 })

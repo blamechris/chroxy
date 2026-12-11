@@ -93,6 +93,7 @@ import { registerSummarizeRequest, cancelSummarizeRequest, rejectAllSummarizeReq
 import { armSchedulerRequest, failAllSchedulerRequests, SCHEDULER_DISCONNECT_ERROR } from './scheduledTaskRequests';
 import { formatQuestionAnswerSummary } from '../utils/questionAnswerSummary';
 import { getLocalConnectionToken } from '../utils/local-auth';
+import { findConversation } from '../utils/findConversation';
 import { isLocalDaemonUrl } from '../utils/daemon-origin';
 import { buildAutoModeConfirmMessage } from '../lib/auto-mode-confirm';
 import { hasInterruptibleWork, isAwaitingFirstOutput, isSessionBusy } from '../lib/session-busy';
@@ -6426,8 +6427,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const viewer = get().transcriptViewer;
     const viewedId = viewer.conversationId;
     if (!viewedId || viewer.takeoverPending) return;
-    const lowered = viewedId.toLowerCase();
-    const listed = get().conversationHistory.find(c => c.conversationId.toLowerCase() === lowered);
+    const listed = findConversation(get().conversationHistory, viewedId, viewer.provider);
     const payload = buildResumePayload(viewedId, listed?.cwd ?? undefined, listed?.provider ?? viewer.provider);
     const { socket } = get();
     // wsSend's result must be checked: a false return reached no wire, so

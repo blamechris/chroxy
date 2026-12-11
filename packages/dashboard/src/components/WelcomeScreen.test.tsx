@@ -151,6 +151,40 @@ describe('WelcomeScreen', () => {
     expect(screen.queryByTestId('welcome-recent-in-use-free')).toBeNull()
   })
 
+  // #7828: a free row whose provider cannot be resumed is view-only, with a cue.
+  it('a recent conversation whose provider cannot resume opens the viewer with it and shows a cue', () => {
+    const onResumeSession = vi.fn()
+    const onViewConversation = vi.fn()
+    renderWelcome({
+      onResumeSession,
+      onViewConversation,
+      recentSessions: [
+        { conversationId: 'gm', preview: 'Gemini chat', cwd: '/a/b', updatedAt: Date.now(), inUseLabel: null, provider: 'gemini' },
+        { conversationId: 'cl', preview: 'Claude chat', cwd: '/a/b', updatedAt: Date.now(), inUseLabel: null, provider: 'claude' },
+      ],
+    })
+    const btn = within(screen.getByTestId('welcome-recent-item-gm')).getByRole('button')
+    expect(screen.getByTestId('welcome-recent-view-only-gm')).toHaveTextContent('View only')
+    expect(btn).toHaveTextContent('View only')
+    expect(screen.queryByTestId('welcome-recent-view-only-cl')).toBeNull()
+    fireEvent.click(btn)
+    expect(onViewConversation).toHaveBeenCalledWith('gm', '/a/b', 'gemini')
+    expect(onResumeSession).not.toHaveBeenCalled()
+  })
+
+  it('two rows with one id and different providers render without a duplicate-key warning', () => {
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    renderWelcome({
+      recentSessions: [
+        { conversationId: 'dup', preview: 'A', cwd: '/a', updatedAt: 2, provider: 'claude' },
+        { conversationId: 'dup', preview: 'B', cwd: '/a', updatedAt: 1, provider: 'codex' },
+      ],
+    })
+    const warned = spy.mock.calls.some(c => String(c[0]).includes('same key'))
+    spy.mockRestore()
+    expect(warned).toBe(false)
+  })
+
   // #9649: a held conversation is viewed read-only; resuming it is always refused.
   it('clicking a held recent conversation opens the viewer and does not resume', () => {
     const onResumeSession = vi.fn()

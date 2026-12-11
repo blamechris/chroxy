@@ -232,6 +232,7 @@ import {
   FOLDER_TRUST_FALLBACK_ERROR,
 } from '@chroxy/store-core'
 import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS } from '@chroxy/protocol'
+import { findConversation } from '../utils/findConversation';
 import { transcriptUnsupportedMessage } from '../lib/conversation-provider'
 import { clearTakeoverTimer } from './takeover-timer';
 import type { ServerFailedRestoresListMessage, ServerFailedRestoreHistoryMessage, ServerArchivedSessionsListMessage, ServerArchivedSessionHistoryMessage, ServerDeleteArchivedSessionResultMessage, ServerRestoreArchivedSessionResultMessage, ServerSessionArchivePolicyResultMessage, ServerFolderTrustStateMessage, ServerFolderTrustResultMessage } from '@chroxy/protocol'
@@ -2610,7 +2611,7 @@ function handleConversationInUse(msg: Record<string, unknown>, conversationId: s
   // A viewer already open on a DIFFERENT conversation is not replaced (that would
   // drop its pending takeover): the refusal gets the generic handling instead.
   if (viewer.conversationId) return false;
-  const listed = get().conversationHistory.find(c => c.conversationId.toLowerCase() === lowered);
+  const listed = findConversation(get().conversationHistory, conversationId);
   get().requestConversationTranscript(
     listed?.conversationId ?? conversationId,
     listed?.cwd ?? undefined,
@@ -5864,6 +5865,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
             transcriptViewer: {
               ...viewer,
               status: 'error',
+              unsupported: msg.reason === 'unsupported',
               // #7828: an `unsupported` provider gets a provider-specific message
               // (keyed on the stable `reason`, never the text); anything else, or an
               // untagged conversation, keeps the server's own reason.
