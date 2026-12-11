@@ -14,6 +14,8 @@
  */
 import { describe, it, expect } from 'vitest'
 import { DEFAULT_SHORTCUTS } from './defaults'
+import { createShortcutRegistry } from './registry'
+import { buildShortcutEntries } from './buildShortcutEntries'
 
 describe('DEFAULT_SHORTCUTS', () => {
   describe('#4949 sessionbar reorder lift entry', () => {
@@ -92,6 +94,32 @@ describe('DEFAULT_SHORTCUTS', () => {
 
     it('groups under navigation (with the palette / settings / quick-open entries)', () => {
       expect(entry?.category).toBe('navigation')
+    })
+  })
+
+  // #8312 — Send to agent. The chord must not collide with another global
+  // shortcut (the registry would shadow one of them) and must be listed in the
+  // cheat sheet like every other registry entry.
+  describe('terminal.sendSelection entry (#8312)', () => {
+    const entry = DEFAULT_SHORTCUTS.find(s => s.id === 'terminal.sendSelection')
+
+    it('exists, global, bound to Cmd/Ctrl+Shift+E', () => {
+      expect(entry, 'missing terminal.sendSelection entry').toBeDefined()
+      expect(entry?.scope).toBe('global')
+      expect(entry?.defaultBinding).toBe('cmd+shift+e')
+    })
+
+    it('shares its default chord with no other global shortcut', () => {
+      const same = DEFAULT_SHORTCUTS.filter(
+        s => s.scope === 'global' && s.id !== entry?.id && s.defaultBinding.toLowerCase() === entry?.defaultBinding,
+      )
+      expect(same.map(s => s.id)).toEqual([])
+    })
+
+    it('shows up in the cheat sheet', () => {
+      const registry = createShortcutRegistry(DEFAULT_SHORTCUTS)
+      const rows = buildShortcutEntries(registry, true, true)
+      expect(rows.some(r => /terminal selection/i.test(r.description))).toBe(true)
     })
   })
 })

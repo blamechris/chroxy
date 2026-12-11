@@ -138,7 +138,7 @@ export interface InputBarProps {
    * If the prop is omitted, paste behaviour is unchanged. */
   onLargePaste?: (text: string) => string
   /** #3797 — chips for collapsed pastes currently in the composer. */
-  pastedTextBlocks?: { id: number; content: string }[]
+  pastedTextBlocks?: { id: number; content: string; label?: string; secretWarning?: boolean }[]
   /** #3797 — click handler for the eye / chip body (open the inspect modal). */
   onInspectPastedText?: (id: number) => void
   /** #3797 — × handler that removes the chip and strips the inline marker. */
@@ -1351,6 +1351,8 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
                 id={block.id}
                 lineCount={lineCount}
                 charCount={block.content.length}
+                label={block.label}
+                secretWarning={block.secretWarning}
                 onInspect={onInspectPastedText ?? (() => {})}
                 onRemove={onRemovePastedText ?? (() => {})}
               />

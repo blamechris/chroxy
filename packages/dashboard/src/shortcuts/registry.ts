@@ -58,6 +58,13 @@ export interface ShortcutDef {
    * inside `matchEvent` when the caller passes a target element.
    */
   disabledInTextInput?: boolean
+  /**
+   * When true, a binding only matches if it includes Ctrl/Cmd or Alt. A user
+   * rebind to a bare key (or Shift+key) is then treated as not matching, so a
+   * shortcut that fires while a terminal or text field has focus can never
+   * swallow ordinary typing (#8312).
+   */
+  requiresModifier?: boolean
 }
 
 export interface ShortcutListEntry extends ShortcutDef {
@@ -509,6 +516,7 @@ export function createShortcutRegistry(defs: readonly ShortcutDef[]): ShortcutRe
         // so `enabled` and `disabledInTextInput` short-circuit cleanly
         // without affecting conflict detection.
         if (def.disabledInTextInput && inTextInput) continue
+        if (def.requiresModifier && !parsed.meta && !parsed.alt) continue
         if (def.enabled && !def.enabled()) continue
         return def.id
       }

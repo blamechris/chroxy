@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Select text in a dashboard terminal and use Send to agent (button, or Cmd/Ctrl+Shift+E) to add it to a chat composer as an excerpt chip labelled with the terminal's name and capture time. The text goes out inside your own message, so it works on every provider and writes nothing to the terminal. From a shell tab you pick which open chat session receives it; a selection over 50,000 characters is refused with the reason, and text that looks like a secret gets a warning on the chip but is never altered (#8312).
+
 ### Changed
 
 - A bare Claude alias (`opus`, `sonnet`, `fable`, `haiku`) is now priced as the newest generation of its family in the catalog instead of the older head its picker row pins, and an Anthropic API-key turn started on an alias is priced as the model the API reports. Providers that carry their own rates (config-driven endpoints, DeepSeek, Gemini, Ollama) are priced exactly as before. Picker entries, saved sessions and context windows are unchanged (#8701).
@@ -14,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Codex: the tokens a sub-agent spends are now counted in the session's usage and cost, once, on top of the parent thread's, instead of being dropped; the context meter still shows only the parent's (#8752).
 - Billing labels no longer say "Included (subscription)" when the host `claude` login is a Console API key. `chroxy doctor` warns and names the login method (and says so when it cannot confirm the login kind), the `claude-sdk` and `claude` providers advertise `api-key` billing for such a host, and an SDK session that reports it is using an API key is listed as `api-key`. Hosts signed in with claude.ai are unchanged (#9659).
 - New Session: a connection choice no longer repeats a word its label already says ("Codex — ChatGPT subscription · native", not "… · native · subscription"), and the Codex sandbox "Default" option names the mode this daemon resolves it to ("Default — Workspace write"; "Default (daemon setting)" against an older daemon) (#8611).
 - Codex: a turn that ends in an error, a usage-limit stop or a Stop that Codex reports as an error no longer drops its tokens from the session's usage and cost, and tokens Codex reports after a turn has ended are counted with the next turn instead of being lost (#7804).
