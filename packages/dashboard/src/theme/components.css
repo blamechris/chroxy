@@ -5390,6 +5390,25 @@ button.sidebar-token-view-session-row:hover {
   cursor: not-allowed;
 }
 
+/* #8222: Submit and, while it is disabled, the reason beside it. A row so the
+   card keeps its height when the line goes away on the last answer. */
+.question-multi-submit-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 8px;
+}
+
+.question-multi-submit-row .question-multi-submit {
+  margin-top: 0;
+}
+
+.question-multi-submit-row .disabled-reason {
+  flex-basis: auto;
+  margin-top: 0;
+}
+
 .question-multi-submit:focus-visible {
   outline: 2px solid var(--accent-purple);
   outline-offset: 2px;
@@ -8410,6 +8429,26 @@ button.sidebar-token-view-session-row:hover {
 .advanced-section .form-field > .form-hint {
   flex-basis: 100%;
   margin-left: 0;
+}
+
+/* #8222: the visible reason a control is greyed out (DisabledReason). Same
+   size and colours as .form-hint / .perm-disconnected-hint, with no checkbox
+   indent so it sits flush under any control; flex-basis keeps it a full-width
+   line when its parent is a wrapping flex row. */
+.disabled-reason {
+  flex-basis: 100%;
+  margin-top: 4px;
+  font-size: var(--text-xs, 11px);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.disabled-reason--muted {
+  color: var(--text-muted);
+}
+
+.disabled-reason--warn {
+  color: var(--accent-orange);
 }
 
 .provider-select {

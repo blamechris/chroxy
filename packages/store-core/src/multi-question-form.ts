@@ -99,6 +99,29 @@ export function buildAnswersMap(
 }
 
 /**
+ * The ONE rule for "this question counts as answered": a multi-select question
+ * always does (the SDK accepts zero selections for it), a single-select one
+ * does once a value is chosen. `computeCanSubmit` and the "N of M answered"
+ * line both read it, so the count and the enabled state cannot disagree.
+ */
+export function isQuestionAnswered(
+  question: ChatMessageQuestion,
+  idx: number,
+  state: MultiQuestionFormState,
+): boolean {
+  if (question.multiSelect) return true
+  return state.singleSelectByIdx[idx] != null
+}
+
+/** How many questions count as answered under `isQuestionAnswered`. */
+export function countAnsweredQuestions(
+  questions: ChatMessageQuestion[],
+  state: MultiQuestionFormState,
+): number {
+  return questions.reduce((n, q, idx) => (isQuestionAnswered(q, idx, state) ? n + 1 : n), 0)
+}
+
+/**
  * Submit is enabled only when every single-select question has a choice.
  * Multi-select questions are always allowed to be empty (the SDK accepts
  * zero selections for multi-select).
@@ -107,10 +130,20 @@ export function computeCanSubmit(
   questions: ChatMessageQuestion[],
   state: MultiQuestionFormState,
 ): boolean {
-  return questions.every((q, idx) => {
-    if (q.multiSelect) return true
-    return state.singleSelectByIdx[idx] != null
-  })
+  return questions.every((q, idx) => isQuestionAnswered(q, idx, state))
+}
+
+/**
+ * Why Submit is disabled (#8222): "Answer every question to submit — 2 of 3
+ * answered." Null once Submit is enabled. Derived from `computeCanSubmit`
+ * itself, so it is shown exactly while Submit is disabled.
+ */
+export function deriveSubmitReason(
+  questions: ChatMessageQuestion[],
+  state: MultiQuestionFormState,
+): string | null {
+  if (computeCanSubmit(questions, state)) return null
+  return `Answer every question to submit — ${countAnsweredQuestions(questions, state)} of ${questions.length} answered.`
 }
 
 /**
