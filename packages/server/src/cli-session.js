@@ -1277,7 +1277,7 @@ export class CliSession extends BaseSession {
     this._turnToolIds.add(toolUseId)
     // The line that completed the block armed the timers before it was handled: re-arm now
     // rather than at the next line, so the stall gate sees the new set.
-    this._armResultTimeout()
+    this._rearmTimersIfArmed()
   }
 
   /**
@@ -1287,7 +1287,7 @@ export class CliSession extends BaseSession {
    */
   _trackToolStart(toolUseId, tool) {
     super._trackToolStart(toolUseId, tool)
-    if (this._isBusy && this._turnToolIds.size > 0) this._armResultTimeout()
+    if (this._isBusy && this._turnToolIds.size > 0) this._rearmTimersIfArmed()
   }
 
   _trackToolResult(toolUseId) {
@@ -1296,8 +1296,19 @@ export class CliSession extends BaseSession {
     if (this._turnToolIds.delete(toolUseId) && this._turnToolIds.size === 0 && this._isBusy) {
       // Drained: the tool_result line armed the timers BEFORE it was handled (no stall timer,
       // the tool was still in flight), so re-arm for the silence that follows it.
-      this._armResultTimeout()
+      this._rearmTimersIfArmed()
     }
+  }
+
+  /**
+   * #9287: re-evaluate the stall gate after the executing-tool set changed mid-line. Only
+   * when the silence timers are already running: on a live stdout line `_handleStdoutLine`
+   * armed them just before this, and with none running (paused for a pending permission,
+   * or an event fed in without a stdout line) there is nothing to re-evaluate -- arming here
+   * would start real multi-hour timers that nothing clears.
+   */
+  _rearmTimersIfArmed() {
+    if (this._resultTimeout || this._hardTimeout || this._streamStallTimeout) this._armResultTimeout()
   }
 
   /**
