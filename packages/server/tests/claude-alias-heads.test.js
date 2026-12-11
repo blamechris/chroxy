@@ -4,6 +4,9 @@ import {
   CLAUDE_FALLBACK_MODELS,
   CLAUDE_PRICING_USD_PER_MTOK,
   CLAUDE_CLI_MODEL_ALIASES,
+  CLAUDE_FAMILY_ID_RE,
+  claudeGeneration,
+  resolveClaudeAliasTarget,
   ONE_M_SUFFIX,
 } from '../src/claude-model-catalog.js'
 
@@ -12,17 +15,24 @@ import {
  * `fable` / `haiku`) must not be left behind when a newer generation lands.
  *
  * The alias rows carry a concrete `fullId` (`opus` -> `claude-opus-4-8`) that
- * keys `resolvePricingKey('opus')`, `resolveModelId('opus')` before discovery
- * and the cold-start window. The installed Claude Code resolves the alias
+ * is the id `resolveModelId('opus')` returns before discovery. The installed Claude Code resolves the alias
  * itself (observed: `opus` -> `claude-opus-5-5` on Claude Code 2.1.296), so a
- * row that names an older head prices and sizes an alias session as the
+ * row that names an older head prices an alias session as the
  * previous generation. Nothing noticed: every row was individually valid.
  *
  * What this pins, from the catalog alone:
  *   1. every alias row's fullId is a model the catalog can price (base entry,
  *      and a `[1m]` entry carrying a longContext block when the window is 1M);
  *   2. every alias row's fullId has a context window;
- *   3. each alias names the NEWEST generation of its family that the catalog
+ *   3. what an alias NAME resolves to (resolveClaudeAliasTarget, which drives
+ *      the `opus` / `sonnet` / ... pricing lookups) is DERIVED as the newest
+ *      generation of the family, so it cannot go stale: this pins that the
+ *      derived target is that newest generation and is priced;
+ *   4. every `claude-<family>-...` id in the rows and the pricing keys parses
+ *      under the family grammar (an id the grammar cannot read would be
+ *      skipped by the ordering and could hide a newer generation), and an
+ *      alias row that does not parse fails explicitly;
+ *   5. each alias ROW names the NEWEST generation of its family that the catalog
  *      knows, unless ALIAS_HEAD_EXCEPTIONS records a deliberate, reasoned
  *      exception. An exception is itself pinned to the newest generation it
  *      was judged against: when a newer row lands the exception FAILS and the
@@ -31,38 +41,31 @@ import {
  *      needed (the alias caught up) also fails.
  */
 
-const FAMILY_RE = /^claude-(sonnet|opus|fable|haiku)-(\d{1,2})(?:-(\d{1,2}))?$/
-
 // Deliberate exceptions. Every entry needs a reason a reviewer can check.
 // `pinnedTo` is what the alias row names TODAY; `newest` is the newest family
 // generation the exception was judged against.
 const ALIAS_HEAD_EXCEPTIONS = Object.freeze({
-  // #8585 added the current generation as ADDITIONAL rows and kept the four
-  // alias rows on their previous heads on purpose ("changing them would
-  // silently change saved sessions and configured defaults"). Re-pointing an
-  // alias at a head that already has its own row also collides with the
-  // catalog's one-row-per-fullId roster (claude-current-models.test.js) and
-  // would drop the previous head's pricing, which sessions pinned to it still
-  // use. That needs an owner-level design (#8701), not a one-row edit, so the
-  // four aliases are recorded here rather than silently passing.
-  sonnet: { pinnedTo: 'claude-sonnet-4-6', newest: 'claude-sonnet-5-5', reason: '#8585 pinned; Claude Code resolution of `sonnet` unverified for >=2.1.280 (#8701)' },
-  opus: { pinnedTo: 'claude-opus-4-8', newest: 'claude-opus-5-5', reason: '#8585 pinned; Claude Code >=2.1.280 resolves `opus` to claude-opus-5-5 (#8701), row move needs the owner design above' },
-  fable: { pinnedTo: 'claude-fable-5', newest: 'claude-fable-5-1', reason: '#8585 pinned; Claude Code resolution of `fable` unverified (#8701)' },
-  haiku: { pinnedTo: 'claude-haiku-4-5', newest: 'claude-haiku-5-5', reason: '#8585 pinned; Claude Code resolution of `haiku` unverified for >=2.1.280 (#8701)' },
+  // The alias ROW is the id a roster chip, a saved session and a BYOK request
+  // carry, and #8585 pinned it on purpose ("changing them would silently change
+  // saved sessions and configured defaults"). Moving it would also collide with
+  // the one-row-per-fullId roster (claude-current-models.test.js) and drop the
+  // previous head's only pricing row. What an alias NAME prices as is
+  // not the row: it is resolveClaudeAliasTarget, derived from the newest row of
+  // the family and pinned by the 'alias names resolve to the newest generation'
+  // test below. So the row stays pinned for the reason here, and the lookups
+  // cannot go stale.
+  sonnet: { pinnedTo: 'claude-sonnet-4-6', newest: 'claude-sonnet-5-5', reason: '#8585 pinned for saved sessions; lookups on the name `sonnet` follow resolveClaudeAliasTarget (#8701)' },
+  opus: { pinnedTo: 'claude-opus-4-8', newest: 'claude-opus-5-5', reason: '#8585 pinned for saved sessions and BYOK requests; lookups on the name `opus` follow resolveClaudeAliasTarget (#8701)' },
+  fable: { pinnedTo: 'claude-fable-5', newest: 'claude-fable-5-1', reason: '#8585 pinned for saved sessions; lookups on the name `fable` follow resolveClaudeAliasTarget (#8701)' },
+  haiku: { pinnedTo: 'claude-haiku-4-5', newest: 'claude-haiku-5-5', reason: '#8585 pinned for saved sessions; lookups on the name `haiku` follow resolveClaudeAliasTarget (#8701)' },
 })
-
-function generation(fullId) {
-  const m = FAMILY_RE.exec(fullId)
-  if (!m) return null
-  return { family: m[1], rank: Number(m[2]) * 100 + Number(m[3] ?? 0) }
-}
 
 function newestByFamily(rows, pricing) {
   const ids = new Set(rows.map(m => m.fullId))
   for (const key of Object.keys(pricing)) ids.add(key.endsWith(ONE_M_SUFFIX) ? key.slice(0, -ONE_M_SUFFIX.length) : key)
   const newest = new Map()
   for (const fullId of ids) {
-    const g = generation(fullId)
+    const g = claudeGeneration(fullId)
     if (!g) continue
     const cur = newest.get(g.family)
     if (!cur || g.rank > cur.rank) newest.set(g.family, { rank: g.rank, fullId })
@@ -75,10 +78,25 @@ function newestByFamily(rows, pricing) {
 function aliasHeadProblems({ rows, pricing, exceptions }) {
   const problems = []
   const newest = newestByFamily(rows, pricing)
-  const aliasRows = rows.filter(m => CLAUDE_CLI_MODEL_ALIASES.has(m.id) && FAMILY_RE.test(m.fullId))
+  // Every id that names a Claude family must parse, or the ordering below skips
+  // it and a newer generation can hide behind a shape the grammar cannot read
+  // (e.g. a dated `claude-opus-5-6-20261201`).
+  const FAMILY_PREFIX_RE = /^claude-(sonnet|opus|fable|haiku)-/
+  const named = new Set(rows.map(m => m.fullId))
+  for (const key of Object.keys(pricing)) named.add(key.endsWith(ONE_M_SUFFIX) ? key.slice(0, -ONE_M_SUFFIX.length) : key)
+  for (const id of named) {
+    if (FAMILY_PREFIX_RE.test(id) && !CLAUDE_FAMILY_ID_RE.test(id)) problems.push(`${id}: names a Claude family but does not match the family id grammar, so the generation ordering would skip it`)
+  }
+  // An alias row is picked by its id alone, so one whose fullId cannot be
+  // parsed is reported rather than dropping out of the per-row checks.
+  const aliasRows = rows.filter(m => CLAUDE_CLI_MODEL_ALIASES.has(m.id) && FAMILY_PREFIX_RE.test(m.fullId))
   if (aliasRows.length === 0) problems.push('no alias rows found (the guard would pass vacuously)')
   for (const row of aliasRows) {
-    const g = generation(row.fullId)
+    const g = claudeGeneration(row.fullId)
+    if (!g) {
+      problems.push(`${row.id}: alias row fullId ${row.fullId} does not match the family id grammar`)
+      continue
+    }
     const head = newest.get(g.family)
     if (!pricing[row.fullId]) problems.push(`${row.id}: ${row.fullId} has no pricing entry`)
     if (!Number.isInteger(row.contextWindow) || row.contextWindow <= 0) problems.push(`${row.id}: ${row.fullId} has no context window`)
@@ -102,7 +120,7 @@ function aliasHeadProblems({ rows, pricing, exceptions }) {
 
 describe('#8701 alias rows follow the newest catalog generation', () => {
   it('the guard finds the alias rows (not vacuous)', () => {
-    const aliasIds = CLAUDE_FALLBACK_MODELS.filter(m => CLAUDE_CLI_MODEL_ALIASES.has(m.id) && FAMILY_RE.test(m.fullId)).map(m => m.id).sort()
+    const aliasIds = CLAUDE_FALLBACK_MODELS.filter(m => CLAUDE_CLI_MODEL_ALIASES.has(m.id) && CLAUDE_FAMILY_ID_RE.test(m.fullId)).map(m => m.id).sort()
     assert.deepEqual(aliasIds, ['fable', 'haiku', 'opus', 'sonnet'])
     assert.ok(newestByFamily(CLAUDE_FALLBACK_MODELS, CLAUDE_PRICING_USD_PER_MTOK).size >= 4, 'every family has a newest generation')
   })
@@ -144,5 +162,42 @@ describe('#8701 alias rows follow the newest catalog generation', () => {
     const rows = CLAUDE_FALLBACK_MODELS.map(m => (m.id === 'opus' ? { ...m, fullId: 'claude-opus-9-9' } : m))
     const problems = aliasHeadProblems({ rows, pricing: CLAUDE_PRICING_USD_PER_MTOK, exceptions: ALIAS_HEAD_EXCEPTIONS })
     assert.ok(problems.some(p => p.includes('claude-opus-9-9 has no pricing entry')), problems.join('\n'))
+  })
+
+  it('alias names resolve to the newest generation of their family, and it is priced', () => {
+    // Hand-written from the roster, not derived from resolveClaudeAliasTarget.
+    const expected = {
+      sonnet: 'claude-sonnet-5-5',
+      opus: 'claude-opus-5-5',
+      fable: 'claude-fable-5-1',
+      haiku: 'claude-haiku-5-5',
+    }
+    const newest = newestByFamily(CLAUDE_FALLBACK_MODELS, CLAUDE_PRICING_USD_PER_MTOK)
+    for (const [alias, fullId] of Object.entries(expected)) {
+      assert.equal(resolveClaudeAliasTarget(alias), fullId, alias)
+      assert.equal(newest.get(alias).fullId, fullId, `${alias}: the newest catalog generation`)
+      assert.ok(CLAUDE_PRICING_USD_PER_MTOK[fullId], `${alias}: target ${fullId} has pricing`)
+    }
+    assert.equal(resolveClaudeAliasTarget('opus-5-5'), null, 'a roster short id is not a family alias')
+    assert.equal(resolveClaudeAliasTarget('claude-opus-5-5'), null, 'a full id is not a family alias')
+    assert.equal(resolveClaudeAliasTarget(undefined), null)
+  })
+
+  it('an id the family grammar cannot parse fails explicitly (a dated row hides a newer generation)', () => {
+    const rows = [...CLAUDE_FALLBACK_MODELS, { id: 'opus-5-6-d', label: 'Opus 5.6', fullId: 'claude-opus-5-6-20261201', contextWindow: 1_000_000 }]
+    const problems = aliasHeadProblems({ rows, pricing: CLAUDE_PRICING_USD_PER_MTOK, exceptions: ALIAS_HEAD_EXCEPTIONS })
+    assert.ok(problems.some(p => p.startsWith('claude-opus-5-6-20261201: names a Claude family but does not match')), problems.join('\n'))
+  })
+
+  it('a pricing key the family grammar cannot parse fails explicitly, with or without [1m]', () => {
+    const pricing = { ...CLAUDE_PRICING_USD_PER_MTOK, 'claude-sonnet-5-6-20261201[1m]': CLAUDE_PRICING_USD_PER_MTOK['claude-sonnet-5-5[1m]'] }
+    const problems = aliasHeadProblems({ rows: CLAUDE_FALLBACK_MODELS, pricing, exceptions: ALIAS_HEAD_EXCEPTIONS })
+    assert.ok(problems.some(p => p.startsWith('claude-sonnet-5-6-20261201: names a Claude family')), problems.join('\n'))
+  })
+
+  it('an alias row that does not parse fails explicitly instead of dropping out', () => {
+    const rows = CLAUDE_FALLBACK_MODELS.map(m => (m.id === 'opus' ? { ...m, fullId: 'claude-opus-4-8-20251201' } : m))
+    const problems = aliasHeadProblems({ rows, pricing: CLAUDE_PRICING_USD_PER_MTOK, exceptions: ALIAS_HEAD_EXCEPTIONS })
+    assert.ok(problems.some(p => p.startsWith('opus: alias row fullId claude-opus-4-8-20251201 does not match')), problems.join('\n'))
   })
 })

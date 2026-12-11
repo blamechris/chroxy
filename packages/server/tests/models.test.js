@@ -652,10 +652,10 @@ describe('getModelPricing()', () => {
     assert.equal(p.cacheWrite, 3.75)
   })
 
-  it('returns pricing for short aliases (sonnet/opus/haiku)', () => {
-    assert.equal(getModelPricing('sonnet').input, 3.00)
-    assert.equal(getModelPricing('opus').output, 25.00)
-    assert.equal(getModelPricing('haiku').input, 1.00)
+  it('returns pricing for short aliases as the newest generation of the family (#8701)', () => {
+    assert.equal(getModelPricing('sonnet').input, 2.00)
+    assert.equal(getModelPricing('opus').output, 20.00)
+    assert.equal(getModelPricing('haiku').input, 0.10)
   })
 
   it('returns base rates matching the default-window entry for the [1m] suffix below threshold (#4087)', () => {
@@ -772,16 +772,16 @@ describe('getModelPricing()', () => {
   })
 
   describe('[1m] re-attach after fallback resolution (#4105 + #4107)', () => {
-    it('short-form opus[1m] routes to the explicit [1m] entry (flat pricing for Opus 4.8)', () => {
+    it('short-form opus[1m] routes to the explicit [1m] entry (flat pricing for the newest Opus)', () => {
       // resolvePricingKey walks: verbatim miss → strip [1m] → 'opus' table
-      // miss → fallback m.id === 'opus' → fullId 'claude-opus-4-8'. Before
-      // the fix, this returned the base entry (no longContext block);
-      // after, it re-attaches [1m] and returns 'claude-opus-4-8[1m]'
+      // miss → alias target 'claude-opus-5-5' (#8701). Before
+      // #4105, this returned the base entry (no longContext block);
+      // now it re-attaches [1m] and returns 'claude-opus-5-5[1m]'
       // with the longContext block (flat pricing — no >200K premium).
       const longOpus = getModelPricing('opus[1m]')
       assert.ok(longOpus, 'opus[1m] should resolve to a pricing entry')
       assert.ok(longOpus.longContext, 'opus[1m] must carry longContext block for drift guard (was missed pre-#4105)')
-      assert.equal(longOpus.longContext.input, 5.00, 'must be the flat input rate (no premium)')
+      assert.equal(longOpus.longContext.input, 4.00, 'must be the flat input rate (no premium)')
     })
 
     it('dated + [1m] combined form routes to the explicit [1m] entry', () => {
@@ -802,15 +802,13 @@ describe('getModelPricing()', () => {
       assert.equal(opus.longContext, undefined, 'opus (no [1m]) must stay on base entry')
     })
 
-    it('short-form sonnet[1m] falls back to base sonnet (no premium entry for sonnet)', () => {
-      // Operator error case: a user requests sonnet[1m] but no premium
-      // entry exists. Re-attach attempts 'claude-sonnet-4-6[1m]' → table
-      // miss → fall through to base 'claude-sonnet-4-6'. Pricing is
-      // still computable, just at base rates.
-      const sonnet1m = getModelPricing('sonnet[1m]')
-      assert.ok(sonnet1m, 'sonnet[1m] should resolve to *some* pricing')
-      assert.equal(sonnet1m.longContext, undefined, 'no sonnet [1m] entry → base rates apply')
-      assert.equal(sonnet1m.input, 3.00, 'base sonnet input rate')
+    it('a [1m] request on a family head with no [1m] entry falls back to base rates', () => {
+      // claude-sonnet-4-6 has no [1m] entry: re-attach attempts
+      // 'claude-sonnet-4-6[1m]' → table miss → base 'claude-sonnet-4-6'.
+      const sonnet1m = getModelPricing('claude-sonnet-4-6[1m]')
+      assert.ok(sonnet1m, 'should resolve to *some* pricing')
+      assert.equal(sonnet1m.longContext, undefined, 'no sonnet-4-6 [1m] entry → base rates apply')
+      assert.equal(sonnet1m.input, 3.00, 'base sonnet-4-6 input rate')
     })
 
     it('compute end-to-end: 300K input on opus[1m] uses flat rates (#4105 behavioural)', () => {
@@ -820,8 +818,8 @@ describe('getModelPricing()', () => {
       // selection in one assertion.
       const pricing = getModelPricing('opus[1m]')
       const cost = computePromptCostUsd({ input_tokens: 300_000, output_tokens: 0 }, pricing)
-      // 300K * 5/Mtok = 1.5 (flat rate, no premium for Opus 4.8)
-      assert.ok(Math.abs(cost - 1.5) < 1e-6, `expected 1.5 (flat), got ${cost}`)
+      // 300K * 4/Mtok = 1.2 (flat rate, no premium for Opus 5.5)
+      assert.ok(Math.abs(cost - 1.2) < 1e-6, `expected 1.2 (flat), got ${cost}`)
     })
   })
 })

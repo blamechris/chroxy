@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- A bare Claude alias (`opus`, `sonnet`, `fable`, `haiku`) is now priced as the newest generation of its family in the catalog instead of the older head its picker row pins, and an Anthropic API-key turn started on an alias is priced as the model the API reports. Providers that carry their own rates (config-driven endpoints, DeepSeek, Gemini, Ollama) are priced exactly as before. Picker entries, saved sessions and context windows are unchanged (#8701).
+
 ### Fixed
 
 - Billing labels no longer say "Included (subscription)" when the host `claude` login is a Console API key. `chroxy doctor` warns and names the login method (and says so when it cannot confirm the login kind), the `claude-sdk` and `claude` providers advertise `api-key` billing for such a host, and an SDK session that reports it is using an API key is listed as `api-key`. Hosts signed in with claude.ai are unchanged (#9659).

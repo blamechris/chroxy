@@ -78,6 +78,67 @@ export function resolveClaudeContextWindow(fullId) {
 
 
 /**
+ * A versioned Claude family head: `claude-<family>-<major>[-<minor>]`, both
+ * parts 1-2 digits, no date suffix. The one grammar every generation ordering
+ * here and in the alias drift guard uses, so a new id shape cannot be parsed
+ * differently by the two (#8701).
+ */
+// Used only at call time (claudeGeneration -> resolveClaudeAliasTarget ->
+// resolvePricingKey). Nothing evaluated while this module loads reaches it:
+// CLAUDE_FALLBACK_MODELS is built from resolveClaudeContextWindow, which does not
+// use the alias functions. A future caller that runs at module load must sit
+// below MODEL_METADATA and this constant.
+export const CLAUDE_FAMILY_ID_RE = /^claude-(sonnet|opus|fable|haiku)-(\d{1,2})(?:-(\d{1,2}))?$/
+
+/** `{ family, rank }` of a versioned family head, or null when it is not one. */
+export function claudeGeneration(fullId) {
+  if (typeof fullId !== 'string') return null
+  const m = CLAUDE_FAMILY_ID_RE.exec(fullId)
+  return m ? { family: m[1], rank: Number(m[2]) * 100 + Number(m[3] ?? 0) } : null
+}
+
+/**
+ * What a bare family alias (`sonnet` / `opus` / `fable` / `haiku`) resolves to:
+ * the NEWEST generation of that family among the catalog rows (#8701). This is
+ * DERIVED, not a second hand-kept constant, so landing a newer row moves every
+ * alias PRICING lookup with it. Context windows deliberately do NOT use it: a
+ * bare alias keeps the heuristic's answer until the provider reports the real
+ * model's window. The alias ROW itself keeps
+ * its pinned `fullId` (it is the id a roster chip and a BYOK request carry, and
+ * #8585 pinned it for saved sessions); only lookups keyed on the alias NAME
+ * follow the target. Null for anything that is not a family alias.
+ * @param {string} alias
+ * @returns {string|null} a catalog fullId
+ */
+export function resolveClaudeAliasTarget(alias) {
+  if (typeof alias !== 'string') return null
+  let best = null
+  for (const row of MODEL_METADATA) {
+    const g = claudeGeneration(row.fullId)
+    if (!g || g.family !== alias) continue
+    if (!best || g.rank > best.rank) best = { rank: g.rank, fullId: row.fullId }
+  }
+  return best ? best.fullId : null
+}
+
+/**
+ * The model to price a turn as. A session started on an alias (or on nothing)
+ * ran whatever the provider resolved it to, and the provider reports that; a
+ * session pinned to a full id is priced as that id. So the REPORTED model wins
+ * only when the requested one is unset or a bare alias (#8701).
+ * @param {string|null|undefined} requested
+ * @param {string|null|undefined} reported
+ * @returns {string|null|undefined}
+ */
+export function resolveBilledModelId(requested, reported) {
+  const reportedOk = typeof reported === 'string' && reported.length > 0
+  if (!reportedOk) return requested
+  if (typeof requested !== 'string' || requested.length === 0) return reported
+  const base = requested.endsWith(ONE_M_SUFFIX) ? requested.slice(0, -ONE_M_SUFFIX.length) : requested
+  return resolveClaudeAliasTarget(base) ? reported : requested
+}
+
+/**
  * Default Claude ID converter: strips the `claude-` prefix to produce the
  * short id while keeping the full id as-is. Exported so provider classes
  * can compose it in their own `getModelMetadata()`.
@@ -322,6 +383,13 @@ export function resolvePricingKey(modelId) {
   // the un-stripped id).
   const dateStripped = stripped.replace(/-\d{8,}$/, '')
   if (CLAUDE_PRICING_USD_PER_MTOK[dateStripped]) return preferOneM(dateStripped)
+  // A bare family alias prices as the generation it resolves to (#8701), not as
+  // the pinned head its roster row carries.
+  // Only when the target is actually priced: an alias must never become
+  // unpriced because a newer row landed without rates; it then falls through to
+  // the pinned row's rates below.
+  const aliasTarget = resolveClaudeAliasTarget(stripped)
+  if (aliasTarget && CLAUDE_PRICING_USD_PER_MTOK[aliasTarget]) return preferOneM(aliasTarget)
   const fallback = CLAUDE_FALLBACK_MODELS.find((m) => m.id === stripped)
   return fallback ? preferOneM(fallback.fullId) : null
 }
