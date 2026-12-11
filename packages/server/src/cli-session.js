@@ -535,6 +535,16 @@ export class CliSession extends BaseSession {
     // destroy() can still reap a tree whose parent already exited. `_treeDeps`
     // is the test seam for the ps / process.kill the tree operations use.
     this._retiredChildren = new Set()
+    // #9287: the tool calls of THIS turn whose input is complete and which have no result
+    // yet, i.e. that are executing. Only these gate the stall timer: while a `tool_use`
+    // block is still being streamed the model is producing output and a silent half-open
+    // stream is exactly what the watchdog is for. Kept beside BaseSession's
+    // `_inFlightToolStarts` (which a confirmed-backgrounded subagent leaves populated past
+    // its turn) so a previous turn's tools never gate this one; emptied at every turn start
+    // and end. See _markToolExecuting.
+    this._turnToolIds = new Set()
+    // #9287: ids already given a result this turn: a late or repeated block must not re-add them.
+    this._turnToolsResolved = new Set()
     this._drainOutgoingFirst = false
     this._treeDeps = {}
 
@@ -998,6 +1008,7 @@ export class CliSession extends BaseSession {
    */
   daemonTurnRefusal() {
     if (this._processReady) return null
+    // `_stoppedByUser` is also the "retired by a watchdog (#9287) or the Stop timer, revivable by the next send" latch.
     return (this._stoppedByUser || this._spawnRefusal) ? 'stopped' : 'not-ready'
   }
 
@@ -1141,6 +1152,9 @@ export class CliSession extends BaseSession {
     }
 
     this._isBusy = true
+    // #9287: a turn starts with no tool executing, whatever an idle-time event left behind.
+    this._turnToolIds.clear()
+    this._turnToolsResolved.clear()
     // #7376: a turn starts with no Stop requested, whatever the last one did.
     this._stopRequestedThisTurn = false
     this._messageCounter++
@@ -1203,7 +1217,9 @@ export class CliSession extends BaseSession {
    * hardTimeoutMs / streamStallTimeoutMs (#3749 / #3899 / #4467).
    *
    * Stall timer is only armed when `_streamStallTimeoutMs > 0` —
-   * operators can disable the active-recovery path via config 0.
+   * operators can disable the active-recovery path via config 0 — and
+   * while no foreground tool call of this turn is executing (#9287; a tool_use block still
+   * being streamed does not count, a half-open stream there is what the stall watchdog is for).
    *
    * All timers are cleared at the top of every call, so any activity-
    * triggered reset (`_handleStdoutLine`) restarts the silence windows
@@ -1227,12 +1243,72 @@ export class CliSession extends BaseSession {
       this._handleHardTimeout()
     }, this._hardTimeoutMs)
     // #4467: only arm if configured > 0 (operators can disable).
-    if (this._streamStallTimeoutMs > 0) {
+    // #9287: NOT while a foreground tool is executing (its input fully streamed, no result yet). The stall timer resets only on child
+    // stdout and a running Bash build/test is silent for as long as it runs; the stall path
+    // now retires the child (killing that tool), and it exists to catch a dead API stream,
+    // not a working tool. The soft warning and the hard cap stay armed as the backstops.
+    //
+    // The stall timer is armed iff no tool is executing OR a tool_use block is mid-stream
+    // (parallel tool calls: another block's stop must not silence a stream still being written).
+    // A foreground Task/subagent therefore disables stall for its whole run (its sidechain
+    // tool ids add and drain consistently); the hard cap bounds it.
+    const blockStreaming = !!this._currentCtx?.currentToolUseId
+    if (this._streamStallTimeoutMs > 0 && (this._turnToolIds.size === 0 || blockStreaming)) {
       this._streamStallTimeout = setTimeout(() => {
         this._streamStallTimeout = null
         this._handleStreamStall()
       }, this._streamStallTimeoutMs)
     }
+  }
+
+  /**
+   * A `tool_use` block is complete: the tool is now executing. Called from whichever comes
+   * first of `content_block_stop` and the full `assistant` message carrying the block.
+   * The add is idempotent, but the re-arm is not skipped on the second call: when the
+   * `assistant` message comes first the block is still mid-stream (stall stays armed), and
+   * only the later `content_block_stop` -- after it clears the streaming id -- can drop it.
+   */
+  _markToolExecuting(toolUseId) {
+    if (typeof toolUseId !== 'string' || toolUseId.length === 0) return
+    // Idle: a backgrounded subagent's sidechain can emit tool_use after the turn ended, and
+    // nothing would drain it before the next turn.
+    if (!this._isBusy) return
+    if (this._turnToolsResolved.has(toolUseId)) return
+    this._turnToolIds.add(toolUseId)
+    // The line that completed the block armed the timers before it was handled: re-arm now
+    // rather than at the next line, so the stall gate sees the new set.
+    this._rearmTimersIfArmed()
+  }
+
+  /**
+   * #9287: a tool_use block started streaming. The timers were armed before the line was
+   * handled; with other tools executing (parallel tool_use) the stall timer must come back
+   * for the block that is mid-stream.
+   */
+  _trackToolStart(toolUseId, tool) {
+    super._trackToolStart(toolUseId, tool)
+    if (this._isBusy && this._turnToolIds.size > 0) this._rearmTimersIfArmed()
+  }
+
+  _trackToolResult(toolUseId) {
+    super._trackToolResult(toolUseId)
+    if (typeof toolUseId === 'string' && toolUseId.length > 0) this._turnToolsResolved.add(toolUseId)
+    if (this._turnToolIds.delete(toolUseId) && this._turnToolIds.size === 0 && this._isBusy) {
+      // Drained: the tool_result line armed the timers BEFORE it was handled (no stall timer,
+      // the tool was still in flight), so re-arm for the silence that follows it.
+      this._rearmTimersIfArmed()
+    }
+  }
+
+  /**
+   * #9287: re-evaluate the stall gate after the executing-tool set changed mid-line. Only
+   * when the silence timers are already running: on a live stdout line `_handleStdoutLine`
+   * armed them just before this, and with none running (paused for a pending permission,
+   * or an event fed in without a stdout line) there is nothing to re-evaluate -- arming here
+   * would start real multi-hour timers that nothing clears.
+   */
+  _rearmTimersIfArmed() {
+    if (this._resultTimeout || this._hardTimeout || this._streamStallTimeout) this._armResultTimeout()
   }
 
   /**
@@ -1278,7 +1354,9 @@ export class CliSession extends BaseSession {
     // #4828: session-scoped (hard-cap fires from active turn).
     ;(this._log || log).warn(`Hard-cap timeout (${friendly}) — force-clearing busy state`)
     this._expirePendingPermissions('Permission request expired (session timeout)')
-    this._emitInterruptedTurnResult(this._hardTimeoutMs, 'hard_timeout')
+    // #9287: the child is abandoned, not kept: the turn is reported failed, so a late
+    // reply from it must not land on it, and a retry must not queue behind it.
+    this._endTurnRetiringChild(this._child, this._hardTimeoutMs, 'hard_timeout', 'hit the hard timeout')
     this.emit('error', { message: `Response timed out after ${friendly}` })
   }
 
@@ -1322,6 +1400,8 @@ export class CliSession extends BaseSession {
    * `_handleStreamStall` is genuinely unreachable with a permission pending —
    * `notifyPermissionPending` clears the stall timer and `_armResultTimeout`
    * bails on `_resultTimeoutPaused` — and it routes through the funnel anyway.
+   * `_handleHardTimeout` expires first and then retires the child (#9287), whose
+   * own call is a no-op: the set is already empty.
    *
    * NOT a full solution on its own: this retires the prompt in the CLIENTS. The
    * daemon's own `pendingPermissions` entry (ws-permissions.js) is still
@@ -1339,7 +1419,9 @@ export class CliSession extends BaseSession {
   // a half-open TCP to the Anthropic API that the OS hasn't surfaced yet.
   // Logs with context, emits `error` with `code: 'stream_stall'` so the
   // dashboard can show a distinct "Stream stalled — retry?" affordance,
-  // then clears busy state so the user CAN actually retry.
+  // then clears busy state so the user CAN actually retry. #9287: the stalled child
+  // is retired too (not kept), so its late output cannot reach the session and the
+  // retry runs on a fresh child resumed from the same conversation.
   _handleStreamStall() {
     if (!this._isBusy) return
     const friendly = formatIdleDuration(this._streamStallTimeoutMs)
@@ -1347,7 +1429,9 @@ export class CliSession extends BaseSession {
     ;(this._log || log).warn(
       `Stream stalled (${friendly}, messageId=${this._currentMessageId}) — clearing busy state for retry`,
     )
-    this._emitInterruptedTurnResult(this._streamStallTimeoutMs, 'stream_stall')
+    // #9287: retire the stalled child (see _handleHardTimeout). The retry the user is told
+    // to make starts a fresh child with `--resume`, instead of writing to the stuck one.
+    this._endTurnRetiringChild(this._child, this._streamStallTimeoutMs, 'stream_stall', 'stalled')
     this.emit('error', {
       code: 'stream_stall',
       message: `Stream stalled — no response for ${friendly}. Try sending again.`,
@@ -1691,6 +1775,7 @@ export class CliSession extends BaseSession {
               const key = event.index ?? 0
               ctx.thinking.close(key, { redacted: ctx.redactedThinking?.delete(key) === true })
             }
+            const stoppedToolUseId = ctx?.currentToolUseId // #9287: marked executing below, after the reset
             if (ctx && ctx.currentToolName) {
               // #7346: backfill EVERY tool's finalized input (not just the
               // four special-cased by _applyToolInputSemantics below) so a
@@ -1710,6 +1795,9 @@ export class CliSession extends BaseSession {
               ctx.currentToolUseId = null
               ctx.toolInputChunks = ''
             }
+            // #9287: the block is complete, so the tool starts executing (silence is now the tool's).
+            // After the reset above: the re-arm must not see this block as still streaming.
+            if (stoppedToolUseId) this._markToolExecuting(stoppedToolUseId)
             break
           }
         }
@@ -1727,6 +1815,11 @@ export class CliSession extends BaseSession {
         const content = data.message?.content
         this.emit('assistant_response', { responseId: data.message?.id ?? data.uuid, text: assistantResponseText(content) })
         if (ctx) ctx.assistantResponseSeen = true
+        // #9287: a full message carries only complete tool_use blocks. This covers a stream
+        // without partial events; with them `content_block_stop` got there first (a no-op here).
+        if (Array.isArray(content)) {
+          for (const block of content) if (block?.type === 'tool_use') this._markToolExecuting(block.id)
+        }
         if (Array.isArray(content) && ctx && messageId) {
           // If stream_event deltas already drove streaming, skip assistant text
           if (ctx.didStreamText) {
@@ -2068,6 +2161,8 @@ export class CliSession extends BaseSession {
   // an override that drops it silently disables the exemption.
   _clearMessageState(opts) {
     super._clearMessageState(opts)
+    this._turnToolIds.clear() // #9287: nothing of this turn gates the next turn's stall timer
+    this._turnToolsResolved.clear()
     this._waitingForAnswer = false
     this._pendingQuestion = null // #7457 -- co-located with the flag.
     this._currentCtx = null
@@ -2822,6 +2917,34 @@ export class CliSession extends BaseSession {
   }
 
   /**
+   * #9267 / #9287: end the busy turn by retiring `child` (the Stop safety timer, the
+   * stream-stall watchdog and the hard-timeout watchdog all do exactly this). Order is
+   * load-bearing: retire BEFORE the emit, so nothing the child says later grows a reply
+   * onto the ended turn and a send from a `result` listener starts a fresh child; decide
+   * `_drainOutgoingFirst` BEFORE the emit, so the follow-ups accepted before the turn
+   * ended go first whichever restart happens; restart AFTER for what is already queued.
+   * A `child` that is no longer current (it closed meanwhile) is not retired, and the
+   * turn is still ended.
+   *
+   * @param {object|null} child the child that owns the turn
+   * @param {number} duration reported on the interrupted `result`
+   * @param {string} terminatedReason #7376 reason for the tools left in flight
+   * @param {string} retireReason log wording: "the claude process that <retireReason>"
+   */
+  _endTurnRetiringChild(child, duration, terminatedReason, retireReason) {
+    const retired = !!child && this._child === child
+    if (retired) this._retireUnresponsiveChild(child, retireReason)
+    if (retired && this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
+    this._emitInterruptedTurnResult(duration, terminatedReason)
+    // A follow-up accepted meanwhile is parked behind a child that is gone; start the
+    // fresh one now (the path a new send takes) rather than waiting for another message.
+    if (this._stoppedByUser) {
+      if (this._outgoingQueue.length > 0) this._restartAfterStop()
+      else this._drainOutgoingFirst = false // nothing left to put first, and no restart is coming
+    }
+  }
+
+  /**
    * #9267: the Stop safety timer fired and the child had not answered SIGINT.
    * The turn is being reported as stopped, so the child is abandoned like a
    * respawn abandons one, minus the immediate respawn: its readlines are closed,
@@ -2837,12 +2960,12 @@ export class CliSession extends BaseSession {
    * are signalled only while their start time still matches (never a recycled
    * pid), and the escalation is NOT cancelled by the parent's close.
    */
-  _retireUnresponsiveChild(child) {
+  _retireUnresponsiveChild(child, reason = 'ignored the Stop signal') {
     this._cleanupReadlines()
     this._processReady = false
     this._child = null
     this._stoppedByUser = true
-    ;(this._log || log).warn('Retiring the claude process that ignored the Stop signal; the next message starts a fresh one')
+    ;(this._log || log).warn(`Retiring the claude process that ${reason}; the next message starts a fresh one`)
     this._expirePendingPermissions('Permission request expired (the session process was stopped before it could be answered)')
     this._completeAgents()
     this._clearPendingBackgroundShells() // the shells died with the child, as on a respawn
@@ -2924,23 +3047,9 @@ export class CliSession extends BaseSession {
       if (this._isBusy) {
         // #4828: session-scoped.
         ;(this._log || log).warn('Interrupt safety timeout — force-clearing busy state')
-        // #9267: the child ignored SIGINT and the turn is being reported as
-        // stopped. Retire THAT child first, so nothing it says later can grow a
-        // reply onto the ended turn, and so a send from the result listener
-        // starts a fresh child instead of writing to this one.
-        const retired = this._child === interruptedChild
-        if (retired) this._retireUnresponsiveChild(interruptedChild)
-        // The follow-ups accepted in the window must go first whichever restart happens, the
-        // timer's or a synchronous `result` listener's send, so decide BEFORE the emit.
-        if (retired && this._outgoingQueue.length > 0) this._drainOutgoingFirst = true
-        this._emitInterruptedTurnResult(0, 'user_stop')
-        // #9267: a follow-up accepted during the window is parked behind a child that
-        // is gone; start the fresh one now (the path a new send takes) rather than
-        // leaving it to wait for yet another message.
-        if (this._stoppedByUser) {
-          if (this._outgoingQueue.length > 0) this._restartAfterStop()
-          else this._drainOutgoingFirst = false // nothing left to put first, and no restart is coming
-        }
+        // #9267: the child ignored SIGINT and the turn is being reported as stopped:
+        // retire THAT child (if it is still current) and end the turn.
+        this._endTurnRetiringChild(interruptedChild, 0, 'user_stop', 'ignored the Stop signal')
       }
     }, 5000)
     // #6043: fire-and-forget busy-state safety net — never gate process exit on
