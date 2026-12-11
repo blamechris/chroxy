@@ -336,6 +336,26 @@ describe('TranscriptViewer (#6863)', () => {
       expect(container.querySelector('.tool-bubble-pulse')).toBeNull()
     })
 
+    it('a run of tool calls: the header counts them, expanding shows each name and summary, never raw JSON', () => {
+      const { container } = renderMessages([
+        call({ id: 'g1', content: JSON.stringify({ command: 'ls -la' }) }),
+        call({ id: 'g2', tool: 'Read', content: JSON.stringify({ file_path: '/tmp/a.txt' }) }),
+      ])
+      const header = screen.getByTestId('tool-group-header')
+      expect(header.textContent ?? '').toContain('2 tools used')
+      // Open it the way a user does (a group that is already open stays open).
+      if (header.getAttribute('aria-expanded') !== 'true') fireEvent.click(header)
+      const rowText = (id: string, cls: string) =>
+        screen.getByTestId(`tool-group-entry-row-${id}`).querySelector(cls)?.textContent
+      expect(rowText('g1', '.tool-group-entry-name')).toBe('Bash')
+      expect(rowText('g1', '.tool-group-entry-input')).toBe('ls -la')
+      expect(rowText('g2', '.tool-group-entry-name')).toBe('Read')
+      expect(rowText('g2', '.tool-group-entry-input')).toBe('/tmp/a.txt')
+      // Expand a row: its Input panel is the readable form, not the wire string.
+      fireEvent.click(screen.getByTestId('tool-group-entry-row-g1'))
+      expect(container.textContent ?? '').not.toContain('{"')
+    })
+
     it('a call with no tool name still renders, as a generic Tool', () => {
       renderMessages([call({ tool: undefined })])
       expect(screen.getByText('Tool')).toBeInTheDocument()
