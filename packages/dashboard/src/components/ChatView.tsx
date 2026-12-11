@@ -29,6 +29,7 @@ import { useWindowedRange } from './useWindowedRange'
 import { useToastBottomOffset } from './useToastBottomOffset'
 import { TranscriptSearchBar } from './TranscriptSearchBar'
 import { useTranscriptSearch } from '../hooks/useTranscriptSearch'
+import { useChatCopyMenu } from '../hooks/useChatCopyMenu'
 import type { SearchableRow } from '../lib/transcriptSearch'
 
 /* ---- Sender Icons ---- */
@@ -1405,6 +1406,8 @@ function ChatViewImpl({ messages, isStreaming, isBusy, loading, replaying, showE
   // #8596 — publish this transcript's bottom edge so the toast stack rests on it.
   const chatViewRef = useRef<HTMLDivElement>(null)
   useToastBottomOffset(chatViewRef)
+  // #7363: right-click copy menu, one delegated handler on the message list.
+  const chatCopyMenu = useChatCopyMenu()
 
   return (
     <div ref={chatViewRef} className="chat-view" data-testid="chat-view">
@@ -1448,6 +1451,8 @@ function ChatViewImpl({ messages, isStreaming, isBusy, loading, replaying, showE
           onTouchMove={handleTouchMove}
           onKeyDown={handleKeyDown}
           onPointerDown={handlePointerDown}
+          onMouseDown={chatCopyMenu.onMouseDown}
+          onContextMenu={chatCopyMenu.onContextMenu}
         >
           {/* Top spacer — reserves the height of windowed-out leading rows. The
               `flex: 0 0 auto` style keeps it from being squeezed by the flex
@@ -1533,6 +1538,7 @@ function ChatViewImpl({ messages, isStreaming, isBusy, loading, replaying, showE
           {(isStreaming || isBusy) && <WorkingIndicator label={workingLabel} />}
         </div>
       </ChatExpandContext.Provider>
+      {chatCopyMenu.menu}
 
       {/* #6788 — in-session find bar, overlaid on the (non-scrolling) .chat-view
           parent so it stays pinned while the .chat-messages list scrolls under
