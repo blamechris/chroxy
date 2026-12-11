@@ -72,6 +72,70 @@ export function collapsedHeaderControls(
   return controls.slice(fitting).map(c => c.kind)
 }
 
+/**
+ * #9076 — a control that carries a caption has three states: captioned (caption
+ * beside the select), bare (select inline, caption out of the flow) and in the
+ * overflow menu. `width` is its CAPTIONED natural width and `bareWidth` its bare
+ * one; they are equal for a control with no caption. Both are read from boxes
+ * that do not depend on the state (see hooks/useCollapsedHeaderControls.ts).
+ */
+export interface CaptionedHeaderControlWidth extends HeaderControlWidth {
+  bareWidth?: number
+}
+
+/**
+ * The captions, in the order they are given up: the thinking caption first, then
+ * the permission caption. The caption sets tried are therefore "both", "permission
+ * only" and "none".
+ */
+export const CAPTION_SHED_ORDER: readonly string[] = ['thinking', 'permission']
+
+/** The one control that may give way for a caption: the readout goes before a caption does. */
+const READOUT_KIND = 'thinking-effective'
+
+export interface HeaderCaptionDecision {
+  /** Kinds that move into the overflow menu. */
+  collapsed: string[]
+  /** Kinds of inline controls whose caption is not shown. Never a collapsed control or one without a caption. */
+  shedCaptions: string[]
+}
+
+/**
+ * Which controls leave the row and which captions are dropped, so that a caption
+ * never costs a control its place.
+ *
+ * `bareCollapsed` is what `collapsedHeaderControls` returns with every caption
+ * counted as absent: the behaviour of a tight column before captions existed.
+ * The caption sets "both", "permission only" and "none" are tried in that order;
+ * a set is accepted when every control it collapses is in `bareCollapsed`, except
+ * that `thinking-effective` may collapse regardless (the readout gives way before
+ * a caption does). "None" collapses exactly `bareCollapsed`, so it always
+ * qualifies. Nothing measurable collapses nothing and sheds nothing.
+ */
+export function decideHeaderCaptions(
+  controls: readonly CaptionedHeaderControlWidth[],
+  gap: number,
+  available: number,
+): HeaderCaptionDecision {
+  if (controls.length === 0 || controls.every(c => !(c.width > 0))) return { collapsed: [], shedCaptions: [] }
+  const captioned = new Set(controls.filter(c => c.bareWidth !== undefined && c.width > c.bareWidth).map(c => c.kind))
+  const order = CAPTION_SHED_ORDER.filter(kind => captioned.has(kind))
+  const widthsWithout = (shed: ReadonlySet<string>): HeaderControlWidth[] =>
+    controls.map(c => ({ kind: c.kind, width: shed.has(c.kind) ? (c.bareWidth ?? c.width) : c.width }))
+  const bareCollapsed = new Set(collapsedHeaderControls(widthsWithout(captioned), gap, available))
+  // i captions shed: the first i of the shed order.
+  for (let i = 0; i <= order.length; i++) {
+    const shed = new Set(order.slice(0, i))
+    const collapsed = collapsedHeaderControls(widthsWithout(shed), gap, available)
+    const accepted = i === order.length || collapsed.every(kind => bareCollapsed.has(kind) || kind === READOUT_KIND)
+    if (!accepted) continue
+    const gone = new Set(collapsed)
+    return { collapsed, shedCaptions: [...shed].filter(kind => !gone.has(kind)) }
+  }
+  /* unreachable: the last set is always accepted */
+  return { collapsed: [...bareCollapsed], shedCaptions: [] }
+}
+
 /** Same members regardless of order — the guard that stops a re-measure from re-rendering. */
 export function sameKinds(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   if (a.size !== b.size) return false

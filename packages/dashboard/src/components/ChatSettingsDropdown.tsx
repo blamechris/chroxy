@@ -8,7 +8,7 @@
  * The modal renders above everything via the shared `Modal` overlay, so it's
  * likewise clipping-immune.
  */
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import { modelDisplayTarget, describeActiveModel, describeModelPin, isPinnedModel, type ActiveModelPresentation } from '@chroxy/store-core'
 import type { ModelInfo } from '../store/types'
 import type { PermissionMode } from '@chroxy/store-core'
@@ -165,6 +165,11 @@ export interface ChatSettingsDropdownProps {
   // #8629: the `data-kind`s of the controls the header column cannot fit
   // (useCollapsedHeaderControls). Absent = nothing collapsed.
   collapsedKinds?: ReadonlySet<string>
+  // #9076: the `data-kind`s whose caption is not shown because the row cannot hold
+  // it without moving a control into the menu (useCollapsedHeaderControls). The
+  // label stays in the DOM, tied to its select; the root carries
+  // `data-caption-shed` and the stylesheet takes the caption out of the flow.
+  shedCaptionKinds?: ReadonlySet<string>
   // #8629: the model picker's open state, controlled by the caller when the
   // model button may render in a SECOND instance (the overflow menu): the modal
   // lives only in the inline instance, because the menu unmounts when it is
@@ -202,6 +207,7 @@ export function ChatSettingsDropdown({
   providerLabel = null,
   placement = 'inline',
   collapsedKinds,
+  shedCaptionKinds,
   pickerOpen: pickerOpenProp,
   onPickerOpenChange,
 }: ChatSettingsDropdownProps) {
@@ -320,9 +326,18 @@ export function ChatSettingsDropdown({
   const isCollapsed = (kind: CollapsibleHeaderKind) => collapsedKinds?.has(kind) ?? false
   const shows = (kind: CollapsibleHeaderKind) => (inMenu ? isCollapsed(kind) : true)
   const hidden = (kind: CollapsibleHeaderKind) => (!inMenu && isCollapsed(kind) ? HIDDEN_CONTROL_PROPS : undefined)
-  const row = (kind: CollapsibleHeaderKind, caption: string | null, node: ReactNode) => (inMenu ? (
+  const captionShed = (kind: CollapsibleHeaderKind) => !inMenu && !isCollapsed(kind) && (shedCaptionKinds?.has(kind) ?? false)
+  // #9076: the two selects are named on screen by a real <label>, tied to the
+  // select by id, so the caption reads as the control's name (not a button) and
+  // a click on it focuses the select. Inline and in the menu are two instances,
+  // each with its own ids.
+  const permissionId = useId()
+  const thinkingId = useId()
+  const row = (kind: CollapsibleHeaderKind, caption: string | null, node: ReactNode, labelFor?: string) => (inMenu ? (
     <div className="header-overflow-control" data-control={kind}>
-      {caption && <span className="header-overflow-control-label" aria-hidden="true">{caption}</span>}
+      {caption && (labelFor
+        ? <label className="header-overflow-control-label" htmlFor={labelFor}>{caption}</label>
+        : <span className="header-overflow-control-label" aria-hidden="true">{caption}</span>)}
       {node}
     </div>
   ) : node)
@@ -400,8 +415,9 @@ export function ChatSettingsDropdown({
 
       {/* Permission Mode */}
       {showPermissionMode && availablePermissionModes.length > 0 && shows('permission') && row('permission', 'Permission mode', (
-        <SelectFit kind="permission" caption="Permissions" fit={!inMenu} rootProps={hidden('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)}>
+        <SelectFit kind="permission" caption="Permissions" selectId={permissionId} fit={!inMenu} rootProps={hidden('permission')} captionShed={captionShed('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)}>
           <select
+            id={permissionId}
             data-kind="permission"
             aria-label={inMenu ? 'Permission mode' : 'Permissions'}
             value={permissionMode || ''}
@@ -423,7 +439,7 @@ export function ChatSettingsDropdown({
             ))}
           </select>
         </SelectFit>
-      ))}
+      ), permissionId)}
 
       {/* #6901: read-only Codex sandbox badge. Codex applies the sandbox once at
           thread start, so it can't be switched mid-session — a change needs a new
@@ -450,8 +466,9 @@ export function ChatSettingsDropdown({
 
       {/* Thinking Level */}
       {showThinkingLevel && shows('thinking') && row('thinking', 'Thinking level', (
-        <SelectFit kind="thinking" caption="Thinking" fit={!inMenu} rootProps={hidden('thinking')} labels={[...thinkingLevelChoices.options.map(o => o.label), ...(offersThinkingLevelClear ? ['Model default'] : [])]}>
+        <SelectFit kind="thinking" caption="Thinking" selectId={thinkingId} fit={!inMenu} rootProps={hidden('thinking')} captionShed={captionShed('thinking')} labels={[...thinkingLevelChoices.options.map(o => o.label), ...(offersThinkingLevelClear ? ['Model default'] : [])]}>
           <select
+            id={thinkingId}
             data-kind="thinking"
             aria-label="Thinking level"
             // #9580: say what the control is, not only its value.
@@ -474,7 +491,7 @@ export function ChatSettingsDropdown({
             )}
           </select>
         </SelectFit>
-      ))}
+      ), thinkingId)}
 
       {/* #8700: what the provider REPORTS it applied, beside what was asked for.
           Gated on the capability as well as the picker, so a provider that
@@ -560,17 +577,19 @@ function EffectiveThinkingLevel({ requested, effective, rootProps }: { requested
  * mattering only on WebKit (the Tauri shell, where #5197 observed a
  * `width: auto` select collapsing to its floor).
  */
-function SelectFit({ kind, caption, labels, children, fit = true, rootProps }: { kind: 'permission' | 'thinking'; caption?: string; labels: string[]; children: ReactNode; fit?: boolean; rootProps?: HiddenControlProps }) {
+function SelectFit({ kind, caption, selectId, labels, children, fit = true, rootProps, captionShed = false }: { kind: 'permission' | 'thinking'; caption?: string; selectId: string; labels: string[]; children: ReactNode; fit?: boolean; rootProps?: HiddenControlProps; captionShed?: boolean }) {
   // #8629: in the overflow menu the select fills its row; there is no column
   // to size a cell against, so it renders bare (the menu row has its own caption).
   if (!fit) return <>{children}</>
   // #9580: a visible caption ("Permissions", "Thinking") so the header does not
   // show two bare values. It sits beside the sized cell, inside the measured
   // root, so the collapse logic counts its width; the select keeps its
-  // aria-label, so the caption is aria-hidden rather than a second name.
+  // aria-label, which names the control; the caption is the real <label> for it
+  // (#9076), so a click on it focuses the select. The caption and the select are
+  // one unit: both render here or neither does.
   return (
-    <span className="header-select-fit" data-kind={kind} data-testid={`header-select-fit-${kind}`} {...rootProps}>
-      {caption && <span className="header-control-caption" aria-hidden="true">{caption}</span>}
+    <span className="header-select-fit" data-kind={kind} data-testid={`header-select-fit-${kind}`} data-caption-shed={captionShed ? 'true' : undefined} {...rootProps}>
+      {caption && <label className="header-control-caption" htmlFor={selectId}>{caption}</label>}
       <span className="header-select-fit-cell">
         {labels.map((label, i) => (
           <span key={`${i}:${label}`} className="header-select-fit-sizer" aria-hidden="true">{label}</span>

@@ -1,7 +1,7 @@
 import { StrictMode, useRef } from 'react'
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { render, cleanup, act } from '@testing-library/react'
-import { useCollapsedHeaderControls } from './useCollapsedHeaderControls'
+import { useCollapsedHeaderControls, type CollapsedHeaderState } from './useCollapsedHeaderControls'
 
 // #8629 — jsdom lays nothing out, so the browser pieces are faked: widths come
 // from getBoundingClientRect, and the observers are recorders. What is under
@@ -34,7 +34,7 @@ let columnWidth = 250
 
 function Probe({ onResult }: { onResult: (s: ReadonlySet<string>) => void }) {
   const ref = useRef<HTMLDivElement>(null)
-  onResult(useCollapsedHeaderControls(ref))
+  onResult(useCollapsedHeaderControls(ref).collapsed)
   return (
     <div ref={ref} style={{ columnGap: '10px' }}>
       <span data-kind="model" />
@@ -105,5 +105,96 @@ describe('useCollapsedHeaderControls (#8629)', () => {
     // It still measures once (a layout engine exists here); it just cannot follow later resizes.
     expect([...last]).toEqual(['thinking'])
     expect(FakeResizeObserver.all).toHaveLength(0)
+  })
+})
+
+// #9076 — a captioned control is measured from boxes that do not depend on whether
+// its caption is shown: the select cell (bare) plus the root's gap plus the caption's
+// own width (captioned). The mock gives each box a width by its class, whatever the
+// state, which is what the stylesheet guarantees for a shed caption.
+describe('useCollapsedHeaderControls caption sets (#9076)', () => {
+  const CELL = { permission: 80, thinking: 60 }
+  const CAPTION = { permission: 30, thinking: 20 }
+  let shedRoots: ReadonlySet<string>
+
+  function CaptionProbe({ onResult }: { onResult: (s: CollapsedHeaderState) => void }) {
+    const ref = useRef<HTMLDivElement>(null)
+    onResult(useCollapsedHeaderControls(ref))
+    const captioned = (kind: 'permission' | 'thinking') => (
+      <span data-kind={kind} data-caption-shed={shedRoots.has(kind) ? 'true' : undefined}>
+        <label className="header-control-caption" data-owner={kind} />
+        <span className="header-select-fit-cell" data-owner={kind} />
+      </span>
+    )
+    return (
+      <div ref={ref} style={{ columnGap: '10px' }}>
+        <span data-kind="model" />
+        {captioned('permission')}
+        {captioned('thinking')}
+      </div>
+    )
+  }
+
+  beforeEach(() => {
+    shedRoots = new Set()
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const owner = this.dataset?.owner as 'permission' | 'thinking' | undefined
+      let width: number
+      if (owner && this.classList.contains('header-control-caption')) width = CAPTION[owner]
+      else if (owner && this.classList.contains('header-select-fit-cell')) width = CELL[owner]
+      else if (this.dataset?.kind === 'model') width = 100
+      // A root is as wide as what is in the flow: its cell, plus the caption and a gap unless shed.
+      else if (this.dataset?.kind === 'permission' || this.dataset?.kind === 'thinking') {
+        const kind = this.dataset.kind
+        width = CELL[kind] + (shedRoots.has(kind) ? 0 : 10 + CAPTION[kind])
+      } else width = this.hasAttribute('style') ? columnWidth : 0
+      return { width, height: 0, top: 0, left: 0, right: width, bottom: 0, x: 0, y: 0, toJSON() {} } as DOMRect
+    })
+  })
+
+  const result = (width: number) => {
+    columnWidth = width
+    let last: CollapsedHeaderState | null = null
+    render(<CaptionProbe onResult={s => { last = s }} />)
+    cleanup()
+    return { collapsed: [...last!.collapsed], shed: [...last!.shedCaptions] }
+  }
+
+  it('shows both captions when the row holds them (100 + 10 + 120 + 10 + 90 = 330)', () => {
+    expect(result(330)).toEqual({ collapsed: [], shed: [] })
+  })
+
+  it('sheds the thinking caption, then the permission caption, before a select leaves', () => {
+    expect(result(320)).toEqual({ collapsed: [], shed: ['thinking'] })
+    expect(result(290)).toEqual({ collapsed: [], shed: ['thinking', 'permission'] })
+  })
+
+  it('collapses a select only where a caption-free row (260) does', () => {
+    expect(result(260)).toEqual({ collapsed: [], shed: ['thinking', 'permission'] })
+    expect(result(259)).toEqual({ collapsed: ['thinking'], shed: [] })
+  })
+
+  it('reads the same widths whether the caption is shown or shed (a decision does not change its own measurement)', () => {
+    shedRoots = new Set(['thinking', 'permission'])
+    expect(result(260)).toEqual({ collapsed: [], shed: ['thinking', 'permission'] })
+    expect(result(330)).toEqual({ collapsed: [], shed: [] })
+  })
+
+  it('keeps both sets\' identity across a re-measure that changes nothing', () => {
+    columnWidth = 320
+    const seen: CollapsedHeaderState[] = []
+    render(<CaptionProbe onResult={s => seen.push(s)} />)
+    const before = seen[seen.length - 1]!
+    const renders = seen.length
+    act(() => FakeResizeObserver.live()[0]!.cb())
+    expect(seen).toHaveLength(renders)
+    expect(seen[seen.length - 1]!.collapsed).toBe(before.collapsed)
+    expect(seen[seen.length - 1]!.shedCaptions).toBe(before.shedCaptions)
+    // A change to one set keeps the other's identity.
+    columnWidth = 290
+    act(() => FakeResizeObserver.live()[0]!.cb())
+    const after = seen[seen.length - 1]!
+    expect([...after.shedCaptions].sort()).toEqual(['permission', 'thinking'])
+    expect(after.collapsed).toBe(before.collapsed)
   })
 })
