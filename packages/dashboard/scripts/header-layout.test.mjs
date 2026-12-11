@@ -601,21 +601,69 @@ async function measureCollapse(page) {
     })
   }
 
-  // The three bands of a typical session without the CI chip, at fixed widths.
-  for (const { width, label, shed } of [
-    { width: 1028, label: 'both captions', shed: [] },
-    { width: 930, label: 'the permission caption only', shed: ['thinking'] },
-    { width: 870, label: 'no captions, both selects still inline', shed: ['permission', 'thinking'] },
-  ]) {
-    test(`${width}px, typical session without the CI chip: ${label}`, async () => {
+  // The three caption states of a typical session without the CI chip, with both
+  // selects inline. Their widths are not literals: they come from this shape's
+  // measured sweep, so they hold with whatever fonts the engine has (a pixel width
+  // measured on one platform is a different state on another). Each state's widest
+  // contiguous run (10px grid) is found, the page is resized to the middle of it
+  // and what the page shows there is read from the DOM.
+  const STATES = {
+    both: { label: 'both captions shown', shed: [] },
+    permissionOnly: { label: 'the permission caption only', shed: ['thinking'] },
+    none: { label: 'no captions, both selects still inline', shed: ['permission', 'thinking'] },
+  }
+  const stateOf = h => {
+    const inline = h.controls.filter(c => !c.collapsed).map(c => c.kind)
+    if (!inline.includes('permission') || !inline.includes('thinking')) return null
+    const shed = expectedState(h).shed.sort().join()
+    return Object.entries(STATES).find(([, s]) => [...s.shed].sort().join() === shed)?.[0] ?? null
+  }
+  const bandsOf = memo(async () => {
+    const { entries } = await sweepOf(0)
+    // Runs of consecutive 10px grid widths with the same state, widest first.
+    const grid = [...entries.keys()].filter(w => w % SWEEP_STEP === 0).sort((a, b) => b - a)
+    const runs = []
+    for (const width of grid) {
+      const state = stateOf(entries.get(width))
+      const last = runs[runs.length - 1]
+      if (last && last.state === state && last.widths[last.widths.length - 1] - SWEEP_STEP === width) last.widths.push(width)
+      else runs.push({ state, widths: [width] })
+    }
+    // The first run of each state below the previous one. The permission caption's later short
+    // returns (once the thinking select has left the row the permission caption fits again) have
+    // a select out of the row, so they are no state of this table; and by taking the first run
+    // of each state below the one before it, an earlier run can never be mistaken for a later one.
+    const found = {}
+    let below = Infinity
+    for (const key of Object.keys(STATES)) {
+      const run = runs.find(r => r.state === key && r.widths[0] < below)
+      if (!run) continue
+      found[key] = run
+      below = run.widths[run.widths.length - 1]
+    }
+    return { found, runs }
+  })
+  const middleOf = run => run.widths[Math.floor(run.widths.length / 2)]
+
+  for (const [key, state] of Object.entries(STATES)) {
+    test(`typical session without the CI chip: ${state.label}, at the middle of the widest such run of the sweep`, async () => {
+      const { found } = await bandsOf()
+      const run = found[key]
+      assert.ok(run, `the sweep never shows the state "${state.label}" with both selects inline (a rule under which it never occurs fails here)`)
       const page = await sharedPage('shape0', SHAPES[0].query)
-      const h = await settledRead(page, width)
+      const h = await settledRead(page, middleOf(run))
       const inline = h.controls.filter(c => !c.collapsed).map(c => c.kind)
       assert.ok(inline.includes('permission') && inline.includes('thinking'), `both selects are inline (${summary(h)})`)
-      assert.deepEqual(h.controls.filter(c => c.shed).map(c => c.kind).sort(), [...shed].sort(), summary(h))
+      assert.deepEqual(h.controls.filter(c => c.shed).map(c => c.kind).sort(), [...state.shed].sort(), summary(h))
       for (const kind of ['permission', 'thinking']) {
         const c = h.controls.find(x => x.kind === kind)
-        assert.equal(c.captionVisible, !shed.includes(kind), `${kind} caption is ${shed.includes(kind) ? 'not shown' : 'visible'}`)
+        assert.equal(c.captionVisible, !state.shed.includes(kind), `${kind} caption is ${state.shed.includes(kind) ? 'not shown' : 'visible'}`)
+      }
+      // The three states are ordered by width: both, then the permission caption only, then none.
+      if (key !== 'both') {
+        const wider = found[key === 'permissionOnly' ? 'both' : 'permissionOnly']
+        assert.ok(wider, 'the wider state is in the sweep too')
+        assert.ok(Math.min(...wider.widths) > Math.max(...run.widths), `"${STATES[key === 'permissionOnly' ? 'both' : 'permissionOnly'].label}" (${Math.min(...wider.widths)}px and up) is wider than "${state.label}" (${Math.max(...run.widths)}px and down)`)
       }
     })
   }
@@ -631,13 +679,17 @@ async function measureCollapse(page) {
       const without = await sharedPage(`off${index}`, shape.query, page => page.addStyleTag({ content: '.header-control-caption { display: none !important }' }))
       const bare = await collapsePointsOf(without, new Map())
       assert.deepEqual(collapsePoints, bare, 'captions moved a control into the menu earlier than a caption-free row does')
-      assert.ok(collapsePoints.thinking > 0 && collapsePoints.permission > 0, 'the search reaches the collapse points')
+      // The thinking select leaves well inside the swept range on every engine; a permission
+      // select that leaves below the range reads 0 on both sides, which the line above compares.
+      assert.ok(collapsePoints.thinking > 0, 'the search reaches the collapse point of the thinking select')
     })
   }
 
-  test('1660px: a click on a caption focuses its select', async () => {
+  test('a click on a caption focuses its select', async () => {
+    const { found } = await bandsOf()
+    assert.ok(found.both, 'the sweep shows both captions with both selects inline')
     const page = await sharedPage('shape0', SHAPES[0].query)
-    await settledRead(page, 1660)
+    await settledRead(page, middleOf(found.both))
     for (const kind of ['permission', 'thinking']) {
       await page.locator(`.header-select-fit[data-kind="${kind}"] label`).click()
       assert.equal(await page.evaluate(() => `${document.activeElement?.tagName}:${document.activeElement?.dataset.kind}`), `SELECT:${kind}`, `${kind}: clicking its caption puts focus in its select`)
@@ -645,10 +697,19 @@ async function measureCollapse(page) {
     }
   })
 
-  test('640px: the pair moves into the overflow menu together, caption included', async () => {
-    const page = await openShape(SHAPES[0].query, 640)
+  test('in a window too narrow for both selects, the pair moves into the overflow menu together, caption included', async () => {
+    // The first width, stepping down from the narrowest swept one, at which both selects are in the menu.
+    const probe = await sharedPage('shape0', SHAPES[0].query)
+    let width = 700
+    for (; width >= 300; width -= SWEEP_STEP) {
+      const h = await settledRead(probe, width)
+      if (['permission', 'thinking'].every(kind => h.controls.find(c => c.kind === kind).collapsed)) break
+    }
+    assert.ok(width >= 300, 'both selects are in the menu somewhere between 700px and 300px')
+    const page = await openShape(SHAPES[0].query, width)
     try {
       await page.getByTestId('header-overflow-trigger').click()
+      const viewport = await page.evaluate(() => innerWidth)
       for (const kind of ['permission', 'thinking']) {
         const row = page.locator(`[data-testid="header-overflow-controls"] [data-control="${kind}"]`)
         assert.equal(await row.count(), 1, `${kind} is offered by the menu`)
@@ -659,7 +720,7 @@ async function measureCollapse(page) {
         const c = await caption.boundingBox()
         const sel = await select.boundingBox()
         assert.ok(c.y + c.height <= sel.y + 0.5 || c.x + c.width <= sel.x + 0.5, `${kind}: the caption does not overlap its select`)
-        assert.ok(c.x >= 0 && c.x + c.width <= 640 && sel.x >= 0 && sel.x + sel.width <= 640, `${kind}: both are on screen`)
+        assert.ok(c.x >= 0 && c.x + c.width <= viewport && sel.x >= 0 && sel.x + sel.width <= viewport, `${kind}: both are on screen`)
         await caption.click()
         assert.equal(await page.evaluate(() => `${document.activeElement?.tagName}:${document.activeElement?.dataset.kind}`), `SELECT:${kind}`, `${kind}: clicking its menu caption focuses its select`)
       }

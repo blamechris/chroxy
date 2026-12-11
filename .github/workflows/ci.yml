@@ -2398,7 +2398,8 @@ jobs:
         # hand-off, then #9420's popover bound (a 320 and a 280px window, and a
         # re-fit when the trigger moves) and the 640px wrap case, then #9076's
         # caption cases (a 1900 to 700px sweep and the boundary stability of four
-        # shapes, three fixed bands, the unchanged collapse points of four shapes,
+        # shapes, the three caption states taken from the measured sweep, the unchanged
+        # collapse points of four shapes,
         # click-to-focus and the menu pair). 62 is the exact Chromium count;
         # the floor catches a run that discovered nothing (#7447's
         # class).
