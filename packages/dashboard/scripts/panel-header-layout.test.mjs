@@ -216,7 +216,13 @@ describe('collapsed sidebar panel header layout (#8943)', () => {
         const stripBox = await section.locator('[role="tablist"]').boundingBox()
         await page.mouse.move(stripBox.x + stripBox.width / 2, stripBox.y + stripBox.height / 2)
         await page.mouse.wheel(300, 0)
-        await page.waitForTimeout(150)
+        // The wheel does not wait for the scroll: poll (bounded) for it, and on a
+        // timeout fall through to the assertion below so the failure says why.
+        await page.waitForFunction(
+          () => document.querySelector('[data-case="155"] [role="tablist"]').scrollLeft > 0,
+          undefined,
+          { timeout: 5000 },
+        ).catch(() => {})
         const wheeled = await section.evaluate(el => el.querySelector('[role="tablist"]').scrollLeft)
         assert.ok(wheeled > 0, `a horizontal wheel over the strip scrolls it (scrollLeft ${wheeled})`)
         await section.evaluate(el => { el.querySelector('[role="tablist"]').scrollLeft = 0 })

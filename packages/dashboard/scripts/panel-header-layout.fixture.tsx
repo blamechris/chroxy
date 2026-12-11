@@ -6,7 +6,7 @@ import { SidebarPanelSlot, type SidebarPanelView } from '../src/components/Sideb
 
 // #8943: mount the REAL SidebarPanelSlot, collapsed, with the production
 // styles, inside the real `.sidebar` class at fixed widths. The widths arrive
-// on the query string from panel-header-layout.test.mjs (`?widths=240,320,480`)
+// on the query string from panel-header-layout.test.mjs (`?widths=155,240,320,480`)
 // so the roster lives in the test. The collapsed metric is deliberately long.
 // panel-header-layout.test.mjs measures the header's controls in a real
 // browser; jsdom lays nothing out.
