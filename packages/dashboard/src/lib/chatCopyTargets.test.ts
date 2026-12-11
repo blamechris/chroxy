@@ -21,7 +21,7 @@ describe('classifyPath (#7363)', () => {
   const notPaths = [
     'and/or', 'read/write', 'I/O', 'n/a', '1/2', '12/10/2026', 'node:fs/promises',
     '~/.ssh/*', 'https://example.com/a/b', '//', '/', 'a//b', 'README.md', 'v0.11.0', 'e.g.',
-    'npm:pkg/x', 'git@host:owner/repo', 'git@host:owner/repo.git', 'node:internal/fs/promises', 'file:src/a/b.ts', 'a/b?c.js', 'src/{a,b}.js', 'x/y…z/w.js', 'x/.../y/z.js',
+    'npm:pkg/x', 'git@host:owner/repo', 'git@host:owner/repo.git', 'node:internal/fs/promises', 'file:src/a/b.ts', 'a/b?c.js', 'src/{a,b}.js', 'x/y\u2026z/w.js', 'x/.../y/z.js',
     'a/b|c/d.js', 'a/<b>/c.js', 'src\\only', '',
   ]
   it.each(notPaths)('%s is not a path', (t) => {
@@ -148,5 +148,28 @@ describe('extractToken (#7363)', () => {
   it('refuses a raw token over 1024 characters before any trimming', () => {
     expect(extractTokenSpan('/' + 'a'.repeat(2000), 500)).toBeNull()
     expect(extractTokenSpan('/' + 'a'.repeat(1000), 500)).not.toBeNull()
+  })
+})
+
+describe('format characters are never part of a path or URL (#7363)', () => {
+  const rlo = String.fromCharCode(0x202e)
+  const zwsp = String.fromCharCode(0x200b)
+
+  it('the inputs really are Cf characters', () => {
+    expect(/\p{Cf}/u.test(rlo)).toBe(true)
+    expect(/\p{Cf}/u.test(zwsp)).toBe(true)
+  })
+
+  it.each([
+    ['text-direction control', '/usr/' + rlo + 'bin/node'],
+    ['zero-width space', 'src/a/' + zwsp + 'b.ts'],
+  ])('a path with a %s is refused', (_n, token) => {
+    expect(classifyPath(token)).toBeNull()
+    expect(classifyToken(token)).toBeNull()
+  })
+
+  it('a URL with a zero-width space is refused', () => {
+    expect(classifyToken('https://example.com/' + zwsp + 'a')).toBeNull()
+    expect(classifyToken('https://example.com/a')).not.toBeNull()
   })
 })

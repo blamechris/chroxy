@@ -2,9 +2,13 @@
  * #7363 (part 1) — what is under the cursor in a chat message, for the
  * right-click "copy" menu.
  *
- * Everything here is pure except `caretProbe.at`, the one DOM call that maps a
- * pointer position to a text node + offset (jsdom has neither
- * `caretPositionFromPoint` nor `caretRangeFromPoint`, so tests replace it).
+ * The token and path rules (`extractTokenSpan`, `classifyPath`, `classifyToken`)
+ * are pure. The DOM-dependent parts are small and replaceable: `caretProbe.at`
+ * maps a pointer position to a text node + offset (jsdom has neither
+ * `caretPositionFromPoint` nor `caretRangeFromPoint`), and
+ * `geometryProbe.pointInRange` answers whether the pointer is on a range's
+ * client rectangles (jsdom has no layout). Scope text is read from the DOM
+ * (`collectScopeText`) and `getComputedStyle` decides where a run of text ends.
  *
  * Copy only: nothing here opens a file or a URL, and chat text is never
  * rewritten or styled. The copied strings come from DOM text or an href; menu
@@ -123,7 +127,7 @@ const LINE_REF = /^(.+?):(\d+)(?::(\d+))?$/
 const SEGMENT = /^[A-Za-z0-9._@+-]+$/
 const EXTENSION = /\.[A-Za-z0-9]{1,8}$/
 // eslint-disable-next-line no-control-regex
-const FORBIDDEN = /[*?|<>{}\u0000-\u001f\u007f…]|\.\.\./
+const FORBIDDEN = /[*?|<>{}\u0000-\u001f\u007f\u2026\p{Cf}]|\.\.\./u
 
 /**
  * Classify a token (already stripped by {@link extractToken}) as a path, a bare
@@ -142,7 +146,7 @@ export function classifyToken(token: string): TokenKind | null {
 // A URL may legitimately contain `?`, `*`, `|`, `{`..., so only control
 // characters disqualify a URL token.
 // eslint-disable-next-line no-control-regex
-const FORBIDDEN_URL = /[\u0000-\u001f\u007f]/
+const FORBIDDEN_URL = /[\u0000-\u001f\u007f\p{Cf}]/u
 
 /** Pure path classifier; null when the token is not a path. */
 export function classifyPath(token: string): { path: string; line?: string; withLine?: string } | null {
@@ -260,6 +264,43 @@ interface ScopeText {
   pieces: { node: Text; start: number }[]
 }
 
+// Phrasing elements, used only where there is no layout information at all
+// (computed `display` is empty). Everything else is then a run boundary.
+const PHRASING = new Set([
+  'a', 'abbr', 'b', 'bdi', 'bdo', 'cite', 'code', 'del', 'dfn', 'em', 'i', 'ins', 'kbd', 'mark',
+  'q', 's', 'samp', 'small', 'span', 'strong', 'sub', 'sup', 'time', 'u', 'var',
+])
+const SVG_NS = 'http://www.w3.org/2000/svg'
+
+/**
+ * Is `el` an inline box, i.e. text on either side of it belongs to the same
+ * run? SVG elements only count for `tspan` and `a` (a diagram's labels are
+ * separate runs); HTML elements go by computed `display`, falling back to the
+ * phrasing list when there is no layout information.
+ */
+function isInlineBox(el: Element): boolean {
+  if (el.namespaceURI === SVG_NS) {
+    const tag = el.localName
+    return tag === 'tspan' || tag === 'a'
+  }
+  const display = getComputedStyle(el).display
+  if (display) return display.startsWith('inline') || display === 'contents'
+  return PHRASING.has(el.localName)
+}
+
+/**
+ * The element a text node's run hangs off: its nearest ancestor inside `scope`
+ * that is not an inline box (or `scope` itself). Two text nodes are one run only
+ * when they share it. Cached per element so one walk stays linear.
+ */
+function runKey(el: Element, scope: Element, cache: Map<Element, Element>): Element {
+  const hit = cache.get(el)
+  if (hit) return hit
+  const key = el === scope || !isInlineBox(el) || !el.parentElement ? el : runKey(el.parentElement, scope, cache)
+  cache.set(el, key)
+  return key
+}
+
 function collectScopeText(scope: Element): ScopeText {
   let text = ''
   const pieces: { node: Text; start: number }[] = []
@@ -269,16 +310,19 @@ function collectScopeText(scope: Element): ScopeText {
       return NodeFilter.FILTER_ACCEPT
     },
   })
-  let lastBlock: Element | null | undefined
+  const cache = new Map<Element, Element>()
+  let lastKey: Element | undefined
   for (let n = walker.nextNode(); n; n = walker.nextNode()) {
     if (n.nodeType === 1) {
       if ((n as Element).tagName === 'BR') text += '\n'
       continue
     }
     const node = n as Text
-    const block = node.parentElement?.closest(BLOCK_SELECTOR) ?? null
-    if (lastBlock !== undefined && block !== lastBlock) text += '\n'
-    lastBlock = block
+    const parent = node.parentElement
+    if (!parent) continue
+    const key = runKey(parent, scope, cache)
+    if (lastKey !== undefined && key !== lastKey) text += '\n'
+    lastKey = key
     pieces.push({ node, start: text.length })
     text += node.data
   }
@@ -301,6 +345,8 @@ function locate(scope: ScopeText, index: number, preferEnd: boolean): { node: Te
  */
 function tokenUnderPointer(scope: Element, el: Element, x: number, y: number): string | null {
   const caret = caretProbe.at(x, y)
+  // The caret's text node must be a direct child of the element under the pointer.
+  // A miss here only means no "Copy path" item, never a wrong one.
   if (!caret || caret.node.parentElement !== el || !scope.contains(caret.node)) return null
   const st = collectScopeText(scope)
   const piece = st.pieces.find((p) => p.node === caret.node)

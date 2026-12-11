@@ -274,13 +274,12 @@ describe('whole token or nothing, from real rendered markup (#7363 item 1)', () 
     expect(await choose('Copy path')).toBe('docs/guide.md')
   })
 
-  it('does not join text across two list items', () => {
+  it('does not join text across two list items', async () => {
     show('- ./a/b\n- c.md')
-    const t = pointAt('./a/b', 2)
-    rightClick(t.parentElement!)
-    // `./a/b` is an anchored path on its own; it must not become `./a/bc.md`.
+    rightClick(pointAt('./a/b', 2).parentElement!)
     expect(items()).toEqual(['Copy path'])
-    expect(mockWriteText).not.toHaveBeenCalled()
+    // Without a separator between the items this would copy ./a/bc.md.
+    expect(await choose('Copy path')).toBe('./a/b')
   })
 })
 
@@ -405,15 +404,35 @@ describe('selection rule (#7363 item 4)', () => {
     expect(ev.defaultPrevented).toBe(false)
   })
 
-  it('clears a selection the browser added for this click when the menu opens', () => {
+  it('clears a selection the browser added for this click as the menu opens', () => {
     show('at docs/guide.md here')
     const t = pointAt('docs/guide.md', 2)
+    // jsdom's focus() collapses the selection when the menu focuses its first row; a browser does not.
+    vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(() => {})
     window.getSelection()!.removeAllRanges()
     fireEvent.mouseDown(t.parentElement!, { button: 2, clientX: 40, clientY: 50 })
     select(t, 3, 7) // the browser selects the word under the pointer
+    expect(window.getSelection()!.isCollapsed).toBe(false)
     selInside = false
     const ev = rightClick(t.parentElement!)
     expect(ev.defaultPrevented).toBe(true)
+    expect(window.getSelection()!.isCollapsed).toBe(true)
+  })
+
+  it('clears a selection the browser adds again just after the menu opened (0 ms pass)', async () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(() => {})
+    window.getSelection()!.removeAllRanges()
+    fireEvent.mouseDown(t.parentElement!, { button: 2, clientX: 40, clientY: 50 })
+    selInside = false
+    rightClick(t.parentElement!)
+    select(t, 3, 7) // arrives after the handler returned
+    expect(window.getSelection()!.isCollapsed).toBe(false)
+    await new Promise<void>((resolve, reject) => {
+      const guard = setTimeout(() => reject(new Error('0 ms pass never ran')), 2000)
+      setTimeout(() => { clearTimeout(guard); resolve() }, 20)
+    })
     expect(window.getSelection()!.isCollapsed).toBe(true)
   })
 
@@ -462,5 +481,123 @@ describe('a failure inside the handler (#7363 item 7)', () => {
     expect(ev.defaultPrevented).toBe(false)
     expect(warn).toHaveBeenCalledTimes(1)
     expect(screen.queryByTestId('session-context-menu')).toBeNull()
+  })
+})
+
+describe('runs end at every non-inline boundary (#7363)', () => {
+  /** Append markup to the first message body and return it. */
+  function appendToBody(html: string): HTMLElement {
+    const host = document.createElement('div')
+    host.innerHTML = html
+    // innerHTML wrapper must not be a boundary the test relies on: move its children in.
+    const body = document.querySelector('.msg.assistant')!
+    const nodes = Array.from(host.childNodes)
+    for (const n of nodes) body.appendChild(n)
+    return body as HTMLElement
+  }
+  function textNode(root: Element, text: string): Text {
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    for (let n = w.nextNode(); n; n = w.nextNode()) if ((n as Text).data === text) return n as Text
+    throw new Error('no text node ' + text)
+  }
+  function pointAtNode(node: Text, offset = 1) {
+    vi.spyOn(caretProbe, 'at').mockReturnValue({ node, offset })
+  }
+
+  it('two diagram labels are separate runs', async () => {
+    show('Flow:')
+    const body = appendToBody(
+      '<div class="mermaid-diagram"><svg><g><text><tspan>src/a.ts</tspan></text></g><g><text><tspan>src/b.ts</tspan></text></g></svg></div>',
+    )
+    const a = textNode(body, 'src/a.ts')
+    const b = textNode(body, 'src/b.ts')
+    pointAtNode(a, 2)
+    rightClick(a.parentElement!)
+    expect(items()).toEqual(['Copy path'])
+    expect(await choose('Copy path')).toBe('src/a.ts')
+    pointAtNode(b, 2)
+    rightClick(b.parentElement!)
+    expect(await choose('Copy path')).toBe('src/b.ts')
+  })
+
+  it('two sibling divs directly in the message body do not join', async () => {
+    show('lead')
+    const body = appendToBody('<div>src/a.ts</div><div>src/b.ts</div>')
+    const a = textNode(body, 'src/a.ts')
+    pointAtNode(a, 2)
+    rightClick(a.parentElement!)
+    expect(await choose('Copy path')).toBe('src/a.ts')
+    const b = textNode(body, 'src/b.ts')
+    pointAtNode(b, 2)
+    rightClick(b.parentElement!)
+    expect(await choose('Copy path')).toBe('src/b.ts')
+  })
+
+  it('an inline-block element in the middle of a path keeps the path whole', async () => {
+    show('lead')
+    const body = appendToBody('<p>docs/<span style="display:inline-block">guide</span>.md</p>')
+    const mid = textNode(body, 'guide')
+    pointAtNode(mid, 2)
+    rightClick(mid.parentElement!)
+    expect(await choose('Copy path')).toBe('docs/guide.md')
+  })
+
+  it('a block element in the middle of a paragraph splits the runs', async () => {
+    show('lead')
+    const body = appendToBody('<p>src/a.ts<span style="display:block">src/b.ts</span></p>')
+    const a = textNode(body, 'src/a.ts')
+    pointAtNode(a, 2)
+    rightClick(a.parentElement!)
+    expect(await choose('Copy path')).toBe('src/a.ts')
+    const b = textNode(body, 'src/b.ts')
+    pointAtNode(b, 2)
+    rightClick(b.parentElement!)
+    expect(await choose('Copy path')).toBe('src/b.ts')
+  })
+
+  it('with no layout information, phrasing elements join and others split', async () => {
+    show('lead')
+    const body = appendToBody('<p>docs/<em>guide</em>.md</p><section>src/a.ts<div>src/b.ts</div></section>')
+    vi.spyOn(window, 'getComputedStyle').mockReturnValue({ display: '' } as CSSStyleDeclaration)
+    const mid = textNode(body, 'guide')
+    pointAtNode(mid, 2)
+    rightClick(mid.parentElement!)
+    expect(await choose('Copy path')).toBe('docs/guide.md')
+    const a = textNode(body, 'src/a.ts')
+    pointAtNode(a, 2)
+    rightClick(a.parentElement!)
+    expect(await choose('Copy path')).toBe('src/a.ts')
+  })
+})
+
+describe('the geometry check gets a Range over exactly the token (#7363)', () => {
+  let seen: string[] = []
+  beforeEach(() => {
+    seen = []
+    vi.mocked(geometryProbe.pointInRange).mockImplementation((r) => { seen.push(r.toString()); return true })
+  })
+
+  it('a token across two text nodes', () => {
+    show('see *docs*/guide.md for details')
+    rightClick(pointAt('guide', 1).parentElement!)
+    expect(seen).toEqual(['docs/guide.md'])
+  })
+
+  it('a token that ends exactly at the end of a text node followed by another', () => {
+    show('see **docs/guide.md** tail')
+    rightClick(pointAt('docs/guide.md', 2).parentElement!)
+    expect(seen).toEqual(['docs/guide.md'])
+  })
+
+  it('a token that starts at the start of a text node', () => {
+    show('**src/x.ts** and more')
+    rightClick(pointAt('src/x.ts', 2).parentElement!)
+    expect(seen).toEqual(['src/x.ts'])
+  })
+
+  it('the three-node token in a highlighted bash line', () => {
+    show('```bash\ntail /var/backups/2026-12-11/x.log\n```\n')
+    rightClick(pointAt('x.log', 1).parentElement!)
+    expect(seen).toEqual(['/var/backups/2026-12-11/x.log'])
   })
 })
