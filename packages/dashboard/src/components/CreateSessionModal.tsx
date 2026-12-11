@@ -12,7 +12,7 @@ import { DisabledReason, joinDescribedBy } from './DisabledReason'
 import { usePathAutocomplete } from '../hooks/usePathAutocomplete'
 import { DirectoryBrowser } from './DirectoryBrowser'
 import { useConnectionStore } from '../store/connection'
-import { buildProviderLimitationNote, deriveBlockedConnectionNotes, derivePermissionModeNote, deriveWorktreeSwitch, findModelEntry, isRetainedModel, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
+import { buildProviderLimitationNote, connectionReadinessText, deriveBlockedConnectionNotes, derivePermissionModeNote, deriveWorktreeSwitch, findModelEntry, isRetainedModel, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
 import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
@@ -705,6 +705,12 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // #8222: connections that cannot be picked, with the daemon's reason.
   const blockedConnectionNotes = deriveBlockedConnectionNotes(selectedProviderInfo?.connections, connectionId)
   const blockedConnectionIds = blockedConnectionNotes.map((_, i) => `connection-blocked-${i}`)
+  // The selected connection's route line carries its readiness message. When
+  // that connection is blocked it is the reason, so the select points at it, and
+  // an empty message gets the same fallback the notes above use.
+  const selectedRouteMessage = selectedConnection && selectedConnectionUnready && !selectedConnection.readiness.message?.trim()
+    ? connectionReadinessText(selectedConnection.readiness.state, null)
+    : selectedConnection?.readiness.message
 
   // A mode selected for the previous provider must not survive a provider
   // switch when the new adapter cannot enforce it, or the server's gate is off.
@@ -1178,7 +1184,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 title={selectedConnection ? connectionOptionLabel(selectedConnection) : undefined}
                 value={connectionId}
                 onChange={e => setConnectionId(e.target.value)}
-                aria-describedby={joinDescribedBy(...blockedConnectionIds)}
+                aria-describedby={joinDescribedBy(...blockedConnectionIds, selectedConnectionUnready && 'connection-route')}
               >
                 {selectedProviderInfo.connections.map(connection => (
                   <option
@@ -1204,8 +1210,8 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 />
               ))}
               {selectedConnection ? (
-                <p className="field-hint" data-testid="agent-connection-route">
-                  {selectedConnection.runtime.id} · {selectedConnection.execution.inference} inference · {selectedConnection.readiness.message}
+                <p id="connection-route" className="field-hint" data-testid="agent-connection-route">
+                  {selectedConnection.runtime.id} · {selectedConnection.execution.inference} inference · {selectedRouteMessage}
                 </p>
               ) : null}
             </div>
