@@ -56,6 +56,7 @@ import { SkillsInventorySection } from './SkillsInventorySection'
 import { MailboxPanel } from './MailboxPanel'
 import { CrossSessionMissionControl } from './CrossSessionMissionControl'
 import { SettingsContent } from './SettingsPanel'
+import { DiagnosticsSection } from './DiagnosticsSection'
 import { useConnectionStore } from '../store/connection'
 import type { ConnectionState } from '../store/types'
 
@@ -322,6 +323,17 @@ export const CONTROL_ROOM_TABS = [
     requestKey: 'requestScheduledTasks',
     capability: 'scheduledTasks',
   },
+  // #6786: the Diagnostics tab renders the daemon's `GET /diagnostics` snapshot
+  // (sessions + pending permissions, rate limiters, counters, log tail) and copies
+  // its text report. `survey: false`: it is an HTTP route read by the component
+  // itself on activation and on Refresh, not a WS survey with a store snapshot, so
+  // the auto-fetch effect must not touch it — and it never polls, because the
+  // route is rate-limited per address.
+  {
+    key: 'diagnostics',
+    label: 'Diagnostics',
+    survey: false,
+  },
   // #5544: the Settings tab converges the scattered preference surfaces
   // (notification categories, appearance, session defaults, BYOK, Tauri desktop
   // options) into the Control Room. It embeds `SettingsContent` — the same body
@@ -529,6 +541,8 @@ export function ControlRoomView({
     return !cap || serverCapabilities?.[cap] === true
   }, [serverCapabilities])
   const tab: ControlRoomTab = isTabVisible(rawTab) ? rawTab : 'repos'
+
+  const visibleTabs = CONTROL_ROOM_TABS.filter((t) => isTabVisible(t.key))
 
   const selectTab = useCallback((next: ControlRoomTab) => {
     setTab(next)
@@ -760,7 +774,7 @@ export function ControlRoomView({
           onPointerCancel={endStripDrag}
           onPointerLeave={endStripDrag}
         >
-        {CONTROL_ROOM_TABS.filter((t) => isTabVisible(t.key)).map((t, i) => {
+        {visibleTabs.map((t, i) => {
           const active = tab === t.key
           return (
             <button
@@ -787,11 +801,14 @@ export function ControlRoomView({
               onKeyDown={(e) => {
                 if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return
                 e.preventDefault()
+                // `i` indexes the VISIBLE strip, so step through that same list:
+                // stepping through the full registry landed on a capability-gated
+                // tab that is not rendered (and resolved to Project status).
                 const next =
                   e.key === 'ArrowRight'
-                    ? (i + 1) % CONTROL_ROOM_TABS.length
-                    : (i - 1 + CONTROL_ROOM_TABS.length) % CONTROL_ROOM_TABS.length
-                const target = CONTROL_ROOM_TABS[next]!
+                    ? (i + 1) % visibleTabs.length
+                    : (i - 1 + visibleTabs.length) % visibleTabs.length
+                const target = visibleTabs[next]!
                 selectTab(target.key)
                 const tabs = (e.currentTarget.parentElement as HTMLElement)?.querySelectorAll<HTMLElement>(
                   '[role="tab"]',
@@ -852,6 +869,8 @@ export function ControlRoomView({
         <ScheduledTasksSection />
       ) : tab === 'mission-control' ? (
         <MissionControlTab onSwitchSession={onSwitchSession} />
+      ) : tab === 'diagnostics' ? (
+        <DiagnosticsSection />
       ) : (
         // #5544: scrollable wrapper so the (often long) settings body scrolls
         // inside the tab panel rather than the whole Control Room view. The
