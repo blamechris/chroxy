@@ -4002,9 +4002,9 @@ export class SdkSession extends BaseSession {
     this._deniedToolMessages.clear() // #8936
     // #8321: busy ends here, possibly with the turn's generator still alive.
     // Bound how long a follow-up can be held behind it.
-    // #8322: note when it ended, the first time only: the drain bound spends no
+    // #8322: the base class has just cleared busy. Note when, the first time only: the drain bound spends no
     // wait on a result that is already older than the wait.
-    if (this._drainingTurn && !this._isBusy && this._drainingTurn.busyClearedAt === null) this._drainingTurn.busyClearedAt = this._now()
+    if (this._drainingTurn && this._drainingTurn.busyClearedAt === null) this._drainingTurn.busyClearedAt = this._now()
     if (this._drainingTurn && !this._destroying && this._outgoingQueue.length) this._armDrainRelease()
     // Pause counter is tied to the previous message — reset so the next
     // message starts with a fresh counter.

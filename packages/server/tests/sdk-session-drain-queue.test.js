@@ -655,6 +655,22 @@ describe('SdkSession follow-up during a draining query (#8321)', () => {
         await aDone
       })
 
+      it('the clock starts at the first end of the turn: a later clear of the same drain does not restart it', async () => {
+        const { linger } = gatedLinger()
+        const h = harness(session, [{ linger }, {}])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        const stampedAt = clock
+        clock += 5_000
+        session._clearMessageState() // a second clear reaches the same live drain
+        clock = stampedAt + WAIT()
+        await session.sendMessage('B')
+        assert.equal(h.closeCalls, 1, 'age is counted from the first end, so the old query closes at once')
+        await settle(() => h.calls.length === 2 && !session._isBusy)
+        await aDone
+      })
+
       it('a lingering generator with nothing queued is never closed and no timer is armed, however old the result', async () => {
         const { linger, release } = gatedLinger()
         const h = harness(session, [{ linger }])
