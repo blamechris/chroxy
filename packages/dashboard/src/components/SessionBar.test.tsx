@@ -2,7 +2,7 @@
  * SessionBar tests (#1163)
  * StatusBar tests are in StatusBar.test.tsx
  */
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, within, act } from '@testing-library/react'
 import { SessionBar, reorderTabs, type SessionTabData } from './SessionBar'
 
@@ -1767,5 +1767,53 @@ describe('SessionBar active-tab model chip (#9580)', () => {
     )
     const chips = Array.from(container.querySelectorAll('.tab-model')).map(el => el.textContent)
     expect(chips).toEqual(['gpt'])
+  })
+})
+
+describe('SessionBar declared-status ring (#8706)', () => {
+  const T0 = 1_800_000_000_000
+  const MIN = 60_000
+  const decl = (state: string, over: Record<string, unknown> = {}) =>
+    ({ state, summary: 'the summary', updatedAt: T0 - 12 * MIN, source: 'api', ...over }) as never
+
+  function renderTab(over: Partial<SessionTabData>) {
+    render(
+      <SessionBar
+        sessions={[{ sessionId: 'x1', name: 'X', isBusy: true, isActive: true, lastActivityAt: T0 - 3 * MIN, ...over }]}
+        onSwitch={vi.fn()}
+        onClose={vi.fn()}
+        onRename={vi.fn()}
+        onNewSession={vi.fn()}
+      />,
+    )
+    return screen.getByTestId('status-dot')
+  }
+
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(T0) })
+  afterEach(() => { cleanup(); vi.useRealTimers() })
+
+  const states = ['running', 'idle', 'done', 'blocked', 'stalled', 'unknown']
+  for (const state of states) {
+    it(`draws the ${state} ring and keeps the working fill`, () => {
+      const dot = renderTab({ declaredStatus: decl(state) })
+      expect(dot.getAttribute('data-declared-ring')).toBe(state)
+      expect(dot).toHaveClass('status-working')
+      expect(dot.getAttribute('aria-label')!.includes(`${state.toUpperCase()} · "the summary" · declared 12 min ago · last event 3 min ago`)).toBe(true)
+      expect(dot.hasAttribute('role')).toBe(false)
+    })
+  }
+
+  it('has no ring when nothing is declared', () => {
+    const dot = renderTab({})
+    expect(dot.hasAttribute('data-declared-ring')).toBe(false)
+    expect(dot.getAttribute('aria-label')).toBe('Session working — response, tool, or agent active')
+  })
+
+  it('goes amber stale when a running claim has been quiet 10 minutes', () => {
+    const dot = renderTab({ declaredStatus: decl('running'), lastActivityAt: T0 - 9 * MIN })
+    expect(dot.getAttribute('data-declared-ring')).toBe('running')
+    act(() => { vi.advanceTimersByTime(MIN) })
+    expect(screen.getByTestId('status-dot').getAttribute('data-declared-ring')).toBe('stale')
+    expect(screen.getByTestId('status-dot').getAttribute('aria-label')!.includes('declared 13 min ago')).toBe(true)
   })
 })

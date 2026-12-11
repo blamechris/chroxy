@@ -15989,3 +15989,67 @@ a.session-ci-chip__pr:focus-visible {
   min-width: 44px;
   padding: 4px 16px;
 }
+
+/* ---- #8706: agent-declared status ring ----
+   The dot's FILL stays the observed state; the declared state is an outline ring
+   around it. A ring needs no extra layout box, so the dot's footprint (and the
+   row/tab tap target) is unchanged. Shape-independent cue: the unknown state is
+   dashed, and the exact state is always in the aria-label/title. */
+.sidebar-session-dot.has-declared-ring,
+.tab-status-dot.has-declared-ring {
+  outline: 2px solid transparent;
+  outline-offset: 1px;
+}
+
+[data-declared-ring='running'].has-declared-ring { outline-color: var(--accent-green); }
+[data-declared-ring='idle'].has-declared-ring,
+[data-declared-ring='done'].has-declared-ring { outline-color: var(--text-muted); }
+[data-declared-ring='blocked'].has-declared-ring,
+[data-declared-ring='stale'].has-declared-ring { outline-color: var(--accent-orange); }
+[data-declared-ring='stalled'].has-declared-ring { outline-color: var(--accent-red); }
+[data-declared-ring='unknown'].has-declared-ring {
+  outline-color: var(--text-muted);
+  outline-style: dashed;
+  outline-width: 1px;
+}
+
+/* Header strip under the model line: one line, ellipsis, full text on hover/focus. */
+.declared-status-strip {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+  border-left: 3px solid var(--text-muted);
+  padding-left: 8px;
+}
+
+.declared-status-strip[data-declared-ring='running'] { border-left-color: var(--accent-green); }
+.declared-status-strip[data-declared-ring='blocked'],
+.declared-status-strip[data-declared-ring='stale'] { border-left-color: var(--accent-orange); }
+.declared-status-strip[data-declared-ring='stalled'] { border-left-color: var(--accent-red); }
+
+.declared-status-strip-state {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.declared-status-strip-summary,
+.declared-status-strip-next {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.declared-status-strip-next { color: var(--text-muted); }
+
+.declared-status-strip-ages {
+  flex-shrink: 0;
+  margin-left: auto;
+  color: var(--text-muted);
+  white-space: nowrap;
+}

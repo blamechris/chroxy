@@ -8,6 +8,8 @@ import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
 import type { CumulativeUsage, McpServer, SessionInfo, SessionVisualStatus, SessionRole, ChatActivityState } from '@chroxy/store-core'
 import { formatSessionCostBadge, formatCostBreakdown, getProviderInfo } from '@chroxy/store-core'
 import type { BillingClass } from '@chroxy/store-core'
+import type { DeclaredStatus } from '@chroxy/protocol'
+import { DeclaredStatusDot } from './DeclaredStatusDot'
 import { useConnectionStore } from '../store/connection'
 import { overlayLiveUsage, useLiveCumulativeUsage } from '../store/live-usage'
 import { ConversationSearch } from './ConversationSearch'
@@ -61,6 +63,10 @@ export interface ActiveSessionNode {
   // only when `costUsd > 0` to avoid decoration on subscription-billed
   // sessions (where cost stays at 0 because result events emit null).
   cumulativeUsage?: CumulativeUsage | null
+  // #8706: the agent's declared status + the daemon's last-activity time, drawn
+  // as a ring on the dot with a tooltip carrying both ages.
+  declaredStatus?: DeclaredStatus
+  lastActivityAt?: number
 }
 
 export interface ResumableSessionNode {
@@ -1069,7 +1075,12 @@ export function Sidebar({
                               onDrop={handleSessionDrop(repo.path, session.sessionId)}
                               onDragEnd={handleSessionDragEnd}
                             >
-                              <span className={`sidebar-session-dot status-${session.starting ? 'starting' : status}`} title={statusTitle} />
+                              <DeclaredStatusDot
+                                className={`sidebar-session-dot status-${session.starting ? 'starting' : status}`}
+                                observedLabel={statusTitle}
+                                declaredStatus={session.declaredStatus}
+                                lastActivityAt={session.lastActivityAt}
+                              />
                               <span className="sidebar-session-name">{session.name}</span>
                               {session.worktree && (
                                 <span className="sidebar-worktree-badge" title="Isolated git worktree">

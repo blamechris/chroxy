@@ -1790,6 +1790,9 @@ export function App() {
         // #5693: also carry the count so the tab can show `!2`.
         pendingPermission: (pendingPermissionCounts[s.sessionId] ?? 0) > 0,
         pendingPermissionCount: pendingPermissionCounts[s.sessionId] ?? 0,
+        // #8706: agent-declared status ring on the tab dot.
+        declaredStatus: s.declaredStatus,
+        lastActivityAt: s.lastActivityAt,
       }))
     },
     [sessions, activeSessionId, getSessionVisualStatus, tabOrder, pendingPermissionCounts],
@@ -3049,6 +3052,8 @@ export function App() {
         modelLabel={activeModelLabel}
         costBadgeMode={costBadgeMode}
         billingClass={sessions.find(s => s.sessionId === activeSessionId)?.billingClass ?? null}
+        declaredStatus={sessions.find(s => s.sessionId === activeSessionId)?.declaredStatus}
+        lastActivityAt={sessions.find(s => s.sessionId === activeSessionId)?.lastActivityAt}
         devPreviews={devPreviews}
         devPreviewRequests={devPreviewRequests}
         previewSessionId={activeSessionId}

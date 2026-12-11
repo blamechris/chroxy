@@ -27,6 +27,8 @@
  */
 import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react'
 import type { SessionVisualStatus } from '@chroxy/store-core'
+import type { DeclaredStatus } from '@chroxy/protocol'
+import { DeclaredStatusDot } from './DeclaredStatusDot'
 import { getProviderInfo } from '../lib/provider-labels'
 import { isImeComposing } from '../utils/ime'
 import { repoDisplayName } from '../utils/repoLabel'
@@ -70,6 +72,10 @@ export interface SessionTabData {
   // #5693 (PR-3): how many live unanswered permission prompts this session has.
   // Renders as a count on the tab (`!2`) when > 1.
   pendingPermissionCount?: number
+  // #8706: the agent's declared status + the daemon's last-activity time,
+  // drawn as a ring on the tab dot.
+  declaredStatus?: DeclaredStatus
+  lastActivityAt?: number
 }
 
 /**
@@ -623,11 +629,12 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                 ? 'Session starting — not ready to open yet'
                 : STATUS_LABELS[effectiveStatus]
               return (
-                <span
+                <DeclaredStatusDot
                   className={`tab-status-dot status-${dotStatus}`}
-                  data-testid="status-dot"
-                  title={dotLabel}
-                  aria-label={dotLabel}
+                  testId="status-dot"
+                  observedLabel={dotLabel}
+                  declaredStatus={session.declaredStatus}
+                  lastActivityAt={session.lastActivityAt}
                 />
               )
             })()}

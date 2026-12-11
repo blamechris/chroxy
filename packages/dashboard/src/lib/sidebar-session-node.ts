@@ -27,5 +27,8 @@ export function toActiveSessionNode(
     // #3567: surface latched stdin-disabled flag from session_list.
     stdinForwardingDisabled: s.stdinForwardingDisabled,
     cumulativeUsage,
+    // #8706: declared status ring + ages on the sidebar dot.
+    declaredStatus: s.declaredStatus,
+    lastActivityAt: s.lastActivityAt,
   }
 }
