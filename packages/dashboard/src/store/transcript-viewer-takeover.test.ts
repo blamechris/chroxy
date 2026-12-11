@@ -187,6 +187,27 @@ describe('takeOverViewedConversation (#9649)', () => {
     expect(store.getState().transcriptViewer.takeoverRefusal).toBeNull()
   })
 
+  it('a CONVERSATION_IN_USE refusal with no viewer open opens one that sends the listed provider (#7828)', async () => {
+    const { store, handleMessage } = await load()
+    const socket = createMockSocket()
+    store.setState({ socket, conversationHistory: [conv(ID, { provider: 'codex' })] as never, fetchConversationHistory: vi.fn() })
+    store.getState().closeTranscriptViewer()
+    handleMessage({ type: 'session_error', code: 'CONVERSATION_IN_USE', conversationId: ID, inUseBy: 'cli', message: 'Held.' }, ctx() as never)
+    const sent = sentPayloads(socket).filter(p => p.type === 'request_conversation_transcript')
+    expect(sent).toEqual([{ type: 'request_conversation_transcript', conversationId: ID, cwd: '/work/p', provider: 'codex' }])
+  })
+
+  it('the same refusal for a listing row with no provider sends none (#7828)', async () => {
+    const { store, handleMessage } = await load()
+    const socket = createMockSocket()
+    store.setState({ socket, conversationHistory: [conv(ID, { provider: null })] as never, fetchConversationHistory: vi.fn() })
+    store.getState().closeTranscriptViewer()
+    handleMessage({ type: 'session_error', code: 'CONVERSATION_IN_USE', conversationId: ID, inUseBy: 'cli', message: 'Held.' }, ctx() as never)
+    const sent = sentPayloads(socket).filter(p => p.type === 'request_conversation_transcript')
+    expect(sent).toHaveLength(1)
+    expect('provider' in sent[0]!).toBe(false)
+  })
+
   it('opening another conversation clears an earlier refusal', async () => {
     const { store, handleMessage } = await openViewer()
     handleMessage({ type: 'session_error', code: 'CONVERSATION_IN_USE', conversationId: ID, message: 'Held.' }, ctx() as never)

@@ -220,6 +220,21 @@ describe('Sidebar', () => {
     expect(onResumeSession).toHaveBeenCalledWith('cx2', '/home/user/projects/api', 'codex')
   })
 
+  it('#7828: a free row whose provider cannot be resumed opens the viewer with its provider and never resumes', () => {
+    const onResumeSession = vi.fn()
+    const onViewConversation = vi.fn()
+    const repos = makeRepos([{ resumableSessions: [{
+      conversationId: 'gm1', preview: 'Gemini chat', modifiedAt: '2026-12-05', cwd: '/home/user/projects/api',
+      provider: 'gemini', inUseLabel: null,
+    }] }])
+    renderSidebar({ repos, onResumeSession, onViewConversation })
+    fireEvent.click(screen.getByTestId('resumable-item-gm1'))
+    expect(onViewConversation).toHaveBeenCalledWith('gm1', '/home/user/projects/api', 'gemini')
+    expect(onResumeSession).not.toHaveBeenCalled()
+    const dot = screen.getByTestId('resumable-item-gm1').querySelector('.sidebar-resumable-dot')
+    expect(dot).toHaveAttribute('title', 'Opens as a read-only transcript')
+  })
+
   describe('#9649: a resumable row another app holds', () => {
     function renderHeld() {
       const onResumeSession = vi.fn()

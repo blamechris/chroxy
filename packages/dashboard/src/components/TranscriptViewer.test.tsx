@@ -554,7 +554,7 @@ describe('TranscriptViewer takeover (#9649)', () => {
     const props = { ...base, canTakeOver: true, onTakeOver: vi.fn() }
     const label = () => screen.getByTestId('transcript-viewer-take-over').textContent
     const a = render(<TranscriptViewer {...props} />)
-    expect(label()).toBe('Resume')
+    expect(label()).toBe('Resume Conversation')
     a.rerender(<TranscriptViewer {...props} takeoverPending />)
     expect(label()).toBe('Resuming…')
     a.unmount()
@@ -612,6 +612,65 @@ describe('TranscriptViewer takeover (#9649)', () => {
     const { unmount } = render(<TranscriptViewer {...base} canTakeOver held onTakeOver={vi.fn()} onRecheck={vi.fn()} />)
     expect(screen.getByTestId('transcript-viewer-take-over')).toHaveClass('transcript-viewer-button-tall')
     expect(screen.getByTestId('transcript-viewer-recheck')).toHaveClass('transcript-viewer-button-tall')
+    unmount()
+  })
+})
+
+// #7828 — what each non-success state says, and what Resume says per provider.
+describe('TranscriptViewer failure states and Resume wording (#7828)', () => {
+  const base = {
+    conversationId: 'conv-1',
+    status: 'error' as const,
+    messages: [makeMessage()],
+    onClose: vi.fn(),
+    onRetry: vi.fn(),
+  }
+
+  it.each([
+    ["Transcript viewing isn't available for Codex conversations yet."],
+    ['Transcript file not found'],
+    ['Transcript is damaged and cannot be read'],
+    ['Not authorized to view this conversation'],
+    ['Unknown transcript provider: acme'],
+  ])('renders the reason as plain words and no transcript body: %s', (reason) => {
+    const { unmount } = render(<TranscriptViewer {...base} error={reason} />)
+    expect(screen.getByTestId('transcript-viewer-error')).toHaveTextContent(reason)
+    expect(screen.queryByTestId('transcript-viewer-empty')).toBeNull()
+    expect(screen.queryByText('Hello from the transcript')).toBeNull()
+    unmount()
+  })
+
+  it('renders markup in a server reason as text, not as elements', () => {
+    const { unmount } = render(<TranscriptViewer {...base} error="<b>bold</b> reason" />)
+    const box = screen.getByTestId('transcript-viewer-error')
+    expect(box.textContent).toBe('<b>bold</b> reason')
+    expect(box.querySelector('b')).toBeNull()
+    unmount()
+  })
+
+  it('names Resume per provider and says it is not the read-only view', () => {
+    const props = { ...base, status: 'ready' as const, error: null, canTakeOver: true, onTakeOver: vi.fn() }
+    const a = render(<TranscriptViewer {...props} provider="codex" />)
+    expect(screen.getByTestId('transcript-viewer-take-over')).toHaveTextContent('Resume Codex Thread')
+    expect(screen.getByTestId('transcript-viewer-readonly-badge')).toHaveTextContent('viewing does not resume')
+    a.unmount()
+    const b = render(<TranscriptViewer {...props} provider="claude" />)
+    expect(screen.getByTestId('transcript-viewer-take-over')).toHaveTextContent('Resume Conversation')
+    b.unmount()
+  })
+
+  it('a provider that cannot be resumed gets a disabled Resume with its reason tied by aria-describedby', () => {
+    const onTakeOver = vi.fn()
+    const { unmount } = render(
+      <TranscriptViewer {...base} status="ready" error={null} canTakeOver onTakeOver={onTakeOver} provider="gemini" />,
+    )
+    const btn = screen.getByTestId('transcript-viewer-take-over')
+    expect(btn).toBeDisabled()
+    const reason = screen.getByTestId('transcript-viewer-take-over-reason')
+    expect(reason).toHaveTextContent("Gemini conversations can't be resumed from here.")
+    expect(btn.getAttribute('aria-describedby')).toBe(reason.id)
+    fireEvent.click(btn)
+    expect(onTakeOver).not.toHaveBeenCalled()
     unmount()
   })
 })

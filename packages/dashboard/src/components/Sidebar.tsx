@@ -1181,7 +1181,10 @@ export function Sidebar({
                             // rows above.
                             onKeyDown={e => invokeContextMenuFromKey(e, { type: 'resumable', conversationId: conv.conversationId })}
                           >
-                            <span className="sidebar-resumable-dot" title="Resumable conversation" />
+                            <span
+                              className="sidebar-resumable-dot"
+                              title={outsideConversationAction(conv) === 'view' ? 'Opens as a read-only transcript' : 'Resumable conversation'}
+                            />
                             <span className="sidebar-session-name">
                               {conv.preview || 'Untitled conversation'}
                             </span>

@@ -2932,13 +2932,15 @@ export function App() {
   useHeldConversationRecheck(!!viewedConversationId && viewedConversationHeld, fetchConversationHistory)
   const transcriptViewerTakeover = useMemo(() => ({
     canTakeOver: !!viewedConversation,
+    // #7828: the listing's provider (else the one the viewer was opened with).
+    provider: viewedConversation?.provider ?? transcriptViewer.provider ?? null,
     held: viewedConversationHeld,
     holderName: conversationHolderName(viewedConversation?.inUseBy),
     takeoverPending: transcriptViewer.takeoverPending,
     takeoverRefusal: transcriptViewer.takeoverRefusal,
     onTakeOver: takeOverViewedConversation,
     onRecheck: fetchConversationHistory,
-  }), [viewedConversation, viewedConversationHeld, transcriptViewer.takeoverPending, transcriptViewer.takeoverRefusal, takeOverViewedConversation, fetchConversationHistory])
+  }), [viewedConversation, viewedConversationHeld, transcriptViewer.provider, transcriptViewer.takeoverPending, transcriptViewer.takeoverRefusal, takeOverViewedConversation, fetchConversationHistory])
 
   // Convert ConversationSummary[] to RecentSession[] for WelcomeScreen
   const recentSessions = useMemo(

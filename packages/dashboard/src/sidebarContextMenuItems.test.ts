@@ -134,6 +134,22 @@ describe('buildSidebarContextMenuItems', () => {
       expect(items.find(i => i.id === 'view')?.label).toBe('View Transcript (read-only)')
     })
 
+    // #7828 — a provider whose conversations cannot be resumed from here gets
+    // no Resume entry at all; View stays and still carries the provider.
+    it('omits Resume for a provider that cannot be resumed, and keeps View with its provider', () => {
+      const viewConversation = vi.fn()
+      const items = buildSidebarContextMenuItems(
+        makeArgs({
+          target: { type: 'resumable', conversationId: 'conv-123' },
+          conversationHistory: [makeConversation({ provider: 'gemini' })],
+          viewConversation,
+        }),
+      )
+      expect(items.find(i => i.id === 'resume')).toBeUndefined()
+      items.find(i => i.id === 'view')?.onClick?.()
+      expect(viewConversation).toHaveBeenCalledWith('conv-123', '/home/user/projects/api', 'gemini')
+    })
+
     it('Resume does not call viewConversation', () => {
       const viewConversation = vi.fn()
       const resumeConversation = vi.fn()

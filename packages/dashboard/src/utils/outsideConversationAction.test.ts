@@ -12,4 +12,15 @@ describe('outsideConversationAction (#9649)', () => {
     expect(outsideConversationAction({ inUseLabel: null })).toBe('resume')
     expect(outsideConversationAction({ inUseLabel: '' })).toBe('resume')
   })
+
+  it('views a row whose provider cannot be resumed from here, free or not (#7828)', () => {
+    expect(outsideConversationAction({ provider: 'gemini' })).toBe('view')
+    expect(outsideConversationAction({ provider: 'gemini', inUseLabel: null })).toBe('view')
+  })
+
+  it('still resumes free Claude, Codex and untagged rows (#7828)', () => {
+    expect(outsideConversationAction({ provider: 'claude' })).toBe('resume')
+    expect(outsideConversationAction({ provider: 'codex' })).toBe('resume')
+    expect(outsideConversationAction({ provider: null })).toBe('resume')
+  })
 })
