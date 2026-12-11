@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { addLogListener, removeLogListener } from '../src/logger.js'
 import { runDoctorChecks } from '../src/doctor.js'
 import { SdkSession } from '../src/sdk-session.js'
 import { CliSession } from '../src/cli-session.js'
@@ -164,6 +165,15 @@ describe('provider billing label follows the host login (#9659)', () => {
     assert.equal(token.billingClass, 'subscription')
   })
 
+  it('claude (CLI): an ANTHROPIC_API_KEY in the daemon env does not decide the label (it is stripped before spawn)', async () => {
+    await withEnv({ ANTHROPIC_API_KEY: ['sk', 'ant', 'fixture'].join('-') }, () => {
+      _setClaudeLoginKindForTests({ kind: CLAUDE_LOGIN_KINDS.SUBSCRIPTION })
+      assert.equal(CliSession.resolveAuth().billingClass, 'subscription')
+      _setClaudeLoginKindForTests({ kind: CLAUDE_LOGIN_KINDS.API_KEY, authMethod: 'api_key' })
+      assert.equal(CliSession.resolveAuth().billingClass, 'api-key')
+    })
+  })
+
   it('claude (CLI): an API-key login is api-key; every other kind is unchanged', () => {
     _setClaudeLoginKindForTests({ kind: CLAUDE_LOGIN_KINDS.API_KEY, authMethod: 'api_key', apiKeySource: '/login managed key' })
     const bad = CliSession.resolveAuth()
@@ -187,68 +197,59 @@ describe('SDK sessions record the credential they use (#9659)', () => {
   })
   afterEach(() => { session.destroy(); _resetClaudeLoginKindForTests() })
 
-  const fakeLog = () => {
-    const warnings = []
-    return { warnings, log: { info() {}, debug() {}, error() {}, warn: (m) => warnings.push(m) } }
-  }
-
-  it('records apiKeySource from the init message', async () => {
-    session._callQuery = () => {
-      const gen = (async function* () {
-        yield { type: 'system', subtype: 'init', session_id: 'sdk-1', model: 'claude-x', tools: [], apiKeySource: 'user' }
-        yield { type: 'result', subtype: 'success', session_id: 'sdk-1', is_error: false, duration_ms: 5, num_turns: 1, total_cost_usd: 0.01, usage: {} }
-      })()
-      return { [Symbol.asyncIterator]() { return gen }, interrupt: async () => {}, close: () => {} }
-    }
-    await session.sendMessage('hello')
-    assert.equal(session.observedApiKeySource, 'user')
-  })
-
-  it('warns when a key is in use under a subscription label', async () => {
-    await withEnv({ ...CLEAN_ENV, CLAUDE_CODE_OAUTH_TOKEN: 'fixture-token' }, () => {
-      const { warnings, log } = fakeLog()
-      session._log = log
-      session._recordObservedApiKeySource('user')
-      assert.equal(warnings.length, 1)
-      assert.ok(/apiKeySource=user/.test(warnings[0]) && /billingClass=subscription/.test(warnings[0]), warnings[0])
-    })
-  })
-
-  it('stays quiet when the credential matches the label', async () => {
-    await withEnv({ ...CLEAN_ENV, CLAUDE_CODE_OAUTH_TOKEN: 'fixture-token' }, () => {
-      const { warnings, log } = fakeLog()
-      session._log = log
-      session._recordObservedApiKeySource('oauth')
-      session._recordObservedApiKeySource(undefined)
-      assert.deepEqual(warnings, [])
-      assert.equal(session.observedApiKeySource, null)
-    })
-    await withEnv({ ...CLEAN_ENV, ANTHROPIC_API_KEY: ['sk', 'ant', 'fixture'].join('-') }, () => {
-      const { warnings, log } = fakeLog()
-      session._log = log
-      session._recordObservedApiKeySource('user')
-      assert.deepEqual(warnings, [], 'an api-key label already says so')
-    })
+  it('a blank or oauth-less init records no key source', () => {
+    session._recordObservedApiKeySource('')
+    assert.equal(session.observedApiKeySource, null)
+    session._recordObservedApiKeySource(undefined)
+    assert.equal(session.observedApiKeySource, null)
+    session._recordObservedApiKeySource('oauth')
+    assert.equal(session.observedApiKeySource, 'oauth')
   })
 })
 
 describe('session list shows the credential the session used (#9659)', () => {
-  it('a key in use under a subscription label is listed as api-key', async () => {
-    await withEnv(CLEAN_ENV, async () => {
-      _resetClaudeLoginKindForTests()
-      const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: '/tmp', stateFilePath: tmpStateFile() })
-      try {
-        mgr.createSession({ name: 'billing', cwd: '/tmp', provider: 'claude-sdk' })
-        const [entry] = mgr._sessions.values()
-        const before = mgr.listSessions()[0].billingClass
-        assert.notEqual(before, 'api-key', 'precondition: the advertised label is not already api-key')
-        entry.session.observedApiKeySource = 'oauth'
-        assert.equal(mgr.listSessions()[0].billingClass, before, 'an oauth credential changes nothing')
-        entry.session.observedApiKeySource = 'user'
-        assert.equal(mgr.listSessions()[0].billingClass, 'api-key')
-      } finally {
-        mgr.destroyAll()
-      }
+  const mismatchWarnings = []
+  const listener = (e) => { if (e.component === 'session-manager' && e.level === 'warn' && e.message.includes('Billing label mismatch')) mismatchWarnings.push(e.message) }
+  beforeEach(() => { mismatchWarnings.length = 0; addLogListener(listener) })
+  afterEach(() => removeLogListener(listener))
+
+  const withManager = async (env, fn) => withEnv({ ...CLEAN_ENV, ...env }, async () => {
+    _resetClaudeLoginKindForTests()
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: '/tmp', stateFilePath: tmpStateFile() })
+    try {
+      mgr.createSession({ name: 'billing', cwd: '/tmp', provider: 'claude-sdk' })
+      const [entry] = mgr._sessions.values()
+      return await fn(mgr, entry)
+    } finally {
+      mgr.destroyAll()
+    }
+  })
+
+  it('a key in use under a subscription label is listed as api-key, and logged once per session', async () => {
+    await withManager({}, (mgr, entry) => {
+      const before = mgr.listSessions()[0].billingClass
+      assert.notEqual(before, 'api-key', 'precondition: the advertised label is not already api-key')
+      entry.session.observedApiKeySource = 'user'
+      for (let i = 0; i < 3; i++) assert.equal(mgr.listSessions()[0].billingClass, 'api-key')
+      assert.equal(mismatchWarnings.length, 1, `logged once, got ${mismatchWarnings.length}`)
+      assert.ok(/apiKeySource=user/.test(mismatchWarnings[0]) && /billingClass=/.test(mismatchWarnings[0]), mismatchWarnings[0])
+    })
+  })
+
+  it('an oauth credential changes nothing and logs nothing', async () => {
+    await withManager({}, (mgr, entry) => {
+      const before = mgr.listSessions()[0].billingClass
+      entry.session.observedApiKeySource = 'oauth'
+      assert.equal(mgr.listSessions()[0].billingClass, before)
+      assert.equal(mismatchWarnings.length, 0)
+    })
+  })
+
+  it('a key under a label that already says api-key logs nothing', async () => {
+    await withManager({ ANTHROPIC_API_KEY: ['sk', 'ant', 'fixture'].join('-') }, (mgr, entry) => {
+      entry.session.observedApiKeySource = 'user'
+      assert.equal(mgr.listSessions()[0].billingClass, 'api-key')
+      assert.equal(mismatchWarnings.length, 0)
     })
   })
 })

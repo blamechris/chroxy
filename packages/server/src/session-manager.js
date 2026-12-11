@@ -1557,6 +1557,22 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #9659: the credential a session reports using (SDK `init` `apiKeySource`)
+   * beats the label derived from the host's login. A key in use under a
+   * subscription or credit-pool label is returned as api-key, and the mismatch is
+   * logged once per session (not on every list build).
+   */
+  _billingClassFromObservedCredential(sessionId, entry, billingClass) {
+    const observed = entry.session?.observedApiKeySource
+    if (!keySourceContradictsBillingClass(observed, billingClass)) return billingClass
+    if (!entry._billingMismatchLogged) {
+      entry._billingMismatchLogged = true
+      log.warn(`Billing label mismatch for session ${sessionId}: it reported apiKeySource=${observed} (an API key) but was advertised as billingClass=${billingClass}. It bills an API account per token; clients are shown api-key.`)
+    }
+    return BILLING_CLASSES.API_KEY
+  }
+
+  /**
    * #8030 / #8035 — re-verify an EXACT, already-resolved binary path before a
    * spawn. Used as the `spawnPreflight` seam a per-turn provider calls before
    * every spawn — SdkSession before every `query()` (the SDK execs a NEW
@@ -3362,9 +3378,7 @@ export class SessionManager extends EventEmitter {
       // derived from the host's login. A key in use under a subscription label
       // is shown as api-key, so the dashboard never says "Included" for a turn
       // that bills an API account.
-      if (keySourceContradictsBillingClass(entry.session.observedApiKeySource, billingClass)) {
-        billingClass = BILLING_CLASSES.API_KEY
-      }
+      billingClass = this._billingClassFromObservedCredential(sessionId, entry, billingClass)
       list.push({
         sessionId,
         name: entry.name,
@@ -7260,9 +7274,7 @@ export class SessionManager extends EventEmitter {
       if (!billingClass) billingClass = billingClassForProvider(usageProvider, Date.now())
     }
     // #9659: same correction as the session list — a key in use is api-key.
-    if (keySourceContradictsBillingClass(entry.session.observedApiKeySource, billingClass)) {
-      billingClass = BILLING_CLASSES.API_KEY
-    }
+    billingClass = this._billingClassFromObservedCredential(sessionId, entry, billingClass)
     // Shallow-copy on emit so a subscriber that mutates the payload
     // can't corrupt the canonical accumulator (#4072 review-prep).
     this.emit('session_event', {

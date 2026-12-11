@@ -1,4 +1,5 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
+import { addLogListener, removeLogListener } from '../src/logger.js'
 import assert from 'node:assert/strict'
 import {
   CLAUDE_LOGIN_KINDS,
@@ -148,14 +149,13 @@ describe('the cached login kind (#9659)', () => {
     assert.equal(getClaudeLoginKind().kind, CLAUDE_LOGIN_KINDS.API_KEY)
   })
 
-  it('does not probe again inside the TTL, shares one in-flight probe, and re-probes after it', async () => {
+  it('does not probe again inside the TTL (5 minutes by default), shares one in-flight probe, and re-probes after it', async () => {
     let clock = 1_000
     let calls = 0
     let release
     const gate = new Promise((r) => { release = r })
     enableClaudeLoginProbe({
       resolveBinary: () => '/fixture/claude',
-      ttlMs: 60_000,
       now: () => clock,
       run: async () => { calls++; await gate; return { status: 0, stdout: JSON.stringify(subscriptionLogin), stderr: '' } },
     })
@@ -166,7 +166,10 @@ describe('the cached login kind (#9659)', () => {
     assert.equal(calls, 1, 'concurrent refreshes share one spawn')
     await refreshClaudeLoginKind()
     assert.equal(calls, 1, 'inside the TTL nothing spawns')
-    clock += 60_001
+    clock += 299_000
+    await refreshClaudeLoginKind()
+    assert.equal(calls, 1, 'a minute, or almost five, later it still does not')
+    clock += 2_000
     await refreshClaudeLoginKind()
     assert.equal(calls, 2, 'after the TTL it asks again')
   })
@@ -180,9 +183,52 @@ describe('the cached login kind (#9659)', () => {
     assert.equal(result.kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
   })
 
-  it('a thrown binary resolution leaves the login unknown too', async () => {
-    enableClaudeLoginProbe({ resolveBinary: () => { throw new Error('boom') }, run: async () => ({ status: 0, stdout: '{}' }) })
-    assert.equal((await refreshClaudeLoginKind()).kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+  it('a gate that refuses: nothing is spawned, the login is unknown, and the refusal is logged once', async () => {
+    const warnings = []
+    const listener = (e) => { if (e.component === 'claude-login-kind' && e.level === 'warn') warnings.push(e.message) }
+    addLogListener(listener)
+    let runs = 0
+    try {
+      enableClaudeLoginProbe({
+        resolveBinary: () => { throw Object.assign(new Error('hash mismatch'), { code: 'PROVIDER_BINARY_PROVENANCE' }) },
+        run: async () => { runs++; return { status: 0, stdout: JSON.stringify(subscriptionLogin) } },
+      })
+      for (let i = 0; i < 3; i++) {
+        const login = await refreshClaudeLoginKind({ force: true })
+        assert.equal(login.kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+      }
+    } finally {
+      removeLogListener(listener)
+    }
+    assert.equal(runs, 0, 'the runner is never called when the gate refuses')
+    assert.equal(warnings.length, 1, `one warning for a repeated refusal, got ${warnings.length}`)
+    assert.ok(/PROVIDER_BINARY_PROVENANCE/.test(warnings[0]), warnings[0])
+  })
+
+  it('a gate that passes: the runner gets exactly the verified path, not a re-resolved one', async () => {
+    const calls = []
+    let resolves = 0
+    enableClaudeLoginProbe({
+      resolveBinary: () => { resolves++; return '/verified/by/gate/claude' },
+      run: async (opts) => { calls.push(opts); return { status: 0, stdout: JSON.stringify(subscriptionLogin) } },
+    })
+    await refreshClaudeLoginKind({ force: true })
+    assert.equal(resolves, 1)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].binary, '/verified/by/gate/claude')
+  })
+
+  it('a refusal that clears is probed again and logged afresh if it returns', async () => {
+    let refuse = true
+    let runs = 0
+    enableClaudeLoginProbe({
+      resolveBinary: () => { if (refuse) throw new Error('quarantined'); return '/verified/claude' },
+      run: async () => { runs++; return { status: 0, stdout: JSON.stringify(consoleKeyLogin) } },
+    })
+    assert.equal((await refreshClaudeLoginKind({ force: true })).kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+    refuse = false
+    assert.equal((await refreshClaudeLoginKind({ force: true })).kind, CLAUDE_LOGIN_KINDS.API_KEY)
+    assert.equal(runs, 1)
   })
 
   it('the test seam sets the cached answer', () => {

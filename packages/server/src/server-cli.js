@@ -52,7 +52,7 @@ import { resolveBindHost, isLoopbackHost, formatHostForUrl, maybeWarnNonLoopback
 import { writeFileRestricted } from './platform.js'
 import { getToken, setToken, migrateToken, isKeychainAvailable } from './keychain.js'
 import { maybeEncryptCredentialsAtRest } from './credential-store.js'
-import { registerDockerProvider, resolveProviderLabel, DEFAULT_PROVIDER, resolveDaemonDefaultProvider } from './providers.js'
+import { getProvider, registerDockerProvider, resolveProviderLabel, DEFAULT_PROVIDER, resolveDaemonDefaultProvider } from './providers.js'
 import { registerAnthropicCompatibleProviders } from './anthropic-compatible-session.js'
 import { registerOpenAiCompatibleProviders } from './openai-compatible-session.js'
 import { registerAcpProviders } from './acp-session.js'
@@ -77,7 +77,6 @@ import { PrincipalJournal } from './principal-journal.js'
 import { StatusLineManager } from './statusline.js'
 import { warnIfClaudeConfigDirUnusable } from './utils/claude-config-dir.js'
 import { enableClaudeLoginProbe, refreshClaudeLoginKind } from './claude-login-kind.js'
-import { resolveClaudeBinary } from './utils/claude-binary.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -1156,13 +1155,6 @@ export async function startCliServer(config) {
   const containerInspect = (containerId) =>
     inspectContainerLiveness((cid) => livenessBackend.getEnvironmentStatus(cid), containerId)
 
-  // #9659: the daemon (and only the daemon) learns the kind of login the host
-  // `claude` uses, so the claude-sdk / claude billing labels can tell a claude.ai
-  // subscription from a Console API key. One `claude auth status` now, then at most
-  // one per minute when a provider's auth is read. A failure leaves it `unknown`.
-  enableClaudeLoginProbe({ resolveBinary: resolveClaudeBinary })
-  void refreshClaudeLoginKind()
-
   // 1. Create session manager
   // (#8967 — registered right after construction below, so a live Claude model
   // refresh keeps a row a running session is still on instead of dropping it.)
@@ -1265,6 +1257,16 @@ export async function startCliServer(config) {
     // applies its default (and the operator gets a warn log).
     mcpToolCallTimeoutMs: startupTimeouts.mcpToolCallTimeoutMs,
   })
+  // #9659: the daemon (and only the daemon) learns the kind of login the host
+  // `claude` uses, so the claude-sdk / claude billing labels can tell a claude.ai
+  // subscription from a Console API key. The probe execs `claude auth status`
+  // only through the manager's verified one-shot gate (the one web tasks use, asked
+  // about the `claude` CLI class: existence, quarantine, shim rule, provenance); a
+  // refusal leaves the login `unknown` and spawns nothing. One probe now, then at
+  // most one per 5 minutes when a provider's auth is read.
+  enableClaudeLoginProbe({ resolveBinary: () => sessionManager.verifyOneShotExecutable(getProvider('claude-cli')) })
+  void refreshClaudeLoginKind()
+
   // #8303: a blank New Session cwd inherits this without the explicit-cwd check.
   const defaultCwdWarning = defaultCwdAdvisory(sessionManager.defaultCwd, config)
   if (defaultCwdWarning) log.warn(defaultCwdWarning)

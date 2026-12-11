@@ -185,19 +185,23 @@ export function apiKeyLoginAuth(login, envVars) {
 // session snapshot, so it must never spawn. It reads this cache. The cache is
 // filled by `refreshClaudeLoginKind()` (async, de-duplicated, TTL-limited): the
 // daemon enables the real probe once at boot and every Claude provider auth read
-// asks for a refresh, which is a no-op inside the TTL. Until the daemon enables
+// asks for a refresh, which is a no-op inside the TTL (5 minutes). Until the daemon enables
 // it (and always in tests) the cache stays `unknown`, so nothing spawns `claude`
 // and every caller falls back to its previous label.
 
-const REFRESH_TTL_MS = 60_000
+// A login changes only when someone runs `claude auth login`, and each refresh is a
+// full binary gate plus a spawn, so five minutes is plenty.
+const REFRESH_TTL_MS = 5 * 60_000
 
 let probeRunner = null
 let cache = { ...UNKNOWN, checkedAt: 0 }
 let inFlight = null
+let refusalLogged = null
 
 /**
- * Enable the real probe. `resolveBinary` returns the path of the `claude` sessions
- * will spawn. Called once by the daemon at boot; nothing else enables it.
+ * Enable the real probe. `resolveBinary` returns the path of the `claude` to exec AFTER the
+ * caller's verification gate (it throws on a refusal); this module never resolves or
+ * execs a binary on its own. Called once by the daemon at boot; nothing else enables it.
  *
  * @param {{ resolveBinary: () => string, run?: Function, ttlMs?: number, now?: () => number }} opts
  */
@@ -222,15 +226,33 @@ export function refreshClaudeLoginKind({ force = false } = {}) {
   if (inFlight) return inFlight
   inFlight = (async () => {
     let login = UNKNOWN
+    let binary = null
     try {
-      const env = buildClaudeLaunchEnv()
-      // The session strips ANTHROPIC_API_KEY before spawning `claude`, so report
-      // the saved login, not an env key the session would never use.
-      delete env.ANTHROPIC_API_KEY
-      const result = await run({ binary: resolveBinary(), args: claudeAuthStatusArgs(), cwd: undefined, env })
-      login = classifyClaudeAuthStatusOutput(result?.stdout)
+      // The caller's gate decides which path may be executed; a refusal throws.
+      binary = resolveBinary()
+      refusalLogged = null
     } catch (err) {
-      log.debug?.(`claude auth status could not be read (${err?.code || err?.message || 'error'}) — login kind unknown`)
+      // Refused (missing, quarantined, shim, provenance...): spawn nothing. Say so
+      // once per distinct reason, not on every refresh.
+      const reason = `${err?.code || 'refused'}: ${err?.message || err}`
+      if (reason !== refusalLogged) {
+        refusalLogged = reason
+        log.warn(`claude auth status not run — the binary gate refused (${reason}); billing labels fall back to their defaults`)
+      }
+    }
+    if (binary) {
+      try {
+        const env = buildClaudeLaunchEnv()
+        // The saved login is what is asked about, not an env key. This is only
+        // consulted by claude-cli (which strips ANTHROPIC_API_KEY before spawn) and
+        // by claude-sdk when neither ANTHROPIC_API_KEY nor CLAUDE_CODE_OAUTH_TOKEN
+        // is set, so a key in the daemon env never decides these labels.
+        delete env.ANTHROPIC_API_KEY
+        const result = await run({ binary, args: claudeAuthStatusArgs(), cwd: undefined, env })
+        login = classifyClaudeAuthStatusOutput(result?.stdout)
+      } catch (err) {
+        log.debug?.(`claude auth status could not be read (${err?.code || err?.message || 'error'}) — login kind unknown`)
+      }
     }
     cache = { ...login, checkedAt: now() }
     return cache
@@ -243,6 +265,7 @@ export function _resetClaudeLoginKindForTests() {
   probeRunner = null
   cache = { ...UNKNOWN, checkedAt: 0 }
   inFlight = null
+  refusalLogged = null
 }
 
 /** Test seam: set the cached answer directly. */
