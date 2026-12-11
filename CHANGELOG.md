@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Billing labels no longer say "Included (subscription)" when the host `claude` login is a Console API key. `chroxy doctor` warns and names the login method (and says so when it cannot confirm the login kind), the `claude-sdk` and `claude` providers advertise `api-key` billing for such a host, and an SDK session that reports it is using an API key is listed as `api-key`. Hosts signed in with claude.ai are unchanged (#9659).
 - New Session: a connection choice no longer repeats a word its label already says ("Codex — ChatGPT subscription · native", not "… · native · subscription"), and the Codex sandbox "Default" option names the mode this daemon resolves it to ("Default — Workspace write"; "Default (daemon setting)" against an older daemon) (#8611).
 - Docker: `start` without `ANTHROPIC_API_KEY` no longer exits from the entrypoint before the normal preflight, so it now behaves like `doctor` (both warn and carry on when the provider can still sign in another way). Inside the image, the startup banner advises publishing the port on loopback (`-p 127.0.0.1:<port>:<port>`) instead of `--host 127.0.0.1`, which would make the server unreachable (#8235).
 - `chroxy agent-control` reports a failed connection by its error code or HTTP status (for example `ECONNREFUSED`) in both the tool result and stderr, without the daemon's host or port (#8218).

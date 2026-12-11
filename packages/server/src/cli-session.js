@@ -35,6 +35,7 @@ import { formatIdleDuration } from './session-timeout-manager.js'
 import { BILLING_CLASSES, isProgrammaticCreditEra } from './billing-class.js'
 import { turnOutcomeField, outcomeFromSdkResult } from './turn-outcome.js'
 import { CLAUDE_LOGIN_COMMAND } from './utils/claude-login-command.js'
+import { CLAUDE_LOGIN_KINDS, apiKeyLoginAuth, getClaudeLoginKind, refreshClaudeLoginKind } from './claude-login-kind.js'
 
 const log = createLogger('cli-session')
 
@@ -409,6 +410,12 @@ export class CliSession extends BaseSession {
     // programmatic-credit pool (#5629). The era is read at call time so a
     // long-running daemon flips copy at the boundary without a restart.
     const era = isProgrammaticCreditEra()
+    // #9659: the CLI strips ANTHROPIC_API_KEY but still uses whatever the host
+    // `claude` login is — a Console login bills an API account. Cached read,
+    // TTL-limited background refresh; `unknown` keeps the label below.
+    void refreshClaudeLoginKind()
+    const login = getClaudeLoginKind()
+    if (login.kind === CLAUDE_LOGIN_KINDS.API_KEY) return apiKeyLoginAuth(login, envVars)
     return {
       ready: true,
       source: 'oauth',

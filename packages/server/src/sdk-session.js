@@ -30,6 +30,7 @@ import { formatIdleDuration } from './session-timeout-manager.js'
 import { detectThinkingKeyword } from './detect-thinking-keyword.js'
 import { BILLING_CLASSES, isProgrammaticCreditEra } from './billing-class.js'
 import { CLAUDE_LOGIN_COMMAND, CLAUDE_CONTAINER_CREDENTIAL_ADVICE } from './utils/claude-login-command.js'
+import { CLAUDE_LOGIN_KINDS, apiKeyLoginAuth, cleanLabel, getClaudeLoginKind, refreshClaudeLoginKind } from './claude-login-kind.js'
 import { isRunningInContainer } from './bind-host.js'
 import { buildSpawnEnv } from './utils/spawn-env.js'
 import { classifyAuthCause } from './utils/auth-cause.js'
@@ -577,6 +578,12 @@ export class SdkSession extends BaseSession {
     }
 
     if (helpers.hasClaudeOAuthCreds()) {
+      // #9659: OAuth credentials on disk are present for an API-key (Console)
+      // login too. The host `claude` login kind decides the label; this reads a
+      // cache (never spawns) and asks for a TTL-limited background refresh.
+      void refreshClaudeLoginKind()
+      const login = getClaudeLoginKind()
+      if (login.kind === CLAUDE_LOGIN_KINDS.API_KEY) return apiKeyLoginAuth(login, envVars)
       return {
         ready: true,
         source: 'oauth',
@@ -1019,6 +1026,16 @@ export class SdkSession extends BaseSession {
     }
   }
 
+
+  /**
+   * #9659: the SDK `init` message states which credential THIS session is using
+   * (`apiKeySource`). Keep it; SessionManager compares it with the billing class
+   * it advertises, corrects the list entry and logs a mismatch once per session.
+   */
+  _recordObservedApiKeySource(apiKeySource) {
+    // Cleaned and capped like the `auth status` fields: it is logged and may reach clients.
+    this.observedApiKeySource = cleanLabel(apiKeySource)
+  }
 
   /**
    * Start the SDK session. Creates the long-lived streaming input generator
@@ -1912,6 +1929,7 @@ export class SdkSession extends BaseSession {
                 this.bootedModel = msg.model
               }
               ;(this._log || log).info(`Session initialized: ${msg.session_id} (model: ${msg.model})`)
+              this._recordObservedApiKeySource(msg.apiKeySource)
               this.emit('ready', {
                 sessionId: msg.session_id,
                 model: msg.model,

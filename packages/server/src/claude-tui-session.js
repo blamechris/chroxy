@@ -1,7 +1,6 @@
 import { refreshClaudeModels } from './claude-model-refresh.js'
 import { stillAuthorized } from './connection-authority.js'
 import { randomBytes, randomUUID } from 'crypto'
-import { execFile } from 'child_process'
 import {
   closeSync,
   constants as fsConstants,
@@ -61,6 +60,7 @@ import { ThinkingStreams } from './thinking-stream.js'
 import { extractToolInputSemantics } from './claude-stream-parser.js'
 import { hasPersistedTranscript } from './jsonl-reader.js'
 import { hasClaudeOAuthCreds } from './auth-probes.js'
+import { claudeAuthStatusArgs, runClaudeAuthStatus } from './claude-login-kind.js'
 import { CLAUDE_LOGIN_COMMAND } from './utils/claude-login-command.js'
 import { BILLING_CLASSES } from './billing-class.js'
 import {
@@ -125,40 +125,6 @@ function latchNodePtyImportFailure(session, err) {
   const failure = nodePtyImportFailureError(err)
   session._spawnFailure = failure
   session.emit('error', { code: failure.code, message: failure.message })
-}
-
-/**
- * The ONE argv for `claude auth status` (#8269). The subcommand accepts only
- * `--json`/`--text`/`--help` — `--settings` is rejected ("unknown option": exit 1,
- * empty stdout), which the native route read as NATIVE_LOGIN_REQUIRED on a logged-in
- * host and the pre-spawn probe (#8223) read as an inconclusive no-op. Both callers
- * take their argv from this one frozen list; each call gets a copy, so a caller
- * that appends to its own argv cannot change the shared base.
- */
-const CLAUDE_AUTH_STATUS_ARGS = Object.freeze(['auth', 'status', '--json'])
-function claudeAuthStatusArgs() {
-  return [...CLAUDE_AUTH_STATUS_ARGS]
-}
-
-function runClaudeAuthStatus({ binary, args, cwd, env }) {
-  return new Promise((resolve, reject) => {
-    execFile(binary, args, {
-      cwd,
-      env,
-      encoding: 'utf8',
-      timeout: 5_000,
-      maxBuffer: 64 * 1024,
-      windowsHide: true,
-    }, (err, stdout, stderr) => {
-      if (err && typeof err.code !== 'number') {
-        reject(err)
-        return
-      }
-      // #8223: `stderr` rides along so the pre-spawn probe can say WHY it got no
-      // JSON (the `--settings` rejection printed "unknown option" there).
-      resolve({ status: typeof err?.code === 'number' ? err.code : 0, stdout: stdout || '', stderr: stderr || '' })
-    })
-  })
 }
 
 // #8223: the pre-spawn login probe warns ONCE per daemon process when `claude auth

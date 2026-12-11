@@ -258,14 +258,9 @@ export const AUDITED_SINKS = [
     reason: 'this._config.{command,args} is an MCP server entry the primary/owner user names to run an arbitrary local program — that is the feature (STRICT-PRIMARY gate + a requestMcpTrust approval prompt before spawn), not option-flag injection into an unrelated binary; not reachable by a non-primary client.',
   },
 
-  // ── claude-tui-session.js ──
+  // ── claude-login-kind.js ──
   {
-    file: 'claude-tui-session.js',
-    match: 'claudeSettingSourcesValueFor(projectAllowed)',
-    reason: "the value is claudeSettingSourcesValueFor() from claude-setting-sources.js: one of two fixed server-side strings ('user' or 'user,project', chosen by the folder-trust decision for the session's own cwd), built from no client input.",
-  },
-  {
-    file: 'claude-tui-session.js',
+    file: 'claude-login-kind.js',
     // The full call text is 200+ chars, so this is the exact 200-char PREFIX
     // the lint's own truncation (`.slice(0, 200)`, lint-argv-sinks.mjs) would
     // produce for this call site — not a hand-picked shorter distinguishing
@@ -273,7 +268,14 @@ export const AUDITED_SINKS = [
     // source text changes upstream of this cut point, this entry goes stale
     // and must be re-derived against the new truncation.
     match: "execFile(binary, args, { cwd, env, encoding: 'utf8', timeout: 5_000, maxBuffer: 64 * 1024, windowsHide: true, }, (err, stdout, stderr) => { if (err && typeof err.code !== 'number') { reject(err) retur",
-    reason: "runClaudeAuthStatus's two call sites (_verifyNativeConnectionRoute, _probeLoginBeforeFirstSpawn) pass claudeAuthStatusArgs(), a copy of the frozen static argv ['auth','status','--json'] — no interpolated value, never client text.",
+    reason: "runClaudeAuthStatus's call sites (claude-tui's _verifyNativeConnectionRoute and _probeLoginBeforeFirstSpawn, and the login-kind refresh) pass claudeAuthStatusArgs(), a copy of the frozen static argv ['auth','status','--json'] — no interpolated value, never client text.",
+  },
+
+  // ── claude-tui-session.js ──
+  {
+    file: 'claude-tui-session.js',
+    match: 'claudeSettingSourcesValueFor(projectAllowed)',
+    reason: "the value is claudeSettingSourcesValueFor() from claude-setting-sources.js: one of two fixed server-side strings ('user' or 'user,project', chosen by the folder-trust decision for the session's own cwd), built from no client input.",
   },
   // #7935 — `_spawnPty`'s node-pty `ptyMod.spawn(attemptedBinary, args, {...})`
   // became a scanned sink once the lint learned to recognise node-pty
