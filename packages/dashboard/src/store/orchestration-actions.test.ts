@@ -18,7 +18,7 @@ vi.mock('./persistence', () => ({
   persistViewMode: vi.fn(), persistActiveSession: vi.fn(),
   persistSessionList: vi.fn(), persistActiveServer: vi.fn(), loadPersistedActiveServer: vi.fn(() => null),
   clearPersistedState: vi.fn(), setServerScope: vi.fn(),
-  clearPersistedSession: vi.fn(),
+  clearPersistedSession: vi.fn(), setCacheFailureSink: vi.fn(),
 }))
 
 import { useConnectionStore } from './connection'

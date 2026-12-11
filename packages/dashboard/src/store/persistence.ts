@@ -190,9 +190,11 @@ function getMessagePersister(sessionId: string): DebouncedPersister {
 // holds the authoritative history, so a failed write must never throw into the
 // store or block a send. It must not be silent either, or a full or blocked
 // browser store looks like "reload lost my recent messages" with no clue why.
-// One diagnostic per failure kind per page load: a console.warn and one notice
-// through the injected sink. A later successful write of the same cache group
-// re-arms the kind, so a new failure after recovery is reported again.
+// One console.warn and one notice (through the injected sink) per failure kind
+// per page load; a reload starts again. A later successful write does NOT
+// re-arm a kind: every session writes its own key into the same storage, so a
+// small write succeeding says nothing about a large one still failing, and a
+// re-arm would repeat the notice as sessions alternate.
 // ---------------------------------------------------------------------------
 
 export type CacheFailureKind = 'full' | 'unavailable';
@@ -225,12 +227,6 @@ type CacheFailureSink = (message: string) => void;
 
 let _cacheFailureSink: CacheFailureSink | null = null;
 const _reportedKinds = new Set<CacheFailureKind>();
-/** Cache groups currently failing, per kind — a success in one group never re-arms another's. */
-const _failingGroups: Record<CacheFailureKind, Set<string>> = {
-  full: new Set(),
-  unavailable: new Set(),
-};
-
 /** Register the user-visible notice sink (the store wires this once). */
 export function setCacheFailureSink(sink: CacheFailureSink | null): void {
   _cacheFailureSink = sink;
@@ -238,7 +234,6 @@ export function setCacheFailureSink(sink: CacheFailureSink | null): void {
 
 function reportCacheFailure(group: string, err: unknown): void {
   const kind = classifyStorageWriteError(err);
-  _failingGroups[kind].add(group);
   if (_reportedKinds.has(kind)) return;
   _reportedKinds.add(kind);
   const rawName = typeof err === 'object' && err !== null ? (err as { name?: unknown }).name : undefined;
@@ -249,14 +244,6 @@ function reportCacheFailure(group: string, err: unknown): void {
     _cacheFailureSink?.(kind === 'full' ? CACHE_FULL_NOTICE : CACHE_UNAVAILABLE_NOTICE);
   } catch {
     // A broken sink must not turn a best-effort cache write into a store error.
-  }
-}
-
-function noteCacheWriteOk(group: string): void {
-  for (const kind of ['full', 'unavailable'] as const) {
-    if (_failingGroups[kind].delete(group) && _failingGroups[kind].size === 0) {
-      _reportedKinds.delete(kind);
-    }
   }
 }
 
@@ -275,7 +262,6 @@ function writeCache(group: string, key: string, value: unknown): void {
     reportCacheFailure(group, err);
     return;
   }
-  noteCacheWriteOk(group);
 }
 
 // ---------------------------------------------------------------------------
@@ -927,8 +913,6 @@ export function _resetForTesting(): void {
   _serverScope = null;
   _cacheFailureSink = null;
   _reportedKinds.clear();
-  _failingGroups.full.clear();
-  _failingGroups.unavailable.clear();
 }
 
 /** Strip base64 image data from messages to keep storage bounded */

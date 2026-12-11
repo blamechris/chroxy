@@ -117,8 +117,8 @@ describe('successful save', () => {
   })
 })
 
-describe('recovery and independence', () => {
-  it('fail, succeed, fail again gives two diagnostics in total', () => {
+describe('once per kind, no re-arm', () => {
+  it('fail, succeed, fail again gives one warning and one notice in total', () => {
     let failing = true
     setItem.mockImplementation(function (this: Storage, k: string, v: string) {
       if (failing) throw quotaError()
@@ -126,31 +126,41 @@ describe('recovery and independence', () => {
     })
     persistSessionMessages('s1', msg('1'))
     vi.advanceTimersByTime(600)
-    expect(notices).toHaveLength(1)
     failing = false
     persistSessionMessages('s1', msg('2'))
     vi.advanceTimersByTime(600)
-    expect(notices).toHaveLength(1)
     failing = true
     persistSessionMessages('s1', msg('3'))
     vi.advanceTimersByTime(600)
-    expect(notices).toEqual([CACHE_FULL_NOTICE, CACHE_FULL_NOTICE])
+    expect(notices).toEqual([CACHE_FULL_NOTICE])
+    expect(warn.mock.calls.filter((c: unknown[]) => String(c[0]).includes('Local cache write failed'))).toHaveLength(1)
   })
 
-  it('a success in the other cache group does not re-arm a failing group', () => {
+  it('two sessions alternating (one failing, one succeeding) report once', () => {
     setItem.mockImplementation(function (this: Storage, k: string, v: string) {
-      if (k.includes('messages_')) throw quotaError()
+      if (k.includes('messages_big')) throw quotaError()
       return realSetItem.call(this, k, v)
     })
-    for (let i = 0; i < 5; i++) {
-      persistSessionMessages('s1', msg(`m${i}`))
-      persistSessionList([{ sessionId: 's1' } as never])
+    for (let i = 0; i < 10; i++) {
+      persistSessionMessages('big', msg(`b${i}`))
+      vi.advanceTimersByTime(600)
+      persistSessionMessages('small', msg(`s${i}`))
       vi.advanceTimersByTime(600)
     }
     expect(notices).toEqual([CACHE_FULL_NOTICE])
+    expect(warn.mock.calls.filter((c: unknown[]) => String(c[0]).includes('Local cache write failed'))).toHaveLength(1)
   })
 
-  it('a failure of one kind does not suppress the other kind', () => {
+  it('the same kind failing in messages and then the session list is still one', () => {
+    setItem.mockImplementation(() => { throw quotaError() })
+    persistSessionMessages('s1', msg('a'))
+    vi.advanceTimersByTime(600)
+    persistSessionList([{ sessionId: 's1' } as never])
+    vi.advanceTimersByTime(600)
+    expect(notices).toEqual([CACHE_FULL_NOTICE])
+  })
+
+  it('a quota failure then an unavailable failure give one of each', () => {
     setItem.mockImplementationOnce(() => { throw quotaError() })
     persistSessionMessages('s1', msg('a'))
     vi.advanceTimersByTime(600)
