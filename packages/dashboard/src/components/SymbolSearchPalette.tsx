@@ -2,7 +2,7 @@
  * SymbolSearchPalette — Cmd+Shift+O fuzzy symbol search (#6476, IDE epic #6469).
  *
  * Opening it requests the whole-workspace symbol table (a path-less `list_symbols`
- * scan, landing in `workspaceSymbols`); the input fuzzy-filters by symbol name and
+ * scan, landing in `workspaceSymbols`); the input matches symbol-name letters in order, closest match first, and
  * Enter jumps to the symbol's file:line — `openFileInBrowser(file, line)` opens the
  * file in the viewer and scrolls to the line.
  *
@@ -10,6 +10,7 @@
  * chrome (CSS) + the symbol-item glyph/line styles.
  */
 import { useState, useEffect, useMemo, useRef, useCallback, type KeyboardEvent } from 'react'
+import { fuzzyRank } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
 import type { SymbolEntry } from '@chroxy/protocol'
 import { isImeComposing } from '../utils/ime'
@@ -65,9 +66,7 @@ export function SymbolSearchPalette({ isOpen, onClose }: SymbolSearchPaletteProp
 
   const filtered = useMemo<SymbolEntry[]>(() => {
     if (!symbols) return []
-    if (!query) return symbols
-    const lower = query.toLowerCase()
-    return symbols.filter(s => s.name.toLowerCase().includes(lower))
+    return fuzzyRank(query, symbols, s => s.name)
   }, [symbols, query])
 
   useEffect(() => {

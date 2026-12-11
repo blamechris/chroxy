@@ -6,7 +6,7 @@
  * image paste/drag-drop (#1288), and image preview thumbnails (#1289).
  */
 import { useState, useEffect, useLayoutEffect, useMemo, useId, useRef, useCallback, type KeyboardEvent, type ChangeEvent, type ClipboardEvent, type DragEvent, type UIEvent, type SyntheticEvent } from 'react'
-import { FilePicker, FILE_PICKER_DISPLAY_CAP, type FilePickerItem } from './FilePicker'
+import { FilePicker, FILE_PICKER_DISPLAY_CAP, rankPickerFiles, rankPickerResources, type FilePickerItem } from './FilePicker'
 import { AttachmentChip } from './AttachmentChip'
 import { SlashCommandPicker } from './SlashCommandPicker'
 import { matchSlashCommands } from '../utils/slash-command-match'
@@ -419,20 +419,16 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
   const filteredFiles = useMemo(() => {
     if (filePickerFiles === undefined) return []
     if (filePickerFiles === null) return []
-    if (!fileFilter) return filePickerFiles
-    const lower = fileFilter.toLowerCase()
-    return filePickerFiles.filter(f => f.path.toLowerCase().includes(lower))
+    return rankPickerFiles(filePickerFiles, fileFilter)
   }, [filePickerFiles, fileFilter])
 
-  // #6823 — MCP resources filtered by the same @-filter (uri OR name). The flat
+  // #6823 — MCP resources ranked by the same @-filter (uri OR name). The flat
   // keyboard-nav index runs files first, then resources (so a resource sits at
   // `filteredFiles.length + i`), matching FilePicker's render order.
-  const filteredResources = useMemo(() => {
-    const list = Array.isArray(mcpResources) ? mcpResources : []
-    if (!fileFilter) return list
-    const lower = fileFilter.toLowerCase()
-    return list.filter(r => r.uri.toLowerCase().includes(lower) || r.name.toLowerCase().includes(lower))
-  }, [mcpResources, fileFilter])
+  const filteredResources = useMemo(
+    () => rankPickerResources(Array.isArray(mcpResources) ? mcpResources : [], fileFilter),
+    [mcpResources, fileFilter],
+  )
 
   // #6844 review: keyboard nav must span the rows the DOM actually renders.
   // FilePicker caps file rows at FILE_PICKER_DISPLAY_CAP (then shows an

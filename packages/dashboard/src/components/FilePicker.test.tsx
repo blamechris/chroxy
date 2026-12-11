@@ -324,3 +324,52 @@ describe('FilePicker', () => {
     })
   })
 })
+
+describe('FilePicker fuzzy ranking (#6758)', () => {
+  const rankedFiles: FilePickerItem[] = [
+    { path: 'src/components/Cons.tsx', type: 'file', size: 1 },
+    { path: 'src/connection.ts', type: 'file', size: 1 },
+    { path: 'docs/unconcatenation.md', type: 'file', size: 1 },
+  ]
+  const rowTexts = () =>
+    screen.getAllByRole('option').map(o => o.querySelector('.file-picker-path')?.textContent)
+
+  it('matches letters in order and lists the closest match first', () => {
+    render(<FilePicker files={rankedFiles} filter="cnctn" onSelect={vi.fn()} onClose={vi.fn()} selectedIndex={0} />)
+    expect(rowTexts()).toEqual(['src/connection.ts', 'docs/unconcatenation.md'])
+  })
+
+  it('lists an exact substring before a scattered match, whatever the server order', () => {
+    render(<FilePicker files={rankedFiles} filter="conn" onSelect={vi.fn()} onClose={vi.fn()} selectedIndex={0} />)
+    expect(rowTexts()[0]).toBe('src/connection.ts')
+  })
+
+  it('keeps the server order for an empty filter', () => {
+    render(<FilePicker files={rankedFiles} filter="" onSelect={vi.fn()} onClose={vi.fn()} selectedIndex={0} />)
+    expect(rowTexts()).toEqual(rankedFiles.map(f => f.path))
+  })
+
+  it('ranks MCP resources on the better of name and uri', () => {
+    const resources = [
+      { uri: 'file:///var/docs/zzz.md', name: 'zzz', server: 'a' },
+      { uri: 'db://x', name: 'schema', server: 'b' },
+    ]
+    render(
+      <FilePicker files={[]} filter="schema" onSelect={vi.fn()} onClose={vi.fn()} selectedIndex={0} resources={resources} />,
+    )
+    const rows = screen.getAllByTestId('file-picker-resource').map(r => r.querySelector('.file-picker-path')?.textContent)
+    expect(rows).toEqual(['schema'])
+  })
+
+  it('lists a resource whose URI matches scattered letters ahead of a weaker one', () => {
+    const resources = [
+      { uri: 'x://q', name: 'unrelated-s-c-h-e-m-a', server: 'a' },
+      { uri: 'x://schema', name: 'plain', server: 'b' },
+    ]
+    render(
+      <FilePicker files={[]} filter="schema" onSelect={vi.fn()} onClose={vi.fn()} selectedIndex={0} resources={resources} />,
+    )
+    const rows = screen.getAllByTestId('file-picker-resource').map(r => r.querySelector('.file-picker-path')?.textContent)
+    expect(rows).toEqual(['plain', 'unrelated-s-c-h-e-m-a'])
+  })
+})
