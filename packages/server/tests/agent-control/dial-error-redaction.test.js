@@ -11,6 +11,7 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import net from 'node:net'
+import WebSocket from 'ws'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -116,6 +117,54 @@ describe('describeSocketError', () => {
     assert.equal(describeSocketError(named, 'rejected').text, 'the daemon URL was rejected before connecting (SyntaxError)')
     const odd = Object.assign(new Error('host.example'), { name: 'host.example:4242' })
     assert.equal(describeSocketError(odd, 'rejected').text, 'the daemon URL was rejected before connecting')
+  })
+
+  it('ws constructor texts that name nothing are echoed exactly, taken from the real constructor', () => {
+    const thrown = (url) => {
+      try {
+        // Throws synchronously inside the constructor, before any I/O.
+        new WebSocket(url) // eslint-disable-line no-new
+      } catch (err) {
+        return err
+      }
+      return assert.fail(`ws did not throw for ${url}`)
+    }
+    const cases = [
+      ['ftp://daemon.internal.example:4242/', 'The URL\'s protocol must be one of "ws:", "wss:", "http:", "https:", or "ws+unix:"'],
+      ['ws+unix:', "The URL's pathname is empty"],
+      ['ws://daemon.internal.example:4242/#frag', 'The URL contains a fragment identifier'],
+    ]
+    for (const [url, message] of cases) {
+      const err = thrown(url)
+      assert.equal(err.message, message, `ws reworded its constructor text for ${url}`)
+      const out = describeSocketError(err, 'rejected')
+      assert.equal(out.text, `the daemon URL was rejected before connecting: ${message}`)
+      assert.equal(out.text.includes('daemon.internal.example'), false)
+    }
+  })
+
+  it('the real Invalid URL throw carries the address and is not echoed', () => {
+    const address = 'not a url host.example:4242'
+    let err
+    try {
+      new WebSocket(address) // eslint-disable-line no-new
+    } catch (e) {
+      err = e
+    }
+    assert.ok(err && err.message.includes('host.example'), 'precondition: ws puts the address in this message')
+    const out = describeSocketError(err, 'rejected')
+    assert.equal(out.text, 'the daemon URL was rejected before connecting (SyntaxError)')
+    assert.equal(out.text.includes('host.example'), false)
+    assert.equal(out.text.includes('4242'), false)
+  })
+
+  it('a near miss of a fixed ws text is not echoed', () => {
+    for (const base of ['The URL contains a fragment identifier', "The URL's pathname is empty", 'The URL\'s protocol must be one of "ws:", "wss:", "http:", "https:", or "ws+unix:"']) {
+      for (const message of [`${base} at 10.1.2.3:9`, `${base}.`, ` ${base}`, base.toLowerCase()]) {
+        const out = describeSocketError(new SyntaxError(message), 'rejected')
+        assert.equal(out.text, 'the daemon URL was rejected before connecting (SyntaxError)', message)
+      }
+    }
   })
 
   it('a code that is not a plain identifier is treated as absent', () => {

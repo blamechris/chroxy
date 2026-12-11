@@ -195,10 +195,21 @@ const SOCKET_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/
 // `Unexpected server response: <status>` and no `code`. The status says what
 // answered (a tunnel's 502, a proxy's 401, a wrong path's 404) and names no
 // host, so it is the one codeless message that is rebuilt rather than dropped.
+const UNEXPECTED_RESPONSE_RE = /^Unexpected server response: (\d{3})$/
+
 // A plain error class name (SyntaxError, TypeError); anything else is not echoed.
 const ERROR_NAME_RE = /^[A-Z][A-Za-z0-9]{1,40}$/
 
-const UNEXPECTED_RESPONSE_RE = /^Unexpected server response: (\d{3})$/
+// The only texts ws's constructor throws that name nothing about the target
+// (ws 8.x, lib/websocket.js initAsClient). Its fourth, `Invalid URL: <address>`,
+// carries the address and is never echoed. Matched by EXACT equality only: no
+// prefix or substring, so a near miss or a message with anything appended
+// falls back to the fixed text.
+const WS_CONSTRUCTOR_FIXED_MESSAGES = Object.freeze(new Set([
+  'The URL\'s protocol must be one of "ws:", "wss:", "http:", "https:", or "ws+unix:"',
+  "The URL's pathname is empty",
+  'The URL contains a fragment identifier',
+]))
 
 /**
  * The ONE function that turns a socket/WebSocket error into text that may
@@ -214,7 +225,11 @@ const UNEXPECTED_RESPONSE_RE = /^Unexpected server response: (\d{3})$/
  * nothing about timing. `rejected` is a synchronous throw from the WebSocket
  * constructor: always a refused URL or option, never a network failure, so its
  * text is fixed (plus the error's `name` when it is a plain identifier) and the
- * code/message are never used. The one message-derived exception is ws's
+ * code is never used. The message is echoed only when it is an EXACT match for
+ * one of the three fixed texts ws throws that name nothing about the target
+ * (`WS_CONSTRUCTOR_FIXED_MESSAGES`), so the user can see what to fix; ws's
+ * `Invalid URL: <address>` and anything else is never echoed. The other
+ * message-derived exception is ws's
  * `Unexpected server response: NNN`: the three-digit HTTP status is re-emitted
  * in fixed text built from the captured digits. Any other error without a
  * usable code gets a fixed generic text.
@@ -226,6 +241,9 @@ const UNEXPECTED_RESPONSE_RE = /^Unexpected server response: (\d{3})$/
 export function describeSocketError(err, phase) {
   if (phase === 'rejected') {
     const name = typeof err?.name === 'string' && ERROR_NAME_RE.test(err.name) ? ` (${err.name})` : ''
+    if (typeof err?.message === 'string' && WS_CONSTRUCTOR_FIXED_MESSAGES.has(err.message)) {
+      return { code: null, text: `the daemon URL was rejected before connecting: ${err.message}` }
+    }
     return { code: null, text: `the daemon URL was rejected before connecting${name}` }
   }
   const code = typeof err?.code === 'string' && SOCKET_ERROR_CODE_RE.test(err.code) ? err.code : null
