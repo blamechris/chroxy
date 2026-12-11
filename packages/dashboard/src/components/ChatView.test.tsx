@@ -168,6 +168,19 @@ describe('ChatView', () => {
     expect(screen.getByTestId('msg-attachment-doc-img-stripped')).toHaveTextContent('old.png')
   })
 
+  it('shows a sent attachment name without direction overrides, in the chip and its title (#6763)', () => {
+    const name = `report${String.fromCharCode(0x202e)}gnp.pdf`
+    const messages: ChatViewMessage[] = [{
+      id: 'u3', type: 'user_input', content: 'see', timestamp: 1,
+      attachments: [{ id: 'doc-bidi', type: 'document', uri: '', name, mediaType: 'application/pdf', size: 3 }],
+    }]
+    render(<ChatView messages={messages} isStreaming={false} />)
+    const chip = screen.getByTestId('msg-attachment-doc-doc-bidi')
+    expect(chip.textContent!.includes(String.fromCharCode(0x202e))).toBe(false)
+    expect(chip).toHaveTextContent('reportgnp.pdf')
+    expect(chip.getAttribute('title')).toBe('reportgnp.pdf')
+  })
+
   it('renders no attachment container on a message without attachments (#6632)', () => {
     render(<ChatView messages={[{ id: 'u2', type: 'user_input', content: 'plain', timestamp: 1 }]} isStreaming={false} />)
     expect(screen.queryByTestId('msg-attachments-u2')).not.toBeInTheDocument()

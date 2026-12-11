@@ -13,6 +13,9 @@ import { matchSlashCommands } from '../utils/slash-command-match'
 import { ImageThumbnail } from './ImageThumbnail'
 import type { SlashCommand, EvaluatorResultPayload, MCPResourceItem } from '../store/types'
 import { filterImageFiles } from '../utils/image-utils'
+import { hasAttachableFile, isDocumentAttachment, type MediaAttachment } from '../utils/attachment-intake'
+import { DocumentChip } from './DocumentChip'
+import { FILE_PICKER_ACCEPT } from '../utils/document-utils'
 import { shouldCollapsePaste, findActiveMarkerIds, formatComposerLozenge, type ChatActivityState } from '@chroxy/store-core'
 import { PastedTextChip } from './PastedTextChip'
 import { tokenizeThinkingKeywords } from './thinking-keyword-tokens'
@@ -56,6 +59,8 @@ export interface FileAttachment {
 }
 
 export interface ImageAttachment {
+  /** Absent for images; a `DocumentAttachment` carries `kind: 'document'` (#6763). */
+  kind?: 'image'
   data: string // base64
   mediaType: string
   name: string
@@ -102,7 +107,14 @@ export interface InputBarProps {
   onSlashTrigger?: () => void
   onImagePaste?: (files: File[]) => void
   onImageDrop?: (files: File[]) => void
-  imageAttachments?: ImageAttachment[]
+  /**
+   * #6763 — one intake for picked, pasted and dropped files (images AND
+   * documents). When set it replaces `onImagePaste` / `onImageDrop` and enables
+   * the attach button. Resolves with the refusal lines for files it did not
+   * attach, which the composer shows until the next successful attach or send.
+   */
+  onAttachFiles?: (files: File[]) => Promise<{ rejected: string[] } | void> | { rejected: string[] } | void
+  imageAttachments?: MediaAttachment[]
   onRemoveImage?: (index: number) => void
   onFileAttach?: (path: string) => void
   /** Controlled value for per-session draft persistence */
@@ -250,7 +262,7 @@ function autoResizeComposer(el: HTMLTextAreaElement): void {
   el.style.height = assignedHeight + 'px'
 }
 
-export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendStatus, isBusy, isStreaming, chatActivityState, queuedCount, placeholder, filePickerFiles, mcpResources, onFileTrigger, attachments, onRemoveAttachment, slashCommands, onSlashTrigger, onImagePaste, onImageDrop, imageAttachments, onRemoveImage, onFileAttach, controlledValue, onValueChange, sendOnEnter, voiceInput, onEvaluate, onLargePaste, pastedTextBlocks, onInspectPastedText, onRemovePastedText, userMessageHistory, highlightThinkingKeywords }: InputBarProps) {
+export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendStatus, isBusy, isStreaming, chatActivityState, queuedCount, placeholder, filePickerFiles, mcpResources, onFileTrigger, attachments, onRemoveAttachment, slashCommands, onSlashTrigger, onImagePaste, onImageDrop, onAttachFiles, imageAttachments, onRemoveImage, onFileAttach, controlledValue, onValueChange, sendOnEnter, voiceInput, onEvaluate, onLargePaste, pastedTextBlocks, onInspectPastedText, onRemovePastedText, userMessageHistory, highlightThinkingKeywords }: InputBarProps) {
   const [internalValue, setInternalValue] = useState('')
   const value = controlledValue !== undefined ? controlledValue : internalValue
   const writeValue = onValueChange || setInternalValue
@@ -291,6 +303,10 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
   const [pickerOpen, setPickerOpen] = useState(false)
   const [selectedIndex, setSelectedIndex] = useState(0)
   const shortcutsId = useId()
+  // #6763 — refusal lines for the last attach attempt, plus the hidden picker.
+  const [attachNotice, setAttachNotice] = useState<string[]>([])
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const sendStatusId = useId()
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   // #4306 — thinking-keyword highlight overlay. Mirror div behind a
@@ -564,6 +580,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
   // both reset through resetComposer; a value emptied without this leaves a
   // picker or a stashed history draft acting on text that is gone.
   const resetDraftState = useCallback(() => {
+    setAttachNotice([])
     setFilePickerOpen(false)
     setFileSelectedIndex(0)
     closePicker()
@@ -1177,12 +1194,45 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
 
   const hasChips = dedupedAttachments && dedupedAttachments.length > 0
 
+  // #6763 — hand files to the intake and keep its refusal lines on screen until
+  // the next successful attach or send. A thrown intake is reported, not lost.
+  const attachFiles = useCallback(async (files: File[]) => {
+    if (!onAttachFiles || files.length === 0) return
+    try {
+      const result = await onAttachFiles(files)
+      setAttachNotice(result?.rejected ?? [])
+    } catch {
+      setAttachNotice(['Could not attach the selected files.'])
+    }
+  }, [onAttachFiles])
+
+  const handlePickedFiles = useCallback((e: ChangeEvent<HTMLInputElement>) => {
+    const picked = e.target.files ? Array.from(e.target.files) : []
+    // Reset first so choosing the same file again fires another change event.
+    e.target.value = ''
+    if (picked.length > 0) void attachFiles(picked)
+  }, [attachFiles])
+
   const handlePaste = useCallback((e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (disabled) return
     // Image paste takes priority — only fall through to text handling when
     // the clipboard has no image payload.
     const files = e.clipboardData?.files
-    if (onImagePaste && files && files.length > 0) {
+    if (onAttachFiles && files && files.length > 0) {
+      // #6763 — clipboard files are always validated, so a refusal is never
+      // silent. The paste is taken over when at least one file can be attached
+      // or there is no text to fall back to. A clipboard with text and only
+      // unsupported files (a file manager copy: the file plus its name as text)
+      // still pastes the text as before, and the files are named in the notice.
+      const clipboardText = e.clipboardData?.getData?.('text/plain') ?? ''
+      const picked = Array.from(files)
+      if (hasAttachableFile(files) || !clipboardText) {
+        e.preventDefault()
+        void attachFiles(picked)
+        return
+      }
+      void attachFiles(picked)
+    } else if (onImagePaste && files && files.length > 0) {
       const imageFiles = filterImageFiles(files)
       if (imageFiles.length > 0) {
         e.preventDefault()
@@ -1223,39 +1273,47 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
         })
       }
     }
-  }, [disabled, onImagePaste, onLargePaste, value, setValue])
+  }, [disabled, onImagePaste, onAttachFiles, attachFiles, onLargePaste, value, setValue])
 
   const [dragging, setDragging] = useState(false)
+
+  const dropEnabled = Boolean(onAttachFiles || onImageDrop)
 
   const handleDragOver = useCallback((e: DragEvent<HTMLDivElement>) => {
     e.preventDefault()
     if (e.dataTransfer) {
-      e.dataTransfer.dropEffect = disabled || !onImageDrop ? 'none' : 'copy'
+      e.dataTransfer.dropEffect = disabled || !dropEnabled ? 'none' : 'copy'
     }
-  }, [disabled, onImageDrop])
+  }, [disabled, dropEnabled])
 
   const handleDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
-    if (!onImageDrop) return
+    if (!dropEnabled) return
     e.preventDefault()
     setDragging(true)
-  }, [onImageDrop])
+  }, [dropEnabled])
 
   const handleDragLeave = useCallback((_e: DragEvent<HTMLDivElement>) => {
-    if (!onImageDrop) return
+    if (!dropEnabled) return
     setDragging(false)
-  }, [onImageDrop])
+  }, [dropEnabled])
 
   const handleDrop = useCallback((e: DragEvent<HTMLDivElement>) => {
     e.preventDefault()
     setDragging(false)
-    if (disabled || !onImageDrop) return
+    if (disabled || !dropEnabled) return
     const files = e.dataTransfer?.files
     if (!files || files.length === 0) return
+    if (onAttachFiles) {
+      // #6763 — every dropped file goes to the intake, which attaches the good
+      // ones and reports the rest; nothing is silently filtered out.
+      void attachFiles(Array.from(files))
+      return
+    }
     const imageFiles = filterImageFiles(files)
     if (imageFiles.length > 0) {
-      onImageDrop(imageFiles)
+      onImageDrop?.(imageFiles)
     }
-  }, [disabled, onImageDrop])
+  }, [disabled, dropEnabled, onAttachFiles, attachFiles, onImageDrop])
 
   // #4403 — keep the overlay scroll-sync handler referentially stable so
   // every keystroke (while the highlight overlay is on) doesn't allocate a
@@ -1267,6 +1325,10 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
   }, [])
 
   const hasImages = imageAttachments && imageAttachments.length > 0
+  // #6763 — the tray holds images and documents in one list; indices passed to
+  // `onRemoveImage` are positions in that combined list.
+  const trayImages = (imageAttachments ?? []).flatMap((att, index) => isDocumentAttachment(att) ? [] : [{ att, index }])
+  const trayDocuments = (imageAttachments ?? []).flatMap((att, index) => isDocumentAttachment(att) ? [{ att, index }] : [])
 
   // Chat redesign #6391 composer state lozenge (Phase 1 deferred item): a
   // pure text formatter (shared with the mobile twin via store-core) so the
@@ -1322,20 +1384,39 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
           ))}
         </div>
       )}
-      {hasImages && (
+      {hasImages && trayImages.length > 0 && (
         <div className="image-thumbnails" data-testid="image-thumbnails">
-          {imageAttachments.map((img, i) => (
+          {trayImages.map(({ att, index }) => (
             <ImageThumbnail
-              key={`${img.name}-${i}`}
-              data={img.data}
-              mediaType={img.mediaType}
-              name={img.name}
-              onRemove={() => onRemoveImage?.(i)}
+              key={`${att.name}-${index}`}
+              data={att.data}
+              mediaType={att.mediaType}
+              name={att.name}
+              onRemove={() => onRemoveImage?.(index)}
             />
           ))}
-          {imageAttachments.length > 1 && (
-            <span className="image-count">{imageAttachments.length} images</span>
+          {trayImages.length > 1 && (
+            <span className="image-count">{trayImages.length} images</span>
           )}
+        </div>
+      )}
+      {trayDocuments.length > 0 && (
+        <div className="attachment-chips document-chips" data-testid="document-chips">
+          {trayDocuments.map(({ att, index }) => (
+            <DocumentChip
+              key={`${att.name}-${index}`}
+              name={att.name}
+              size={att.size}
+              onRemove={() => onRemoveImage?.(index)}
+            />
+          ))}
+        </div>
+      )}
+      {attachNotice.length > 0 && (
+        <div className="input-bar-attach-notice" role="alert" data-testid="attach-notice">
+          {attachNotice.map((line, i) => (
+            <div key={i}>{line}</div>
+          ))}
         </div>
       )}
       {pastedTextBlocks && pastedTextBlocks.length > 0 && (
@@ -1447,7 +1528,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
         />
       </div>
       {sendStatus && (
-        <div className="input-bar-send-status" role="status" data-testid="input-bar-send-status">
+        <div id={sendStatusId} className="input-bar-send-status" role="status" data-testid="input-bar-send-status">
           {sendStatus}
         </div>
       )}
@@ -1458,6 +1539,35 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
         <span className="input-bar-keyhint" aria-hidden="true" data-testid="input-bar-keyhint">
           {sendOnEnter ? '⏎ send · ⇧⏎ newline' : '⌘⏎ send'}
         </span>
+        {onAttachFiles && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              hidden
+              accept={FILE_PICKER_ACCEPT}
+              data-testid="attach-file-input"
+              onChange={handlePickedFiles}
+              tabIndex={-1}
+              aria-hidden="true"
+            />
+            <button
+              data-testid="attach-button"
+              className="btn-attach"
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              disabled={disabled}
+              aria-label="Attach files"
+              aria-describedby={disabled && sendStatus ? sendStatusId : undefined}
+              title="Attach images, PDF, txt, md, csv or json files"
+            >
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
+              </svg>
+            </button>
+          </>
+        )}
         {voiceInput?.isAvailable && (
           <button
             data-testid="mic-button"

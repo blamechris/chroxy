@@ -9,10 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The dashboard composer has an Attach files button (native picker) and accepts dropped or pasted PDF, txt, md, csv and json files as document attachments alongside images, under the same five-attachment limit and a 5 MB-per-message budget. A file that cannot be attached (unsupported type, too large, empty, too many) is named in a message under the composer instead of being ignored (#6763).
 - Select text in a dashboard terminal and use Send to agent (button, or Cmd/Ctrl+Shift+E) to add it to a chat composer as an excerpt chip labelled with the terminal's name and capture time. The text goes out inside your own message, so it works on every provider and writes nothing to the terminal. From a shell tab you pick which open chat session receives it; a selection over 50,000 characters is refused with the reason, and text that looks like a secret gets a warning on the chip but is never altered (#8312).
 
 ### Changed
 
+- Images in the dashboard composer now count toward the same 5 MB per-message total as documents, so a set of images over that total is refused with a message instead of being sent (#6763).
 - A bare Claude alias (`opus`, `sonnet`, `fable`, `haiku`) is now priced as the newest generation of its family in the catalog instead of the older head its picker row pins, and an Anthropic API-key turn started on an alias is priced as the model the API reports. Providers that carry their own rates (config-driven endpoints, DeepSeek, Gemini, Ollama) are priced exactly as before. Picker entries, saved sessions and context windows are unchanged (#8701).
 - The dashboard sidebar dot, the session tab dot and a strip under the header model line now show the agent's declared status as a ring around the dot (running green, idle or done grey, blocked or stale-running amber, stalled red) with the declared summary and its age, next to the observed busy fill; a declared `running` on a session that is not working, with no event and no new declaration for 10 minutes, reads as stale (#8706).
 
