@@ -22,6 +22,10 @@ let proposeDimensionsResult: { cols: number; rows: number } | undefined = { cols
 // so tests can simulate a keystroke, and the live `options` (for disableStdin).
 let lastOnData: ((data: string) => void) | null = null
 let lastTermOptions: Record<string, unknown> | null = null
+// #8312: the text the mock terminal reports as selected, plus the captured callbacks.
+let selection = ''
+let lastSelectionCb: (() => void) | null = null
+let lastKeyHandler: ((e: KeyboardEvent) => boolean) | null = null
 
 // Mock xterm.js since jsdom can't render canvas
 vi.mock('@xterm/xterm', () => {
@@ -44,6 +48,12 @@ vi.mock('@xterm/xterm', () => {
     loadAddon(addon: unknown) { this._addons.push(addon) }
     onData(cb: (data: string) => void) { lastOnData = cb; return { dispose: () => {} } }
     resize(cols: number, rows: number) { resizeSpy(cols, rows) }
+    // #8312: selection + custom key handler. Tests drive these through the
+    // module-level `selection` / `lastSelectionCb` / `lastKeyHandler`.
+    onSelectionChange(cb: () => void) { lastSelectionCb = cb; return { dispose: () => {} } }
+    hasSelection() { return selection.length > 0 }
+    getSelection() { return selection }
+    attachCustomKeyEventHandler(cb: (e: KeyboardEvent) => boolean) { lastKeyHandler = cb }
   }
   return { Terminal: MockTerminal }
 })
@@ -73,6 +83,9 @@ describe('TerminalView', () => {
     proposeDimensionsThrows = false
     lastOnData = null
     lastTermOptions = null
+    selection = ''
+    lastSelectionCb = null
+    lastKeyHandler = null
   })
 
   it('renders a container div', () => {
@@ -404,6 +417,46 @@ describe('TerminalView', () => {
       lastOnData!('k')
       expect(first).not.toHaveBeenCalled()
       expect(second).toHaveBeenCalledWith('k')
+    })
+  })
+
+  // #8312 — the selection seam behind "Send to agent". jsdom cannot make a real
+  // xterm selection; these tests stub what the terminal reports.
+  describe('selection (#8312)', () => {
+    it('getSelection returns the terminal selection and reads nothing else', () => {
+      let getSel: (() => string) | undefined
+      render(<TerminalView onReady={(h) => { getSel = h.getSelection }} />)
+      expect(getSel!()).toBe('')
+      selection = 'ls: cannot access /nonexistent'
+      expect(getSel!()).toBe('ls: cannot access /nonexistent')
+    })
+
+    it('reports selection changes with whether any text is selected', () => {
+      const onSelectionChange = vi.fn()
+      render(<TerminalView onSelectionChange={onSelectionChange} />)
+      selection = 'abc'
+      lastSelectionCb!()
+      expect(onSelectionChange).toHaveBeenLastCalledWith(true)
+      selection = ''
+      lastSelectionCb!()
+      expect(onSelectionChange).toHaveBeenLastCalledWith(false)
+    })
+
+    it('a key the owner swallows is withheld from xterm; others pass through', () => {
+      const swallowKey = vi.fn((e: KeyboardEvent) => e.key === 'E')
+      render(<TerminalView swallowKey={swallowKey} />)
+      expect(lastKeyHandler!(new KeyboardEvent('keydown', { key: 'E' }))).toBe(false)
+      expect(lastKeyHandler!(new KeyboardEvent('keydown', { key: 'a' }))).toBe(true)
+      // keyup / keypress of the swallowed key are not asked about at all
+      swallowKey.mockClear()
+      expect(lastKeyHandler!(new KeyboardEvent('keyup', { key: 'E' }))).toBe(true)
+      expect(swallowKey).not.toHaveBeenCalled()
+    })
+
+    it('uses the latest swallowKey across re-renders (mount-once safe)', () => {
+      const { rerender } = render(<TerminalView swallowKey={() => false} />)
+      rerender(<TerminalView swallowKey={() => true} />)
+      expect(lastKeyHandler!(new KeyboardEvent('keydown', { key: 'x' }))).toBe(false)
     })
   })
 })

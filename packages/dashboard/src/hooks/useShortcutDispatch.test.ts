@@ -53,6 +53,7 @@ const TEST_DEFS: ShortcutDef[] = [
   { id: 'help.toggle', defaultBinding: '?', description: 'Help', category: 'other', scope: 'global' },
   { id: 'palette.toggle.vscode', defaultBinding: 'cmd+shift+p', description: 'Palette (VS Code)', category: 'navigation', scope: 'global' },
   { id: 'device.pairQr', defaultBinding: 'cmd+shift+l', description: 'Pair a device', category: 'navigation', scope: 'global' },
+  { id: 'terminal.sendSelection', defaultBinding: 'cmd+shift+e', description: 'Send terminal selection', category: 'session', scope: 'global' },
   { id: 'transcript.search', defaultBinding: 'cmd+f', description: 'Find in conversation', category: 'navigation', scope: 'global', disabledInTextInput: true },
 ]
 
@@ -309,6 +310,27 @@ describe('useShortcutDispatch', () => {
     renderHook(() => useShortcutDispatch(props))
     fireKey({ key: 'c', metaKey: true, shiftKey: true })
     expect(props.handleCopyTranscript).toHaveBeenCalledOnce()
+  })
+
+  // #8312 — the key is taken (and the browser default suppressed) only when a
+  // terminal with a selection handled it; otherwise it falls through untouched.
+  it('terminal.sendSelection runs the action and suppresses the key when it handled it', () => {
+    const sendTerminalSelection = vi.fn(() => true)
+    renderHook(() => useShortcutDispatch(makeProps({ sendTerminalSelection })))
+    const event = fireKey({ key: 'E', metaKey: true, shiftKey: true })
+    expect(sendTerminalSelection).toHaveBeenCalledOnce()
+    expect(event.defaultPrevented).toBe(true)
+  })
+
+  it('terminal.sendSelection leaves the key alone when nothing handled it', () => {
+    const sendTerminalSelection = vi.fn(() => false)
+    renderHook(() => useShortcutDispatch(makeProps({ sendTerminalSelection })))
+    expect(fireKey({ key: 'E', metaKey: true, shiftKey: true }).defaultPrevented).toBe(false)
+    expect(sendTerminalSelection).toHaveBeenCalledOnce()
+    // and with no handler wired at all
+    cleanup()
+    renderHook(() => useShortcutDispatch(makeProps()))
+    expect(fireKey({ key: 'E', metaKey: true, shiftKey: true }).defaultPrevented).toBe(false)
   })
 
   it('session.interrupt calls sendInterrupt', () => {

@@ -75,8 +75,15 @@ let capturedOnRestart: ((sessionId: string) => void) | null = null
 // #9234: counts stub mounts so a test can prove a session switch does not
 // unmount/remount the terminal subtree.
 let multiTerminalMountCount = 0
+// #8312: the props App hands the terminal view, so a test can drive "Send to agent"
+// the way the real view would (the view itself is covered by its own test file).
+let terminalViewProps: {
+  onSendSelection?: (args: { sourceSessionId: string; targetSessionId: string; selection: string; terminalName: string }) => { ok: true } | { ok: false; reason: string }
+  registerSendSelection?: (run: (() => boolean) | null) => void
+} | null = null
 vi.mock('./components/MultiTerminalView', () => ({
-  MultiTerminalView: (props: { className?: string; visible?: boolean }) => {
+  MultiTerminalView: (props: { className?: string; visible?: boolean; onSendSelection?: NonNullable<typeof terminalViewProps>['onSendSelection']; registerSendSelection?: NonNullable<typeof terminalViewProps>['registerSendSelection'] }) => {
+    terminalViewProps = props
     useEffect(() => {
       multiTerminalMountCount++
     }, [])
@@ -5776,5 +5783,165 @@ describe('sidebar cost badge: live usage over snapshot (#7801)', () => {
     }
     render(<App />)
     expect(badge()).toBeNull()
+  })
+})
+
+// #8312 (epic #8306): "Send to agent" on a terminal selection reaches the composer of
+// the right session as a labelled chip, and nothing is sent until the operator sends.
+describe('Send terminal selection to the agent (#8312)', () => {
+  const mk = (id: string, name: string, provider: string, extra: Record<string, unknown> = {}) => ({
+    sessionId: id, name, cwd: '/tmp', type: 'cli' as const, provider, hasTerminal: provider === 'claude-tui' || provider === 'user-shell',
+    model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null, ...extra,
+  })
+  const SELECTION = 'ls: cannot access /nonexistent: No such file or directory'
+  const HEADER = '[Terminal output from "Shell", captured 2026-12-11 14:03:22]'
+
+  afterEach(() => { vi.useRealTimers() })
+
+  function setup(sessions: ReturnType<typeof mk>[], active: string) {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(2026, 11, 11, 14, 3, 22))
+    const sendInput = vi.fn((_text: string, _files?: unknown, _options?: unknown) => 'sent')
+    const sendTerminalInput = vi.fn()
+    const switchSession = vi.fn((id: string) => {
+      stateOverrides = { ...stateOverrides, activeSessionId: id }
+      return true
+    })
+    stateOverrides = { connectionPhase: 'connected', sessions, activeSessionId: active, sendInput, sendTerminalInput, switchSession }
+    const view = render(<App />)
+    const box = () => screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
+    const send = (args: { source: string; target: string; selection?: string; name?: string }) => {
+      let result: unknown
+      act(() => {
+        result = terminalViewProps!.onSendSelection!({
+          sourceSessionId: args.source, targetSessionId: args.target,
+          selection: args.selection ?? SELECTION, terminalName: args.name ?? 'Shell',
+        })
+      })
+      view.rerender(<App />)
+      return result as { ok: boolean; reason?: string }
+    }
+    return { sendInput, sendTerminalInput, switchSession, view, box, send }
+  }
+
+  it('from a user shell with one chat session: switches there, adds a labelled chip, focuses the composer, sends nothing', () => {
+    const { sendInput, sendTerminalInput, switchSession, box, send } = setup(
+      [mk('sh', 'Shell', 'user-shell'), mk('c1', 'Chat One', 'claude-sdk')], 'sh',
+    )
+    const result = send({ source: 'sh', target: 'c1' })
+    expect(result.ok).toBe(true)
+    expect(switchSession).toHaveBeenCalledWith('c1')
+    const chip = screen.getByTestId('pasted-text-chip-1')
+    expect(chip.textContent).toContain('Terminal excerpt #1 · Shell · 2026-12-11 14:03:22')
+    expect(box().value).toBe('[Pasted text #1 +2 lines]')
+    expect(document.activeElement).toBe(box())
+    // the action itself sent nothing, and wrote nothing to any PTY
+    expect(sendInput).not.toHaveBeenCalled()
+    expect(sendTerminalInput).not.toHaveBeenCalled()
+    // the operator sends: the chip expands to its label plus the text, nothing else
+    fireEvent.keyDown(box(), { key: 'Enter' })
+    expect(sendInput).toHaveBeenCalledTimes(1)
+    expect(sendInput.mock.calls[0]![0]).toBe(`${HEADER}\n${SELECTION}`)
+    expect(sendTerminalInput).not.toHaveBeenCalled()
+  })
+
+  it('from a session that has its own composer: stays there, keeps what was typed, no session switch', () => {
+    const { sendInput, switchSession, box, send } = setup([mk('tui', 'Shell', 'claude-tui'), mk('c1', 'Chat One', 'claude-sdk')], 'tui')
+    fireEvent.change(box(), { target: { value: 'why does this fail' } })
+    expect(send({ source: 'tui', target: 'tui' }).ok).toBe(true)
+    expect(switchSession).not.toHaveBeenCalled()
+    expect(box().value).toBe('why does this fail [Pasted text #1 +2 lines]')
+    expect(document.activeElement).toBe(box())
+    fireEvent.keyDown(box(), { key: 'Enter' })
+    expect(sendInput.mock.calls[0]![0]).toBe(`why does this fail ${HEADER}\n${SELECTION}`)
+  })
+
+  it('lands in the session the operator picked and leaves every other composer alone', () => {
+    const { switchSession, view, box, send } = setup(
+      [mk('sh', 'Shell', 'user-shell'), mk('c1', 'Chat One', 'claude-sdk'), mk('c2', 'Chat Two', 'claude-sdk')], 'sh',
+    )
+    expect(send({ source: 'sh', target: 'c2' }).ok).toBe(true)
+    expect(switchSession).toHaveBeenCalledTimes(1)
+    expect(switchSession).toHaveBeenCalledWith('c2')
+    expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
+    // c1 has nothing
+    stateOverrides = { ...stateOverrides, activeSessionId: 'c1' }
+    view.rerender(<App />)
+    expect(screen.queryByTestId('pasted-text-chips')).toBeNull()
+    expect(box().value).toBe('')
+    // and c2 still has its chip
+    stateOverrides = { ...stateOverrides, activeSessionId: 'c2' }
+    view.rerender(<App />)
+    expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
+  })
+
+  it('removing the chip removes the text, and a send carries none of it', () => {
+    const { sendInput, box, send } = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+    send({ source: 'tui', target: 'tui' })
+    fireEvent.click(screen.getByTestId('pasted-text-chip-remove-1'))
+    expect(screen.queryByTestId('pasted-text-chips')).toBeNull()
+    expect(box().value).toBe('')
+    fireEvent.change(box(), { target: { value: 'plain' } })
+    fireEvent.keyDown(box(), { key: 'Enter' })
+    expect(sendInput.mock.calls[0]![0]).toBe('plain')
+  })
+
+  it('an oversize selection adds nothing, switches nowhere and says why', () => {
+    const { sendInput, switchSession, box, send } = setup([mk('sh', 'Shell', 'user-shell'), mk('c1', 'Chat One', 'claude-sdk')], 'sh')
+    const result = send({ source: 'sh', target: 'c1', selection: 'x'.repeat(50_001) })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain('too large')
+    expect(switchSession).not.toHaveBeenCalled()
+    expect(sendInput).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('pasted-text-chips')).toBeNull()
+    expect(box().value).toBe('')
+  })
+
+  it('refuses when the excerpts together would exceed what one message can carry', () => {
+    const { send, box } = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+    const big = 'a'.repeat(49_000)
+    expect(send({ source: 'tui', target: 'tui', selection: big }).ok).toBe(true)
+    expect(send({ source: 'tui', target: 'tui', selection: big }).ok).toBe(true)
+    const third = send({ source: 'tui', target: 'tui', selection: big })
+    expect(third.ok).toBe(false)
+    expect(box().value.match(/Pasted text #/g)).toHaveLength(2)
+  })
+
+  it('warns on secret-shaped text before send and never rewrites it', () => {
+    const { sendInput, box, send } = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+    // Assembled at run time: no credential-looking literal in the source.
+    const secret = `API_KEY=${['sk', 'ant', 'api03', 'fixture'.repeat(7)].join('-')}`
+    send({ source: 'tui', target: 'tui', selection: secret })
+    expect(screen.getByTestId('pasted-text-chip-warning-1')).toBeInTheDocument()
+    fireEvent.keyDown(box(), { key: 'Enter' })
+    expect(sendInput.mock.calls[0]![0]).toBe(`${HEADER}\n${secret}`)
+  })
+
+  it('shows no warning for ordinary output', () => {
+    const { send } = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+    send({ source: 'tui', target: 'tui' })
+    expect(screen.queryByTestId('pasted-text-chip-warning-1')).toBeNull()
+  })
+
+  it('refuses a target that is gone, or that the switch will not open', () => {
+    const { switchSession, send } = setup([mk('sh', 'Shell', 'user-shell'), mk('c1', 'Chat One', 'claude-sdk')], 'sh')
+    expect(send({ source: 'sh', target: 'ghost' }).ok).toBe(false)
+    switchSession.mockImplementation(() => false)
+    const refused = send({ source: 'sh', target: 'c1' })
+    expect(refused.ok).toBe(false)
+    expect(screen.queryByTestId('pasted-text-chips')).toBeNull()
+  })
+
+  it('Cmd/Ctrl+Shift+E runs the registered action and suppresses the key only when it took it', () => {
+    setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+    const run = vi.fn(() => true)
+    act(() => { terminalViewProps!.registerSendSelection!(run) })
+    const press = () => fireEvent.keyDown(document.body, { key: 'E', metaKey: true, shiftKey: true })
+    expect(press()).toBe(false)
+    expect(run).toHaveBeenCalledTimes(1)
+    run.mockReturnValue(false)
+    expect(press()).toBe(true)
+    act(() => { terminalViewProps!.registerSendSelection!(null) })
+    expect(press()).toBe(true)
   })
 })

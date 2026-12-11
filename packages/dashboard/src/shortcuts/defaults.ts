@@ -157,6 +157,18 @@ export const DEFAULT_SHORTCUTS: ShortcutDef[] = [
     scope: 'global',
   },
   {
+    // #8312 — add the terminal's selected text to a chat composer as an excerpt
+    // chip. Cmd/Ctrl+Shift+E is free in this registry, in the Tauri menu and in
+    // WebKit/Chromium. While xterm has focus and a selection exists the key is
+    // withheld from the PTY (see TerminalView `swallowKey`), so it never becomes
+    // shell input; with no selection it is an ordinary (unbound) key.
+    id: 'terminal.sendSelection',
+    defaultBinding: 'cmd+shift+e',
+    description: 'Send terminal selection to the agent',
+    category: 'session',
+    scope: 'global',
+  },
+  {
     id: 'session.copyTranscript',
     defaultBinding: 'cmd+shift+t',
     description: 'Copy chat transcript',

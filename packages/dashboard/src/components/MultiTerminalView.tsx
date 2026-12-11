@@ -7,10 +7,18 @@
  *
  * On session switch: hide old → show new → fitAddon.fit().
  */
-import { useEffect, useRef, useCallback } from 'react'
-import { CLAUDE_TUI_PTY_SIZE } from '@chroxy/protocol'
+import { useEffect, useRef, useCallback, useState } from 'react'
+import { CLAUDE_TUI_PTY_SIZE, USER_SHELL_PROVIDER } from '@chroxy/protocol'
 import { TerminalView, type TerminalHandle } from './TerminalView'
+import { TerminalSendToAgent } from './TerminalSendToAgent'
 import { useConnectionStore } from '../store/connection'
+import { getSharedShortcutRegistry } from '../shortcuts/useShortcutRegistry'
+import { formatBindingForDisplay } from '../shortcuts/registry'
+import { isMacPlatform } from '../utils/platform'
+import { hasSelectionText, resolveExcerptTargets, type ExcerptCandidate } from '../lib/terminal-excerpt'
+
+/** The registry id of the "Send to agent" shortcut (#8312). */
+export const SEND_SELECTION_SHORTCUT_ID = 'terminal.sendSelection'
 
 // #5835 (PR2): the live claude-tui PTY mirror is a fixed grid server-side
 // (claude-tui-session.js spawns the PTY at CLAUDE_TUI_PTY_SIZE). The Output pane
@@ -24,8 +32,12 @@ import { useConnectionStore } from '../store/connection'
 // (terminal_resize). MIRROR_DEFAULT is just the pre-terminal_size fallback.
 const MIRROR_DEFAULT = CLAUDE_TUI_PTY_SIZE
 
+/** What the "Send to agent" action reports back: added, or refused with a reason to show. */
+export type SendSelectionResult = { ok: true } | { ok: false; reason: string }
+
 export interface MultiTerminalViewProps {
-  sessions: { sessionId: string }[]
+  /** Name, provider and activity are used to pick where a terminal selection can be sent (#8312). */
+  sessions: (Pick<ExcerptCandidate, 'sessionId'> & Partial<ExcerptCandidate>)[]
   activeSessionId: string | null
   className?: string
   /**
@@ -35,9 +47,26 @@ export interface MultiTerminalViewProps {
    * measures a collapsed box. Defaults to true.
    */
   visible?: boolean
+  /**
+   * #8312 — add the selected text of `sourceSessionId`'s terminal to
+   * `targetSessionId`'s composer as an excerpt chip. The caller owns the composer;
+   * this only reads the selection and reports the outcome. It sends nothing and
+   * writes nothing to any PTY. Omit to hide the "Send to agent" action.
+   */
+  onSendSelection?: (args: {
+    sourceSessionId: string
+    targetSessionId: string
+    selection: string
+    terminalName: string
+  }) => SendSelectionResult
+  /**
+   * #8312 — receives the action the keyboard shortcut runs (null on unmount). It
+   * returns true when it handled the key (there was a selection to send).
+   */
+  registerSendSelection?: (run: (() => boolean) | null) => void
 }
 
-export function MultiTerminalView({ sessions, activeSessionId, className, visible = true }: MultiTerminalViewProps) {
+export function MultiTerminalView({ sessions, activeSessionId, className, visible = true, onSendSelection, registerSendSelection }: MultiTerminalViewProps) {
   const handlesRef = useRef(new Map<string, TerminalHandle>())
   const setTerminalWriteCallback = useConnectionStore(s => s.setTerminalWriteCallback)
   const requestTerminalResize = useConnectionStore(s => s.requestTerminalResize)
@@ -158,6 +187,97 @@ export function MultiTerminalView({ sessions, activeSessionId, className, visibl
   // named once for the badge.
   const activeIsObserver = !!activeSessionId && sessionStates[activeSessionId]?.sessionRole === 'observer'
 
+  // #8312 — "Send to agent". `selectedText` records, per session, whether the
+  // terminal holds non-blank selected text (the button shows only then).
+  const [selectedText, setSelectedText] = useState<Record<string, boolean>>({})
+  const [menuOpen, setMenuOpen] = useState(false)
+  const [sendStatus, setSendStatus] = useState<string | null>(null)
+  const selectedRef = useRef(selectedText)
+  selectedRef.current = selectedText
+  const sessionsRef = useRef(sessions)
+  sessionsRef.current = sessions
+  const activeIdRef = useRef(activeSessionId)
+  activeIdRef.current = activeSessionId
+  const visibleSendRef = useRef(visible && !!onSendSelection)
+  visibleSendRef.current = visible && !!onSendSelection
+
+  const handleSelectionChange = useCallback((sessionId: string) => {
+    const text = handlesRef.current.get(sessionId)?.getSelection?.() ?? ''
+    const has = hasSelectionText(text)
+    setSelectedText(prev => (prev[sessionId] === has ? prev : { ...prev, [sessionId]: has }))
+    setSendStatus(null)
+    if (!has) setMenuOpen(false)
+  }, [])
+
+  // The selection belongs to the session it was made in: another session's tab
+  // never inherits an open menu or a stale refusal.
+  useEffect(() => {
+    setMenuOpen(false)
+    setSendStatus(null)
+  }, [activeSessionId])
+
+  const targetsFor = useCallback((sessionId: string) => {
+    const all = sessionsRef.current.map(s => ({ ...s, name: s.name ?? s.sessionId }))
+    const source = all.find(s => s.sessionId === sessionId) ?? { sessionId, name: sessionId }
+    return resolveExcerptTargets(source, all, USER_SHELL_PROVIDER)
+  }, [])
+
+  const submitSelection = useCallback((targetSessionId: string) => {
+    const sourceId = activeIdRef.current
+    if (!sourceId || !onSendSelection) return
+    // Read the selection again at the moment of the send, not when the button appeared.
+    const selection = handlesRef.current.get(sourceId)?.getSelection?.() ?? ''
+    if (!hasSelectionText(selection)) {
+      setMenuOpen(false)
+      return
+    }
+    const source = sessionsRef.current.find(s => s.sessionId === sourceId)
+    const result = onSendSelection({
+      sourceSessionId: sourceId,
+      targetSessionId,
+      selection,
+      terminalName: source?.name ?? sourceId,
+    })
+    setMenuOpen(false)
+    setSendStatus(result.ok ? null : result.reason)
+  }, [onSendSelection])
+
+  // The keyboard path: same decision as the button, minus the click.
+  const runSendSelection = useCallback((): boolean => {
+    const sourceId = activeIdRef.current
+    if (!sourceId || !visibleSendRef.current || !selectedRef.current[sourceId]) return false
+    const targets = targetsFor(sourceId)
+    if (targets.kind === 'none') {
+      setSendStatus(targets.reason)
+      return true
+    }
+    if (targets.kind === 'own') {
+      submitSelection(targets.sessionId)
+      return true
+    }
+    if (targets.candidates.length === 1) {
+      submitSelection(targets.candidates[0]!.sessionId)
+      return true
+    }
+    setMenuOpen(true)
+    return true
+  }, [targetsFor, submitSelection])
+
+  useEffect(() => {
+    registerSendSelection?.(runSendSelection)
+    return () => registerSendSelection?.(null)
+  }, [registerSendSelection, runSendSelection])
+
+  // xterm must not turn the shortcut into PTY input while there is something to send.
+  const swallowSendKey = useCallback((sessionId: string, event: KeyboardEvent): boolean => {
+    if (!selectedRef.current[sessionId] || !visibleSendRef.current) return false
+    return getSharedShortcutRegistry().matchEvent(event, 'global') === SEND_SELECTION_SHORTCUT_ID
+  }, [])
+
+  const sendBinding = getSharedShortcutRegistry().get(SEND_SELECTION_SHORTCUT_ID)?.binding
+  const sendShortcutLabel = sendBinding ? formatBindingForDisplay(sendBinding, isMacPlatform()) : undefined
+  const showSend = !!onSendSelection && visible && !!activeSessionId && !!selectedText[activeSessionId]
+
   return (
     <div className={className} data-testid="multi-terminal-container" style={{ position: 'relative' }}>
       {sessions.map(session => (
@@ -184,6 +304,8 @@ export function MultiTerminalView({ sessions, activeSessionId, className, visibl
             // spamming input_conflict and reflects read-only in the cursor/focus.
             interactive={sessionStates[session.sessionId]?.sessionRole !== 'observer'}
             onInput={(data) => handleInput(session.sessionId, data)}
+            onSelectionChange={() => handleSelectionChange(session.sessionId)}
+            swallowKey={(event) => swallowSendKey(session.sessionId, event)}
           />
         </div>
       ))}
@@ -199,6 +321,16 @@ export function MultiTerminalView({ sessions, activeSessionId, className, visibl
         >
           ⟳
         </button>
+      )}
+      {showSend && activeSessionId && (
+        <TerminalSendToAgent
+          targets={targetsFor(activeSessionId)}
+          menuOpen={menuOpen}
+          onMenuOpenChange={setMenuOpen}
+          onSend={submitSelection}
+          status={sendStatus}
+          shortcutLabel={sendShortcutLabel}
+        />
       )}
       {activeIsObserver && (
         <div className="terminal-readonly-badge" data-testid="terminal-readonly-badge">
