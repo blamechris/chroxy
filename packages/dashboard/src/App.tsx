@@ -40,6 +40,9 @@ import {
   msUntilAwaitingPermissionRelease,
   conversationInUseLabel,
   conversationHolderName,
+  deriveComposerDisabledReason,
+  deriveComposerDisabledPlaceholder,
+  deriveRestoreDraftReason,
   type SessionInfo,
 } from '@chroxy/store-core'
 import { useConnectionStore } from './store/connection'
@@ -58,6 +61,7 @@ import { buildSidebarContextMenuItems } from './sidebarContextMenuItems'
 import { useCommands, recordMruCommand, getMruCommands } from './store/commands'
 import { ChatView, type ChatViewMessage } from './components/ChatView'
 import { MultiTerminalView } from './components/MultiTerminalView'
+import { DisabledReason, describedBy } from './components/DisabledReason'
 import { InputBar, type FileAttachment } from './components/InputBar'
 import { processComposerFiles, attachmentBytes, trayRefusal, type MediaAttachment } from './utils/attachment-intake'
 import { useVoiceInput } from './hooks/useVoiceInput'
@@ -2212,6 +2216,16 @@ export function App() {
   const composerRecoveryOriginalExists = composerRecovery
     ? sessions.some(session => session.sessionId === composerRecovery.sessionId)
     : false
+  // #8222: the one place that decides whether Restore draft is available; the
+  // button's `disabled` and its visible reason both come from it.
+  const restoreDraftReason = composerRecovery
+    ? deriveRestoreDraftReason({
+        hasActiveSession: !!activeSessionId,
+        originalExists: composerRecoveryOriginalExists,
+        originalIsActive: activeSessionId === composerRecovery.sessionId,
+        composerHasContent: inputDraftValue.length > 0 || fileAttachments.length > 0 || imageAttachments.length > 0,
+      })
+    : null
   const restoreComposerRecovery = useCallback((): boolean => {
     if (!composerRecovery || !activeSessionId) return false
     if (composerRecoveryOriginalExists && activeSessionId !== composerRecovery.sessionId) return false
@@ -3725,16 +3739,21 @@ export function App() {
             <CheckInChip />
 
             {composerRecovery && (
-              <div className="composer-recovery" role="alert" data-testid="composer-recovery">
-                <span>{composerRecoveryOriginalExists
-                  ? 'Message was not sent; the draft was kept for its original session.'
-                  : 'Message was not sent and its session closed; restore the kept draft here.'}</span>
+              <div className="composer-recovery" data-testid="composer-recovery">
+                {/* #8222: only the message is the alert. The reason below changes as
+                    the user types or switches session, and sitting inside an alert
+                    it would announce the whole row again each time. */}
+                <div className="composer-recovery-text">
+                  <span role="alert">{composerRecoveryOriginalExists
+                    ? 'Message was not sent; the draft was kept for its original session.'
+                    : 'Message was not sent and its session closed; restore the kept draft here.'}</span>
+                  <DisabledReason id="composer-recovery-reason" reason={restoreDraftReason} testId="composer-recovery-reason" />
+                </div>
                 <button
                   type="button"
                   onClick={restoreComposerRecovery}
-                  disabled={!activeSessionId
-                    || (composerRecoveryOriginalExists && activeSessionId !== composerRecovery.sessionId)
-                    || inputDraftValue.length > 0 || fileAttachments.length > 0 || imageAttachments.length > 0}
+                  disabled={restoreDraftReason !== null}
+                  aria-describedby={describedBy('composer-recovery-reason', restoreDraftReason)}
                 >
                   {composerRecoveryOriginalExists ? 'Restore unsent draft' : 'Restore draft here'}
                 </button>
@@ -3751,16 +3770,21 @@ export function App() {
               onInterrupt={handleInterrupt}
               disabled={!isConnected}
               sendInhibited={isConnected && !composerReadiness.canSend}
-              sendStatus={isConnected && !composerReadiness.canSend
-                ? (composerReadiness.status === 'initializing'
-                    ? 'Session initializing — your draft is kept.'
-                    : 'Session synchronizing — your draft is kept.')
-                : undefined}
+              // #8222: not connected, the line says why every composer control
+              // is disabled, per phase; connected but not ready, the two
+              // existing sentences.
+              sendStatus={isConnected
+                ? (!composerReadiness.canSend
+                    ? (composerReadiness.status === 'initializing'
+                        ? 'Session initializing — your draft is kept.'
+                        : 'Session synchronizing — your draft is kept.')
+                    : undefined)
+                : deriveComposerDisabledReason(connectionPhase) ?? undefined}
               isBusy={busyProps.isBusy}
               isStreaming={busyProps.isStreaming}
               chatActivityState={chatActivity.state}
               queuedCount={queuedIds.size}
-              placeholder={isConnected ? `Type a message... (${inputSettings.chatEnterToSend ? 'Enter' : formatShortcutKeys('Cmd+Enter')} to send)` : 'Connecting...'}
+              placeholder={isConnected ? `Type a message... (${inputSettings.chatEnterToSend ? 'Enter' : formatShortcutKeys('Cmd+Enter')} to send)` : (deriveComposerDisabledPlaceholder(connectionPhase) ?? 'Connecting...')}
               controlledValue={inputDraftValue}
               onValueChange={handleDraftChange}
               filePickerFiles={filePickerFiles}

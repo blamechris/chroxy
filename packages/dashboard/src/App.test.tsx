@@ -5818,6 +5818,175 @@ it('precommit recovery retains an attachment-only restored owner and releases it
 })
 
 // ---------------------------------------------------------------------------
+// #8222 — the composer and Restore draft say why they are unavailable.
+// ---------------------------------------------------------------------------
+describe('composer says why it is disabled, per connection phase (#8222)', () => {
+  const session = (id: string) => ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null })
+  const ss = () => ({ messages: [], activeAgents: [], isIdle: true, inputDeliveries: {} })
+  const withPhase = (connectionPhase: string) => {
+    stateOverrides = { connectionPhase, activeSessionId: 's1', sessions: [session('s1')], sessionStates: { s1: ss() } }
+  }
+  const SENTENCES: Array<[string, string, string]> = [
+    ['disconnected', 'Disconnected — reconnect to send. Your draft is kept.', 'Disconnected'],
+    ['connecting', 'Connecting — your draft is kept.', 'Connecting...'],
+    ['reconnecting', 'Reconnecting — your draft is kept.', 'Reconnecting...'],
+    ['server_restarting', 'Server restarting — your draft is kept.', 'Server restarting...'],
+    ['server_down', 'Server appears to be down — reconnect to send. Your draft is kept.', 'Server appears to be down'],
+  ]
+  const describedTexts = (el: HTMLElement) =>
+    (el.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean).map(id => document.getElementById(id)?.textContent ?? `<missing ${id}>`)
+
+  it.each(SENTENCES)('%s: one sentence in the status line, and the textarea, Send and Attach files point at it', (phase, sentence, placeholder) => {
+    withPhase(phase)
+    render(<App />)
+    const status = screen.getByTestId('input-bar-send-status')
+    expect(status.textContent).toBe(sentence)
+    const box = screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
+    expect(box.disabled).toBe(true)
+    expect(box.placeholder).toBe(placeholder)
+    const send = screen.getByTestId('send-button') as HTMLButtonElement
+    const attach = screen.getByTestId('attach-button') as HTMLButtonElement
+    expect(send.disabled).toBe(true)
+    expect(attach.disabled).toBe(true)
+    expect(describedTexts(box)).toContain(sentence)
+    expect(describedTexts(send)).toEqual([sentence])
+    expect(describedTexts(attach)).toEqual([sentence])
+  })
+
+  it('connected and ready: no sentence, nothing left pointing at one', () => {
+    withPhase('connected')
+    render(<App />)
+    expect(screen.queryByTestId('input-bar-send-status')).toBeNull()
+    expect(screen.getByTestId('send-button').hasAttribute('aria-describedby')).toBe(false)
+    expect(screen.getByTestId('attach-button').hasAttribute('aria-describedby')).toBe(false)
+    const box = screen.getByRole('textbox', { name: /message input/i })
+    expect(describedTexts(box)).toHaveLength(1)
+    expect((box as HTMLTextAreaElement).placeholder.startsWith('Type a message')).toBe(true)
+  })
+
+  it('a draft typed while connected is still there while disabled, and after reconnecting', () => {
+    withPhase('connected')
+    const { rerender } = render(<App />)
+    const box = screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: 'half a thought' } })
+    expect(box.value).toBe('half a thought')
+    withPhase('reconnecting')
+    rerender(<App />)
+    expect(box.disabled).toBe(true)
+    expect(box.value).toBe('half a thought')
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Reconnecting — your draft is kept.')
+    withPhase('disconnected')
+    rerender(<App />)
+    expect(box.value).toBe('half a thought')
+    withPhase('connected')
+    rerender(<App />)
+    expect(box.disabled).toBe(false)
+    expect(box.value).toBe('half a thought')
+    expect(screen.queryByTestId('input-bar-send-status')).toBeNull()
+  })
+})
+
+describe('Restore draft says why it is disabled (#8222)', () => {
+  const session = (id: string) => ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null })
+  const ss = () => ({ messages: [], activeAgents: [], isIdle: true, inputDeliveries: {} })
+  const SWITCH = 'Switch to the original session to restore this draft.'
+  const CLEAR = 'Clear the composer first.'
+  const OPEN = 'Open a session first.'
+
+  /** Send 'kept draft' in s1, move to s2, then have the send rejected: an offer for s1 exists. */
+  function setupOffer(sessions = [session('s1'), session('s2')]) {
+    vi.mocked(reviewStore.subscribe).mockClear()
+    const sendInput = vi.fn((_text: string, _files?: unknown, _options?: any) => 'sent')
+    stateOverrides = { connectionPhase: 'connected', activeSessionId: 's1', sendInput, sessions: [session('s1'), session('s2')], sessionStates: { s1: ss(), s2: ss() } }
+    const view = render(<App />)
+    const box = screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: 'kept draft' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    stateOverrides = { ...stateOverrides, activeSessionId: 's2', sessions }
+    view.rerender(<App />)
+    const id = sendInput.mock.calls[0]![2].clientMessageId
+    stateOverrides = { ...stateOverrides, sessionStates: { s1: { ...ss(), inputDeliveries: { [id]: { clientMessageId: id, sessionId: 's1', status: 'rejected', delivery: 'not_dispatched', retrySafe: true, pendingContextItemIds: [], updatedAt: 1 } } }, s2: ss() } }
+    act(() => { for (const callback of recoverySubscriptions) callback(reviewStore.getState()) })
+    view.rerender(<App />)
+    return { box, rerender: view.rerender }
+  }
+  const restoreButton = () => screen.getByRole('button', { name: /Restore (unsent )?draft/ }) as HTMLButtonElement
+  const reasonEl = () => screen.queryByTestId('composer-recovery-reason')
+
+  function expectReason(text: string) {
+    const button = restoreButton()
+    expect(button.disabled).toBe(true)
+    expect(reasonEl()!.textContent).toBe(text)
+    expect(button.getAttribute('aria-describedby')).toBe(reasonEl()!.id)
+  }
+
+  it('original open in another session: says to switch', () => {
+    setupOffer()
+    expectReason(SWITCH)
+  })
+
+  it('no active session: says to open one', () => {
+    const { rerender } = setupOffer()
+    stateOverrides = { ...stateOverrides, activeSessionId: null }
+    rerender(<App />)
+    expectReason(OPEN)
+  })
+
+  it('composer already holds text (the original is the active session): says to clear it', () => {
+    const { box, rerender } = setupOffer()
+    stateOverrides = { ...stateOverrides, activeSessionId: 's1' }
+    rerender(<App />)
+    expect(restoreButton().disabled).toBe(false)
+    fireEvent.change(box, { target: { value: 'something new' } })
+    expectReason(CLEAR)
+  })
+
+  it('original closed, composer holds text: says to clear it, not to switch', () => {
+    const { box } = setupOffer([session('s2')])
+    expect(restoreButton().textContent).toBe('Restore draft here')
+    expect(restoreButton().disabled).toBe(false)
+    fireEvent.change(box, { target: { value: 'typed here' } })
+    expectReason(CLEAR)
+  })
+
+  it('two causes at once: switching wins over clearing, because the text in the composer belongs to the other session', () => {
+    const { box } = setupOffer()
+    fireEvent.change(box, { target: { value: 'typed in s2' } })
+    expectReason(SWITCH)
+  })
+
+  it('no session and a full composer: opening a session wins', () => {
+    const { box, rerender } = setupOffer([session('s2')])
+    fireEvent.change(box, { target: { value: 'typed here' } })
+    stateOverrides = { ...stateOverrides, activeSessionId: null }
+    rerender(<App />)
+    expectReason(OPEN)
+  })
+
+  it('enabled: no reason element and no aria-describedby', () => {
+    const { rerender } = setupOffer()
+    stateOverrides = { ...stateOverrides, activeSessionId: 's1' }
+    rerender(<App />)
+    expect(restoreButton().disabled).toBe(false)
+    expect(reasonEl()).toBeNull()
+    expect(restoreButton().hasAttribute('aria-describedby')).toBe(false)
+  })
+
+  it('only the message is the alert, so the reason appearing or changing does not re-announce the row', () => {
+    const { box } = setupOffer()
+    const row = screen.getByTestId('composer-recovery')
+    expect(row.hasAttribute('role')).toBe(false)
+    const alerts = within(row).getAllByRole('alert')
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]!.textContent).toBe('Message was not sent; the draft was kept for its original session.')
+    expect(alerts[0]!.contains(reasonEl())).toBe(false)
+    fireEvent.change(box, { target: { value: 'typing more' } })
+    expect(alerts[0]!.contains(reasonEl())).toBe(false)
+    expect(within(row).getAllByRole('alert')).toHaveLength(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
 // #7801 — the sidebar cost badge shows the LIVE usage, falling back to the
 // session_list snapshot. Behavioural, through App: a spelling guard over
 // App.tsx survives a dropped fallback or a private selector.

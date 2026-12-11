@@ -23,6 +23,19 @@ export function truncateReason(text: string, max: number): string {
 export const CONNECTION_NOTE_LABEL_MAX = 60
 export const CONNECTION_NOTE_MESSAGE_MAX = 160
 
+/**
+ * The daemon's readiness message for a connection, shortened; a null/empty one
+ * gets a plain fallback by state. Shared by the blocked-connection notes and the
+ * selected connection's route line, so the two never word the same gap twice.
+ */
+export function connectionReadinessText(state: string, message: string | null | undefined): string {
+  const text = truncateReason(message ?? '', CONNECTION_NOTE_MESSAGE_MAX)
+  if (text) return text
+  if (state === 'blocked') return 'Not ready.'
+  if (state === 'unsupported') return 'Not supported on this host.'
+  return ''
+}
+
 export interface BlockedConnectionInput {
   id: string
   label: string
@@ -54,8 +67,7 @@ export function deriveBlockedConnectionNotes(
     if (connection.id === selectedId) continue
     const state = connection.readiness.state
     if (state !== 'blocked' && state !== 'unsupported') continue
-    const message = truncateReason(connection.readiness.message ?? '', CONNECTION_NOTE_MESSAGE_MAX)
-      || (state === 'blocked' ? 'Not ready.' : 'Not supported on this host.')
+    const message = connectionReadinessText(state, connection.readiness.message)
     const label = truncateReason(connection.label, CONNECTION_NOTE_LABEL_MAX)
     notes.push({ id: connection.id, text: `${label}: ${message}` })
   }
@@ -109,4 +121,86 @@ export function derivePermissionModeNote(input: PermissionModeNoteInput): string
     parts.push(`${joinLabels(others)} ${others.length === 1 ? 'is' : 'are'} not available for ${input.providerLabel}.`)
   }
   return parts.length > 0 ? parts.join(' ') : null
+}
+
+// ---------------------------------------------------------------------------
+// Chat composer: why it is disabled (the dashboard is not connected).
+// ---------------------------------------------------------------------------
+
+/** The connection phases the composer can be disabled in (every phase but `connected`). */
+export type ComposerDisabledPhase =
+  | 'disconnected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'server_restarting'
+  | 'server_down'
+
+/**
+ * One sentence per phase, in the voice of "Session initializing — your draft is
+ * kept." The draft claim holds in every phase: the draft lives in the client
+ * and a connection change does not touch it. "reconnect to send" is said only
+ * where nothing is retrying (`disconnected`, `server_down`).
+ */
+export const COMPOSER_DISABLED_REASONS: Readonly<Record<ComposerDisabledPhase, string>> = {
+  disconnected: 'Disconnected — reconnect to send. Your draft is kept.',
+  connecting: 'Connecting — your draft is kept.',
+  reconnecting: 'Reconnecting — your draft is kept.',
+  server_restarting: 'Server restarting — your draft is kept.',
+  server_down: 'Server appears to be down — reconnect to send. Your draft is kept.',
+}
+
+/** The textarea placeholder per disabled phase: names the state, promises nothing. */
+export const COMPOSER_DISABLED_PLACEHOLDERS: Readonly<Record<ComposerDisabledPhase, string>> = {
+  disconnected: 'Disconnected',
+  connecting: 'Connecting...',
+  reconnecting: 'Reconnecting...',
+  server_restarting: 'Server restarting...',
+  server_down: 'Server appears to be down',
+}
+
+function isComposerDisabledPhase(phase: string): phase is ComposerDisabledPhase {
+  return Object.prototype.hasOwnProperty.call(COMPOSER_DISABLED_REASONS, phase)
+}
+
+/** The reason the composer is disabled in `phase`, or null when connected (or the phase is unknown). */
+export function deriveComposerDisabledReason(phase: string): string | null {
+  return isComposerDisabledPhase(phase) ? COMPOSER_DISABLED_REASONS[phase] : null
+}
+
+/** The disabled-composer placeholder for `phase`, or null when connected (or the phase is unknown). */
+export function deriveComposerDisabledPlaceholder(phase: string): string | null {
+  return isComposerDisabledPhase(phase) ? COMPOSER_DISABLED_PLACEHOLDERS[phase] : null
+}
+
+// ---------------------------------------------------------------------------
+// Chat composer: why "Restore draft" is disabled.
+// ---------------------------------------------------------------------------
+
+export const RESTORE_DRAFT_NEEDS_SESSION_REASON = 'Open a session first.'
+export const RESTORE_DRAFT_SWITCH_REASON = 'Switch to the original session to restore this draft.'
+export const RESTORE_DRAFT_COMPOSER_BUSY_REASON = 'Clear the composer first.'
+
+export interface RestoreDraftInput {
+  /** A session is active in the dashboard. */
+  hasActiveSession: boolean
+  /** The session the draft was typed in is still open. */
+  originalExists: boolean
+  /** The active session is that original session. */
+  originalIsActive: boolean
+  /** The composer already holds text or attachments, which a restore would overwrite. */
+  composerHasContent: boolean
+}
+
+/**
+ * The first cause that disables Restore draft, as one sentence; null when the
+ * button is enabled. The order is the order of what the user can act on: with
+ * no active session nothing else matters; with the original open elsewhere,
+ * clearing the composer would not help (the text there belongs to the other
+ * session), so switching comes before clearing.
+ */
+export function deriveRestoreDraftReason(input: RestoreDraftInput): string | null {
+  if (!input.hasActiveSession) return RESTORE_DRAFT_NEEDS_SESSION_REASON
+  if (input.originalExists && !input.originalIsActive) return RESTORE_DRAFT_SWITCH_REASON
+  if (input.composerHasContent) return RESTORE_DRAFT_COMPOSER_BUSY_REASON
+  return null
 }

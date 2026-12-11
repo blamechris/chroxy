@@ -18,6 +18,7 @@ import { DocumentChip } from './DocumentChip'
 import { FILE_PICKER_ACCEPT } from '../utils/document-utils'
 import { shouldCollapsePaste, findActiveMarkerIds, formatComposerLozenge, type ChatActivityState } from '@chroxy/store-core'
 import { PastedTextChip } from './PastedTextChip'
+import { describedBy, joinDescribedBy } from './DisabledReason'
 import { tokenizeThinkingKeywords } from './thinking-keyword-tokens'
 import { isImeComposing } from '../utils/ime'
 import { isFreshKeyPress, suppressRepeatedActivation } from '../utils/keyboard'
@@ -307,6 +308,11 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
   const [attachNotice, setAttachNotice] = useState<string[]>([])
   const fileInputRef = useRef<HTMLInputElement>(null)
   const sendStatusId = useId()
+  // #8222: the status line is the reason the composer's controls are disabled
+  // while the dashboard is not connected, and for Send while the session is not
+  // ready. A control points at it only while it is disabled AND the line renders.
+  const disabledReasonId = disabled ? describedBy(sendStatusId, sendStatus) : undefined
+  const sendReasonId = disabled || sendInhibited ? describedBy(sendStatusId, sendStatus) : undefined
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   // #4306 — thinking-keyword highlight overlay. Mirror div behind a
@@ -1523,7 +1529,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
           disabled={disabled}
           placeholder={isBusy ? 'Type to send follow-up...' : placeholder}
           aria-label="Message input"
-          aria-describedby={shortcutsId}
+          aria-describedby={joinDescribedBy(shortcutsId, disabledReasonId)}
           rows={1}
         />
       </div>
@@ -1559,7 +1565,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
               onClick={() => fileInputRef.current?.click()}
               disabled={disabled}
               aria-label="Attach files"
-              aria-describedby={disabled && sendStatus ? sendStatusId : undefined}
+              aria-describedby={disabledReasonId}
               title="Attach images, PDF, txt, md, csv or json files"
             >
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1574,6 +1580,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
             className={`btn-mic${voiceInput.isRecording ? ' recording' : ''}`}
             onClick={handleMicPress}
             disabled={disabled}
+            aria-describedby={disabledReasonId}
             type="button"
             aria-label={voiceInput.isRecording ? 'Stop recording' : 'Start voice input'}
             aria-keyshortcuts="Control Meta+Shift+M Control+Shift+M"
@@ -1598,6 +1605,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
             className="btn-evaluate"
             onClick={handleEvaluate}
             disabled={disabled || !value.trim() || evaluatorState.kind === 'pending'}
+            aria-describedby={disabledReasonId}
             type="button"
             aria-label="Evaluate this draft before sending"
             title="Evaluate this draft message — Claude opus will check it for clarity before you send."
@@ -1627,6 +1635,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
                 className="btn-send"
                 onClick={send}
                 disabled={disabled || sendInhibited}
+                aria-describedby={sendReasonId}
                 type="button"
                 aria-label="Send follow-up"
               >
@@ -1651,6 +1660,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
             className="btn-send"
             onClick={send}
             disabled={disabled || sendInhibited}
+            aria-describedby={sendReasonId}
             type="button"
             aria-label="Send message"
           >
