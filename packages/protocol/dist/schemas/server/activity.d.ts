@@ -46,8 +46,8 @@ export declare const ActivityKindSchema: z.ZodEnum<{
  */
 export declare const ActivityStatusSchema: z.ZodEnum<{
     blocked: "blocked";
-    running: "running";
     done: "done";
+    running: "running";
     failed: "failed";
 }>;
 /**
@@ -133,8 +133,8 @@ export declare const ActivityEntrySchema: z.ZodObject<{
     label: z.ZodString;
     status: z.ZodEnum<{
         blocked: "blocked";
-        running: "running";
         done: "done";
+        running: "running";
         failed: "failed";
     }>;
     startedAt: z.ZodNumber;
@@ -170,8 +170,8 @@ export declare const ServerActivitySnapshotSchema: z.ZodObject<{
         label: z.ZodString;
         status: z.ZodEnum<{
             blocked: "blocked";
-            running: "running";
             done: "done";
+            running: "running";
             failed: "failed";
         }>;
         startedAt: z.ZodNumber;
@@ -223,8 +223,8 @@ export declare const ServerActivityDeltaSchema: z.ZodObject<{
         label: z.ZodString;
         status: z.ZodEnum<{
             blocked: "blocked";
-            running: "running";
             done: "done";
+            running: "running";
             failed: "failed";
         }>;
         startedAt: z.ZodNumber;

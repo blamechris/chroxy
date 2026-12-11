@@ -16,6 +16,7 @@ import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
   CODEX_SANDBOX_MODE_META,
+  agentConnectionOptionLabel,
   type CodexSandboxMode,
 } from '@chroxy/protocol'
 import type { DirectoryListing, DirectoryEntry } from '../store/types'
@@ -334,8 +335,16 @@ export function SessionDefaultsNoticeBanner({ provider }: { provider: string }) 
   )
 }
 
-function connectionOptionLabel(connection: { label: string; authentication: { requested: string }; entitlement: { route: string } }): string {
-  return `${connection.label} · ${connection.authentication.requested} · ${connection.entitlement.route}`
+// #8611: shared with the server test that walks every descriptor, so a term the
+// operator's label already says (or one that repeats) is never appended again.
+const connectionOptionLabel = agentConnectionOptionLabel
+
+// #8611: the Codex sandbox "Default" option names what this daemon resolves it
+// to (reported on the provider entry); an older daemon reports nothing, so the
+// text stays generic rather than guessing.
+function codexSandboxDefaultText(resolved: string | undefined): string {
+  const label = CODEX_SANDBOX_MODE_META.find(m => m.id === resolved)?.label
+  return label ? `Default — ${label}` : 'Default (daemon setting)'
 }
 
 export function resolveCreateSessionModel(
@@ -654,6 +663,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // #8704: the saved/previous provider is not offered by this server and the
   // user has not chosen another one yet. Create stays disabled until they do.
   const providerNotChosen = availableProviders.length > 0 && provider === ''
+  const codexSandboxDefaultLabel = codexSandboxDefaultText(selectedProviderInfo?.codexSandboxDefault)
   const selectedConnection = selectedProviderInfo?.connections?.find(connection => connection.id === connectionId)
   const selectedConnectionUnready = selectedConnection?.readiness.state === 'blocked' || selectedConnection?.readiness.state === 'unsupported'
   const selectedProviderUnready = selectedConnection
@@ -1408,7 +1418,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
               <label htmlFor="codex-sandbox-select">Codex sandbox</label>
               <select
                 id="codex-sandbox-select"
-                title={CODEX_SANDBOX_MODE_META.find(m => m.id === codexSandbox)?.label ?? 'Default'}
+                title={CODEX_SANDBOX_MODE_META.find(m => m.id === codexSandbox)?.label ?? codexSandboxDefaultLabel}
                 data-testid="codex-sandbox-select"
                 value={codexSandbox}
                 onChange={e => setCodexSandbox(e.target.value as '' | CodexSandboxMode)}
@@ -1418,14 +1428,14 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 {/* #6903: "Default" forwards no codexSandbox, so the daemon's
                     CHROXY_CODEX_SANDBOX floor (else workspace-write) is honored
                     — matching the mobile app's Default-provider omit path. */}
-                <option value="" title="Default">Default</option>
+                <option value="" title={codexSandboxDefaultLabel}>{codexSandboxDefaultLabel}</option>
                 {CODEX_SANDBOX_MODE_META.map((m) => (
                   <option key={m.id} value={m.id} title={m.label}>{m.label}</option>
                 ))}
               </select>
               <span id="codex-sandbox-hint" className="form-hint">
                 {codexSandbox === ''
-                  ? "Use the daemon's configured sandbox (CHROXY_CODEX_SANDBOX, else workspace-write)."
+                  ? "Use the daemon's configured sandbox (CHROXY_CODEX_SANDBOX)."
                   : CODEX_SANDBOX_MODE_META.find((m) => m.id === codexSandbox)?.description
                     ?? 'Controls how much of the filesystem the Codex sandbox may write.'}
               </span>

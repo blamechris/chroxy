@@ -863,6 +863,10 @@ export const ServerProviderListSchema = z.object({
     capabilities: z.record(z.string(), z.boolean()).optional(),
     auth: ProviderAuthSchema.optional(),
     connections: z.array(AgentConnectionSchema).optional(),
+    // #8611: the Codex sandbox mode this daemon resolves when a session sends no
+    // `codexSandbox` (CHROXY_CODEX_SANDBOX, else the default). Only the codex
+    // entry carries it; an older daemon omits it and the client shows generic text.
+    codexSandboxDefault: z.enum(CODEX_SANDBOX_MODES).optional(),
   })),
   // #8151 (C3) — the daemon's OWN resolved default provider
   // (resolveDaemonDefaultProvider(config): CLI > env > config file > the
@@ -893,6 +897,10 @@ export const ServerAuthBootstrapSchema = z.object({
     capabilities: z.record(z.string(), z.boolean()).optional(),
     auth: ProviderAuthSchema.optional(),
     connections: z.array(AgentConnectionSchema).optional(),
+    // #8611: the Codex sandbox mode this daemon resolves when a session sends no
+    // `codexSandbox` (CHROXY_CODEX_SANDBOX, else the default). Only the codex
+    // entry carries it; an older daemon omits it and the client shows generic text.
+    codexSandboxDefault: z.enum(CODEX_SANDBOX_MODES).optional(),
   })).default([]),
   slashCommands: z.array(z.object({
     name: z.string(),

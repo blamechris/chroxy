@@ -38,7 +38,7 @@ export declare const CLIENT_CAPABILITIES: {
  * Clients below this version are rejected during auth.
  */
 export declare const MIN_PROTOCOL_VERSION = 1;
-export { AGENT_CONNECTION_VERSION, AgentConnectionSchema, } from './agent-connection.ts';
+export { AGENT_CONNECTION_VERSION, AgentConnectionSchema, agentConnectionOptionLabel, } from './agent-connection.ts';
 export type { AgentConnection, AgentConnectionAuthRoute, } from './agent-connection.ts';
 /**
  * The session provider used when neither `--provider` nor `config.provider`

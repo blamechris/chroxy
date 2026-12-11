@@ -109,9 +109,9 @@ export declare const RunNodeSchema: z.ZodObject<{
     provider: z.ZodNullable<z.ZodString>;
     model: z.ZodNullable<z.ZodString>;
     status: z.ZodEnum<{
+        done: "done";
         pending: "pending";
         interrupted: "interrupted";
-        done: "done";
         failed: "failed";
         cancelled: "cancelled";
         skipped: "skipped";
@@ -280,9 +280,9 @@ export declare const RunDetailSchema: z.ZodObject<{
         provider: z.ZodNullable<z.ZodString>;
         model: z.ZodNullable<z.ZodString>;
         status: z.ZodEnum<{
+            done: "done";
             pending: "pending";
             interrupted: "interrupted";
-            done: "done";
             failed: "failed";
             cancelled: "cancelled";
             skipped: "skipped";
@@ -530,9 +530,9 @@ export declare const ServerOrchestrationRunSnapshotSchema: z.ZodObject<{
             provider: z.ZodNullable<z.ZodString>;
             model: z.ZodNullable<z.ZodString>;
             status: z.ZodEnum<{
+                done: "done";
                 pending: "pending";
                 interrupted: "interrupted";
-                done: "done";
                 failed: "failed";
                 cancelled: "cancelled";
                 skipped: "skipped";
@@ -722,9 +722,9 @@ export declare const ServerOrchestrationRunDeltaSchema: z.ZodObject<{
         provider: z.ZodNullable<z.ZodString>;
         model: z.ZodNullable<z.ZodString>;
         status: z.ZodEnum<{
+            done: "done";
             pending: "pending";
             interrupted: "interrupted";
-            done: "done";
             failed: "failed";
             cancelled: "cancelled";
             skipped: "skipped";
