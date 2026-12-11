@@ -1012,3 +1012,56 @@ describe('Sidebar — short window: one scroll column, footer pinned (#8886)', (
     expect(getComputedStyle(screen.getByTestId('sidebar')).overflow).toBe('hidden')
   })
 })
+
+describe('Sidebar declared-status ring (#8706)', () => {
+  const T0 = 1_800_000_000_000
+  const MIN = 60_000
+  const decl = (state: string, over: Record<string, unknown> = {}) =>
+    ({ state, summary: 'the summary', updatedAt: T0 - 12 * MIN, source: 'api', ...over }) as never
+
+  function dotFor(id: string, declaredStatus: unknown, lastActivityAt: number | undefined = T0 - 3 * MIN, clientActivityAt: number | null = lastActivityAt ?? null, busy = true) {
+    renderSidebar({
+      repos: makeRepos([{
+        activeSessions: [{ sessionId: id, name: 'S', isBusy: busy, declaredStatus: declaredStatus as never, lastActivityAt, clientActivityAt }],
+      }]),
+    })
+    return screen.getByTestId(`session-item-${id}`).querySelector('.sidebar-session-dot') as HTMLElement
+  }
+
+  beforeAll(() => { vi.useFakeTimers(); vi.setSystemTime(T0) })
+  afterAll(() => { vi.useRealTimers() })
+
+  const states: Array<[string, string]> = [
+    ['running', 'running'], ['idle', 'idle'], ['done', 'done'],
+    ['blocked', 'blocked'], ['stalled', 'stalled'], ['unknown', 'unknown'],
+  ]
+  for (const [state, ring] of states) {
+    it(`draws the ${ring} ring for declared ${state}, keeping the observed fill`, () => {
+      const dot = dotFor('d1', decl(state))
+      expect(dot.getAttribute('data-declared-ring')).toBe(ring)
+      expect(dot.classList.contains('status-working') || dot.className.includes('status-')).toBe(true)
+      expect(dot.getAttribute('aria-label')!.includes(`${state.toUpperCase()} · "the summary" · declared 12 min ago`)).toBe(true)
+      expect(dot.getAttribute('title')).toBe(dot.getAttribute('aria-label'))
+      expect(dot.hasAttribute('role')).toBe(false)
+    })
+  }
+
+  it('has no ring when nothing is declared (the hollow case)', () => {
+    const dot = dotFor('d2', undefined)
+    expect(dot.hasAttribute('data-declared-ring')).toBe(false)
+    expect(dot.classList.contains('has-declared-ring')).toBe(false)
+  })
+
+  it('shows amber stale for a quiet declared running', () => {
+    const dot = dotFor('d3', decl('running'), T0 - 11 * MIN, T0 - 11 * MIN, false)
+    expect(dot.getAttribute('data-declared-ring')).toBe('stale')
+    expect(dot.getAttribute('aria-label')!.includes('RUNNING (stale)')).toBe(true)
+  })
+
+  it('a working row with old times stays running: no stale ring, no last-event age', () => {
+    const dot = dotFor('d4', decl('running'), T0 - 15 * MIN, T0 - 11 * MIN)
+    expect(dot.getAttribute('data-declared-ring')).toBe('running')
+    expect(dot.getAttribute('aria-label')!.includes('(stale)')).toBe(false)
+    expect(dot.getAttribute('aria-label')!.includes('last event')).toBe(false)
+  })
+})

@@ -29,3 +29,20 @@ describe('toActiveSessionNode (#8624)', () => {
     expect(toActiveSessionNode(rest, 'idle', null).billingClass).toBeUndefined()
   })
 })
+
+describe('toActiveSessionNode declared status (#8706)', () => {
+  it('carries the declared status, the list time and the client-observed time', () => {
+    const declared = { state: 'running', summary: 's', updatedAt: 5, source: 'api' } as const
+    const node = toActiveSessionNode({ ...session, declaredStatus: declared, lastActivityAt: 100 }, 'working', null, 200)
+    expect(node.declaredStatus).toEqual(declared)
+    expect(node.lastActivityAt).toBe(100)
+    expect(node.clientActivityAt).toBe(200)
+  })
+
+  it('shows the live per-session status when it is newer than the row', () => {
+    const rowStatus = { state: 'running', summary: 'old', updatedAt: 5, source: 'api' } as const
+    const live = { state: 'blocked', summary: 'new', updatedAt: 9, source: 'api' } as const
+    expect(toActiveSessionNode({ ...session, declaredStatus: rowStatus }, 'idle', null, null, live).declaredStatus).toEqual(live)
+    expect(toActiveSessionNode(session, 'idle', null, null, live).declaredStatus).toEqual(live)
+  })
+})

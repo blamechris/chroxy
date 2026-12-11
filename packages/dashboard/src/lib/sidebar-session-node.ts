@@ -6,12 +6,18 @@
  * "≈" / "not billed" wording off while every hand-built-props test stays green.
  */
 import type { CumulativeUsage, SessionInfo } from '@chroxy/store-core'
+import type { DeclaredStatus } from '@chroxy/protocol'
 import type { ActiveSessionNode } from '../components/Sidebar'
+import { pickDeclaredStatus } from './declared-status'
 
 export function toActiveSessionNode(
   s: SessionInfo,
   status: ActiveSessionNode['status'],
   cumulativeUsage: CumulativeUsage | null | undefined,
+  // #8706: the last event this client itself saw for the session.
+  clientActivityAt?: number | null,
+  // #8706: the per-session state's declared status, kept current by `session_status`.
+  liveDeclaredStatus?: DeclaredStatus | null,
 ): ActiveSessionNode {
   return {
     sessionId: s.sessionId,
@@ -27,5 +33,9 @@ export function toActiveSessionNode(
     // #3567: surface latched stdin-disabled flag from session_list.
     stdinForwardingDisabled: s.stdinForwardingDisabled,
     cumulativeUsage,
+    // #8706: declared status ring + ages on the sidebar dot.
+    declaredStatus: pickDeclaredStatus(s.declaredStatus, liveDeclaredStatus),
+    lastActivityAt: s.lastActivityAt,
+    clientActivityAt,
   }
 }

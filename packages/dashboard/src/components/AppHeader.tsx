@@ -12,7 +12,8 @@ import { formatShortcutKeys } from '../utils/platform'
 import { useCollapsedHeaderControls } from '../hooks/useCollapsedHeaderControls'
 import type { ChatActivityState } from '@chroxy/store-core'
 import type { DevPreview } from '../store/types'
-import type { ServerSessionPrStatusMessage } from '@chroxy/protocol'
+import type { ServerSessionPrStatusMessage, DeclaredStatus } from '@chroxy/protocol'
+import { DeclaredStatusStrip } from './DeclaredStatusStrip'
 
 declare const __APP_VERSION__: string
 
@@ -133,6 +134,13 @@ export interface AppHeaderProps {
   costBadgeMode: ComponentProps<typeof StatusBar>['costBadgeMode']
   /** #9580: the active session's billing class, so a subscription's cost reads as included. */
   billingClass?: ComponentProps<typeof StatusBar>['billingClass']
+  /** #8706: the active session's declared status + last daemon activity, for the strip under the model line. */
+  declaredStatus?: DeclaredStatus
+  lastActivityAt?: number
+  /** #8706: the last event this client saw for the active session. */
+  clientActivityAt?: number | null
+  /** #8706: the active session is observed working. */
+  declaredStatusWorking?: boolean
   // Dev-server preview tunnels (#6790) — active session's live devPreviews
   // (explicitly requested and approved HTTP services). Empty array
   // renders nothing; DevPreviewChip self-gates.
@@ -470,6 +478,7 @@ export function AppHeader(props: AppHeaderProps) {
           billingClass={props.billingClass}
         />
       </div>
+      <DeclaredStatusStrip declaredStatus={props.declaredStatus} lastActivityAt={props.lastActivityAt} clientActivityAt={props.clientActivityAt} working={props.declaredStatusWorking} />
     </header>
   )
 }

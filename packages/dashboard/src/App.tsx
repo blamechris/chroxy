@@ -50,6 +50,7 @@ import { isSessionListed } from './store/utils'
 
 import { Sidebar, type RepoNode, type ContextMenuTarget } from './components/Sidebar'
 import { toActiveSessionNode } from './lib/sidebar-session-node'
+import { pickDeclaredStatus } from './lib/declared-status'
 import { resolveActivePrimaryClientId } from './components/ViewersIndicator'
 import { type ContextMenuItem } from './components/SessionContextMenu'
 import { buildSidebarContextMenuItems } from './sidebarContextMenuItems'
@@ -1799,9 +1800,13 @@ export function App() {
         // #5693: also carry the count so the tab can show `!2`.
         pendingPermission: (pendingPermissionCounts[s.sessionId] ?? 0) > 0,
         pendingPermissionCount: pendingPermissionCounts[s.sessionId] ?? 0,
+        // #8706: agent-declared status ring on the tab dot.
+        declaredStatus: pickDeclaredStatus(s.declaredStatus, sessionStates[s.sessionId]?.declaredStatus),
+        lastActivityAt: s.lastActivityAt,
+        clientActivityAt: sessionStates[s.sessionId]?.lastClientActivityAt,
       }))
     },
-    [sessions, activeSessionId, getSessionVisualStatus, tabOrder, pendingPermissionCounts],
+    [sessions, activeSessionId, getSessionVisualStatus, sessionStates, tabOrder, pendingPermissionCounts],
   )
 
   // #5693 (PR-3) — aggregate "N pending" badge + jump-to-next-waiting-session.
@@ -1882,6 +1887,8 @@ export function App() {
         s,
         getSessionVisualStatus(s),
         resolveSessionUsage(sidebarCumulativeUsage, s),
+        sessionStates[s.sessionId]?.lastClientActivityAt,
+        sessionStates[s.sessionId]?.declaredStatus,
       ))
     }
 
@@ -1928,7 +1935,7 @@ export function App() {
         activeSessions: applyOrderById(repo.activeSessions, savedSessionOrder, s => s.sessionId),
       }
     })
-  }, [sessions, conversationHistory, getSessionVisualStatus, sidebarCumulativeUsage, sidebarRepoOrder, sidebarSessionOrder, sidebarRepoNames])
+  }, [sessions, conversationHistory, getSessionVisualStatus, sessionStates, sidebarCumulativeUsage, sidebarRepoOrder, sidebarSessionOrder, sidebarRepoNames])
 
   // Known CWDs for CreateSessionModal suggestions
   const knownCwds = useMemo(
@@ -3123,6 +3130,16 @@ export function App() {
         modelLabel={activeModelLabel}
         costBadgeMode={costBadgeMode}
         billingClass={sessions.find(s => s.sessionId === activeSessionId)?.billingClass ?? null}
+        declaredStatus={pickDeclaredStatus(
+          sessions.find(s => s.sessionId === activeSessionId)?.declaredStatus,
+          activeSessionId ? sessionStates[activeSessionId]?.declaredStatus : undefined,
+        )}
+        lastActivityAt={sessions.find(s => s.sessionId === activeSessionId)?.lastActivityAt}
+        clientActivityAt={activeSessionId ? sessionStates[activeSessionId]?.lastClientActivityAt : undefined}
+        declaredStatusWorking={(() => {
+          const active = sessions.find(s => s.sessionId === activeSessionId)
+          return active ? getSessionVisualStatus(active) === 'working' : false
+        })()}
         devPreviews={devPreviews}
         devPreviewRequests={devPreviewRequests}
         previewSessionId={activeSessionId}
