@@ -109,9 +109,14 @@ describe('claude-model-catalog (#6201 OCP characterization)', () => {
       assert.equal(resolvePricingKey('claude-sonnet-4-6'), 'claude-sonnet-4-6')
     })
 
-    it('resolves a short alias via the fallback set', () => {
-      assert.equal(resolvePricingKey('opus'), 'claude-opus-4-8')
-      assert.equal(resolvePricingKey('haiku'), 'claude-haiku-4-5')
+    it('resolves a bare family alias to the newest generation of that family (#8701)', () => {
+      assert.equal(resolvePricingKey('opus'), 'claude-opus-5-5')
+      assert.equal(resolvePricingKey('haiku'), 'claude-haiku-5-5')
+    })
+
+    it('resolves a roster short id via the fallback set', () => {
+      assert.equal(resolvePricingKey('opus-5-5'), 'claude-opus-5-5')
+      assert.equal(resolvePricingKey('haiku-5-5'), 'claude-haiku-5-5')
     })
 
     it('strips a dated full id back to the family head', () => {
@@ -120,7 +125,7 @@ describe('claude-model-catalog (#6201 OCP characterization)', () => {
 
     it('re-attaches [1m] so the longContext premium entry wins (#4105/#4107)', () => {
       // short-form + [1m], dated + [1m], and verbatim + [1m] all reach the premium key.
-      assert.equal(resolvePricingKey('opus[1m]'), 'claude-opus-4-8[1m]')
+      assert.equal(resolvePricingKey('opus[1m]'), 'claude-opus-5-5[1m]')
       assert.equal(resolvePricingKey('claude-opus-4-8-20251201[1m]'), 'claude-opus-4-8[1m]')
       assert.equal(resolvePricingKey('claude-opus-4-8[1m]'), 'claude-opus-4-8[1m]')
     })

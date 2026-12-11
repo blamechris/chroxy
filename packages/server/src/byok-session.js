@@ -29,7 +29,7 @@ import {
   getModelPricing,
   computePromptCostUsd,
 } from './models.js'
-import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata } from './claude-model-catalog.js'
+import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata, resolveBilledModelId } from './claude-model-catalog.js'
 import { resolveAnthropicApiKey, maskApiKey } from './byok-credentials.js'
 import { BILLING_CLASSES } from './billing-class.js'
 import { translateSdkEvent } from './byok-event-translator.js'
@@ -618,6 +618,19 @@ export class ClaudeByokSession extends BaseSession {
 
   _getPricing(model) {
     return getModelPricing(model)
+  }
+
+  /**
+   * Rates for one round (#8701). A session started on a bare alias (`opus`) ran
+   * whatever the API resolved it to and reports that on the response, so the
+   * round is priced as the REPORTED model; a session pinned to a full id keeps
+   * its own. `fallback` (the requested model's rates) stands when the response
+   * names no model or one with no known rates.
+   */
+  _roundPricing(response, fallback, requestedModel) {
+    const billed = resolveBilledModelId(requestedModel, response?.model)
+    if (billed === requestedModel) return fallback
+    return this._getPricing(billed) || fallback
   }
 
   _buildStreamParams(params) {
@@ -1562,7 +1575,7 @@ export class ClaudeByokSession extends BaseSession {
         // #5630: skip a null (unknown) cost so turnCost never becomes NaN;
         // a non-null value marks the turn cost as known.
         {
-          const c = computePromptCostUsd(roundUsage, pricing)
+          const c = computePromptCostUsd(roundUsage, this._roundPricing(final, pricing, pricingModel))
           if (c !== null) { turnCost += c; turnCostKnown = true }
         }
 
@@ -1779,7 +1792,7 @@ export class ClaudeByokSession extends BaseSession {
           turnUsage.cache_creation_input_tokens += Number(sUsage.cache_creation_input_tokens) || 0
           // #5630: skip a null (unknown) cost — see the round-usage add above.
           {
-            const c = computePromptCostUsd(sUsage, pricing)
+            const c = computePromptCostUsd(sUsage, this._roundPricing(summaryFinal, pricing, pricingModel))
             if (c !== null) { turnCost += c; turnCostKnown = true }
           }
           this._history.push({ role: 'assistant', content: summaryFinal.content })
