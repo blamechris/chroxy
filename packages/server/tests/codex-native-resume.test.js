@@ -122,6 +122,33 @@ describe('Codex native restart contract', () => {
       await s.destroy()
     } finally { f.cleanup() }
   })
+  // #7804 — what the first turn after a resume reports. Hand-written numbers.
+  async function firstTurnAfterResume(threadTotals, tokenTotal) {
+    const f = fixture()
+    try {
+      const locator = await saved(f); locator.threadTotals = threadTotals
+      const s = f.session({ nativeResume: locator, isRestore: true })
+      const got = []
+      s.on('result', (d) => got.push(d.usage))
+      await s.start(); await s.sendMessage('go')
+      s._onNotification({ method: 'thread/tokenUsage/updated', params: { threadId: locator.threadId, turnId: 'turn-next', tokenUsage: tokenTotal } })
+      s._onNotification({ method: 'turn/completed', params: { threadId: locator.threadId, turn: { id: 'turn-next', items: [], status: 'completed', error: null, durationMs: 1 } } })
+      await s.destroy()
+      return got
+    } finally { f.cleanup() }
+  }
+  const bd = (o) => ({ totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, ...o })
+  // Passes on the unfixed source too (the baseline was already the restored totals).
+  it('a resume with KNOWN totals: the first turn reports only what was spent after it (#7804)', async () => {
+    const got = await firstTurnAfterResume(bd({ inputTokens: 1000, outputTokens: 10 }), { total: bd({ inputTokens: 1300, outputTokens: 25 }), last: bd({ inputTokens: 300, outputTokens: 15 }) })
+    assert.deepEqual(got.map((u) => [u.input_tokens, u.output_tokens]), [[300, 15]])
+  })
+  // Passes on the unfixed source too. Pins today's behaviour: with no saved totals
+  // the first turn is the update's `last`, not the cumulative total.
+  it('a resume with UNKNOWN totals: the first turn reports the update\'s last figure (#7804)', async () => {
+    const got = await firstTurnAfterResume(null, { total: bd({ inputTokens: 5000, outputTokens: 90 }), last: bd({ inputTokens: 200, outputTokens: 7 }) })
+    assert.deepEqual(got.map((u) => [u.input_tokens, u.output_tokens]), [[200, 7]])
+  })
   it('failed durable write never exposes native-ready input', async () => {
     const f = fixture()
     try { const locator = await saved(f); f.persist(false); const s = f.session({ nativeResume: locator, isRestore: true }); let ready = false; s.on('ready', () => { ready = true }); await assert.rejects(s.start(), { code: 'CODEX_NATIVE_PERSIST_FAILED' }); assert.equal(ready, false); assert.equal(s._processReady, false); await s.destroy() } finally { f.cleanup() }

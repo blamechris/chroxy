@@ -3936,9 +3936,13 @@ describe('CodexAppServerSession — every turn reports its tokens once, however 
   // limit is a non-retrying `error` followed by a `turn/completed` `failed`, and
   // a Stop is answered by `turn/completed` `interrupted`.
   const THREAD = 'th-7804'
-  const bd = (n) => ({ totalTokens: n, inputTokens: n, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 })
+  const bd = (n) => (typeof n === 'object'
+    ? { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, ...n }
+    : { totalTokens: n, inputTokens: n, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 })
 
-  // Ops: 'start' | ['tok', n] | ['late', n] (an update naming the ended turn) |
+  // Ops: 'start' | ['tok', n] (n is a cumulative input count, or a breakdown
+  // object) | ['late', n] (an update naming the ended turn) | 'retry' (an
+  // `error` with willRetry true) |
   // 'error' | 'ok' | 'failed' | 'interrupted' | 'stop' (interrupt()).
   // `turns` are numbered from 1 by 'start'; every op acts on the newest one.
   async function run(ops) {
@@ -3949,7 +3953,7 @@ describe('CodexAppServerSession — every turn reports its tokens once, however 
     s._client = { request: async () => ({ turn: { id: `tu-${n}` } }) }
     const reported = []
     for (const e of ['result', 'error', 'stopped']) {
-      s.on(e, (data) => { if (data?.usage) reported.push({ event: e, input: data.usage.input_tokens }) })
+      s.on(e, (data) => { if (data?.usage) reported.push({ event: e, input: data.usage.input_tokens, usage: data.usage }) })
     }
     const turnId = () => `tu-${n}`
     const cumulative = (id, total) => ({ method: 'thread/tokenUsage/updated', params: { threadId: THREAD, turnId: id, tokenUsage: { total: bd(total), last: bd(total) } } })
@@ -3959,6 +3963,7 @@ describe('CodexAppServerSession — every turn reports its tokens once, however 
         const [name, arg] = Array.isArray(op) ? op : [op]
         if (name === 'start') { n += 1; await s.sendMessage('go') }
         else if (name === 'tok' || name === 'late') s._onNotification(cumulative(turnId(), arg))
+        else if (name === 'retry') s._onNotification({ method: 'error', params: { threadId: THREAD, turnId: turnId(), willRetry: true, error: { message: 'Reconnecting... 1/5', codexErrorInfo: { responseStreamDisconnected: {} } } } })
         else if (name === 'error') s._onNotification({ method: 'error', params: { threadId: THREAD, turnId: turnId(), willRetry: false, error: { message: 'usage limit', codexErrorInfo: 'usageLimitExceeded' } } })
         else if (name === 'ok') s._onNotification(completed('completed'))
         else if (name === 'failed') s._onNotification(completed('failed'))
@@ -3998,6 +4003,55 @@ describe('CodexAppServerSession — every turn reports its tokens once, however 
       assert.equal(sum, expected, `reported ${JSON.stringify(reported)}`)
     })
   }
+
+  // Not only input: output and cache-read tokens are reported by every ending.
+  // Hand-written: turn 1 total {input 1000, cached 600, output 40}; turn 2 total
+  // {input 1500, cached 800, output 55}. Codex's input includes the cached part,
+  // chroxy's input_tokens excludes it (#6692).
+  it('output and cache-read tokens are reported too, for a normal turn and for an errored one', async () => {
+    const r = await run(['start', ['tok', { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 40 }], 'ok',
+      'start', ['tok', { inputTokens: 1500, cachedInputTokens: 800, outputTokens: 55 }], 'error'])
+    assert.deepEqual(r.reported.map((x) => x.event), ['result', 'error'])
+    assert.deepEqual(r.reported[0].usage, { input_tokens: 400, output_tokens: 40, cache_read_input_tokens: 600, cached_input_tokens: 600 })
+    assert.deepEqual(r.reported[1].usage, { input_tokens: 300, output_tokens: 15, cache_read_input_tokens: 200, cached_input_tokens: 200 })
+  })
+
+  // Passes on the unfixed source too: a retried error never ended the turn.
+  it('an error with willRetry true followed by a completion reports once, with the final total', async () => {
+    const r = await run(['start', ['tok', 100], 'retry', ['tok', 300], 'ok'])
+    assert.deepEqual(r.reported.map((x) => [x.event, x.input]), [['result', 300]])
+  })
+
+  // Fails on the unfixed source: the timeout ends the turn through _failTurn.
+  it('a turn ended by the result timeout reports its usage once', async () => {
+    const { s, cleanup } = mkSession({ model: 'gpt-5-codex', resultTimeoutMs: 20 })
+    s._processReady = true
+    s._threadId = THREAD
+    s._client = { request: async () => ({ turn: { id: 'tu-1' } }) }
+    const reported = []
+    for (const e of ['result', 'error', 'stopped']) s.on(e, (data) => { if (data?.usage) reported.push([e, data.usage.input_tokens]) })
+    const ended = new Promise((resolve) => s.once('error', resolve))
+    try {
+      await s.sendMessage('go')
+      s._onNotification({ method: 'thread/tokenUsage/updated', params: { threadId: THREAD, turnId: 'tu-1', tokenUsage: { total: bd(100), last: bd(100) } } })
+      const err = await ended
+      assert.equal(err.message, 'Codex turn timed out with no result')
+      assert.deepEqual(reported, [['error', 100]])
+    } finally {
+      s.destroy(); cleanup()
+    }
+  })
+
+  it('_takeTurnUsage hands a turn\'s usage out once', () => {
+    const { s, cleanup } = mkSession({ model: 'gpt-5-codex' })
+    try {
+      s._onNotification({ method: 'thread/tokenUsage/updated', params: { threadId: THREAD, turnId: 'tu-1', tokenUsage: { total: bd(100), last: bd(100) } } })
+      assert.equal(s._takeTurnUsage().input_tokens, 100)
+      assert.equal(s._takeTurnUsage(), null, 'a second call returns nothing')
+    } finally {
+      s.destroy(); cleanup()
+    }
+  })
 
   it('the abnormal ends carry the usage on their own event, not on a result', async () => {
     const stopped = await run(['start', ['tok', 100], 'stop', 'error'])

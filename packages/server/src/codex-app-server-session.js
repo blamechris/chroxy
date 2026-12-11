@@ -411,20 +411,25 @@ export class CodexAppServerSession extends BaseSession {
     // `_turnBaselineTotals` freezes it at turn start.
     this._threadTotals = null
     this._turnBaselineTotals = null
-    // #7804 — the cumulative totals ALREADY handed to accounting. THE INVARIANT
-    // (every reporting site and `_openTurn` obey it):
+    // #7804 — the cumulative totals ALREADY handed to accounting. What holds:
     //
-    //   what the session has reported to usage accounting, summed over every
-    //   turn however it ended, equals `_threadTotals` minus the totals at the
-    //   start of the session, less only what arrived since the last turn ended.
+    //   - a turn's baseline is `_reportedTotals`, not what `_threadTotals`
+    //     happened to be when the turn began;
+    //   - whenever a turn ends, by any path that reaches `_finishTurn` or
+    //     `_failTurn` while it is open, it reports `_threadTotals` minus that
+    //     baseline once and moves `_reportedTotals` up to `_threadTotals`;
+    //   - a token update that arrives after a turn ended is not reported then:
+    //     the next turn starts with it (`_carriedUsage`), so it is counted with
+    //     that turn.
     //
-    // A turn's baseline is therefore `_reportedTotals`, NOT whatever
-    // `_threadTotals` happened to be when the turn began: a turn that ended
-    // abnormally (Stop, an `error`, a failed `turn/completed`) still reports its
-    // delta on its own terminal event (`_takeTurnUsage`), and a token update
-    // that lands after a turn ended is carried into the next turn instead of
-    // being swallowed by its baseline. A turn is reported at most once, because
-    // `_takeTurnUsage` runs only for an open turn and closes it.
+    // So, for a thread whose totals were known from the start, the sum of
+    // everything reported equals the cumulative totals of the turns that have
+    // ended. Not covered: tokens that arrived after the last turn ended and
+    // before the next one starts, a session destroyed mid-turn (nothing is
+    // listening), and a restored thread saved with no totals
+    // (`_nativeUsageBaselineUnknown`, never cleared): its first turn is measured
+    // from the update's `last` figure, as before this change, and only later
+    // turns are deltas.
     this._reportedTotals = null
     this._skillsPrepended = false // #6606 — inject the skills prefix once, on turn 1
     this._turnAbort = null // per-turn AbortController — cancels pending approvals
@@ -1909,23 +1914,6 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   /**
-   * #7729 — the one consumer of `thread/tokenUsage/updated`. It carries THREE
-   * independent facts and they are handled separately:
-   *
-   *   - the token breakdown, mapped onto chroxy's accounting keys — a DELTA of
-   *     the cumulative `total` since turn start (#7773);
-   *   - the context-window OCCUPANCY snapshot the meter reads (#7794);
-   *   - `tokenUsage.modelContextWindow`, which is the model's REAL window as
-   *     reported by the binary running it — authoritative, and the only source
-   *     that exists: `model/list` does not carry a window at all.
-   *
-   * #7773 — `_threadTotals` is advanced LAST, and deliberately after
-   * `_mapUsage` has read it: the delta is always measured from the baseline
-   * frozen at turn start, never from the previous notification, so N
-   * notifications in one turn each report that turn's running sum rather than
-   * one response's slice.
-   */
-  /**
    * #7804 — tokens Codex reported after the previous turn was reported (a
    * `thread/tokenUsage/updated` for an ended turn, or one between turns): the
    * usage this turn starts with, so they are counted once, with this turn.
@@ -1943,13 +1931,34 @@ export class CodexAppServerSession extends BaseSession {
   /**
    * #7804 — the one place a turn's usage is read for reporting. Call it once,
    * for an OPEN turn, when that turn ends; it closes the books on the turn by
-   * moving the reported totals up to the thread's.
+   * moving the reported totals up to the thread's and clearing `_lastUsage`, so
+   * a second call returns null: a turn's usage is handed out once. (The
+   * occupancy snapshot is a separate field and is left alone.)
    */
   _takeTurnUsage() {
     this._reportedTotals = this._threadTotals
-    return this._lastUsage
+    const usage = this._lastUsage
+    this._lastUsage = null
+    return usage
   }
 
+  /**
+   * #7729 — the one consumer of `thread/tokenUsage/updated`. It carries THREE
+   * independent facts and they are handled separately:
+   *
+   *   - the token breakdown, mapped onto chroxy's accounting keys — a DELTA of
+   *     the cumulative `total` since turn start (#7773);
+   *   - the context-window OCCUPANCY snapshot the meter reads (#7794);
+   *   - `tokenUsage.modelContextWindow`, which is the model's REAL window as
+   *     reported by the binary running it — authoritative, and the only source
+   *     that exists: `model/list` does not carry a window at all.
+   *
+   * #7773 — `_threadTotals` is advanced LAST, and deliberately after
+   * `_mapUsage` has read it: the delta is always measured from the baseline
+   * frozen at turn start, never from the previous notification, so N
+   * notifications in one turn each report that turn's running sum rather than
+   * one response's slice.
+   */
   _onTokenUsage(params) {
     this._lastUsage = this._mapUsage(params)
     this._lastOccupancy = this._buildOccupancy(params)
