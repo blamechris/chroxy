@@ -6832,6 +6832,10 @@ export class SessionManager extends EventEmitter {
     })
     // A user Stop is a terminal outcome too (cli/tui emit it instead of a result).
     session.on('stopped', (data) => {
+      // #7804: a turn the provider ended with Stop still spent its tokens. The
+      // `stopped` wire frame carries only its code, so usage rides this event
+      // for accounting alone; a payload without finite tokens counts nothing.
+      if (Number.isFinite(data?.usage?.input_tokens)) this._trackUsage(sessionId, data)
       const entry = this._sessions.get(sessionId)
       if (entry && ownsDeclarationEvent(entry, data)) {
         delete entry._pendingDeclaredStatus

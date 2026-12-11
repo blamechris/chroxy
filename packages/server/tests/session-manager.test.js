@@ -3588,6 +3588,19 @@ describe('SessionManager._trackCost integration with result events (#4086)', () 
     assert.equal(usageEvents.length, 0)
   })
 
+  it('a `stopped` that carries usage ratchets the token meter once; a bare one counts nothing (#7804)', () => {
+    const { mgr, session } = makeWired({ budget: 1.0 })
+    const usageEvents = captureSessionEvents(mgr, 'session_usage')
+    session.emit('stopped', {})
+    session.emit('stopped', { usage: null })
+    assert.equal(usageEvents.length, 0, 'no tokens, nothing to count')
+    session.emit('stopped', { usage: { input_tokens: 40, output_tokens: 2 } })
+    assert.equal(usageEvents.length, 1)
+    assert.equal(mgr.getCumulativeUsage('s1').inputTokens, 40)
+    assert.equal(mgr.getCumulativeUsage('s1').outputTokens, 2)
+    assert.equal(mgr.getCumulativeUsage('s1').turnsBilled, 1)
+  })
+
   it('error event with NaN / Infinity `cost` does NOT poison cumulative cost (#5038 / #4088)', () => {
     // #4088: NaN / Infinity cost must never poison the cost accumulator or
     // trigger spurious budget events. #5115: but finite tokens on the same

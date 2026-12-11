@@ -3923,6 +3923,125 @@ describe('CodexAppServerSession — usage accounting (#7773 / #7769 / #7794)', (
   })
 })
 
+describe('CodexAppServerSession — every turn reports its tokens once, however it ends (#7804)', () => {
+  // THE INVARIANT: summed over every event that carries usage (`result`, and the
+  // `error` / `stopped` that end a turn without one), what is reported equals the
+  // thread's final cumulative total. A turn that ends abnormally reports its
+  // delta on its own terminal event; a token update that lands after a turn
+  // ended is counted with the next turn; nothing is reported twice.
+  //
+  // `thread/tokenUsage/updated` carries a CUMULATIVE `total` (#7773), so the
+  // table below writes the cumulative input-token count a notification reports.
+  // Notification shapes are codex-cli 0.163.0's (see the #8710 block): a usage
+  // limit is a non-retrying `error` followed by a `turn/completed` `failed`, and
+  // a Stop is answered by `turn/completed` `interrupted`.
+  const THREAD = 'th-7804'
+  const bd = (n) => ({ totalTokens: n, inputTokens: n, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0 })
+
+  // Ops: 'start' | ['tok', n] | ['late', n] (an update naming the ended turn) |
+  // 'error' | 'ok' | 'failed' | 'interrupted' | 'stop' (interrupt()).
+  // `turns` are numbered from 1 by 'start'; every op acts on the newest one.
+  async function run(ops) {
+    const { s, cleanup } = mkSession({ model: 'gpt-5-codex' })
+    s._processReady = true
+    s._threadId = THREAD
+    let n = 0
+    s._client = { request: async () => ({ turn: { id: `tu-${n}` } }) }
+    const reported = []
+    for (const e of ['result', 'error', 'stopped']) {
+      s.on(e, (data) => { if (data?.usage) reported.push({ event: e, input: data.usage.input_tokens }) })
+    }
+    const turnId = () => `tu-${n}`
+    const cumulative = (id, total) => ({ method: 'thread/tokenUsage/updated', params: { threadId: THREAD, turnId: id, tokenUsage: { total: bd(total), last: bd(total) } } })
+    const completed = (status) => ({ method: 'turn/completed', params: { threadId: THREAD, turn: { id: turnId(), items: [], status, error: null, durationMs: 1 } } })
+    try {
+      for (const op of ops) {
+        const [name, arg] = Array.isArray(op) ? op : [op]
+        if (name === 'start') { n += 1; await s.sendMessage('go') }
+        else if (name === 'tok' || name === 'late') s._onNotification(cumulative(turnId(), arg))
+        else if (name === 'error') s._onNotification({ method: 'error', params: { threadId: THREAD, turnId: turnId(), willRetry: false, error: { message: 'usage limit', codexErrorInfo: 'usageLimitExceeded' } } })
+        else if (name === 'ok') s._onNotification(completed('completed'))
+        else if (name === 'failed') s._onNotification(completed('failed'))
+        else if (name === 'interrupted') s._onNotification(completed('interrupted'))
+        else if (name === 'stop') await s.interrupt()
+        else throw new Error(`unknown op ${name}`)
+      }
+      return { reported, sum: reported.reduce((a, r) => a + r.input, 0) }
+    } finally {
+      s.destroy(); cleanup()
+    }
+  }
+
+  // [name, ops, expected sum]. Expected sums are written by hand: each is the
+  // highest cumulative figure any op in the row names.
+  const TABLE = [
+    ['normal completion', ['start', ['tok', 100], ['tok', 300], 'ok'], 300],
+    ['error, no turn/completed', ['start', ['tok', 100], 'error'], 100],
+    ['error then turn/completed failed (the B2b usage-limit order)', ['start', ['tok', 100], 'error', 'failed'], 100],
+    ['turn/completed failed with no prior error', ['start', ['tok', 100], 'failed'], 100],
+    ['Stop answered by turn/completed interrupted', ['start', ['tok', 100], 'stop', 'interrupted'], 100],
+    ['Stop that ends through an error', ['start', ['tok', 100], 'stop', 'error'], 100],
+    ['Stop pressed twice, then an error', ['start', ['tok', 100], 'stop', 'stop', 'error'], 100],
+    ['Stop then error then the failed completion', ['start', ['tok', 100], 'stop', 'error', 'failed'], 100],
+    ['error with no usage at all, then a normal turn', ['start', 'error', 'start', ['tok', 50], 'ok'], 50],
+    ['a duplicate turn/completed', ['start', ['tok', 100], 'ok', 'ok'], 100],
+    ['two normal turns', ['start', ['tok', 100], 'ok', 'start', ['tok', 250], 'ok'], 250],
+    ['an errored turn between two normal ones', ['start', ['tok', 100], 'ok', 'start', ['tok', 250], 'error', 'start', ['tok', 400], 'ok'], 400],
+    ['late update after an error, next turn has its own', ['start', ['tok', 100], 'error', ['late', 150], 'start', ['tok', 200], 'ok'], 200],
+    ['late update after an error and its failed completion', ['start', ['tok', 100], 'error', 'failed', ['late', 120], 'start', ['tok', 200], 'failed'], 200],
+    ['late update after a normal turn, next turn reports no update', ['start', ['tok', 100], 'ok', ['late', 130], 'start', 'ok'], 130],
+    ['late update after a Stop, next turn has its own', ['start', ['tok', 100], 'stop', 'error', ['late', 160], 'start', ['tok', 220], 'ok'], 220],
+  ]
+  for (const [name, ops, expected] of TABLE) {
+    it(`reported total equals the thread total: ${name}`, async () => {
+      const { sum, reported } = await run(ops)
+      assert.equal(sum, expected, `reported ${JSON.stringify(reported)}`)
+    })
+  }
+
+  it('the abnormal ends carry the usage on their own event, not on a result', async () => {
+    const stopped = await run(['start', ['tok', 100], 'stop', 'error'])
+    assert.deepEqual(stopped.reported.map((r) => r.event), ['stopped'], 'a stopped turn reports through `stopped`, so it never looks completed')
+    const failed = await run(['start', ['tok', 100], 'error', 'failed'])
+    assert.deepEqual(failed.reported.map((r) => r.event), ['error'], 'the failed completion that follows reports nothing again')
+    const hasResult = (await run(['start', ['tok', 100], 'error'])).reported.some((r) => r.event === 'result')
+    assert.equal(hasResult, false)
+  })
+
+  it('a turn that spent nothing reports no usage on its terminal event', async () => {
+    const r = await run(['start', 'error'])
+    assert.deepEqual(r.reported, [])
+  })
+
+  it('what a client sees of a stopped or failed turn is unchanged: the wire frames name no usage', async () => {
+    const { s, cleanup } = mkSession({ model: 'gpt-5-codex' })
+    s._processReady = true
+    s._threadId = THREAD
+    let n = 0
+    s._client = { request: async () => ({ turn: { id: `tu-${++n}` } }) }
+    const normalizer = new EventNormalizer({ flushIntervalMs: 10 })
+    const ctx = { sessionId: 'sess-1', mode: 'multi', getSessionEntry: () => ({ session: { model: 'gpt-5-codex', permissionMode: 'approve' }, name: 'Codex', cwd: '/tmp' }) }
+    const frames = []
+    for (const e of ['error', 'stopped']) s.on(e, (data) => frames.push(...normalizer.normalize(e, data, ctx).messages.map((m) => m.msg)))
+    try {
+      await s.sendMessage('go')
+      s._onNotification({ method: 'thread/tokenUsage/updated', params: { threadId: THREAD, turnId: 'tu-1', tokenUsage: { total: bd(100), last: bd(100) } } })
+      await s.interrupt()
+      s._onNotification({ method: 'error', params: { threadId: THREAD, turnId: 'tu-1', willRetry: false, error: { message: 'x' } } })
+      assert.deepEqual(frames.map((f) => f.type), ['session_stopped'])
+      assert.ok(!JSON.stringify(frames).includes('usage'), 'usage never reaches a client frame')
+      await s.sendMessage('again')
+      s._onNotification({ method: 'thread/tokenUsage/updated', params: { threadId: THREAD, turnId: 'tu-2', tokenUsage: { total: bd(200), last: bd(100) } } })
+      s._onNotification({ method: 'error', params: { threadId: THREAD, turnId: 'tu-2', willRetry: false, error: { message: 'x' } } })
+      assert.equal(frames[frames.length - 1].messageType, 'error')
+      assert.ok(!JSON.stringify(frames).includes('input_tokens'))
+    } finally {
+      normalizer.destroy?.()
+      s.destroy(); cleanup()
+    }
+  })
+})
+
 describe('CodexAppServerSession — the turn follows codex\'s own turn (#8710)', () => {
   // Trial run B2b-cy-codex: the daemon logged `[result]` 11 minutes into a
   // turn codex kept running for 1 h 50 min more. The rollouts show why: a worker
