@@ -12,6 +12,13 @@ export interface PastedTextChipProps {
   id: number
   lineCount: number
   charCount: number
+  /**
+   * #8312 — an excerpt from a terminal ("name · capture time") rather than a
+   * plain paste. When set the chip shows it in place of the paste label.
+   */
+  label?: string
+  /** #8312 — advisory: the text looks like it contains a credential. Never blocks sending. */
+  secretWarning?: boolean
   onInspect: (id: number) => void
   onRemove: (id: number) => void
 }
@@ -44,10 +51,11 @@ const removeButtonStyle: CSSProperties = {
   lineHeight: 1,
 }
 
-export function PastedTextChip({ id, lineCount, charCount, onInspect, onRemove }: PastedTextChipProps) {
-  const label = lineCount > 1
-    ? `Pasted text #${id} · ${lineCount} lines`
-    : `Pasted text #${id} · ${charCount} chars`
+export function PastedTextChip({ id, lineCount, charCount, label: excerptLabel, secretWarning, onInspect, onRemove }: PastedTextChipProps) {
+  const size = lineCount > 1 ? `${lineCount} lines` : `${charCount} chars`
+  const label = excerptLabel
+    ? `Terminal excerpt #${id} · ${excerptLabel} · ${size}`
+    : `Pasted text #${id} · ${size}`
 
   return (
     <span
@@ -59,12 +67,22 @@ export function PastedTextChip({ id, lineCount, charCount, onInspect, onRemove }
         type="button"
         style={viewButtonStyle}
         data-testid={`pasted-text-chip-view-${id}`}
-        aria-label={`View pasted text #${id}`}
+        aria-label={excerptLabel ? `View terminal excerpt #${id}` : `View pasted text #${id}`}
         onClick={() => onInspect(id)}
       >
-        <span aria-hidden="true">📋</span>
+        <span aria-hidden="true">{excerptLabel ? '⌨' : '📋'}</span>
         <span>{label}</span>
       </button>
+      {secretWarning && (
+        <span
+          role="status"
+          className="pasted-text-chip-warning"
+          data-testid={`pasted-text-chip-warning-${id}`}
+          title="This text looks like it contains a secret (a key, token or password). It is sent as it is; remove the excerpt if you do not want that."
+        >
+          ⚠ may contain a secret
+        </span>
+      )}
       <button
         type="button"
         style={removeButtonStyle}

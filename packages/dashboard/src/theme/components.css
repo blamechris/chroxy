@@ -8848,6 +8848,69 @@ button.sidebar-token-view-session-row:hover {
   color: var(--text-primary, #fff);
 }
 
+/* #8312 — "Send to agent" over a terminal selection. Sits left of the refresh
+   button; every control is at least 44x44 (the dashboard's tap-target floor). */
+.terminal-send-to-agent {
+  position: absolute;
+  top: 8px;
+  right: 44px;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+.terminal-send-to-agent-button,
+.terminal-send-to-agent-item {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 var(--space-3, 12px);
+  border-radius: var(--radius-sm, 4px);
+  background: rgba(0, 0, 0, 0.7);
+  color: var(--text-primary, #fff);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.2));
+  font: inherit;
+  cursor: pointer;
+}
+.terminal-send-to-agent-button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+.terminal-send-to-agent-menu {
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  max-width: 320px;
+  border-radius: var(--radius-sm, 4px);
+  background: rgba(0, 0, 0, 0.9);
+  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.2));
+}
+.terminal-send-to-agent-item {
+  text-align: left;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.terminal-send-to-agent-item:hover,
+.terminal-send-to-agent-item:focus-visible {
+  background: rgba(255, 255, 255, 0.12);
+}
+.terminal-send-to-agent-status {
+  max-width: 320px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm, 4px);
+  background: rgba(0, 0, 0, 0.85);
+  color: var(--text-primary, #fff);
+  font-size: var(--text-sm, 12px);
+}
+.pasted-text-chip-warning {
+  color: var(--warning-fg, #fbbf24);
+  font-size: var(--text-sm, 12px);
+}
+
 /* ---- Command Palette ---- */
 .command-palette {
   position: fixed;

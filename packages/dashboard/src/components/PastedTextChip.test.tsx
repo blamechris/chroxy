@@ -70,4 +70,26 @@ describe('PastedTextChip', () => {
     fireEvent.click(viewBtn)
     expect(onInspect).toHaveBeenCalledTimes(1)
   })
+
+  // #8312 — a terminal excerpt reuses this chip with a source label.
+  describe('terminal excerpt (#8312)', () => {
+    it('names the source terminal and capture time instead of the paste label', () => {
+      render(<PastedTextChip {...baseProps} lineCount={2} label="Shell · 2026-12-11 14:03:22" />)
+      expect(screen.getByText('Terminal excerpt #1 · Shell · 2026-12-11 14:03:22 · 2 lines')).toBeInTheDocument()
+      expect(screen.queryByText(/Pasted text #1/)).toBeNull()
+      expect(screen.getByLabelText('View terminal excerpt #1')).toBeInTheDocument()
+      expect(screen.getByLabelText(/Remove Terminal excerpt #1/)).toBeInTheDocument()
+    })
+
+    it('shows the secret warning only when asked, as a status that does not block anything', () => {
+      const { rerender } = render(<PastedTextChip {...baseProps} label="Shell · t" />)
+      expect(screen.queryByTestId('pasted-text-chip-warning-1')).toBeNull()
+      rerender(<PastedTextChip {...baseProps} label="Shell · t" secretWarning />)
+      const warning = screen.getByTestId('pasted-text-chip-warning-1')
+      expect(warning).toHaveAttribute('role', 'status')
+      expect(warning.textContent).toContain('may contain a secret')
+      // still exactly the two buttons: the warning is not a control
+      expect(screen.getAllByRole('button')).toHaveLength(2)
+    })
+  })
 })

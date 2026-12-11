@@ -71,6 +71,8 @@ import { formatTranscript } from './lib/transcript'
 import { extractRowSearchText } from './lib/transcriptSearch'
 import { runQueuedEdit } from './lib/edit-queued'
 import { runCiPrefill } from './lib/ci-prefill'
+import { buildTerminalExcerpt } from './lib/terminal-excerpt'
+import type { SendSelectionResult } from './components/MultiTerminalView'
 import { inputBarBusyProps } from './lib/session-busy'
 import { ActivityIndicator, findInFlightToolUse } from './components/ActivityIndicator'
 import { CheckInChip } from './components/CheckInChip'
@@ -1466,6 +1468,12 @@ export function App() {
   // the shortcut reads them through a ref rather than forcing a hook reorder. The
   // ref is assigned once both are in scope (search: showQrRef.current =).
   const showQrRef = useRef<(() => void) | null>(null)
+  // #8312 — the "Send to agent" action of whichever terminal view is mounted; the
+  // Cmd/Ctrl+Shift+E shortcut runs it. Registered by <MultiTerminalView>.
+  const sendTerminalSelectionRef = useRef<(() => boolean) | null>(null)
+  const registerSendTerminalSelection = useCallback((run: (() => boolean) | null) => {
+    sendTerminalSelectionRef.current = run
+  }, [])
 
   // #4770: keydown dispatch (Backspace prevention + Tauri Ctrl+V image
   // paste + registry-routed shortcuts) lives in useShortcutDispatch so
@@ -1510,6 +1518,7 @@ export function App() {
     // split whose first pane is chat); elsewhere the event falls through.
     chatTranscriptVisible: viewMode === 'chat' || splitMode !== null,
     openTranscriptSearch: () => setOpenSearchSignal(n => n + 1),
+    sendTerminalSelection: () => sendTerminalSelectionRef.current?.() ?? false,
   })
 
   const trackedCommands = useMemo(
@@ -2105,7 +2114,7 @@ export function App() {
   // the marker. Mirrors the draft-text per-session storage so switching
   // sessions preserves both the marker text and its associated content —
   // expanding back to the original payload on send.
-  type PastedTextBlock = { id: number; content: string }
+  type PastedTextBlock = { id: number; content: string; label?: string; secretWarning?: boolean }
   const pastedTextBlocksRef = useRef<Map<string, PastedTextBlock[]>>(new Map())
   const pastedTextNextIdRef = useRef<Map<string, number>>(new Map())
   const [pastedTextBlocks, setPastedTextBlocks] = useState<PastedTextBlock[]>([])
@@ -2307,6 +2316,71 @@ export function App() {
   const handleInspectPastedText = useCallback((id: number) => {
     setInspectedPastedTextId(id)
   }, [])
+
+  // #8312 (epic #8306) — "Send to agent" on a terminal selection. The excerpt is
+  // stashed as a labelled paste block in the TARGET session's composer, exactly
+  // like a large paste, so it travels inside the operator's own message and
+  // nothing is sent here: no `terminal_input`, no `user_input`, no PTY write. The
+  // operator reviews the chip, types around it and presses Send. Refusals (too
+  // large, session gone) add nothing and come back as a visible reason.
+  const [composerFocusRequest, setComposerFocusRequest] = useState(0)
+  useEffect(() => {
+    if (composerFocusRequest > 0) focusComposer()
+  }, [composerFocusRequest])
+  const handleSendTerminalSelection = useCallback((args: {
+    sourceSessionId: string
+    targetSessionId: string
+    selection: string
+    terminalName: string
+  }): SendSelectionResult => {
+    const target = args.targetSessionId
+    const targetInfo = sessions.find(s => s.sessionId === target)
+    if (!targetInfo) return { ok: false, reason: 'That session is no longer open.' }
+    const draft = inputDraftsRef.current.get(target) ?? ''
+    const blocks = pastedTextBlocksRef.current.get(target) ?? []
+    // The separator added before the marker counts too: it is part of the message.
+    const needsSeparator = draft.length > 0 && !/\s$/.test(draft)
+    const usedChars = expandPasteMarkers(draft, new Map(blocks.map(b => [b.id, b.content]))).length
+      + (needsSeparator ? 1 : 0)
+    const built = buildTerminalExcerpt({
+      selection: args.selection,
+      terminalName: args.terminalName,
+      capturedAt: new Date(),
+      usedChars,
+    })
+    if (built === null) return { ok: false, reason: 'Nothing is selected.' }
+    if (!built.ok) return built
+    // A different session: go there first, and only add the chip if we really got
+    // there (the switch refuses a session that is gone or still starting).
+    if (target !== activeSessionId) {
+      handleSwitchSession(target)
+      if (useConnectionStore.getState().activeSessionId !== target) {
+        return { ok: false, reason: 'That session cannot be opened right now.' }
+      }
+      setViewMode('chat')
+    }
+    const nextId = (pastedTextNextIdRef.current.get(target) ?? 0) + 1
+    pastedTextNextIdRef.current.set(target, nextId)
+    const block: PastedTextBlock = {
+      id: nextId,
+      content: built.content,
+      label: built.label,
+      ...(built.secretShaped ? { secretWarning: true } : {}),
+    }
+    const updated = [...blocks, block]
+    pastedTextBlocksRef.current.set(target, updated)
+    const marker = formatPasteMarker(nextId, built.content)
+    const nextDraft = needsSeparator ? `${draft} ${marker}` : `${draft}${marker}`
+    inputDraftsRef.current.set(target, nextDraft)
+    syncRestoredComposer(target)
+    if (target === activeSessionId) {
+      setPastedTextBlocks(updated)
+      setInputDraftValue(nextDraft)
+    }
+    // For another session the switch effect above loads the refs just written.
+    setComposerFocusRequest(n => n + 1)
+    return { ok: true }
+  }, [sessions, activeSessionId, handleSwitchSession, setViewMode])
 
   // Handlers
   const handleSend = useCallback((text: string, files?: FileAttachment[]) => {
@@ -3376,6 +3450,8 @@ export function App() {
                         sessions={sessions}
                         activeSessionId={activeSessionId}
                         className="terminal-container"
+                        onSendSelection={handleSendTerminalSelection}
+                        registerSendSelection={registerSendTerminalSelection}
                       />
                     }
                     onReset={() => {
@@ -3443,6 +3519,8 @@ export function App() {
                         // #8254: this pane is display:none unless the Output tab is
                         // showing; a hidden pane must not size the real PTY.
                         visible={viewMode === 'terminal'}
+                        onSendSelection={handleSendTerminalSelection}
+                        registerSendSelection={registerSendTerminalSelection}
                       />
                     </div>
                   </>

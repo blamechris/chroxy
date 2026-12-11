@@ -24,6 +24,10 @@ vi.mock('@xterm/xterm', () => {
     loadAddon() {}
     onData() { return { dispose: () => {} } }
     resize() {}
+    onSelectionChange() { return { dispose: () => {} } }
+    hasSelection() { return false }
+    getSelection() { return '' }
+    attachCustomKeyEventHandler() {}
   }
   return { Terminal: MockTerminal }
 })

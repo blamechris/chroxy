@@ -14,6 +14,12 @@ export interface TerminalHandle {
   write: (data: string) => void
   clear: () => void
   fit: () => void
+  /**
+   * #8312 — the text currently selected in the terminal ('' when nothing is).
+   * Read-only: it never touches the PTY. This is the one seam the "Send to
+   * agent" action reads the selection through, so a test can stub it.
+   */
+  getSelection: () => string
 }
 
 export interface TerminalViewProps {
@@ -70,6 +76,17 @@ export interface TerminalViewProps {
    * `terminal_input`. Only fires in mirror mode while interactive.
    */
   onInput?: (data: string) => void
+  /**
+   * #8312 — called whenever the selection changes, with whether the terminal now
+   * has any selected text. Drives the "Send to agent" button.
+   */
+  onSelectionChange?: (hasSelection: boolean) => void
+  /**
+   * #8312 — asked first for every key event while the terminal has focus; return
+   * true to keep xterm from handling it (so it never becomes PTY input). The
+   * event still bubbles to the window-level shortcut dispatcher.
+   */
+  swallowKey?: (event: KeyboardEvent) => boolean
 }
 
 export const BATCH_INTERVAL = 50 // ms — coalesce rapid writes
@@ -95,7 +112,7 @@ function safeProposeDimensions(fit: FitAddon) {
   try { return fit.proposeDimensions() } catch { return undefined }
 }
 
-export function TerminalView({ className, initialData, onReady, fixedSize, onMeasure, visible = true, remeasureKey, interactive = false, onInput }: TerminalViewProps) {
+export function TerminalView({ className, initialData, onReady, fixedSize, onMeasure, visible = true, remeasureKey, interactive = false, onInput, onSelectionChange, swallowKey }: TerminalViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const termRef = useRef<Terminal | null>(null)
   const fitRef = useRef<FitAddon | null>(null)
@@ -109,6 +126,10 @@ export function TerminalView({ className, initialData, onReady, fixedSize, onMea
   onMeasureRef.current = onMeasure
   const onInputRef = useRef(onInput)
   onInputRef.current = onInput
+  const onSelectionChangeRef = useRef(onSelectionChange)
+  onSelectionChangeRef.current = onSelectionChange
+  const swallowKeyRef = useRef(swallowKey)
+  swallowKeyRef.current = swallowKey
   // #8254: the latest `visible`, readable from the mount-once handlers, and the
   // mount-once effect's measurement routine, callable from the visibility effect.
   const visibleRef = useRef(visible)
@@ -155,6 +176,11 @@ export function TerminalView({ className, initialData, onReady, fixedSize, onMea
 
   const fit = useCallback(() => {
     if (fitRef.current) safeFit(fitRef.current)
+  }, [])
+
+  const getSelection = useCallback(() => {
+    if (disposedRef.current || !termRef.current) return ''
+    try { return termRef.current.getSelection() } catch { return '' }
   }, [])
 
   useEffect(() => {
@@ -209,13 +235,25 @@ export function TerminalView({ className, initialData, onReady, fixedSize, onMea
       term.onData((data) => onInputRef.current?.(data))
     }
 
+    // #8312: selection reads and the shortcut are routed through refs so the
+    // mount-once terminal always calls the current handlers.
+    term.onSelectionChange(() => {
+      if (disposedRef.current) return
+      onSelectionChangeRef.current?.(term.hasSelection())
+    })
+    term.attachCustomKeyEventHandler((event) => {
+      // false = xterm ignores the event (no bytes to the PTY); true = normal handling.
+      if (event.type === 'keydown' && swallowKeyRef.current?.(event)) return false
+      return true
+    })
+
     // Write initial data if provided
     if (initialData) {
       term.write(initialData)
     }
 
     // Notify parent
-    onReady?.({ write, clear, fit })
+    onReady?.({ write, clear, fit, getSelection })
 
     // Debounced resize handler — prevents excessive reflows during drag-resize.
     // Normal mode: fit() the xterm to the pane. #5835 Phase 2 mirror mode: MEASURE

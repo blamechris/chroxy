@@ -102,6 +102,12 @@ export interface ShortcutDispatchProps {
    * Only called when `chatTranscriptVisible` is true.
    */
   openTranscriptSearch?: () => void
+  /**
+   * #8312 — run the "Send to agent" action for the terminal on screen. Returns
+   * true when it handled the key (a terminal with a selection was showing), so
+   * the browser default is suppressed only then.
+   */
+  sendTerminalSelection?: () => boolean
 }
 
 export function useShortcutDispatch(props: ShortcutDispatchProps): void {
@@ -132,6 +138,7 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
     showQr,
     chatTranscriptVisible,
     openTranscriptSearch,
+    sendTerminalSelection,
   } = props
 
   useEffect(() => {
@@ -247,6 +254,12 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
             e.preventDefault()
             openTranscriptSearch()
           }
+          return
+        }
+        // #8312 — Cmd/Ctrl+Shift+E. Only swallow the key when a terminal with a
+        // selection actually took it; otherwise it behaves as if unbound.
+        if (matchedId === 'terminal.sendSelection') {
+          if (sendTerminalSelection?.()) e.preventDefault()
           return
         }
         e.preventDefault()
@@ -376,5 +389,6 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
     setShortcutHelpOpen,
     chatTranscriptVisible,
     openTranscriptSearch,
+    sendTerminalSelection,
   ])
 }

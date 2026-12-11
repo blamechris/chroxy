@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Select text in a dashboard terminal and use Send to agent (button, or Cmd/Ctrl+Shift+E) to add it to a chat composer as an excerpt chip labelled with the terminal's name and capture time. The text goes out inside your own message, so it works on every provider and writes nothing to the terminal. From a shell tab you pick which open chat session receives it; a selection over 50,000 characters is refused with the reason, and text that looks like a secret gets a warning on the chip but is never altered (#8312).
+
 ### Changed
 
 - A bare Claude alias (`opus`, `sonnet`, `fable`, `haiku`) is now priced as the newest generation of its family in the catalog instead of the older head its picker row pins, and an Anthropic API-key turn started on an alias is priced as the model the API reports. Providers that carry their own rates (config-driven endpoints, DeepSeek, Gemini, Ollama) are priced exactly as before. Picker entries, saved sessions and context windows are unchanged (#8701).

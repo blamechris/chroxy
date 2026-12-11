@@ -478,3 +478,35 @@ describe('createShortcutRegistry', () => {
     })
   })
 })
+
+describe('requiresModifier (#8312)', () => {
+  const def = { id: 'test.mod', defaultBinding: 'cmd+shift+e', description: 'needs a modifier', category: 'other' as const, scope: 'global' as const, requiresModifier: true }
+  const ev = (over: Record<string, unknown>) => ({ key: 'e', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, ...over })
+
+  it('the default chord matches', () => {
+    const r = createShortcutRegistry([def])
+    expect(r.matchEvent(ev({ key: 'E', metaKey: true, shiftKey: true }), 'global')).toBe('test.mod')
+  })
+
+  it('a rebind to a bare key or Shift+key never matches, so the key is left alone', () => {
+    const r = createShortcutRegistry([def])
+    r.setBinding('test.mod', 'e')
+    expect(r.matchEvent(ev({}), 'global')).toBeNull()
+    r.setBinding('test.mod', 'shift+e')
+    expect(r.matchEvent(ev({ key: 'E', shiftKey: true }), 'global')).toBeNull()
+  })
+
+  it('Alt or Ctrl/Cmd rebinds still match', () => {
+    const r = createShortcutRegistry([def])
+    r.setBinding('test.mod', 'alt+e')
+    expect(r.matchEvent(ev({ key: 'e', altKey: true }), 'global')).toBe('test.mod')
+    r.setBinding('test.mod', 'cmd+e')
+    expect(r.matchEvent(ev({ metaKey: true }), 'global')).toBe('test.mod')
+  })
+
+  it('a def without the flag keeps matching a bare key', () => {
+    const r = createShortcutRegistry([{ ...def, requiresModifier: undefined }])
+    r.setBinding('test.mod', 'e')
+    expect(r.matchEvent(ev({}), 'global')).toBe('test.mod')
+  })
+})
