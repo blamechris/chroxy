@@ -11080,6 +11080,11 @@ describe('declared status reaches the display without a new session_list (#8706)
   const ctx = () => ({ url: 'wss://t', token: 'tok', socket: createMockSocket(), isReconnect: false, silent: false })
   let store: ReturnType<typeof createMockStore>
 
+  // These tests prove the store keeps both copies as described (a push patches
+  // only the per-session state; a list writes both) and that pickDeclaredStatus
+  // resolves them. They do NOT prove the components read the pick, because
+  // `shown` calls it itself: the App rendered test (App.test.tsx) and the
+  // toActiveSessionNode mapping test cover that.
   // What the components read for a session: the same helper App.tsx uses.
   const shown = (id: string) => {
     const s = store.getState() as any
@@ -11127,5 +11132,12 @@ describe('declared status reaches the display without a new session_list (#8706)
     // Row-only older write (the list row can lag the per-session state).
     store.setState((prev: any) => ({ sessions: prev.sessions.map((x: any) => ({ ...x, declaredStatus: decl('older', T + 4) })) }))
     expect(shown('a')).toEqual(decl('live', T + 9))
+  })
+
+  it('a replayed or reordered OLDER session_status does not replace a newer listed one', () => {
+    handleMessage({ type: 'session_list', sessions: [row('a', decl('t2', T + 20))] } as any, ctx() as any)
+    expect(shown('a')).toEqual(decl('t2', T + 20))
+    handleMessage({ type: 'session_status', sessionId: 'a', declaredStatus: decl('t1', T + 10) } as any, ctx() as any)
+    expect(shown('a')).toEqual(decl('t2', T + 20))
   })
 })

@@ -5784,6 +5784,8 @@ describe('sidebar cost badge: live usage over snapshot (#7801)', () => {
 // follow the pushed status at the App level (the store here is the static mock,
 // so the push is modelled by re-rendering with the per-session state patched and
 // the row untouched; the real message handler is covered in message-handler.test.ts).
+// This re-renders with a patched mock store, so it proves the three places read the
+// per-session status and recompute, not that the real store notifies.
 describe('#8706 declared status follows a session_status push', () => {
   const row = (id: string) => ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null })
   const ss = (declaredStatus?: unknown) => ({ messages: [], activeAgents: [], isIdle: true, inputDeliveries: {}, ...(declaredStatus ? { declaredStatus } : {}) })

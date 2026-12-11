@@ -63,9 +63,9 @@ describe('describeDeclaredStatus', () => {
 })
 
 describe('isDeclaredRunningStale', () => {
-  it('uses lastActivityAt when known, boundary inclusive at exactly 10 minutes', () => {
+  it('uses the last event when it is later than the declaration, boundary inclusive at exactly 10 minutes', () => {
     expect(DECLARED_RUNNING_STALE_MS).toBe(600_000)
-    const s = status('running', { updatedAt: NOW })
+    const s = status('running', { updatedAt: NOW - 60 * MIN })
     expect(isDeclaredRunningStale(s, { serverAt: NOW - (10 * MIN - 1) }, NOW)).toBe(false)
     expect(isDeclaredRunningStale(s, { serverAt: NOW - 10 * MIN }, NOW)).toBe(true)
   })
@@ -173,5 +173,33 @@ describe('pickDeclaredStatus', () => {
   it('returns undefined when neither exists', () => {
     expect(pickDeclaredStatus(undefined, undefined)).toBeUndefined()
     expect(pickDeclaredStatus(null, null)).toBeUndefined()
+  })
+})
+
+describe('a declaration counts as a sign of life', () => {
+  const MS = 1000
+  it('last event 30 min ago, declared just now: not stale, both ages reported', () => {
+    const v = describeDeclaredStatus(status('running', { updatedAt: NOW }), { serverAt: NOW - 30 * MIN }, NOW)!
+    expect(v.stale).toBe(false)
+    expect(v.ring).toBe('running')
+    expect(v.tooltip).toBe('RUNNING \u00b7 "doing the thing" \u00b7 declared just now \u00b7 last event 30 min ago')
+  })
+
+  it('the same session 9 min 59 s after the declaration is not stale; at exactly 10 min it is', () => {
+    const declaredAt = NOW - (10 * MIN - 1 * MS)
+    expect(isDeclaredRunningStale(status('running', { updatedAt: declaredAt }), { serverAt: declaredAt - 30 * MIN }, NOW)).toBe(false)
+    expect(isDeclaredRunningStale(status('running', { updatedAt: NOW - 10 * MIN }), { serverAt: NOW - 40 * MIN }, NOW)).toBe(true)
+  })
+
+  it('declared 30 min ago, last event just now: not stale', () => {
+    expect(isDeclaredRunningStale(status('running', { updatedAt: NOW - 30 * MIN }), { serverAt: NOW }, NOW)).toBe(false)
+  })
+
+  it('no known event, declared 10 min ago: stale', () => {
+    expect(isDeclaredRunningStale(status('running', { updatedAt: NOW - 10 * MIN }), {}, NOW)).toBe(true)
+  })
+
+  it('working is never stale, whatever the times', () => {
+    expect(isDeclaredRunningStale(status('running', { updatedAt: NOW - 90 * MIN }), { serverAt: NOW - 90 * MIN, clientAt: NOW - 90 * MIN, working: true }, NOW)).toBe(false)
   })
 })

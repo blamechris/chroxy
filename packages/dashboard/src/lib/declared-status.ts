@@ -15,8 +15,9 @@
 import type { DeclaredStatus } from '@chroxy/protocol'
 
 /**
- * A declared `running` with no daemon event for this long is shown amber and
- * "stale". Display-only default; the daemon-side reconciliation threshold
+ * A declared `running` on a session that is not working is shown amber and
+ * "stale" once both its last known event and its declaration are at least this
+ * old (a new declaration counts as a sign of life). Display-only default; the daemon-side reconciliation threshold
  * lives in #8709 and should be kept in step with it. The ages compare the
  * browser clock with times issued by the daemon, so a daemon clock behind the
  * browser by N minutes makes an idle session read stale N minutes early.
@@ -80,9 +81,12 @@ export interface DeclaredActivity {
 /**
  * The declared status to show for a session. A `session_status` push patches
  * only the per-session state; a `session_list` writes both that and the list
- * row. So the row can lag the live push and, if a list is ever older, the state
- * can lag the row: show the one with the later `updatedAt`, or whichever exists.
- * The daemon only ever sets a status (never clears it), so absence is "none yet".
+ * row. So the row can lag a push, and the per-session state can lag a newer row
+ * if an older message arrives late: show the one with the later `updatedAt`, or
+ * whichever exists. Both times come from the daemon's clock, so a daemon clock
+ * stepped backwards across a restart can leave the older status showing until
+ * the next list. The daemon only ever sets a status (never clears it), so
+ * absence is "none yet".
  */
 export function pickDeclaredStatus(
   row: DeclaredStatus | null | undefined,
@@ -106,9 +110,10 @@ export function lastKnownEventAt(activity: DeclaredActivity): number | null {
 }
 
 /**
- * Stale = declared running, session NOT observed working, and the later known
- * event time (or the declaration time when none is known) at least
- * DECLARED_RUNNING_STALE_MS old, inclusive. A working session is never stale.
+ * Stale = declared running, session NOT observed working, and the LATER of the
+ * last known event and the declaration time at least DECLARED_RUNNING_STALE_MS
+ * old, inclusive. A declaration moves neither activity clock, so it is counted
+ * here explicitly. A working session is never stale.
  */
 export function isDeclaredRunningStale(
   status: Pick<DeclaredStatus, 'state' | 'updatedAt'>,
@@ -116,7 +121,7 @@ export function isDeclaredRunningStale(
   now: number,
 ): boolean {
   if (status.state !== 'running' || activity.working) return false
-  const since = lastKnownEventAt(activity) ?? status.updatedAt
+  const since = Math.max(lastKnownEventAt(activity) ?? 0, status.updatedAt)
   return now - since >= DECLARED_RUNNING_STALE_MS
 }
 
