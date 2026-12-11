@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A bare Claude alias (`opus`, `sonnet`, `fable`, `haiku`) is now priced as the newest generation of its family in the catalog instead of the older head its picker row pins, and a BYOK turn started on an alias is priced as the model the API reports. Picker entries, saved sessions and context windows are unchanged (#8701).
+- A bare Claude alias (`opus`, `sonnet`, `fable`, `haiku`) is now priced as the newest generation of its family in the catalog instead of the older head its picker row pins, and an Anthropic API-key turn started on an alias is priced as the model the API reports. Providers that carry their own rates (config-driven endpoints, DeepSeek, Gemini, Ollama) are priced exactly as before. Picker entries, saved sessions and context windows are unchanged (#8701).
 
 ### Fixed
 

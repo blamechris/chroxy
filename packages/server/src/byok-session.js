@@ -621,13 +621,18 @@ export class ClaudeByokSession extends BaseSession {
   }
 
   /**
-   * Rates for one round (#8701). A session started on a bare alias (`opus`) ran
+   * Rates for one round (#8701). Only a session that prices from the Claude rate
+   * table follows the reported model: one started on a bare alias (`opus`) ran
    * whatever the API resolved it to and reports that on the response, so the
    * round is priced as the REPORTED model; a session pinned to a full id keeps
-   * its own. `fallback` (the requested model's rates) stands when the response
-   * names no model or one with no known rates.
+   * its own. A subclass that overrides `_getPricing` (config-driven endpoints,
+   * DeepSeek, Gemini, Ollama) owns its rates, so it is never re-priced here: the
+   * check compares against this class's own method, which covers every present
+   * and future override without a list. `fallback` (the requested model's rates)
+   * stands when the response names no model or one with no known rates.
    */
   _roundPricing(response, fallback, requestedModel) {
+    if (this._getPricing !== ClaudeByokSession.prototype._getPricing) return fallback
     const billed = resolveBilledModelId(requestedModel, response?.model)
     if (billed === requestedModel) return fallback
     return this._getPricing(billed) || fallback

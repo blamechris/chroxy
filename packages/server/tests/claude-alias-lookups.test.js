@@ -11,7 +11,8 @@ import {
   resolveClaudeContextWindow,
   CLAUDE_FALLBACK_MODELS,
 } from '../src/claude-model-catalog.js'
-import { getModelPricing, createModelsRegistry } from '../src/models.js'
+import { getModelPricing, createModelsRegistry, computePromptCostUsd } from '../src/models.js'
+import { createAnthropicCompatibleSessionClass } from '../src/anthropic-compatible-session.js'
 import { ClaudeByokSession } from '../src/byok-session.js'
 
 /**
@@ -196,5 +197,50 @@ describe('#8701 a BYOK session started on an alias is priced as the model the re
 
   it('an alias reporting a model with no known rates falls back to the alias target', async () => {
     assert.ok(Math.abs(await costOf('opus', { model: 'claude-future-model-9-9' }) - 24) < 1e-9)
+  })
+})
+
+describe('#8701 only the Claude rate table follows the reported model', () => {
+  const usage = { input_tokens: 1_000_000, output_tokens: 1_000_000 }
+  const cost = (rates) => computePromptCostUsd(usage, rates)
+
+  it('a config-driven session with a discovered table prices an alias round by the requested model, not the reported one', async () => {
+    // Discovered table (OpenRouter shape, per-token prices): `opus` $2 in / $10 out,
+    // `claude-opus-5-5` $4 / $20. The flat block ($7 / $70) differs from both.
+    const Cls = createAnthropicCompatibleSessionClass({
+      id: 'alias-compat', baseUrl: 'https://compat.test/api', defaultModel: 'opus',
+      pricing: { input: 7, output: 70, cacheRead: 0, cacheWrite: 0 },
+      modelDiscovery: { url: 'https://compat.test/api/v1/models', format: 'openrouter' },
+    })
+    const body = { data: [
+      { id: 'opus', name: 'Opus', context_length: 200000, pricing: { prompt: '0.000002', completion: '0.00001' } },
+      { id: 'claude-opus-5-5', name: 'Opus 5.5', context_length: 1000000, pricing: { prompt: '0.000004', completion: '0.00002' } },
+    ] }
+    const fetchFn = async () => ({ ok: true, status: 200, json: async () => body })
+    await Cls.refreshModels({ registry: { updateModels: (i) => i, getModels() { return [] } }, fetchFn })
+    const session = new Cls({ cwd: '/tmp', model: 'opus' })
+    const fallback = session._getPricing('opus')
+    assert.ok(Math.abs(cost(fallback) - 12) < 1e-6, 'fixture: the discovered opus rates are $2 + $10')
+    const listed = session._roundPricing({ model: 'claude-opus-5-5' }, fallback, 'opus')
+    assert.ok(Math.abs(cost(listed) - 12) < 1e-6, `listed reported model must not re-price; got ${cost(listed)}`)
+    const unlisted = session._roundPricing({ model: 'claude-not-in-the-table' }, fallback, 'opus')
+    assert.ok(Math.abs(cost(unlisted) - 12) < 1e-6, `unlisted reported model must not fall to the flat block; got ${cost(unlisted)}`)
+  })
+
+  it('any subclass that supplies its own _getPricing keeps the requested rates', () => {
+    const own = Object.freeze({ input: 9, output: 90, cacheRead: 0, cacheWrite: 0 })
+    class OwnRates extends ClaudeByokSession {
+      _getPricing() { return own }
+    }
+    const session = new OwnRates({ cwd: '/tmp', model: 'opus' })
+    const fallback = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 }
+    assert.equal(session._roundPricing({ model: 'claude-opus-5-5' }, fallback, 'opus'), fallback)
+  })
+
+  it('the plain API-key session still follows the reported model for an alias', () => {
+    const session = new ClaudeByokSession({ cwd: '/tmp', model: 'opus' })
+    const fallback = session._getPricing('opus')
+    const rates = session._roundPricing({ model: 'claude-opus-5-5' }, fallback, 'opus')
+    assert.ok(Math.abs(cost(rates) - 24) < 1e-6, `expected Opus 5.5 rates ($4 + $20); got ${cost(rates)}`)
   })
 })
