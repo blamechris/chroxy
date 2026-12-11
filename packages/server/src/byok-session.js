@@ -1079,10 +1079,47 @@ export class ClaudeByokSession extends BaseSession {
     if (!written.ok) return { ok: false, error: written.error }
     if (!written.found) return { ok: true, found: false }
 
+    // #8561: a name can be defined in more than one scope, and the highest-
+    // precedence definition shadows the rest. Only the IN-EFFECT definition is
+    // what this session holds, so:
+    //   - removing a SHADOWED definition leaves the live server untouched;
+    //   - removing the in-effect one promotes whatever the shared loader now
+    //     resolves for the name (same precedence rule as start()).
+    // An entry with no `source` tag is treated as in effect (the legacy shape).
+    const removedSource = mcpWriteScopeToSource(scope)
+    const existing = this._mcpServerConfigs.find((c) => c.name === valid.name)
+    if (existing && existing.source !== undefined && existing.source !== removedSource) {
+      // The shadowed definition went away; the in-effect one keeps running.
+      this._emitMcpServers({ force: true })
+      return this._removedResult(written)
+    }
+
+    let survivor = null
+    try {
+      const rediscovered = discoverMcpServerSpecs(this.cwd, { configPath: this._mcpConfigPath })
+      survivor = rediscovered.servers.find((s) => s.name === valid.name) || null
+    } catch (err) {
+      log.warn(`BYOK MCP: could not re-read config to promote a shadowed '${valid.name}' after removal: ${err?.message || String(err)}`)
+    }
+
     this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c.name !== valid.name)
+    if (survivor) this._mcpServerConfigs = [...this._mcpServerConfigs, survivor]
     this._refreshMcpServerMetadata()
     this._disabledMcpServers.delete(valid.name)
     if (this._mcpFleet) await this._mcpFleet.removeServer(valid.name)
+    if (survivor) {
+      try {
+        if (this._mcpFleet) {
+          await this._mcpFleet.addServer(survivor)
+        } else if (this._processReady) {
+          await this._ensureMcpFleet()
+        }
+      } catch (err) {
+        // The removal is durable and already in effect; a survivor that will not
+        // start shows up in its ordinary failed state, never as a failed remove.
+        log.warn(`BYOK MCP: promoted '${valid.name}' (${survivor.source}) failed to start after removal: ${err?.message || String(err)}`)
+      }
+    }
     // force: removing the last configured server still has to publish the now-
     // empty list, or clients keep rendering the row we just deleted.
     this._emitMcpServers({ force: true })
@@ -1090,6 +1127,11 @@ export class ClaudeByokSession extends BaseSession {
     // removal IS in effect (fleet stopped, config rewritten), so this is a
     // warning riding a success — not a failure. Mirrors addMcpServer's existing
     // `warning` channel rather than inventing a second convention.
+    return this._removedResult(written)
+  }
+
+  /** The `removeMcpServer` success result, carrying the #7054/#7068 durability caveat when present. */
+  _removedResult(written) {
     if (written.durabilityUnconfirmed) {
       return {
         ok: true,
