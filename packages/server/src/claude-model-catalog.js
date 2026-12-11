@@ -63,10 +63,6 @@ export function resolveClaudeContextWindow(fullId) {
   const headId = fullId.replace(/-\d{8,}$/, '')
   const knownWindow = MODEL_METADATA.find(m => m.fullId === headId)?.contextWindow
   if (knownWindow !== undefined) return knownWindow
-  // A bare family alias (`opus`) is sized as the generation it resolves to, not
-  // as the 200k default a name the catalog cannot parse would get (#8701).
-  const aliasTarget = resolveClaudeAliasTarget(headId)
-  if (aliasTarget) return resolveClaudeContextWindow(aliasTarget)
   const m = OPUS_VERSION_RE.exec(fullId)
   if (m) {
     const major = Number(m[1])
@@ -87,6 +83,11 @@ export function resolveClaudeContextWindow(fullId) {
  * here and in the alias drift guard uses, so a new id shape cannot be parsed
  * differently by the two (#8701).
  */
+// Used only at call time (claudeGeneration -> resolveClaudeAliasTarget ->
+// resolvePricingKey). Nothing evaluated while this module loads reaches it:
+// CLAUDE_FALLBACK_MODELS is built from resolveClaudeContextWindow, which does not
+// use the alias functions. A future caller that runs at module load must sit
+// below MODEL_METADATA and this constant.
 export const CLAUDE_FAMILY_ID_RE = /^claude-(sonnet|opus|fable|haiku)-(\d{1,2})(?:-(\d{1,2}))?$/
 
 /** `{ family, rank }` of a versioned family head, or null when it is not one. */
@@ -100,7 +101,9 @@ export function claudeGeneration(fullId) {
  * What a bare family alias (`sonnet` / `opus` / `fable` / `haiku`) resolves to:
  * the NEWEST generation of that family among the catalog rows (#8701). This is
  * DERIVED, not a second hand-kept constant, so landing a newer row moves every
- * alias lookup (pricing, cold-start window) with it. The alias ROW itself keeps
+ * alias PRICING lookup with it. Context windows deliberately do NOT use it: a
+ * bare alias keeps the heuristic's answer until the provider reports the real
+ * model's window. The alias ROW itself keeps
  * its pinned `fullId` (it is the id a roster chip and a BYOK request carry, and
  * #8585 pinned it for saved sessions); only lookups keyed on the alias NAME
  * follow the target. Null for anything that is not a family alias.
@@ -382,8 +385,11 @@ export function resolvePricingKey(modelId) {
   if (CLAUDE_PRICING_USD_PER_MTOK[dateStripped]) return preferOneM(dateStripped)
   // A bare family alias prices as the generation it resolves to (#8701), not as
   // the pinned head its roster row carries.
+  // Only when the target is actually priced: an alias must never become
+  // unpriced because a newer row landed without rates; it then falls through to
+  // the pinned row's rates below.
   const aliasTarget = resolveClaudeAliasTarget(stripped)
-  if (aliasTarget) return preferOneM(aliasTarget)
+  if (aliasTarget && CLAUDE_PRICING_USD_PER_MTOK[aliasTarget]) return preferOneM(aliasTarget)
   const fallback = CLAUDE_FALLBACK_MODELS.find((m) => m.id === stripped)
   return fallback ? preferOneM(fallback.fullId) : null
 }

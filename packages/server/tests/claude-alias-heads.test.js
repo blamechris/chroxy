@@ -15,18 +15,17 @@ import {
  * `fable` / `haiku`) must not be left behind when a newer generation lands.
  *
  * The alias rows carry a concrete `fullId` (`opus` -> `claude-opus-4-8`) that
- * keys `resolvePricingKey('opus')`, `resolveModelId('opus')` before discovery
- * and the cold-start window. The installed Claude Code resolves the alias
+ * is the id `resolveModelId('opus')` returns before discovery. The installed Claude Code resolves the alias
  * itself (observed: `opus` -> `claude-opus-5-5` on Claude Code 2.1.296), so a
- * row that names an older head prices and sizes an alias session as the
+ * row that names an older head prices an alias session as the
  * previous generation. Nothing noticed: every row was individually valid.
  *
  * What this pins, from the catalog alone:
  *   1. every alias row's fullId is a model the catalog can price (base entry,
  *      and a `[1m]` entry carrying a longContext block when the window is 1M);
  *   2. every alias row's fullId has a context window;
- *   3. what an alias NAME resolves to (resolveClaudeAliasTarget, which prices
- *      and sizes `opus` / `sonnet` / ... lookups) is DERIVED as the newest
+ *   3. what an alias NAME resolves to (resolveClaudeAliasTarget, which drives
+ *      the `opus` / `sonnet` / ... pricing lookups) is DERIVED as the newest
  *      generation of the family, so it cannot go stale: this pins that the
  *      derived target is that newest generation and is priced;
  *   4. every `claude-<family>-...` id in the rows and the pricing keys parses
@@ -50,7 +49,7 @@ const ALIAS_HEAD_EXCEPTIONS = Object.freeze({
   // carry, and #8585 pinned it on purpose ("changing them would silently change
   // saved sessions and configured defaults"). Moving it would also collide with
   // the one-row-per-fullId roster (claude-current-models.test.js) and drop the
-  // previous head's only pricing row. What an alias NAME prices and sizes as is
+  // previous head's only pricing row. What an alias NAME prices as is
   // not the row: it is resolveClaudeAliasTarget, derived from the newest row of
   // the family and pinned by the 'alias names resolve to the newest generation'
   // test below. So the row stays pinned for the reason here, and the lookups
