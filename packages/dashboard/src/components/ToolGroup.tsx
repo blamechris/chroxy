@@ -33,6 +33,14 @@ export interface ToolGroupProps {
   // auto-collapse so trailing tool runs stay visible (matching the Output
   // tab's chronology) until the user explicitly collapses them.
   isTail?: boolean
+  /**
+   * #9667 — results were never recorded for these calls (the read-only
+   * transcript viewer). A call with no result then shows a neutral marker, no
+   * RESULT section and "(no input)" rather than "(input not received yet)";
+   * a call that does carry a result renders as ever. Absent/false (every
+   * live session) changes nothing.
+   */
+  resultsNotRecorded?: boolean
 }
 
 function formatInputForDetail(input: ChatMessage['toolInput']): string {
@@ -67,10 +75,12 @@ function ToolGroupEntry({
   message,
   expanded,
   onToggle,
+  resultsNotRecorded = false,
 }: {
   message: ChatMessage
   expanded: boolean
   onToggle: (id: string) => void
+  resultsNotRecorded?: boolean
 }) {
   // Thinking entries are not interactive — they carry no toolInput/toolResult,
   // so an expand affordance would be a lie. We still stop click propagation
@@ -107,10 +117,14 @@ function ToolGroupEntry({
   // lands, but the streamed input is already in `toolInputPartial` (the same
   // fallback the expanded panel and ToolBubble's collapsed summary use, #4081)
   // — without it the collapsed row showed only the tool name for the whole run.
+  // #9667: when results are not recorded, the call is settled and has only
+  // its input; input that is not a JSON object arrives as `toolInputPartial`
+  // text, which a single bubble shows (first 100 characters), so the row does too.
   const summary = suppressRawInput
     ? ''
     : getInputSummary(message.toolInput)
       || (message.toolInputPartial ? getPartialSummary(message.toolInputPartial) ?? '' : '')
+      || (resultsNotRecorded && message.toolInputPartial ? message.toolInputPartial.slice(0, 100) : '')
   // `toolResult` is set to the server's result string by handleToolResult,
   // including the empty string when the tool produced no output. A bare
   // truthiness check (`!!toolResult`) wrongly classifies an empty result
@@ -128,7 +142,10 @@ function ToolGroupEntry({
   const terminated = hasResult && !!message.toolResultTerminatedReason
   const resultIsError = hasResult && !terminated && message.toolResultIsError === true
   const termination = terminated ? describeTurnTermination(message.toolResultTerminatedReason) : null
-  const markerState = terminated ? 'terminated' : resultIsError ? 'error' : hasResult ? 'complete' : 'pending'
+  // #9667: a call with no result in a transcript that records none is neither
+  // pending nor complete.
+  const unrecorded = resultsNotRecorded && !hasResult
+  const markerState = terminated ? 'terminated' : resultIsError ? 'error' : hasResult ? 'complete' : unrecorded ? 'unrecorded' : 'pending'
   const markerClass = `tool-group-entry-marker tool-group-entry-marker--${markerState}`
 
   // #4279 / #4282: the parent group's toggle now lives on a dedicated
@@ -180,7 +197,7 @@ function ToolGroupEntry({
   // `toolInput` once the tool_result lands, so this now only shows the
   // pending copy for the brief window before that happens — or
   // indefinitely for a tool that has genuinely finished with no input).
-  const inputPlaceholder = hasResult ? '(no input)' : '(input not received yet)'
+  const inputPlaceholder = hasResult || unrecorded ? '(no input)' : '(input not received yet)'
   // #6755 — images-only tool results (computer-use screenshots, browser
   // tools returning base64 PNGs) previously rendered "Result: (no result)"
   // in this panel because `resultDetail` was empty and there was nowhere
@@ -192,7 +209,7 @@ function ToolGroupEntry({
   const hasTextResult = message.toolResult !== undefined && message.toolResult !== ''
   // #7376: a terminated tool's `toolResult` is the server's synthesized
   // placeholder; the status line below says it better, so don't repeat it.
-  const showResultText = !terminated && (!hasResult || hasTextResult || !hasImages)
+  const showResultText = !terminated && !unrecorded && (!hasResult || hasTextResult || !hasImages)
   // #6755 — full-resolution click-to-zoom, same pattern as ToolBubble:
   // store the INDEX (not the data URI) so the lightbox label can read
   // "Image N of M".
@@ -230,7 +247,7 @@ function ToolGroupEntry({
         onKeyDown={handleKeyDown}
       >
         <span className={markerClass} aria-hidden="true">
-          {terminated ? '⊘' : resultIsError ? '✕' : hasResult ? '✓' : '›'}
+          {terminated ? '⊘' : resultIsError ? '✕' : hasResult ? '✓' : unrecorded ? '·' : '›'}
         </span>
         {/* #6712: the marker is aria-hidden, so surface the failure to AT. */}
         {resultIsError && <span className="sr-only">tool failed</span>}
@@ -331,7 +348,7 @@ function ToolGroupEntry({
   )
 }
 
-export function ToolGroup({ messages, isActive, isTail = false }: ToolGroupProps) {
+export function ToolGroup({ messages, isActive, isTail = false, resultsNotRecorded = false }: ToolGroupProps) {
   // #5561 — id-keyed expand registry (mobile #5534 parity). The group is keyed
   // by its first message id; under ChatView virtualization the whole group can
   // unmount when scrolled out, so the group-level toggle AND each entry's
@@ -454,6 +471,7 @@ export function ToolGroup({ messages, isActive, isTail = false }: ToolGroupProps
               message={m}
               expanded={expandedEntryIds.has(m.id)}
               onToggle={toggleEntry}
+              resultsNotRecorded={resultsNotRecorded}
             />
           ))}
         </div>

@@ -4622,9 +4622,11 @@ button.sidebar-token-view-session-row:hover {
   padding: 6px 8px;
   border-radius: 4px;
   /*
-   * #4283: outer .tool-group-list caps at 220px; the inner scroller has to
-   * sit comfortably under that so the outer wins first instead of nesting
-   * scrollbars (which clips the bottom of the panel awkwardly).
+   * #4283: in the live chat the outer .tool-group-list caps at 220px and this
+   * inner scroller sits under that, so the outer wins first instead of nesting
+   * scrollbars. The transcript viewer uncaps the list (#9667), so there this
+   * 180px box is the only scroller: a very long input scrolls in its own row
+   * rather than filling the modal.
    */
   max-height: 180px;
   overflow: auto;
@@ -4645,6 +4647,11 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .tool-group-entry-marker--pending {
+  color: var(--text-muted);
+}
+
+/* #9667 — a call whose result was never recorded (read-only transcript viewer). */
+.tool-group-entry-marker--unrecorded {
   color: var(--text-muted);
 }
 

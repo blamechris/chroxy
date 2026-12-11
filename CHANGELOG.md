@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Docker: `start` without `ANTHROPIC_API_KEY` no longer exits from the entrypoint before the normal preflight, so it now behaves like `doctor` (both warn and carry on when the provider can still sign in another way). Inside the image, the startup banner advises publishing the port on loopback (`-p 127.0.0.1:<port>:<port>`) instead of `--host 127.0.0.1`, which would make the server unreachable (#8235).
 - `chroxy agent-control` reports a failed connection by its error code or HTTP status (for example `ECONNREFUSED`) in both the tool result and stderr, without the daemon's host or port (#8218).
 - Equivalent spellings of one daemon endpoint no longer count as a different daemon, so reconnecting no longer wipes the session list, cache and queued input (#9486). Scheme and host case, default ports and a trailing slash are ignored; path, query and `ws` vs `wss` still differ. This supersedes the "no normalisation" rule from #8206.
+- The read-only transcript viewer no longer shows a success tick, "(no result)" or a RESULT section on tool calls (results are not recorded there), a single tool call can be expanded to its full input, an expanded group's list is no longer height-capped there, and loading a transcript no longer re-parses every earlier tool input on each arriving message (#9667).
+- A search tool call (Grep, Glob) now summarises as what it searched for, with the path as a qualifier ("TODO in src"), instead of showing only the path, in the dashboard, the transcript viewer and the mobile app (#9668).
 
 ## [0.11.12] - 2026-12-09
 

@@ -99,7 +99,7 @@ export function transcriptRenderMessage(
     const payload = chatToolGroupPayloads.get(msg.id)
     if (!payload) return null
     // A closed conversation has no in-flight activity — always inactive.
-    return <ToolGroup messages={payload.messages} isActive={false} isTail={msg.id === chatTailMessageId} />
+    return <ToolGroup messages={payload.messages} isActive={false} isTail={msg.id === chatTailMessageId} resultsNotRecorded />
   }
   // #7365 — the end-of-turn expired-permission summary is purely
   // presentational (no live decision, unlike PermissionPrompt/QuestionPrompt),
@@ -135,6 +135,7 @@ export function transcriptRenderMessage(
         isTail={msg.id === chatTailMessageId}
         resultImages={storeMsg.toolResultImages}
         childAgentEvents={storeMsg.childAgentEvents}
+        resultsNotRecorded
       />
     )
   }
@@ -166,9 +167,10 @@ export function transcriptRenderMessage(
  *
  * Never throws: an empty `content` leaves no input, unparseable (or non-object)
  * `content` is kept as the streamed-input text (the plain-text summary), and a missing name is "Tool".
- * `toolResult: ''` marks the call settled: a closed conversation has nothing in
- * flight, and the transcript records no results, so without it every bubble
- * would show the running pulse for ever. Messages that are not bare tool calls
+ * The call is left WITHOUT a result: the transcript records none, and the
+ * renderers are told so (`resultsNotRecorded`, set in `transcriptRenderMessage`)
+ * rather than being handed a fake empty one, which read as a success tick and
+ * "(no result)" (#9667). Messages that are not bare tool calls
  * (live-shaped ones with an id or input already) are returned untouched.
  */
 export function withTranscriptToolFields(messages: ChatMessage[]): ChatMessage[] {
@@ -194,10 +196,11 @@ export function withTranscriptToolFields(messages: ChatMessage[]): ChatMessage[]
       toolUseId: m.id,
       toolInput,
       ...(toolInputPartial !== undefined ? { toolInputPartial } : null),
-      toolResult: m.toolResult ?? '',
     }
   })
 }
+
+const NO_MESSAGES: ChatMessage[] = []
 
 export function TranscriptViewer({
   conversationId, status, messages, error, onClose, onRetry,
@@ -216,7 +219,14 @@ export function TranscriptViewer({
   const neverHeld = !held && !sawHolder && !takeoverRefusal
   const showReason = held && !takeoverPending
 
-  const toolMessages = useMemo(() => withTranscriptToolFields(messages), [messages])
+  // #9667: nothing is drawn until the transcript is ready, yet `messages` is a
+  // new array on every replayed frame while loading — so the helper (a JSON
+  // parse per tool call) ran over the whole list once per frame. Run it once,
+  // when loading ends.
+  const toolMessages = useMemo(
+    () => (status === 'ready' ? withTranscriptToolFields(messages) : NO_MESSAGES),
+    [status, messages],
+  )
 
   // Same pure pipeline the live session view uses (filter system events,
   // group contiguous tool runs, flatten) — reuse, not a fork.
