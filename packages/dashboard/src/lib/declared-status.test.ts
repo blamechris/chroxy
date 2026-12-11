@@ -8,6 +8,7 @@ import {
   formatAge,
   isDeclaredRunningStale,
   lastKnownEventAt,
+  pickDeclaredStatus,
 } from './declared-status'
 
 const NOW = 1_800_000_000_000
@@ -148,5 +149,29 @@ describe('boundText bidirectional controls', () => {
   it('replaces direction marks, embeddings, overrides and isolates with spaces', () => {
     const marks = ['\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', '\u2066', '\u2067', '\u2068', '\u2069']
     for (const m of marks) expect(boundText(`a${m}b`)).toBe('a b')
+  })
+})
+
+describe('pickDeclaredStatus', () => {
+  const row = status('running', { summary: 'row', updatedAt: NOW - 5 * MIN })
+  const live = status('blocked', { summary: 'live', updatedAt: NOW - 1 * MIN })
+  it('returns the row when only the row exists', () => {
+    expect(pickDeclaredStatus(row, undefined)).toBe(row)
+    expect(pickDeclaredStatus(row, null)).toBe(row)
+  })
+  it('returns the live state when only it exists', () => {
+    expect(pickDeclaredStatus(undefined, live)).toBe(live)
+    expect(pickDeclaredStatus(null, live)).toBe(live)
+  })
+  it('returns the later one when both exist, either way round', () => {
+    expect(pickDeclaredStatus(row, live)).toBe(live)
+    expect(pickDeclaredStatus(live, row)).toBe(live)
+  })
+  it('keeps the row on equal times', () => {
+    expect(pickDeclaredStatus(row, { ...row })).toBe(row)
+  })
+  it('returns undefined when neither exists', () => {
+    expect(pickDeclaredStatus(undefined, undefined)).toBeUndefined()
+    expect(pickDeclaredStatus(null, null)).toBeUndefined()
   })
 })

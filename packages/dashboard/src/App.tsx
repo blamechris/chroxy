@@ -50,6 +50,7 @@ import { isSessionListed } from './store/utils'
 
 import { Sidebar, type RepoNode, type ContextMenuTarget } from './components/Sidebar'
 import { toActiveSessionNode } from './lib/sidebar-session-node'
+import { pickDeclaredStatus } from './lib/declared-status'
 import { resolveActivePrimaryClientId } from './components/ViewersIndicator'
 import { type ContextMenuItem } from './components/SessionContextMenu'
 import { buildSidebarContextMenuItems } from './sidebarContextMenuItems'
@@ -1791,7 +1792,7 @@ export function App() {
         pendingPermission: (pendingPermissionCounts[s.sessionId] ?? 0) > 0,
         pendingPermissionCount: pendingPermissionCounts[s.sessionId] ?? 0,
         // #8706: agent-declared status ring on the tab dot.
-        declaredStatus: s.declaredStatus,
+        declaredStatus: pickDeclaredStatus(s.declaredStatus, sessionStates[s.sessionId]?.declaredStatus),
         lastActivityAt: s.lastActivityAt,
         clientActivityAt: sessionStates[s.sessionId]?.lastClientActivityAt,
       }))
@@ -1878,6 +1879,7 @@ export function App() {
         getSessionVisualStatus(s),
         resolveSessionUsage(sidebarCumulativeUsage, s),
         sessionStates[s.sessionId]?.lastClientActivityAt,
+        sessionStates[s.sessionId]?.declaredStatus,
       ))
     }
 
@@ -3054,7 +3056,10 @@ export function App() {
         modelLabel={activeModelLabel}
         costBadgeMode={costBadgeMode}
         billingClass={sessions.find(s => s.sessionId === activeSessionId)?.billingClass ?? null}
-        declaredStatus={sessions.find(s => s.sessionId === activeSessionId)?.declaredStatus}
+        declaredStatus={pickDeclaredStatus(
+          sessions.find(s => s.sessionId === activeSessionId)?.declaredStatus,
+          activeSessionId ? sessionStates[activeSessionId]?.declaredStatus : undefined,
+        )}
         lastActivityAt={sessions.find(s => s.sessionId === activeSessionId)?.lastActivityAt}
         clientActivityAt={activeSessionId ? sessionStates[activeSessionId]?.lastClientActivityAt : undefined}
         declaredStatusWorking={(() => {

@@ -38,4 +38,11 @@ describe('toActiveSessionNode declared status (#8706)', () => {
     expect(node.lastActivityAt).toBe(100)
     expect(node.clientActivityAt).toBe(200)
   })
+
+  it('shows the live per-session status when it is newer than the row', () => {
+    const rowStatus = { state: 'running', summary: 'old', updatedAt: 5, source: 'api' } as const
+    const live = { state: 'blocked', summary: 'new', updatedAt: 9, source: 'api' } as const
+    expect(toActiveSessionNode({ ...session, declaredStatus: rowStatus }, 'idle', null, null, live).declaredStatus).toEqual(live)
+    expect(toActiveSessionNode(session, 'idle', null, null, live).declaredStatus).toEqual(live)
+  })
 })

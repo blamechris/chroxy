@@ -61,6 +61,7 @@ import {
   cancelAllEnvironmentDestroyTimers,
 } from './message-handler'
 import { createEmptySessionPanels, createEmptySessionState } from './utils'
+import { pickDeclaredStatus } from '../lib/declared-status'
 import { beginInputDelivery, isRetrySafeNotDispatched, recoverRejectedComposer } from '@chroxy/store-core'
 import {
   buildChatViewMessages,
@@ -11065,5 +11066,66 @@ describe('stable user input delivery and replay projection (#8240)', () => {
     expect(messages().map((message: any) => message.id)).toEqual(['input-1'])
     expect(state().sessionStates.s1.pendingEvaluatorClarify).toEqual(clarify)
     expect(state()._terminalWrites.filter((write: string) => write.includes('> '))).toHaveLength(1)
+  })
+})
+
+// #8706 — a `session_status` push patches only the per-session state; the list
+// row is refreshed by a `session_list`. The display picks the later of the two.
+describe('declared status reaches the display without a new session_list (#8706)', () => {
+  const T = 1_800_000_000_000
+  const decl = (summary: string, updatedAt: number) =>
+    ({ state: 'running', summary, updatedAt, source: 'api' }) as const
+  const row = (id: string, declaredStatus?: unknown) =>
+    ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: T, conversationId: null, ...(declaredStatus ? { declaredStatus } : {}) })
+  const ctx = () => ({ url: 'wss://t', token: 'tok', socket: createMockSocket(), isReconnect: false, silent: false })
+  let store: ReturnType<typeof createMockStore>
+
+  // What the components read for a session: the same helper App.tsx uses.
+  const shown = (id: string) => {
+    const s = store.getState() as any
+    return pickDeclaredStatus(
+      s.sessions.find((x: any) => x.sessionId === id)?.declaredStatus,
+      s.sessionStates[id]?.declaredStatus,
+    )
+  }
+
+  beforeEach(() => {
+    store = createMockStore(baseState({ activeSessionId: null, sessions: [], sessionStates: {} }))
+    setStore(store)
+  })
+  afterEach(() => { resetReplayFlags() })
+
+  it('shows a status pushed to an active and a never-opened session with no further list', () => {
+    handleMessage({ type: 'session_list', sessions: [row('a'), row('b')] } as any, ctx() as any)
+    expect(shown('a')).toBeUndefined()
+    expect(shown('b')).toBeUndefined()
+
+    handleMessage({ type: 'session_status', sessionId: 'a', declaredStatus: decl('first', T + 1) } as any, ctx() as any)
+    handleMessage({ type: 'session_status', sessionId: 'b', declaredStatus: decl('second', T + 2) } as any, ctx() as any)
+
+    expect(shown('a')).toEqual(decl('first', T + 1))
+    expect(shown('b')).toEqual(decl('second', T + 2))
+  })
+
+  it('a later list with a NEWER status replaces it', () => {
+    handleMessage({ type: 'session_list', sessions: [row('a')] } as any, ctx() as any)
+    handleMessage({ type: 'session_status', sessionId: 'a', declaredStatus: decl('old', T + 1) } as any, ctx() as any)
+    handleMessage({ type: 'session_list', sessions: [row('a', decl('newer', T + 5))] } as any, ctx() as any)
+    expect(shown('a')).toEqual(decl('newer', T + 5))
+  })
+
+  it('a list carrying the SAME status changes nothing', () => {
+    handleMessage({ type: 'session_list', sessions: [row('a')] } as any, ctx() as any)
+    handleMessage({ type: 'session_status', sessionId: 'a', declaredStatus: decl('same', T + 3) } as any, ctx() as any)
+    handleMessage({ type: 'session_list', sessions: [row('a', decl('same', T + 3))] } as any, ctx() as any)
+    expect(shown('a')).toEqual(decl('same', T + 3))
+  })
+
+  it('a list row with an OLDER status does not roll the live one back', () => {
+    handleMessage({ type: 'session_list', sessions: [row('a')] } as any, ctx() as any)
+    handleMessage({ type: 'session_status', sessionId: 'a', declaredStatus: decl('live', T + 9) } as any, ctx() as any)
+    // Row-only older write (the list row can lag the per-session state).
+    store.setState((prev: any) => ({ sessions: prev.sessions.map((x: any) => ({ ...x, declaredStatus: decl('older', T + 4) })) }))
+    expect(shown('a')).toEqual(decl('live', T + 9))
   })
 })

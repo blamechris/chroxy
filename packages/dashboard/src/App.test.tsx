@@ -5778,3 +5778,36 @@ describe('sidebar cost badge: live usage over snapshot (#7801)', () => {
     expect(badge()).toBeNull()
   })
 })
+
+// #8706 — a `session_status` push lands only in sessionStates[id]; the list row
+// is unchanged until the next session_list. The rings and the header strip must
+// follow the pushed status at the App level (the store here is the static mock,
+// so the push is modelled by re-rendering with the per-session state patched and
+// the row untouched; the real message handler is covered in message-handler.test.ts).
+describe('#8706 declared status follows a session_status push', () => {
+  const row = (id: string) => ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null })
+  const ss = (declaredStatus?: unknown) => ({ messages: [], activeAgents: [], isIdle: true, inputDeliveries: {}, ...(declaredStatus ? { declaredStatus } : {}) })
+  const declared = (summary: string, ageMin: number) => ({ state: 'blocked', summary, updatedAt: Date.now() - ageMin * 60_000 - 30_000, source: 'api' })
+
+  it('shows the ring on the tab and the sidebar row and the header strip with no new list', () => {
+    stateOverrides = { connectionPhase: 'connected', activeSessionId: 's1', sessions: [row('s1'), row('s2')], sessionStates: { s1: ss(), s2: ss() } }
+    const { rerender } = render(<App />)
+    expect(screen.queryByTestId('declared-status-strip')).toBeNull()
+    expect(document.querySelector('[data-declared-ring]')).toBeNull()
+
+    // The push: only the per-session state changes. `sessions` keeps the same row objects.
+    stateOverrides = { ...stateOverrides, sessionStates: { s1: ss(declared('waiting on review', 3)), s2: ss(declared('never opened', 7)) } }
+    rerender(<App />)
+
+    const strip = screen.getByTestId('declared-status-strip')
+    expect(strip.getAttribute('data-declared-ring')).toBe('blocked')
+    expect(screen.getByTestId('declared-status-summary').textContent).toBe('waiting on review')
+    expect(screen.getByTestId('declared-status-ages').textContent!.startsWith('declared 3 min ago')).toBe(true)
+    const tabDot = within(screen.getByTestId('session-tab-s1')).getByTestId('status-dot')
+    expect(tabDot.getAttribute('data-declared-ring')).toBe('blocked')
+    expect(tabDot.getAttribute('title')!.includes('"waiting on review"')).toBe(true)
+    const rowDot = screen.getByTestId('session-item-s2').querySelector('.sidebar-session-dot')!
+    expect(rowDot.getAttribute('data-declared-ring')).toBe('blocked')
+    expect(rowDot.getAttribute('title')!.includes('declared 7 min ago')).toBe(true)
+  })
+})

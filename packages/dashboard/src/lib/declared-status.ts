@@ -77,6 +77,21 @@ export interface DeclaredActivity {
   working?: boolean
 }
 
+/**
+ * The declared status to show for a session. A `session_status` push patches
+ * only the per-session state; a `session_list` writes both that and the list
+ * row. So the row can lag the live push and, if a list is ever older, the state
+ * can lag the row: show the one with the later `updatedAt`, or whichever exists.
+ * The daemon only ever sets a status (never clears it), so absence is "none yet".
+ */
+export function pickDeclaredStatus(
+  row: DeclaredStatus | null | undefined,
+  live: DeclaredStatus | null | undefined,
+): DeclaredStatus | undefined {
+  if (row && live) return live.updatedAt > row.updatedAt ? live : row
+  return row ?? live ?? undefined
+}
+
 const isTs = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
 
 /**
