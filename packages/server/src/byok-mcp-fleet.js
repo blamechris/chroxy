@@ -367,14 +367,28 @@ export class MCPFleet {
    * already in the fleet (the caller has already refused the config write, so
    * this is the belt to that braces).
    */
-  async addServer(cfg) {
+  async addServer(cfg, { parked = false, index } = {}) {
     if (!cfg || typeof cfg.name !== 'string' || cfg.name.length === 0) {
       return { added: false, status: null }
     }
     if (this._configs.some((c) => c.name === cfg.name)) {
       return { added: false, status: null }
     }
-    this._configs.push(cfg)
+    // #8561: `index` puts a promoted definition back where the one it replaced
+    // sat, so its row keeps its position in the status snapshot.
+    if (Number.isInteger(index) && index >= 0 && index < this._configs.length) {
+      this._configs.splice(index, 0, cfg)
+    } else {
+      this._configs.push(cfg)
+    }
+    if (parked) {
+      // #8561: attach the config WITHOUT a client, in the parked state the list
+      // shows for any disabled server. Used when a promoted definition takes
+      // over a name the user had turned off; enabling it later goes through
+      // `setEnabled` (and the trust gate) as usual.
+      this._disabled.add(cfg.name)
+      return { added: true, status: 'disabled' }
+    }
     // A brand-new server is never parked: an explicit add is an explicit
     // "I want this on". Clear any stale parked entry left by a same-named
     // server that was removed earlier in this session.

@@ -14,10 +14,12 @@ import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { ClaudeByokSession } from '../src/byok-session.js'
 import { MCPFleet } from '../src/byok-mcp-fleet.js'
 
+const MCP_STUB = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'mcp-stub.mjs')
 const QUIET = { info() {}, warn() {}, error() {}, debug() {} }
 
 describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
@@ -50,8 +52,8 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
    * A session with a real MCPFleet whose clients are stubs recording their
    * lifecycle. `startState` is the state a newly started stub client lands in.
    */
-  function sessionWithStubFleet({ startState = 'ready' } = {}) {
-    const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+  function sessionWithStubFleet({ startState = 'ready', disabled = [] } = {}) {
+    const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath, disabledMcpServers: disabled })
     const made = []
     const stub = (cfg) => {
       const client = {
@@ -73,9 +75,10 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
       log: QUIET,
       trustStorePath: join(tmpHome, 'mcp-trust.json'),
       startCapMs: 50,
+      disabledServers: disabled,
     })
     fleet._makeClient = stub
-    fleet._clients = session._mcpServerConfigs.map(stub)
+    fleet._clients = session._mcpServerConfigs.filter((c) => !disabled.includes(c.name)).map(stub)
     session._mcpFleet = fleet
     made.length = 0 // only clients created AFTER setup count
     const initial = fleet._clients.slice()
@@ -212,5 +215,204 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     const row = lastEmitted(emitted).find((s) => s.name === 'both')
     assert.equal(row.scope, 'user')
     assert.equal(session._mcpServerConfigs[0].command, 'user-cmd')
+  })
+
+  it('a session torn down while the old definition stops does not start the promoted one (B)', async () => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, fleet, made } = sessionWithStubFleet()
+    const realRemove = fleet.removeServer.bind(fleet)
+    fleet.removeServer = async (name) => {
+      const r = await realRemove(name)
+      session._destroying = true // destroy() lands between the two awaits
+      return r
+    }
+
+    const res = await session.removeMcpServer('both', 'project')
+
+    assert.equal(res.ok, true)
+    assert.equal(made.length, 0, 'no client was built for the survivor')
+  })
+
+  it('a session torn down with no fleet does not build one for the survivor (B)', async () => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    session._processReady = true
+    session._destroying = true
+
+    const res = await session.removeMcpServer('both', 'project')
+
+    assert.equal(res.found, true)
+    assert.equal(session._mcpFleet, null)
+  })
+
+  it('a name the user disabled stays parked when a different definition is promoted (D)', async () => {
+    writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+    const { session, fleet, made } = sessionWithStubFleet({ disabled: ['both'] })
+    const emitted = []
+    session.on('mcp_servers', (d) => emitted.push(d))
+    assert.equal(made.length, 0)
+
+    const res = await session.removeMcpServer('both', 'project')
+
+    assert.equal(res.found, true)
+    assert.equal(made.length, 0, 'the survivor was NOT started behind the user\'s back')
+    const row = lastEmitted(emitted).find((s) => s.name === 'both')
+    assert.equal(row.status, 'disabled')
+    assert.equal(row.enabled, false)
+    assert.equal(row.scope, 'user')
+    assert.deepEqual(session.getDisabledMcpServers(), ['both'], 'still persisted as disabled')
+    // Enabling works as usual and starts the SURVIVING definition.
+    await session.setMcpServerEnabled('both', true)
+    assert.equal(made.length, 1)
+    assert.equal(made[0].cfg.command, 'user-cmd')
+    assert.equal(fleet.getServerStatuses().find((s) => s.name === 'both').status, 'connected')
+  })
+
+  it('a promotion keeps the row at its position in the list (E)', async () => {
+    writeConfig({
+      user: { aaa: entry('a-cmd'), both: entry('user-cmd'), zzz: entry('z-cmd') },
+      local: { both: entry('local-cmd') },
+    })
+    const { session } = sessionWithStubFleet()
+    const emitted = []
+    session.on('mcp_servers', (d) => emitted.push(d))
+    const before = session._buildMcpServersPayload().map((s) => s.name)
+    assert.equal(before.length, 3)
+    const pos = before.indexOf('both')
+
+    await session.removeMcpServer('both', 'project')
+
+    const after = lastEmitted(emitted).map((s) => s.name)
+    assert.deepEqual(after, before, 'same order, same position for the promoted row')
+    assert.equal(after.indexOf('both'), pos)
+    assert.deepEqual(session._mcpServerConfigs.map((c) => c.name), before)
+    assert.deepEqual(session.mcpServers.map((m) => m.name), before)
+  })
+
+  it('the durability caveat says what is true for each outcome (C)', async () => {
+    const failDir = (_t, { isDir }) => { if (isDir) throw new Error('eio') }
+    const run = async (cfg, scope) => {
+      writeConfig(cfg)
+      const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath, _mcpConfigFsync: failDir })
+      return session.removeMcpServer('both', scope)
+    }
+    const both = { user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } }
+    const promoted = await run(both, 'project')
+    assert.ok(/shadowed is now in effect/.test(promoted.warning), promoted.warning)
+    assert.ok(!/no longer running/.test(promoted.warning), promoted.warning)
+    const shadowed = await run(both, 'user')
+    assert.ok(/server in effect was not changed/.test(shadowed.warning), shadowed.warning)
+    assert.ok(!/no longer running/.test(shadowed.warning), shadowed.warning)
+    const gone = await run({ user: { both: entry('user-cmd') } }, 'user')
+    assert.ok(/removed and is no longer running/.test(gone.warning), gone.warning)
+  })
+})
+
+// #8561 review: promotion must go through the SAME trust gate as any spawn. These
+// use the fleet's REAL _makeClient (no stubbed client factory) and the real mcp
+// stub fixture as the child, with a fake trust requester standing in for the user.
+describe('#8561 promotion goes through the spawn-trust gate', () => {
+  let tmpHome
+  let projectCwd
+  let configPath
+  let originalTrustPath
+  let originalApiKey
+  let session
+
+  beforeEach(() => {
+    tmpHome = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-mcp-promote-trust-')))
+    projectCwd = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-mcp-promote-trust-cwd-')))
+    configPath = join(tmpHome, '.claude.json')
+    originalTrustPath = process.env.CHROXY_MCP_TRUST_PATH
+    originalApiKey = process.env.ANTHROPIC_API_KEY
+    process.env.CHROXY_MCP_TRUST_PATH = join(tmpHome, 'mcp-trust.json')
+    // Assembled at run time: a non-secret placeholder, never a literal key.
+    process.env.ANTHROPIC_API_KEY = ['sk', 'ant', 'fixture', 'not', 'real'].join('-')
+    session = null
+  })
+
+  afterEach(async () => {
+    if (session) await session.destroy()
+    if (originalTrustPath) process.env.CHROXY_MCP_TRUST_PATH = originalTrustPath
+    else delete process.env.CHROXY_MCP_TRUST_PATH
+    if (originalApiKey) process.env.ANTHROPIC_API_KEY = originalApiKey
+    else delete process.env.ANTHROPIC_API_KEY
+    rmSync(tmpHome, { recursive: true, force: true })
+    rmSync(projectCwd, { recursive: true, force: true })
+  })
+
+  const stubEntry = (tag) => ({ command: process.execPath, args: [MCP_STUB, tag], env: {} })
+  const writeBoth = () => writeFileSync(configPath, JSON.stringify({
+    mcpServers: { both: stubEntry('user') },
+    projects: { [projectCwd]: { mcpServers: { both: stubEntry('local') } } },
+  }))
+
+  /** Requester: the local definition is trusted at start; the survivor is decided by `decide`. */
+  function wireTrust(s, decide) {
+    const asked = []
+    s._permissions.requestMcpTrust = async (req) => {
+      asked.push(req)
+      return req.args[1] === 'local' ? true : decide(req)
+    }
+    return asked
+  }
+
+  it('an untrusted survivor is not spawned until trust is granted', async () => {
+    writeBoth()
+    session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    const asked = wireTrust(session, () => gate)
+    await session.start()
+    assert.equal(asked.length, 1)
+
+    const removal = session.removeMcpServer('both', 'project')
+    for (let i = 0; i < 50 && asked.length < 2; i++) await new Promise((r) => setTimeout(r, 10))
+    assert.equal(asked.length, 2, 'the survivor raised its own trust prompt')
+    assert.equal(asked[1].source, 'user', 'the prompt names the surviving definition\'s scope')
+    assert.equal(asked[1].args[1], 'user')
+    const pending = session._mcpFleet.clients.find((c) => c.name === 'both')
+    assert.notEqual(pending.state, 'ready', 'not spawned while the prompt is pending')
+
+    release(true)
+    const res = await removal
+    assert.equal(res.ok, true)
+    assert.equal(session._mcpFleet.getServerStatuses().find((s) => s.name === 'both').status, 'connected')
+  })
+
+  it('a denied survivor is never spawned and lists as failed; the removal still succeeds', async () => {
+    writeBoth()
+    session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    const asked = wireTrust(session, () => false)
+    await session.start()
+
+    const res = await session.removeMcpServer('both', 'project')
+
+    assert.equal(res.ok, true)
+    assert.equal(res.found, true)
+    assert.equal(asked.length, 2)
+    const row = session._mcpFleet.getServerStatuses().find((s) => s.name === 'both')
+    assert.equal(row.status, 'failed')
+    assert.equal(row.scope, 'user')
+    const client = session._mcpFleet.clients.find((c) => c.name === 'both')
+    assert.equal(client.state, 'dead')
+  })
+
+  it('with no fleet yet but a ready process, the survivor goes into the fleet _ensureMcpFleet builds', async () => {
+    writeBoth()
+    session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
+    const asked = wireTrust(session, () => true)
+    session._processReady = true
+    assert.equal(session._mcpFleet, null)
+
+    const res = await session.removeMcpServer('both', 'project')
+
+    assert.equal(res.found, true)
+    assert.ok(session._mcpFleet, 'a fleet was built on the ensure path')
+    assert.equal(asked.length, 1, 'only the survivor was ever spawned, and it was asked about')
+    assert.equal(asked[0].args[1], 'user')
+    const row = session._mcpFleet.getServerStatuses().find((s) => s.name === 'both')
+    assert.equal(row.status, 'connected')
+    assert.equal(row.scope, 'user')
   })
 })

@@ -148,7 +148,16 @@ function McpServerRow({ server, onToggle, onSubmitAuthCode, onRemove, removeDisa
     setRemoveStep('removing')
     setRemoveError(null)
     onRemove(server.name, removeScope, (result) => {
-      if (result.ok) return // row disappears on the next mcp_servers broadcast
+      if (result.ok) {
+        // The removal landed. The row may still be listed (#8561: the server
+        // promoted a definition from another scope, or the removed definition
+        // was the shadowed one), so close the strip here instead of waiting for
+        // the row to unmount; a reopen re-derives the scope from the row's
+        // CURRENT report. A row that did vanish simply unmounts.
+        setRemoveStep('idle')
+        setRemoveError(null)
+        return
+      }
       setRemoveStep('confirm')
       setRemoveError(result.message || 'Failed to remove MCP server.')
     })
