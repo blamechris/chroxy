@@ -49,6 +49,7 @@ describe('transcript request refusal (#7828)', () => {
     const viewer = useConnectionStore.getState().transcriptViewer
     expect(viewer.status).toBe('error')
     expect(viewer.error).toBe("Transcript viewing isn't available for Codex conversations yet.")
+    expect(viewer.unsupported).toBe(true)
     useConnectionStore.getState().closeTranscriptViewer()
   })
 

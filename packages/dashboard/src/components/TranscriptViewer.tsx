@@ -52,6 +52,7 @@ import { McpPromptExpansionMarker } from './McpPromptExpansionMarker'
 import { PermissionExpiredSummary } from './PermissionExpiredSummary'
 import { useChatMessages } from '../hooks/useChatMessages'
 import type { TranscriptViewerState } from '../store/types'
+import { conversationCanResume, resumeConversationLabel, resumeUnavailableMessage } from '../lib/conversation-provider'
 import './TranscriptViewer.css'
 
 export interface TranscriptViewerProps {
@@ -61,6 +62,8 @@ export interface TranscriptViewerProps {
   error: string | null
   onClose: () => void
   onRetry: () => void
+  /** False when the answer was "unsupported": retrying cannot change it, so no Retry. */
+  canRetry?: boolean
   /**
    * #9649 — everything below is optional and computed by the caller (this
    * component stays presentational). A caller passing none of it renders the
@@ -79,6 +82,8 @@ export interface TranscriptViewerProps {
   /** The server's refusal of the last takeover; null when none. */
   takeoverRefusal?: string | null
   onTakeOver?: () => void
+  /** The conversation's provider as the listing recorded it; null when none was. */
+  provider?: string | null
   /** Refresh the conversation list to see whether the holder let go. */
   onRecheck?: () => void
 }
@@ -203,9 +208,9 @@ export function withTranscriptToolFields(messages: ChatMessage[]): ChatMessage[]
 const NO_MESSAGES: ChatMessage[] = []
 
 export function TranscriptViewer({
-  conversationId, status, messages, error, onClose, onRetry,
+  conversationId, status, messages, error, onClose, onRetry, canRetry = true,
   canTakeOver = false, held = false, holderName = 'another app',
-  takeoverPending = false, takeoverRefusal = null, onTakeOver, onRecheck,
+  takeoverPending = false, takeoverRefusal = null, onTakeOver, onRecheck, provider = null,
 }: TranscriptViewerProps) {
   // Whether this open of the viewer ever saw the holder banner: once it has, a
   // free conversation says it is no longer open elsewhere, so the banner going
@@ -218,6 +223,12 @@ export function TranscriptViewer({
   // or the menu); "Take over" once a holder was seen or a refusal came back.
   const neverHeld = !held && !sawHolder && !takeoverRefusal
   const showReason = held && !takeoverPending
+  // #7828: Resume is not possible for every provider's conversation; the control
+  // stays visible, disabled, with the reason tied to it.
+  const resumeBlockedReason = resumeUnavailableMessage(provider)
+  const resumeBlocked = !conversationCanResume(provider)
+  const reasonText = resumeBlocked ? resumeBlockedReason : `Close it in ${holderName} to take over.`
+  const showAnyReason = resumeBlocked || showReason
 
   // #9667: nothing is drawn until the transcript is ready, yet `messages` is a
   // new array on every replayed frame while loading — so the helper (a JSON
@@ -259,7 +270,9 @@ export function TranscriptViewer({
       </p>
       {held && (
         <p className="transcript-viewer-holder-banner" role="status" data-testid="transcript-viewer-holder-banner">
-          Open in {holderName}. Read-only here until it is closed there.
+          {resumeBlocked
+            ? `Open in ${holderName}. Read-only here.`
+            : `Open in ${holderName}. Read-only here until it is closed there.`}
         </p>
       )}
       {!held && showTakeOver && (sawHolder || !!takeoverRefusal) && (
@@ -306,24 +319,24 @@ export function TranscriptViewer({
               type="button"
               className="transcript-viewer-button transcript-viewer-button-tall"
               data-testid="transcript-viewer-take-over"
-              disabled={held || takeoverPending}
-              aria-describedby={showReason ? 'transcript-viewer-take-over-reason' : undefined}
+              disabled={held || takeoverPending || resumeBlocked}
+              aria-describedby={showAnyReason ? 'transcript-viewer-take-over-reason' : undefined}
               onClick={onTakeOver}
             >
-              {neverHeld
-                ? (takeoverPending ? 'Resuming…' : 'Resume')
+              {neverHeld || resumeBlocked
+                ? (takeoverPending ? 'Resuming…' : resumeConversationLabel(provider))
                 : (takeoverPending ? 'Taking over…' : 'Take over')}
             </button>
-            {showReason && (
+            {showAnyReason && (
               <span
                 id="transcript-viewer-take-over-reason"
                 className="transcript-viewer-takeover-reason"
                 data-testid="transcript-viewer-take-over-reason"
               >
-                Close it in {holderName} to take over.
+                {reasonText}
               </span>
             )}
-            {held && onRecheck && (
+            {held && onRecheck && !resumeBlocked && (
               <button
                 type="button"
                 className="transcript-viewer-button transcript-viewer-button-tall"
@@ -335,7 +348,7 @@ export function TranscriptViewer({
             )}
           </div>
         )}
-        {status === 'error' && (
+        {status === 'error' && canRetry && (
           <button
             type="button"
             className="transcript-viewer-button"

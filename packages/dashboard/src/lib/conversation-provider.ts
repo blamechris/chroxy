@@ -31,6 +31,22 @@ export function transcriptUnsupportedMessage(provider: string | null | undefined
 }
 
 /**
+ * Whether Resume can work for a conversation of this provider. Mirrors what the
+ * daemon accepts for `resume_conversation`: a Claude-store conversation (or one
+ * with no recorded provider, an older daemon) or a Codex thread. Any other
+ * provider's conversation is view-only here.
+ */
+export function conversationCanResume(provider: string | null | undefined): boolean {
+  return !provider || provider === 'claude' || provider === 'codex'
+}
+
+/** Why Resume is unavailable for this provider's conversation; null when it is available. */
+export function resumeUnavailableMessage(provider: string | null | undefined): string | null {
+  if (conversationCanResume(provider)) return null
+  return `${conversationProviderLabel(provider)} conversations can't be resumed from here.`
+}
+
+/**
  * Label for the Resume action. Claude (and untagged) conversations resume their
  * native context; a Codex thread is taken over by the Codex provider, which is
  * a different operation and is named as such.

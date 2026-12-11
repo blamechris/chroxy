@@ -711,6 +711,8 @@ export interface TranscriptViewerState {
   error: string | null;
   /** #7828: the conversation's provider, sent with the request and used to word a refusal. */
   provider?: string | null;
+  /** #7828: the server answered `unsupported`, so retrying cannot help. */
+  unsupported?: boolean;
   /**
    * #9649: a "Take over" (`resume_conversation`) for the conversation shown is in
    * flight. Cleared by the outcome, a 30 s safety timer, a new fetch or close.

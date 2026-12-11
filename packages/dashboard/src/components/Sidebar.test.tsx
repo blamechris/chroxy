@@ -220,6 +220,54 @@ describe('Sidebar', () => {
     expect(onResumeSession).toHaveBeenCalledWith('cx2', '/home/user/projects/api', 'codex')
   })
 
+  it('#7828: a free row whose provider cannot be resumed opens the viewer with its provider and never resumes', () => {
+    const onResumeSession = vi.fn()
+    const onViewConversation = vi.fn()
+    const repos = makeRepos([{ resumableSessions: [{
+      conversationId: 'gm1', preview: 'Gemini chat', modifiedAt: '2026-12-05', cwd: '/home/user/projects/api',
+      provider: 'gemini', inUseLabel: null,
+    }] }])
+    renderSidebar({ repos, onResumeSession, onViewConversation })
+    fireEvent.click(screen.getByTestId('resumable-item-gm1'))
+    expect(onViewConversation).toHaveBeenCalledWith('gm1', '/home/user/projects/api', 'gemini')
+    expect(onResumeSession).not.toHaveBeenCalled()
+    const dot = screen.getByTestId('resumable-item-gm1').querySelector('.sidebar-resumable-dot')
+    expect(dot).toHaveAttribute('title', 'Opens read-only')
+    expect(screen.getByTestId('resumable-view-only-gm1')).toHaveTextContent('View only')
+  })
+
+  describe('#7828: one id listed under two providers', () => {
+    const SAME = { conversationId: 'dup1', modifiedAt: '2026-12-05', cwd: '/home/user/projects/api' }
+    const dupRepos = () => makeRepos([{ resumableSessions: [
+      { ...SAME, preview: 'Claude copy', provider: 'claude' },
+      { ...SAME, preview: 'Codex copy', provider: 'codex' },
+    ] }])
+
+    it('both rows render with no duplicate-key warning', () => {
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => {})
+      renderSidebar({ repos: dupRepos() })
+      const warned = spy.mock.calls.some(c => String(c[0]).includes('same key'))
+      spy.mockRestore()
+      expect(warned).toBe(false)
+      expect(screen.getAllByTestId('resumable-item-dup1')).toHaveLength(2)
+    })
+
+    it('right-click and the keyboard path each name the row they came from', () => {
+      const onContextMenu = vi.fn()
+      renderSidebar({ repos: dupRepos(), onContextMenu })
+      const [first, second] = screen.getAllByTestId('resumable-item-dup1')
+      fireEvent.contextMenu(first!)
+      fireEvent.contextMenu(second!)
+      fireEvent.keyDown(second!, { key: 'ContextMenu' })
+      const targets = onContextMenu.mock.calls.map(c => c[0])
+      expect(targets).toEqual([
+        { type: 'resumable', conversationId: 'dup1', provider: 'claude' },
+        { type: 'resumable', conversationId: 'dup1', provider: 'codex' },
+        { type: 'resumable', conversationId: 'dup1', provider: 'codex' },
+      ])
+    })
+  })
+
   describe('#9649: a resumable row another app holds', () => {
     function renderHeld() {
       const onResumeSession = vi.fn()
@@ -682,7 +730,7 @@ describe('Sidebar', () => {
       fireEvent.keyDown(row, { key: 'F10', shiftKey: true })
       expect(onContextMenu).toHaveBeenCalledTimes(1)
       expect(onContextMenu).toHaveBeenCalledWith(
-        { type: 'resumable', conversationId: 'c1' },
+        { type: 'resumable', conversationId: 'c1', provider: null },
         expect.objectContaining({
           clientX: 230,
           clientY: 112,

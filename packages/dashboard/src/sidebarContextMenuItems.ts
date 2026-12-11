@@ -24,7 +24,8 @@ import type { SessionInfo, ConversationSummary } from '@chroxy/store-core'
 import type { ContextMenuItem } from './components/SessionContextMenu'
 import type { ContextMenuTarget } from './components/Sidebar'
 import { sessionGroupKey } from './utils/repoLabel'
-import { resumeConversationLabel } from './lib/conversation-provider'
+import { findConversation } from './utils/findConversation'
+import { conversationCanResume, resumeConversationLabel } from './lib/conversation-provider'
 
 export interface BuildSidebarContextMenuItemsArgs {
   /** Current right-click target. */
@@ -254,7 +255,7 @@ export function buildSidebarContextMenuItems(
     // which left SessionContextMenu rendering nothing while still swallowing
     // the browser's native menu — a silent dead-click on the row.
     const conversationId = target.conversationId
-    const conv = conversationHistory.find(c => c.conversationId === conversationId)
+    const conv = findConversation(conversationHistory, conversationId, target.provider)
     // cwd is opportunistic: a conversation row can be shown for a project
     // whose history record we haven't fetched yet. The resume call still
     // works server-side without cwd (the server falls back to the project
@@ -262,18 +263,19 @@ export function buildSidebarContextMenuItems(
     // already have it.
     const cwd = conv?.cwd ?? undefined
     return [
-      {
+      // #7828: Resume is absent for a provider whose conversations cannot be
+      // resumed from here, so the menu never offers it and refuses.
+      ...(conversationCanResume(conv?.provider) ? [{
         id: 'resume',
         // #7828: worded per provider — a Claude conversation resumes its native
         // context, a Codex thread is taken over by Codex.
         label: resumeConversationLabel(conv?.provider),
         onClick: () => resumeConversation(conversationId, cwd, conv?.provider ?? null),
-      },
+      }] : []),
       {
         // #6863 — read-only viewer, additive alongside Resume. Always
-        // enabled (unlike Resume, which the server can refuse for a
-        // capability-gated provider) since the endpoint it drives reads
-        // straight off disk and works for every provider.
+        // offered: it reads straight off disk and starts nothing. A provider
+        // whose transcripts Chroxy cannot replay says so in the viewer.
         id: 'view',
         label: 'View Transcript (read-only)',
         onClick: () => viewConversation(conversationId, cwd, conv?.provider ?? undefined),

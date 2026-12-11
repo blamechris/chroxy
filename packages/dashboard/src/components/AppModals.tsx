@@ -85,7 +85,7 @@ export interface AppModalsProps {
    */
   transcriptViewerTakeover?: Pick<
     TranscriptViewerProps,
-    'canTakeOver' | 'held' | 'holderName' | 'takeoverPending' | 'takeoverRefusal' | 'onTakeOver' | 'onRecheck'
+    'canTakeOver' | 'provider' | 'held' | 'holderName' | 'takeoverPending' | 'takeoverRefusal' | 'onTakeOver' | 'onRecheck'
   >
   onTranscriptViewerClose: () => void
   onTranscriptViewerRetry: (conversationId: string) => void
@@ -215,6 +215,7 @@ export function AppModals(props: AppModalsProps) {
           status={props.transcriptViewer.status}
           messages={props.transcriptViewer.messages}
           error={props.transcriptViewer.error}
+          canRetry={!props.transcriptViewer.unsupported}
           onClose={props.onTranscriptViewerClose}
           onRetry={() => {
             if (props.transcriptViewer.conversationId) {
