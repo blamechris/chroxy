@@ -40,7 +40,7 @@
  * unless the caller passes `canTakeOver` (so every existing caller renders
  * exactly as before). Nothing else in this tree can spawn a session.
  */
-import { useCallback, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import type { ChatMessage, ExpiredPermissionTurnSummary } from '@chroxy/store-core'
 import { Modal } from './Modal'
 import { ChatView, type ChatViewMessage } from './ChatView'
@@ -154,6 +154,51 @@ export function transcriptRenderMessage(
   return null
 }
 
+/**
+ * #9652 — a tool call in a closed transcript arrives exactly as
+ * `jsonl-reader.js` records it: the tool's name in `tool`, the call's input as
+ * a JSON string in `content`, and no tool-use id or structured input (the
+ * on-disk log pairs results by id, but the replay frames carry neither). The
+ * live renderers (ToolBubble, ToolGroup) read `toolUseId` / `toolInput`, so
+ * without this a call fell through to the plain text row and showed its raw
+ * input JSON with no tool name. Rebuild those fields from what the frame does
+ * carry and let the one live renderer draw it — no second summarizer.
+ *
+ * Never throws: an empty `content` leaves no input, unparseable (or non-object)
+ * `content` is kept as the streamed-input text (the plain-text summary), and a missing name is "Tool".
+ * `toolResult: ''` marks the call settled: a closed conversation has nothing in
+ * flight, and the transcript records no results, so without it every bubble
+ * would show the running pulse for ever. Messages that are not bare tool calls
+ * (live-shaped ones with an id or input already) are returned untouched.
+ */
+export function withTranscriptToolFields(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map((m) => {
+    if (m.type !== 'tool_use' || m.toolUseId || m.toolInput) return m
+    let toolInput: ChatMessage['toolInput']
+    let toolInputPartial: string | undefined
+    if (typeof m.content === 'string' && m.content.trim() !== '') {
+      try {
+        const parsed: unknown = JSON.parse(m.content)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          toolInput = parsed as Record<string, unknown>
+        } else {
+          toolInputPartial = m.content
+        }
+      } catch {
+        toolInputPartial = m.content
+      }
+    }
+    return {
+      ...m,
+      tool: m.tool || 'Tool',
+      toolUseId: m.id,
+      toolInput,
+      ...(toolInputPartial !== undefined ? { toolInputPartial } : null),
+      toolResult: m.toolResult ?? '',
+    }
+  })
+}
+
 export function TranscriptViewer({
   conversationId, status, messages, error, onClose, onRetry,
   canTakeOver = false, held = false, holderName = 'another app',
@@ -171,10 +216,12 @@ export function TranscriptViewer({
   const neverHeld = !held && !sawHolder && !takeoverRefusal
   const showReason = held && !takeoverPending
 
+  const toolMessages = useMemo(() => withTranscriptToolFields(messages), [messages])
+
   // Same pure pipeline the live session view uses (filter system events,
   // group contiguous tool runs, flatten) — reuse, not a fork.
   const { chatMessages, chatToolGroupPayloads, chatTailMessageId, storeMsgMap, permissionExpiredSummaries } = useChatMessages({
-    storeMessages: messages,
+    storeMessages: toolMessages,
     streamingMessageId: null,
     // #7365 (review round 3, Critical #1) — this data source is the raw
     // on-disk Claude Code JSONL transcript (jsonl-reader.js), which never
