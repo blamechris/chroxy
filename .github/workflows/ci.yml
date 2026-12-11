@@ -2396,13 +2396,14 @@ jobs:
         # and page width at 5 widths × 2 headers, the badge offered from the
         # menu, named controls, a short-window menu scroll and the model
         # hand-off, then #9420's popover bound (a 320 and a 280px window, and a
-        # re-fit when the trigger moves) and the 640px wrap case. 45 is the exact
-        # Chromium count; the floor catches a run that discovered nothing (#7447's
+        # re-fit when the trigger moves) and the 640px wrap case, then #9076's five
+        # caption cases (3 widths, the click-to-focus and the menu pair). 50 is the
+        # exact Chromium count; the floor catches a run that discovered nothing (#7447's
         # class).
         run: |
           set -o pipefail
           node packages/dashboard/scripts/header-layout.test.mjs | tee /tmp/chroxy-header-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 45 cat /tmp/chroxy-header-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 50 cat /tmp/chroxy-header-layout.tap > /dev/null
 
       - name: Verify session tab bar layout
         # #9422 — the real SessionBar and ViewSwitcher in the dashboard's grid shell

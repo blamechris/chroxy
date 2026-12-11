@@ -17,6 +17,11 @@ import { ChatSettingsDropdown } from '../src/components/ChatSettingsDropdown'
 // right header zones leave the center column about 500px), and "phone"
 // exercises the 600px media query. The test measures every control against
 // every option it can show.
+// #9076: the captions are never hidden at a narrow width any more (the real
+// header gives a column that cannot hold a captioned pair to the overflow menu
+// instead, which header-layout.test.mjs covers against the real AppHeader), so
+// these unmanaged columns are the narrowest that hold the captioned row: "tight"
+// and "gate-off" 540, "phone" 420.
 const params = new URLSearchParams(window.location.search)
 const LEVEL_IDS = (params.get('levels') ?? '').split(',').filter(Boolean)
 const SELECTED_LEVEL = params.get('selected') ?? ''
@@ -80,8 +85,8 @@ function HeaderLayoutFixture() {
   return (
     <main style={{ display: 'flex', flexDirection: 'column', gap: 24, alignItems: 'flex-start' }}>
       <HeaderCase name="roomy" centerWidth={900} sandbox="read-only" />
-      <HeaderCase name="tight" centerWidth={500} sandbox="workspace-write" />
-      <HeaderCase name="phone" centerWidth={330} sandbox="workspace-write" />
+      <HeaderCase name="tight" centerWidth={540} sandbox="workspace-write" />
+      <HeaderCase name="phone" centerWidth={420} sandbox="workspace-write" />
       {/* No badge: the shape every non-codex session renders (model button,
           permission, thinking). With nothing shrinkable in the row, this is
           where a wrapper that refuses to shrink would first show as a control
@@ -92,7 +97,7 @@ function HeaderLayoutFixture() {
           labels the value never shows. The control must size to "Accept
           Edits", not to them, or the five controls no longer fit the tight
           column. */}
-      <HeaderCase name="gate-off" centerWidth={500} sandbox="workspace-write" gateOff />
+      <HeaderCase name="gate-off" centerWidth={540} sandbox="workspace-write" gateOff />
     </main>
   )
 }

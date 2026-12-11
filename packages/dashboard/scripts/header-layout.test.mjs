@@ -331,6 +331,123 @@ async function measureCollapse(page) {
     }
   })
 
+  // #9076: the permission-mode and thinking-level selectors carry a visible caption
+  // (a real <label> for the select), so `Approve` reads as the selected mode and
+  // not as a button. The caption and its select are one unit: on one line, never
+  // overlapping a neighbour, and moved into the overflow menu together.
+  const CAPTION_QUERY = '&mode=approve&sandbox=none&ci=none'
+  const CAPTION_WIDTHS = [1660, 1180, 640]
+  const CAPTIONS = { permission: 'Permissions', thinking: 'Thinking' }
+  const MENU_CAPTIONS = { permission: 'Permission mode', thinking: 'Thinking level' }
+
+  // For each of the two selects: where it is (inline or collapsed) and the geometry of
+  // the caption and select inside the row, plus every inline control's box in order.
+  async function measureCaptions(page) {
+    return page.evaluate(() => {
+      const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom } }
+      const center = document.querySelector('.header-center')
+      const inline = [...center.children].filter(el => el.dataset.kind && el.dataset.collapsed !== 'true')
+      const out = { order: inline.map(el => ({ kind: el.dataset.kind, ...box(el) })), kinds: {} }
+      for (const kind of ['permission', 'thinking']) {
+        const root = center.querySelector(`.header-select-fit[data-kind="${kind}"]`)
+        const caption = root.querySelector('label')
+        const select = root.querySelector('select')
+        const cs = getComputedStyle(caption)
+        out.kinds[kind] = {
+          collapsed: root.dataset.collapsed === 'true',
+          text: caption.textContent,
+          htmlFor: caption.htmlFor,
+          selectId: select.id,
+          display: cs.display,
+          visibility: cs.visibility,
+          caption: box(caption),
+          select: box(select),
+          root: box(root),
+          clipped: caption.scrollWidth > caption.clientWidth + 1,
+        }
+      }
+      return out
+    })
+  }
+
+  for (const width of CAPTION_WIDTHS) {
+    test(`${width}px: each caption is on one line with its select, clear of its neighbours, and clipped by nothing`, async () => {
+      const page = await openCollapsePage(width, CAPTION_QUERY)
+      try {
+        const m = await measureCaptions(page)
+        const inlineKinds = []
+        for (const kind of ['permission', 'thinking']) {
+          const k = m.kinds[kind]
+          assert.equal(k.text, CAPTIONS[kind], `${kind} caption text`)
+          assert.equal(k.htmlFor, k.selectId, `${kind} caption is the label of its select`)
+          if (k.collapsed) continue
+          inlineKinds.push(kind)
+          assert.notEqual(k.display, 'none', `${kind} caption is shown at ${width}px`)
+          assert.equal(k.visibility, 'visible', `${kind} caption is visible`)
+          const captionMid = (k.caption.top + k.caption.bottom) / 2
+          const selectMid = (k.select.top + k.select.bottom) / 2
+          assert.ok(Math.abs(captionMid - selectMid) <= 3, `${kind}: caption and select share a line (centres ${captionMid.toFixed(1)} vs ${selectMid.toFixed(1)})`)
+          assert.ok(k.caption.right <= k.select.left + 0.5, `${kind}: the caption ends (${k.caption.right.toFixed(1)}) before its select begins (${k.select.left.toFixed(1)})`)
+          assert.ok(k.caption.left >= k.root.left - 0.5 && k.select.right <= k.root.right + 0.5, `${kind}: the pair sits inside its own wrapper`)
+          assert.ok(!k.clipped, `${kind}: the caption shows all of its text`)
+        }
+        for (let i = 1; i < m.order.length; i++) {
+          assert.ok(m.order[i - 1].right <= m.order[i].left + 0.5, `${m.order[i - 1].kind} ends (${m.order[i - 1].right.toFixed(1)}) before ${m.order[i].kind} begins (${m.order[i].left.toFixed(1)})`)
+        }
+        if (width === 1660) assert.deepEqual(inlineKinds, ['permission', 'thinking'], 'a roomy window keeps both pairs inline (the sweep is not vacuous)')
+        if (width === 640) assert.deepEqual(inlineKinds, [], 'a squeezed window gives both pairs to the menu (the sweep is not vacuous)')
+        // Nothing in the header is clipped: no inline control is cut or past the column.
+        const { inline } = await measureCollapse(page)
+        const cut = inline.controls.filter(c => !c.collapsed && (c.cut || c.left < inline.column.left - 0.5 || c.right > inline.column.right + 0.5)).map(c => c.kind)
+        assert.deepEqual(cut, [], 'nothing left in the row is clipped')
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  test('1660px: a click on a caption focuses its select', async () => {
+    const page = await openCollapsePage(1660, CAPTION_QUERY)
+    try {
+      for (const kind of ['permission', 'thinking']) {
+        await page.locator(`.header-select-fit[data-kind="${kind}"] label`).click()
+        assert.equal(await page.evaluate(() => `${document.activeElement?.tagName}:${document.activeElement?.dataset.kind}`), `SELECT:${kind}`, `${kind}: clicking its caption puts focus in its select`)
+        await page.evaluate(() => document.activeElement?.blur())
+      }
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('640px: the pair moves into the overflow menu together, caption included', async () => {
+    const page = await openCollapsePage(640, CAPTION_QUERY)
+    try {
+      await page.getByTestId('header-overflow-trigger').click()
+      for (const kind of ['permission', 'thinking']) {
+        const row = page.locator(`[data-testid="header-overflow-controls"] [data-control="${kind}"]`)
+        assert.equal(await row.count(), 1, `${kind} is offered by the menu`)
+        const caption = row.locator('label')
+        const select = row.locator('select')
+        assert.equal(await caption.isVisible(), true, `${kind} caption is visible in the menu`)
+        assert.equal((await caption.textContent()), MENU_CAPTIONS[kind])
+        const c = await caption.boundingBox()
+        const sel = await select.boundingBox()
+        assert.ok(c.y + c.height <= sel.y + 0.5 || c.x + c.width <= sel.x + 0.5, `${kind}: the caption does not overlap its select`)
+        assert.ok(c.x >= 0 && c.x + c.width <= 640 && sel.x >= 0 && sel.x + sel.width <= 640, `${kind}: both are on screen`)
+        await caption.click()
+        assert.equal(await page.evaluate(() => `${document.activeElement?.tagName}:${document.activeElement?.dataset.kind}`), `SELECT:${kind}`, `${kind}: clicking its menu caption focuses its select`)
+      }
+      // The row keeps one live copy: the inline wrapper of each is hidden and inert, caption with it.
+      const hiddenInline = await page.evaluate(() => ['permission', 'thinking'].map(kind => {
+        const root = document.querySelector(`.header-center .header-select-fit[data-kind="${kind}"]`)
+        return root.dataset.collapsed === 'true' && root.inert && getComputedStyle(root.querySelector('label')).visibility === 'hidden'
+      }))
+      assert.deepEqual(hiddenInline, [true, true])
+    } finally {
+      await page.close()
+    }
+  })
+
   for (const { query, label } of [{ query: '', label: '' }, { query: ACP_QUERY, label: 'acp ' }]) {
     for (const width of REACH_WIDTHS) {
       test(`${label}${width}px: the dev-preview link, CI chip, bell and More actions are on screen and the page does not scroll sideways`, async () => {

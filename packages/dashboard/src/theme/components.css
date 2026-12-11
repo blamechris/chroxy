@@ -246,9 +246,11 @@
 /* #9580: the root holds an optional caption beside the sized one-cell grid. */
 .header-select-fit {
   display: inline-flex;
+  flex-wrap: nowrap;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 .header-select-fit-cell {
   display: inline-grid;
@@ -263,18 +265,11 @@
   font-size: var(--text-xs);
   color: var(--text-secondary);
   white-space: nowrap;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
-/* The captions are the first thing to go in a tight column (a codex session's
-   sandbox badge at an ordinary desktop width, #8618; a phone). Each select keeps
-   its aria-label and its explanatory title, and the overflow menu captions every
-   control it holds, so nothing is left unnamed. */
-@container (max-width: 720px) {
-  .header-control-caption {
-    display: none;
-  }
-}
+/* #9076: a caption is never hidden at a narrow width, and never leaves its
+   select: the caption and the select are one unit, so a column that cannot hold
+   both moves both into the overflow menu (#8629) rather than showing a bare
+   value. The caption is a <label> for its select, not a button. */
 .header-select-fit-sizer {
   visibility: hidden;
   pointer-events: none;

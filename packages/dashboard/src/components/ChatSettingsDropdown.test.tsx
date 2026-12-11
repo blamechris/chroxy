@@ -936,3 +936,130 @@ describe('model header clarity (#9580)', () => {
     expect(COLLAPSIBLE_HEADER_KINDS.slice(0, 2)).toEqual(['model', 'model-pin'])
   })
 })
+
+// #9076: the permission-mode and thinking-level selectors are named on screen by
+// a real <label> tied to the select, so `Approve` reads as the selected mode and
+// not as a button. The caption and its select are one unit.
+describe('permission and thinking captions (#9076)', () => {
+  const shown = { showThinkingLevel: true, thinkingLevel: 'default' }
+  const labelsFor = (container: HTMLElement) => Array.from(container.querySelectorAll('label'))
+  const captionOf = (container: HTMLElement, text: string) =>
+    labelsFor(container).find(l => l.textContent === text) as HTMLLabelElement | undefined
+
+  it('header: each select has a real label with its caption, tied by htmlFor and id', () => {
+    const { container } = renderDropdown(shown)
+    const permissionCaption = captionOf(container, 'Permissions')!
+    const thinkingCaption = captionOf(container, 'Thinking')!
+    const permission = container.querySelector('select[data-kind="permission"]') as HTMLSelectElement
+    const thinking = container.querySelector('select[data-kind="thinking"]') as HTMLSelectElement
+    expect(permissionCaption).toBeDefined()
+    expect(thinkingCaption).toBeDefined()
+    expect(permission.id).not.toBe('')
+    expect(thinking.id).not.toBe('')
+    expect(permission.id).not.toBe(thinking.id)
+    expect(permissionCaption.htmlFor).toBe(permission.id)
+    expect(thinkingCaption.htmlFor).toBe(thinking.id)
+    expect(permissionCaption.control).toBe(permission)
+    expect(thinkingCaption.control).toBe(thinking)
+    // One unit: the caption sits in the same wrapper as its select.
+    expect(permissionCaption.closest('.header-select-fit')).not.toBeNull()
+    expect(permissionCaption.closest('.header-select-fit')).toBe(permission.closest('.header-select-fit'))
+    expect(thinkingCaption.closest('.header-select-fit')).not.toBeNull()
+    expect(thinkingCaption.closest('.header-select-fit')).toBe(thinking.closest('.header-select-fit'))
+  })
+
+  it('header: the captions are visible text, not hidden from the accessibility tree', () => {
+    const { container } = renderDropdown(shown)
+    for (const text of ['Permissions', 'Thinking']) {
+      const caption = captionOf(container, text)!
+      expect(caption.getAttribute('aria-hidden'), text).toBeNull()
+      expect(caption.closest('[aria-hidden="true"]'), text).toBeNull()
+    }
+  })
+
+  it('header: accessible names are unchanged', () => {
+    renderDropdown(shown)
+    expect(screen.getByRole('combobox', { name: 'Permissions' })).toBeInTheDocument()
+    expect(screen.getByRole('combobox', { name: 'Thinking level' })).toBeInTheDocument()
+  })
+
+  it('header: a click on a caption activates its select', () => {
+    const { container } = renderDropdown(shown)
+    const permission = container.querySelector('select[data-kind="permission"]') as HTMLSelectElement
+    const onClick = vi.fn()
+    permission.addEventListener('click', onClick)
+    fireEvent.click(captionOf(container, 'Permissions')!)
+    expect(onClick).toHaveBeenCalledTimes(1)
+  })
+
+  it('menu: the full-word captions are real labels for the live selects, with the same accessible names', () => {
+    const { container } = renderDropdown({ ...shown, placement: 'menu', collapsedKinds: new Set(['permission', 'thinking']) })
+    const permissionCaption = captionOf(container, 'Permission mode')!
+    const thinkingCaption = captionOf(container, 'Thinking level')!
+    expect(permissionCaption.control).toBe(screen.getByRole('combobox', { name: 'Permission mode' }))
+    expect(thinkingCaption.control).toBe(screen.getByRole('combobox', { name: 'Thinking level' }))
+    expect(permissionCaption.control!.id).not.toBe('')
+    expect(permissionCaption.closest('[data-control="permission"]')).not.toBeNull()
+    expect(permissionCaption.closest('[data-control="permission"]')).toBe(permissionCaption.control!.closest('[data-control="permission"]'))
+  })
+
+  it('header and menu instances never share an id', () => {
+    const header = renderDropdown({ ...shown, collapsedKinds: new Set(['permission', 'thinking']) })
+    const menu = renderDropdown({ ...shown, placement: 'menu', collapsedKinds: new Set(['permission', 'thinking']) })
+    const ids = Array.from(document.querySelectorAll('select[data-kind]')).map(s => s.id)
+    expect(ids).toHaveLength(4)
+    expect(new Set(ids).size).toBe(4)
+    header.unmount()
+    menu.unmount()
+  })
+
+  it('a collapsed header pair keeps its captions inside the hidden, inert wrapper (the menu has the live copy)', () => {
+    const { container } = renderDropdown({ ...shown, collapsedKinds: new Set(['permission', 'thinking']) })
+    for (const [kind, text] of [['permission', 'Permissions'], ['thinking', 'Thinking']] as const) {
+      const wrapper = container.querySelector(`[data-kind="${kind}"][data-collapsed="true"]`) as HTMLElement
+      expect(wrapper.hasAttribute('inert'), kind).toBe(true)
+      expect(wrapper.contains(captionOf(container, text)!), kind).toBe(true)
+    }
+  })
+
+  describe('a select that is not rendered has no caption', () => {
+    it('thinking: showThinkingLevel is false (a provider without thinking levels)', () => {
+      const { container } = renderDropdown({ showThinkingLevel: false })
+      expect(container.querySelector('select[data-kind="thinking"]')).toBeNull()
+      expect(captionOf(container, 'Thinking')).toBeUndefined()
+      expect(captionOf(container, 'Permissions')).toBeDefined()
+    })
+
+    it('permission: the provider hides the permission switch (showPermissionMode false)', () => {
+      const { container } = renderDropdown({ ...shown, showPermissionMode: false })
+      expect(container.querySelector('select[data-kind="permission"]')).toBeNull()
+      expect(captionOf(container, 'Permissions')).toBeUndefined()
+      expect(captionOf(container, 'Thinking')).toBeDefined()
+    })
+
+    it('permission: no modes on offer', () => {
+      const { container } = renderDropdown({ ...shown, availablePermissionModes: [] })
+      expect(container.querySelector('select[data-kind="permission"]')).toBeNull()
+      expect(captionOf(container, 'Permissions')).toBeUndefined()
+    })
+
+    it('neither: a read-only session with no selects renders no label at all', () => {
+      const { container } = renderDropdown({ availableModels: [], readOnlyModel: 'Provider default', showPermissionMode: false, showThinkingLevel: false })
+      expect(container.querySelector('select')).toBeNull()
+      expect(labelsFor(container)).toHaveLength(0)
+    })
+
+    it('menu: only the collapsed control is rendered, with only its own caption', () => {
+      const { container } = renderDropdown({ ...shown, placement: 'menu', collapsedKinds: new Set(['thinking']) })
+      expect(container.querySelector('select[data-kind="permission"]')).toBeNull()
+      expect(captionOf(container, 'Permission mode')).toBeUndefined()
+      expect(captionOf(container, 'Thinking level')).toBeDefined()
+      expect(labelsFor(container).filter(l => l.control === null)).toHaveLength(0)
+    })
+
+    it('menu: nothing collapsed renders no caption', () => {
+      const { container } = renderDropdown({ ...shown, placement: 'menu' })
+      expect(labelsFor(container)).toHaveLength(0)
+    })
+  })
+})
