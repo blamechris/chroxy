@@ -76,6 +76,8 @@ export interface SessionTabData {
   // drawn as a ring on the tab dot.
   declaredStatus?: DeclaredStatus
   lastActivityAt?: number
+  // #8706: the last event this client saw for the session (`lastClientActivityAt`).
+  clientActivityAt?: number | null
 }
 
 /**
@@ -635,6 +637,8 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                   observedLabel={dotLabel}
                   declaredStatus={session.declaredStatus}
                   lastActivityAt={session.lastActivityAt}
+                  clientActivityAt={session.clientActivityAt}
+                  working={effectiveStatus === 'working'}
                 />
               )
             })()}

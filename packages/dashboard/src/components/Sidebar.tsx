@@ -67,6 +67,8 @@ export interface ActiveSessionNode {
   // as a ring on the dot with a tooltip carrying both ages.
   declaredStatus?: DeclaredStatus
   lastActivityAt?: number
+  // #8706: the last event this client saw for the session (`lastClientActivityAt`).
+  clientActivityAt?: number | null
 }
 
 export interface ResumableSessionNode {
@@ -1080,6 +1082,8 @@ export function Sidebar({
                                 observedLabel={statusTitle}
                                 declaredStatus={session.declaredStatus}
                                 lastActivityAt={session.lastActivityAt}
+                                clientActivityAt={session.clientActivityAt}
+                                working={status === 'working'}
                               />
                               <span className="sidebar-session-name">{session.name}</span>
                               {session.worktree && (

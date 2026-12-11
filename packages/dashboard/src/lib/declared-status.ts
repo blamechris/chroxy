@@ -32,7 +32,7 @@ export interface DeclaredStatusView {
   summary: string
   next: string | null
   declaredAgo: string
-  /** null when the session's last daemon event time is unknown. */
+  /** null when no event time can be vouched for. */
   lastEventAgo: string | null
 }
 
@@ -52,33 +52,66 @@ export function formatAge(ms: number): string {
   return `${Math.floor(hours / 24)} d ago`
 }
 
+/**
+ * What the dashboard knows about a session's recent events.
+ * - `serverAt`: `lastActivityAt` from the last session list (only as fresh as
+ *   that list; the daemon does not push it per event).
+ * - `clientAt`: the last event THIS client saw for the session
+ *   (`lastClientActivityAt`), null until it has seen one.
+ * - `working`: the session is observed working (busy, streaming, not idle or
+ *   active agents).
+ */
+export interface DeclaredActivity {
+  serverAt?: number | null
+  clientAt?: number | null
+  working?: boolean
+}
+
+const isTs = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
+
+/**
+ * The time of the last event we can vouch for: the larger of the server's and
+ * this client's. A working session this client has seen no event for has no
+ * vouched time (the server's list time may be many minutes behind a live turn),
+ * so it returns null rather than a possibly false age.
+ */
+export function lastKnownEventAt(activity: DeclaredActivity): number | null {
+  const times = [activity.serverAt, activity.clientAt].filter(isTs)
+  if (activity.working && !isTs(activity.clientAt)) return null
+  return times.length ? Math.max(...times) : null
+}
+
+/**
+ * Stale = declared running, not vouched fresh. A working session with no
+ * client-observed event is never stale (we cannot tell); otherwise the freshest
+ * known event, or the declaration time when none is known, must be at least
+ * DECLARED_RUNNING_STALE_MS old.
+ */
 export function isDeclaredRunningStale(
   status: Pick<DeclaredStatus, 'state' | 'updatedAt'>,
-  lastActivityAt: number | null | undefined,
+  activity: DeclaredActivity,
   now: number,
 ): boolean {
   if (status.state !== 'running') return false
-  const since = typeof lastActivityAt === 'number' && Number.isFinite(lastActivityAt)
-    ? lastActivityAt
-    : status.updatedAt
+  if (activity.working && !isTs(activity.clientAt)) return false
+  const since = lastKnownEventAt(activity) ?? status.updatedAt
   return now - since >= DECLARED_RUNNING_STALE_MS
 }
 
 export function describeDeclaredStatus(
   status: DeclaredStatus | null | undefined,
-  lastActivityAt: number | null | undefined,
+  activity: DeclaredActivity,
   now: number,
 ): DeclaredStatusView | null {
   if (!status) return null
-  const stale = isDeclaredRunningStale(status, lastActivityAt, now)
+  const lastEventAt = lastKnownEventAt(activity)
+  const stale = isDeclaredRunningStale(status, activity, now)
   const ring: DeclaredRing = stale ? 'stale' : status.state
   const label = status.state.toUpperCase()
   const summary = boundText(status.summary)
   const next = status.next ? boundText(status.next) : null
   const declaredAgo = formatAge(now - status.updatedAt)
-  const lastEventAgo = typeof lastActivityAt === 'number' && Number.isFinite(lastActivityAt)
-    ? formatAge(now - lastActivityAt)
-    : null
+  const lastEventAgo = lastEventAt !== null ? formatAge(now - lastEventAt) : null
   const parts = [stale ? `${label} (stale)` : label]
   if (summary) parts.push(`"${summary}"`)
   parts.push(`declared ${declaredAgo}`)

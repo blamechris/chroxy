@@ -37,7 +37,7 @@ describe('AppHeader declared-status strip (#8706)', () => {
   })
 
   it('shows state, summary, next and both ages', () => {
-    renderHeader({ declaredStatus: declared(), lastActivityAt: T0 - 3 * MIN })
+    renderHeader({ declaredStatus: declared(), lastActivityAt: T0 - 3 * MIN, clientActivityAt: T0 - 3 * MIN })
     const strip = screen.getByTestId('declared-status-strip')
     expect(strip.getAttribute('data-declared-ring')).toBe('blocked')
     expect(screen.getByTestId('declared-status-summary').textContent).toBe('waiting on review')
@@ -49,7 +49,7 @@ describe('AppHeader declared-status strip (#8706)', () => {
   })
 
   it('ages advance with time and the timer is released on unmount', () => {
-    const { unmount } = renderHeader({ declaredStatus: declared(), lastActivityAt: T0 - 3 * MIN })
+    const { unmount } = renderHeader({ declaredStatus: declared(), lastActivityAt: T0 - 3 * MIN, clientActivityAt: T0 - 3 * MIN })
     expect(declaredStatusClockSubscriberCount()).toBe(1)
     act(() => { vi.advanceTimersByTime(5 * MIN) })
     expect(screen.getByTestId('declared-status-ages').textContent).toBe('declared 17 min ago · last event 8 min ago')
@@ -68,8 +68,20 @@ describe('AppHeader declared-status strip (#8706)', () => {
   })
 
   it('shows the stale running amber state', () => {
-    renderHeader({ declaredStatus: declared({ state: 'running' }), lastActivityAt: T0 - 10 * MIN })
+    renderHeader({ declaredStatus: declared({ state: 'running' }), lastActivityAt: T0 - 10 * MIN, clientActivityAt: T0 - 10 * MIN })
     expect(screen.getByTestId('declared-status-strip').getAttribute('data-declared-ring')).toBe('stale')
     expect(screen.getByTestId('declared-status-strip').getAttribute('aria-label')!.startsWith('RUNNING (stale)')).toBe(true)
+  })
+
+  it('a fresher client-observed event keeps the strip running despite an old list time', () => {
+    renderHeader({ declaredStatus: declared({ state: 'running' }), lastActivityAt: T0 - 15 * MIN, clientActivityAt: T0 - 1 * MIN, declaredStatusWorking: true })
+    expect(screen.getByTestId('declared-status-strip').getAttribute('data-declared-ring')).toBe('running')
+    expect(screen.getByTestId('declared-status-ages').textContent).toBe('declared 12 min ago \u00b7 last event 1 min ago')
+  })
+
+  it('a working session with no client-observed event shows no last-event age and no stale', () => {
+    renderHeader({ declaredStatus: declared({ state: 'running' }), lastActivityAt: T0 - 15 * MIN, clientActivityAt: null, declaredStatusWorking: true })
+    expect(screen.getByTestId('declared-status-strip').getAttribute('data-declared-ring')).toBe('running')
+    expect(screen.getByTestId('declared-status-ages').textContent).toBe('declared 12 min ago')
   })
 })

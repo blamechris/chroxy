@@ -12,6 +12,8 @@ export function toActiveSessionNode(
   s: SessionInfo,
   status: ActiveSessionNode['status'],
   cumulativeUsage: CumulativeUsage | null | undefined,
+  // #8706: the last event this client itself saw for the session.
+  clientActivityAt?: number | null,
 ): ActiveSessionNode {
   return {
     sessionId: s.sessionId,
@@ -30,5 +32,6 @@ export function toActiveSessionNode(
     // #8706: declared status ring + ages on the sidebar dot.
     declaredStatus: s.declaredStatus,
     lastActivityAt: s.lastActivityAt,
+    clientActivityAt,
   }
 }

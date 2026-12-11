@@ -137,6 +137,10 @@ export interface AppHeaderProps {
   /** #8706: the active session's declared status + last daemon activity, for the strip under the model line. */
   declaredStatus?: DeclaredStatus
   lastActivityAt?: number
+  /** #8706: the last event this client saw for the active session. */
+  clientActivityAt?: number | null
+  /** #8706: the active session is observed working. */
+  declaredStatusWorking?: boolean
   // Dev-server preview tunnels (#6790) — active session's live devPreviews
   // (explicitly requested and approved HTTP services). Empty array
   // renders nothing; DevPreviewChip self-gates.
@@ -474,7 +478,7 @@ export function AppHeader(props: AppHeaderProps) {
           billingClass={props.billingClass}
         />
       </div>
-      <DeclaredStatusStrip declaredStatus={props.declaredStatus} lastActivityAt={props.lastActivityAt} />
+      <DeclaredStatusStrip declaredStatus={props.declaredStatus} lastActivityAt={props.lastActivityAt} clientActivityAt={props.clientActivityAt} working={props.declaredStatusWorking} />
     </header>
   )
 }

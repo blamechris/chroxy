@@ -18,12 +18,16 @@ interface DeclaredStatusDotProps {
   observedLabel: string
   declaredStatus?: DeclaredStatus
   lastActivityAt?: number
+  /** `lastClientActivityAt`: the last event this client saw for the session. */
+  clientActivityAt?: number | null
+  /** Observed working (visual status 'working'). */
+  working?: boolean
   testId?: string
 }
 
-export function DeclaredStatusDot({ className, observedLabel, declaredStatus, lastActivityAt, testId }: DeclaredStatusDotProps) {
+export function DeclaredStatusDot({ className, observedLabel, declaredStatus, lastActivityAt, clientActivityAt, working, testId }: DeclaredStatusDotProps) {
   const now = useDeclaredStatusClock()
-  const view = describeDeclaredStatus(declaredStatus, lastActivityAt, now)
+  const view = describeDeclaredStatus(declaredStatus, { serverAt: lastActivityAt, clientAt: clientActivityAt, working }, now)
   const label = view ? `${observedLabel} — ${view.tooltip}` : observedLabel
   return (
     <span

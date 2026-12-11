@@ -11,11 +11,13 @@ import { useDeclaredStatusClock } from '../hooks/useDeclaredStatusClock'
 interface DeclaredStatusStripProps {
   declaredStatus?: DeclaredStatus
   lastActivityAt?: number
+  clientActivityAt?: number | null
+  working?: boolean
 }
 
-export function DeclaredStatusStrip({ declaredStatus, lastActivityAt }: DeclaredStatusStripProps) {
+export function DeclaredStatusStrip({ declaredStatus, lastActivityAt, clientActivityAt, working }: DeclaredStatusStripProps) {
   const now = useDeclaredStatusClock()
-  const view = describeDeclaredStatus(declaredStatus, lastActivityAt, now)
+  const view = describeDeclaredStatus(declaredStatus, { serverAt: lastActivityAt, clientAt: clientActivityAt, working }, now)
   if (!view) return null
   const ages = view.lastEventAgo
     ? `declared ${view.declaredAgo} · last event ${view.lastEventAgo}`

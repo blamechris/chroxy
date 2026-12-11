@@ -1793,9 +1793,10 @@ export function App() {
         // #8706: agent-declared status ring on the tab dot.
         declaredStatus: s.declaredStatus,
         lastActivityAt: s.lastActivityAt,
+        clientActivityAt: sessionStates[s.sessionId]?.lastClientActivityAt,
       }))
     },
-    [sessions, activeSessionId, getSessionVisualStatus, tabOrder, pendingPermissionCounts],
+    [sessions, activeSessionId, getSessionVisualStatus, sessionStates, tabOrder, pendingPermissionCounts],
   )
 
   // #5693 (PR-3) — aggregate "N pending" badge + jump-to-next-waiting-session.
@@ -1876,6 +1877,7 @@ export function App() {
         s,
         getSessionVisualStatus(s),
         resolveSessionUsage(sidebarCumulativeUsage, s),
+        sessionStates[s.sessionId]?.lastClientActivityAt,
       ))
     }
 
@@ -1922,7 +1924,7 @@ export function App() {
         activeSessions: applyOrderById(repo.activeSessions, savedSessionOrder, s => s.sessionId),
       }
     })
-  }, [sessions, conversationHistory, getSessionVisualStatus, sidebarCumulativeUsage, sidebarRepoOrder, sidebarSessionOrder, sidebarRepoNames])
+  }, [sessions, conversationHistory, getSessionVisualStatus, sessionStates, sidebarCumulativeUsage, sidebarRepoOrder, sidebarSessionOrder, sidebarRepoNames])
 
   // Known CWDs for CreateSessionModal suggestions
   const knownCwds = useMemo(
@@ -3054,6 +3056,11 @@ export function App() {
         billingClass={sessions.find(s => s.sessionId === activeSessionId)?.billingClass ?? null}
         declaredStatus={sessions.find(s => s.sessionId === activeSessionId)?.declaredStatus}
         lastActivityAt={sessions.find(s => s.sessionId === activeSessionId)?.lastActivityAt}
+        clientActivityAt={activeSessionId ? sessionStates[activeSessionId]?.lastClientActivityAt : undefined}
+        declaredStatusWorking={(() => {
+          const active = sessions.find(s => s.sessionId === activeSessionId)
+          return active ? getSessionVisualStatus(active) === 'working' : false
+        })()}
         devPreviews={devPreviews}
         devPreviewRequests={devPreviewRequests}
         previewSessionId={activeSessionId}

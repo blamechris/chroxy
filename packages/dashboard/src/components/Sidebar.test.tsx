@@ -1019,10 +1019,10 @@ describe('Sidebar declared-status ring (#8706)', () => {
   const decl = (state: string, over: Record<string, unknown> = {}) =>
     ({ state, summary: 'the summary', updatedAt: T0 - 12 * MIN, source: 'api', ...over }) as never
 
-  function dotFor(id: string, declaredStatus: unknown, lastActivityAt: number | undefined = T0 - 3 * MIN) {
+  function dotFor(id: string, declaredStatus: unknown, lastActivityAt: number | undefined = T0 - 3 * MIN, clientActivityAt: number | null = lastActivityAt ?? null) {
     renderSidebar({
       repos: makeRepos([{
-        activeSessions: [{ sessionId: id, name: 'S', isBusy: true, declaredStatus: declaredStatus as never, lastActivityAt }],
+        activeSessions: [{ sessionId: id, name: 'S', isBusy: true, declaredStatus: declaredStatus as never, lastActivityAt, clientActivityAt }],
       }]),
     })
     return screen.getByTestId(`session-item-${id}`).querySelector('.sidebar-session-dot') as HTMLElement
@@ -1056,5 +1056,17 @@ describe('Sidebar declared-status ring (#8706)', () => {
     const dot = dotFor('d3', decl('running'), T0 - 11 * MIN)
     expect(dot.getAttribute('data-declared-ring')).toBe('stale')
     expect(dot.getAttribute('aria-label')!.includes('RUNNING (stale)')).toBe(true)
+  })
+
+  it('a fresher client-observed event keeps a running row green despite an old list time', () => {
+    const dot = dotFor('d4', decl('running'), T0 - 15 * MIN, T0 - 1 * MIN)
+    expect(dot.getAttribute('data-declared-ring')).toBe('running')
+    expect(dot.getAttribute('aria-label')!.includes('last event 1 min ago')).toBe(true)
+  })
+
+  it('a working row with no client-observed event gets no stale ring and no last-event age', () => {
+    const dot = dotFor('d5', decl('running'), T0 - 15 * MIN, null)
+    expect(dot.getAttribute('data-declared-ring')).toBe('running')
+    expect(dot.getAttribute('aria-label')!.includes('last event')).toBe(false)
   })
 })
