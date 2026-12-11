@@ -22,6 +22,19 @@ import { MCPFleet } from '../src/byok-mcp-fleet.js'
 const MCP_STUB = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'mcp-stub.mjs')
 const QUIET = { info() {}, warn() {}, error() {}, debug() {} }
 
+/**
+ * Deadline wait, not a tick count: poll every 10 ms until `predicate()` holds,
+ * returning as soon as it does, or fail after `timeoutMs` naming what never
+ * happened. No timer outlives the call (each sleep is awaited to completion).
+ */
+async function waitFor(predicate, what, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) assert.fail(`timed out after ${timeoutMs} ms waiting for: ${what}`)
+    await new Promise((r) => setTimeout(r, 10))
+  }
+}
+
 describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
   let tmpHome
   let projectCwd
@@ -233,7 +246,10 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     assert.equal(made.length, 0, 'no client was built for the survivor')
   })
 
-  it('a session torn down with no fleet does not build one for the survivor (B)', async () => {
+  it('_ensureMcpFleet\'s own teardown guard builds no fleet when the session is destroying (no-fleet branch)', async () => {
+    // Pins the EXISTING guard inside _ensureMcpFleet (it returns null while
+    // _destroying). It cannot fail from the `!this._destroying` check added to
+    // removeMcpServer; the fleet-branch test above is the one that covers that.
     writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
     const session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath })
     session._processReady = true
@@ -367,7 +383,7 @@ describe('#8561 promotion goes through the spawn-trust gate', () => {
     assert.equal(asked.length, 1)
 
     const removal = session.removeMcpServer('both', 'project')
-    for (let i = 0; i < 50 && asked.length < 2; i++) await new Promise((r) => setTimeout(r, 10))
+    await waitFor(() => asked.length >= 2, 'the survivor to raise its own trust prompt')
     assert.equal(asked.length, 2, 'the survivor raised its own trust prompt')
     assert.equal(asked[1].source, 'user', 'the prompt names the surviving definition\'s scope')
     assert.equal(asked[1].args[1], 'user')
@@ -396,6 +412,56 @@ describe('#8561 promotion goes through the spawn-trust gate', () => {
     assert.equal(row.scope, 'user')
     const client = session._mcpFleet.clients.find((c) => c.name === 'both')
     assert.equal(client.state, 'dead')
+  })
+
+  it('a parked (user-disabled) survivor still goes through the trust gate when it is enabled later', async () => {
+    writeBoth()
+    session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath, disabledMcpServers: ['both'] })
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    const asked = wireTrust(session, () => gate)
+    await session.start()
+    assert.equal(asked.length, 0, 'a disabled name raises no prompt at start')
+
+    const res = await session.removeMcpServer('both', 'project')
+
+    assert.equal(res.ok, true)
+    assert.equal(res.found, true)
+    assert.equal(asked.length, 0, 'promotion into the parked state raised no trust prompt')
+    assert.equal(session._mcpFleet.clients.some((c) => c.name === 'both'), false, 'no client was built by the removal')
+    const parked = session._mcpFleet.getServerStatuses().find((s) => s.name === 'both')
+    assert.equal(parked.status, 'disabled')
+    assert.equal(parked.scope, 'user')
+
+    const enabling = session.setMcpServerEnabled('both', true)
+    await waitFor(() => asked.length >= 1, 'the enable to raise a trust prompt for the surviving definition')
+    assert.equal(asked.length, 1)
+    assert.equal(asked[0].source, 'user', 'the prompt names the surviving definition\'s scope')
+    assert.equal(asked[0].command, process.execPath)
+    assert.equal(asked[0].args[1], 'user', 'the prompt carries the user definition\'s args, not the removed project one')
+    const pending = session._mcpFleet.clients.find((c) => c.name === 'both')
+    assert.notEqual(pending.state, 'ready', 'not ready while the prompt is pending')
+    assert.notEqual(session._mcpFleet.getServerStatuses().find((s) => s.name === 'both').status, 'connected')
+
+    release(true)
+    const enabled = await enabling
+    assert.equal(enabled.found, true)
+    assert.equal(session._mcpFleet.getServerStatuses().find((s) => s.name === 'both').status, 'connected')
+  })
+
+  it('a parked survivor denied at enable is listed failed and no child runs', async () => {
+    writeBoth()
+    session = new ClaudeByokSession({ cwd: projectCwd, mcpConfigPath: configPath, disabledMcpServers: ['both'] })
+    const asked = wireTrust(session, () => false)
+    await session.start()
+    await session.removeMcpServer('both', 'project')
+
+    await session.setMcpServerEnabled('both', true)
+
+    assert.equal(asked.length, 1)
+    assert.equal(asked[0].args[1], 'user')
+    assert.equal(session._mcpFleet.getServerStatuses().find((s) => s.name === 'both').status, 'failed')
+    assert.equal(session._mcpFleet.clients.find((c) => c.name === 'both').state, 'dead')
   })
 
   it('with no fleet yet but a ready process, the survivor goes into the fleet _ensureMcpFleet builds', async () => {
