@@ -185,10 +185,41 @@ export function redactPublicText(text, token) {
   return redactValue(redactToken(String(text), token))
 }
 
+// A transport error code is an identifier such as ECONNREFUSED, ENOTFOUND or
+// ERR_INVALID_URL. Anything else (a number, an empty string, a code with
+// punctuation or lowercase text that could carry a hostname) is not trusted
+// to be free of connection metadata.
+const SOCKET_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/
+
+/**
+ * The ONE function that turns a socket/WebSocket error into text that may
+ * leave this process (stderr, an emitted error, an MCP tool result).
+ *
+ * Node's dial errors carry the destination in their message
+ * (`connect ECONNREFUSED 127.0.0.1:9`, `getaddrinfo ENOTFOUND host`), so the
+ * message is never used. Only the error CODE survives, plus whether the
+ * failure happened while connecting or after the socket was open. An error
+ * without a usable code gets a fixed generic text.
+ *
+ * @param {unknown} err
+ * @param {'connecting'|'open'} phase
+ * @returns {{ code: string|null, text: string }}
+ */
+export function describeSocketError(err, phase) {
+  const code = typeof err?.code === 'string' && SOCKET_ERROR_CODE_RE.test(err.code) ? err.code : null
+  const when = phase === 'connecting' ? 'while connecting to the daemon' : 'after the connection was open'
+  return {
+    code,
+    text: code ? `socket error ${when}: ${code}` : `socket error ${when} (no error code)`,
+  }
+}
+
 /**
  * @typedef {object} AgentControlClientOptions
  * @property {string} url - `ws://` or `wss://` daemon URL. Never inferred here.
  * @property {string} token - bearer token. Held in memory only; never logged.
+ *   A failed dial reports the error code only, never the host or port
+ *   (see `describeSocketError`).
  * @property {boolean} [readOnly] - when true, every mutating method throws
  *   synchronously before any network I/O.
  * @property {number} [connectTimeoutMs]
@@ -1272,7 +1303,7 @@ export class AgentControlClient extends EventEmitter {
         reject(new TimeoutError('WebSocket open', timeoutMs))
       }, Math.max(1, timeoutMs))
       const onOpen = () => { cleanup(); resolve() }
-      const onError = (err) => { cleanup(); reject(err) }
+      const onError = (err) => { cleanup(); reject(this._publicSocketError(err)) }
       const cleanup = () => {
         clearTimeout(timer)
         ws.removeListener('open', onOpen)
@@ -1660,12 +1691,26 @@ export class AgentControlClient extends EventEmitter {
   }
 
   _onSocketError(err) {
-    err = this._safeError(err)
-    this._log('socket error:', err.message)
+    err = this._publicSocketError(err)
+    this._log(err.message)
     if (this._state !== 'closed') {
       this._abortHandshakeWaiters(err)
     }
     this.emit('error', err)
+  }
+
+  /**
+   * The only way a raw socket error becomes a public one: built from
+   * `describeSocketError`, so neither its message, its stack nor its
+   * address/port properties (all of which can name the destination) are carried.
+   */
+  _publicSocketError(err) {
+    const { code, text } = describeSocketError(err, this._state === 'connecting' ? 'connecting' : 'open')
+    const safe = new Error(text)
+    safe.name = 'SocketError'
+    safe.stack = `${safe.name}: ${text}`
+    if (code) safe.code = code
+    return safe
   }
 
   _failConnection(err) {

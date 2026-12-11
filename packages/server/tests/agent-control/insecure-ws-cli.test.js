@@ -390,7 +390,8 @@ function makeFakeWebSocket() {
 
 function isSentinelFailure(err) {
   assert.equal(err.code, FAKE_WS_SENTINEL_CODE, `expected the fake transport's sentinel, got ${err.code}: ${err.message}`)
-  assert.equal(err.message, FAKE_WS_SENTINEL_MESSAGE)
+  // The transport's own message is never forwarded (#8218): only its code is.
+  assert.equal(err.message, `socket error while connecting to the daemon: ${FAKE_WS_SENTINEL_CODE}`)
   return true
 }
 
