@@ -309,6 +309,57 @@ describe('TranscriptViewer (#6863)', () => {
       expect(screen.getAllByText(/unique-marker/)).toHaveLength(2)
     })
   })
+  // #9652 -- a tool call exactly as the server sends it: name in `tool`, the
+  // input as a JSON string in `content`, no tool-use id.
+  describe('tool calls render as tool bubbles (#9652)', () => {
+    function renderMessages(messages: ChatMessage[]) {
+      return render(
+        <TranscriptViewer
+          conversationId="conv-1"
+          status="ready"
+          messages={messages}
+          error={null}
+          onClose={vi.fn()}
+          onRetry={vi.fn()}
+        />,
+      )
+    }
+    const call = (over: Partial<ChatMessage> = {}) =>
+      makeMessage({ id: 't1', type: 'tool_use', tool: 'Bash', content: JSON.stringify({ command: 'ls' }), ...over })
+
+    it('shows the tool name and a readable summary, not the raw input JSON', () => {
+      const { container } = renderMessages([call()])
+      expect(screen.getByText('Bash')).toBeInTheDocument()
+      expect(screen.getByTestId('tool-input-summary').textContent).toBe('ls')
+      expect(container.textContent ?? '').not.toContain('{"command"')
+      // Nothing is in flight in a closed conversation: no running pulse.
+      expect(container.querySelector('.tool-bubble-pulse')).toBeNull()
+    })
+
+    it('a call with no tool name still renders, as a generic Tool', () => {
+      renderMessages([call({ tool: undefined })])
+      expect(screen.getByText('Tool')).toBeInTheDocument()
+      expect(screen.getByTestId('tool-input-summary').textContent).toBe('ls')
+    })
+
+    it('empty content renders the bubble without a summary or the word undefined', () => {
+      const { container } = renderMessages([call({ content: '' })])
+      expect(screen.getByText('Bash')).toBeInTheDocument()
+      expect(container.textContent ?? '').not.toContain('undefined')
+    })
+
+    it('non-JSON content is shown as plain text without throwing', () => {
+      const { container } = renderMessages([call({ content: 'not { json' })])
+      expect(screen.getByText('Bash')).toBeInTheDocument()
+      expect(screen.getByTestId('tool-input-summary').textContent).toBe('not { json')
+      expect(container.textContent ?? '').not.toContain('undefined')
+    })
+
+    it('JSON content that is not an object is kept as text', () => {
+      renderMessages([call({ content: '42' })])
+      expect(screen.getByTestId('tool-input-summary').textContent).toBe('42')
+    })
+  })
 })
 
 // #9649 — holder banner, Take over control, refusal.
