@@ -1,7 +1,7 @@
 /**
  * useMentionAgent (#6777) — put `@name ` into the active session's composer.
  *
- * It inserts at the textarea's caret (appending when there is none), never sends,
+ * It does nothing when no composer is mounted. It inserts at the textarea's caret (appending when there is none), never sends,
  * and never replaces what is already typed. The write goes through the same
  * controlled-draft route the composer's other outside writes use, so the `@`
  * file picker (opened only by a typing event inside the composer) stays closed.
@@ -26,10 +26,13 @@ export function useMentionAgent({ getDraft, setDraft, draftValue }: UseMentionAg
   const pendingRef = useRef<{ text: string; caret: number } | null>(null)
 
   const mention = useCallback((name: string) => {
-    const draft = getDraft()
+    // No composer on screen (the Control Room, say): nothing to put text in, so
+    // write nothing and leave nothing pending.
     const textarea = document.querySelector<HTMLTextAreaElement>(COMPOSER_SELECTOR)
+    if (!textarea) return
+    const draft = getDraft()
     // Only trust the caret of a textarea that shows this very draft.
-    const caret = textarea && textarea.value === draft ? textarea.selectionStart : null
+    const caret = textarea.value === draft ? textarea.selectionStart : null
     const next = insertMention(draft, caret, name)
     pendingRef.current = next
     setDraft(next.text)

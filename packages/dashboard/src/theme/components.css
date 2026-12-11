@@ -1615,6 +1615,13 @@ a.dev-preview-chip__link:focus-visible {
   flex: 1 1 calc(100% - var(--panel-toggle-size) - var(--panel-header-gap));
   min-width: 0;
   order: 1;
+  /* The strip is exactly the room beside the toggle. Tabs never shrink
+     (flex 0 0 auto), so when there are more of them than fit (#6777: three tabs
+     in a 155px sidebar) the strip scrolls sideways inside its own box instead
+     of running under the toggle. Tabs stay reachable by pointer and keyboard. */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
 }
 
 .sidebar-panel-slot-tab {

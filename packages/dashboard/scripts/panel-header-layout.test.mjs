@@ -19,7 +19,8 @@ let browser
 let vite
 let url
 
-const WIDTHS = [240, 320, 480]
+// 155 is the sidebar column of a 390px-wide window (#6777).
+const WIDTHS = [155, 240, 320, 480]
 const WIDE = 480
 const METRIC = '1234.5M tokens used today'
 const FLOOR = 44
@@ -33,6 +34,7 @@ async function measure(page, width) {
     const named = [
       ['tab-tokens', q('sidebar-panel-slot-tab-tokens')],
       ['tab-mcp', q('sidebar-panel-slot-tab-mcp')],
+      ['tab-agents', q('sidebar-panel-slot-tab-agents')],
       ['launcher', q('sidebar-panel-slot-launcher-control-room')],
       ['metric', q('sidebar-panel-slot-collapsed-metric')],
       ['toggle', q('sidebar-panel-slot-collapse-toggle')],
@@ -40,6 +42,7 @@ async function measure(page, width) {
     return {
       controls: named.map(([name, e]) => ({ name, ...(e ? box(e) : { missing: true }) })),
       header: box(q('sidebar-panel-slot-header')),
+      strip: box(q('sidebar-panel-slot-tabs')),
     }
   })
 }
@@ -100,16 +103,29 @@ describe('collapsed sidebar panel header layout (#8943)', () => {
 
     test(`${width}px: no two of the tabs, launcher, metric and toggle intersect`, () => withPage(m => {
       const overlaps = []
-      for (let i = 0; i < m.controls.length; i++) {
-        for (let j = i + 1; j < m.controls.length; j++) {
-          const a = m.controls[i]
-          const b = m.controls[j]
+      // A tab scrolled out of the strip is clipped by it: what the pointer can
+      // reach is the tab's box inside the strip's box.
+      const clip = c => c.name.startsWith('tab-')
+        ? { ...c, left: Math.max(c.left, m.strip.left), right: Math.min(c.right, m.strip.right) }
+        : c
+      const reach = m.controls.map(clip)
+      for (let i = 0; i < reach.length; i++) {
+        for (let j = i + 1; j < reach.length; j++) {
+          const a = reach[i]
+          const b = reach[j]
           const x = Math.min(a.right, b.right) - Math.max(a.left, b.left)
           const y = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top)
           if (x > 0.5 && y > 0.5) overlaps.push(`${a.name} x ${b.name} (${x.toFixed(1)}x${y.toFixed(1)}px)`)
         }
       }
       assert.deepEqual(overlaps, [], 'overlapping header controls')
+    }))
+
+    test(`${width}px: the tab strip and the toggle do not intersect`, () => withPage(m => {
+      const toggle = m.controls.find(c => c.name === 'toggle')
+      const x = Math.min(m.strip.right, toggle.right) - Math.max(m.strip.left, toggle.left)
+      const y = Math.min(m.strip.bottom, toggle.bottom) - Math.max(m.strip.top, toggle.top)
+      assert.ok(!(x > 0.5 && y > 0.5), `the strip and the toggle overlap by ${x.toFixed(1)}x${y.toFixed(1)}px`)
     }))
 
     test(`${width}px: the toggle is on the first row, with the tabs`, () => withPage(m => {

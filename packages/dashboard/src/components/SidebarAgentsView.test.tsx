@@ -4,6 +4,7 @@
  */
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { render, cleanup, screen, fireEvent, act } from '@testing-library/react'
+import { useLayoutEffect } from 'react'
 import type { CustomAgent } from '@chroxy/store-core'
 import { SidebarAgentsView, AGENTS_LOAD_TIMEOUT_MS } from './SidebarAgentsView'
 
@@ -85,6 +86,38 @@ describe('SidebarAgentsView (#6777)', () => {
     )
   })
 
+  it('a reply that arrives after the timeout replaces the failure with the list', () => {
+    const ui = render(<SidebarAgentsView />)
+    act(() => { vi.advanceTimersByTime(AGENTS_LOAD_TIMEOUT_MS + 1) })
+    expect(screen.getByTestId('sidebar-agents-view-failed')).toBeTruthy()
+    reply(ui, [agent('late', 'project')])
+    expect(screen.queryByTestId('sidebar-agents-view-failed')).toBeNull()
+    expect(screen.getByText('late')).toBeTruthy()
+  })
+
+  it('shows no row of the previous project in the first COMMITTED render after a session change', () => {
+    // A layout effect runs in the commit, before any passive effect, so what it
+    // records is the first frame the browser could paint.
+    const frames: boolean[] = []
+    function Probe() {
+      useLayoutEffect(() => {
+        frames.push(document.querySelector('.sidebar-agents-view-row') !== null)
+      })
+      return null
+    }
+    const tree = () => (<><SidebarAgentsView /><Probe /></>)
+    const ui = render(tree())
+    mockState = { ...mockState, customAgents: [agent('project-a-agent', 'project')] }
+    ui.rerender(tree())
+    expect(screen.getByText('project-a-agent')).toBeTruthy()
+    frames.length = 0
+    mockState = { ...mockState, activeSessionId: 'sess-b' }
+    ui.rerender(tree())
+    expect(frames.length).toBeGreaterThan(0)
+    expect(frames[0]).toBe(false)
+    expect(screen.queryByText('project-a-agent')).toBeNull()
+  })
+
   it('fails with Retry when no reply arrives, and Retry asks again', () => {
     const ui = render(<SidebarAgentsView />)
     expect(mockFetch).toHaveBeenCalledTimes(1)
@@ -97,11 +130,23 @@ describe('SidebarAgentsView (#6777)', () => {
     expect(screen.getByText('late')).toBeTruthy()
   })
 
-  it('does not stay on Loading when disconnected: it fails at once without asking', () => {
+  it('says so when not connected: its own message, no request, no Retry button', () => {
     mockState = { ...freshState(), connectionPhase: 'reconnecting' }
-    render(<SidebarAgentsView />)
+    const ui = render(<SidebarAgentsView />)
     expect(mockFetch).not.toHaveBeenCalled()
-    expect(screen.getByTestId('sidebar-agents-view-failed')).toBeTruthy()
+    expect(screen.getByTestId('sidebar-agents-view-offline').textContent).toBe(
+      'Not connected. The list reloads when the connection returns.',
+    )
+    expect(screen.queryByTestId('sidebar-agents-view-retry')).toBeNull()
+    expect(screen.queryByTestId('sidebar-agents-view-failed')).toBeNull()
+    // The connection returns: Loading, then the rows. The stale list is not shown meanwhile.
+    mockState = { ...mockState, connectionPhase: 'connected', customAgents: [agent('stale', 'project')] }
+    act(() => { ui.rerender(<SidebarAgentsView />) })
+    expect(screen.queryByText('stale')).toBeNull()
+    expect(screen.getByTestId('sidebar-agents-view-loading')).toBeTruthy()
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+    reply(ui, [agent('fresh', 'project')])
+    expect(screen.getByText('fresh')).toBeTruthy()
   })
 
   it('asks again when the active session changes and hides the previous project\'s agents', () => {

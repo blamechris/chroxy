@@ -95,8 +95,35 @@ describe('mentioning a custom agent from the sidebar (#6777)', () => {
     const { textarea, row } = setup()
     type(textarea, 'ask  now', 4)
     fireEvent.click(row())
-    expect(textarea.value).toBe('ask @reviewer  now')
+    expect(textarea.value).toBe('ask @reviewer now')
     expect(textarea.selectionStart).toBe(4 + '@reviewer '.length)
+  })
+
+  it('does not double the space when whitespace follows the caret', () => {
+    const { textarea, row } = setup()
+    type(textarea, 'hello world', 5)
+    fireEvent.click(row())
+    expect(textarea.value).toBe('hello @reviewer world')
+    expect(textarea.selectionStart).toBe('hello @reviewer '.length)
+  })
+
+  it('does nothing when no composer is mounted, and leaves nothing pending for a later one', () => {
+    mockAgents = [{ name: 'reviewer', description: '', source: 'project' }]
+    const setDraft = vi.fn()
+    function NoComposer({ show }: { show: boolean }) {
+      const mention = useMentionAgent({ draftValue: '', getDraft: () => '', setDraft })
+      return (
+        <div>
+          <button data-testid="go" onClick={() => mention('reviewer')} />
+          {show && <div className="input-bar"><textarea defaultValue="" /></div>}
+        </div>
+      )
+    }
+    const ui = render(<NoComposer show={false} />)
+    fireEvent.click(screen.getByTestId('go'))
+    expect(setDraft).not.toHaveBeenCalled()
+    ui.rerender(<NoComposer show />)
+    expect(document.activeElement).not.toBe(ui.container.querySelector('textarea'))
   })
 
   it('adds a space when the character before the caret is not whitespace', () => {

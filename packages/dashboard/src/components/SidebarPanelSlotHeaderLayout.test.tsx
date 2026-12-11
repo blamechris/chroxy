@@ -43,6 +43,7 @@ function renderCollapsed() {
   const views: SidebarPanelView[] = [
     { id: 'tokens', label: 'Tokens', render: () => null, collapsedHeaderMetric: () => 'not tracked' },
     { id: 'mcp', label: 'MCP', render: () => null },
+    { id: 'agents', label: 'Agents', render: () => null },
   ]
   render(
     <SidebarPanelSlot
@@ -84,11 +85,26 @@ describe('#8943 — collapsed header layout', () => {
     expect(cs.whiteSpace).toBe('nowrap')
   })
 
+  // #6777: with three tabs the strip can be wider than the room beside the
+  // toggle. Its box is that room (flex-basis, min-width 0) and it scrolls inside
+  // it, so no tab can sit under the toggle. jsdom proves the properties only;
+  // panel-header-layout.test.mjs measures the boxes at 155/240/320/480px.
+  it('the tab strip scrolls sideways inside its own box instead of overflowing under the toggle', () => {
+    renderCollapsed()
+    const strip = screen.getByRole('tablist')
+    const cs = getComputedStyle(strip)
+    expect(cs.overflowX).toBe('auto')
+    expect(cs.minWidth).toBe('0px')
+    const tab = getComputedStyle(screen.getByTestId('sidebar-panel-slot-tab-agents'))
+    expect(tab.flexShrink).toBe('0')
+  })
+
   it('every control clears the 44px floor and never shrinks under its label', () => {
     renderCollapsed()
     const controls = [
       screen.getByTestId('sidebar-panel-slot-tab-tokens'),
       screen.getByTestId('sidebar-panel-slot-tab-mcp'),
+      screen.getByTestId('sidebar-panel-slot-tab-agents'),
       screen.getByTestId('sidebar-panel-slot-launcher-control-room'),
       screen.getByTestId('sidebar-panel-slot-collapse-toggle'),
     ]

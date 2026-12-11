@@ -46,8 +46,35 @@ describe('insertMention (#6777)', () => {
 
   it('inserts at the caret in the middle of the text and keeps everything', () => {
     const r = insertMention('ask  now', 4, 'reviewer')
-    expect(r.text).toBe('ask @reviewer  now')
+    expect(r.text).toBe('ask @reviewer now')
     expect(r.caret).toBe(4 + '@reviewer '.length)
+  })
+
+  it('adds no second space when whitespace already follows (caret at the bar in "hello| world")', () => {
+    const r = insertMention('hello world', 5, 'reviewer')
+    expect(r.text).toBe('hello @reviewer world')
+    expect(r.caret).toBe('hello @reviewer '.length)
+  })
+
+  it('adds the trailing space when text follows directly ("please |look")', () => {
+    const r = insertMention('please look', 7, 'reviewer')
+    expect(r.text).toBe('please @reviewer look')
+    expect(r.caret).toBe('please @reviewer '.length)
+  })
+
+  it('treats a newline after the caret as the following whitespace', () => {
+    expect(insertMention('a\nb', 1, 'x').text).toBe('a @x\nb')
+  })
+
+  it('start of text: a mention before existing words gets its own trailing space', () => {
+    const r = insertMention('hello', 0, 'a')
+    expect(r.text).toBe('@a hello')
+    expect(r.caret).toBe(3)
+  })
+
+  it('end of text: appends with a leading and trailing space as needed', () => {
+    expect(insertMention('hello', 5, 'a').text).toBe('hello @a ')
+    expect(insertMention('hello ', 6, 'a').text).toBe('hello @a ')
   })
 
   it('adds a space when the character before the caret is not whitespace', () => {

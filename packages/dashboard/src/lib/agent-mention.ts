@@ -38,13 +38,19 @@ export interface MentionInsertion {
 /**
  * Insert `@name ` into `text` at `caret` (appended when the caret is unknown or
  * out of range). Existing text is never dropped. A space is added before the `@`
- * when the character before the insertion point is not whitespace.
+ * when the character before the insertion point is not whitespace, and one after
+ * the name unless whitespace already follows the insertion point.
  */
 export function insertMention(text: string, caret: number | null, name: string): MentionInsertion {
   const at = caret === null || !Number.isFinite(caret) ? text.length : Math.min(Math.max(caret, 0), text.length)
   const before = text.slice(0, at)
   const after = text.slice(at)
   const lead = before.length > 0 && !/\s$/.test(before) ? ' ' : ''
-  const inserted = `${lead}@${name} `
-  return { text: before + inserted + after, caret: before.length + inserted.length }
+  // Whitespace already follows the insertion point: it is the mention's trailing
+  // space, so none is added, and the caret lands after it.
+  const followedByWhitespace = after.length > 0 && /^\s/.test(after)
+  const mention = `${lead}@${name}`
+  const inserted = followedByWhitespace ? mention : `${mention} `
+  const caretAfter = before.length + inserted.length + (followedByWhitespace ? 1 : 0)
+  return { text: before + inserted + after, caret: caretAfter }
 }

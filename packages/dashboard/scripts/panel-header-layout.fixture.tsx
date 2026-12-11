@@ -20,6 +20,8 @@ if (WIDTHS.length === 0 || METRIC === '') {
 const VIEWS: SidebarPanelView[] = [
   { id: 'tokens', label: 'Tokens', render: () => null, collapsedHeaderMetric: () => METRIC },
   { id: 'mcp', label: 'MCP', render: () => null },
+  // #6777: the third tab. Three tabs no longer fit a 155px sidebar's strip.
+  { id: 'agents', label: 'Agents', render: () => null },
 ]
 const noop = () => {}
 

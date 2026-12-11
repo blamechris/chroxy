@@ -22,7 +22,9 @@ import { groupCustomAgents } from '../lib/agent-mention'
 /** How long a request may go unanswered before the view says it failed. */
 export const AGENTS_LOAD_TIMEOUT_MS = 8000
 
-type LoadState = 'loading' | 'loaded' | 'failed'
+type LoadStatus = 'loading' | 'loaded' | 'failed'
+/** The status belongs to the session it was reached for. */
+interface LoadState { status: LoadStatus; sessionId: string | null }
 
 export interface SidebarAgentsViewProps {
   /** Put `@name ` into the active session's composer. */
@@ -35,7 +37,7 @@ export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
   const connected = useConnectionStore(s => s.connectionPhase === 'connected')
   const fetchCustomAgents = useConnectionStore(s => s.fetchCustomAgents)
 
-  const [state, setState] = useState<LoadState>('loading')
+  const [load, setLoad] = useState<LoadState>({ status: 'loading', sessionId: activeSessionId })
   // The list as it was when the current request went out: a reply is whatever
   // replaces it. Held in a ref so the reply check does not re-run the request.
   const baselineRef = useRef<CustomAgent[]>(customAgents)
@@ -44,24 +46,37 @@ export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
-    if (!connected) {
-      setState('failed')
-      return
-    }
-    setState('loading')
+    if (!connected) return
+    setLoad({ status: 'loading', sessionId: activeSessionId })
     baselineRef.current = listRef.current
     fetchCustomAgents()
     const timer = setTimeout(() => {
-      setState(prev => (prev === 'loading' ? 'failed' : prev))
+      setLoad(prev => (prev.status === 'loading' ? { ...prev, status: 'failed' } : prev))
     }, AGENTS_LOAD_TIMEOUT_MS)
     return () => clearTimeout(timer)
   }, [activeSessionId, connected, attempt, fetchCustomAgents])
 
+  // A reply to the current request, even one that lands after the timeout.
   useEffect(() => {
-    if (customAgents !== baselineRef.current) {
-      setState(prev => (prev === 'loading' ? 'loaded' : prev))
-    }
-  }, [customAgents])
+    if (!connected || customAgents === baselineRef.current) return
+    setLoad(prev => (prev.status === 'loaded' && prev.sessionId === activeSessionId
+      ? prev
+      : { status: 'loaded', sessionId: activeSessionId }))
+  }, [customAgents, connected, activeSessionId])
+
+  // A connection that returns starts a new load. Reset during render (not in the
+  // effect above) so no frame shows the list of the connection that went away.
+  const [wasConnected, setWasConnected] = useState(connected)
+  if (wasConnected !== connected) {
+    setWasConnected(connected)
+    if (connected) setLoad({ status: 'loading', sessionId: activeSessionId })
+  }
+
+  // Derived at render, so the first frame after a session change (before the
+  // effects above run) already shows no rows from the previous project.
+  const status: LoadStatus | 'offline' = !connected
+    ? 'offline'
+    : load.sessionId === activeSessionId ? load.status : 'loading'
 
   const retry = useCallback(() => setAttempt(n => n + 1), [])
   const groups = useMemo(() => groupCustomAgents(customAgents), [customAgents])
@@ -69,12 +84,17 @@ export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
   return (
     <div className="sidebar-agents-view" data-testid="sidebar-agents-view">
       <h3 className="sidebar-agents-view-title">Custom agents</h3>
-      {state === 'loading' && (
+      {status === 'loading' && (
         <div className="sidebar-agents-view-note" data-testid="sidebar-agents-view-loading" role="status">
           Loading…
         </div>
       )}
-      {state === 'failed' && (
+      {status === 'offline' && (
+        <div className="sidebar-agents-view-note" data-testid="sidebar-agents-view-offline" role="status">
+          Not connected. The list reloads when the connection returns.
+        </div>
+      )}
+      {status === 'failed' && (
         <div className="sidebar-agents-view-note" data-testid="sidebar-agents-view-failed" role="alert">
           <span>Could not load custom agents.</span>
           <button
@@ -87,12 +107,12 @@ export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
           </button>
         </div>
       )}
-      {state === 'loaded' && groups.length === 0 && (
+      {status === 'loaded' && groups.length === 0 && (
         <div className="sidebar-agents-view-note" data-testid="sidebar-agents-view-empty">
           No custom agents. Add a Markdown file under .claude/agents in the project or in your home folder.
         </div>
       )}
-      {state === 'loaded' && groups.map(group => (
+      {status === 'loaded' && groups.map(group => (
         <ul
           key={group.source}
           className="sidebar-agents-view-list"
