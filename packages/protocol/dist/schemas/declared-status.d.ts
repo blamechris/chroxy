@@ -3,8 +3,8 @@ export declare const DeclaredStatusInputSchema: z.ZodObject<{
     state: z.ZodEnum<{
         unknown: "unknown";
         blocked: "blocked";
-        running: "running";
         done: "done";
+        running: "running";
         idle: "idle";
         stalled: "stalled";
     }>;
@@ -18,8 +18,8 @@ export declare const DeclaredStatusSchema: z.ZodObject<{
     state: z.ZodEnum<{
         unknown: "unknown";
         blocked: "blocked";
-        running: "running";
         done: "done";
+        running: "running";
         idle: "idle";
         stalled: "stalled";
     }>;

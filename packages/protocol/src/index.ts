@@ -79,6 +79,7 @@ export const MIN_PROTOCOL_VERSION = 1
 export {
   AGENT_CONNECTION_VERSION,
   AgentConnectionSchema,
+  agentConnectionOptionLabel,
 } from './agent-connection.ts'
 export type {
   AgentConnection,

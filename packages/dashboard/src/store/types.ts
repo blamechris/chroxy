@@ -276,6 +276,8 @@ export interface ProviderInfo {
   capabilities: ProviderCapabilities;
   auth?: ProviderAuth;
   connections?: import('@chroxy/protocol').AgentConnection[];
+  /** #8611: the sandbox the daemon resolves for Codex's "Default" option; absent on older daemons. */
+  codexSandboxDefault?: import('@chroxy/protocol').CodexSandboxMode;
 }
 
 // #3855: one provider-credential row in the Settings "Provider Credentials"

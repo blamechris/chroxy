@@ -166,3 +166,36 @@ describe('CreateSessionModal codex sandbox selector (#6689)', () => {
     expect(onCreate.mock.calls[0]![0].codexSandbox).toBeUndefined()
   })
 })
+
+describe('Default sandbox option names what the daemon resolves (#8611)', () => {
+  const defaultOption = (select: HTMLSelectElement) => select.options[0]!
+
+  it('shows the reported value with the readable mode name', async () => {
+    mockStore('codex', [{ ...CODEX_PROVIDER, codexSandboxDefault: 'workspace-write' } as typeof CODEX_PROVIDER, SDK_PROVIDER])
+    const CreateSessionModal = await loadModal()
+    render(<CreateSessionModal {...baseProps} onCreate={vi.fn()} />)
+    openAdvanced()
+    const option = defaultOption(screen.getByTestId('codex-sandbox-select') as HTMLSelectElement)
+    expect(option.value).toBe('')
+    expect(option.textContent).toBe('Default — Workspace write')
+    expect(option.title).toBe('Default — Workspace write')
+  })
+
+  it('follows whatever the daemon reports', async () => {
+    mockStore('codex', [{ ...CODEX_PROVIDER, codexSandboxDefault: 'read-only' } as typeof CODEX_PROVIDER, SDK_PROVIDER])
+    const CreateSessionModal = await loadModal()
+    render(<CreateSessionModal {...baseProps} onCreate={vi.fn()} />)
+    openAdvanced()
+    const option = defaultOption(screen.getByTestId('codex-sandbox-select') as HTMLSelectElement)
+    expect(option.textContent).toBe('Default — Read-only')
+  })
+
+  it('falls back to generic text when the daemon reports nothing', async () => {
+    mockStore('codex')
+    const CreateSessionModal = await loadModal()
+    render(<CreateSessionModal {...baseProps} onCreate={vi.fn()} />)
+    openAdvanced()
+    const option = defaultOption(screen.getByTestId('codex-sandbox-select') as HTMLSelectElement)
+    expect(option.textContent).toBe('Default (daemon setting)')
+  })
+})

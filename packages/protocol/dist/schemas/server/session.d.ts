@@ -12,8 +12,8 @@ export declare const ServerSessionStatusSchema: z.ZodObject<{
         state: z.ZodEnum<{
             unknown: "unknown";
             blocked: "blocked";
-            running: "running";
             done: "done";
+            running: "running";
             idle: "idle";
             stalled: "stalled";
         }>;
@@ -219,8 +219,8 @@ export declare const ServerSessionListEntrySchema: z.ZodObject<{
         state: z.ZodEnum<{
             unknown: "unknown";
             blocked: "blocked";
-            running: "running";
             done: "done";
+            running: "running";
             idle: "idle";
             stalled: "stalled";
         }>;
@@ -376,8 +376,8 @@ export declare const ServerSessionListSchema: z.ZodObject<{
             state: z.ZodEnum<{
                 unknown: "unknown";
                 blocked: "blocked";
-                running: "running";
                 done: "done";
+                running: "running";
                 idle: "idle";
                 stalled: "stalled";
             }>;
@@ -1366,6 +1366,11 @@ export declare const ServerProviderListSchema: z.ZodObject<{
                 expiresAt: z.ZodNullable<z.ZodString>;
             }, z.core.$strip>;
         }, z.core.$strict>>>;
+        codexSandboxDefault: z.ZodOptional<z.ZodEnum<{
+            "read-only": "read-only";
+            "workspace-write": "workspace-write";
+            "danger-full-access": "danger-full-access";
+        }>>;
     }, z.core.$strip>>;
     defaultProvider: z.ZodOptional<z.ZodNullable<z.ZodString>>;
 }, z.core.$strip>;
@@ -1469,6 +1474,11 @@ export declare const ServerAuthBootstrapSchema: z.ZodObject<{
                 expiresAt: z.ZodNullable<z.ZodString>;
             }, z.core.$strip>;
         }, z.core.$strict>>>;
+        codexSandboxDefault: z.ZodOptional<z.ZodEnum<{
+            "read-only": "read-only";
+            "workspace-write": "workspace-write";
+            "danger-full-access": "danger-full-access";
+        }>>;
     }, z.core.$strip>>>;
     slashCommands: z.ZodDefault<z.ZodArray<z.ZodObject<{
         name: z.ZodString;

@@ -25,7 +25,7 @@ import { GeminiSession } from './gemini-session.js'
 import { GeminiByokSession } from './gemini-byok-session.js'
 import { GeminiAcpSession } from './gemini-acp-session.js'
 import { setAcpProviderRegistrar } from './acp-session.js'
-import { CodexSession } from './codex-session.js'
+import { CodexSession, resolveCodexSandbox } from './codex-session.js'
 import { CodexAppServerSession } from './codex-app-server-session.js'
 import { UserShellSession } from './user-shell-session.js'
 import { registerProviderRegistry, unregisterProviderRegistry, thinkingLevelLegacyFallbackApplies } from './models.js'
@@ -527,6 +527,9 @@ export function listProviders({ agentConnections = [], nodePtyAvailable } = {}) 
       },
       auth,
       connections: connections.filter((connection) => connection.runtime.id === name),
+      // #8611: what the New Session "Default" sandbox option resolves to on this
+      // daemon (CHROXY_CODEX_SANDBOX, else the default) — same function a session uses.
+      ...(name === 'codex' ? { codexSandboxDefault: resolveCodexSandbox() } : {}),
     })
   }
   return list
