@@ -4031,13 +4031,18 @@ describe('CodexAppServerSession — every turn reports its tokens once, however 
     const reported = []
     for (const e of ['result', 'error', 'stopped']) s.on(e, (data) => { if (data?.usage) reported.push([e, data.usage.input_tokens]) })
     const ended = new Promise((resolve) => s.once('error', resolve))
+    // The session's result timer is unref'd, so on its own it cannot keep the event
+    // loop open: this referenced guard does, and fails fast if the timer never fires.
+    let guard
+    const guardTimeout = new Promise((_, reject) => { guard = setTimeout(() => reject(new Error('the result timeout never fired')), 5000) })
     try {
       await s.sendMessage('go')
       s._onNotification({ method: 'thread/tokenUsage/updated', params: { threadId: THREAD, turnId: 'tu-1', tokenUsage: { total: bd(100), last: bd(100) } } })
-      const err = await ended
+      const err = await Promise.race([ended, guardTimeout])
       assert.equal(err.message, 'Codex turn timed out with no result')
       assert.deepEqual(reported, [['error', 100]])
     } finally {
+      clearTimeout(guard)
       s.destroy(); cleanup()
     }
   })
