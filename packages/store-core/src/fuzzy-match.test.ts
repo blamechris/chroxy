@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest'
-import { fuzzyScore, fuzzyRank } from './fuzzy-match'
+import {
+  fuzzyScore, fuzzyRank,
+  CHAR_SCORE, BOUNDARY_BONUS, NAME_BONUS, ADJACENT_BONUS, SUBSTRING_BONUS,
+} from './fuzzy-match'
 
 const s = (q: string, c: string) => fuzzyScore(q, c)
 const higher = (q: string, better: string, worse: string) => {
@@ -88,6 +91,57 @@ describe('fuzzyScore ranking rules', () => {
 
   it('rule 4: a longer contiguous run outranks the same letters scattered', () => {
     higher('abc', 'abxc', 'axbxc')
+  })
+})
+
+describe('a plain substring is scored on its contiguous occurrence (#6758)', () => {
+  // Worth of one matched character: base, plus the boundary and file-name bonuses.
+  const plain = CHAR_SCORE + NAME_BONUS
+  const start = CHAR_SCORE + BOUNDARY_BONUS + NAME_BONUS
+
+  it('scores "app" in approval-prompt.png as the approval occurrence, not a scattered a/p/p', () => {
+    // a-p-p at the start of the name "approval-prompt.png", adjacent; no scattered extras.
+    const expected = start + 2 * plain + 2 * ADJACENT_BONUS + SUBSTRING_BONUS
+    expect(s('app', 'docs/assets/approval-prompt.png')).toBe(expected)
+  })
+
+  it('scores a camel-case run with its inner word-start bonus', () => {
+    const name = 'InputBar'
+    // I at the start of the name, B a lower-to-upper boundary, the rest plain.
+    const expected = start + 7 * plain + BOUNDARY_BONUS + (name.length - 1) * ADJACENT_BONUS + SUBSTRING_BONUS
+    expect(s('inputbar', 'packages/dashboard/src/components/InputBar.tsx')).toBe(expected)
+  })
+
+  it('with several occurrences takes the best one (the file name, not the directory)', () => {
+    // packages/app/ offers a at a boundary but outside the name; App.tsx offers it inside.
+    const dirOccurrence = CHAR_SCORE + BOUNDARY_BONUS + 2 * CHAR_SCORE + 2 * ADJACENT_BONUS + SUBSTRING_BONUS
+    const nameOccurrence = start + 2 * plain + 2 * ADJACENT_BONUS + SUBSTRING_BONUS
+    expect(nameOccurrence > dirOccurrence).toBe(true)
+    expect(s('app', 'packages/app/src/App.tsx')).toBe(nameOccurrence)
+  })
+
+  it('lists app.json first for "app" on real repository paths', () => {
+    const paths = [
+      'docs/assets/approval-prompt.png',
+      'packages/app/src/App.tsx',
+      'app.json',
+    ]
+    const out = rank('app', paths)
+    expect(out[0]).toBe('app.json')
+    expect(out.indexOf('docs/assets/approval-prompt.png') > out.indexOf('app.json')).toBe(true)
+    expect(out.indexOf('docs/assets/approval-prompt.png') > out.indexOf('packages/app/src/App.tsx')).toBe(true)
+  })
+
+  it('lists InputBar.tsx above InputBarDisabledReasons.test.tsx for "inputbar"', () => {
+    const paths = [
+      'packages/dashboard/src/components/InputBarDisabledReasons.test.tsx',
+      'packages/dashboard/src/components/InputBar.tsx',
+    ]
+    expect(rank('inputbar', paths)[0]).toBe('packages/dashboard/src/components/InputBar.tsx')
+  })
+
+  it('rule 1 still holds: a substring candidate outranks a scattered-only candidate', () => {
+    higher('app', 'zzz/qapp', 'a-p-p/a-p-p')
   })
 })
 

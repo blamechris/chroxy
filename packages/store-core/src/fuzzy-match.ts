@@ -5,7 +5,10 @@
  * A candidate matches when every character of the query appears in it, in order
  * (case-insensitive). Matches are scored so the closest one lists first:
  *
- *   - an exact substring match adds SUBSTRING_BONUS, so it outranks any scattered match
+ *   - an exact substring match adds SUBSTRING_BONUS, so it outranks any scattered match.
+ *     A candidate that contains the query as a substring is scored on that contiguous
+ *     occurrence only (the best one if there are several); scattered alignments of the
+ *     same letters elsewhere in the path are not considered for it
  *   - each matched character scores CHAR_SCORE
  *   - a character at a word boundary (start of the text, after `/` `-` `_` `.` or
  *     a space, or a lower-to-upper case change) adds BOUNDARY_BONUS
@@ -13,7 +16,7 @@
  *   - each pair of query characters matched next to each other adds ADJACENT_BONUS,
  *     so a longer contiguous run outranks the same letters scattered
  *
- * The score is the best alignment of the query over the candidate. Equal scores are
+ * Otherwise the score is the best scattered alignment of the query. Equal scores are
  * ordered shorter candidate first, then original list order. The query is never
  * compiled to a regular expression, so `.`, `(`, `[`, `\` and `+` are plain characters.
  */
@@ -45,6 +48,15 @@ function isBoundary(text: string, j: number): boolean {
   return prev !== prev.toUpperCase() && cur !== cur.toLowerCase() && cur === cur.toUpperCase()
 }
 
+function nameStartOf(candidate: string): number {
+  return candidate.lastIndexOf('/') + 1
+}
+
+/** What matching the character at `j` is worth, before any adjacency bonus. */
+function charGain(candidate: string, j: number, nameStart: number): number {
+  return CHAR_SCORE + (isBoundary(candidate, j) ? BOUNDARY_BONUS : 0) + (j >= nameStart ? NAME_BONUS : 0)
+}
+
 /**
  * Score `candidate` against `query`. Higher is better; null when the query is not a
  * subsequence of the candidate. An empty query scores 0 against anything.
@@ -58,6 +70,19 @@ export function fuzzyScore(query: string, candidate: string): number | null {
   const q = foldCase(query)
   const c = foldCase(candidate)
 
+  // A plain substring is scored on its best contiguous occurrence, never on a
+  // scattered alignment that happens to pick up more word-start bonuses elsewhere.
+  const nameStart = nameStartOf(candidate)
+  if (c.includes(q)) {
+    let bestRun = -Infinity
+    for (let at = c.indexOf(q); at !== -1; at = c.indexOf(q, at + 1)) {
+      let run = ADJACENT_BONUS * (m - 1)
+      for (let k = 0; k < m; k++) run += charGain(candidate, at + k, nameStart)
+      if (run > bestRun) bestRun = run
+    }
+    return bestRun + SUBSTRING_BONUS
+  }
+
   // Cheap subsequence precheck: most candidates fail here and skip the alignment.
   let qi = 0
   for (let j = 0; j < n && qi < m; j++) {
@@ -65,11 +90,8 @@ export function fuzzyScore(query: string, candidate: string): number | null {
   }
   if (qi < m) return null
 
-  const nameStart = candidate.lastIndexOf('/') + 1
   const gain: number[] = new Array(n)
-  for (let j = 0; j < n; j++) {
-    gain[j] = CHAR_SCORE + (isBoundary(candidate, j) ? BOUNDARY_BONUS : 0) + (j >= nameStart ? NAME_BONUS : 0)
-  }
+  for (let j = 0; j < n; j++) gain[j] = charGain(candidate, j, nameStart)
 
   // prev[j]: best score with the previous query character matched at candidate[j].
   let prev: number[] = new Array(n).fill(-Infinity)
@@ -94,7 +116,7 @@ export function fuzzyScore(query: string, candidate: string): number | null {
   let best = -Infinity
   for (let j = 0; j < n; j++) if (prev[j]! > best) best = prev[j]!
   if (best === -Infinity) return null
-  return best + (c.includes(q) ? SUBSTRING_BONUS : 0)
+  return best
 }
 
 /**
