@@ -14112,6 +14112,18 @@ button.sidebar-token-view-session-row:hover {
    .cr-table; these rules add only what those lack: 44px controls, a wrapping
    action row, the labelled key column, and a bounded, scrollable log block.
    Tables scroll sideways inside their own .cr-table-wrap, never the page. */
+.cr-diag .cr-callout,
+.cr-diag .cr-table td,
+.cr-diag .cr-diag-note,
+.cr-diag p {
+  overflow-wrap: anywhere;
+}
+
+.cr-diag-button[aria-disabled='true'] {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .cr-diag-titlerow {
   flex-wrap: wrap;
 }

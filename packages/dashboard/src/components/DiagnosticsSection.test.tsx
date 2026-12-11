@@ -19,7 +19,7 @@ vi.mock('../store/connection', () => ({
     typeof selector === 'function' ? selector(storeState) : storeState,
 }))
 
-import { DiagnosticsSection } from './DiagnosticsSection'
+import { DiagnosticsSection, resetDiagnosticsHolderForTests } from './DiagnosticsSection'
 
 // Built at run time so no credential-looking literal sits in the file.
 const TOKEN = ['fixture', 'bearer', 'value'].join('-')
@@ -93,9 +93,11 @@ function headersOf(call: unknown[]): Record<string, string> {
 
 beforeEach(() => {
   storeState = { wsUrl: null }
+  resetDiagnosticsHolderForTests()
 })
 afterEach(() => {
   cleanup()
+  resetDiagnosticsHolderForTests()
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
@@ -148,7 +150,7 @@ describe('DiagnosticsSection — fetch and sections', () => {
     expect(pending.textContent).toContain('run the build script')
     expect(pending.textContent).toContain('waiting 3m 4s')
     expect(screen.getByTestId('diagnostics-timeout-sess-1').textContent).toContain('Paused (1 holding it)')
-    expect(row.textContent).toContain('3m 0s ago')
+    expect(row.textContent).toContain('3m 0s before the read')
 
     // Rate limiters.
     expect(screen.getByTestId('diagnostics-limiter-ws').textContent).toContain('3 / 10000')
@@ -257,10 +259,10 @@ describe('DiagnosticsSection — failures', () => {
 
     const error = screen.getByTestId('diagnostics-error')
     expect(error.textContent).toContain('about 7 seconds')
-    const refresh = screen.getByTestId('diagnostics-refresh') as HTMLButtonElement
-    const copy = screen.getByTestId('diagnostics-copy') as HTMLButtonElement
-    expect(refresh.disabled).toBe(true)
-    expect(copy.disabled).toBe(true)
+    const refresh = screen.getByTestId('diagnostics-refresh')
+    const copy = screen.getByTestId('diagnostics-copy')
+    expect(refresh.getAttribute('aria-disabled')).toBe('true')
+    expect(copy.getAttribute('aria-disabled')).toBe('true')
     // The control is described by the visible reason.
     const reason = screen.getByTestId('diagnostics-disabled-reason')
     expect(refresh.getAttribute('aria-describedby')).toBe(reason.id)
@@ -268,10 +270,10 @@ describe('DiagnosticsSection — failures', () => {
 
     // Not yet: still blocked just before the wait ends.
     await act(async () => { await vi.advanceTimersByTimeAsync(6900) })
-    expect((screen.getByTestId('diagnostics-refresh') as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('true')
     // After the wait the buttons are available again and the message stops saying to wait.
     await act(async () => { await vi.advanceTimersByTimeAsync(200) })
-    expect((screen.getByTestId('diagnostics-refresh') as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('false')
     expect(screen.getByTestId('diagnostics-error').textContent).toContain('works again now')
     // Waiting never fetched.
     expect(fetchImpl).toHaveBeenCalledTimes(1)
@@ -283,11 +285,12 @@ describe('DiagnosticsSection — failures', () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     expect(screen.getByTestId('diagnostics-error').textContent).toContain('about 3 seconds')
     cleanup()
+    resetDiagnosticsHolderForTests()
 
     renderSection(stubFetch(async () => new Response('slow down', { status: 429 })))
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
-    expect(screen.getByTestId('diagnostics-error').textContent).toContain('about 60 seconds')
-    expect((screen.getByTestId('diagnostics-refresh') as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByTestId('diagnostics-error').textContent).toContain('about 1 minute')
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('true')
   })
 
   it('a refused session-scoped token says it cannot read host-wide diagnostics', async () => {
@@ -298,7 +301,7 @@ describe('DiagnosticsSection — failures', () => {
     expect(text).toContain('host-wide diagnostics')
     expect(text).toContain('session_scoped_token')
     // Not a rate limit: Refresh stays available.
-    expect((screen.getByTestId('diagnostics-refresh') as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('false')
   })
 
   it('a refused token (403 unauthorized) says the token may be stale', async () => {
@@ -367,7 +370,7 @@ describe('DiagnosticsSection — Refresh and Copy report', () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1)
     fireEvent.click(screen.getByTestId('diagnostics-refresh'))
     await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
-    await waitFor(() => expect((screen.getByTestId('diagnostics-refresh') as HTMLButtonElement).disabled).toBe(false))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('false'))
   })
 
   it('Copy report requests text/plain and writes the server\'s own text to the clipboard', async () => {
@@ -394,7 +397,7 @@ describe('DiagnosticsSection — Refresh and Copy report', () => {
 
   it('reports a clipboard failure next to the button', async () => {
     const fetchImpl = stubFetch(async (_input, init) =>
-      (init?.headers as Record<string, string>).Accept === 'text/plain' ? new Response('text report') : jsonResponse(snapshot()),
+      (init?.headers as Record<string, string>).Accept === 'text/plain' ? new Response('chroxy server v9.8.7 (cli)') : jsonResponse(snapshot()),
     )
     const copyImpl = vi.fn(async (_text: string) => false)
     renderSection(fetchImpl, { copyImpl })
@@ -433,9 +436,9 @@ describe('DiagnosticsSection — Refresh and Copy report', () => {
     fireEvent.click(screen.getByTestId('diagnostics-copy'))
     await act(async () => { await vi.advanceTimersByTimeAsync(0) })
     expect(screen.getByTestId('diagnostics-copy-status').textContent).toContain('about 5 seconds')
-    expect((screen.getByTestId('diagnostics-refresh') as HTMLButtonElement).disabled).toBe(true)
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('true')
     await act(async () => { await vi.advanceTimersByTimeAsync(5100) })
-    expect((screen.getByTestId('diagnostics-refresh') as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('false')
   })
 })
 
@@ -508,5 +511,192 @@ describe('DiagnosticsSection — which daemon, and what is never shown', () => {
     )
     await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
     expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('DiagnosticsSection — corrections (#6786)', () => {
+  const reportText = 'chroxy server v9.8.7 (cli) — pid 1, node v22\nuptime: 5s\n'
+  const textFetch = (textBody: string, status = 200) =>
+    stubFetch(async (_input, init) =>
+      (init?.headers as Record<string, string>).Accept === 'text/plain'
+        ? new Response(textBody, { status })
+        : jsonResponse(snapshot()),
+    )
+
+  it('does not copy an HTML 200 body and says the report was not in the expected form', async () => {
+    const copyImpl = vi.fn(async (_text: string) => true)
+    renderSection(textFetch('<html><body>proxy page</body></html>'), { copyImpl })
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('diagnostics-copy'))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-copy-status')).toBeTruthy())
+    expect(copyImpl).not.toHaveBeenCalled()
+    expect(screen.getByTestId('diagnostics-copy-status').textContent).toContain('not in the expected form')
+  })
+
+  it('copies a text report that starts the way the daemon writes it', async () => {
+    const copyImpl = vi.fn(async (_text: string) => true)
+    renderSection(textFetch(reportText), { copyImpl })
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('diagnostics-copy'))
+    await waitFor(() => expect(copyImpl).toHaveBeenCalledTimes(1))
+  })
+
+  it('a 429 wait survives leaving the tab: a remount inside it reads nothing and shows the wait and the last report', async () => {
+    vi.useFakeTimers()
+    let n = 0
+    const fetchImpl = stubFetch(async () => (n++ === 0 ? jsonResponse(snapshot()) : jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '30' })))
+    const first = renderSection(fetchImpl)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    // Refresh into the 429.
+    fireEvent.click(screen.getByTestId('diagnostics-refresh'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    first.unmount()
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+
+    renderSection(fetchImpl)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('diagnostics-error').textContent).toContain('about 20 seconds')
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('true')
+    expect(screen.getByTestId('diagnostics-version').textContent).toBe('9.8.7')
+    expect(screen.getByTestId('diagnostics-fetched').textContent).toContain('Showing the last report')
+
+    // After the wait nothing reads by itself; one press reads once.
+    await act(async () => { await vi.advanceTimersByTimeAsync(21000) })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('false')
+    fireEvent.click(screen.getByTestId('diagnostics-refresh'))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(fetchImpl).toHaveBeenCalledTimes(3)
+  })
+
+  it('a remount outside a wait reads again, as before', async () => {
+    const fetchImpl = stubFetch(async () => jsonResponse(snapshot()))
+    const first = renderSection(fetchImpl)
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+    first.unmount()
+    renderSection(fetchImpl)
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
+  })
+
+  it('cuts the daemon\'s error text and the log read-failure reason at about 200 characters', async () => {
+    const long = 'x'.repeat(5000)
+    renderSection(stubFetch(async () => jsonResponse({ error: long }, 502)))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+    const text = screen.getByTestId('diagnostics-error').textContent ?? ''
+    expect(text.length < 600).toBe(true)
+    expect(text.includes('…')).toBe(true)
+    cleanup()
+
+    const logs = { source: 'file', path: '/logs/chroxy.log', lines: [], error: long }
+    renderSection(stubFetch(async () => jsonResponse(snapshot({ logs }))))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-log-error')).toBeTruthy())
+    expect((screen.getByTestId('diagnostics-log-error').textContent ?? '').length < 600).toBe(true)
+  })
+
+  it('skips null and non-object items in sessions, pendingPermissions and rateLimiters', async () => {
+    const goodSession = { ...snapshot().sessions[0]!, pendingPermissions: [null, 7, { requestId: 'r', tool: 'Bash', description: 'ok', ageMs: 1000 }] }
+    const body = snapshot({
+      sessions: [null, 'x', goodSession],
+      rateLimiters: [null, { name: 'ws', mapSize: 1, maxEntries: 5 }],
+    })
+    renderSection(stubFetch(async () => jsonResponse(body)))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-session-sess-1')).toBeTruthy())
+    expect(screen.getByTestId('diagnostics-sessions-title').textContent).toBe('Sessions (1)')
+    expect(screen.getByTestId('diagnostics-pending-item-sess-1-0').textContent).toContain('Bash')
+    expect(screen.getByTestId('diagnostics-limiter-ws')).toBeTruthy()
+  })
+
+  it('shows host and port only for a connected URL with credentials', async () => {
+    const cred = ['user', 'secret'].join(':')
+    storeState = { wsUrl: `wss://${cred}@other-host.example:9443/ws` }
+    renderSection(stubFetch(async () => jsonResponse(snapshot())))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-other-server')).toBeTruthy())
+    const text = screen.getByTestId('diagnostics-other-server').textContent ?? ''
+    expect(text).toContain('other-host.example:9443')
+    expect(text.includes(cred)).toBe(false)
+    expect(text.includes('secret')).toBe(false)
+  })
+
+  it('reads a wait of a minute or more in minutes', async () => {
+    renderSection(stubFetch(async () => jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '3600' })))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+    const text = screen.getByTestId('diagnostics-error').textContent ?? ''
+    expect(text).toContain('about 60 minutes')
+    expect(text.includes('3600')).toBe(false)
+  })
+
+  it('keeps keyboard focus on a button pressed while the request runs, and ignores a press while unavailable', async () => {
+    let release: (r: Response) => void = () => {}
+    let n = 0
+    const fetchImpl = stubFetch(() => (n++ === 0 ? Promise.resolve(jsonResponse(snapshot())) : new Promise<Response>((r) => { release = r })))
+    renderSection(fetchImpl)
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+    const refresh = screen.getByTestId('diagnostics-refresh')
+    refresh.focus()
+    fireEvent.click(refresh)
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
+    expect(refresh.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement === refresh).toBe(true)
+    // A press while the request runs sends nothing.
+    fireEvent.click(refresh)
+    fireEvent.click(screen.getByTestId('diagnostics-copy'))
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    await act(async () => { release(jsonResponse(snapshot())) })
+    await waitFor(() => expect(refresh.getAttribute('aria-disabled')).toBe('false'))
+    expect(document.activeElement === refresh).toBe(true)
+  })
+
+  it('keeps focus on the pressed button through a rate-limit wait', async () => {
+    let n = 0
+    const fetchImpl = stubFetch(async () => (n++ === 0 ? jsonResponse(snapshot()) : jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '30' })))
+    renderSection(fetchImpl)
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+    const refresh = screen.getByTestId('diagnostics-refresh')
+    refresh.focus()
+    fireEvent.click(refresh)
+    await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+    expect(refresh.getAttribute('aria-disabled')).toBe('true')
+    expect(document.activeElement === refresh).toBe(true)
+    fireEvent.click(refresh)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it('judges last activity at the time of the read, so a later clock does not move it, and flags a future timestamp', async () => {
+    let clock = NOW
+    const future = { ...snapshot().sessions[0]!, id: 'sess-future', lastActivityAt: NOW + 3600_000 }
+    const fetchImpl = stubFetch(async () => jsonResponse(snapshot({ sessions: [snapshot().sessions[0]!, future] })))
+    const { rerender } = render(
+      <DiagnosticsSection fetchImpl={fetchImpl as unknown as typeof fetch} getToken={() => TOKEN} now={() => clock} />,
+    )
+    await waitFor(() => expect(screen.getByTestId('diagnostics-session-sess-1')).toBeTruthy())
+    expect(screen.getByTestId('diagnostics-session-sess-1').textContent).toContain('3m 0s before the read')
+    clock = NOW + 10 * 60_000
+    rerender(<DiagnosticsSection fetchImpl={fetchImpl as unknown as typeof fetch} getToken={() => TOKEN} now={() => clock} />)
+    expect(screen.getByTestId('diagnostics-session-sess-1').textContent).toContain('3m 0s before the read')
+    expect(screen.getByTestId('diagnostics-session-sess-1').textContent?.includes('13m')).toBe(false)
+    expect(screen.getByTestId('diagnostics-session-sess-future').textContent).toContain('later than this browser')
+    expect(screen.getByTestId('diagnostics-session-sess-future').textContent?.includes('just now')).toBe(false)
+  })
+
+  it('announces the fetch time in a polite live region', async () => {
+    renderSection(stubFetch(async () => jsonResponse(snapshot())))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-fetched')).toBeTruthy())
+    expect(screen.getByTestId('diagnostics-fetched').getAttribute('role')).toBe('status')
+  })
+
+  it('releases the busy guard when reading the token throws, so Refresh works afterwards', async () => {
+    let calls = 0
+    const getToken = () => {
+      if (calls++ === 0) throw new Error('storage unavailable')
+      return TOKEN
+    }
+    const fetchImpl = stubFetch(async () => jsonResponse(snapshot()))
+    renderSection(fetchImpl, { getToken })
+    await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+    expect(fetchImpl).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByTestId('diagnostics-refresh'))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
   })
 })

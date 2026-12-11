@@ -27,6 +27,7 @@ vi.mock('./CrossSessionMissionControl', () => ({
 }))
 
 import { ControlRoomView, CONTROL_ROOM_TABS } from './ControlRoomView'
+import { resetDiagnosticsHolderForTests } from './DiagnosticsSection'
 
 const KEY = 'chroxy_cr_tab'
 const originalFetch = window.fetch
@@ -44,6 +45,7 @@ function snapshotBody() {
 }
 
 beforeEach(() => {
+  resetDiagnosticsHolderForTests()
   localStorage.clear()
   storeState = {
     connectionPhase: 'connected',
@@ -58,6 +60,7 @@ beforeEach(() => {
 })
 afterEach(() => {
   cleanup()
+  resetDiagnosticsHolderForTests()
   vi.useRealTimers()
   window.fetch = originalFetch
 })
@@ -143,5 +146,36 @@ describe('ControlRoomView Diagnostics tab (#6786)', () => {
     fireEvent.click(screen.getByTestId('cr-tab-diagnostics'))
     await act(async () => { await Promise.resolve() })
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('wraps the arrow keys at both ends of the visible tab list', async () => {
+    const visible = CONTROL_ROOM_TABS.filter((t) => !('capability' in t)).map((t) => t.key as string)
+    localStorage.setItem(KEY, visible[0]!)
+    render(<ControlRoomView />)
+    fireEvent.keyDown(screen.getByTestId(`cr-tab-${visible[0]}`), { key: 'ArrowLeft' })
+    expect(screen.getByTestId(`cr-tab-${visible[visible.length - 1]}`).getAttribute('aria-selected')).toBe('true')
+    fireEvent.keyDown(screen.getByTestId(`cr-tab-${visible[visible.length - 1]}`), { key: 'ArrowRight' })
+    expect(screen.getByTestId(`cr-tab-${visible[0]}`).getAttribute('aria-selected')).toBe('true')
+    await act(async () => { await Promise.resolve() })
+  })
+
+  it('a 429 wait survives switching tabs: coming back inside it reads nothing', async () => {
+    let n = 0
+    fetchMock.mockImplementation(async () =>
+      n++ === 0
+        ? new Response(JSON.stringify(snapshotBody()), { status: 200 })
+        : new Response(JSON.stringify({ error: 'rate limited' }), { status: 429, headers: { 'Retry-After': '30' } }),
+    )
+    render(<ControlRoomView />)
+    fireEvent.click(screen.getByTestId('cr-tab-diagnostics'))
+    await act(async () => { await Promise.resolve() })
+    fireEvent.click(screen.getByTestId('diagnostics-refresh'))
+    await act(async () => { await Promise.resolve() })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByTestId('cr-tab-repos'))
+    fireEvent.click(screen.getByTestId('cr-tab-diagnostics'))
+    await act(async () => { await Promise.resolve() })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('diagnostics-error').textContent).toContain('Refresh works again in about')
   })
 })

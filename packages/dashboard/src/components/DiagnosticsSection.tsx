@@ -121,6 +121,35 @@ interface Failure {
 
 type FetchResult<T> = { ok: true; value: T } | { ok: false; failure: Failure }
 
+/**
+ * State that must outlive this component: the Control Room unmounts a tab's body
+ * when another tab opens, and a rate-limit wait (and the last good report) must
+ * survive that, or coming back inside the wait would spend a request the daemon
+ * just said to hold back.
+ */
+const holder: {
+  blockedUntil: number | null
+  report: DiagnosticsSnapshot | null
+  fetchedAt: number | null
+} = { blockedUntil: null, report: null, fetchedAt: null }
+
+/** Tests only: forget the wait and the last report between tests. */
+export function resetDiagnosticsHolderForTests(): void {
+  holder.blockedUntil = null
+  holder.report = null
+  holder.fetchedAt = null
+}
+
+/** Longest daemon-written text put into one of our sentences. */
+const MAX_DAEMON_TEXT = 200
+
+function clip(text: string): string {
+  return text.length <= MAX_DAEMON_TEXT ? text : `${text.slice(0, MAX_DAEMON_TEXT - 1).trimEnd()}…`
+}
+
+/** The first words of the daemon's text report (`formatDiagnosticsText`). */
+const TEXT_REPORT_PREFIX = 'chroxy server v'
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -134,6 +163,11 @@ function isSnapshot(value: unknown): value is DiagnosticsSnapshot {
     Array.isArray(value.sessions) &&
     isRecord(value.logs)
   )
+}
+
+/** The object elements of an array; a null or non-object element is skipped, not dereferenced. */
+function recordsOf<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value.filter(isRecord) as unknown as T[]) : []
 }
 
 function formatBytes(n: number | undefined): string {
@@ -163,11 +197,13 @@ function formatAgeMs(ms: number | null | undefined): string {
   return formatDuration(ms / 1000)
 }
 
-function formatLastActivity(at: number | null | undefined, nowMs: number): string {
+/** Age of `at` against the time of the read (not the time of this render). */
+function formatLastActivity(at: number | null | undefined, readMs: number): string {
   if (typeof at !== 'number' || !Number.isFinite(at)) return 'No activity recorded'
-  const delta = nowMs - at
-  if (delta < 5000) return 'just now'
-  return `${formatDuration(delta / 1000)} ago`
+  const delta = readMs - at
+  if (delta < -5000) return 'later than this browser\u2019s clock at the read'
+  if (delta < 5000) return 'at the time of the read'
+  return `${formatDuration(delta / 1000)} before the read`
 }
 
 function safeIso(ms: number | null | undefined): string | undefined {
@@ -207,7 +243,9 @@ function clampSeconds(n: number): number {
 }
 
 function rateLimitedMessage(seconds: number): string {
-  return `The daemon limits how often this report can be read, and that limit was reached. Refresh works again in about ${seconds} second${seconds === 1 ? '' : 's'}.`
+  const minutes = Math.round(seconds / 60)
+  const wait = seconds >= 60 ? `${minutes} minute${minutes === 1 ? '' : 's'}` : `${seconds} second${seconds === 1 ? '' : 's'}`
+  return `The daemon limits how often this report can be read, and that limit was reached. Refresh works again in about ${wait}.`
 }
 
 /** What a rate-limit failure says once the wait is over. */
@@ -216,7 +254,7 @@ const RATE_LIMIT_OVER_MESSAGE = 'The daemon limited the last request. Refresh wo
 /** Map a non-200 answer to a sentence that says what happened and what to do. */
 async function failureFromResponse(res: Response, hadToken: boolean): Promise<Failure> {
   const body: unknown = await res.json().catch(() => null)
-  const serverError = isRecord(body) && typeof body.error === 'string' ? body.error : null
+  const serverError = isRecord(body) && typeof body.error === 'string' ? clip(body.error) : null
 
   if (res.status === 429) {
     const seconds = retrySecondsFrom(res, body)
@@ -272,7 +310,7 @@ function KeyValueRow({ label, value, testId }: { label: string; value: string; t
 }
 
 function PendingPermissionList({ session }: { session: DiagnosticsSession }) {
-  const pending = Array.isArray(session.pendingPermissions) ? session.pendingPermissions : []
+  const pending = recordsOf<DiagnosticsPendingPermission>(session.pendingPermissions)
   if (pending.length === 0) return <span className="cr-dim">None</span>
   return (
     <ul className="cr-diag-pending" data-testid={`diagnostics-pending-${session.id}`}>
@@ -289,7 +327,7 @@ function PendingPermissionList({ session }: { session: DiagnosticsSession }) {
 
 function ResultTimeout({ session }: { session: DiagnosticsSession }) {
   const count = typeof session.permissionPauseCount === 'number' ? session.permissionPauseCount : 0
-  const pendingCount = Array.isArray(session.pendingPermissions) ? session.pendingPermissions.length : 0
+  const pendingCount = recordsOf<DiagnosticsPendingPermission>(session.pendingPermissions).length
   if (!session.resultTimeoutPaused && count === 0) {
     return <span data-testid={`diagnostics-timeout-${session.id}`}>Running</span>
   }
@@ -340,7 +378,7 @@ function LogTail({ logs }: { logs: DiagnosticsLogs }) {
   if (logs.error) {
     return (
       <p className="cr-warn" data-testid="diagnostics-log-error" role="alert">
-        Reading the log file failed: {logs.error}
+        Reading the log file failed: {clip(String(logs.error))}
         {logs.path ? <span className="cr-dim cr-mono"> ({logs.path})</span> : null}
       </p>
     )
@@ -392,7 +430,7 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
   const busyRef = useRef(false)
   const blockTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  const startBlock = useCallback((seconds: number) => {
+  const armBlock = useCallback((seconds: number) => {
     if (blockTimerRef.current) clearTimeout(blockTimerRef.current)
     setBlockedSeconds(seconds)
     blockTimerRef.current = setTimeout(() => {
@@ -404,6 +442,11 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
       setCopyStatus((c) => (c && c.rateLimited ? { ok: false, text: `Could not fetch the text report. ${RATE_LIMIT_OVER_MESSAGE}` } : c))
     }, seconds * 1000)
   }, [])
+
+  const startBlock = useCallback((seconds: number) => {
+    holder.blockedUntil = Date.now() + seconds * 1000
+    armBlock(seconds)
+  }, [armBlock])
 
   /** One GET of the route in the requested form, mapped to a value or a failure. */
   const request = useCallback(
@@ -438,15 +481,24 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
     setLoading(true)
     setFailure(null)
     setCopyStatus(null)
-    const result = await request<DiagnosticsSnapshot>('application/json', async (res) => {
-      const body: unknown = await res.json()
-      return isSnapshot(body) ? body : null
-    })
-    busyRef.current = false
+    let result: FetchResult<DiagnosticsSnapshot>
+    try {
+      result = await request<DiagnosticsSnapshot>('application/json', async (res) => {
+        const body: unknown = await res.json()
+        return isSnapshot(body) ? body : null
+      })
+    } catch {
+      result = { ok: false, failure: unreachableFailure() }
+    } finally {
+      busyRef.current = false
+    }
     if (!mountedRef.current) return
     if (result.ok) {
+      const at = now()
+      holder.report = result.value
+      holder.fetchedAt = at
       setReport(result.value)
-      setFetchedAt(now())
+      setFetchedAt(at)
     } else {
       setFailure(result.failure)
       if (result.failure.retrySeconds !== undefined) startBlock(result.failure.retrySeconds)
@@ -459,10 +511,19 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
     busyRef.current = true
     setCopying(true)
     setCopyStatus(null)
-    const result = await request<string>('text/plain', async (res) => {
-      const text = await res.text()
-      return text.length > 0 ? text : null
-    })
+    let result: FetchResult<string>
+    try {
+      result = await request<string>('text/plain', async (res) => {
+        const text = await res.text()
+        // Only the daemon's own report is copied: an HTML page from a proxy
+        // or an older daemon is not.
+        return text.startsWith(TEXT_REPORT_PREFIX) ? text : null
+      })
+    } catch {
+      result = { ok: false, failure: unreachableFailure() }
+    } finally {
+      busyRef.current = false
+    }
     let status: { ok: boolean; text: string; rateLimited?: boolean }
     if (!result.ok) {
       status = { ok: false, text: `Could not fetch the text report. ${result.failure.message}`, rateLimited: result.failure.retrySeconds !== undefined }
@@ -473,7 +534,6 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
         ? { ok: true, text: 'Report copied to the clipboard.' }
         : { ok: false, text: 'Could not copy: the browser refused clipboard access. Use the curl command in the troubleshooting guide, or try again from a secure (https or localhost) page.' }
     }
-    busyRef.current = false
     if (!mountedRef.current) return
     setCopyStatus(status)
     setCopying(false)
@@ -485,10 +545,23 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
   loadRef.current = load
   useEffect(() => {
     mountedRef.current = true
-    // StrictMode re-runs this effect once in dev; load ignores a call made
-    // while a request is in flight, so that does not spend a second request of
-    // the route's per-address budget.
-    void loadRef.current()
+    const remainingMs = holder.blockedUntil === null ? 0 : holder.blockedUntil - Date.now()
+    if (remainingMs > 0) {
+      // Back inside a rate-limit wait: show it, with the last good report, and
+      // read nothing. Only a press of Refresh after the wait reads again.
+      const seconds = Math.ceil(remainingMs / 1000)
+      setReport(holder.report)
+      setFetchedAt(holder.fetchedAt)
+      setFailure({ message: rateLimitedMessage(seconds), retrySeconds: seconds })
+      setLoading(false)
+      armBlock(seconds)
+    } else {
+      holder.blockedUntil = null
+      // StrictMode re-runs this effect once in dev; load ignores a call made
+      // while a request is in flight, so that does not spend a second request of
+      // the route's per-address budget.
+      void loadRef.current()
+    }
     return () => {
       mountedRef.current = false
       if (blockTimerRef.current) {
@@ -498,7 +571,8 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
     }
   }, [])
 
-  const nowMs = now()
+  // Ages are judged at the time of the read, so unrelated re-renders do not move them.
+  const nowMs = fetchedAt ?? now()
   const working = loading || copying
   const blocked = blockedSeconds !== null
   const disabledReason = blockedSeconds !== null
@@ -509,12 +583,15 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
   const buttonsDisabled = working || blocked
   const reasonId = 'diagnostics-disabled-reason'
 
+  const sessions = recordsOf<DiagnosticsSession>(report?.sessions).filter((x) => typeof x.id === 'string')
+  const limiters = recordsOf<DiagnosticsRateLimiter>(report?.rateLimiters)
+
   const pageHost = hostOf(pageOrigin())
   const connectedHost = hostOf(connectedWsUrl ?? null)
   const otherServer = !!connectedWsUrl && !isOwnDaemonUrl(connectedWsUrl)
 
   return (
-    <div className="cr-section" data-testid="diagnostics-section">
+    <div className="cr-section cr-diag" data-testid="diagnostics-section">
       <header className="cr-header">
         <div className="cr-eyebrow">host · diagnostics</div>
         <div className="cr-titlerow cr-diag-titlerow">
@@ -524,8 +601,8 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
               type="button"
               className="cr-refresh cr-diag-button"
               data-testid="diagnostics-refresh"
-              onClick={() => void load()}
-              disabled={buttonsDisabled}
+              onClick={() => { if (!buttonsDisabled) void load() }}
+              aria-disabled={buttonsDisabled}
               aria-busy={loading}
               aria-describedby={disabledReason ? reasonId : undefined}
             >
@@ -535,8 +612,8 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
               type="button"
               className="cr-refresh cr-diag-button"
               data-testid="diagnostics-copy"
-              onClick={() => void copyReport()}
-              disabled={buttonsDisabled}
+              onClick={() => { if (!buttonsDisabled) void copyReport() }}
+              aria-disabled={buttonsDisabled}
               aria-describedby={disabledReason ? reasonId : undefined}
             >
               {copying ? 'Copying…' : 'Copy report'}
@@ -571,7 +648,7 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
           </p>
         )}
         {fetchedAt !== null && (
-          <p className="cr-generated" data-testid="diagnostics-fetched">
+          <p className="cr-generated" data-testid="diagnostics-fetched" role="status">
             {failure ? 'Showing the last report, fetched' : 'Fetched'} at {new Date(fetchedAt).toLocaleTimeString()}
           </p>
         )}
@@ -615,8 +692,8 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
           </section>
 
           <section className="cr-table-wrap" aria-labelledby="diagnostics-sessions">
-            <SectionTitle id="diagnostics-sessions">{`Sessions (${report.sessions.length})`}</SectionTitle>
-            {report.sessions.length === 0 ? (
+            <SectionTitle id="diagnostics-sessions">{`Sessions (${sessions.length})`}</SectionTitle>
+            {sessions.length === 0 ? (
               <p className="cr-dim cr-diag-note" data-testid="diagnostics-no-sessions">
                 The daemon has no sessions right now.
               </p>
@@ -631,11 +708,11 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
                     <th>Permission mode</th>
                     <th>Pending permissions</th>
                     <th>Result timeout</th>
-                    <th>Last activity</th>
+                    <th>Last activity (at the read)</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {report.sessions.map((s) => (
+                  {sessions.map((s) => (
                     <SessionRow key={s.id} session={s} nowMs={nowMs} />
                   ))}
                 </tbody>
@@ -645,7 +722,7 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
 
           <section className="cr-table-wrap" aria-labelledby="diagnostics-limiters">
             <SectionTitle id="diagnostics-limiters">Rate limiters</SectionTitle>
-            {Array.isArray(report.rateLimiters) && report.rateLimiters.length > 0 ? (
+            {limiters.length > 0 ? (
               <>
                 <p className="cr-dim cr-diag-note">
                   Evictions are entries a limiter dropped to stay within its cap. A non-zero count in the recent window means it is happening now.
@@ -660,7 +737,7 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
                     </tr>
                   </thead>
                   <tbody>
-                    {report.rateLimiters.map((l, i) => (
+                    {limiters.map((l, i) => (
                       <tr key={l.name ?? i} data-testid={`diagnostics-limiter-${l.name ?? i}`}>
                         <td><b>{l.name ?? 'unnamed'}</b></td>
                         <td className="cr-mono">{l.mapSize ?? 0} / {l.maxEntries ?? 'unknown'}</td>
