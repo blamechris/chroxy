@@ -1638,6 +1638,12 @@ a.dev-preview-chip__link:focus-visible {
   border-radius: 3px;
 }
 
+.sidebar-panel-slot-tab:focus-visible {
+  /* Drawn inside the tab: the strip scrolls (overflow-x), so it clips anything
+     outside the 44px tab box. Width and colour stay the global :focus-visible. */
+  outline-offset: -2px;
+}
+
 .sidebar-panel-slot-tab:hover {
   color: var(--text-primary);
 }

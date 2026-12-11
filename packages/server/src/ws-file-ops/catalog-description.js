@@ -75,7 +75,9 @@ export function descriptionFromHead(content) {
     if (t === '---' || t === '...') { end = i; break }
   }
   if (end === -1) return ''
-  const fromHeader = headerDescription(lines.slice(start + 1, end))
+  // A header value that is only a rule line is as unusable as an empty one.
+  const rawHeader = headerDescription(lines.slice(start + 1, end))
+  const fromHeader = RULE_LINE.test(rawHeader) ? '' : rawHeader
   const description = fromHeader || firstBodyLine(lines, end + 1)
   return description.slice(0, DESCRIPTION_MAX_CHARS)
 }

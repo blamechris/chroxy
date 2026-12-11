@@ -30,6 +30,9 @@ describe('descriptionFromHead', () => {
     ['header without a description, body starts with a rule', hdr('name: a') + '---\nAfter the rule\n', 'After the rule'],
     ['a longer rule is skipped too', hdr('name: a') + '----\nAfter\n', 'After'],
     ['no header, only a rule', '----\n', ''],
+    ['header value of only dashes falls to the body line', '---\ndescription: -----\n---\nfall\n', 'fall'],
+    ['quoted header value of only dashes falls to the body line', '---\ndescription: "---"\n---\nfall\n', 'fall'],
+    ['block header value of only dashes falls to the body line', '---\ndescription: |\n  -----\n---\nfall\n', 'fall'],
   ]
   for (const [name, input, expected] of cases) {
     it(name, () => {
