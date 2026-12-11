@@ -59,6 +59,38 @@ describe('FileOpenPalette (#6473)', () => {
     })
   })
 
+  describe('fuzzy ranking (#6758)', () => {
+    beforeEach(() => {
+      mockFiles = [
+        { path: 'docs/unconcatenation.md', type: 'file', size: 1 },
+        { path: 'src/components/Cons.tsx', type: 'file', size: 1 },
+        { path: 'src/connection.ts', type: 'file', size: 1 },
+      ]
+    })
+    const shownPaths = () =>
+      screen.getAllByRole('option').map(o => o.querySelector('.file-open-palette-path')?.textContent)
+
+    it('lists scattered-letter matches with the closest first', async () => {
+      render(<FileOpenPalette isOpen={true} onClose={() => {}} />)
+      const input = await screen.findByTestId('file-open-palette-input')
+      fireEvent.change(input, { target: { value: 'cnctn' } })
+      await waitFor(() => {
+        expect(shownPaths()).toEqual(['src/connection.ts', 'docs/unconcatenation.md'])
+      })
+    })
+
+    it('Enter opens the first ranked row, not the first row of the server list', async () => {
+      const onClose = vi.fn()
+      render(<FileOpenPalette isOpen={true} onClose={onClose} />)
+      const input = await screen.findByTestId('file-open-palette-input')
+      fireEvent.change(input, { target: { value: 'co' } })
+      await waitFor(() => { expect(shownPaths()[0]).toBe('src/connection.ts') })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(mockOpenFileInBrowser).toHaveBeenCalledWith('src/connection.ts')
+      expect(onClose).toHaveBeenCalled()
+    })
+  })
+
   it('opens the first file on Enter and closes', async () => {
     const onClose = vi.fn()
     render(<FileOpenPalette isOpen={true} onClose={onClose} />)

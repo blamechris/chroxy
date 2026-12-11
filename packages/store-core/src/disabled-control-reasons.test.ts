@@ -1,8 +1,20 @@
 import { describe, expect, it } from 'vitest'
+import type { ConnectionPhase } from './types/connection'
 import {
   AUTO_GATE_OFF_NOTE,
+  COMPOSER_DISABLED_PLACEHOLDERS,
+  COMPOSER_DISABLED_REASONS,
+  COMPOSER_DISCONNECTED_RECONNECT_REASON,
+  DISCONNECTED_BANNER_FALLBACK,
   CONNECTION_NOTE_MESSAGE_MAX,
+  RESTORE_DRAFT_COMPOSER_BUSY_REASON,
+  RESTORE_DRAFT_NEEDS_SESSION_REASON,
+  RESTORE_DRAFT_SWITCH_REASON,
+  connectionReadinessText,
   deriveBlockedConnectionNotes,
+  deriveComposerDisabledPlaceholder,
+  deriveComposerDisabledReason,
+  deriveRestoreDraftReason,
   derivePermissionModeNote,
   plainModeLabel,
   truncateReason,
@@ -97,5 +109,110 @@ describe('plain mode names in the note', () => {
       otherUnsupportedLabels: ['Plan (unavailable)'],
     })
     expect(note).toBe('Plan is not available for smoke-stub.')
+  })
+})
+
+describe('connectionReadinessText', () => {
+  it('uses the daemon message, shortened', () => {
+    expect(connectionReadinessText('blocked', '  No   credential. ')).toBe('No credential.')
+    expect(connectionReadinessText('blocked', 'x'.repeat(500)).length).toBe(CONNECTION_NOTE_MESSAGE_MAX)
+  })
+  it('falls back by state when the message is null or blank', () => {
+    expect(connectionReadinessText('blocked', null)).toBe('Not ready.')
+    expect(connectionReadinessText('blocked', '   ')).toBe('Not ready.')
+    expect(connectionReadinessText('unsupported', undefined)).toBe('Not supported on this host.')
+  })
+  it('says nothing for a connection that is neither blocked nor unsupported and has no message', () => {
+    expect(connectionReadinessText('ready', null)).toBe('')
+  })
+})
+
+describe('composer disabled reason per connection phase', () => {
+  it('has the exact sentence for each disabled phase', () => {
+    expect(deriveComposerDisabledReason('disconnected')).toBe('Disconnected from the server.')
+    expect(deriveComposerDisabledReason('connecting')).toBe('Connecting — your draft is kept.')
+    expect(deriveComposerDisabledReason('reconnecting')).toBe('Reconnecting — your draft is kept.')
+    expect(deriveComposerDisabledReason('server_restarting')).toBe('Server restarting — your draft is kept.')
+    expect(deriveComposerDisabledReason('server_down')).toBe('Server appears to be down — reconnect to send. Your draft is kept.')
+  })
+  it('is null when connected and for a phase it does not know', () => {
+    expect(deriveComposerDisabledReason('connected')).toBeNull()
+    expect(deriveComposerDisabledReason('toString' as ConnectionPhase)).toBeNull()
+    expect(deriveComposerDisabledReason('' as ConnectionPhase)).toBeNull()
+  })
+  it('with no Reconnect button on screen, only server_down tells the user to reconnect', () => {
+    const asksToReconnect = Object.entries(COMPOSER_DISABLED_REASONS)
+      .filter(([, text]) => text.toLowerCase().includes('reconnect to send'))
+      .map(([phase]) => phase)
+    expect(asksToReconnect).toEqual(['server_down'])
+  })
+  it('every plain sentence but the disconnected one says the draft is kept; plain disconnected promises nothing', () => {
+    for (const [phase, text] of Object.entries(COMPOSER_DISABLED_REASONS)) {
+      expect(text.toLowerCase().includes('draft is kept'), phase).toBe(phase !== 'disconnected')
+    }
+  })
+  it('disconnected with the Reconnect button on screen names the action and promises the draft (#9706)', () => {
+    expect(COMPOSER_DISCONNECTED_RECONNECT_REASON).toBe('Disconnected — reconnect to send. Your draft is kept.')
+    expect(deriveComposerDisabledReason('disconnected', { reconnectOffered: true })).toBe(COMPOSER_DISCONNECTED_RECONNECT_REASON)
+  })
+  it('disconnected without the button stays the plain fact, however the option is spelled', () => {
+    expect(deriveComposerDisabledReason('disconnected', { reconnectOffered: false })).toBe('Disconnected from the server.')
+    expect(deriveComposerDisabledReason('disconnected', {})).toBe('Disconnected from the server.')
+    expect(deriveComposerDisabledReason('disconnected')).toBe('Disconnected from the server.')
+    expect(deriveComposerDisabledReason('disconnected', { reconnectOffered: undefined })).toBe('Disconnected from the server.')
+  })
+  it('reconnectOffered changes no other phase and never makes a connected composer say anything', () => {
+    for (const phase of ['connecting', 'reconnecting', 'server_restarting', 'server_down'] as ConnectionPhase[]) {
+      expect(deriveComposerDisabledReason(phase, { reconnectOffered: true }), phase).toBe(deriveComposerDisabledReason(phase))
+    }
+    expect(deriveComposerDisabledReason('connected', { reconnectOffered: true })).toBeNull()
+  })
+  it('the banner fallback for a disconnect with no error text is the plain fact', () => {
+    expect(DISCONNECTED_BANNER_FALLBACK).toBe('Disconnected from the server.')
+    expect(DISCONNECTED_BANNER_FALLBACK).toBe(COMPOSER_DISABLED_REASONS.disconnected)
+  })
+  it('has one placeholder per phase, none for connected', () => {
+    expect(deriveComposerDisabledPlaceholder('connecting')).toBe('Connecting...')
+    expect(deriveComposerDisabledPlaceholder('reconnecting')).toBe('Reconnecting...')
+    expect(deriveComposerDisabledPlaceholder('server_restarting')).toBe('Server restarting...')
+    expect(deriveComposerDisabledPlaceholder('disconnected')).toBe('Disconnected')
+    expect(deriveComposerDisabledPlaceholder('server_down')).toBe('Server appears to be down')
+    expect(deriveComposerDisabledPlaceholder('connected')).toBeNull()
+    // Every real phase but connected has a sentence and a placeholder.
+    const phases: ConnectionPhase[] = ['disconnected', 'connecting', 'connected', 'reconnecting', 'server_restarting', 'server_down']
+    for (const phase of phases.filter(p => p !== 'connected')) {
+      expect(deriveComposerDisabledReason(phase), phase).toBeTruthy()
+      expect(deriveComposerDisabledPlaceholder(phase), phase).toBeTruthy()
+    }
+    expect(Object.keys(COMPOSER_DISABLED_PLACEHOLDERS).sort()).toEqual(Object.keys(COMPOSER_DISABLED_REASONS).sort())
+  })
+})
+
+describe('deriveRestoreDraftReason', () => {
+  const ok = { hasActiveSession: true, originalExists: true, originalIsActive: true, composerHasContent: false }
+  it('is null when nothing blocks the restore', () => {
+    expect(deriveRestoreDraftReason(ok)).toBeNull()
+    expect(deriveRestoreDraftReason({ ...ok, originalExists: false, originalIsActive: false })).toBeNull()
+  })
+  it('asks for a session when none is active', () => {
+    expect(deriveRestoreDraftReason({ ...ok, hasActiveSession: false })).toBe(RESTORE_DRAFT_NEEDS_SESSION_REASON)
+    expect(RESTORE_DRAFT_NEEDS_SESSION_REASON).toBe('Open a session first.')
+  })
+  it('asks to switch when the original is open but not active', () => {
+    expect(deriveRestoreDraftReason({ ...ok, originalIsActive: false })).toBe(RESTORE_DRAFT_SWITCH_REASON)
+    expect(RESTORE_DRAFT_SWITCH_REASON).toBe('Switch to the original session to restore this draft.')
+  })
+  it('asks to clear the composer when it holds content', () => {
+    expect(deriveRestoreDraftReason({ ...ok, composerHasContent: true })).toBe(RESTORE_DRAFT_COMPOSER_BUSY_REASON)
+    expect(RESTORE_DRAFT_COMPOSER_BUSY_REASON).toBe('Clear the composer first.')
+    // The original is closed: the draft would land in the active session, so a full composer is the only cause.
+    expect(deriveRestoreDraftReason({ ...ok, originalExists: false, originalIsActive: false, composerHasContent: true }))
+      .toBe(RESTORE_DRAFT_COMPOSER_BUSY_REASON)
+  })
+  it('with several causes, the first the user can act on wins', () => {
+    expect(deriveRestoreDraftReason({ hasActiveSession: false, originalExists: true, originalIsActive: false, composerHasContent: true }))
+      .toBe(RESTORE_DRAFT_NEEDS_SESSION_REASON)
+    expect(deriveRestoreDraftReason({ hasActiveSession: true, originalExists: true, originalIsActive: false, composerHasContent: true }))
+      .toBe(RESTORE_DRAFT_SWITCH_REASON)
   })
 })

@@ -2,14 +2,15 @@
  * FileOpenPalette — Cmd+P quick-open (#6473, IDE epic #6469).
  *
  * A fuzzy file palette over the existing `list_files` backend: opening it fetches
- * the workspace file list (bounded, server-side), the input filters by path
- * substring, and Enter opens the selected file in the FileBrowserPanel viewer
+ * the workspace file list (bounded, server-side), the input matches path
+ * letters in order and lists the closest match first, and Enter opens the selected file in the FileBrowserPanel viewer
  * (via the `openFileInBrowser` store action, which switches to the Files view).
  *
  * Gated by the caller on the opt-in `ide` capability — App only opens it when the
  * server advertises `features.ide`.
  */
 import { useState, useEffect, useMemo, useRef, useCallback, type KeyboardEvent } from 'react'
+import { fuzzyRank } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
 import { isImeComposing } from '../utils/ime'
 import { useModalOverlay } from '../hooks/useModalOverlay'
@@ -43,9 +44,7 @@ export function FileOpenPalette({ isOpen, onClose }: FileOpenPaletteProps) {
 
   const filtered = useMemo(() => {
     if (!files) return []
-    if (!query) return files
-    const lower = query.toLowerCase()
-    return files.filter(f => f.path.toLowerCase().includes(lower))
+    return fuzzyRank(query, files, f => f.path)
   }, [files, query])
 
   // Keep the selection in range as the filter narrows.

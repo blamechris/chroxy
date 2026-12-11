@@ -1,10 +1,13 @@
 /**
  * ReconnectBanner — connection lost notification with retry.
  *
- * Two modes:
+ * Three modes:
  *  - **Plain message mode** (default): renders `message` (or a generic
  *    "Connection lost" fallback) plus the attempt counter. Used for ordinary
  *    reconnect attempts.
+ *  - **Terminal mode** (`terminal`): renders `message` only, no counter and no
+ *    countdown, with the Reconnect button as the way out. Used for `server_down`
+ *    and, since #9706, for `disconnected` while a chat is on screen.
  *  - **Restart-countdown mode**: when `restartEtaMs`/`restartingSince` are
  *    supplied, renders a live `~M:SS` countdown plus a context line
  *    ("Graceful restart" / "Recovering from crash"), mirroring the mobile
@@ -55,6 +58,13 @@ export interface ReconnectBannerProps {
    * ticking once a second, so a long outage never looks frozen.
    */
   nextRetryAt?: number | null
+  /**
+   * #9706 — whether the banner is itself a live region. Defaults to true. The
+   * Disconnected state turns it off when it has no reason of its own to say, so
+   * the banner's plain "Disconnected from the server." does not repeat what
+   * ConnectionAnnouncer already announces for that phase.
+   */
+  announce?: boolean
 }
 
 /**
@@ -88,6 +98,7 @@ export function ReconnectBanner({
   shutdownReason,
   terminal,
   nextRetryAt,
+  announce = true,
 }: ReconnectBannerProps) {
   // Restart-countdown mode is active only when both the ETA and the anchor
   // timestamp are populated. `shutdownReason === 'shutdown'` and the #5698
@@ -166,7 +177,11 @@ export function ReconnectBanner({
   }
 
   return (
-    <div className="reconnect-banner" data-testid="reconnect-banner" role="status" aria-live="polite">
+    <div
+      className="reconnect-banner"
+      data-testid="reconnect-banner"
+      {...(announce ? { role: 'status', 'aria-live': 'polite' as const } : {})}
+    >
       <span className="reconnect-message">
         {statusText}{terminal || maxAttempts === null ? '' : ` (attempt ${attempt}/${maxAttempts})`}
       </span>

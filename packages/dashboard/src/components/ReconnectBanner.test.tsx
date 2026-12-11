@@ -316,3 +316,23 @@ describe('ReconnectBanner — no-cap mode and retry countdown (#8268)', () => {
     expect(screen.getByTestId('reconnect-banner').textContent).not.toContain('retrying')
   })
 })
+
+describe('ReconnectBanner announce (#9706)', () => {
+  it('is a live region by default and when announce is true', () => {
+    const { rerender } = render(<ReconnectBanner {...baseProps} />)
+    expect(screen.getByTestId('reconnect-banner')).toHaveAttribute('aria-live', 'polite')
+    rerender(<ReconnectBanner {...baseProps} announce />)
+    expect(screen.getByTestId('reconnect-banner')).toHaveAttribute('role', 'status')
+  })
+
+  it('announce={false} drops the live region but keeps the message and the Reconnect button', () => {
+    const onRetry = vi.fn()
+    render(<ReconnectBanner {...baseProps} terminal message="Disconnected from the server." announce={false} onRetry={onRetry} />)
+    const banner = screen.getByTestId('reconnect-banner')
+    expect(banner.hasAttribute('role')).toBe(false)
+    expect(banner.hasAttribute('aria-live')).toBe(false)
+    expect(banner.textContent).toContain('Disconnected from the server.')
+    fireEvent.click(screen.getByTestId('retry-button'))
+    expect(onRetry).toHaveBeenCalledTimes(1)
+  })
+})

@@ -216,7 +216,7 @@ vi.mock('./components/StdinDisabledBanner', () => ({
   },
 }))
 
-import { UNTAGGED_MODELS_PROVIDER } from '@chroxy/store-core'
+import { UNTAGGED_MODELS_PROVIDER, getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, getHealthCheckErrorMessage } from '@chroxy/store-core'
 import { App } from './App'
 import { EMPTY_HINT_SETTLE_MS } from './components/ChatView'
 import { SESSION_PR_STATUS_AUTO_PULL_MAX_AGE_MS } from './components/SessionCiChip'
@@ -227,9 +227,12 @@ import { persistSidebarRepoNames, persistSplitMode } from './store/persistence'
 
 // Mutable state override — tests can change this before rendering
 let stateOverrides: Record<string, unknown> = {}
+// #9706 — whether the mocked store's retryConnection has somewhere to reconnect to.
 
 // Mock the store module — return default state merged with overrides
 const recoverySubscriptions = vi.hoisted(() => new Set<(state: any) => void>())
+// #9706 — every selector App passed to the store hook, so a test can prove App subscribes to one.
+const selectorsUsed = vi.hoisted(() => new Set<unknown>())
 vi.mock('./store/connection', async () => {
   const { useStore } = await import('zustand')
   const baseState = {
@@ -359,17 +362,20 @@ vi.mock('./store/connection', async () => {
   }
   const subscribe = vi.fn((cb) => { recoverySubscriptions.add(cb); return () => recoverySubscriptions.delete(cb) })
   const api = { getState, getInitialState: getState, subscribe }
-  const useConnectionStore = (selector?: any) => { const state = useStore(api); return selector ? selector(state) : state }
+  const useConnectionStore = (selector?: any) => { const state = useStore(api); if (selector) selectorsUsed.add(selector); return selector ? selector(state) : state }
   useConnectionStore.getState = getState
   useConnectionStore.subscribe = subscribe
   // #6287 — useChatKeyboard (mounted by App) calls these rule-eligibility helpers
   // at render to decide whether the permission shortcut offers allow-for-session.
   // Stub them false in the smoke harness (real coverage lives in
   // useChatKeyboard.test.tsx + PermissionPrompt.test.tsx).
+  const selectHasRetryTarget = (s: any) => s.noRetryTarget !== true
   return {
     useConnectionStore,
     isRuleEligibleTool: () => false,
     isRuleEligibleProvider: () => false,
+    // #9706 — reads the mocked state, as the real selector reads the store's.
+    selectHasRetryTarget,
   }
 })
 
@@ -5815,6 +5821,381 @@ it('precommit recovery retains an attachment-only restored owner and releases it
   expect(hasUnsavedWork()).toBe(false)
   expect(screen.queryByTestId('composer-recovery')).toBeNull()
   expect(sendInput).toHaveBeenCalledOnce()
+})
+
+// ---------------------------------------------------------------------------
+// #8222 — the composer and Restore draft say why they are unavailable.
+// ---------------------------------------------------------------------------
+describe('composer says why it is disabled, per connection phase (#8222)', () => {
+  const session = (id: string) => ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null })
+  const ss = () => ({ messages: [], activeAgents: [], isIdle: true, inputDeliveries: {} })
+  const withPhase = (connectionPhase: string) => {
+    stateOverrides = { connectionPhase, activeSessionId: 's1', sessions: [session('s1')], sessionStates: { s1: ss() } }
+  }
+  const SENTENCES: Array<[string, string, string]> = [
+    // Sessions are listed and a retry has a target, so the banner's Reconnect is on screen (#9706).
+    ['disconnected', 'Disconnected — reconnect to send. Your draft is kept.', 'Disconnected'],
+    ['connecting', 'Connecting — your draft is kept.', 'Connecting...'],
+    ['reconnecting', 'Reconnecting — your draft is kept.', 'Reconnecting...'],
+    ['server_restarting', 'Server restarting — your draft is kept.', 'Server restarting...'],
+    ['server_down', 'Server appears to be down — reconnect to send. Your draft is kept.', 'Server appears to be down'],
+  ]
+  const describedTexts = (el: HTMLElement) =>
+    (el.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean).map(id => document.getElementById(id)?.textContent ?? `<missing ${id}>`)
+
+  it.each(SENTENCES)('%s: one sentence in the status line, and the textarea, Send and Attach files point at it', (phase, sentence, placeholder) => {
+    withPhase(phase)
+    render(<App />)
+    const status = screen.getByTestId('input-bar-send-status')
+    expect(status.textContent).toBe(sentence)
+    const box = screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
+    expect(box.disabled).toBe(true)
+    expect(box.placeholder).toBe(placeholder)
+    const send = screen.getByTestId('send-button') as HTMLButtonElement
+    const attach = screen.getByTestId('attach-button') as HTMLButtonElement
+    expect(send.disabled).toBe(true)
+    expect(attach.disabled).toBe(true)
+    expect(describedTexts(box)).toContain(sentence)
+    expect(describedTexts(send)).toEqual([sentence])
+    expect(describedTexts(attach)).toEqual([sentence])
+  })
+
+  it('while disconnected with sessions listed the Reconnect button the sentence names is on screen (#9706)', () => {
+    withPhase('disconnected')
+    render(<App />)
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected — reconnect to send. Your draft is kept.')
+    expect(screen.getByTestId('reconnect-banner')).toBeTruthy()
+    expect(screen.getByTestId('retry-button').textContent).toBe('Reconnect')
+  })
+
+  it('disconnected with sessions listed but nowhere to reconnect to: no button, so the sentence promises nothing', () => {
+    withPhase('disconnected')
+    stateOverrides = { ...stateOverrides, noRetryTarget: true }
+    render(<App />)
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected from the server.')
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    expect(screen.queryByTestId('retry-button')).toBeNull()
+  })
+
+  it('server_down shows the banner Retry the sentence refers to', () => {
+    withPhase('server_down')
+    render(<App />)
+    expect(screen.getByTestId('retry-button')).toBeTruthy()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toContain('reconnect to send')
+  })
+
+  it.each(SENTENCES)('%s: the line is not a live region (ConnectionAnnouncer owns the announcement)', (phase) => {
+    withPhase(phase)
+    render(<App />)
+    const status = screen.getByTestId('input-bar-send-status')
+    expect(status.hasAttribute('role')).toBe(false)
+    expect(status.hasAttribute('aria-live')).toBe(false)
+  })
+
+  it('connected and ready: no sentence, nothing left pointing at one', () => {
+    withPhase('connected')
+    render(<App />)
+    expect(screen.queryByTestId('input-bar-send-status')).toBeNull()
+    expect(screen.getByTestId('send-button').hasAttribute('aria-describedby')).toBe(false)
+    expect(screen.getByTestId('attach-button').hasAttribute('aria-describedby')).toBe(false)
+    const box = screen.getByRole('textbox', { name: /message input/i })
+    expect(describedTexts(box)).toHaveLength(1)
+    expect((box as HTMLTextAreaElement).placeholder.startsWith('Type a message')).toBe(true)
+  })
+
+  it('a draft typed while connected is still there while disabled, and after reconnecting', () => {
+    withPhase('connected')
+    const { rerender } = render(<App />)
+    const box = screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: 'half a thought' } })
+    expect(box.value).toBe('half a thought')
+    withPhase('reconnecting')
+    rerender(<App />)
+    expect(box.disabled).toBe(true)
+    expect(box.value).toBe('half a thought')
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Reconnecting — your draft is kept.')
+    withPhase('disconnected')
+    rerender(<App />)
+    expect(box.value).toBe('half a thought')
+    withPhase('connected')
+    rerender(<App />)
+    expect(box.disabled).toBe(false)
+    expect(box.value).toBe('half a thought')
+    expect(screen.queryByTestId('input-bar-send-status')).toBeNull()
+  })
+})
+
+describe('Disconnected with a chat on screen offers a Reconnect that keeps the draft (#9706)', () => {
+  const session = (id: string) => ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null })
+  const ss = () => ({ messages: [], activeAgents: [], isIdle: true, inputDeliveries: {} })
+  const listed = (extra: Record<string, unknown> = {}) => ({
+    connectionPhase: 'disconnected', activeSessionId: 's1', sessions: [session('s1')], sessionStates: { s1: ss() }, ...extra,
+  })
+  const banner = () => screen.getByTestId('reconnect-banner')
+
+  // Every way into `disconnected` that leaves the session list in place, with the
+  // text the store writes in `connectionError` for it (null: it writes none).
+  const PATHS: Array<[string, string | null, string]> = [
+    ['the restart wait gave up (onRestartGaveUp)', 'Server restart timed out', 'Server restart timed out'],
+    ['a 401 on the health probe (onAuthFailed)', getHealthCheckErrorMessage({ message: 'HTTP 401' }), getHealthCheckErrorMessage({ message: 'HTTP 401' })],
+    ['the probe ladder gave up (onProbeGaveUp)', 'Could not reach server', 'Could not reach server'],
+    ['the server closed with the credential-invalid code', getWsCloseMessage(WS_CLOSE_CREDENTIAL_INVALID), getWsCloseMessage(WS_CLOSE_CREDENTIAL_INVALID) ?? ''],
+    ['a refused server identity', 'The server identity changed since this device paired with it.', 'The server identity changed since this device paired with it.'],
+    ['a server that must be updated before pairing', 'This server must be updated before pairing this device.', 'This server must be updated before pairing this device.'],
+    ['the desktop server_error event', 'Server failed to start', 'Server failed to start'],
+    ['an intentional Disconnect, or a stopped server: no error text', null, 'Disconnected from the server.'],
+    ['an empty error string', '', 'Disconnected from the server.'],
+  ]
+
+  it.each(PATHS)('%s: the banner shows the reason and a Reconnect button', (_path, error, text) => {
+    stateOverrides = listed({ connectionError: error, retryConnection: vi.fn() })
+    render(<App />)
+    expect(banner().textContent).toContain(text)
+    expect(within(banner()).getByTestId('retry-button').textContent).toBe('Reconnect')
+    // No attempt counter and no countdown: nothing is retrying.
+    expect(banner().textContent).not.toMatch(/attempt|retrying|~\d/)
+  })
+
+  it('pressing Reconnect calls the store retry exactly once', () => {
+    const retryConnection = vi.fn()
+    stateOverrides = listed({ connectionError: 'Server restart timed out', retryConnection })
+    render(<App />)
+    fireEvent.click(screen.getByTestId('retry-button'))
+    expect(retryConnection).toHaveBeenCalledTimes(1)
+  })
+
+  it('a draft typed while connected is still in the composer after Reconnect brings the connection back', () => {
+    const retryConnection = vi.fn()
+    stateOverrides = { ...listed({ connectionPhase: 'connected', retryConnection }) }
+    const { rerender } = render(<App />)
+    const box = screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: 'half a thought' } })
+    stateOverrides = listed({ connectionError: getWsCloseMessage(WS_CLOSE_CREDENTIAL_INVALID) ?? 'Credential invalid', retryConnection })
+    rerender(<App />)
+    expect(box.disabled).toBe(true)
+    expect(box.value).toBe('half a thought')
+    fireEvent.click(screen.getByTestId('retry-button'))
+    expect(retryConnection).toHaveBeenCalledTimes(1)
+    stateOverrides = listed({ connectionPhase: 'reconnecting', retryConnection })
+    rerender(<App />)
+    expect(box.value).toBe('half a thought')
+    stateOverrides = listed({ connectionPhase: 'connected', retryConnection })
+    rerender(<App />)
+    expect(box.disabled).toBe(false)
+    expect(box.value).toBe('half a thought')
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+  })
+
+  it('a retry that fails again keeps the reason on screen and the button available', () => {
+    const retryConnection = vi.fn()
+    const reason = getHealthCheckErrorMessage({ message: 'HTTP 401' })
+    stateOverrides = listed({ connectionError: reason, retryConnection })
+    const { rerender } = render(<App />)
+    fireEvent.click(screen.getByTestId('retry-button'))
+    stateOverrides = listed({ connectionError: reason, retryConnection })
+    rerender(<App />)
+    expect(banner().textContent).toContain(reason)
+    fireEvent.click(screen.getByTestId('retry-button'))
+    expect(retryConnection).toHaveBeenCalledTimes(2)
+  })
+
+  it('no sessions and an error: the startup-error screen, no banner', () => {
+    stateOverrides = { connectionPhase: 'disconnected', connectionError: 'boom', sessions: [], retryConnection: vi.fn() }
+    render(<App />)
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    expect(screen.queryByTestId('startup-error-screen')).not.toBeNull()
+  })
+
+  it('no sessions and no error: the Disconnected screen, no banner', () => {
+    stateOverrides = { connectionPhase: 'disconnected', sessions: [], retryConnection: vi.fn() }
+    render(<App />)
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    expect(screen.queryByTestId('disconnected-screen')).not.toBeNull()
+  })
+
+  it('the full-screen states are not drawn with sessions listed: the banner is the one Reconnect', () => {
+    stateOverrides = listed({ connectionError: 'boom', retryConnection: vi.fn() })
+    render(<App />)
+    expect(screen.queryByTestId('startup-error-screen')).toBeNull()
+    expect(screen.queryByTestId('disconnected-screen')).toBeNull()
+    expect(screen.getAllByTestId('retry-button')).toHaveLength(1)
+  })
+
+  it('nowhere to reconnect to: no banner even with an error and sessions listed', () => {
+    stateOverrides = listed({ connectionError: 'Server restart timed out', retryConnection: vi.fn(), noRetryTarget: true })
+    render(<App />)
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    expect(screen.queryByTestId('retry-button')).toBeNull()
+  })
+
+  it('the banner is a live region only when it carries a reason of its own (the announcer already says Disconnected)', () => {
+    stateOverrides = listed({ connectionError: null, retryConnection: vi.fn() })
+    const { rerender } = render(<App />)
+    expect(banner().hasAttribute('role')).toBe(false)
+    expect(banner().hasAttribute('aria-live')).toBe(false)
+    stateOverrides = listed({ connectionError: 'Server restart timed out', retryConnection: vi.fn() })
+    rerender(<App />)
+    expect(banner().getAttribute('role')).toBe('status')
+  })
+
+  it('the other phases render as before: reconnecting, server_restarting and server_down', () => {
+    stateOverrides = listed({ connectionPhase: 'reconnecting', connectionRetryCount: 2 })
+    const view = render(<App />)
+    expect(banner().textContent).toContain('attempt 2/5')
+    expect(banner().getAttribute('role')).toBe('status')
+    stateOverrides = listed({ connectionPhase: 'server_restarting' })
+    view.rerender(<App />)
+    expect(banner().textContent).toContain('Server restarting')
+    stateOverrides = listed({ connectionPhase: 'server_down' })
+    view.rerender(<App />)
+    expect(banner().textContent).toContain('Server appears to be down')
+    expect(banner().textContent).not.toContain('attempt')
+    // server_down does not depend on a retry target: it always offered the button.
+    stateOverrides = listed({ connectionPhase: 'server_down', noRetryTarget: true })
+    view.rerender(<App />)
+    expect(screen.getByTestId('retry-button')).toBeTruthy()
+  })
+
+  it('App reads the retry target through a store subscription, not a one-off getState read', async () => {
+    // The mocked hook re-renders on every notification, so what proves the wiring is the
+    // selector App hands to the hook: the real one re-renders App only when its value flips.
+    const { selectHasRetryTarget } = await import('./store/connection')
+    stateOverrides = listed({ retryConnection: vi.fn() })
+    selectorsUsed.clear()
+    render(<App />)
+    expect(selectorsUsed.has(selectHasRetryTarget)).toBe(true)
+  })
+
+  it('the banner follows the store: the retry target going away after the first render removes it, with no other re-render', () => {
+    stateOverrides = listed({ retryConnection: vi.fn() })
+    render(<App />)
+    expect(screen.getByTestId('retry-button')).toBeTruthy()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected — reconnect to send. Your draft is kept.')
+    // The registry / active server changes; only the store notifies subscribers.
+    stateOverrides = listed({ retryConnection: vi.fn(), noRetryTarget: true })
+    act(() => { for (const callback of recoverySubscriptions) callback(reviewStore.getState()) })
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected from the server.')
+  })
+
+  it('and the reverse: a retry target appearing after the first render shows the banner and the promise', () => {
+    stateOverrides = listed({ retryConnection: vi.fn(), noRetryTarget: true })
+    render(<App />)
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    stateOverrides = listed({ retryConnection: vi.fn() })
+    act(() => { for (const callback of recoverySubscriptions) callback(reviewStore.getState()) })
+    expect(screen.getByTestId('retry-button')).toBeTruthy()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected — reconnect to send. Your draft is kept.')
+  })
+
+  it('connecting and connected show no banner', () => {
+    stateOverrides = listed({ connectionPhase: 'connecting' })
+    const view = render(<App />)
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    stateOverrides = listed({ connectionPhase: 'connected' })
+    view.rerender(<App />)
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+  })
+})
+
+describe('Restore draft says why it is disabled (#8222)', () => {
+  const session = (id: string) => ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null })
+  const ss = () => ({ messages: [], activeAgents: [], isIdle: true, inputDeliveries: {} })
+  const SWITCH = 'Switch to the original session to restore this draft.'
+  const CLEAR = 'Clear the composer first.'
+  const OPEN = 'Open a session first.'
+
+  /** Send 'kept draft' in s1, move to s2, then have the send rejected: an offer for s1 exists. */
+  function setupOffer(sessions = [session('s1'), session('s2')]) {
+    vi.mocked(reviewStore.subscribe).mockClear()
+    const sendInput = vi.fn((_text: string, _files?: unknown, _options?: any) => 'sent')
+    stateOverrides = { connectionPhase: 'connected', activeSessionId: 's1', sendInput, sessions: [session('s1'), session('s2')], sessionStates: { s1: ss(), s2: ss() } }
+    const view = render(<App />)
+    const box = screen.getByRole('textbox', { name: /message input/i }) as HTMLTextAreaElement
+    fireEvent.change(box, { target: { value: 'kept draft' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    stateOverrides = { ...stateOverrides, activeSessionId: 's2', sessions }
+    view.rerender(<App />)
+    const id = sendInput.mock.calls[0]![2].clientMessageId
+    stateOverrides = { ...stateOverrides, sessionStates: { s1: { ...ss(), inputDeliveries: { [id]: { clientMessageId: id, sessionId: 's1', status: 'rejected', delivery: 'not_dispatched', retrySafe: true, pendingContextItemIds: [], updatedAt: 1 } } }, s2: ss() } }
+    act(() => { for (const callback of recoverySubscriptions) callback(reviewStore.getState()) })
+    view.rerender(<App />)
+    return { box, rerender: view.rerender }
+  }
+  const restoreButton = () => screen.getByRole('button', { name: /Restore (unsent )?draft/ }) as HTMLButtonElement
+  const reasonEl = () => screen.queryByTestId('composer-recovery-reason')
+
+  function expectReason(text: string) {
+    const button = restoreButton()
+    expect(button.disabled).toBe(true)
+    expect(reasonEl()!.textContent).toBe(text)
+    expect(button.getAttribute('aria-describedby')).toBe(reasonEl()!.id)
+  }
+
+  it('original open in another session: says to switch', () => {
+    setupOffer()
+    expectReason(SWITCH)
+  })
+
+  it('no active session: says to open one', () => {
+    const { rerender } = setupOffer()
+    stateOverrides = { ...stateOverrides, activeSessionId: null }
+    rerender(<App />)
+    expectReason(OPEN)
+  })
+
+  it('composer already holds text (the original is the active session): says to clear it', () => {
+    const { box, rerender } = setupOffer()
+    stateOverrides = { ...stateOverrides, activeSessionId: 's1' }
+    rerender(<App />)
+    expect(restoreButton().disabled).toBe(false)
+    fireEvent.change(box, { target: { value: 'something new' } })
+    expectReason(CLEAR)
+  })
+
+  it('original closed, composer holds text: says to clear it, not to switch', () => {
+    const { box } = setupOffer([session('s2')])
+    expect(restoreButton().textContent).toBe('Restore draft here')
+    expect(restoreButton().disabled).toBe(false)
+    fireEvent.change(box, { target: { value: 'typed here' } })
+    expectReason(CLEAR)
+  })
+
+  it('two causes at once: switching wins over clearing, because the text in the composer belongs to the other session', () => {
+    const { box } = setupOffer()
+    fireEvent.change(box, { target: { value: 'typed in s2' } })
+    expectReason(SWITCH)
+  })
+
+  it('no session and a full composer: opening a session wins', () => {
+    const { box, rerender } = setupOffer([session('s2')])
+    fireEvent.change(box, { target: { value: 'typed here' } })
+    stateOverrides = { ...stateOverrides, activeSessionId: null }
+    rerender(<App />)
+    expectReason(OPEN)
+  })
+
+  it('enabled: no reason element and no aria-describedby', () => {
+    const { rerender } = setupOffer()
+    stateOverrides = { ...stateOverrides, activeSessionId: 's1' }
+    rerender(<App />)
+    expect(restoreButton().disabled).toBe(false)
+    expect(reasonEl()).toBeNull()
+    expect(restoreButton().hasAttribute('aria-describedby')).toBe(false)
+  })
+
+  it('only the message is the alert, so the reason appearing or changing does not re-announce the row', () => {
+    const { box } = setupOffer()
+    const row = screen.getByTestId('composer-recovery')
+    expect(row.hasAttribute('role')).toBe(false)
+    const alerts = within(row).getAllByRole('alert')
+    expect(alerts).toHaveLength(1)
+    expect(alerts[0]!.textContent).toBe('Message was not sent; the draft was kept for its original session.')
+    expect(alerts[0]!.contains(reasonEl())).toBe(false)
+    fireEvent.change(box, { target: { value: 'typing more' } })
+    expect(alerts[0]!.contains(reasonEl())).toBe(false)
+    expect(within(row).getAllByRole('alert')).toHaveLength(1)
+  })
 })
 
 // ---------------------------------------------------------------------------

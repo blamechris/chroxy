@@ -91,6 +91,8 @@ describe('F: blocked connections are listed under the Connection select (#8222)'
       'Imported agent: Imported authentication is not selectable yet.',
     ])
     const select = document.getElementById('connection-select') as HTMLSelectElement
+    // The selected connection (the first, ready) is not blocked: only the notes.
+    expect(select.value).toBe('ok')
     expect(describedText(select)).toEqual(notes.map((n) => n.textContent))
   })
 
@@ -105,13 +107,48 @@ describe('F: blocked connections are listed under the Connection select (#8222)'
     expect(select.value).toBe('api')
     const notes = screen.getAllByTestId('connection-blocked-note')
     expect(notes.map((n) => n.textContent)).toEqual(['Imported agent: Imported authentication is not selectable yet.'])
-    expect(describedText(select)).toEqual(notes.map((n) => n.textContent))
+    // The selected one is blocked, so its route line is described too, after the notes.
+    expect(describedText(select)).toEqual([
+      ...notes.map((n) => n.textContent),
+      screen.getByTestId('agent-connection-route').textContent,
+    ])
   })
 
-  it('a selected blocked connection alone gives no note and no aria-describedby', () => {
+  it('a selected blocked connection alone gives no note, and the select is described by its route line', () => {
     withConnections([conn('api', 'Anthropic API', 'blocked', 'No credential.')])
     renderModal()
     expect(screen.queryByTestId('connection-blocked-note')).toBeNull()
+    const route = screen.getByTestId('agent-connection-route')
+    expect(route.id).toBe('connection-route')
+    expect(route.textContent!.endsWith('No credential.')).toBe(true)
+    expect(document.getElementById('connection-select')!.getAttribute('aria-describedby')).toBe('connection-route')
+  })
+
+  it('an unsupported selected connection is described by its route line too', () => {
+    withConnections([conn('imp', 'Imported agent', 'unsupported', 'Imported authentication is not selectable yet.')])
+    renderModal()
+    expect(document.getElementById('connection-select')!.getAttribute('aria-describedby')).toBe('connection-route')
+  })
+
+  it('a selected blocked connection with an empty message gets the same fallback the notes use', () => {
+    withConnections([conn('api', 'Anthropic API', 'blocked', null), conn('b2', 'Other', 'blocked', '   ')])
+    renderModal()
+    expect(screen.getByTestId('agent-connection-route').textContent!.endsWith(' · Not ready.')).toBe(true)
+    expect(screen.getByTestId('connection-blocked-note').textContent).toBe('Other: Not ready.')
+    const select = document.getElementById('connection-select') as HTMLSelectElement
+    expect(describedText(select)).toEqual(['Other: Not ready.', screen.getByTestId('agent-connection-route').textContent])
+  })
+
+  it('a selected unsupported connection with an empty message gets the unsupported fallback', () => {
+    withConnections([conn('imp', 'Imported agent', 'unsupported', null)])
+    renderModal()
+    expect(screen.getByTestId('agent-connection-route').textContent!.endsWith(' · Not supported on this host.')).toBe(true)
+  })
+
+  it('a ready selected connection keeps its route line out of aria-describedby', () => {
+    withConnections([conn('ok', 'Claude subscription', 'ready', 'Ready')])
+    renderModal()
+    expect(screen.getByTestId('agent-connection-route').id).toBe('connection-route')
     expect(document.getElementById('connection-select')!.hasAttribute('aria-describedby')).toBe(false)
   })
 
@@ -162,6 +199,21 @@ describe('G: unsupported permission modes are explained in the note slot (#8222)
       'claude-tui': [
         { id: 'approve', label: 'Approve', supported: true, enforcement: 'chroxy' },
         { id: 'plan', label: 'Plan (unavailable)', supported: false, enforcement: 'unsupported' },
+      ],
+    }
+    mockStoreState.sessions = [{ sessionId: 's1', provider: 'claude-tui' }]
+    mockStoreState.activeSessionId = 's1'
+    renderModal()
+    openAdvanced()
+    expect(screen.getByTestId('permission-mode-auto-note').textContent).toBe('Plan is not available for Claude Code (TUI).')
+  })
+
+  it('names the mode by its fixed name, not by the label the roster carries', () => {
+    tuiProvider({ permissionFloor: true, autoPermissionMode: true, planMode: false })
+    mockStoreState.permissionModesByProvider = {
+      'claude-tui': [
+        { id: 'approve', label: 'Approve', supported: true, enforcement: 'chroxy' },
+        { id: 'plan', label: 'Planning mode', supported: false, enforcement: 'unsupported' },
       ],
     }
     mockStoreState.sessions = [{ sessionId: 's1', provider: 'claude-tui' }]

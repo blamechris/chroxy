@@ -5774,13 +5774,17 @@ button.sidebar-token-view-session-row:hover {
   font-size: var(--text-base);
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 10px;
 }
 
+/* A basis keeps a long reason (an error sentence) from squeezing the buttons
+   out of a narrow window: past it the buttons wrap under the message. */
 .reconnect-message {
-  flex: 1;
+  flex: 1 1 12rem;
+  min-width: 0;
 }
 
 /* #5556 — restart-mode context line ("Graceful restart" / "Recovering from
@@ -5804,6 +5808,14 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .btn-retry:hover { opacity: 0.85; }
+
+/* #9707 — the banner's Reconnect (and Start Server) is what a person reaches for
+   when the server is down: a full 44px target, grown rather than padded around
+   a small box. Scoped to the banner; the other .btn-retry users keep their size. */
+.reconnect-banner .btn-retry {
+  min-height: 44px;
+  min-width: 44px;
+}
 
 /* ---- Stdin Forwarding Disabled Banner (#3540 / #3567) ----
    Shown for the active session when its sidecar process latched the
@@ -7528,9 +7540,17 @@ button.sidebar-token-view-session-row:hover {
   color: var(--text-secondary);
   background: var(--bg-secondary);
   border-top: 1px solid var(--border-primary);
+  /* #8222: in a narrow window the text and the buttons take separate lines
+     instead of squeezing the text into a few-pixel column. */
+  flex-wrap: wrap;
+  /* When the window is too short for the wrapped row and the composer, the row
+     scrolls instead of spilling its buttons under the composer. */
+  overflow-y: auto;
 }
 
 .composer-recovery span { flex: 1; }
+/* #8222: the message and, while Restore draft is disabled, its reason. */
+.composer-recovery-text { flex: 1 1 160px; min-width: 0; }
 .composer-recovery button { min-height: 44px; }
 
 /* Chat redesign #6391 (slice 5): always-visible Enter-mode keyhint. Muted and

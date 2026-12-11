@@ -1107,6 +1107,38 @@ function sendFolderTrust(
 // (claude-cli / claude-tui / a versioned Claude model) is inherited instead.
 const _sessionDefaults = migrateSessionDefaults();
 
+/** Where `retryConnection` would reconnect, resolved from the store and the live socket context. */
+type RetryTarget =
+  | { kind: 'registry'; serverId: string }
+  | { kind: 'direct'; ctx: ConnectionContext & { savedConnection: NonNullable<ConnectionContext['savedConnection']> } }
+  | { kind: 'local'; token: string }
+  | { kind: 'none' };
+
+/**
+ * The one place the retry branches are decided, shared by `retryConnection` and
+ * `selectHasRetryTarget` so a control that offers a retry and the retry itself cannot
+ * disagree (#9706). Order matters and is the order `retryConnection` always had:
+ *
+ *  1. An active registry server is the target. An id absent from the registry
+ *     (a cross-tab edit, corrupt storage) is NOT a reason to fall through to
+ *     local: that would be the wrong-target bug of #5284, so it resolves to none.
+ *  2. An admitted direct/local dial owns its endpoint and current credential.
+ *  3. Local same-origin, when the page has a token to connect with.
+ */
+function resolveRetryTarget(state: Pick<ConnectionState, 'activeServerId' | 'serverRegistry' | 'wsUrl'>): RetryTarget {
+  if (state.activeServerId) {
+    return state.serverRegistry.some(s => s.id === state.activeServerId)
+      ? { kind: 'registry', serverId: state.activeServerId }
+      : { kind: 'none' };
+  }
+  const ctx = getConnectionContext();
+  if (ctx?.serverId === null && ctx.socket === liveSocket && ctx.savedConnection && connectionMatchesEndpoint(ctx.savedConnection, state.wsUrl ?? '')) {
+    return { kind: 'direct', ctx: ctx as ConnectionContext & { savedConnection: NonNullable<ConnectionContext['savedConnection']> } };
+  }
+  const token = getLocalConnectionToken();
+  return token === null ? { kind: 'none' } : { kind: 'local', token };
+}
+
 export const useConnectionStore = create<ConnectionState>((set, get) => ({
   connectionPhase: 'disconnected',
   wsUrl: null,
@@ -6768,32 +6800,19 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // this, retrying from the terminal 'server_down' state would immediately
     // re-exhaust the (still-maxed) counter and give up again on the first failure.
     resetReconnectAttempt();
-    const activeServerId = get().activeServerId;
-    if (activeServerId) {
-      // Registry server. connectToServer no-ops on an id absent from the
-      // registry. removeServer already nulls activeServerId when it drops the
-      // active entry, so this only fires on a stale/desynced id (e.g. the
-      // registry was edited in another tab, or storage is corrupt). Falling
-      // back to local there would reintroduce the exact wrong-target bug, so
-      // we deliberately let it no-op rather than silently jump to local.
-      get().connectToServer(activeServerId);
-      return;
-    }
-    // An admitted direct/local dial owns its endpoint and current credential.
-    const ctx = getConnectionContext();
-    if (ctx?.serverId === null && ctx.socket === liveSocket && ctx.savedConnection && connectionMatchesEndpoint(ctx.savedConnection, get().wsUrl ?? '')) {
+    const target = resolveRetryTarget(get());
+    if (target.kind === 'registry') {
+      get().connectToServer(target.serverId);
+    } else if (target.kind === 'direct') {
+      const { ctx } = target;
       get().connect(ctx.savedConnection.url, ctx.token, {
         _identityTarget: reconnectConnectionIdentity(ctx.identityTarget ?? captureConnectionIdentity(ctx.url, ctx.savedConnection, null), ctx.verifiedIdentityKey, ctx.savedConnection),
         _serverId: null,
       });
-      return;
+    } else if (target.kind === 'local') {
+      const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
+      get().connect(`${proto}://${window.location.host}/ws`, target.token);
     }
-    // Local same-origin fallback before any direct connection is admitted.
-    const token = getLocalConnectionToken();
-    if (token === null) return;
-    const proto = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const wsUrl = `${proto}://${window.location.host}/ws`;
-    get().connect(wsUrl, token);
   },
 
   /**
@@ -6814,6 +6833,18 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     return entry;
   },
 }));
+
+/**
+ * Selector: `retryConnection()` has somewhere to reconnect to. The Reconnect
+ * control in the Disconnected state renders only where this holds, so the button
+ * is never one that silently does nothing (#9706). Read it through
+ * `useConnectionStore(selectHasRetryTarget)` so the answer follows `activeServerId`,
+ * the registry and `wsUrl`. The resolver also reads the live socket and the
+ * connection context (module state); every transition of those is followed by a
+ * store update in the same turn, which re-runs this selector.
+ */
+export const selectHasRetryTarget = (s: Pick<ConnectionState, 'activeServerId' | 'serverRegistry' | 'wsUrl'>): boolean =>
+  resolveRetryTarget(s).kind !== 'none';
 
 // Type for the store API used by message-handler
 type StoreApi = {

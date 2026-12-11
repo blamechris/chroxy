@@ -6,6 +6,7 @@
  * "MCP Resources" section — selecting a resource inserts its URI.
  */
 import { useMemo, useRef, useEffect } from 'react'
+import { fuzzyRank } from '@chroxy/store-core'
 import type { FilePickerItem, MCPResourceItem } from '../store/types'
 
 export type { FilePickerItem }
@@ -28,6 +29,21 @@ export interface FilePickerProps {
   resources?: MCPResourceItem[] | null
   /** #6823 — called with the resource URI when a resource row is chosen. */
   onSelectResource?: (uri: string) => void
+}
+
+/**
+ * The one place the `@` list is filtered and ordered (#6758). InputBar uses the
+ * same two functions for its keyboard selection, so the row Enter picks is always
+ * the row the picker highlights. Letters match in order (case-insensitive) and the
+ * closest match comes first; an empty filter keeps the server's order.
+ */
+export function rankPickerFiles(files: FilePickerItem[], filter: string): FilePickerItem[] {
+  return fuzzyRank(filter, files, f => f.path)
+}
+
+/** MCP resources rank on the better of their name and their URI. */
+export function rankPickerResources(resources: MCPResourceItem[], filter: string): MCPResourceItem[] {
+  return fuzzyRank(filter, resources, r => [r.name, r.uri])
 }
 
 function formatSize(bytes: number | null): string {
@@ -62,18 +78,14 @@ export function FilePicker({
 
   const filtered = useMemo(() => {
     if (!files) return null
-    if (!filter) return files
-    const lower = filter.toLowerCase()
-    return files.filter(f => f.path.toLowerCase().includes(lower))
+    return rankPickerFiles(files, filter)
   }, [files, filter])
 
-  // #6823 — resources filtered by the same substring on uri OR name.
-  const filteredResources = useMemo(() => {
-    const list = Array.isArray(resources) ? resources : []
-    if (!filter) return list
-    const lower = filter.toLowerCase()
-    return list.filter(r => r.uri.toLowerCase().includes(lower) || r.name.toLowerCase().includes(lower))
-  }, [resources, filter])
+  // #6823 — resources ranked by the same matcher on uri OR name.
+  const filteredResources = useMemo(
+    () => rankPickerResources(Array.isArray(resources) ? resources : [], filter),
+    [resources, filter],
+  )
 
   if (filtered === null && filteredResources.length === 0) {
     return (

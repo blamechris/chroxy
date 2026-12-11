@@ -97,11 +97,25 @@ export {
   derivePermissionModeNote,
   plainModeLabel,
   AUTO_GATE_OFF_NOTE,
+  connectionReadinessText,
+  COMPOSER_DISABLED_REASONS,
+  COMPOSER_DISABLED_PLACEHOLDERS,
+  COMPOSER_DISCONNECTED_RECONNECT_REASON,
+  DISCONNECTED_BANNER_FALLBACK,
+  deriveComposerDisabledReason,
+  deriveComposerDisabledPlaceholder,
+  RESTORE_DRAFT_NEEDS_SESSION_REASON,
+  RESTORE_DRAFT_SWITCH_REASON,
+  RESTORE_DRAFT_COMPOSER_BUSY_REASON,
+  deriveRestoreDraftReason,
 } from './disabled-control-reasons'
 export type {
   BlockedConnectionInput,
   BlockedConnectionNote,
   PermissionModeNoteInput,
+  ComposerDisabledPhase,
+  ComposerDisabledReasonOptions,
+  RestoreDraftInput,
 } from './disabled-control-reasons'
 export { recoverRejectedComposer, ComposerRecoveryQueue } from './composer-recovery'
 export type { ComposerRecoveryResult } from './composer-recovery'
@@ -1350,3 +1364,5 @@ export {
   folderTrustTooLargeOnly,
 } from './folder-trust'
 export type { FolderTrustEntry, FolderTrustRequest, FolderTrustReadOnlyReason } from './folder-trust'
+
+export { fuzzyScore, fuzzyRank } from './fuzzy-match'
