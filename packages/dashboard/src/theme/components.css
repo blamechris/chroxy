@@ -7043,10 +7043,27 @@ button.sidebar-token-view-session-row:hover {
   color: var(--text-primary);
 }
 
-/* Document chips (#6763) — a name, a size and a 44px remove target. */
+/* Document chips (#6763) — a name, a size and a 44px remove target.
+   The chip never outgrows its tray (at phone width the tray is narrower than
+   320px): the NAME is the part that shrinks and ellipsizes, while the size and
+   the remove button keep their room. min-width: 0 on the tray and the name
+   lets the flex items go below their content width, which the ellipsis needs. */
+.document-chips {
+  min-width: 0;
+}
+
 .document-chip {
-  max-width: 320px;
+  max-width: min(320px, 100%);
+  min-width: 0;
   padding-right: 0;
+}
+
+.document-chip .chip-filename {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .document-chip .chip-size {
@@ -7055,6 +7072,7 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .document-chip .chip-remove {
+  flex-shrink: 0;
   min-width: 44px;
   min-height: 44px;
 }

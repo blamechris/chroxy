@@ -16,6 +16,7 @@ import {
   MAX_TOTAL_ATTACHMENT_BYTES,
   displayFileName,
   formatByteSize,
+  serverSeenSize,
   validateDocumentFile,
   type DocumentAttachment,
 } from './document-utils'
@@ -27,9 +28,22 @@ export function isDocumentAttachment(att: MediaAttachment): att is DocumentAttac
   return (att as DocumentAttachment).kind === 'document'
 }
 
-/** Decoded bytes of an attachment already in the tray. */
+/** Bytes of an attachment already in the tray, as the server will count them. */
 export function attachmentBytes(att: MediaAttachment): number {
-  return isDocumentAttachment(att) ? att.size : Math.ceil(att.data.length * 3 / 4)
+  return isDocumentAttachment(att) ? serverSeenSize(att.size) : Math.ceil(att.data.length * 3 / 4)
+}
+
+/**
+ * Why `att` cannot join a tray that already holds `existingCount` attachments
+ * (counting `@` file refs) and `existingBytes` bytes, or null when it fits. The
+ * one append-time check, shared by the composer's attach path and the desktop
+ * paste shortcut.
+ */
+export function trayRefusal(att: MediaAttachment, existingCount: number, existingBytes: number): string | null {
+  const label = displayFileName(att.name)
+  if (existingCount >= MAX_ATTACHMENT_COUNT) return countMessage(label)
+  if (existingBytes + attachmentBytes(att) > MAX_TOTAL_ATTACHMENT_BYTES) return budgetMessage(label)
+  return null
 }
 
 export interface IntakeContext {
@@ -73,7 +87,7 @@ export async function processComposerFiles(files: File[], ctx: IntakeContext): P
   for (const file of files) {
     const label = displayFileName(file.name)
     if (count >= MAX_ATTACHMENT_COUNT) {
-      rejected.push(`${label}: too many attachments. Limit is ${MAX_ATTACHMENT_COUNT} per message.`)
+      rejected.push(countMessage(label))
       continue
     }
 
@@ -101,7 +115,8 @@ export async function processComposerFiles(files: File[], ctx: IntakeContext): P
       rejected.push(`${label}: ${verdict.reason}`)
       continue
     }
-    if (bytes + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+    const seen = serverSeenSize(file.size)
+    if (bytes + seen > MAX_TOTAL_ATTACHMENT_BYTES) {
       rejected.push(budgetMessage(label))
       continue
     }
@@ -112,13 +127,17 @@ export async function processComposerFiles(files: File[], ctx: IntakeContext): P
       accepted.push(doc)
       ctx.onAccept?.(doc)
       count += 1
-      bytes += file.size
+      bytes += seen
     } catch {
       rejected.push(`${label}: failed to read file.`)
     }
   }
 
   return { accepted, rejected }
+}
+
+function countMessage(label: string): string {
+  return `${label}: too many attachments. Limit is ${MAX_ATTACHMENT_COUNT} per message.`
 }
 
 function budgetMessage(label: string): string {

@@ -57,8 +57,7 @@ import { useCommands, recordMruCommand, getMruCommands } from './store/commands'
 import { ChatView, type ChatViewMessage } from './components/ChatView'
 import { MultiTerminalView } from './components/MultiTerminalView'
 import { InputBar, type FileAttachment } from './components/InputBar'
-import { processComposerFiles, attachmentBytes, type MediaAttachment } from './utils/attachment-intake'
-import { MAX_ATTACHMENT_COUNT } from './utils/document-utils'
+import { processComposerFiles, attachmentBytes, trayRefusal, type MediaAttachment } from './utils/attachment-intake'
 import { useVoiceInput } from './hooks/useVoiceInput'
 import { useReplayInProgress } from './hooks/useReplayInProgress'
 import { useHeldConversationRecheck } from './hooks/useHeldConversationRecheck'
@@ -1465,6 +1464,29 @@ export function App() {
     setImageAttachments(prev => [...prev, ...attachments])
   }, [])
 
+  // #6763 — the room left in the tray, read from the live refs at the moment of
+  // the append (not from a count taken before an await). One check for the
+  // attach path and the desktop Ctrl+V shortcut: count (with `@` file refs) and bytes.
+  const refusalForTray = useCallback((att: MediaAttachment): string | null => {
+    const tray = imageAttachmentsRef.current
+    return trayRefusal(
+      att,
+      fileAttachmentsRef.current.length + tray.length,
+      tray.reduce((sum, a) => sum + attachmentBytes(a), 0),
+    )
+  }, [])
+
+  const appendCheckedAttachments = useCallback((attachments: MediaAttachment[]) => {
+    for (const att of attachments) {
+      const refusal = refusalForTray(att)
+      if (refusal) {
+        useConnectionStore.getState().addInfoNotification(refusal)
+        continue
+      }
+      appendImageAttachments([att])
+    }
+  }, [appendImageAttachments, refusalForTray])
+
   // Latest-handler ref for the Cmd+Shift+L device-pairing shortcut. `handleShowQr`
   // (from useQrModal) and `isConnected` are declared BELOW this dispatch call, so
   // the shortcut reads them through a ref rather than forcing a hook reorder. The
@@ -1507,7 +1529,7 @@ export function App() {
     // the active provider's capability says it cannot honour plan mode.
     // Leaving plan mode still always works (see useShortcutDispatch.ts).
     planModeSupported: dropdownFlags.showPlanMode,
-    appendImageAttachments,
+    appendImageAttachments: appendCheckedAttachments,
     openFilePalette: () => { if (ideEnabled) setFileOpenPaletteOpen(true) },
     openSymbolSearch: () => { if (ideEnabled) setSymbolSearchOpen(true) },
     openCodeSearch: () => { if (ideEnabled) setCodeSearchOpen(true) },
@@ -2616,23 +2638,24 @@ export function App() {
   // documents share the tray, the count limit (with `@`-mention file refs) and
   // the byte budget. Returns the refusal lines the composer shows.
   const handleAttachFiles = useCallback(async (files: File[]): Promise<{ rejected: string[] }> => {
-    const tray = () => imageAttachmentsRef.current
+    const tray = imageAttachmentsRef.current
     const overflow: string[] = []
     const { rejected } = await processComposerFiles(files, {
-      existingCount: fileAttachmentsRef.current.length + tray().length,
-      existingBytes: tray().reduce((sum, att) => sum + attachmentBytes(att), 0),
+      existingCount: fileAttachmentsRef.current.length + tray.length,
+      existingBytes: tray.reduce((sum, att) => sum + attachmentBytes(att), 0),
       // Stage each file the moment it is accepted. Another attach may have landed
-      // while this one was reading, so the room is re-checked at append time.
+      // while this one was reading, so count and bytes are re-checked at append time.
       onAccept: (att) => {
-        if (fileAttachmentsRef.current.length + tray().length >= MAX_ATTACHMENT_COUNT) {
-          overflow.push(`${att.name}: too many attachments. Limit is ${MAX_ATTACHMENT_COUNT} per message.`)
+        const refusal = refusalForTray(att)
+        if (refusal) {
+          overflow.push(refusal)
           return
         }
         appendImageAttachments([att])
       },
     })
     return { rejected: [...rejected, ...overflow] }
-  }, [appendImageAttachments])
+  }, [appendImageAttachments, refusalForTray])
 
   const handleRemoveImage = useCallback((index: number) => {
     setImageAttachments(prev => prev.filter((_, i) => i !== index))

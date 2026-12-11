@@ -1219,15 +1219,19 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
     // the clipboard has no image payload.
     const files = e.clipboardData?.files
     if (onAttachFiles && files && files.length > 0) {
-      // #6763 — files on the clipboard are ours when at least one is attachable,
-      // or when there is no text to fall back to (so a refusal is never silent).
-      // A clipboard with text and only unsupported files pastes the text as before.
+      // #6763 — clipboard files are always validated, so a refusal is never
+      // silent. The paste is taken over when at least one file can be attached
+      // or there is no text to fall back to. A clipboard with text and only
+      // unsupported files (a file manager copy: the file plus its name as text)
+      // still pastes the text as before, and the files are named in the notice.
       const clipboardText = e.clipboardData?.getData?.('text/plain') ?? ''
+      const picked = Array.from(files)
       if (hasAttachableFile(files) || !clipboardText) {
         e.preventDefault()
-        void attachFiles(Array.from(files))
+        void attachFiles(picked)
         return
       }
+      void attachFiles(picked)
     } else if (onImagePaste && files && files.length > 0) {
       const imageFiles = filterImageFiles(files)
       if (imageFiles.length > 0) {

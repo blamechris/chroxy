@@ -171,6 +171,16 @@ vi.mock('./utils/native-notifications', async (importOriginal) => ({
     sendNativeNotificationMock(title, options),
 }))
 
+// #6763 — the desktop Ctrl+V image shortcut reads the OS clipboard through Tauri;
+// tests supply the image (null by default, which is also what the real reader
+// returns outside Tauri).
+const { readClipboardImageMock } = vi.hoisted(() => ({
+  readClipboardImageMock: vi.fn<() => Promise<{ base64: string; mediaType: 'image/png'; name: string } | null>>(() => Promise.resolve(null)),
+}))
+vi.mock('./utils/clipboard-image', () => ({
+  readClipboardImage: () => readClipboardImageMock(),
+}))
+
 // #8385 — the image-paste path decodes and re-encodes through a canvas, which JSDOM
 // does not implement. Stub only that step; everything downstream (App's
 // appendImageAttachments, the attachment state, the unsaved-work probe) is real.
@@ -5730,6 +5740,45 @@ describe('precommit recovery adversarial actual App', () => {
     const notice = await screen.findByTestId('attach-notice')
     expect(notice.textContent).toContain('run.exe')
     expect(screen.queryByTestId('document-chip')).toBeNull()
+  })
+  // #6763 — two attaches that overlap while their files are still being read each
+  // start from the same byte total; the room is re-checked when each is appended.
+  it('refuses a document at append time when an overlapping attach already used the byte budget', async () => {
+    setup()
+    const big = (name: string) => {
+      const f = new File(['x'], name, { type: 'text/plain' })
+      Object.defineProperty(f, 'size', { value: 3 * 1024 * 1024 })
+      return f
+    }
+    const bar = screen.getByTestId('input-bar')
+    fireEvent.drop(bar, { dataTransfer: { files: [big('first.txt')] } })
+    fireEvent.drop(bar, { dataTransfer: { files: [big('second.txt')] } })
+    await waitFor(() => expect(screen.getByTestId('attach-notice').textContent).toContain('second.txt'))
+    expect(screen.getByTestId('attach-notice').textContent).toContain('too much attached')
+    expect(screen.getAllByTestId('document-chip')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Remove first.txt' })).toBeTruthy()
+  })
+  // The desktop Ctrl+V image shortcut appends through the same count and byte check.
+  it('refuses a desktop-shortcut image paste when the tray is already full, with a notification', async () => {
+    setup()
+    const doc = (i: number) => new File(['x'], `d${i}.txt`, { type: 'text/plain' })
+    fireEvent.drop(screen.getByTestId('input-bar'), { dataTransfer: { files: [1, 2, 3, 4, 5].map(doc) } })
+    await waitFor(() => expect(screen.getAllByTestId('document-chip')).toHaveLength(5))
+    const info = reviewStore.getState().addInfoNotification as ReturnType<typeof vi.fn>
+    info.mockClear()
+    const w = window as unknown as Record<string, unknown>
+    w.__TAURI_INTERNALS__ = {}
+    const ua = vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Macintosh')
+    readClipboardImageMock.mockResolvedValueOnce({ base64: 'AAAA', mediaType: 'image/png', name: 'clip.png' })
+    try {
+      fireEvent.keyDown(document.body, { key: 'v', ctrlKey: true })
+      await waitFor(() => expect(info.mock.calls.some(c => String(c[0]).includes('too many attachments'))).toBe(true))
+      expect(String(info.mock.calls.find(c => String(c[0]).includes('too many'))![0])).toContain('clip.png')
+      expect(screen.queryAllByTestId('image-thumbnail')).toHaveLength(0)
+    } finally {
+      ua.mockRestore()
+      delete w.__TAURI_INTERNALS__
+    }
   })
   it('precommit recovery safe acknowledgement does preserve a previously committed newer image', async () => {
     const { box, sendInput } = setup()

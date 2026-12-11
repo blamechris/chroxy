@@ -22,6 +22,7 @@ import { WorkingIndicator } from './WorkingIndicator'
 import { MarkdownBody } from './MarkdownBody'
 import { CopyButton } from './CopyButton'
 import { isRenderableImageUri } from '../utils/attachment-preview'
+import { displayFileName } from '../utils/document-utils'
 import { MessageRowShell } from './MeasuredRow'
 import { ChatExpandContext, type ChatExpandRegistry } from './chatExpandRegistry'
 import { useWindowedRange } from './useWindowedRange'
@@ -610,8 +611,8 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
                   data-testid={`msg-attachment-image-${att.id}`}
                 />
               ) : (
-                <span key={att.id} className="msg-attachment-doc" title={att.name} data-testid={`msg-attachment-doc-${att.id}`}>
-                  <span aria-hidden="true">{att.type === 'image' ? '🖼' : '📄'}</span> {att.name}
+                <span key={att.id} className="msg-attachment-doc" title={displayFileName(att.name)} data-testid={`msg-attachment-doc-${att.id}`}>
+                  <span aria-hidden="true">{att.type === 'image' ? '🖼' : '📄'}</span> {displayFileName(att.name)}
                 </span>
               ),
             )}

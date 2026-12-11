@@ -48,16 +48,36 @@ export const MAX_ATTACHMENT_COUNT = 5
  */
 export const MAX_TOTAL_ATTACHMENT_BYTES = MAX_DOCUMENT_SIZE
 
+/**
+ * The size the server will see for a file of `bytes` bytes. The server does not
+ * decode an attachment: it estimates `ceil(base64Length * 3 / 4)`, and base64
+ * pads to a multiple of 3 bytes, so the estimate is up to 2 bytes above the real
+ * size. Every cap and budget here uses this, so a file the dashboard accepts is
+ * one the server accepts (`dashboard-document-attachments.test.js` pins the pair).
+ */
+export function serverSeenSize(bytes: number): number {
+  const base64Length = Math.ceil(bytes / 3) * 4
+  return Math.ceil(base64Length * 3 / 4)
+}
+
 /** Human-readable list of the accepted kinds, for rejection messages. */
 export const ACCEPTED_KINDS_TEXT = 'images (jpeg, png, gif, webp), PDF, txt, md, csv, json'
 
 /** Longest file name shown in a message or chip before it is truncated. */
 const MAX_NAME_CHARS = 60
 
-/** File names are untrusted text: bound their length, drop control characters. */
+/**
+ * File names are untrusted text: bound their length, drop control characters
+ * (C0, DEL, C1) and the bidirectional marks and overrides, so a name cannot
+ * display reversed. Written with escapes on purpose: no raw control or bidi
+ * characters belong in the source.
+ */
 export function displayFileName(name: string): string {
-  // eslint-disable-next-line no-control-regex
-  const clean = (name || 'file').replace(/[\u0000-\u001f\u007f]/g, ' ').trim() || 'file'
+  const clean = (name || 'file')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, ' ')
+    .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
+    .trim() || 'file'
   return clean.length > MAX_NAME_CHARS ? `${clean.slice(0, MAX_NAME_CHARS - 1)}…` : clean
 }
 
@@ -108,14 +128,16 @@ export interface DocumentAttachment {
 export function validateDocumentFile(
   file: { name: string; type: string; size: number },
 ): { ok: true; mediaType: AllowedDocumentType } | { ok: false; reason: string } {
+  // Empty first: a dropped folder has no known extension, and "empty" is the
+  // truer answer for it than "unsupported file type".
+  if (file.size === 0) {
+    return { ok: false, reason: 'empty file (or a folder).' }
+  }
   const mediaType = resolveDocumentMediaType(file)
   if (!mediaType) {
     return { ok: false, reason: `unsupported file type. Accepted: ${ACCEPTED_KINDS_TEXT}.` }
   }
-  if (file.size === 0) {
-    return { ok: false, reason: 'empty file (or a folder).' }
-  }
-  if (file.size > MAX_DOCUMENT_SIZE) {
+  if (serverSeenSize(file.size) > MAX_DOCUMENT_SIZE) {
     return {
       ok: false,
       reason: `too large (${formatByteSize(file.size)}). Limit is ${MAX_DOCUMENT_SIZE / (1024 * 1024)} MB per document.`,

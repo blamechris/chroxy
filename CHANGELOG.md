@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Images in the dashboard composer now count toward the same 5 MB per-message total as documents, so a set of images over that total is refused with a message instead of being sent (#6763).
 - A bare Claude alias (`opus`, `sonnet`, `fable`, `haiku`) is now priced as the newest generation of its family in the catalog instead of the older head its picker row pins, and an Anthropic API-key turn started on an alias is priced as the model the API reports. Providers that carry their own rates (config-driven endpoints, DeepSeek, Gemini, Ollama) are priced exactly as before. Picker entries, saved sessions and context windows are unchanged (#8701).
 
 ### Fixed

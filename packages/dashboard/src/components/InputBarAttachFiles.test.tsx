@@ -173,14 +173,34 @@ describe('InputBar drop and paste', () => {
     expect(onAttachFiles).not.toHaveBeenCalled()
   })
 
-  it('lets text through when the clipboard has text and only an unsupported file', () => {
+  it('lets text through when the clipboard has text and only an unsupported file, and hands the file over to be named', () => {
     const onAttachFiles = vi.fn()
     render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} onAttachFiles={onAttachFiles} />)
+    const bin = fileOf('x.bin', '')
     const notPrevented = fireEvent.paste(screen.getByRole('textbox'), {
-      clipboardData: { files: [fileOf('x.bin', '')], getData: () => 'some text' },
+      clipboardData: { files: [bin], getData: () => 'some text' },
     })
     expect(notPrevented).toBe(true)
-    expect(onAttachFiles).not.toHaveBeenCalled()
+    expect(onAttachFiles).toHaveBeenCalledTimes(1)
+    expect(onAttachFiles.mock.calls[0]![0]).toEqual([bin])
+  })
+
+  it('names an unsupported pasted file even when the clipboard also has text, and still pastes the text', async () => {
+    render(<Harness />)
+    const notPrevented = fireEvent.paste(screen.getByRole('textbox'), {
+      clipboardData: { files: [fileOf('archive.zip', 'application/zip')], getData: () => 'archive.zip' },
+    })
+    expect(notPrevented).toBe(true)
+    await waitFor(() => expect(screen.getByTestId('attach-notice')).toBeInTheDocument())
+    expect(screen.getByTestId('attach-notice').textContent).toContain('archive.zip')
+    expect(screen.queryByTestId('document-chip')).toBeNull()
+  })
+
+  it('shows a document name without direction overrides in its chip', async () => {
+    render(<Harness />)
+    pick([fileOf(`report${String.fromCharCode(0x202e)}gnp.txt`, 'text/plain')])
+    await waitFor(() => expect(screen.getAllByTestId('document-chip')).toHaveLength(1))
+    expect(screen.getByTestId('chip-filename').textContent).toBe('reportgnp.txt')
   })
 
   it('explains an unsupported pasted file when there is no text to paste instead', async () => {

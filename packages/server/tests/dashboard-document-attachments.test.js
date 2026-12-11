@@ -55,6 +55,16 @@ describe('dashboard document attachments', () => {
     assert.match(validateAttachments([big]), /exceeds 5MB limit/)
   })
 
+  it('judges a document by the size it will estimate from its base64 length (the dashboard cap pair)', () => {
+    // The validator does not decode: it estimates ceil(data.length * 3 / 4), which
+    // rounds a file up to a multiple of 3 bytes. The dashboard refuses from
+    // 5242879 bytes up for exactly that reason (document-utils.test.ts).
+    const doc = (n) => ({ type: 'document', mediaType: 'application/pdf', data: Buffer.alloc(n, 0x61).toString('base64'), name: 'edge.pdf' })
+    assert.equal(validateAttachments([doc(MAX_DOCUMENT_SIZE - 2)]), null)
+    assert.match(validateAttachments([doc(MAX_DOCUMENT_SIZE - 1)]), /exceeds 5MB limit/)
+    assert.match(validateAttachments([doc(MAX_DOCUMENT_SIZE)]), /exceeds 5MB limit/)
+  })
+
   it('turns a text document into inline text and a pdf into a document block', () => {
     const blocks = buildContentBlocks('read these', [wireDocument('text/csv', 'a,b'), wireDocument('application/pdf', '%PDF')])
     assert.deepEqual(blocks[1], { type: 'text', text: '--- doc ---\na,b' })

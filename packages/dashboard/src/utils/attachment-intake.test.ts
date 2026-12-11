@@ -9,6 +9,7 @@ import {
   hasAttachableFile,
   isDocumentAttachment,
   processComposerFiles,
+  trayRefusal,
   type MediaAttachment,
 } from './attachment-intake'
 import { MAX_ATTACHMENT_COUNT, MAX_DOCUMENT_SIZE, MAX_TOTAL_ATTACHMENT_BYTES } from './document-utils'
@@ -80,6 +81,31 @@ describe('processComposerFiles', () => {
     expect(rejected[0]).toContain('big.pdf')
     expect(rejected[0]).toContain('too large')
     expect(rejected[0]).toContain('5 MB')
+  })
+
+  it('refuses a document of 5 MB less one byte and attaches the largest the server accepts', async () => {
+    const edge = await processComposerFiles([sizedFile('edge.pdf', 'application/pdf', MAX_DOCUMENT_SIZE - 2)], none)
+    expect(edge.rejected).toEqual([])
+    expect(edge.accepted).toHaveLength(1)
+    for (const size of [MAX_DOCUMENT_SIZE - 1, MAX_DOCUMENT_SIZE]) {
+      const over = await processComposerFiles([sizedFile('edge.pdf', 'application/pdf', size)], none)
+      expect(over.accepted).toEqual([])
+      expect(over.rejected[0]).toContain('too large')
+    }
+  })
+
+  it('names an empty file or folder as empty even when its name has no known extension', async () => {
+    const { rejected } = await processComposerFiles([fileOf('some-folder', '', '')], none)
+    expect(rejected[0]).toContain('some-folder')
+    expect(rejected[0]).toContain('empty')
+    expect(rejected[0]).not.toContain('unsupported')
+  })
+
+  it('shows a name without direction overrides in its message', async () => {
+    const name = `report${String.fromCharCode(0x202e)}gnp.exe`
+    const { rejected } = await processComposerFiles([fileOf(name, '')], none)
+    expect(rejected[0]!.startsWith('reportgnp.exe:')).toBe(true)
+    expect(rejected[0]!.includes(String.fromCharCode(0x202e))).toBe(false)
   })
 
   it('refuses a zero-byte file (also what a dropped folder looks like) without throwing', async () => {
@@ -163,6 +189,24 @@ describe('hasAttachableFile', () => {
   })
 })
 
+describe('trayRefusal', () => {
+  const doc = (size: number): MediaAttachment => ({ kind: 'document', mediaType: 'text/plain', data: 'eA==', name: `big${String.fromCharCode(0x202e)}.txt`, size })
+
+  it('allows an attachment that fits', () => {
+    expect(trayRefusal(doc(10), 1, 0)).toBeNull()
+  })
+
+  it('refuses on count, counting what is already in the tray', () => {
+    expect(trayRefusal(doc(10), MAX_ATTACHMENT_COUNT, 0)).toContain(`Limit is ${MAX_ATTACHMENT_COUNT}`)
+  })
+
+  it('refuses on bytes, naming the file without direction overrides', () => {
+    const msg = trayRefusal(doc(10), 1, MAX_TOTAL_ATTACHMENT_BYTES - 5)
+    expect(msg).toContain('too much attached')
+    expect(msg!.startsWith('big.txt:')).toBe(true)
+  })
+})
+
 describe('sent document shape', () => {
   it('builds the wire attachment the server and protocol schema accept', async () => {
     const { accepted } = await processComposerFiles([fileOf('data.csv', '', 'a,b\n1,2')], none)
@@ -179,6 +223,7 @@ describe('sent document shape', () => {
 
   it('measures a document by its decoded size', async () => {
     const { accepted } = await processComposerFiles([fileOf('a.txt', 'text/plain', 'abcd')], none)
-    expect(attachmentBytes(accepted[0] as MediaAttachment)).toBe(4)
+    // 4 bytes encode to 8 base64 characters, which the server counts as 6.
+    expect(attachmentBytes(accepted[0] as MediaAttachment)).toBe(6)
   })
 })
