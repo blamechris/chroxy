@@ -5,6 +5,7 @@ import { getChroxyHostEnv } from '../../chroxy-host-metadata.js'
 import { remapClaudeSpawn } from './container-claude-spawn.js'
 import { discoverContainerClaude } from './container-cli-discovery.js'
 import { containerUnsetEnvPrefix } from './container-claude-spawn.js'
+import { stripInheritedChroxySecrets, stripParentClaudeSessionEnv } from '../../utils/spawn-env.js'
 
 const log = createLogger('docker-backend')
 
@@ -886,7 +887,14 @@ export class DockerBackend {
         args.push('-f', file)
       }
       args.push('-p', project, 'up', '-d')
-      this._execFile('docker', args, { encoding: 'utf-8', timeout: 120_000, cwd }, (err, _stdout, stderr) => {
+      // #8946: compose runs with the daemon's ambient env, so a service that
+      // passes a parent-session marker through by name (`environment: [NAME]`)
+      // would inherit the daemon's value. Strip the markers (and the daemon's own
+      // inherited session secrets, as every full-env copy does), keep the rest.
+      const composeEnv = { ...process.env }
+      stripInheritedChroxySecrets(composeEnv)
+      stripParentClaudeSessionEnv(composeEnv)
+      this._execFile('docker', args, { encoding: 'utf-8', timeout: 120_000, cwd, env: composeEnv }, (err, _stdout, stderr) => {
         if (err) {
           reject(new Error(stderr ? stderr.trim() : err.message))
           return

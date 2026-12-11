@@ -484,6 +484,7 @@ describe('spawn-env inherited-secrets roster (#7360 / #8113)', () => {
       'checkpoint-manager.js',
       'claude-tui-session.js',
       'daemon-commit.js', // #8324 — the git spawn that reads the commit the daemon started from
+      'environments/backends/docker.js', // #8946 — the `docker compose up` env, stripped of session secrets and parent-session markers
       'instruction-policy.js',
       'statusline.js',
       'supervisor.js',

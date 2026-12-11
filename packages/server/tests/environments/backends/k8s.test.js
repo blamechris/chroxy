@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'events'
+import { CONTAINER_UNSET_ENV, containerUnsetEnvPrefix } from '../../../src/environments/backends/container-claude-spawn.js'
+import { CLAUDE_PARENT_SESSION_ENV } from '../../../src/utils/spawn-env.js'
 import {
   K8sBackend,
   sanitizeNamespaceLabel,
@@ -2547,7 +2549,7 @@ describe('K8sBackend.streamCliInEnvironment()', () => {
     })
     await new Promise(resolve => setImmediate(resolve))
     const frame = JSON.parse(ws.sent[0])
-    assert.deepEqual(frame.unsetEnv, ['CLAUDE_CONFIG_DIR'])
+    assert.deepEqual(frame.unsetEnv, [...CONTAINER_UNSET_ENV])
     assert.deepEqual(frame.env, { FOO: '1' })
   })
 
@@ -2557,7 +2559,21 @@ describe('K8sBackend.streamCliInEnvironment()', () => {
     await new Promise(resolve => setImmediate(resolve))
     const frame = JSON.parse(ws.sent[0])
     assert.equal(frame.cmd, 'env')
-    assert.deepEqual(frame.args, ['-u', 'CLAUDE_CONFIG_DIR', 'node', '/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js', '-p', '--verbose'])
+    assert.deepEqual(frame.args, [...containerUnsetEnvPrefix().slice(1), 'node', '/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js', '-p', '--verbose'])
+  })
+
+  it('removes every parent-session marker from a claude spawn: wrapper, unsetEnv and the per-spawn env (#8946)', async () => {
+    const { backend, ws } = makeBackendWithFakeWs()
+    const env = { FOO: '1' }
+    for (const name of CLAUDE_PARENT_SESSION_ENV) env[name] = 'marker'
+    backend.streamCliInEnvironment('pod-x', { cmd: 'claude', args: ['-p'], env, agentToken: 'tok' })
+    await new Promise(resolve => setImmediate(resolve))
+    const frame = JSON.parse(ws.sent[0])
+    for (const name of CLAUDE_PARENT_SESSION_ENV) {
+      assert.ok(frame.unsetEnv.includes(name), `unsetEnv carries ${name}`)
+      assert.ok(frame.args.includes(name), `the env -u wrapper carries ${name}`)
+    }
+    assert.deepEqual(frame.env, { FOO: '1' }, 'no marker is forwarded in the per-spawn env')
   })
 
   it('leaves a non-claude spawn alone', async () => {
@@ -3130,9 +3146,10 @@ describe('K8sBackend.streamCliInEnvironment() cli.js remap', () => {
 
     assert.equal(ws.sent.length, 1)
     const frame = JSON.parse(ws.sent[0])
-    assert.deepEqual(frame.args.slice(0, 3), ['-u', 'CLAUDE_CONFIG_DIR', 'node'], 'wrapped so the variable is unset')
-    assert.equal(frame.args[3], containerCliPath, 'cli.js arg must be remapped to container path')
-    assert.equal(frame.args[4], '-p', 'remaining args preserved')
+    const wrap = containerUnsetEnvPrefix().slice(1)
+    assert.deepEqual(frame.args.slice(0, wrap.length + 1), [...wrap, 'node'], 'wrapped so the variables are unset')
+    assert.equal(frame.args[wrap.length + 1], containerCliPath, 'cli.js arg must be remapped to container path')
+    assert.equal(frame.args[wrap.length + 2], '-p', 'remaining args preserved')
   })
 
   // #8027 — native SDK shape: host binary path as `command`, flag as args[0].
@@ -3156,7 +3173,7 @@ describe('K8sBackend.streamCliInEnvironment() cli.js remap', () => {
 
     const frame = JSON.parse(ws.sent[0])
     assert.equal(frame.cmd, 'env')
-    assert.deepEqual(frame.args, ['-u', 'CLAUDE_CONFIG_DIR', 'node', containerCliPath, '--output-format', 'stream-json'])
+    assert.deepEqual(frame.args, [...containerUnsetEnvPrefix().slice(1), 'node', containerCliPath, '--output-format', 'stream-json'])
   })
 
   it('does not remap a non-claude command in the Pod', async () => {
@@ -3193,7 +3210,7 @@ describe('K8sBackend.streamCliInEnvironment() cli.js remap', () => {
     await new Promise(r => setImmediate(r))
 
     const frame = JSON.parse(ws.sent[0])
-    assert.equal(frame.args[3],
+    assert.equal(frame.args[containerUnsetEnvPrefix().length],
       '/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js',
       'must use default container path when none configured')
   })

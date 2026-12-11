@@ -283,10 +283,13 @@ canonical, symlink-resolved path the rest of the server uses) and apply the
   restored session that now points into it fails the restore like any other
   (logged, parked), and the WS handlers refuse it through `validateCwdAllowed`.
 - **Containers:** a claude spawn in a Docker session (SDK and CLI) runs through
-  `env -u CLAUDE_CONFIG_DIR`, and a Kubernetes or Rancher Pod spawn asks the sidecar
-  to remove it (`unsetEnv`). Claude then uses its own `<HOME>/.claude`, which the
-  floor recognises by name, whatever the image defines; its credentials and global
-  config stay where they are. A non-claude exec is left alone.
+  `env -u CLAUDE_CONFIG_DIR` (plus `-u` for each parent Claude Code session marker,
+  `CLAUDE_PARENT_SESSION_ENV`, so a marker the image, pod or compose service defines
+  does not make claude believe it is a nested session), and a Kubernetes or Rancher
+  Pod spawn asks the sidecar to remove the same names (`unsetEnv`). Claude then uses
+  its own `<HOME>/.claude`, which the floor recognises by name, whatever the image
+  defines; its credentials and global config stay where they are. A non-claude exec
+  is left alone.
 - **Windows:** containment is case-insensitive and drive-aware
   (`pathPiecesUnder`), and an 8.3 short-name segment floors as elsewhere. The
   Windows spelling is tested through the verdict function on every host; the full

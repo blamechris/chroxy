@@ -2,6 +2,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
+import { containerUnsetEnvPrefix } from '../src/environments/backends/container-claude-spawn.js'
 
 /**
  * Tests for DockerSession.
@@ -741,7 +742,8 @@ describe('DockerSession._spawnPersistentProcess — real argv (#7374)', () => {
       session._cleanupReadlines()
       for (const st of [child.stdin, child.stdout, child.stderr]) st.destroy()
       const at = captured.indexOf('c0ffee1234567890')
-      assert.deepEqual(captured.slice(at, at + 5), ['c0ffee1234567890', 'env', '-u', 'CLAUDE_CONFIG_DIR', 'claude'], `HOME=${home}`)
+      const prefix = containerUnsetEnvPrefix()
+      assert.deepEqual(captured.slice(at, at + prefix.length + 2), ['c0ffee1234567890', ...prefix, 'claude'], `HOME=${home}`)
       assert.ok(!captured.some((a) => String(a).startsWith('CLAUDE_CONFIG_DIR=')), 'no value is forwarded')
     }
   })

@@ -1,4 +1,5 @@
 import { normalize } from 'path'
+import { CLAUDE_PARENT_SESSION_ENV } from '../../utils/spawn-env.js'
 
 const JS_CLI_RE = /\.(?:c|m)?js$/i
 
@@ -80,13 +81,22 @@ export function remapClaudeSpawn({ cmd, args = [], containerCliPath, hostClaudeP
 }
 
 /**
- * Claude resolves its config directory from `CLAUDE_CONFIG_DIR` when the container
- * image or pod defines it, which can put it somewhere the permission floor does not
- * recognise. A claude spawn in a container therefore runs with the variable unset,
- * so claude uses its own `<HOME>/.claude` (recognised by name) and its credentials
- * and global config stay where they are. One definition for every container path.
+ * Variables a claude spawn in a container must NOT inherit from the image, pod or
+ * compose service (#8946):
+ *
+ *   - `CLAUDE_CONFIG_DIR`: claude resolves its config directory from it, which can
+ *     put it somewhere the permission floor does not recognise. Unset, claude uses
+ *     its own `<HOME>/.claude` (recognised by name) and its credentials and global
+ *     config stay where they are.
+ *   - the parent Claude Code session markers (`CLAUDE_PARENT_SESSION_ENV`, #8262):
+ *     a chroxy-spawned claude is a top-level session, so a marker defined
+ *     container-side must not reach it any more than one from the host.
+ *
+ * One definition for every container path; the markers are imported, not copied.
+ * The sidecar (`sidecar/agent.js`) ships standalone and keeps its own copy, which a
+ * test holds equal to this list.
  */
-export const CONTAINER_UNSET_ENV = Object.freeze(['CLAUDE_CONFIG_DIR'])
+export const CONTAINER_UNSET_ENV = Object.freeze(['CLAUDE_CONFIG_DIR', ...CLAUDE_PARENT_SESSION_ENV])
 
 /** The argv prefix that runs a command with {@link CONTAINER_UNSET_ENV} unset (`env -u VAR ...`). */
 export function containerUnsetEnvPrefix() {
