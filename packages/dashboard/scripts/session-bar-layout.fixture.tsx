@@ -19,6 +19,8 @@ import { FooterBar } from '../src/components/FooterBar'
 const params = new URLSearchParams(window.location.search)
 // ?tunnel=warming is the footer's longest status label, "Tunnel warming up… (10/10)" (#9425).
 const WARMING = params.get('tunnel') === 'warming'
+// ?starting=1 marks the first session as still starting (#8222), on its tab and its sidebar row.
+const STARTING = params.get('starting') === '1'
 const NAME = params.get('name') ?? 'A long session name that cannot fit a phone'
 
 const repos: RepoNode[] = [{
@@ -26,7 +28,7 @@ const repos: RepoNode[] = [{
   name: 'api',
   source: 'auto',
   exists: true,
-  activeSessions: [{ sessionId: 's1', name: NAME, isBusy: false }],
+  activeSessions: [{ sessionId: 's1', name: NAME, isBusy: false, starting: STARTING || undefined }],
   resumableSessions: [],
 }]
 
@@ -42,6 +44,7 @@ const sessions: SessionTabData[] = [{
   cwd: '/work/api-service-with-a-long-name',
   model: 'claude-sonnet-4-5',
   provider: 'claude-sdk',
+  starting: STARTING || undefined,
 }]
 // Two sessions when asked: the second is a plain tab beside the active one.
 if (params.get('sessions') === '2') {

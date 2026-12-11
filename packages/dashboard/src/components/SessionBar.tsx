@@ -27,12 +27,14 @@
  */
 import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react'
 import type { SessionVisualStatus } from '@chroxy/store-core'
+import { SESSION_STARTING_REASON, SESSION_STARTING_TEXT } from '@chroxy/store-core'
 import type { DeclaredStatus } from '@chroxy/protocol'
 import { DeclaredStatusDot } from './DeclaredStatusDot'
 import { getProviderInfo } from '../lib/provider-labels'
 import { isImeComposing } from '../utils/ime'
 import { repoDisplayName } from '../utils/repoLabel'
 import { SessionContextMenu, type ContextMenuItem } from './SessionContextMenu'
+import { joinDescribedBy } from './DisabledReason'
 
 export type SessionStatus = SessionVisualStatus
 
@@ -225,6 +227,7 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
   // reference via `aria-describedby`. `useId` keeps it unique per render
   // tree (important if multiple SessionBars are mounted in tests).
   const reorderHintId = useId()
+  const startingNoteId = (sessionId: string) => `${reorderHintId}-starting-${sessionId}`
 
   useEffect(() => {
     if (renamingId && inputRef.current) {
@@ -429,7 +432,12 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
             // CSS class (visual) + the live-region announcement (SR).
             // aria-describedby points SR users at the hidden reorder hint
             // so they discover the Space / Arrow shortcut on focus.
-            aria-describedby={reorderDisabled ? undefined : reorderHintId}
+            // #8222 — a starting tab is also described by the full sentence
+            // (its visible "Starting…" is aria-hidden: the description says it).
+            aria-describedby={joinDescribedBy(
+              reorderDisabled ? undefined : reorderHintId,
+              session.starting && startingNoteId(session.sessionId),
+            )}
             tabIndex={0}
             // #4949 — surface the keyboard reorder ladder on the tab
             // itself. The `title` is hover-discoverable for mouse
@@ -628,7 +636,7 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               // #8875 — a starting tab reuses the sidebar's wording (#8872).
               const dotStatus = session.starting ? 'starting' : effectiveStatus
               const dotLabel = session.starting
-                ? 'Session starting — not ready to open yet'
+                ? SESSION_STARTING_REASON
                 : STATUS_LABELS[effectiveStatus]
               return (
                 <DeclaredStatusDot
@@ -701,7 +709,14 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                 tab-model had nothing). Pair each with `aria-label` so the
                 browser hover tooltip and the screen-reader announcement
                 stay in lockstep. */}
-            {session.cwd && (
+            {/* #8222 — a starting session says so where its working directory
+                would be: same slot, same type size, so the tab does not change
+                height, and the chip is shown at phone width too (the cwd is not). */}
+            {session.starting ? (
+              <span className="tab-starting" data-testid="tab-starting" aria-hidden="true">
+                {SESSION_STARTING_TEXT}
+              </span>
+            ) : session.cwd && (
               <span
                 className="tab-cwd"
                 title={session.cwd}
@@ -796,6 +811,15 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
       {/* #4951 — visually-hidden hint referenced via `aria-describedby`
           on each draggable tab. Renders unconditionally so the id stays
           stable; tabs only point at it when `onReorder` is wired. */}
+      {/* #8222 — the full sentence for each starting tab, outside the tab so it
+          does not become part of the tab's accessible name. Not a live region:
+          it is read on focus, never announced as it appears. */}
+      {sessions.filter(s => s.starting).map(s => (
+        <span key={s.sessionId} id={startingNoteId(s.sessionId)} className="sr-only">
+          {SESSION_STARTING_REASON}
+        </span>
+      ))}
+
       <span id={reorderHintId} style={SR_ONLY_STYLE}>
         Press Space to pick up this tab for reorder, then use Arrow Left or
         Arrow Right to move it. Press Space or Enter to drop, Escape to

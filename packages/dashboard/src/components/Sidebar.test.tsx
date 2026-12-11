@@ -176,6 +176,39 @@ describe('Sidebar', () => {
       expect(screen.getByTestId('session-item-s1')).not.toHaveAttribute('aria-disabled')
     })
 
+    // #8222: the row says it is starting, in words, and is described by the full sentence.
+    it('says Starting… and is described by the full sentence, and all of it goes when the start settles', () => {
+      const startingRepos = makeRepos([{
+        activeSessions: [
+          { sessionId: 's1', name: 'Backend', isBusy: false },
+          { sessionId: 's2', name: 'Restoring', isBusy: false, starting: true },
+        ],
+      }])
+      const { rerender } = renderSidebar({ repos: startingRepos })
+      const row = screen.getByTestId('session-item-s2')
+      expect(screen.getByTestId('sidebar-starting-s2')).toHaveTextContent('Starting…')
+      const describedBy = row.getAttribute('aria-describedby')
+      expect(describedBy).toBeTruthy()
+      expect(document.getElementById(describedBy as string)).toHaveTextContent('Session starting — not ready to open yet')
+      // The sentence is outside the row, so it is not part of the row's accessible name.
+      expect(row.contains(document.getElementById(describedBy as string))).toBe(false)
+      expect(row.querySelector('.sidebar-session-dot')).toHaveAttribute('aria-label', 'Session starting — not ready to open yet')
+      // CONTROL: an ordinary row has none of it.
+      expect(screen.queryByTestId('sidebar-starting-s1')).toBeNull()
+      expect(screen.getByTestId('session-item-s1')).not.toHaveAttribute('aria-describedby')
+
+      const settled = makeRepos([{
+        activeSessions: [
+          { sessionId: 's1', name: 'Backend', isBusy: false },
+          { sessionId: 's2', name: 'Restoring', isBusy: false },
+        ],
+      }])
+      rerender(<Sidebar {...({ repos: settled, activeSessionId: 's1', isOpen: true, width: 240, filter: '', serverStatus: 'connected', tunnelUrl: null, connectedClients: [], activePrimaryClientId: null, onFilterChange: noop, onSessionClick: noop, onResumeSession: noop, onNewSession: noop, onToggle: noop, onContextMenu: noop } as SidebarProps)} />)
+      expect(screen.queryByTestId('sidebar-starting-s2')).toBeNull()
+      expect(screen.getByTestId('session-item-s2')).not.toHaveAttribute('aria-describedby')
+      expect(document.getElementById(describedBy as string)).toBeNull()
+    })
+
     it('does not open on click or Enter, while an ordinary row still does', () => {
       const onSessionClick = vi.fn()
       renderWithStarting(onSessionClick)

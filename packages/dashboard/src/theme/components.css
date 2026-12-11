@@ -1462,6 +1462,16 @@ a.dev-preview-chip__link:focus-visible {
   cursor: progress;
 }
 
+/* #8222 — a starting row says so after its name. It is never cut: the name
+   (flex: 1, ellipsis) is the part that gives way. Text-xs on a row that is
+   already 44px tall and centres its children, so the row does not change height. */
+.sidebar-starting {
+  flex-shrink: 0;
+  font-size: var(--text-xs);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
 .sidebar-resumable-dot {
   width: 6px;
   height: 6px;
@@ -2925,6 +2935,16 @@ button.sidebar-token-view-session-row:hover {
 .session-tab.starting {
   opacity: 0.6;
   cursor: progress;
+}
+
+/* #8222 — "Starting…" takes the working-directory chip's place (same type size, so
+   the tab keeps its height). Unlike the cwd chip it is not hidden at phone width and
+   is never cut: in a strip too narrow for everything, the name gives way (.tab-name). */
+.tab-starting {
+  color: var(--text-dim);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .tab-cwd {

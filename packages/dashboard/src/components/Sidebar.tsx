@@ -4,9 +4,9 @@
  * Shows repos with active/resumable sessions, filter, status footer.
  * Collapsible with Cmd+B toggle.
  */
-import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
+import { Fragment, useState, useCallback, useRef, useMemo, useEffect } from 'react'
 import type { CumulativeUsage, McpServer, SessionInfo, SessionVisualStatus, SessionRole, ChatActivityState } from '@chroxy/store-core'
-import { formatSessionCostBadge, formatCostBreakdown, getProviderInfo } from '@chroxy/store-core'
+import { formatSessionCostBadge, formatCostBreakdown, getProviderInfo, SESSION_STARTING_REASON, SESSION_STARTING_TEXT } from '@chroxy/store-core'
 import type { BillingClass } from '@chroxy/store-core'
 import type { DeclaredStatus } from '@chroxy/protocol'
 import { DeclaredStatusDot } from './DeclaredStatusDot'
@@ -196,6 +196,9 @@ function abbreviateTunnel(url: string): string {
 // #6820 — stable empty array so the active-session MCP selector's fallback keeps
 // a referentially-stable identity across renders (avoids render loops).
 const EMPTY_MCP_SERVERS: McpServer[] = []
+
+/** The id of the visually hidden sentence that describes a starting row (#8222). */
+const startingNoteId = (sessionId: string) => `sidebar-session-starting-${sessionId}`
 
 export function Sidebar({
   repos,
@@ -1024,7 +1027,7 @@ export function Sidebar({
                         {repo.activeSessions.map(session => {
                           const status = session.status ?? (session.isBusy ? 'working' : 'idle')
                           const statusTitle = session.starting
-                            ? 'Session starting — not ready to open yet'
+                            ? SESSION_STARTING_REASON
                             : status === 'working'
                             ? 'Session working — response, tool, or agent active'
                             : status === 'stale'
@@ -1034,14 +1037,17 @@ export function Sidebar({
                           const sessionDragOver = dragOverSession?.sessionId === session.sessionId ? dragOverSession.position : null
                           const sessionItemClass = `sidebar-session-item${activeSessionId === session.sessionId ? ' active' : ''}${isDraggingThis ? ' dragging' : ''}${sessionDragOver ? ` drop-${sessionDragOver}` : ''}${session.starting ? ' starting' : ''}`
                           return (
+                            <Fragment key={session.sessionId}>
                             <div
-                              key={session.sessionId}
                               role="treeitem"
                               aria-selected={activeSessionId === session.sessionId}
                               tabIndex={visibleIds.indexOf(`session:${session.sessionId}`) === focusedIndex ? 0 : -1}
                               className={sessionItemClass}
                               data-testid={`session-item-${session.sessionId}`}
                               aria-disabled={session.starting ? true : undefined}
+                              // #8222: described by the full sentence (the visible
+                              // "Starting…" is aria-hidden: the description says it).
+                              aria-describedby={session.starting ? startingNoteId(session.sessionId) : undefined}
                               // #4832: same filter guard as repo rows — order
                               // changes during a filter would persist a
                               // confusing partial ordering.
@@ -1124,6 +1130,13 @@ export function Sidebar({
                                   {getProviderInfo(session.provider).short}
                                 </span>
                               )}
+                              {session.starting && (
+                                // #8222: said in the row's badge area, after the
+                                // name, on the same line (no height change).
+                                <span className="sidebar-starting" data-testid={`sidebar-starting-${session.sessionId}`} aria-hidden="true">
+                                  {SESSION_STARTING_TEXT}
+                                </span>
+                              )}
                               {session.stdinForwardingDisabled && (
                                 // role="img" + aria-label is the dashboard
                                 // convention for icon-only badges (see
@@ -1161,6 +1174,13 @@ export function Sidebar({
                                 </span>
                               )}
                             </div>
+                            {/* #8222: outside the row so it is not part of the row's accessible name. */}
+                            {session.starting && (
+                              <span id={startingNoteId(session.sessionId)} className="sr-only">
+                                {SESSION_STARTING_REASON}
+                              </span>
+                            )}
+                            </Fragment>
                           )
                         })}
 

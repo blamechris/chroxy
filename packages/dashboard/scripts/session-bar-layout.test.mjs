@@ -116,6 +116,50 @@ describe('session tab bar layout at phone width (#9422)', () => {
     }
   })
 
+  // #8222: a starting session says so on its tab and its sidebar row, in the slot
+  // that was already there: neither grows taller, "Starting…" is never cut, and the
+  // name is what gives way, down to the narrowest strip the dashboard allows.
+  for (const width of [1660, 390, 320]) {
+    test(`${width}px: "Starting…" is whole on the tab and the sidebar row, and neither changes height`, async () => {
+      const measure = page => page.evaluate(() => {
+        const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, height: r.height } }
+        const tab = document.querySelector('.session-tab.active')
+        const row = document.querySelector('.sidebar-session-item')
+        const part = (host, sel) => {
+          const el = host.querySelector(sel)
+          return el ? { ...box(el), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth } : null
+        }
+        return {
+          tab: box(tab), row: box(row),
+          tabStarting: part(tab, '.tab-starting'), tabName: part(tab, '.tab-name'),
+          rowStarting: part(row, '.sidebar-starting'), rowName: part(row, '.sidebar-session-name'),
+          scrollWidth: document.documentElement.scrollWidth, vw: innerWidth,
+        }
+      })
+      const plain = await openPage(width, '?sessions=2')
+      const starting = await openPage(width, '?sessions=2&starting=1')
+      try {
+        const before = await measure(plain)
+        const m = await measure(starting)
+        assert.equal(before.tabStarting, null, 'a settled tab has no Starting… text')
+        assert.ok(Math.abs(m.tab.height - before.tab.height) < 0.5, `the tab is ${m.tab.height}px high while starting and ${before.tab.height}px otherwise`)
+        assert.ok(Math.abs(m.row.height - before.row.height) < 0.5, `the row is ${m.row.height}px high while starting and ${before.row.height}px otherwise`)
+        for (const [label, part, host] of [['tab', m.tabStarting, m.tab], ['row', m.rowStarting, m.row]]) {
+          assert.ok(part && part.clientWidth > 0, `the ${label} shows Starting…`)
+          assert.ok(part.scrollWidth <= part.clientWidth, `the ${label}'s Starting… is cut (${part.clientWidth}px of ${part.scrollWidth}px)`)
+          assert.ok(part.left >= host.left - 0.5 && part.right <= host.right + 0.5, `the ${label}'s Starting… spans ${part.left.toFixed(1)}..${part.right.toFixed(1)} in a ${label} of ${host.left.toFixed(1)}..${host.right.toFixed(1)}`)
+        }
+        if (width < 1660) {
+          assert.ok(m.tabName.scrollWidth > m.tabName.clientWidth, 'in a narrow strip the name is what gives way')
+        }
+        assert.ok(m.scrollWidth <= m.vw, `the page is ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+      } finally {
+        await plain.close()
+        await starting.close()
+      }
+    })
+  }
+
   // The footer spans both grid tracks; its nowrap row used to widen the `1fr` track (488px at 390px).
   for (const width of [390, 320]) {
     test(`${width}px: the footer does not widen the page, and QR and Share are fully on screen`, async () => {

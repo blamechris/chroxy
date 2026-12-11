@@ -184,6 +184,47 @@ describe('SessionBar', () => {
     expect(onSwitch).not.toHaveBeenCalled()
   })
 
+  it('#8222: a starting tab says Starting… in place of its directory, is described by the full sentence, and all of it goes when the start settles', () => {
+    const props = { onSwitch: vi.fn(), onClose: vi.fn(), onRename: vi.fn(), onNewSession: vi.fn() }
+    const withCwd = (starting: boolean) => makeSessions([{}, { starting, cwd: '/home/user/projects/api' }])
+    const { rerender } = render(<SessionBar sessions={withCwd(true)} {...props} />)
+    const tab = screen.getByTestId('session-tab-s2')
+    expect(within(tab).getByTestId('tab-starting')).toHaveTextContent('Starting…')
+    expect(tab.querySelector('.tab-cwd')).toBeNull()
+    const ids = (tab.getAttribute('aria-describedby') ?? '').split(' ')
+    const noteId = ids.find(id => document.getElementById(id)?.textContent === 'Session starting — not ready to open yet')
+    expect(noteId).toBeTruthy()
+    // Outside the tab: the sentence is not part of the tab's accessible name.
+    expect(tab.contains(document.getElementById(noteId as string))).toBe(false)
+    // CONTROL: the ordinary tab has none of it.
+    expect(within(screen.getByTestId('session-tab-s1')).queryByTestId('tab-starting')).toBeNull()
+
+    rerender(<SessionBar sessions={withCwd(false)} {...props} />)
+    const settled = screen.getByTestId('session-tab-s2')
+    expect(within(settled).queryByTestId('tab-starting')).toBeNull()
+    expect(settled.querySelector('.tab-cwd')).not.toBeNull()
+    expect(document.getElementById(noteId as string)).toBeNull()
+    expect(settled.getAttribute('aria-describedby') ?? '').not.toContain(noteId as string)
+  })
+
+  it('#8222: the active starting tab shows the text and keeps its way back from the Control Room', () => {
+    const onSwitch = vi.fn()
+    render(
+      <SessionBar
+        sessions={makeSessions([{ starting: true }])}
+        onSwitch={onSwitch}
+        onClose={vi.fn()}
+        onRename={vi.fn()}
+        onNewSession={vi.fn()}
+        controlRoom={{ open: true, active: true, onActivate: vi.fn(), onClose: vi.fn() }}
+      />
+    )
+    const tab = screen.getByTestId('session-tab-s1')
+    expect(within(tab).getByTestId('tab-starting')).toHaveTextContent('Starting…')
+    fireEvent.click(tab)
+    expect(onSwitch).toHaveBeenCalledWith('s1')
+  })
+
   it('#8875: the underlying-active tab still returns from the Control Room while its session is starting', () => {
     // The creating client is auto-switched onto its own session before the
     // provider start settles, so its active tab must stay the way back (#5204).
