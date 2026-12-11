@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The read-only transcript viewer no longer shows a success tick, "(no result)" or a RESULT section on tool calls (results are not recorded there), a single tool call can be expanded to its full input, an expanded group is no longer clipped, and loading a transcript no longer re-parses every earlier tool input on each arriving message (#9667).
 - A search tool call (Grep, Glob) now summarises as what it searched for, with the path as a qualifier ("TODO in src"), instead of showing only the path, in the dashboard, the transcript viewer and the mobile app (#9668).
 - New Session: a connection choice no longer repeats a word its label already says ("Codex — ChatGPT subscription · native", not "… · native · subscription"), and the Codex sandbox "Default" option names the mode this daemon resolves it to ("Default — Workspace write"; "Default (daemon setting)" against an older daemon) (#8611).
 - Docker: `start` without `ANTHROPIC_API_KEY` no longer exits from the entrypoint before the normal preflight, so it now behaves like `doctor` (both warn and carry on when the provider can still sign in another way). Inside the image, the startup banner advises publishing the port on loopback (`-p 127.0.0.1:<port>:<port>`) instead of `--host 127.0.0.1`, which would make the server unreachable (#8235).

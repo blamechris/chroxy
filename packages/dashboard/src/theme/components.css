@@ -4648,6 +4648,11 @@ button.sidebar-token-view-session-row:hover {
   color: var(--text-muted);
 }
 
+/* #9667 — a call whose result was never recorded (read-only transcript viewer). */
+.tool-group-entry-marker--unrecorded {
+  color: var(--text-muted);
+}
+
 /* #6712 — a failed tool_result (codex mcpToolCall / orphan sweep). */
 .tool-group-entry-marker--error {
   color: var(--accent-red, #d6685f);

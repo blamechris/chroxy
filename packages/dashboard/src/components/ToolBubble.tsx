@@ -96,6 +96,14 @@ export interface ToolBubbleProps {
    * server gets the generic wording.
    */
   terminatedReason?: string
+  /**
+   * #9667: the caller knows this call's result was never recorded (the
+   * read-only transcript viewer: the transcript reader drops results), so
+   * "no result yet" is not true either. Suppresses the running pulse for a
+   * call that has no result; a call that DOES carry a result renders as
+   * ever. Absent/false (every live session) changes nothing.
+   */
+  resultsNotRecorded?: boolean
 }
 
 // #4243: `getInputSummary` and `getPartialSummary` now live in
@@ -135,7 +143,7 @@ export interface ToolBubbleProps {
 // detail-panel path can't drift — the group path previously had no
 // suppression check and leaked the raw AskUserQuestion JSON on claude-tui.
 
-export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: rawResult, serverName, isTail = false, resultImages, childAgentEvents, terminatedReason }: ToolBubbleProps) {
+export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: rawResult, serverName, isTail = false, resultImages, childAgentEvents, terminatedReason, resultsNotRecorded = false }: ToolBubbleProps) {
   // #4313 — tail bubbles mount expanded so the singleton trailing-tool
   // case matches the #4309 tail-group behavior. Initial-state only via
   // the lazy `useState` initializer.
@@ -326,7 +334,7 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
           #4317 — also treat images-only resolutions as done so the
           pulse hides for computer-use / screenshot tools that return
           base64 PNGs and no text. */}
-      {!hasResult && (
+      {!hasResult && !resultsNotRecorded && (
         <span
           className="tool-bubble-pulse"
           data-testid={`tool-bubble-pulse-${toolUseId}`}

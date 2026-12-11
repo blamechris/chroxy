@@ -353,7 +353,11 @@ describe('TranscriptViewer (#6863)', () => {
       expect(rowText('g2', '.tool-group-entry-input')).toBe('/tmp/a.txt')
       // Expand a row: its Input panel is the readable form, not the wire string.
       fireEvent.click(screen.getByTestId('tool-group-entry-row-g1'))
-      expect(container.textContent ?? '').not.toContain('{"')
+      const detail = screen.getByTestId('tool-group-entry-detail-g1')
+      const inputPre = detail.querySelector('.tool-group-entry-detail-section pre')
+      // The indented, formatted input of THIS call; not the wire string and not another call's.
+      expect(inputPre?.textContent).toBe('{\n  "command": "ls -la"\n}')
+      expect(container.textContent ?? '').not.toContain('{"command"')
     })
 
     it('a call with no tool name still renders, as a generic Tool', () => {
@@ -378,6 +382,103 @@ describe('TranscriptViewer (#6863)', () => {
     it('JSON content that is not an object is kept as text', () => {
       renderMessages([call({ content: '42' })])
       expect(screen.getByTestId('tool-input-summary').textContent).toBe('42')
+    })
+    // #9667 -- the transcript records no results, so the viewer says nothing
+    // about one: no success tick, no "(no result)", no RESULT section, no pulse.
+    describe('results are not recorded (#9667)', () => {
+      const openGroup = () => {
+        const header = screen.getByTestId('tool-group-header')
+        if (header.getAttribute('aria-expanded') !== 'true') fireEvent.click(header)
+      }
+      const two = () => [
+        call({ id: 'g1', content: JSON.stringify({ command: 'ls -la' }) }),
+        call({ id: 'g2', tool: 'Read', content: JSON.stringify({ file_path: '/tmp/a.txt' }) }),
+      ]
+
+      it('a group row has no tick, and its expanded detail has no RESULT section or "(no result)"', () => {
+        const { container } = renderMessages(two())
+        openGroup()
+        for (const id of ['g1', 'g2']) {
+          const marker = screen.getByTestId(`tool-group-entry-row-${id}`).querySelector('.tool-group-entry-marker')
+          expect(marker?.className).toContain('--unrecorded')
+          expect(marker?.className).not.toContain('--complete')
+          expect(marker?.textContent).not.toBe('\u2713')
+        }
+        fireEvent.click(screen.getByTestId('tool-group-entry-row-g1'))
+        const labels = Array.from(container.querySelectorAll('.tool-group-entry-detail-label')).map((n) => n.textContent)
+        expect(labels).toEqual(['Input'])
+        expect(container.textContent ?? '').not.toContain('(no result')
+        expect(container.querySelector('.tool-group-pulse, .tool-bubble-pulse')).toBeNull()
+      })
+
+      it('a single bubble has no running pulse and shows no result text', () => {
+        const { container } = renderMessages([call()])
+        expect(container.querySelector('.tool-bubble-pulse')).toBeNull()
+        expect(container.textContent ?? '').not.toContain('no result')
+      })
+
+      it('a single call expands to its full input, by click and by keyboard, with aria-expanded', () => {
+        const long = 'echo ' + 'x'.repeat(300)
+        // A trailing call opens by itself (#4313); a closing reply makes this one start collapsed.
+        renderMessages([call({ content: JSON.stringify({ command: long }) }), makeMessage({ id: 'r1' })])
+        const bubble = screen.getByTestId('tool-bubble-t1')
+        expect(bubble.getAttribute('aria-expanded')).toBe('false')
+        expect(screen.getByTestId('tool-input-summary').textContent).toHaveLength(100)
+        expect(screen.queryByTestId('tool-input-partial-t1')).toBeNull()
+        fireEvent.click(bubble)
+        expect(bubble.getAttribute('aria-expanded')).toBe('true')
+        const full = screen.getByTestId('tool-input-partial-t1').textContent ?? ''
+        expect(full).toContain(long)
+        fireEvent.keyDown(bubble, { key: 'Enter' })
+        expect(bubble.getAttribute('aria-expanded')).toBe('false')
+        expect(screen.queryByTestId('tool-input-partial-t1')).toBeNull()
+      })
+
+      it('a non-object input gives a group row the same short summary a single bubble shows', () => {
+        renderMessages([
+          call({ id: 'g1', content: 'not { json' }),
+          call({ id: 'g2', content: '42' }),
+        ])
+        openGroup()
+        const input = (id: string) =>
+          screen.getByTestId(`tool-group-entry-row-${id}`).querySelector('.tool-group-entry-input')?.textContent
+        expect(input('g1')).toBe('not { json')
+        expect(input('g2')).toBe('42')
+      })
+
+      it('the viewer lets an expanded group list take its full height and keeps tool rows at 44px', () => {
+        // jsdom has no layout, so the stylesheet is the only place this lives.
+        const css = readFileSync(resolve(__dirname, 'TranscriptViewer.css'), 'utf8')
+        const block = (selector: string) => {
+          const at = css.indexOf(selector)
+          if (at < 0) return ''
+          return css.slice(css.indexOf('{', at), css.indexOf('}', at))
+        }
+        expect(block('.transcript-viewer-body .tool-group-list {')).toContain('max-height: none')
+        const tall = block('.transcript-viewer-body .tool-bubble,')
+        expect(tall).toContain('min-height: 44px')
+        expect(css).toContain('.transcript-viewer-body .tool-group-entry-row')
+      })
+    })
+
+    it('does not re-parse earlier tool inputs on each frame while loading (#9667)', () => {
+      const contents = Array.from({ length: 6 }, (_, i) => JSON.stringify({ command: `cmd-${i}` }))
+      const all = contents.map((c, i) => call({ id: `p${i}`, content: c }))
+      const parse = vi.spyOn(JSON, 'parse')
+      const parsedOf = () => parse.mock.calls.filter((a) => contents.includes(a[0] as string)).length
+      try {
+        const props = { conversationId: 'conv-1', error: null, onClose: vi.fn(), onRetry: vi.fn() }
+        const view = render(<TranscriptViewer {...props} status="loading" messages={[]} />)
+        for (let n = 1; n <= all.length; n++) {
+          view.rerender(<TranscriptViewer {...props} status="loading" messages={all.slice(0, n)} />)
+        }
+        expect(parsedOf()).toBe(0)
+        view.rerender(<TranscriptViewer {...props} status="ready" messages={all} />)
+        // Once per call, when the transcript becomes ready.
+        expect(parsedOf()).toBe(all.length)
+      } finally {
+        parse.mockRestore()
+      }
     })
   })
 })

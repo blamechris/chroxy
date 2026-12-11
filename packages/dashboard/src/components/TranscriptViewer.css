@@ -17,6 +17,22 @@
   overflow: hidden;
 }
 
+/* #9667 — tool calls in the viewer. The live chat caps an expanded group's list
+   at 220px with its own scroll (theme/components.css); inside this fixed-height
+   modal body that clipped the list's header, so here the list takes its full
+   height and the body scrolls instead. Live chat is unchanged. A single bubble
+   is now expandable too, so both it and a group row keep a 44px tap target. */
+.transcript-viewer-body .tool-group-list {
+  max-height: none;
+  overflow-y: visible;
+}
+
+.transcript-viewer-body .tool-bubble,
+.transcript-viewer-body .tool-group-entry-row {
+  min-height: 44px;
+  box-sizing: border-box;
+}
+
 .transcript-viewer-status {
   display: flex;
   flex: 1;
