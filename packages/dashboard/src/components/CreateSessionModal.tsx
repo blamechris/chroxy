@@ -695,7 +695,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   const permissionModeRoster = availablePermissionModes.length > 0 ? availablePermissionModes : DEFAULT_PERMISSION_MODES
   const otherUnsupportedModeLabels = permissionModeRoster
     .filter(m => m.id !== 'auto' && !permissionModeSupport(m.id, selectedProviderInfo?.capabilities).supported)
-    .map(m => permissionModesProvider === provider ? m.label : (PERMISSION_MODE_LABELS[m.id] ?? m.label))
+    .map(m => PERMISSION_MODE_LABELS[m.id] ?? m.label)
   const autoUnavailableNote: string | null = derivePermissionModeNote({
     providerLabel: PROVIDER_LABELS[provider] || provider,
     autoAdapterUnsupported: selectedProviderAutoUnsupported,
@@ -703,7 +703,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     otherUnsupportedLabels: otherUnsupportedModeLabels,
   })
   // #8222: connections that cannot be picked, with the daemon's reason.
-  const blockedConnectionNotes = deriveBlockedConnectionNotes(selectedProviderInfo?.connections)
+  const blockedConnectionNotes = deriveBlockedConnectionNotes(selectedProviderInfo?.connections, connectionId)
   const blockedConnectionIds = blockedConnectionNotes.map((_, i) => `connection-blocked-${i}`)
 
   // A mode selected for the previous provider must not survive a provider

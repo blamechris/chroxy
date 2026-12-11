@@ -91,14 +91,11 @@ export type { WorktreeSwitchState } from './worktree-switch'
 // #8222: why a greyed-out control is greyed out, as visible text.
 export {
   truncateReason,
-  deriveCheckInReason,
-  checkInChipLabel,
-  CHECK_IN_DISCONNECTED_REASON,
-  CHECK_IN_RECONNECTING_REASON,
   deriveBlockedConnectionNotes,
   CONNECTION_NOTE_LABEL_MAX,
   CONNECTION_NOTE_MESSAGE_MAX,
   derivePermissionModeNote,
+  plainModeLabel,
   AUTO_GATE_OFF_NOTE,
 } from './disabled-control-reasons'
 export type {
@@ -1200,7 +1197,6 @@ export {
   buildAnswersMap,
   computeCanSubmit,
   isQuestionAnswered,
-  countAnsweredQuestions,
   deriveSubmitReason,
   isSingleMultiSelectForm,
 } from './multi-question-form'

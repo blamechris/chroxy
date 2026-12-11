@@ -4,7 +4,7 @@
  */
 import { describe, it, expect, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup } from '@testing-library/react'
-import { computeCanSubmit, countAnsweredQuestions, type ChatMessageQuestion } from '@chroxy/store-core'
+import { computeCanSubmit, type ChatMessageQuestion } from '@chroxy/store-core'
 import { MultiQuestionForm } from './QuestionPrompt'
 
 afterEach(cleanup)
@@ -16,15 +16,15 @@ function submit() { return screen.getByTestId('question-multi-submit') as HTMLBu
 function reasonEl() { return screen.queryByTestId('question-multi-submit-reason') }
 
 describe('MultiQuestionForm submit reason (#8222)', () => {
-  it('says N of M answered while disabled and ties Submit to it', () => {
+  it('says how many questions still block Submit and ties it to the line', () => {
     render(<MultiQuestionForm questions={[single('Q1'), single('Q2'), single('Q3')]} onSelect={() => {}} />)
     expect(submit().disabled).toBe(true)
-    expect(reasonEl()?.textContent).toBe('Answer every question to submit — 0 of 3 answered.')
+    expect(reasonEl()?.textContent).toBe('Choose an answer for 3 more questions to submit.')
     expect(document.getElementById(submit().getAttribute('aria-describedby') ?? '')).toBe(reasonEl())
 
     fireEvent.click(screen.getByTestId('question-multi-option-0-A').querySelector('input')!)
     fireEvent.click(screen.getByTestId('question-multi-option-2-B').querySelector('input')!)
-    expect(reasonEl()?.textContent).toBe('Answer every question to submit — 2 of 3 answered.')
+    expect(reasonEl()?.textContent).toBe('Choose an answer for 1 more question to submit.')
   })
 
   it('disappears, with the describedby, once every question is answered', () => {
@@ -36,12 +36,11 @@ describe('MultiQuestionForm submit reason (#8222)', () => {
     expect(submit().hasAttribute('aria-describedby')).toBe(false)
   })
 
-  it('counts a multi-select with nothing ticked as answered, as computeCanSubmit does', () => {
-    const questions = [single('Q1'), multi('Q2')]
+  it('does not count an untouched multi-select as blocking, as computeCanSubmit does', () => {
+    const questions = [multi('Q1'), single('Q2'), multi('Q3')]
     render(<MultiQuestionForm questions={questions} onSelect={() => {}} />)
     expect(computeCanSubmit(questions, { singleSelectByIdx: {}, multiSelectByIdx: {} })).toBe(false)
-    expect(countAnsweredQuestions(questions, { singleSelectByIdx: {}, multiSelectByIdx: {} })).toBe(1)
-    expect(reasonEl()?.textContent).toBe('Answer every question to submit — 1 of 2 answered.')
+    expect(reasonEl()?.textContent).toBe('Choose an answer for 1 more question to submit.')
   })
 
   it('shows no reason and no describedby when only multi-selects are asked (Submit enabled at once)', () => {

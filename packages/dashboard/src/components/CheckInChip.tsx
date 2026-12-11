@@ -12,10 +12,9 @@
  * side (the activity-event branch in message-handler.ts wipes the
  * `inactivityWarning` field on the next stream/tool/result event).
  */
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useConnectionStore } from '../store/connection'
-import { checkInChipLabel, deriveCheckInReason, formatElapsedSince } from '@chroxy/store-core'
-import { describedBy } from './DisabledReason'
+import { formatElapsedSince } from '@chroxy/store-core'
 
 export function CheckInChip() {
   // Each `inactivity_warning` from the server replaces the slot with a
@@ -26,9 +25,7 @@ export function CheckInChip() {
     return id ? s.sessionStates[id]?.inactivityWarning ?? null : null
   })
   const sendInput = useConnectionStore((s) => s.sendInput)
-  const connectionPhase = useConnectionStore((s) => s.connectionPhase)
-  const isConnected = connectionPhase === 'connected'
-  const statusId = useId()
+  const isConnected = useConnectionStore((s) => s.connectionPhase === 'connected')
 
   // Re-render once per second so the "Nm ago" label stays current
   // while the warning is outstanding. The warning is cleared by the
@@ -49,10 +46,6 @@ export function CheckInChip() {
   // not 12s.
   const heldFor = Math.max(0, Date.now() - warning.receivedAt)
   const totalIdle = warning.idleMs + heldFor
-  // #8222: the button is disabled only while the client is not connected. Say
-  // so in the chip's own label (compact row: no second line) and in the
-  // status text, instead of leaving a greyed-out button unexplained.
-  const disabledReason = deriveCheckInReason(connectionPhase)
 
   const handleCheckIn = () => {
     if (!isConnected) return
@@ -68,19 +61,18 @@ export function CheckInChip() {
   // the prompt + button, plus the button's stable aria-label.
   return (
     <div className="check-in-chip">
-      <span id={disabledReason ? statusId : undefined} className="check-in-chip__sr" role="status" aria-live="polite">
-        {disabledReason ? `Agent has gone quiet. ${disabledReason}` : `Agent has gone quiet. ${warning.prefab}`}
+      <span className="check-in-chip__sr" role="status" aria-live="polite">
+        Agent has gone quiet. {warning.prefab}
       </span>
       <span className="check-in-chip__dot" aria-hidden="true" />
       <span className="check-in-chip__label" aria-hidden="true">
-        {checkInChipLabel(formatElapsedSince(totalIdle), disabledReason)}
+        Agent quiet for {formatElapsedSince(totalIdle)}
       </span>
       <button
         type="button"
         className="check-in-chip__action"
         onClick={handleCheckIn}
         disabled={!isConnected}
-        aria-describedby={describedBy(statusId, disabledReason)}
         aria-label={`Send check-in: ${warning.prefab}`}
       >
         {warning.prefab}

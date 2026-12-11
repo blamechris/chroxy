@@ -94,6 +94,27 @@ describe('F: blocked connections are listed under the Connection select (#8222)'
     expect(describedText(select)).toEqual(notes.map((n) => n.textContent))
   })
 
+  it('does not repeat the selected connection\'s message, but still notes the others, with no dangling id', () => {
+    withConnections([
+      conn('api', 'Anthropic API', 'blocked', 'Connection has no configured API credential.'),
+      conn('imp', 'Imported agent', 'unsupported', 'Imported authentication is not selectable yet.'),
+    ])
+    renderModal()
+    // The first connection is selected (even though blocked): only the other gets a note.
+    const select = document.getElementById('connection-select') as HTMLSelectElement
+    expect(select.value).toBe('api')
+    const notes = screen.getAllByTestId('connection-blocked-note')
+    expect(notes.map((n) => n.textContent)).toEqual(['Imported agent: Imported authentication is not selectable yet.'])
+    expect(describedText(select)).toEqual(notes.map((n) => n.textContent))
+  })
+
+  it('a selected blocked connection alone gives no note and no aria-describedby', () => {
+    withConnections([conn('api', 'Anthropic API', 'blocked', 'No credential.')])
+    renderModal()
+    expect(screen.queryByTestId('connection-blocked-note')).toBeNull()
+    expect(document.getElementById('connection-select')!.hasAttribute('aria-describedby')).toBe(false)
+  })
+
   it('shows nothing and leaves no describedby when none is blocked', () => {
     withConnections([conn('ok', 'Claude subscription', 'ready', 'Ready')])
     renderModal()
@@ -133,6 +154,21 @@ describe('G: unsupported permission modes are explained in the note slot (#8222)
     const select = screen.getByLabelText('Permission mode') as HTMLSelectElement
     expect(select.getAttribute('aria-describedby')).toBe('permission-mode-hint permission-mode-auto-note')
     expect(describedText(select)[1]).toBe(note.textContent)
+  })
+
+  it('uses the plain mode name when the roster label carries the daemon\'s "(unavailable)" suffix', () => {
+    tuiProvider({ permissionFloor: true, autoPermissionMode: true, planMode: false })
+    mockStoreState.permissionModesByProvider = {
+      'claude-tui': [
+        { id: 'approve', label: 'Approve', supported: true, enforcement: 'chroxy' },
+        { id: 'plan', label: 'Plan (unavailable)', supported: false, enforcement: 'unsupported' },
+      ],
+    }
+    mockStoreState.sessions = [{ sessionId: 's1', provider: 'claude-tui' }]
+    mockStoreState.activeSessionId = 's1'
+    renderModal()
+    openAdvanced()
+    expect(screen.getByTestId('permission-mode-auto-note').textContent).toBe('Plan is not available for Claude Code (TUI).')
   })
 
   it('keeps the Auto text and adds the other mode after it', () => {

@@ -1,14 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import type { ConnectionPhase } from './types/connection'
 import {
   AUTO_GATE_OFF_NOTE,
-  CHECK_IN_DISCONNECTED_REASON,
-  CHECK_IN_RECONNECTING_REASON,
   CONNECTION_NOTE_MESSAGE_MAX,
-  checkInChipLabel,
   deriveBlockedConnectionNotes,
-  deriveCheckInReason,
   derivePermissionModeNote,
+  plainModeLabel,
   truncateReason,
 } from './disabled-control-reasons'
 
@@ -20,27 +16,6 @@ describe('truncateReason', () => {
     const out = truncateReason('x'.repeat(50), 10)
     expect(out.length).toBe(10)
     expect(out.endsWith('…')).toBe(true)
-  })
-})
-
-describe('deriveCheckInReason', () => {
-  it('has no reason while connected', () => {
-    expect(deriveCheckInReason('connected')).toBeNull()
-  })
-  it('says to reconnect when disconnected or the reconnect ladder gave up', () => {
-    for (const phase of ['disconnected', 'server_down'] as ConnectionPhase[]) {
-      expect(deriveCheckInReason(phase)).toBe(CHECK_IN_DISCONNECTED_REASON)
-    }
-  })
-  it('says it resolves itself while connecting / reconnecting / restarting', () => {
-    for (const phase of ['connecting', 'reconnecting', 'server_restarting'] as ConnectionPhase[]) {
-      expect(deriveCheckInReason(phase)).toBe(CHECK_IN_RECONNECTING_REASON)
-    }
-  })
-  it('puts the reason after the elapsed time in the label, and nothing when enabled', () => {
-    expect(checkInChipLabel('4m', null)).toBe('Agent quiet for 4m')
-    expect(checkInChipLabel('4m', CHECK_IN_DISCONNECTED_REASON))
-      .toBe('Agent quiet for 4m. Disconnected — reconnect to check in.')
   })
 })
 
@@ -59,6 +34,12 @@ describe('deriveBlockedConnectionNotes', () => {
       { id: 'b', text: 'Label b: No API credential.' },
       { id: 'c', text: 'Label c: Runtime missing.' },
     ])
+  })
+  it('skips the selected connection (its message is already on screen) but keeps the others', () => {
+    const list = [conn('b', 'blocked', 'No credential.'), conn('c', 'unsupported', 'Runtime missing.')]
+    expect(deriveBlockedConnectionNotes(list, 'b')).toEqual([{ id: 'c', text: 'Label c: Runtime missing.' }])
+    expect(deriveBlockedConnectionNotes(list, 'zzz')).toHaveLength(2)
+    expect(deriveBlockedConnectionNotes(list, null)).toHaveLength(2)
   })
   it('returns nothing when none is blocked, or for no connections', () => {
     expect(deriveBlockedConnectionNotes([conn('a', 'ready', 'x')])).toEqual([])
@@ -101,5 +82,20 @@ describe('derivePermissionModeNote', () => {
       .toBe('Plan and Accept Edits are not available for Claude Code (TUI).')
     expect(derivePermissionModeNote({ ...base, autoGateOff: true, otherUnsupportedLabels: ['Plan'] }))
       .toBe(`${AUTO_GATE_OFF_NOTE} Plan is not available for Claude Code (TUI).`)
+  })
+})
+
+describe('plain mode names in the note', () => {
+  it('strips a trailing "(unavailable)" the daemon put on a roster label', () => {
+    expect(plainModeLabel('Plan (unavailable)')).toBe('Plan')
+    expect(plainModeLabel('Accept Edits (Unavailable) ')).toBe('Accept Edits')
+    expect(plainModeLabel('Plan')).toBe('Plan')
+  })
+  it('never lets the suffix reach the sentence', () => {
+    const note = derivePermissionModeNote({
+      providerLabel: 'smoke-stub', autoAdapterUnsupported: false, autoGateOff: false,
+      otherUnsupportedLabels: ['Plan (unavailable)'],
+    })
+    expect(note).toBe('Plan is not available for smoke-stub.')
   })
 })

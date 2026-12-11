@@ -8,44 +8,11 @@
  * #8213 / #8214). Every function is pure: it returns the reason, or `null`
  * when the control is enabled and nothing needs saying.
  */
-import type { ConnectionPhase } from './types/connection'
-
 /** Cut `text` to at most `max` characters, ending in an ellipsis when cut. */
 export function truncateReason(text: string, max: number): string {
   const flat = text.replace(/\s+/g, ' ').trim()
   if (flat.length <= max) return flat
   return `${flat.slice(0, Math.max(0, max - 1)).trimEnd()}…`
-}
-
-// ---------------------------------------------------------------------------
-// Check-in chip: disabled whenever the client is not connected.
-// ---------------------------------------------------------------------------
-
-export const CHECK_IN_DISCONNECTED_REASON = 'Disconnected — reconnect to check in.'
-export const CHECK_IN_RECONNECTING_REASON = 'Reconnecting — check in once connected.'
-
-/**
- * The reason the check-in chip's button is disabled, or null while connected.
- * `connecting`, `reconnecting` and `server_restarting` resolve by themselves;
- * `disconnected` and `server_down` need the user to reconnect.
- */
-export function deriveCheckInReason(phase: ConnectionPhase): string | null {
-  switch (phase) {
-    case 'connected':
-      return null
-    case 'connecting':
-    case 'reconnecting':
-    case 'server_restarting':
-      return CHECK_IN_RECONNECTING_REASON
-    default:
-      return CHECK_IN_DISCONNECTED_REASON
-  }
-}
-
-/** The chip's visible label: the elapsed silence, then the reason when disabled. */
-export function checkInChipLabel(elapsed: string, reason: string | null): string {
-  const base = `Agent quiet for ${elapsed}`
-  return reason ? `${base}. ${reason}` : base
 }
 
 // ---------------------------------------------------------------------------
@@ -69,7 +36,8 @@ export interface BlockedConnectionNote {
 
 /**
  * One note per connection whose readiness is `blocked` or `unsupported`: its
- * label plus the daemon's readiness message. A disabled <option> cannot be
+ * label plus the daemon's readiness message, except the SELECTED one (its
+ * message is already on screen). A disabled <option> cannot be
  * selected, so the selected-connection line never gets to show these.
  * `readiness.message` is a daemon-written sentence (nullable, schema-capped at
  * 512 characters); it is shortened here and a null/empty one gets a plain
@@ -77,9 +45,13 @@ export interface BlockedConnectionNote {
  */
 export function deriveBlockedConnectionNotes(
   connections: ReadonlyArray<BlockedConnectionInput> | undefined | null,
+  selectedId?: string | null,
 ): BlockedConnectionNote[] {
   const notes: BlockedConnectionNote[] = []
   for (const connection of connections ?? []) {
+    // The selected connection's message already shows in the route line and
+    // the fix hint; a third copy would only repeat it.
+    if (connection.id === selectedId) continue
     const state = connection.readiness.state
     if (state !== 'blocked' && state !== 'unsupported') continue
     const message = truncateReason(connection.readiness.message ?? '', CONNECTION_NOTE_MESSAGE_MAX)
@@ -108,6 +80,11 @@ export interface PermissionModeNoteInput {
   otherUnsupportedLabels: ReadonlyArray<string>
 }
 
+/** The daemon appends " (unavailable)" to a mode label it cannot honour; the sentence wants the plain name. */
+export function plainModeLabel(label: string): string {
+  return label.replace(/\s*\(unavailable\)\s*$/i, '').trim()
+}
+
 function joinLabels(labels: ReadonlyArray<string>): string {
   if (labels.length <= 1) return labels.join('')
   return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
@@ -127,7 +104,7 @@ export function derivePermissionModeNote(input: PermissionModeNoteInput): string
   } else if (input.autoGateOff) {
     parts.push(AUTO_GATE_OFF_NOTE)
   }
-  const others = input.otherUnsupportedLabels.filter(Boolean)
+  const others = input.otherUnsupportedLabels.map(plainModeLabel).filter(Boolean)
   if (others.length > 0) {
     parts.push(`${joinLabels(others)} ${others.length === 1 ? 'is' : 'are'} not available for ${input.providerLabel}.`)
   }

@@ -5390,23 +5390,18 @@ button.sidebar-token-view-session-row:hover {
   cursor: not-allowed;
 }
 
-/* #8222: Submit and, while it is disabled, the reason beside it. A row so the
-   card keeps its height when the line goes away on the last answer. */
-.question-multi-submit-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 12px;
-  margin-top: 8px;
-}
-
-.question-multi-submit-row .question-multi-submit {
-  margin-top: 0;
-}
-
+/* #8222: Submit, and under it the reason while it is disabled. The card is
+   sized by its content, so a line wider than the questions would widen the
+   card, and removing it on the last answer would narrow the card, re-wrap the
+   options above and move Submit. width:0 + min-width:100% takes the line out of
+   the card's intrinsic width (the percentage min-width resolves against the
+   card's own width afterwards), so the text wraps inside a card the questions
+   and the button already sized. Showing or hiding it only changes the height
+   below Submit. */
 .question-multi-submit-row .disabled-reason {
-  flex-basis: auto;
-  margin-top: 0;
+  width: 0;
+  min-width: 100%;
+  margin-top: 6px;
 }
 
 .question-multi-submit:focus-visible {
