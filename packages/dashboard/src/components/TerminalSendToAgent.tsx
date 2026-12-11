@@ -7,7 +7,7 @@
  * everything that touches state, belongs to the caller. It writes nothing to any
  * PTY and sends no message.
  */
-import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent, type FocusEvent as ReactFocusEvent } from 'react'
 import type { ExcerptCandidate, ExcerptTargets } from '../lib/terminal-excerpt'
 
 export interface TerminalSendToAgentProps {
@@ -28,6 +28,7 @@ const NO_REASON_FALLBACK = 'No chat session is open'
 export function TerminalSendToAgent({ targets, menuOpen, onMenuOpenChange, onSend, status, shortcutLabel }: TerminalSendToAgentProps) {
   const menuRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
+  const groupRef = useRef<HTMLDivElement>(null)
   const disabled = targets.kind === 'none'
   const reason = targets.kind === 'none' ? (targets.reason || NO_REASON_FALLBACK) : null
   const shortcutHint = shortcutLabel ? ` (${shortcutLabel})` : ''
@@ -37,6 +38,28 @@ export function TerminalSendToAgent({ targets, menuOpen, onMenuOpenChange, onSen
     if (!menuOpen) return
     menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
   }, [menuOpen])
+
+  // Dismiss on a press outside the button-and-menu group. Capturing mousedown, the
+  // same pattern HeaderOverflowMenu / ViewersIndicator / SessionContextMenu use, so
+  // the menu closes before whatever was pressed handles it. Closing only flips the
+  // open flag: it never runs the action and sends nothing.
+  useEffect(() => {
+    if (!menuOpen) return
+    const onMouseDown = (e: MouseEvent) => {
+      if (groupRef.current?.contains(e.target as Node)) return
+      onMenuOpenChange(false)
+    }
+    document.addEventListener('mousedown', onMouseDown, true)
+    return () => document.removeEventListener('mousedown', onMouseDown, true)
+  }, [menuOpen, onMenuOpenChange])
+
+  // ...and when focus leaves the group (Tab past the last item, or elsewhere).
+  const onGroupBlur = (e: ReactFocusEvent<HTMLDivElement>) => {
+    if (!menuOpen) return
+    const next = e.relatedTarget as Node | null
+    if (next && groupRef.current?.contains(next)) return
+    onMenuOpenChange(false)
+  }
 
   const click = () => {
     if (targets.kind === 'none') return
@@ -75,7 +98,7 @@ export function TerminalSendToAgent({ targets, menuOpen, onMenuOpenChange, onSen
   const candidates: ExcerptCandidate[] = targets.kind === 'choose' ? targets.candidates : []
 
   return (
-    <div className="terminal-send-to-agent" data-testid="terminal-send-to-agent">
+    <div ref={groupRef} className="terminal-send-to-agent" data-testid="terminal-send-to-agent" onBlur={onGroupBlur}>
       <button
         ref={buttonRef}
         type="button"

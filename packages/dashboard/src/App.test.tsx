@@ -5907,6 +5907,32 @@ describe('Send terminal selection to the agent (#8312)', () => {
     expect(box().value.match(/Pasted text #/g)).toHaveLength(2)
   })
 
+  // The message is: the draft as sent, plus a separating space when the draft does not
+  // end in whitespace, plus header, newline and selection. 100,000 is the server cap.
+  describe('length check at the exact boundary', () => {
+    const H = HEADER.length + 1
+    const SEL = 50_000
+    const attempt = (draft: string) => {
+      const ctx = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+      fireEvent.change(ctx.box(), { target: { value: draft } })
+      return ctx.send({ source: 'tui', target: 'tui', selection: 'x'.repeat(SEL) })
+    }
+
+    it('with a separator: total 100,000 fits, 100,001 is refused', () => {
+      const D = 100_000 - 1 - H - SEL
+      expect(attempt('a'.repeat(D)).ok).toBe(true)
+      cleanup()
+      expect(attempt('a'.repeat(D + 1)).ok).toBe(false)
+    })
+
+    it('without a separator (draft ends in whitespace): total 100,000 fits, 100,001 is refused', () => {
+      const D = 100_000 - H - SEL
+      expect(attempt(`${'a'.repeat(D - 1)} `).ok).toBe(true)
+      cleanup()
+      expect(attempt(`${'a'.repeat(D)} `).ok).toBe(false)
+    })
+  })
+
   it('warns on secret-shaped text before send and never rewrites it', () => {
     const { sendInput, box, send } = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
     // Assembled at run time: no credential-looking literal in the source.

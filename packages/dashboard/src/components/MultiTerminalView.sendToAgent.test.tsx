@@ -230,6 +230,61 @@ describe('keyboard', () => {
     expect(btn).toHaveAttribute('aria-expanded', 'false')
   })
 
+  it('closes on a press outside, without running the action or touching the PTY', () => {
+    const { onSendSelection } = setup({ activeSessionId: 'sh' })
+    select('sh', 'text')
+    fireEvent.click(screen.getByTestId(BUTTON))
+    expect(screen.getByTestId('terminal-send-to-agent-menu')).toBeInTheDocument()
+    fireEvent.mouseDown(document.body)
+    expect(screen.queryByTestId('terminal-send-to-agent-menu')).toBeNull()
+    expect(onSendSelection).not.toHaveBeenCalled()
+    expect(mockSendTerminalInput).not.toHaveBeenCalled()
+  })
+
+  it('a press inside the button or menu does not close it', () => {
+    setup({ activeSessionId: 'sh' })
+    select('sh', 'text')
+    fireEvent.click(screen.getByTestId(BUTTON))
+    fireEvent.mouseDown(screen.getAllByRole('menuitem')[0]!)
+    expect(screen.getByTestId('terminal-send-to-agent-menu')).toBeInTheDocument()
+    fireEvent.mouseDown(screen.getByTestId(BUTTON))
+    expect(screen.getByTestId('terminal-send-to-agent-menu')).toBeInTheDocument()
+  })
+
+  it('closes when focus leaves the button-and-menu group, and not while it moves inside', () => {
+    const { onSendSelection } = setup({ activeSessionId: 'sh' })
+    const outside = document.createElement('button')
+    document.body.appendChild(outside)
+    try {
+      select('sh', 'text')
+      fireEvent.click(screen.getByTestId(BUTTON))
+      const items = screen.getAllByRole('menuitem')
+      act(() => { items[0]!.focus() })
+      act(() => { items[1]!.focus() })
+      expect(document.activeElement).toBe(items[1])
+      expect(screen.getByTestId('terminal-send-to-agent-menu')).toBeInTheDocument()
+      act(() => { outside.focus() })
+      expect(document.activeElement).toBe(outside)
+      expect(screen.queryByTestId('terminal-send-to-agent-menu')).toBeNull()
+      expect(onSendSelection).not.toHaveBeenCalled()
+      expect(mockSendTerminalInput).not.toHaveBeenCalled()
+    } finally {
+      outside.remove()
+    }
+  })
+
+  it('choosing an item still sends to it', () => {
+    const { onSendSelection } = setup({ activeSessionId: 'sh' })
+    select('sh', 'text')
+    fireEvent.click(screen.getByTestId(BUTTON))
+    const items = screen.getAllByRole('menuitem')
+    items[0]!.focus()
+    fireEvent.mouseDown(items[2]!)
+    fireEvent.click(items[2]!)
+    expect(onSendSelection).toHaveBeenCalledTimes(1)
+    expect(onSendSelection.mock.calls[0]![0]).toMatchObject({ targetSessionId: 'tui' })
+  })
+
   it('the shortcut runs the same decision as the button', () => {
     let run: (() => boolean) | null = null
     const registerSendSelection = vi.fn((fn: (() => boolean) | null) => { run = fn })
@@ -287,6 +342,16 @@ describe('keyboard', () => {
     expect(terminalProps.tui!.swallowKey!(key({ key: 'a' }))).toBe(false)
     expect(terminalProps.tui!.swallowKey!(key({ shiftKey: false }))).toBe(false)
     expect(terminalProps.tui!.swallowKey!(key({ metaKey: false }))).toBe(false)
+  })
+
+  it('a shortcut rebound to a plain key never withholds that key from the terminal', () => {
+    const registry = createShortcutRegistry(DEFAULT_SHORTCUTS)
+    registry.setBinding('terminal.sendSelection', 'e')
+    __setSharedRegistryForTesting(registry)
+    setup({ activeSessionId: 'tui' })
+    select('tui', 'error: boom')
+    expect(terminalProps.tui!.swallowKey!(new KeyboardEvent('keydown', { key: 'e' }))).toBe(false)
+    expect(mockSendTerminalInput).not.toHaveBeenCalled()
   })
 })
 

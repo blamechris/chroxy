@@ -26,6 +26,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, cleanup } from '@testing-library/react'
 import { createShortcutRegistry, type ShortcutDef } from '../shortcuts/registry'
+import { DEFAULT_SHORTCUTS } from '../shortcuts/defaults'
 import { useShortcutDispatch, type ShortcutDispatchProps } from './useShortcutDispatch'
 import { useConnectionStore } from '../store/connection'
 
@@ -331,6 +332,16 @@ describe('useShortcutDispatch', () => {
     cleanup()
     renderHook(() => useShortcutDispatch(makeProps()))
     expect(fireKey({ key: 'E', metaKey: true, shiftKey: true }).defaultPrevented).toBe(false)
+  })
+
+  it('terminal.sendSelection rebound to a bare key never takes that key (#8312)', () => {
+    const sendTerminalSelection = vi.fn(() => true)
+    const registry = createShortcutRegistry(DEFAULT_SHORTCUTS)
+    registry.setBinding('terminal.sendSelection', 'e')
+    renderHook(() => useShortcutDispatch(makeProps({ shortcutRegistry: registry, sendTerminalSelection })))
+    const event = fireKey({ key: 'e' })
+    expect(sendTerminalSelection).not.toHaveBeenCalled()
+    expect(event.defaultPrevented).toBe(false)
   })
 
   it('session.interrupt calls sendInterrupt', () => {

@@ -167,6 +167,7 @@ export const DEFAULT_SHORTCUTS: ShortcutDef[] = [
     description: 'Send terminal selection to the agent',
     category: 'session',
     scope: 'global',
+    requiresModifier: true,
   },
   {
     id: 'session.copyTranscript',

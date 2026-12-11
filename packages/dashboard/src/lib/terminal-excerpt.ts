@@ -83,7 +83,7 @@ export function buildTerminalExcerpt(args: {
 }): ExcerptBuilt | ExcerptRefusal | null {
   const { selection, terminalName, capturedAt, usedChars = 0 } = args
   if (!hasSelectionText(selection)) return null
-  const text = selection.replace(/\s+$/, '')
+  const text = selection.trimEnd()
   if (text.length > TERMINAL_EXCERPT_MAX_CHARS) {
     return {
       ok: false,

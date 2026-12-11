@@ -61,6 +61,17 @@ describe('buildTerminalExcerpt', () => {
     expect(built('  indented\nsecond   \n\n').content.endsWith('\n  indented\nsecond')).toBe(true)
   })
 
+  it('trims trailing whitespace in linear time, even with a long whitespace run inside the text', () => {
+    // A long run of spaces followed by a non-space made `/\\s+$/` quadratic.
+    const text = `start${' '.repeat(40_000)}end${' \n'.repeat(3_000)}`
+    const t0 = performance.now()
+    const r = built(text)
+    const ms = performance.now() - t0
+    expect(r.content.endsWith('end')).toBe(true)
+    expect(r.content.length).toBe(r.content.indexOf('\n') + 1 + 'start'.length + 40_000 + 'end'.length)
+    expect(ms, `took ${ms}ms`).toBeLessThan(250)
+  })
+
   it('refuses an oversize selection with a reason, adding nothing', () => {
     const r = buildTerminalExcerpt({
       selection: 'x'.repeat(TERMINAL_EXCERPT_MAX_CHARS + 1), terminalName: 'Shell', capturedAt: AT,

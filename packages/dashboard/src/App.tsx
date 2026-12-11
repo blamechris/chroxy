@@ -2338,7 +2338,10 @@ export function App() {
     if (!targetInfo) return { ok: false, reason: 'That session is no longer open.' }
     const draft = inputDraftsRef.current.get(target) ?? ''
     const blocks = pastedTextBlocksRef.current.get(target) ?? []
+    // The separator added before the marker counts too: it is part of the message.
+    const needsSeparator = draft.length > 0 && !/\s$/.test(draft)
     const usedChars = expandPasteMarkers(draft, new Map(blocks.map(b => [b.id, b.content]))).length
+      + (needsSeparator ? 1 : 0)
     const built = buildTerminalExcerpt({
       selection: args.selection,
       terminalName: args.terminalName,
@@ -2367,7 +2370,7 @@ export function App() {
     const updated = [...blocks, block]
     pastedTextBlocksRef.current.set(target, updated)
     const marker = formatPasteMarker(nextId, built.content)
-    const nextDraft = draft.length === 0 || /\s$/.test(draft) ? `${draft}${marker}` : `${draft} ${marker}`
+    const nextDraft = needsSeparator ? `${draft} ${marker}` : `${draft}${marker}`
     inputDraftsRef.current.set(target, nextDraft)
     syncRestoredComposer(target)
     if (target === activeSessionId) {
