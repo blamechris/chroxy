@@ -787,6 +787,7 @@ describe('agent listing', () => {
     mkdirSync(agentDir, { recursive: true })
     writeFileSync(join(agentDir, 'oneline.md'), '---\nname: oneline\ndescription: Reviews code for style\ntools: Read\n---\n\nBody text\n')
     writeFileSync(join(agentDir, 'folded.md'), '---\nname: folded\ndescription: >\n  Spans two\n  lines\n---\nBody\n')
+    writeFileSync(join(agentDir, 'bom.md'), String.fromCharCode(0xFEFF) + '---\nname: bom\ndescription: Starts with a byte-order mark\n---\nBody\n')
     writeFileSync(join(agentDir, 'nodesc.md'), '---\nname: nodesc\n---\n# Title\n\nFirst body line\n')
     try {
       const mockSession = createMockSession()
@@ -803,6 +804,7 @@ describe('agent listing', () => {
       assert.equal(desc.oneline, 'Reviews code for style')
       assert.equal(desc.folded, 'Spans two lines')
       assert.equal(desc.nodesc, 'First body line')
+      assert.equal(desc.bom, 'Starts with a byte-order mark')
       ws.close()
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })

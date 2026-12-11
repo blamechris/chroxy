@@ -12,11 +12,14 @@
 export const DESCRIPTION_MAX_CHARS = 120
 
 const BLOCK_INDICATOR = /^[|>][+-]?$/
+// A horizontal rule (three or more dashes) is never a description.
+const RULE_LINE = /^-{3,}$/
+const BYTE_ORDER_MARK = String.fromCharCode(0xFEFF)
 
 function firstBodyLine(lines, from) {
   for (let i = from; i < lines.length; i++) {
     const trimmed = lines[i].trim()
-    if (!trimmed || trimmed.startsWith('#')) continue
+    if (!trimmed || trimmed.startsWith('#') || RULE_LINE.test(trimmed)) continue
     return trimmed
   }
   return ''
@@ -58,7 +61,9 @@ function headerDescription(header) {
 }
 
 export function descriptionFromHead(content) {
-  const lines = String(content).split(/\r?\n/)
+  let text = String(content)
+  if (text.startsWith(BYTE_ORDER_MARK)) text = text.slice(1)
+  const lines = text.split(/\r?\n/)
   let start = 0
   while (start < lines.length && lines[start].trim() === '') start++
   if (start >= lines.length || lines[start].trimEnd() !== '---') {

@@ -39,10 +39,33 @@ async function measure(page, width) {
       ['metric', q('sidebar-panel-slot-collapsed-metric')],
       ['toggle', q('sidebar-panel-slot-collapse-toggle')],
     ]
+    const strip = el.querySelector('[role="tablist"]')
+    const stripOverflowX = getComputedStyle(strip).overflowX
+    // What the pointer can reach of a tab: its box, clipped to the strip's box
+    // only when the strip actually clips (overflow-x is not visible).
+    const reach = e => {
+      const b = box(e)
+      if (stripOverflowX === 'visible') return b
+      const s = box(strip)
+      return { ...b, left: Math.max(b.left, s.left), right: Math.min(b.right, s.right) }
+    }
+    // The direct observable: a pointer press at the centre of each reachable tab
+    // box lands on that tab, and a press at the toggle's centre lands on the toggle.
+    const hitsOn = (e, b) => {
+      if (!e || b.right - b.left < 1) return null
+      const hit = document.elementFromPoint((b.left + b.right) / 2, (b.top + b.bottom) / 2)
+      return hit === e || e.contains(hit)
+    }
+    const hits = named.filter(([n]) => n.startsWith('tab-') || n === 'toggle').map(([name, e]) => {
+      const ok = hitsOn(e, name === 'toggle' ? box(e) : reach(e))
+      return { name, ok }
+    })
     return {
+      stripOverflowX,
+      hits,
       controls: named.map(([name, e]) => ({ name, ...(e ? box(e) : { missing: true }) })),
       header: box(q('sidebar-panel-slot-header')),
-      strip: box(q('sidebar-panel-slot-tabs')),
+      strip: box(el.querySelector('[role="tablist"]')),
     }
   })
 }
@@ -105,7 +128,7 @@ describe('collapsed sidebar panel header layout (#8943)', () => {
       const overlaps = []
       // A tab scrolled out of the strip is clipped by it: what the pointer can
       // reach is the tab's box inside the strip's box.
-      const clip = c => c.name.startsWith('tab-')
+      const clip = c => c.name.startsWith('tab-') && m.stripOverflowX !== 'visible'
         ? { ...c, left: Math.max(c.left, m.strip.left), right: Math.min(c.right, m.strip.right) }
         : c
       const reach = m.controls.map(clip)
@@ -119,6 +142,12 @@ describe('collapsed sidebar panel header layout (#8943)', () => {
         }
       }
       assert.deepEqual(overlaps, [], 'overlapping header controls')
+    }))
+
+    test(`${width}px: a press at the centre of each reachable tab and of the toggle lands on it`, () => withPage(m => {
+      const wrong = m.hits.filter(h => h.ok === false).map(h => h.name)
+      assert.ok(wrong.length === 0, `a press landed on another element for: ${wrong.join(', ')}`)
+      assert.ok(m.hits.some(h => h.name === 'toggle' && h.ok === true), 'the toggle was hit-tested')
     }))
 
     test(`${width}px: the tab strip and the toggle do not intersect`, () => withPage(m => {
