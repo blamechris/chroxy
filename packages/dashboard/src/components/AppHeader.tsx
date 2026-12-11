@@ -165,7 +165,7 @@ export function AppHeader(props: AppHeaderProps) {
   // own order (model, permission, sandbox, thinking, effective): the last in the
   // row leaves first.
   const centerRef = useRef<HTMLDivElement>(null)
-  const collapsedKinds = useCollapsedHeaderControls(centerRef)
+  const { collapsed: collapsedKinds, shedCaptions } = useCollapsedHeaderControls(centerRef)
   // The model modal is owned by the inline ChatSettingsDropdown; the model
   // button may render in the overflow menu's instance, so the open state lives here.
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
@@ -296,6 +296,7 @@ export function AppHeader(props: AppHeaderProps) {
         <ChatSettingsDropdown
           {...settingsProps}
           collapsedKinds={collapsedKinds}
+          shedCaptionKinds={shedCaptions}
           pickerOpen={modelPickerOpen}
           onPickerOpenChange={setModelPickerOpen}
         />

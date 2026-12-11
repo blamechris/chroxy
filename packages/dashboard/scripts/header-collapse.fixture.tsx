@@ -34,6 +34,8 @@ const CI_REASON = params.get('ciReason')
 // the read-only model badge instead of selects, the widest CI chip state ("CI
 // unavailable" with its reason, no GitHub remote), and nothing else in the center.
 const ACP = params.get('variant') === 'acp'
+// ?mode=<id> picks the selected permission mode (default: acceptEdits).
+const MODE = params.get('mode') ?? 'acceptEdits'
 
 const noop = () => {}
 const LEVELS = LEVEL_IDS.map(id => ({ id, label: formatThinkingLevelLabel(id) }))
@@ -81,7 +83,7 @@ const props = {
   onModelChange: noop,
   readOnlyModel: ACP ? 'Provider default' : null,
   availablePermissionModes: MODES,
-  permissionMode: 'acceptEdits',
+  permissionMode: MODE,
   onPermissionModeChange: noop,
   showPermissionMode: !ACP,
   codexSandbox: ACP ? null : SANDBOX,
