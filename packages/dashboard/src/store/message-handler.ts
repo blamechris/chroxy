@@ -575,15 +575,22 @@ export function _testTrustGrantPendingSize(): number {
 // Unlike set_model / set_permission_mode / set_thinking_level (which reply
 // with either a `*_changed` broadcast XOR a matching `error`), add_mcp_server
 // and remove_mcp_server have NO dedicated result type at all — #6974/#6998
-// deliberately shipped none; the re-emitted `mcp_servers` broadcast IS the
-// ack. So a caller (the add-server form / a remove button) needs a bounded
+// deliberately shipped none; the re-emitted `mcp_servers` list IS the ack.
+// For an add that is the ordinary broadcast (the name appears). A successful
+// remove can leave the name in the list (removing the in-effect definition
+// promotes the one it shadowed; removing a shadowed one changes nothing), so
+// the daemon also sends the requesting socket its own copy of the list stamped
+// with the request's `requestId`, and that stamp resolves the op. So a caller (the add-server form / a remove button) needs a bounded
 // three-way resolution, armed per requestId:
 //   1. a matching `error` envelope arrives → the write was rejected
 //      (validation, MCP_CONFIG_FORBIDDEN_NON_PRIMARY_CLIENT, EXISTS,
 //      TRUST_DENIED, UNSUPPORTED, NOT_FOUND, ...).
-//   2. an `mcp_servers` broadcast for the target session arrives whose server
-//      list now satisfies the requested change (name present for add, absent
-//      for remove) → success. Checked directly against the RAW wire payload
+//   2. an `mcp_servers` message arrives that acknowledges the request →
+//      success. Either it carries the op's own `requestId` (the stamped copy a
+//      successful remove produces), or it is a broadcast for the target
+//      session whose server list now satisfies the requested change (name
+//      present for add, absent for remove — the latter also covers a daemon
+//      that does not stamp). Checked directly against the RAW wire payload
 //      in `handleMessage`, BEFORE the shared dispatch table (#5556) applies it
 //      as a session patch — so this never races the patch application.
 //   3. neither arrives within MCP_SERVER_OP_TIMEOUT_MS → a bounded timeout,
@@ -664,6 +671,16 @@ export function armMcpServerOpCallback(
     pending.callback({ ok: false, code: 'TIMEOUT', message: MCP_SERVER_OP_TIMEOUT_MESSAGE });
   }, MCP_SERVER_OP_TIMEOUT_MS);
   _mcpServerOpTimers.set(requestId, timer);
+}
+
+/**
+ * Resolve the op whose `requestId` the daemon echoed on an `mcp_servers` copy
+ * (the acknowledgement of a successful remove). A stamp matching no pending op
+ * (already resolved, timed out, evicted, or not ours) is a no-op.
+ */
+function _resolveMcpServerOpFromStamp(rawRequestId: unknown): void {
+  if (typeof rawRequestId !== 'string' || rawRequestId.length === 0) return;
+  _resolvePendingMcpServerOp(rawRequestId, { ok: true });
 }
 
 function _resolvePendingMcpServerOp(requestId: string, result: McpServerOpResult): void {
@@ -4890,11 +4907,14 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
   }
 
   // #6999 — add_mcp_server / remove_mcp_server have no dedicated result type;
-  // the re-emitted mcp_servers broadcast IS the ack (#6974/#6998). Resolve any
+  // the re-emitted mcp_servers list IS the ack (#6974/#6998). Resolve any
   // in-flight op off the RAW wire payload before the shared dispatch table
   // (immediately below) applies it as a session patch, so this never races
-  // that application either way.
+  // that application either way. A copy stamped with a pending op's requestId
+  // resolves that op directly (#8561: a successful remove can leave the name
+  // in the list); the list-derived check below still serves add_mcp_server.
   if (msg.type === 'mcp_servers') {
+    _resolveMcpServerOpFromStamp((msg as { requestId?: unknown }).requestId);
     _resolveMcpServerOpsFromBroadcast(resolveSessionId(msg, get().activeSessionId), (msg as { servers?: unknown }).servers);
   }
 

@@ -18,6 +18,8 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ClaudeByokSession } from '../src/byok-session.js'
 import { MCPFleet } from '../src/byok-mcp-fleet.js'
+import { settingsHandlers } from '../src/handlers/settings-handlers.js'
+import { nsCtx } from './test-helpers.js'
 
 const MCP_STUB = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'mcp-stub.mjs')
 const QUIET = { info() {}, warn() {}, error() {}, debug() {} }
@@ -169,6 +171,63 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     assert.equal(made.length, 0, 'nothing was restarted')
     assert.equal(fleet.getServerStatuses().find((s) => s.name === 'both').status, 'connected')
     assert.equal(JSON.parse(readFileSync(configPath, 'utf8')).mcpServers.both, undefined, 'the user definition is gone from disk')
+  })
+
+  // #8561 — the handler's stamped acknowledgement, driven against the REAL
+  // session and its real cached snapshot. These are the outcomes the old
+  // "name absent from the broadcast" ack could not express: the row survives.
+  describe('request-stamped acknowledgement', () => {
+    const drive = async (session, scope) => {
+      const sent = []
+      const ctx = nsCtx({
+        sessionManager: {
+          getSession: (id) => (id === 'sess-1' ? { session } : null),
+          serializeState: () => {},
+        },
+        send: () => {},
+        broadcast: () => {},
+        broadcastToSession: () => {},
+      })
+      ctx.transport.send = (ws, msg) => { sent.push(msg) }
+      const client = { id: 'c1', activeSessionId: 'sess-1', isPrimaryToken: true }
+      await settingsHandlers.remove_mcp_server(
+        { readyState: 1 }, client,
+        { type: 'remove_mcp_server', name: 'both', scope, requestId: 'rm-real-1' }, ctx,
+      )
+      return sent
+    }
+
+    it('removing the in-effect project definition: the stamped list STILL has the name, now with scope user', async () => {
+      writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+      const { session } = sessionWithStubFleet()
+
+      const sent = await drive(session, 'project')
+
+      assert.equal(sent.length, 1, 'one message, and it is not an error')
+      assert.equal(sent[0].type, 'mcp_servers')
+      assert.equal(sent[0].requestId, 'rm-real-1')
+      assert.equal(sent[0].sessionId, 'sess-1')
+      const rows = sent[0].servers.filter((s) => s.name === 'both')
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].scope, 'user')
+      assert.equal('requestId' in session.getMcpServersSnapshot(), false, 'the cached snapshot is never stamped')
+    })
+
+    it('MIRROR: removing the shadowed user definition: stamped list unchanged, still project', async () => {
+      writeConfig({ user: { both: entry('user-cmd') }, local: { both: entry('local-cmd') } })
+      const { session } = sessionWithStubFleet()
+      const before = []
+      session.on('mcp_servers', (d) => before.push(d))
+
+      const sent = await drive(session, 'user')
+
+      assert.equal(sent.length, 1)
+      assert.equal(sent[0].requestId, 'rm-real-1')
+      const rows = sent[0].servers.filter((s) => s.name === 'both')
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].scope, 'project')
+      assert.deepEqual(sent[0].servers, before[before.length - 1].servers, 'the list equals the one the session just emitted')
+    })
   })
 
   it('a name defined in ONE scope only is removed outright, as before', async () => {

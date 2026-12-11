@@ -5073,7 +5073,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // #6999 — permanently remove a configured MCP server from the active
   // session's config (BYOK lane; same strict-primary gate as addMcpServer).
   // Same four-way `callback` resolution (see addMcpServer above), but success
-  // is an `mcp_servers` broadcast whose list no longer contains `name`.
+  // is the `mcp_servers` copy the daemon stamps with this request's `requestId`
+  // and sends only to this socket (#8561): a successful remove can leave `name`
+  // in the list (removing the in-effect definition promotes the one it
+  // shadowed), so absence from the list is not required. An older daemon that
+  // does not stamp is still resolved by an unstamped list without `name`.
   removeMcpServer: (
     name: string,
     scope: McpConfigScope,
