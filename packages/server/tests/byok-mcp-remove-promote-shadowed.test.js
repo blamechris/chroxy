@@ -364,7 +364,10 @@ describe('#8561 removeMcpServer promotes / preserves across scopes', () => {
     assert.deepEqual(session.mcpServers.map((m) => m.name), before)
   })
 
-  it('the durability caveat says what is true for each outcome (C)', async () => {
+  // Windows has no directory fsync (the config writer skips it there), so the
+  // injected failure below never runs and no caveat is produced: POSIX only,
+  // like the #7070 directory-fsync cases in byok-session.test.js.
+  it('the durability caveat says what is true for each outcome (C)', { skip: process.platform === 'win32' }, async () => {
     const failDir = (_t, { isDir }) => { if (isDir) throw new Error('eio') }
     const run = async (cfg, scope) => {
       writeConfig(cfg)
