@@ -9,6 +9,7 @@ import {
   classifyClaudeAuthStatusOutput,
   describeClaudeLogin,
   enableClaudeLoginProbe,
+  enableDaemonClaudeLoginProbe,
   getClaudeLoginKind,
   isApiKeySource,
   keySourceContradictsBillingClass,
@@ -106,6 +107,13 @@ describe('the credential a session reports (#9659)', () => {
   it('only a key source other than oauth is an API key', () => {
     for (const src of ['user', 'project', 'org', 'temporary']) assert.equal(isApiKeySource(src), true, src)
     for (const src of ['oauth', 'OAuth', 'none', '', null, undefined, 5]) assert.equal(isApiKeySource(src), false, String(src))
+  })
+
+  it('is not an allowlist of the SDK enum: the CLI\'s own source strings count as keys', () => {
+    const keys = ['/login managed key', 'ANTHROPIC_API_KEY', 'apiKeyHelper', 'user', 'project', 'org', 'temporary']
+    const notKeys = ['none', 'NONE', 'oauth', ' oauth ', '', undefined, null]
+    for (const src of keys) assert.equal(isApiKeySource(src), true, `key: ${src}`)
+    for (const src of notKeys) assert.equal(isApiKeySource(src), false, `not a key: ${String(src)}`)
   })
 
   it('contradicts only a subscription or credit-pool label', () => {
@@ -234,5 +242,47 @@ describe('the cached login kind (#9659)', () => {
   it('the test seam sets the cached answer', () => {
     _setClaudeLoginKindForTests({ kind: CLAUDE_LOGIN_KINDS.API_KEY })
     assert.equal(getClaudeLoginKind().kind, CLAUDE_LOGIN_KINDS.API_KEY)
+  })
+})
+
+describe('the daemon wiring (#9659)', () => {
+  beforeEach(() => _resetClaudeLoginKindForTests())
+  afterEach(() => _resetClaudeLoginKindForTests())
+
+  const fakeManager = (verify) => {
+    const asked = []
+    return { asked, verifyOneShotExecutable: (ProviderClass) => { asked.push(ProviderClass); return verify(ProviderClass) } }
+  }
+  const CliClass = function CliClass() {}
+  const okRun = (calls) => async (opts) => { calls.push(opts); return { status: 0, stdout: JSON.stringify(consoleKeyLogin) } }
+
+  it('asks the manager about the class it was given, and runs exactly the path the manager returned', async () => {
+    const mgr = fakeManager(() => '/gate/verified/claude')
+    const calls = []
+    const login = await enableDaemonClaudeLoginProbe({ sessionManager: mgr, getCliProviderClass: () => CliClass, run: okRun(calls) })
+    assert.deepEqual(mgr.asked, [CliClass])
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].binary, '/gate/verified/claude')
+    assert.equal(login.kind, CLAUDE_LOGIN_KINDS.API_KEY)
+  })
+
+  it('a manager that refuses means the runner is never called and the kind is unknown', async () => {
+    const mgr = fakeManager(() => { throw Object.assign(new Error('quarantined'), { code: 'PROVIDER_BINARY_QUARANTINED' }) })
+    const calls = []
+    const login = await enableDaemonClaudeLoginProbe({ sessionManager: mgr, getCliProviderClass: () => CliClass, run: okRun(calls) })
+    assert.equal(calls.length, 0)
+    assert.equal(login.kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+  })
+
+  it('a provider lookup that throws is a refusal, not a daemon-start failure', async () => {
+    const mgr = fakeManager(() => '/never/asked')
+    const calls = []
+    let login
+    await assert.doesNotReject(async () => {
+      login = await enableDaemonClaudeLoginProbe({ sessionManager: mgr, getCliProviderClass: () => { throw new Error('no such provider') }, run: okRun(calls) })
+    })
+    assert.equal(calls.length, 0)
+    assert.equal(mgr.asked.length, 0)
+    assert.equal(login.kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
   })
 })

@@ -84,7 +84,7 @@ export function hasKeySource(apiKeySource) {
 }
 
 // Kept short and control-free: it is printed in doctor rows and the dashboard.
-function cleanLabel(value) {
+export function cleanLabel(value) {
   if (typeof value !== 'string') return null
   const t = value.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 80)
   return t === '' ? null : t
@@ -139,7 +139,14 @@ export function describeClaudeLogin(login) {
 /**
  * Is the credential the SDK reports for a session an API key? The SDK `init`
  * message names its `apiKeySource` (`user` / `project` / `org` / `temporary` for a
- * key, `oauth` for a subscription login); absent, blank or `none` is no key.
+ * key, `oauth` for a subscription login); absent, blank, `none` and `oauth` are no key.
+ *
+ * Deliberately NOT an allowlist of the SDK's enum: everything else counts as a key.
+ * The repo already records the CLI's own source strings (`/login managed key`,
+ * `ANTHROPIC_API_KEY`, `apiKeyHelper`), which are not in the SDK type, and a source
+ * string no one has seen yet is far likelier to be some kind of key than a
+ * subscription login. Failing toward "key" can only make a label more cautious;
+ * failing toward "no key" would reintroduce the "Included (subscription)" lie.
  */
 export function isApiKeySource(apiKeySource) {
   if (!hasKeySource(apiKeySource)) return false
@@ -177,6 +184,25 @@ export function apiKeyLoginAuth(login, envVars) {
     detail: `Anthropic API key (host claude login: ${describeClaudeLogin(login)}) — per-token billing, not your subscription`,
     billingClass: BILLING_CLASSES.API_KEY,
   }
+}
+
+/**
+ * The daemon's one call to turn the login-kind probe on (#9659). The binary is
+ * resolved ONLY through the session manager's verified one-shot gate, asked about
+ * the `claude` CLI provider class; this module never resolves or execs a binary on
+ * its own. The class lookup happens inside the resolver, so a lookup that throws is
+ * a gate refusal (login stays `unknown`), never a daemon-start failure.
+ *
+ * @param {{ sessionManager: { verifyOneShotExecutable: (ProviderClass: Function) => string },
+ *           getCliProviderClass: () => Function, run?: Function, ttlMs?: number, now?: () => number }} opts
+ * @returns {Promise<object>} the first refresh (callers may ignore it)
+ */
+export function enableDaemonClaudeLoginProbe({ sessionManager, getCliProviderClass, ...probeOpts }) {
+  enableClaudeLoginProbe({
+    resolveBinary: () => sessionManager.verifyOneShotExecutable(getCliProviderClass()),
+    ...probeOpts,
+  })
+  return refreshClaudeLoginKind()
 }
 
 // --- Cached, synchronous view for hot paths (provider list, session snapshots) ---

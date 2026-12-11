@@ -76,7 +76,7 @@ import { createPrincipalBrakes } from './principal-brakes.js'
 import { PrincipalJournal } from './principal-journal.js'
 import { StatusLineManager } from './statusline.js'
 import { warnIfClaudeConfigDirUnusable } from './utils/claude-config-dir.js'
-import { enableClaudeLoginProbe, refreshClaudeLoginKind } from './claude-login-kind.js'
+import { enableDaemonClaudeLoginProbe } from './claude-login-kind.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -1264,8 +1264,7 @@ export async function startCliServer(config) {
   // about the `claude` CLI class: existence, quarantine, shim rule, provenance); a
   // refusal leaves the login `unknown` and spawns nothing. One probe now, then at
   // most one per 5 minutes when a provider's auth is read.
-  enableClaudeLoginProbe({ resolveBinary: () => sessionManager.verifyOneShotExecutable(getProvider('claude-cli')) })
-  void refreshClaudeLoginKind()
+  void enableDaemonClaudeLoginProbe({ sessionManager, getCliProviderClass: () => getProvider('claude-cli') })
 
   // #8303: a blank New Session cwd inherits this without the explicit-cwd check.
   const defaultCwdWarning = defaultCwdAdvisory(sessionManager.defaultCwd, config)

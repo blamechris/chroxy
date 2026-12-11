@@ -30,7 +30,7 @@ import { formatIdleDuration } from './session-timeout-manager.js'
 import { detectThinkingKeyword } from './detect-thinking-keyword.js'
 import { BILLING_CLASSES, isProgrammaticCreditEra } from './billing-class.js'
 import { CLAUDE_LOGIN_COMMAND, CLAUDE_CONTAINER_CREDENTIAL_ADVICE } from './utils/claude-login-command.js'
-import { CLAUDE_LOGIN_KINDS, apiKeyLoginAuth, getClaudeLoginKind, refreshClaudeLoginKind } from './claude-login-kind.js'
+import { CLAUDE_LOGIN_KINDS, apiKeyLoginAuth, cleanLabel, getClaudeLoginKind, refreshClaudeLoginKind } from './claude-login-kind.js'
 import { isRunningInContainer } from './bind-host.js'
 import { buildSpawnEnv } from './utils/spawn-env.js'
 import { classifyAuthCause } from './utils/auth-cause.js'
@@ -1028,18 +1028,19 @@ export class SdkSession extends BaseSession {
 
 
   /**
-   * Start the SDK session. Creates the long-lived streaming input generator
-   * and begins the query loop.
-   */
-  /**
    * #9659: the SDK `init` message states which credential THIS session is using
    * (`apiKeySource`). Keep it; SessionManager compares it with the billing class
    * it advertises, corrects the list entry and logs a mismatch once per session.
    */
   _recordObservedApiKeySource(apiKeySource) {
-    this.observedApiKeySource = typeof apiKeySource === 'string' && apiKeySource.trim() !== '' ? apiKeySource.trim() : null
+    // Cleaned and capped like the `auth status` fields: it is logged and may reach clients.
+    this.observedApiKeySource = cleanLabel(apiKeySource)
   }
 
+  /**
+   * Start the SDK session. Creates the long-lived streaming input generator
+   * and begins the query loop.
+   */
   start() {
     this._processReady = true
     log.info('Ready for messages')

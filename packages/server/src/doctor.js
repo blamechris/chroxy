@@ -996,8 +996,12 @@ export async function runDoctorChecks({
       status: 'warn',
       message: `Default provider '${effectiveDefault}' — the host claude login is an API key (${describeClaudeLogin(hostLogin)}), so sessions bill that API account per token, not your subscription. Run \`claude auth logout\` then \`${CLAUDE_LOGIN_COMMAND}\` and choose claude.ai to use your subscription.`,
     })
+  } else if (meteredWarnings.length > 0) {
+    checks.push({ name: 'Billing', status: 'warn', message: meteredWarnings[0].message })
   } else if (loginKindApplies && (hostLogin?.kind === CLAUDE_LOGIN_KINDS.UNKNOWN || loginProbe?.outcome !== 'read')) {
-    // Could not tell: not subscription as a fact, and not an error either. A
+    // Could not tell: not subscription as a fact, and not an error either. This sits
+    // AFTER the metered-default warning so a warning main prints is never replaced or
+    // downgraded; it only replaces rows that would claim a billing class. A
     // missing / blocked `claude` is already reported by the binary row, so that
     // case does not add a second warning, only an honest label.
     const why = hostLogin ? '`claude auth status` returned an unrecognised answer'
@@ -1008,8 +1012,6 @@ export async function runDoctorChecks({
       status: loginProbe?.outcome === 'no-binary' ? 'pass' : 'warn',
       message: `Default provider '${effectiveDefault}' — billing follows the host claude login (your subscription for claude.ai, per-token for an API key); the login kind could not be confirmed (${why}).`,
     })
-  } else if (meteredWarnings.length > 0) {
-    checks.push({ name: 'Billing', status: 'warn', message: meteredWarnings[0].message })
   } else {
     const billingClass = billingClassForProvider(effectiveDefault, now, { apiKeyAuth })
     const detail = billingDetailForClass(billingClass)

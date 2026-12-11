@@ -8,7 +8,7 @@ import { runDoctorChecks } from '../src/doctor.js'
 import { SdkSession } from '../src/sdk-session.js'
 import { CliSession } from '../src/cli-session.js'
 import { SessionManager } from '../src/session-manager.js'
-import { _resetClaudeLoginKindForTests, _setClaudeLoginKindForTests, CLAUDE_LOGIN_KINDS } from '../src/claude-login-kind.js'
+import { _resetClaudeLoginKindForTests, _setClaudeLoginKindForTests, CLAUDE_LOGIN_KINDS, isApiKeySource } from '../src/claude-login-kind.js'
 
 /**
  * #9659 — the billing label follows the kind of login the host `claude` uses,
@@ -60,8 +60,14 @@ describe('doctor Billing row follows the host login (#9659)', () => {
       assert.ok(/api_key/.test(billing.message), billing.message)
       assert.ok(/\/login managed key/.test(billing.message), billing.message)
       assert.equal(/Included \(subscription\)/.test(billing.message), false, billing.message)
-      // The two rows can no longer both be OK while disagreeing.
-      if (login) assert.ok(!(login.status === 'pass' && billing.status === 'pass'))
+      // The contradiction the issue describes is resolved: the login row still says
+      // it is logged in, and the Billing row no longer agrees that it is a subscription.
+      // (Only claude-sdk and claude-tui defaults get a Claude login row at all.)
+      if (provider === 'claude-sdk') {
+        assert.ok(login, 'the Claude login row exists')
+        assert.equal(login.status, 'pass')
+        assert.ok(/api_key/.test(login.message), login.message)
+      }
     })
 
     it(`${provider}: a claude.ai subscription login is unchanged`, async () => {
@@ -133,6 +139,57 @@ describe('doctor Billing row follows the host login (#9659)', () => {
   })
 })
 
+describe('doctor Billing row, default claude-sdk: the whole table (#9659)', () => {
+  // Expected values are written by hand. What origin/main printed for claude-sdk:
+  //   era off  -> pass "Included (subscription)" in EVERY login cell (the login was never read)
+  //   era on   -> warn "metered programmatic-credit pool" in EVERY login cell
+  // The new code differs ONLY where intended: an API-key login warns and names the
+  // login (both eras), and a row that would claim "Included (subscription)" while the
+  // login kind is unknown says it could not be confirmed. A warning main prints is
+  // never replaced by the unknown wording or turned into a pass.
+  const ERA_ON_NOW = Date.UTC(2026, 5, 16)
+  const exec = {
+    subscription: () => subscriptionJson,
+    apiKey: () => consoleKeyJson,
+    loggedOut: () => { throw Object.assign(new Error('exit 1'), { status: 1, stdout: JSON.stringify({ loggedIn: false }) }) },
+    unreadable: () => 'not json',
+    noBinary: () => { throw Object.assign(new Error('nope'), { code: 'ENOENT' }) },
+  }
+  const MET = /metered programmatic-credit pool/
+  const INCLUDED = /Included \(subscription\)/
+  const KEY = /host claude login is an API key \(api_key/
+  const UNCONFIRMED = /login kind could not be confirmed/
+  const table = [
+    // [era, login, status, must match, must not match]
+    ['off', 'subscription', 'pass', INCLUDED, null],
+    ['off', 'apiKey', 'warn', KEY, INCLUDED],
+    ['off', 'loggedOut', 'pass', INCLUDED, null],
+    ['off', 'unreadable', 'warn', UNCONFIRMED, INCLUDED],
+    ['off', 'noBinary', 'pass', UNCONFIRMED, INCLUDED],
+    ['on', 'subscription', 'warn', MET, null],
+    ['on', 'apiKey', 'warn', KEY, MET],
+    ['on', 'loggedOut', 'warn', MET, null],
+    ['on', 'unreadable', 'warn', MET, UNCONFIRMED],
+    ['on', 'noBinary', 'warn', MET, UNCONFIRMED],
+  ]
+  for (const [era, login, status, must, mustNot] of table) {
+    it(`era ${era} x ${login}: ${status}`, async () => {
+      const env = { ...CLEAN_ENV, ...(era === 'on' ? { CHROXY_PROGRAMMATIC_CREDIT_ERA: '1' } : {}) }
+      const billing = await withEnv(env, async () => {
+        const { checks } = await runDoctorChecks({
+          providers: ['claude-sdk'],
+          ...(era === 'on' ? { now: ERA_ON_NOW } : {}),
+          claudeLoginDeps: { exec: exec[login], resolveBinary: () => '/fixture/claude', candidates: [] },
+        })
+        return checks.find((c) => c.name === 'Billing')
+      })
+      assert.equal(billing.status, status, billing.message)
+      assert.ok(must.test(billing.message), billing.message)
+      if (mustNot) assert.equal(mustNot.test(billing.message), false, billing.message)
+    })
+  }
+})
+
 describe('provider billing label follows the host login (#9659)', () => {
   beforeEach(() => _resetClaudeLoginKindForTests())
   afterEach(() => _resetClaudeLoginKindForTests())
@@ -196,6 +253,37 @@ describe('SDK sessions record the credential they use (#9659)', () => {
     session._fetchSupportedModels = () => {}
   })
   afterEach(() => { session.destroy(); _resetClaudeLoginKindForTests() })
+
+  // Drives a real `system`/`init` message through the query loop, so it fails if the
+  // call that records `apiKeySource` is removed from the init handler.
+  const observedAfterInit = async (apiKeySource) => {
+    session._callQuery = () => {
+      const gen = (async function* () {
+        yield { type: 'system', subtype: 'init', session_id: 'sdk-1', model: 'claude-x', tools: [], apiKeySource }
+        yield { type: 'result', subtype: 'success', session_id: 'sdk-1', is_error: false, duration_ms: 5, num_turns: 1, total_cost_usd: 0.01, usage: {} }
+      })()
+      return { [Symbol.asyncIterator]() { return gen }, interrupt: async () => {}, close: () => {} }
+    }
+    await session.sendMessage('hello')
+    return session.observedApiKeySource
+  }
+
+  it('records a key source from the init message', async () => {
+    assert.equal(await observedAfterInit('user'), 'user')
+  })
+
+  for (const source of ['none', 'oauth']) {
+    it(`records "${source}" as given, and it does not count as a key`, async () => {
+      assert.equal(await observedAfterInit(source), source)
+      assert.equal(isApiKeySource(session.observedApiKeySource), false)
+    })
+  }
+
+  it('cleans and caps what the init message carries before storing it', async () => {
+    const observed = await observedAfterInit(`\u001b[31mkey${'x'.repeat(500)}`)
+    assert.equal(/[\u0000-\u001f]/.test(observed), false)
+    assert.ok(observed.length <= 80, `length ${observed.length}`)
+  })
 
   it('a blank or oauth-less init records no key source', () => {
     session._recordObservedApiKeySource('')
