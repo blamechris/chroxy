@@ -146,6 +146,41 @@ async function measure(page) {
   }, SELECTOR)
 }
 
+// A fresh context per case, isolated BEFORE navigation: service workers are
+// blocked, every HTTP(S) request to anything but the fixture server is aborted,
+// and every WebSocket is refused. Blocked attempts are recorded and fail the case.
+async function inCasePage(caseName, viewport, body) {
+  const context = await browser.newContext({ viewport, serviceWorkers: 'block' })
+  // Everything after the context exists, setup included, is inside the try, so a
+  // failed route/routeWebSocket/newPage still closes the context.
+  try {
+    const blocked = []
+    // Whatever fails in the body (a timeout, an assertion, a setup error) is held and
+    // rethrown with the blocked attempts that may have caused it (#9232). A blocked
+    // attempt still fails a case that would otherwise pass.
+    await holdingBlocked(blocked, async () => {
+      await context.route(/.*/, (route) => {
+        const u = new URL(route.request().url())
+        if (u.origin === origin) return route.continue()
+        blocked.push(route.request().url())
+        return route.abort('blockedbyclient')
+      })
+      await context.routeWebSocket(/.*/, (ws) => {
+        blocked.push(`websocket ${ws.url()}`)
+        return ws.close()
+      })
+      const page = await context.newPage()
+      const errors = []
+      page.on('pageerror', e => { errors.push(String(e)) })
+      page.setDefaultTimeout(10000)
+      await page.goto(`${origin}/__modal-buttons-layout?case=${caseName}`)
+      await body(page, errors)
+    })
+  } finally {
+    await context.close()
+  }
+}
+
 describe('modal footer button layout (#8779)', () => {
   before(async () => {
     const pkg = JSON.parse(readFileSync(resolve(root, '../../package.json'), 'utf-8'))
@@ -208,43 +243,12 @@ describe('modal footer button layout (#8779)', () => {
 
   for (const [caseName, expected] of Object.entries(CASES)) {
     for (const [vpName, viewport] of VIEWPORTS) {
-      const withPage = async (fn) => {
-        // A fresh context per case, isolated BEFORE navigation: service workers are
-        // blocked, every HTTP(S) request to anything but the fixture server is aborted,
-        // and every WebSocket is refused. Blocked attempts are recorded and fail the case.
-        const context = await browser.newContext({ viewport, serviceWorkers: 'block' })
-        // Everything after the context exists, setup included, is inside the try, so a
-        // failed route/routeWebSocket/newPage still closes the context.
-        try {
-          const blocked = []
-          // Whatever fails in the body (a timeout, an assertion, a setup error) is held and
-          // rethrown with the blocked attempts that may have caused it (#9232). A blocked
-          // attempt still fails a case that would otherwise pass.
-          await holdingBlocked(blocked, async () => {
-            await context.route(/.*/, (route) => {
-              const u = new URL(route.request().url())
-              if (u.origin === origin) return route.continue()
-              blocked.push(route.request().url())
-              return route.abort('blockedbyclient')
-            })
-            await context.routeWebSocket(/.*/, (ws) => {
-              blocked.push(`websocket ${ws.url()}`)
-              return ws.close()
-            })
-            const page = await context.newPage()
-            const errors = []
-            page.on('pageerror', e => { errors.push(String(e)) })
-            page.setDefaultTimeout(10000)
-            await page.goto(`${origin}/__modal-buttons-layout?case=${caseName}`)
-            const m = await measure(page)
-            console.log(`# ${caseName} ${vpName}: ${JSON.stringify(m)}`)
-            assert.deepEqual(errors, [], 'the fixture page raised no error')
-            await fn(m)
-          })
-        } finally {
-          await context.close()
-        }
-      }
+      const withPage = (fn) => inCasePage(caseName, viewport, async (page, errors) => {
+        const m = await measure(page)
+        console.log(`# ${caseName} ${vpName}: ${JSON.stringify(m)}`)
+        assert.deepEqual(errors, [], 'the fixture page raised no error')
+        await fn(m)
+      })
 
       test(`${caseName} ${vpName}: the footer renders the expected buttons and states`, () => withPage(m => {
         assert.deepEqual(m.map(b => [b.cls, b.disabled]), expected)
@@ -272,4 +276,81 @@ describe('modal footer button layout (#8779)', () => {
       }))
     }
   }
+  // #8611: the New Session connection labels and the Codex sandbox Default,
+  // measured in the same real browser. The fixture's provider list holds a Codex
+  // entry (two connections, codexSandboxDefault) and Codex is the default provider;
+  // Advanced is opened by clicking its disclosure (not a footer button).
+  describe('New Session connection labels and sandbox default (#8611)', () => {
+    const CASE = 'new-session-codex-connections'
+    const repeatedWords = (text) => {
+      const seen = new Set()
+      const repeated = []
+      for (const w of text.toLowerCase().match(/[a-z0-9]+/g) || []) {
+        if (seen.has(w)) repeated.push(w)
+        seen.add(w)
+      }
+      return repeated
+    }
+
+    async function openAndMeasure(page) {
+      await page.getByRole('button', { name: /advanced/i }).click()
+      await page.locator('#connection-select').waitFor({ state: 'visible' })
+      await page.locator('#codex-sandbox-select').waitFor({ state: 'visible' })
+      return page.evaluate(() => {
+        const modal = document.querySelector('.modal-content--session-form')
+        if (!modal) return { modal: false }
+        const mr = modal.getBoundingClientRect()
+        const text = (sel) => [...document.querySelectorAll(`${sel} option`)].map(o => o.textContent.replace(/\s+/g, ' ').trim())
+        const out = []
+        const check = (name, el) => {
+          const r = el.getBoundingClientRect()
+          if (r.width === 0 && r.height === 0) return
+          if (r.right > mr.right + 0.5) out.push(`${name}: right edge ${r.right.toFixed(1)} past the modal's ${mr.right.toFixed(1)}`)
+          if (el.scrollWidth > el.clientWidth + 1) out.push(`${name}: scrollWidth ${el.scrollWidth} > clientWidth ${el.clientWidth}`)
+        }
+        check('modal content', modal)
+        for (const el of modal.querySelectorAll('input, select, textarea, button')) {
+          check(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}`, el)
+        }
+        return {
+          modal: true,
+          connectionOptions: text('#connection-select'),
+          sandboxOptions: text('#codex-sandbox-select'),
+          overflow: out,
+          controls: modal.querySelectorAll('input, select, textarea, button').length,
+        }
+      })
+    }
+
+    for (const [vpName, viewport] of VIEWPORTS) {
+      const run = (fn) => inCasePage(CASE, viewport, async (page, errors) => {
+        const m = await openAndMeasure(page)
+        console.log(`# ${CASE} ${vpName}: ${JSON.stringify(m)}`)
+        assert.deepEqual(errors, [], 'the fixture page raised no error')
+        assert.equal(m.modal, true, 'the New Session modal content rendered')
+        await fn(m)
+      })
+
+      test(`${CASE} ${vpName}: the connection and sandbox selects rendered with their options`, () => run((m) => {
+        assert.equal(m.connectionOptions.length, 2, 'two connection options')
+        assert.equal(m.sandboxOptions.length, 4, 'Default plus three sandbox modes')
+        assert.ok(m.controls > 4, 'the modal rendered its form controls')
+      }))
+
+      test(`${CASE} ${vpName}: connection options read "label · login" with no repeated word`, () => run((m) => {
+        assert.deepEqual(m.connectionOptions, ['Codex — ChatGPT subscription · native', 'Gateway · api'])
+        const repeats = m.connectionOptions.filter(t => repeatedWords(t).length > 0)
+        assert.deepEqual(repeats, [], 'an option repeats a word')
+      }))
+
+      test(`${CASE} ${vpName}: the sandbox Default option names the reported mode`, () => run((m) => {
+        assert.equal(m.sandboxOptions[0], 'Default — Workspace write')
+      }))
+
+      test(`${CASE} ${vpName}: nothing extends past the modal border with Advanced open`, () => run((m) => {
+        assert.ok(m.controls > 4, 'controls were measured')
+        assert.deepEqual(m.overflow, [])
+      }))
+    }
+  })
 })

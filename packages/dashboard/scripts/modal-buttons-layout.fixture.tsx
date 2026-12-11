@@ -30,9 +30,45 @@ useConnectionStore.setState({
 
 const CASE = new URLSearchParams(window.location.search).get('case') ?? ''
 
+// #8611: a provider list shaped as the daemon sends it — a Codex entry with two
+// connections (the operator's label already says "subscription"; a second whose
+// login and billing are the same word) and the sandbox its Default resolves to.
+const NOW = '2026-12-10T00:00:00.000Z'
+const connection = (id: string, label: string, requested: 'native' | 'api', route: 'subscription' | 'api') => ({
+  version: 1 as const,
+  id,
+  label,
+  provider: 'openai',
+  runtime: { id: 'codex', version: null },
+  accountRef: null,
+  authentication: { requested, observed: 'unknown' as const },
+  entitlement: { route, status: 'unknown' as const },
+  model: { requested: null, resolved: null },
+  execution: { host: 'daemon' as const, inference: 'remote' as const },
+  readiness: { state: 'unknown' as const, reasonCode: null, message: 'Verified when the session starts.', recoveryAction: null },
+  provenance: { source: 'configured' as const, observedAt: NOW, expiresAt: null },
+})
+if (CASE === 'new-session-codex-connections') {
+  useConnectionStore.setState({
+    defaultProvider: 'codex',
+    availableProviders: [{
+      name: 'codex',
+      capabilities: {},
+      auth: { ready: true, source: 'oauth', envVar: null, envVars: [], hint: '', detail: '' },
+      connections: [
+        connection('codex-native', 'Codex — ChatGPT subscription', 'native', 'subscription'),
+        connection('codex-gateway', 'Gateway', 'api', 'api'),
+      ],
+      codexSandboxDefault: 'workspace-write',
+    }],
+  } as never)
+}
+
 function Case() {
   switch (CASE) {
     case 'new-session':
+      return <CreateSessionModal open onClose={noop} onCreate={noop} initialCwd="/work/api" />
+    case 'new-session-codex-connections':
       return <CreateSessionModal open onClose={noop} onCreate={noop} initialCwd="/work/api" />
     case 'new-session-creating':
       // `isCreating` is the disabled state of Create ("Creating...").
