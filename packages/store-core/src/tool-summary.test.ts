@@ -334,3 +334,36 @@ describe('shouldSuppressRawToolInput (#4667 / #5770)', () => {
     expect(shouldSuppressRawToolInput('')).toBe(false)
   })
 })
+
+describe('search summaries lead with the pattern (#9668)', () => {
+  const cases: Array<[string, Record<string, unknown>, string]> = [
+    ['pattern alone', { pattern: 'TODO' }, 'TODO'],
+    ['pattern with path', { pattern: 'TODO', path: 'src' }, 'TODO in src'],
+    ['glob pattern with path', { pattern: '**/*.ts', path: 'packages' }, '**/*.ts in packages'],
+    ['path only', { path: 'src' }, 'src'],
+    ['empty pattern falls back to path', { pattern: '', path: 'src' }, 'src'],
+    ['non-string pattern falls back to path', { pattern: 5, path: 'src' }, 'src'],
+    ['empty path is no qualifier', { pattern: 'TODO', path: '' }, 'TODO'],
+    ['bash unchanged', { command: 'ls -la', description: 'list' }, 'ls -la'],
+    ['read unchanged', { file_path: '/etc/hosts' }, '/etc/hosts'],
+    ['edit unchanged', { file_path: '/a.ts', old_string: 'x', new_string: 'y' }, '/a.ts'],
+    ['write unchanged', { file_path: '/b.ts', content: 'hello' }, '/b.ts'],
+  ]
+  for (const [name, input, expected] of cases) {
+    it(`${name}: final and streamed summaries both read "${expected}"`, () => {
+      expect(getInputSummary(input)).toBe(expected)
+      expect(getPartialSummary(JSON.stringify(input))).toBe(expected)
+    })
+  }
+
+  it('a command beats a pattern', () => {
+    expect(getInputSummary({ command: 'grep -r TODO .', pattern: 'x' })).toBe('grep -r TODO .')
+    expect(getPartialSummary('{"command":"grep -r TODO .","pattern":"x"}')).toBe('grep -r TODO .')
+  })
+
+  it('a very long pattern is cut at 100 characters and the path qualifier drops off', () => {
+    const input = { pattern: 'a'.repeat(150), path: 'src' }
+    expect(getInputSummary(input)).toBe('a'.repeat(100))
+    expect(getPartialSummary(JSON.stringify(input))).toBe('a'.repeat(100))
+  })
+})

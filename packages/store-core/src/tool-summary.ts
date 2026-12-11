@@ -116,7 +116,27 @@ function renderGenericValue(value: unknown): string {
   return String(value)
 }
 
+// #9668: a search (Grep, Glob, anything with a `pattern`) is summarised by
+// WHAT it looks for, with the path as a qualifier: `TODO in src`. `path` stays
+// in PRIORITY_FIELDS for every other tool; a `pattern` only counts when it is a
+// non-empty string. The result is capped at PREVIEW_MAX_LEN like every other
+// summary, so a very long pattern is cut and the path qualifier drops off the
+// end. Shared by getInputSummary and getPartialSummary so streamed and final
+// summaries agree.
+function pickSearchSummary(obj: Record<string, unknown>): string | null {
+  const pattern = obj.pattern
+  if (typeof pattern !== 'string' || pattern.length === 0) return null
+  const path = obj.path
+  const summary = typeof path === 'string' && path.length > 0 ? `${pattern} in ${path}` : pattern
+  return summary.slice(0, PREVIEW_MAX_LEN)
+}
+
 function pickPriorityString(obj: Record<string, unknown>): string | null {
+  // A command still wins (Bash); otherwise a search pattern leads (#9668).
+  if (!obj.command) {
+    const search = pickSearchSummary(obj)
+    if (search) return search
+  }
   // Top-level pass first — the common case for documented tool input shapes.
   for (const field of PRIORITY_FIELDS) {
     const value = obj[field]
@@ -194,6 +214,10 @@ export function getInputSummary(input: Record<string, unknown> | string | null |
   // (objects, arrays) get JSON-stringified so the summary is still
   // informative rather than `[object Object]`.
   const inputObj = input as Record<string, unknown>
+  if (!inputObj.command) {
+    const search = pickSearchSummary(inputObj)
+    if (search) return search
+  }
   for (const field of PRIORITY_FIELDS) {
     const value = inputObj[field]
     if (!value) continue
