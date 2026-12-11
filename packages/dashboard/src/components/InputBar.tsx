@@ -1527,14 +1527,17 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
           // so it doesn't churn a fresh function per keystroke.
           onScroll={tokens ? handleOverlayScrollSync : undefined}
           disabled={disabled}
-          placeholder={isBusy ? 'Type to send follow-up...' : placeholder}
+          placeholder={isBusy && !disabled ? 'Type to send follow-up...' : placeholder}
           aria-label="Message input"
           aria-describedby={joinDescribedBy(shortcutsId, disabledReasonId)}
           rows={1}
         />
       </div>
       {sendStatus && (
-        <div id={sendStatusId} className="input-bar-send-status" role="status" data-testid="input-bar-send-status">
+        // #8222: a disabled composer's line describes the connection phase, which
+        // ConnectionAnnouncer already announces; only the session-readiness
+        // sentences (composer enabled) are a live region.
+        <div id={sendStatusId} className="input-bar-send-status" role={disabled ? undefined : 'status'} data-testid="input-bar-send-status">
           {sendStatus}
         </div>
       )}

@@ -9,7 +9,7 @@ import { InputBar } from './InputBar'
 
 afterEach(cleanup)
 
-const REASON = 'Disconnected — reconnect to send. Your draft is kept.'
+const REASON = 'Disconnected from the server.'
 const voice = { isRecording: false, isAvailable: true, transcript: '', error: null, start: vi.fn(), stop: vi.fn() }
 
 function bar(props: Partial<React.ComponentProps<typeof InputBar>> = {}) {
@@ -94,6 +94,30 @@ describe('connected and ready: nothing points at a reason', () => {
     expect(evaluate.disabled).toBe(true)
     expect(evaluate.hasAttribute('aria-describedby')).toBe(false)
     expect(screen.queryByTestId('input-bar-send-status')).toBeNull()
+  })
+})
+
+describe('the status line is a live region only for session readiness', () => {
+  it('disabled (a connection phase): no role and no aria-live', () => {
+    render(bar({ disabled: true, sendStatus: REASON }))
+    const line = screen.getByTestId('input-bar-send-status')
+    expect(line.hasAttribute('role')).toBe(false)
+    expect(line.hasAttribute('aria-live')).toBe(false)
+  })
+  it('enabled (session initializing): role=status as before', () => {
+    render(bar({ sendInhibited: true, sendStatus: 'Session initializing — your draft is kept.' }))
+    expect(screen.getByTestId('input-bar-send-status').getAttribute('role')).toBe('status')
+  })
+})
+
+describe('placeholder while disabled', () => {
+  it('is the one passed in even while a turn is busy', () => {
+    render(bar({ disabled: true, isBusy: true, placeholder: 'Reconnecting...' }))
+    expect((screen.getByRole('textbox', { name: 'Message input' }) as HTMLTextAreaElement).placeholder).toBe('Reconnecting...')
+  })
+  it('enabled and busy: the follow-up placeholder, as before', () => {
+    render(bar({ isBusy: true, placeholder: 'Type a message' }))
+    expect((screen.getByRole('textbox', { name: 'Message input' }) as HTMLTextAreaElement).placeholder).toBe('Type to send follow-up...')
   })
 })
 

@@ -8,6 +8,8 @@
  * #8213 / #8214). Every function is pure: it returns the reason, or `null`
  * when the control is enabled and nothing needs saying.
  */
+import type { ConnectionPhase } from './types/connection'
+
 /** Cut `text` to at most `max` characters, ending in an ellipsis when cut. */
 export function truncateReason(text: string, max: number): string {
   const flat = text.replace(/\s+/g, ' ').trim()
@@ -127,22 +129,26 @@ export function derivePermissionModeNote(input: PermissionModeNoteInput): string
 // Chat composer: why it is disabled (the dashboard is not connected).
 // ---------------------------------------------------------------------------
 
-/** The connection phases the composer can be disabled in (every phase but `connected`). */
-export type ComposerDisabledPhase =
-  | 'disconnected'
-  | 'connecting'
-  | 'reconnecting'
-  | 'server_restarting'
-  | 'server_down'
+/**
+ * The connection phases the composer can be disabled in: every phase but
+ * `connected`. Derived from `ConnectionPhase`, so a phase added there makes the
+ * two tables below a type error until it gets its sentence and placeholder,
+ * instead of a disabled composer with a blank line.
+ */
+export type ComposerDisabledPhase = Exclude<ConnectionPhase, 'connected'>
 
 /**
  * One sentence per phase, in the voice of "Session initializing — your draft is
- * kept." The draft claim holds in every phase: the draft lives in the client
- * and a connection change does not touch it. "reconnect to send" is said only
- * where nothing is retrying (`disconnected`, `server_down`).
+ * kept." Each sentence claims only what is on screen. "reconnect to send" is
+ * said only for `server_down`, where the reconnect banner's Retry is shown and
+ * keeps the session (`retryConnection`, #5284). "your draft is kept" is said
+ * where the dashboard retries on its own or that Retry is shown. `disconnected`
+ * with sessions listed shows no Reconnect control, and the one control that
+ * reconnects from there drops the draft, so that sentence states the fact and
+ * promises nothing.
  */
 export const COMPOSER_DISABLED_REASONS: Readonly<Record<ComposerDisabledPhase, string>> = {
-  disconnected: 'Disconnected — reconnect to send. Your draft is kept.',
+  disconnected: 'Disconnected from the server.',
   connecting: 'Connecting — your draft is kept.',
   reconnecting: 'Reconnecting — your draft is kept.',
   server_restarting: 'Server restarting — your draft is kept.',
@@ -158,17 +164,17 @@ export const COMPOSER_DISABLED_PLACEHOLDERS: Readonly<Record<ComposerDisabledPha
   server_down: 'Server appears to be down',
 }
 
-function isComposerDisabledPhase(phase: string): phase is ComposerDisabledPhase {
+function isComposerDisabledPhase(phase: ConnectionPhase): phase is ComposerDisabledPhase {
   return Object.prototype.hasOwnProperty.call(COMPOSER_DISABLED_REASONS, phase)
 }
 
 /** The reason the composer is disabled in `phase`, or null when connected (or the phase is unknown). */
-export function deriveComposerDisabledReason(phase: string): string | null {
+export function deriveComposerDisabledReason(phase: ConnectionPhase): string | null {
   return isComposerDisabledPhase(phase) ? COMPOSER_DISABLED_REASONS[phase] : null
 }
 
 /** The disabled-composer placeholder for `phase`, or null when connected (or the phase is unknown). */
-export function deriveComposerDisabledPlaceholder(phase: string): string | null {
+export function deriveComposerDisabledPlaceholder(phase: ConnectionPhase): string | null {
   return isComposerDisabledPhase(phase) ? COMPOSER_DISABLED_PLACEHOLDERS[phase] : null
 }
 

@@ -7504,11 +7504,14 @@ button.sidebar-token-view-session-row:hover {
   color: var(--text-secondary);
   background: var(--bg-secondary);
   border-top: 1px solid var(--border-primary);
+  /* #8222: in a narrow window the text and the buttons take separate lines
+     instead of squeezing the text into a few-pixel column. */
+  flex-wrap: wrap;
 }
 
 .composer-recovery span { flex: 1; }
 /* #8222: the message and, while Restore draft is disabled, its reason. */
-.composer-recovery-text { flex: 1; min-width: 0; }
+.composer-recovery-text { flex: 1 1 160px; min-width: 0; }
 .composer-recovery button { min-height: 44px; }
 
 /* Chat redesign #6391 (slice 5): always-visible Enter-mode keyhint. Muted and

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { ConnectionPhase } from './types/connection'
 import {
   AUTO_GATE_OFF_NOTE,
   COMPOSER_DISABLED_PLACEHOLDERS,
@@ -126,7 +127,7 @@ describe('connectionReadinessText', () => {
 
 describe('composer disabled reason per connection phase', () => {
   it('has the exact sentence for each disabled phase', () => {
-    expect(deriveComposerDisabledReason('disconnected')).toBe('Disconnected — reconnect to send. Your draft is kept.')
+    expect(deriveComposerDisabledReason('disconnected')).toBe('Disconnected from the server.')
     expect(deriveComposerDisabledReason('connecting')).toBe('Connecting — your draft is kept.')
     expect(deriveComposerDisabledReason('reconnecting')).toBe('Reconnecting — your draft is kept.')
     expect(deriveComposerDisabledReason('server_restarting')).toBe('Server restarting — your draft is kept.')
@@ -134,18 +135,19 @@ describe('composer disabled reason per connection phase', () => {
   })
   it('is null when connected and for a phase it does not know', () => {
     expect(deriveComposerDisabledReason('connected')).toBeNull()
-    expect(deriveComposerDisabledReason('toString')).toBeNull()
-    expect(deriveComposerDisabledReason('')).toBeNull()
+    expect(deriveComposerDisabledReason('toString' as ConnectionPhase)).toBeNull()
+    expect(deriveComposerDisabledReason('' as ConnectionPhase)).toBeNull()
   })
-  it('only the phases where nothing is retrying tell the user to reconnect', () => {
+  it('only server_down tells the user to reconnect: it is the one phase that shows a Reconnect control', () => {
     const asksToReconnect = Object.entries(COMPOSER_DISABLED_REASONS)
-      .filter(([, text]) => text.includes('reconnect to send'))
+      .filter(([, text]) => text.toLowerCase().includes('reconnect to send'))
       .map(([phase]) => phase)
-      .sort()
-    expect(asksToReconnect).toEqual(['disconnected', 'server_down'])
+    expect(asksToReconnect).toEqual(['server_down'])
   })
-  it('every sentence says the draft is kept', () => {
-    for (const text of Object.values(COMPOSER_DISABLED_REASONS)) expect(text.toLowerCase()).toContain('draft is kept')
+  it('every sentence but the disconnected one says the draft is kept; disconnected promises nothing', () => {
+    for (const [phase, text] of Object.entries(COMPOSER_DISABLED_REASONS)) {
+      expect(text.toLowerCase().includes('draft is kept'), phase).toBe(phase !== 'disconnected')
+    }
   })
   it('has one placeholder per phase, none for connected', () => {
     expect(deriveComposerDisabledPlaceholder('connecting')).toBe('Connecting...')
@@ -154,6 +156,12 @@ describe('composer disabled reason per connection phase', () => {
     expect(deriveComposerDisabledPlaceholder('disconnected')).toBe('Disconnected')
     expect(deriveComposerDisabledPlaceholder('server_down')).toBe('Server appears to be down')
     expect(deriveComposerDisabledPlaceholder('connected')).toBeNull()
+    // Every real phase but connected has a sentence and a placeholder.
+    const phases: ConnectionPhase[] = ['disconnected', 'connecting', 'connected', 'reconnecting', 'server_restarting', 'server_down']
+    for (const phase of phases.filter(p => p !== 'connected')) {
+      expect(deriveComposerDisabledReason(phase), phase).toBeTruthy()
+      expect(deriveComposerDisabledPlaceholder(phase), phase).toBeTruthy()
+    }
     expect(Object.keys(COMPOSER_DISABLED_PLACEHOLDERS).sort()).toEqual(Object.keys(COMPOSER_DISABLED_REASONS).sort())
   })
 })

@@ -5827,7 +5827,7 @@ describe('composer says why it is disabled, per connection phase (#8222)', () =>
     stateOverrides = { connectionPhase, activeSessionId: 's1', sessions: [session('s1')], sessionStates: { s1: ss() } }
   }
   const SENTENCES: Array<[string, string, string]> = [
-    ['disconnected', 'Disconnected — reconnect to send. Your draft is kept.', 'Disconnected'],
+    ['disconnected', 'Disconnected from the server.', 'Disconnected'],
     ['connecting', 'Connecting — your draft is kept.', 'Connecting...'],
     ['reconnecting', 'Reconnecting — your draft is kept.', 'Reconnecting...'],
     ['server_restarting', 'Server restarting — your draft is kept.', 'Server restarting...'],
@@ -5851,6 +5851,32 @@ describe('composer says why it is disabled, per connection phase (#8222)', () =>
     expect(describedTexts(box)).toContain(sentence)
     expect(describedTexts(send)).toEqual([sentence])
     expect(describedTexts(attach)).toEqual([sentence])
+  })
+
+  it('while disconnected with sessions listed there is no Reconnect control, which is why the line promises none', () => {
+    // Pins the fact the disconnected sentence depends on. When a later change adds a
+    // Reconnect control to this state, change the sentence with it.
+    withPhase('disconnected')
+    render(<App />)
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected from the server.')
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    expect(screen.queryByTestId('retry-button')).toBeNull()
+    expect(screen.queryByRole('button', { name: /reconnect|retry/i })).toBeNull()
+  })
+
+  it('server_down shows the banner Retry the sentence refers to', () => {
+    withPhase('server_down')
+    render(<App />)
+    expect(screen.getByTestId('retry-button')).toBeTruthy()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toContain('reconnect to send')
+  })
+
+  it.each(SENTENCES)('%s: the line is not a live region (ConnectionAnnouncer owns the announcement)', (phase) => {
+    withPhase(phase)
+    render(<App />)
+    const status = screen.getByTestId('input-bar-send-status')
+    expect(status.hasAttribute('role')).toBe(false)
+    expect(status.hasAttribute('aria-live')).toBe(false)
   })
 
   it('connected and ready: no sentence, nothing left pointing at one', () => {
