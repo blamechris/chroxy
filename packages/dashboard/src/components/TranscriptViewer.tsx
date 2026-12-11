@@ -26,10 +26,21 @@
  *    slice, never `sessionStates` — see message-handler.ts's
  *    `applyTranscriptFrame` for how the wire frames are kept out of the
  *    live-session path entirely.
- *  - There is no callback prop here that can send input, respond to a
- *    prompt, or spawn a session — only `onClose` and `onRetry` (re-fetch).
+ *  - There is no callback prop here that can send input or respond to a
+ *    prompt. `onClose` and `onRetry` (re-fetch) never leave the read-only view.
+ *
+ * The one deliberate exception (#9649): a conversation another app still has
+ * open cannot be resumed, so it can only be read here. Once it is free, the
+ * optional `onTakeOver` prop lets the user resume it as a live session — a
+ * single, explicit, user-initiated button press that sends nothing but the
+ * server's own `resume_conversation` for the conversation being viewed. The
+ * button reads "Resume" for a conversation nobody held during this view, and
+ * "Take over" once a holder was seen (or a refusal came back). It is
+ * disabled while another process holds the conversation, and it is absent
+ * unless the caller passes `canTakeOver` (so every existing caller renders
+ * exactly as before). Nothing else in this tree can spawn a session.
  */
-import { useCallback } from 'react'
+import { useCallback, useState } from 'react'
 import type { ChatMessage, ExpiredPermissionTurnSummary } from '@chroxy/store-core'
 import { Modal } from './Modal'
 import { ChatView, type ChatViewMessage } from './ChatView'
@@ -50,6 +61,26 @@ export interface TranscriptViewerProps {
   error: string | null
   onClose: () => void
   onRetry: () => void
+  /**
+   * #9649 — everything below is optional and computed by the caller (this
+   * component stays presentational). A caller passing none of it renders the
+   * plain read-only viewer.
+   *
+   * The conversation is listed and one the sidebar would offer to resume: show
+   * the Take over control.
+   */
+  canTakeOver?: boolean
+  /** Another process currently holds the conversation (its list entry says `inUse`). */
+  held?: boolean
+  /** The holder's name for use in a sentence (`conversationHolderName`). */
+  holderName?: string
+  /** A takeover request is in flight. */
+  takeoverPending?: boolean
+  /** The server's refusal of the last takeover; null when none. */
+  takeoverRefusal?: string | null
+  onTakeOver?: () => void
+  /** Refresh the conversation list to see whether the holder let go. */
+  onRecheck?: () => void
 }
 
 /**
@@ -123,7 +154,23 @@ export function transcriptRenderMessage(
   return null
 }
 
-export function TranscriptViewer({ conversationId, status, messages, error, onClose, onRetry }: TranscriptViewerProps) {
+export function TranscriptViewer({
+  conversationId, status, messages, error, onClose, onRetry,
+  canTakeOver = false, held = false, holderName = 'another app',
+  takeoverPending = false, takeoverRefusal = null, onTakeOver, onRecheck,
+}: TranscriptViewerProps) {
+  // Whether this open of the viewer ever saw the holder banner: once it has, a
+  // free conversation says it is no longer open elsewhere, so the banner going
+  // away reads as a change and not as a glitch. (Set during render, the React
+  // pattern for state derived from a prop.)
+  const [sawHolder, setSawHolder] = useState(held)
+  if (held && !sawHolder) setSawHolder(true)
+  const showTakeOver = canTakeOver && !!onTakeOver
+  // "Resume" for a conversation nobody held during this view (opened from search
+  // or the menu); "Take over" once a holder was seen or a refusal came back.
+  const neverHeld = !held && !sawHolder && !takeoverRefusal
+  const showReason = held && !takeoverPending
+
   // Same pure pipeline the live session view uses (filter system events,
   // group contiguous tool runs, flatten) — reuse, not a fork.
   const { chatMessages, chatToolGroupPayloads, chatTailMessageId, storeMsgMap, permissionExpiredSummaries } = useChatMessages({
@@ -153,6 +200,21 @@ export function TranscriptViewer({ conversationId, status, messages, error, onCl
       <p className="transcript-viewer-readonly-badge" data-testid="transcript-viewer-readonly-badge">
         Read-only — viewing does not resume this conversation.
       </p>
+      {held && (
+        <p className="transcript-viewer-holder-banner" role="status" data-testid="transcript-viewer-holder-banner">
+          Open in {holderName}. Read-only here until it is closed there.
+        </p>
+      )}
+      {!held && showTakeOver && (sawHolder || !!takeoverRefusal) && (
+        <p className="transcript-viewer-holder-banner transcript-viewer-holder-free" role="status" data-testid="transcript-viewer-holder-free">
+          No longer open elsewhere.
+        </p>
+      )}
+      {takeoverRefusal && (
+        <p className="transcript-viewer-takeover-refusal" role="alert" data-testid="transcript-viewer-takeover-refusal">
+          {takeoverRefusal}
+        </p>
+      )}
       <div
         className="transcript-viewer-body"
         data-testid="transcript-viewer-body"
@@ -181,6 +243,41 @@ export function TranscriptViewer({ conversationId, status, messages, error, onCl
         )}
       </div>
       <div className="transcript-viewer-footer">
+        {showTakeOver && (
+          <div className="transcript-viewer-takeover">
+            <button
+              type="button"
+              className="transcript-viewer-button transcript-viewer-button-tall"
+              data-testid="transcript-viewer-take-over"
+              disabled={held || takeoverPending}
+              aria-describedby={showReason ? 'transcript-viewer-take-over-reason' : undefined}
+              onClick={onTakeOver}
+            >
+              {neverHeld
+                ? (takeoverPending ? 'Resuming…' : 'Resume')
+                : (takeoverPending ? 'Taking over…' : 'Take over')}
+            </button>
+            {showReason && (
+              <span
+                id="transcript-viewer-take-over-reason"
+                className="transcript-viewer-takeover-reason"
+                data-testid="transcript-viewer-take-over-reason"
+              >
+                Close it in {holderName} to take over.
+              </span>
+            )}
+            {held && onRecheck && (
+              <button
+                type="button"
+                className="transcript-viewer-button transcript-viewer-button-tall"
+                data-testid="transcript-viewer-recheck"
+                onClick={onRecheck}
+              >
+                Check again
+              </button>
+            )}
+          </div>
+        )}
         {status === 'error' && (
           <button
             type="button"

@@ -26,6 +26,7 @@ import {
 } from '../store/persistence'
 import { moveItem, orderToIds } from '../utils/reorderById'
 import { isImeComposing } from '../utils/ime'
+import { outsideConversationAction } from '../utils/outsideConversationAction'
 import { useShortcutRegistry } from '../shortcuts/useShortcutRegistry'
 import { formatBindingForAria } from '../shortcuts/registry'
 
@@ -126,7 +127,8 @@ export interface SidebarProps {
    * result instead of resuming it. Optional (like `searchConversations` /
    * `clearSearchResults`) so existing callers/tests that don't exercise
    * search don't need to wire it; when omitted, ConversationSearch's View
-   * button (which requires a handler) gets a no-op.
+   * button (which requires a handler) gets a no-op. #9649: also what a click
+   * on a resumable row another app holds does (resuming it is always refused).
    */
   onViewConversation?: (conversationId: string, cwd?: string, provider?: string | null) => void
   onNewSession: (cwd: string) => void
@@ -1155,7 +1157,16 @@ export function Sidebar({
                             // outer repo's handleRepoDragStart.
                             draggable={false}
                             onDragStart={e => e.stopPropagation()}
-                            onClick={() => onResumeSession(conv.conversationId, conv.cwd ?? undefined, conv.provider ?? null)}
+                            // #9649: Enter reaches this via the tree's keyboard handler
+                            // (focused.click()). A row another app holds opens the
+                            // read-only viewer: resuming it is always refused.
+                            onClick={() => {
+                              if (outsideConversationAction(conv) === 'view') {
+                                onViewConversation?.(conv.conversationId, conv.cwd ?? undefined, conv.provider ?? null)
+                              } else {
+                                onResumeSession(conv.conversationId, conv.cwd ?? undefined, conv.provider ?? null)
+                              }
+                            }}
                             onContextMenu={e => {
                               // #4372: stopPropagation so the right-click does
                               // not bubble to the outer .sidebar-repo
@@ -1183,7 +1194,7 @@ export function Sidebar({
                               <span
                                 className="sidebar-resumable-in-use"
                                 data-testid={`resumable-in-use-${conv.conversationId}`}
-                                title="Close it there before taking it over"
+                                title="Opens read-only. Close it there to take it over"
                               >
                                 {conv.inUseLabel}
                               </span>

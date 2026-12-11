@@ -199,17 +199,61 @@ describe('Sidebar', () => {
     expect(onResumeSession).toHaveBeenCalledWith('c1', undefined, null)
   })
 
-  it('#9546: a Codex resumable row shows its provider and in-use label and resumes with the provider and cwd', () => {
+  it('#9546: a Codex resumable row shows its provider and in-use label and views with the provider and cwd (#9649: a held row is not resumed)', () => {
     const onResumeSession = vi.fn()
+    const onViewConversation = vi.fn()
     const repos = makeRepos([{ resumableSessions: [{
       conversationId: 'cx1', preview: 'Port parser', modifiedAt: '2026-12-05', cwd: '/home/user/projects/api',
       provider: 'codex', inUseLabel: 'Open in Codex',
+    }, {
+      conversationId: 'cx2', preview: 'Free thread', modifiedAt: '2026-12-05', cwd: '/home/user/projects/api',
+      provider: 'codex', inUseLabel: null,
     }] }])
-    renderSidebar({ repos, onResumeSession })
+    renderSidebar({ repos, onResumeSession, onViewConversation })
     expect(screen.getByTestId('resumable-provider-cx1')).toHaveTextContent('Codex')
     expect(screen.getByTestId('resumable-in-use-cx1')).toHaveTextContent('Open in Codex')
     fireEvent.click(screen.getByTestId('resumable-item-cx1'))
-    expect(onResumeSession).toHaveBeenCalledWith('cx1', '/home/user/projects/api', 'codex')
+    expect(onViewConversation).toHaveBeenCalledWith('cx1', '/home/user/projects/api', 'codex')
+    expect(onResumeSession).not.toHaveBeenCalled()
+    // A free Codex thread still resumes as Codex.
+    fireEvent.click(screen.getByTestId('resumable-item-cx2'))
+    expect(onResumeSession).toHaveBeenCalledWith('cx2', '/home/user/projects/api', 'codex')
+  })
+
+  describe('#9649: a resumable row another app holds', () => {
+    function renderHeld() {
+      const onResumeSession = vi.fn()
+      const onViewConversation = vi.fn()
+      const repos = makeRepos([{ resumableSessions: [
+        { conversationId: 'held1', preview: 'Held', modifiedAt: '2026-12-05', cwd: '/home/user/projects/api', provider: 'codex', inUseLabel: 'Open in Claude app' },
+        { conversationId: 'free1', preview: 'Free', modifiedAt: '2026-12-05', cwd: '/home/user/projects/api', provider: null, inUseLabel: null },
+      ] }])
+      renderSidebar({ repos, onResumeSession, onViewConversation })
+      return { onResumeSession, onViewConversation }
+    }
+
+    it('click opens the viewer and never resumes; a free row still resumes', () => {
+      const { onResumeSession, onViewConversation } = renderHeld()
+      fireEvent.click(screen.getByTestId('resumable-item-held1'))
+      expect(onViewConversation).toHaveBeenCalledWith('held1', '/home/user/projects/api', 'codex')
+      expect(onResumeSession).not.toHaveBeenCalled()
+
+      fireEvent.click(screen.getByTestId('resumable-item-free1'))
+      expect(onResumeSession).toHaveBeenCalledWith('free1', '/home/user/projects/api', null)
+      expect(onViewConversation).toHaveBeenCalledTimes(1)
+    })
+
+    it('Enter on the focused row opens the viewer and never resumes; Enter on a free row resumes', () => {
+      const { onResumeSession, onViewConversation } = renderHeld()
+      screen.getByTestId('resumable-item-held1').focus()
+      fireEvent.keyDown(screen.getByRole('tree'), { key: 'Enter' })
+      expect(onViewConversation).toHaveBeenCalledWith('held1', '/home/user/projects/api', 'codex')
+      expect(onResumeSession).not.toHaveBeenCalled()
+
+      screen.getByTestId('resumable-item-free1').focus()
+      fireEvent.keyDown(screen.getByRole('tree'), { key: 'Enter' })
+      expect(onResumeSession).toHaveBeenCalledWith('free1', '/home/user/projects/api', null)
+    })
   })
 
   it('#5200: shows a Control Room launcher in the panel slot that calls onOpenControlRoom', () => {

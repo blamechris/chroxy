@@ -681,7 +681,7 @@ describe.each([
       useConnectionStore.getState().transcriptViewer,
       "server A's open transcript stayed on screen after a switch made from the disconnected " +
         "phase — its conversationId is meaningless on server B (#7578)",
-    ).toEqual({ conversationId: null, status: 'idle', messages: [], error: null })
+    ).toEqual({ conversationId: null, status: 'idle', messages: [], error: null, takeoverPending: false, takeoverRefusal: null })
   })
 
   it('the un-flushed streaming DELTA buffers are torn down on the switch (#7578)', () => {

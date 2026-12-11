@@ -60,6 +60,7 @@ export { stripAnsi, filterThinking, nextMessageId, createEmptySessionState } fro
 
 // Re-export loadConnection for backward compatibility (used by notifications.ts)
 export { loadConnection, _testQueueInternals, _testMessageHandler } from './message-handler';
+import { armTakeoverTimer, clearTakeoverTimer } from './takeover-timer';
 
 // Import what we need internally
 import type {
@@ -580,6 +581,9 @@ function clearConnectionScopedTrackers(): void {
   cancelAllEnvironmentDestroyTimers();
   // #8303: id-correlated listing requests belong to the connection being torn down.
   clearDirectoryListingRequests();
+  // #9649: the transcript viewer's takeover safety timer belongs to the
+  // connection; `disconnect()` / `_resetSessionMemory()` then reset the slice itself.
+  clearTakeoverTimer();
 }
 
 export const selectShowSession = (s: ConnectionState): boolean =>
@@ -602,7 +606,27 @@ const EMPTY_TRANSCRIPT_VIEWER: TranscriptViewerState = {
   status: 'idle',
   messages: [],
   error: null,
+  takeoverPending: false,
+  takeoverRefusal: null,
 };
+
+// #9649 — the one place a `resume_conversation` request is built (the sidebar /
+// welcome resume and the viewer's Take over both send it).
+function buildResumePayload(conversationId: string, cwd?: string, provider?: string | null): Record<string, unknown> {
+  const payload: Record<string, unknown> = { type: 'resume_conversation', conversationId };
+  if (cwd) payload.cwd = cwd;
+  // #9527: a listed Codex thread is taken over by the Codex provider.
+  if (provider === 'codex') payload.provider = provider;
+  return payload;
+}
+
+// #9649 — reset the viewer slice and disarm the takeover timer. `disconnect()` and
+// `_resetSessionMemory()` disarm it through `clearConnectionScopedTrackers()`; this
+// is for the resets that do not run that helper (`forgetSession`, closing the viewer).
+function resetTranscriptViewer(): TranscriptViewerState {
+  clearTakeoverTimer();
+  return EMPTY_TRANSCRIPT_VIEWER;
+}
 
 // #6502 — monotonic read_file request nonce. The server echoes it back on the
 // `file_content` reply so the file browser can drop replies from superseded
@@ -4086,7 +4110,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       archiveDeleteError: null,
       archiveRestoreResults: {},
       sessionArchivePolicyError: null,
-      transcriptViewer: EMPTY_TRANSCRIPT_VIEWER,
+      transcriptViewer: resetTranscriptViewer(),
       // #8331: the queued update describes ONE daemon; never carry it to the next.
       daemonUpdate: null,
       daemonUpdateAction: null,
@@ -6304,11 +6328,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   resumeConversation: (conversationId: string, cwd?: string, provider?: string | null) => {
     const { socket } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
-      const payload: Record<string, unknown> = { type: 'resume_conversation', conversationId };
-      if (cwd) payload.cwd = cwd;
-      // #9527: a listed Codex thread is taken over by the Codex provider.
-      if (provider === 'codex') payload.provider = provider;
-      wsSend(socket, payload);
+      wsSend(socket, buildResumePayload(conversationId, cwd, provider));
     }
   },
 
@@ -6332,8 +6352,12 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         messages: [],
         error: null,
         provider: effectiveProvider,
+        takeoverPending: false,
+        takeoverRefusal: null,
       },
     });
+    // #9649: a new fetch ends any takeover wait for the conversation shown before.
+    clearTakeoverTimer();
     // The inactivity watchdog is armed by the same call that arms
     // interception, and every arriving frame restarts its window (see
     // message-handler.ts). It fires ONLY when the stream is genuinely silent,
@@ -6386,7 +6410,37 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // a viewer the user has already closed.
     const current = get().transcriptViewer;
     if (current.conversationId) clearTranscriptWatchdog(current.conversationId);
-    set({ transcriptViewer: EMPTY_TRANSCRIPT_VIEWER });
+    set({ transcriptViewer: resetTranscriptViewer() });
+  },
+
+  // #9649 — the read-only viewer's "Take over": resume the conversation it
+  // shows, with the cwd and provider its list entry carries (a Codex thread must
+  // say `codex`, exactly as `resumeConversation` sends it). The outcome is a
+  // `session_switched` (the viewer closes) or a coded `CONVERSATION_IN_USE`
+  // refusal (shown in the viewer); a 30 s timer covers neither arriving.
+  takeOverViewedConversation: () => {
+    const viewer = get().transcriptViewer;
+    const viewedId = viewer.conversationId;
+    if (!viewedId || viewer.takeoverPending) return;
+    const lowered = viewedId.toLowerCase();
+    const listed = get().conversationHistory.find(c => c.conversationId.toLowerCase() === lowered);
+    const payload = buildResumePayload(viewedId, listed?.cwd ?? undefined, listed?.provider ?? viewer.provider);
+    const { socket } = get();
+    // wsSend's result must be checked: a false return reached no wire, so
+    // nothing can answer and the viewer must not wait on it.
+    const sent = !!socket && socket.readyState === WebSocket.OPEN ? wsSend(socket, payload) : false;
+    if (!sent) {
+      clearTakeoverTimer();
+      set({ transcriptViewer: { ...viewer, takeoverPending: false, takeoverRefusal: 'Not connected to server.' } });
+      return;
+    }
+    set({ transcriptViewer: { ...viewer, takeoverPending: true, takeoverRefusal: null } });
+    armTakeoverTimer(() => {
+      const now = get().transcriptViewer;
+      if (now.takeoverPending && now.conversationId === viewedId) {
+        set({ transcriptViewer: { ...now, takeoverPending: false, takeoverRefusal: 'No answer from the server. Try again.' } });
+      }
+    });
   },
 
   searchConversations: (query: string) => {
