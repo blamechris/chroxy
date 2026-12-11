@@ -165,7 +165,7 @@ export function transcriptRenderMessage(
  * carry and let the one live renderer draw it — no second summarizer.
  *
  * Never throws: an empty `content` leaves no input, unparseable (or non-object)
- * `content` is kept as the plain-text summary, and a missing name is "Tool".
+ * `content` is kept as the streamed-input text (the plain-text summary), and a missing name is "Tool".
  * `toolResult: ''` marks the call settled: a closed conversation has nothing in
  * flight, and the transcript records no results, so without it every bubble
  * would show the running pulse for ever. Messages that are not bare tool calls
@@ -175,16 +175,17 @@ export function withTranscriptToolFields(messages: ChatMessage[]): ChatMessage[]
   return messages.map((m) => {
     if (m.type !== 'tool_use' || m.toolUseId || m.toolInput) return m
     let toolInput: ChatMessage['toolInput']
+    let toolInputPartial: string | undefined
     if (typeof m.content === 'string' && m.content.trim() !== '') {
       try {
         const parsed: unknown = JSON.parse(m.content)
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           toolInput = parsed as Record<string, unknown>
         } else {
-          toolInput = m.content
+          toolInputPartial = m.content
         }
       } catch {
-        toolInput = m.content
+        toolInputPartial = m.content
       }
     }
     return {
@@ -192,6 +193,7 @@ export function withTranscriptToolFields(messages: ChatMessage[]): ChatMessage[]
       tool: m.tool || 'Tool',
       toolUseId: m.id,
       toolInput,
+      ...(toolInputPartial !== undefined ? { toolInputPartial } : null),
       toolResult: m.toolResult ?? '',
     }
   })
