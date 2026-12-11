@@ -71,6 +71,14 @@ const MAX_MCP_RESULT_CHARS = 10_000
 // `_noteNativeTurnEnded`). Stragglers only trail the last turn or two.
 const MAX_ENDED_NATIVE_TURN_IDS = 32
 
+// #8752: cap on the sub-agent threads whose cumulative token totals are tracked
+// (`_childBaselines`). Oldest-touched is evicted first; a delegating run spawns a
+// handful, and one evicted while still active is re-baselined on its next update.
+const MAX_CHILD_USAGE_THREADS = 64
+
+// #8752: the six counters of codex's `TokenUsageBreakdown`.
+const USAGE_KINDS = ['totalTokens', 'inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens', 'reasoningOutputTokens']
+
 // #7729/#8710: notifications about the SESSION rather than a turn, and their
 // handlers. One table, so the three places that must agree on the set — with a
 // turn open, with none, and for a turn that has already ended — cannot drift.
@@ -431,6 +439,25 @@ export class CodexAppServerSession extends BaseSession {
     // from the update's `last` figure, as before this change, and only later
     // turns are deltas.
     this._reportedTotals = null
+    // #8752 — a sub-agent's thread is relayed on this connection and each of its
+    // `thread/tokenUsage/updated` carries ITS OWN cumulative `total`. What holds:
+    //
+    //   - `_childBaselines` (threadId -> cumulative totals already counted, bounded)
+    //     is the baseline each child's delta is measured from, never the parent's;
+    //   - a child's first-seen baseline is `total - last` (floor 0), so a forked
+    //     child that starts with a total inherited from its parent is not counted
+    //     twice (the parent already counted it), and one that starts at zero is
+    //     counted in full; with no usable `last`, its first `total` is the baseline
+    //     and nothing is counted for that notification;
+    //   - the delta accumulates in `_childPending` and is handed out ONCE, with
+    //     the usage of the next `_takeTurnUsage`, whichever terminal event that
+    //     is; tokens that arrive with no parent turn open ride the next hand-out;
+    //   - `_threadTotals`, `_reportedTotals`, `_lastOccupancy` and the saved
+    //     native-resume state stay the PARENT's alone.
+    //
+    // Not covered: a session destroyed with child tokens still pending.
+    this._childBaselines = new Map()
+    this._childPending = null
     this._skillsPrepended = false // #6606 — inject the skills prefix once, on turn 1
     this._turnAbort = null // per-turn AbortController — cancels pending approvals
     this._reconnectWatchdog = null // #6629 — bounded backstop for a wedged reconnect
@@ -1548,6 +1575,8 @@ export class CodexAppServerSession extends BaseSession {
       // timer. Nothing else: it is not this thread's stream, so it neither
       // disarms the reconnect backstops below nor maps onto this turn's events.
       if (this._activeTurn && this._resultTimeout) this._armResultTimeout()
+      // #8752 — and its spend is still this session's spend.
+      if (method === 'thread/tokenUsage/updated') this._onChildTokenUsage(params)
       return
     }
     const turnId = this._notificationTurnId(params)
@@ -1937,9 +1966,57 @@ export class CodexAppServerSession extends BaseSession {
    */
   _takeTurnUsage() {
     this._reportedTotals = this._threadTotals
-    const usage = this._lastUsage
+    const own = this._lastUsage
     this._lastUsage = null
-    return usage
+    // #8752 — sub-agent tokens counted since the last hand-out ride this one.
+    const pending = this._childPending
+    this._childPending = null
+    if (!pending) return own
+    const child = this._mapUsage({ usage: pending })
+    if (!own) return child
+    return {
+      ...own,
+      input_tokens: own.input_tokens + child.input_tokens,
+      output_tokens: own.output_tokens + child.output_tokens,
+      cache_read_input_tokens: own.cache_read_input_tokens + child.cache_read_input_tokens,
+      cached_input_tokens: own.cached_input_tokens + child.cached_input_tokens,
+    }
+  }
+
+  /**
+   * #8752 — a `thread/tokenUsage/updated` for a sub-agent's thread: fold its
+   * delta (its `total` minus its own baseline, see `_childBaselines`) into
+   * `_childPending`. Touches nothing of the parent's.
+   */
+  _onChildTokenUsage(params) {
+    const id = params?.threadId
+    const total = params?.tokenUsage?.total
+    if (typeof id !== 'string' || id === '' || !total || typeof total !== 'object') return
+    let base = this._childBaselines.get(id)
+    if (!base) {
+      const last = params.tokenUsage.last
+      const hasLast = last && typeof last === 'object'
+      base = {}
+      for (const k of USAGE_KINDS) base[k] = hasLast ? nonNegInt(nonNegInt(total[k]) - nonNegInt(last[k])) : nonNegInt(total[k])
+    }
+    const delta = {}
+    const next = {}
+    let any = false
+    for (const k of USAGE_KINDS) {
+      const t = nonNegInt(total[k])
+      delta[k] = nonNegInt(t - base[k])
+      if (delta[k] > 0) any = true
+      next[k] = t
+    }
+    this._childBaselines.delete(id)
+    this._childBaselines.set(id, next)
+    if (this._childBaselines.size > MAX_CHILD_USAGE_THREADS) {
+      this._childBaselines.delete(this._childBaselines.keys().next().value)
+    }
+    if (!any) return
+    const pending = this._childPending || {}
+    for (const k of USAGE_KINDS) pending[k] = (pending[k] || 0) + delta[k]
+    this._childPending = pending
   }
 
   /**

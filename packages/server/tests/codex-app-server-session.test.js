@@ -4101,6 +4101,148 @@ describe('CodexAppServerSession — every turn reports its tokens once, however 
   })
 })
 
+describe('CodexAppServerSession — a sub-agent\'s tokens count toward the session (#8752)', () => {
+  // `thread/tokenUsage/updated` for a sub-agent's thread carries that thread's
+  // own cumulative `total`. Expected figures are hand-written. Codex's input
+  // includes its cached part; chroxy's input_tokens excludes it (#6692).
+  const PARENT = 'th-8752'
+  const bd = (o) => ({ totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, ...o })
+  const tok = (threadId, total, last, turnId = 'tu-1') => ({ method: 'thread/tokenUsage/updated', params: { threadId, turnId, tokenUsage: { total: bd(total), last: bd(last ?? total) } } })
+  const completed = (status = 'completed') => ({ method: 'turn/completed', params: { threadId: PARENT, turn: { id: 'tu-1', items: [], status, error: null, durationMs: 1 } } })
+
+  async function open() {
+    const { s, cleanup } = mkSession({ model: 'gpt-5-codex' })
+    s._processReady = true
+    s._threadId = PARENT
+    let n = 0
+    s._client = { request: async () => ({ turn: { id: `tu-${++n}` } }) }
+    const reported = []
+    for (const e of ['result', 'error', 'stopped']) s.on(e, (data) => { if (data?.usage) reported.push({ event: e, usage: data.usage, occupancy: data.contextOccupancy }) })
+    return { s, cleanup, reported }
+  }
+  const u = (input, output, cache) => ({ input_tokens: input, output_tokens: output, cache_read_input_tokens: cache, cached_input_tokens: cache })
+
+  it('interleaved parent and child updates: the hand-out is the parent delta plus the child delta, once', async () => {
+    const { s, cleanup, reported } = await open()
+    try {
+      await s.sendMessage('go')
+      s._onNotification(tok(PARENT, { inputTokens: 100, outputTokens: 10 }))
+      s._onNotification(tok('child-a', { inputTokens: 40, outputTokens: 4 }))
+      s._onNotification(tok(PARENT, { inputTokens: 250, outputTokens: 25 }))
+      s._onNotification(tok('child-a', { inputTokens: 90, outputTokens: 9 }, { inputTokens: 50, outputTokens: 5 }))
+      s._onNotification(completed())
+      assert.equal(reported.length, 1)
+      // parent 250/25, child 90/9
+      assert.deepEqual(reported[0].usage, u(340, 34, 0))
+      s._onNotification(completed())
+      assert.equal(reported.length, 1, 'a duplicate completion hands nothing out again')
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('two children plus the parent, with cache and output kinds', async () => {
+    const { s, cleanup, reported } = await open()
+    try {
+      await s.sendMessage('go')
+      s._onNotification(tok(PARENT, { inputTokens: 1000, cachedInputTokens: 600, outputTokens: 40 }))
+      s._onNotification(tok('child-a', { inputTokens: 200, cachedInputTokens: 100, outputTokens: 20 }))
+      s._onNotification(tok('child-b', { inputTokens: 300, cachedInputTokens: 50, outputTokens: 30 }))
+      s._onNotification(tok('child-a', { inputTokens: 500, cachedInputTokens: 300, outputTokens: 50 }, { inputTokens: 300, cachedInputTokens: 200, outputTokens: 30 }))
+      s._onNotification(completed())
+      // parent: input 1000-600=400, out 40, cache 600; children: input 800, cache 350, out 80 -> uncached 450
+      assert.deepEqual(reported[0].usage, u(400 + 450, 40 + 80, 600 + 350))
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('a child whose first total is inherited counts only its last response', async () => {
+    const { s, cleanup, reported } = await open()
+    try {
+      await s.sendMessage('go')
+      s._onNotification(tok('child-a', { inputTokens: 5000 }, { inputTokens: 300 }))
+      s._onNotification(tok('child-a', { inputTokens: 5200 }, { inputTokens: 200 }))
+      s._onNotification(completed())
+      assert.deepEqual(reported[0].usage, u(500, 0, 0))
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('a child first seen with no usable last counts nothing for it, then its deltas', async () => {
+    const { s, cleanup, reported } = await open()
+    try {
+      await s.sendMessage('go')
+      const noLast = tok('child-a', { inputTokens: 700 })
+      delete noLast.params.tokenUsage.last
+      s._onNotification(noLast)
+      s._onNotification(tok('child-a', { inputTokens: 750 }, { inputTokens: 50 }))
+      s._onNotification(completed())
+      assert.deepEqual(reported[0].usage, u(50, 0, 0))
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('a child never changes the occupancy snapshot or the parent totals', async () => {
+    const { s, cleanup } = await open()
+    try {
+      await s.sendMessage('go')
+      s._onNotification(tok(PARENT, { totalTokens: 120, inputTokens: 100, outputTokens: 20 }, { totalTokens: 120, inputTokens: 100, outputTokens: 20 }))
+      const occ = JSON.stringify(s._lastOccupancy)
+      const totals = JSON.stringify(s._threadTotals)
+      const lastUsage = JSON.stringify(s._lastUsage)
+      assert.ok(occ && occ !== 'null', 'the parent produced a snapshot')
+      s._onNotification(tok('child-a', { totalTokens: 90000, inputTokens: 80000, outputTokens: 10000 }, { totalTokens: 90000, inputTokens: 80000, outputTokens: 10000 }))
+      assert.equal(JSON.stringify(s._lastOccupancy), occ)
+      assert.equal(JSON.stringify(s._threadTotals), totals)
+      assert.equal(JSON.stringify(s._lastUsage), lastUsage, 'the parent figure is not touched; the child rides the hand-out')
+      assert.equal(JSON.stringify(s.nativeResumeState ?? null).includes('child-a'), false)
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('child tokens arriving with no turn open ride the next hand-out, once', async () => {
+    const { s, cleanup, reported } = await open()
+    try {
+      await s.sendMessage('go')
+      s._onNotification(tok(PARENT, { inputTokens: 100 }))
+      s._onNotification(completed())
+      s._onNotification(tok('child-a', { inputTokens: 70 }))
+      s._onNotification(tok('child-a', { inputTokens: 90 }, { inputTokens: 20 }))
+      assert.equal(reported.length, 1)
+      await s.sendMessage('again')
+      s._onNotification(tok(PARENT, { inputTokens: 160 }, { inputTokens: 60 }, 'tu-2'))
+      s._onNotification({ method: 'turn/completed', params: { threadId: PARENT, turn: { id: 'tu-2', items: [], status: 'completed', error: null, durationMs: 1 } } })
+      assert.equal(reported.length, 2)
+      // parent delta 60, child 90 (first seen: 70-70=0 baseline... first has last=total so baseline 0)
+      assert.deepEqual(reported[1].usage, u(60 + 90, 0, 0))
+      await s.sendMessage('third')
+      s._onNotification({ method: 'turn/completed', params: { threadId: PARENT, turn: { id: 'tu-3', items: [], status: 'completed', error: null, durationMs: 1 } } })
+      assert.equal(reported.length, 2, 'nothing left to hand out')
+    } finally { s.destroy(); cleanup() }
+  })
+
+  it('a turn ending in an error, a Stop or a failure still carries the child tokens once', async () => {
+    for (const ending of ['error', 'stop', 'failed']) {
+      const { s, cleanup, reported } = await open()
+      try {
+        await s.sendMessage('go')
+        s._onNotification(tok(PARENT, { inputTokens: 100 }))
+        s._onNotification(tok('child-a', { inputTokens: 30 }))
+        if (ending === 'stop') { await s.interrupt(); s._onNotification(completed('interrupted')) }
+        else if (ending === 'error') s._onNotification({ method: 'error', params: { threadId: PARENT, turnId: 'tu-1', willRetry: false, error: { message: 'usage limit', codexErrorInfo: 'usageLimitExceeded' } } })
+        else s._onNotification(completed('failed'))
+        s._onNotification(completed('failed'))
+        assert.equal(reported.length, 1, ending)
+        assert.equal(reported[0].usage.input_tokens, 130, ending)
+      } finally { s.destroy(); cleanup() }
+    }
+  })
+
+  it('the child baseline map stays bounded, evicting the oldest', async () => {
+    const { s, cleanup } = await open()
+    try {
+      for (let i = 0; i < 200; i += 1) s._onNotification(tok(`child-${i}`, { inputTokens: 10 }))
+      assert.ok(s._childBaselines.size <= 64, `size ${s._childBaselines.size}`)
+      assert.ok(s._childBaselines.has('child-199'))
+      assert.equal(s._childBaselines.has('child-0'), false)
+    } finally { s.destroy(); cleanup() }
+  })
+})
+
 describe('CodexAppServerSession — the turn follows codex\'s own turn (#8710)', () => {
   // Trial run B2b-cy-codex: the daemon logged `[result]` 11 minutes into a
   // turn codex kept running for 1 h 50 min more. The rollouts show why: a worker
