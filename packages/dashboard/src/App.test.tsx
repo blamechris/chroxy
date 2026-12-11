@@ -5701,6 +5701,36 @@ describe('precommit recovery adversarial actual App', () => {
     fireEvent.click(screen.getByRole('button', {name:'Remove original.png'}))
     expect(hasUnsavedWork()).toBe(false)
   })
+  // #6763 — documents ride the same tray, wire path and recovery as images.
+  it('a dropped document is sent as a document attachment', async () => {
+    const { box, sendInput } = setup()
+    const doc = new File(['a,b\n1,2'], 'table.csv', { type: '' })
+    fireEvent.drop(screen.getByTestId('input-bar'), { dataTransfer: { files: [doc] } })
+    await screen.findByTestId('document-chip')
+    fireEvent.change(box, { target: { value: 'summarise' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    expect(sendInput).toHaveBeenCalledOnce()
+    const wire = sendInput.mock.calls[0]![1] as Array<Record<string, unknown>>
+    expect(wire).toEqual([{ type: 'document', mediaType: 'text/csv', data: btoa('a,b\n1,2'), name: 'table.csv' }])
+    expect(screen.queryByTestId('document-chip')).toBeNull()
+  })
+  it('a document survives a rejected send like an image does', async () => {
+    const { box, sendInput } = setup()
+    fireEvent.drop(screen.getByTestId('input-bar'), { dataTransfer: { files: [new File(['x'], 'keep.md', { type: 'text/markdown' })] } })
+    await screen.findByTestId('document-chip')
+    fireEvent.change(box, { target: { value: 'hello' } })
+    fireEvent.keyDown(box, { key: 'Enter' })
+    ack(sendInput, 0)
+    expect(screen.getByRole('button', { name: 'Remove keep.md' })).toBeTruthy()
+    expect(box.value).toBe('hello')
+  })
+  it('an unsupported dropped file is refused with a visible message', async () => {
+    setup()
+    fireEvent.drop(screen.getByTestId('input-bar'), { dataTransfer: { files: [new File(['x'], 'run.exe', { type: 'application/x-msdownload' })] } })
+    const notice = await screen.findByTestId('attach-notice')
+    expect(notice.textContent).toContain('run.exe')
+    expect(screen.queryByTestId('document-chip')).toBeNull()
+  })
   it('precommit recovery safe acknowledgement does preserve a previously committed newer image', async () => {
     const { box, sendInput } = setup()
     fireEvent.change(box, { target: { value: 'original' } })

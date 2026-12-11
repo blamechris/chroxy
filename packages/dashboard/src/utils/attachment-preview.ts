@@ -1,5 +1,6 @@
 import type { MessageAttachment } from '@chroxy/store-core'
-import type { ImageAttachment, FileAttachment } from '../components/InputBar'
+import type { FileAttachment } from '../components/InputBar'
+import { isDocumentAttachment, type MediaAttachment } from './attachment-intake'
 
 /**
  * #6632 — build the `MessageAttachment[]` for a sent user message's optimistic
@@ -15,11 +16,17 @@ import type { ImageAttachment, FileAttachment } from '../components/InputBar'
  * full data URI is used and degrades to a filename chip on reload.
  */
 export function toMessageAttachments(
-  images?: ImageAttachment[],
+  images?: MediaAttachment[],
   files?: FileAttachment[],
 ): MessageAttachment[] {
   const out: MessageAttachment[] = []
   ;(images ?? []).forEach((img, i) => {
+    if (isDocumentAttachment(img)) {
+      // #6763 — a document carries no previewable URI; the transcript shows a
+      // name chip (the content is never rendered back).
+      out.push({ id: `doc-up-${i}`, type: 'document', uri: '', name: img.name, mediaType: img.mediaType, size: img.size })
+      return
+    }
     out.push({
       id: `img-${i}`,
       type: 'image',

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The dashboard composer has an Attach files button (native picker) and accepts dropped or pasted PDF, txt, md, csv and json files as document attachments alongside images, under the same five-attachment limit and a 5 MB-per-message budget. A file that cannot be attached (unsupported type, too large, empty, too many) is named in a message under the composer instead of being ignored (#6763).
 - Select text in a dashboard terminal and use Send to agent (button, or Cmd/Ctrl+Shift+E) to add it to a chat composer as an excerpt chip labelled with the terminal's name and capture time. The text goes out inside your own message, so it works on every provider and writes nothing to the terminal. From a shell tab you pick which open chat session receives it; a selection over 50,000 characters is refused with the reason, and text that looks like a secret gets a warning on the chip but is never altered (#8312).
 
 ### Changed

@@ -7043,6 +7043,31 @@ button.sidebar-token-view-session-row:hover {
   color: var(--text-primary);
 }
 
+/* Document chips (#6763) — a name, a size and a 44px remove target. */
+.document-chip {
+  max-width: 320px;
+  padding-right: 0;
+}
+
+.document-chip .chip-size {
+  flex-shrink: 0;
+  color: var(--text-dim);
+}
+
+.document-chip .chip-remove {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+/* Attach rejections (#6763) — plain text, announced by role="alert". */
+.input-bar-attach-notice {
+  width: 100%;
+  color: var(--accent-red, #d6685f);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 /* Image thumbnails (#1289) */
 .image-thumbnails {
   width: 100%;
@@ -7463,6 +7488,30 @@ button.sidebar-token-view-session-row:hover {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.btn-attach {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  transition: color 0.15s, background 0.15s;
+}
+
+.btn-attach:hover {
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+}
+
+.btn-attach:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .btn-mic {

@@ -56,7 +56,9 @@ import { buildSidebarContextMenuItems } from './sidebarContextMenuItems'
 import { useCommands, recordMruCommand, getMruCommands } from './store/commands'
 import { ChatView, type ChatViewMessage } from './components/ChatView'
 import { MultiTerminalView } from './components/MultiTerminalView'
-import { InputBar, type FileAttachment, type ImageAttachment } from './components/InputBar'
+import { InputBar, type FileAttachment } from './components/InputBar'
+import { processComposerFiles, attachmentBytes, type MediaAttachment } from './utils/attachment-intake'
+import { MAX_ATTACHMENT_COUNT } from './utils/document-utils'
 import { useVoiceInput } from './hooks/useVoiceInput'
 import { useReplayInProgress } from './hooks/useReplayInProgress'
 import { useHeldConversationRecheck } from './hooks/useHeldConversationRecheck'
@@ -967,9 +969,9 @@ export function App() {
   const [isCreatingSession, setIsCreatingSession] = useState(false)
   const [sessionCreateError, setSessionCreateError] = useState<string | null>(null)
   const [fileAttachments, renderFileAttachments] = useState<FileAttachment[]>([])
-  const [imageAttachments, renderImageAttachments] = useState<ImageAttachment[]>([])
+  const [imageAttachments, renderImageAttachments] = useState<MediaAttachment[]>([])
   const fileAttachmentsRef = useRef<FileAttachment[]>([])
-  const imageAttachmentsRef = useRef<ImageAttachment[]>([])
+  const imageAttachmentsRef = useRef<MediaAttachment[]>([])
   const composerMediaChangedRef = useRef<() => void>(() => {})
   // Attachment writers own the live value. Never overwrite it from a render:
   // async paste/drop completion can precede an acknowledgement in the same batch.
@@ -979,7 +981,7 @@ export function App() {
     renderFileAttachments(next)
     composerMediaChangedRef.current()
   }, [])
-  const setImageAttachments = useCallback((update: React.SetStateAction<ImageAttachment[]>) => {
+  const setImageAttachments = useCallback((update: React.SetStateAction<MediaAttachment[]>) => {
     const next = typeof update === 'function' ? update(imageAttachmentsRef.current) : update
     imageAttachmentsRef.current = next
     renderImageAttachments(next)
@@ -1458,7 +1460,7 @@ export function App() {
    * produce arrays from `processImageFiles`) all share one append point
    * (#3796 review).
    */
-  const appendImageAttachments = useCallback((attachments: ImageAttachment[]) => {
+  const appendImageAttachments = useCallback((attachments: MediaAttachment[]) => {
     if (attachments.length === 0) return
     setImageAttachments(prev => [...prev, ...attachments])
   }, [])
@@ -2124,7 +2126,7 @@ export function App() {
     sessionId: string
     text: string
     files: FileAttachment[]
-    images: ImageAttachment[]
+    images: MediaAttachment[]
     pastedBlocks: PastedTextBlock[]
   }
   const pendingComposerSubmissionsRef = useRef<Map<string, ComposerSubmission>>(new Map())
@@ -2608,6 +2610,28 @@ export function App() {
     if (images.length === 0) return
     const { accepted } = await processImageFiles(images)
     appendImageAttachments(accepted)
+  }, [appendImageAttachments])
+
+  // #6763 — the one intake for the attach button, paste and drop: images and
+  // documents share the tray, the count limit (with `@`-mention file refs) and
+  // the byte budget. Returns the refusal lines the composer shows.
+  const handleAttachFiles = useCallback(async (files: File[]): Promise<{ rejected: string[] }> => {
+    const tray = () => imageAttachmentsRef.current
+    const overflow: string[] = []
+    const { rejected } = await processComposerFiles(files, {
+      existingCount: fileAttachmentsRef.current.length + tray().length,
+      existingBytes: tray().reduce((sum, att) => sum + attachmentBytes(att), 0),
+      // Stage each file the moment it is accepted. Another attach may have landed
+      // while this one was reading, so the room is re-checked at append time.
+      onAccept: (att) => {
+        if (fileAttachmentsRef.current.length + tray().length >= MAX_ATTACHMENT_COUNT) {
+          overflow.push(`${att.name}: too many attachments. Limit is ${MAX_ATTACHMENT_COUNT} per message.`)
+          return
+        }
+        appendImageAttachments([att])
+      },
+    })
+    return { rejected: [...rejected, ...overflow] }
   }, [appendImageAttachments])
 
   const handleRemoveImage = useCallback((index: number) => {
@@ -3689,6 +3713,7 @@ export function App() {
               onSlashTrigger={fetchSlashCommands}
               onImagePaste={handleImagePaste}
               onImageDrop={handleImageDrop}
+              onAttachFiles={handleAttachFiles}
               imageAttachments={imageAttachments}
               onRemoveImage={handleRemoveImage}
               onFileAttach={handleFileSelect}
