@@ -247,6 +247,7 @@ import {
   loadPersistedActiveServer,
   clearPersistedState,
   setServerScope,
+  setCacheFailureSink,
 } from './persistence';
 
 const STORAGE_KEY_INPUT_SETTINGS = 'chroxy_input_settings';
@@ -733,6 +734,10 @@ export function getCurrentDeviceKey(): string | null {
 // Set server scope before store init so loadPersistedState reads scoped keys
 const _initialServerId = loadPersistedActiveServer();
 if (_initialServerId) setServerScope(_initialServerId);
+
+// #8784 — a failed best-effort local cache write surfaces once as an info
+// notice (the store is read lazily, so this is safe before it is created).
+setCacheFailureSink((message) => useConnectionStore.getState().addInfoNotification(message));
 
 // #5835 (PR2): true when the active session is claude-tui — its Output tab shows
 // the live PTY mirror, so the synthetic prompt/answer terminal echoes must be

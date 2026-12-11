@@ -184,6 +184,87 @@ function getMessagePersister(sessionId: string): DebouncedPersister {
 }
 
 // ---------------------------------------------------------------------------
+// Cache write diagnostics (#8784)
+//
+// The message and session-list writes are best-effort LOCAL caches: the server
+// holds the authoritative history, so a failed write must never throw into the
+// store or block a send. It must not be silent either, or a full or blocked
+// browser store looks like "reload lost my recent messages" with no clue why.
+// One console.warn and one notice (through the injected sink) per failure kind
+// per page load; a reload starts again. A later successful write does NOT
+// re-arm a kind: every session writes its own key into the same storage, so a
+// small write succeeding says nothing about a large one still failing, and a
+// re-arm would repeat the notice as sessions alternate.
+// ---------------------------------------------------------------------------
+
+export type CacheFailureKind = 'full' | 'unavailable';
+
+/** Shown when a cache write hit the browser's storage quota. */
+export const CACHE_FULL_NOTICE =
+  "This browser's storage for Chroxy is full. Recent messages and the session list may not be restored after a reload. Your sessions and their history on the server are not affected.";
+
+/** Shown when the browser refuses (or cannot offer) local storage. */
+export const CACHE_UNAVAILABLE_NOTICE =
+  'This browser is not letting Chroxy store data locally. Recent messages and the session list will not be restored after a reload. Your sessions and their history on the server are not affected.';
+
+/**
+ * Classify a failed localStorage write. Browsers report a full store as a
+ * DOMException named QuotaExceededError (legacy code 22) or, in Firefox,
+ * NS_ERROR_DOM_QUOTA_REACHED (code 1014). Anything else on a write (a
+ * SecurityError from blocked storage, a missing object, an unknown throw) is
+ * treated as storage being unavailable.
+ */
+export function classifyStorageWriteError(err: unknown): CacheFailureKind {
+  if (typeof err === 'object' && err !== null) {
+    const { name, code } = err as { name?: unknown; code?: unknown };
+    if (name === 'QuotaExceededError' || name === 'NS_ERROR_DOM_QUOTA_REACHED') return 'full';
+    if (code === 22 || code === 1014) return 'full';
+  }
+  return 'unavailable';
+}
+
+type CacheFailureSink = (message: string) => void;
+
+let _cacheFailureSink: CacheFailureSink | null = null;
+const _reportedKinds = new Set<CacheFailureKind>();
+/** Register the user-visible notice sink (the store wires this once). */
+export function setCacheFailureSink(sink: CacheFailureSink | null): void {
+  _cacheFailureSink = sink;
+}
+
+function reportCacheFailure(group: string, err: unknown): void {
+  const kind = classifyStorageWriteError(err);
+  if (_reportedKinds.has(kind)) return;
+  _reportedKinds.add(kind);
+  const rawName = typeof err === 'object' && err !== null ? (err as { name?: unknown }).name : undefined;
+  const errName = typeof rawName === 'string' ? rawName : typeof err;
+  // Names the cache group and error name only; never the stored content.
+  console.warn(`[persist] Local cache write failed (${kind}) for ${group}: ${errName}`);
+  try {
+    _cacheFailureSink?.(kind === 'full' ? CACHE_FULL_NOTICE : CACHE_UNAVAILABLE_NOTICE);
+  } catch {
+    // A broken sink must not turn a best-effort cache write into a store error.
+  }
+}
+
+/** Best-effort cache write: serialise, store, and report a storage failure once. */
+function writeCache(group: string, key: string, value: unknown): void {
+  let json: string;
+  try {
+    json = JSON.stringify(value);
+  } catch {
+    // Not a storage problem (unserialisable value); nothing was attempted.
+    return;
+  }
+  try {
+    localStorage.setItem(key, json);
+  } catch (err) {
+    reportCacheFailure(group, err);
+    return;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Save helpers
 // ---------------------------------------------------------------------------
 
@@ -193,11 +274,7 @@ export function persistSessionMessages(sessionId: string, messages: ChatMessage[
   const key = sessionMessagesKey(sessionId);
   getMessagePersister(sessionId).schedule(() => {
     const trimmed = messages.slice(-MAX_MESSAGES).map(stripLargeData);
-    try {
-      localStorage.setItem(key, JSON.stringify(trimmed));
-    } catch {
-      // localStorage quota exceeded or not available
-    }
+    writeCache('messages', key, trimmed);
   });
 }
 
@@ -659,11 +736,7 @@ export function persistSessionList(sessions: SessionInfo[]): void {
   // Capture scoped key at schedule-time to avoid race with scope changes
   const key = scopedKey(KEY_SESSION_LIST);
   _sessionListPersister.schedule(() => {
-    try {
-      localStorage.setItem(key, JSON.stringify(sessions));
-    } catch {
-      // localStorage quota exceeded
-    }
+    writeCache('session list', key, sessions);
   });
 }
 
@@ -838,6 +911,8 @@ export function _resetForTesting(): void {
   }
   _sessionListPersister.cancel();
   _serverScope = null;
+  _cacheFailureSink = null;
+  _reportedKinds.clear();
 }
 
 /** Strip base64 image data from messages to keep storage bounded */
