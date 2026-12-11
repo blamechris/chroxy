@@ -5750,13 +5750,17 @@ button.sidebar-token-view-session-row:hover {
   font-size: var(--text-base);
   flex-shrink: 0;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 10px;
 }
 
+/* A basis keeps a long reason (an error sentence) from squeezing the buttons
+   out of a narrow window: past it the buttons wrap under the message. */
 .reconnect-message {
-  flex: 1;
+  flex: 1 1 12rem;
+  min-width: 0;
 }
 
 /* #5556 — restart-mode context line ("Graceful restart" / "Recovering from
@@ -5780,6 +5784,14 @@ button.sidebar-token-view-session-row:hover {
 }
 
 .btn-retry:hover { opacity: 0.85; }
+
+/* #9707 — the banner's Reconnect (and Start Server) is what a person reaches for
+   when the server is down: a full 44px target, grown rather than padded around
+   a small box. Scoped to the banner; the other .btn-retry users keep their size. */
+.reconnect-banner .btn-retry {
+  min-height: 44px;
+  min-width: 44px;
+}
 
 /* ---- Stdin Forwarding Disabled Banner (#3540 / #3567) ----
    Shown for the active session when its sidecar process latched the

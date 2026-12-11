@@ -140,12 +140,14 @@ export type ComposerDisabledPhase = Exclude<ConnectionPhase, 'connected'>
 /**
  * One sentence per phase, in the voice of "Session initializing — your draft is
  * kept." Each sentence claims only what is on screen. "reconnect to send" is
- * said only for `server_down`, where the reconnect banner's Retry is shown and
- * keeps the session (`retryConnection`, #5284). "your draft is kept" is said
- * where the dashboard retries on its own or that Retry is shown. `disconnected`
- * with sessions listed shows no Reconnect control, and the one control that
- * reconnects from there drops the draft, so that sentence states the fact and
- * promises nothing.
+ * said only where the reconnect banner's Reconnect button is shown and keeps the
+ * session (`retryConnection`, #5284): `server_down` always, and `disconnected`
+ * when the chat is on screen and a retry has a target (#9706, see
+ * `COMPOSER_DISCONNECTED_RECONNECT_REASON`). "your draft is kept" is said where
+ * the dashboard retries on its own or that button is shown. The `disconnected`
+ * entry here is the plain fact, for the case where no such button is on screen
+ * (no session listed, so a full-screen state owns the Reconnect; or no
+ * connection a retry could target); it promises nothing.
  */
 export const COMPOSER_DISABLED_REASONS: Readonly<Record<ComposerDisabledPhase, string>> = {
   disconnected: 'Disconnected from the server.',
@@ -154,6 +156,20 @@ export const COMPOSER_DISABLED_REASONS: Readonly<Record<ComposerDisabledPhase, s
   server_restarting: 'Server restarting — your draft is kept.',
   server_down: 'Server appears to be down — reconnect to send. Your draft is kept.',
 }
+
+/**
+ * The `disconnected` sentence when the reconnect banner is on screen: the
+ * dashboard is disconnected with sessions listed and `retryConnection` has a
+ * target (#9706). The button it names resumes the same connection and keeps the
+ * per-session drafts, so the draft promise is true there.
+ */
+export const COMPOSER_DISCONNECTED_RECONNECT_REASON = 'Disconnected — reconnect to send. Your draft is kept.'
+
+/**
+ * The banner's message when the connection ended in `disconnected` with no
+ * error text to show (an intentional Disconnect, a server that stopped).
+ */
+export const DISCONNECTED_BANNER_FALLBACK = 'Disconnected from the server.'
 
 /** The textarea placeholder per disabled phase: names the state, promises nothing. */
 export const COMPOSER_DISABLED_PLACEHOLDERS: Readonly<Record<ComposerDisabledPhase, string>> = {
@@ -168,9 +184,23 @@ function isComposerDisabledPhase(phase: ConnectionPhase): phase is ComposerDisab
   return Object.prototype.hasOwnProperty.call(COMPOSER_DISABLED_REASONS, phase)
 }
 
+export interface ComposerDisabledReasonOptions {
+  /**
+   * The reconnect banner's Reconnect button is on screen in the `disconnected`
+   * phase. Only that phase reads it; every other phase's sentence already
+   * matches what its phase shows.
+   */
+  reconnectOffered?: boolean
+}
+
 /** The reason the composer is disabled in `phase`, or null when connected (or the phase is unknown). */
-export function deriveComposerDisabledReason(phase: ConnectionPhase): string | null {
-  return isComposerDisabledPhase(phase) ? COMPOSER_DISABLED_REASONS[phase] : null
+export function deriveComposerDisabledReason(
+  phase: ConnectionPhase,
+  options: ComposerDisabledReasonOptions = {},
+): string | null {
+  if (!isComposerDisabledPhase(phase)) return null
+  if (phase === 'disconnected' && options.reconnectOffered === true) return COMPOSER_DISCONNECTED_RECONNECT_REASON
+  return COMPOSER_DISABLED_REASONS[phase]
 }
 
 /** The disabled-composer placeholder for `phase`, or null when connected (or the phase is unknown). */

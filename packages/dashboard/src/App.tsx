@@ -42,10 +42,11 @@ import {
   conversationHolderName,
   deriveComposerDisabledReason,
   deriveComposerDisabledPlaceholder,
+  DISCONNECTED_BANNER_FALLBACK,
   deriveRestoreDraftReason,
   type SessionInfo,
 } from '@chroxy/store-core'
-import { useConnectionStore } from './store/connection'
+import { useConnectionStore, hasRetryTarget } from './store/connection'
 import { resolveSessionUsage, useLiveCumulativeUsage } from './store/live-usage'
 import type { ContextOccupancy } from '@chroxy/store-core'
 import type { SessionNotification } from './store/types'
@@ -2935,6 +2936,14 @@ export function App() {
   // #5698 — the reconnect ladder gave up; terminal state, manual reconnect only.
   const isServerDown = connectionPhase === 'server_down'
   const isStartupError = connectionPhase === 'disconnected' && !!connectionError && sessions.length === 0
+  // #9706 — the connection ended in `disconnected` while a chat is on screen
+  // (a 401 on the health probe, the restart wait giving up, a close the dashboard
+  // will not retry, an intentional Disconnect). The two full-screen states above
+  // and below own the empty-session case, so this is exactly the case they leave
+  // without a Reconnect. Only offered where `retryConnection` has a target: a
+  // button that does nothing is worse than none. One flag drives the banner AND
+  // the composer's sentence, so the sentence cannot promise a button that is not there.
+  const showDisconnectedBanner = connectionPhase === 'disconnected' && sessions.length > 0 && hasRetryTarget()
   const showWelcome = isConnected && sessions.length === 0
 
   // Track whether a configured tunnel is fully ready (connection info
@@ -3059,16 +3068,19 @@ export function App() {
       <ConnectionAnnouncer phase={connectionPhase} />
       {/* Reconnect banner */}
       <ReconnectBanner
-        visible={isReconnecting || isServerDown}
+        visible={isReconnecting || isServerDown || showDisconnectedBanner}
         attempt={connectionRetryCount}
         maxAttempts={reconnectUncapped ? null : 5}
         nextRetryAt={reconnectRetryAt}
         message={
           isServerDown
             ? 'Server appears to be down'
-            : connectionPhase === 'server_restarting' ? 'Server restarting...' : undefined
+            : showDisconnectedBanner
+              ? connectionError || DISCONNECTED_BANNER_FALLBACK
+              : connectionPhase === 'server_restarting' ? 'Server restarting...' : undefined
         }
-        terminal={isServerDown}
+        terminal={isServerDown || showDisconnectedBanner}
+        announce={!showDisconnectedBanner || !!connectionError}
         restartEtaMs={connectionPhase === 'server_restarting' ? restartEtaMs : null}
         restartingSince={connectionPhase === 'server_restarting' ? restartingSince : null}
         shutdownReason={connectionPhase === 'server_restarting' ? shutdownReason : null}
@@ -3779,7 +3791,7 @@ export function App() {
                         ? 'Session initializing — your draft is kept.'
                         : 'Session synchronizing — your draft is kept.')
                     : undefined)
-                : deriveComposerDisabledReason(connectionPhase) ?? undefined}
+                : deriveComposerDisabledReason(connectionPhase, { reconnectOffered: showDisconnectedBanner }) ?? undefined}
               isBusy={busyProps.isBusy}
               isStreaming={busyProps.isStreaming}
               chatActivityState={chatActivity.state}

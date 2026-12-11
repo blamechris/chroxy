@@ -4,6 +4,8 @@ import {
   AUTO_GATE_OFF_NOTE,
   COMPOSER_DISABLED_PLACEHOLDERS,
   COMPOSER_DISABLED_REASONS,
+  COMPOSER_DISCONNECTED_RECONNECT_REASON,
+  DISCONNECTED_BANNER_FALLBACK,
   CONNECTION_NOTE_MESSAGE_MAX,
   RESTORE_DRAFT_COMPOSER_BUSY_REASON,
   RESTORE_DRAFT_NEEDS_SESSION_REASON,
@@ -138,16 +140,36 @@ describe('composer disabled reason per connection phase', () => {
     expect(deriveComposerDisabledReason('toString' as ConnectionPhase)).toBeNull()
     expect(deriveComposerDisabledReason('' as ConnectionPhase)).toBeNull()
   })
-  it('only server_down tells the user to reconnect: it is the one phase that shows a Reconnect control', () => {
+  it('with no Reconnect button on screen, only server_down tells the user to reconnect', () => {
     const asksToReconnect = Object.entries(COMPOSER_DISABLED_REASONS)
       .filter(([, text]) => text.toLowerCase().includes('reconnect to send'))
       .map(([phase]) => phase)
     expect(asksToReconnect).toEqual(['server_down'])
   })
-  it('every sentence but the disconnected one says the draft is kept; disconnected promises nothing', () => {
+  it('every plain sentence but the disconnected one says the draft is kept; plain disconnected promises nothing', () => {
     for (const [phase, text] of Object.entries(COMPOSER_DISABLED_REASONS)) {
       expect(text.toLowerCase().includes('draft is kept'), phase).toBe(phase !== 'disconnected')
     }
+  })
+  it('disconnected with the Reconnect button on screen names the action and promises the draft (#9706)', () => {
+    expect(COMPOSER_DISCONNECTED_RECONNECT_REASON).toBe('Disconnected — reconnect to send. Your draft is kept.')
+    expect(deriveComposerDisabledReason('disconnected', { reconnectOffered: true })).toBe(COMPOSER_DISCONNECTED_RECONNECT_REASON)
+  })
+  it('disconnected without the button stays the plain fact, however the option is spelled', () => {
+    expect(deriveComposerDisabledReason('disconnected', { reconnectOffered: false })).toBe('Disconnected from the server.')
+    expect(deriveComposerDisabledReason('disconnected', {})).toBe('Disconnected from the server.')
+    expect(deriveComposerDisabledReason('disconnected')).toBe('Disconnected from the server.')
+    expect(deriveComposerDisabledReason('disconnected', { reconnectOffered: undefined })).toBe('Disconnected from the server.')
+  })
+  it('reconnectOffered changes no other phase and never makes a connected composer say anything', () => {
+    for (const phase of ['connecting', 'reconnecting', 'server_restarting', 'server_down'] as ConnectionPhase[]) {
+      expect(deriveComposerDisabledReason(phase, { reconnectOffered: true }), phase).toBe(deriveComposerDisabledReason(phase))
+    }
+    expect(deriveComposerDisabledReason('connected', { reconnectOffered: true })).toBeNull()
+  })
+  it('the banner fallback for a disconnect with no error text is the plain fact', () => {
+    expect(DISCONNECTED_BANNER_FALLBACK).toBe('Disconnected from the server.')
+    expect(DISCONNECTED_BANNER_FALLBACK).toBe(COMPOSER_DISABLED_REASONS.disconnected)
   })
   it('has one placeholder per phase, none for connected', () => {
     expect(deriveComposerDisabledPlaceholder('connecting')).toBe('Connecting...')

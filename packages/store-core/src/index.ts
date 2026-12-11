@@ -100,6 +100,8 @@ export {
   connectionReadinessText,
   COMPOSER_DISABLED_REASONS,
   COMPOSER_DISABLED_PLACEHOLDERS,
+  COMPOSER_DISCONNECTED_RECONNECT_REASON,
+  DISCONNECTED_BANNER_FALLBACK,
   deriveComposerDisabledReason,
   deriveComposerDisabledPlaceholder,
   RESTORE_DRAFT_NEEDS_SESSION_REASON,
@@ -112,6 +114,7 @@ export type {
   BlockedConnectionNote,
   PermissionModeNoteInput,
   ComposerDisabledPhase,
+  ComposerDisabledReasonOptions,
   RestoreDraftInput,
 } from './disabled-control-reasons'
 export { recoverRejectedComposer, ComposerRecoveryQueue } from './composer-recovery'
