@@ -301,9 +301,12 @@ describe('chroxy agent-control --stdio: a stray value after a boolean flag is an
 // the Windows server-test job runs this directory — so it was not adopted.
 describe('chroxy agent-control --stdio: main() hands --allow-insecure-ws to the connect path (#7969)', () => {
   const FRAGMENT_WS_URL = 'ws://agent-control-test.invalid:9/#ws-throws-on-a-fragment-before-any-io'
-  const WS_FRAGMENT_ERROR = 'The URL contains a fragment identifier'
+  // ws throws this exact message from its constructor. The client echoes a
+  // constructor message only when it is one of ws's three fixed, address-free
+  // texts (#8218), so the user still sees what to fix.
+  const WS_FRAGMENT_ERROR = 'the daemon URL was rejected before connecting: The URL contains a fragment identifier'
 
-  it('with the flag, the first tool call gets past the gate and fails with the ws library\'s exact message — not insecure_remote_ws', async () => {
+  it('with the flag, the first tool call gets past the gate and is rejected by the ws constructor — not insecure_remote_ws', async () => {
     const { client, transport } = await startWithSdkClient(
       ['--url', FRAGMENT_WS_URL, '--allow-insecure-ws'],
       childEnv({ CHROXY_AGENT_CONTROL_TOKEN: TOKEN }),
@@ -390,7 +393,8 @@ function makeFakeWebSocket() {
 
 function isSentinelFailure(err) {
   assert.equal(err.code, FAKE_WS_SENTINEL_CODE, `expected the fake transport's sentinel, got ${err.code}: ${err.message}`)
-  assert.equal(err.message, FAKE_WS_SENTINEL_MESSAGE)
+  // The transport's own message is never forwarded (#8218): only its code is.
+  assert.equal(err.message, `socket error while connecting to the daemon: ${FAKE_WS_SENTINEL_CODE}`)
   return true
 }
 

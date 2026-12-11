@@ -545,6 +545,13 @@ export async function main(options) {
   // with no embedded credentials is still connection metadata this process
   // doesn't need to put in a log stream; "remote" vs "local" is all a reader
   // needs to know which path was taken.
+  // That holds for a FAILED dial too (#8218): the socket error that reaches
+  // stderr or an MCP tool result is built by client.js's `describeSocketError`
+  // from the error CODE alone (for example ECONNREFUSED) and whether it
+  // happened while connecting or after the socket was open. Node's own message
+  // names the host and port, so it is never forwarded. Not covered: text the
+  // DAEMON itself sends (an auth_fail reason, a close reason) is passed through
+  // token/secret redaction only, and the daemon does not know this client's URL.
   // `explicitTarget` (hoisted above) counts `CHROXY_AGENT_CONTROL_URL` too —
   // otherwise an env-configured remote target would be logged as 'local'.
   logToStderr(`ready (readOnly=${readOnly}, target=${explicitTarget ? 'remote' : 'local'})`)
