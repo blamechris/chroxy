@@ -1816,7 +1816,7 @@ export class CliSession extends BaseSession {
         this.emit('assistant_response', { responseId: data.message?.id ?? data.uuid, text: assistantResponseText(content) })
         if (ctx) ctx.assistantResponseSeen = true
         // #9287: a full message carries only complete tool_use blocks. This covers a stream
-        // without partial events; with them `content_block_stop` got there first (a no-op here).
+        // without partial events; with them `content_block_stop` got there first (the set add is then a no-op; the re-arm still runs).
         if (Array.isArray(content)) {
           for (const block of content) if (block?.type === 'tool_use') this._markToolExecuting(block.id)
         }
