@@ -46,7 +46,7 @@ import {
   deriveRestoreDraftReason,
   type SessionInfo,
 } from '@chroxy/store-core'
-import { useConnectionStore, hasRetryTarget } from './store/connection'
+import { useConnectionStore, selectHasRetryTarget } from './store/connection'
 import { resolveSessionUsage, useLiveCumulativeUsage } from './store/live-usage'
 import type { ContextOccupancy } from '@chroxy/store-core'
 import type { SessionNotification } from './store/types'
@@ -2943,7 +2943,9 @@ export function App() {
   // without a Reconnect. Only offered where `retryConnection` has a target: a
   // button that does nothing is worse than none. One flag drives the banner AND
   // the composer's sentence, so the sentence cannot promise a button that is not there.
-  const showDisconnectedBanner = connectionPhase === 'disconnected' && sessions.length > 0 && hasRetryTarget()
+  // Subscribed (not read through getState): it follows the registry and the active server.
+  const retryTargetAvailable = useConnectionStore(selectHasRetryTarget)
+  const showDisconnectedBanner = connectionPhase === 'disconnected' && sessions.length > 0 && retryTargetAvailable
   const showWelcome = isConnected && sessions.length === 0
 
   // Track whether a configured tunnel is fully ready (connection info

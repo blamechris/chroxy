@@ -228,10 +228,11 @@ import { persistSidebarRepoNames, persistSplitMode } from './store/persistence'
 // Mutable state override — tests can change this before rendering
 let stateOverrides: Record<string, unknown> = {}
 // #9706 — whether the mocked store's retryConnection has somewhere to reconnect to.
-let retryTargetAvailable = true
 
 // Mock the store module — return default state merged with overrides
 const recoverySubscriptions = vi.hoisted(() => new Set<(state: any) => void>())
+// #9706 — every selector App passed to the store hook, so a test can prove App subscribes to one.
+const selectorsUsed = vi.hoisted(() => new Set<unknown>())
 vi.mock('./store/connection', async () => {
   const { useStore } = await import('zustand')
   const baseState = {
@@ -361,18 +362,20 @@ vi.mock('./store/connection', async () => {
   }
   const subscribe = vi.fn((cb) => { recoverySubscriptions.add(cb); return () => recoverySubscriptions.delete(cb) })
   const api = { getState, getInitialState: getState, subscribe }
-  const useConnectionStore = (selector?: any) => { const state = useStore(api); return selector ? selector(state) : state }
+  const useConnectionStore = (selector?: any) => { const state = useStore(api); if (selector) selectorsUsed.add(selector); return selector ? selector(state) : state }
   useConnectionStore.getState = getState
   useConnectionStore.subscribe = subscribe
   // #6287 — useChatKeyboard (mounted by App) calls these rule-eligibility helpers
   // at render to decide whether the permission shortcut offers allow-for-session.
   // Stub them false in the smoke harness (real coverage lives in
   // useChatKeyboard.test.tsx + PermissionPrompt.test.tsx).
+  const selectHasRetryTarget = (s: any) => s.noRetryTarget !== true
   return {
     useConnectionStore,
     isRuleEligibleTool: () => false,
     isRuleEligibleProvider: () => false,
-    hasRetryTarget: () => retryTargetAvailable,
+    // #9706 — reads the mocked state, as the real selector reads the store's.
+    selectHasRetryTarget,
   }
 })
 
@@ -382,7 +385,6 @@ vi.mock('zustand/react/shallow', () => ({
 }))
 
 beforeEach(() => {
-  retryTargetAvailable = true
   createSessionModalData.current = { name: 'New Session', cwd: '/tmp/new' }
   recoverySubscriptions.clear()
   stateOverrides = {}
@@ -5867,8 +5869,8 @@ describe('composer says why it is disabled, per connection phase (#8222)', () =>
   })
 
   it('disconnected with sessions listed but nowhere to reconnect to: no button, so the sentence promises nothing', () => {
-    retryTargetAvailable = false
     withPhase('disconnected')
+    stateOverrides = { ...stateOverrides, noRetryTarget: true }
     render(<App />)
     expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected from the server.')
     expect(screen.queryByTestId('reconnect-banner')).toBeNull()
@@ -6020,8 +6022,7 @@ describe('Disconnected with a chat on screen offers a Reconnect that keeps the d
   })
 
   it('nowhere to reconnect to: no banner even with an error and sessions listed', () => {
-    retryTargetAvailable = false
-    stateOverrides = listed({ connectionError: 'Server restart timed out', retryConnection: vi.fn() })
+    stateOverrides = listed({ connectionError: 'Server restart timed out', retryConnection: vi.fn(), noRetryTarget: true })
     render(<App />)
     expect(screen.queryByTestId('reconnect-banner')).toBeNull()
     expect(screen.queryByTestId('retry-button')).toBeNull()
@@ -6050,9 +6051,41 @@ describe('Disconnected with a chat on screen offers a Reconnect that keeps the d
     expect(banner().textContent).toContain('Server appears to be down')
     expect(banner().textContent).not.toContain('attempt')
     // server_down does not depend on a retry target: it always offered the button.
-    retryTargetAvailable = false
+    stateOverrides = listed({ connectionPhase: 'server_down', noRetryTarget: true })
     view.rerender(<App />)
     expect(screen.getByTestId('retry-button')).toBeTruthy()
+  })
+
+  it('App reads the retry target through a store subscription, not a one-off getState read', async () => {
+    // The mocked hook re-renders on every notification, so what proves the wiring is the
+    // selector App hands to the hook: the real one re-renders App only when its value flips.
+    const { selectHasRetryTarget } = await import('./store/connection')
+    stateOverrides = listed({ retryConnection: vi.fn() })
+    selectorsUsed.clear()
+    render(<App />)
+    expect(selectorsUsed.has(selectHasRetryTarget)).toBe(true)
+  })
+
+  it('the banner follows the store: the retry target going away after the first render removes it, with no other re-render', () => {
+    stateOverrides = listed({ retryConnection: vi.fn() })
+    render(<App />)
+    expect(screen.getByTestId('retry-button')).toBeTruthy()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected — reconnect to send. Your draft is kept.')
+    // The registry / active server changes; only the store notifies subscribers.
+    stateOverrides = listed({ retryConnection: vi.fn(), noRetryTarget: true })
+    act(() => { for (const callback of recoverySubscriptions) callback(reviewStore.getState()) })
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected from the server.')
+  })
+
+  it('and the reverse: a retry target appearing after the first render shows the banner and the promise', () => {
+    stateOverrides = listed({ retryConnection: vi.fn(), noRetryTarget: true })
+    render(<App />)
+    expect(screen.queryByTestId('reconnect-banner')).toBeNull()
+    stateOverrides = listed({ retryConnection: vi.fn() })
+    act(() => { for (const callback of recoverySubscriptions) callback(reviewStore.getState()) })
+    expect(screen.getByTestId('retry-button')).toBeTruthy()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toBe('Disconnected — reconnect to send. Your draft is kept.')
   })
 
   it('connecting and connected show no banner', () => {

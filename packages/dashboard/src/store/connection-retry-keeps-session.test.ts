@@ -45,11 +45,13 @@ class MockWebSocket {
 ;(globalThis as unknown as { WebSocket: unknown }).WebSocket = MockWebSocket
 ;(globalThis as unknown as { fetch: unknown }).fetch = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ status: 'ok' }) }))
 
-const { useConnectionStore, hasRetryTarget } = await import('./connection')
+const { useConnectionStore, selectHasRetryTarget } = await import('./connection')
 const { getConnectionContext } = await import('./message-handler')
 
 const OWN = `ws://${window.location.host}/ws`
 const REMOTE = 'wss://other-host.example.com/ws'
+
+const hasTarget = () => selectHasRetryTarget(useConnectionStore.getState())
 
 const session = (id: string) => ({ sessionId: id, name: id, cwd: '/tmp', type: 'cli', provider: 'claude-sdk', hasTerminal: false, model: null, permissionMode: null, isBusy: false, createdAt: 1, conversationId: null })
 const sessionState = (text: string) => ({
@@ -112,7 +114,7 @@ describe('retryConnection keeps the chat on every branch (#9706)', () => {
     const seed = seedChat()
     useConnectionStore.setState({ wsUrl: OWN })
     const before = MockWebSocket.instances.length
-    expect(hasRetryTarget()).toBe(true)
+    expect(hasTarget()).toBe(true)
 
     useConnectionStore.getState().retryConnection()
     await vi.advanceTimersByTimeAsync(0)
@@ -133,7 +135,7 @@ describe('retryConnection keeps the chat on every branch (#9706)', () => {
     const seed = seedChat()
     useConnectionStore.setState({ wsUrl: REMOTE })
     const before = MockWebSocket.instances.length
-    expect(hasRetryTarget()).toBe(true)
+    expect(hasTarget()).toBe(true)
 
     useConnectionStore.getState().retryConnection()
     await vi.advanceTimersByTimeAsync(0)
@@ -151,7 +153,7 @@ describe('retryConnection keeps the chat on every branch (#9706)', () => {
     const seed = seedChat()
     useConnectionStore.setState({ wsUrl: REMOTE })
     const before = MockWebSocket.instances.length
-    expect(hasRetryTarget()).toBe(true)
+    expect(hasTarget()).toBe(true)
 
     useConnectionStore.getState().retryConnection()
     await vi.advanceTimersByTimeAsync(0)
@@ -163,25 +165,36 @@ describe('retryConnection keeps the chat on every branch (#9706)', () => {
   })
 })
 
-describe('hasRetryTarget says where retryConnection can go (#9706)', () => {
+describe('selectHasRetryTarget says where retryConnection can go (#9706)', () => {
+  it('follows the registry and the active server through the real store', () => {
+    pageToken = null
+    const entry = useConnectionStore.getState().addServer('Dev', REMOTE, 'tok')
+    const seen: boolean[] = []
+    const unsub = useConnectionStore.subscribe((s) => { seen.push(selectHasRetryTarget(s)) })
+    useConnectionStore.setState({ activeServerId: entry.id })
+    useConnectionStore.setState({ serverRegistry: [] })
+    unsub()
+    expect(seen).toEqual([true, false])
+  })
+
   it('is false with no active server, no admitted dial and no page token', () => {
     pageToken = null
-    expect(hasRetryTarget()).toBe(false)
+    expect(hasTarget()).toBe(false)
   })
 
   it('is true with only the page token', () => {
-    expect(hasRetryTarget()).toBe(true)
+    expect(hasTarget()).toBe(true)
   })
 
   it('is false for an active server id that is no longer in the registry, even with a page token (never falls back to local)', () => {
     useConnectionStore.setState({ serverRegistry: [], activeServerId: 'srv_gone' })
-    expect(hasRetryTarget()).toBe(false)
+    expect(hasTarget()).toBe(false)
   })
 
   it('is true for an active server that is in the registry', () => {
     const entry = useConnectionStore.getState().addServer('Dev', REMOTE, 'tok')
     pageToken = null
     useConnectionStore.setState({ activeServerId: entry.id })
-    expect(hasRetryTarget()).toBe(true)
+    expect(hasTarget()).toBe(true)
   })
 })

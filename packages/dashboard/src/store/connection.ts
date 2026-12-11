@@ -1116,7 +1116,7 @@ type RetryTarget =
 
 /**
  * The one place the retry branches are decided, shared by `retryConnection` and
- * `hasRetryTarget` so a control that offers a retry and the retry itself cannot
+ * `selectHasRetryTarget` so a control that offers a retry and the retry itself cannot
  * disagree (#9706). Order matters and is the order `retryConnection` always had:
  *
  *  1. An active registry server is the target. An id absent from the registry
@@ -6835,13 +6835,16 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 }));
 
 /**
- * True when `retryConnection()` has somewhere to reconnect to right now. The
- * Reconnect control in the Disconnected state renders only where this holds, so
- * the button is never one that silently does nothing (#9706).
+ * Selector: `retryConnection()` has somewhere to reconnect to. The Reconnect
+ * control in the Disconnected state renders only where this holds, so the button
+ * is never one that silently does nothing (#9706). Read it through
+ * `useConnectionStore(selectHasRetryTarget)` so the answer follows `activeServerId`,
+ * the registry and `wsUrl`. The resolver also reads the live socket and the
+ * connection context (module state); every transition of those is followed by a
+ * store update in the same turn, which re-runs this selector.
  */
-export function hasRetryTarget(): boolean {
-  return resolveRetryTarget(useConnectionStore.getState()).kind !== 'none';
-}
+export const selectHasRetryTarget = (s: Pick<ConnectionState, 'activeServerId' | 'serverRegistry' | 'wsUrl'>): boolean =>
+  resolveRetryTarget(s).kind !== 'none';
 
 // Type for the store API used by message-handler
 type StoreApi = {
