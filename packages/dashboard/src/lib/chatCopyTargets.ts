@@ -15,17 +15,27 @@ import { isRenderableLinkHref } from './links'
 // ---- token extraction ------------------------------------------------------
 
 const WS = /\s/
-const WRAP_CHARS = '"\'`()[]{}<>'
+const QUOTES = '"\'`'
+const OPENERS = '([{<'
+const CLOSERS = ')]}>'
 const TRAILING_PUNCT = '.,;:!?'
+const MAX_TOKEN = 1024
+
+export interface TokenSpan {
+  token: string
+  /** Offsets of the stripped token inside the text it was taken from. */
+  start: number
+  end: number
+}
 
 /**
  * Expand `offset` (a caret position between characters) to the
- * whitespace-delimited token it touches, then strip wrapping quotes, backticks
- * and brackets, emphasis markers (`*`/`_`, only when BOTH ends carry one) and
- * trailing sentence punctuation. Returns null when the caret touches no
- * non-whitespace character.
+ * whitespace-delimited token it touches, then trim wrapping quotes, backticks,
+ * brackets, emphasis markers and trailing sentence punctuation. Returns null
+ * when the caret touches no non-whitespace character, or the raw token is
+ * longer than 1024 characters (checked before any trimming work).
  */
-export function extractToken(text: string, offset: number): string | null {
+export function extractTokenSpan(text: string, offset: number): TokenSpan | null {
   if (!text || !Number.isFinite(offset)) return null
   const at = Math.min(Math.max(Math.trunc(offset), 0), text.length)
   // A caret sits BETWEEN characters: prefer the character after it, else the
@@ -36,24 +46,69 @@ export function extractToken(text: string, offset: number): string | null {
   if (probe < 0) return null
   let start = probe
   let end = probe + 1
-  while (start > 0 && !WS.test(text.charAt(start - 1))) start--
-  while (end < text.length && !WS.test(text.charAt(end))) end++
-  return stripToken(text.slice(start, end)) || null
+  while (start > 0 && !WS.test(text.charAt(start - 1)) && probe - start < MAX_TOKEN) start--
+  while (end < text.length && !WS.test(text.charAt(end)) && end - probe < MAX_TOKEN) end++
+  if (end - start > MAX_TOKEN) return null
+  const span = trimSpan(text, start, end)
+  return span.end > span.start ? { token: text.slice(span.start, span.end), ...span } : null
 }
 
-function stripToken(raw: string): string {
-  let t = raw
+export function extractToken(text: string, offset: number): string | null {
+  return extractTokenSpan(text, offset)?.token ?? null
+}
+
+function count(text: string, ch: string): number {
+  let n = 0
+  for (let i = 0; i < text.length; i++) if (text.charAt(i) === ch) n++
+  return n
+}
+
+/** True when the first character opens a bracket whose match is the last character. */
+function isWrappingPair(t: string): boolean {
+  const k = OPENERS.indexOf(t.charAt(0))
+  if (k < 0 || t.length < 2 || t.charAt(t.length - 1) !== CLOSERS.charAt(k)) return false
+  const open = OPENERS.charAt(k)
+  const close = CLOSERS.charAt(k)
+  let depth = 0
+  for (let i = 0; i < t.length; i++) {
+    const c = t.charAt(i)
+    if (c === open) depth++
+    else if (c === close) depth--
+    if (depth === 0 && i < t.length - 1) return false
+  }
+  return depth === 0
+}
+
+function trimSpan(text: string, s0: number, e0: number): { start: number; end: number } {
+  let s = s0
+  let e = e0
   for (;;) {
-    const before = t
-    while (t.length > 0 && WRAP_CHARS.includes(t.charAt(0))) t = t.slice(1)
-    while (t.length > 0 && (WRAP_CHARS.includes(t.charAt(t.length - 1)) || TRAILING_PUNCT.includes(t.charAt(t.length - 1)))) {
-      t = t.slice(0, -1)
+    const bs = s
+    const be = e
+    const t = () => text.slice(s, e)
+    // Trailing possessive.
+    if (e - s > 2 && /^['\u2019]s$/.test(text.slice(e - 2, e))) e -= 2
+    while (s < e && QUOTES.includes(text.charAt(s))) s++
+    while (s < e && (QUOTES.includes(text.charAt(e - 1)) || TRAILING_PUNCT.includes(text.charAt(e - 1)))) e--
+    if (isWrappingPair(t())) { s++; e-- }
+    // A closer is dropped only when nothing in the token opened it, and an
+    // opener only when nothing in the token closes it (`./app/[id]` stays whole).
+    for (;;) {
+      const k = CLOSERS.indexOf(text.charAt(e - 1))
+      if (s < e && k >= 0 && count(t(), CLOSERS.charAt(k)) > count(t(), OPENERS.charAt(k))) e--
+      else break
     }
-    // Emphasis left by markdown: only when both ends carry a marker.
-    if (t.length > 1 && /^[*_]/.test(t) && /[*_]$/.test(t)) {
-      t = t.replace(/^[*_]+/, '').replace(/[*_]+$/, '')
+    for (;;) {
+      const k = OPENERS.indexOf(text.charAt(s))
+      if (s < e && k >= 0 && count(t(), OPENERS.charAt(k)) > count(t(), CLOSERS.charAt(k))) s++
+      else break
     }
-    if (t === before) return t
+    // Emphasis markers only when BOTH ends carry one.
+    if (e - s > 1 && /[*_]/.test(text.charAt(s)) && /[*_]/.test(text.charAt(e - 1))) {
+      while (s < e && /[*_]/.test(text.charAt(s))) s++
+      while (e > s && /[*_]/.test(text.charAt(e - 1))) e--
+    }
+    if (s === bs && e === be) return { start: s, end: e }
   }
 }
 
@@ -63,7 +118,6 @@ export type TokenKind =
   | { kind: 'path'; path: string; line?: string; withLine?: string }
   | { kind: 'url'; url: string }
 
-const MAX_TOKEN = 1024
 const WINDOWS_DRIVE = /^[A-Za-z]:[\\/]/
 const LINE_REF = /^(.+?):(\d+)(?::(\d+))?$/
 const SEGMENT = /^[A-Za-z0-9._@+-]+$/
@@ -135,7 +189,7 @@ function result(path: string, line?: string, withLine?: string) {
   return line === undefined ? { path } : { path, line, withLine }
 }
 
-// ---- pointer -> text -------------------------------------------------------
+// ---- pointer -> text, geometry ---------------------------------------------
 
 export interface CaretText {
   node: Text
@@ -162,6 +216,104 @@ export const caretProbe: { at: (x: number, y: number) => CaretText | null } = {
     if (!node || node.nodeType !== 3) return null
     return { node: node as Text, offset }
   },
+}
+
+/**
+ * Replaceable in tests (jsdom has no layout): is the pointer inside one of the
+ * range's client rectangles (1 px tolerance)? The caret APIs return the NEAREST
+ * position, so without this a click in blank space would pick up a token.
+ */
+export const geometryProbe: { pointInRange: (range: Range, x: number, y: number) => boolean } = {
+  pointInRange(range, x, y) {
+    if (typeof range.getClientRects !== 'function') return false
+    const rects = Array.from(range.getClientRects())
+    return rects.some((r) => x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1)
+  },
+}
+
+/** Is there a non-collapsed selection with the pointer inside one of its rectangles? */
+export function selectionContainsPoint(x: number, y: number): boolean {
+  const sel = typeof window !== 'undefined' ? window.getSelection() : null
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false
+  for (let i = 0; i < sel.rangeCount; i++) {
+    if (geometryProbe.pointInRange(sel.getRangeAt(i), x, y)) return true
+  }
+  return false
+}
+
+/** Identity of the current selection, to tell "the browser added one" from "unchanged". */
+export function selectionSignature(): string {
+  const sel = typeof window !== 'undefined' ? window.getSelection() : null
+  if (!sel || sel.rangeCount === 0) return ''
+  const r = sel.getRangeAt(0)
+  return `${sel.isCollapsed ? 'c' : 'r'}|${r.startOffset}|${r.endOffset}|${sel.toString()}`
+}
+
+// ---- scope text ------------------------------------------------------------
+
+const BLOCK_SELECTOR = 'p, li, td, th, blockquote, h1, h2, h3, h4, h5, h6, pre'
+/** Per-message chrome that is not message text. */
+const CHROME_SELECTOR = '.msg-timestamp, .msg-queued, .msg-attachments, .sr-only'
+
+interface ScopeText {
+  text: string
+  pieces: { node: Text; start: number }[]
+}
+
+function collectScopeText(scope: Element): ScopeText {
+  let text = ''
+  const pieces: { node: Text; start: number }[] = []
+  const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      if (n.nodeType === 1 && (n as Element).matches(CHROME_SELECTOR)) return NodeFilter.FILTER_REJECT
+      return NodeFilter.FILTER_ACCEPT
+    },
+  })
+  let lastBlock: Element | null | undefined
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n.nodeType === 1) {
+      if ((n as Element).tagName === 'BR') text += '\n'
+      continue
+    }
+    const node = n as Text
+    const block = node.parentElement?.closest(BLOCK_SELECTOR) ?? null
+    if (lastBlock !== undefined && block !== lastBlock) text += '\n'
+    lastBlock = block
+    pieces.push({ node, start: text.length })
+    text += node.data
+  }
+  return { text, pieces }
+}
+
+function locate(scope: ScopeText, index: number, preferEnd: boolean): { node: Text; offset: number } | null {
+  for (const p of scope.pieces) {
+    const len = p.node.data.length
+    const inside = preferEnd ? index > p.start && index <= p.start + len : index >= p.start && index < p.start + len
+    if (inside) return { node: p.node, offset: index - p.start }
+  }
+  return null
+}
+
+/**
+ * The whole token under the pointer within `scope`, or null. The token is built
+ * from the scope's visible text (not one text node), and accepted only when the
+ * pointer lies inside its on-screen rectangles.
+ */
+function tokenUnderPointer(scope: Element, el: Element, x: number, y: number): string | null {
+  const caret = caretProbe.at(x, y)
+  if (!caret || caret.node.parentElement !== el || !scope.contains(caret.node)) return null
+  const st = collectScopeText(scope)
+  const piece = st.pieces.find((p) => p.node === caret.node)
+  if (!piece) return null
+  const span = extractTokenSpan(st.text, piece.start + Math.min(caret.offset, caret.node.data.length))
+  if (!span) return null
+  const a = locate(st, span.start, false)
+  const b = locate(st, span.end, true)
+  if (!a || !b) return null
+  const range = document.createRange()
+  range.setStart(a.node, a.offset)
+  range.setEnd(b.node, b.offset)
+  return geometryProbe.pointInRange(range, x, y) ? span.token : null
 }
 
 // ---- resolving actions -----------------------------------------------------
@@ -193,53 +345,60 @@ const NATIVE_MENU_SELECTOR = 'input, textarea, select, button, [contenteditable]
 /** Message bodies that get the menu: assistant and user text. */
 export const COPY_MENU_BODY_SELECTOR = '.msg.assistant, .msg.user'
 
+function pathActions(kind: TokenKind | null, skipPath?: string): CopyAction[] {
+  if (kind?.kind !== 'path' || kind.path === skipPath) return []
+  const items = [action('copy-path', kind.path)]
+  if (kind.withLine) items.push(action('copy-path-with-line', kind.withLine))
+  return items
+}
+
 /**
  * Decide what the cursor is on. `target` is the event target; `x`/`y` the
  * pointer position. Returns the ordered items, or null when nothing is
- * recognised (the caller must then leave the event alone).
+ * recognised (the caller must then leave the event alone). Links, inline code
+ * and code blocks are recognised from the element alone; only "Copy path" and
+ * a bare-URL "Copy link" need the token under the pointer.
  */
 export function resolveCopyActions(target: EventTarget | null, x: number, y: number): CopyAction[] | null {
   const el = target instanceof Element ? target : (target as Node | null)?.parentElement ?? null
   if (!el) return null
   if (el.closest(NATIVE_MENU_SELECTOR)) return null
-  if (!el.closest(COPY_MENU_BODY_SELECTOR)) return null
+  const body = el.closest(COPY_MENU_BODY_SELECTOR)
+  if (!body) return null
 
-  // A rendered link wins regardless of where inside it the pointer is.
   const anchor = el.closest('a[href]')
   const href = anchor?.getAttribute('href') ?? null
   if (anchor && isRenderableLinkHref(href)) return [action('copy-link', (href as string).trim())]
 
   const block = el.closest('pre')
-  const inlineCode = block ? null : el.closest('code')
-
-  // The token under the pointer, only from the text node the pointer is on.
-  let token: string | null = null
-  const caret = caretProbe.at(x, y)
-  if (caret && caret.node.parentElement === el) token = extractToken(caret.node.data, caret.offset)
-  const kind = token ? classifyToken(token) : null
-
   if (block) {
     const items: CopyAction[] = []
-    if (kind?.kind === 'path') items.push(action('copy-path', kind.path))
+    const kind = classifyOrNull(tokenUnderPointer(block, el, x, y))
+    items.push(...pathActions(kind).slice(0, 1))
     // Same source as the code-block copy button (lib/codeCopy.ts).
     const text = block.querySelector('code')?.textContent ?? block.textContent ?? ''
     if (text) items.push(action('copy-block', text))
     return items.length > 0 ? items : null
   }
 
+  const inlineCode = el.closest('code')
   if (inlineCode) {
     const items: CopyAction[] = []
     const whole = inlineCode.textContent ?? ''
-    if (kind?.kind === 'path' && kind.path !== whole) items.push(action('copy-path', kind.path))
+    const kind = classifyOrNull(tokenUnderPointer(inlineCode, el, x, y))
+    items.push(...pathActions(kind, whole).slice(0, 1))
     if (whole) items.push(action('copy-code', whole))
     return items.length > 0 ? items : null
   }
 
-  if (kind?.kind === 'path') {
-    const items = [action('copy-path', kind.path)]
-    if (kind.withLine) items.push(action('copy-path-with-line', kind.withLine))
-    return items
-  }
+  const nearest = el.closest(BLOCK_SELECTOR)
+  const scope = nearest && body.contains(nearest) ? nearest : body
+  const kind = classifyOrNull(tokenUnderPointer(scope, el, x, y))
+  if (kind?.kind === 'path') return pathActions(kind)
   if (kind?.kind === 'url') return [action('copy-link', kind.url)]
   return null
+}
+
+function classifyOrNull(token: string | null): TokenKind | null {
+  return token ? classifyToken(token) : null
 }

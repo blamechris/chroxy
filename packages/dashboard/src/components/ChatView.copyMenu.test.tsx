@@ -6,7 +6,7 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { render, screen, fireEvent, cleanup, waitFor, act } from '@testing-library/react'
 import { ChatView, type ChatViewMessage } from './ChatView'
-import { caretProbe } from '../lib/chatCopyTargets'
+import { caretProbe, geometryProbe } from '../lib/chatCopyTargets'
 import { writeText } from '../utils/clipboard'
 import { useConnectionStore } from '../store/connection'
 
@@ -14,6 +14,8 @@ vi.mock('../utils/clipboard', () => ({ writeText: vi.fn() }))
 const mockWriteText = vi.mocked(writeText)
 
 beforeEach(() => {
+  // jsdom has no layout: by default the pointer is "on" whatever text it is asked about.
+  vi.spyOn(geometryProbe, 'pointInRange').mockReturnValue(true)
   mockWriteText.mockReset()
   mockWriteText.mockResolvedValue(true)
   useConnectionStore.setState({ serverErrors: [] })
@@ -185,35 +187,10 @@ describe('ChatView right-click copy menu (#7363)', () => {
       expect(ev.defaultPrevented).toBe(false)
     })
 
-    it('when text is selected', () => {
-      render(<ChatView isStreaming={false} messages={[reply('at docs/guide.md here')]} />)
-      const text = pointAt('docs/guide.md', 2)
-      const range = document.createRange()
-      range.setStart(text, 0)
-      range.setEnd(text, 5)
-      window.getSelection()!.addRange(range)
-      const ev = rightClick(text.parentElement!)
-      expect(ev.defaultPrevented).toBe(false)
-      expect(screen.queryByTestId('session-context-menu')).toBeNull()
-    })
-
     it('when Shift is held', () => {
       render(<ChatView isStreaming={false} messages={[reply('at docs/guide.md here')]} />)
       const text = pointAt('docs/guide.md', 2)
       const ev = rightClick(text.parentElement!, { shiftKey: true })
-      expect(ev.defaultPrevented).toBe(false)
-      expect(screen.queryByTestId('session-context-menu')).toBeNull()
-    })
-
-    it('inside a form control that sits in a message', () => {
-      render(<ChatView isStreaming={false} messages={[reply('at docs/guide.md here')]} />)
-      const msg = document.querySelector('.msg')!
-      const ta = document.createElement('textarea')
-      ta.value = 'docs/guide.md'
-      msg.appendChild(ta)
-      const text = pointAt('docs/guide.md', 2)
-      vi.spyOn(caretProbe, 'at').mockReturnValue({ node: text, offset: 2 })
-      const ev = rightClick(ta)
       expect(ev.defaultPrevented).toBe(false)
       expect(screen.queryByTestId('session-context-menu')).toBeNull()
     })
@@ -226,39 +203,264 @@ describe('ChatView right-click copy menu (#7363)', () => {
     })
   })
 
-  it('still offers the menu when the browser auto-selected the word at right-mousedown', () => {
-    render(<ChatView isStreaming={false} messages={[reply('at docs/guide.md here')]} />)
-    const text = pointAt('docs/guide.md', 2)
-    const target = text.parentElement!
-    // Nothing was selected when the button went down ...
-    fireEvent.mouseDown(target, { button: 2 })
-    // ... then the browser selected the word under the pointer.
-    const range = document.createRange()
-    range.setStart(text, 3)
-    range.setEnd(text, 8)
-    window.getSelection()!.addRange(range)
-    const ev = rightClick(target)
-    expect(ev.defaultPrevented).toBe(true)
-    expect(items()).toEqual(['Copy path'])
-  })
-
-  it('keeps the browser menu when text was already selected at right-mousedown', () => {
-    render(<ChatView isStreaming={false} messages={[reply('at docs/guide.md here')]} />)
-    const text = pointAt('docs/guide.md', 2)
-    const range = document.createRange()
-    range.setStart(text, 0)
-    range.setEnd(text, 5)
-    window.getSelection()!.addRange(range)
-    const target = text.parentElement!
-    fireEvent.mouseDown(target, { button: 2 })
-    const ev = rightClick(target)
-    expect(ev.defaultPrevented).toBe(false)
-  })
-
   it('menu labels are fixed strings, never message content', () => {
     render(<ChatView isStreaming={false} messages={[reply('at docs/guide.md:5 here')]} />)
     const text = pointAt('docs/guide.md', 2)
     rightClick(text.parentElement!)
     for (const label of items()) expect(label).not.toContain('guide')
+  })
+})
+
+/** Click an item and return exactly what was written to the clipboard. */
+async function choose(label: string): Promise<string> {
+  mockWriteText.mockClear()
+  fireEvent.click(screen.getByText(label))
+  await waitFor(() => expect(mockWriteText).toHaveBeenCalledTimes(1))
+  return mockWriteText.mock.calls[0]![0]
+}
+
+function show(markdown: string, type: ChatViewMessage['type'] = 'response') {
+  render(<ChatView isStreaming={false} messages={[reply(markdown, type)]} />)
+}
+
+describe('whole token or nothing, from real rendered markup (#7363 item 1)', () => {
+  it('$HOME/notes/a.md in a bash block is not a path: only Copy block', () => {
+    show('```bash\ncat $HOME/notes/a.md\n```\n')
+    const t = pointAt('notes', 2)
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(items()).toEqual(['Copy block'])
+  })
+
+  it.each(['/var', 'x.log'])('right-click %s in a bash block copies the whole /var/backups/2026-12-11/x.log', async (needle) => {
+    show('```bash\ntail /var/backups/2026-12-11/x.log\n```\n')
+    const t = pointAt(needle, 1)
+    rightClick(t.parentElement!)
+    expect(items()).toEqual(['Copy path', 'Copy block'])
+    expect(await choose('Copy path')).toBe('/var/backups/2026-12-11/x.log')
+  })
+
+  it('url(./img/logo.png) in a css block is not a path: only Copy block', () => {
+    show('```css\nbackground: url(./img/logo.png);\n```\n')
+    const t = pointAt('./img/logo', 3)
+    rightClick(t.parentElement!)
+    expect(items()).toEqual(['Copy block'])
+  })
+
+  it.each(['guide', 'docs'])('emphasis split: right-click %s copies docs/guide.md whole', async (needle) => {
+    show('see *docs*/guide.md for details')
+    const t = pointAt(needle, 1)
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(items()).toEqual(['Copy path'])
+    expect(await choose('Copy path')).toBe('docs/guide.md')
+  })
+
+  it('a path in a list item', async () => {
+    show('- open ./a/b.md now\n- other')
+    rightClick(pointAt('./a/b', 2).parentElement!)
+    expect(await choose('Copy path')).toBe('./a/b.md')
+  })
+
+  it('a path in a table cell', async () => {
+    show('| file | note |\n| --- | --- |\n| packages/x/y.ts | hi |\n')
+    rightClick(pointAt('packages/x', 2).parentElement!)
+    expect(await choose('Copy path')).toBe('packages/x/y.ts')
+  })
+
+  it('a bold path', async () => {
+    show('open **docs/guide.md** now')
+    rightClick(pointAt('docs/guide', 2).parentElement!)
+    expect(await choose('Copy path')).toBe('docs/guide.md')
+  })
+
+  it('does not join text across two list items', () => {
+    show('- ./a/b\n- c.md')
+    const t = pointAt('./a/b', 2)
+    rightClick(t.parentElement!)
+    // `./a/b` is an anchored path on its own; it must not become `./a/bc.md`.
+    expect(items()).toEqual(['Copy path'])
+    expect(mockWriteText).not.toHaveBeenCalled()
+  })
+})
+
+describe('blank space does not open the menu (#7363 item 2)', () => {
+  beforeEach(() => {
+    vi.mocked(geometryProbe.pointInRange).mockReturnValue(false)
+  })
+
+  it('a paragraph ending in a path: nothing, event not prevented', () => {
+    show('See docs/guide.md')
+    const ev = rightClick(pointAt('docs/guide', 2).parentElement!)
+    expect(ev.defaultPrevented).toBe(false)
+    expect(screen.queryByTestId('session-context-menu')).toBeNull()
+  })
+
+  it('inside a code block it still offers Copy block', () => {
+    show('```\nsee docs/guide.md\n```\n')
+    const ev = rightClick(pointAt('docs/guide', 2).parentElement!)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(items()).toEqual(['Copy block'])
+  })
+
+  it('inside inline code it still offers Copy code', () => {
+    show('See `docs/guide.md:3` here')
+    const ev = rightClick(document.querySelector('.msg code')!)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(items()).toEqual(['Copy code'])
+  })
+})
+
+describe('element targets do not need the caret lookup (#7363 item 3)', () => {
+  beforeEach(() => {
+    vi.spyOn(caretProbe, 'at').mockReturnValue(null)
+  })
+
+  it('link, inline code and code block keep their items', () => {
+    show('A [docs](https://example.com/a) and `npm run x` and\n\n```\nls -la\n```\n')
+    rightClick(document.querySelector('.msg a[href]')!)
+    expect(items()).toEqual(['Copy link'])
+    cleanup()
+    show('A `npm run x` here')
+    rightClick(document.querySelector('.msg code')!)
+    expect(items()).toEqual(['Copy code'])
+    cleanup()
+    show('```\nls -la\n```\n')
+    rightClick(document.querySelector('.msg pre')!)
+    expect(items()).toEqual(['Copy block'])
+  })
+
+  it('a plain-text path is left alone', () => {
+    show('See docs/guide.md here')
+    const ev = rightClick(document.querySelector('.msg p')!)
+    expect(ev.defaultPrevented).toBe(false)
+  })
+})
+
+describe('selection rule (#7363 item 4)', () => {
+  let selInside = true
+  beforeEach(() => {
+    selInside = true
+    // The selection under test is the text "docs"; any other range (a token) is "under the pointer".
+    vi.mocked(geometryProbe.pointInRange).mockImplementation((r) => (r.toString() === 'docs' ? selInside : true))
+  })
+
+  function select(text: Text, a: number, b: number) {
+    const range = document.createRange()
+    range.setStart(text, a)
+    range.setEnd(text, b)
+    const sel = window.getSelection()!
+    sel.removeAllRanges()
+    sel.addRange(range)
+  }
+
+  it('pointer inside the selection leaves the event alone', () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    select(t, 3, 7)
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(false)
+    expect(screen.queryByTestId('session-context-menu')).toBeNull()
+  })
+
+  it('a selection elsewhere on the page does not suppress the menu', () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    select(t, 3, 7)
+    selInside = false
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(items()).toEqual(['Copy path'])
+  })
+
+  it('a stale sample from an earlier mousedown is ignored', () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    select(t, 3, 7)
+    fireEvent.mouseDown(t.parentElement!, { button: 2, clientX: 10, clientY: 10 }) // sampled: inside
+    selInside = false
+    // A later, unrelated right-click elsewhere (no matching mousedown).
+    const ev = rightClick(t.parentElement!, { clientX: 300, clientY: 200 })
+    expect(ev.defaultPrevented).toBe(true)
+  })
+
+  it('a non-menu mousedown discards the sample', () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    select(t, 3, 7)
+    fireEvent.mouseDown(t.parentElement!, { button: 2, clientX: 40, clientY: 50 })
+    fireEvent.mouseDown(t.parentElement!, { button: 0, clientX: 40, clientY: 50 })
+    selInside = false
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(true)
+  })
+
+  it('Ctrl + primary button is sampled like a right button', () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    select(t, 3, 7)
+    fireEvent.mouseDown(t.parentElement!, { button: 0, ctrlKey: true, clientX: 40, clientY: 50 })
+    selInside = false // changed after the sample: the sample must win for this gesture
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(false)
+  })
+
+  it('clears a selection the browser added for this click when the menu opens', () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    window.getSelection()!.removeAllRanges()
+    fireEvent.mouseDown(t.parentElement!, { button: 2, clientX: 40, clientY: 50 })
+    select(t, 3, 7) // the browser selects the word under the pointer
+    selInside = false
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(window.getSelection()!.isCollapsed).toBe(true)
+  })
+
+  it('keeps a selection that was unchanged since mousedown', () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    select(t, 3, 7)
+    selInside = false
+    // jsdom's focus() collapses the selection when the menu focuses its first row; a browser does not.
+    vi.spyOn(HTMLElement.prototype, 'focus').mockImplementation(() => {})
+    fireEvent.mouseDown(t.parentElement!, { button: 2, clientX: 40, clientY: 50 })
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(window.getSelection()!.isCollapsed).toBe(false)
+  })
+})
+
+describe('form controls keep the browser menu (#7363 item 6)', () => {
+  const makers: Array<[string, () => HTMLElement]> = [
+    ['input', () => document.createElement('input')],
+    ['textarea', () => document.createElement('textarea')],
+    ['select', () => document.createElement('select')],
+    ['button', () => document.createElement('button')],
+    ['contenteditable', () => { const d = document.createElement('div'); d.setAttribute('contenteditable', 'true'); return d }],
+  ]
+  it.each(makers)('%s inside a message', (_name, make) => {
+    show('prose here')
+    const control = make()
+    const text = document.createTextNode('docs/guide.md')
+    control.appendChild(text)
+    document.querySelector('.msg')!.appendChild(control)
+    vi.spyOn(caretProbe, 'at').mockReturnValue({ node: text, offset: 3 })
+    const ev = rightClick(control)
+    expect(ev.defaultPrevented).toBe(false)
+    expect(screen.queryByTestId('session-context-menu')).toBeNull()
+  })
+})
+
+describe('a failure inside the handler (#7363 item 7)', () => {
+  it('leaves the browser menu alone and warns once', () => {
+    show('at docs/guide.md here')
+    const t = pointAt('docs/guide.md', 2)
+    vi.spyOn(caretProbe, 'at').mockImplementation(() => { throw new Error('boom') })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const ev = rightClick(t.parentElement!)
+    expect(ev.defaultPrevented).toBe(false)
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(screen.queryByTestId('session-context-menu')).toBeNull()
   })
 })

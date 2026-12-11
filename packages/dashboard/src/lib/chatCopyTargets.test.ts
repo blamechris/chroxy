@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { classifyPath, classifyToken, extractToken } from './chatCopyTargets'
+import { classifyPath, classifyToken, extractToken, extractTokenSpan } from './chatCopyTargets'
 
 describe('classifyPath (#7363)', () => {
   const paths = [
@@ -119,5 +119,34 @@ describe('extractToken (#7363)', () => {
 
   it('does not rejoin tokens split by spaces', () => {
     expect(extractToken('"~/a b/c.md"', 3)).toBe('~/a')
+  })
+
+  it('keeps a bracket or paren that the token itself opened', () => {
+    expect(extractToken('see ./app/[id] now', 8)).toBe('./app/[id]')
+    expect(extractToken('see ./src/(auth) now', 8)).toBe('./src/(auth)')
+    expect(extractToken('./app/[id]/page.tsx', 3)).toBe('./app/[id]/page.tsx')
+  })
+
+  it('still drops a closer or opener that nothing in the token pairs with', () => {
+    expect(extractToken('(see ./a/b.md)', 8)).toBe('./a/b.md')
+    expect(extractToken('(see ./a/b.md).', 8)).toBe('./a/b.md')
+    expect(extractToken('(./a/b.md', 3)).toBe('./a/b.md')
+    expect(extractToken('[./a/b.md]', 3)).toBe('./a/b.md')
+  })
+
+  it('drops a trailing possessive', () => {
+    expect(extractToken("see ./a/run.sh's output", 8)).toBe('./a/run.sh')
+    expect(extractToken('see ./a/run.sh\u2019s output', 8)).toBe('./a/run.sh')
+  })
+
+  it('reports the span of the trimmed token', () => {
+    const text = 'x (docs/guide.md). y'
+    const span = extractTokenSpan(text, 6)!
+    expect(text.slice(span.start, span.end)).toBe('docs/guide.md')
+  })
+
+  it('refuses a raw token over 1024 characters before any trimming', () => {
+    expect(extractTokenSpan('/' + 'a'.repeat(2000), 500)).toBeNull()
+    expect(extractTokenSpan('/' + 'a'.repeat(1000), 500)).not.toBeNull()
   })
 })

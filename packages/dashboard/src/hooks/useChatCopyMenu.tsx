@@ -12,7 +12,12 @@
  */
 import { useCallback, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactElement } from 'react'
 import { SessionContextMenu, type ContextMenuItem } from '../components/SessionContextMenu'
-import { resolveCopyActions, type CopyAction } from '../lib/chatCopyTargets'
+import {
+  resolveCopyActions,
+  selectionContainsPoint,
+  selectionSignature,
+  type CopyAction,
+} from '../lib/chatCopyTargets'
 import { writeText } from '../utils/clipboard'
 import { useConnectionStore } from '../store/connection'
 
@@ -22,10 +27,19 @@ interface OpenMenu {
   actions: CopyAction[]
 }
 
-function hasSelection(): boolean {
-  const sel = typeof window !== 'undefined' ? window.getSelection() : null
-  return !!sel && !sel.isCollapsed && sel.toString() !== ''
+/** What was true when the button went down, for one possible context-menu gesture. */
+interface DownSample {
+  x: number
+  y: number
+  t: number
+  /** The pointer was inside the user's own selection. */
+  inSelection: boolean
+  /** Selection identity at that moment. */
+  signature: string
 }
+
+const SAME_GESTURE_PX = 4
+const SAME_GESTURE_MS = 1500
 
 export function useChatCopyMenu(): {
   onContextMenu: (e: ReactMouseEvent) => void
@@ -33,25 +47,56 @@ export function useChatCopyMenu(): {
   menu: ReactElement | null
 } {
   const [open, setOpen] = useState<OpenMenu | null>(null)
-  // Some browsers select the word under the pointer when the right button goes
-  // down, which would make every right-click look like "the user selected
-  // something". Remember whether text was selected BEFORE that mousedown.
-  const selectedBeforeRightDown = useRef<boolean | null>(null)
+  const sample = useRef<DownSample | null>(null)
 
+  // Right button, or Ctrl + primary button (opens a context menu on macOS).
+  // Browsers select the word under the pointer around a right-click, so the
+  // "was the user right-clicking their own selection" question is answered
+  // here, before that happens, and only for this gesture.
   const onMouseDown = useCallback((e: ReactMouseEvent) => {
-    selectedBeforeRightDown.current = e.button === 2 ? hasSelection() : null
+    const opensMenu = e.button === 2 || (e.button === 0 && e.ctrlKey)
+    sample.current = opensMenu
+      ? {
+          x: e.clientX,
+          y: e.clientY,
+          t: Date.now(),
+          inSelection: selectionContainsPoint(e.clientX, e.clientY),
+          signature: selectionSignature(),
+        }
+      : null
   }, [])
 
   const onContextMenu = useCallback((e: ReactMouseEvent) => {
-    const before = selectedBeforeRightDown.current
-    selectedBeforeRightDown.current = null
-    if (e.shiftKey) return
-    const userHadSelection = before === null ? hasSelection() : before
-    if (userHadSelection) return
-    const actions = resolveCopyActions(e.target, e.clientX, e.clientY)
-    if (!actions || actions.length === 0) return
-    e.preventDefault()
-    setOpen({ x: e.clientX, y: e.clientY, actions })
+    const down = sample.current
+    sample.current = null
+    try {
+      if (e.shiftKey) return
+      const sameGesture =
+        down !== null &&
+        Math.abs(down.x - e.clientX) <= SAME_GESTURE_PX &&
+        Math.abs(down.y - e.clientY) <= SAME_GESTURE_PX &&
+        Date.now() - down.t <= SAME_GESTURE_MS
+      const rightClickingSelection = sameGesture
+        ? down.inSelection
+        : selectionContainsPoint(e.clientX, e.clientY)
+      if (rightClickingSelection) return
+      const actions = resolveCopyActions(e.target, e.clientX, e.clientY)
+      if (!actions || actions.length === 0) return
+      e.preventDefault()
+      setOpen({ x: e.clientX, y: e.clientY, actions })
+      // The browser selected the word under the pointer for this click: drop it
+      // so it cannot make the next right-click look like a user selection.
+      if (sameGesture) {
+        const reconcile = () => {
+          if (selectionSignature() !== down.signature) window.getSelection()?.removeAllRanges()
+        }
+        reconcile()
+        setTimeout(reconcile, 0)
+      }
+    } catch (err) {
+      // Never break the chat over a convenience menu: leave the browser menu alone.
+      console.warn('[chat-copy-menu] right-click handling failed; browser menu left alone', err)
+    }
   }, [])
 
   const dismiss = useCallback(() => setOpen(null), [])
