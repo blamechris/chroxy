@@ -532,18 +532,10 @@ export class DockerSession extends CliSession {
     const rl = createInterface({ input: child.stdout })
     this._rl = rl
 
-    rl.on('line', (line) => {
-      // #9267: a retired client's late output must not reach the session.
-      if (this._child !== child) return
-      if (!line.trim()) return
-      let data
-      try {
-        data = JSON.parse(line)
-      } catch {
-        return
-      }
-      this._handleEvent(data)
-    })
+    // #9653: the one shared line path (the host provider uses it too): it drops a retired
+    // client's late output (#9267), skips blank/bad lines, and re-arms the silence timers
+    // so the soft warning, hard timeout and stall watchdog measure time since the last output.
+    rl.on('line', (line) => this._handleStdoutLine(line, child))
 
     // Log stderr for debugging
     const stderrRL = createInterface({ input: child.stderr })
