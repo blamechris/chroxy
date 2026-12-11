@@ -399,13 +399,16 @@ if (typeof mock.module !== 'function') {
     })
     it('an idle-time tool_use (a backgrounded subagent\'s sidechain) leaves nothing behind for the next turn', async (t) => {
       const session = await startedSession(wd.opts)
-      for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout']) {
-        if (session[k]) { clearTimeout(session[k]); session[k] = null }
-      }
       assert.equal(session._isBusy, false)
       session._rl.emit('line', assistantWithTool('side-1'))
       assert.equal(session._turnToolIds.size, 0, 'not tracked while idle')
       session._turnToolIds.add('stale') // and whatever else got in is dropped when a turn starts
+      // The idle line above re-armed the silence timers on the REAL clock. Clear them before the
+      // mock clock is enabled: once it is, the production re-arm's clearTimeout is the mocked one,
+      // which cannot cancel a real timer, so they would outlive the test and keep the runner alive.
+      for (const k of ['_resultTimeout', '_hardTimeout', '_streamStallTimeout']) {
+        if (session[k]) { clearTimeout(session[k]); session[k] = null }
+      }
       t.mock.timers.enable({ apis: ['setTimeout'] })
       await session.sendMessage('new turn')
       assert.equal(session._turnToolIds.size, 0)
