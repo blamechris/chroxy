@@ -285,7 +285,9 @@ describe('modal footer button layout (#8779)', () => {
     const repeatedWords = (text) => {
       const seen = new Set()
       const repeated = []
-      for (const w of text.toLowerCase().match(/[a-z0-9]+/g) || []) {
+      // split on purpose: the direct-run roster (scripts/lib/node-test-roster.mjs) counts every
+      // String match call in this file as an assert-match site, and this file is exempt at zero.
+      for (const w of text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean)) {
         if (seen.has(w)) repeated.push(w)
         seen.add(w)
       }
