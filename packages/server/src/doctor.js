@@ -11,6 +11,7 @@ import { isShellShim, buildBinaryProvenanceOptions } from './utils/preflight.js'
 import { verifyProvenance as defaultVerifyProvenance, PROVENANCE_STATUS } from './utils/verify-provenance.js'
 import { prepareSpawn } from './utils/win-spawn.js'
 import { buildClaudeLaunchEnv } from './utils/spawn-env.js'
+import { CLAUDE_LOGIN_KINDS, claudeAuthStatusArgs, classifyClaudeAuthStatus, describeClaudeLogin } from './claude-login-kind.js'
 import { cloudflaredInstallHint } from './platform.js'
 import { getProvider, DEFAULT_PROVIDER, resolveDaemonDefaultProvider } from './providers.js'
 import { registerAnthropicCompatibleProviders } from './anthropic-compatible-session.js'
@@ -396,9 +397,52 @@ const CLAUDE_LOGIN_UNREADABLE_MESSAGE = `Could not read the login state from \`c
  * @returns {{ name: string, status: 'pass'|'warn', message: string } | null}
  */
 export function checkClaudeLogin(deps = {}) {
+  // `probed` is a probe result the caller already holds (runDoctorChecks reads the
+  // login ONCE for the Billing and Claude login rows, so one `claude auth status`
+  // serves both and the two rows cannot be built from different readings).
+  const probed = deps.probed || probeClaudeLogin(deps)
+  if (probed.outcome === 'no-binary') return null // the binary row says so
+
+  const NAME = 'Claude login'
+  if (probed.outcome === 'read') {
+    const status = probed.status
+    if (status?.loggedIn === true) {
+      const how = [status.authMethod, status.subscriptionType].filter((v) => typeof v === 'string' && v.length > 0)
+      return { name: NAME, status: 'pass', message: how.length > 0 ? `Logged in (${how.join(', ')})` : 'Logged in' }
+    }
+    if (status?.loggedIn === false) {
+      return {
+        name: NAME,
+        status: 'warn',
+        message: isRunningInContainer()
+          ? `Not logged in — claude-sdk needs a credential: ${CLAUDE_CONTAINER_CREDENTIAL_ADVICE}.`
+          : `Not logged in — run \`${CLAUDE_LOGIN_COMMAND}\` on this host. claude-tui needs it; claude-sdk needs it unless ANTHROPIC_API_KEY is set.`,
+      }
+    }
+  }
+  return { name: NAME, status: 'warn', message: CLAUDE_LOGIN_UNREADABLE_MESSAGE }
+}
+
+/**
+ * Run `claude auth status --json` once and report what came back, without
+ * deciding what it means for a row (#9659: the Billing row and the Claude login
+ * row both read it).
+ *
+ * `outcome`: `no-binary` — `claude` cannot be run (missing, unhealthy, blocked by
+ * the provenance gate); `unreadable` — it ran but the output could not be read
+ * (timeout, unparseable); `read` — `status` is the parsed JSON. A non-zero exit
+ * that still carries stdout is read: `claude auth status` exits 1 when logged out
+ * but prints its JSON. The probe's env drops ANTHROPIC_API_KEY the way claude-tui
+ * drops it from the PTY's, so it reports the saved login, not an env key.
+ *
+ * Takes the same deps as `checkClaudeLogin`.
+ *
+ * @returns {{ outcome: 'no-binary'|'unreadable'|'read', status?: object }}
+ */
+export function probeClaudeLogin(deps = {}) {
   const {
     // Same prepareSpawn routing as the version probe's default (#6484). The args
-    // are always the literal ['auth', 'status', '--json'] from the one call below.
+    // are always the one claudeAuthStatusArgs() argv from the call below.
     exec = (bin, args, { env }) => {
       const s = prepareSpawn(bin, args)
       return execFileSync(s.command, s.args, { encoding: 'utf-8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], env, ...s.options })
@@ -411,21 +455,20 @@ export function checkClaudeLogin(deps = {}) {
     env = process.env,
   } = deps
   const probe = resolveClaudeProbeBinary({ candidates, resolveBinary: resolveClaudeBinary, verify, provenance, verifyProvenance }, 'claude login')
-  if (!probe) return null
+  if (!probe) return { outcome: 'no-binary' }
 
-  const NAME = 'Claude login'
   const probeEnv = buildClaudeLaunchEnv(env)
   delete probeEnv.ANTHROPIC_API_KEY
 
   let stdout
   try {
-    stdout = exec(probe.execPath, ['auth', 'status', '--json'], { env: probeEnv })
+    stdout = exec(probe.execPath, claudeAuthStatusArgs(), { env: probeEnv })
   } catch (err) {
-    if (err?.code === 'ENOENT') return null // claude missing — the binary row says so
+    if (err?.code === 'ENOENT') return { outcome: 'no-binary' }
     if (typeof err?.status === 'number' && typeof err.stdout === 'string') {
       stdout = err.stdout // exit 1 = logged out, JSON still on stdout
     } else {
-      return { name: NAME, status: 'warn', message: CLAUDE_LOGIN_UNREADABLE_MESSAGE }
+      return { outcome: 'unreadable' }
     }
   }
 
@@ -433,22 +476,10 @@ export function checkClaudeLogin(deps = {}) {
   try {
     status = JSON.parse(String(stdout || ''))
   } catch {
-    return { name: NAME, status: 'warn', message: CLAUDE_LOGIN_UNREADABLE_MESSAGE }
+    return { outcome: 'unreadable' }
   }
-  if (status?.loggedIn === true) {
-    const how = [status.authMethod, status.subscriptionType].filter((v) => typeof v === 'string' && v.length > 0)
-    return { name: NAME, status: 'pass', message: how.length > 0 ? `Logged in (${how.join(', ')})` : 'Logged in' }
-  }
-  if (status?.loggedIn === false) {
-    return {
-      name: NAME,
-      status: 'warn',
-      message: isRunningInContainer()
-        ? `Not logged in — claude-sdk needs a credential: ${CLAUDE_CONTAINER_CREDENTIAL_ADVICE}.`
-        : `Not logged in — run \`${CLAUDE_LOGIN_COMMAND}\` on this host. claude-tui needs it; claude-sdk needs it unless ANTHROPIC_API_KEY is set.`,
-    }
-  }
-  return { name: NAME, status: 'warn', message: CLAUDE_LOGIN_UNREADABLE_MESSAGE }
+  if (!status || typeof status !== 'object') return { outcome: 'unreadable' }
+  return { outcome: 'read', status }
 }
 
 /**
@@ -947,8 +978,37 @@ export async function runDoctorChecks({
   // before spawn, so the env var doesn't change its class; only claude-sdk honours
   // it here, matching sdk-session's auth resolution.
   const apiKeyAuth = effectiveDefault === 'claude-sdk' && Boolean(process.env.ANTHROPIC_API_KEY)
+  // #9659: a claude-sdk / claude default uses whatever the host `claude` login is.
+  // OAuth credentials on disk say nothing about that (a Console login keeps them),
+  // so the label follows `claude auth status`: read ONCE here and handed to the
+  // Claude login row below, so the two rows cannot disagree. claude-sdk with an
+  // env ANTHROPIC_API_KEY is already an API-key class and never looks.
+  const loginKindApplies = (effectiveDefault === 'claude-sdk' && !apiKeyAuth) || effectiveDefault === 'claude-cli'
+  let loginProbe = null
+  if (loginKindApplies) {
+    loginProbe = probeClaudeLogin({ provenance: provenanceOptions, verifyProvenance, ...claudeLoginDeps })
+  }
+  const hostLogin = loginProbe?.outcome === 'read' ? classifyClaudeAuthStatus(loginProbe.status) : null
   const meteredWarnings = detectSilentMeteredDefault(effectiveDefault, now, { apiKeyAuth })
-  if (meteredWarnings.length > 0) {
+  if (hostLogin?.kind === CLAUDE_LOGIN_KINDS.API_KEY) {
+    checks.push({
+      name: 'Billing',
+      status: 'warn',
+      message: `Default provider '${effectiveDefault}' — the host claude login is an API key (${describeClaudeLogin(hostLogin)}), so sessions bill that API account per token, not your subscription. Run \`claude auth logout\` then \`${CLAUDE_LOGIN_COMMAND}\` and choose claude.ai to use your subscription.`,
+    })
+  } else if (loginKindApplies && (hostLogin?.kind === CLAUDE_LOGIN_KINDS.UNKNOWN || loginProbe?.outcome !== 'read')) {
+    // Could not tell: not subscription as a fact, and not an error either. A
+    // missing / blocked `claude` is already reported by the binary row, so that
+    // case does not add a second warning, only an honest label.
+    const why = hostLogin ? '`claude auth status` returned an unrecognised answer'
+      : loginProbe.outcome === 'no-binary' ? 'no runnable `claude` to ask'
+        : '`claude auth status` could not be read'
+    checks.push({
+      name: 'Billing',
+      status: loginProbe?.outcome === 'no-binary' ? 'pass' : 'warn',
+      message: `Default provider '${effectiveDefault}' — billing follows the host claude login (your subscription for claude.ai, per-token for an API key); the login kind could not be confirmed (${why}).`,
+    })
+  } else if (meteredWarnings.length > 0) {
     checks.push({ name: 'Billing', status: 'warn', message: meteredWarnings[0].message })
   } else {
     const billingClass = billingClassForProvider(effectiveDefault, now, { apiKeyAuth })
@@ -1015,6 +1075,8 @@ export async function runDoctorChecks({
       provenance: provenanceOptions,
       verifyProvenance,
       ...claudeLoginDeps,
+      // The Billing row already read it (same deps), so don't spawn twice.
+      ...(loginProbe ? { probed: loginProbe } : {}),
     })
     if (loginCheck) checks.push(loginCheck)
   }

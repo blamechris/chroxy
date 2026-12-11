@@ -208,6 +208,14 @@ describe('runDoctorChecks', () => {
   describe('Billing check (#5821)', () => {
     const AFTER = Date.UTC(2026, 5, 16) // one day into the programmatic-credit era
     const BEFORE = Date.UTC(2026, 5, 1) // before the cutover
+    // #9659: the claude-sdk Billing row reads the host `claude` login. Inject a
+    // claude.ai subscription login so these cases never run a real `claude` and
+    // never depend on whichever login this machine happens to hold.
+    const SUBSCRIPTION_LOGIN = {
+      exec: () => JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', subscriptionType: 'max' }),
+      resolveBinary: () => '/fixture/claude',
+      candidates: [],
+    }
 
     // The claude-sdk billing class depends on ANTHROPIC_API_KEY (env → api-key
     // billing). Pin the env per test so results don't depend on the dev/CI shell.
@@ -229,7 +237,7 @@ describe('runDoctorChecks', () => {
       const savedEra = process.env.CHROXY_PROGRAMMATIC_CREDIT_ERA
       process.env.CHROXY_PROGRAMMATIC_CREDIT_ERA = '1'
       try {
-        const { checks } = await withEnv(null, () => runDoctorChecks({ providers: ['claude-sdk'], now: AFTER }))
+        const { checks } = await withEnv(null, () => runDoctorChecks({ providers: ['claude-sdk'], claudeLoginDeps: SUBSCRIPTION_LOGIN, now: AFTER }))
         const billing = checks.find(c => c.name === 'Billing')
         assert.ok(billing)
         assert.equal(billing.status, 'warn')
@@ -255,7 +263,7 @@ describe('runDoctorChecks', () => {
       delete process.env.CHROXY_PROGRAMMATIC_CREDIT_ERA
       try {
         for (const now of [AFTER, Date.UTC(2027, 0, 1)]) {
-          const { checks } = await withEnv(null, () => runDoctorChecks({ providers: ['claude-sdk'], now }))
+          const { checks } = await withEnv(null, () => runDoctorChecks({ providers: ['claude-sdk'], claudeLoginDeps: SUBSCRIPTION_LOGIN, now }))
           const billing = checks.find(c => c.name === 'Billing')
           assert.ok(billing)
           assert.equal(/metered programmatic-credit pool/.test(billing.message), false, `warned at ${now}`)
@@ -267,7 +275,7 @@ describe('runDoctorChecks', () => {
     })
 
     it('does NOT warn for claude-sdk when ANTHROPIC_API_KEY is set (BYOK)', async () => {
-      const { checks } = await withEnv('sk-test-key', () => runDoctorChecks({ providers: ['claude-sdk'], now: AFTER }))
+      const { checks } = await withEnv('sk-test-key', () => runDoctorChecks({ providers: ['claude-sdk'], claudeLoginDeps: SUBSCRIPTION_LOGIN, now: AFTER }))
       const billing = checks.find(c => c.name === 'Billing')
       assert.ok(billing)
       assert.equal(billing.status, 'pass')
@@ -296,7 +304,7 @@ describe('runDoctorChecks', () => {
 
     it('era flag OFF: does not announce the paused 2026-06-15 cutover, before or after the date (#8278)', async () => {
       for (const now of [BEFORE, AFTER]) {
-        const { checks } = await withEra(null, () => withEnv(null, () => runDoctorChecks({ providers: ['claude-sdk'], now })))
+        const { checks } = await withEra(null, () => withEnv(null, () => runDoctorChecks({ providers: ['claude-sdk'], claudeLoginDeps: SUBSCRIPTION_LOGIN, now })))
         const billing = checks.find(c => c.name === 'Billing')
         assert.ok(billing)
         assert.equal(billing.status, 'pass')
@@ -306,7 +314,7 @@ describe('runDoctorChecks', () => {
     })
 
     it('era flag ON before the announced date: still surfaces the upcoming cutover date (#8278)', async () => {
-      const { checks } = await withEra('1', () => withEnv(null, () => runDoctorChecks({ providers: ['claude-sdk'], now: BEFORE })))
+      const { checks } = await withEra('1', () => withEnv(null, () => runDoctorChecks({ providers: ['claude-sdk'], claudeLoginDeps: SUBSCRIPTION_LOGIN, now: BEFORE })))
       const billing = checks.find(c => c.name === 'Billing')
       assert.ok(billing)
       assert.equal(billing.status, 'pass')

@@ -1,0 +1,192 @@
+import { describe, it, beforeEach, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  CLAUDE_LOGIN_KINDS,
+  apiKeyLoginAuth,
+  claudeAuthStatusArgs,
+  classifyClaudeAuthStatus,
+  classifyClaudeAuthStatusOutput,
+  describeClaudeLogin,
+  enableClaudeLoginProbe,
+  getClaudeLoginKind,
+  isApiKeySource,
+  keySourceContradictsBillingClass,
+  refreshClaudeLoginKind,
+  _resetClaudeLoginKindForTests,
+  _setClaudeLoginKindForTests,
+} from '../src/claude-login-kind.js'
+import { BILLING_CLASSES } from '../src/billing-class.js'
+
+// Console login as `claude auth status --json` reports it (#9659). No account
+// or organisation field is modelled: classification never reads one.
+const consoleKeyLogin = { loggedIn: true, authMethod: 'api_key', apiProvider: 'firstParty', apiKeySource: '/login managed key' }
+const subscriptionLogin = { loggedIn: true, authMethod: 'claude.ai', apiProvider: 'firstParty', subscriptionType: 'max' }
+
+describe('classifyClaudeAuthStatus (#9659)', () => {
+  it('a claude.ai login with no key source is a subscription', () => {
+    const login = classifyClaudeAuthStatus(subscriptionLogin)
+    assert.equal(login.kind, CLAUDE_LOGIN_KINDS.SUBSCRIPTION)
+    assert.equal(login.subscriptionType, 'max')
+  })
+
+  it('treats an absent, empty or "none" key source as no key source', () => {
+    for (const apiKeySource of [undefined, null, '', '  ', 'none', 'NONE']) {
+      const login = classifyClaudeAuthStatus({ ...subscriptionLogin, apiKeySource })
+      assert.equal(login.kind, CLAUDE_LOGIN_KINDS.SUBSCRIPTION, `apiKeySource=${JSON.stringify(apiKeySource)}`)
+    }
+  })
+
+  it('a Console login (authMethod api_key) is an API key', () => {
+    const login = classifyClaudeAuthStatus(consoleKeyLogin)
+    assert.equal(login.kind, CLAUDE_LOGIN_KINDS.API_KEY)
+    assert.equal(login.authMethod, 'api_key')
+    assert.equal(login.apiKeySource, '/login managed key')
+  })
+
+  it('a non-empty key source makes it an API key even when the method says claude.ai', () => {
+    const login = classifyClaudeAuthStatus({ ...subscriptionLogin, apiKeySource: 'ANTHROPIC_API_KEY' })
+    assert.equal(login.kind, CLAUDE_LOGIN_KINDS.API_KEY)
+  })
+
+  it('an explicit loggedIn:false is logged-out', () => {
+    assert.equal(classifyClaudeAuthStatus({ loggedIn: false }).kind, CLAUDE_LOGIN_KINDS.LOGGED_OUT)
+  })
+
+  it('anything it cannot place is unknown, never subscription and never an error', () => {
+    const cases = [
+      null, undefined, 'x', 42, [], {},
+      { loggedIn: true }, // no method
+      { loggedIn: true, authMethod: 'oauth_token' }, // a method this reader does not recognise
+      { authMethod: 'claude.ai' }, // no logged-in field at all
+    ]
+    for (const input of cases) {
+      assert.equal(classifyClaudeAuthStatus(input).kind, CLAUDE_LOGIN_KINDS.UNKNOWN, JSON.stringify(input))
+    }
+  })
+
+  it('classifies raw stdout and treats unparseable output as unknown', () => {
+    assert.equal(classifyClaudeAuthStatusOutput(JSON.stringify(consoleKeyLogin)).kind, CLAUDE_LOGIN_KINDS.API_KEY)
+    for (const out of ['', 'not json', '{', undefined]) {
+      assert.equal(classifyClaudeAuthStatusOutput(out).kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+    }
+  })
+
+  it('strips control characters and caps the labels it will print', () => {
+    const login = classifyClaudeAuthStatus({ ...consoleKeyLogin, authMethod: 'api\u001b[31m_key', apiKeySource: 'x'.repeat(500) })
+    assert.equal(/[\u0000-\u001f]/.test(login.authMethod), false)
+    assert.ok(login.apiKeySource.length <= 80)
+  })
+
+  it('describeClaudeLogin names the method and the key source', () => {
+    assert.equal(describeClaudeLogin(classifyClaudeAuthStatus(consoleKeyLogin)), 'api_key, key source /login managed key')
+    assert.equal(describeClaudeLogin({ authMethod: 'api_key' }), 'api_key')
+  })
+
+  it('the auth status argv is a fresh copy each call', () => {
+    const a = claudeAuthStatusArgs()
+    assert.deepEqual(a, ['auth', 'status', '--json'])
+    a.push('--settings')
+    assert.deepEqual(claudeAuthStatusArgs(), ['auth', 'status', '--json'])
+  })
+})
+
+describe('apiKeyLoginAuth (#9659)', () => {
+  it('labels the provider as an API-key login, not a subscription', () => {
+    const auth = apiKeyLoginAuth(classifyClaudeAuthStatus(consoleKeyLogin), ['ANTHROPIC_API_KEY'])
+    assert.equal(auth.billingClass, BILLING_CLASSES.API_KEY)
+    assert.equal(auth.source, 'env') // the existing "API key" tone
+    assert.equal(auth.ready, true)
+    assert.ok(/API key/.test(auth.detail) && /api_key/.test(auth.detail), auth.detail)
+    assert.equal(/Included|subscription\)/.test(auth.detail), false)
+  })
+})
+
+describe('the credential a session reports (#9659)', () => {
+  it('only a key source other than oauth is an API key', () => {
+    for (const src of ['user', 'project', 'org', 'temporary']) assert.equal(isApiKeySource(src), true, src)
+    for (const src of ['oauth', 'OAuth', 'none', '', null, undefined, 5]) assert.equal(isApiKeySource(src), false, String(src))
+  })
+
+  it('contradicts only a subscription or credit-pool label', () => {
+    assert.equal(keySourceContradictsBillingClass('user', BILLING_CLASSES.SUBSCRIPTION), true)
+    assert.equal(keySourceContradictsBillingClass('user', BILLING_CLASSES.PROGRAMMATIC_CREDIT), true)
+    assert.equal(keySourceContradictsBillingClass('user', BILLING_CLASSES.API_KEY), false)
+    assert.equal(keySourceContradictsBillingClass('oauth', BILLING_CLASSES.SUBSCRIPTION), false)
+    assert.equal(keySourceContradictsBillingClass(undefined, BILLING_CLASSES.SUBSCRIPTION), false)
+  })
+})
+
+describe('the cached login kind (#9659)', () => {
+  beforeEach(() => _resetClaudeLoginKindForTests())
+  afterEach(() => _resetClaudeLoginKindForTests())
+
+  it('is unknown, and spawns nothing, until the daemon enables the probe', async () => {
+    assert.equal(getClaudeLoginKind().kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+    const result = await refreshClaudeLoginKind()
+    assert.equal(result.kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+    assert.equal(getClaudeLoginKind().kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+  })
+
+  it('probes once with the shared argv, without ANTHROPIC_API_KEY, and caches the answer', async () => {
+    const calls = []
+    const saved = process.env.ANTHROPIC_API_KEY
+    process.env.ANTHROPIC_API_KEY = ['sk', 'ant', 'fixture'].join('-')
+    try {
+      enableClaudeLoginProbe({
+        resolveBinary: () => '/fixture/claude',
+        run: async (opts) => { calls.push(opts); return { status: 0, stdout: JSON.stringify(consoleKeyLogin), stderr: '' } },
+      })
+      await refreshClaudeLoginKind()
+    } finally {
+      if (saved === undefined) delete process.env.ANTHROPIC_API_KEY
+      else process.env.ANTHROPIC_API_KEY = saved
+    }
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].binary, '/fixture/claude')
+    assert.deepEqual(calls[0].args, ['auth', 'status', '--json'])
+    assert.equal(calls[0].env.ANTHROPIC_API_KEY, undefined)
+    assert.equal(getClaudeLoginKind().kind, CLAUDE_LOGIN_KINDS.API_KEY)
+  })
+
+  it('does not probe again inside the TTL, shares one in-flight probe, and re-probes after it', async () => {
+    let clock = 1_000
+    let calls = 0
+    let release
+    const gate = new Promise((r) => { release = r })
+    enableClaudeLoginProbe({
+      resolveBinary: () => '/fixture/claude',
+      ttlMs: 60_000,
+      now: () => clock,
+      run: async () => { calls++; await gate; return { status: 0, stdout: JSON.stringify(subscriptionLogin), stderr: '' } },
+    })
+    const first = refreshClaudeLoginKind()
+    const second = refreshClaudeLoginKind()
+    release()
+    await Promise.all([first, second])
+    assert.equal(calls, 1, 'concurrent refreshes share one spawn')
+    await refreshClaudeLoginKind()
+    assert.equal(calls, 1, 'inside the TTL nothing spawns')
+    clock += 60_001
+    await refreshClaudeLoginKind()
+    assert.equal(calls, 2, 'after the TTL it asks again')
+  })
+
+  it('a failing probe leaves the login unknown and never rejects', async () => {
+    enableClaudeLoginProbe({
+      resolveBinary: () => '/fixture/claude',
+      run: async () => { throw Object.assign(new Error('spawn claude ENOENT'), { code: 'ENOENT' }) },
+    })
+    const result = await refreshClaudeLoginKind()
+    assert.equal(result.kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+  })
+
+  it('a thrown binary resolution leaves the login unknown too', async () => {
+    enableClaudeLoginProbe({ resolveBinary: () => { throw new Error('boom') }, run: async () => ({ status: 0, stdout: '{}' }) })
+    assert.equal((await refreshClaudeLoginKind()).kind, CLAUDE_LOGIN_KINDS.UNKNOWN)
+  })
+
+  it('the test seam sets the cached answer', () => {
+    _setClaudeLoginKindForTests({ kind: CLAUDE_LOGIN_KINDS.API_KEY })
+    assert.equal(getClaudeLoginKind().kind, CLAUDE_LOGIN_KINDS.API_KEY)
+  })
+})

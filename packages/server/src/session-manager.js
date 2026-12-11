@@ -11,6 +11,7 @@ import { getProvider, getProviderAuthInfo, DEFAULT_PROVIDER } from './providers.
 import { isClaudeProvider, CLAUDE_NEW_SESSION_DEFAULT_MODEL } from './models.js'
 import { classifyClaudeModelRequest } from './claude-model-request.js'
 import { billingClassForProvider, BILLING_CLASSES } from './billing-class.js'
+import { keySourceContradictsBillingClass } from './claude-login-kind.js'
 import { MonthlyProgrammaticBudgetManager } from './billing-budget.js'
 import { runProviderPreflight, buildBinaryProvenanceOptions, ProviderBinaryNotFoundError, ProviderBinaryQuarantinedError, ProviderBinaryProvenanceError, ProviderBinaryUnsupportedError, ProviderBinaryVersionError, ProviderCredentialMissingError } from './utils/preflight.js'
 import { GIT } from './git.js'
@@ -3356,6 +3357,13 @@ export class SessionManager extends EventEmitter {
           billingClass = undefined
         }
         if (!billingClass) billingClass = billingClassForProvider(resolvedProvider, Date.now())
+      }
+      // #9659: the credential the session itself reported using beats the label
+      // derived from the host's login. A key in use under a subscription label
+      // is shown as api-key, so the dashboard never says "Included" for a turn
+      // that bills an API account.
+      if (keySourceContradictsBillingClass(entry.session.observedApiKeySource, billingClass)) {
+        billingClass = BILLING_CLASSES.API_KEY
       }
       list.push({
         sessionId,
@@ -7250,6 +7258,10 @@ export class SessionManager extends EventEmitter {
         billingClass = undefined
       }
       if (!billingClass) billingClass = billingClassForProvider(usageProvider, Date.now())
+    }
+    // #9659: same correction as the session list — a key in use is api-key.
+    if (keySourceContradictsBillingClass(entry.session.observedApiKeySource, billingClass)) {
+      billingClass = BILLING_CLASSES.API_KEY
     }
     // Shallow-copy on emit so a subscriber that mutates the payload
     // can't corrupt the canonical accumulator (#4072 review-prep).

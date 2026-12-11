@@ -76,6 +76,8 @@ import { createPrincipalBrakes } from './principal-brakes.js'
 import { PrincipalJournal } from './principal-journal.js'
 import { StatusLineManager } from './statusline.js'
 import { warnIfClaudeConfigDirUnusable } from './utils/claude-config-dir.js'
+import { enableClaudeLoginProbe, refreshClaudeLoginKind } from './claude-login-kind.js'
+import { resolveClaudeBinary } from './utils/claude-binary.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = dirname(__filename)
@@ -1153,6 +1155,13 @@ export async function startCliServer(config) {
   const livenessBackend = new LivenessDockerBackend()
   const containerInspect = (containerId) =>
     inspectContainerLiveness((cid) => livenessBackend.getEnvironmentStatus(cid), containerId)
+
+  // #9659: the daemon (and only the daemon) learns the kind of login the host
+  // `claude` uses, so the claude-sdk / claude billing labels can tell a claude.ai
+  // subscription from a Console API key. One `claude auth status` now, then at most
+  // one per minute when a provider's auth is read. A failure leaves it `unknown`.
+  enableClaudeLoginProbe({ resolveBinary: resolveClaudeBinary })
+  void refreshClaudeLoginKind()
 
   // 1. Create session manager
   // (#8967 — registered right after construction below, so a live Claude model

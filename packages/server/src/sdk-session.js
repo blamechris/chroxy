@@ -30,6 +30,8 @@ import { formatIdleDuration } from './session-timeout-manager.js'
 import { detectThinkingKeyword } from './detect-thinking-keyword.js'
 import { BILLING_CLASSES, isProgrammaticCreditEra } from './billing-class.js'
 import { CLAUDE_LOGIN_COMMAND, CLAUDE_CONTAINER_CREDENTIAL_ADVICE } from './utils/claude-login-command.js'
+import { hasClaudeOAuthCreds } from './auth-probes.js'
+import { CLAUDE_LOGIN_KINDS, apiKeyLoginAuth, getClaudeLoginKind, keySourceContradictsBillingClass, refreshClaudeLoginKind } from './claude-login-kind.js'
 import { isRunningInContainer } from './bind-host.js'
 import { buildSpawnEnv } from './utils/spawn-env.js'
 import { classifyAuthCause } from './utils/auth-cause.js'
@@ -577,6 +579,12 @@ export class SdkSession extends BaseSession {
     }
 
     if (helpers.hasClaudeOAuthCreds()) {
+      // #9659: OAuth credentials on disk are present for an API-key (Console)
+      // login too. The host `claude` login kind decides the label; this reads a
+      // cache (never spawns) and asks for a TTL-limited background refresh.
+      void refreshClaudeLoginKind()
+      const login = getClaudeLoginKind()
+      if (login.kind === CLAUDE_LOGIN_KINDS.API_KEY) return apiKeyLoginAuth(login, envVars)
       return {
         ready: true,
         source: 'oauth',
@@ -1024,6 +1032,28 @@ export class SdkSession extends BaseSession {
    * Start the SDK session. Creates the long-lived streaming input generator
    * and begins the query loop.
    */
+  /**
+   * #9659: the SDK `init` message states which credential THIS session is using
+   * (`apiKeySource`). Keep it and compare it with the billing class the provider
+   * advertised. A key in use under a subscription label is logged here; the
+   * session list carries the corrected class (see SessionManager.listSessions),
+   * which reaches clients with the turn-end `session_list`.
+   */
+  _recordObservedApiKeySource(apiKeySource) {
+    this.observedApiKeySource = typeof apiKeySource === 'string' && apiKeySource.trim() !== '' ? apiKeySource.trim() : null
+    let advertised
+    try {
+      advertised = this.constructor.resolveAuth(process.env, { hasClaudeOAuthCreds })?.billingClass
+    } catch {
+      advertised = undefined
+    }
+    if (keySourceContradictsBillingClass(this.observedApiKeySource, advertised)) {
+      ;(this._log || log).warn(
+        `Billing label mismatch: this session reported apiKeySource=${this.observedApiKeySource} (an API key), but the provider advertised billingClass=${advertised}. The session bills an API account per token; clients are shown api-key.`,
+      )
+    }
+  }
+
   start() {
     this._processReady = true
     log.info('Ready for messages')
@@ -1912,6 +1942,7 @@ export class SdkSession extends BaseSession {
                 this.bootedModel = msg.model
               }
               ;(this._log || log).info(`Session initialized: ${msg.session_id} (model: ${msg.model})`)
+              this._recordObservedApiKeySource(msg.apiKeySource)
               this.emit('ready', {
                 sessionId: msg.session_id,
                 model: msg.model,
