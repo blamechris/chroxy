@@ -99,6 +99,21 @@ export function buildAnswersMap(
 }
 
 /**
+ * The ONE rule for "this question counts as answered": a multi-select question
+ * always does (the SDK accepts zero selections for it), a single-select one
+ * does once a value is chosen. `computeCanSubmit` and the submit reason both
+ * read it, so the reason and the enabled state cannot disagree.
+ */
+export function isQuestionAnswered(
+  question: ChatMessageQuestion,
+  idx: number,
+  state: MultiQuestionFormState,
+): boolean {
+  if (question.multiSelect) return true
+  return state.singleSelectByIdx[idx] != null
+}
+
+/**
  * Submit is enabled only when every single-select question has a choice.
  * Multi-select questions are always allowed to be empty (the SDK accepts
  * zero selections for multi-select).
@@ -107,10 +122,21 @@ export function computeCanSubmit(
   questions: ChatMessageQuestion[],
   state: MultiQuestionFormState,
 ): boolean {
-  return questions.every((q, idx) => {
-    if (q.multiSelect) return true
-    return state.singleSelectByIdx[idx] != null
-  })
+  return questions.every((q, idx) => isQuestionAnswered(q, idx, state))
+}
+
+/**
+ * Why Submit is disabled (#8222): "Choose an answer for 2 more questions to
+ * submit." N counts the questions `isQuestionAnswered` rejects, so it is at
+ * least 1 exactly while `computeCanSubmit` is false. Null once Submit is enabled.
+ */
+export function deriveSubmitReason(
+  questions: ChatMessageQuestion[],
+  state: MultiQuestionFormState,
+): string | null {
+  const blocking = questions.reduce((n, q, idx) => (isQuestionAnswered(q, idx, state) ? n : n + 1), 0)
+  if (blocking === 0) return null
+  return `Choose an answer for ${blocking} more ${blocking === 1 ? 'question' : 'questions'} to submit.`
 }
 
 /**

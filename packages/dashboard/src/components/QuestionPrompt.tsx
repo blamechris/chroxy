@@ -42,6 +42,8 @@ import {
   // #5800 — the multi-question form state machine now lives in store-core.
   buildAnswersMap,
   computeCanSubmit,
+  // #8222 — why Submit is disabled, counted by the same rule as computeCanSubmit.
+  deriveSubmitReason,
   isSingleMultiSelectForm,
   setSingleSelect,
   toggleMultiSelect,
@@ -50,6 +52,7 @@ import {
   type MultiQuestionAnswersMap as SharedMultiQuestionAnswersMap,
 } from '@chroxy/store-core'
 import { isImeComposing } from '../utils/ime'
+import { DisabledReason, describedBy } from './DisabledReason'
 
 /**
  * #4735 — per-question answer payload emitted by the multi-question form.
@@ -302,7 +305,11 @@ export function MultiQuestionForm({ questions, onSelect }: MultiQuestionFormProp
     onSelect(buildAnswersMap(questions, { singleSelectByIdx, multiSelectByIdx }))
   }
 
-  const canSubmit = computeCanSubmit(questions, { singleSelectByIdx, multiSelectByIdx })
+  const formState = { singleSelectByIdx, multiSelectByIdx }
+  const canSubmit = computeCanSubmit(questions, formState)
+  // #8222: "N of M answered", only while Submit is disabled.
+  const submitReason = deriveSubmitReason(questions, formState)
+  const submitReasonId = `${labelIdPrefix}-submit-reason`
 
   return (
     <div className="question-prompt question-prompt--multi" data-testid="question-prompt-multi">
@@ -347,16 +354,20 @@ export function MultiQuestionForm({ questions, onSelect }: MultiQuestionFormProp
         </div>
         )
       })}
-      <button
-        type="button"
-        className="question-multi-submit"
-        data-testid="question-multi-submit"
-        disabled={!canSubmit}
-        aria-disabled={!canSubmit}
-        onClick={handleSubmit}
-      >
-        Submit
-      </button>
+      <div className="question-multi-submit-row">
+        <button
+          type="button"
+          className="question-multi-submit"
+          data-testid="question-multi-submit"
+          disabled={!canSubmit}
+          aria-disabled={!canSubmit}
+          aria-describedby={describedBy(submitReasonId, submitReason)}
+          onClick={handleSubmit}
+        >
+          Submit
+        </button>
+        <DisabledReason id={submitReasonId} reason={submitReason} testId="question-multi-submit-reason" />
+      </div>
     </div>
   )
 }

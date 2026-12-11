@@ -88,6 +88,21 @@ export { deriveComposerReadiness, providerInputReadinessFallback } from './compo
 export type { ComposerReadiness } from './composer-readiness'
 export { deriveWorktreeSwitch, WORKTREE_NEEDS_CWD_REASON, WORKTREE_NOT_GIT_REASON } from './worktree-switch'
 export type { WorktreeSwitchState } from './worktree-switch'
+// #8222: why a greyed-out control is greyed out, as visible text.
+export {
+  truncateReason,
+  deriveBlockedConnectionNotes,
+  CONNECTION_NOTE_LABEL_MAX,
+  CONNECTION_NOTE_MESSAGE_MAX,
+  derivePermissionModeNote,
+  plainModeLabel,
+  AUTO_GATE_OFF_NOTE,
+} from './disabled-control-reasons'
+export type {
+  BlockedConnectionInput,
+  BlockedConnectionNote,
+  PermissionModeNoteInput,
+} from './disabled-control-reasons'
 export { recoverRejectedComposer, ComposerRecoveryQueue } from './composer-recovery'
 export type { ComposerRecoveryResult } from './composer-recovery'
 export { buildInputMessage } from '@chroxy/protocol'
@@ -1181,6 +1196,8 @@ export {
   setSingleSelect,
   buildAnswersMap,
   computeCanSubmit,
+  isQuestionAnswered,
+  deriveSubmitReason,
   isSingleMultiSelectForm,
 } from './multi-question-form'
 export type {

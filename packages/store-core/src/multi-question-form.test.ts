@@ -1,8 +1,11 @@
 import { describe, it, expect } from 'vitest'
 import type { ChatMessageQuestion } from './types'
+import type { MultiQuestionFormState } from './multi-question-form'
 import {
   buildAnswersMap,
   computeCanSubmit,
+  deriveSubmitReason,
+  isQuestionAnswered,
   isSingleMultiSelectForm,
   setSingleSelect,
   toggleMultiSelect,
@@ -136,5 +139,51 @@ describe('isSingleMultiSelectForm (#5800)', () => {
 
   it('false for undefined / non-array', () => {
     expect(isSingleMultiSelectForm(undefined)).toBe(false)
+  })
+})
+
+describe('submit reason (#8222)', () => {
+  const empty: MultiQuestionFormState = { singleSelectByIdx: {}, multiSelectByIdx: {} }
+
+  it('a multi-select with nothing ticked is answered (the computeCanSubmit rule)', () => {
+    const questions = [singleQ('Q1'), multiQ('Q2')]
+    expect(isQuestionAnswered(questions[1], 1, empty)).toBe(true)
+    expect(isQuestionAnswered(questions[0], 0, empty)).toBe(false)
+  })
+
+  it('reason is present exactly while computeCanSubmit is false, across states', () => {
+    const forms: ChatMessageQuestion[][] = [
+      [singleQ('Q1')],
+      [multiQ('Q1')],
+      [singleQ('Q1'), multiQ('Q2')],
+      [multiQ('Q1'), multiQ('Q2')],
+      [singleQ('Q1'), singleQ('Q2'), singleQ('Q3')],
+    ]
+    const states: MultiQuestionFormState[] = [
+      empty,
+      { singleSelectByIdx: { 0: 'A' }, multiSelectByIdx: {} },
+      { singleSelectByIdx: { 0: 'A', 1: 'B', 2: 'A' }, multiSelectByIdx: { 0: ['X'] } },
+      { singleSelectByIdx: {}, multiSelectByIdx: { 0: [], 1: ['Y'] } },
+    ]
+    for (const questions of forms) {
+      for (const state of states) {
+        expect(deriveSubmitReason(questions, state) === null).toBe(computeCanSubmit(questions, state))
+      }
+    }
+  })
+
+  it('counts only the questions that still block Submit', () => {
+    const three = [singleQ('Q1'), singleQ('Q2'), singleQ('Q3')]
+    expect(deriveSubmitReason(three, empty)).toBe('Choose an answer for 3 more questions to submit.')
+    expect(deriveSubmitReason(three, { ...empty, singleSelectByIdx: { 0: 'A' } }))
+      .toBe('Choose an answer for 2 more questions to submit.')
+    expect(deriveSubmitReason(three, { ...empty, singleSelectByIdx: { 0: 'A', 2: 'B' } }))
+      .toBe('Choose an answer for 1 more question to submit.')
+  })
+
+  it('a single-select plus untouched multi-selects blocks on exactly one', () => {
+    const questions = [multiQ('Q1'), singleQ('Q2'), multiQ('Q3')]
+    expect(deriveSubmitReason(questions, empty)).toBe('Choose an answer for 1 more question to submit.')
+    expect(deriveSubmitReason(questions, { ...empty, singleSelectByIdx: { 1: 'A' } })).toBeNull()
   })
 })

@@ -8,10 +8,11 @@ import { useState, useEffect, useCallback, useRef, useMemo, useId, type Keyboard
 import { flushSync } from 'react-dom'
 import { isDirectoryListingDenial } from '@chroxy/protocol'
 import { Modal } from './Modal'
+import { DisabledReason, joinDescribedBy } from './DisabledReason'
 import { usePathAutocomplete } from '../hooks/usePathAutocomplete'
 import { DirectoryBrowser } from './DirectoryBrowser'
 import { useConnectionStore } from '../store/connection'
-import { buildProviderLimitationNote, deriveWorktreeSwitch, findModelEntry, isRetainedModel, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
+import { buildProviderLimitationNote, deriveBlockedConnectionNotes, derivePermissionModeNote, deriveWorktreeSwitch, findModelEntry, isRetainedModel, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
 import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
@@ -108,6 +109,14 @@ const PERMISSION_MODE_LABELS: Record<string, string> = {
   auto: 'Auto',
   plan: 'Plan',
 }
+
+// What the picker offers when the daemon has not reported a mode roster.
+const DEFAULT_PERMISSION_MODES: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'approve', label: 'Approve' },
+  { id: 'acceptEdits', label: 'Accept Edits' },
+  { id: 'auto', label: 'Auto' },
+  { id: 'plan', label: 'Plan' },
+]
 
 const PERMISSION_MODE_DESCRIPTIONS: Record<'default' | 'codex', Record<string, string>> = {
   default: {
@@ -677,15 +686,25 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // the picker exactly as it was (the server still enforces the gate itself).
   const autoPermissionModeGateOff = autoPermissionModeAllowed === false
   const selectedProviderAutoBlocked = selectedProviderAutoUnsupported || autoPermissionModeGateOff
-  // The REASON Auto cannot be picked, rendered in the Permissions section
+  // The REASON a mode cannot be picked, rendered in the Permissions section
   // itself (not only as a disabled option's tooltip), so a user sees why
   // before they create the session. The adapter reason wins: a provider with
-  // no Auto at all stays unavailable however the server is configured.
-  const autoUnavailableNote: string | null = selectedProviderAutoUnsupported
-    ? `Auto is unavailable for ${PROVIDER_LABELS[provider] || provider}: its adapter cannot intercept protected-path or secret-read actions before execution.`
-    : autoPermissionModeGateOff
-      ? 'Auto is disabled on this server: allowAutoPermissionMode is not enabled, so no session can switch to Auto. Set allowAutoPermissionMode: true in the server config file on the dev machine (Settings → Security in the desktop app), then restart the daemon.'
-      : null
+  // no Auto at all stays unavailable however the server is configured. #8222:
+  // the same note also names any other mode this provider cannot honour (Plan
+  // on claude-tui), which used to show only as an "(unavailable)" suffix.
+  const permissionModeRoster = availablePermissionModes.length > 0 ? availablePermissionModes : DEFAULT_PERMISSION_MODES
+  const otherUnsupportedModeLabels = permissionModeRoster
+    .filter(m => m.id !== 'auto' && !permissionModeSupport(m.id, selectedProviderInfo?.capabilities).supported)
+    .map(m => PERMISSION_MODE_LABELS[m.id] ?? m.label)
+  const autoUnavailableNote: string | null = derivePermissionModeNote({
+    providerLabel: PROVIDER_LABELS[provider] || provider,
+    autoAdapterUnsupported: selectedProviderAutoUnsupported,
+    autoGateOff: autoPermissionModeGateOff,
+    otherUnsupportedLabels: otherUnsupportedModeLabels,
+  })
+  // #8222: connections that cannot be picked, with the daemon's reason.
+  const blockedConnectionNotes = deriveBlockedConnectionNotes(selectedProviderInfo?.connections, connectionId)
+  const blockedConnectionIds = blockedConnectionNotes.map((_, i) => `connection-blocked-${i}`)
 
   // A mode selected for the previous provider must not survive a provider
   // switch when the new adapter cannot enforce it, or the server's gate is off.
@@ -1125,7 +1144,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
             }
           </select>
           {providerNotChosen && (
-            <span className="provider-fix-hint" role="alert" data-testid="provider-not-offered-notice">
+            <span id="provider-not-offered-notice" className="provider-fix-hint" role="alert" data-testid="provider-not-offered-notice">
               <span className="provider-fix-hint-body">
                 {providerNotOfferedText(defaultProvider, availableProviders)}
               </span>
@@ -1159,6 +1178,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 title={selectedConnection ? connectionOptionLabel(selectedConnection) : undefined}
                 value={connectionId}
                 onChange={e => setConnectionId(e.target.value)}
+                aria-describedby={joinDescribedBy(...blockedConnectionIds)}
               >
                 {selectedProviderInfo.connections.map(connection => (
                   <option
@@ -1171,6 +1191,18 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                   </option>
                 ))}
               </select>
+              {/* #8222: a blocked or unsupported connection is a disabled
+                  <option>, which can never become the selection, so the line
+                  below never shows its readiness message. List each one here.
+                  Text is the daemon's, rendered as plain text. */}
+              {blockedConnectionNotes.map((note, i) => (
+                <DisabledReason
+                  key={note.id}
+                  id={`connection-blocked-${i}`}
+                  reason={note.text}
+                  testId="connection-blocked-note"
+                />
+              ))}
               {selectedConnection ? (
                 <p className="field-hint" data-testid="agent-connection-route">
                   {selectedConnection.runtime.id} · {selectedConnection.execution.inference} inference · {selectedConnection.readiness.message}
@@ -1226,6 +1258,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           const detail = live?.detail
           return (
             <div
+              id="provider-fix-hint"
               className="provider-fix-hint"
               data-testid="provider-fix-hint"
               role="status"
@@ -1344,12 +1377,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
               {/* #4019: mode IDs come from availablePermissionModes. Labels
                   are reusable only when that active-session roster belongs to
                   the provider selected for this new session. */}
-              {(availablePermissionModes.length > 0 ? availablePermissionModes : [
-                { id: 'approve', label: 'Approve' },
-                { id: 'acceptEdits', label: 'Accept Edits' },
-                { id: 'auto', label: 'Auto' },
-                { id: 'plan', label: 'Plan' },
-              ]).map((m) => {
+              {permissionModeRoster.map((m) => {
                 // The auth roster describes the session active at handshake,
                 // which can differ from the provider selected in this form.
                 // Creation therefore keys support off the selected provider's
@@ -1551,6 +1579,10 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           onClick={submit}
           type="button"
           disabled={isCreating || selectedProviderUnready || providerNotChosen}
+          // #8222: tie the disabled button to the reason already on screen:
+          // the fix hint (provider/connection not ready) or the "choose a
+          // provider" notice. Only while that element is rendered.
+          aria-describedby={selectedProviderUnready ? 'provider-fix-hint' : providerNotChosen ? 'provider-not-offered-notice' : undefined}
           title={providerNotChosen ? 'Choose a provider first' : selectedProviderUnready ? 'Selected provider is not configured — see fix-hint above' : undefined}
         >
           {isCreating ? 'Creating...' : 'Create'}

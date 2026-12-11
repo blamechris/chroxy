@@ -5390,6 +5390,20 @@ button.sidebar-token-view-session-row:hover {
   cursor: not-allowed;
 }
 
+/* #8222: Submit, and under it the reason while it is disabled. The card is
+   sized by its content, so a line wider than the questions would widen the
+   card, and removing it on the last answer would narrow the card, re-wrap the
+   options above and move Submit. width:0 + min-width:100% takes the line out of
+   the card's intrinsic width (the percentage min-width resolves against the
+   card's own width afterwards), so the text wraps inside a card the questions
+   and the button already sized. Showing or hiding it only changes the height
+   below Submit. */
+.question-multi-submit-row .disabled-reason {
+  width: 0;
+  min-width: 100%;
+  margin-top: 6px;
+}
+
 .question-multi-submit:focus-visible {
   outline: 2px solid var(--accent-purple);
   outline-offset: 2px;
@@ -8410,6 +8424,26 @@ button.sidebar-token-view-session-row:hover {
 .advanced-section .form-field > .form-hint {
   flex-basis: 100%;
   margin-left: 0;
+}
+
+/* #8222: the visible reason a control is greyed out (DisabledReason). Same
+   size and colours as .form-hint / .perm-disconnected-hint, with no checkbox
+   indent so it sits flush under any control; flex-basis keeps it a full-width
+   line when its parent is a wrapping flex row. */
+.disabled-reason {
+  flex-basis: 100%;
+  margin-top: 4px;
+  font-size: var(--text-xs, 11px);
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+
+.disabled-reason--muted {
+  color: var(--text-muted);
+}
+
+.disabled-reason--warn {
+  color: var(--accent-orange);
 }
 
 .provider-select {
