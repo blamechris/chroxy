@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Equivalent spellings of one daemon endpoint no longer count as a different daemon, so reconnecting no longer wipes the session list, cache and queued input (#9486). Scheme and host case, default ports and a trailing slash are ignored; path, query and `ws` vs `wss` still differ. This supersedes the "no normalisation" rule from #8206.
 - The read-only transcript viewer no longer shows a success tick, "(no result)" or a RESULT section on tool calls (results are not recorded there), a single tool call can be expanded to its full input, an expanded group's list is no longer height-capped there, and loading a transcript no longer re-parses every earlier tool input on each arriving message (#9667).
 - A search tool call (Grep, Glob) now summarises as what it searched for, with the path as a qualifier ("TODO in src"), instead of showing only the path, in the dashboard, the transcript viewer and the mobile app (#9668).
+- A message sent to a claude-sdk session more than ten seconds after the previous turn finished no longer waits another ten seconds when that turn's process is still lingering (#8322).
 
 ## [0.11.12] - 2026-12-09
 

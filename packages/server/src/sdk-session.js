@@ -1595,7 +1595,7 @@ export class SdkSession extends BaseSession {
       const queryArgs = { prompt: input.iterable, options }
       this._query = this._callQuery(queryArgs)
       turnQuery = this._query
-      turnDrain = { query: turnQuery, waitTimer: null, forceTimer: null }
+      turnDrain = { query: turnQuery, waitTimer: null, forceTimer: null, busyClearedAt: null }
       this._drainingTurn = turnDrain
       // A message already waited while busy had cleared before this query existed.
       if (!this._isBusy && this._outgoingQueue.length) this._armDrainRelease()
@@ -3863,32 +3863,59 @@ export class SdkSession extends BaseSession {
    * the next queued follow-up runs (the late loop is superseded by it, and its
    * own `finally` then touches nothing of the successor's). Without the bound
    * a generator that never ended would block the session forever.
+   *
+   * #8322: when the turn's busy state ended at least `DRAIN_WAIT_MS` before
+   * the bound is armed, that wait has already been spent while the session sat
+   * idle, so the query is closed at once instead of waiting the same time again
+   * (exactly `DRAIN_WAIT_MS` counts as spent). A younger result keeps the full
+   * wait from the moment of arming, and a drain whose busy state has not
+   * cleared is never closed early. Only the arming sites call this, and all of
+   * them require a waiting follow-up, so an idle lingering process with nothing
+   * queued is still left alone.
    */
   _armDrainRelease() {
     const drain = this._drainingTurn
     if (!drain || drain.waitTimer || drain.forceTimer) return
+    if (drain.busyClearedAt !== null && this._now() - drain.busyClearedAt >= SdkSession.DRAIN_WAIT_MS) {
+      this._closeDrainingQuery(drain, `Previous query still draining ${this._now() - drain.busyClearedAt}ms after its result (wait of ${SdkSession.DRAIN_WAIT_MS}ms already elapsed); closing it`)
+      return
+    }
     drain.waitTimer = setTimeout(() => {
       drain.waitTimer = null
-      if (this._drainingTurn !== drain || this._destroying) return
-      // The follow-up it was held for may be gone (interrupt); a lingering
-      // query with nothing waiting behind it is left as it always was.
-      if (this._outgoingQueue.length === 0) return
-      ;(this._log || log).warn(`Previous query still draining after ${SdkSession.DRAIN_WAIT_MS}ms; closing it`)
-      try {
-        if (typeof drain.close === 'function') drain.close()
-        else if (typeof drain.query?.close === 'function') drain.query.close()
-      } catch (err) {
-        ;(this._log || log).warn(`Failed to close draining query: ${err?.message || err}`)
-      }
-      drain.forceTimer = setTimeout(() => {
-        drain.forceTimer = null
-        if (this._drainingTurn !== drain || this._destroying) return
-        ;(this._log || log).warn('Draining query did not end after close; releasing queued follow-ups anyway')
-        this._endDrain(drain)
-        if (this._query === drain.query) this._query = null
-        if (this._outgoingQueue.length && !this._isBusy) this.dequeueNextOutgoing()
-      }, SdkSession.DRAIN_FORCE_GRACE_MS)
+      this._closeDrainingQuery(drain, `Previous query still draining after ${SdkSession.DRAIN_WAIT_MS}ms; closing it`)
     }, SdkSession.DRAIN_WAIT_MS)
+  }
+
+  /**
+   * #8322: the one place a draining query is closed: shared by the wait timer
+   * and the immediate path of `_armDrainRelease`. Closes the query, then arms the
+   * force timer that releases the hold if it still has not ended.
+   */
+  _closeDrainingQuery(drain, message) {
+    if (this._drainingTurn !== drain || this._destroying) return
+    // The follow-up it was held for may be gone (interrupt); a lingering
+    // query with nothing waiting behind it is left as it always was.
+    if (this._outgoingQueue.length === 0) return
+    ;(this._log || log).warn(message)
+    try {
+      if (typeof drain.close === 'function') drain.close()
+      else if (typeof drain.query?.close === 'function') drain.query.close()
+    } catch (err) {
+      ;(this._log || log).warn(`Failed to close draining query: ${err?.message || err}`)
+    }
+    drain.forceTimer = setTimeout(() => {
+      drain.forceTimer = null
+      if (this._drainingTurn !== drain || this._destroying) return
+      ;(this._log || log).warn('Draining query did not end after close; releasing queued follow-ups anyway')
+      this._endDrain(drain)
+      if (this._query === drain.query) this._query = null
+      if (this._outgoingQueue.length && !this._isBusy) this.dequeueNextOutgoing()
+    }, SdkSession.DRAIN_FORCE_GRACE_MS)
+  }
+
+  /** #8322: the clock for the drain bound; private so tests can control it. */
+  _now() {
+    return Date.now()
   }
 
   /**
@@ -3975,6 +4002,9 @@ export class SdkSession extends BaseSession {
     this._deniedToolMessages.clear() // #8936
     // #8321: busy ends here, possibly with the turn's generator still alive.
     // Bound how long a follow-up can be held behind it.
+    // #8322: note when it ended, the first time only: the drain bound spends no
+    // wait on a result that is already older than the wait.
+    if (this._drainingTurn && !this._isBusy && this._drainingTurn.busyClearedAt === null) this._drainingTurn.busyClearedAt = this._now()
     if (this._drainingTurn && !this._destroying && this._outgoingQueue.length) this._armDrainRelease()
     // Pause counter is tied to the previous message — reset so the next
     // message starts with a fresh counter.

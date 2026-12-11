@@ -568,5 +568,230 @@ describe('SdkSession follow-up during a draining query (#8321)', () => {
       assert.equal(events.filter((e) => e.name === 'message_dequeued').length, 1)
       assert.equal(events.filter((e) => e.name === 'result').length, 2)
     })
+
+    // A follow-up that arrives once the result is already older than the whole
+    // wait does not wait again: the clock is a plain variable the test moves.
+    describe('a send made after the wait was already spent (#8322)', () => {
+      const WAIT = () => SdkSession.DRAIN_WAIT_MS
+      const GRACE = () => SdkSession.DRAIN_FORCE_GRACE_MS
+      let clock
+      beforeEach(() => {
+        clock = 1_000_000
+        session._now = () => clock
+      })
+
+      it('closes the old query at once, with no timer advance, and the follow-up starts when the generator ends', async () => {
+        const { linger } = gatedLinger()
+        const h = harness(session, [{ linger }, {}])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        clock += WAIT() + 5_000
+        await session.sendMessage('B')
+        assert.equal(h.closeCalls, 1, 'closed during the send itself')
+        assert.equal(session._drainingTurn?.waitTimer ?? null, null, 'no wait timer was needed')
+        await settle(() => h.calls.length === 2 && !session._isBusy)
+        assert.deepEqual(h.order.slice(0, 3), ['start-0', 'end-0', 'start-1'])
+        await aDone
+        assert.equal(events.filter((e) => e.name === 'message_dequeued').length, 1)
+        assert.equal(events.filter((e) => e.name === 'result').length, 2)
+        assert.equal(session._drainingTurn, null)
+      })
+
+      it('still starts the follow-up after the force grace when closing does not end the generator', async () => {
+        const { linger, release } = gatedLinger()
+        const h = harness(session, [{ linger, closeIneffective: true }, {}])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        clock += WAIT()
+        await session.sendMessage('B')
+        assert.equal(h.closeCalls, 1)
+        assert.notEqual(session._drainingTurn.forceTimer, null, 'the force timer is armed on the immediate path')
+        mock.timers.tick(GRACE() - 1)
+        await spin()
+        assert.equal(h.calls.length, 1, 'held until the grace is over')
+        mock.timers.tick(1)
+        await settle(() => h.calls.length === 2 && !session._isBusy)
+        assert.equal(h.ended.includes(0), false, 'the stuck generator never ended, yet the send ran')
+        release()
+        await aDone
+        await settle(() => h.ended.includes(0))
+        mock.timers.tick(10 * (WAIT() + GRACE()))
+        await spin()
+        assert.equal(h.calls.length, 2, 'the send ran exactly once')
+        assert.equal(h.closeCalls, 1, 'the old query was closed once')
+      })
+
+      it('a result 1 ms younger than the wait keeps the full wait from the send', async () => {
+        const { linger } = gatedLinger()
+        const h = harness(session, [{ linger }, {}])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        clock += WAIT() - 1
+        await session.sendMessage('B')
+        assert.equal(h.closeCalls, undefined, 'not closed at the send')
+        assert.notEqual(session._drainingTurn.waitTimer, null)
+        mock.timers.tick(WAIT() - 1)
+        await spin()
+        assert.equal(h.closeCalls, undefined, 'not closed before the full wait from arming')
+        mock.timers.tick(1)
+        await settle(() => h.calls.length === 2 && !session._isBusy)
+        assert.equal(h.closeCalls, 1)
+        await aDone
+      })
+
+      it('a result exactly as old as the wait counts as spent: the boundary closes at once', async () => {
+        const { linger } = gatedLinger()
+        const h = harness(session, [{ linger }, {}])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        clock += WAIT()
+        await session.sendMessage('B')
+        assert.equal(h.closeCalls, 1, 'a timer armed now would fire after the whole wait, which the result already sat through')
+        await settle(() => h.calls.length === 2 && !session._isBusy)
+        await aDone
+      })
+
+      it('a lingering generator with nothing queued is never closed and no timer is armed, however old the result', async () => {
+        const { linger, release } = gatedLinger()
+        const h = harness(session, [{ linger }])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        clock += 100 * WAIT()
+        mock.timers.tick(10 * (WAIT() + GRACE()))
+        await spin()
+        assert.equal(h.closeCalls, undefined)
+        assert.equal(session._drainingTurn.waitTimer, null)
+        assert.equal(session._drainingTurn.forceTimer, null)
+        release()
+        await aDone
+      })
+
+      it('a message queued while the turn was busy still waits the full wait after busy clears', async () => {
+        const { linger } = gatedLinger()
+        const h = harness(session, [{
+          linger,
+          // time passes before the result; the wait must count from the result, not from query creation
+          hangBeforeResult: () => { clock += 5 * WAIT(); session.sendMessage('B') },
+        }, {}])
+        const aDone = session.sendMessage('A')
+        await settle(() => session._drainingTurn !== null && !session._isBusy)
+        assert.equal(h.closeCalls, undefined, 'not closed at busy-clear')
+        assert.notEqual(session._drainingTurn.waitTimer, null)
+        mock.timers.tick(WAIT() - 1)
+        await spin()
+        assert.equal(h.closeCalls, undefined)
+        mock.timers.tick(1)
+        await settle(() => h.ended.length === 2 && !session._isBusy)
+        assert.equal(h.closeCalls, 1)
+        await aDone
+      })
+
+      it('a message that waited while busy had already cleared before the query existed keeps the full wait', async () => {
+        const { linger: hang } = gatedLinger()
+        const h = harness(session, [{
+          onCall: () => { session._isBusy = false; session.enqueueOutgoingMessage({ prompt: 'B' }); clock += 5 * WAIT() },
+          hangBeforeResult: hang,
+        }, {}])
+        session.sendMessage('A')
+        await settle(() => session._drainingTurn !== null && session._drainingTurn.waitTimer !== null)
+        assert.equal(h.closeCalls, undefined, 'no result existed yet, so no early close')
+        mock.timers.tick(WAIT())
+        await settle(() => h.closeCalls === 1)
+        await settle(() => h.ended.length >= 1)
+      })
+
+      it('two follow-ups behind a long-lingering generator run once each, in order', async () => {
+        const { linger } = gatedLinger()
+        const h = harness(session, [{ linger }, {}, {}])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        clock += 3 * WAIT()
+        await session.sendMessage('B')
+        await session.sendMessage('C')
+        await settle(() => h.calls.length === 3 && !session._isBusy)
+        await aDone
+        assert.equal(h.closeCalls, 1, 'the old query was closed once')
+        assert.deepEqual(h.order, ['start-0', 'end-0', 'start-1', 'end-1', 'start-2', 'end-2'])
+        const texts = []
+        for (const call of h.calls.slice(1)) {
+          for await (const m of call.prompt) texts.push(m.message.content[0].text)
+        }
+        assert.deepEqual(texts, ['B', 'C'])
+        mock.timers.tick(10 * (WAIT() + GRACE()))
+        await spin()
+        assert.equal(h.calls.length, 3, 'nothing ran twice')
+      })
+
+      it('an interrupt after the immediate close drops the follow-up and leaves no timer armed', async () => {
+        const { linger, release } = gatedLinger()
+        const h = harness(session, [{ linger, closeIneffective: true }, {}])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        clock += 2 * WAIT()
+        await session.sendMessage('B')
+        assert.equal(h.closeCalls, 1)
+        await session.interrupt()
+        assert.equal(session._outgoingQueue.length, 0)
+        mock.timers.tick(10 * (WAIT() + GRACE()))
+        await spin()
+        assert.equal(h.calls.length, 1, 'the cancelled follow-up never started')
+        assert.equal(session._drainingTurn?.forceTimer ?? null, null)
+        release()
+        await aDone
+      })
+
+      it('destroy after the immediate close starts nothing and leaves no drain or timer', async () => {
+        const { linger, release } = gatedLinger()
+        const h = harness(session, [{ linger, closeIneffective: true }, {}])
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        clock += 2 * WAIT()
+        await session.sendMessage('B')
+        assert.equal(h.closeCalls, 1)
+        const drain = session._drainingTurn
+        session.destroy()
+        const closesAtDestroy = h.closeCalls // destroy closes the live query itself
+        assert.equal(session._drainingTurn, null)
+        assert.equal(drain.waitTimer, null)
+        assert.equal(drain.forceTimer, null, 'the force timer was cleared')
+        mock.timers.tick(10 * (WAIT() + GRACE()))
+        await spin()
+        assert.equal(h.calls.length, 1)
+        assert.equal(h.closeCalls, closesAtDestroy, 'no timer closes anything after destroy')
+        release()
+        await aDone
+      })
+
+      it('a close that throws warns the same way and the force timer still releases the follow-up', async () => {
+        const { linger, release } = gatedLinger()
+        const h = harness(session, [{ linger }, {}])
+        const warns = []
+        const sink = () => {}
+        const events = capture(session)
+        const aDone = session.sendMessage('A')
+        await settle(idleAndDraining(events))
+        session._log = { warn: (m) => warns.push(String(m)), info: sink, error: sink, debug: sink }
+        h.queries[0].close = () => { throw new Error('close exploded') }
+        clock += WAIT()
+        await session.sendMessage('B')
+        assert.ok(warns.some((m) => m.includes('Query close after result failed: close exploded')), 'the close failure is warned about, as on the timer path')
+        assert.equal(h.calls.length, 1)
+        mock.timers.tick(GRACE() - 1)
+        await spin()
+        assert.equal(h.calls.length, 1)
+        mock.timers.tick(1)
+        await settle(() => h.calls.length === 2 && !session._isBusy)
+        release()
+        await aDone
+      })
+    })
   })
 })
