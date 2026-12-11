@@ -517,7 +517,7 @@ async function measureCollapse(page) {
       }
       boundaries.push(lo)
     }
-    return { page, entries, boundaries, collapsePoints: await collapsePointsOf(page, entries) }
+    return { page, entries, boundaries, collapsePoints: await collapsePointsOf(page, new Map(entries)) }
   })
   // The widest window at which `kind` is collapsed, to the pixel: the coarse sweep
   // brackets it and a bisect resolves it.
@@ -551,6 +551,11 @@ async function measureCollapse(page) {
   for (const [index, shape] of SHAPES.entries()) {
     test(`${shape.name}: from 1900px down to 700px every 10px step matches the caption rule, and nothing overlaps, clips or leaves the column`, async () => {
       const { entries } = await sweepOf(index)
+      // The sweep holds exactly 1900px down to 700px in 10px steps (plus the bisection reads between them):
+      // a read below 700px is a window the caption rule's ordering was never meant to cover.
+      const widths = [...entries.keys()]
+      const grid = widths.filter(w => w % SWEEP_STEP === 0)
+      assert.ok(Math.max(...widths) === 1900 && Math.min(...widths) === 700 && grid.length === 121, `the sweep holds ${Math.min(...widths)}px to ${Math.max(...widths)}px with ${grid.length} grid widths, not 700px to 1900px with 121`)
       const seen = new Set()
       for (const width of [...entries.keys()].sort((a, b) => b - a)) {
         const h = entries.get(width)
