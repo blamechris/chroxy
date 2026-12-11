@@ -1,0 +1,125 @@
+/**
+ * SidebarAgentsView (#6777) — the project's and the user's custom agents
+ * (`.claude/agents/*.md`) in the sidebar panel slot.
+ *
+ * Custom agents belong to the active session's project directory, so the list
+ * lives with the other per-session views (Tokens, MCP) rather than in the global
+ * settings page, and it is visible while composing. Clicking a row (or pressing
+ * Enter / Space on it) only puts `@name ` into the composer; it never sends.
+ *
+ * The store keeps one flat `customAgents` list that is replaced by each
+ * `agent_list` reply and is NOT cleared when the active session changes, so it
+ * can still describe the previous project. This view therefore asks again when
+ * it is shown and whenever the active session changes, and shows no rows until
+ * the reply to that request has replaced the list (every reply is a new array).
+ * A request that goes unanswered ends in an error with Retry, not in a spinner.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { CustomAgent } from '@chroxy/store-core'
+import { useConnectionStore } from '../store/connection'
+import { groupCustomAgents } from '../lib/agent-mention'
+
+/** How long a request may go unanswered before the view says it failed. */
+export const AGENTS_LOAD_TIMEOUT_MS = 8000
+
+type LoadState = 'loading' | 'loaded' | 'failed'
+
+export interface SidebarAgentsViewProps {
+  /** Put `@name ` into the active session's composer. */
+  onMention?: (name: string) => void
+}
+
+export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
+  const customAgents = useConnectionStore(s => s.customAgents)
+  const activeSessionId = useConnectionStore(s => s.activeSessionId)
+  const connected = useConnectionStore(s => s.connectionPhase === 'connected')
+  const fetchCustomAgents = useConnectionStore(s => s.fetchCustomAgents)
+
+  const [state, setState] = useState<LoadState>('loading')
+  // The list as it was when the current request went out: a reply is whatever
+  // replaces it. Held in a ref so the reply check does not re-run the request.
+  const baselineRef = useRef<CustomAgent[]>(customAgents)
+  const listRef = useRef(customAgents)
+  listRef.current = customAgents
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    if (!connected) {
+      setState('failed')
+      return
+    }
+    setState('loading')
+    baselineRef.current = listRef.current
+    fetchCustomAgents()
+    const timer = setTimeout(() => {
+      setState(prev => (prev === 'loading' ? 'failed' : prev))
+    }, AGENTS_LOAD_TIMEOUT_MS)
+    return () => clearTimeout(timer)
+  }, [activeSessionId, connected, attempt, fetchCustomAgents])
+
+  useEffect(() => {
+    if (customAgents !== baselineRef.current) {
+      setState(prev => (prev === 'loading' ? 'loaded' : prev))
+    }
+  }, [customAgents])
+
+  const retry = useCallback(() => setAttempt(n => n + 1), [])
+  const groups = useMemo(() => groupCustomAgents(customAgents), [customAgents])
+
+  return (
+    <div className="sidebar-agents-view" data-testid="sidebar-agents-view">
+      <h3 className="sidebar-agents-view-title">Custom agents</h3>
+      {state === 'loading' && (
+        <div className="sidebar-agents-view-note" data-testid="sidebar-agents-view-loading" role="status">
+          Loading…
+        </div>
+      )}
+      {state === 'failed' && (
+        <div className="sidebar-agents-view-note" data-testid="sidebar-agents-view-failed" role="alert">
+          <span>Could not load custom agents.</span>
+          <button
+            type="button"
+            className="sidebar-agents-view-retry"
+            data-testid="sidebar-agents-view-retry"
+            onClick={retry}
+          >
+            Retry
+          </button>
+        </div>
+      )}
+      {state === 'loaded' && groups.length === 0 && (
+        <div className="sidebar-agents-view-note" data-testid="sidebar-agents-view-empty">
+          No custom agents. Add a Markdown file under .claude/agents in the project or in your home folder.
+        </div>
+      )}
+      {state === 'loaded' && groups.map(group => (
+        <ul
+          key={group.source}
+          className="sidebar-agents-view-list"
+          data-testid={`sidebar-agents-view-group-${group.source}`}
+          aria-label={`${group.label} agents`}
+        >
+          {group.agents.map(agent => (
+            <li key={`${group.source}:${agent.name}`}>
+              <button
+                type="button"
+                className="sidebar-agents-view-row"
+                data-testid={`sidebar-agents-view-row-${group.source}-${agent.name}`}
+                aria-label={`Mention ${agent.name} in the message`}
+                onClick={() => onMention?.(agent.name)}
+              >
+                <span className="sidebar-agents-view-row-head">
+                  <span className="sidebar-agents-view-name">{agent.name}</span>
+                  <span className="sidebar-agents-view-source">{group.label}</span>
+                </span>
+                {agent.description ? (
+                  <span className="sidebar-agents-view-desc">{agent.description}</span>
+                ) : null}
+              </button>
+            </li>
+          ))}
+        </ul>
+      ))}
+    </div>
+  )
+}
