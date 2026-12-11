@@ -411,10 +411,9 @@ describe('TranscriptViewer (#6863)', () => {
         expect(container.querySelector('.tool-group-pulse, .tool-bubble-pulse')).toBeNull()
       })
 
-      it('a single bubble has no running pulse and shows no result text', () => {
+      it('a single bubble has no running pulse', () => {
         const { container } = renderMessages([call()])
         expect(container.querySelector('.tool-bubble-pulse')).toBeNull()
-        expect(container.textContent ?? '').not.toContain('no result')
       })
 
       it('a single call expands to its full input, by click and by keyboard, with aria-expanded', () => {

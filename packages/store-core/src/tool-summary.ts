@@ -24,6 +24,7 @@ import { tryParseCompleteJson } from './partial-json'
 // "file":{"filePath":...`) directly in the collapsed bubble. Keep snake_case
 // `file_path` first since it's the documented top-level shape across more
 // tools (Edit, Write, NotebookEdit); camelCase nested is the Read-only case.
+// A search `pattern` is handled before this list (after `command`, #9668).
 const PRIORITY_FIELDS = ['command', 'file_path', 'filePath', 'path', 'description'] as const
 
 const PREVIEW_MAX_LEN = 100
@@ -125,7 +126,7 @@ function renderGenericValue(value: unknown): string {
 // summaries agree.
 function pickSearchSummary(obj: Record<string, unknown>): string | null {
   const pattern = obj.pattern
-  if (typeof pattern !== 'string' || pattern.length === 0) return null
+  if (typeof pattern !== 'string' || pattern.trim().length === 0) return null
   const path = obj.path
   const summary = typeof path === 'string' && path.length > 0 ? `${pattern} in ${path}` : pattern
   return summary.slice(0, PREVIEW_MAX_LEN)
@@ -162,7 +163,8 @@ function pickPriorityString(obj: Record<string, unknown>): string | null {
  * Extract the most useful single-field preview from a partial-JSON
  * buffer streamed via `tool_input_delta`. Prefers `command`,
  * `file_path`, `filePath`, `path`, `description` in that order (see
- * PRIORITY_FIELDS). Returns `null` when:
+ * PRIORITY_FIELDS), except that a search `pattern` (Grep, Glob; shown as
+ * `pattern in path`) leads, right after `command` (#9668). Returns `null` when:
  *
  *   - the buffer isn't yet valid JSON (mid-stream)
  *   - the parse yields a non-object value (`null`, string, number, array)

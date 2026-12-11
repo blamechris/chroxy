@@ -341,6 +341,7 @@ describe('search summaries lead with the pattern (#9668)', () => {
     ['pattern with path', { pattern: 'TODO', path: 'src' }, 'TODO in src'],
     ['glob pattern with path', { pattern: '**/*.ts', path: 'packages' }, '**/*.ts in packages'],
     ['path only', { path: 'src' }, 'src'],
+    ['whitespace-only pattern falls back to path', { pattern: '  ', path: 'src' }, 'src'],
     ['empty pattern falls back to path', { pattern: '', path: 'src' }, 'src'],
     ['non-string pattern falls back to path', { pattern: 5, path: 'src' }, 'src'],
     ['empty path is no qualifier', { pattern: 'TODO', path: '' }, 'TODO'],
