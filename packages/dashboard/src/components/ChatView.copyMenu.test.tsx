@@ -504,22 +504,6 @@ describe('runs end at every non-inline boundary (#7363)', () => {
     vi.spyOn(caretProbe, 'at').mockReturnValue({ node, offset })
   }
 
-  it('two diagram labels are separate runs', async () => {
-    show('Flow:')
-    const body = appendToBody(
-      '<div class="mermaid-diagram"><svg><g><text><tspan>src/a.ts</tspan></text></g><g><text><tspan>src/b.ts</tspan></text></g></svg></div>',
-    )
-    const a = textNode(body, 'src/a.ts')
-    const b = textNode(body, 'src/b.ts')
-    pointAtNode(a, 2)
-    rightClick(a.parentElement!)
-    expect(items()).toEqual(['Copy path'])
-    expect(await choose('Copy path')).toBe('src/a.ts')
-    pointAtNode(b, 2)
-    rightClick(b.parentElement!)
-    expect(await choose('Copy path')).toBe('src/b.ts')
-  })
-
   it('two sibling divs directly in the message body do not join', async () => {
     show('lead')
     const body = appendToBody('<div>src/a.ts</div><div>src/b.ts</div>')
@@ -599,5 +583,134 @@ describe('the geometry check gets a Range over exactly the token (#7363)', () =>
     show('```bash\ntail /var/backups/2026-12-11/x.log\n```\n')
     rightClick(pointAt('x.log', 1).parentElement!)
     expect(seen).toEqual(['/var/backups/2026-12-11/x.log'])
+  })
+})
+
+describe('diagram text is left to the browser menu (#7363)', () => {
+  const NS = 'http://www.w3.org/2000/svg'
+  const svgEl = (tag: string, cls?: string, text?: string): SVGElement => {
+    const e = document.createElementNS(NS, tag) as SVGElement
+    if (cls) e.setAttribute('class', cls)
+    if (text !== undefined) e.textContent = text
+    return e
+  }
+  function body(): HTMLElement {
+    return document.querySelector('.msg.assistant') as HTMLElement
+  }
+  /** Append `<svg><text>tspans...</text></svg>`; returns the tspans' text nodes in order. */
+  function diagram(lines: Array<Array<string>>): Text[] {
+    const svg = svgEl('svg')
+    const text = svgEl('text')
+    const nodes: Text[] = []
+    for (const line of lines) {
+      const outer = svgEl('tspan', 'text-outer-tspan')
+      for (const word of line) {
+        const inner = svgEl('tspan', 'text-inner-tspan', word)
+        outer.appendChild(inner)
+        nodes.push(inner.firstChild as Text)
+      }
+      text.appendChild(outer)
+    }
+    svg.appendChild(text)
+    body().appendChild(svg)
+    return nodes
+  }
+  function expectLeftAlone(node: Text, offset = 1) {
+    vi.spyOn(caretProbe, 'at').mockReturnValue({ node, offset })
+    const ev = rightClick(node.parentElement!)
+    expect(ev.defaultPrevented).toBe(false)
+    expect(screen.queryByTestId('session-context-menu')).toBeNull()
+  }
+
+  it('a wrapped label (one tspan per visual line) offers nothing on either line', () => {
+    show('Flow:')
+    const [see, path, tail] = diagram([['see', ' src/a.ts'], ['ts.bak']])
+    expectLeftAlone(path!, 3)
+    expectLeftAlone(tail!, 2)
+    expectLeftAlone(see!, 1)
+  })
+
+  it('two separate diagram labels offer nothing', () => {
+    show('Flow:')
+    const svg = svgEl('svg')
+    const nodes: Text[] = []
+    for (const label of ['src/a.ts', 'src/b.ts']) {
+      const g = svgEl('g')
+      const t = svgEl('text')
+      const ts = svgEl('tspan', undefined, label)
+      t.appendChild(ts)
+      g.appendChild(t)
+      svg.appendChild(g)
+      nodes.push(ts.firstChild as Text)
+    }
+    body().appendChild(svg)
+    expectLeftAlone(nodes[0]!, 2)
+    expectLeftAlone(nodes[1]!, 2)
+  })
+
+  it('a long word split over two lines offers nothing on either line', () => {
+    show('Flow:')
+    const [first, second] = diagram([['src/components/very/lo'], ['ng/path/File.tsx']])
+    expectLeftAlone(first!, 5)
+    expectLeftAlone(second!, 5)
+  })
+
+  it('diagram text never completes a path from the HTML text next to it', async () => {
+    show('lead')
+    const msg = body()
+    const p = document.createElement('div')
+    p.textContent = 'see docs/'
+    msg.appendChild(p)
+    const svg = svgEl('svg')
+    const t = svgEl('text', undefined, 'x.md')
+    svg.appendChild(t)
+    p.appendChild(svg)
+    const node = p.firstChild as Text
+    vi.spyOn(caretProbe, 'at').mockReturnValue({ node, offset: 6 })
+    rightClick(p)
+    // `docs/` alone is a path; it must not have become `docs/x.md`.
+    expect(items()).toEqual(['Copy path'])
+    expect(await choose('Copy path')).toBe('docs/')
+  })
+
+  it.each(['pre', 'code'])('an svg inside a %s element gets no Copy block or Copy code', (tag) => {
+    show('lead')
+    const holder = document.createElement(tag)
+    holder.textContent = 'ls -la '
+    const svg = svgEl('svg')
+    const t = svgEl('text', undefined, 'label')
+    svg.appendChild(t)
+    holder.appendChild(svg)
+    body().appendChild(holder)
+    vi.spyOn(caretProbe, 'at').mockReturnValue(null)
+    const ev = rightClick(t)
+    expect(ev.defaultPrevented).toBe(false)
+    expect(screen.queryByTestId('session-context-menu')).toBeNull()
+  })
+
+  it('an HTML link holding an svg icon still gives Copy link', async () => {
+    show('lead')
+    const a = document.createElement('a')
+    a.setAttribute('href', 'https://example.com/a/b')
+    a.appendChild(svgEl('svg'))
+    a.firstChild!.appendChild(svgEl('text', undefined, 'icon'))
+    body().appendChild(a)
+    vi.spyOn(caretProbe, 'at').mockReturnValue(null)
+    const ev = rightClick(a.firstChild as Element)
+    expect(ev.defaultPrevented).toBe(true)
+    expect(items()).toEqual(['Copy link'])
+    expect(await choose('Copy link')).toBe('https://example.com/a/b')
+  })
+
+  it('a path in a paragraph right after a diagram still gives its whole path', async () => {
+    show('lead')
+    diagram([['src/a.ts']])
+    const p = document.createElement('p')
+    p.textContent = 'then open docs/guide.md now'
+    body().appendChild(p)
+    const node = p.firstChild as Text
+    vi.spyOn(caretProbe, 'at').mockReturnValue({ node, offset: 12 })
+    rightClick(p)
+    expect(await choose('Copy path')).toBe('docs/guide.md')
   })
 })

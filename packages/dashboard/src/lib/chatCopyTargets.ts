@@ -272,17 +272,17 @@ const PHRASING = new Set([
 ])
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
+function isSvgRoot(n: Node): boolean {
+  return n.nodeType === 1 && (n as Element).namespaceURI === SVG_NS && (n as Element).localName === 'svg'
+}
+
 /**
  * Is `el` an inline box, i.e. text on either side of it belongs to the same
- * run? SVG elements only count for `tspan` and `a` (a diagram's labels are
- * separate runs); HTML elements go by computed `display`, falling back to the
- * phrasing list when there is no layout information.
+ * run? Goes by computed `display`, falling back to the phrasing list when there
+ * is no layout information. Only HTML elements reach here: diagrams (`svg`) are
+ * skipped by the scope walk and never offered a token at all.
  */
 function isInlineBox(el: Element): boolean {
-  if (el.namespaceURI === SVG_NS) {
-    const tag = el.localName
-    return tag === 'tspan' || tag === 'a'
-  }
   const display = getComputedStyle(el).display
   if (display) return display.startsWith('inline') || display === 'contents'
   return PHRASING.has(el.localName)
@@ -306,7 +306,8 @@ function collectScopeText(scope: Element): ScopeText {
   const pieces: { node: Text; start: number }[] = []
   const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
-      if (n.nodeType === 1 && (n as Element).matches(CHROME_SELECTOR)) return NodeFilter.FILTER_REJECT
+      // Diagram text is never part of a token read from the HTML around it.
+      if (isSvgRoot(n) || (n.nodeType === 1 && (n as Element).matches(CHROME_SELECTOR))) return NodeFilter.FILTER_REJECT
       return NodeFilter.FILTER_ACCEPT
     },
   })
@@ -415,6 +416,10 @@ export function resolveCopyActions(target: EventTarget | null, x: number, y: num
   const anchor = el.closest('a[href]')
   const href = anchor?.getAttribute('href') ?? null
   if (anchor && isRenderableLinkHref(href)) return [action('copy-link', (href as string).trim())]
+
+  // Diagram text (a wrapped or split label has no reliable token) is left to the
+  // browser's own menu.
+  if (el.namespaceURI === SVG_NS || el.closest('svg')) return null
 
   const block = el.closest('pre')
   if (block) {
