@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Codex: the tokens a sub-agent spends are now counted in the session's usage and cost, once, on top of the parent thread's, instead of being dropped; the context meter still shows only the parent's (#8752).
 - Billing labels no longer say "Included (subscription)" when the host `claude` login is a Console API key. `chroxy doctor` warns and names the login method (and says so when it cannot confirm the login kind), the `claude-sdk` and `claude` providers advertise `api-key` billing for such a host, and an SDK session that reports it is using an API key is listed as `api-key`. Hosts signed in with claude.ai are unchanged (#9659).
 - New Session: a connection choice no longer repeats a word its label already says ("Codex — ChatGPT subscription · native", not "… · native · subscription"), and the Codex sandbox "Default" option names the mode this daemon resolves it to ("Default — Workspace write"; "Default (daemon setting)" against an older daemon) (#8611).
 - Codex: a turn that ends in an error, a usage-limit stop or a Stop that Codex reports as an error no longer drops its tokens from the session's usage and cost, and tokens Codex reports after a turn has ended are counted with the next turn instead of being lost (#7804).
