@@ -319,6 +319,35 @@ describe('SidebarMcpView remove action (#6999)', () => {
     expect(screen.queryByTestId('sidebar-mcp-view-remove-error-filesystem')).toBeNull()
   })
 
+  it('a successful removal whose row survives (promotion / shadowed removal) closes the confirm strip (#8561)', () => {
+    const { rerender } = render(<SidebarMcpView servers={[{ ...srv('both', 'connected'), scope: 'project' }]} />)
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-both'))
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-confirm-btn-both'))
+    const callback = mockRemoveMcpServer.mock.calls[0]![2] as (r: { ok: boolean }) => void
+    act(() => {
+      callback({ ok: true })
+    })
+    // The next broadcast re-lists the name, now defined in user scope.
+    rerender(<SidebarMcpView servers={[{ ...srv('both', 'connected'), scope: 'user' }]} />)
+    expect(screen.queryByTestId('sidebar-mcp-view-remove-confirm-both')).toBeNull()
+    expect(screen.getByTestId('sidebar-mcp-view-remove-both')).toBeTruthy()
+    // Reopening shows the row's CURRENT scope.
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-both'))
+    expect((screen.getByTestId('sidebar-mcp-view-remove-scope-both') as HTMLSelectElement).value).toBe('user')
+  })
+
+  it('a failed removal on a surviving row keeps the strip open with the error (#8561)', () => {
+    render(<SidebarMcpView servers={[{ ...srv('both', 'connected'), scope: 'project' }]} />)
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-both'))
+    fireEvent.click(screen.getByTestId('sidebar-mcp-view-remove-confirm-btn-both'))
+    const callback = mockRemoveMcpServer.mock.calls[0]![2] as (r: { ok: boolean; message?: string }) => void
+    act(() => {
+      callback({ ok: false, message: 'nope' })
+    })
+    expect(screen.getByTestId('sidebar-mcp-view-remove-confirm-both')).toBeTruthy()
+    expect(screen.getByTestId('sidebar-mcp-view-remove-error-both').textContent).toBe('nope')
+  })
+
   it('disables the Remove button and explains why when mcpConfigForbiddenNonPrimary is true', () => {
     mockStoreState = { ...mockStoreState, mcpConfigForbiddenNonPrimary: true }
     render(<SidebarMcpView servers={[srv('filesystem', 'connected')]} />)

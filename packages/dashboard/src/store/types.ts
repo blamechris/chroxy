@@ -500,7 +500,8 @@ export interface McpServerConfigInput {
  * handed to the caller's callback by `armMcpServerOpCallback`'s three-way race
  * (matching `error` envelope / satisfying `mcp_servers` broadcast / bounded
  * timeout — see message-handler.ts). There is no dedicated wire result type
- * for either request (#6974/#6998 deliberately shipped none), so `code` /
+ * for either request (#6974/#6998 deliberately shipped none; a successful
+ * remove is acknowledged by an `mcp_servers` copy stamped with its requestId), so `code` /
  * `message` are populated only on failure, sourced either from the server's
  * `error` envelope or a client-side synthetic code (`NOT_CONNECTED`,
  * `TIMEOUT`, `DISCONNECTED`).
@@ -2147,8 +2148,10 @@ export interface ConnectionState {
    * #6999 — permanently remove a configured MCP server from the active
    * session's config (BYOK lane; same strict-primary gate as `addMcpServer`).
    * Sends `remove_mcp_server`. Same three-way `callback` resolution as
-   * `addMcpServer`, but success is an `mcp_servers` broadcast whose list no
-   * longer contains `name`. No-op (immediate `NOT_CONNECTED` callback) when
+   * `addMcpServer`, but success is the `mcp_servers` copy the daemon stamps
+   * with this request's `requestId` (the name may remain in that list when
+   * removing it promoted a shadowed definition), or — from an older daemon —
+   * an unstamped list that no longer contains `name`. No-op (immediate `NOT_CONNECTED` callback) when
    * the socket is closed or there is no active session.
    */
   removeMcpServer: (

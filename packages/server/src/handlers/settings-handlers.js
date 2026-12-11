@@ -1544,12 +1544,48 @@ async function handleAddMcpServer(ws, client, msg, ctx) {
 }
 
 /**
+ * #8561 — send the requesting socket the post-removal `mcp_servers` list
+ * stamped with the request's id. Best effort: the removal has already
+ * succeeded, so nothing here may surface as a REMOVE_NOT_APPLIED error.
+ *
+ * `sessionId` is the key `resolveSession` looked the entry up by, i.e. the
+ * SessionManager id the event normalizer stamps on the ordinary broadcast; it is
+ * omitted when empty (the legacy single-session path), matching that stamp.
+ */
+function sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx) {
+  if (typeof requestId !== 'string' || requestId.length < 1 || requestId.length > 128) return
+  try {
+    const snapshot = entry.session.getMcpServersSnapshot?.()
+    if (!snapshot || !Array.isArray(snapshot.servers)) {
+      sessionLogger(sessionId).warn('MCP remove succeeded but the session has no server list snapshot — no acknowledgement sent')
+      return
+    }
+    ctx.transport.send(ws, {
+      type: 'mcp_servers',
+      ...(typeof sessionId === 'string' && sessionId.length > 0 ? { sessionId } : {}),
+      servers: snapshot.servers,
+      requestId,
+    })
+  } catch (err) {
+    sessionLogger(sessionId).warn(`Failed to send MCP remove acknowledgement: ${err?.message || err}`)
+  }
+}
+
+/**
  * #6974 — permanently remove a configured MCP server from the user's MCP config.
  *
  * Same two-gate AUTH as `handleAddMcpServer` (strict-primary first, then
  * own-session), same capability gate, same requestId echo discipline. A name
  * absent from the REQUESTED scope yields `MCP_SERVER_NOT_FOUND` and no write —
  * a remove never silently jumps scope to find something to delete.
+ *
+ * On success the session re-emits `mcp_servers` to every subscriber, but that
+ * broadcast cannot say WHICH request it answers and may still contain the name
+ * (removing the in-effect definition promotes the one it shadowed; removing a
+ * shadowed one changes nothing). So, when the request carried a `requestId`, the
+ * requesting socket additionally gets its own copy of the current list stamped
+ * with that id (#8561). Only that socket: the stamp is an acknowledgement, not
+ * state, and the session's cached snapshot never carries it.
  */
 async function handleRemoveMcpServer(ws, client, msg, ctx) {
   if (rejectMcpConfigWriteUnlessPrimary(ws, client, msg, ctx, 'remove_mcp_server')) return
@@ -1599,6 +1635,7 @@ async function handleRemoveMcpServer(ws, client, msg, ctx) {
     sessionLogger(sessionId).info(
       `MCP server '${name}' removed from ${scope} scope by ${client.id} on session ${sessionId}`,
     )
+    sendMcpRemoveAck(ws, entry, sessionId, requestId, ctx)
   } catch (err) {
     sendError(ws, requestId, 'MCP_SERVER_REMOVE_NOT_APPLIED',
       `Failed to remove MCP server '${name}': ${err?.message || String(err)}`, undefined, ctx)

@@ -389,3 +389,82 @@ describe('handleRemoveMcpServer (#6974)', () => {
     assert.match(lastErr(ctx).message, /io fail/)
   })
 })
+
+describe('handleRemoveMcpServer — request-stamped acknowledgement (#8561)', () => {
+  const ROWS = [{ name: 'my-server', status: 'connected', scope: 'user' }, { name: 'other', status: 'connected' }]
+  const withSnapshot = (servers, overrides = {}) => makeSession({
+    getMcpServersSnapshot: mock.fn(() => (servers === null ? null : { type: 'mcp_servers', servers })),
+    ...overrides,
+  })
+  const stamped = (ctx) => ctx.transport.send.mock.calls.map((c) => c.arguments[1]).filter((m) => m.type === 'mcp_servers')
+  const REQ = { ...VALID_REMOVE, requestId: 'rm-1', sessionId: 'sess-1' }
+
+  it('sends the requesting socket exactly one stamped list when the name is still in it', async () => {
+    const session = withSnapshot(ROWS)
+    const ctx = makeCtx({ 'sess-1': { session } })
+    await removeHandler(WS, { ...PRIMARY }, REQ, ctx)
+
+    assert.equal(ctx.transport.send.mock.callCount(), 1)
+    assert.equal(ctx.transport.send.mock.calls[0].arguments[0], WS, 'sent to the requesting socket only')
+    assert.deepEqual(stamped(ctx), [{ type: 'mcp_servers', sessionId: 'sess-1', servers: ROWS, requestId: 'rm-1' }])
+  })
+
+  it('sends it when the name is gone from the list too', async () => {
+    const rows = [{ name: 'other', status: 'connected' }]
+    const ctx = makeCtx({ 'sess-1': { session: withSnapshot(rows) } })
+    await removeHandler(WS, { ...PRIMARY }, REQ, ctx)
+    assert.deepEqual(stamped(ctx), [{ type: 'mcp_servers', sessionId: 'sess-1', servers: rows, requestId: 'rm-1' }])
+  })
+
+  it('sessionId falls back to the client active session and is omitted when there is none', async () => {
+    const ctx = makeCtx({ 'sess-1': { session: withSnapshot(ROWS) } })
+    await removeHandler(WS, { ...PRIMARY }, { ...VALID_REMOVE, requestId: 'rm-2' }, ctx)
+    assert.equal(stamped(ctx)[0].sessionId, 'sess-1')
+
+    // The single-session adapter resolves an entry for a null id.
+    const ctx2 = makeCtx({})
+    ctx2.sessions.sessionManager.getSession = mock.fn(() => ({ session: withSnapshot(ROWS) }))
+    await removeHandler(WS, { id: 'c2', isPrimaryToken: true }, { ...VALID_REMOVE, requestId: 'rm-3' }, ctx2)
+    const m = stamped(ctx2)[0]
+    assert.equal('sessionId' in m, false)
+    assert.equal(m.requestId, 'rm-3')
+  })
+
+  it('found:false sends the NOT_FOUND error and no stamped list', async () => {
+    const session = withSnapshot(ROWS, { removeMcpServer: mock.fn(async () => ({ ok: true, found: false })) })
+    const ctx = makeCtx({ 'sess-1': { session } })
+    await removeHandler(WS, { ...PRIMARY }, REQ, ctx)
+    assert.equal(lastErr(ctx).code, 'MCP_SERVER_NOT_FOUND')
+    assert.equal(stamped(ctx).length, 0)
+  })
+
+  it('ok:false sends the error and no stamped list', async () => {
+    const session = withSnapshot(ROWS, { removeMcpServer: mock.fn(async () => ({ ok: false, error: 'no' })) })
+    const ctx = makeCtx({ 'sess-1': { session } })
+    await removeHandler(WS, { ...PRIMARY }, REQ, ctx)
+    assert.equal(lastErr(ctx).code, 'MCP_SERVER_REMOVE_NOT_APPLIED')
+    assert.equal(stamped(ctx).length, 0)
+  })
+
+  it('a request without a requestId (or with an unusable one) gets no stamped list', async () => {
+    for (const requestId of [undefined, '', 'x'.repeat(129), 7]) {
+      const ctx = makeCtx({ 'sess-1': { session: withSnapshot(ROWS) } })
+      await removeHandler(WS, { ...PRIMARY }, { ...VALID_REMOVE, requestId }, ctx)
+      assert.equal(ctx.transport.send.mock.callCount(), 0, `requestId=${String(requestId).slice(0, 8)}`)
+    }
+  })
+
+  it('a null snapshot sends nothing — no empty list, no error reply', async () => {
+    const ctx = makeCtx({ 'sess-1': { session: withSnapshot(null) } })
+    await removeHandler(WS, { ...PRIMARY }, REQ, ctx)
+    assert.equal(ctx.transport.send.mock.callCount(), 0)
+  })
+
+  it('a send that throws on the stamped list does not become an error reply', async () => {
+    const ctx = makeCtx({ 'sess-1': { session: withSnapshot(ROWS) } })
+    ctx.transport.send = mock.fn(() => { throw new Error('socket gone') })
+    await removeHandler(WS, { ...PRIMARY }, REQ, ctx)
+    assert.equal(ctx.transport.send.mock.callCount(), 1, 'only the stamped send was attempted')
+    assert.equal(ctx.transport.send.mock.calls[0].arguments[1].type, 'mcp_servers')
+  })
+})

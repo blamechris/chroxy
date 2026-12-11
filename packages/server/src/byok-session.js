@@ -1079,24 +1079,87 @@ export class ClaudeByokSession extends BaseSession {
     if (!written.ok) return { ok: false, error: written.error }
     if (!written.found) return { ok: true, found: false }
 
-    this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c.name !== valid.name)
+    // #8561: a name can be defined in more than one scope, and the highest-
+    // precedence definition shadows the rest. Only the IN-EFFECT definition is
+    // what this session holds, so:
+    //   - removing a SHADOWED definition leaves the live server untouched;
+    //   - removing the in-effect one promotes whatever the shared loader now
+    //     resolves for the name (same precedence rule as start()).
+    // An entry with no `source` tag is treated as in effect (the legacy shape).
+    const removedSource = mcpWriteScopeToSource(scope)
+    const existing = this._mcpServerConfigs.find((c) => c.name === valid.name)
+    if (existing && existing.source !== undefined && existing.source !== removedSource) {
+      // The shadowed definition went away; the in-effect one keeps running.
+      this._emitMcpServers({ force: true })
+      return this._removedResult(written, 'shadowed')
+    }
+
+    let survivor = null
+    try {
+      const rediscovered = discoverMcpServerSpecs(this.cwd, { configPath: this._mcpConfigPath })
+      survivor = rediscovered.servers.find((s) => s.name === valid.name) || null
+    } catch (err) {
+      log.warn(`BYOK MCP: could not re-read config to promote a shadowed '${valid.name}' after removal: ${err?.message || String(err)}`)
+    }
+
+    // The promoted definition replaces the old one IN PLACE so the row keeps its
+    // position in the list.
+    const idx = this._mcpServerConfigs.findIndex((c) => c.name === valid.name)
+    if (survivor) {
+      this._mcpServerConfigs = idx === -1
+        ? [...this._mcpServerConfigs, survivor]
+        : this._mcpServerConfigs.map((c, i) => (i === idx ? survivor : c))
+    } else {
+      this._mcpServerConfigs = this._mcpServerConfigs.filter((c) => c.name !== valid.name)
+    }
     this._refreshMcpServerMetadata()
-    this._disabledMcpServers.delete(valid.name)
+    // A name the user turned off stays turned off across a promotion: a fresh
+    // start applies the persisted disabled set by NAME, so the promoted
+    // definition is held parked rather than started behind their back.
+    const keepParked = survivor !== null && this._disabledMcpServers.has(valid.name)
+    if (!keepParked) this._disabledMcpServers.delete(valid.name)
     if (this._mcpFleet) await this._mcpFleet.removeServer(valid.name)
+    if (survivor && !this._destroying) {
+      try {
+        if (this._mcpFleet) {
+          await this._mcpFleet.addServer(survivor, { parked: keepParked, index: idx })
+        } else if (this._processReady) {
+          await this._ensureMcpFleet()
+        }
+      } catch (err) {
+        // The removal is durable and already in effect; a survivor that will not
+        // start shows up in its ordinary failed state, never as a failed remove.
+        log.warn(`BYOK MCP: promoted '${valid.name}' (${survivor.source}) failed to start after removal: ${err?.message || String(err)}`)
+      }
+    }
     // force: removing the last configured server still has to publish the now-
     // empty list, or clients keep rendering the row we just deleted.
     this._emitMcpServers({ force: true })
-    // #7054/#7068: surface the durability caveat on the REDUCTION path. The
-    // removal IS in effect (fleet stopped, config rewritten), so this is a
-    // warning riding a success — not a failure. Mirrors addMcpServer's existing
-    // `warning` channel rather than inventing a second convention.
+    return this._removedResult(written, survivor ? 'promoted' : 'removed')
+  }
+
+  /**
+   * The `removeMcpServer` success result. #7054/#7068: a durability caveat rides
+   * the SUCCESS on the warning channel (the removal IS in effect; only its
+   * crash-durability is unproven). The wording says what actually happened:
+   * the server stopped (`removed`), the shadowed definition took over
+   * (`promoted`), or only a shadowed definition went and the live server was
+   * not touched (`shadowed`).
+   */
+  _removedResult(written, outcome = 'removed') {
     if (written.durabilityUnconfirmed) {
+      const lead = {
+        removed: 'The server was removed and is no longer running',
+        promoted: 'The definition was removed and the definition it shadowed is now in effect',
+        shadowed: 'The shadowed definition was removed and the server in effect was not changed',
+      }[outcome]
+      const restored = outcome === 'removed' ? 'it' : 'the removed definition'
       return {
         ok: true,
         found: true,
         warning:
-          `The server was removed and is no longer running, but the config write could not be confirmed ` +
-          `durable (${written.durabilityUnconfirmed}) — a power loss could restore it on the next start. ` +
+          `${lead}, but the config write could not be confirmed ` +
+          `durable (${written.durabilityUnconfirmed}) — a power loss could restore ${restored} on the next start. ` +
           `Resolve the storage error and re-check.`,
       }
     }

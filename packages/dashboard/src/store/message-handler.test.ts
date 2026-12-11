@@ -1921,6 +1921,50 @@ describe('dashboard message-handler dispatch', () => {
       expect(cb).toHaveBeenCalledTimes(1)
     })
 
+    describe('request-stamped remove acknowledgement (#8561)', () => {
+      const STILL_THERE = [{ name: 'filesystem', status: 'connected', scope: 'user' }]
+
+      it('an UNSTAMPED list that still has the name does not resolve a remove', () => {
+        const cb = vi.fn()
+        armMcpServerOpCallback('rm-s1', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: STILL_THERE }, ctx() as any)
+        expect(cb).not.toHaveBeenCalled()
+        expect(_testMcpServerOpPendingSize()).toBe(1)
+      })
+
+      it('a list stamped with the op requestId resolves it ok:true exactly once and clears its timer', () => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('rm-s2', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: STILL_THERE, requestId: 'rm-s2' }, ctx() as any)
+        expect(cb).toHaveBeenCalledTimes(1)
+        expect(cb).toHaveBeenCalledWith({ ok: true })
+        expect(_testMcpServerOpPendingSize()).toBe(0)
+        // A second copy and the timeout must both be no-ops.
+        handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: STILL_THERE, requestId: 'rm-s2' }, ctx() as any)
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS * 2)
+        expect(cb).toHaveBeenCalledTimes(1)
+      })
+
+      it('a stamp carrying a different id resolves nothing', () => {
+        const cb = vi.fn()
+        armMcpServerOpCallback('rm-s3', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+        handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: STILL_THERE, requestId: 'someone-else' }, ctx() as any)
+        expect(cb).not.toHaveBeenCalled()
+        expect(_testMcpServerOpPendingSize()).toBe(1)
+      })
+
+      it('a stamp arriving after the timeout fired does not throw or call back again', () => {
+        vi.useFakeTimers()
+        const cb = vi.fn()
+        armMcpServerOpCallback('rm-s4', { op: 'remove', name: 'filesystem', sessionId: 's1' }, cb)
+        vi.advanceTimersByTime(MCP_SERVER_OP_TIMEOUT_MS)
+        expect(cb).toHaveBeenCalledTimes(1)
+        expect(() => handleMessage({ type: 'mcp_servers', sessionId: 's1', servers: STILL_THERE, requestId: 'rm-s4' }, ctx() as any)).not.toThrow()
+        expect(cb).toHaveBeenCalledTimes(1)
+      })
+    })
+
     it('clearPendingMcpServerOps fast-rejects every still-armed op (socket disconnect)', () => {
       const cbA = vi.fn()
       const cbB = vi.fn()

@@ -4056,6 +4056,15 @@ describe('ServerMcpServersSchema scope (#7028)', () => {
       assert.ok(ServerMcpServersSchema.safeParse(frame([{ name: 'a', status: 'x', scope }])).success, scope)
     }
   })
+
+  it('carries an optional requestId (the remove acknowledgement), bounded to 128 characters (#8561)', async () => {
+    const { ServerMcpServersSchema } = await import('../src/schemas/server/session.ts')
+    const r = ServerMcpServersSchema.safeParse({ ...frame([{ name: 'a', status: 'x' }]), requestId: 'rm-1' })
+    assert.ok(r.success)
+    assert.equal(r.data.requestId, 'rm-1')
+    assert.ok(ServerMcpServersSchema.safeParse({ ...frame([]), requestId: 'r'.repeat(128) }).success)
+    assert.ok(!ServerMcpServersSchema.safeParse({ ...frame([]), requestId: 'r'.repeat(129) }).success)
+  })
 })
 
 // Per-folder trust for project settings: trust_folder / untrust_folder carry only the
