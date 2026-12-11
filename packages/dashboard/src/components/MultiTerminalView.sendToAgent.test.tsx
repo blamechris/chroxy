@@ -273,6 +273,46 @@ describe('keyboard', () => {
     }
   })
 
+  // WebKit: pressing a button does not focus it, so the focused item blurs with a
+  // null relatedTarget while the press is still in progress.
+  it('a WebKit-shaped click on an item is not cancelled by the blur that precedes it', () => {
+    const { onSendSelection } = setup({ activeSessionId: 'sh' })
+    select('sh', 'text')
+    fireEvent.click(screen.getByTestId(BUTTON))
+    const items = screen.getAllByRole('menuitem')
+    expect(document.activeElement).toBe(items[0])
+    fireEvent.mouseDown(items[1]!)
+    fireEvent.blur(items[0]!, { relatedTarget: null })
+    expect(screen.getByTestId('terminal-send-to-agent-menu')).toBeInTheDocument()
+    fireEvent.mouseUp(items[1]!)
+    fireEvent.click(items[1]!)
+    expect(onSendSelection).toHaveBeenCalledTimes(1)
+    expect(onSendSelection.mock.calls[0]![0]).toMatchObject({ targetSessionId: 'cdx' })
+  })
+
+  it('once that press has completed, a null-relatedTarget blur closes the menu again', () => {
+    setup({ activeSessionId: 'sh' })
+    select('sh', 'text')
+    fireEvent.click(screen.getByTestId(BUTTON))
+    const items = screen.getAllByRole('menuitem')
+    fireEvent.mouseDown(items[1]!)
+    fireEvent.mouseUp(items[1]!)
+    expect(screen.getByTestId('terminal-send-to-agent-menu')).toBeInTheDocument()
+    fireEvent.blur(items[0]!, { relatedTarget: null })
+    expect(screen.queryByTestId('terminal-send-to-agent-menu')).toBeNull()
+  })
+
+  it('a press that starts inside and is released outside does not leave the press stuck', () => {
+    setup({ activeSessionId: 'sh' })
+    select('sh', 'text')
+    fireEvent.click(screen.getByTestId(BUTTON))
+    const items = screen.getAllByRole('menuitem')
+    fireEvent.mouseDown(items[1]!)
+    fireEvent.mouseUp(document.body)
+    fireEvent.blur(items[0]!, { relatedTarget: null })
+    expect(screen.queryByTestId('terminal-send-to-agent-menu')).toBeNull()
+  })
+
   it('choosing an item still sends to it', () => {
     const { onSendSelection } = setup({ activeSessionId: 'sh' })
     select('sh', 'text')

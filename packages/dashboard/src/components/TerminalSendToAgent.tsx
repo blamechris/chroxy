@@ -29,6 +29,10 @@ export function TerminalSendToAgent({ targets, menuOpen, onMenuOpenChange, onSen
   const menuRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const groupRef = useRef<HTMLDivElement>(null)
+  // A mouse press that started inside the group and has not been released yet. In
+  // WebKit a press on a button does not focus it, so the focused item blurs with a
+  // null relatedTarget; that blur must not close the menu before `click` fires.
+  const pressInsideRef = useRef(false)
   const disabled = targets.kind === 'none'
   const reason = targets.kind === 'none' ? (targets.reason || NO_REASON_FALLBACK) : null
   const shortcutHint = shortcutLabel ? ` (${shortcutLabel})` : ''
@@ -46,16 +50,26 @@ export function TerminalSendToAgent({ targets, menuOpen, onMenuOpenChange, onSen
   useEffect(() => {
     if (!menuOpen) return
     const onMouseDown = (e: MouseEvent) => {
-      if (groupRef.current?.contains(e.target as Node)) return
+      if (groupRef.current?.contains(e.target as Node)) {
+        pressInsideRef.current = true
+        return
+      }
       onMenuOpenChange(false)
     }
+    // Capturing, so a release anywhere (even outside the group) ends the press.
+    const onMouseUp = () => { pressInsideRef.current = false }
     document.addEventListener('mousedown', onMouseDown, true)
-    return () => document.removeEventListener('mousedown', onMouseDown, true)
+    document.addEventListener('mouseup', onMouseUp, true)
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown, true)
+      document.removeEventListener('mouseup', onMouseUp, true)
+      pressInsideRef.current = false
+    }
   }, [menuOpen, onMenuOpenChange])
 
   // ...and when focus leaves the group (Tab past the last item, or elsewhere).
   const onGroupBlur = (e: ReactFocusEvent<HTMLDivElement>) => {
-    if (!menuOpen) return
+    if (!menuOpen || pressInsideRef.current) return
     const next = e.relatedTarget as Node | null
     if (next && groupRef.current?.contains(next)) return
     onMenuOpenChange(false)
