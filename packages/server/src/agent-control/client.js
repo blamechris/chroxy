@@ -191,15 +191,23 @@ export function redactPublicText(text, token) {
 // to be free of connection metadata.
 const SOCKET_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/
 
+// ws rejects a handshake answered with a non-101 HTTP response with exactly
+// `Unexpected server response: <status>` and no `code`. The status says what
+// answered (a tunnel's 502, a proxy's 401, a wrong path's 404) and names no
+// host, so it is the one codeless message that is rebuilt rather than dropped.
+const UNEXPECTED_RESPONSE_RE = /^Unexpected server response: (\d{3})$/
+
 /**
  * The ONE function that turns a socket/WebSocket error into text that may
  * leave this process (stderr, an emitted error, an MCP tool result).
  *
  * Node's dial errors carry the destination in their message
  * (`connect ECONNREFUSED 127.0.0.1:9`, `getaddrinfo ENOTFOUND host`), so the
- * message is never used. Only the error CODE survives, plus whether the
- * failure happened while connecting or after the socket was open. An error
- * without a usable code gets a fixed generic text.
+ * message is never forwarded. Only the error CODE survives, plus whether the
+ * failure happened while connecting or after the socket was open. The one
+ * exception is ws's `Unexpected server response: NNN`: the three-digit HTTP
+ * status is re-emitted in fixed text built from the captured digits. Any other
+ * error without a usable code gets a fixed generic text.
  *
  * @param {unknown} err
  * @param {'connecting'|'open'} phase
@@ -208,18 +216,18 @@ const SOCKET_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/
 export function describeSocketError(err, phase) {
   const code = typeof err?.code === 'string' && SOCKET_ERROR_CODE_RE.test(err.code) ? err.code : null
   const when = phase === 'connecting' ? 'while connecting to the daemon' : 'after the connection was open'
-  return {
-    code,
-    text: code ? `socket error ${when}: ${code}` : `socket error ${when} (no error code)`,
-  }
+  if (code) return { code, text: `socket error ${when}: ${code}` }
+  const status = typeof err?.message === 'string' ? UNEXPECTED_RESPONSE_RE.exec(err.message) : null
+  if (status) return { code: null, text: `socket error ${when}: unexpected HTTP response ${status[1]}` }
+  return { code: null, text: `socket error ${when} (no error code)` }
 }
 
 /**
  * @typedef {object} AgentControlClientOptions
  * @property {string} url - `ws://` or `wss://` daemon URL. Never inferred here.
  * @property {string} token - bearer token. Held in memory only; never logged.
- *   A failed dial reports the error code only, never the host or port
- *   (see `describeSocketError`).
+ *   A failed dial reports the error code (or, for a refused handshake, the
+ *   HTTP status) only, never the host or port (see `describeSocketError`).
  * @property {boolean} [readOnly] - when true, every mutating method throws
  *   synchronously before any network I/O.
  * @property {number} [connectTimeoutMs]

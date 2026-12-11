@@ -80,6 +80,28 @@ describe('describeSocketError', () => {
     assert.equal(out.text.includes(host), false)
   })
 
+  it('an unexpected HTTP handshake response keeps its status, built from the digits', () => {
+    const out = describeSocketError(new Error('Unexpected server response: 502'), 'connecting')
+    assert.equal(out.code, null)
+    assert.equal(out.text, 'socket error while connecting to the daemon: unexpected HTTP response 502')
+  })
+
+  it('that phrase with anything else around it is not passed through', () => {
+    for (const message of [
+      'Unexpected server response: 502 from daemon.internal.example:4242',
+      'Unexpected server response: 502\nhost.example',
+      'unexpected server response: 502',
+      'Unexpected server response: 5025',
+      'Unexpected server response: 50',
+      'Unexpected server response: abc',
+      'Unexpected server response: ',
+      'wss://host.example: Unexpected server response: 502',
+    ]) {
+      const out = describeSocketError(new Error(message), 'connecting')
+      assert.equal(out.text, 'socket error while connecting to the daemon (no error code)', message)
+    }
+  })
+
   it('a code that is not a plain identifier is treated as absent', () => {
     for (const code of [42, '', 'connect to host.example:80', 'lower_case', undefined, null]) {
       const out = describeSocketError(Object.assign(new Error('boom host.example'), { code }), 'open')
