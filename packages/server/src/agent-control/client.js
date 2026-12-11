@@ -195,6 +195,9 @@ const SOCKET_ERROR_CODE_RE = /^[A-Z][A-Z0-9_]{1,63}$/
 // `Unexpected server response: <status>` and no `code`. The status says what
 // answered (a tunnel's 502, a proxy's 401, a wrong path's 404) and names no
 // host, so it is the one codeless message that is rebuilt rather than dropped.
+// A plain error class name (SyntaxError, TypeError); anything else is not echoed.
+const ERROR_NAME_RE = /^[A-Z][A-Za-z0-9]{1,40}$/
+
 const UNEXPECTED_RESPONSE_RE = /^Unexpected server response: (\d{3})$/
 
 /**
@@ -203,23 +206,34 @@ const UNEXPECTED_RESPONSE_RE = /^Unexpected server response: (\d{3})$/
  *
  * Node's dial errors carry the destination in their message
  * (`connect ECONNREFUSED 127.0.0.1:9`, `getaddrinfo ENOTFOUND host`), so the
- * message is never forwarded. Only the error CODE survives, plus whether the
- * failure happened while connecting or after the socket was open. The one
- * exception is ws's `Unexpected server response: NNN`: the three-digit HTTP
- * status is re-emitted in fixed text built from the captured digits. Any other
- * error without a usable code gets a fixed generic text.
+ * message is never forwarded. Only the error CODE survives, plus a phase claim
+ * made ONLY when the client knows it: `connecting` (state `connecting`) says
+ * "while connecting to the daemon", `open` (state `ready`) says "after the
+ * connection was open", and `unknown` (any other state: `idle`, `error`,
+ * `closed`, e.g. a late error from a socket the client itself is closing) says
+ * nothing about timing. `rejected` is a synchronous throw from the WebSocket
+ * constructor: always a refused URL or option, never a network failure, so its
+ * text is fixed (plus the error's `name` when it is a plain identifier) and the
+ * code/message are never used. The one message-derived exception is ws's
+ * `Unexpected server response: NNN`: the three-digit HTTP status is re-emitted
+ * in fixed text built from the captured digits. Any other error without a
+ * usable code gets a fixed generic text.
  *
  * @param {unknown} err
- * @param {'connecting'|'open'} phase
+ * @param {'connecting'|'open'|'unknown'|'rejected'} phase
  * @returns {{ code: string|null, text: string }}
  */
 export function describeSocketError(err, phase) {
+  if (phase === 'rejected') {
+    const name = typeof err?.name === 'string' && ERROR_NAME_RE.test(err.name) ? ` (${err.name})` : ''
+    return { code: null, text: `the daemon URL was rejected before connecting${name}` }
+  }
   const code = typeof err?.code === 'string' && SOCKET_ERROR_CODE_RE.test(err.code) ? err.code : null
-  const when = phase === 'connecting' ? 'while connecting to the daemon' : 'after the connection was open'
-  if (code) return { code, text: `socket error ${when}: ${code}` }
+  const when = phase === 'connecting' ? ' while connecting to the daemon' : phase === 'open' ? ' after the connection was open' : ''
+  if (code) return { code, text: `socket error${when}: ${code}` }
   const status = typeof err?.message === 'string' ? UNEXPECTED_RESPONSE_RE.exec(err.message) : null
-  if (status) return { code: null, text: `socket error ${when}: unexpected HTTP response ${status[1]}` }
-  return { code: null, text: `socket error ${when} (no error code)` }
+  if (status) return { code: null, text: `socket error${when}: unexpected HTTP response ${status[1]}` }
+  return { code: null, text: `socket error${when} (no error code)` }
 }
 
 /**
@@ -366,7 +380,17 @@ export class AgentControlClient extends EventEmitter {
     const overallDeadline = Date.now() + this._connectTimeoutMs
     const timeLeft = () => Math.max(0, overallDeadline - Date.now())
 
-    const ws = new this._WebSocket(this._url)
+    let ws
+    try {
+      ws = new this._WebSocket(this._url)
+    } catch (err) {
+      // A constructor throw is a rejected URL or option, never a network
+      // failure, and ws may put the address in its message (`Invalid URL:
+      // <address>`). Nothing was constructed or registered, so only the state
+      // needs to match a failed connect.
+      this._state = 'error'
+      throw this._publicSocketError(err, 'rejected')
+    }
     this._ws = ws
     ws.on('message', (raw) => this._onRawMessage(raw))
     ws.on('close', (code, reason) => this._onSocketClosed(code, reason))
@@ -1712,8 +1736,9 @@ export class AgentControlClient extends EventEmitter {
    * `describeSocketError`, so neither its message, its stack nor its
    * address/port properties (all of which can name the destination) are carried.
    */
-  _publicSocketError(err) {
-    const { code, text } = describeSocketError(err, this._state === 'connecting' ? 'connecting' : 'open')
+  _publicSocketError(err, phase) {
+    const known = this._state === 'connecting' ? 'connecting' : this._state === 'ready' ? 'open' : 'unknown'
+    const { code, text } = describeSocketError(err, phase ?? known)
     const safe = new Error(text)
     safe.name = 'SocketError'
     safe.stack = `${safe.name}: ${text}`

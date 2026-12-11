@@ -301,9 +301,11 @@ describe('chroxy agent-control --stdio: a stray value after a boolean flag is an
 // the Windows server-test job runs this directory — so it was not adopted.
 describe('chroxy agent-control --stdio: main() hands --allow-insecure-ws to the connect path (#7969)', () => {
   const FRAGMENT_WS_URL = 'ws://agent-control-test.invalid:9/#ws-throws-on-a-fragment-before-any-io'
-  const WS_FRAGMENT_ERROR = 'The URL contains a fragment identifier'
+  // ws throws this from its constructor; the client reports a constructor throw
+  // with fixed text and never the thrown message (#8218).
+  const WS_FRAGMENT_ERROR = 'the daemon URL was rejected before connecting (SyntaxError)'
 
-  it('with the flag, the first tool call gets past the gate and fails with the ws library\'s exact message — not insecure_remote_ws', async () => {
+  it('with the flag, the first tool call gets past the gate and is rejected by the ws constructor — not insecure_remote_ws', async () => {
     const { client, transport } = await startWithSdkClient(
       ['--url', FRAGMENT_WS_URL, '--allow-insecure-ws'],
       childEnv({ CHROXY_AGENT_CONTROL_TOKEN: TOKEN }),

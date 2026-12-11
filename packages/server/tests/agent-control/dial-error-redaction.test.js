@@ -102,6 +102,22 @@ describe('describeSocketError', () => {
     }
   })
 
+  it('one text per phase: only a known phase makes a timing claim', () => {
+    const err = Object.assign(new Error('read ECONNRESET 10.0.0.5:7777'), { code: 'ECONNRESET' })
+    assert.equal(describeSocketError(err, 'connecting').text, 'socket error while connecting to the daemon: ECONNRESET')
+    assert.equal(describeSocketError(err, 'open').text, 'socket error after the connection was open: ECONNRESET')
+    assert.equal(describeSocketError(err, 'unknown').text, 'socket error: ECONNRESET')
+    assert.equal(describeSocketError(new Error('x'), 'unknown').text, 'socket error (no error code)')
+    assert.equal(describeSocketError(new Error('Unexpected server response: 401'), 'unknown').text, 'socket error: unexpected HTTP response 401')
+  })
+
+  it('a rejected URL or option: fixed text, the name only when it is a plain identifier', () => {
+    const named = Object.assign(new SyntaxError('Invalid URL: host.example:4242'), { code: 'ERR_X', hostname: 'host.example' })
+    assert.equal(describeSocketError(named, 'rejected').text, 'the daemon URL was rejected before connecting (SyntaxError)')
+    const odd = Object.assign(new Error('host.example'), { name: 'host.example:4242' })
+    assert.equal(describeSocketError(odd, 'rejected').text, 'the daemon URL was rejected before connecting')
+  })
+
   it('a code that is not a plain identifier is treated as absent', () => {
     for (const code of [42, '', 'connect to host.example:80', 'lower_case', undefined, null]) {
       const out = describeSocketError(Object.assign(new Error('boom host.example'), { code }), 'open')
@@ -148,6 +164,55 @@ describe('AgentControlClient: injected dial errors', () => {
     const everything = [rejected.message, rejected.stack, ...logged].join('\n')
     assert.equal(everything.includes('10.9.8.7'), false)
     assert.equal(everything.includes('6543'), false)
+  })
+
+  it('a late codeless error after the open timeout makes no "after the connection was open" claim', async () => {
+    const logged = []
+    class SlowWebSocket extends EventEmitter {
+      // Never opens. Like ws, close() on a socket still CONNECTING emits a codeless error.
+      close() {
+        setImmediate(() => this.emit('error', new Error('WebSocket was closed before the connection was established')))
+      }
+    }
+    const client = new AgentControlClient({
+      url: 'ws://daemon.internal.example:4242',
+      token: TOKEN,
+      connectTimeoutMs: 30,
+      WebSocketImpl: SlowWebSocket,
+      log: (...args) => logged.push(args.join(' ')),
+    })
+    const emitted = []
+    client.on('error', (e) => emitted.push(e))
+    let rejected
+    await client.connect().then(() => assert.fail('connect must reject'), (e) => { rejected = e })
+    assert.equal(rejected.code, 'TIMEOUT')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.ok(emitted.length >= 1, 'the late error must have reached the client')
+    const everything = [...logged, ...emitted.map((e) => e.message)].join('\n')
+    assert.equal(everything.includes('after the connection was open'), false, everything)
+    assert.ok(logged.some((l) => l.includes('socket error (no error code)')), everything)
+  })
+
+  it('a constructor that throws: rejected with fixed text, nothing registered, failed-connect state', async () => {
+    const host = 'daemon.internal.example'
+    class ThrowingWebSocket {
+      constructor() {
+        throw Object.assign(new SyntaxError(`Invalid URL: ws://${host}:4242`), { hostname: host, port: 4242 })
+      }
+    }
+    const logged = []
+    const client = new AgentControlClient({ url: `ws://${host}:4242`, token: TOKEN, WebSocketImpl: ThrowingWebSocket, log: (...a) => logged.push(a.join(' ')) })
+    let rejected
+    await client.connect().then(() => assert.fail('connect must reject'), (e) => { rejected = e })
+    assert.equal(rejected.message, 'the daemon URL was rejected before connecting (SyntaxError)')
+    for (const text of [rejected.message, rejected.stack, ...logged]) {
+      assert.equal(text.includes(host), false)
+      assert.equal(text.includes('4242'), false)
+    }
+    assert.equal(client.state, 'error')
+    assert.equal(client._ws, null)
+    await client.close()
+    assert.equal(client.state, 'closed')
   })
 
   it('an error after open is reported as such', () => {
