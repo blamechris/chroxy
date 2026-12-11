@@ -411,6 +411,26 @@ export class CodexAppServerSession extends BaseSession {
     // `_turnBaselineTotals` freezes it at turn start.
     this._threadTotals = null
     this._turnBaselineTotals = null
+    // #7804 — the cumulative totals ALREADY handed to accounting. What holds:
+    //
+    //   - a turn's baseline is `_reportedTotals`, not what `_threadTotals`
+    //     happened to be when the turn began;
+    //   - whenever a turn ends, by any path that reaches `_finishTurn` or
+    //     `_failTurn` while it is open, it reports `_threadTotals` minus that
+    //     baseline once and moves `_reportedTotals` up to `_threadTotals`;
+    //   - a token update that arrives after a turn ended is not reported then:
+    //     the next turn starts with it (`_carriedUsage`), so it is counted with
+    //     that turn.
+    //
+    // So, for a thread whose totals were known from the start, the sum of
+    // everything reported equals the cumulative totals of the turns that have
+    // ended. Not covered: tokens that arrived after the last turn ended and
+    // before the next one starts, a session destroyed mid-turn (nothing is
+    // listening), and a restored thread saved with no totals
+    // (`_nativeUsageBaselineUnknown`, never cleared): its first turn is measured
+    // from the update's `last` figure, as before this change, and only later
+    // turns are deltas.
+    this._reportedTotals = null
     this._skillsPrepended = false // #6606 — inject the skills prefix once, on turn 1
     this._turnAbort = null // per-turn AbortController — cancels pending approvals
     this._reconnectWatchdog = null // #6629 — bounded backstop for a wedged reconnect
@@ -825,6 +845,8 @@ export class CodexAppServerSession extends BaseSession {
     this._reasoningEffortOverride = saved.effort.requested
     this._skillsPrepended = saved.skillsPrepended
     this._threadTotals = saved.threadTotals ? { ...saved.threadTotals } : null
+    // #7804 — what a resumed thread already carried was accounted before.
+    this._reportedTotals = this._threadTotals ? { ...this._threadTotals } : null
     this._nativeUsageBaselineUnknown = saved.threadTotals === null
     this._resolvedCodexSandbox = sandboxMode(echo.sandbox)
     this._nativeLocator = {
@@ -1392,9 +1414,11 @@ export class CodexAppServerSession extends BaseSession {
     // #7773 — and freeze the cumulative baseline this turn's delta is measured
     // from, in the same place, so the two can never disagree about where a turn
     // starts.
-    this._lastUsage = null
+    // #7804 — measured from what was last REPORTED, so tokens that arrived
+    // after the previous turn ended count here rather than vanish.
+    this._turnBaselineTotals = this._reportedTotals
+    this._lastUsage = this._carriedUsage()
     this._lastOccupancy = null
-    this._turnBaselineTotals = this._threadTotals
     // Fresh abort scope for this turn's approvals — interrupt()/destroy() abort it
     // so a pending permission_request resolves (deny) instead of hanging the turn.
     this._turnAbort = new AbortController()
@@ -1890,6 +1914,35 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   /**
+   * #7804 — tokens Codex reported after the previous turn was reported (a
+   * `thread/tokenUsage/updated` for an ended turn, or one between turns): the
+   * usage this turn starts with, so they are counted once, with this turn.
+   * Null when there is nothing new, so an idle turn still reports `usage: null`.
+   */
+  _carriedUsage() {
+    const total = this._threadTotals
+    const base = this._turnBaselineTotals
+    if (!total || typeof total !== 'object') return null
+    if (!base && this._nativeUsageBaselineUnknown) return null
+    if (base && typeof base === 'object' && Object.keys(total).every((k) => total[k] === base[k])) return null
+    return this._mapUsage({ tokenUsage: { total } })
+  }
+
+  /**
+   * #7804 — the one place a turn's usage is read for reporting. Call it once,
+   * for an OPEN turn, when that turn ends; it closes the books on the turn by
+   * moving the reported totals up to the thread's and clearing `_lastUsage`, so
+   * a second call returns null: a turn's usage is handed out once. (The
+   * occupancy snapshot is a separate field and is left alone.)
+   */
+  _takeTurnUsage() {
+    this._reportedTotals = this._threadTotals
+    const usage = this._lastUsage
+    this._lastUsage = null
+    return usage
+  }
+
+  /**
    * #7729 — the one consumer of `thread/tokenUsage/updated`. It carries THREE
    * independent facts and they are handled separately:
    *
@@ -2166,20 +2219,21 @@ export class CodexAppServerSession extends BaseSession {
     // admission before result listeners save the now-completed native session.
     this._skillsPrepended = true
     this._clearResultTimeout()
+    const usage = this._takeTurnUsage()
     if (t.didStreamStart) this.emit('stream_end', { messageId: t.messageId, ...(turn?.status && turn.status !== 'completed' ? { interrupted: true } : {}) })
     this._emitResult(
       {
         cost: null,
         duration: turn?.durationMs ?? null,
         declarationEligible: turn?.status === 'completed' && !turn?.error,
-        usage: this._lastUsage,
+        usage,
         // #6692: single-model split (codex runs one model per session; cost
         // is unknown at the source — pricing happens downstream).
         // #7729: key on the EFFECTIVE model. `this.model` is null whenever the
         // operator left codex to pick, and synthesizeModelUsage returns null
         // for a null id — so before the thread/start echo was captured, every
         // default codex session's per-model usage split was silently dropped.
-        modelUsage: synthesizeModelUsage(this._effectiveModelId(), this._lastUsage),
+        modelUsage: synthesizeModelUsage(this._effectiveModelId(), usage),
         sessionId: this._threadId,
         // #9241: codex answers `turn/interrupt` with `turn/completed {status:'interrupted'}`
         // (TurnStatus), not an error. That is a cancelled turn, which BaseSession then treats
@@ -2225,10 +2279,16 @@ export class CodexAppServerSession extends BaseSession {
   _failTurn(message, { code } = {}) {
     this._clearResultTimeout()
     const t = this._activeTurn
+    // #7804 — a turn that ends here still spent what it spent. The usage rides
+    // the terminal event the clients already get (`stopped` / `error`) instead
+    // of a `result`, so a stopped or failed turn does not look completed; both
+    // wire builders pick their fields by name, so it never reaches a client,
+    // and session-manager folds it into usage and cost.
+    const usage = t ? this._takeTurnUsage() : null
     if (t?.didStreamStart) this.emit('stream_end', { messageId: t.messageId })
     const wasIntentional = this._consumeIntentionalStop()
-    if (wasIntentional) this.emit('stopped', {})
-    else this.emit('error', code ? { message, code } : { message })
+    if (wasIntentional) this.emit('stopped', usage ? { usage } : {})
+    else this.emit('error', { message, ...(code ? { code } : {}), ...(usage ? { usage } : {}) })
     this._activeTurn = null
     this._endTurnAbort()
     this._clearMessageState()
