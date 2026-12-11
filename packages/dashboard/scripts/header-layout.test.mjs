@@ -489,6 +489,10 @@ async function measureCollapse(page) {
   // every boundary, and the widest window at which each control is collapsed.
   const COLLAPSE_KINDS = ['model', 'permission', 'codex-sandbox', 'thinking']
   const SWEEP_STEP = 10
+  // Where the search for a collapse point stops: 300px is a phone held narrow, below the 390px the layout
+  // cases here use. The search ends as soon as the kind is out of the row, so a shape whose controls leave
+  // above 700px (every one does here, with margin) never looks below it.
+  const COLLAPSE_FLOOR = 300
   const sweepOf = memo(async index => {
     const shape = SHAPES[index]
     const page = await sharedPage(`shape${index}`, shape.query)
@@ -526,7 +530,7 @@ async function measureCollapse(page) {
         return h.controls.some(c => c.kind === kind && c.collapsed)
       }
       let hi = 0
-      for (let width = 1900; width >= 700; width -= SWEEP_STEP) {
+      for (let width = 1900; width >= COLLAPSE_FLOOR; width -= SWEEP_STEP) {
         if (await isOut(width)) { hi = width; break }
       }
       if (hi === 0) { points[kind] = 0; continue }
@@ -629,27 +633,34 @@ async function measureCollapse(page) {
       if (last && last.state === state && last.widths[last.widths.length - 1] - SWEEP_STEP === width) last.widths.push(width)
       else runs.push({ state, widths: [width] })
     }
-    // The first run of each state below the previous one. The permission caption's later short
-    // returns (once the thinking select has left the row the permission caption fits again) have
-    // a select out of the row, so they are no state of this table; and by taking the first run
-    // of each state below the one before it, an earlier run can never be mistaken for a later one.
+    // The first run of each state, widest window first. Runs where a select has left the row
+    // (state null) are skipped: they are no state of this table, and that includes the permission
+    // caption's later short returns once the thinking select is in the menu. Among the rest the
+    // states must come in the order both, permission only, none; one that shows up above an earlier
+    // one is an out-of-order band, named here and asserted by each state's case.
+    const keys = Object.keys(STATES)
     const found = {}
-    let below = Infinity
-    for (const key of Object.keys(STATES)) {
-      const run = runs.find(r => r.state === key && r.widths[0] < below)
-      if (!run) continue
-      found[key] = run
-      below = run.widths[run.widths.length - 1]
+    for (const key of keys) found[key] = runs.find(r => r.state === key)
+    let orderViolation = null
+    let rank = -1
+    for (const run of runs) {
+      if (run.state === null) continue
+      const at = keys.indexOf(run.state)
+      if (at < rank && !orderViolation) {
+        orderViolation = `"${STATES[run.state].label}" appears at ${run.widths[0]}px, below a window showing "${STATES[keys[rank]].label}": the states must narrow from both captions, to the permission caption only, to none`
+      }
+      rank = Math.max(rank, at)
     }
-    return { found, runs }
+    return { found, runs, orderViolation }
   })
   const middleOf = run => run.widths[Math.floor(run.widths.length / 2)]
 
   for (const [key, state] of Object.entries(STATES)) {
-    test(`typical session without the CI chip: ${state.label}, at the middle of the widest such run of the sweep`, async () => {
-      const { found } = await bandsOf()
+    test(`typical session without the CI chip: ${state.label}, in the middle of its first run in the sweep, widest window first`, async () => {
+      const { found, orderViolation } = await bandsOf()
       const run = found[key]
       assert.ok(run, `the sweep never shows the state "${state.label}" with both selects inline (a rule under which it never occurs fails here)`)
+      assert.ok(orderViolation === null, `caption states out of order: ${orderViolation}`)
       const page = await sharedPage('shape0', SHAPES[0].query)
       const h = await settledRead(page, middleOf(run))
       const inline = h.controls.filter(c => !c.collapsed).map(c => c.kind)
@@ -658,12 +669,6 @@ async function measureCollapse(page) {
       for (const kind of ['permission', 'thinking']) {
         const c = h.controls.find(x => x.kind === kind)
         assert.equal(c.captionVisible, !state.shed.includes(kind), `${kind} caption is ${state.shed.includes(kind) ? 'not shown' : 'visible'}`)
-      }
-      // The three states are ordered by width: both, then the permission caption only, then none.
-      if (key !== 'both') {
-        const wider = found[key === 'permissionOnly' ? 'both' : 'permissionOnly']
-        assert.ok(wider, 'the wider state is in the sweep too')
-        assert.ok(Math.min(...wider.widths) > Math.max(...run.widths), `"${STATES[key === 'permissionOnly' ? 'both' : 'permissionOnly'].label}" (${Math.min(...wider.widths)}px and up) is wider than "${state.label}" (${Math.max(...run.widths)}px and down)`)
       }
     })
   }
@@ -679,9 +684,13 @@ async function measureCollapse(page) {
       const without = await sharedPage(`off${index}`, shape.query, page => page.addStyleTag({ content: '.header-control-caption { display: none !important }' }))
       const bare = await collapsePointsOf(without, new Map())
       assert.deepEqual(collapsePoints, bare, 'captions moved a control into the menu earlier than a caption-free row does')
-      // The thinking select leaves well inside the swept range on every engine; a permission
-      // select that leaves below the range reads 0 on both sides, which the line above compares.
-      assert.ok(collapsePoints.thinking > 0, 'the search reaches the collapse point of the thinking select')
+      // Every select (and the sandbox badge) of the shape leaves the row somewhere above the floor on any
+      // engine; "not found" reads 0, which must not pass as "equal".
+      const mustLeave = ['permission', 'thinking', ...(shape.query.includes('sandbox=none') ? [] : ['codex-sandbox'])]
+      for (const kind of mustLeave) {
+        assert.ok(collapsePoints[kind] > 0, `${kind} never leaves the row with captions between 1900px and ${COLLAPSE_FLOOR}px`)
+        assert.ok(bare[kind] > 0, `${kind} never leaves the row without captions between 1900px and ${COLLAPSE_FLOOR}px`)
+      }
     })
   }
 
