@@ -2437,15 +2437,18 @@ jobs:
           node scripts/lib/assert-test-count.mjs --min 19 cat /tmp/chroxy-sidebar-layout.tap > /dev/null
 
       - name: Verify sidebar panel header layout
-        # #8943 — the real collapsed SidebarPanelSlot measured in a real browser at
-        # 240 / 320 / 480px with a long metric: no two controls intersect, the toggle
-        # shares row 1, every control is at least 44x44, and 480px is one row.
-        # 10 = 3 widths x 3 checks + the 480px single-row case; the floor catches a
-        # run that discovered nothing (#7447's class).
+        # #8943, #6777 — the real collapsed SidebarPanelSlot (three tabs) measured in
+        # a real browser at 155 / 240 / 320 / 480px with a long metric: no two controls
+        # intersect, a press lands on each reachable tab and on the toggle, the strip
+        # and the toggle do not intersect, the toggle shares row 1, every control is at
+        # least 44x44, and the selected tab's keyboard focus ring lies inside the strip.
+        # 26 = 4 widths x 6 checks (24) + the 155px strip-overflow-and-scroll case (1)
+        # + the 480px single-row case (1); the floor is the exact count, so a run that
+        # loses cases fails, not only one that discovered nothing (#7447's class).
         run: |
           set -o pipefail
           node packages/dashboard/scripts/panel-header-layout.test.mjs | tee /tmp/chroxy-panel-header-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 10 cat /tmp/chroxy-panel-header-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 26 cat /tmp/chroxy-panel-header-layout.tap > /dev/null
 
       - name: Verify modal footer button layout
         # #8779 — the shared modal footer buttons (New Session enabled and

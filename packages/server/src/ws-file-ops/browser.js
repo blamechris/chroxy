@@ -12,6 +12,7 @@ import { truncateForLog } from './reader.js'
 import { isGitRepo } from '../utils/git-repo.js'
 import { validateCwdAllowed } from '../handler-utils.js'
 import { DIRECTORY_LISTING_DENIED_PREFIX } from '@chroxy/protocol'
+import { descriptionFromHead } from './catalog-description.js'
 
 const log = createLogger('ws')
 
@@ -663,13 +664,7 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
             // Pinned, contained in the directory, head-capped.
             const content = await readContainedTextFile(join(dirReal, entry.name), dirReal, 64 * 1024, { head: true })
             if (content === null) throw new Error('unreadable')
-            const lines = content.split('\n')
-            for (const line of lines) {
-              const trimmed = line.trim()
-              if (!trimmed || trimmed.startsWith('#')) continue
-              description = trimmed.slice(0, 120)
-              break
-            }
+            description = descriptionFromHead(content)
           } catch (err) {
             log.error(`Failed to read command file ${join(dir, entry.name)}: ${err.message}`)
           }
@@ -812,13 +807,7 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
       try {
         const content = await readContainedTextFile(join(dir, filename), dir, 64 * 1024, { head: true })
         if (content === null) throw new Error('unreadable')
-        const lines = content.split('\n')
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (!trimmed || trimmed.startsWith('#')) continue
-          description = trimmed.slice(0, 120)
-          break
-        }
+        description = descriptionFromHead(content)
       } catch (err) {
         log.error(`Failed to read agent file ${join(dir, filename)}: ${err.message}`)
       }

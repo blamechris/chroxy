@@ -781,6 +781,36 @@ describe('agent listing', () => {
     }
   })
 
+  it('describes agents with a YAML header by their header description, never by the delimiter', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-test-agents-header-'))
+    const agentDir = join(tmpDir, '.claude', 'agents')
+    mkdirSync(agentDir, { recursive: true })
+    writeFileSync(join(agentDir, 'oneline.md'), '---\nname: oneline\ndescription: Reviews code for style\ntools: Read\n---\n\nBody text\n')
+    writeFileSync(join(agentDir, 'folded.md'), '---\nname: folded\ndescription: >\n  Spans two\n  lines\n---\nBody\n')
+    writeFileSync(join(agentDir, 'bom.md'), String.fromCharCode(0xFEFF) + '---\nname: bom\ndescription: Starts with a byte-order mark\n---\nBody\n')
+    writeFileSync(join(agentDir, 'nodesc.md'), '---\nname: nodesc\n---\n# Title\n\nFirst body line\n')
+    try {
+      const mockSession = createMockSession()
+      mockSession.cwd = tmpDir
+      server = new WsServer({ port: 0, apiToken: TOKEN, cliSession: mockSession, authRequired: true })
+      const port = await startServerAndGetPort(server)
+      const { ws, messages } = await createClient(port, false)
+      send(ws, { type: 'auth', token: TOKEN })
+      await waitForMessage(messages, 'auth_ok', 2000)
+      messages.length = 0
+      send(ws, { type: 'list_agents' })
+      const result = await waitForMessage(messages, 'agent_list', 2000)
+      const desc = Object.fromEntries(result.agents.filter(a => a.source === 'project').map(a => [a.name, a.description]))
+      assert.equal(desc.oneline, 'Reviews code for style')
+      assert.equal(desc.folded, 'Spans two lines')
+      assert.equal(desc.nodesc, 'First body line')
+      assert.equal(desc.bom, 'Starts with a byte-order mark')
+      ws.close()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it('returns empty array when no agents exist', async () => {
     const { mkdirSync, rmSync } = await import('fs')
     const { join } = await import('path')

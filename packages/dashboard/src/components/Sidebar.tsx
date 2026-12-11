@@ -19,6 +19,7 @@ import { SidebarPanelSlot, type SidebarPanelView, type SidebarPanelLauncher } fr
 import { SidebarArchivedSection } from './SidebarArchivedSection'
 import { SidebarTokenView, tokenViewCollapsedMetric } from './SidebarTokenView'
 import { SidebarMcpView, mcpViewCollapsedMetric } from './SidebarMcpView'
+import { SidebarAgentsView } from './SidebarAgentsView'
 import { useSidebarTreeFlow } from './useSidebarTreeFlow'
 import type { SearchResult, ConnectedClient, MonthlyBudgetState } from '../store/types'
 import {
@@ -176,6 +177,8 @@ export interface SidebarProps {
   // same repo distinct; the sidebar consumes it and calls the handled callback.
   repoRenameRequest?: { path: string; nonce: number } | null
   onRepoRenameRequestHandled?: () => void
+  /** #6777 — put `@name ` for a custom agent into the active session's composer. */
+  onMentionAgent?: (name: string) => void
   // #5200 — open the Control Room (a wide host/repo table) in the main
   // content area, launched from the bottom panel slot's header. Optional so
   // existing tests/callers don't need to wire it.
@@ -230,6 +233,7 @@ export function Sidebar({
   onRenameRepo,
   repoRenameRequest,
   onRepoRenameRequestHandled,
+  onMentionAgent,
   onOpenControlRoom,
 }: SidebarProps) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -382,10 +386,18 @@ export function Sidebar({
       render: () => <SidebarMcpView servers={activeMcpServers} />,
       collapsedHeaderMetric: () => mcpViewCollapsedMetric(activeMcpServers),
     },
+    // #6777 — the active project's and the user's custom agents; a click puts an
+    // `@name ` mention in the composer. No collapsed metric: the store's list can
+    // still describe the previous project until the view has asked again.
+    {
+      id: 'agents',
+      label: 'Agents',
+      render: () => <SidebarAgentsView onMention={onMentionAgent} />,
+    },
     // #5176 (epic #5170) — the Control Room v1 sidebar panel was retired here;
     // the per-session activity tree now drills down inside the main-tab
     // ControlRoomSection (mapped repo → active session → activity tree).
-  ]), [tokenViewSessions, activeSessionId, onSessionClick, monthlyBudget, activeMcpServers])
+  ]), [tokenViewSessions, activeSessionId, onSessionClick, monthlyBudget, activeMcpServers, onMentionAgent])
 
   // #5200 — Control Room launcher in the slot header. The host/repo table is
   // wide, so the launcher opens it in the main content area (via

@@ -95,6 +95,7 @@ import { WelcomeScreen } from './components/WelcomeScreen'
 import { NotificationBanners, permissionNotificationStatus } from './components/NotificationBanners'
 import { ContinuationOpportunities } from './components/ContinuationOpportunities'
 import { focusComposer } from './utils/focus-composer'
+import { useMentionAgent } from './hooks/useMentionAgent'
 import { PendingPairRequests } from './components/PendingPairRequests'
 import { type ToastItem } from './components/Toast'
 import { FileBrowserPanel } from './components/FileBrowserPanel'
@@ -2141,6 +2142,20 @@ export function App() {
     })
   }, [sessionPrStatus, sessionPrThreads, requestSessionPrThreads, activeSessionId, addInfoNotification])
 
+  // #6777 — the sidebar's custom-agent list puts `@name ` into the active
+  // session's draft. Same outside-write route as the CI prefill above (it never
+  // sends); the hook inserts at the caret and focuses the composer.
+  const handleMentionAgent = useMentionAgent({
+    draftValue: inputDraftValue,
+    getDraft: () => (activeSessionId ? inputDraftsRef.current.get(activeSessionId) : '') ?? '',
+    setDraft: (next) => {
+      if (!activeSessionId) return
+      setInputDraftValue(next)
+      inputDraftsRef.current.set(activeSessionId, next)
+      syncRestoredComposer(activeSessionId)
+    },
+  })
+
   // Per-session collapsed-paste storage (#3797). Each composer paste that
   // crosses the size threshold is stashed by id; the textarea sees only
   // the marker. Mirrors the draft-text per-session storage so switching
@@ -3240,6 +3255,7 @@ export function App() {
           onRenameRepo={handleRenameRepo}
           repoRenameRequest={repoRenameRequest}
           onRepoRenameRequestHandled={clearRepoRenameRequest}
+          onMentionAgent={handleMentionAgent}
         />
       )}
 
