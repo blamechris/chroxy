@@ -1,4 +1,4 @@
-import { describe, it } from 'node:test'
+import { describe, it, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { Writable, Readable } from 'node:stream'
 import { EventEmitter } from 'node:events'
@@ -342,5 +342,53 @@ describe('CliSession synthetic interrupted result is marked interrupted (#7072)'
     assert.equal(results.length, 1)
     assert.equal(results[0].interrupted, true)
     assert.equal(results[0].cost, null)
+  })
+})
+
+// #8365 -- the flag covers the stopped turn AND an exit that follows that turn's `result`,
+// but must not survive into the NEXT turn (where it would read a crash as the user's Stop).
+describe('the intentional-stop flag ends with its turn (#8365)', () => {
+  const okResult = {
+    type: 'result', subtype: 'success', result: '', session_id: 'sess-1',
+    total_cost_usd: 0, duration_ms: 5, usage: {},
+  }
+
+  async function stoppedThenAnswered() {
+    const session = createReadySession()
+    session._scheduleRespawn = mock.fn()
+    const errors = []
+    const stopped = []
+    const toolResults = []
+    session.on('error', (e) => errors.push(e))
+    session.on('stopped', (e) => stopped.push(e))
+    session.on('tool_result', (d) => toolResults.push(d))
+    await session.sendMessage('first')
+    session.interrupt()
+    clearTimeout(session._interruptTimer)
+    session._interruptTimer = null
+    session._handleEvent(okResult)
+    return { session, errors, stopped, toolResults }
+  }
+
+  it('Stop, result, then the child exiting is a quiet stop, not a crash', async () => {
+    const { session, errors, stopped } = await stoppedThenAnswered()
+    session._handleChildClose(0)
+    assert.equal(errors.length, 0, 'no crash error')
+    assert.equal(session._scheduleRespawn.mock.callCount(), 0, 'no auto-respawn as a crash')
+    assert.equal(stopped.length, 1, 'one quiet stop')
+    assert.equal(session._intentionalStop, false, 'the exit consumed the flag')
+  })
+
+  it('Stop, result, then a crash in the NEXT turn is a crash with process_exit', async () => {
+    const { session, errors, stopped, toolResults } = await stoppedThenAnswered()
+    await session.sendMessage('second')
+    session._trackToolStart('tu-next', 'Bash')
+    session._handleChildClose(1)
+    assert.equal(errors.length, 1, 'the crash surfaces')
+    assert.equal(session._scheduleRespawn.mock.callCount(), 1, 'the crash respawns')
+    assert.equal(stopped.length, 0, 'not a stop')
+    const cut = toolResults.find((r) => r.toolUseId === 'tu-next')
+    assert.ok(cut, 'the in-flight tool was terminated')
+    assert.equal(cut.terminatedReason, 'process_exit')
   })
 })

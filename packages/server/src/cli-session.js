@@ -1157,6 +1157,11 @@ export class CliSession extends BaseSession {
     this._turnToolsResolved.clear()
     // #7376: a turn starts with no Stop requested, whatever the last one did.
     this._stopRequestedThisTurn = false
+    // #8365: the Stop flag ends with the turn it stopped. A Stop answered by a normal
+    // `result` cancels the 5 s timer below and the child may still exit AFTER that
+    // result, so the flag cannot be cleared on `result`; it is cleared here, where the
+    // next turn begins, so a crash in this turn is not read as the earlier Stop.
+    this._clearIntentionalStop()
     this._messageCounter++
     // `msg-{bootPrefix}-{counter}` — see BaseSession constructor for why
     // the boot-unique prefix is needed (#3700). Format change does not
