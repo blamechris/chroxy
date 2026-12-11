@@ -128,8 +128,10 @@ describe('@ file picker follows the caret (#8433)', () => {
   it('mid-draft @ filters on the text up to the caret only', () => {
     render(<AppLikeParent initial={{}} />)
     typeWithCaret('see @RE and more', 7)
-    expect(options().length).toBe(1)
+    // Letters match in order (#6758), so src/index.ts also matches "RE"; the
+    // exact-prefix README.md is listed first.
     expect(options()[0]!.startsWith('README.md')).toBe(true)
+    expect(options().length).toBe(2)
   })
 
   it('Enter completes mid-draft, replacing only the token and parking the caret after the path', () => {
@@ -146,7 +148,7 @@ describe('@ file picker follows the caret (#8433)', () => {
   it('caret inside a token: filters up to the caret and replaces the whole word', () => {
     render(<AppLikeParent initial={{}} />)
     typeWithCaret('see @REAXX and more', 7)
-    expect(options().length).toBe(1)
+    expect(options()[0]!.startsWith('README.md')).toBe(true)
     fireEvent.keyDown(box(), { key: 'Enter' })
     expect(box().value).toBe('see README.md and more')
     expect(box().selectionStart).toBe('see README.md'.length)
@@ -176,7 +178,6 @@ describe('@ file picker follows the caret (#8433)', () => {
     render(<AppLikeParent initial={{}} />)
     // caret right after "@RE" (second token)
     typeWithCaret(text, 18)
-    expect(options().length).toBe(1)
     expect(options()[0]!.startsWith('README.md')).toBe(true)
     fireEvent.keyDown(box(), { key: 'Enter' })
     expect(box().value).toBe('open @pack and README.md now')

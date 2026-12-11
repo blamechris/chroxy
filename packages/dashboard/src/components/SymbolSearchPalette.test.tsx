@@ -65,6 +65,41 @@ describe('SymbolSearchPalette (#6476)', () => {
     })
   })
 
+  describe('fuzzy ranking (#6758)', () => {
+    beforeEach(() => {
+      mockWorkspaceSymbols = {
+        path: null, truncated: false, error: null,
+        symbols: [
+          { name: 'compressedSymbolTable', kind: 'function', file: 'src/a.js', line: 1, exported: true },
+          { name: 'parseSymbols', kind: 'function', file: 'src/ide/symbols.js', line: 42, exported: true },
+          { name: 'ParseSymbolsCache', kind: 'class', file: 'src/b.js', line: 7, exported: true },
+        ],
+      }
+    })
+    const shownNames = () =>
+      screen.getAllByRole('option').map(o => o.querySelector('.file-open-palette-path')?.textContent)
+
+    it('matches letters in order and lists the closest match first', async () => {
+      render(<SymbolSearchPalette isOpen={true} onClose={() => {}} />)
+      const input = await screen.findByTestId('symbol-search-input')
+      fireEvent.change(input, { target: { value: 'prsmb' } })
+      await waitFor(() => {
+        expect(shownNames()).toEqual(['parseSymbols', 'ParseSymbolsCache', 'compressedSymbolTable'])
+      })
+    })
+
+    it('Enter jumps to the first ranked symbol', async () => {
+      const onClose = vi.fn()
+      render(<SymbolSearchPalette isOpen={true} onClose={onClose} />)
+      const input = await screen.findByTestId('symbol-search-input')
+      fireEvent.change(input, { target: { value: 'parse' } })
+      await waitFor(() => { expect(shownNames()[0]).toBe('parseSymbols') })
+      fireEvent.keyDown(input, { key: 'Enter' })
+      expect(mockOpenFileInBrowser).toHaveBeenCalledWith('src/ide/symbols.js', 42)
+      expect(onClose).toHaveBeenCalled()
+    })
+  })
+
   it('jumps to file:line on Enter (opens the file at the symbol line)', async () => {
     const onClose = vi.fn()
     render(<SymbolSearchPalette isOpen={true} onClose={onClose} />)

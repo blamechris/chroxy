@@ -1076,6 +1076,65 @@ describe('InputBar file picker (#1286)', () => {
     expect(screen.queryByText('src/index.ts')).not.toBeInTheDocument()
   })
 
+  describe('fuzzy ranking (#6758)', () => {
+    const rankedFiles = [
+      { path: 'docs/unconcatenation.md', type: 'file' as const, size: 1 },
+      { path: 'src/components/Cons.tsx', type: 'file' as const, size: 1 },
+      { path: 'src/connection.ts', type: 'file' as const, size: 1 },
+    ]
+    const shownPaths = () =>
+      within(screen.getByTestId('file-picker')).getAllByRole('option')
+        .map(o => o.querySelector('.file-picker-path')?.textContent)
+
+    it('lists scattered-letter matches with the closest first', () => {
+      render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={rankedFiles} />)
+      const textarea = screen.getByRole('textbox')
+      fireEvent.change(textarea, { target: { value: '@cnctn' } })
+      expect(shownPaths()).toEqual(['src/connection.ts', 'docs/unconcatenation.md'])
+    })
+
+    it('Enter inserts the highlighted (first ranked) row, not the first server row', () => {
+      render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={rankedFiles} />)
+      const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+      fireEvent.change(textarea, { target: { value: '@co' } })
+      expect(shownPaths()[0]).toBe('src/connection.ts')
+      fireEvent.keyDown(textarea, { key: 'Enter' })
+      expect(textarea.value).toContain('src/connection.ts')
+      expect(textarea.value).not.toContain('docs/')
+    })
+
+    it('ArrowDown then Enter inserts the second ranked row', () => {
+      render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={rankedFiles} />)
+      const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+      fireEvent.change(textarea, { target: { value: '@cnctn' } })
+      fireEvent.keyDown(textarea, { key: 'ArrowDown' })
+      fireEvent.keyDown(textarea, { key: 'Enter' })
+      expect(textarea.value).toContain('docs/unconcatenation.md')
+    })
+
+    it('ranks MCP resources and picks the first ranked one with Enter', () => {
+      const resources = [
+        { uri: 'x://q', name: 'unrelated-s-c-h-e-m-a', server: 'a' },
+        { uri: 'x://schema', name: 'plain', server: 'b' },
+      ]
+      render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={[]} mcpResources={resources} />)
+      const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+      fireEvent.change(textarea, { target: { value: '@schema' } })
+      const rows = screen.getAllByTestId('file-picker-resource').map(r => r.querySelector('.file-picker-path')?.textContent)
+      expect(rows).toEqual(['plain', 'unrelated-s-c-h-e-m-a'])
+      fireEvent.keyDown(textarea, { key: 'Enter' })
+      expect(textarea.value).toContain('x://schema')
+    })
+
+    it('shows the same rows in the same order as the picker alone', async () => {
+      const { rankPickerFiles } = await import('./FilePicker')
+      render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={rankedFiles} />)
+      const textarea = screen.getByRole('textbox')
+      fireEvent.change(textarea, { target: { value: '@co' } })
+      expect(shownPaths()).toEqual(rankPickerFiles(rankedFiles, 'co').map(f => f.path))
+    })
+  })
+
   it('inserts selected file path into input on Enter', () => {
     render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={mockFiles} />)
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
