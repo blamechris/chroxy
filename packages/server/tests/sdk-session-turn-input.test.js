@@ -65,7 +65,10 @@ function consumeInput(iterable, state) {
  *   - { __waitInputEnd } → the generator waits for the input to be ended,
  *     the way the real CLI only exits once stdin closes
  *   - { __parkUntilClosed } → the generator waits until close() is called
- *     and then throws an AbortError, the way the SDK's generator does
+ *     and then ends cleanly, the way the installed SDK's Query.close() does
+ *     (it ends the message stream; nothing is thrown). `state.closeAborts`
+ *     makes it throw an AbortError instead, the shape an abort-controller
+ *     abort gives, for the tests that pin how that shape is handled (#8322)
  *   - { __throw: err } → the generator throws
  */
 function fakeQuery(script, state) {
@@ -82,7 +85,10 @@ function fakeQuery(script, state) {
       if (step && typeof step.__delayMs === 'number') { await new Promise((r) => setTimeout(r, step.__delayMs)); continue }
       if (step && step.__waitInputEnd) { await state.inputDone; continue }
       if (step && step.__parkUntilClosed) {
-        if (closed) throw abortError()
+        if (closed) {
+          if (state.closeAborts) throw abortError()
+          return
+        }
         // Bounded: a session that never closes the query would otherwise park
         // this generator forever and the test would hang instead of failing.
         try {
@@ -124,7 +130,7 @@ function fakeQuery(script, state) {
       closed = true
       for (const reject of state.pendingStops || []) reject(new Error('Query closed before response received'))
       state.pendingStops = []
-      if (rejectParked) rejectParked(state.closeEndsQuietly ? { __eof: true } : abortError())
+      if (rejectParked) rejectParked(state.closeAborts ? abortError() : { __eof: true })
     },
   }
   return query
@@ -541,6 +547,7 @@ describe('SdkSession turn input (#8300)', () => {
 
     it('is stopped with the turn and said out loud, never silently cancelled', async () => {
       const events = capture(session)
+      state.closeAborts = true // pins that the close's own abort is not reported as a turn error
       wire(session, launchScript(), state)
 
       await session.sendMessage('start a background count')
@@ -565,11 +572,12 @@ describe('SdkSession turn input (#8300)', () => {
       assert.notEqual(state.parkTimedOut, true, 'the close actually ended the generator; nothing timed out')
     })
 
-    it('ends the turn cleanly when the close simply ends the generator (no abort thrown)', async () => {
+    it('ends the turn cleanly when the close simply ends the generator (no abort thrown, the installed SDK\'s behaviour)', async () => {
       const events = capture(session)
-      state.closeEndsQuietly = true
       wire(session, launchScript(), state)
       await session.sendMessage('start a background count')
+      assert.equal(state.closeCalls, 1, 'the turn closed its own query')
+      assert.notEqual(state.parkTimedOut, true, 'and that close alone ended the generator, with nothing thrown')
       assert.equal(events.filter((e) => e.name === 'result').length, 1)
       assert.deepEqual(events.filter((e) => e.name === 'error').map((e) => e.code), ['background_task_ended_with_turn'])
       assert.equal(session._isBusy, false)
@@ -589,6 +597,7 @@ describe('SdkSession turn input (#8300)', () => {
 
     it('ends the lingering process when a finished turn keeps receiving messages', async () => {
       const events = capture(session)
+      state.closeAborts = true // the abort the lingering process's close throws is not a turn error either
       wire(session, [
         init(),
         assistantText('started'),
@@ -1049,6 +1058,62 @@ describe('SdkSession turn input (#8300)', () => {
       assert.equal(synthetic.length, 0, 'A\'s result did not sweep B\'s running tool as failed')
       assert.equal(events.filter((e) => e.name === 'result').length, 2, 'both turns reported, once each')
       assert.equal(session._isBusy, false)
+    })
+  })
+
+  describe('destroy() while a superseded turn is still stopping its work (#8322)', () => {
+    // destroy() closes only `this._query`, which is the successor's by then, so the
+    // old turn's own process is ended by the turn itself once its stops are answered.
+    // The destroying branch of `finishTurn` ends it WITHOUT reporting: the close
+    // alone would also come from the end of `finishTurn`, so the late emits (the
+    // loss error, the result) are what tell the branch's presence.
+    it('closes its own process after destroy() and reports nothing on the dead session', async () => {
+      SdkSession.ORPHAN_NOTICE_CONFIRM_MS = 30
+      state.stopDelayMs = 150
+      session.on('error', () => {}) // the hard timeout's own error, before destroy()
+      const bState = {}
+      let bQuery = null
+      wire(session, [
+        init(),
+        { type: 'system', subtype: 'task_started', task_id: 't-x', tool_use_id: 'tu-x', task_type: 'local_agent', is_backgrounded: true, description: 'x' },
+        orphanNotice,
+        // Past the hold window: the timer's finish is awaiting the slow stop.
+        // A hard timeout clears busy and a follow-up turn takes the session.
+        { __delayMs: 50 },
+        () => {
+          session._handleHardTimeout(session._currentMessageId, false)
+          session._callQuery = (bArgs) => {
+            consumeInput(bArgs.prompt, bState)
+            bQuery = fakeQuery([init('sdk-2'), { __parkUntilClosed: true }], bState)
+            return bQuery
+          }
+          session.sendMessage('B')
+        },
+        { __parkUntilClosed: true },
+      ], state)
+      const aDone = session.sendMessage('A')
+      await until(() => bQuery && state.stopCalls?.length === 1)
+      assert.equal(session._query, bQuery, 'precondition: the successor owns the session\'s query handle')
+      assert.equal(state.closeCalls, undefined, 'precondition: A\'s query is still open, its stop request in flight')
+      // destroy() removes the listeners, so `events` cannot show a late emit: spy on
+      // `emit` itself for everything the session still sends after destroy() returns.
+      const realEmit = session.emit.bind(session)
+      let destroyed = false
+      const lateEmits = []
+      session.emit = (name, ...args) => {
+        if (destroyed) lateEmits.push(name)
+        return realEmit(name, ...args)
+      }
+      session.destroy()
+      destroyed = true
+      await aDone
+      await until(() => bState.closeCalls === 1)
+      assert.equal(bState.closeCalls, 1, 'destroy() closed the successor\'s query')
+      assert.equal(state.closeCalls, 1, 'and the old turn closed its own once its stops were answered')
+      assert.notEqual(state.parkTimedOut, true, 'A\'s generator was ended by that close, not by the fake\'s deadline')
+      await settled(state)
+      assert.equal(state.inputEnded, true, 'A\'s streaming input was released too')
+      assert.deepEqual(lateEmits, [], 'the old turn reported and emitted nothing on the destroyed session')
     })
   })
 

@@ -1,4 +1,4 @@
-import { describe, it, beforeEach, afterEach, after } from 'node:test'
+import { describe, it, beforeEach, afterEach, after, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -31,6 +31,10 @@ async function until(cond, ms = 2000) {
     await new Promise((r) => setTimeout(r, 5))
   }
 }
+
+// The real timer, taken before any test replaces the global one: the polling
+// below must keep running while a test drives the drain bound by hand.
+const realSetTimeout = globalThis.setTimeout
 
 const init = (sid = 'sdk-1') => ({ type: 'system', subtype: 'init', session_id: sid, model: 'claude-x', tools: [] })
 const promptResult = { type: 'result', subtype: 'success', session_id: 'sdk-1', is_error: false, duration_ms: 5, num_turns: 1, total_cost_usd: 0.01, usage: {} }
@@ -404,6 +408,165 @@ describe('SdkSession follow-up during a draining query (#8321)', () => {
       assert.equal(session._isBusy, false)
       assert.equal(session._query, null)
       assert.equal(session._drainingTurn, null)
+    })
+  })
+  // #8322: a superseded turn's `finally` must not flush the outgoing queue, which
+  // belongs to the turn that superseded it.
+  describe('a superseded turn\'s teardown (#8322)', () => {
+    it('leaves a follow-up queued behind the successor alone, and the successor sends it exactly once', async () => {
+      let releaseA
+      let releaseB
+      const hangA = new Promise((r) => { releaseA = r })
+      const hangB = new Promise((r) => { releaseB = r })
+      const h = harness(session, [
+        { hangBeforeResult: () => hangA },
+        { hangBeforeResult: () => hangB },
+        {},
+      ])
+      const events = capture(session)
+      const aDone = session.sendMessage('A')
+      await until(() => h.calls.length === 1)
+      // A hard timeout abandons A: B starts at once and supersedes it.
+      session._handleHardTimeout(session._currentMessageId, false)
+      const bDone = session.sendMessage('B')
+      await until(() => h.calls.length === 2)
+      await session.sendMessage('C') // B is busy: C queues behind it
+      assert.equal(session._outgoingQueue.length, 1)
+      assert.equal(events.filter((e) => e.name === 'message_queued').length, 1)
+
+      // A's generator finally answers, so A's loop runs to its `finally` while
+      // the queue holds C and B is still the busy turn.
+      releaseA()
+      await aDone
+      await new Promise((r) => realSetTimeout(r, 40)) // A flushing C would show by the next tick
+      assert.equal(session._isBusy, true, 'B is still the active turn')
+      assert.equal(h.calls.length, 2, 'A did not start C')
+      assert.equal(session._outgoingQueue.length, 1, 'C is still queued for B')
+      assert.equal(events.filter((e) => e.name === 'message_dequeued').length, 0, 'nothing was reported as sent')
+      assert.equal(events.filter((e) => e.name === 'message_queued').length, 1, 'and C was not put back on the queue')
+
+      releaseB()
+      await bDone
+      await until(() => h.calls.length === 3 && !session._isBusy && session._drainingTurn === null)
+      assert.equal(h.calls.length, 3, 'C ran once, as its own query')
+      const texts = []
+      for await (const m of h.calls[2].prompt) texts.push(m.message.content[0].text)
+      assert.deepEqual(texts, ['C'])
+      const dequeued = events.filter((e) => e.name === 'message_dequeued')
+      assert.equal(dequeued.length, 1)
+      assert.equal(dequeued[0].reason, 'flush')
+      assert.equal(events.filter((e) => e.name === 'message_queued').length, 1)
+    })
+  })
+
+  // #8322: a generator that lingers after the result with nothing queued behind
+  // it. The drain bound is driven with mock timers, so the real values are used.
+  describe('a lingering generator after the result (#8322)', () => {
+    const spin = () => new Promise((r) => setImmediate(r))
+    async function settle(cond, ms = 2000) {
+      const deadline = Date.now() + ms
+      while (!cond()) {
+        if (Date.now() > deadline) throw new Error('settle: condition not met before the deadline')
+        await new Promise((r) => realSetTimeout(r, 2))
+      }
+      await spin()
+    }
+    const idleAndDraining = (events) => () =>
+      events.some((e) => e.name === 'result') && !session._isBusy && session._drainingTurn !== null
+
+    beforeEach(() => {
+      mock.timers.enable({ apis: ['setTimeout'] })
+    })
+    afterEach(() => {
+      session.destroy()
+      mock.timers.reset()
+    })
+
+    it('with nothing queued: the session is idle, the process is left alone however long it lingers, and its handle stays', async () => {
+      const { linger, release } = gatedLinger()
+      const h = harness(session, [{ linger }])
+      const events = capture(session)
+      const aDone = session.sendMessage('A')
+      await settle(idleAndDraining(events))
+      assert.equal(session._isBusy, false)
+      assert.equal(session.isRunning, false, 'a client sees the session as idle')
+      assert.equal(session._query, h.queries[0], 'the finished turn\'s handle is still set')
+      assert.equal(session._drainingTurn.waitTimer, null, 'no clock runs with nothing queued')
+      assert.equal(session._drainingTurn.forceTimer, null)
+
+      mock.timers.tick(10 * (SdkSession.DRAIN_WAIT_MS + SdkSession.DRAIN_FORCE_GRACE_MS))
+      await spin()
+      assert.equal(h.closeCalls, undefined, 'nothing closes it: it stays until it ends on its own')
+      assert.equal(session._query, h.queries[0])
+      assert.equal(session._isBusy, false)
+      assert.equal(h.calls.length, 1)
+
+      release() // the process finally exits
+      await aDone
+      await settle(() => session._query === null && session._drainingTurn === null)
+      assert.equal(events.filter((e) => e.name === 'result').length, 1)
+    })
+
+    it('a send made later is held for no longer than the drain wait, then the old query is closed and the send runs once', async () => {
+      const { linger } = gatedLinger() // only close() ends it, cleanly, like the installed SDK
+      const h = harness(session, [{ linger }, {}])
+      const events = capture(session)
+      const aDone = session.sendMessage('A')
+      await settle(idleAndDraining(events))
+      await session.sendMessage('B')
+      assert.equal(session._outgoingQueue.length, 1)
+      assert.equal(h.calls.length, 1, 'held while the old generator is alive')
+      assert.notEqual(session._drainingTurn.waitTimer, null, 'the wait started with the send')
+
+      mock.timers.tick(SdkSession.DRAIN_WAIT_MS - 1)
+      await spin()
+      assert.equal(h.closeCalls, undefined, 'not closed before the wait elapses')
+      assert.equal(h.calls.length, 1)
+
+      mock.timers.tick(1)
+      await settle(() => h.calls.length === 2 && !session._isBusy)
+      assert.equal(h.closeCalls, 1, 'the old query was closed at the bound')
+      assert.deepEqual(h.order.slice(0, 3), ['start-0', 'end-0', 'start-1'], 'the follow-up started only after the old generator ended')
+      await aDone
+
+      mock.timers.tick(10 * (SdkSession.DRAIN_WAIT_MS + SdkSession.DRAIN_FORCE_GRACE_MS))
+      await spin()
+      assert.equal(h.calls.length, 2, 'the send ran exactly once')
+      assert.equal(events.filter((e) => e.name === 'message_dequeued').length, 1)
+      assert.equal(events.filter((e) => e.name === 'result').length, 2)
+      assert.equal(session._query, null)
+      assert.equal(session._drainingTurn, null)
+    })
+
+    it('a send made later still runs once, within the wait plus the grace, when closing the query does not end it', async () => {
+      const { linger, release } = gatedLinger()
+      const h = harness(session, [{ linger, closeIneffective: true }, {}])
+      const events = capture(session)
+      const aDone = session.sendMessage('A')
+      await settle(idleAndDraining(events))
+      await session.sendMessage('B')
+
+      mock.timers.tick(SdkSession.DRAIN_WAIT_MS)
+      await spin()
+      assert.equal(h.closeCalls, 1, 'closed at the wait bound')
+      assert.equal(h.calls.length, 1, 'but the generator did not end, so the send still waits')
+
+      mock.timers.tick(SdkSession.DRAIN_FORCE_GRACE_MS - 1)
+      await spin()
+      assert.equal(h.calls.length, 1)
+
+      mock.timers.tick(1)
+      await settle(() => h.calls.length === 2 && !session._isBusy)
+      assert.equal(h.ended.includes(0), false, 'the stuck generator never ended, yet the send ran')
+
+      release() // the stuck process finally exits
+      await aDone
+      await settle(() => h.ended.includes(0))
+      mock.timers.tick(10 * (SdkSession.DRAIN_WAIT_MS + SdkSession.DRAIN_FORCE_GRACE_MS))
+      await spin()
+      assert.equal(h.calls.length, 2, 'the send ran exactly once')
+      assert.equal(events.filter((e) => e.name === 'message_dequeued').length, 1)
+      assert.equal(events.filter((e) => e.name === 'result').length, 2)
     })
   })
 })
