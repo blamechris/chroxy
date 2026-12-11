@@ -129,8 +129,27 @@ const AGENT_TOKEN = process.env.CHROXY_AGENT_TOKEN ?? null
 // environment. The child is the user-facing CLI; agent-internal credentials
 // have no business being readable from inside it.
 const AGENT_SECRET_ENV_KEYS = ['CHROXY_AGENT_TOKEN']
-// Env names a spawn frame may ask the agent to remove from the child's env (`unsetEnv`).
-const UNSETTABLE_ENV_KEYS = new Set(['CLAUDE_CONFIG_DIR'])
+// Env names a spawn frame may ask the agent to remove from the child's env (`unsetEnv`):
+// CLAUDE_CONFIG_DIR plus the parent Claude Code session markers (#8946). This script ships
+// standalone and cannot import from src/, so it carries its own copy of
+// CONTAINER_UNSET_ENV (environments/backends/container-claude-spawn.js); a test holds the
+// two equal in both directions. The agent removes these only when the frame asks (the
+// server asks for a claude spawn, and the command is also wrapped in `env -u`), because
+// the agent also runs non-claude commands that must keep their environment.
+export const UNSETTABLE_ENV_KEYS = new Set([
+  'CLAUDE_CONFIG_DIR',
+  'CLAUDECODE',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_HOST_SESSION_ID',
+  'CLAUDE_CODE_SESSION_ATTENDED',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CLAUDE_CODE_BRIDGE_SESSION_ID',
+  'CLAUDE_CODE_HOST_WORKTREE',
+  'CLAUDE_CODE_HOST_WORKTREE_FENCE',
+  'CLAUDE_PID',
+])
 
 // Constant-time token comparison — adapted from token-compare.js in the main server.
 function safeTokenCompare(a, b) {

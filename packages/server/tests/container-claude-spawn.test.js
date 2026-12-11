@@ -1,6 +1,9 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { remapClaudeSpawn } from '../src/environments/backends/container-claude-spawn.js'
+import { execFileSync } from 'node:child_process'
+import { remapClaudeSpawn, CONTAINER_UNSET_ENV, containerUnsetEnvPrefix } from '../src/environments/backends/container-claude-spawn.js'
+import { CLAUDE_PARENT_SESSION_ENV } from '../src/utils/spawn-env.js'
+import { UNSETTABLE_ENV_KEYS } from '../sidecar/agent.js'
 
 const JS = '/opt/lib/node_modules/@anthropic-ai/claude-code/cli.js'
 const BIN = '/usr/local/bin/claude'
@@ -105,5 +108,28 @@ describe('remapClaudeSpawn (#8027)', () => {
       remapClaudeSpawn({ cmd: 'node', args: [pinned, '-p'], containerCliPath: JS, hostClaudePath: pinned }),
       { cmd: 'node', args: [JS, '-p'], remapped: true },
     )
+  })
+})
+
+describe('container unset list (#8946)', () => {
+  it('holds CLAUDE_CONFIG_DIR and every parent-session marker', () => {
+    assert.ok(CONTAINER_UNSET_ENV.includes('CLAUDE_CONFIG_DIR'))
+    for (const name of CLAUDE_PARENT_SESSION_ENV) assert.ok(CONTAINER_UNSET_ENV.includes(name), name)
+    assert.equal(new Set(CONTAINER_UNSET_ENV).size, CONTAINER_UNSET_ENV.length, 'no duplicates')
+  })
+
+  it('matches the sidecar list in both directions', () => {
+    for (const name of CONTAINER_UNSET_ENV) assert.ok(UNSETTABLE_ENV_KEYS.has(name), `sidecar lacks ${name}`)
+    for (const name of UNSETTABLE_ENV_KEYS) assert.ok(CONTAINER_UNSET_ENV.includes(name), `container list lacks ${name}`)
+  })
+
+  it('removes every seeded name from a really launched process, keeping an unrelated one', { skip: process.platform === 'win32' && 'no `env` binary on Windows' }, () => {
+    const names = ['CLAUDE_CONFIG_DIR', ...CLAUDE_PARENT_SESSION_ENV]
+    const seeded = { CHROXY_TEST_CONTROL: 'kept' }
+    for (const name of names) seeded[name] = 'seeded'
+    const [cmd, ...rest] = [...containerUnsetEnvPrefix(), process.execPath, '-e', 'process.stdout.write(JSON.stringify(process.env))']
+    const out = JSON.parse(execFileSync(cmd, rest, { env: { ...seeded, PATH: process.env.PATH }, encoding: 'utf-8' }))
+    for (const name of names) assert.equal(out[name], undefined, `${name} reached the launched process`)
+    assert.equal(out.CHROXY_TEST_CONTROL, 'kept')
   })
 })

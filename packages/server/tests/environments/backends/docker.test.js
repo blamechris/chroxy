@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'events'
 import { PassThrough } from 'stream'
 import { DockerBackend } from '../../../src/environments/backends/docker.js'
+import { containerUnsetEnvPrefix, CONTAINER_UNSET_ENV } from '../../../src/environments/backends/container-claude-spawn.js'
+import { CLAUDE_PARENT_SESSION_ENV } from '../../../src/utils/spawn-env.js'
 import { getChroxyHostEnv } from '../../../src/chroxy-host-metadata.js'
 
 /**
@@ -348,6 +350,41 @@ describe('DockerBackend.createComposeEnvironment()', () => {
     assert.ok(envFileIdx >= 0, '--env-file must be present in compose up args')
     assert.ok(envFileIdx < upIdx, '--env-file must precede the up subcommand')
     assert.equal(upArgs[envFileIdx + 1], '/tmp/chroxy-byok-secret.env')
+  })
+
+  it('runs docker compose up without parent-session markers in its env, keeping the rest (#8946)', async () => {
+    const saved = {}
+    const names = [...CLAUDE_PARENT_SESSION_ENV, 'CHROXY_TEST_KEEP_ME']
+    for (const name of names) saved[name] = process.env[name]
+    for (const name of CLAUDE_PARENT_SESSION_ENV) process.env[name] = 'marker'
+    process.env.CHROXY_TEST_KEEP_ME = 'kept'
+    let upOpts = null
+    function mockExec(_cmd, args, opts, cb) {
+      if (typeof opts === 'function') { cb = opts; opts = {} }
+      if (args[0] === 'compose' && args.includes('up')) { upOpts = opts; cb(null, '', ''); return }
+      if (args[0] === 'compose' && args.includes('ps')) {
+        cb(null, '{"ID":"ctr-1","Service":"app","State":"running"}\n', '')
+        return
+      }
+      if (args[0] === 'exec') { cb(null, '/usr/local\n', ''); return }
+      cb(null, '', '')
+    }
+    try {
+      const backend = new DockerBackend({ _execFile: mockExec })
+      await backend.createComposeEnvironment({
+        envId: 'env-marker', cwd: '/proj', composeFile: '/proj/docker-compose.yml',
+        composeProject: 'chroxy-env-marker', containerUser: 'chroxy',
+      })
+      assert.ok(upOpts && upOpts.env, 'compose up is given an explicit env')
+      for (const name of CLAUDE_PARENT_SESSION_ENV) assert.equal(upOpts.env[name], undefined, `${name} removed`)
+      assert.equal(upOpts.env.CHROXY_TEST_KEEP_ME, 'kept', 'unrelated variables are kept')
+      assert.equal(process.env.CLAUDE_CODE_CHILD_SESSION, 'marker', 'the daemon env itself is not mutated')
+    } finally {
+      for (const name of names) {
+        if (saved[name] === undefined) delete process.env[name]
+        else process.env[name] = saved[name]
+      }
+    }
   })
 
   it('omits --env-file from docker compose up when opts.envFile is absent (#5079)', async () => {
@@ -900,7 +937,7 @@ describe('DockerBackend.streamCliInEnvironment() security hardening', () => {
 
     const { args } = getLastSpawn()
     const tail = args.slice(args.indexOf('ctr-x'))
-    assert.deepEqual(tail, ['ctr-x', 'env', '-u', 'CLAUDE_CONFIG_DIR', 'node', containerCliPath, '--output-format', 'stream-json', '--verbose'])
+    assert.deepEqual(tail, ['ctr-x', ...containerUnsetEnvPrefix(), 'node', containerCliPath, '--output-format', 'stream-json', '--verbose'])
     assert.ok(!args.includes(hostBin), 'host binary path must not reach docker exec')
   })
 
@@ -914,7 +951,22 @@ describe('DockerBackend.streamCliInEnvironment() security hardening', () => {
     })
 
     const { args } = getLastSpawn()
-    assert.deepEqual(args.slice(args.indexOf('ctr-x')), ['ctr-x', 'env', '-u', 'CLAUDE_CONFIG_DIR', '/usr/local/bin/claude', '-p'])
+    assert.deepEqual(args.slice(args.indexOf('ctr-x')), ['ctr-x', ...containerUnsetEnvPrefix(), '/usr/local/bin/claude', '-p'])
+  })
+
+  it('unsets every parent-session marker for a claude spawn and forwards none (#8946)', () => {
+    const { backend, getLastSpawn } = makeBackendWithSpawnSpy()
+    const env = {}
+    for (const name of CLAUDE_PARENT_SESSION_ENV) env[name] = 'marker'
+    backend.streamCliInEnvironment('ctr-x', { cmd: '/home/me/.local/bin/claude', args: ['-p'], containerCliPath: '/usr/local/bin/claude', env })
+    const { args } = getLastSpawn()
+    const prefix = containerUnsetEnvPrefix()
+    const at = args.indexOf('ctr-x') + 1
+    assert.deepEqual(args.slice(at, at + prefix.length), prefix)
+    for (const name of CONTAINER_UNSET_ENV) {
+      assert.ok(prefix.includes(name), `${name} is unset`)
+      assert.ok(!args.some((a) => String(a).startsWith(`${name}=`)), `${name} is not forwarded`)
+    }
   })
 
   it('does not remap a non-claude command', () => {

@@ -933,6 +933,25 @@ describe('PodAgent', () => {
       }
     })
 
+    it('removes a parent-session marker held by the agent environment when the spawn asks, and refuses names outside the roster (#8946)', async () => {
+      const original = process.env.CLAUDE_CODE_CHILD_SESSION
+      process.env.CLAUDE_CODE_CHILD_SESSION = '1'
+      process.env.CHROXY_TEST_KEEP_ME = 'kept'
+      try {
+        const ws = connect(port, TOKEN)
+        await waitOpen(ws)
+        ws.send(JSON.stringify({ type: 'spawn', cmd: 'claude', args: [], unsetEnv: ['CLAUDE_CODE_CHILD_SESSION', 'CHROXY_TEST_KEEP_ME'] }))
+        await waitFor(() => capturedEnv !== undefined, { label: 'spawn invoked with env' })
+        assert.equal(capturedEnv.CLAUDE_CODE_CHILD_SESSION, undefined, 'the marker is removed')
+        assert.equal(capturedEnv.CHROXY_TEST_KEEP_ME, 'kept', 'a name outside the roster is still refused')
+        ws.close()
+      } finally {
+        delete process.env.CHROXY_TEST_KEEP_ME
+        if (original === undefined) delete process.env.CLAUDE_CODE_CHILD_SESSION
+        else process.env.CLAUDE_CODE_CHILD_SESSION = original
+      }
+    })
+
     it('keeps CLAUDE_CONFIG_DIR when the spawn does not ask', async () => {
       const original = process.env.CLAUDE_CONFIG_DIR
       process.env.CLAUDE_CONFIG_DIR = '/workspace/claude-data'

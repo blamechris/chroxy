@@ -7,6 +7,7 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 import { DockerSdkSession } from '../src/docker-sdk-session.js'
 import { DockerBackend } from '../src/environments/backends/docker.js'
+import { containerUnsetEnvPrefix } from '../src/environments/backends/container-claude-spawn.js'
 
 // #8027 — drive the REAL DockerSdkSession spawn callback (not a mirror of it)
 // with the SDK's native spawn shape and assert the resulting docker exec argv.
@@ -43,7 +44,7 @@ describe('DockerSdkSession spawn callback, native SDK shape (#8027)', () => {
     const { cmd, args } = getLastSpawn()
     assert.equal(cmd, 'docker')
     assert.deepEqual(args.slice(args.indexOf('ctr-native')), [
-      'ctr-native', 'env', '-u', 'CLAUDE_CONFIG_DIR', 'node', cli, '--output-format', 'stream-json', '--input-format', 'stream-json',
+      'ctr-native', ...containerUnsetEnvPrefix(), 'node', cli, '--output-format', 'stream-json', '--input-format', 'stream-json',
     ])
     assert.ok(!args.includes(hostBin))
     session.removeAllListeners()
@@ -57,7 +58,7 @@ describe('DockerSdkSession spawn callback, native SDK shape (#8027)', () => {
     session._augmentQueryOptions(options)
     options.spawnClaudeCodeProcess({ command: pinned, args: ['-p'], cwd: '/tmp/work', env: {} })
     const { args } = getLastSpawn()
-    assert.deepEqual(args.slice(args.indexOf('ctr-native')), ['ctr-native', 'env', '-u', 'CLAUDE_CONFIG_DIR', 'node', cli, '-p'])
+    assert.deepEqual(args.slice(args.indexOf('ctr-native')), ['ctr-native', ...containerUnsetEnvPrefix(), 'node', cli, '-p'])
     assert.ok(!args.includes(pinned))
     session.removeAllListeners()
   })
@@ -72,7 +73,7 @@ describe('DockerSdkSession spawn callback, native SDK shape (#8027)', () => {
       env: {},
     })
     const { args } = getLastSpawn()
-    assert.deepEqual(args.slice(args.indexOf('ctr-native')), ['ctr-native', 'env', '-u', 'CLAUDE_CONFIG_DIR', 'node', cli, '-p'])
+    assert.deepEqual(args.slice(args.indexOf('ctr-native')), ['ctr-native', ...containerUnsetEnvPrefix(), 'node', cli, '-p'])
     session.removeAllListeners()
   })
 
@@ -81,7 +82,7 @@ describe('DockerSdkSession spawn callback, native SDK shape (#8027)', () => {
     callback({ command: 'node', args: ['/x/@anthropic-ai/claude-code/cli.js', '-p'], cwd: '/tmp/work', env: { CLAUDE_CONFIG_DIR: '/workspace/claude-data' } })
     const { args } = getLastSpawn()
     const tail = args.slice(args.indexOf('ctr-native'))
-    assert.deepEqual(tail.slice(0, 4), ['ctr-native', 'env', '-u', 'CLAUDE_CONFIG_DIR'])
+    assert.deepEqual(tail.slice(0, 1 + containerUnsetEnvPrefix().length), ['ctr-native', ...containerUnsetEnvPrefix()])
     assert.ok(!args.some((a) => String(a).startsWith('CLAUDE_CONFIG_DIR=')), 'no value is forwarded')
     session.removeAllListeners()
   })
