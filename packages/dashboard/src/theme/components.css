@@ -7507,6 +7507,9 @@ button.sidebar-token-view-session-row:hover {
   /* #8222: in a narrow window the text and the buttons take separate lines
      instead of squeezing the text into a few-pixel column. */
   flex-wrap: wrap;
+  /* When the window is too short for the wrapped row and the composer, the row
+     scrolls instead of spilling its buttons under the composer. */
+  overflow-y: auto;
 }
 
 .composer-recovery span { flex: 1; }
