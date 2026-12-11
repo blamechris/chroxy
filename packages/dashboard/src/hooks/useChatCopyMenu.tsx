@@ -5,8 +5,9 @@
  * ONE delegated `contextmenu` handler for the whole message list, so no row
  * gets a per-message closure and the memoised rows (#5516) and the windowed
  * range are untouched. The browser's own menu is left alone unless something
- * is recognised (and when text is selected, Shift is held, or the target is a
- * form control), so spellcheck / translate / inspect keep working.
+ * is recognised (and when the pointer is inside the user's own selection,
+ * Shift is held, or the target is a form control), so spellcheck / translate /
+ * inspect keep working.
  *
  * Copy only — nothing is opened and nothing is sent to the server.
  */
