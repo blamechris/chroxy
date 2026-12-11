@@ -6,13 +6,20 @@
  * with its age. Pure display logic: nothing here changes a session or sends a
  * message. `summary` / `next` are untrusted agent text — callers render them
  * as text only; `boundText` caps their length.
+ *
+ * Staleness is judged ONLY for a session that is not observed working: the
+ * dashboard receives live events for just some sessions and cannot tell which,
+ * so inside a working turn it makes no staleness or last-event claim (detecting
+ * a stalled turn is the daemon's job, #8709).
  */
 import type { DeclaredStatus } from '@chroxy/protocol'
 
 /**
  * A declared `running` with no daemon event for this long is shown amber and
  * "stale". Display-only default; the daemon-side reconciliation threshold
- * lives in #8709 and should be kept in step with it.
+ * lives in #8709 and should be kept in step with it. The ages compare the
+ * browser clock with times issued by the daemon, so a daemon clock behind the
+ * browser by N minutes makes an idle session read stale N minutes early.
  */
 export const DECLARED_RUNNING_STALE_MS = 10 * 60 * 1000
 
@@ -38,8 +45,11 @@ export interface DeclaredStatusView {
 
 /** Collapse whitespace/control characters and cap the length. */
 export function boundText(text: string, max: number = DECLARED_TEXT_MAX_CHARS): string {
+  // Control characters and Unicode bidirectional controls (LRM/RLM, embeddings
+  // and overrides, isolates) become spaces so agent text cannot reorder what
+  // surrounds it.
   // eslint-disable-next-line no-control-regex
-  const flat = text.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const flat = text.replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g, ' ').replace(/\s+/g, ' ').trim()
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
@@ -54,12 +64,12 @@ export function formatAge(ms: number): string {
 
 /**
  * What the dashboard knows about a session's recent events.
- * - `serverAt`: `lastActivityAt` from the last session list (only as fresh as
- *   that list; the daemon does not push it per event).
+ * - `serverAt`: `lastActivityAt` from the last session list. Sound for an idle
+ *   session (the daemon sends a list at turn end); behind during a live turn.
  * - `clientAt`: the last event THIS client saw for the session
- *   (`lastClientActivityAt`), null until it has seen one.
+ *   (`lastClientActivityAt`). Sound for an idle session for the same reason.
  * - `working`: the session is observed working (busy, streaming, not idle or
- *   active agents).
+ *   active agents). While true no staleness and no last-event age is claimed.
  */
 export interface DeclaredActivity {
   serverAt?: number | null
@@ -70,30 +80,27 @@ export interface DeclaredActivity {
 const isTs = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0
 
 /**
- * The time of the last event we can vouch for: the larger of the server's and
- * this client's. A working session this client has seen no event for has no
- * vouched time (the server's list time may be many minutes behind a live turn),
- * so it returns null rather than a possibly false age.
+ * The later of the list's and this client's event times, or null while the
+ * session is working (the client cannot vouch for events inside a live turn)
+ * or when neither is known.
  */
 export function lastKnownEventAt(activity: DeclaredActivity): number | null {
+  if (activity.working) return null
   const times = [activity.serverAt, activity.clientAt].filter(isTs)
-  if (activity.working && !isTs(activity.clientAt)) return null
   return times.length ? Math.max(...times) : null
 }
 
 /**
- * Stale = declared running, not vouched fresh. A working session with no
- * client-observed event is never stale (we cannot tell); otherwise the freshest
- * known event, or the declaration time when none is known, must be at least
- * DECLARED_RUNNING_STALE_MS old.
+ * Stale = declared running, session NOT observed working, and the later known
+ * event time (or the declaration time when none is known) at least
+ * DECLARED_RUNNING_STALE_MS old, inclusive. A working session is never stale.
  */
 export function isDeclaredRunningStale(
   status: Pick<DeclaredStatus, 'state' | 'updatedAt'>,
   activity: DeclaredActivity,
   now: number,
 ): boolean {
-  if (status.state !== 'running') return false
-  if (activity.working && !isTs(activity.clientAt)) return false
+  if (status.state !== 'running' || activity.working) return false
   const since = lastKnownEventAt(activity) ?? status.updatedAt
   return now - since >= DECLARED_RUNNING_STALE_MS
 }

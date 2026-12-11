@@ -103,43 +103,50 @@ describe('boundText', () => {
   })
 })
 
-describe('freshest evidence (client clock vs server clock)', () => {
+describe('staleness is judged only for a session that is not working', () => {
   const running = status('running', { updatedAt: NOW - 30 * MIN })
 
-  it('uses the larger of the server and client times: a recent client event beats an old list time', () => {
-    const v = describeDeclaredStatus(running, { serverAt: NOW - 15 * MIN, clientAt: NOW - 1 * MIN, working: true }, NOW)!
-    expect(v.stale).toBe(false)
-    expect(v.ring).toBe('running')
-    expect(v.lastEventAgo).toBe('1 min ago')
-  })
-
-  it('also takes the server time when it is the fresher one', () => {
-    expect(lastKnownEventAt({ serverAt: NOW - 2 * MIN, clientAt: NOW - 9 * MIN })).toBe(NOW - 2 * MIN)
-  })
-
-  it('a working session this client has seen no event for is neither stale nor aged', () => {
-    const v = describeDeclaredStatus(running, { serverAt: NOW - 15 * MIN, clientAt: null, working: true }, NOW)!
+  it('working with old client and server times: not stale, no last-event age', () => {
+    const v = describeDeclaredStatus(running, { serverAt: NOW - 11 * MIN, clientAt: NOW - 11 * MIN, working: true }, NOW)!
     expect(v.stale).toBe(false)
     expect(v.ring).toBe('running')
     expect(v.lastEventAgo).toBeNull()
     expect(v.tooltip).toBe('RUNNING \u00b7 "doing the thing" \u00b7 declared 30 min ago')
   })
 
-  it('a working session this client DID watch go quiet for 10 minutes is stale', () => {
-    const v = describeDeclaredStatus(running, { serverAt: NOW - 15 * MIN, clientAt: NOW - 10 * MIN, working: true }, NOW)!
-    expect(v.stale).toBe(true)
-    expect(v.lastEventAgo).toBe('10 min ago')
+  it('working with a fresh client time: not stale, no last-event age', () => {
+    const v = describeDeclaredStatus(running, { serverAt: NOW - 15 * MIN, clientAt: NOW - 1 * MIN, working: true }, NOW)!
+    expect(v.stale).toBe(false)
+    expect(v.lastEventAgo).toBeNull()
   })
 
-  it('declared running, observed idle, both times 15 minutes old: stale', () => {
-    const v = describeDeclaredStatus(running, { serverAt: NOW - 15 * MIN, clientAt: NOW - 15 * MIN, working: false }, NOW)!
-    expect(v.stale).toBe(true)
-    expect(v.lastEventAgo).toBe('15 min ago')
+  it('working with no times at all: not stale', () => {
+    expect(isDeclaredRunningStale(running, { working: true }, NOW)).toBe(false)
+    expect(lastKnownEventAt({ working: true })).toBeNull()
   })
 
-  it('the 10 minute boundary is exact on the freshest time', () => {
-    const at = (clientAt: number) => isDeclaredRunningStale(running, { serverAt: NOW - 60 * MIN, clientAt, working: false }, NOW)
-    expect(at(NOW - (10 * MIN - 1))).toBe(false)
-    expect(at(NOW - 10 * MIN)).toBe(true)
+  it('not working: stale exactly at 10 minutes on the later time, not one millisecond earlier', () => {
+    expect(isDeclaredRunningStale(running, { serverAt: NOW - 60 * MIN, clientAt: NOW - 10 * MIN }, NOW)).toBe(true)
+    expect(isDeclaredRunningStale(running, { serverAt: NOW - 60 * MIN, clientAt: NOW - (10 * MIN - 1) }, NOW)).toBe(false)
+  })
+
+  it('not working: the later of the two times is the age shown, either way round', () => {
+    const a = describeDeclaredStatus(running, { serverAt: NOW - 2 * MIN, clientAt: NOW - 9 * MIN }, NOW)!
+    const b = describeDeclaredStatus(running, { serverAt: NOW - 9 * MIN, clientAt: NOW - 2 * MIN }, NOW)!
+    expect(a.lastEventAgo).toBe('2 min ago')
+    expect(b.lastEventAgo).toBe('2 min ago')
+  })
+
+  it('not working, neither time known, declaration 10 minutes old: stale', () => {
+    const v = describeDeclaredStatus(status('running', { updatedAt: NOW - 10 * MIN }), {}, NOW)!
+    expect(v.stale).toBe(true)
+    expect(v.lastEventAgo).toBeNull()
+  })
+})
+
+describe('boundText bidirectional controls', () => {
+  it('replaces direction marks, embeddings, overrides and isolates with spaces', () => {
+    const marks = ['\u200e', '\u200f', '\u202a', '\u202b', '\u202c', '\u202d', '\u202e', '\u2066', '\u2067', '\u2068', '\u2069']
+    for (const m of marks) expect(boundText(`a${m}b`)).toBe('a b')
   })
 })

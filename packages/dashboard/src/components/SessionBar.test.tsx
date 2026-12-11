@@ -1798,7 +1798,7 @@ describe('SessionBar declared-status ring (#8706)', () => {
       const dot = renderTab({ declaredStatus: decl(state) })
       expect(dot.getAttribute('data-declared-ring')).toBe(state)
       expect(dot).toHaveClass('status-working')
-      expect(dot.getAttribute('aria-label')!.includes(`${state.toUpperCase()} · "the summary" · declared 12 min ago · last event 3 min ago`)).toBe(true)
+      expect(dot.getAttribute('aria-label')!.includes(`${state.toUpperCase()} · "the summary" · declared 12 min ago`)).toBe(true)
       expect(dot.hasAttribute('role')).toBe(false)
     })
   }
@@ -1810,27 +1810,28 @@ describe('SessionBar declared-status ring (#8706)', () => {
   })
 
   it('goes amber stale when a running claim has been quiet 10 minutes', () => {
-    const dot = renderTab({ declaredStatus: decl('running'), lastActivityAt: T0 - 9 * MIN, clientActivityAt: T0 - 9 * MIN })
+    const dot = renderTab({ isBusy: false, declaredStatus: decl('running'), lastActivityAt: T0 - 9 * MIN, clientActivityAt: T0 - 9 * MIN })
     expect(dot.getAttribute('data-declared-ring')).toBe('running')
     act(() => { vi.advanceTimersByTime(MIN) })
     expect(screen.getByTestId('status-dot').getAttribute('data-declared-ring')).toBe('stale')
     expect(screen.getByTestId('status-dot').getAttribute('aria-label')!.includes('declared 13 min ago')).toBe(true)
   })
 
-  it('a fresher client-observed event keeps a running tab green despite an old list time', () => {
-    const dot = renderTab({ declaredStatus: decl('running'), lastActivityAt: T0 - 15 * MIN, clientActivityAt: T0 - 1 * MIN })
+  it('a working tab with old times stays running: no stale ring, no last-event age', () => {
+    const dot = renderTab({ declaredStatus: decl('running'), lastActivityAt: T0 - 15 * MIN, clientActivityAt: T0 - 11 * MIN })
     expect(dot.getAttribute('data-declared-ring')).toBe('running')
-    expect(dot.getAttribute('aria-label')!.includes('last event 1 min ago')).toBe(true)
-  })
-
-  it('a working tab with no client-observed event gets no stale ring and no last-event age', () => {
-    const dot = renderTab({ declaredStatus: decl('running'), lastActivityAt: T0 - 15 * MIN, clientActivityAt: null })
-    expect(dot.getAttribute('data-declared-ring')).toBe('running')
+    expect(dot.getAttribute('aria-label')!.includes('(stale)')).toBe(false)
     expect(dot.getAttribute('aria-label')!.includes('last event')).toBe(false)
   })
 
   it('an idle tab declared running with both times 15 minutes old is stale', () => {
     const dot = renderTab({ isBusy: false, declaredStatus: decl('running'), lastActivityAt: T0 - 15 * MIN, clientActivityAt: T0 - 15 * MIN })
     expect(dot.getAttribute('data-declared-ring')).toBe('stale')
+  })
+
+  it('an idle tab shows the later of the two times as its last event', () => {
+    const dot = renderTab({ isBusy: false, declaredStatus: decl('running'), lastActivityAt: T0 - 8 * MIN, clientActivityAt: T0 - 1 * MIN })
+    expect(dot.getAttribute('data-declared-ring')).toBe('running')
+    expect(dot.getAttribute('aria-label')!.includes('last event 1 min ago')).toBe(true)
   })
 })

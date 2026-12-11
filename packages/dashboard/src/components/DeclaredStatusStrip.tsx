@@ -29,7 +29,6 @@ export function DeclaredStatusStrip({ declaredStatus, lastActivityAt, clientActi
       role="group"
       data-declared-ring={view.ring}
       title={view.tooltip + (view.next ? ` · next: ${view.next}` : '')}
-      tabIndex={0}
       aria-label={view.tooltip + (view.next ? ` · next: ${view.next}` : '')}
     >
       <span className="declared-status-strip-state">{view.stale ? `${view.label} (stale)` : view.label}</span>
