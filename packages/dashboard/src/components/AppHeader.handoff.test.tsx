@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { render, screen, cleanup, fireEvent, act } from '@testing-library/react'
 
-vi.mock('../hooks/useCollapsedHeaderControls', () => ({ useCollapsedHeaderControls: () => new Set(['model']) }))
+vi.mock('../hooks/useCollapsedHeaderControls', () => ({ useCollapsedHeaderControls: () => ({ collapsed: new Set(['model']), shedCaptions: new Set() }) }))
 vi.mock('./ChatSettingsDropdown', () => ({
   ChatSettingsDropdown: (p: { placement?: string; pickerOpen?: boolean; onPickerOpenChange?: (o: boolean) => void }) => (
     p.placement === 'menu'

@@ -333,81 +333,239 @@ async function measureCollapse(page) {
 
   // #9076: the permission-mode and thinking-level selectors carry a visible caption
   // (a real <label> for the select), so `Approve` reads as the selected mode and
-  // not as a button. The caption and its select are one unit: on one line, never
-  // overlapping a neighbour, and moved into the overflow menu together.
-  const CAPTION_QUERY = '&mode=approve&sandbox=none&ci=none'
-  const CAPTION_WIDTHS = [1660, 1180, 640]
-  const CAPTIONS = { permission: 'Permissions', thinking: 'Thinking' }
+  // not as a button. A captioned control has three states: captioned, bare (select
+  // inline, caption out of the flow) and in the overflow menu. A caption never
+  // costs a control its place: the caption sets "both", "permission only" and
+  // "none" are tried in that order, and a set is accepted only if it collapses
+  // nothing a caption-free row would not (the effective-thinking readout may go
+  // first). Everything below reads the real AppHeader in Chromium.
+  const SHAPES = [
+    { name: 'typical, no CI chip', query: '&mode=approve&sandbox=none&ci=none' },
+    { name: 'typical, CI chip', query: '&mode=approve&sandbox=none' },
+    { name: 'codex, no CI chip', query: '&mode=approve&ci=none' },
+    { name: 'codex, CI chip', query: '&mode=approve' },
+  ]
   const MENU_CAPTIONS = { permission: 'Permission mode', thinking: 'Thinking level' }
+  const SHED_ORDER = ['thinking', 'permission']
 
-  // For each of the two selects: where it is (inline or collapsed) and the geometry of
-  // the caption and select inside the row, plus every inline control's box in order.
-  async function measureCaptions(page) {
+  const rafs = page => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))))
+  async function resizeTo(page, width) {
+    await page.setViewportSize({ width, height: 800 })
+    await rafs(page)
+  }
+
+  // Every control of the row with the boxes the hook reads: the select cell (bare
+  // width), the caption's own width and the root's gap.
+  async function readHeader(page) {
     return page.evaluate(() => {
-      const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom } }
       const center = document.querySelector('.header-center')
-      const inline = [...center.children].filter(el => el.dataset.kind && el.dataset.collapsed !== 'true')
-      const out = { order: inline.map(el => ({ kind: el.dataset.kind, ...box(el) })), kinds: {} }
-      for (const kind of ['permission', 'thinking']) {
-        const root = center.querySelector(`.header-select-fit[data-kind="${kind}"]`)
-        const caption = root.querySelector('label')
-        const select = root.querySelector('select')
-        const cs = getComputedStyle(caption)
-        out.kinds[kind] = {
-          collapsed: root.dataset.collapsed === 'true',
-          text: caption.textContent,
-          htmlFor: caption.htmlFor,
-          selectId: select.id,
-          display: cs.display,
-          visibility: cs.visibility,
-          caption: box(caption),
-          select: box(select),
-          root: box(root),
-          clipped: caption.scrollWidth > caption.clientWidth + 1,
-        }
+      const c = center.getBoundingClientRect()
+      return {
+        column: { left: c.left, right: c.right, width: c.width },
+        gap: parseFloat(getComputedStyle(center).columnGap) || 0,
+        controls: [...center.children].filter(el => el.dataset.kind).map(el => {
+          const r = el.getBoundingClientRect()
+          const cap = [...el.children].find(x => x.classList.contains('header-control-caption'))
+          const cell = [...el.children].find(x => x.classList.contains('header-select-fit-cell'))
+          const cs = cap ? getComputedStyle(cap) : null
+          const shed = el.dataset.captionShed === 'true'
+          return {
+            kind: el.dataset.kind,
+            left: r.left,
+            right: r.right,
+            collapsed: el.dataset.collapsed === 'true',
+            shed,
+            cut: el.scrollWidth > el.clientWidth + 1,
+            hasCaption: !!cap,
+            bare: cell ? cell.getBoundingClientRect().width : r.width,
+            captionWidth: cap ? cap.getBoundingClientRect().width : 0,
+            rootGap: parseFloat(getComputedStyle(el).columnGap) || 0,
+            captionVisible: cap ? cs.display !== 'none' && cs.visibility === 'visible' : null,
+            captionTied: cap ? cap.htmlFor === el.querySelector('select')?.id && cap.htmlFor !== '' : null,
+          }
+        }),
       }
-      return out
     })
   }
 
-  for (const width of CAPTION_WIDTHS) {
-    test(`${width}px: each caption is on one line with its select, clear of its neighbours, and clipped by nothing`, async () => {
-      const page = await openCollapsePage(width, CAPTION_QUERY)
+  // The rule, computed from the measured widths alone (not from the code under test).
+  function expectedState(h) {
+    const full = c => (c.hasCaption ? c.bare + c.rootGap + c.captionWidth : c.bare)
+    const collapsedWith = shed => {
+      let used = 0
+      let n = 0
+      for (const c of h.controls) {
+        const next = used + (n > 0 ? h.gap : 0) + (shed.has(c.kind) ? c.bare : full(c))
+        if (next > h.column.width + 0.5) break
+        used = next
+        n += 1
+      }
+      return h.controls.slice(n).map(c => c.kind)
+    }
+    const owners = SHED_ORDER.filter(kind => h.controls.some(c => c.kind === kind && c.hasCaption))
+    const bareCollapsed = new Set(collapsedWith(new Set(owners)))
+    for (let i = 0; i <= owners.length; i++) {
+      const shed = new Set(owners.slice(0, i))
+      const collapsed = collapsedWith(shed)
+      if (i < owners.length && !collapsed.every(k => bareCollapsed.has(k) || k === 'thinking-effective')) continue
+      return { collapsed, shed: owners.slice(0, i).filter(k => !collapsed.includes(k)) }
+    }
+    throw new Error('unreachable')
+  }
+
+  const summary = h => `menu=[${h.controls.filter(c => c.collapsed).map(c => c.kind)}] shed=[${h.controls.filter(c => c.shed).map(c => c.kind)}]`
+
+  async function openShape(query, width = 1900) {
+    const page = await openCollapsePage(width, query)
+    return page
+  }
+
+  for (const shape of SHAPES) {
+    test(`${shape.name}: from 1900px down to 700px every step matches the caption rule, and nothing overlaps, clips or leaves the column`, async () => {
+      const page = await openShape(shape.query)
       try {
-        const m = await measureCaptions(page)
-        const inlineKinds = []
-        for (const kind of ['permission', 'thinking']) {
-          const k = m.kinds[kind]
-          assert.equal(k.text, CAPTIONS[kind], `${kind} caption text`)
-          assert.equal(k.htmlFor, k.selectId, `${kind} caption is the label of its select`)
-          if (k.collapsed) continue
-          inlineKinds.push(kind)
-          assert.notEqual(k.display, 'none', `${kind} caption is shown at ${width}px`)
-          assert.equal(k.visibility, 'visible', `${kind} caption is visible`)
-          const captionMid = (k.caption.top + k.caption.bottom) / 2
-          const selectMid = (k.select.top + k.select.bottom) / 2
-          assert.ok(Math.abs(captionMid - selectMid) <= 3, `${kind}: caption and select share a line (centres ${captionMid.toFixed(1)} vs ${selectMid.toFixed(1)})`)
-          assert.ok(k.caption.right <= k.select.left + 0.5, `${kind}: the caption ends (${k.caption.right.toFixed(1)}) before its select begins (${k.select.left.toFixed(1)})`)
-          assert.ok(k.caption.left >= k.root.left - 0.5 && k.select.right <= k.root.right + 0.5, `${kind}: the pair sits inside its own wrapper`)
-          assert.ok(!k.clipped, `${kind}: the caption shows all of its text`)
+        const seen = new Set()
+        for (let width = 1900; width >= 700; width -= 10) {
+          await resizeTo(page, width)
+          const h = await readHeader(page)
+          const want = expectedState(h)
+          const got = { collapsed: h.controls.filter(c => c.collapsed).map(c => c.kind), shed: h.controls.filter(c => c.shed).map(c => c.kind) }
+          got.shed.sort()
+          want.shed.sort()
+          assert.deepEqual(got, want, `${width}px: the reported state differs from the rule computed from the measured widths`)
+          seen.add(summary(h))
+          // A select inline without its caption only when showing it would have moved a control.
+          for (const c of h.controls.filter(c => c.hasCaption && !c.collapsed)) {
+            assert.equal(c.captionVisible, !c.shed, `${width}px: ${c.kind} caption visibility follows its shed flag`)
+            assert.equal(c.captionTied, true, `${width}px: ${c.kind} caption stays the label of its select`)
+          }
+          const inline = h.controls.filter(c => !c.collapsed)
+          for (const c of inline) {
+            assert.ok(c.left >= h.column.left - 0.5 && c.right <= h.column.right + 0.5, `${width}px: ${c.kind} ${c.left.toFixed(1)}..${c.right.toFixed(1)} is past the column ${h.column.left.toFixed(1)}..${h.column.right.toFixed(1)}`)
+            assert.ok(!c.cut, `${width}px: ${c.kind} is clipped`)
+          }
+          for (let i = 1; i < inline.length; i++) {
+            assert.ok(inline[i - 1].right <= inline[i].left + 0.5, `${width}px: ${inline[i - 1].kind} overlaps ${inline[i].kind}`)
+          }
         }
-        for (let i = 1; i < m.order.length; i++) {
-          assert.ok(m.order[i - 1].right <= m.order[i].left + 0.5, `${m.order[i - 1].kind} ends (${m.order[i - 1].right.toFixed(1)}) before ${m.order[i].kind} begins (${m.order[i].left.toFixed(1)})`)
-        }
-        if (width === 1660) assert.deepEqual(inlineKinds, ['permission', 'thinking'], 'a roomy window keeps both pairs inline (the sweep is not vacuous)')
-        if (width === 640) assert.deepEqual(inlineKinds, [], 'a squeezed window gives both pairs to the menu (the sweep is not vacuous)')
-        // Nothing in the header is clipped: no inline control is cut or past the column.
-        const { inline } = await measureCollapse(page)
-        const cut = inline.controls.filter(c => !c.collapsed && (c.cut || c.left < inline.column.left - 0.5 || c.right > inline.column.right + 0.5)).map(c => c.kind)
-        assert.deepEqual(cut, [], 'nothing left in the row is clipped')
+        assert.ok(seen.size >= 6, `the sweep crosses every band, not one state (${seen.size} distinct states)`)
       } finally {
         await page.close()
       }
     })
   }
 
+  for (const shape of SHAPES) {
+    test(`${shape.name}: at every change of state, 2px either side, the state is stable without a resize and does not depend on the way there`, async () => {
+      const page = await openShape(shape.query)
+      try {
+        const states = new Map()
+        const stateAt = async width => {
+          await resizeTo(page, width)
+          const s = summary(await readHeader(page))
+          states.set(width, s)
+          return s
+        }
+        for (let width = 1900; width >= 700; width -= 10) await stateAt(width)
+        const boundaries = []
+        for (let width = 1890; width >= 700; width -= 10) {
+          if (states.get(width + 10) === states.get(width)) continue
+          // Bisect to the widest width at the narrower state.
+          let hi = width + 10
+          let lo = width
+          while (hi - lo > 1) {
+            const mid = Math.floor((hi + lo) / 2)
+            if (await stateAt(mid) === states.get(lo)) lo = mid
+            else hi = mid
+          }
+          boundaries.push(lo)
+        }
+        assert.ok(boundaries.length >= 6, `the sweep found the boundaries (${boundaries.length})`)
+        for (const boundary of boundaries) {
+          for (let width = boundary - 2; width <= boundary + 3; width++) {
+            const first = await stateAt(width)
+            await page.waitForTimeout(120)
+            await rafs(page)
+            assert.equal(summary(await readHeader(page)), first, `${width}px (boundary ${boundary}): the state changed with no resize`)
+          }
+          // The same width reached from the other side and from a fresh load.
+          for (const width of [boundary, boundary + 1]) {
+            await resizeTo(page, width - 40)
+            const fromNarrow = await stateAt(width)
+            await resizeTo(page, width + 40)
+            const fromWide = await stateAt(width)
+            const fresh = await openShape(shape.query, width)
+            try {
+              assert.equal(summary(await readHeader(fresh)), fromWide, `${width}px: a fresh load differs from a resize`)
+            } finally {
+              await fresh.close()
+            }
+            assert.equal(fromNarrow, fromWide, `${width}px: the state depends on the direction of the resize`)
+          }
+        }
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  // The three bands of a typical session without the CI chip, at fixed widths.
+  for (const { width, label, shed, both } of [
+    { width: 1028, label: 'both captions', shed: [], both: true },
+    { width: 930, label: 'the permission caption only', shed: ['thinking'], both: true },
+    { width: 870, label: 'no captions, both selects still inline', shed: ['permission', 'thinking'], both: true },
+  ]) {
+    test(`${width}px, typical session without the CI chip: ${label}`, async () => {
+      const page = await openShape(SHAPES[0].query, width)
+      try {
+        await rafs(page)
+        const h = await readHeader(page)
+        const inline = h.controls.filter(c => !c.collapsed).map(c => c.kind)
+        assert.ok(inline.includes('permission') && inline.includes('thinking'), `both selects are inline (${summary(h)})`)
+        assert.deepEqual(h.controls.filter(c => c.shed).map(c => c.kind).sort(), [...shed].sort(), summary(h))
+        for (const kind of ['permission', 'thinking']) {
+          const c = h.controls.find(x => x.kind === kind)
+          assert.equal(c.captionVisible, !shed.includes(kind), `${kind} caption is ${shed.includes(kind) ? 'not shown' : 'visible'}`)
+        }
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  // The first consequence of the rule: a caption never moves a control into the
+  // menu earlier than a caption-free row would. The same sweep is run with every
+  // caption forced out of the layout (display: none leaves the hook only the bare
+  // widths), and the widest window at which each control is collapsed must agree.
+  async function widestCollapsed(page, kinds) {
+    const widest = Object.fromEntries(kinds.map(k => [k, 0]))
+    for (let width = 1900; width >= 700; width -= 4) {
+      await resizeTo(page, width)
+      const h = await readHeader(page)
+      for (const c of h.controls) if (c.collapsed && kinds.includes(c.kind) && widest[c.kind] === 0) widest[c.kind] = width
+    }
+    return widest
+  }
+  for (const shape of SHAPES) {
+    test(`${shape.name}: the windows at which model, permission, sandbox and thinking move into the menu are the same with and without captions`, async () => {
+      const kinds = ['model', 'permission', 'codex-sandbox', 'thinking']
+      const withCaptions = await openShape(shape.query)
+      const without = await openShape(shape.query)
+      try {
+        await without.addStyleTag({ content: '.header-control-caption { display: none !important }' })
+        const a = await widestCollapsed(withCaptions, kinds)
+        const b = await widestCollapsed(without, kinds)
+        assert.deepEqual(a, b, 'captions moved a control into the menu earlier than a caption-free row does')
+        assert.ok(a.thinking > 0 && a.permission > 0, 'the sweep reaches the collapse points')
+      } finally {
+        await withCaptions.close()
+        await without.close()
+      }
+    })
+  }
+
   test('1660px: a click on a caption focuses its select', async () => {
-    const page = await openCollapsePage(1660, CAPTION_QUERY)
+    const page = await openShape(SHAPES[0].query, 1660)
     try {
       for (const kind of ['permission', 'thinking']) {
         await page.locator(`.header-select-fit[data-kind="${kind}"] label`).click()
@@ -420,7 +578,7 @@ async function measureCollapse(page) {
   })
 
   test('640px: the pair moves into the overflow menu together, caption included', async () => {
-    const page = await openCollapsePage(640, CAPTION_QUERY)
+    const page = await openShape(SHAPES[0].query, 640)
     try {
       await page.getByTestId('header-overflow-trigger').click()
       for (const kind of ['permission', 'thinking']) {

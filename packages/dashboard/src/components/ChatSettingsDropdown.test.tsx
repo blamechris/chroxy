@@ -1063,3 +1063,48 @@ describe('permission and thinking captions (#9076)', () => {
     })
   })
 })
+
+// #9076: when the row cannot hold a caption without moving a control into the
+// menu, the caption is shed: the root says so, the stylesheet takes it out of the
+// flow, and the label stays in the DOM, tied to its select.
+describe('shed captions (#9076)', () => {
+  const shown = { showThinkingLevel: true, thinkingLevel: 'default' }
+  const root = (container: HTMLElement, kind: string) => container.querySelector(`.header-select-fit[data-kind="${kind}"]`) as HTMLElement
+
+  it('marks the root of a shed caption and keeps the label in the document, tied to its select', () => {
+    const { container } = renderDropdown({ ...shown, shedCaptionKinds: new Set(['thinking']) })
+    const thinking = root(container, 'thinking')
+    expect(thinking.getAttribute('data-caption-shed')).toBe('true')
+    const label = thinking.querySelector('label') as HTMLLabelElement
+    expect(label.textContent).toBe('Thinking')
+    expect(label.control).toBe(thinking.querySelector('select'))
+    expect(screen.getByRole('combobox', { name: 'Thinking level' })).toBeInTheDocument()
+  })
+
+  it('leaves the other control alone', () => {
+    const { container } = renderDropdown({ ...shown, shedCaptionKinds: new Set(['thinking']) })
+    expect(root(container, 'permission').hasAttribute('data-caption-shed')).toBe(false)
+    expect(root(container, 'permission').querySelector('label')).not.toBeNull()
+  })
+
+  it('marks nothing when no caption is shed', () => {
+    const { container } = renderDropdown(shown)
+    expect(container.querySelectorAll('[data-caption-shed]')).toHaveLength(0)
+  })
+
+  it('does not mark a collapsed control, a kind with no caption, or the menu copy', () => {
+    const collapsed = renderDropdown({ ...shown, collapsedKinds: new Set(['thinking']), shedCaptionKinds: new Set(['thinking', 'model']) })
+    expect(root(collapsed.container, 'thinking').hasAttribute('data-caption-shed')).toBe(false)
+    expect(collapsed.container.querySelector('[data-kind="model"]')!.hasAttribute('data-caption-shed')).toBe(false)
+    collapsed.unmount()
+    const menu = renderDropdown({ ...shown, placement: 'menu', collapsedKinds: new Set(['thinking']), shedCaptionKinds: new Set(['thinking']) })
+    expect(menu.container.querySelectorAll('[data-caption-shed]')).toHaveLength(0)
+    expect(menu.container.querySelector('label')!.textContent).toBe('Thinking level')
+  })
+
+  it('a select that is not rendered has no caption, shed or not', () => {
+    const { container } = renderDropdown({ showThinkingLevel: false, shedCaptionKinds: new Set(['thinking', 'permission']) })
+    expect(container.querySelector('[data-kind="thinking"]')).toBeNull()
+    expect(root(container, 'permission').getAttribute('data-caption-shed')).toBe('true')
+  })
+})

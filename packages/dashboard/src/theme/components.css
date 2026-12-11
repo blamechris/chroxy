@@ -265,11 +265,40 @@
   font-size: var(--text-xs);
   color: var(--text-secondary);
   white-space: nowrap;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
-/* #9076: a caption is never hidden at a narrow width, and never leaves its
-   select: the caption and the select are one unit, so a column that cannot hold
-   both moves both into the overflow menu (#8629) rather than showing a bare
-   value. The caption is a <label> for its select, not a button. */
+/* #9076: the caption is a <label> for its select, not a button. In the real
+   header (a column AppHeader marks `data-collapse="managed"`) it is never cut by
+   a width rule: useCollapsedHeaderControls sheds a caption (below) only when the
+   row cannot hold it without moving a control into the overflow menu, and a
+   column that cannot hold the pair moves both into the menu together. */
+.header-select-fit {
+  position: relative;
+}
+/* A shed caption leaves the flow but keeps its box (`visibility: hidden`), so
+   its intrinsic width stays readable and the measurement that decided to shed it
+   does not change with the decision. The label stays in the DOM, tied to its
+   select. */
+.header-select-fit[data-caption-shed="true"] > .header-control-caption {
+  position: absolute;
+  /* To the left of the root, so the hidden box adds nothing to the root's
+     scrollable overflow (a control would otherwise read as cut). */
+  right: 100%;
+  top: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+/* A column the hook does not manage (anything rendering the dropdown outside
+   AppHeader) has no one to shed a caption for it: the captions are the first
+   thing to go in a tight column (a codex session's sandbox badge at an ordinary
+   desktop width, #8618; a phone). Each select keeps its aria-label and its
+   explanatory title, and the overflow menu captions every control it holds. */
+@container (max-width: 720px) {
+  .header-center:not([data-collapse="managed"]) .header-control-caption {
+    display: none;
+  }
+}
 .header-select-fit-sizer {
   visibility: hidden;
   pointer-events: none;
