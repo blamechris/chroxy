@@ -124,6 +124,15 @@ describe('cycle status line follows the daemon, not the optimistic write', () =>
     expect(notices()).toEqual([])
   })
 
+  it('is dropped when the connection ends', () => {
+    press()
+    get().disconnect()
+    // Reconnected on the same session before the frame lands.
+    seed('acceptEdits')
+    receive({ type: 'permission_mode_changed', sessionId: 's1', mode: 'acceptEdits' })
+    expect(notices()).toEqual([])
+  })
+
   it('is dropped after the bound', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
     press()

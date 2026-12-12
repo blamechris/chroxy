@@ -50,7 +50,8 @@ export function _testPermissionModeNoticePending(): boolean {
 export interface PermissionModeNoticeSink {
   /** The session the acceptance frame is for (frame sessionId, else active). */
   frameSessionId: string | null
-  activeSessionId: string | null
+  /** The session on screen now (named so it is not read as a store write). */
+  viewedSessionId: string | null
   /** Mode the daemon reports. */
   mode: string | null | undefined
   now?: number
@@ -68,7 +69,7 @@ export function settlePermissionModeNotice(s: PermissionModeNoticeSink): void {
   const p = pending
   if (!p || p.mode !== s.mode) return
   pending = null
-  if (s.frameSessionId !== s.activeSessionId) return
+  if (s.frameSessionId !== s.viewedSessionId) return
   if ((s.now ?? Date.now()) - p.armedAt > PERMISSION_MODE_NOTICE_BOUND_MS) return
   if (lastNoticeId !== null && s.getInfoNotifications().some(n => n.id === lastNoticeId)) {
     s.dismissInfoNotification(lastNoticeId)

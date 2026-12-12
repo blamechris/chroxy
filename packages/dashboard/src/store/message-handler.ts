@@ -4930,7 +4930,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
   if (msg.type === 'permission_mode_changed') {
     settlePermissionModeNotice({
       frameSessionId: resolveSessionId(msg, get().activeSessionId),
-      activeSessionId: get().activeSessionId,
+      viewedSessionId: get().activeSessionId,
       mode: typeof (msg as { mode?: unknown }).mode === 'string' ? (msg as { mode: string }).mode : null,
       addInfoNotification: (m) => get().addInfoNotification(m),
       getInfoNotifications: () => get().infoNotifications ?? [],
