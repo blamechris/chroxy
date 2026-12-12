@@ -52,7 +52,8 @@
 //   STREAM_SLOWLY                  — stream STREAM_SLOWLY_CHUNKS numbered chunks
 //                                  ("CHUNK-01 " .. "CHUNK-10 ", one agent_message_chunk
 //                                  each) STREAM_SLOWLY_INTERVAL_MS apart, then end_turn
-//                                  (#8243). A turn long enough that a browser can drop
+//                                  (#8243); a session/cancel ends it early with
+//                                  stopReason 'cancelled'. A turn long enough that a browser can drop
 //                                  its connection while the reply is still arriving, and
 //                                  the numbering makes a lost, repeated or reordered
 //                                  chunk visible in the final text.
@@ -124,11 +125,19 @@ async function handlePrompt(id, params) {
   }
 
   if (text.includes('STREAM_SLOWLY')) {
-    for (let n = 1; n <= STREAM_SLOWLY_CHUNKS; n++) {
+    // A session/cancel ends the stream at once (stopReason cancelled), the way the held
+    // turn does, and the wait between chunks never outlives the turn: its timer is cleared.
+    let cancelled = false
+    for (let n = 1; n <= STREAM_SLOWLY_CHUNKS && !cancelled; n++) {
       update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `CHUNK-${String(n).padStart(2, '0')} ` } })
-      if (n < STREAM_SLOWLY_CHUNKS) await new Promise((resolve) => setTimeout(resolve, STREAM_SLOWLY_INTERVAL_MS))
+      if (n < STREAM_SLOWLY_CHUNKS) {
+        cancelled = await new Promise((resolve) => {
+          const timer = setTimeout(() => { pendingCancel = null; resolve(false) }, STREAM_SLOWLY_INTERVAL_MS)
+          pendingCancel = { sessionId, resolve: () => { clearTimeout(timer); resolve(true) } }
+        })
+      }
     }
-    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+    send({ jsonrpc: '2.0', id, result: { stopReason: cancelled ? 'cancelled' : 'end_turn' } })
     return
   }
 

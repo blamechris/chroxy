@@ -63,14 +63,25 @@ const STEP_TIMEOUT_MS = 10_000
 const STREAM_TIMEOUT_MS = 30_000
 const RECONNECT_TIMEOUT_MS = 20_000
 
-/** Wait for a locator state and, on a timeout, say WHAT was awaited. */
+/**
+ * Wait for a locator state. A timeout says WHAT was awaited; any other failure (a locator
+ * that matched two elements, a detached element) keeps the first line of its own error.
+ */
 async function until(description, locator, state = 'visible', timeout = STEP_TIMEOUT_MS) {
   try {
     await locator.waitFor({ state, timeout })
-  } catch {
-    throw new Error(`timed out after ${timeout}ms waiting for ${description}`)
+  } catch (e) {
+    if (e && e.name === 'TimeoutError') throw new Error(`timed out after ${timeout}ms waiting for ${description}`)
+    throw new Error(`while waiting for ${description}: ${String(e && e.message).split('\n')[0]}`)
   }
 }
+
+// What the New Session dialog offers before the daemon's provider list reaches the
+// dashboard (CreateSessionModal's fallback branch). Any other option means the list
+// the daemon sent in `auth_bootstrap` has arrived.
+const FALLBACK_PROVIDERS = ['claude-sdk', 'claude-cli']
+const PROVIDER_LIST_TIMEOUT_MS = 10_000
+const DIALOG_ATTEMPT_MS = 3_000
 
 /**
  * Run the section.
@@ -122,17 +133,10 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
     const url = new URL('/dashboard/', origin)
     url.searchParams.set('token', token)
     await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: STEP_TIMEOUT_MS })
-    // Connected = the status text no longer says Disconnected / Connecting (the check the
-    // core section uses). The New Session dialog is opened with Ctrl+N, which works with
-    // or without a Default session (a daemon without a `claude` binary boots with none).
-    try {
-      await page.waitForFunction(() => {
-        const body = document.body.textContent || ''
-        return body.length > 0 && !body.includes('Disconnected') && !body.includes('Connecting...')
-      }, undefined, { timeout: STEP_TIMEOUT_MS })
-    } catch {
-      throw new Error(`timed out after ${STEP_TIMEOUT_MS}ms waiting for the dashboard to connect (no Disconnected / Connecting text)`)
-    }
+    // Connected = the footer's status dot carries its `connected` class. That element exists
+    // only once the app has rendered AND the socket is authenticated (a bare "no
+    // Disconnected text" wait is satisfied by the page's whitespace before React renders).
+    await until('the dashboard to connect (footer status dot "connected")', page.locator('.footer-status-dot.connected'), 'attached')
 
     const conversation = page.getByRole('region', { name: 'Conversation' })
     const assistant = conversation.locator('.msg.assistant')
@@ -148,16 +152,39 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
     const untilIdle = (what, timeout) => until(`${what} and the session to return to idle (Send button)`, sendButton, 'visible', timeout)
 
     // ---- Check 1: the daemon offers the scripted provider ----
-    await page.keyboard.press('Control+n')
+    // Ctrl+N works with or without a Default session (the "Create new session" button
+    // exists only with one). The dashboard is up (above), but a keypress is still only a
+    // request: press again until the dialog is there, so a lost press cannot decide anything.
     const dialog = page.getByRole('dialog', { name: 'New Session' })
-    await until('the New Session dialog', dialog)
+    for (let attempt = 1; ; attempt++) {
+      await page.keyboard.press('Control+n')
+      try {
+        await dialog.waitFor({ state: 'visible', timeout: DIALOG_ATTEMPT_MS })
+        break
+      } catch {
+        if (attempt >= 3) throw new Error(`the New Session dialog did not open after ${attempt} Ctrl+N presses`)
+      }
+    }
     const providerSelect = dialog.getByLabel('Select provider')
     await until('the provider picker', providerSelect)
-    const offered = await providerSelect.locator(`option[value="${SCRIPTED_PROVIDER}"]`).count()
-    if (offered === 0) {
+    // The daemon's provider list arrives in `auth_bootstrap`, after the post-auth burst.
+    // Until it does the picker shows only its fallback options, so "smoke-acp is missing"
+    // means nothing yet. Wait, bounded, for the daemon's own list (or the scripted option).
+    // Required and lenient modes wait the same, so a slow daemon is never a silent skip.
+    try {
+      await page.waitForFunction(({ fallback, scripted }) => {
+        const select = document.querySelector('.provider-select select, #provider-select')
+        if (!select) return false
+        const values = Array.from(select.options).map(o => o.value)
+        return values.includes(scripted) || values.some(v => v && !fallback.includes(v))
+      }, { fallback: FALLBACK_PROVIDERS, scripted: SCRIPTED_PROVIDER }, { timeout: PROVIDER_LIST_TIMEOUT_MS })
+    } catch { /* decided below, naming what is listed */ }
+    const listed = await providerSelect.locator('option').evaluateAll(opts => opts.map(o => o.value).filter(Boolean))
+    if (!listed.includes(SCRIPTED_PROVIDER)) {
       if (requireScripted) {
         recordFail('Scripted provider offered',
-          `${SCRIPTED_PROVIDER} expected (SMOKE_REQUIRE_SCRIPTED) but the New Session dialog does not offer it`)
+          `${SCRIPTED_PROVIDER} expected (SMOKE_REQUIRE_SCRIPTED) but the New Session dialog lists only: ${listed.join(', ') || 'nothing'}` +
+          (listed.every(v => FALLBACK_PROVIDERS.includes(v)) ? ` (the daemon's provider list did not arrive within ${PROVIDER_LIST_TIMEOUT_MS}ms)` : ''))
         return { ran, skipped: false }
       }
       log(`  (provider ${SCRIPTED_PROVIDER} not offered — daemon was not started with the scripted agent; skipping scripted turns)`)
@@ -268,16 +295,36 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
       dropped.daemon.close(close)
       const next = await replacement
       if (next === dropped) throw new Error('the dashboard reused the dropped connection')
+      // The page must come back to THIS session. With another session first (CI's Default
+      // session is on a different provider) that only happens through the per-device
+      // active-session preference, so assert it before reading anything.
+      await until(`the scripted session "${sessionName}" to be the selected tab after the reconnect`,
+        page.getByRole('tab', { selected: true }).filter({ hasText: sessionName }), 'visible', RECONNECT_TIMEOUT_MS)
       await until(`the last chunk (CHUNK-${STREAM_CHUNKS}) after the reconnect`,
         conversation.locator('.msg.assistant', { hasText: `CHUNK-${STREAM_CHUNKS}` }).first(), 'visible', STREAM_TIMEOUT_MS)
       await untilIdle('the stream ended', STREAM_TIMEOUT_MS)
-      const text = (await chunks.allInnerTexts()).join('\n')
-      const seen = [...text.matchAll(/CHUNK-(\d+)/g)].map(m => Number(m[1]))
       const expected = Array.from({ length: STREAM_CHUNKS }, (_, i) => i + 1)
-      if (JSON.stringify(seen) !== JSON.stringify(expected)) {
-        throw new Error(`expected chunks ${expected.join(',')} exactly once and in order, saw ${seen.join(',') || 'none'}`)
+      const readChunks = async () => {
+        const text = (await chunks.allInnerTexts()).join('\n')
+        return [...text.matchAll(/CHUNK-(\d+)/g)].map(m => Number(m[1]))
       }
-      return `reconnected, all ${STREAM_CHUNKS} chunks once and in order, session idle`
+      const scriptedTab = page.getByRole('tab', { selected: true }).filter({ hasText: sessionName })
+      const verify = async when => {
+        if (await scriptedTab.count() !== 1) throw new Error(`${when}: the scripted session is not the selected tab`)
+        const seen = await readChunks()
+        if (JSON.stringify(seen) !== JSON.stringify(expected)) {
+          throw new Error(`${when}: expected chunks ${expected.join(',')} exactly once and in order, saw ${seen.join(',') || 'none'}`)
+        }
+      }
+      await verify('when the stream ended')
+      // A replay that lands after the stream looks finished would be missed above. A later
+      // turn's reply is a condition that proves earlier frames were processed: look again.
+      const helloBefore = await assistant.getByText('Hello world', { exact: true }).count()
+      await send(PROMPTS.plain)
+      await until('a reply to a later turn', assistant.getByText('Hello world', { exact: true }).nth(helloBefore))
+      await untilIdle('the later turn ended')
+      await verify('after a later turn')
+      return `reconnected to the same session, all ${STREAM_CHUNKS} chunks once and in order, again after a later turn`
     })
 
     if (screenshot) await screenshot(page, '21-scripted-turns-end').catch(() => {})

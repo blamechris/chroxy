@@ -2498,8 +2498,11 @@ jobs:
         # scripted ACP agent, so the scripted-turn section (a prompt, a tool card, a
         # permission Approve and Deny, Stop, a reply across a dropped connection) must
         # run, not skip: a daemon that does not offer `smoke-acp` is a failure here,
-        # and the verdict floor counts the section's cases. The section adds about
-        # 10 seconds to this job.
+        # and the verdict floor counts the section's cases. Measured with a Default
+        # session on another provider (CI's shape): about 6 seconds on a local machine,
+        # so budget 10 to 20 on a shared runner. Every wait is bounded; if every one ran
+        # to its bound the section would take about 5 to 6 minutes, which the 15-minute
+        # limit absorbs only while the steps before it stay near their usual few minutes.
         env:
           SMOKE_REQUIRE_IDE: '1'
           SMOKE_REQUIRE_SCRIPTED: '1'

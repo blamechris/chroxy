@@ -15,7 +15,7 @@
  * ~/.chroxy config dir unless --i-mean-production is passed, and exits 2 with usage
  * when no target is given. The resolution lives in tests/helpers/smoke-target.mjs.
  *
- * Scripted turns (#8243): the last section drives real turns (a plain reply, a tool card,
+ * Scripted turns (#8243): the scripted-turn section (before the console-error check) drives real turns (a plain reply, a tool card,
  * permission Approve and Deny, Stop, a reply across a dropped connection) with a scripted
  * ACP agent, provider `smoke-acp`. CI registers it in the daemon's config and sets
  * SMOKE_REQUIRE_SCRIPTED=1, so a daemon that does not offer it FAILS there; elsewhere the

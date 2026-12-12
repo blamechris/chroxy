@@ -254,7 +254,7 @@ of the flags. `--i-mean-production` lifts the 8765 and config-dir refusals and i
 only for a deliberate run against your own live daemon; CI passes it because its
 runner and daemon are disposable.
 
-**Scripted turns (#8243).** The last section sends real prompts through the daemon with a
+**Scripted turns (#8243).** The scripted-turn section (it runs before the console-error check) sends real prompts through the daemon with a
 scripted agent instead of a model (no credentials, no network): a plain reply, a tool card
 with its result, a permission Approve and a Deny, a held turn ended by Stop, and a reply that
 streams across a dropped connection (every numbered chunk exactly once, in order). The daemon
@@ -262,6 +262,7 @@ must register the agent as provider `smoke-acp`: CI seeds it, and
 `scripts/preview-daemon.sh start --stub-acp --config-patch <file with {"provider":"smoke-acp"}>`
 does it locally. `SMOKE_REQUIRE_SCRIPTED=1` (set in CI; also on whenever `CI` is truthy unless
 `=0`) makes a daemon that does not offer it a failure; otherwise the section skips.
+The section leaves its session ("Smoke scripted turns") on the daemon; the smoke's daemons are thrown away.
 
 **Expected output** (tail):
 

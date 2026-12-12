@@ -381,7 +381,7 @@ describe('scripted-turn section: verdict floor and fail-closed switch (#8243)', 
   // zero options, i.e. a daemon that does not register the scripted provider.
   function inertBrowser() {
     const locator = new Proxy(function () {}, {
-      get: (_t, prop) => (prop === 'then' ? undefined : () => (prop === 'count' ? Promise.resolve(0) : prop === 'waitFor' || prop === 'click' || prop === 'fill' || prop === 'goto' ? Promise.resolve() : locator)),
+      get: (_t, prop) => (prop === 'then' ? undefined : () => (prop === 'count' ? Promise.resolve(0) : prop === 'evaluateAll' ? Promise.resolve([]) : prop === 'waitFor' || prop === 'click' || prop === 'fill' || prop === 'goto' ? Promise.resolve() : locator)),
     })
     const page = { goto: async () => ({}), waitForFunction: async () => {}, keyboard: { press: async () => {} }, getByRole: () => locator, getByLabel: () => locator, getByTestId: () => locator, locator: () => locator }
     const context = { setDefaultTimeout() {}, routeWebSocket: async () => {}, newPage: async () => page, close: async () => {} }

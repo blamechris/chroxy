@@ -281,6 +281,38 @@ describe('AcpSession — real fixture round trip', () => {
     cleanup()
   })
 
+  it('STREAM_SLOWLY streams numbered chunks and a session/cancel ends it at once, leaving the child usable (#8243)', async () => {
+    const { s, cleanup } = mkSession()
+    let guard
+    try {
+      await s.start()
+      const pid = s._child.pid
+      const deltas = []
+      s.on('stream_delta', (p) => deltas.push(p.delta))
+      const stoppedP = new Promise((resolve) => s.once('stopped', resolve))
+      const sendP = s.sendMessage('STREAM_SLOWLY', [])
+      // A fixture that ignores the cancel keeps streaming for ~4.5 s: this guard names that.
+      const guardP = new Promise((_resolve, reject) => { guard = setTimeout(() => reject(new Error('STREAM_SLOWLY did not end promptly on interrupt')), 3000) })
+      await new Promise((resolve) => {
+        const onDelta = (p) => { if (p.delta.includes('CHUNK-01')) { s.off('stream_delta', onDelta); resolve() } }
+        s.on('stream_delta', onDelta)
+      })
+      await s.interrupt()
+      await Promise.race([Promise.all([sendP, stoppedP]), guardP])
+      assert.ok(deltas.join('').includes('CHUNK-01'))
+      assert.ok(!deltas.join('').includes('CHUNK-10'), 'the stream stopped before its last chunk')
+      assert.equal(s._child.pid, pid, 'the child survives the cancel')
+      const resultP = waitFor(s, 'result')
+      await s.sendMessage('hi again', [])
+      await resultP
+    } finally {
+      clearTimeout(guard)
+      // Tear the child down even when an assertion failed: a live child keeps the run open.
+      await s.destroy().catch(() => {})
+      cleanup()
+    }
+  })
+
   it('session/request_permission routes through PermissionManager for allow and deny (#7320)', async () => {
     const { s, cleanup } = mkSession({ permissionMode: 'approve' })
     const deltas = []
