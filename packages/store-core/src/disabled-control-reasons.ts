@@ -9,6 +9,9 @@
  * when the control is enabled and nothing needs saying.
  */
 import type { ConnectionPhase } from './types/connection'
+import type { PermissionMode } from './handlers/permission'
+import { canonicalProviderTag } from './models-by-provider'
+import type { PermissionModesByProvider } from './permission-modes-by-provider'
 
 /** Cut `text` to at most `max` characters, ending in an ellipsis when cut. */
 export function truncateReason(text: string, max: number): string {
@@ -113,6 +116,110 @@ export function unsupportedPermissionModeLabel(label: string, providerLabel?: st
   const plain = plainModeLabel(label)
   const provider = providerLabel?.trim()
   return provider ? `${plain} (not available for ${provider})` : `${plain} (unavailable)`
+}
+
+/** The provider capabilities that decide which permission modes it can honour. */
+export interface PermissionModeCapabilities {
+  permissionFloor?: boolean
+  autoPermissionMode?: boolean
+  /** Missing counts as capable; only an explicit `false` withholds Plan. */
+  planMode?: boolean
+}
+
+type PermissionModeEnforcement = NonNullable<PermissionMode['enforcement']>
+
+/**
+ * Whether a provider can honour `mode`, from its own capabilities. Auto needs
+ * `autoPermissionMode`; Plan needs `planMode` (claude-tui and others report
+ * `false`). Anything not declared false is supported.
+ */
+export function permissionModeSupport(
+  mode: string,
+  capabilities: PermissionModeCapabilities | null | undefined,
+): { supported: boolean; enforcement: PermissionModeEnforcement } {
+  if (mode === 'auto' && capabilities?.autoPermissionMode === false) {
+    return { supported: false, enforcement: 'unsupported' }
+  }
+  if (mode === 'plan' && capabilities?.planMode === false) {
+    return { supported: false, enforcement: 'unsupported' }
+  }
+  return {
+    supported: true,
+    enforcement: capabilities?.permissionFloor === true ? 'chroxy' : 'unknown',
+  }
+}
+
+/** The four standard modes, in display order; what a provider with no held roster offers. */
+export const STANDARD_PERMISSION_MODES: ReadonlyArray<{ id: string; label: string }> = [
+  { id: 'approve', label: 'Approve' },
+  { id: 'acceptEdits', label: 'Accept Edits' },
+  { id: 'auto', label: 'Auto' },
+  { id: 'plan', label: 'Plan' },
+]
+
+export interface CreatePermissionModeOptionsInput {
+  /** Every roster the client holds, keyed by provider. */
+  byProvider: PermissionModesByProvider | null | undefined
+  /** The provider chosen in the dialog (not the active session's). */
+  provider: string | null | undefined
+  /** That provider's own capabilities from the provider list; null when unknown. */
+  capabilities: PermissionModeCapabilities | null | undefined
+  /** The server's `allowAutoPermissionMode` gate is off. */
+  autoGateOff: boolean
+}
+
+export interface CreatePermissionModeOption {
+  id: string
+  /** Plain label, without any "(unavailable)" suffix. */
+  label: string
+  /** The roster entry for the chosen provider, when the client holds one. */
+  rosterEntry: PermissionMode | null
+  /** Whether the chosen provider can honour the mode at all. */
+  supported: boolean
+  enforcement: PermissionModeEnforcement
+  /** Held by the server's Auto opt-in rather than by the provider. */
+  gated: boolean
+  /** Can be picked and sent: supported and not gated. */
+  selectable: boolean
+}
+
+/**
+ * The permission modes the New Session dialog lists for the provider chosen IN
+ * the dialog (#9729). The client only ever holds the roster of the provider an
+ * active session runs on (#7760), so this never reads another provider's roster:
+ * it takes the chosen provider's own roster when one is held, else the standard
+ * four modes. A mode the roster lacks that is standard is still listed, so Plan
+ * is never silently absent. Each mode is then marked selectable from the CHOSEN
+ * provider's capabilities and the server's Auto gate, never from the roster's own
+ * `supported` flag (which describes whichever provider sent it).
+ */
+export function deriveCreatePermissionModeOptions(
+  input: CreatePermissionModeOptionsInput,
+): CreatePermissionModeOption[] {
+  const key = canonicalProviderTag(input.provider)
+  const held = key === null ? undefined : (input.byProvider ?? {})[key]
+  const roster = held && held.length > 0 ? held : []
+  const byId = new Map(roster.map((m) => [m.id, m] as const))
+  const base: Array<{ id: string; label: string }> = STANDARD_PERMISSION_MODES.map((m) => ({
+    id: m.id,
+    label: byId.get(m.id)?.label ?? m.label,
+  }))
+  for (const m of roster) {
+    if (!base.some((b) => b.id === m.id)) base.push({ id: m.id, label: m.label })
+  }
+  return base.map((m) => {
+    const support = permissionModeSupport(m.id, input.capabilities)
+    const gated = m.id === 'auto' && support.supported && input.autoGateOff
+    return {
+      id: m.id,
+      label: plainModeLabel(m.label),
+      rosterEntry: byId.get(m.id) ?? null,
+      supported: support.supported,
+      enforcement: support.enforcement,
+      gated,
+      selectable: support.supported && !gated,
+    }
+  })
 }
 
 function joinLabels(labels: ReadonlyArray<string>): string {
