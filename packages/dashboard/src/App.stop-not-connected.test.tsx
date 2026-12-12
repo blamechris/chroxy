@@ -201,14 +201,26 @@ describe('a Stop that was not sent says so, from every door (#9708)', () => {
       const { result } = renderHook(() => useCommands())
       result.current.find((c) => c.id === 'interrupt')!.action()
       expect(errors()).toEqual([STOP_DISABLED_REASONS[phase]])
+      // Dismissed, so the shortcut's own answer is what shows next.
+      useConnectionStore.setState({ serverErrors: [] } as never)
       render(<App />)
       fireEvent.keyDown(document, { key: '.', metaKey: true })
+      // The first press's notice is still the newest, so the second press adds none: exactly one.
       fireEvent.keyDown(document, { key: '.', ctrlKey: true })
-      expect(errors().every((m) => m === STOP_DISABLED_REASONS[phase])).toBe(true)
-      expect(errors().length >= 2, 'the shortcut reached the door').toBe(true)
+      expect(errors()).toEqual([STOP_DISABLED_REASONS[phase]])
       expect(interrupts()).toHaveLength(0)
     })
   }
+
+  it('five presses while not connected show one notice, and a different sentence (the phase changed) still shows', () => {
+    seed('reconnecting', makeSocket(WebSocket.CLOSED))
+    for (let i = 0; i < 5; i++) useConnectionStore.getState().sendInterrupt()
+    expect(errors()).toEqual([STOP_DISABLED_REASONS.reconnecting])
+    useConnectionStore.setState({ connectionPhase: 'server_down' } as never)
+    useConnectionStore.getState().sendInterrupt()
+    useConnectionStore.getState().sendInterrupt()
+    expect(errors()).toEqual([STOP_DISABLED_REASONS.reconnecting, STOP_DISABLED_REASONS.server_down])
+  })
 
   it('a Stop with no turn running stays silent while not connected', () => {
     seed('reconnecting', makeSocket(WebSocket.CLOSED), { isIdle: true, streamingMessageId: null, messages: [msg('u1', 'user_input'), msg('r1', 'response', 'done')], queuedMessages: [] })

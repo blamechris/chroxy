@@ -1148,6 +1148,7 @@ async function measureCollapse(page) {
         }
       }
       const header = document.querySelector('header#header')
+      const main = document.querySelector('.main-wrapper')
       return {
         vw: innerWidth,
         vh: innerHeight,
@@ -1156,6 +1157,7 @@ async function measureCollapse(page) {
         bodyScrolls: document.body.scrollHeight > innerHeight + 1,
         banner: banner ? box(banner) : null,
         header: header ? box(header) : null,
+        main: main ? box(main) : null,
         bar: bar ? box(bar) : null,
         pieces,
         scrolling,
@@ -1166,6 +1168,12 @@ async function measureCollapse(page) {
         }) : [],
       }
     })
+  }
+
+  function isDevServerOwnSocket(raw) {
+    const u = new URL(raw)
+    const ports = new Set([new URL(appShellUrl).port, '0', '5173'])
+    return u.hostname === new URL(appShellUrl).hostname && ports.has(u.port) && u.pathname === '/' && /^\?token=[A-Za-z0-9_-]+$/.test(u.search)
   }
 
   async function openApp(width, height, query, spaced) {
@@ -1181,8 +1189,10 @@ async function measureCollapse(page) {
       blocked.push(route.request().url())
       return route.abort('blockedbyclient')
     })
-    // The dev server's own hot-reload client (`?token=`, hmr is off) is refused and ignored; any other socket is a failure.
-    await context.routeWebSocket(/.*/, (ws) => { if (!ws.url().includes('?token=')) blocked.push(`websocket ${ws.url()}`); return ws.close() })
+    // Every socket is refused. The only one ignored is the dev server's own client socket (hmr is off, and
+    // vite's client still tries its fallback): this host, the root path and nothing but `?token=<id>`, on the
+    // dev server's port, the port this file configures for it ('0') or vite's default ('5173'). Any other socket, whatever it carries, is a failure.
+    await context.routeWebSocket(/.*/, (ws) => { if (!isDevServerOwnSocket(ws.url())) blocked.push(`websocket ${ws.url()}`); return ws.close() })
     await page.goto(`${appShellUrl}?${query}`)
     if (spaced) await page.addStyleTag({ content: ':root { letter-spacing: 0.6px; }' })
     await page.locator('[data-testid="input-bar"]').waitFor({ state: 'visible' })
@@ -1211,13 +1221,13 @@ async function measureCollapse(page) {
   for (const [state, query, buttons] of APP_STATES) {
     for (const [windowName, width, height] of APP_WINDOWS) {
       for (const spaced of [false, true]) {
-        test(`app "${state}" at ${windowName}${spaced ? ' with letter spacing' : ''}: ${buttons} banner button(s) of ${FLOOR}x${FLOOR}, the header under the banner, the composer inside the window`, async () => {
+        test(`app "${state}" at ${windowName}${spaced ? ' with letter spacing' : ''}: ${buttons} banner button(s) of ${FLOOR}x${FLOOR}, the header under the banner, the banner at most 40% of the window, ${width >= 800 ? 'the whole composer' : 'the composer\'s textarea'} inside the window`, async () => {
           const { context, page, errors, blocked } = await openApp(width, height, query, spaced)
           try {
             await page.locator('[data-testid="reconnect-banner"]').waitFor({ state: 'visible' })
             await page.locator('[data-testid="interrupt-button"]').waitFor({ state: 'visible' })
             const m = await measureApp(page)
-            if (process.env.HEADER_LAYOUT_VERBOSE) console.log(`# app ${state} ${windowName}${spaced ? ' spaced' : ''}: ${JSON.stringify({ banner: m.banner, header: m.header, bar: m.bar, pieces: m.pieces, scrolling: m.scrolling, page: [m.pageW, m.pageH] })}`)
+            if (process.env.HEADER_LAYOUT_VERBOSE) console.log(`# app ${state} ${windowName}${spaced ? ' spaced' : ''}: ${JSON.stringify({ banner: m.banner, main: m.main, header: m.header, bar: m.bar, pieces: m.pieces, scrolling: m.scrolling, page: [m.pageW, m.pageH] })}`)
             assert.deepEqual(errors, [], 'the page raised no error')
             assert.deepEqual(blocked, [], 'nothing left the fixture origin')
             assert.equal(m.buttons.length, buttons, `the banner rendered ${buttons} button(s): ${m.buttons.map(x => x.label).join(', ')}`)
@@ -1231,6 +1241,9 @@ async function measureCollapse(page) {
             }
             assert.deepEqual(bad, [])
             assert.ok(m.header.top >= m.banner.bottom - 0.5, `the header starts at ${m.header.top.toFixed(1)}, under the banner's bottom ${m.banner.bottom.toFixed(1)}`)
+            // The banner is bounded by the window it sits in, and the main column never reaches below the window.
+            assert.ok(m.banner.height <= m.vh * 0.4, `the banner is ${m.banner.height.toFixed(1)}px of a ${m.vh}px window (over 40%)`)
+            assert.ok(m.main !== null && m.main.bottom <= m.vh + 0.5, `the main column ends at ${m.main && m.main.bottom.toFixed(1)} in a ${m.vh}px window`)
             assert.deepEqual(composerProblems(m, state, width >= 800), [])
           } finally {
             await context.close()
@@ -1242,7 +1255,7 @@ async function measureCollapse(page) {
 
   // The same page connected, with the same turn running: the baseline the not-connected cases are held to.
   for (const [windowName, width, height] of APP_WINDOWS) {
-    test(`app connected at ${windowName}: no banner, the composer inside the window`, async () => {
+    test(`app connected at ${windowName}: no banner, the whole composer inside the window`, async () => {
       const { context, page, errors, blocked } = await openApp(width, height, 'phase=connected', false)
       try {
         await page.locator('[data-testid="interrupt-button"]').waitFor({ state: 'visible' })

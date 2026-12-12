@@ -4730,11 +4730,12 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       if (get().pendingInterruptConfirm) set({ pendingInterruptConfirm: null });
       const running = sid ? get().sessionStates[sid] : undefined;
       if (running && hasInterruptibleWork(running, Date.now())) {
-        get().addServerError(
-          deriveStopDisabledReason(get().connectionPhase) ?? 'Stop was not sent. The turn may still be running.',
-          undefined,
-          'warning',
-        );
+        const message = deriveStopDisabledReason(get().connectionPhase) ?? 'Stop was not sent. The turn may still be running.';
+        // Repeated presses do not stack the same notice: skip it while it is still the newest one on screen.
+        const shown = get().serverErrors;
+        if (shown.length === 0 || shown[shown.length - 1]!.message !== message) {
+          get().addServerError(message, undefined, 'warning');
+        }
       }
       return false;
     };
