@@ -19,6 +19,7 @@ import {
   deriveRestoreDraftReason,
   derivePermissionModeNote,
   plainModeLabel,
+  unsupportedPermissionModeLabel,
   truncateReason,
 } from './disabled-control-reasons'
 
@@ -111,6 +112,32 @@ describe('plain mode names in the note', () => {
       otherUnsupportedLabels: ['Plan (unavailable)'],
     })
     expect(note).toBe('Plan is not available for smoke-stub.')
+  })
+})
+
+describe('derivePermissionModeNote without a provider name', () => {
+  it('says "this provider" rather than a blank or "null"', () => {
+    const none = { providerLabel: null, autoAdapterUnsupported: false, autoGateOff: false, otherUnsupportedLabels: [] as string[] }
+    expect(derivePermissionModeNote({ ...none, otherUnsupportedLabels: ['Plan'] }))
+      .toBe('Plan is not available for this provider.')
+    expect(derivePermissionModeNote({ ...none, autoAdapterUnsupported: true }))
+      .toContain('Auto is unavailable for this provider:')
+    expect(derivePermissionModeNote({ ...none, providerLabel: '  ', otherUnsupportedLabels: ['Plan'] }))
+      .toBe('Plan is not available for this provider.')
+  })
+})
+
+describe('unsupportedPermissionModeLabel', () => {
+  it('names the provider the mode is not available for', () => {
+    expect(unsupportedPermissionModeLabel('Plan', 'Claude Code (TUI)')).toBe('Plan (not available for Claude Code (TUI))')
+  })
+  it('replaces the daemon\'s "(unavailable)" suffix instead of stacking on it', () => {
+    expect(unsupportedPermissionModeLabel('Plan (unavailable)', 'Codex')).toBe('Plan (not available for Codex)')
+  })
+  it('keeps a true "(unavailable)" when the provider is not known', () => {
+    expect(unsupportedPermissionModeLabel('Plan', null)).toBe('Plan (unavailable)')
+    expect(unsupportedPermissionModeLabel('Plan (unavailable)', undefined)).toBe('Plan (unavailable)')
+    expect(unsupportedPermissionModeLabel('Plan', '  ')).toBe('Plan (unavailable)')
   })
 })
 

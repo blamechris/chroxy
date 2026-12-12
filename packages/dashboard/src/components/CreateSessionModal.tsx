@@ -12,7 +12,7 @@ import { DisabledReason, joinDescribedBy } from './DisabledReason'
 import { usePathAutocomplete } from '../hooks/usePathAutocomplete'
 import { DirectoryBrowser } from './DirectoryBrowser'
 import { useConnectionStore } from '../store/connection'
-import { buildProviderLimitationNote, connectionReadinessText, deriveBlockedConnectionNotes, derivePermissionModeNote, deriveWorktreeSwitch, findModelEntry, isRetainedModel, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
+import { buildProviderLimitationNote, connectionReadinessText, deriveBlockedConnectionNotes, derivePermissionModeNote, deriveWorktreeSwitch, unsupportedPermissionModeLabel, findModelEntry, isRetainedModel, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
 import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
@@ -696,8 +696,9 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   const otherUnsupportedModeLabels = permissionModeRoster
     .filter(m => m.id !== 'auto' && !permissionModeSupport(m.id, selectedProviderInfo?.capabilities).supported)
     .map(m => PERMISSION_MODE_LABELS[m.id] ?? m.label)
+  const selectedProviderName = PROVIDER_LABELS[provider] || provider
   const autoUnavailableNote: string | null = derivePermissionModeNote({
-    providerLabel: PROVIDER_LABELS[provider] || provider,
+    providerLabel: selectedProviderName,
     autoAdapterUnsupported: selectedProviderAutoUnsupported,
     autoGateOff: autoPermissionModeGateOff,
     otherUnsupportedLabels: otherUnsupportedModeLabels,
@@ -1396,10 +1397,13 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 const label = permissionModesProvider === provider
                   ? m.label
                   : (PERMISSION_MODE_LABELS[m.id] ?? m.label)
+                // #8222: the same wording the session header uses, built once
+                // in store-core: it names the provider the mode is missing from.
+                const unsupportedLabel = unsupportedPermissionModeLabel(label, selectedProviderName)
                 return (
-                  <option key={m.id} value={m.id} disabled={unsupported || gated} title={unsupported ? `${label} (unavailable)` : gated ? `${label} (disabled on this server)` : label}>
+                  <option key={m.id} value={m.id} disabled={unsupported || gated} title={unsupported ? unsupportedLabel : gated ? `${label} (disabled on this server)` : label}>
                     {unsupported
-                      ? (label.includes('unavailable') ? label : `${label} (unavailable)`)
+                      ? unsupportedLabel
                       : gated
                         ? `${label} (disabled on this server)`
                         : label}

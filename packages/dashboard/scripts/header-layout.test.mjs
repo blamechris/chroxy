@@ -902,6 +902,130 @@ async function measureCollapse(page) {
     }
   })
 
+  // #8222: the permission select in the menu carries a visible note saying why Auto and Plan cannot be
+  // picked. The text wraps inside the menu: it is whole, it is inside the popover, it makes the menu no
+  // wider than its own box, and the select is described by it. The default configuration's roster
+  // (`gateOff=1`) is the one that has both reasons.
+  for (const width of [390, 320]) {
+    test(`${width}px with Auto gated and Plan unsupported: the permission note in the menu stays inside the menu, whole and tied to its select`, async () => {
+      const page = await openCollapsePage(width, '&gateOff=1')
+      try {
+        await page.getByTestId('header-overflow-trigger').click()
+        const row = page.locator('[data-testid="header-overflow-controls"] [data-control="permission"]')
+        assert.equal(await row.count(), 1, 'the permission select is offered by the menu at this width (the case is not vacuous)')
+        await row.scrollIntoViewIfNeeded()
+        const m = await page.evaluate(() => {
+          const popover = document.querySelector('[data-testid="header-overflow-popover"]')
+          const group = document.querySelector('[data-testid="header-overflow-controls"]')
+          const note = group.querySelector('[data-testid="permission-mode-note"]')
+          const select = group.querySelector('select[data-kind="permission"]')
+          const p = popover.getBoundingClientRect()
+          const n = note.getBoundingClientRect()
+          const s = select.getBoundingClientRect()
+          return {
+            text: note.textContent,
+            describedBy: select.getAttribute('aria-describedby') === note.id,
+            noteLeft: n.left, noteRight: n.right, noteTop: n.top, noteBottom: n.bottom,
+            popLeft: p.left, popRight: p.right, popTop: p.top, popBottom: p.bottom,
+            selectBottom: s.bottom,
+            noteOverflowsX: note.scrollWidth > note.clientWidth + 1,
+            groupOverflowsX: group.scrollWidth > group.clientWidth + 1,
+            popoverOverflowsX: popover.scrollWidth > popover.clientWidth + 1,
+            vw: innerWidth,
+          }
+        })
+        assert.ok(m.text.includes('allowAutoPermissionMode') && m.text.includes('not available for Codex'), `the note says both reasons (${m.text})`)
+        assert.equal(m.describedBy, true, 'the select is described by the note')
+        assert.ok(m.noteTop >= m.selectBottom - 0.5, 'the note sits under the select')
+        assert.ok(m.noteLeft >= m.popLeft - 0.5 && m.noteRight <= m.popRight + 0.5, `the note spans ${m.noteLeft.toFixed(1)}..${m.noteRight.toFixed(1)} inside the menu ${m.popLeft.toFixed(1)}..${m.popRight.toFixed(1)}`)
+        assert.ok(m.noteTop >= m.popTop - 0.5 && m.noteBottom <= m.popBottom + 0.5, 'the note is inside the visible part of the menu once scrolled to')
+        assert.ok(m.noteLeft >= -0.5 && m.noteRight <= m.vw + 0.5, 'the note is on screen')
+        assert.equal(m.noteOverflowsX, false, 'the note wraps instead of overflowing its own box')
+        assert.equal(m.groupOverflowsX || m.popoverOverflowsX, false, 'the menu does not scroll sideways')
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  // #8222: a session can be on a mode its provider cannot honour (the daemon accepts every mode on every
+  // provider, and the header keeps a selected mode listed), and the selected option's label is the longest
+  // one the select ever shows: "Plan (not available for Claude Code (TUI))". At every width the select
+  // shows that label whole wherever it is (in the row, or in the menu once it no longer fits), the
+  // right-hand group stays on the page and the page does not scroll sideways. Every bound is a measurement
+  // of the page (a clone holding only the selected option, in the same stylesheet), not a constant; the
+  // widths only have to take in both places the select can be, which the case checks.
+  test('Plan selected on a provider with no plan mode: the select shows its whole label in the row or in the menu, and the header stays on the page', async () => {
+    const query = '&gateOff=1&mode=plan&provider=claude-tui'
+    const places = new Set()
+    const measured = []
+    for (const width of [1900, 1660, 1200, 900, 640, 390, 320]) {
+      const page = await openCollapsePage(width, query)
+      try {
+        const root = await page.evaluate(() => {
+          const r = document.querySelector('.header-center .header-select-fit[data-kind="permission"]')
+          return { collapsed: r.dataset.collapsed === 'true' }
+        })
+        const where = root.collapsed ? 'menu' : 'row'
+        places.add(where)
+        if (root.collapsed) await page.getByTestId('header-overflow-trigger').click()
+        const m = await page.evaluate(({ inMenu }) => {
+          const scope = inMenu ? document.querySelector('[data-testid="header-overflow-controls"]') : document.querySelector('.header-center')
+          const select = scope.querySelector('select[data-kind="permission"]')
+          const clone = select.cloneNode(false)
+          const only = document.createElement('option')
+          only.textContent = select.selectedOptions[0].textContent
+          clone.appendChild(only)
+          clone.style.cssText = 'width:auto;min-width:0;max-width:none;flex:none;position:absolute;visibility:hidden'
+          select.parentElement.appendChild(clone)
+          const needed = clone.getBoundingClientRect().width
+          clone.remove()
+          const box = sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { left: r.left, right: r.right } }
+          const s = select.getBoundingClientRect()
+          // In the menu the room the page gives the select is the cap its sizer is held to (the viewport less
+          // the menu's own padding, border and air): read from the page, as the browser resolved it.
+          const sizer = scope.querySelector('.header-overflow-control-sizer')
+          const room = sizer ? parseFloat(getComputedStyle(sizer).maxWidth) : Infinity
+          const p = inMenu ? document.querySelector('[data-testid="header-overflow-popover"]').getBoundingClientRect() : null
+          return {
+            selected: select.selectedOptions[0].textContent,
+            width: s.width, left: s.left, right: s.right, needed, room,
+            popLeft: p?.left ?? 0, popRight: p?.right ?? 0,
+            vw: innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            ci: box('[data-testid="session-ci-chip"]'),
+            bell: box('[data-testid="notifications-widget-trigger"]'),
+            more: box('[data-testid="header-overflow-trigger"]'),
+          }
+        }, { inMenu: root.collapsed })
+        const at = `${width}px (${where})`
+        assert.equal(m.selected, 'Plan (not available for Claude Code (TUI))', `${at}: the select shows the selected unsupported mode by its option's label`)
+        // As wide as its label needs, or, where the window cannot give that much, as wide as the page allows
+        // (a label longer than the room is cut there by design).
+        if (root.collapsed) {
+          // The cap is read from the rule under test, so pin it against the viewport (no fonts involved): a cap
+          // much smaller than the window less the menu's padding, border and air would cut a label the window
+          // can show.
+          assert.ok(Number.isFinite(m.room), `${at}: the menu sizer has no usable max-width (computed ${m.room}): the select's room cannot be read`)
+          assert.ok(m.room >= m.vw - 56 - 0.5, `${at}: the menu sizer is capped at ${m.room}px, under the ${m.vw - 56}px (viewport less 56px) the menu can give a label`)
+        }
+        const wanted = Math.min(m.needed, m.room)
+        measured.push(`${at}: select ${m.width.toFixed(1)}px, label needs ${m.needed.toFixed(1)}px, room ${m.room}, menu ${m.popLeft.toFixed(1)}..${m.popRight.toFixed(1)}`)
+        assert.ok(m.width + 0.5 >= wanted, `${at}: the select is ${m.width.toFixed(1)}px but its selected label needs ${m.needed.toFixed(1)}px and the page gives it ${m.room}`)
+        if (root.collapsed) assert.ok(m.popLeft >= -0.5 && m.popRight <= m.vw + 0.5, `${at}: the menu spans ${m.popLeft.toFixed(1)}..${m.popRight.toFixed(1)} of ${m.vw}`)
+        assert.ok(m.left >= -0.5 && m.right <= m.vw + 0.5, `${at}: the select is on screen (${m.left.toFixed(1)}..${m.right.toFixed(1)} of ${m.vw})`)
+        for (const name of ['ci', 'bell', 'more']) {
+          assert.ok(m[name].left >= -0.5 && m[name].right <= m.vw + 0.5, `${at}: ${name} is on screen (${m[name].left.toFixed(1)}..${m[name].right.toFixed(1)} of ${m.vw})`)
+        }
+        assert.ok(m.scrollWidth <= m.vw, `${at}: the header makes the page ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+      } finally {
+        await page.close()
+      }
+    }
+    if (process.env.HEADER_LAYOUT_VERBOSE) console.log(measured.join('\n'))
+    assert.ok(places.has('row') && places.has('menu'), `the widths took in both places the select can be (saw ${[...places]})`)
+  })
+
   // #9420: the menu is bounded by the room under the trigger, measured, with no floor of its own.
   // 320 is the case the issue names; 280 is short enough that the old 120px floor put the bottom
   // of the menu past the window edge (315 in a 280px window).
