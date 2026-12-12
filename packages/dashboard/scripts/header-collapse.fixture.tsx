@@ -36,6 +36,10 @@ const CI_REASON = params.get('ciReason')
 const ACP = params.get('variant') === 'acp'
 // ?mode=<id> picks the selected permission mode (default: acceptEdits).
 const MODE = params.get('mode') ?? 'acceptEdits'
+// ?gateOff=1 is the default configuration's permission list (#9713): Auto is advertised but the daemon
+// has no `allowAutoPermissionMode`, so the dropdown renders it "Auto (disabled on this server)", and
+// Plan is "Plan (unavailable)". Neither can be selected, so neither may widen the select.
+const GATE_OFF = params.get('gateOff') === '1'
 
 const noop = () => {}
 const LEVELS = LEVEL_IDS.map(id => ({ id, label: formatThinkingLevelLabel(id) }))
@@ -43,6 +47,10 @@ const MODES = [
   { id: 'approve', label: 'Approve', description: 'Approve', supported: true, enforcement: 'unknown' as const },
   { id: 'acceptEdits', label: 'Accept Edits', description: 'Accept Edits', supported: true, enforcement: 'unknown' as const },
   { id: 'auto', label: 'Auto', description: 'Auto', supported: true, enforcement: 'unknown' as const },
+]
+const GATE_OFF_MODES = [
+  ...MODES,
+  { id: 'plan', label: 'Plan (unavailable)', description: 'Unavailable', supported: false, enforcement: 'unsupported' as const },
 ]
 const NO_REMOTE_STATUS = {
   type: 'session_pr_status',
@@ -82,7 +90,8 @@ const props = {
   defaultModelId: 'gpt-5.5',
   onModelChange: noop,
   readOnlyModel: ACP ? 'Provider default' : null,
-  availablePermissionModes: MODES,
+  availablePermissionModes: GATE_OFF ? GATE_OFF_MODES : MODES,
+  autoPermissionModeAllowed: GATE_OFF ? false : undefined,
   permissionMode: MODE,
   onPermissionModeChange: noop,
   showPermissionMode: !ACP,

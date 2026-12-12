@@ -159,7 +159,8 @@ describe('Header overflow prevention (#2297, #3705 follow-up)', () => {
     // width — scripts/header-layout.test.mjs's gate-off case measures this.
     expect(fitSelect![0]).toMatch(/[^-]width:\s*0;/)
     expect(fitSelect![0]).toMatch(/min-width:\s*100%/)
-    expect(fitSelect![0]).toMatch(/max-width:\s*none/)
+    // #9713: WebKit also needs the zero cap to keep the select's intrinsic width out of the track.
+    expect(fitSelect![0]).toMatch(/max-width:\s*0;/)
   })
 
   it('the codex sandbox badge sizes to its own text instead of the model slot floor (#8618)', () => {
