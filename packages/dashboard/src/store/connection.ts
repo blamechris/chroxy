@@ -155,6 +155,7 @@ import {
   armEnvironmentDestroyTimer,
   cancelAllEnvironmentDestroyTimers,
 } from './message-handler';
+import { cancelPermissionModeNotice } from './permission-mode-notice';
 import type { EvaluatorResultPayload, ArchivePolicy } from './types';
 // #6871: the scheduled-task create/update payload shape (wire contract).
 import type { ScheduledTaskInput } from '@chroxy/protocol';
@@ -1349,7 +1350,6 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // #7728 — one roster per provider (see ConnectionState.modelsByProvider).
   modelsByProvider: {},
   permissionMode: null,
-  previousPermissionMode: null,
   permissionModesByProvider: {},
   myClientId: null,
   connectedClients: [],
@@ -3912,7 +3912,6 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       ...createEmptyInFlightMarkers(),
       pairingRefreshedCount: 0,
       permissionMode: null,
-      previousPermissionMode: null,
       myClientId: null,
       primaryClientId: null,
       connectionError: null,
@@ -5384,14 +5383,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   },
 
   setPermissionMode: (mode: string) => {
-    const { socket, activeSessionId, permissionMode } = get();
+    const { socket, activeSessionId } = get();
     // `auto` (bypass-permissions) is destructive — confirm before sending.
     // window.confirm is synchronous and avoids the missing-modal gap that
     // previously left the dropdown stuck on the prior selection (#3693).
-    // Confirmed BEFORE updating any state so a cancel leaves both the mode
-    // and previousPermissionMode untouched — the latter is the Shift+Tab
-    // toggle target, and overwriting it on cancel would silently break the
-    // toggle.
+    // Confirmed BEFORE updating any state so a cancel leaves the mode untouched.
     if (mode === 'auto') {
       // #5609: word the confirm to match the ACTUAL consequence for the
       // active session's provider. On CLI a mid-turn switch interrupts the
@@ -5427,11 +5423,6 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         : true;
       if (!ok) return;
     }
-    // #5716: capture the Shift+Tab toggle target BEFORE we overwrite it below,
-    // so a rejected change can restore it too (Copilot review on #5722) — without
-    // this, a rejected switch leaves previousPermissionMode pointing at the
-    // current mode and the toggle silently becomes a no-op.
-    const priorPreviousMode = get().previousPermissionMode ?? null;
     // #5716: remember the mode we're switching FROM, keyed by a requestId the
     // server echoes on a PERMISSION_MODE_NOT_APPLIED rejection, so the error
     // handler can roll the optimistic update below back instead of leaving the
@@ -5457,11 +5448,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // <select> reflects the choice (no round-trip is pending, so nothing to register).
     if (socket && socket.readyState === WebSocket.OPEN) {
       if (!wsSend(socket, payload)) return;
-      registerPermissionModeChangeRequest(requestId, { sessionId: activeSessionId, previousMode, priorPreviousMode });
-    }
-    // Save current mode before switching (for Shift+Tab toggle).
-    if (permissionMode && permissionMode !== mode) {
-      set({ previousPermissionMode: permissionMode });
+      registerPermissionModeChangeRequest(requestId, { sessionId: activeSessionId, previousMode });
     }
     // Optimistically update local state so the controlled `<select>`
     // doesn't snap back to the prior value before the server's
@@ -6051,6 +6038,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const { socket, activeSessionId, sessionStates, sessions } = get();
 
     if (sessionId === activeSessionId) return true;
+    // #6761 — a pending permission-mode-cycle notice belongs to the session it
+    // was pressed on; leaving it drops the notice.
+    cancelPermissionModeNotice();
 
     // #7475 — THE membership check. #7472 proved the mechanism (an id absent
     // from `sessions` makes `SessionBar` render every tab unselected, because

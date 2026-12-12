@@ -50,7 +50,7 @@ export interface TauriMenuHandlers {
   onDisconnect?: () => void
   /** Triggered by `View > Toggle Sidebar` (id `app_menu:view-toggle-sidebar`). */
   onToggleSidebar?: () => void
-  /** Triggered by `View > Toggle Plan Mode` (id `app_menu:view-toggle-plan-mode`). */
+  /** Triggered by `View > Cycle Permission Mode` (was Toggle Plan Mode before #6761; id `app_menu:view-toggle-plan-mode`). */
   onTogglePlanMode?: () => void
   /** Triggered by `View > Show QR Code` (id `app_menu:view-show-qr`). */
   onShowQr?: () => void

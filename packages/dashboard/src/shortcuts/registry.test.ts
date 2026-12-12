@@ -407,7 +407,7 @@ describe('createShortcutRegistry', () => {
   // from `code` whenever Alt is held and `code` names a plain letter/digit.
   describe('matchEvent + macOS Option-key composition (#8089 / #8087 review)', () => {
     const altDefs: ShortcutDef[] = [
-      { id: 'session.togglePlanMode', defaultBinding: 'shift+alt+p', description: 'Toggle plan mode', category: 'session', scope: 'global' },
+      { id: 'session.togglePlanMode', defaultBinding: 'shift+alt+p', description: 'Cycle permission mode', category: 'session', scope: 'global' },
       { id: 'test.altDigit', defaultBinding: 'alt+5', description: 'Alt+digit test fixture', category: 'other', scope: 'global' },
       { id: 'sidebar.reorder.up', defaultBinding: 'alt+arrowup', description: 'Move sidebar row up', category: 'sidebar', scope: 'global' },
     ]
