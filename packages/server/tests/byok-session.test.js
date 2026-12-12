@@ -3386,12 +3386,14 @@ describe('ClaudeByokSession', () => {
           )
           for (const { payload } of results) {
             assert.equal(payload.isError, true)
+            assert.equal(payload.terminatedReason, 'user_stop', '#9744: stopped, not failed')
             assert.ok(typeof payload.result === 'string' && payload.result.length > 0)
             assert.equal(payload.messageId, captured.find((e) => e.name === 'stream_start')?.payload.messageId)
           }
           // The event says what the history says.
           const history = session._history[session._history.length - 1].content
           for (const block of history) {
+            assert.deepEqual(Object.keys(block).sort(), ['content', 'is_error', 'tool_use_id', 'type'], '#9744: history block carries no reason')
             assert.equal(results.find((e) => e.payload.toolUseId === block.tool_use_id).payload.result, block.content)
           }
           const names = captured.map((e) => e.name)
@@ -3660,6 +3662,8 @@ describe('ClaudeByokSession', () => {
       const synthetic = toolResultTurn.content.filter((b) => b.tool_use_id !== 'tu_1')
       assert.equal(synthetic.length, 2)
       for (const s of synthetic) {
+        // #9744: the model-facing block is unchanged -- no reason on it.
+        assert.deepEqual(Object.keys(s).sort(), ['content', 'is_error', 'tool_use_id', 'type'])
         assert.equal(s.type, 'tool_result', 'synthetic block must carry the tool_result type tag')
         assert.equal(s.is_error, true, 'synthetic tool_result must mark is_error')
         assert.match(s.content, /[Ii]nterrupted/, 'synthetic content should reference the abort')
@@ -3675,6 +3679,8 @@ describe('ClaudeByokSession', () => {
       for (const ev of syntheticEvents) {
         assert.equal(ev.payload.isError, true)
         assert.match(ev.payload.result, /[Ii]nterrupted/)
+        // #9744: the event says "stopped", so the client does not show a failure.
+        assert.equal(ev.payload.terminatedReason, 'user_stop')
         // Wire-shape parity (#4261): ServerToolResultSchema does not
         // include `toolName`; the field is dead weight on the wire.
         assert.ok(!('toolName' in ev.payload),
@@ -3761,6 +3767,8 @@ describe('ClaudeByokSession', () => {
       for (const ev of toolResultEvents) {
         assert.equal(ev.payload.isError, true)
         assert.match(ev.payload.result, /[Ii]nterrupted/)
+        // #9744: the event says "stopped", so the client does not show a failure.
+        assert.equal(ev.payload.terminatedReason, 'user_stop')
         assert.ok(!('toolName' in ev.payload),
           'inter-phase synthetic tool_result must not carry the legacy `toolName` key (#4261)')
       }

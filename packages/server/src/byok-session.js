@@ -3064,9 +3064,15 @@ export class ClaudeByokSession extends BaseSession {
    * Every tool_result event this session sends goes through here, so "has this tool
    * been closed on the client?" has one answer.
    */
-  _emitToolResult({ messageId, toolUseId, result, isError }) {
+  _emitToolResult({ messageId, toolUseId, result, isError, terminatedReason }) {
     this._toolResultsEmitted.add(toolUseId)
-    this.emit('tool_result', { messageId, toolUseId, result, isError })
+    this.emit('tool_result', {
+      messageId,
+      toolUseId,
+      result,
+      isError,
+      ...(terminatedReason ? { terminatedReason } : {}),
+    })
   }
 
   /**
@@ -3075,9 +3081,16 @@ export class ClaudeByokSession extends BaseSession {
    * returns the content block that answers the tool_use in `_history`. The one
    * place that shape lives -- the tool-phase Stop (`_processToolBlocks`) and the
    * Stop that threw between the history pushes (`_commitStoppedStream`) both use it.
+   *
+   * The EVENT carries `terminatedReason: 'user_stop'` (#9744) so clients render the
+   * "stopped" state rather than a failed command, as the other providers do (#7376,
+   * #8363). `user_stop`, not `user_stop_before_run`: the latter claims the tool was
+   * never approved, which neither path can say (the commit path may follow a tool
+   * that already ran). The history block below is what the model is told; it keeps
+   * its own wording and carries no reason.
    */
   _interruptedToolResult({ messageId, toolUseId, content }) {
-    this._emitToolResult({ messageId, toolUseId, result: content, isError: true })
+    this._emitToolResult({ messageId, toolUseId, result: content, isError: true, terminatedReason: 'user_stop' })
     return { type: 'tool_result', tool_use_id: toolUseId, content, is_error: true }
   }
 
