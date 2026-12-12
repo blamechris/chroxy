@@ -6,6 +6,8 @@ import { Sidebar, type RepoNode } from '../src/components/Sidebar'
 import { SessionBar, type SessionTabData } from '../src/components/SessionBar'
 import { ViewSwitcher } from '../src/components/ViewSwitcher'
 import { FooterBar } from '../src/components/FooterBar'
+import { applyTheme } from '../src/theme/theme-engine'
+import { BUILT_IN_THEMES, getThemeById } from '../src/theme/themes'
 
 // #9422: the real shell of the dashboard around the session tab bar, with the
 // production styles: the `#app.with-sidebar` grid, the real Sidebar at the
@@ -19,6 +21,20 @@ import { FooterBar } from '../src/components/FooterBar'
 const params = new URLSearchParams(window.location.search)
 // ?tunnel=warming is the footer's longest status label, "Tunnel warming up… (10/10)" (#9425).
 const WARMING = params.get('tunnel') === 'warming'
+// ?starting=1 marks the first session as still starting (#8222), on its tab and its sidebar row;
+// ?starting=all marks the second one too (with ?sessions=2), so an active and an inactive one show.
+const STARTING = params.get('starting') === '1' || params.get('starting') === 'all'
+const STARTING_SECOND = params.get('starting') === 'all'
+// ?theme=<id> applies a built-in theme the way the Settings panel does (applyTheme sets the
+// colour variables on :root); the ids are read back by the test, so no list is kept there.
+;(window as unknown as { __themeIds: string[] }).__themeIds = BUILT_IN_THEMES.map(t => t.id)
+const THEME = params.get('theme')
+if (THEME) applyTheme(getThemeById(THEME))
+// ?sidebar=<px> is the sidebar's width (App.tsx's default is 240; the drag-resize minimum is 160).
+// ?badges=worktree gives the first session's sidebar row the worktree badge; ?badges=all adds the
+// stdin-lost and cost badges too (a container- or worktree-backed session is a slow start).
+const SIDEBAR_WIDTH = Number(params.get('sidebar') ?? 240)
+const BADGES = params.get('badges')
 const NAME = params.get('name') ?? 'A long session name that cannot fit a phone'
 
 const repos: RepoNode[] = [{
@@ -26,9 +42,15 @@ const repos: RepoNode[] = [{
   name: 'api',
   source: 'auto',
   exists: true,
-  activeSessions: [{ sessionId: 's1', name: NAME, isBusy: false }],
+  activeSessions: [{ sessionId: 's1', name: NAME, isBusy: false, provider: 'smoke-acp', starting: STARTING || undefined,
+    ...(BADGES ? { worktree: true } : {}),
+    ...(BADGES === 'all' ? { stdinForwardingDisabled: true, cumulativeUsage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheCreationTokens: 0, costUsd: 1.23, turnsBilled: 1 } } : {}),
+  }],
   resumableSessions: [],
 }]
+if (params.get('sessions') === '2') {
+  repos[0].activeSessions.push({ sessionId: 's2', name: 'Second', isBusy: false, provider: 'codex', starting: STARTING_SECOND || undefined })
+}
 
 const noop = () => {}
 // The tab's close control reports here, so the test can prove a click on it lands.
@@ -41,12 +63,13 @@ const sessions: SessionTabData[] = [{
   isActive: true,
   cwd: '/work/api-service-with-a-long-name',
   model: 'claude-sonnet-4-5',
-  provider: 'claude-sdk',
+  provider: 'smoke-acp',
+  starting: STARTING || undefined,
 }]
 // Two sessions when asked: the second is a plain tab beside the active one.
 if (params.get('sessions') === '2') {
   // #9580: it carries a model so the inactive tab's chip (the active tab has none) is measurable.
-  sessions.push({ sessionId: 's2', name: 'Second', isBusy: false, isActive: false, model: 'gpt-5.5', provider: 'codex' })
+  sessions.push({ sessionId: 's2', name: 'Second', isBusy: false, isActive: false, model: 'gpt-5.5', provider: 'codex', starting: STARTING_SECOND || undefined })
 }
 
 function Fixture() {
@@ -57,7 +80,7 @@ function Fixture() {
         repos={repos}
         activeSessionId="s1"
         isOpen
-        width={240}
+        width={SIDEBAR_WIDTH}
         filter=""
         serverStatus="connected"
         tunnelUrl={null}

@@ -176,6 +176,40 @@ describe('Sidebar', () => {
       expect(screen.getByTestId('session-item-s1')).not.toHaveAttribute('aria-disabled')
     })
 
+    // #8222: the row says it is starting, in words, and is described by the full sentence.
+    it('says Starting…, its name carries the sentence once with no duplicate description, and all of it goes when the start settles', () => {
+      const startingRepos = makeRepos([{
+        activeSessions: [
+          { sessionId: 's1', name: 'Backend', isBusy: false },
+          { sessionId: 's2', name: 'Restoring', isBusy: false, starting: true },
+        ],
+      }])
+      const { rerender } = renderSidebar({ repos: startingRepos })
+      const row = screen.getByTestId('session-item-s2')
+      expect(screen.getByTestId('sidebar-starting-s2')).toHaveTextContent('Starting…')
+      // The sentence reaches assistive technology once: in the name (the status dot's
+      // label, read from the row's content), not also in the description.
+      const sentence = 'Session starting — not ready to open yet'
+      expect(row).toHaveAccessibleName(new RegExp(sentence))
+      expect(row).toHaveAccessibleName(expect.not.stringMatching(new RegExp(`${sentence}[\\s\\S]*${sentence}`)))
+      expect(row).not.toHaveAccessibleDescription(expect.stringContaining(sentence))
+      expect(row).toHaveAccessibleName(expect.not.stringContaining('Starting…'))
+      expect(row.querySelector('.sidebar-session-dot')).toHaveAttribute('aria-label', 'Session starting — not ready to open yet')
+      // CONTROL: an ordinary row has none of it.
+      expect(screen.queryByTestId('sidebar-starting-s1')).toBeNull()
+      expect(screen.getByTestId('session-item-s1')).toHaveAccessibleName(expect.not.stringContaining(sentence))
+
+      const settled = makeRepos([{
+        activeSessions: [
+          { sessionId: 's1', name: 'Backend', isBusy: false },
+          { sessionId: 's2', name: 'Restoring', isBusy: false },
+        ],
+      }])
+      rerender(<Sidebar {...({ repos: settled, activeSessionId: 's1', isOpen: true, width: 240, filter: '', serverStatus: 'connected', tunnelUrl: null, connectedClients: [], activePrimaryClientId: null, onFilterChange: noop, onSessionClick: noop, onResumeSession: noop, onNewSession: noop, onToggle: noop, onContextMenu: noop } as SidebarProps)} />)
+      expect(screen.queryByTestId('sidebar-starting-s2')).toBeNull()
+      expect(screen.getByTestId('session-item-s2')).toHaveAccessibleName(expect.not.stringContaining(sentence))
+    })
+
     it('does not open on click or Enter, while an ordinary row still does', () => {
       const onSessionClick = vi.fn()
       renderWithStarting(onSessionClick)

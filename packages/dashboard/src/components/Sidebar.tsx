@@ -6,7 +6,7 @@
  */
 import { useState, useCallback, useRef, useMemo, useEffect } from 'react'
 import type { CumulativeUsage, McpServer, SessionInfo, SessionVisualStatus, SessionRole, ChatActivityState } from '@chroxy/store-core'
-import { formatSessionCostBadge, formatCostBreakdown, getProviderInfo } from '@chroxy/store-core'
+import { formatSessionCostBadge, formatCostBreakdown, getProviderInfo, SESSION_STARTING_REASON, SESSION_STARTING_TEXT } from '@chroxy/store-core'
 import type { BillingClass } from '@chroxy/store-core'
 import type { DeclaredStatus } from '@chroxy/protocol'
 import { DeclaredStatusDot } from './DeclaredStatusDot'
@@ -1024,7 +1024,7 @@ export function Sidebar({
                         {repo.activeSessions.map(session => {
                           const status = session.status ?? (session.isBusy ? 'working' : 'idle')
                           const statusTitle = session.starting
-                            ? 'Session starting — not ready to open yet'
+                            ? SESSION_STARTING_REASON
                             : status === 'working'
                             ? 'Session working — response, tool, or agent active'
                             : status === 'stale'
@@ -1122,6 +1122,17 @@ export function Sidebar({
                                   aria-label={getProviderInfo(session.provider).tooltip}
                                 >
                                   {getProviderInfo(session.provider).short}
+                                </span>
+                              )}
+                              {session.starting && (
+                                // #8222: said in the row's badge area, after the
+                                // name, on the same line (no height change).
+                                // aria-hidden: the row's accessible name already carries
+                                // the full sentence, from the status dot's label. That label is
+                                // the ONLY carrier of the reason for assistive technology (there
+                                // is no description), so a change to the status dot must keep it.
+                                <span className="sidebar-starting" data-testid={`sidebar-starting-${session.sessionId}`} aria-hidden="true">
+                                  {SESSION_STARTING_TEXT}
                                 </span>
                               )}
                               {session.stdinForwardingDisabled && (

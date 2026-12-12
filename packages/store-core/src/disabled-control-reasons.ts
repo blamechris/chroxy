@@ -240,3 +240,16 @@ export function deriveRestoreDraftReason(input: RestoreDraftInput): string | nul
   if (input.composerHasContent) return RESTORE_DRAFT_COMPOSER_BUSY_REASON
   return null
 }
+
+// ---------------------------------------------------------------------------
+// Session tab and sidebar row: a session whose provider has not finished starting.
+// ---------------------------------------------------------------------------
+
+/** The short visible text on a starting session's tab and sidebar row. */
+export const SESSION_STARTING_TEXT = 'Starting…'
+
+/**
+ * The full sentence for a starting session: the status dot's tooltip and label,
+ * and the description assistive technology reads for the tab or row.
+ */
+export const SESSION_STARTING_REASON = 'Session starting — not ready to open yet'
