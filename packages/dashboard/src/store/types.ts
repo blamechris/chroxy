@@ -2052,12 +2052,13 @@ export interface ConnectionState {
    * Interrupt the current turn. Defaults to the active session; pass an explicit
    * `sessionId` to interrupt a specific session (e.g. the Control Room
    * per-repo drill-down, which targets the repo's session, not necessarily the
-   * active one). #5272.
+   * active one). #5272. Sent now or not at all (#9708): with no open socket it returns
+   * `false`, queues nothing and changes no local state.
    */
   sendInterrupt: (
     sessionId?: string,
     options?: { confirmed?: boolean },
-  ) => 'sent' | 'queued' | 'confirm' | false;
+  ) => 'sent' | 'confirm' | false;
   /** #8703: close the early-interrupt confirm without sending (Cancel / Escape / backdrop). */
   dismissInterruptConfirm: () => void;
   /**

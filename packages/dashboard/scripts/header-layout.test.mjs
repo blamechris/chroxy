@@ -29,6 +29,7 @@ let browser
 let vite
 let url
 let collapseUrl
+let appShellUrl
 
 // The codex binary's own reasoning roster (`supportedReasoningEfforts`, #7730),
 // written by hand here because this is a test (scripts/lint-thinking-level-roster.sh
@@ -105,10 +106,13 @@ describe('header controls layout (#8618)', () => {
             // Two fixtures: the isolated controls (#8618) and the real AppHeader (#8629).
             const fixture = req.url.startsWith('/__header-layout') ? 'header-layout'
               : req.url.startsWith('/__header-collapse') ? 'header-collapse'
+              : req.url.startsWith('/__app-shell') ? 'app-shell'
               : null
             if (!fixture) return next()
             try {
-              const html = await server.transformIndexHtml(req.url, `<!doctype html><html><head></head><body><div id="root"></div><script type="module" src="/scripts/${fixture}.fixture.tsx"></script></body></html>`)
+              // The real app's page carries the daemon's `chroxy-config` meta; for --no-auth it gives the store a local retry target.
+              const meta = fixture === 'app-shell' ? '<meta name="chroxy-config" content=\'{"authRequired":false}\'>' : ''
+              const html = await server.transformIndexHtml(req.url, `<!doctype html><html><head>${meta}</head><body><div id="root"></div><script type="module" src="/scripts/${fixture}.fixture.tsx"></script></body></html>`)
               res.setHeader('Content-Type', 'text/html')
               res.end(html)
             } catch (error) {
@@ -122,6 +126,7 @@ describe('header controls layout (#8618)', () => {
     url = `http://127.0.0.1:${vite.httpServer.address().port}/__header-layout?levels=${encodeURIComponent(CODEX_LEVELS.join(','))}&selected=${SELECTED_LEVEL}`
     const levels = `levels=${encodeURIComponent(CODEX_LEVELS.join(','))}&selected=${SELECTED_LEVEL}`
     collapseUrl = `http://127.0.0.1:${vite.httpServer.address().port}/__header-collapse?${levels}`
+    appShellUrl = `http://127.0.0.1:${vite.httpServer.address().port}/__app-shell`
     browser = await engine.launch({ headless: true })
     const probe = await browser.newPage()
     try {
@@ -1100,5 +1105,169 @@ async function measureCollapse(page) {
       await page.close()
     }
   })
+
+  // #9707 / #9708: the REAL app (shell, reconnect banner, header, chat pane, composer) on the real store
+  // with a turn running, in each connection phase the banner appears in, at a desktop width and at the
+  // narrowest window the dashboard supports (320x568). Every banner button must be at least 44x44 and
+  // reachable, the banner must leave the header under it, and the composer (textarea, Stop, and the lines
+  // under it) must stay inside the window with nothing on the page scrolling: the message area gives up
+  // the height. The second run of each case adds 0.6px of letter spacing, standing in for a font that sets
+  // the same text wider (CI's Linux fonts). Nothing depends on a text width.
+  const FLOOR = 44
+  const APP_STATES = [
+    // [name, query, banner buttons]
+    ['reconnecting', 'phase=reconnecting', 1],
+    ['server restarting', 'phase=server_restarting', 1],
+    ['server down', 'phase=server_down', 1],
+    ['disconnected', 'phase=disconnected', 1],
+    ['server down in the desktop app', 'phase=server_down&tauri=1', 2],
+  ]
+  const APP_WINDOWS = [['desktop', 1280, 800], ['narrow', 320, 568]]
+
+  async function measureApp(page) {
+    return page.evaluate(() => {
+      const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height } }
+      const banner = document.querySelector('[data-testid="reconnect-banner"]')
+      const bar = document.querySelector('[data-testid="input-bar"]')
+      const pieces = {}
+      for (const [name, sel] of [
+        ['textarea', '[data-testid="input-bar"] textarea'],
+        ['stop', '[data-testid="interrupt-button"]'],
+        ['connection line', '[data-testid="input-bar-send-status"]'],
+        ['stop line', '[data-testid="input-bar-stop-status"]'],
+      ]) {
+        const el = document.querySelector(sel)
+        if (el) pieces[name] = box(el)
+      }
+      // Anything between the composer and the page that scrolls.
+      const scrolling = []
+      for (let el = bar; el && el !== document.documentElement; el = el.parentElement) {
+        const oy = getComputedStyle(el).overflowY
+        if ((oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 1 && el.scrollTop !== undefined) {
+          scrolling.push(`${el.tagName.toLowerCase()}${el.id ? '#' + el.id : ''}.${[...el.classList].join('.')} scrolls ${el.scrollHeight}>${el.clientHeight}`)
+        }
+      }
+      const header = document.querySelector('header#header')
+      const main = document.querySelector('.main-wrapper')
+      return {
+        vw: innerWidth,
+        vh: innerHeight,
+        pageH: document.documentElement.scrollHeight,
+        pageW: document.documentElement.scrollWidth,
+        bodyScrolls: document.body.scrollHeight > innerHeight + 1,
+        banner: banner ? box(banner) : null,
+        header: header ? box(header) : null,
+        main: main ? box(main) : null,
+        bar: bar ? box(bar) : null,
+        pieces,
+        scrolling,
+        buttons: banner ? [...banner.querySelectorAll('button')].map(el => {
+          const r = el.getBoundingClientRect()
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          return { label: el.textContent.trim(), ...box(el), topmost: hit !== null && el.contains(hit), overflowX: el.scrollWidth - el.clientWidth }
+        }) : [],
+      }
+    })
+  }
+
+  function isDevServerOwnSocket(raw) {
+    const u = new URL(raw)
+    const ports = new Set([new URL(appShellUrl).port, '0', '5173'])
+    return u.hostname === new URL(appShellUrl).hostname && ports.has(u.port) && u.pathname === '/' && /^\?token=[A-Za-z0-9_-]+$/.test(u.search)
+  }
+
+  async function openApp(width, height, query, spaced) {
+    const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block' })
+    const page = await context.newPage()
+    page.setDefaultTimeout(10000)
+    const errors = []
+    page.on('pageerror', e => { errors.push(String(e)) })
+    // Nothing leaves the fixture's origin, and no socket opens.
+    const blocked = []
+    await context.route(/.*/, (route) => {
+      if (new URL(route.request().url()).origin === new URL(appShellUrl).origin) return route.continue()
+      blocked.push(route.request().url())
+      return route.abort('blockedbyclient')
+    })
+    // Every socket is refused. The only one ignored is the dev server's own client socket (hmr is off, and
+    // vite's client still tries its fallback): this host, the root path and nothing but `?token=<id>`, on the
+    // dev server's port, the port this file configures for it ('0') or vite's default ('5173'). Any other socket, whatever it carries, is a failure.
+    await context.routeWebSocket(/.*/, (ws) => { if (!isDevServerOwnSocket(ws.url())) blocked.push(`websocket ${ws.url()}`); return ws.close() })
+    await page.goto(`${appShellUrl}?${query}`)
+    if (spaced) await page.addStyleTag({ content: ':root { letter-spacing: 0.6px; }' })
+    await page.locator('[data-testid="input-bar"]').waitFor({ state: 'visible' })
+    await page.waitForFunction(() => document.fonts.status === 'loaded')
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    return { context, page, errors, blocked }
+  }
+
+  // `whole`: the whole composer (every line and button) is inside the window. At 320x568 with a banner
+  // the page's fixed rows (banner, header, tab bar, view switch, footer) already take most of the window,
+  // and the message area is down to 0px: what is left cannot hold the whole composer, so there only the
+  // textarea (and the composer's top edge) is required to be inside the window.
+  function composerProblems(m, name, whole) {
+    const bad = []
+    const inside = (b) => b.top >= -0.5 && b.bottom <= m.vh + 0.5 && b.left >= -0.5 && b.right <= m.vw + 0.5
+    for (const [piece, b] of Object.entries(m.pieces)) {
+      if ((whole || piece === 'textarea') && !inside(b)) bad.push(`${name}: the ${piece} is at ${b.top.toFixed(0)}-${b.bottom.toFixed(0)} in a ${m.vh}px window`)
+    }
+    if (!m.bar || m.bar.top < -0.5 || m.bar.top > m.vh) bad.push(`${name}: the composer starts outside the window`)
+    if (whole && m.bar && !inside(m.bar)) bad.push(`${name}: the composer is outside the window`)
+    if (m.scrolling.length > 0) bad.push(`${name}: scrolls: ${m.scrolling.join('; ')}`)
+    if (m.pageH > m.vh + 0.5 || m.pageW > m.vw + 0.5 || m.bodyScrolls) bad.push(`${name}: the page is ${m.pageW}x${m.pageH} in ${m.vw}x${m.vh}`)
+    return bad
+  }
+
+  for (const [state, query, buttons] of APP_STATES) {
+    for (const [windowName, width, height] of APP_WINDOWS) {
+      for (const spaced of [false, true]) {
+        test(`app "${state}" at ${windowName}${spaced ? ' with letter spacing' : ''}: ${buttons} banner button(s) of ${FLOOR}x${FLOOR}, the header under the banner, the banner at most 40% of the window, ${width >= 800 ? 'the whole composer' : 'the composer\'s textarea'} inside the window`, async () => {
+          const { context, page, errors, blocked } = await openApp(width, height, query, spaced)
+          try {
+            await page.locator('[data-testid="reconnect-banner"]').waitFor({ state: 'visible' })
+            await page.locator('[data-testid="interrupt-button"]').waitFor({ state: 'visible' })
+            const m = await measureApp(page)
+            if (process.env.HEADER_LAYOUT_VERBOSE) console.log(`# app ${state} ${windowName}${spaced ? ' spaced' : ''}: ${JSON.stringify({ banner: m.banner, main: m.main, header: m.header, bar: m.bar, pieces: m.pieces, scrolling: m.scrolling, page: [m.pageW, m.pageH] })}`)
+            assert.deepEqual(errors, [], 'the page raised no error')
+            assert.deepEqual(blocked, [], 'nothing left the fixture origin')
+            assert.equal(m.buttons.length, buttons, `the banner rendered ${buttons} button(s): ${m.buttons.map(x => x.label).join(', ')}`)
+            const bad = []
+            for (const x of m.buttons) {
+              if (x.width < FLOOR - 0.5 || x.height < FLOOR - 0.5) bad.push(`${x.label}: ${x.width.toFixed(1)}x${x.height.toFixed(1)} is under ${FLOOR}x${FLOOR}`)
+              if (x.left < m.banner.left - 0.5 || x.right > m.banner.right + 0.5 || x.top < m.banner.top - 0.5 || x.bottom > m.banner.bottom + 0.5) bad.push(`${x.label}: outside the banner`)
+              if (x.left < -0.5 || x.right > m.vw + 0.5 || x.top < -0.5 || x.bottom > m.vh + 0.5) bad.push(`${x.label}: outside the screen`)
+              if (!x.topmost) bad.push(`${x.label}: covered at its centre`)
+              if (x.overflowX > 1) bad.push(`${x.label}: its label overflows by ${x.overflowX}px`)
+            }
+            assert.deepEqual(bad, [])
+            assert.ok(m.header.top >= m.banner.bottom - 0.5, `the header starts at ${m.header.top.toFixed(1)}, under the banner's bottom ${m.banner.bottom.toFixed(1)}`)
+            // The banner is bounded by the window it sits in, and the main column never reaches below the window.
+            assert.ok(m.banner.height <= m.vh * 0.4, `the banner is ${m.banner.height.toFixed(1)}px of a ${m.vh}px window (over 40%)`)
+            assert.ok(m.main !== null && m.main.bottom <= m.vh + 0.5, `the main column ends at ${m.main && m.main.bottom.toFixed(1)} in a ${m.vh}px window`)
+            assert.deepEqual(composerProblems(m, state, width >= 800), [])
+          } finally {
+            await context.close()
+          }
+        })
+      }
+    }
+  }
+
+  // The same page connected, with the same turn running: the baseline the not-connected cases are held to.
+  for (const [windowName, width, height] of APP_WINDOWS) {
+    test(`app connected at ${windowName}: no banner, the whole composer inside the window`, async () => {
+      const { context, page, errors, blocked } = await openApp(width, height, 'phase=connected', false)
+      try {
+        await page.locator('[data-testid="interrupt-button"]').waitFor({ state: 'visible' })
+        const m = await measureApp(page)
+        assert.deepEqual(errors, [], 'the page raised no error')
+        assert.deepEqual(blocked, [], 'nothing left the fixture origin')
+        assert.equal(m.banner, null, 'no banner while connected')
+        assert.deepEqual(composerProblems(m, 'connected', true), [])
+      } finally {
+        await context.close()
+      }
+    })
+  }
   })
 })

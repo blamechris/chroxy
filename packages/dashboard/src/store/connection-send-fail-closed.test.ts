@@ -320,7 +320,7 @@ describe('#6308 — dashboard sendPermissionResponse', () => {
 })
 
 describe('#6308 — dashboard sendInterrupt / sendUserQuestionResponse', () => {
-  it('sendInterrupt does NOT report a plain sent when the send throws', async () => {
+  it('sendInterrupt reports false, not a plain sent, when the send throws', async () => {
     const { useConnectionStore, createEmptySessionState } = await import('./connection')
     const socket = closingSocket()
     useConnectionStore.setState({
@@ -334,9 +334,10 @@ describe('#6308 — dashboard sendInterrupt / sendUserQuestionResponse', () => {
     const result = useConnectionStore.getState().sendInterrupt('sess-1')
 
     expect(sendCalls(socket)).toHaveLength(1)
-    // interrupt is offline-queueable (5s TTL) — a failed live send falls through
-    // to the queue (retries on reconnect), never the pre-fix phantom 'sent'.
-    expect(result).toBe('queued')
+    // A failed live send is reported as such, never the pre-fix phantom 'sent'; it is
+    // not held for a reconnect either (#9708): a Stop that lands seconds later would
+    // end a turn the person may no longer mean to end.
+    expect(result).toBe(false)
   })
 
   it('sendUserQuestionResponse falls through to the queue (optimistic flips run) when the send throws', async () => {

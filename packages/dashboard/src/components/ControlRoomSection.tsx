@@ -35,8 +35,9 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useConnectionStore } from '../store/connection'
 import type { RepoStatus, RepoVerdict, ServerHostStatusSnapshotMessage } from '@chroxy/protocol'
 import type { ActivityState, SessionInfo } from '@chroxy/store-core'
-import { createEmptyActivityState } from '@chroxy/store-core'
+import { createEmptyActivityState, deriveStopDisabledReason } from '@chroxy/store-core'
 import { ActivityTree } from './ActivityTree'
+import { DisabledReason, describedBy } from './DisabledReason'
 import { writeText } from '../utils/clipboard'
 import { suppressRepeatedActivation } from '../utils/keyboard'
 
@@ -692,11 +693,16 @@ interface RepoRowsProps {
   onCancelActivity?: (activityId: string, sessionId: string) => void
   /** #5272 — interrupt this repo's session (heading "Interrupt turn"). */
   onInterruptSession?: (sessionId: string) => void
+  /**
+   * #9708 — why "Interrupt turn" cannot be pressed: the dashboard is not connected, so an
+   * interrupt cannot reach the server (and is never held for later). Null while it can.
+   */
+  interruptDisabledReason?: string | null
   /** #5277 — activity ids with an in-flight cancel (pending "Cancelling…" state). */
   cancellingActivityIds?: ReadonlySet<string>
 }
 
-function RepoRows({ repo, activity, sessions, expanded, onToggleExpand, now, onInvestigate, onOpenSession, onConfigureRepo, onCancelActivity, onInterruptSession, cancellingActivityIds }: RepoRowsProps) {
+function RepoRows({ repo, activity, sessions, expanded, onToggleExpand, now, onInvestigate, onOpenSession, onConfigureRepo, onCancelActivity, onInterruptSession, interruptDisabledReason = null, cancellingActivityIds }: RepoRowsProps) {
   // Map repo → its active chroxy session (by cwd). When a session is found the
   // name cell becomes a disclosure toggle that reveals that session's live
   // activity tree (subagents / shells / tools — the retired v1 panel's view).
@@ -780,16 +786,25 @@ function RepoRows({ repo, activity, sessions, expanded, onToggleExpand, now, onI
                     background shells / tool calls, which aren't individually
                     cancellable). */}
                 {onInterruptSession && sessionId && (
-                  <button
-                    type="button"
-                    className="cr-interrupt-btn"
-                    data-testid={`cr-interrupt-${repo.name}`}
-                    onClick={() => onInterruptSession(sessionId)}
-                    onKeyDown={suppressRepeatedActivation}
-                    title="Interrupt the current turn in this session"
-                  >
-                    Interrupt turn
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="cr-interrupt-btn"
+                      data-testid={`cr-interrupt-${repo.name}`}
+                      onClick={() => onInterruptSession(sessionId)}
+                      onKeyDown={suppressRepeatedActivation}
+                      disabled={interruptDisabledReason !== null}
+                      aria-describedby={describedBy(`cr-interrupt-reason-${repo.name}`, interruptDisabledReason)}
+                      title="Interrupt the current turn in this session"
+                    >
+                      Interrupt turn
+                    </button>
+                    <DisabledReason
+                      id={`cr-interrupt-reason-${repo.name}`}
+                      reason={interruptDisabledReason}
+                      testId={`cr-interrupt-reason-${repo.name}`}
+                    />
+                  </>
                 )}
               </div>
               <ActivityTree
@@ -914,6 +929,7 @@ export function ControlRoomSection({
   const storeSnapshot = useConnectionStore((s) => s.hostStatus)
   const storeLoading = useConnectionStore((s) => s.hostStatusLoading)
   const storeConnected = useConnectionStore((s) => s.connectionPhase === 'connected')
+  const connectionPhase = useConnectionStore((s) => s.connectionPhase)
   const requestHostStatus = useConnectionStore((s) => s.requestHostStatus)
   const storeActivity = useConnectionStore((s) => s.activity)
   const storeSessions = useConnectionStore((s) => s.sessions)
@@ -932,6 +948,10 @@ export function ControlRoomSection({
   // session id (the drill-down's), so they bind sessionId at the call site.
   const onCancelActivity = onCancelActivityProp ?? ((activityId: string, sessionId: string) => { storeSendCancelActivity(activityId, sessionId) })
   const onInterruptSession = onInterruptSessionProp ?? ((sessionId: string) => { storeSendInterrupt(sessionId) })
+  // #9708: an interrupt is sent now or not at all, so while not connected the button is disabled and says why.
+  const interruptDisabledReason = connected
+    ? null
+    : (deriveStopDisabledReason(connectionPhase) ?? 'Stop cannot reach the server. The turn may still be running.')
 
   // Per-repo drill-down expansion, keyed by repo.path. A repo's row reveals its
   // active session's live activity tree (subagents / shells / tools) when
@@ -1161,6 +1181,7 @@ export function ControlRoomSection({
                       onConfigureRepo={onConfigureRepo}
                       onCancelActivity={onCancelActivity}
                       onInterruptSession={onInterruptSession}
+                      interruptDisabledReason={interruptDisabledReason}
                       cancellingActivityIds={cancellingActivityIds}
                     />
                   ))

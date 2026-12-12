@@ -88,7 +88,7 @@ import {
 } from './server-registry';
 import { armDaemonUpdateWatchdog, clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
 import { stripAnsi, filterThinking, nextMessageId, createEmptyConnectionScope, createEmptySessionPanels, createEmptyConnectionReadings, createEmptyDaemonSnapshots, emptyProviderConnection, createEmptyInFlightMarkers, getOwn, createEmptyFlatSessionMirror, createEmptySessionState, isSessionListed, isClaudeTuiSession } from './utils';
-import { isSessionStarting, buildFolderTrustRequest } from '@chroxy/store-core';
+import { isSessionStarting, buildFolderTrustRequest, deriveStopDisabledReason } from '@chroxy/store-core';
 import { registerSummarizeRequest, cancelSummarizeRequest, rejectAllSummarizeRequests } from './summarizeRequests';
 import { armSchedulerRequest, failAllSchedulerRequests, SCHEDULER_DISCONNECT_ERROR } from './scheduledTaskRequests';
 import { formatQuestionAnswerSummary } from '../utils/questionAnswerSummary';
@@ -4713,6 +4713,32 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // active session, so an operator can interrupt a repo's session without
     // first making it active.
     const sid = sessionId ?? activeSessionId;
+    // #9708: an interrupt is delivered now or not at all. Without an open socket it
+    // is refused before anything else happens: it is not held for a reconnect (it
+    // would land seconds later on a turn the person may no longer mean to end), the
+    // confirm dialog is not opened for a Stop that cannot be sent, and nothing is
+    // touched locally, so the turn and its queued follow-ups still look like what
+    // they are on the daemon. The Stop button is disabled in this state; this is
+    // what the other doors (Cmd+., the palette, the Control Room) get.
+    // #9708: ONE answer for a Stop that was not sent, for every door (the composer's Stop and Escape,
+    // Cmd+., the palette's Interrupt, the Control Room's Interrupt turn, the "Stop this turn?" dialog):
+    // close a confirm dialog that can no longer send, and, when a turn really is running, say so with
+    // the Stop sentence for the phase (a plain one when the phase is connected but the frame was
+    // refused). A Stop pressed with nothing running stays silent, as it always was.
+    const notSent = (): false => {
+      if (get().pendingInterruptConfirm) set({ pendingInterruptConfirm: null });
+      const running = sid ? get().sessionStates[sid] : undefined;
+      if (running && hasInterruptibleWork(running, Date.now())) {
+        const message = deriveStopDisabledReason(get().connectionPhase) ?? 'Stop was not sent. The turn may still be running.';
+        // Repeated presses do not stack the same notice: skip it while it is still the newest one on screen.
+        const shown = get().serverErrors;
+        if (shown.length === 0 || shown[shown.length - 1]!.message !== message) {
+          get().addServerError(message, undefined, 'warning');
+        }
+      }
+      return false;
+    };
+    if (!(socket && socket.readyState === WebSocket.OPEN)) return notSent();
     // #8703: the single door for every dashboard Stop (Escape, the Stop button,
     // Cmd+., the palette, the Control Room). Before the turn's first output a
     // Stop ends it before it starts, so ask first: park the target for the
@@ -4727,12 +4753,16 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (get().pendingInterruptConfirm) set({ pendingInterruptConfirm: null });
     const payload: Record<string, unknown> = { type: 'interrupt' };
     if (sid) payload.sessionId = sid;
+    // #6308: wsSend returns false on a closing socket. Nothing has been touched
+    // yet, so the turn keeps looking like the running turn it still is, and the
+    // interrupt is not queued for later (#9708).
+    if (!wsSend(socket, payload)) return notSent();
     // #5938 — Stop clears the outgoing queue too (server policy #5936: a
     // deliberate interrupt cancels pending follow-ups rather than auto-firing
     // them). Drop the queued bubbles + entries optimistically so they don't
     // linger as phantom "sent" messages (the bubble id IS the clientMessageId);
     // the server's per-item message_dequeued{interrupted} then no-ops against
-    // the cleared queue.
+    // the cleared queue. Only once the interrupt is on the wire (#9708).
     const interruptState = sid ? get().sessionStates[sid] : undefined;
     if (sid && interruptState) {
       const queued = interruptState.queuedMessages ?? [];
@@ -4752,13 +4782,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         }));
       }
     }
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      // #6308: wsSend can return false on a closing socket (see app sendInterrupt);
-      // fall through to the offline queue so the interrupt retries on reconnect
-      // rather than reporting a 'sent' that never reached the server.
-      if (wsSend(socket, payload)) return 'sent';
-    }
-    return enqueueMessage('interrupt', payload);
+    return 'sent';
   },
 
   dismissInterruptConfirm: () => {

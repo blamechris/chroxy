@@ -18,7 +18,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup } from '@testing-library/react'
 import type { ServerHostStatusSnapshotMessage } from '@chroxy/protocol'
 import type { ActivityEntry, ActivityState, SessionInfo } from '@chroxy/store-core'
-import { applyActivitySnapshot, createEmptyActivityState } from '@chroxy/store-core'
+import { applyActivitySnapshot, createEmptyActivityState, COMPOSER_DISABLED_REASONS, STOP_DISABLED_REASONS } from '@chroxy/store-core'
 
 // The component reads the store as a fallback when props are omitted; these
 // render tests always pass explicit props, so the store-selector path only
@@ -26,13 +26,14 @@ import { applyActivitySnapshot, createEmptyActivityState } from '@chroxy/store-c
 // ActivityIndicator.*.test.tsx) so the real zustand hook isn't invoked under
 // jsdom — invoking it directly trips a null-React-internals error.
 const storeSendInterrupt = vi.hoisted(() => vi.fn())
+const storePhase = vi.hoisted(() => ({ value: 'connected' }))
 vi.mock('../store/connection', () => ({
   useConnectionStore: (selector: (s: unknown) => unknown) =>
     selector({
       sendInterrupt: storeSendInterrupt,
       hostStatus: null,
       hostStatusLoading: false,
-      connectionPhase: 'connected',
+      connectionPhase: storePhase.value,
       requestHostStatus: () => false,
     }),
 }))
@@ -776,6 +777,58 @@ describe('ControlRoomSection control actions (#5272)', () => {
     // which proves an explicit non-active sessionId is gated on THAT session).
     expect(storeSendInterrupt).toHaveBeenCalledTimes(1)
     expect(storeSendInterrupt).toHaveBeenCalledWith('s-chroxy')
+  })
+
+  // #9708 — an interrupt is sent now or not at all, so the button is disabled, with the Stop sentence for the
+  // phase as visible text it points at, in every not-connected phase (enumerated from the table the
+  // composer's own sentences are keyed by), and live again when connected.
+  describe('Interrupt turn while the dashboard is not connected (#9708)', () => {
+    const renderRow = (props: Partial<React.ComponentProps<typeof ControlRoomSection>> = {}) => {
+      const onInterruptSession = vi.fn()
+      render(
+        <ControlRoomSection
+          snapshot={makeSnapshot()}
+          loading={false}
+          onRefresh={() => {}}
+          now={NOW_TICK}
+          sessions={[makeSession('s-chroxy', '/Users/me/Projects/chroxy')]}
+          activity={buildActivity('s-chroxy', [activityEntry('a1', { status: 'running' })])}
+          onInterruptSession={onInterruptSession}
+          {...props}
+        />,
+      )
+      fireEvent.click(screen.getByTestId('cr-drill-toggle-chroxy'))
+      return { onInterruptSession, btn: screen.getByTestId('cr-interrupt-chroxy') as HTMLButtonElement }
+    }
+    afterEach(() => { storePhase.value = 'connected' })
+
+    for (const phase of Object.keys(COMPOSER_DISABLED_REASONS) as Array<keyof typeof STOP_DISABLED_REASONS>) {
+      it(`${phase}: disabled, described by the visible Stop sentence, and a click interrupts nothing`, () => {
+        storePhase.value = phase
+        const { onInterruptSession, btn } = renderRow()
+        expect(btn.disabled).toBe(true)
+        const reason = screen.getByTestId('cr-interrupt-reason-chroxy')
+        expect(reason.textContent).toBe(STOP_DISABLED_REASONS[phase])
+        expect(btn.getAttribute('aria-describedby')).toBe(reason.id)
+        fireEvent.click(btn)
+        expect(onInterruptSession).not.toHaveBeenCalled()
+      })
+    }
+
+    it('an explicit connected={false} with the store phase connected still disables it, with the plain sentence', () => {
+      const { btn } = renderRow({ connected: false })
+      expect(btn.disabled).toBe(true)
+      expect(screen.getByTestId('cr-interrupt-reason-chroxy').textContent).toBe('Stop cannot reach the server. The turn may still be running.')
+    })
+
+    it('connected: enabled, no reason, no description, and it interrupts', () => {
+      const { onInterruptSession, btn } = renderRow()
+      expect(btn.disabled).toBe(false)
+      expect(btn.hasAttribute('aria-describedby')).toBe(false)
+      expect(screen.queryByTestId('cr-interrupt-reason-chroxy')).toBeNull()
+      fireEvent.click(btn)
+      expect(onInterruptSession).toHaveBeenCalledWith('s-chroxy')
+    })
   })
 
   it('wires the heading "Interrupt turn" button to onInterruptSession(sessionId)', () => {
