@@ -109,6 +109,8 @@ export {
   RESTORE_DRAFT_SWITCH_REASON,
   RESTORE_DRAFT_COMPOSER_BUSY_REASON,
   deriveRestoreDraftReason,
+  SESSION_STARTING_TEXT,
+  SESSION_STARTING_REASON,
 } from './disabled-control-reasons'
 export type {
   BlockedConnectionInput,

@@ -10,6 +10,8 @@ import {
   RESTORE_DRAFT_COMPOSER_BUSY_REASON,
   RESTORE_DRAFT_NEEDS_SESSION_REASON,
   RESTORE_DRAFT_SWITCH_REASON,
+  SESSION_STARTING_REASON,
+  SESSION_STARTING_TEXT,
   connectionReadinessText,
   deriveBlockedConnectionNotes,
   deriveComposerDisabledPlaceholder,
@@ -241,5 +243,12 @@ describe('deriveRestoreDraftReason', () => {
       .toBe(RESTORE_DRAFT_NEEDS_SESSION_REASON)
     expect(deriveRestoreDraftReason({ hasActiveSession: true, originalExists: true, originalIsActive: false, composerHasContent: true }))
       .toBe(RESTORE_DRAFT_SWITCH_REASON)
+  })
+})
+
+describe('a starting session', () => {
+  it('has a short visible text and a full sentence', () => {
+    expect(SESSION_STARTING_TEXT).toBe('Starting…')
+    expect(SESSION_STARTING_REASON).toBe('Session starting — not ready to open yet')
   })
 })

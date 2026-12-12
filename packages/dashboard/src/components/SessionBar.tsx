@@ -27,6 +27,7 @@
  */
 import { useState, useCallback, useRef, useEffect, useId, useMemo } from 'react'
 import type { SessionVisualStatus } from '@chroxy/store-core'
+import { SESSION_STARTING_REASON, SESSION_STARTING_TEXT } from '@chroxy/store-core'
 import type { DeclaredStatus } from '@chroxy/protocol'
 import { DeclaredStatusDot } from './DeclaredStatusDot'
 import { getProviderInfo } from '../lib/provider-labels'
@@ -628,7 +629,7 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               // #8875 — a starting tab reuses the sidebar's wording (#8872).
               const dotStatus = session.starting ? 'starting' : effectiveStatus
               const dotLabel = session.starting
-                ? 'Session starting — not ready to open yet'
+                ? SESSION_STARTING_REASON
                 : STATUS_LABELS[effectiveStatus]
               return (
                 <DeclaredStatusDot
@@ -701,7 +702,18 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                 tab-model had nothing). Pair each with `aria-label` so the
                 browser hover tooltip and the screen-reader announcement
                 stay in lockstep. */}
-            {session.cwd && (
+            {/* #8222 — a starting session says so where its working directory
+                would be: same slot, same type size, so the tab does not change
+                height, and the chip is shown at phone width too (the cwd is not).
+                aria-hidden: the tab's accessible name already carries the full
+                sentence, from the status dot's label (read once, not twice). That label is
+                the ONLY carrier of the reason for assistive technology (there is no
+                description), so a change to the status dot must keep it. */}
+            {session.starting ? (
+              <span className="tab-starting" data-testid="tab-starting" aria-hidden="true">
+                {SESSION_STARTING_TEXT}
+              </span>
+            ) : session.cwd && (
               <span
                 className="tab-cwd"
                 title={session.cwd}
