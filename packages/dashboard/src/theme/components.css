@@ -11259,6 +11259,13 @@ button.sidebar-token-view-session-row:hover {
   overflow: auto;
 }
 
+/* #9743 — keyboard focus ring, drawn inside the scroll area: the viewer column
+   clips (overflow: hidden) anything outside it, so the global 2px outset ring
+   would be cut off on its edges. Width and colour stay the global :focus-visible. */
+.file-viewer-content:focus-visible {
+  outline-offset: -2px;
+}
+
 .file-viewer-image {
   display: flex;
   align-items: center;
@@ -11285,7 +11292,11 @@ button.sidebar-token-view-session-row:hover {
   line-height: 1.5;
   color: var(--text-primary);
   background: var(--bg-primary);
-  overflow-x: auto;
+  /* #9743 — the viewer (.file-viewer-content) is the one scroller, both ways, so
+     keyboard focus has ONE stop and its arrows scroll sideways too. A scroller of
+     its own here would be a second, unnamed Tab stop in Chromium. The block grows
+     to its longest line, so its background and the line highlight still span it. */
+  min-width: max-content;
   tab-size: 2;
 }
 

@@ -855,6 +855,14 @@ export function FileBrowserPanel() {
           <div
             className="file-viewer-content"
             ref={viewerRef}
+            // #9743 — a scroll area WebKit does not make focusable by itself: without a
+            // tab stop a keyboard-only reader cannot scroll an open file. A focusable
+            // scroll container scrolls by itself (arrows, Page Up/Down, Space, Home, End).
+            // role="region" + a name that carries the file, as the chat pane does
+            // (a bare aria-label on a generic div is not reliably announced).
+            role="region"
+            aria-label={`File contents: ${selectedFile.split('/').pop() || selectedFile}`}
+            tabIndex={0}
             onWheel={handleViewerInteraction}
             onTouchMove={handleViewerInteraction}
             onPointerDown={handleViewerInteraction}

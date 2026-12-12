@@ -2494,6 +2494,23 @@ jobs:
           node packages/dashboard/scripts/modal-buttons-layout.test.mjs | tee /tmp/chroxy-modal-buttons-layout.tap
           node scripts/lib/assert-test-count.mjs --min 38 cat /tmp/chroxy-modal-buttons-layout.tap > /dev/null
 
+      - name: Verify Files view layout
+        # #9743 — the real app on the IDE Files view with a file open, measured in a real
+        # browser at 1280x800: Tab reaches the viewer body (after the tree and the viewer header
+        # controls, with the file's name on the region), the focus ring is drawn inside the window
+        # and inside the viewer's own column, the scroll keys (Page Down and Up, arrow, Space,
+        # End, Home) scroll it, Tab leaves it in both directions, and focus alone does not pause
+        # Follow while a scroll key and a pointer press do. Each case runs twice, the second time
+        # with 0.6px of letter spacing. Chromium makes a scroll area focusable by itself, so the
+        # focusability regression this guards is only red in WebKit (the desktop app's engine); that
+        # run is local: FILES_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/files-layout.test.mjs.
+        # 10 = 5 cases x 2 runs; the floor is the exact count, so a run that loses cases fails, not
+        # only one that discovered nothing (#7447's class).
+        run: |
+          set -o pipefail
+          node packages/dashboard/scripts/files-layout.test.mjs | tee /tmp/chroxy-files-layout.tap
+          node scripts/lib/assert-test-count.mjs --min 10 cat /tmp/chroxy-files-layout.tap > /dev/null
+
       - name: Run dashboard smoke test
         working-directory: packages/server
         # SMOKE_REQUIRE_IDE=1 — the daemon above has features.ide on + the fixture

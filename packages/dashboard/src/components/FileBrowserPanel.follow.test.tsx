@@ -468,6 +468,28 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
       expect(state()).toBe('on')
     })
 
+    // #9743 — the viewer is a keyboard tab stop (WebKit does not make a scroll area focusable by
+    // itself). jsdom has no engine focus rules, so this pins the attributes the engines read; the
+    // real-browser Tab walk is scripts/files-layout.test.mjs.
+    it('the viewer body is a named, focusable region', () => {
+      openFollowedFile()
+      const viewer = document.querySelector('.file-viewer-content') as HTMLElement
+      expect(viewer.getAttribute('tabindex')).toBe('0')
+      expect(viewer.getAttribute('role')).toBe('region')
+      expect(viewer.getAttribute('aria-label')).toContain('README.md')
+      expect(screen.getByRole('region', { name: /README\.md/ })).toBe(viewer)
+    })
+
+    it('focusing the viewer, or scrolling it from code, does not pause Follow', () => {
+      openFollowedFile()
+      const viewer = document.querySelector('.file-viewer-content') as HTMLElement
+      act(() => { viewer.focus() })
+      expect(document.activeElement).toBe(viewer)
+      fireEvent.focus(viewer)
+      fireEvent.scroll(viewer)
+      expect(state()).toBe('on')
+    })
+
     it('with Follow off a key leaves the toggle untouched', () => {
       render(<FileBrowserPanel />)
       loadTree()
