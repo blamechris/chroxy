@@ -136,6 +136,21 @@ describe('registerAcpProviders', () => {
     assert.deepEqual(registerAcpProviders(undefined), [])
   })
 
+  it('a config that does not name the scripted smoke agent does not offer it; one that does, does (#8243)', () => {
+    // CI and `preview-daemon.sh --stub-acp` register this fixture as `smoke-acp`. It is a
+    // test fixture that only a config naming it registers: no default, no feature flag.
+    const SMOKE_ID = 'smoke-acp'
+    const offers = () => listProviders().some((p) => p.name === SMOKE_ID) || getRegisteredProviderNames().includes(SMOKE_ID)
+    assert.equal(offers(), false, 'nothing registered it yet')
+    registerAcpProviders({})
+    registerAcpProviders({ providers: {} })
+    registerAcpProviders({ providers: { acp: [{ id: uniqueId('fake-acp-other'), command: process.execPath, args: [FIXTURE] }] } })
+    assert.equal(offers(), false, 'configs without a smoke-acp entry do not offer it')
+    // Positive control: the same probe goes red once a config does name it.
+    assert.deepEqual(registerAcpProviders({ providers: { acp: [{ id: SMOKE_ID, command: process.execPath, args: [FIXTURE] }] } }), [SMOKE_ID])
+    assert.equal(offers(), true, 'a config naming it offers it (the probe can fail)')
+  })
+
   it('registers a configured agent, which then appears in listProviders() with PermissionManager capabilities (#7320)', () => {
     const id = uniqueId('fake-acp-reg')
     const registered = registerAcpProviders({
@@ -264,6 +279,40 @@ describe('AcpSession — real fixture round trip', () => {
 
     await s.destroy()
     cleanup()
+  })
+
+  it('STREAM_SLOWLY streams numbered chunks and a session/cancel ends it at once, leaving the child usable (#8243)', async () => {
+    const { s, cleanup } = mkSession()
+    let guard
+    try {
+      await s.start()
+      const pid = s._child.pid
+      const deltas = []
+      s.on('stream_delta', (p) => deltas.push(p.delta))
+      const stoppedP = new Promise((resolve) => s.once('stopped', resolve))
+      const sendP = s.sendMessage('STREAM_SLOWLY', [])
+      await new Promise((resolve) => {
+        const onDelta = (p) => { if (p.delta.includes('CHUNK-01')) { s.off('stream_delta', onDelta); resolve() } }
+        s.on('stream_delta', onDelta)
+      })
+      // Started only now, and raced on the very next line: a slow first chunk cannot leave
+      // a rejection with no handler. A fixture that ignores the cancel keeps streaming for
+      // ~4.5 s, so this guard names that.
+      const guardP = new Promise((_resolve, reject) => { guard = setTimeout(() => reject(new Error('STREAM_SLOWLY did not end promptly on interrupt')), 3000) })
+      await Promise.race([s.interrupt(), guardP])
+      await Promise.race([Promise.all([sendP, stoppedP]), guardP])
+      assert.ok(deltas.join('').includes('CHUNK-01'))
+      assert.ok(!deltas.join('').includes('CHUNK-10'), 'the stream stopped before its last chunk')
+      assert.equal(s._child.pid, pid, 'the child survives the cancel')
+      const resultP = waitFor(s, 'result')
+      await s.sendMessage('hi again', [])
+      await resultP
+    } finally {
+      clearTimeout(guard)
+      // Tear the child down even when an assertion failed: a live child keeps the run open.
+      await s.destroy().catch(() => {})
+      cleanup()
+    }
   })
 
   it('session/request_permission routes through PermissionManager for allow and deny (#7320)', async () => {

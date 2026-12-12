@@ -49,6 +49,14 @@
 //                                  until a session/cancel notification
 //                                  arrives for the same session id; then
 //                                  respond { stopReason: 'cancelled' }.
+//   STREAM_SLOWLY                  — stream STREAM_SLOWLY_CHUNKS numbered chunks
+//                                  ("CHUNK-01 " .. "CHUNK-10 ", one agent_message_chunk
+//                                  each) STREAM_SLOWLY_INTERVAL_MS apart, then end_turn
+//                                  (#8243); a session/cancel ends it early with
+//                                  stopReason 'cancelled'. A turn long enough that a browser can drop
+//                                  its connection while the reply is still arriving, and
+//                                  the numbering makes a lost, repeated or reordered
+//                                  chunk visible in the final text.
 //   REPORT_ENV:<NAME>             — respond with a single agent_message_chunk
 //                                  "ENV:<NAME>=<value>" (or "ENV:<NAME>=(unset)"
 //                                  when absent from this process's own env),
@@ -75,6 +83,11 @@ import { createInterface } from 'node:readline'
 if (process.env.ACP_FIXTURE_IGNORE_SIGTERM === '1') {
   process.on('SIGTERM', () => {})
 }
+
+// STREAM_SLOWLY shape. The smoke (tests/helpers/smoke-scripted-turns.mjs) names the
+// same numbers: 10 chunks 500 ms apart keep the turn open about five seconds.
+const STREAM_SLOWLY_CHUNKS = 10
+const STREAM_SLOWLY_INTERVAL_MS = 500
 
 const REPORTED_PROTOCOL_VERSION = process.env.ACP_FIXTURE_PROTOCOL_VERSION
   ? Number(process.env.ACP_FIXTURE_PROTOCOL_VERSION)
@@ -108,6 +121,23 @@ async function handlePrompt(id, params) {
   if (stopReasonMatch) {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } })
     send({ jsonrpc: '2.0', id, result: { stopReason: stopReasonMatch[1] } })
+    return
+  }
+
+  if (text.includes('STREAM_SLOWLY')) {
+    // A session/cancel ends the stream at once (stopReason cancelled), the way the held
+    // turn does, and the wait between chunks never outlives the turn: its timer is cleared.
+    let cancelled = false
+    for (let n = 1; n <= STREAM_SLOWLY_CHUNKS && !cancelled; n++) {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `CHUNK-${String(n).padStart(2, '0')} ` } })
+      if (n < STREAM_SLOWLY_CHUNKS) {
+        cancelled = await new Promise((resolve) => {
+          const timer = setTimeout(() => { pendingCancel = null; resolve(false) }, STREAM_SLOWLY_INTERVAL_MS)
+          pendingCancel = { sessionId, resolve: () => { clearTimeout(timer); resolve(true) } }
+        })
+      }
+    }
+    send({ jsonrpc: '2.0', id, result: { stopReason: cancelled ? 'cancelled' : 'end_turn' } })
     return
   }
 

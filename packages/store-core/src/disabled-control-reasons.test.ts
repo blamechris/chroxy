@@ -15,6 +15,7 @@ import {
   STOP_DISABLED_REASONS,
   connectionReadinessText,
   deriveBlockedConnectionNotes,
+  deriveCreatePermissionModeOptions,
   deriveComposerDisabledPlaceholder,
   deriveComposerDisabledReason,
   deriveRestoreDraftReason,
@@ -275,5 +276,62 @@ describe('a starting session', () => {
   it('has a short visible text and a full sentence', () => {
     expect(SESSION_STARTING_TEXT).toBe('Starting…')
     expect(SESSION_STARTING_REASON).toBe('Session starting — not ready to open yet')
+  })
+})
+
+describe('deriveCreatePermissionModeOptions (#9729)', () => {
+  const caps = (planMode?: boolean, autoPermissionMode?: boolean) => ({ planMode, autoPermissionMode })
+  const roster = [
+    { id: 'approve', label: 'Approve' },
+    { id: 'acceptEdits', label: 'Accept Edits' },
+    { id: 'auto', label: 'Auto (unavailable)', supported: false },
+    { id: 'plan', label: 'Plan', supported: true },
+  ]
+  const find = (opts: ReturnType<typeof deriveCreatePermissionModeOptions>, id: string) => opts.find((o) => o.id === id)!
+
+  it('uses the roster held for the chosen provider, judging support by its capabilities', () => {
+    const opts = deriveCreatePermissionModeOptions({
+      byProvider: { codex: roster }, provider: 'codex', capabilities: caps(false, true), autoGateOff: false,
+    })
+    expect(opts.map((o) => o.id)).toEqual(['approve', 'acceptEdits', 'auto', 'plan'])
+    expect(find(opts, 'plan').selectable).toBe(false)
+    expect(find(opts, 'plan').supported).toBe(false)
+    // The roster's own flag for Auto is not the chosen provider's word.
+    expect(find(opts, 'auto').selectable).toBe(true)
+    expect(find(opts, 'auto').label).toBe('Auto')
+    expect(find(opts, 'plan').rosterEntry).toBe(roster[3])
+  })
+
+  it('falls back to the standard four when no roster is held for it', () => {
+    const opts = deriveCreatePermissionModeOptions({
+      byProvider: { 'claude-sdk': roster }, provider: 'codex', capabilities: caps(true, true), autoGateOff: false,
+    })
+    expect(opts.map((o) => o.label)).toEqual(['Approve', 'Accept Edits', 'Auto', 'Plan'])
+    expect(opts.every((o) => o.selectable && o.rosterEntry === null)).toBe(true)
+  })
+
+  it('lists Plan, not selectable, for a provider with no plan mode, even when the roster omits it', () => {
+    const opts = deriveCreatePermissionModeOptions({
+      byProvider: { p: roster.slice(0, 3) }, provider: 'p', capabilities: caps(false), autoGateOff: false,
+    })
+    expect(find(opts, 'plan').selectable).toBe(false)
+  })
+
+  it('marks Auto gated, not unsupported, when the server gate is off', () => {
+    const opts = deriveCreatePermissionModeOptions({ byProvider: {}, provider: 'p', capabilities: caps(true, true), autoGateOff: true })
+    expect(find(opts, 'auto')).toMatchObject({ selectable: false, gated: true, supported: true })
+  })
+
+  it('does not call Auto gated when the provider has none at all', () => {
+    const opts = deriveCreatePermissionModeOptions({ byProvider: {}, provider: 'p', capabilities: caps(true, false), autoGateOff: true })
+    expect(find(opts, 'auto')).toMatchObject({ selectable: false, gated: false, supported: false })
+  })
+
+  it('treats an unknown provider id, or none, as capable of everything', () => {
+    for (const provider of ['nope', '', null, undefined]) {
+      const opts = deriveCreatePermissionModeOptions({ byProvider: { codex: roster }, provider, capabilities: undefined, autoGateOff: false })
+      expect(opts.every((o) => o.selectable)).toBe(true)
+      expect(opts.every((o) => o.rosterEntry === null)).toBe(true)
+    }
   })
 })

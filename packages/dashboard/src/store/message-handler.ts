@@ -1,4 +1,5 @@
 import { routeDirectoryListing } from './directory-listing-requests';
+import { cancelPermissionModeNotice, settlePermissionModeNotice } from './permission-mode-notice';
 import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
@@ -475,10 +476,6 @@ export function _testModelRevertPendingSize(): number {
 interface PendingPermissionModeRevert {
   sessionId: string | null;
   previousMode: string | null;
-  // The Shift+Tab toggle target (previousPermissionMode) as it was BEFORE the
-  // optimistic change overwrote it, so a rejected change can restore it too
-  // (#5722 review). Optional for back-compat with entries that predate the field.
-  priorPreviousMode?: string | null;
 }
 
 const _pendingPermissionModeReverts = new Map<string, PendingPermissionModeRevert>();
@@ -502,6 +499,7 @@ function consumePendingPermissionModeRevert(requestId: string): PendingPermissio
 /** Clear all pending permission-mode reverts — called on WebSocket close. */
 export function clearPendingPermissionModeReverts(): void {
   _pendingPermissionModeReverts.clear();
+  cancelPermissionModeNotice();
 }
 
 /** @internal test seam. */
@@ -4925,6 +4923,20 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     applySettledCredential(ctx, credentialSettlements.get(ctx)?.confirm(handleAuthBootstrap(msg).sessionToken, encryptedFrame) ?? null);
   }
 
+  // #6761 — the daemon accepted a permission-mode change: release the cycle's
+  // pending notice, if this is the mode the last press asked for. Before the
+  // dispatch applies it, so the notice never races the mode it describes.
+  if (msg.type === 'permission_mode_changed') {
+    settlePermissionModeNotice({
+      frameSessionId: resolveSessionId(msg, get().activeSessionId),
+      viewedSessionId: get().activeSessionId,
+      mode: typeof (msg as { mode?: unknown }).mode === 'string' ? (msg as { mode: string }).mode : null,
+      addInfoNotification: (m) => get().addInfoNotification(m),
+      getInfoNotifications: () => get().infoNotifications ?? [],
+      dismissInfoNotification: (id) => get().dismissInfoNotification(id),
+    });
+  }
+
   if (runDispatch(_dispatchTable, msg, _dispatchAdapter)) return;
 
   // Dispatch to the handler map next — extracted, self-contained cases.
@@ -7985,6 +7997,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // setPermissionMode's session-vs-flat optimistic write so the revert lands
       // exactly where the optimistic update did. Critical for a rejected switch to
       // 'auto'/bypass: without it the dropdown shows bypass the session never entered.
+      if (errCode === 'PERMISSION_MODE_NOT_APPLIED') cancelPermissionModeNotice();
       if (errCode === 'PERMISSION_MODE_NOT_APPLIED' && errReqId) {
         const revert = consumePendingPermissionModeRevert(errReqId);
         if (revert) {
@@ -7992,14 +8005,6 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
             updateSession(revert.sessionId, () => ({ permissionMode: revert.previousMode }));
           } else {
             set({ permissionMode: revert.previousMode });
-          }
-          // #5722 review: also roll back the Shift+Tab toggle target. The
-          // optimistic setPermissionMode overwrote previousPermissionMode with the
-          // mode we tried to switch FROM (revert.previousMode); restore the value
-          // it had before. Compare-and-swap on that exact value so a later
-          // successful change (which re-set previousPermissionMode) is not clobbered.
-          if (revert.priorPreviousMode !== undefined && get().previousPermissionMode === revert.previousMode) {
-            set({ previousPermissionMode: revert.priorPreviousMode });
           }
         }
       }

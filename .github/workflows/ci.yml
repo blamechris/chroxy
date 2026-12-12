@@ -2330,9 +2330,19 @@ jobs:
         # workspace (#6500) so the go-to-def smoke's quick-open + resolve_symbol
         # are deterministic. `config.cwd` feeds `defaultCwd` verbatim (server-cli.js);
         # the path is inside the checkout so the session workspace is a real dir.
+        #
+        # #8243 — `providers.acp` registers the scripted agent the smoke drives its
+        # turns with (packages/server/tests/fixtures/fake-acp-agent.js), as provider
+        # `smoke-acp`: the same entry, with absolute paths to Node and the fixture,
+        # that `scripts/preview-daemon.sh --stub-acp` writes for a local preview
+        # daemon. No credentials, no network. It is REGISTERED, not selected: the
+        # Default session stays on the default provider, and the smoke creates its own
+        # session with `smoke-acp` from the New Session dialog. Production configs do
+        # not name it, so a daemon without this entry does not offer it.
         run: |
           mkdir -p "$HOME/.chroxy"
-          printf '{ "apiToken": "ci-smoke-token", "externalUrl": "http://localhost:8765", "tunnel": "quick", "cwd": "%s/packages/server/tests/fixtures/smoke-ide-workspace" }\n' "$GITHUB_WORKSPACE" > "$HOME/.chroxy/config.json"
+          printf '{ "apiToken": "ci-smoke-token", "externalUrl": "http://localhost:8765", "tunnel": "quick", "cwd": "%s/packages/server/tests/fixtures/smoke-ide-workspace", "providers": { "acp": [ { "id": "smoke-acp", "label": "Smoke ACP stub", "command": "%s", "args": [ "%s/packages/server/tests/fixtures/fake-acp-agent.js" ] } ] } }\n' "$GITHUB_WORKSPACE" "$(command -v node)" "$GITHUB_WORKSPACE" > "$HOME/.chroxy/config.json"
+          node -e 'const c = JSON.parse(require("fs").readFileSync(process.env.HOME + "/.chroxy/config.json", "utf8")); const e = c.providers.acp[0]; if (!require("path").isAbsolute(e.command) || !require("fs").existsSync(e.args[0])) { console.error("smoke-acp entry does not point at Node and the fixture", e); process.exit(1) }'
 
       - name: Stub the `claude` binary
         # The daemon auto-creates a default session on boot with the default
@@ -2494,8 +2504,25 @@ jobs:
         # production flag. This runner is a disposable hosted VM whose HOME holds only
         # the throwaway config seeded above and a daemon started by this job on :8765,
         # so the flag is true here and nowhere else.
+        #
+        # SMOKE_REQUIRE_SCRIPTED=1 (#8243) — the config seeded above registers the
+        # scripted ACP agent, so the scripted-turn section (a prompt, a tool card, a
+        # permission Approve and Deny, Stop, a reply across a dropped connection) must
+        # run, not skip: a daemon that does not offer `smoke-acp` is a failure here,
+        # and the verdict floor counts the section's cases. Measured with a Default
+        # session on another provider (CI's shape): about 6 seconds on a local machine,
+        # so budget 10 to 20 on a shared runner. Every wait is bounded. Added up from
+        # the helper's explicit bounds (goto 10, connected dot 10, dialog 3 x 3, picker
+        # 10, provider list 10, then per step: create 20, plain 20, tool 40, approve 30,
+        # deny 30, Stop 60, reconnect 160) they sum to about 410 s; counting Playwright's
+        # default 10 s on each fill, click and select (8 sends, plus create, expand,
+        # Allow, Deny, Stop) it is about 640 s, over 10 minutes. A step ends at its
+        # FIRST timeout and the next step then starts, so a hung run costs roughly one
+        # bound per step, not the sum; the sum matters against the 15-minute limit only
+        # if every wait ran to its bound on top of slow earlier steps.
         env:
           SMOKE_REQUIRE_IDE: '1'
+          SMOKE_REQUIRE_SCRIPTED: '1'
           SMOKE_TOKEN: ci-smoke-token
         run: node tests/smoke-test.mjs --port 8765 --i-mean-production
 

@@ -1,22 +1,15 @@
 /**
- * useTauriMenuWiring — plan-mode-toggle capability gating tests
- * (#8084 / #8087 review, Critical #2).
+ * useTauriMenuWiring — the "Cycle Permission Mode" menu item (#6761).
  *
- * `menuTogglePlanMode` (wired to the Tauri desktop menu's "Toggle Plan
- * Mode" item, `Shift+Alt+P` accelerator) used to carry its own copy of the
- * enter/leave logic `useShortcutDispatch.ts`'s `session.togglePlanMode`
- * case has. The shortcut got gated on the active provider's `planMode`
- * capability in #8084; this menu handler did not, so the native menu bar
- * could still force a `claude-tui` session (`planMode: false`) into plan
- * mode. Both now call the shared `resolveTogglePlanModeTarget` — these
- * tests pin the menu path the same way `useShortcutDispatch.test.ts` pins
- * the keyboard-shortcut path.
+ * The menu item (`Shift+Alt+P` accelerator, event
+ * `menu://view-toggle-plan-mode`) and the keyboard shortcut of the same chord
+ * both call `cyclePermissionMode`, so the desktop app does the same thing
+ * whichever one the key press reaches: it advances through the modes the
+ * header select offers, through the select's own `setPermissionMode`.
  *
- * Uses the real Tauri v2 event-bridge mock (mirrors
- * useTauriMenuEvents.test.ts) rather than mocking `useTauriMenuEvents`
- * itself, so the test exercises the actual `menu://view-toggle-plan-mode`
- * event → `useTauriMenuWiring` → `resolveTogglePlanModeTarget` →
- * `setPermissionMode` chain end to end.
+ * Uses the real Tauri v2 event-bridge mock (mirrors useTauriMenuEvents.test.ts)
+ * rather than mocking `useTauriMenuEvents`, so the whole chain from event to
+ * `setPermissionMode` is exercised.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { renderHook, cleanup } from '@testing-library/react'
@@ -45,10 +38,19 @@ function clearTauriMock() {
   delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__
 }
 
-function emitTogglePlanMode() {
+function emitCycle() {
   const handlers = listeners.get('menu://view-toggle-plan-mode') || []
   handlers.forEach(h => h({ payload: undefined }))
 }
+
+const ROSTER = [
+  { id: 'approve', label: 'Approve' },
+  { id: 'acceptEdits', label: 'Accept edits' },
+  { id: 'auto', label: 'Auto' },
+  { id: 'plan', label: 'Plan' },
+]
+
+let live = { permissionMode: 'approve' as string | null }
 
 function makeProps(overrides: Partial<UseTauriMenuWiringArgs> = {}): UseTauriMenuWiringArgs {
   return {
@@ -56,12 +58,15 @@ function makeProps(overrides: Partial<UseTauriMenuWiringArgs> = {}): UseTauriMen
     onShowQr: vi.fn(),
     openSettings: vi.fn(),
     setSidebarOpen: vi.fn(),
-    setPermissionMode: vi.fn(),
+    // Like the store, the setter writes the mode once it has "sent".
+    setPermissionMode: vi.fn((m: string) => { live.permissionMode = m }),
+    permissionModes: ROSTER,
+    permissionModeCycleEnabled: true,
     ...overrides,
   }
 }
 
-describe('useTauriMenuWiring — plan-mode toggle capability gating (#8084 / #8087 review)', () => {
+describe('useTauriMenuWiring — Cycle Permission Mode menu item (#6761)', () => {
   beforeEach(() => {
     setupTauriMock()
   })
@@ -72,63 +77,58 @@ describe('useTauriMenuWiring — plan-mode toggle capability gating (#8084 / #80
     vi.restoreAllMocks()
   })
 
-  it('is a no-op when planModeSupported is false and not already in plan (claude-tui-shaped session)', () => {
-    const props = makeProps({ planModeSupported: false })
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'approve',
-      previousPermissionMode: null,
-    } as never)
-    renderHook(() => useTauriMenuWiring(props))
-    emitTogglePlanMode()
-    expect(props.setPermissionMode).not.toHaveBeenCalled()
-    getStateSpy.mockRestore()
-  })
-
-  it('still enters plan mode when planModeSupported is true (positive control)', () => {
-    const props = makeProps({ planModeSupported: true })
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'approve',
-      previousPermissionMode: null,
-    } as never)
-    renderHook(() => useTauriMenuWiring(props))
-    emitTogglePlanMode()
-    expect(props.setPermissionMode).toHaveBeenCalledWith('plan')
-    getStateSpy.mockRestore()
-  })
-
-  it('still enters plan mode when planModeSupported is omitted (missing = capable, existing call sites unaffected)', () => {
+  it('advances to the next mode the select offers', () => {
+    live = { permissionMode: 'approve' }
     const props = makeProps()
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'approve',
-      previousPermissionMode: null,
-    } as never)
+    vi.spyOn(useConnectionStore, 'getState').mockImplementation(() => live as never)
     renderHook(() => useTauriMenuWiring(props))
-    emitTogglePlanMode()
-    expect(props.setPermissionMode).toHaveBeenCalledWith('plan')
-    getStateSpy.mockRestore()
+    emitCycle()
+    expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('acceptEdits')
   })
 
-  it('still allows LEAVING plan mode from the menu even when planModeSupported is false', () => {
-    const props = makeProps({ planModeSupported: false })
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'plan',
-      previousPermissionMode: 'acceptEdits',
-    } as never)
+  it('skips a mode the provider cannot honour', () => {
+    live = { permissionMode: 'approve' }
+    const roster = [ROSTER[0]!, { ...ROSTER[1]!, supported: false }, ROSTER[3]!]
+    const props = makeProps({ permissionModes: roster })
+    vi.spyOn(useConnectionStore, 'getState').mockImplementation(() => live as never)
     renderHook(() => useTauriMenuWiring(props))
-    emitTogglePlanMode()
-    expect(props.setPermissionMode).toHaveBeenCalledWith('acceptEdits')
-    getStateSpy.mockRestore()
+    emitCycle()
+    expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('plan')
   })
 
-  it('leaving plan mode falls back to "approve" when no previous mode was stored', () => {
-    const props = makeProps({ planModeSupported: false })
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'plan',
-      previousPermissionMode: null,
-    } as never)
+  it('sends nothing when the select is not usable', () => {
+    live = { permissionMode: 'approve' }
+    const props = makeProps({ permissionModeCycleEnabled: false })
+    vi.spyOn(useConnectionStore, 'getState').mockImplementation(() => live as never)
     renderHook(() => useTauriMenuWiring(props))
-    emitTogglePlanMode()
-    expect(props.setPermissionMode).toHaveBeenCalledWith('approve')
-    getStateSpy.mockRestore()
+    emitCycle()
+    expect(props.setPermissionMode).not.toHaveBeenCalled()
+  })
+
+  it('wraps from the last mode back to the first', () => {
+    live = { permissionMode: 'plan' }
+    const props = makeProps()
+    vi.spyOn(useConnectionStore, 'getState').mockImplementation(() => live as never)
+    renderHook(() => useTauriMenuWiring(props))
+    emitCycle()
+    expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('approve')
+  })
+
+  it('skips Auto when the server has gated it off', () => {
+    live = { permissionMode: 'acceptEdits' }
+    const props = makeProps({ autoPermissionModeAllowed: false })
+    vi.spyOn(useConnectionStore, 'getState').mockImplementation(() => live as never)
+    renderHook(() => useTauriMenuWiring(props))
+    emitCycle()
+    expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('plan')
+  })
+
+  it('reaches Auto when the server allows it', () => {
+    live = { permissionMode: 'acceptEdits' }
+    const props = makeProps({ autoPermissionModeAllowed: true })
+    vi.spyOn(useConnectionStore, 'getState').mockImplementation(() => live as never)
+    renderHook(() => useTauriMenuWiring(props))
+    emitCycle()
+    expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('auto')
   })
 })
