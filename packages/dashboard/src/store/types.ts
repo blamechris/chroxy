@@ -1651,9 +1651,6 @@ export interface ConnectionState {
   // so the two surfaces share one source of truth.
   permissionModesByProvider: Record<string, PermissionMode[]>;
 
-  // Previous permission mode (for Shift+Tab plan mode toggle)
-  previousPermissionMode: string | null;
-
   // Connected clients (multi-client awareness)
   myClientId: string | null;
   connectedClients: ConnectedClient[];

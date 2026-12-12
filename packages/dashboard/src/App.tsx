@@ -1533,10 +1533,11 @@ export function App() {
     handleCopyTranscript,
     sendInterrupt,
     setPermissionMode,
-    // #8084 — the Shift+Alt+P toggle is a no-op (can't ENTER plan mode) when
-    // the active provider's capability says it cannot honour plan mode.
-    // Leaving plan mode still always works (see useShortcutDispatch.ts).
-    planModeSupported: dropdownFlags.showPlanMode,
+    // #6761 — Shift+Alt+P cycles through the modes the header select offers:
+    // the same roster, the same Auto gate, usable only while the select is.
+    permissionModes: filteredPermissionModes,
+    autoPermissionModeAllowed,
+    permissionModeCycleEnabled: dropdownFlags.showPermissionMode && !!activeSessionId && connectionPhase === 'connected',
     appendImageAttachments: appendCheckedAttachments,
     openFilePalette: () => { if (ideEnabled) setFileOpenPaletteOpen(true) },
     openSymbolSearch: () => { if (ideEnabled) setSymbolSearchOpen(true) },
@@ -2724,10 +2725,11 @@ export function App() {
     openSettings,
     setSidebarOpen,
     setPermissionMode,
-    // #8084 / #8087 review (Critical #2) — same flag passed to
-    // useShortcutDispatch above, so the native desktop menu's "Toggle Plan
-    // Mode" item honours the active provider's planMode capability too.
-    planModeSupported: dropdownFlags.showPlanMode,
+    // #6761 — the menu's "Cycle Permission Mode" item shares the shortcut's
+    // roster, Auto gate, usability rule and status line.
+    permissionModes: filteredPermissionModes,
+    autoPermissionModeAllowed,
+    permissionModeCycleEnabled: dropdownFlags.showPermissionMode && !!activeSessionId && connectionPhase === 'connected',
   })
 
   // #5786 — approving a permission/plan or answering an AskUserQuestion is, like

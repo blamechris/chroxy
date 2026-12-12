@@ -841,9 +841,12 @@ describe('App', () => {
       expect(setPermissionMode).not.toHaveBeenCalled()
     })
 
-    it('Shift+Alt+P (the new default binding) toggles plan mode when focus is outside a text input', () => {
+    it('Shift+Alt+P (the new default binding) cycles the permission mode when focus is outside a text input (#6761)', () => {
       const setPermissionMode = vi.fn()
-      stateOverrides = { connectionPhase: 'connected', sessions: oneSession, activeSessionId: 's1', setPermissionMode, permissionMode: 'approve' }
+      stateOverrides = {
+        connectionPhase: 'connected', sessions: [{ ...oneSession[0]!, provider: 'claude-sdk' }], activeSessionId: 's1', setPermissionMode, permissionMode: 'approve',
+        permissionModesByProvider: { 'claude-sdk': [{ id: 'approve', label: 'Approve' }, { id: 'plan', label: 'Plan' }] },
+      }
       render(<App />)
       fireEvent.keyDown(window, { key: 'p', altKey: true, shiftKey: true })
       expect(setPermissionMode).toHaveBeenCalledWith('plan')
@@ -1050,6 +1053,71 @@ describe('App', () => {
       expect(setPermissionMode).toHaveBeenCalledWith('plan')
     })
 
+    // #6761 — the cycle offers exactly what the select offers, and sends it
+    // through the select's own handler (`setPermissionMode`).
+    describe('Shift+Alt+P cycles the modes the select offers (#6761)', () => {
+      const cycleModes = [
+        { id: 'approve', label: 'Approve' },
+        { id: 'acceptEdits', label: 'Accept edits' },
+        { id: 'auto', label: 'Auto' },
+        { id: 'plan', label: 'Plan' },
+      ]
+      const base = (provider: string, extra: Record<string, unknown> = {}) => ({
+        connectionPhase: 'connected',
+        sessions: sessionWithProvider(provider),
+        activeSessionId: 's1',
+        permissionModesByProvider: { [provider]: cycleModes },
+        permissionMode: 'approve',
+        ...extra,
+      })
+
+      it('sends the same call the select sends for the same target', () => {
+        // Like the store, the setter writes the mode once it has "sent"; a setter
+        // that leaves it alone reads as a declined Auto and the cycle moves on.
+        const setPermissionMode = vi.fn((m: string) => { (reviewStore.getState() as unknown as { permissionMode: string }).permissionMode = m })
+        stateOverrides = base('claude-sdk', { availableProviders: [{ name: 'claude-sdk', capabilities: { planMode: true } }], setPermissionMode })
+        const { container } = render(<App />)
+        const select = container.querySelector('select[data-kind="permission"]') as HTMLSelectElement
+        fireEvent.change(select, { target: { value: 'acceptEdits' } })
+        const viaSelect = setPermissionMode.mock.calls.map(c => [...c])
+        setPermissionMode.mockClear()
+        ;(reviewStore.getState() as unknown as { permissionMode: string }).permissionMode = 'approve'
+        fireEvent.keyDown(window, { key: 'p', altKey: true, shiftKey: true })
+        expect(setPermissionMode.mock.calls.map(c => [...c])).toEqual(viaSelect)
+        expect(viaSelect).toEqual([['acceptEdits']])
+      })
+
+      it('skips Auto when the server gate is off and Plan when the provider has none', () => {
+        const setPermissionMode = vi.fn()
+        stateOverrides = base('claude-tui', {
+          availableProviders: [{ name: 'claude-tui', capabilities: { planMode: false } }],
+          serverCapabilities: { autoPermissionMode: false },
+          permissionMode: 'acceptEdits',
+          setPermissionMode,
+        })
+        render(<App />)
+        fireEvent.keyDown(window, { key: 'p', altKey: true, shiftKey: true })
+        // acceptEdits -> (auto gated off, plan hidden) -> wraps to approve.
+        expect(setPermissionMode).toHaveBeenCalledExactlyOnceWith('approve')
+      })
+
+      it('sends nothing when the permission select is not offered (provider has no mode switch)', () => {
+        const setPermissionMode = vi.fn()
+        stateOverrides = base('claude-sdk', { availableProviders: [{ name: 'claude-sdk', capabilities: { permissionModeSwitch: false } }], setPermissionMode })
+        render(<App />)
+        fireEvent.keyDown(window, { key: 'p', altKey: true, shiftKey: true })
+        expect(setPermissionMode).not.toHaveBeenCalled()
+      })
+
+      it('sends nothing while disconnected', () => {
+        const setPermissionMode = vi.fn()
+        stateOverrides = base('claude-sdk', { connectionPhase: 'disconnected', setPermissionMode })
+        render(<App />)
+        fireEvent.keyDown(window, { key: 'p', altKey: true, shiftKey: true })
+        expect(setPermissionMode).not.toHaveBeenCalled()
+      })
+    })
+
     // Sensible degrade path: a session can already BE in plan mode on a
     // planMode:false provider (e.g. the capability flips mid-session, or a
     // resumed session carries a stale mode). The toggle must still let the
@@ -1063,7 +1131,6 @@ describe('App', () => {
         availableProviders: [{ name: 'claude-tui', capabilities: { planMode: false } }],
         permissionModesByProvider: { 'claude-tui': permissionModes },
         permissionMode: 'plan',
-        previousPermissionMode: 'approve',
         setPermissionMode,
       }
       render(<App />)

@@ -16,8 +16,8 @@
  *   - `session.close` no-ops when there's only one session open so the
  *     desktop window-close shortcut keeps working.
  *   - `session.prev` / `session.next` wraps around with modular arithmetic.
- *   - `session.togglePlanMode` flips between `plan` and the previously
- *     stored mode (defaulting to `approve` when none was stored).
+ *   - `session.togglePlanMode` cycles through the permission modes the header
+ *     select offers (#6761).
  *
  * We don't re-test every registry id — that would be coupling-tests.
  * The switch dispatch is exercised through a handful of representative
@@ -351,79 +351,150 @@ describe('useShortcutDispatch', () => {
     expect(props.sendInterrupt).toHaveBeenCalledOnce()
   })
 
-  it('session.togglePlanMode toggles between plan and previous mode', () => {
-    const props = makeProps()
-    // Stub store state for togglePlanMode (reads permissionMode + previousPermissionMode)
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'approve',
-      previousPermissionMode: null,
-    } as never)
-    renderHook(() => useShortcutDispatch(props))
-    fireKey({ key: 'p', altKey: true, shiftKey: true })
-    expect(props.setPermissionMode).toHaveBeenCalledWith('plan')
-    getStateSpy.mockRestore()
-  })
+  // #6761 — `session.togglePlanMode` cycles through the modes the header select
+  // offers. The pure decision is covered in lib/permission-mode-cycle.test.ts;
+  // these pin the wiring: it goes through `setPermissionMode` (the select's
+  // handler), does nothing when the select is unusable, and moves past a declined
+  // Auto. When the status line appears is pinned in
+  // store/permission-mode-cycle-store.test.ts.
+  describe('session.togglePlanMode cycles permission modes (#6761)', () => {
+    const ROSTER = [
+      { id: 'approve', label: 'Approve' },
+      { id: 'acceptEdits', label: 'Accept edits' },
+      { id: 'auto', label: 'Auto' },
+      { id: 'plan', label: 'Plan' },
+    ]
+    const press = () => fireKey({ key: 'p', altKey: true, shiftKey: true })
+    // The store's own setPermissionMode writes the mode synchronously unless a
+    // confirmation is declined; model both outcomes with a mutable fake state.
+    let live = { permissionMode: null as string | null }
+    function stubStore(mode: string | null) {
+      live = { permissionMode: mode }
+      const state = live
+      const spy = vi.spyOn(useConnectionStore, 'getState').mockImplementation(() => state as never)
+      return { state, spy }
+    }
+    // Like the store, the default setter writes the mode once it has "sent".
+    const cycleProps = (overrides: Partial<ShortcutDispatchProps> = {}) => makeProps({
+      permissionModes: ROSTER,
+      permissionModeCycleEnabled: true,
+      setPermissionMode: vi.fn((m: string) => { live.permissionMode = m }),
+      ...overrides,
+    })
 
-  it('session.togglePlanMode switches back to previousPermissionMode when currently in plan', () => {
-    const props = makeProps()
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'plan',
-      previousPermissionMode: 'autoEdit',
-    } as never)
-    renderHook(() => useShortcutDispatch(props))
-    fireKey({ key: 'p', altKey: true, shiftKey: true })
-    expect(props.setPermissionMode).toHaveBeenCalledWith('autoEdit')
-    getStateSpy.mockRestore()
-  })
+    it('advances to the next mode in the select order through setPermissionMode', () => {
+      const { spy } = stubStore('approve')
+      const props = cycleProps()
+      renderHook(() => useShortcutDispatch(props))
+      press()
+      expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('acceptEdits')
+      spy.mockRestore()
+    })
 
-  it('session.togglePlanMode defaults to "approve" when no previous mode was stored', () => {
-    const props = makeProps()
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'plan',
-      previousPermissionMode: null,
-    } as never)
-    renderHook(() => useShortcutDispatch(props))
-    fireKey({ key: 'p', altKey: true, shiftKey: true })
-    expect(props.setPermissionMode).toHaveBeenCalledWith('approve')
-    getStateSpy.mockRestore()
-  })
+    it('wraps from the last mode back to the first', () => {
+      const { spy } = stubStore('plan')
+      const props = cycleProps()
+      renderHook(() => useShortcutDispatch(props))
+      press()
+      expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('approve')
+      spy.mockRestore()
+    })
 
-  // #8084 — `planModeSupported` gates ONLY entering plan mode (the provider's
-  // planMode capability). Leaving plan mode must always work regardless.
-  it('session.togglePlanMode is a no-op when planModeSupported is false and not already in plan', () => {
-    const props = makeProps({ planModeSupported: false })
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'approve',
-      previousPermissionMode: null,
-    } as never)
-    renderHook(() => useShortcutDispatch(props))
-    fireKey({ key: 'p', altKey: true, shiftKey: true })
-    expect(props.setPermissionMode).not.toHaveBeenCalled()
-    getStateSpy.mockRestore()
-  })
+    it('skips a mode the select shows disabled (provider cannot honour it)', () => {
+      const { spy } = stubStore('approve')
+      const roster = [
+        { id: 'approve', label: 'Approve' },
+        { id: 'acceptEdits', label: 'Accept edits', supported: false },
+        { id: 'plan', label: 'Plan' },
+      ]
+      const props = cycleProps({ permissionModes: roster })
+      renderHook(() => useShortcutDispatch(props))
+      press()
+      expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('plan')
+      spy.mockRestore()
+    })
 
-  it('session.togglePlanMode still allows LEAVING plan mode even when planModeSupported is false', () => {
-    const props = makeProps({ planModeSupported: false })
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'plan',
-      previousPermissionMode: 'acceptEdits',
-    } as never)
-    renderHook(() => useShortcutDispatch(props))
-    fireKey({ key: 'p', altKey: true, shiftKey: true })
-    expect(props.setPermissionMode).toHaveBeenCalledWith('acceptEdits')
-    getStateSpy.mockRestore()
-  })
+    it('skips Auto when the server has gated it off, and reaches it when allowed', () => {
+      const { state, spy } = stubStore('acceptEdits')
+      const gated = cycleProps({ autoPermissionModeAllowed: false })
+      const first = renderHook(() => useShortcutDispatch(gated))
+      press()
+      expect(gated.setPermissionMode).toHaveBeenCalledExactlyOnceWith('plan')
+      first.unmount()
 
-  it('session.togglePlanMode still enters plan mode when planModeSupported is explicitly true', () => {
-    const props = makeProps({ planModeSupported: true })
-    const getStateSpy = vi.spyOn(useConnectionStore, 'getState').mockReturnValue({
-      permissionMode: 'approve',
-      previousPermissionMode: null,
-    } as never)
-    renderHook(() => useShortcutDispatch(props))
-    fireKey({ key: 'p', altKey: true, shiftKey: true })
-    expect(props.setPermissionMode).toHaveBeenCalledWith('plan')
-    getStateSpy.mockRestore()
+      state.permissionMode = 'acceptEdits'
+      const allowed = cycleProps({ autoPermissionModeAllowed: true })
+      renderHook(() => useShortcutDispatch(allowed))
+      press()
+      expect(allowed.setPermissionMode).toHaveBeenCalledExactlyOnceWith('auto')
+      spy.mockRestore()
+    })
+
+    it('sends nothing when the select is not usable', () => {
+      const { spy } = stubStore('approve')
+      const props = cycleProps({ permissionModeCycleEnabled: false })
+      renderHook(() => useShortcutDispatch(props))
+      press()
+      expect(props.setPermissionMode).not.toHaveBeenCalled()
+      spy.mockRestore()
+    })
+
+    it('sends nothing when there is only one selectable mode', () => {
+      const { spy } = stubStore('approve')
+      const props = cycleProps({ permissionModes: [{ id: 'approve', label: 'Approve' }] })
+      renderHook(() => useShortcutDispatch(props))
+      press()
+      expect(props.setPermissionMode).not.toHaveBeenCalled()
+      spy.mockRestore()
+    })
+
+    it('moves one step per physical press, not per auto-repeat', () => {
+      const { spy } = stubStore('approve')
+      const props = cycleProps()
+      renderHook(() => useShortcutDispatch(props))
+      fireKey({ key: 'p', altKey: true, shiftKey: true, repeat: true })
+      expect(props.setPermissionMode).not.toHaveBeenCalled()
+      spy.mockRestore()
+    })
+
+    it('does not fire while a text input has focus (same rule as before)', () => {
+      const { spy } = stubStore('approve')
+      const props = cycleProps()
+      renderHook(() => useShortcutDispatch(props))
+      const input = document.createElement('textarea')
+      document.body.appendChild(input)
+      input.focus()
+      const event = new KeyboardEvent('keydown', { key: 'p', altKey: true, shiftKey: true, bubbles: true, cancelable: true })
+      input.dispatchEvent(event)
+      expect(props.setPermissionMode).not.toHaveBeenCalled()
+      input.remove()
+      spy.mockRestore()
+    })
+
+    it('a declined Auto confirmation moves on to the next mode in the same press', () => {
+      const { spy } = stubStore('acceptEdits')
+      // Declines Auto (leaves the mode alone), accepts anything else.
+      const props = cycleProps({
+        permissionModes: ROSTER,
+        autoPermissionModeAllowed: true,
+        setPermissionMode: vi.fn((m: string) => { if (m !== 'auto') live.permissionMode = m }),
+      })
+      renderHook(() => useShortcutDispatch(props))
+      press()
+      expect((props.setPermissionMode as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0])).toEqual(['auto', 'plan'])
+      expect(live.permissionMode).toBe('plan')
+      spy.mockRestore()
+    })
+
+    it('tries each mode at most once per press when every send is declined', () => {
+      const { spy } = stubStore('approve')
+      const props = cycleProps({ setPermissionMode: vi.fn() })
+      renderHook(() => useShortcutDispatch(props))
+      press()
+      const calls = (props.setPermissionMode as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0])
+      expect(calls).toEqual(['acceptEdits', 'auto', 'plan'])
+      spy.mockRestore()
+    })
   })
 
   it('palette.toggle.vscode (Cmd+Shift+P) also dispatches setPaletteOpen', () => {
