@@ -309,7 +309,7 @@ export function ChatSettingsDropdown({
   // on this server" suffix, so the two never read the same.
   //
   // #8222: an unsupported mode names the provider it is missing from ("Plan
-  // (not available with Codex)"), worded by the same store-core function the
+  // (not available for Codex)"), worded by the same store-core function the
   // New Session modal uses; with no provider known the daemon's "(unavailable)"
   // stands. The full reason, for both causes, is `permissionNote` below.
   const providerName = providerLabel ? getProviderLabel(providerLabel) : null
@@ -457,7 +457,12 @@ export function ChatSettingsDropdown({
             // it's harmless and feeds AT-friendly machinery for those that do.
             title={(() => {
               const mode = availablePermissionModes.find(m => m.id === permissionMode)
-              return `Permission mode: what the agent may do without asking. Now: ${mode?.label ?? permissionMode ?? 'unknown'}.${mode?.description ? ` ${mode.description}` : ''}${permissionNote ? ` ${permissionNote}` : ''}`
+              // #8222: "Now:" names the mode by the label its option shows, so
+              // a selected mode the provider cannot honour reads the same in
+              // both. In the menu the note is on screen under the select, so
+              // the title does not repeat it there.
+              const nowLabel = permissionOptions.find(o => o.id === permissionMode)?.label ?? permissionMode ?? 'unknown'
+              return `Permission mode: what the agent may do without asking. Now: ${nowLabel}.${mode?.description ? ` ${mode.description}` : ''}${permissionNote && !inMenu ? ` ${permissionNote}` : ''}`
             })()}
           >
             {permissionOptions.map(o => (
@@ -467,6 +472,13 @@ export function ChatSettingsDropdown({
         </SelectFit>
         {/* In the menu there is room: the reason is a visible line under the
             select. Inline it is the description `SelectFit` carries. */}
+        {/* The menu is as wide as its content, and a select there fills it. The
+            selected label of a mode the provider cannot honour is the longest
+            one the select ever shows, so it is sized for here, as the header
+            row sizes it (`SelectFit`); no other selection needs this. */}
+        {inMenu && permissionOptions.find(o => o.id === permissionMode)?.disabled && (
+          <span className="header-overflow-control-sizer" aria-hidden="true">{permissionOptions.find(o => o.id === permissionMode)?.label}</span>
+        )}
         {inMenu && permissionNote && (
           <div id={permissionNoteId} className="header-overflow-control-note" role="note" data-testid="permission-mode-note">{permissionNote}</div>
         )}

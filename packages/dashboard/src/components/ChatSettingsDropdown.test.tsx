@@ -122,7 +122,7 @@ describe('ChatSettingsDropdown', () => {
 
     it('names the provider an unsupported mode is missing from, in the label', () => {
       const { container } = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'claude-tui' })
-      expect(optionText(container, 'plan')).toBe('Plan (not available with Claude Code (TUI))')
+      expect(optionText(container, 'plan')).toBe('Plan (not available for Claude Code (TUI))')
     })
 
     it('keeps a true "(unavailable)" when the provider is not known', () => {
@@ -155,6 +155,31 @@ describe('ChatSettingsDropdown', () => {
       expect((container.querySelector('option[value="plan"]') as HTMLOptionElement).title).toBe('Plan copy')
     })
 
+    it('names a selected unsupported mode by the label its option shows, in the title too', () => {
+      const inline = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'claude-tui', permissionMode: 'plan' })
+      const title = permissionSelect(inline.container).title
+      expect(title.startsWith('Permission mode: what the agent may do without asking. Now: Plan (not available for Claude Code (TUI)). Plan copy')).toBe(true)
+      expect(title.includes('(unavailable)')).toBe(false)
+      expect(title.endsWith('Plan is not available for Claude Code (TUI).')).toBe(true)
+      inline.unmount()
+      const menu = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'claude-tui', permissionMode: 'plan', placement: 'menu', collapsedKinds: new Set(['permission']) })
+      expect(permissionSelect(menu.container).title).toBe('Permission mode: what the agent may do without asking. Now: Plan (not available for Claude Code (TUI)). Plan copy')
+    })
+
+    it('in the menu: sizes the menu for a selected unsupported mode\'s label, and for no other selection', () => {
+      const selected = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'claude-tui', permissionMode: 'plan', placement: 'menu', collapsedKinds: new Set(['permission']) })
+      const sizers = selected.container.querySelectorAll('.header-overflow-control-sizer')
+      expect(sizers).toHaveLength(1)
+      expect(sizers[0]!.textContent).toBe('Plan (not available for Claude Code (TUI))')
+      expect(sizers[0]!.getAttribute('aria-hidden')).toBe('true')
+      selected.unmount()
+      const other = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'claude-tui', permissionMode: 'approve', placement: 'menu', collapsedKinds: new Set(['permission']) })
+      expect(other.container.querySelector('.header-overflow-control-sizer')).toBeNull()
+      other.unmount()
+      const inline = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'claude-tui', permissionMode: 'plan' })
+      expect(inline.container.querySelector('.header-overflow-control-sizer')).toBeNull()
+    })
+
     it('describes an unsupported mode the same way, with the provider named', () => {
       const { container } = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'codex' })
       expect(describedText(permissionSelect(container))).toBe('Plan is not available for Codex (CLI).')
@@ -184,7 +209,9 @@ describe('ChatSettingsDropdown', () => {
       expect(note.textContent).toContain(AUTO_GATE_SENTENCE)
       expect(note.textContent).toContain('Plan is not available for Claude Code (TUI).')
       expect(select.getAttribute('aria-describedby')).toBe(note.id)
-      expect(select.title.endsWith(note.textContent!)).toBe(true)
+      // The note is on screen under the select: the title does not repeat it.
+      expect(select.title.includes(AUTO_GATE_SENTENCE)).toBe(false)
+      expect(select.title).toBe('Permission mode: what the agent may do without asking. Now: Approve.')
       expect(container.querySelector('.sr-only')).toBeNull()
     })
 

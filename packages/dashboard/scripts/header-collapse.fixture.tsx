@@ -40,6 +40,9 @@ const MODE = params.get('mode') ?? 'acceptEdits'
 // has no `allowAutoPermissionMode`, so the dropdown renders it "Auto (disabled on this server)", and
 // Plan is "Plan (unavailable)". Neither can be selected, so neither may widen the select.
 const GATE_OFF = params.get('gateOff') === '1'
+// ?provider=<id> picks the session's provider (default: codex). A provider label with parentheses
+// (`claude-tui`: "Claude Code (TUI)") gives an unsupported mode its widest, nested-parenthesis label (#8222).
+const PROVIDER = params.get('provider') ?? 'codex'
 
 const noop = () => {}
 const LEVELS = LEVEL_IDS.map(id => ({ id, label: formatThinkingLevelLabel(id) }))
@@ -120,7 +123,7 @@ const props = {
   contextPercent: null,
   isBusy: false,
   agentCount: 0,
-  provider: ACP ? 'smoke-acp' : 'codex',
+  provider: ACP ? 'smoke-acp' : PROVIDER,
   costBadgeMode: 'provider-model',
   devPreviews: [],
   onCloseDevPreview: noop,

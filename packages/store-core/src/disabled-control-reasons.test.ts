@@ -126,11 +126,11 @@ describe('derivePermissionModeNote without a provider name', () => {
 })
 
 describe('unsupportedPermissionModeLabel', () => {
-  it('names the provider the mode is not available with', () => {
-    expect(unsupportedPermissionModeLabel('Plan', 'Claude Code (TUI)')).toBe('Plan (not available with Claude Code (TUI))')
+  it('names the provider the mode is not available for', () => {
+    expect(unsupportedPermissionModeLabel('Plan', 'Claude Code (TUI)')).toBe('Plan (not available for Claude Code (TUI))')
   })
   it('replaces the daemon\'s "(unavailable)" suffix instead of stacking on it', () => {
-    expect(unsupportedPermissionModeLabel('Plan (unavailable)', 'Codex')).toBe('Plan (not available with Codex)')
+    expect(unsupportedPermissionModeLabel('Plan (unavailable)', 'Codex')).toBe('Plan (not available for Codex)')
   })
   it('keeps a true "(unavailable)" when the provider is not known', () => {
     expect(unsupportedPermissionModeLabel('Plan', null)).toBe('Plan (unavailable)')

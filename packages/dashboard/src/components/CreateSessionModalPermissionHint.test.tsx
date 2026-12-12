@@ -131,7 +131,7 @@ describe('CreateSessionModal permission-mode hint (#4214)', () => {
     expandAdvanced(container)
     const auto = container.querySelector('option[value="auto"]') as HTMLOptionElement | null
     expect(auto?.disabled).toBe(true)
-    expect(auto?.textContent).toMatch(/\(not available with /)
+    expect(auto?.textContent).toMatch(/\(not available for /)
   })
 
   it('keeps SDK Auto available when the active-session roster came from unsupported Codex Auto', () => {
@@ -220,7 +220,7 @@ describe('CreateSessionModal permission-mode hint (#4214)', () => {
 
     const auto = container.querySelector('option[value="auto"]') as HTMLOptionElement | null
     expect(auto?.disabled).toBe(true)
-    expect(auto?.textContent).toMatch(/\(not available with /)
+    expect(auto?.textContent).toMatch(/\(not available for /)
   })
 
   it('uses selected-provider copy for all four modes when the active roster belongs to Codex', () => {
@@ -325,7 +325,7 @@ describe('CreateSessionModal disables Plan for a provider with planMode: false (
     expandAdvanced(container)
     const plan = container.querySelector('option[value="plan"]') as HTMLOptionElement | null
     expect(plan?.disabled).toBe(true)
-    expect(plan?.textContent).toMatch(/\(not available with /)
+    expect(plan?.textContent).toMatch(/\(not available for /)
   })
 
   it('keeps Plan available for a provider that supports planMode (positive control)', () => {
@@ -401,7 +401,7 @@ describe('CreateSessionModal Auto availability + reason note (#8619)', () => {
     expect(note?.textContent).toMatch(/cannot intercept protected-path or secret-read actions before execution/)
     const auto = container.querySelector('option[value="auto"]') as HTMLOptionElement | null
     expect(auto?.disabled).toBe(true)
-    expect(auto?.textContent).toMatch(/\(not available with /)
+    expect(auto?.textContent).toMatch(/\(not available for /)
   })
 
   it('says in the Permissions section that Auto is disabled on this server when allowAutoPermissionMode is off', () => {

@@ -105,14 +105,14 @@ export function plainModeLabel(label: string): string {
 
 /**
  * The option label for a mode the provider cannot honour: "Plan (not available
- * with Claude Code)". Built here so the New Session modal and the session
+ * for Claude Code)". Built here so the New Session modal and the session
  * header word the same gap the same way. Without a provider name the daemon's
  * own "(unavailable)" wording stays, which is still true.
  */
 export function unsupportedPermissionModeLabel(label: string, providerLabel?: string | null): string {
   const plain = plainModeLabel(label)
   const provider = providerLabel?.trim()
-  return provider ? `${plain} (not available with ${provider})` : `${plain} (unavailable)`
+  return provider ? `${plain} (not available for ${provider})` : `${plain} (unavailable)`
 }
 
 function joinLabels(labels: ReadonlyArray<string>): string {

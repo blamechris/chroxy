@@ -948,6 +948,64 @@ async function measureCollapse(page) {
     })
   }
 
+  // #8222: a session can be on a mode its provider cannot honour (the daemon accepts every mode on every
+  // provider, and the header keeps a selected mode listed), and the selected option's label is the longest
+  // one the select ever shows: "Plan (not available for Claude Code (TUI))". At every width the select
+  // shows that label whole wherever it is (in the row, or in the menu once it no longer fits), the
+  // right-hand group stays on the page and the page does not scroll sideways. Every bound is a measurement
+  // of the page (a clone holding only the selected option, in the same stylesheet), not a constant; the
+  // widths only have to take in both places the select can be, which the case checks.
+  test('Plan selected on a provider with no plan mode: the select shows its whole label in the row or in the menu, and the header stays on the page', async () => {
+    const query = '&gateOff=1&mode=plan&provider=claude-tui'
+    const places = new Set()
+    for (const width of [1900, 1660, 1200, 900, 640, 390]) {
+      const page = await openCollapsePage(width, query)
+      try {
+        const root = await page.evaluate(() => {
+          const r = document.querySelector('.header-center .header-select-fit[data-kind="permission"]')
+          return { collapsed: r.dataset.collapsed === 'true' }
+        })
+        const where = root.collapsed ? 'menu' : 'row'
+        places.add(where)
+        if (root.collapsed) await page.getByTestId('header-overflow-trigger').click()
+        const m = await page.evaluate(({ inMenu }) => {
+          const scope = inMenu ? document.querySelector('[data-testid="header-overflow-controls"]') : document.querySelector('.header-center')
+          const select = scope.querySelector('select[data-kind="permission"]')
+          const clone = select.cloneNode(false)
+          const only = document.createElement('option')
+          only.textContent = select.selectedOptions[0].textContent
+          clone.appendChild(only)
+          clone.style.cssText = 'width:auto;min-width:0;max-width:none;flex:none;position:absolute;visibility:hidden'
+          select.parentElement.appendChild(clone)
+          const needed = clone.getBoundingClientRect().width
+          clone.remove()
+          const box = sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { left: r.left, right: r.right } }
+          const s = select.getBoundingClientRect()
+          return {
+            selected: select.selectedOptions[0].textContent,
+            width: s.width, left: s.left, right: s.right, needed,
+            vw: innerWidth,
+            scrollWidth: document.documentElement.scrollWidth,
+            ci: box('[data-testid="session-ci-chip"]'),
+            bell: box('[data-testid="notifications-widget-trigger"]'),
+            more: box('[data-testid="header-overflow-trigger"]'),
+          }
+        }, { inMenu: root.collapsed })
+        const at = `${width}px (${where})`
+        assert.equal(m.selected, 'Plan (not available for Claude Code (TUI))', `${at}: the select shows the selected unsupported mode by its option's label`)
+        assert.ok(m.width + 0.5 >= m.needed, `${at}: the select is ${m.width.toFixed(1)}px but its selected label needs ${m.needed.toFixed(1)}px`)
+        assert.ok(m.left >= -0.5 && m.right <= m.vw + 0.5, `${at}: the select is on screen (${m.left.toFixed(1)}..${m.right.toFixed(1)} of ${m.vw})`)
+        for (const name of ['ci', 'bell', 'more']) {
+          assert.ok(m[name].left >= -0.5 && m[name].right <= m.vw + 0.5, `${at}: ${name} is on screen (${m[name].left.toFixed(1)}..${m[name].right.toFixed(1)} of ${m.vw})`)
+        }
+        assert.ok(m.scrollWidth <= m.vw, `${at}: the header makes the page ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+      } finally {
+        await page.close()
+      }
+    }
+    assert.ok(places.has('row') && places.has('menu'), `the widths took in both places the select can be (saw ${[...places]})`)
+  })
+
   // #9420: the menu is bounded by the room under the trigger, measured, with no floor of its own.
   // 320 is the case the issue names; 280 is short enough that the old 120px floor put the bottom
   // of the menu past the window edge (315 in a 280px window).

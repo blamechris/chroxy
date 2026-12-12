@@ -10011,6 +10011,22 @@ button.sidebar-token-view-session-row:hover {
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
+/* #8222: holds the menu open to the width of a selected label that is longer
+   than the menu would otherwise be (a selected mode the provider cannot honour).
+   Invisible and zero-height; the negative margin cancels the column's gap. */
+.header-overflow-control-sizer {
+  visibility: hidden;
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  height: 0;
+  margin-top: -4px;
+  font-size: var(--text-base);
+  padding: 0 calc(8px + 2em) 0 8px;
+  border: 0 solid transparent;
+  border-width: 0 1px;
+  max-width: calc(100vw - 56px);
+}
 /* #8222: why a mode in the permission select cannot be picked. Wraps (and
    breaks a long unbroken word) inside the menu rather than widening it. */
 .header-overflow-control-note {
