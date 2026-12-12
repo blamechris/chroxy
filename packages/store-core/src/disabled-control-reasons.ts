@@ -84,8 +84,12 @@ export const AUTO_GATE_OFF_NOTE =
   'Auto is disabled on this server: allowAutoPermissionMode is not enabled, so no session can switch to Auto. Set allowAutoPermissionMode: true in the server config file on the dev machine (Settings → Security in the desktop app), then restart the daemon.'
 
 export interface PermissionModeNoteInput {
-  /** Display name of the provider chosen for the new session. */
-  providerLabel: string
+  /**
+   * Display name of the provider the modes belong to. Null when the caller does
+   * not know it (the header before a session's provider is listed): the
+   * sentences then say "this provider".
+   */
+  providerLabel: string | null
   /** The provider's adapter has no Auto mode. Wins over the server gate. */
   autoAdapterUnsupported: boolean
   /** The server's `allowAutoPermissionMode` opt-in is off. */
@@ -99,6 +103,18 @@ export function plainModeLabel(label: string): string {
   return label.replace(/\s*\(unavailable\)\s*$/i, '').trim()
 }
 
+/**
+ * The option label for a mode the provider cannot honour: "Plan (not available
+ * with Claude Code)". Built here so the New Session modal and the session
+ * header word the same gap the same way. Without a provider name the daemon's
+ * own "(unavailable)" wording stays, which is still true.
+ */
+export function unsupportedPermissionModeLabel(label: string, providerLabel?: string | null): string {
+  const plain = plainModeLabel(label)
+  const provider = providerLabel?.trim()
+  return provider ? `${plain} (not available with ${provider})` : `${plain} (unavailable)`
+}
+
 function joinLabels(labels: ReadonlyArray<string>): string {
   if (labels.length <= 1) return labels.join('')
   return `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
@@ -110,17 +126,18 @@ function joinLabels(labels: ReadonlyArray<string>): string {
  * for this provider. Null when every mode can be picked.
  */
 export function derivePermissionModeNote(input: PermissionModeNoteInput): string | null {
+  const provider = input.providerLabel?.trim() || 'this provider'
   const parts: string[] = []
   if (input.autoAdapterUnsupported) {
     parts.push(
-      `Auto is unavailable for ${input.providerLabel}: its adapter cannot intercept protected-path or secret-read actions before execution.`,
+      `Auto is unavailable for ${provider}: its adapter cannot intercept protected-path or secret-read actions before execution.`,
     )
   } else if (input.autoGateOff) {
     parts.push(AUTO_GATE_OFF_NOTE)
   }
   const others = input.otherUnsupportedLabels.map(plainModeLabel).filter(Boolean)
   if (others.length > 0) {
-    parts.push(`${joinLabels(others)} ${others.length === 1 ? 'is' : 'are'} not available for ${input.providerLabel}.`)
+    parts.push(`${joinLabels(others)} ${others.length === 1 ? 'is' : 'are'} not available for ${provider}.`)
   }
   return parts.length > 0 ? parts.join(' ') : null
 }

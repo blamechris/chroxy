@@ -10011,6 +10011,15 @@ button.sidebar-token-view-session-row:hover {
   font-size: var(--text-sm);
   color: var(--text-secondary);
 }
+/* #8222: why a mode in the permission select cannot be picked. Wraps (and
+   breaks a long unbroken word) inside the menu rather than widening it. */
+.header-overflow-control-note {
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
 .header-overflow-control select,
 .header-overflow-control .chat-settings-model-btn {
   box-sizing: border-box;

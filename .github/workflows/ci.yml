@@ -2406,13 +2406,13 @@ jobs:
         # without the fix, so in CI the pin on the declaration (HeaderOverflow.test.tsx)
         # is what goes red for this regression; the WebKit run is local:
         # HEADER_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/header-layout.test.mjs.
-        # 64 is the exact Chromium count;
+        # 66 is the exact Chromium count;
         # the floor catches a run that discovered nothing (#7447's
         # class).
         run: |
           set -o pipefail
           node packages/dashboard/scripts/header-layout.test.mjs | tee /tmp/chroxy-header-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 64 cat /tmp/chroxy-header-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 66 cat /tmp/chroxy-header-layout.tap > /dev/null
 
       - name: Verify session tab bar layout
         # #9422 — the real SessionBar and ViewSwitcher in the dashboard's grid shell

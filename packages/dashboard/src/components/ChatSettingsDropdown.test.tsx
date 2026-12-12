@@ -98,6 +98,114 @@ describe('ChatSettingsDropdown', () => {
     })
   })
 
+  // #8222: why a mode cannot be picked, said in the select's label and described
+  // beside it, in the New Session modal's own words.
+  describe('why a permission mode is unavailable (#8222)', () => {
+    const AUTO_GATE_SENTENCE = 'Auto is disabled on this server: allowAutoPermissionMode is not enabled'
+    const gatedRoster = [
+      { id: 'approve', label: 'Approve', supported: true, enforcement: 'unknown' as const },
+      { id: 'auto', label: 'Auto', description: 'Auto copy', supported: true, enforcement: 'unknown' as const },
+    ]
+    const planRoster = [
+      { id: 'approve', label: 'Approve', supported: true, enforcement: 'unknown' as const },
+      { id: 'plan', label: 'Plan (unavailable)', description: 'Plan copy', supported: false, enforcement: 'unsupported' as const },
+    ]
+    const bothRoster = [...gatedRoster, planRoster[1]!]
+    const permissionSelect = (container: HTMLElement) =>
+      container.querySelector('select[data-kind="permission"]') as HTMLSelectElement
+    const optionText = (container: HTMLElement, id: string) =>
+      (container.querySelector(`select[data-kind="permission"] option[value="${id}"]`) as HTMLOptionElement).textContent
+    const describedText = (select: HTMLElement) => {
+      const id = select.getAttribute('aria-describedby')
+      return id ? (select.ownerDocument.getElementById(id)?.textContent ?? null) : null
+    }
+
+    it('names the provider an unsupported mode is missing from, in the label', () => {
+      const { container } = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'claude-tui' })
+      expect(optionText(container, 'plan')).toBe('Plan (not available with Claude Code (TUI))')
+    })
+
+    it('keeps a true "(unavailable)" when the provider is not known', () => {
+      const { container } = renderDropdown({ availablePermissionModes: planRoster, providerLabel: null })
+      expect(optionText(container, 'plan')).toBe('Plan (unavailable)')
+    })
+
+    it('leaves the Auto gate label as it was', () => {
+      const { container } = renderDropdown({ availablePermissionModes: gatedRoster, autoPermissionModeAllowed: false, providerLabel: 'claude-tui' })
+      expect(optionText(container, 'auto')).toBe('Auto (disabled on this server)')
+    })
+
+    it('inline: describes the select by the gate reason, once, in a visually hidden element', () => {
+      const { container } = renderDropdown({ availablePermissionModes: gatedRoster, autoPermissionModeAllowed: false, providerLabel: 'claude-tui' })
+      const select = permissionSelect(container)
+      expect(describedText(select)).toContain(AUTO_GATE_SENTENCE)
+      expect(container.querySelectorAll(`#${CSS.escape(select.getAttribute('aria-describedby')!)}`)).toHaveLength(1)
+      expect(container.querySelector(`#${CSS.escape(select.getAttribute('aria-describedby')!)}`)!.className).toContain('sr-only')
+      expect(container.querySelector('[data-testid="permission-mode-note"]')).toBeNull()
+    })
+
+    it('inline: the select title ends with the same reason, and each option keeps its own title', () => {
+      const { container } = renderDropdown({ availablePermissionModes: bothRoster, autoPermissionModeAllowed: false, providerLabel: 'claude-tui', permissionMode: 'approve' })
+      const select = permissionSelect(container)
+      const note = describedText(select)!
+      expect(note).toContain(AUTO_GATE_SENTENCE)
+      expect(note).toContain('Plan is not available for Claude Code (TUI).')
+      expect(select.title.endsWith(note)).toBe(true)
+      expect(select.title.startsWith('Permission mode: what the agent may do without asking. Now: Approve.')).toBe(true)
+      expect((container.querySelector('option[value="plan"]') as HTMLOptionElement).title).toBe('Plan copy')
+    })
+
+    it('describes an unsupported mode the same way, with the provider named', () => {
+      const { container } = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'codex' })
+      expect(describedText(permissionSelect(container))).toBe('Plan is not available for Codex (CLI).')
+    })
+
+    it('says "this provider" when the provider is not known', () => {
+      const { container } = renderDropdown({ availablePermissionModes: planRoster, providerLabel: null })
+      expect(describedText(permissionSelect(container))).toBe('Plan is not available for this provider.')
+    })
+
+    it('says nothing when every mode is available: no description, no title suffix, no note', () => {
+      const { container } = renderDropdown({ availablePermissionModes: gatedRoster, autoPermissionModeAllowed: true, providerLabel: 'claude-tui' })
+      const select = permissionSelect(container)
+      expect(select.hasAttribute('aria-describedby')).toBe(false)
+      expect(select.title).toBe('Permission mode: what the agent may do without asking. Now: Approve.')
+      expect(container.querySelector('.sr-only')).toBeNull()
+    })
+
+    it('in the menu: a visible note under the select, tied to it, and no hidden copy', () => {
+      const { container } = renderDropdown({
+        availablePermissionModes: bothRoster, autoPermissionModeAllowed: false, providerLabel: 'claude-tui',
+        placement: 'menu', collapsedKinds: new Set(['permission']),
+      })
+      const select = permissionSelect(container)
+      const note = screen.getByTestId('permission-mode-note')
+      expect(note.getAttribute('role')).toBe('note')
+      expect(note.textContent).toContain(AUTO_GATE_SENTENCE)
+      expect(note.textContent).toContain('Plan is not available for Claude Code (TUI).')
+      expect(select.getAttribute('aria-describedby')).toBe(note.id)
+      expect(select.title.endsWith(note.textContent!)).toBe(true)
+      expect(container.querySelector('.sr-only')).toBeNull()
+    })
+
+    it('in the menu: no note and no description when every mode is available', () => {
+      const { container } = renderDropdown({
+        availablePermissionModes: gatedRoster, autoPermissionModeAllowed: true, providerLabel: 'claude-tui',
+        placement: 'menu', collapsedKinds: new Set(['permission']),
+      })
+      expect(screen.queryByTestId('permission-mode-note')).toBeNull()
+      expect(permissionSelect(container).hasAttribute('aria-describedby')).toBe(false)
+    })
+
+    it('does not announce anything repeatedly: no live region carries the note', () => {
+      const { container } = renderDropdown({
+        availablePermissionModes: bothRoster, autoPermissionModeAllowed: false, providerLabel: 'claude-tui',
+        placement: 'menu', collapsedKinds: new Set(['permission']),
+      })
+      expect(container.querySelector('[aria-live], [role="status"], [role="alert"]')).toBeNull()
+    })
+  })
+
   // #6220 — the model picker is now a button that opens a modal (was a native
   // <select>). Only permission + thinking remain native <select> comboboxes.
   describe('model trigger button (#6220)', () => {

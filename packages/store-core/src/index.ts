@@ -96,6 +96,7 @@ export {
   CONNECTION_NOTE_MESSAGE_MAX,
   derivePermissionModeNote,
   plainModeLabel,
+  unsupportedPermissionModeLabel,
   AUTO_GATE_OFF_NOTE,
   connectionReadinessText,
   COMPOSER_DISABLED_REASONS,

@@ -902,6 +902,52 @@ async function measureCollapse(page) {
     }
   })
 
+  // #8222: the permission select in the menu carries a visible note saying why Auto and Plan cannot be
+  // picked. The text wraps inside the menu: it is whole, it is inside the popover, it makes the menu no
+  // wider than its own box, and the select is described by it. The default configuration's roster
+  // (`gateOff=1`) is the one that has both reasons.
+  for (const width of [390, 320]) {
+    test(`${width}px with Auto gated and Plan unsupported: the permission note in the menu stays inside the menu, whole and tied to its select`, async () => {
+      const page = await openCollapsePage(width, '&gateOff=1')
+      try {
+        await page.getByTestId('header-overflow-trigger').click()
+        const row = page.locator('[data-testid="header-overflow-controls"] [data-control="permission"]')
+        assert.equal(await row.count(), 1, 'the permission select is offered by the menu at this width (the case is not vacuous)')
+        await row.scrollIntoViewIfNeeded()
+        const m = await page.evaluate(() => {
+          const popover = document.querySelector('[data-testid="header-overflow-popover"]')
+          const group = document.querySelector('[data-testid="header-overflow-controls"]')
+          const note = group.querySelector('[data-testid="permission-mode-note"]')
+          const select = group.querySelector('select[data-kind="permission"]')
+          const p = popover.getBoundingClientRect()
+          const n = note.getBoundingClientRect()
+          const s = select.getBoundingClientRect()
+          return {
+            text: note.textContent,
+            describedBy: select.getAttribute('aria-describedby') === note.id,
+            noteLeft: n.left, noteRight: n.right, noteTop: n.top, noteBottom: n.bottom,
+            popLeft: p.left, popRight: p.right, popTop: p.top, popBottom: p.bottom,
+            selectBottom: s.bottom,
+            noteOverflowsX: note.scrollWidth > note.clientWidth + 1,
+            groupOverflowsX: group.scrollWidth > group.clientWidth + 1,
+            popoverOverflowsX: popover.scrollWidth > popover.clientWidth + 1,
+            vw: innerWidth,
+          }
+        })
+        assert.ok(m.text.includes('allowAutoPermissionMode') && m.text.includes('not available for Codex'), `the note says both reasons (${m.text})`)
+        assert.equal(m.describedBy, true, 'the select is described by the note')
+        assert.ok(m.noteTop >= m.selectBottom - 0.5, 'the note sits under the select')
+        assert.ok(m.noteLeft >= m.popLeft - 0.5 && m.noteRight <= m.popRight + 0.5, `the note spans ${m.noteLeft.toFixed(1)}..${m.noteRight.toFixed(1)} inside the menu ${m.popLeft.toFixed(1)}..${m.popRight.toFixed(1)}`)
+        assert.ok(m.noteTop >= m.popTop - 0.5 && m.noteBottom <= m.popBottom + 0.5, 'the note is inside the visible part of the menu once scrolled to')
+        assert.ok(m.noteLeft >= -0.5 && m.noteRight <= m.vw + 0.5, 'the note is on screen')
+        assert.equal(m.noteOverflowsX, false, 'the note wraps instead of overflowing its own box')
+        assert.equal(m.groupOverflowsX || m.popoverOverflowsX, false, 'the menu does not scroll sideways')
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
   // #9420: the menu is bounded by the room under the trigger, measured, with no floor of its own.
   // 320 is the case the issue names; 280 is short enough that the old 120px floor put the bottom
   // of the menu past the window edge (315 in a 280px window).

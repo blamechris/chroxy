@@ -9,7 +9,7 @@
  * likewise clipping-immune.
  */
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
-import { modelDisplayTarget, describeActiveModel, describeModelPin, isPinnedModel, type ActiveModelPresentation } from '@chroxy/store-core'
+import { modelDisplayTarget, describeActiveModel, describeModelPin, isPinnedModel, derivePermissionModeNote, unsupportedPermissionModeLabel, getProviderLabel, type ActiveModelPresentation } from '@chroxy/store-core'
 import type { ModelInfo } from '../store/types'
 import type { PermissionMode } from '@chroxy/store-core'
 // #6901: single-source the sandbox label/description from protocol's
@@ -307,17 +307,40 @@ export function ChatSettingsDropdown({
   // which counts disabled options, cannot. The config gate is a separate reason
   // from adapter support: only an otherwise-supported Auto gets the "disabled
   // on this server" suffix, so the two never read the same.
+  //
+  // #8222: an unsupported mode names the provider it is missing from ("Plan
+  // (not available with Codex)"), worded by the same store-core function the
+  // New Session modal uses; with no provider known the daemon's "(unavailable)"
+  // stands. The full reason, for both causes, is `permissionNote` below.
+  const providerName = providerLabel ? getProviderLabel(providerLabel) : null
   const permissionOptions = useMemo(() => availablePermissionModes.map(m => {
     const gated = m.id === 'auto' && m.supported !== false && autoPermissionModeAllowed === false
     return {
       id: m.id,
-      label: gated ? `${m.label} (disabled on this server)` : m.label,
+      label: m.supported === false
+        ? unsupportedPermissionModeLabel(m.label, providerName)
+        : gated ? `${m.label} (disabled on this server)` : m.label,
       title: gated
         ? 'Auto is disabled on this server: set allowAutoPermissionMode: true in the server config file on the dev machine, then restart the daemon.'
         : m.description,
       disabled: m.supported === false || gated,
     }
-  }), [availablePermissionModes, autoPermissionModeAllowed])
+  }), [availablePermissionModes, autoPermissionModeAllowed, providerName])
+
+  // #8222: why a mode in the select cannot be picked, in words, the same
+  // sentences the New Session modal shows under its select. Null when every
+  // listed mode is available. It reaches the user as a visible note in the
+  // overflow menu, and as a description (plus the select's title) inline,
+  // where the header has no room for another line.
+  const permissionNote = useMemo(() => {
+    const auto = availablePermissionModes.find(m => m.id === 'auto')
+    return derivePermissionModeNote({
+      providerLabel: providerName,
+      autoAdapterUnsupported: auto?.supported === false,
+      autoGateOff: auto !== undefined && auto.supported !== false && autoPermissionModeAllowed === false,
+      otherUnsupportedLabels: availablePermissionModes.filter(m => m.id !== 'auto' && m.supported === false).map(m => m.label),
+    })
+  }, [availablePermissionModes, autoPermissionModeAllowed, providerName])
 
   // #8629: inline, every control is rendered and a collapsed one is hidden in
   // place (its box stays, so its natural width stays measurable); in the menu,
@@ -332,6 +355,7 @@ export function ChatSettingsDropdown({
   // a click on it focuses the select. Inline and in the menu are two instances,
   // each with its own ids.
   const permissionId = useId()
+  const permissionNoteId = useId()
   const thinkingId = useId()
   const row = (kind: CollapsibleHeaderKind, caption: string | null, node: ReactNode, labelFor?: string) => (inMenu ? (
     <div className="header-overflow-control" data-control={kind}>
@@ -415,13 +439,15 @@ export function ChatSettingsDropdown({
 
       {/* Permission Mode */}
       {showPermissionMode && availablePermissionModes.length > 0 && shows('permission') && row('permission', 'Permission mode', (
-        <SelectFit kind="permission" caption="Permissions" selectId={permissionId} fit={!inMenu} rootProps={hidden('permission')} captionShed={captionShed('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)}>
+        <>
+        <SelectFit kind="permission" caption="Permissions" selectId={permissionId} fit={!inMenu} rootProps={hidden('permission')} captionShed={captionShed('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)} description={permissionNote ? { id: permissionNoteId, text: permissionNote } : undefined}>
           <select
             id={permissionId}
             data-kind="permission"
             aria-label={inMenu ? 'Permission mode' : 'Permissions'}
             value={permissionMode || ''}
             onChange={e => onPermissionModeChange(e.target.value)}
+            aria-describedby={permissionNote ? permissionNoteId : undefined}
             // #4019: server-side PERMISSION_MODES carries a `description` for
             // every mode (including the Auto protected-path exception).
             // Surface the description for the currently-selected option as a
@@ -431,7 +457,7 @@ export function ChatSettingsDropdown({
             // it's harmless and feeds AT-friendly machinery for those that do.
             title={(() => {
               const mode = availablePermissionModes.find(m => m.id === permissionMode)
-              return `Permission mode: what the agent may do without asking. Now: ${mode?.label ?? permissionMode ?? 'unknown'}.${mode?.description ? ` ${mode.description}` : ''}`
+              return `Permission mode: what the agent may do without asking. Now: ${mode?.label ?? permissionMode ?? 'unknown'}.${mode?.description ? ` ${mode.description}` : ''}${permissionNote ? ` ${permissionNote}` : ''}`
             })()}
           >
             {permissionOptions.map(o => (
@@ -439,6 +465,12 @@ export function ChatSettingsDropdown({
             ))}
           </select>
         </SelectFit>
+        {/* In the menu there is room: the reason is a visible line under the
+            select. Inline it is the description `SelectFit` carries. */}
+        {inMenu && permissionNote && (
+          <div id={permissionNoteId} className="header-overflow-control-note" role="note" data-testid="permission-mode-note">{permissionNote}</div>
+        )}
+        </>
       ), permissionId)}
 
       {/* #6901: read-only Codex sandbox badge. Codex applies the sandbox once at
@@ -577,7 +609,7 @@ function EffectiveThinkingLevel({ requested, effective, rootProps }: { requested
  * mattering only on WebKit (the Tauri shell, where #5197 observed a
  * `width: auto` select collapsing to its floor).
  */
-function SelectFit({ kind, caption, selectId, labels, children, fit = true, rootProps, captionShed = false }: { kind: 'permission' | 'thinking'; caption?: string; selectId: string; labels: string[]; children: ReactNode; fit?: boolean; rootProps?: HiddenControlProps; captionShed?: boolean }) {
+function SelectFit({ kind, caption, selectId, labels, children, fit = true, rootProps, captionShed = false, description }: { kind: 'permission' | 'thinking'; caption?: string; selectId: string; labels: string[]; children: ReactNode; fit?: boolean; rootProps?: HiddenControlProps; captionShed?: boolean; description?: { id: string; text: string } }) {
   // #8629: in the overflow menu the select fills its row; there is no column
   // to size a cell against, so it renders bare (the menu row has its own caption).
   if (!fit) return <>{children}</>
@@ -596,6 +628,9 @@ function SelectFit({ kind, caption, selectId, labels, children, fit = true, root
         ))}
         {children}
       </span>
+      {/* #8222: the select's description, for a screen reader. Out of the flow
+          (`sr-only`), so the header gains no width and no row. */}
+      {description && <span id={description.id} className="sr-only">{description.text}</span>}
     </span>
   )
 }
