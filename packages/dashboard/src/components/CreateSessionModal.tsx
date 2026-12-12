@@ -12,7 +12,7 @@ import { DisabledReason, joinDescribedBy } from './DisabledReason'
 import { usePathAutocomplete } from '../hooks/usePathAutocomplete'
 import { DirectoryBrowser } from './DirectoryBrowser'
 import { useConnectionStore } from '../store/connection'
-import { buildProviderLimitationNote, connectionReadinessText, deriveBlockedConnectionNotes, derivePermissionModeNote, deriveWorktreeSwitch, unsupportedPermissionModeLabel, findModelEntry, isRetainedModel, selectOwnModelsForProvider, selectPermissionModesForProvider } from '@chroxy/store-core'
+import { buildProviderLimitationNote, connectionReadinessText, deriveBlockedConnectionNotes, deriveCreatePermissionModeOptions, derivePermissionModeNote, deriveWorktreeSwitch, unsupportedPermissionModeLabel, findModelEntry, isRetainedModel, selectOwnModelsForProvider } from '@chroxy/store-core'
 import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
@@ -92,14 +92,6 @@ const EMPTY_STRINGS: string[] = []
 const EMPTY_MODELS_BY_PROVIDER: ModelsByProvider = {}
 
 type PermissionModeEnforcement = NonNullable<PermissionMode['enforcement']>
-type PermissionModeCapabilities = {
-  permissionFloor?: boolean
-  autoPermissionMode?: boolean
-  // #8084: claude-tui declares this `false` (claude-tui-session.js). Missing
-  // is treated as capable, matching `permissionModeSupport`'s existing
-  // `capabilities?.autoPermissionMode === false` convention below.
-  planMode?: boolean
-}
 
 type AdvancedChoices = Pick<CreateSessionData, 'permissionMode' | 'worktree' | 'environmentId' | 'skipPermissions' | 'codexSandbox'>
 
@@ -109,14 +101,6 @@ const PERMISSION_MODE_LABELS: Record<string, string> = {
   auto: 'Auto',
   plan: 'Plan',
 }
-
-// What the picker offers when the daemon has not reported a mode roster.
-const DEFAULT_PERMISSION_MODES: ReadonlyArray<{ id: string; label: string }> = [
-  { id: 'approve', label: 'Approve' },
-  { id: 'acceptEdits', label: 'Accept Edits' },
-  { id: 'auto', label: 'Auto' },
-  { id: 'plan', label: 'Plan' },
-]
 
 const PERMISSION_MODE_DESCRIPTIONS: Record<'default' | 'codex', Record<string, string>> = {
   default: {
@@ -133,25 +117,6 @@ const PERMISSION_MODE_DESCRIPTIONS: Record<'default' | 'codex', Record<string, s
     auto: 'Auto-approve codex command, file-edit and connector approval requests that pass the protected-path / secret-read floor; floor hits and sandbox-scope escalation requests still prompt (codex keeps approvalPolicy `on-request`). Sandbox-authorized actions never raise a request in any mode.',
     plan: 'Not a distinct codex mode — behaves like Approve (codex has no plan enforcement).',
   },
-}
-
-function permissionModeSupport(
-  mode: string,
-  capabilities: PermissionModeCapabilities | undefined,
-): { supported: boolean; enforcement: PermissionModeEnforcement } {
-  if (mode === 'auto' && capabilities?.autoPermissionMode === false) {
-    return { supported: false, enforcement: 'unsupported' }
-  }
-  // #8084 — claude-tui reports `planMode: false`; offering Plan as a
-  // selectable create-time option promises a mode the provider cannot
-  // honour. Same disabled-option treatment as the Auto case above.
-  if (mode === 'plan' && capabilities?.planMode === false) {
-    return { supported: false, enforcement: 'unsupported' }
-  }
-  return {
-    supported: true,
-    enforcement: capabilities?.permissionFloor === true ? 'chroxy' : 'unknown',
-  }
 }
 
 function selectedProviderPermissionModeDescription(
@@ -414,18 +379,6 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // server's source of truth. Pre-#4019 the modal hardcoded its own copy
   // of the description strings as a ternary chain, which drifted.
   const permissionModesByProvider = useConnectionStore(s => s.permissionModesByProvider)
-  // The roster in use describes the active session's provider. The creation
-  // form can select a different provider, so remember which provider owns that
-  // roster before deciding whether its descriptions are reusable.
-  const permissionModesProvider = useConnectionStore(s =>
-    (s.sessions || []).find(session => session.sessionId === s.activeSessionId)?.provider ?? null,
-  )
-  // #8224: derived from the provider-keyed map at read time, not read from a
-  // flat slot the server had to remember to refresh.
-  const availablePermissionModes = useMemo(
-    () => selectPermissionModesForProvider(permissionModesByProvider, permissionModesProvider),
-    [permissionModesByProvider, permissionModesProvider],
-  )
   const [name, setName] = useState('')
   const [nameManuallyEdited, setNameManuallyEdited] = useState(false)
   const [cwd, setCwd] = useState('')
@@ -692,9 +645,18 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // no Auto at all stays unavailable however the server is configured. #8222:
   // the same note also names any other mode this provider cannot honour (Plan
   // on claude-tui), which used to show only as an "(unavailable)" suffix.
-  const permissionModeRoster = availablePermissionModes.length > 0 ? availablePermissionModes : DEFAULT_PERMISSION_MODES
-  const otherUnsupportedModeLabels = permissionModeRoster
-    .filter(m => m.id !== 'auto' && !permissionModeSupport(m.id, selectedProviderInfo?.capabilities).supported)
+  // #9729: the list describes the provider chosen HERE. The client holds a
+  // roster only for the active session's provider, so the options come from one
+  // store-core function: the chosen provider's own roster (or the standard four
+  // modes), each marked selectable from the chosen provider's capabilities.
+  const permissionOptions = deriveCreatePermissionModeOptions({
+    byProvider: permissionModesByProvider,
+    provider,
+    capabilities: selectedProviderInfo?.capabilities,
+    autoGateOff: autoPermissionModeGateOff,
+  })
+  const otherUnsupportedModeLabels = permissionOptions
+    .filter(m => m.id !== 'auto' && !m.supported)
     .map(m => PERMISSION_MODE_LABELS[m.id] ?? m.label)
   const selectedProviderName = PROVIDER_LABELS[provider] || provider
   const autoUnavailableNote: string | null = derivePermissionModeNote({
@@ -715,9 +677,15 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
 
   // A mode selected for the previous provider must not survive a provider
   // switch when the new adapter cannot enforce it, or the server's gate is off.
+  // Auto falls back to Approve as it always has; any other unselectable mode
+  // (Plan on a provider with no plan mode, #9729) falls back to the server
+  // default, which the select then shows.
+  const pickedPermissionOption = permissionOptions.find(m => m.id === permissionMode)
+  const pickedPermissionUnselectable = pickedPermissionOption !== undefined && !pickedPermissionOption.selectable
   useEffect(() => {
     if (permissionMode === 'auto' && selectedProviderAutoBlocked) setPermissionMode('approve')
-  }, [permissionMode, selectedProviderAutoBlocked])
+    else if (pickedPermissionUnselectable) setPermissionMode('')
+  }, [permissionMode, selectedProviderAutoBlocked, pickedPermissionUnselectable])
 
   // #9145: the ONE source for what the Advanced section submits. `submit` spreads
   // it into onCreate and the collapsed toggle's summary is derived from it, so
@@ -759,9 +727,10 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     // #8704: no provider chosen (the saved one is not offered): never guess.
     if (!provider) return
     if (permissionMode === 'auto' && selectedProviderAutoBlocked) return
+    if (pickedPermissionUnselectable) return
     const model = resolveCreateSessionModel(provider, defaultModel, modelsByProvider)
     onCreate({ name: trimmed || undefined, cwd: cwdValRef.current.trim(), provider, connectionId: connectionId || undefined, model, ...advancedChoices })
-  }, [onCreate, provider, connectionId, defaultModel, modelsByProvider, advancedChoices, selectedProviderUnready, selectedProviderAutoBlocked, projectNaming])
+  }, [onCreate, provider, connectionId, defaultModel, modelsByProvider, advancedChoices, selectedProviderUnready, selectedProviderAutoBlocked, pickedPermissionUnselectable, projectNaming])
 
   const selectSuggestion = useCallback((path: string) => {
     setCwd(path)
@@ -1381,32 +1350,21 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
               aria-describedby={autoUnavailableNote ? 'permission-mode-hint permission-mode-auto-note' : 'permission-mode-hint'}
             >
               <option value="" title="Server default">Server default</option>
-              {/* #4019: mode IDs come from availablePermissionModes. Labels
-                  are reusable only when that active-session roster belongs to
-                  the provider selected for this new session. */}
-              {permissionModeRoster.map((m) => {
-                // The auth roster describes the session active at handshake,
-                // which can differ from the provider selected in this form.
-                // Creation therefore keys support off the selected provider's
-                // own capability instead of inheriting stale mode metadata.
-                const selectedSupport = permissionModeSupport(m.id, selectedProviderInfo?.capabilities)
-                const unsupported = !selectedSupport.supported
-                // #8619: the server's config gate disables Auto too, with its
-                // own suffix so the two reasons never read the same.
-                const gated = m.id === 'auto' && !unsupported && autoPermissionModeGateOff
-                const label = permissionModesProvider === provider
-                  ? m.label
-                  : (PERMISSION_MODE_LABELS[m.id] ?? m.label)
+              {/* #9729: one option per mode for the provider chosen in this
+                  dialog; a mode it cannot honour is listed, disabled, with the
+                  reason in its label. */}
+              {permissionOptions.map((m) => {
+                const unsupported = !m.supported
                 // #8222: the same wording the session header uses, built once
                 // in store-core: it names the provider the mode is missing from.
-                const unsupportedLabel = unsupportedPermissionModeLabel(label, selectedProviderName)
+                const unsupportedLabel = unsupportedPermissionModeLabel(m.label, selectedProviderName)
                 return (
-                  <option key={m.id} value={m.id} disabled={unsupported || gated} title={unsupported ? unsupportedLabel : gated ? `${label} (disabled on this server)` : label}>
+                  <option key={m.id} value={m.id} disabled={!m.selectable} title={unsupported ? unsupportedLabel : m.gated ? `${m.label} (disabled on this server)` : m.label}>
                     {unsupported
                       ? unsupportedLabel
-                      : gated
-                        ? `${label} (disabled on this server)`
-                        : label}
+                      : m.gated
+                        ? `${m.label} (disabled on this server)`
+                        : m.label}
                   </option>
                 )
               })}
@@ -1432,16 +1390,17 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                   copy so an active session cannot lend its guarantee to the
                   session being created. */}
               {(() => {
-                const selected = availablePermissionModes.find((m) => m.id === permissionMode)
                 if (!permissionMode) {
                   return 'Uses whatever the server’s --default-permission-mode was set to (usually Approve).'
                 }
-                const support = permissionModeSupport(permissionMode, selectedProviderInfo?.capabilities)
-                const metadataMatchesSelectedProvider = permissionModesProvider === provider
-                  && selected?.supported === support.supported
-                  && selected?.enforcement === support.enforcement
+                const picked = permissionOptions.find((m) => m.id === permissionMode)
+                const enforcement = picked?.enforcement ?? 'unknown'
+                const selected = picked?.rosterEntry
+                const metadataMatchesSelectedProvider = selected !== null && selected !== undefined
+                  && selected.supported === picked?.supported
+                  && selected.enforcement === enforcement
                 if (selected?.description && metadataMatchesSelectedProvider) return selected.description
-                return selectedProviderPermissionModeDescription(provider, permissionMode, support.enforcement)
+                return selectedProviderPermissionModeDescription(provider, permissionMode, enforcement)
               })()}
             </span>
           </div>
