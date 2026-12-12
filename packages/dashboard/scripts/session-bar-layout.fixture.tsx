@@ -30,6 +30,11 @@ const STARTING_SECOND = params.get('starting') === 'all'
 ;(window as unknown as { __themeIds: string[] }).__themeIds = BUILT_IN_THEMES.map(t => t.id)
 const THEME = params.get('theme')
 if (THEME) applyTheme(getThemeById(THEME))
+// ?sidebar=<px> is the sidebar's width (App.tsx's default is 240; the drag-resize minimum is 160).
+// ?badges=worktree gives the first session's sidebar row the worktree badge; ?badges=all adds the
+// stdin-lost and cost badges too (a container- or worktree-backed session is a slow start).
+const SIDEBAR_WIDTH = Number(params.get('sidebar') ?? 240)
+const BADGES = params.get('badges')
 const NAME = params.get('name') ?? 'A long session name that cannot fit a phone'
 
 const repos: RepoNode[] = [{
@@ -37,7 +42,10 @@ const repos: RepoNode[] = [{
   name: 'api',
   source: 'auto',
   exists: true,
-  activeSessions: [{ sessionId: 's1', name: NAME, isBusy: false, provider: 'smoke-acp', starting: STARTING || undefined }],
+  activeSessions: [{ sessionId: 's1', name: NAME, isBusy: false, provider: 'smoke-acp', starting: STARTING || undefined,
+    ...(BADGES ? { worktree: true } : {}),
+    ...(BADGES === 'all' ? { stdinForwardingDisabled: true, cumulativeUsage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheCreationTokens: 0, costUsd: 1.23, turnsBilled: 1 } } : {}),
+  }],
   resumableSessions: [],
 }]
 if (params.get('sessions') === '2') {
@@ -72,7 +80,7 @@ function Fixture() {
         repos={repos}
         activeSessionId="s1"
         isOpen
-        width={240}
+        width={SIDEBAR_WIDTH}
         filter=""
         serverStatus="connected"
         tunnelUrl={null}

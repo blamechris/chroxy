@@ -191,6 +191,66 @@ describe('session tab bar layout at phone width (#9422)', () => {
     })
   }
 
+  // #8222: a starting row that carries badges, at the sidebar's drag-resize minimum (160px) on a
+  // wide window (the phone rules do not apply): "Starting…" is whole inside the row and the
+  // sidebar, and the name keeps four characters. The worktree badge is the last badge to go.
+  for (const badges of ['worktree', 'all']) {
+    test(`1280px, sidebar 160px, row with ${badges} badges: "Starting…" is whole inside the row and the sidebar, and the name keeps four characters`, async () => {
+      const page = await openPage(1280, `?sessions=2&starting=1&sidebar=160&badges=${badges}`)
+      try {
+        const m = await page.evaluate(() => {
+          const row = document.querySelector('.sidebar-session-item')
+          const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, display: getComputedStyle(el).display } }
+          const part = sel => { const el = row.querySelector(sel); return el ? box(el) : null }
+          const name = row.querySelector('.sidebar-session-name')
+          const cs = getComputedStyle(name)
+          const ctx = document.createElement('canvas').getContext('2d')
+          ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+          const chip = row.querySelector('.sidebar-starting')
+          return {
+            row: box(row), sidebar: box(document.querySelector('.sidebar')), name: box(name), four: ctx.measureText('0000').width,
+            chip: { ...box(chip), clipped: chip.scrollWidth > chip.clientWidth },
+            worktree: part('.sidebar-worktree-badge'), stdin: part('.sidebar-stdin-disabled-badge'), cost: part('.sidebar-cost-badge'),
+          }
+        })
+        assert.ok(m.chip.left >= m.row.left - 0.5 && m.chip.right <= m.row.right + 0.5, `Starting… spans ${m.chip.left.toFixed(1)}..${m.chip.right.toFixed(1)} in a row of ${m.row.left.toFixed(1)}..${m.row.right.toFixed(1)}`)
+        assert.ok(m.chip.right <= m.sidebar.right + 0.5, `Starting… ends at ${m.chip.right.toFixed(1)}, the sidebar at ${m.sidebar.right.toFixed(1)}`)
+        assert.equal(m.chip.clipped, false, 'Starting… is not clipped')
+        assert.ok(m.name.width >= m.four - 0.5, `the name is ${m.name.width.toFixed(1)}px wide, four characters are ${m.four.toFixed(1)}px`)
+        assert.ok(m.worktree && m.worktree.display !== 'none' && m.worktree.right <= m.row.right + 0.5, 'the worktree badge, which says where the session runs, is still shown inside the row')
+      } finally {
+        await page.close()
+      }
+    })
+  }
+
+  // #8222: what is dimmed. A starting tab and row look unavailable by dimming what is in them (not
+  // the tab or row, and not "Starting…", which has to be readable); deleting either dimming rule
+  // would leave every other case green. The settled page is the control.
+  test('1280px: a starting tab and row dim their contents to 0.6, and not the tab, the row or Starting…', async () => {
+    const read = page => page.evaluate(() => {
+      const op = el => (el ? Number(getComputedStyle(el).opacity) : null)
+      const tab = document.querySelector('.session-tab.active')
+      const row = document.querySelector('.sidebar-session-item')
+      return {
+        tab: op(tab), tabName: op(tab.querySelector('.tab-name')), tabDot: op(tab.querySelector('.tab-status-dot')), tabProvider: op(tab.querySelector('.tab-provider')), tabChip: op(tab.querySelector('.tab-starting')),
+        row: op(row), rowName: op(row.querySelector('.sidebar-session-name')), rowDot: op(row.querySelector('.sidebar-session-dot')), rowBadge: op(row.querySelector('.sidebar-worktree-badge')), rowChip: op(row.querySelector('.sidebar-starting')),
+      }
+    })
+    const settled = await openPage(1280, '?sessions=2&badges=worktree')
+    const starting = await openPage(1280, '?sessions=2&starting=1&badges=worktree')
+    try {
+      const control = await read(settled)
+      for (const key of ['tab', 'tabName', 'tabDot', 'tabProvider', 'row', 'rowName', 'rowDot', 'rowBadge']) assert.equal(control[key], 1, `settled: ${key} is at full opacity`)
+      const m = await read(starting)
+      for (const key of ['tabName', 'tabDot', 'tabProvider', 'rowName', 'rowDot', 'rowBadge']) assert.equal(m[key], 0.6, `starting: ${key} is dimmed (${m[key]})`)
+      for (const key of ['tab', 'tabChip', 'row', 'rowChip']) assert.equal(m[key], 1, `starting: ${key} is not dimmed (${m[key]})`)
+    } finally {
+      await settled.close()
+      await starting.close()
+    }
+  })
+
   // #8222: "Starting…" is the reason a control is dimmed, so it must be readable (4.5:1) on a tab and a
   // row, active or not, in every built-in theme. The ratio is measured from the page: the computed text
   // colour, then each ancestor's background and opacity carried up to the page (white).

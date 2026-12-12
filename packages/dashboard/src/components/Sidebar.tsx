@@ -1128,7 +1128,9 @@ export function Sidebar({
                                 // #8222: said in the row's badge area, after the
                                 // name, on the same line (no height change).
                                 // aria-hidden: the row's accessible name already carries
-                                // the full sentence, from the status dot's label.
+                                // the full sentence, from the status dot's label. That label is
+                                // the ONLY carrier of the reason for assistive technology (there
+                                // is no description), so a change to the status dot must keep it.
                                 <span className="sidebar-starting" data-testid={`sidebar-starting-${session.sessionId}`} aria-hidden="true">
                                   {SESSION_STARTING_TEXT}
                                 </span>

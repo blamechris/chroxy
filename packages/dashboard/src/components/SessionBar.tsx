@@ -706,7 +706,9 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                 would be: same slot, same type size, so the tab does not change
                 height, and the chip is shown at phone width too (the cwd is not).
                 aria-hidden: the tab's accessible name already carries the full
-                sentence, from the status dot's label (read once, not twice). */}
+                sentence, from the status dot's label (read once, not twice). That label is
+                the ONLY carrier of the reason for assistive technology (there is no
+                description), so a change to the status dot must keep it. */}
             {session.starting ? (
               <span className="tab-starting" data-testid="tab-starting" aria-hidden="true">
                 {SESSION_STARTING_TEXT}

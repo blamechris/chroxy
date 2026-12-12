@@ -2426,15 +2426,16 @@ jobs:
         # #8222 adds a starting session's tab and row (3 widths: "Starting…" whole, the
         # name keeping four characters, the heights unchanged) and "Starting…" at 4.5:1
         # contrast on four surfaces in every built-in theme.
-        # 19 is the exact count (2 page-width cases, 1 tab case, 2 footer cases,
+        # 22 is the exact count (2 page-width cases, 1 tab case, 2 footer cases,
         # 2 footer status cases, 2 long-label cases,
         # 1 chip case, 1 wide-window control, 1 close control, 1 new-session button,
-        # 2 view-strip cases, 3 starting-session cases, 1 contrast case); the floor
+        # 2 view-strip cases, 3 starting-session cases, 1 contrast case, 2 badge-row
+        # cases at the 160px sidebar minimum, 1 dimming case); the floor
         # catches a run that discovered nothing (#7447's class).
         run: |
           set -o pipefail
           node packages/dashboard/scripts/session-bar-layout.test.mjs | tee /tmp/chroxy-session-bar-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 19 cat /tmp/chroxy-session-bar-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 22 cat /tmp/chroxy-session-bar-layout.tap > /dev/null
 
       - name: Verify sidebar tree layout
         # #8888 — the real Sidebar with 30 sessions, measured in a real browser at
