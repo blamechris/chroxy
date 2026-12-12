@@ -160,6 +160,9 @@ describe('Header overflow prevention (#2297, #3705 follow-up)', () => {
     expect(fitSelect![0]).toMatch(/[^-]width:\s*0;/)
     expect(fitSelect![0]).toMatch(/min-width:\s*100%/)
     // #9713: WebKit also needs the zero cap to keep the select's intrinsic width out of the track.
+    // Chromium passes the layout cases either way, so in CI this pin on the declaration is what goes
+    // red for that regression; the WebKit run is local:
+    // HEADER_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/header-layout.test.mjs
     expect(fitSelect![0]).toMatch(/max-width:\s*0;/)
   })
 

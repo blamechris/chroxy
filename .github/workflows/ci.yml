@@ -2402,7 +2402,11 @@ jobs:
         # collapse points of four shapes,
         # click-to-focus and the menu pair), then #9713's two cases (a long disabled
         # permission entry leaves the select as wide as its widest selectable label,
-        # and moves no caption or collapse point). 64 is the exact Chromium count;
+        # and moves no caption or collapse point). Both pass in Chromium with and
+        # without the fix, so in CI the pin on the declaration (HeaderOverflow.test.tsx)
+        # is what goes red for this regression; the WebKit run is local:
+        # HEADER_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/header-layout.test.mjs.
+        # 64 is the exact Chromium count;
         # the floor catches a run that discovered nothing (#7447's
         # class).
         run: |
