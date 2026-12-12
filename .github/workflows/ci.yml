@@ -2506,9 +2506,15 @@ jobs:
         # run, not skip: a daemon that does not offer `smoke-acp` is a failure here,
         # and the verdict floor counts the section's cases. Measured with a Default
         # session on another provider (CI's shape): about 6 seconds on a local machine,
-        # so budget 10 to 20 on a shared runner. Every wait is bounded; if every one ran
-        # to its bound the section would take about 5 to 6 minutes, which the 15-minute
-        # limit absorbs only while the steps before it stay near their usual few minutes.
+        # so budget 10 to 20 on a shared runner. Every wait is bounded. Added up from
+        # the helper's explicit bounds (goto 10, connected dot 10, dialog 3 x 3, picker
+        # 10, provider list 10, then per step: create 20, plain 20, tool 40, approve 30,
+        # deny 30, Stop 60, reconnect 160) they sum to about 410 s; counting Playwright's
+        # default 10 s on each fill, click and select (8 sends, plus create, expand,
+        # Allow, Deny, Stop) it is about 640 s, over 10 minutes. A step ends at its
+        # FIRST timeout and the next step then starts, so a hung run costs roughly one
+        # bound per step, not the sum; the sum matters against the 15-minute limit only
+        # if every wait ran to its bound on top of slow earlier steps.
         env:
           SMOKE_REQUIRE_IDE: '1'
           SMOKE_REQUIRE_SCRIPTED: '1'

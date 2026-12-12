@@ -79,9 +79,38 @@ async function until(description, locator, state = 'visible', timeout = STEP_TIM
 // What the New Session dialog offers before the daemon's provider list reaches the
 // dashboard (CreateSessionModal's fallback branch). Any other option means the list
 // the daemon sent in `auth_bootstrap` has arrived.
-const FALLBACK_PROVIDERS = ['claude-sdk', 'claude-cli']
+// (smoke-test-floor.test.js pins this list to the options in CreateSessionModal.tsx.)
+export const FALLBACK_PROVIDERS = ['claude-sdk', 'claude-cli']
 const PROVIDER_LIST_TIMEOUT_MS = 10_000
-const DIALOG_ATTEMPT_MS = 3_000
+const PROVIDER_LIST_POLL_MS = 100
+
+/**
+ * Has the daemon's own provider list reached the dialog? True when the scripted provider
+ * is listed, or when anything other than the built-in fallback options is. An empty list,
+ * or a subset of the fallback, means the list has not arrived (or holds nothing more).
+ * Pure so it can be unit-tested without a browser.
+ * @param {string[]} values option values of the provider picker
+ * @param {string[]} fallback the options the dialog shows before the list arrives
+ * @param {string} scripted the scripted provider's id
+ */
+export function providerListArrived(values, fallback, scripted) {
+  return values.includes(scripted) || values.some(v => v && !fallback.includes(v))
+}
+
+/**
+ * Poll `read` (the picker's option values) until providerListArrived or the bound.
+ * Returns the last values read and whether the list arrived. The clock and the sleep
+ * are injectable so a test never waits in real time.
+ */
+export async function waitForProviderList(read, { fallback, scripted, timeoutMs, intervalMs = PROVIDER_LIST_POLL_MS, now = Date.now, sleep = ms => new Promise(r => setTimeout(r, ms)) }) {
+  const deadline = now() + timeoutMs
+  for (;;) {
+    const values = (await read()).filter(Boolean)
+    if (providerListArrived(values, fallback, scripted)) return { values, arrived: true }
+    if (now() >= deadline) return { values, arrived: false }
+    await sleep(intervalMs)
+  }
+}const DIALOG_ATTEMPT_MS = 3_000
 
 /**
  * Run the section.
@@ -94,9 +123,10 @@ const DIALOG_ATTEMPT_MS = 3_000
  * @param {(name: string, detail?: string) => void} o.fail
  * @param {(msg: string) => void} o.log
  * @param {(page: object, name: string) => Promise<string>} [o.screenshot]
+ * @param {number} [o.providerListTimeoutMs] bound of the provider-list wait (tests shorten it)
  * @returns {Promise<{ran: number, skipped: boolean}>}
  */
-export async function runScriptedTurns({ browser, origin, token, requireScripted, pass, fail, log, screenshot }) {
+export async function runScriptedTurns({ browser, origin, token, requireScripted, pass, fail, log, screenshot, providerListTimeoutMs = PROVIDER_LIST_TIMEOUT_MS }) {
   const started = Date.now()
   let ran = 0
   const record = (name, detail) => { ran++; pass(name, detail) }
@@ -171,20 +201,14 @@ export async function runScriptedTurns({ browser, origin, token, requireScripted
     // Until it does the picker shows only its fallback options, so "smoke-acp is missing"
     // means nothing yet. Wait, bounded, for the daemon's own list (or the scripted option).
     // Required and lenient modes wait the same, so a slow daemon is never a silent skip.
-    try {
-      await page.waitForFunction(({ fallback, scripted }) => {
-        const select = document.querySelector('.provider-select select, #provider-select')
-        if (!select) return false
-        const values = Array.from(select.options).map(o => o.value)
-        return values.includes(scripted) || values.some(v => v && !fallback.includes(v))
-      }, { fallback: FALLBACK_PROVIDERS, scripted: SCRIPTED_PROVIDER }, { timeout: PROVIDER_LIST_TIMEOUT_MS })
-    } catch { /* decided below, naming what is listed */ }
-    const listed = await providerSelect.locator('option').evaluateAll(opts => opts.map(o => o.value).filter(Boolean))
+    const { values: listed } = await waitForProviderList(
+      () => providerSelect.locator('option').evaluateAll(opts => opts.map(o => o.value)),
+      { fallback: FALLBACK_PROVIDERS, scripted: SCRIPTED_PROVIDER, timeoutMs: providerListTimeoutMs })
     if (!listed.includes(SCRIPTED_PROVIDER)) {
       if (requireScripted) {
         recordFail('Scripted provider offered',
           `${SCRIPTED_PROVIDER} expected (SMOKE_REQUIRE_SCRIPTED) but the New Session dialog lists only: ${listed.join(', ') || 'nothing'}` +
-          (listed.every(v => FALLBACK_PROVIDERS.includes(v)) ? ` (the daemon's provider list did not arrive within ${PROVIDER_LIST_TIMEOUT_MS}ms)` : ''))
+          (listed.every(v => FALLBACK_PROVIDERS.includes(v)) ? ` (the dialog still lists only its built-in options after ${providerListTimeoutMs}ms, so either the daemon's provider list did not arrive or the daemon registers nothing else)` : ''))
         return { ran, skipped: false }
       }
       log(`  (provider ${SCRIPTED_PROVIDER} not offered — daemon was not started with the scripted agent; skipping scripted turns)`)

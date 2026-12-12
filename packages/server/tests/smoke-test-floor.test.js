@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { parse as acornParse } from 'acorn'
 import { harnessVerdict, SMOKE_MIN_CASES, SCRIPTED_MIN_CASES, smokeMinCases, requireIdeFrom, requireScriptedFrom } from './helpers/harness-floor.mjs'
-import { runScriptedTurns, SCRIPTED_CHECK_LABELS, SCRIPTED_PROVIDER } from './helpers/smoke-scripted-turns.mjs'
+import { runScriptedTurns, SCRIPTED_CHECK_LABELS, SCRIPTED_PROVIDER, FALLBACK_PROVIDERS, providerListArrived, waitForProviderList } from './helpers/smoke-scripted-turns.mjs'
 
 // Pure verdict fixtures only: this file never imports or runs the browser harness.
 const pass = n => Array.from({ length: n }, () => ({ status: 'PASS' }))
@@ -383,20 +383,22 @@ describe('scripted-turn section: verdict floor and fail-closed switch (#8243)', 
     const locator = new Proxy(function () {}, {
       get: (_t, prop) => (prop === 'then' ? undefined : () => (prop === 'count' ? Promise.resolve(0) : prop === 'evaluateAll' ? Promise.resolve([]) : prop === 'waitFor' || prop === 'click' || prop === 'fill' || prop === 'goto' ? Promise.resolve() : locator)),
     })
-    const page = { goto: async () => ({}), waitForFunction: async () => {}, keyboard: { press: async () => {} }, getByRole: () => locator, getByLabel: () => locator, getByTestId: () => locator, locator: () => locator }
+    const page = { goto: async () => ({}), keyboard: { press: async () => {} }, getByRole: () => locator, getByLabel: () => locator, getByTestId: () => locator, locator: () => locator }
     const context = { setDefaultTimeout() {}, routeWebSocket: async () => {}, newPage: async () => page, close: async () => {} }
     return { newContext: async () => context }
   }
 
   async function runInert(requireScripted) {
     const recorded = []
+    const logged = []
     const out = await runScriptedTurns({
       browser: inertBrowser(), origin: 'http://127.0.0.1:1', token: 'not-a-real-token', requireScripted,
       pass: (n) => recorded.push({ status: 'PASS', name: n }),
       fail: (n, d) => recorded.push({ status: 'FAIL', name: n, detail: d }),
-      log: () => {},
+      log: (m) => logged.push(m),
+      providerListTimeoutMs: 30, // the wait is bounded by an injected short bound, never 10 s
     })
-    return { out, recorded }
+    return { out, recorded, logged }
   }
 
   it('a daemon that does not offer the provider FAILS the section when it is required', async () => {
@@ -406,6 +408,8 @@ describe('scripted-turn section: verdict floor and fail-closed switch (#8243)', 
     assert.equal(recorded[0].status, 'FAIL')
     assert.equal(recorded[0].name, 'Scripted provider offered')
     assert.ok(recorded[0].detail.includes(SCRIPTED_PROVIDER), 'the failure names the provider')
+    assert.ok(recorded[0].detail.includes('still lists only its built-in options after 30ms'), 'the failure says what it saw, not why')
+    assert.ok(!recorded[0].detail.includes('did not arrive within'), 'the failure does not claim to know the cause')
     assert.equal(harnessVerdict(recorded, 1).exitCode, 1)
   })
 
@@ -413,6 +417,63 @@ describe('scripted-turn section: verdict floor and fail-closed switch (#8243)', 
     const { out, recorded } = await runInert(false)
     assert.deepEqual({ skipped: out.skipped, ran: out.ran }, { skipped: true, ran: 0 })
     assert.deepEqual(recorded, [])
+  })
+})
+
+describe('scripted-turn section: the provider-list decision and its bounded poll (#8243)', () => {
+  const F = FALLBACK_PROVIDERS
+  const S = SCRIPTED_PROVIDER
+  it('providerListArrived: empty, fallback only and a subset of it have not arrived', () => {
+    assert.equal(providerListArrived([], F, S), false, 'empty')
+    assert.equal(providerListArrived([...F], F, S), false, 'fallback only')
+    assert.equal(providerListArrived([F[0]], F, S), false, 'a subset of the fallback')
+    assert.equal(providerListArrived(['', F[0]], F, S), false, 'a blank option value is not a provider')
+  })
+  it('providerListArrived: another provider, or the scripted one alone, means it has', () => {
+    assert.equal(providerListArrived([...F, 'ollama'], F, S), true, 'fallback plus another provider')
+    assert.equal(providerListArrived(['ollama'], F, S), true, 'another provider alone')
+    assert.equal(providerListArrived([S], F, S), true, 'the scripted provider alone')
+  })
+  // A clock and a sleep the test owns: no real time passes.
+  function fakeClock() {
+    let t = 0
+    return { now: () => t, sleep: async ms => { t += ms }, elapsed: () => t }
+  }
+  it('waitForProviderList returns as soon as the list arrives, on the Nth read', async () => {
+    const clock = fakeClock()
+    const reads = [[...F], [...F], [...F, S]]
+    let n = 0
+    const out = await waitForProviderList(async () => reads[Math.min(n++, reads.length - 1)], { fallback: F, scripted: S, timeoutMs: 10_000, intervalMs: 100, ...clock })
+    assert.deepEqual({ arrived: out.arrived, reads: n, elapsed: clock.elapsed() }, { arrived: true, reads: 3, elapsed: 200 })
+    assert.ok(out.values.includes(S))
+  })
+  it('waitForProviderList gives up at the bound with the last values, never earlier', async () => {
+    const clock = fakeClock()
+    let n = 0
+    const out = await waitForProviderList(async () => { n++; return [...F] }, { fallback: F, scripted: S, timeoutMs: 1000, intervalMs: 100, ...clock })
+    assert.equal(out.arrived, false)
+    assert.deepEqual(out.values, F)
+    assert.equal(clock.elapsed(), 1000)
+    assert.equal(n, 11, 'one read per interval, plus the final one at the bound')
+  })
+})
+
+describe('scripted-turn section: the fallback copy is pinned to the dialog (#8243)', () => {
+  const modal = readFileSync(new URL('../../dashboard/src/components/CreateSessionModal.tsx', import.meta.url), 'utf8')
+  // The fallback branch: `availableProviders.length > 0 ? <the daemon's list> : <> <option .../> ... </>`.
+  const branch = /availableProviders\.length > 0\s*\?[\s\S]*?:\s*<>([\s\S]*?)<\/>/.exec(modal)
+  const fallbackValues = branch ? [...branch[1].matchAll(/<option\s+value="([^"]+)"/g)].map(m => m[1]) : []
+
+  it('the modal has exactly one fallback branch and it was found', () => {
+    assert.ok((modal.match(/availableProviders\.length > 0\s*\?/g) || []).length === 1, 'exactly one `availableProviders.length > 0 ? ... : <>` ternary in the modal')
+    assert.ok(branch !== null, 'the fallback fragment was located')
+    assert.ok(fallbackValues.length > 0, 'the fallback branch holds at least one <option value="...">: finding none would pin nothing')
+  })
+  it('FALLBACK_PROVIDERS is exactly the fallback options, in either direction', () => {
+    const missing = fallbackValues.filter(v => !FALLBACK_PROVIDERS.includes(v))
+    const extra = FALLBACK_PROVIDERS.filter(v => !fallbackValues.includes(v))
+    assert.ok(missing.length === 0, `the dialog's fallback offers ${missing.join(', ')} that FALLBACK_PROVIDERS lacks`)
+    assert.ok(extra.length === 0, `FALLBACK_PROVIDERS lists ${extra.join(', ')} that the dialog's fallback does not offer`)
   })
 })
 

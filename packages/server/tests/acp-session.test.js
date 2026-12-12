@@ -291,13 +291,15 @@ describe('AcpSession — real fixture round trip', () => {
       s.on('stream_delta', (p) => deltas.push(p.delta))
       const stoppedP = new Promise((resolve) => s.once('stopped', resolve))
       const sendP = s.sendMessage('STREAM_SLOWLY', [])
-      // A fixture that ignores the cancel keeps streaming for ~4.5 s: this guard names that.
-      const guardP = new Promise((_resolve, reject) => { guard = setTimeout(() => reject(new Error('STREAM_SLOWLY did not end promptly on interrupt')), 3000) })
       await new Promise((resolve) => {
         const onDelta = (p) => { if (p.delta.includes('CHUNK-01')) { s.off('stream_delta', onDelta); resolve() } }
         s.on('stream_delta', onDelta)
       })
-      await s.interrupt()
+      // Started only now, and raced on the very next line: a slow first chunk cannot leave
+      // a rejection with no handler. A fixture that ignores the cancel keeps streaming for
+      // ~4.5 s, so this guard names that.
+      const guardP = new Promise((_resolve, reject) => { guard = setTimeout(() => reject(new Error('STREAM_SLOWLY did not end promptly on interrupt')), 3000) })
+      await Promise.race([s.interrupt(), guardP])
       await Promise.race([Promise.all([sendP, stoppedP]), guardP])
       assert.ok(deltas.join('').includes('CHUNK-01'))
       assert.ok(!deltas.join('').includes('CHUNK-10'), 'the stream stopped before its last chunk')
