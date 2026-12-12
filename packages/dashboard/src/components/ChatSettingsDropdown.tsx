@@ -12,6 +12,7 @@ import { useEffect, useId, useMemo, useState, type ReactNode } from 'react'
 import { modelDisplayTarget, describeActiveModel, describeModelPin, isPinnedModel, derivePermissionModeNote, unsupportedPermissionModeLabel, getProviderLabel, type ActiveModelPresentation } from '@chroxy/store-core'
 import type { ModelInfo } from '../store/types'
 import type { PermissionMode } from '@chroxy/store-core'
+import { isPermissionModeDisabled } from '../lib/permission-mode-cycle'
 // #6901: single-source the sandbox label/description from protocol's
 // CODEX_SANDBOX_MODE_META so the read-only badge below never re-declares the
 // copy (same list the create-time selector uses).
@@ -323,7 +324,7 @@ export function ChatSettingsDropdown({
       title: gated
         ? 'Auto is disabled on this server: set allowAutoPermissionMode: true in the server config file on the dev machine, then restart the daemon.'
         : m.description,
-      disabled: m.supported === false || gated,
+      disabled: isPermissionModeDisabled(m, autoPermissionModeAllowed),
     }
   }), [availablePermissionModes, autoPermissionModeAllowed, providerName])
 

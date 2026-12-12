@@ -23,7 +23,7 @@
  * testable and the root component stays under the SRP threshold.
  */
 import { useEffect } from 'react'
-import type { SessionInfo } from '@chroxy/store-core'
+import type { PermissionMode, SessionInfo } from '@chroxy/store-core'
 import type { ShortcutRegistry } from '../shortcuts/registry'
 import type { SplitDirection } from '../components/SplitPane'
 import type { ImageAttachment } from '../components/InputBar'
@@ -33,7 +33,7 @@ import { readClipboardImage } from '../utils/clipboard-image'
 import { processBase64Image } from '../utils/image-utils'
 import { useConnectionStore } from '../store/connection'
 import { persistSplitMode } from '../store/persistence'
-import { resolveTogglePlanModeTarget } from '../lib/plan-mode-toggle'
+import { cyclePermissionMode } from '../lib/permission-mode-cycle'
 import { isFreshKeyPress } from '../utils/keyboard'
 
 type ViewMode = 'chat' | 'terminal' | 'files' | 'diff' | 'system' | 'console' | 'snapshots'
@@ -71,13 +71,19 @@ export interface ShortcutDispatchProps {
   sendInterrupt: () => void
   setPermissionMode: (mode: string) => void
   /**
-   * #8084 — whether the active session's provider capability allows
-   * ENTERING plan mode (claude-tui reports `planMode: false`). Defaults to
-   * `true` when omitted so existing call sites / tests keep working. Leaving
-   * plan mode via the toggle is never gated on this — see the
-   * `session.togglePlanMode` dispatch arm below.
+   * #6761 — the roster the header's permission select renders (App's
+   * `filteredPermissionModes`, in list order), the server's
+   * `allowAutoPermissionMode` gate, and whether that select is usable right now
+   * (rendered, a session is active, connected). `session.togglePlanMode`
+   * (Shift+Alt+P by default) cycles through exactly what the select lets a
+   * person pick, via `nextPermissionMode`, and does nothing when
+   * `permissionModeCycleEnabled` is not true.
    */
-  planModeSupported?: boolean
+  permissionModes?: PermissionMode[]
+  autoPermissionModeAllowed?: boolean
+  permissionModeCycleEnabled?: boolean
+  /** Short status message for the mode the cycle just applied (a toast). */
+  announce?: (message: string) => void
   appendImageAttachments: (attachments: ImageAttachment[]) => void
   // #6473 — open the Cmd+P quick-open file palette (the caller gates it on the
   // `ide` capability). Optional so existing call sites / tests keep working.
@@ -130,7 +136,10 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
     handleCopyTranscript,
     sendInterrupt,
     setPermissionMode,
-    planModeSupported,
+    permissionModes,
+    autoPermissionModeAllowed,
+    permissionModeCycleEnabled,
+    announce,
     appendImageAttachments,
     openFilePalette,
     openSymbolSearch,
@@ -336,18 +345,21 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
             break
           }
           case 'session.togglePlanMode': {
-            // #8084 / #8087 review (Critical #2) — the enter/leave decision
-            // is shared with the Tauri desktop menu's own toggle
-            // (`useTauriMenuWiring.ts`) via `resolveTogglePlanModeTarget`,
-            // so the two entry points can't drift back into "one gated,
-            // one not."
-            const state = useConnectionStore.getState()
-            const target = resolveTogglePlanModeTarget(
-              state.permissionMode,
-              state.previousPermissionMode,
-              planModeSupported,
-            )
-            if (target !== null) setPermissionMode(target)
+            // #6761 — cycle through the modes the header select offers. The
+            // change goes through `setPermissionMode`, the same function the
+            // select's onChange calls, so its Auto confirmation, optimistic
+            // update and rollback apply identically. Auto is therefore in the
+            // cycle: the store always asks for confirmation before sending it.
+            // A held key auto-repeats; one physical press moves one step.
+            if (!isFreshKeyPress(e)) break
+            cyclePermissionMode({
+              roster: permissionModes ?? [],
+              autoPermissionModeAllowed,
+              enabled: permissionModeCycleEnabled,
+              getCurrentMode: () => useConnectionStore.getState().permissionMode,
+              setPermissionMode,
+              announce,
+            })
             break
           }
           default:
@@ -379,7 +391,10 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
     shortcutRegistry,
     appendImageAttachments,
     setPermissionMode,
-    planModeSupported,
+    permissionModes,
+    autoPermissionModeAllowed,
+    permissionModeCycleEnabled,
+    announce,
     setSplitMode,
     setPaletteOpen,
     setSidebarOpen,

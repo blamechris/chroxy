@@ -1,7 +1,8 @@
 import { useCallback } from 'react'
 import { useConnectionStore } from '../store/connection'
 import { useTauriMenuEvents } from './useTauriMenuEvents'
-import { resolveTogglePlanModeTarget } from '../lib/plan-mode-toggle'
+import { cyclePermissionMode } from '../lib/permission-mode-cycle'
+import type { PermissionMode } from '@chroxy/store-core'
 
 export interface UseTauriMenuWiringArgs {
   /** File > New Session — same callback the chrome "New Session" button uses. */
@@ -13,14 +14,16 @@ export interface UseTauriMenuWiringArgs {
   setSidebarOpen: React.Dispatch<React.SetStateAction<boolean>>
   setPermissionMode: (mode: string) => void
   /**
-   * #8084 / #8087 review (Critical #2) — whether the active session's
-   * provider capability allows ENTERING plan mode (claude-tui reports
-   * `planMode: false`). Mirrors `useShortcutDispatch.ts`'s prop of the same
-   * name; both flow from `App.tsx`'s `dropdownFlags.showPlanMode`. Defaults
-   * to `true` when omitted so existing call sites keep working. Leaving
-   * plan mode is never gated on this — see `resolveTogglePlanModeTarget`.
+   * #6761 — the roster the header permission select renders, the server's
+   * Auto gate, whether the select is usable right now, and the status line
+   * sink. The menu item (Shift+Alt+P) cycles through exactly what the select
+   * offers, the same way `useShortcutDispatch.ts`'s `session.togglePlanMode`
+   * case does (both call `cyclePermissionMode`).
    */
-  planModeSupported?: boolean
+  permissionModes?: PermissionMode[]
+  autoPermissionModeAllowed?: boolean
+  permissionModeCycleEnabled?: boolean
+  announce?: (message: string) => void
 }
 
 /**
@@ -36,12 +39,10 @@ export interface UseTauriMenuWiringArgs {
  * (`handle_bring_all_to_front`) — the dashboard has no state to mutate, so it
  * doesn't appear in the hook surface.
  *
- * `menuTogglePlanMode` used to carry its own copy of the enter/leave logic
- * `useShortcutDispatch.ts`'s `session.togglePlanMode` case has — the two
- * copies drifted (#8087 review, Critical #2): the shortcut got gated on the
- * active provider's `planMode` capability in #8084, and this menu handler
- * did not, so the native menu bar could still force a `claude-tui` session
- * into plan mode. Both now call the shared `resolveTogglePlanModeTarget`.
+ * `menuCyclePermissionMode` (the "Cycle Permission Mode" item) shares
+ * `cyclePermissionMode` with the keyboard shortcut. Before #6761 both toggled
+ * plan mode through `resolveTogglePlanModeTarget`, and had drifted once
+ * (#8087 review, Critical #2); one function leaves nowhere for a second copy.
  */
 export function useTauriMenuWiring({
   onNewSession,
@@ -49,7 +50,10 @@ export function useTauriMenuWiring({
   openSettings,
   setSidebarOpen,
   setPermissionMode,
-  planModeSupported,
+  permissionModes,
+  autoPermissionModeAllowed,
+  permissionModeCycleEnabled,
+  announce,
 }: UseTauriMenuWiringArgs): void {
   const menuConnectToServer = useCallback(() => {
     // The dashboard's existing "connect to a different server" surface
@@ -64,15 +68,16 @@ export function useTauriMenuWiring({
   const menuToggleSidebar = useCallback(() => {
     setSidebarOpen(prev => !prev)
   }, [setSidebarOpen])
-  const menuTogglePlanMode = useCallback(() => {
-    const state = useConnectionStore.getState()
-    const target = resolveTogglePlanModeTarget(
-      state.permissionMode,
-      state.previousPermissionMode,
-      planModeSupported,
-    )
-    if (target !== null) setPermissionMode(target)
-  }, [setPermissionMode, planModeSupported])
+  const menuCyclePermissionMode = useCallback(() => {
+    cyclePermissionMode({
+      roster: permissionModes ?? [],
+      autoPermissionModeAllowed,
+      enabled: permissionModeCycleEnabled,
+      getCurrentMode: () => useConnectionStore.getState().permissionMode,
+      setPermissionMode,
+      announce,
+    })
+  }, [setPermissionMode, permissionModes, autoPermissionModeAllowed, permissionModeCycleEnabled, announce])
   const menuReload = useCallback(() => {
     window.location.reload()
   }, [])
@@ -85,7 +90,7 @@ export function useTauriMenuWiring({
     onConnectToServer: menuConnectToServer,
     onDisconnect: menuDisconnect,
     onToggleSidebar: menuToggleSidebar,
-    onTogglePlanMode: menuTogglePlanMode,
+    onTogglePlanMode: menuCyclePermissionMode,
     onShowQr,
     onReload: menuReload,
     onTunnelSettings: menuOpenSettings,

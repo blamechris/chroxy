@@ -21,7 +21,7 @@
  * Edge cases / gates
  * ------------------
  * - Cmd+W (close tab): Tauri-only. Uses `enabled: () => isTauri()`.
- * - Shift+Alt+P (toggle plan mode): #8084 — this used to be Shift+Tab,
+ * - Shift+Alt+P (cycle permission mode; toggled plan mode until #6761): #8084 — this used to be Shift+Tab,
  *   which broke reverse focus navigation (WCAG 2.1.1 / 2.4.3) for every
  *   focusable control outside a text input. Shift+Tab is no longer bound
  *   to anything in this registry; plain reverse-tab is a platform
@@ -189,9 +189,15 @@ export const DEFAULT_SHORTCUTS: ShortcutDef[] = [
     // "Toggle Plan Mode" accelerator (src-tauri/src/lib.rs), which had
     // already picked this chord because macOS menus can't represent
     // Shift+Tab.
+    //
+    // #6761 — the chord now advances the permission mode through the modes the
+    // header select offers (wrapping), instead of flipping plan on and off.
+    // The id is unchanged so a stored rebinding keeps working, and the desktop
+    // menu item on the same chord cycles the same way. It stays off
+    // Shift+Tab for the same reason as above: that key is focus navigation.
     id: 'session.togglePlanMode',
     defaultBinding: 'shift+alt+p',
-    description: 'Toggle plan mode',
+    description: 'Cycle permission mode',
     category: 'session',
     scope: 'global',
     disabledInTextInput: true,

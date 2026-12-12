@@ -1418,7 +1418,10 @@ pub fn run() {
                 // dashboard shortcut registry defaults so the menu-
                 // bar entry serves as the canonical key-binding hint:
                 //   - Toggle Sidebar:    ⌘B  (`sidebar.toggle`)
-                //   - Toggle Plan Mode:  ⇧⌥P (`session.togglePlanMode`
+                //   - Cycle Permission Mode: ⇧⌥P (`session.togglePlanMode`;
+                //     #6761 — it cycles the permission modes the header
+                //     select offers; the id keeps its old name so stored
+                //     rebindings and the menu event keep working
                 //     — #8084: the registry default used to be
                 //     Shift+Tab, which broke reverse-tab focus
                 //     navigation everywhere outside a text input and
@@ -1441,7 +1444,7 @@ pub fn run() {
                 .build(app)?;
                 let view_toggle_plan_mode = MenuItemBuilder::with_id(
                     "app_menu:view-toggle-plan-mode",
-                    "Toggle Plan Mode",
+                    "Cycle Permission Mode",
                 )
                 .accelerator("Shift+Alt+P")
                 .enabled(false)
