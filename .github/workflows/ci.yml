@@ -2495,21 +2495,28 @@ jobs:
           node scripts/lib/assert-test-count.mjs --min 38 cat /tmp/chroxy-modal-buttons-layout.tap > /dev/null
 
       - name: Verify Files view layout
-        # #9743 — the real app on the IDE Files view with a file open, measured in a real
-        # browser at 1280x800: Tab reaches the viewer body (after the tree and the viewer header
-        # controls, with the file's name on the region), the focus ring is drawn inside the window
-        # and inside the viewer's own column, the scroll keys (Page Down and Up, arrow, Space,
+        # #9743, #9733 — the real app on the IDE Files view with a file open, measured in a real
+        # browser. #9743, at 1280x800: Tab reaches the viewer body (after the tree and the viewer
+        # header controls, with the file's name on the region), the focus ring is drawn inside the
+        # window and inside the viewer's own column, the scroll keys (Page Down and Up, arrow, Space,
         # End, Home) scroll it, Tab leaves it in both directions, and focus alone does not pause
-        # Follow while a scroll key and a pointer press do. Each case runs twice, the second time
-        # with 0.6px of letter spacing. Chromium makes a scroll area focusable by itself, so the
-        # focusability regression this guards is only red in WebKit (the desktop app's engine); that
-        # run is local: FILES_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/files-layout.test.mjs.
-        # 10 = 5 cases x 2 runs; the floor is the exact count, so a run that loses cases fails, not
+        # Follow while a scroll key and a pointer press do. #9733, at 1280, 390 and 320px windows:
+        # the tree and the viewer lie inside the panel and nothing scrolls sideways, no row, size or
+        # branch badge reaches past the tree column or is cut, a wide panel puts the tree beside the
+        # viewer and a narrow one stacks it above (the viewer keeping half the panel), the stacked
+        # tree and viewer scroll on their own, and a sweep of eight window widths never leaves the
+        # viewer narrower than the tree. No expectation is a text width: each is read off the page.
+        # Each case runs twice, the second time with 0.6px of letter spacing. Chromium makes a scroll
+        # area focusable by itself, so the focusability regression is only red in WebKit (the desktop
+        # app's engine); that run is local, FILES_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/files-layout.test.mjs,
+        # because CI installs Chromium only (WebKit needs its own browser download and system libraries).
+        # 28 = 14 cases x 2 runs (5 focus cases, 3 widths x 2 narrow-window cases, 1 stacking case,
+        # 1 scroll case, 1 sweep); the floor is the exact count, so a run that loses cases fails, not
         # only one that discovered nothing (#7447's class).
         run: |
           set -o pipefail
           node packages/dashboard/scripts/files-layout.test.mjs | tee /tmp/chroxy-files-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 10 cat /tmp/chroxy-files-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 28 cat /tmp/chroxy-files-layout.tap > /dev/null
 
       - name: Run dashboard smoke test
         working-directory: packages/server

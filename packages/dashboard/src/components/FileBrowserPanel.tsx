@@ -761,155 +761,157 @@ export function FileBrowserPanel() {
 
   return (
     <div className="file-browser-panel" data-testid="file-browser-panel">
-      {/* File tree */}
-      <div className={`file-browser-tree${selectedFile ? ' with-viewer' : ''}`}>
-        {/* #7314 — Follow toggle (opt-in IDE surface only) */}
-        {ideEnabled && (
-          <div className="file-browser-toolbar">
-            <FollowToggle state={followState} onToggle={handleFollowToggle} />
+      <div className="file-browser-split">
+        {/* File tree */}
+        <div className={`file-browser-tree${selectedFile ? ' with-viewer' : ''}`}>
+          {/* #7314 — Follow toggle (opt-in IDE surface only) */}
+          {ideEnabled && (
+            <div className="file-browser-toolbar">
+              <FollowToggle state={followState} onToggle={handleFollowToggle} />
+            </div>
+          )}
+          {/* Breadcrumbs */}
+          <nav className="file-browser-breadcrumb" aria-label="File browser breadcrumb">
+            {breadcrumbs.map((crumb, i) => (
+              <span key={crumb.path}>
+                {i > 0 && <span className="file-browser-sep">/</span>}
+                {crumb.isLeaf ? (
+                  <span className="file-browser-crumb file-browser-crumb--current">
+                    {crumb.label}
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="file-browser-crumb"
+                    onClick={() => handleRevealDir(crumb.path)}
+                  >
+                    {crumb.label}
+                  </button>
+                )}
+              </span>
+            ))}
+            {gitStatus?.branch && (
+              <span className="file-browser-branch" title={`Branch: ${gitStatus.branch}`}>
+                {gitStatus.branch}
+              </span>
+            )}
+          </nav>
+
+          {/* Collapsible tree (#6470) */}
+          <div className="file-browser-entries">
+            {loading && dirChildren.size === 0 && <div className="file-browser-loading">Loading...</div>}
+            {!loading && error && <div className="file-browser-error">{error}</div>}
+            {!error && dirChildren.size > 0 && visibleEntries.length === 0 && (
+              <div className="file-browser-empty">Empty directory</div>
+            )}
+            {visibleEntries.length > 0 && (
+              <ul className="file-tree-list" role="tree">
+                {visibleEntries.map(item => (
+                  <FileTreeRow
+                    key={item.path}
+                    item={item}
+                    rootPath={rootPath || ''}
+                    gitStatusMap={gitStatusMap}
+                    selected={selectedFile === item.path}
+                    onToggle={handleToggleDir}
+                    onFileClick={handleManualFileClick}
+                  />
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+
+        {/* File viewer */}
+        {selectedFile && (
+          <div className="file-browser-viewer">
+            <div className="file-viewer-header">
+              <span className="file-viewer-path" title={selectedFile}>
+                {selectedFile.split('/').pop()}
+              </span>
+              {fileSize !== null && (
+                <span className="file-viewer-size">{formatSize(fileSize)}</span>
+              )}
+              {fileTruncated && (
+                <span className="file-viewer-truncated">Truncated</span>
+              )}
+              <button
+                type="button"
+                className="file-viewer-close"
+                onClick={handleCloseFile}
+                aria-label="Close file"
+              >
+                &times;
+              </button>
+            </div>
+            {/* #6544 (IDE P3.3 feature A): when a Write/Edit permission is pending
+                for THIS file, surface the #6543 per-hunk pre-write diff here on the
+                viewer — the operator narrows/approves it in the file's own context.
+                Self-gates on features.ide + a matching live write (renders nothing
+                otherwise). Approve/Deny route through the same editedInput seam. */}
+            <ViewerPreWriteReview filePath={selectedFile} />
+            {ideEnabled && fileContent !== null && fileLanguage !== 'image' && (
+              <SymbolsList groups={groupedSymbols} loading={symbolsLoading} onPick={handleSymbolPick} />
+            )}
+            <div
+              className="file-viewer-content"
+              ref={viewerRef}
+              // #9743 — a scroll area WebKit does not make focusable by itself: without a
+              // tab stop a keyboard-only reader cannot scroll an open file. A focusable
+              // scroll container scrolls by itself (arrows, Page Up/Down, Space, Home, End).
+              // role="region" + a name that carries the file, as the chat pane does
+              // (a bare aria-label on a generic div is not reliably announced).
+              role="region"
+              aria-label={`File contents: ${selectedFile.split('/').pop() || selectedFile}`}
+              tabIndex={0}
+              onWheel={handleViewerInteraction}
+              onTouchMove={handleViewerInteraction}
+              onPointerDown={handleViewerInteraction}
+              onKeyDown={handleViewerKeyDown}
+            >
+              {/* #6475 — transient go-to-definition "not found" feedback. */}
+              {defNotFound && (
+                <div className="file-viewer-def-notfound" data-testid="def-not-found" role="status">
+                  Definition not found for <code>{defNotFound}</code>
+                </div>
+              )}
+              {fileLoading && <div className="file-viewer-loading">Loading file...</div>}
+              {!fileLoading && fileError && <div className="file-viewer-error">{fileError}</div>}
+              {!fileLoading && !fileError && fileContent !== null && fileLanguage === 'image' && (
+                <div className="file-viewer-image">
+                  <img
+                    src={fileContent}
+                    alt={selectedFile.split('/').pop() || 'Image preview'}
+                    style={{ maxWidth: '100%', maxHeight: '80vh', objectFit: 'contain' }}
+                  />
+                </div>
+              )}
+              {!fileLoading && !fileError && fileContent !== null && fileLanguage !== 'image' && (
+                <pre
+                  className={ideEnabled ? 'file-viewer-code file-viewer-code--ide' : 'file-viewer-code'}
+                  onClick={handleCodeClick}
+                  title={ideEnabled ? 'Cmd/Ctrl+click a symbol to jump to its definition' : undefined}
+                >
+                  <code>
+                    {highlightedLines
+                      ? highlightedLines.map((tokens, lineIdx) => (
+                          <span key={lineIdx} className="file-viewer-line" data-line={lineIdx + 1}>
+                            <span className="file-viewer-line-num">{lineIdx + 1}</span>
+                            {tokens.map((tok, tokIdx) => (
+                              <span key={tokIdx} className={`syn-${tok.type}`}>{tok.text}</span>
+                            ))}
+                            {'\n'}
+                          </span>
+                        ))
+                      : fileContent
+                    }
+                  </code>
+                </pre>
+              )}
+            </div>
           </div>
         )}
-        {/* Breadcrumbs */}
-        <nav className="file-browser-breadcrumb" aria-label="File browser breadcrumb">
-          {breadcrumbs.map((crumb, i) => (
-            <span key={crumb.path}>
-              {i > 0 && <span className="file-browser-sep">/</span>}
-              {crumb.isLeaf ? (
-                <span className="file-browser-crumb file-browser-crumb--current">
-                  {crumb.label}
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="file-browser-crumb"
-                  onClick={() => handleRevealDir(crumb.path)}
-                >
-                  {crumb.label}
-                </button>
-              )}
-            </span>
-          ))}
-          {gitStatus?.branch && (
-            <span className="file-browser-branch" title={`Branch: ${gitStatus.branch}`}>
-              {gitStatus.branch}
-            </span>
-          )}
-        </nav>
-
-        {/* Collapsible tree (#6470) */}
-        <div className="file-browser-entries">
-          {loading && dirChildren.size === 0 && <div className="file-browser-loading">Loading...</div>}
-          {!loading && error && <div className="file-browser-error">{error}</div>}
-          {!error && dirChildren.size > 0 && visibleEntries.length === 0 && (
-            <div className="file-browser-empty">Empty directory</div>
-          )}
-          {visibleEntries.length > 0 && (
-            <ul className="file-tree-list" role="tree">
-              {visibleEntries.map(item => (
-                <FileTreeRow
-                  key={item.path}
-                  item={item}
-                  rootPath={rootPath || ''}
-                  gitStatusMap={gitStatusMap}
-                  selected={selectedFile === item.path}
-                  onToggle={handleToggleDir}
-                  onFileClick={handleManualFileClick}
-                />
-              ))}
-            </ul>
-          )}
-        </div>
       </div>
-
-      {/* File viewer */}
-      {selectedFile && (
-        <div className="file-browser-viewer">
-          <div className="file-viewer-header">
-            <span className="file-viewer-path" title={selectedFile}>
-              {selectedFile.split('/').pop()}
-            </span>
-            {fileSize !== null && (
-              <span className="file-viewer-size">{formatSize(fileSize)}</span>
-            )}
-            {fileTruncated && (
-              <span className="file-viewer-truncated">Truncated</span>
-            )}
-            <button
-              type="button"
-              className="file-viewer-close"
-              onClick={handleCloseFile}
-              aria-label="Close file"
-            >
-              &times;
-            </button>
-          </div>
-          {/* #6544 (IDE P3.3 feature A): when a Write/Edit permission is pending
-              for THIS file, surface the #6543 per-hunk pre-write diff here on the
-              viewer — the operator narrows/approves it in the file's own context.
-              Self-gates on features.ide + a matching live write (renders nothing
-              otherwise). Approve/Deny route through the same editedInput seam. */}
-          <ViewerPreWriteReview filePath={selectedFile} />
-          {ideEnabled && fileContent !== null && fileLanguage !== 'image' && (
-            <SymbolsList groups={groupedSymbols} loading={symbolsLoading} onPick={handleSymbolPick} />
-          )}
-          <div
-            className="file-viewer-content"
-            ref={viewerRef}
-            // #9743 — a scroll area WebKit does not make focusable by itself: without a
-            // tab stop a keyboard-only reader cannot scroll an open file. A focusable
-            // scroll container scrolls by itself (arrows, Page Up/Down, Space, Home, End).
-            // role="region" + a name that carries the file, as the chat pane does
-            // (a bare aria-label on a generic div is not reliably announced).
-            role="region"
-            aria-label={`File contents: ${selectedFile.split('/').pop() || selectedFile}`}
-            tabIndex={0}
-            onWheel={handleViewerInteraction}
-            onTouchMove={handleViewerInteraction}
-            onPointerDown={handleViewerInteraction}
-            onKeyDown={handleViewerKeyDown}
-          >
-            {/* #6475 — transient go-to-definition "not found" feedback. */}
-            {defNotFound && (
-              <div className="file-viewer-def-notfound" data-testid="def-not-found" role="status">
-                Definition not found for <code>{defNotFound}</code>
-              </div>
-            )}
-            {fileLoading && <div className="file-viewer-loading">Loading file...</div>}
-            {!fileLoading && fileError && <div className="file-viewer-error">{fileError}</div>}
-            {!fileLoading && !fileError && fileContent !== null && fileLanguage === 'image' && (
-              <div className="file-viewer-image">
-                <img
-                  src={fileContent}
-                  alt={selectedFile.split('/').pop() || 'Image preview'}
-                  style={{ maxWidth: '100%', maxHeight: '80vh', objectFit: 'contain' }}
-                />
-              </div>
-            )}
-            {!fileLoading && !fileError && fileContent !== null && fileLanguage !== 'image' && (
-              <pre
-                className={ideEnabled ? 'file-viewer-code file-viewer-code--ide' : 'file-viewer-code'}
-                onClick={handleCodeClick}
-                title={ideEnabled ? 'Cmd/Ctrl+click a symbol to jump to its definition' : undefined}
-              >
-                <code>
-                  {highlightedLines
-                    ? highlightedLines.map((tokens, lineIdx) => (
-                        <span key={lineIdx} className="file-viewer-line" data-line={lineIdx + 1}>
-                          <span className="file-viewer-line-num">{lineIdx + 1}</span>
-                          {tokens.map((tok, tokIdx) => (
-                            <span key={tokIdx} className={`syn-${tok.type}`}>{tok.text}</span>
-                          ))}
-                          {'\n'}
-                        </span>
-                      ))
-                    : fileContent
-                  }
-                </code>
-              </pre>
-            )}
-          </div>
-        </div>
-      )}
     </div>
   )
 }

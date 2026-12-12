@@ -179,8 +179,8 @@ const SHEBANG = /^#!(?:\/usr\/bin\/env[ \t]+|\/(?:usr\/)?bin\/)(bash|node)[ \t]*
  * scripts/lib/assert-test-count.mjs guards, one layer up from here.
  */
 const EXCLUDED_HARNESSES = [
-  // node:test too (#9743): Dashboard Smoke runs it by name and checks its TAP
-  // summary with assert-test-count.mjs (minimum 10 browser cases).
+  // node:test too (#9743, #9733): Dashboard Smoke runs it by name and checks its TAP
+  // summary with assert-test-count.mjs (minimum 28 browser cases).
   'packages/dashboard/scripts/files-layout.test.mjs',
   // node:test as well (#8618): the Dashboard Smoke job runs it by name and
   // checks its TAP summary with assert-test-count.mjs (minimum 15 browser cases).

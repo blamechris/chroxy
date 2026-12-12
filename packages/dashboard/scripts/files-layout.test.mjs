@@ -87,6 +87,38 @@ async function tabToViewer(page) {
   return stops
 }
 
+// Every box the narrow-window cases compare, read in one pass from the page.
+async function measureFiles(page) {
+  return page.evaluate(() => {
+    const box = e => { const r = e.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height } }
+    const q = sel => document.querySelector(sel)
+    const panel = q('[data-testid="file-browser-panel"]')
+    const tree = q('.file-browser-tree')
+    const viewer = q('.file-browser-viewer')
+    const content = q('.file-viewer-content')
+    const entries = q('.file-browser-entries')
+    const parts = row => [['name', '.file-tree-name'], ['git', '.file-tree-git'], ['count', '.file-tree-count'], ['size', '.file-tree-size']]
+      .flatMap(([kind, sel]) => [...row.querySelectorAll(sel)].map(e => ({ kind, ...box(e), scrollWidth: e.scrollWidth, clientWidth: e.clientWidth, clipped: e.scrollWidth > e.clientWidth + 1 })))
+    const badge = q('.file-browser-branch')
+    return {
+      vw: innerWidth,
+      vh: innerHeight,
+      pageScrollWidth: document.documentElement.scrollWidth,
+      panel: box(panel),
+      panelScrollWidth: panel.scrollWidth,
+      tree: box(tree),
+      treeScrollWidth: tree.scrollWidth,
+      viewer: box(viewer),
+      content: box(content),
+      entries: box(entries),
+      entriesOverflowY: getComputedStyle(entries).overflowY,
+      contentOverflowY: getComputedStyle(content).overflowY,
+      rows: [...document.querySelectorAll('.file-tree-btn')].map(row => ({ name: row.querySelector('.file-tree-name')?.textContent ?? '', ...box(row), parts: parts(row) })),
+      badge: badge ? { ...box(badge), scrollWidth: badge.scrollWidth, clientWidth: badge.clientWidth, clipped: badge.scrollWidth > badge.clientWidth + 1 } : null,
+    }
+  })
+}
+
 describe('IDE Files view layout (#9743, #9733)', () => {
   before(async () => {
     vite = await createServer({
@@ -245,5 +277,113 @@ describe('IDE Files view layout (#9743, #9733)', () => {
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2)
       assert.equal(await toggle.getAttribute('data-follow-state'), 'paused', 'a pointer press pauses Follow')
     }))
+
+    // ---- #9733: the tree column fits the panel on narrow windows ----
+    //
+    // Nothing here is a width in pixels: the panel's own box is the measure. At the widths below the
+    // page's sidebar leaves the panel 234px (390) and 192px (320) wide; the layout stacks the tree
+    // above the viewer when the PANEL is narrow, whatever the window or the sidebar says.
+    for (const [width, height] of [[1280, 800], [390, 700], [320, 568]]) {
+      const name = `${width}px window`
+      test(`${name}: the tree and the viewer lie inside the Files panel and nothing scrolls sideways${tag}`, () => withApp(width, height, async (page) => {
+        const m = await measureFiles(page)
+        const inside = (b, p) => b.left >= p.left - 0.5 && b.right <= p.right + 0.5 && b.top >= p.top - 0.5 && b.bottom <= p.bottom + 0.5
+        assert.ok(m.panel.width > 0 && m.tree.width > 0 && m.viewer.width > 0, `the panel, the tree and the viewer are laid out (${JSON.stringify([m.panel.width, m.tree.width, m.viewer.width])})`)
+        assert.ok(inside(m.tree, m.panel), `the tree column lies inside the panel (tree ${m.tree.left.toFixed(1)}-${m.tree.right.toFixed(1)}, panel ${m.panel.left.toFixed(1)}-${m.panel.right.toFixed(1)})`)
+        assert.ok(inside(m.viewer, m.panel), 'the viewer lies inside the panel')
+        assert.ok(m.panelScrollWidth <= m.panel.width + 0.5, `the panel does not scroll sideways (${m.panelScrollWidth} > ${m.panel.width})`)
+        assert.ok(m.treeScrollWidth <= m.tree.width + 0.5, `the tree column does not scroll sideways (${m.treeScrollWidth} > ${m.tree.width})`)
+        assert.ok(m.pageScrollWidth <= m.vw + 0.5, `the page does not scroll sideways (${m.pageScrollWidth} > ${m.vw})`)
+      }))
+
+      test(`${name}: no row, size or branch badge reaches past the tree column's edge, and none is clipped${tag}`, () => withApp(width, height, async (page) => {
+        const m = await measureFiles(page)
+        assert.ok(m.rows.length >= 4, `the tree shows its rows (${m.rows.length})`)
+        const out = []
+        for (const r of m.rows) {
+          for (const part of r.parts) {
+            if (part.right > m.tree.right + 0.5 || part.left < m.tree.left - 0.5) out.push(`${r.name} / ${part.kind}: ${part.left.toFixed(1)}-${part.right.toFixed(1)} past ${m.tree.left.toFixed(1)}-${m.tree.right.toFixed(1)}`)
+            // A size or a git badge is either shown whole or not at all: never cut mid-text.
+            if (part.kind !== 'name' && part.clipped) out.push(`${r.name} / ${part.kind} is clipped (${part.scrollWidth} > ${part.clientWidth})`)
+          }
+        }
+        assert.deepEqual(out, [], 'row content leaves the tree column or is cut')
+        assert.ok(m.rows.some(r => r.parts.some(p => p.kind === 'size')), 'file sizes are in the rows')
+        assert.ok(m.badge, 'the branch badge is shown')
+        assert.ok(m.badge.left >= m.tree.left - 0.5 && m.badge.right <= m.tree.right + 0.5, `the branch badge lies inside the tree column (${m.badge.left.toFixed(1)}-${m.badge.right.toFixed(1)})`)
+        assert.ok(!m.badge.clipped, `the branch badge is not cut (${m.badge.scrollWidth} > ${m.badge.clientWidth})`)
+      }))
+    }
+
+    test(`a wide window puts the tree beside the viewer; a narrow one stacks the tree above it, and the viewer keeps most of the height${tag}`, async () => {
+      const read = (width, height) => {
+        let m
+        return withApp(width, height, async (page) => { m = await measureFiles(page) }).then(() => m)
+      }
+      const wide = await read(1280, 800)
+      assert.ok(wide.tree.right <= wide.viewer.left + 0.5, 'wide: the tree is left of the viewer')
+      assert.ok(Math.abs(wide.tree.top - wide.viewer.top) <= 1, 'wide: the tree and the viewer share the top')
+      // 800px tall: under a 568px window the shell's own rows (header, tabs, footer) leave the Files panel about a
+      // hundred pixels, which no split of it can make usable; the widths are what this case is about.
+      for (const [width, height] of [[390, 800], [320, 800]]) {
+        const m = await read(width, height)
+        const label = `${width}px`
+        assert.ok(m.tree.bottom <= m.viewer.top + 0.5, `${label}: the tree is above the viewer (tree bottom ${m.tree.bottom.toFixed(1)}, viewer top ${m.viewer.top.toFixed(1)})`)
+        assert.ok(Math.abs(m.tree.width - m.panel.width) <= 1, `${label}: the tree takes the panel's width (${m.tree.width.toFixed(1)} of ${m.panel.width.toFixed(1)})`)
+        assert.ok(Math.abs(m.viewer.width - m.panel.width) <= 1, `${label}: the viewer takes the panel's width`)
+        assert.ok(m.tree.height <= m.panel.height * 0.5 + 1, `${label}: the tree leaves the viewer at least half of the panel (tree ${m.tree.height.toFixed(1)} of ${m.panel.height.toFixed(1)})`)
+        assert.ok(m.viewer.height >= m.panel.height * 0.5 - 1, `${label}: the viewer keeps at least half of the panel (${m.viewer.height.toFixed(1)} of ${m.panel.height.toFixed(1)})`)
+        assert.ok(m.content.height >= m.rows[0].height - 0.5, `${label}: the viewer body shows at least one line's worth (${m.content.height.toFixed(1)})`)
+      }
+    })
+
+    test(`stacked, the tree column and the viewer scroll on their own, every row is reachable and the panel does not move${tag}`, () => withApp(320, 800, async (page) => {
+      const r = await page.evaluate(() => {
+        const panel = document.querySelector('[data-testid="file-browser-panel"]')
+        const tree = document.querySelector('.file-browser-tree')
+        const content = document.querySelector('.file-viewer-content')
+        const out = { treeOverflow: getComputedStyle(tree).overflowY, contentOverflow: getComputedStyle(content).overflowY }
+        content.scrollTop = 10000
+        out.viewerScrolled = content.scrollTop
+        // Give the tree more rows than its box holds, then scroll it to the end: the last row is
+        // inside the tree's box, and the viewer keeps its position.
+        const list = tree.querySelector('ul')
+        for (let i = 0; i < 40; i++) list.appendChild(list.firstElementChild.cloneNode(true))
+        const viewerBefore = content.scrollTop
+        tree.scrollTop = 100000
+        out.treeScrolled = tree.scrollTop
+        const last = list.lastElementChild.getBoundingClientRect()
+        const box = tree.getBoundingClientRect()
+        out.lastRowInside = last.top >= box.top - 0.5 && last.bottom <= box.bottom + 0.5
+        out.viewerAfter = content.scrollTop - viewerBefore
+        out.panelScrolled = panel.scrollTop + document.documentElement.scrollTop + document.body.scrollTop
+        out.panelSideways = panel.scrollWidth - panel.clientWidth
+        return out
+      })
+      assert.ok(r.treeOverflow === 'auto' || r.treeOverflow === 'scroll', `the tree column scrolls (${r.treeOverflow})`)
+      assert.ok(r.contentOverflow === 'auto' || r.contentOverflow === 'scroll', `the viewer scrolls (${r.contentOverflow})`)
+      assert.ok(r.viewerScrolled > 0, `the viewer scrolls on its own (${r.viewerScrolled})`)
+      assert.ok(r.treeScrolled > 0, `the tree column scrolls on its own (${r.treeScrolled})`)
+      assert.ok(r.lastRowInside, 'scrolled to the end, the last tree row is inside the tree column')
+      assert.equal(r.viewerAfter, 0, 'scrolling the tree does not move the viewer')
+      assert.equal(r.panelScrolled, 0, 'neither scroll moved the panel or the page')
+      assert.ok(r.panelSideways <= 1, 'the panel does not scroll sideways')
+    }))
+
+    test(`the layout follows the panel: from a narrow window to a wide one the viewer is never narrower than the tree and nothing scrolls sideways${tag}`, async () => {
+      const seen = []
+      for (const width of [320, 390, 500, 640, 760, 900, 1100, 1280]) {
+        await withApp(width, 800, async (page) => {
+          const m = await measureFiles(page)
+          const stacked = m.viewer.top >= m.tree.bottom - 0.5
+          seen.push(`${width}: panel ${m.panel.width.toFixed(0)} ${stacked ? 'stacked' : 'beside'}`)
+          if (!stacked) assert.ok(m.viewer.width >= m.tree.width - 0.5, `${width}px window: side by side, the viewer (${m.viewer.width.toFixed(1)}) is narrower than the tree (${m.tree.width.toFixed(1)})`)
+          assert.ok(m.tree.right <= m.panel.right + 0.5 && m.viewer.right <= m.panel.right + 0.5, `${width}px window: tree and viewer lie inside the panel`)
+          assert.ok(m.pageScrollWidth <= m.vw + 0.5 && m.panelScrollWidth <= m.panel.width + 0.5, `${width}px window: nothing scrolls sideways`)
+        })
+      }
+      // The sweep crosses the switch: both layouts were measured.
+      assert.ok(seen.some(x => x.endsWith('stacked')) && seen.some(x => x.endsWith('beside')), `both layouts occurred (${seen.join('; ')})`)
+    })
   }
 })

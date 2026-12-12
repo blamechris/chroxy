@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dashboard: in the IDE Files view the tree column no longer outgrows a narrow panel: when the panel is under 560px wide (a phone-sized window, whatever the sidebar's width) the tree sits above the viewer, full width, so file sizes and the branch badge are no longer cut off and the panel does not scroll sideways (#9733).
 - Dashboard: the file viewer in the IDE Files view takes keyboard focus by Tab in the desktop app (WebKit) as well as in Chromium, with a visible focus ring and a name that includes the file, so an open file can be scrolled with the arrow keys, Page Up and Down, Space, Home and End; the viewer is the one scroller, so long lines scroll sideways from the keyboard too (#9743).
 - A Codex patch the person declined or that failed to apply, and a Gemini tool call that failed, now reach clients as errors (`isError` on the tool result); before, the result looked like a success, so the card was not styled as a failure and the dashboard's Follow mode treated the file as changed.
 - Dashboard: the New Session permission select lists Plan by the provider chosen in the dialog, not by whether the daemon has a session, and shows it disabled with the reason where that provider has no plan mode (#9729).
