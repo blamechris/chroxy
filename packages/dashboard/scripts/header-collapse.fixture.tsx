@@ -4,7 +4,6 @@ import '../src/theme/global.css'
 import '../src/theme/components.css'
 import { formatThinkingLevelLabel } from '@chroxy/protocol'
 import { AppHeader, type AppHeaderProps } from '../src/components/AppHeader'
-import { ReconnectBanner, type ReconnectBannerProps } from '../src/components/ReconnectBanner'
 
 // #8629: mount the REAL AppHeader (every zone: logo/version/status dot, the
 // model/permission/sandbox/thinking/effective controls, the dev-preview and CI
@@ -137,31 +136,8 @@ const props = {
 // The header is a grid item of the real shell (`#app.with-sidebar`): its width and
 // minimum size are decided by the shell's grid, and the default 240px sidebar takes a
 // phone's width before the header does, so the header is mounted in that grid.
-//
-// ?banner=<state> also mounts the REAL ReconnectBanner as the grid's first row, in one of the
-// states the dashboard puts it in (#9707): `reconnecting` (attempt counter), `restarting`
-// (countdown and detail line), `down` (server_down, one control), `disconnected` (a long
-// connection error as the message) and `start-server` (a second control, as in the desktop app).
-const BANNER = params.get('banner')
-const noopRetry = () => {}
-const BANNERS: Record<string, ReconnectBannerProps> = {
-  reconnecting: { visible: true, attempt: 2, maxAttempts: 5, onRetry: noopRetry },
-  restarting: { visible: true, attempt: 1, maxAttempts: 5, message: 'Server restarting...', restartEtaMs: 600000, restartingSince: Date.now(), shutdownReason: 'restart', onRetry: noopRetry },
-  down: { visible: true, attempt: 5, maxAttempts: 5, terminal: true, message: 'Server appears to be down', onRetry: noopRetry },
-  disconnected: {
-    visible: true, attempt: 0, maxAttempts: 5, terminal: true,
-    message: 'The connection was closed by the server before the handshake finished, and the dashboard could not tell why.',
-    onRetry: noopRetry,
-  },
-  'start-server': { visible: true, attempt: 5, maxAttempts: 5, terminal: true, message: 'Server appears to be down', onRetry: noopRetry, onStartServer: noopRetry },
-}
-if (BANNER !== null && !Object.prototype.hasOwnProperty.call(BANNERS, BANNER)) {
-  throw new Error(`header-collapse fixture: unknown ?banner=${BANNER}`)
-}
-
 createRoot(document.getElementById('root')!).render(
   <div id="app" className="with-sidebar">
-    {BANNER !== null && <ReconnectBanner {...BANNERS[BANNER]!} />}
     <AppHeader {...props} />
     <aside className="sidebar" style={{ width: 240 }} />
     <div className="main-wrapper" />

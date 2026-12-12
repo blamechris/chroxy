@@ -2545,6 +2545,12 @@ export function App() {
     sendInterrupt()
   }, [sendInterrupt])
 
+  // #9708: a "Stop this turn?" dialog cannot outlive the connection it would send over. When the phase
+  // leaves `connected` it closes by itself; the composer's Stop sentence says why Stop is unavailable.
+  useEffect(() => {
+    if (pendingInterruptConfirm != null && connectionPhase !== 'connected') dismissInterruptConfirm()
+  }, [pendingInterruptConfirm, connectionPhase, dismissInterruptConfirm])
+
   const handleNewSession = useCallback(() => {
     // #5217 — plain new session via the shared opener (no investigation seed).
     openCreateSession()

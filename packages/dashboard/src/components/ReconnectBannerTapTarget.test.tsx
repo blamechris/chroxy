@@ -62,6 +62,18 @@ describe('ReconnectBanner tap targets (#9707)', () => {
     expect(lastValue(bodies, 'max-height') === null, 'no max-height declared').toBe(true)
   })
 
+  // #9708: the other Stop controls are full-size targets too, and stay so while disabled.
+  for (const selector of ['.btn-interrupt', '.cr-interrupt-btn']) {
+    test(`${selector}: min-height and min-width are 44px and no height cap is declared`, () => {
+      const bodies = rulesFor(selector)
+      expect(bodies.length > 0, `a rule names ${selector}`).toBe(true)
+      expect(lastValue(bodies, 'min-height') === '44px', 'min-height is 44px').toBe(true)
+      expect(lastValue(bodies, 'min-width') === '44px', 'min-width is 44px').toBe(true)
+      expect(lastValue(bodies, 'height') === null, 'no height declared').toBe(true)
+      expect(lastValue(bodies, 'max-height') === null, 'no max-height declared').toBe(true)
+    })
+  }
+
   for (const [name, props] of STATES) {
     test(`${name}: every button in the banner carries btn-retry`, () => {
       render(<ReconnectBanner {...props} />)

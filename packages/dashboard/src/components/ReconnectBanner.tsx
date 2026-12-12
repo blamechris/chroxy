@@ -182,14 +182,19 @@ export function ReconnectBanner({
       data-testid="reconnect-banner"
       {...(announce ? { role: 'status', 'aria-live': 'polite' as const } : {})}
     >
-      <span className="reconnect-message">
-        {statusText}{terminal || maxAttempts === null ? '' : ` (attempt ${attempt}/${maxAttempts})`}
-      </span>
-      {detail && (
-        <span className="reconnect-detail" data-testid="reconnect-detail">
-          {detail}
+      {/* One text block (message, then the restart detail under it) so the buttons share its row
+          where they fit, instead of the detail taking a row of its own: the banner is the first row
+          of the page, and every pixel of it is taken from the chat and the composer (#9707). */}
+      <div className="reconnect-text">
+        <span className="reconnect-message">
+          {statusText}{terminal || maxAttempts === null ? '' : ` (attempt ${attempt}/${maxAttempts})`}
         </span>
-      )}
+        {detail && (
+          <span className="reconnect-detail" data-testid="reconnect-detail">
+            {detail}
+          </span>
+        )}
+      </div>
       {onStartServer && (
         <button
           className="btn-retry"

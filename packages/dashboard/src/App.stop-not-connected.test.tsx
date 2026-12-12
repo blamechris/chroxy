@@ -8,13 +8,14 @@
  * still running, Stop is live again without a reload.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, cleanup } from '@testing-library/react'
+import { render, screen, fireEvent, cleanup, renderHook } from '@testing-library/react'
 import { COMPOSER_DISABLED_REASONS, STOP_DISABLED_REASONS } from '@chroxy/store-core'
 import type { ChatMessage, ConnectionPhase } from '@chroxy/store-core'
 import { App } from './App'
 import { useConnectionStore, createEmptySessionState } from './store/connection'
 import { setStore, drainMessageQueue, clearMessageQueue, _testQueueInternals } from './store/message-handler'
 import type { SessionState } from './store/types'
+import { useCommands } from './store/commands'
 
 vi.mock('./hooks/useVoiceInput', () => ({
   useVoiceInput: () => ({ isRecording: false, transcript: '', error: null, isAvailable: false, engine: 'none' as const, start: vi.fn(), stop: vi.fn() }),
@@ -65,11 +66,11 @@ const bubbles = () => useConnectionStore.getState().sessionStates.s1!.messages.m
 // (a Record over the type), not a hand-picked list.
 const PHASES = Object.keys(COMPOSER_DISABLED_REASONS) as Array<keyof typeof STOP_DISABLED_REASONS>
 
-beforeEach(() => { sent = []; clearMessageQueue(); setStore(useConnectionStore as never) })
+beforeEach(() => { sent = []; clearMessageQueue(); setStore(useConnectionStore as never); useConnectionStore.setState({ serverErrors: [] } as never) })
 afterEach(() => {
   cleanup()
   clearMessageQueue()
-  useConnectionStore.setState({ pendingInterruptConfirm: null, socket: null, sessionStates: {}, sessions: [], activeSessionId: null, connectionPhase: 'disconnected' } as never)
+  useConnectionStore.setState({ pendingInterruptConfirm: null, socket: null, sessionStates: {}, sessions: [], activeSessionId: null, connectionPhase: 'disconnected', serverErrors: [] } as never)
 })
 
 describe('Stop while not connected (#9708)', () => {
@@ -169,5 +170,99 @@ describe('Stop while not connected (#9708)', () => {
     expect(describedTexts(stop())).toEqual([])
     fireEvent.click(stop())
     expect(interrupts()).toEqual([{ type: 'interrupt', sessionId: 's1' }])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// One visible answer for a Stop that was not sent, from every door (#9708).
+// ---------------------------------------------------------------------------
+describe('a Stop that was not sent says so, from every door (#9708)', () => {
+  const errors = () => useConnectionStore.getState().serverErrors.map((e) => e.message)
+  // A turn that has produced no output yet, so a Stop from a connected page opens the confirm dialog.
+  const awaitingFirstOutput = { streamingMessageId: null, messages: [msg('u1', 'user_input'), msg('thinking', 'thinking', '')], queuedMessages: [] }
+  const refusingSocket = () => {
+    const socket = makeSocket(WebSocket.OPEN)
+    ;(socket.send as ReturnType<typeof vi.fn>).mockImplementation(() => { throw new Error('closing') })
+    return socket
+  }
+
+  for (const phase of PHASES) {
+    it(`${phase}: the store door shows the Stop sentence for the phase once, and sends and queues nothing`, () => {
+      seed(phase, makeSocket(WebSocket.CLOSED))
+      expect(useConnectionStore.getState().sendInterrupt()).toBe(false)
+      expect(errors()).toEqual([STOP_DISABLED_REASONS[phase]])
+      expect(useConnectionStore.getState().serverErrors[0]!.severity).toBe('warning')
+      expect(interrupts()).toHaveLength(0)
+      expect(_testQueueInternals.getQueue()).toHaveLength(0)
+    })
+
+    it(`${phase}: the palette's Interrupt entry and Cmd+. give the same answer`, () => {
+      seed(phase, makeSocket(WebSocket.CLOSED))
+      const { result } = renderHook(() => useCommands())
+      result.current.find((c) => c.id === 'interrupt')!.action()
+      expect(errors()).toEqual([STOP_DISABLED_REASONS[phase]])
+      render(<App />)
+      fireEvent.keyDown(document, { key: '.', metaKey: true })
+      fireEvent.keyDown(document, { key: '.', ctrlKey: true })
+      expect(errors().every((m) => m === STOP_DISABLED_REASONS[phase])).toBe(true)
+      expect(errors().length >= 2, 'the shortcut reached the door').toBe(true)
+      expect(interrupts()).toHaveLength(0)
+    })
+  }
+
+  it('a Stop with no turn running stays silent while not connected', () => {
+    seed('reconnecting', makeSocket(WebSocket.CLOSED), { isIdle: true, streamingMessageId: null, messages: [msg('u1', 'user_input'), msg('r1', 'response', 'done')], queuedMessages: [] })
+    expect(useConnectionStore.getState().sendInterrupt()).toBe(false)
+    expect(errors()).toEqual([])
+  })
+
+  it('the composer\'s Stop in the window where the phase still says connected but the socket is not open says it was not sent', () => {
+    seed('connected', makeSocket(WebSocket.CLOSED))
+    render(<App />)
+    expect(stop().disabled).toBe(false)
+    fireEvent.click(stop())
+    expect(errors()).toEqual(['Stop was not sent. The turn may still be running.'])
+    expect(interrupts()).toHaveLength(0)
+    expect(queued()).toEqual(['q1'])
+    expect(screen.getByText('Stop was not sent. The turn may still be running.')).toBeInTheDocument()
+  })
+
+  it('the "Stop this turn?" dialog closes by itself when the connection drops, and nothing is sent or queued', () => {
+    seed('connected', makeSocket(WebSocket.OPEN), awaitingFirstOutput)
+    const { rerender } = render(<App />)
+    fireEvent.click(stop())
+    expect(screen.getByText('Stop this turn?')).toBeInTheDocument()
+    useConnectionStore.setState({ connectionPhase: 'reconnecting', socket: makeSocket(WebSocket.CLOSED) } as never)
+    rerender(<App />)
+    expect(screen.queryByText('Stop this turn?')).toBeNull()
+    expect(useConnectionStore.getState().pendingInterruptConfirm).toBeNull()
+    expect(interrupts()).toHaveLength(0)
+    expect(_testQueueInternals.getQueue()).toHaveLength(0)
+    // The composer says why Stop cannot be pressed now.
+    expect(stop().disabled).toBe(true)
+    expect(screen.getByTestId('input-bar-stop-status').textContent).toBe(STOP_DISABLED_REASONS.reconnecting)
+  })
+
+  it('the dialog\'s Stop on an open socket that refuses the frame tells the person it was not sent', () => {
+    seed('connected', refusingSocket(), awaitingFirstOutput)
+    render(<App />)
+    fireEvent.click(stop())
+    expect(screen.getByText('Stop this turn?')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Stop turn' }))
+    expect(screen.queryByText('Stop this turn?')).toBeNull()
+    expect(errors()).toEqual(['Stop was not sent. The turn may still be running.'])
+    expect(screen.getByText('Stop was not sent. The turn may still be running.')).toBeInTheDocument()
+    expect(_testQueueInternals.getQueue()).toHaveLength(0)
+    expect(useConnectionStore.getState().sessionStates.s1!.streamingMessageId).toBeNull()
+  })
+
+  it('the dialog\'s Stop sends one interrupt and shows nothing when the socket is open', () => {
+    const socket = makeSocket(WebSocket.OPEN)
+    seed('connected', socket, awaitingFirstOutput)
+    render(<App />)
+    fireEvent.click(stop())
+    fireEvent.click(screen.getByRole('button', { name: 'Stop turn' }))
+    expect(interrupts()).toEqual([{ type: 'interrupt', sessionId: 's1' }])
+    expect(errors()).toEqual([])
   })
 })

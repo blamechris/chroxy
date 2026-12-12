@@ -5867,10 +5867,20 @@ button.sidebar-token-view-session-row:hover {
   gap: 10px;
 }
 
-/* A basis keeps a long reason (an error sentence) from squeezing the buttons
-   out of a narrow window: past it the buttons wrap under the message. */
+/* The message and, in restart mode, its detail line. A basis keeps a long reason
+   (an error sentence) from squeezing the buttons out of a narrow window: past it
+   the buttons wrap under the text. The basis is small so that, in a phone-width
+   window, a single 44px button still sits beside the text instead of under it. */
+.reconnect-text {
+  flex: 1 1 8rem;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
 .reconnect-message {
-  flex: 1 1 12rem;
   min-width: 0;
 }
 
@@ -14824,6 +14834,7 @@ button.sidebar-token-view-session-row:hover {
 
 .cr-activity-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -14834,9 +14845,12 @@ button.sidebar-token-view-session-row:hover {
   margin-bottom: 4px;
 }
 
-/* #5272: whole-turn interrupt for the drill-down's session. */
+/* #5272: whole-turn interrupt for the drill-down's session. #9708: a 44px target, and greyed
+   (with its reason beside it) while the dashboard is not connected. */
 .cr-interrupt-btn {
   flex-shrink: 0;
+  min-height: 44px;
+  min-width: 44px;
   padding: 2px 8px;
   font-size: 10px;
   text-transform: uppercase;
@@ -14848,7 +14862,17 @@ button.sidebar-token-view-session-row:hover {
   cursor: pointer;
 }
 
-.cr-interrupt-btn:hover,
+.cr-activity-heading .disabled-reason {
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+.cr-interrupt-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.cr-interrupt-btn:hover:not(:disabled),
 .cr-interrupt-btn:focus-visible {
   background: var(--danger-bg, rgba(220, 38, 38, 0.12));
   border-color: var(--danger, #dc2626);

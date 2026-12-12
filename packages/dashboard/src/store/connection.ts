@@ -88,7 +88,7 @@ import {
 } from './server-registry';
 import { armDaemonUpdateWatchdog, clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
 import { stripAnsi, filterThinking, nextMessageId, createEmptyConnectionScope, createEmptySessionPanels, createEmptyConnectionReadings, createEmptyDaemonSnapshots, emptyProviderConnection, createEmptyInFlightMarkers, getOwn, createEmptyFlatSessionMirror, createEmptySessionState, isSessionListed, isClaudeTuiSession } from './utils';
-import { isSessionStarting, buildFolderTrustRequest } from '@chroxy/store-core';
+import { isSessionStarting, buildFolderTrustRequest, deriveStopDisabledReason } from '@chroxy/store-core';
 import { registerSummarizeRequest, cancelSummarizeRequest, rejectAllSummarizeRequests } from './summarizeRequests';
 import { armSchedulerRequest, failAllSchedulerRequests, SCHEDULER_DISCONNECT_ERROR } from './scheduledTaskRequests';
 import { formatQuestionAnswerSummary } from '../utils/questionAnswerSummary';
@@ -4721,11 +4721,24 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // touched locally, so the turn and its queued follow-ups still look like what
     // they are on the daemon. The Stop button is disabled in this state; this is
     // what the other doors (Cmd+., the palette, the Control Room) get.
-    if (!(socket && socket.readyState === WebSocket.OPEN)) {
-      // A confirm dialog left open by a Stop from before the drop can no longer send; close it.
+    // #9708: ONE answer for a Stop that was not sent, for every door (the composer's Stop and Escape,
+    // Cmd+., the palette's Interrupt, the Control Room's Interrupt turn, the "Stop this turn?" dialog):
+    // close a confirm dialog that can no longer send, and, when a turn really is running, say so with
+    // the Stop sentence for the phase (a plain one when the phase is connected but the frame was
+    // refused). A Stop pressed with nothing running stays silent, as it always was.
+    const notSent = (): false => {
       if (get().pendingInterruptConfirm) set({ pendingInterruptConfirm: null });
+      const running = sid ? get().sessionStates[sid] : undefined;
+      if (running && hasInterruptibleWork(running, Date.now())) {
+        get().addServerError(
+          deriveStopDisabledReason(get().connectionPhase) ?? 'Stop was not sent. The turn may still be running.',
+          undefined,
+          'warning',
+        );
+      }
       return false;
-    }
+    };
+    if (!(socket && socket.readyState === WebSocket.OPEN)) return notSent();
     // #8703: the single door for every dashboard Stop (Escape, the Stop button,
     // Cmd+., the palette, the Control Room). Before the turn's first output a
     // Stop ends it before it starts, so ask first: park the target for the
@@ -4743,7 +4756,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // #6308: wsSend returns false on a closing socket. Nothing has been touched
     // yet, so the turn keeps looking like the running turn it still is, and the
     // interrupt is not queued for later (#9708).
-    if (!wsSend(socket, payload)) return false;
+    if (!wsSend(socket, payload)) return notSent();
     // #5938 — Stop clears the outgoing queue too (server policy #5936: a
     // deliberate interrupt cancels pending follow-ups rather than auto-firing
     // them). Drop the queued bubbles + entries optimistically so they don't
