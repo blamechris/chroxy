@@ -111,6 +111,9 @@ export {
   deriveRestoreDraftReason,
   SESSION_STARTING_TEXT,
   SESSION_STARTING_REASON,
+  deriveCreatePermissionModeOptions,
+  permissionModeSupport,
+  STANDARD_PERMISSION_MODES,
 } from './disabled-control-reasons'
 export type {
   BlockedConnectionInput,
@@ -119,6 +122,9 @@ export type {
   ComposerDisabledPhase,
   ComposerDisabledReasonOptions,
   RestoreDraftInput,
+  CreatePermissionModeOption,
+  CreatePermissionModeOptionsInput,
+  PermissionModeCapabilities,
 } from './disabled-control-reasons'
 export { recoverRejectedComposer, ComposerRecoveryQueue } from './composer-recovery'
 export type { ComposerRecoveryResult } from './composer-recovery'
