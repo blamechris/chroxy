@@ -380,6 +380,7 @@ export function useMessageRenderer(args: UseMessageRendererArgs): (msg: ChatView
           resultImages={storeMsg.toolResultImages}
           childAgentEvents={storeMsg.childAgentEvents}
           terminatedReason={storeMsg.toolResultTerminatedReason}
+          resultIsError={storeMsg.toolResultIsError === true}
         />
       )
     }

@@ -104,6 +104,15 @@ export interface ToolBubbleProps {
    * ever. Absent/false (every live session) changes nothing.
    */
   resultsNotRecorded?: boolean
+  /**
+   * #9744: the tool result is a failure (`toolResultIsError`: a denied call, a
+   * tool that errored). Marks the bubble the way a grouped entry is marked
+   * (error class, `data-error`, a cross, "tool failed" for screen readers).
+   * A call cut off with its turn (`terminatedReason`) wins over this: the
+   * server marks those synthetic results `isError` too, but they never ran to
+   * a verdict (see ToolGroup). Absent/false changes nothing.
+   */
+  resultIsError?: boolean
 }
 
 // #4243: `getInputSummary` and `getPartialSummary` now live in
@@ -143,7 +152,7 @@ export interface ToolBubbleProps {
 // detail-panel path can't drift — the group path previously had no
 // suppression check and leaked the raw AskUserQuestion JSON on claude-tui.
 
-export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: rawResult, serverName, isTail = false, resultImages, childAgentEvents, terminatedReason, resultsNotRecorded = false }: ToolBubbleProps) {
+export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: rawResult, serverName, isTail = false, resultImages, childAgentEvents, terminatedReason, resultsNotRecorded = false, resultIsError: resultIsErrorProp = false }: ToolBubbleProps) {
   // #4313 — tail bubbles mount expanded so the singleton trailing-tool
   // case matches the #4309 tail-group behavior. Initial-state only via
   // the lazy `useState` initializer.
@@ -171,6 +180,8 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
   // (the structured parsers, the collapse pill, the `<pre>`) rather than show both.
   const termination = hasResult && terminatedReason ? describeTurnTermination(terminatedReason) : null
   const result = termination ? undefined : rawResult
+  // #9744: same precedence as ToolGroup's entry: a cut-off call is not "failed".
+  const resultIsError = hasResult && !termination && resultIsErrorProp
   // #6755 — split `hasResult` into its two constituents so the expanded
   // body can render text and images independently (a tool can resolve
   // with either, both, or neither). `hasTextResult` excludes the empty
@@ -314,9 +325,10 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
 
   return (
     <div
-      className={`tool-bubble${expanded ? ' expanded' : ''}${termination ? ' tool-bubble--terminated' : ''}`}
+      className={`tool-bubble${expanded ? ' expanded' : ''}${termination ? ' tool-bubble--terminated' : ''}${resultIsError ? ' tool-bubble--error' : ''}`}
       data-testid={`tool-bubble-${toolUseId}`}
       data-terminated={termination ? 'true' : undefined}
+      data-error={resultIsError ? 'true' : undefined}
       data-tool-id={toolUseId}
       role="button"
       tabIndex={0}
@@ -340,6 +352,20 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
           data-testid={`tool-bubble-pulse-${toolUseId}`}
           aria-hidden="true"
         />
+      )}
+      {/* #9744: visible in the collapsed header; the cross is aria-hidden, so
+          the failure is also spoken (same wording as ToolGroup's entry). */}
+      {resultIsError && (
+        <>
+          <span
+            className="tool-bubble-error-marker"
+            data-testid={`tool-bubble-error-${toolUseId}`}
+            aria-hidden="true"
+          >
+            ✕
+          </span>
+          <span className="sr-only">tool failed</span>
+        </>
       )}
       <span className="tool-name">{formatToolName(toolName, serverName)}</span>
       {summary && (
