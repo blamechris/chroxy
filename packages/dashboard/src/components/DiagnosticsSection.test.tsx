@@ -699,4 +699,103 @@ describe('DiagnosticsSection — corrections (#6786)', () => {
     fireEvent.click(screen.getByTestId('diagnostics-refresh'))
     await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
   })
+
+  it('caps a restored wait at the fresh maximum: a holder end a day ahead shows 60 minutes and comes back after it', async () => {
+    vi.useFakeTimers()
+    // Wait of 24 h recorded by a clock that later moved back.
+    const first = renderSection(stubFetch(async () => jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '3600' })))
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    first.unmount()
+    vi.setSystemTime(Date.now() - 23 * 3600_000)
+    const fetchImpl = stubFetch(async () => jsonResponse(snapshot()))
+    renderSection(fetchImpl)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(fetchImpl).not.toHaveBeenCalled()
+    const text = screen.getByTestId('diagnostics-error').textContent ?? ''
+    expect(text).toContain('about 60 minutes')
+    expect(text.includes('1440')).toBe(false)
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('true')
+    await act(async () => { await vi.advanceTimersByTimeAsync(3601_000) })
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('false')
+  })
+
+  it('records a 429 that lands after the tab closed: a return reads nothing and shows the wait', async () => {
+    let release: (r: Response) => void = () => {}
+    let n = 0
+    const fetchImpl = stubFetch(() => (n++ === 0 ? Promise.resolve(jsonResponse(snapshot())) : new Promise<Response>((r) => { release = r })))
+    const first = renderSection(fetchImpl)
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('diagnostics-refresh'))
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
+    first.unmount()
+    await act(async () => { release(jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '30' })); await Promise.resolve() })
+    renderSection(fetchImpl)
+    await act(async () => { await Promise.resolve() })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('diagnostics-error').textContent).toContain('Refresh works again in about')
+    expect(screen.getByTestId('diagnostics-refresh').getAttribute('aria-disabled')).toBe('true')
+    expect(screen.getByTestId('diagnostics-version').textContent).toBe('9.8.7')
+  })
+
+  it('records a 429 to Copy report that lands after the tab closed', async () => {
+    let release: (r: Response) => void = () => {}
+    const fetchImpl = stubFetch((_input, init) =>
+      (init?.headers as Record<string, string>).Accept === 'text/plain'
+        ? new Promise<Response>((r) => { release = r })
+        : Promise.resolve(jsonResponse(snapshot())),
+    )
+    const first = renderSection(fetchImpl)
+    await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+    fireEvent.click(screen.getByTestId('diagnostics-copy'))
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(2))
+    first.unmount()
+    await act(async () => { release(jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '30' })); await Promise.resolve() })
+    renderSection(fetchImpl)
+    await act(async () => { await Promise.resolve() })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('diagnostics-error').textContent).toContain('Refresh works again in about')
+    expect(screen.getByTestId('diagnostics-copy').getAttribute('aria-disabled')).toBe('true')
+  })
+
+  it('keeps a report that lands after the tab closed, and shows it on a return inside a later wait', async () => {
+    let release: (r: Response) => void = () => {}
+    let n = 0
+    const fetchImpl = stubFetch(() => {
+      n++
+      if (n === 1) return new Promise<Response>((r) => { release = r })
+      return Promise.resolve(jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '30' }))
+    })
+    const a = renderSection(fetchImpl)
+    await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1))
+    a.unmount()
+    await act(async () => { release(jsonResponse(snapshot())); await Promise.resolve() })
+    // The next visit reads and is rate limited ...
+    const b = renderSection(fetchImpl)
+    await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+    b.unmount()
+    // ... and the one after it, inside the wait, still has the report that landed late.
+    renderSection(fetchImpl)
+    await act(async () => { await Promise.resolve() })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(screen.getByTestId('diagnostics-version').textContent).toBe('9.8.7')
+    expect(screen.getByTestId('diagnostics-fetched').textContent).toContain('Showing the last report')
+  })
+
+  it('cuts text on a code point boundary: no lone surrogate before the ellipsis', async () => {
+    const tricky = 'a'.repeat(198) + '\u{1F600}' + 'b'.repeat(10)
+    renderSection(stubFetch(async () => jsonResponse({ error: tricky }, 502)))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+    const text = screen.getByTestId('diagnostics-error').textContent ?? ''
+    expect(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/.test(text)).toBe(false)
+    expect(text.includes('a'.repeat(198) + '\u2026')).toBe(true)
+  })
+
+  it('adds no ellipsis to text of 200 characters or fewer', async () => {
+    const exact = 'c'.repeat(200)
+    renderSection(stubFetch(async () => jsonResponse({ error: exact }, 502)))
+    await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+    const text = screen.getByTestId('diagnostics-error').textContent ?? ''
+    expect(text.includes(exact)).toBe(true)
+    expect(text.includes('c\u2026')).toBe(false)
+  })
 })

@@ -126,12 +126,21 @@ type FetchResult<T> = { ok: true; value: T } | { ok: false; failure: Failure }
  * when another tab opens, and a rate-limit wait (and the last good report) must
  * survive that, or coming back inside the wait would spend a request the daemon
  * just said to hold back.
+ *
+ * It needs no key: one page load talks to one daemon with one token (the fetch
+ * is relative to the page and the token is bound to the page load), and
+ * whatever is shown from it is always labelled with its fetch time.
  */
 const holder: {
   blockedUntil: number | null
   report: DiagnosticsSnapshot | null
   fetchedAt: number | null
 } = { blockedUntil: null, report: null, fetchedAt: null }
+
+/** Record the end of a rate-limit wait, whether or not the tab is still open. */
+function recordWait(seconds: number): void {
+  holder.blockedUntil = Date.now() + seconds * 1000
+}
 
 /** Tests only: forget the wait and the last report between tests. */
 export function resetDiagnosticsHolderForTests(): void {
@@ -144,7 +153,12 @@ export function resetDiagnosticsHolderForTests(): void {
 const MAX_DAEMON_TEXT = 200
 
 function clip(text: string): string {
-  return text.length <= MAX_DAEMON_TEXT ? text : `${text.slice(0, MAX_DAEMON_TEXT - 1).trimEnd()}…`
+  if (text.length <= MAX_DAEMON_TEXT) return text
+  let cut = text.slice(0, MAX_DAEMON_TEXT - 1)
+  // Do not leave half of a surrogate pair before the ellipsis.
+  const last = cut.charCodeAt(cut.length - 1)
+  if (last >= 0xd800 && last <= 0xdbff) cut = cut.slice(0, -1)
+  return `${cut.trimEnd()}…`
 }
 
 /** The first words of the daemon's text report (`formatDiagnosticsText`). */
@@ -443,10 +457,6 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
     }, seconds * 1000)
   }, [])
 
-  const startBlock = useCallback((seconds: number) => {
-    holder.blockedUntil = Date.now() + seconds * 1000
-    armBlock(seconds)
-  }, [armBlock])
 
   /** One GET of the route in the requested form, mapped to a value or a failure. */
   const request = useCallback(
@@ -492,19 +502,25 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
     } finally {
       busyRef.current = false
     }
-    if (!mountedRef.current) return
+    // Record what the daemon answered even when the tab was closed meanwhile,
+    // so a return inside the wait neither reads again nor loses the report.
+    const at = now()
     if (result.ok) {
-      const at = now()
       holder.report = result.value
       holder.fetchedAt = at
+    } else if (result.failure.retrySeconds !== undefined) {
+      recordWait(result.failure.retrySeconds)
+    }
+    if (!mountedRef.current) return
+    if (result.ok) {
       setReport(result.value)
       setFetchedAt(at)
     } else {
       setFailure(result.failure)
-      if (result.failure.retrySeconds !== undefined) startBlock(result.failure.retrySeconds)
+      if (result.failure.retrySeconds !== undefined) armBlock(result.failure.retrySeconds)
     }
     setLoading(false)
-  }, [request, startBlock, now])
+  }, [request, armBlock, now])
 
   const copyReport = useCallback(async () => {
     if (busyRef.current) return
@@ -527,7 +543,10 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
     let status: { ok: boolean; text: string; rateLimited?: boolean }
     if (!result.ok) {
       status = { ok: false, text: `Could not fetch the text report. ${result.failure.message}`, rateLimited: result.failure.retrySeconds !== undefined }
-      if (result.failure.retrySeconds !== undefined && mountedRef.current) startBlock(result.failure.retrySeconds)
+      if (result.failure.retrySeconds !== undefined) {
+        recordWait(result.failure.retrySeconds)
+        if (mountedRef.current) armBlock(result.failure.retrySeconds)
+      }
     } else {
       const copied = await resolvedCopy(result.value).catch(() => false)
       status = copied
@@ -537,7 +556,7 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
     if (!mountedRef.current) return
     setCopyStatus(status)
     setCopying(false)
-  }, [request, resolvedCopy, startBlock])
+  }, [request, resolvedCopy, armBlock])
 
   // The mount effect has no dependencies so a changing `fetchImpl` / `now` prop
   // can never tear down the rate-limit timer; it calls the latest `load`.
@@ -545,7 +564,13 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
   loadRef.current = load
   useEffect(() => {
     mountedRef.current = true
-    const remainingMs = holder.blockedUntil === null ? 0 : holder.blockedUntil - Date.now()
+    let remainingMs = holder.blockedUntil === null ? 0 : holder.blockedUntil - Date.now()
+    if (remainingMs > MAX_RETRY_SECONDS * 1000) {
+      // A clock that moved back inside the wait: never wait longer than a fresh
+      // 429 could ask for.
+      remainingMs = MAX_RETRY_SECONDS * 1000
+      holder.blockedUntil = Date.now() + remainingMs
+    }
     if (remainingMs > 0) {
       // Back inside a rate-limit wait: show it, with the last good report, and
       // read nothing. Only a press of Refresh after the wait reads again.

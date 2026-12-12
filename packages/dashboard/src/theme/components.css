@@ -14124,6 +14124,12 @@ button.sidebar-token-view-session-row:hover {
   cursor: default;
 }
 
+/* The unavailable look wins on hover: the shared .cr-refresh:hover rule only
+   excludes :disabled, which these aria-disabled buttons are not. */
+.cr-refresh.cr-diag-button[aria-disabled='true']:hover {
+  border-color: var(--border-secondary);
+}
+
 .cr-diag-titlerow {
   flex-wrap: wrap;
 }
