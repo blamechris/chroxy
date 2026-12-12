@@ -312,6 +312,26 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
     expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('on')
   })
 
+  it('a pending open already acted on is not applied again when the Files view comes back', () => {
+    followOn()
+    mockPendingOpen = { path: `${ROOT}/src/a.ts`, nonce: 3 }
+    const first = render(<FileBrowserPanel />)
+    expect(mockRequestFileContent).toHaveBeenCalledWith(`${ROOT}/src/a.ts`)
+    loadTree()
+    act(() => { fileContentCallback!(contentReplies(`${ROOT}/src/a.ts`)) })
+    fireEvent.click(screen.getByTestId('follow-toggle')) // resume from the quick-open pause
+    agentReads(`${ROOT}/src/b.ts`)
+    settle()
+    act(() => { fileContentCallback!(contentReplies(`${ROOT}/src/b.ts`)) })
+    expect(mockSessionStates.s1.selectedFilePath).toBe(`${ROOT}/src/b.ts`)
+    first.unmount()
+    // Back to the Files view with the SAME pending open still in the store.
+    render(<FileBrowserPanel />)
+    expect(mockSessionStates.s1.selectedFilePath).toBe(`${ROOT}/src/b.ts`)
+    expect(document.querySelector('.file-viewer-path')!.textContent).toBe('b.ts')
+    expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('on')
+  })
+
   it.each([
     ['an absolute path', `${ROOT}/src/a.ts`],
     ['a relative path', 'src/a.ts'],
@@ -422,6 +442,39 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
       openFollowedFile()
       fireEvent.pointerDown(document.querySelector('.file-viewer-content')!)
       expect(state()).toBe('paused')
+    })
+
+    it.each(['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', ' '])('keyboard reading: %j', (key) => {
+      openFollowedFile()
+      fireEvent.keyDown(document.querySelector('.file-viewer-content')!, { key })
+      expect(state()).toBe('paused')
+    })
+
+    it('keyboard reading: Shift+Space', () => {
+      openFollowedFile()
+      fireEvent.keyDown(document.querySelector('.file-viewer-content')!, { key: ' ', shiftKey: true })
+      expect(state()).toBe('paused')
+    })
+
+    it('Tab, a bare modifier and Ctrl, Meta or Alt chords do not pause', () => {
+      openFollowedFile()
+      const viewer = document.querySelector('.file-viewer-content')!
+      fireEvent.keyDown(viewer, { key: 'Tab' })
+      fireEvent.keyDown(viewer, { key: 'Shift', shiftKey: true })
+      fireEvent.keyDown(viewer, { key: 'Control', ctrlKey: true })
+      fireEvent.keyDown(viewer, { key: 'ArrowDown', ctrlKey: true })
+      fireEvent.keyDown(viewer, { key: 'Home', metaKey: true })
+      fireEvent.keyDown(viewer, { key: 'End', altKey: true })
+      expect(state()).toBe('on')
+    })
+
+    it('with Follow off a key leaves the toggle untouched', () => {
+      render(<FileBrowserPanel />)
+      loadTree()
+      fireEvent.click(screen.getByText('README.md'))
+      act(() => { fileContentCallback!(contentReplies(`${ROOT}/README.md`)) })
+      fireEvent.keyDown(document.querySelector('.file-viewer-content')!, { key: 'PageDown' })
+      expect(state()).toBe('off')
     })
 
     it('closing the file', () => {

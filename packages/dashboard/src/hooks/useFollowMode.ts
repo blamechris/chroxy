@@ -25,9 +25,27 @@ export const FOLLOW_SETTLE_MS = 400
 /** Remembered tool-call ids, so a call reported twice is followed once. */
 const SEEN_LIMIT = 200
 
-export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget, edited: boolean) => void): void {
+/**
+ * One form for a path, so the same file written two ways compares equal:
+ * backslashes to `/`, a leading `./` dropped, and a relative path resolved
+ * against the workspace root when it is known (so relative and absolute match).
+ */
+export function followPathKey(path: string, rootPath: string | null): string {
+  const norm = path.replace(/\\/g, '/').replace(/^(\.\/)+/, '')
+  const absolute = norm.startsWith('/') || /^[A-Za-z]:\//.test(norm)
+  if (absolute || !rootPath) return norm
+  return `${rootPath.replace(/\\/g, '/').replace(/\/$/, '')}/${norm}`
+}
+
+export function useFollowMode(
+  active: boolean,
+  onFollow: (target: ToolFileTarget, edited: boolean) => void,
+  rootPath: string | null = null,
+): void {
   const onFollowRef = useRef(onFollow)
   onFollowRef.current = onFollow
+  const rootPathRef = useRef(rootPath)
+  rootPathRef.current = rootPath
   const activeSessionId = useConnectionStore(s => s.activeSessionId)
 
   useEffect(() => {
@@ -42,7 +60,7 @@ export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget
       if (event.sessionId !== activeSessionId) return
       const target = fileForToolCall(event.tool, event.input)
       if (!target) return
-      if (isFileEditTool(event.tool)) editedInBurst.add(target.path)
+      if (isFileEditTool(event.tool)) editedInBurst.add(followPathKey(target.path, rootPathRef.current))
       if (event.toolUseId) {
         if (seen.has(event.toolUseId)) return
         if (seen.size >= SEEN_LIMIT) seen.clear()
@@ -51,7 +69,7 @@ export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget
       if (timer !== null) clearTimeout(timer)
       timer = setTimeout(() => {
         timer = null
-        const edited = editedInBurst.has(target.path)
+        const edited = editedInBurst.has(followPathKey(target.path, rootPathRef.current))
         editedInBurst.clear()
         // The person may have switched sessions inside the settle window.
         if (useConnectionStore.getState().activeSessionId !== activeSessionId) return

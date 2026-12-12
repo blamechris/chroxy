@@ -92,6 +92,31 @@ describe('useFollowMode', () => {
     expect(onFollow).toHaveBeenCalledWith({ path: '/w/a.ts' }, true)
   })
 
+  describe('an edit and a read of the same file written two ways still count as an edit', () => {
+    const burst = (editPath: string, readPath: string, root: string | null) => {
+      const onFollow = vi.fn()
+      renderHook(() => useFollowMode(true, onFollow, root))
+      act(() => {
+        publishToolCall({ sessionId: 's1', toolUseId: 'e', tool: 'Edit', input: { file_path: editPath } })
+        publishToolCall({ sessionId: 's1', toolUseId: 'r', tool: 'Read', input: { file_path: readPath } })
+        vi.advanceTimersByTime(FOLLOW_SETTLE_MS)
+      })
+      expect(onFollow).toHaveBeenCalledTimes(1)
+      return onFollow.mock.calls[0]![1] as boolean
+    }
+
+    it('./a.ts against a.ts', () => { expect(burst('./a.ts', 'a.ts', null)).toBe(true) })
+    it('src\\a.ts against src/a.ts', () => { expect(burst('src\\a.ts', 'src/a.ts', null)).toBe(true) })
+    it('a relative path against the absolute path of the same file, given the root', () => {
+      expect(burst('src/a.ts', '/w/src/a.ts', '/w')).toBe(true)
+      expect(burst('/w/src/a.ts', './src/a.ts', '/w/')).toBe(true)
+    })
+    it('different files stay different', () => {
+      expect(burst('src/a.ts', '/w/src/b.ts', '/w')).toBe(false)
+      expect(burst('a.ts', '/other/a.ts', '/w')).toBe(false)
+    })
+  })
+
   it('an edit of another file in the burst does not make the shown file an edit, and the next burst starts clean', () => {
     const onFollow = vi.fn()
     renderHook(() => useFollowMode(true, onFollow))

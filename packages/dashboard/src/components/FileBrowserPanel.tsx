@@ -240,6 +240,11 @@ function SymbolsList({ groups, loading, onPick }: SymbolsListProps) {
  */
 let lastActedPendingOpen: object | null = null
 
+/** Keys that move through a file in the viewer (`' '` is Space, with or without Shift). */
+const SCROLL_KEYS: ReadonlySet<string> = new Set([
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End', ' ',
+])
+
 /** Test seam: forget which pending open was acted on. */
 export function _resetActedPendingOpen(): void {
   lastActedPendingOpen = null
@@ -565,9 +570,13 @@ export function FileBrowserPanel() {
   // request. Keyed on the nonce object so repeated opens of the same path fire.
   useEffect(() => {
     if (!fileBrowserPendingOpen) return
+    // #7314 — a pending open this panel already acted on (the person left the
+    // Files view and came back) is not applied again: the open file is whatever
+    // the session last showed, which Follow may have moved on since.
+    if (fileBrowserPendingOpen === lastActedPendingOpen) return
     // #7314 — quick-open, symbol search, go-to-definition and the references
     // palette all arrive here: the person navigated, so follow pauses.
-    if (fileBrowserPendingOpen !== lastActedPendingOpen) pauseFollow()
+    pauseFollow()
     lastActedPendingOpen = fileBrowserPendingOpen
     handleFileClick(fileBrowserPendingOpen.path)
     // #6476 — remember the jump-to line; the scroll fires once content renders.
@@ -633,6 +642,13 @@ export function FileBrowserPanel() {
   // events, which must never pause the follow that caused them.
   const handleViewerInteraction = useCallback(() => { pauseFollow() }, [pauseFollow])
 
+  // #7314 — reading with the keyboard (arrows, Page Up/Down, Home, End, Space) is
+  // manual navigation too. Not Tab, a bare modifier, or a Ctrl/Meta/Alt chord.
+  const handleViewerKeyDown = useCallback((e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return
+    if (SCROLL_KEYS.has(e.key)) pauseFollow()
+  }, [pauseFollow])
+
   // #7314 — a symbol-panel pick scrolls the viewer by hand.
   const handleSymbolPick = useCallback((line: number) => {
     pauseFollow()
@@ -683,7 +699,7 @@ export function FileBrowserPanel() {
   }, [rootPath, fileContent, fileError, fileLanguage, fileSize, fileTruncated, scrollToLine, handleRevealDir, handleFileClick, requestFileContent])
 
   const followActive = ideEnabled && followEnabled && !followPaused
-  useFollowMode(followActive, followOpen)
+  useFollowMode(followActive, followOpen, rootPath)
   const followState: FollowToggleState = !followEnabled ? 'off' : followPaused ? 'paused' : 'on'
   const handleFollowToggle = useCallback(() => {
     if (followState === 'paused') resumeFollow()
@@ -842,6 +858,7 @@ export function FileBrowserPanel() {
             onWheel={handleViewerInteraction}
             onTouchMove={handleViewerInteraction}
             onPointerDown={handleViewerInteraction}
+            onKeyDown={handleViewerKeyDown}
           >
             {/* #6475 — transient go-to-definition "not found" feedback. */}
             {defNotFound && (
