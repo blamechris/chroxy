@@ -53,6 +53,15 @@ describe('buildDiagnosticsSnapshot (#3732)', () => {
     assert.deepEqual(snap.sessions, [])
   })
 
+  it('reads each live session\'s last activity from the session manager accessor (#6786)', () => {
+    const session = makeFakeSession()
+    // A live entry carries no lastActivityAt of its own; the manager's map does.
+    const server = makeServer({ sessions: [{ id: 'live-1', entry: { session, name: 'Live', provider: 'claude-sdk', cwd: '/tmp' } }] })
+    server.sessionManager.getLastActivityAt = (id) => (id === 'live-1' ? 7654321 : null)
+    const snap = buildDiagnosticsSnapshot({ server, serverVersion: '0.0.0' })
+    assert.equal(snap.sessions[0].lastActivityAt, 7654321)
+  })
+
   it('surfaces the per-session busy/pause state that determines RESULT_TIMEOUT', () => {
     const session = makeFakeSession({
       _isBusy: true,

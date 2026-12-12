@@ -106,6 +106,8 @@ describe('ControlRoomView', () => {
     expect(screen.getByTestId('cr-tab-repos')).toBeTruthy()
     expect(screen.getByTestId('cr-tab-runners')).toBeTruthy()
     expect(screen.getByTestId('cr-tab-integrations')).toBeTruthy()
+    // #6786: the Diagnostics tab, just before Settings.
+    expect(screen.getByTestId('cr-tab-diagnostics')).toBeTruthy()
     // #5544: the converged Settings tab.
     expect(screen.getByTestId('cr-tab-settings')).toBeTruthy()
     expect(screen.getByTestId('stub-repos')).toBeTruthy()

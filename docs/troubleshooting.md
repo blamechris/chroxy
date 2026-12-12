@@ -29,6 +29,8 @@ If you set a non-default port, substitute it. The endpoint is also reachable thr
 
 A `403 {"error":"unauthorized"}` response means your token is wrong or stale — re-read `~/.chroxy/config.json` and retry.
 
+The dashboard shows the same snapshot without `curl`: open the Control Room's **Diagnostics** tab. It reads the endpoint when the tab opens and when you press **Refresh**, and **Copy report** puts the same `text/plain` block on your clipboard for a bug report. It uses the dashboard's own token, so a session-scoped (paired-device) token is refused there just as it is for `curl`.
+
 #### Tuning the log window with `?logTailBytes=N` (#3739)
 
 By default the snapshot includes the last ~8KB of `chroxy.log`. For a long-running stall where the relevant event is further back, pass `?logTailBytes=N` to widen the window; for a tight repro where you want a fast response, shrink it.
