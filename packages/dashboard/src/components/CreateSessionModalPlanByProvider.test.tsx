@@ -22,6 +22,7 @@ vi.mock('../store/connection', () => ({
     selector(mockStoreState),
 }))
 
+import { UNTAGGED_MODELS_PROVIDER } from '@chroxy/store-core'
 import { CreateSessionModal } from './CreateSessionModal'
 
 const READY_AUTH = { ready: true, source: 'env', envVar: null, envVars: [], detail: 'ok', hint: '' }
@@ -176,5 +177,83 @@ describe('Auto is unchanged', () => {
     const auto = Array.from(permissionSelect().options).find((o) => o.value === 'auto')!
     expect(auto.disabled).toBe(true)
     expect(auto.textContent).toBe('Auto (disabled on this server)')
+  })
+})
+
+describe('create frame', () => {
+  it('sends Plan after choosing a provider that has plan mode', () => {
+    mockStoreState.defaultProvider = 'smoke-acp'
+    const { onCreate } = renderModal()
+    chooseProvider('claude-sdk')
+    fireEvent.change(permissionSelect(), { target: { value: 'plan' } })
+    fireEvent.click(screen.getByRole('button', { name: /create/i }))
+    expect(onCreate).toHaveBeenCalledTimes(1)
+    expect(onCreate.mock.calls[0]![0].provider).toBe('claude-sdk')
+    expect(onCreate.mock.calls[0]![0].permissionMode).toBe('plan')
+  })
+})
+
+describe('a daemon that sends one untagged roster', () => {
+  it('shows the standard four modes and judges Plan and Auto from the provider list', () => {
+    mockStoreState.availableProviders = [
+      WITH_PLAN,
+      { ...NO_PLAN, capabilities: { permissionFloor: true, autoPermissionMode: false, planMode: false } },
+    ]
+    mockStoreState.defaultProvider = 'smoke-acp'
+    mockStoreState.permissionModesByProvider = {
+      [UNTAGGED_MODELS_PROVIDER]: [{ id: 'approve', label: 'Roster Approve', supported: true, enforcement: 'chroxy' }],
+    }
+    renderModal()
+    const opts = Array.from(permissionSelect().options).filter((o) => o.value !== '')
+    expect(opts.map((o) => o.value)).toEqual(['approve', 'acceptEdits', 'auto', 'plan'])
+    expect(opts.map((o) => o.textContent)).toEqual([
+      'Approve', 'Accept Edits', 'Auto (not available for smoke-acp)', 'Plan (not available for smoke-acp)',
+    ])
+    expect(opts.map((o) => o.disabled)).toEqual([false, false, true, true])
+    chooseProvider('claude-sdk')
+    expect(Array.from(permissionSelect().options).every((o) => !o.disabled)).toBe(true)
+  })
+})
+
+describe('a roster held for the chosen provider', () => {
+  it('shows the labels of that roster', () => {
+    mockStoreState.sessions = [{ sessionId: 's1', provider: 'claude-sdk' }]
+    mockStoreState.activeSessionId = 's1'
+    mockStoreState.permissionModesByProvider = {
+      'claude-sdk': [
+        { id: 'approve', label: 'Ask each time' },
+        { id: 'plan', label: 'Think first' },
+      ],
+    }
+    renderModal()
+    const label = (v: string) => Array.from(permissionSelect().options).find((o) => o.value === v)!.textContent
+    expect(label('approve')).toBe('Ask each time')
+    expect(label('plan')).toBe('Think first')
+    expect(label('acceptEdits')).toBe('Accept Edits')
+  })
+})
+
+describe('Auto combinations', () => {
+  const autoOption = () => Array.from(permissionSelect().options).find((o) => o.value === 'auto')!
+
+  it('is disabled with the adapter wording when the provider has no Auto', () => {
+    mockStoreState.availableProviders = [
+      { ...WITH_PLAN, capabilities: { permissionFloor: false, autoPermissionMode: false, planMode: true } },
+    ]
+    renderModal()
+    expect(autoOption().disabled).toBe(true)
+    expect(autoOption().textContent).toBe('Auto (not available for Claude Code (SDK))')
+    expect(screen.getByTestId('permission-mode-auto-note').textContent?.startsWith('Auto is unavailable for')).toBe(true)
+  })
+
+  it('the adapter reason wins when the server gate is off too', () => {
+    mockStoreState.availableProviders = [
+      { ...WITH_PLAN, capabilities: { permissionFloor: false, autoPermissionMode: false, planMode: true } },
+    ]
+    mockStoreState.serverCapabilities = { autoPermissionMode: false }
+    renderModal()
+    expect(autoOption().disabled).toBe(true)
+    expect(autoOption().textContent).toBe('Auto (not available for Claude Code (SDK))')
+    expect(screen.getByTestId('permission-mode-auto-note').textContent?.startsWith('Auto is unavailable for')).toBe(true)
   })
 })

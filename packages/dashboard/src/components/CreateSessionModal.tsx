@@ -727,6 +727,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     // #8704: no provider chosen (the saved one is not offered): never guess.
     if (!provider) return
     if (permissionMode === 'auto' && selectedProviderAutoBlocked) return
+    // Backstop behind the reset effect above: a click cannot normally reach this.
     if (pickedPermissionUnselectable) return
     const model = resolveCreateSessionModel(provider, defaultModel, modelsByProvider)
     onCreate({ name: trimmed || undefined, cwd: cwdValRef.current.trim(), provider, connectionId: connectionId || undefined, model, ...advancedChoices })
