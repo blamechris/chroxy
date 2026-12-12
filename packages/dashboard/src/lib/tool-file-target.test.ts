@@ -91,6 +91,13 @@ describe('fileForToolCall', () => {
     )
   })
 
+  it('derives the edit classification from each row of the table', () => {
+    for (const [tool, spec] of Object.entries(TOOL_FILE_TABLE)) {
+      expect(spec.kind === 'read' || spec.kind === 'edit', `${tool} has a kind`).toBe(true)
+      expect(isFileEditTool(tool), tool).toBe(spec.kind === 'edit')
+    }
+  })
+
   it('tells editing tools from reading ones', () => {
     for (const tool of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'write_file', 'replace', 'edit', 'move', 'apply_patch']) {
       expect(isFileEditTool(tool), tool).toBe(true)

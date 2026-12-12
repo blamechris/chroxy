@@ -29,40 +29,34 @@ export interface ToolFileTarget {
   line?: number
 }
 
-type TargetSpec =
+/** Whether the call reads the file it names or writes it. */
+type ToolKind = 'read' | 'edit'
+
+type TargetSpec = { kind: ToolKind } & (
   | { from: 'field'; fields: readonly string[]; lineField?: string }
   | { from: 'locations' }
   | { from: 'changes' }
+)
 
 /** Tool name -> where its file path lives. Exact, case-sensitive names. */
 export const TOOL_FILE_TABLE: Readonly<Record<string, TargetSpec>> = Object.freeze({
   // Claude family + BYOK built-ins
-  Read: { from: 'field', fields: ['file_path'], lineField: 'offset' },
-  Edit: { from: 'field', fields: ['file_path'] },
-  Write: { from: 'field', fields: ['file_path'] },
-  MultiEdit: { from: 'field', fields: ['file_path'] },
-  NotebookEdit: { from: 'field', fields: ['notebook_path'] },
+  Read: { kind: 'read', from: 'field', fields: ['file_path'], lineField: 'offset' },
+  Edit: { kind: 'edit', from: 'field', fields: ['file_path'] },
+  Write: { kind: 'edit', from: 'field', fields: ['file_path'] },
+  MultiEdit: { kind: 'edit', from: 'field', fields: ['file_path'] },
+  NotebookEdit: { kind: 'edit', from: 'field', fields: ['notebook_path'] },
   // Gemini CLI
-  read_file: { from: 'field', fields: ['file_path', 'absolute_path'] },
-  write_file: { from: 'field', fields: ['file_path', 'absolute_path'] },
-  replace: { from: 'field', fields: ['file_path', 'absolute_path'] },
+  read_file: { kind: 'read', from: 'field', fields: ['file_path', 'absolute_path'] },
+  write_file: { kind: 'edit', from: 'field', fields: ['file_path', 'absolute_path'] },
+  replace: { kind: 'edit', from: 'field', fields: ['file_path', 'absolute_path'] },
   // ACP (tool name = ToolKind). `delete` is left out: there is nothing to open.
-  read: { from: 'locations' },
-  edit: { from: 'locations' },
-  move: { from: 'locations' },
+  read: { kind: 'read', from: 'locations' },
+  edit: { kind: 'edit', from: 'locations' },
+  move: { kind: 'edit', from: 'locations' },
   // Codex app-server
-  apply_patch: { from: 'changes' },
+  apply_patch: { kind: 'edit', from: 'changes' },
 })
-
-/** Tools that change the file they name: following one to the file already open re-reads it. */
-const EDITING_TOOLS: ReadonlySet<string> = new Set([
-  'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'write_file', 'replace', 'edit', 'move', 'apply_patch',
-])
-
-/** True when `tool` writes the file it names (as opposed to reading it). */
-export function isFileEditTool(tool: unknown): boolean {
-  return typeof tool === 'string' && EDITING_TOOLS.has(tool)
-}
 
 /** A path worth asking the server about: a non-empty string without NUL. */
 function cleanPath(value: unknown): string | null {
@@ -118,4 +112,10 @@ export function fileForToolCall(tool: unknown, input: unknown): ToolFileTarget |
     if (path) return { path }
   }
   return null
+}
+
+/** True when `tool` writes the file it names (as opposed to reading it): its row's kind. */
+export function isFileEditTool(tool: unknown): boolean {
+  if (typeof tool !== 'string' || !Object.prototype.hasOwnProperty.call(TOOL_FILE_TABLE, tool)) return false
+  return TOOL_FILE_TABLE[tool]!.kind === 'edit'
 }

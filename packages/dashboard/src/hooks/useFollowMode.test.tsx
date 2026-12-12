@@ -80,6 +80,36 @@ describe('useFollowMode', () => {
     expect(onFollow).toHaveBeenCalledWith({ path: '/w/a.ts' }, true)
   })
 
+  it('an edit then a read of the same file in one burst still counts as an edit', () => {
+    const onFollow = vi.fn()
+    renderHook(() => useFollowMode(true, onFollow))
+    act(() => {
+      publishToolCall({ sessionId: 's1', toolUseId: 'e', tool: 'Edit', input: { file_path: '/w/a.ts' } })
+      publishToolCall({ sessionId: 's1', toolUseId: 'r', tool: 'Read', input: { file_path: '/w/a.ts' } })
+      vi.advanceTimersByTime(FOLLOW_SETTLE_MS)
+    })
+    expect(onFollow).toHaveBeenCalledTimes(1)
+    expect(onFollow).toHaveBeenCalledWith({ path: '/w/a.ts' }, true)
+  })
+
+  it('an edit of another file in the burst does not make the shown file an edit, and the next burst starts clean', () => {
+    const onFollow = vi.fn()
+    renderHook(() => useFollowMode(true, onFollow))
+    act(() => {
+      publishToolCall({ sessionId: 's1', toolUseId: 'e2', tool: 'Edit', input: { file_path: '/w/other.ts' } })
+      publishToolCall({ sessionId: 's1', toolUseId: 'r2', tool: 'Read', input: { file_path: '/w/a.ts' } })
+      vi.advanceTimersByTime(FOLLOW_SETTLE_MS)
+    })
+    expect(onFollow).toHaveBeenLastCalledWith({ path: '/w/a.ts' }, false)
+    act(() => {
+      publishToolCall({ sessionId: 's1', toolUseId: 'e3', tool: 'Edit', input: { file_path: '/w/a.ts' } })
+      vi.advanceTimersByTime(FOLLOW_SETTLE_MS)
+      publishToolCall({ sessionId: 's1', toolUseId: 'r3', tool: 'Read', input: { file_path: '/w/a.ts' } })
+      vi.advanceTimersByTime(FOLLOW_SETTLE_MS)
+    })
+    expect(onFollow).toHaveBeenLastCalledWith({ path: '/w/a.ts' }, false)
+  })
+
   it('ignores a background session and a call with no file', () => {
     const onFollow = vi.fn()
     renderHook(() => useFollowMode(true, onFollow))

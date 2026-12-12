@@ -226,18 +226,23 @@ function SymbolsList({ groups, loading, onPick }: SymbolsListProps) {
 }
 
 /**
- * #7314 — the last pending open (`fileBrowserPendingOpen.nonce`) the panel acted
- * on, kept OUTSIDE the component so it survives the panel unmounting while the
+ * #7314 — the last pending open (`fileBrowserPendingOpen`) the panel acted on,
+ * kept OUTSIDE the component so it survives the panel unmounting while the
  * person is in another view. A pending open the panel has not acted on yet is
  * the person's own navigation (quick-open from the chat view mounts the panel
  * with it already in the store) and pauses follow; one it already acted on (the
  * person left the Files view and came back) does not.
+ *
+ * Remembered as the OBJECT and compared by identity, not by its `nonce`: the
+ * store numbers pending opens from the previous one, and a disconnect, a server
+ * switch or forgetting a session sets the reading back to null, so numbering
+ * restarts at 1. Every new pending open is a new object; a reset cannot collide.
  */
-let lastActedPendingNonce: number | null = null
+let lastActedPendingOpen: object | null = null
 
 /** Test seam: forget which pending open was acted on. */
 export function _resetActedPendingOpen(): void {
-  lastActedPendingNonce = null
+  lastActedPendingOpen = null
 }
 
 export function FileBrowserPanel() {
@@ -562,8 +567,8 @@ export function FileBrowserPanel() {
     if (!fileBrowserPendingOpen) return
     // #7314 — quick-open, symbol search, go-to-definition and the references
     // palette all arrive here: the person navigated, so follow pauses.
-    if (fileBrowserPendingOpen.nonce !== lastActedPendingNonce) pauseFollow()
-    lastActedPendingNonce = fileBrowserPendingOpen.nonce
+    if (fileBrowserPendingOpen !== lastActedPendingOpen) pauseFollow()
+    lastActedPendingOpen = fileBrowserPendingOpen
     handleFileClick(fileBrowserPendingOpen.path)
     // #6476 — remember the jump-to line; the scroll fires once content renders.
     pendingScrollLine.current = fileBrowserPendingOpen.line ?? null

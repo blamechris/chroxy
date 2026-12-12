@@ -1043,6 +1043,35 @@ describe('CodexAppServerSession — approval surfacing (#6605 Phase 2)', () => {
     }
   })
 
+  describe('fileChange result marks a refused or failed patch as an error (#7314)', () => {
+    const complete = (status) => {
+      const { s, cleanup } = mkApprovalSession('approve')
+      s._activeTurn = { messageId: 'm1', didStreamStart: true }
+      const out = capture(s, ['tool_result'])
+      s._onItemCompleted({ type: 'fileChange', id: 'fc-9', status })
+      cleanup()
+      assert.equal(out.length, 1)
+      return out[0][1]
+    }
+
+    it('declined: isError true, result stays the status', () => {
+      const r = complete('declined')
+      assert.equal(r.isError, true)
+      assert.equal(r.result, 'declined')
+      assert.equal(r.toolUseId, 'fc-9')
+    })
+
+    it('failed: isError true', () => {
+      assert.equal(complete('failed').isError, true)
+    })
+
+    it('completed: not an error', () => {
+      const r = complete('completed')
+      assert.notEqual(r.isError, true)
+      assert.equal(r.result, 'completed')
+    })
+  })
+
   describe('apply_patch diff preview (#6638)', () => {
     const fcItem = () => ({
       type: 'fileChange',

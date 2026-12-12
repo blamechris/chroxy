@@ -438,6 +438,19 @@ export class GeminiSession extends JsonlSubprocessSession {
    * @param {Object} event - Parsed Gemini JSONL event
    * @param {Object} ctx   - Shared per-sendMessage mutable context
    */
+  /**
+   * Emit a `tool_result` for a Gemini `tool_result` event. The event's own
+   * failure signal (`status: 'error'` or an `error` object) becomes `isError`,
+   * so a failed call is not reported to clients as having succeeded.
+   */
+  _emitToolResult(toolUseId, event) {
+    this.emit('tool_result', {
+      toolUseId,
+      result: event.content || event.output || '',
+      isError: event.status === 'error' || event.error != null,
+    })
+  }
+
   _processJsonlLine(event, ctx) {
     if (!event || !event.type) return
 
@@ -522,10 +535,7 @@ export class GeminiSession extends JsonlSubprocessSession {
 
       case 'tool_result': {
         const toolUseId = event.tool_id || event.tool_use_id || event.id || `gemini-tool-${this._messageCounter}`
-        this.emit('tool_result', {
-          toolUseId,
-          result: event.content || event.output || '',
-        })
+        this._emitToolResult(toolUseId, event)
         break
       }
 
@@ -615,10 +625,7 @@ export class GeminiSession extends JsonlSubprocessSession {
 
       case 'tool_result': {
         const toolUseId = event.tool_id || event.tool_use_id || event.id || `gemini-tool-${this._messageCounter}`
-        this.emit('tool_result', {
-          toolUseId,
-          result: event.content || event.output || '',
-        })
+        this._emitToolResult(toolUseId, event)
         break
       }
 

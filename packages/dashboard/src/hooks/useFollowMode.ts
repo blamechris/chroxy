@@ -34,12 +34,15 @@ export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget
     if (!active || !activeSessionId) return
     const seen = new Set<string>()
     let timer: ReturnType<typeof setTimeout> | null = null
+    // Paths an EDITING call named inside the current burst: if any call that
+    // targets the file finally shown was an edit, that file is read again.
+    const editedInBurst = new Set<string>()
     const unsubscribe = subscribeToolCalls((event) => {
       // Only the session on screen moves the view.
       if (event.sessionId !== activeSessionId) return
       const target = fileForToolCall(event.tool, event.input)
       if (!target) return
-      const edited = isFileEditTool(event.tool)
+      if (isFileEditTool(event.tool)) editedInBurst.add(target.path)
       if (event.toolUseId) {
         if (seen.has(event.toolUseId)) return
         if (seen.size >= SEEN_LIMIT) seen.clear()
@@ -48,6 +51,8 @@ export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget
       if (timer !== null) clearTimeout(timer)
       timer = setTimeout(() => {
         timer = null
+        const edited = editedInBurst.has(target.path)
+        editedInBurst.clear()
         // The person may have switched sessions inside the settle window.
         if (useConnectionStore.getState().activeSessionId !== activeSessionId) return
         onFollowRef.current(target, edited)

@@ -342,6 +342,40 @@ describe('GeminiSession', () => {
       assert.equal(events.length, 0) // No stream events from _processGeminiEvent
     })
 
+    describe('tool_result marks a failed call as an error (#7314)', () => {
+      // Both mappers carried the same four lines: the production JSONL mapper and
+      // the legacy `_processGeminiEvent` path. Each must report the failure.
+      const paths = {
+        '_processJsonlLine': (session, event) => session._processJsonlLine(event, {}),
+        '_processGeminiEvent': (session, event) => session._processGeminiEvent(event),
+      }
+      for (const [name, feed] of Object.entries(paths)) {
+        const run = (extra) => {
+          const session = new GeminiSession({ cwd: '/tmp' })
+          const out = []
+          session.on('tool_result', (d) => out.push(d))
+          feed(session, { type: 'tool_result', tool_id: 'g-1', content: 'boom', ...extra })
+          assert.equal(out.length, 1, `${name} emitted one tool_result`)
+          return out[0]
+        }
+
+        it(`${name}: status "error" gives isError true`, () => {
+          const r = run({ status: 'error' })
+          assert.equal(r.isError, true)
+          assert.equal(r.result, 'boom')
+        })
+
+        it(`${name}: an error object gives isError true`, () => {
+          assert.equal(run({ error: { message: 'denied' } }).isError, true)
+        })
+
+        it(`${name}: status "success" and an event with neither field are not errors`, () => {
+          assert.notEqual(run({ status: 'success' }).isError, true)
+          assert.notEqual(run({}).isError, true)
+        })
+      }
+    })
+
     it('maps result event with usage to result', () => {
       const session = new GeminiSession({ cwd: '/tmp' })
       const events = []
