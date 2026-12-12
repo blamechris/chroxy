@@ -1002,6 +1002,13 @@ async function measureCollapse(page) {
         assert.equal(m.selected, 'Plan (not available for Claude Code (TUI))', `${at}: the select shows the selected unsupported mode by its option's label`)
         // As wide as its label needs, or, where the window cannot give that much, as wide as the page allows
         // (a label longer than the room is cut there by design).
+        if (root.collapsed) {
+          // The cap is read from the rule under test, so pin it against the viewport (no fonts involved): a cap
+          // much smaller than the window less the menu's padding, border and air would cut a label the window
+          // can show.
+          assert.ok(Number.isFinite(m.room), `${at}: the menu sizer has no usable max-width (computed ${m.room}): the select's room cannot be read`)
+          assert.ok(m.room >= m.vw - 56 - 0.5, `${at}: the menu sizer is capped at ${m.room}px, under the ${m.vw - 56}px (viewport less 56px) the menu can give a label`)
+        }
         const wanted = Math.min(m.needed, m.room)
         measured.push(`${at}: select ${m.width.toFixed(1)}px, label needs ${m.needed.toFixed(1)}px, room ${m.room}, menu ${m.popLeft.toFixed(1)}..${m.popRight.toFixed(1)}`)
         assert.ok(m.width + 0.5 >= wanted, `${at}: the select is ${m.width.toFixed(1)}px but its selected label needs ${m.needed.toFixed(1)}px and the page gives it ${m.room}`)
