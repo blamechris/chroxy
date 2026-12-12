@@ -41,6 +41,7 @@ import {
   conversationInUseLabel,
   conversationHolderName,
   deriveComposerDisabledReason,
+  deriveStopDisabledReason,
   deriveComposerDisabledPlaceholder,
   DISCONNECTED_BANNER_FALLBACK,
   deriveRestoreDraftReason,
@@ -3794,6 +3795,8 @@ export function App() {
                         : 'Session synchronizing — your draft is kept.')
                     : undefined)
                 : deriveComposerDisabledReason(connectionPhase, { reconnectOffered: showDisconnectedBanner }) ?? undefined}
+              // #9708: Stop cannot reach the server while not connected; its own sentence.
+              interruptStatus={isConnected ? undefined : deriveStopDisabledReason(connectionPhase) ?? undefined}
               isBusy={busyProps.isBusy}
               isStreaming={busyProps.isStreaming}
               chatActivityState={chatActivity.state}

@@ -12,11 +12,13 @@ import {
   RESTORE_DRAFT_SWITCH_REASON,
   SESSION_STARTING_REASON,
   SESSION_STARTING_TEXT,
+  STOP_DISABLED_REASONS,
   connectionReadinessText,
   deriveBlockedConnectionNotes,
   deriveComposerDisabledPlaceholder,
   deriveComposerDisabledReason,
   deriveRestoreDraftReason,
+  deriveStopDisabledReason,
   derivePermissionModeNote,
   plainModeLabel,
   unsupportedPermissionModeLabel,
@@ -214,6 +216,29 @@ describe('composer disabled reason per connection phase', () => {
       expect(deriveComposerDisabledPlaceholder(phase), phase).toBeTruthy()
     }
     expect(Object.keys(COMPOSER_DISABLED_PLACEHOLDERS).sort()).toEqual(Object.keys(COMPOSER_DISABLED_REASONS).sort())
+  })
+})
+
+describe('deriveStopDisabledReason (#9708)', () => {
+  it('has one sentence per not-connected phase, the same phases the composer has, and none when connected', () => {
+    expect(Object.keys(STOP_DISABLED_REASONS).sort()).toEqual(Object.keys(COMPOSER_DISABLED_REASONS).sort())
+    for (const phase of Object.keys(COMPOSER_DISABLED_REASONS) as ConnectionPhase[]) {
+      expect(deriveStopDisabledReason(phase), phase).toBe(STOP_DISABLED_REASONS[phase as keyof typeof STOP_DISABLED_REASONS])
+      expect(deriveStopDisabledReason(phase), phase).toBeTruthy()
+    }
+    expect(deriveStopDisabledReason('connected')).toBeNull()
+    expect(deriveStopDisabledReason('toString' as ConnectionPhase)).toBeNull()
+  })
+  it('is worded for Stop, says the turn may still be running, and promises no queued delivery', () => {
+    for (const [phase, text] of Object.entries(STOP_DISABLED_REASONS)) {
+      expect(text.startsWith('Stop cannot reach the server'), phase).toBe(true)
+      expect(text.includes('may still be running'), phase).toBe(true)
+      expect(/after|later|queued|will be sent/i.test(text), phase).toBe(false)
+    }
+  })
+  it('only server_down tells the user to reconnect: that banner always has the button', () => {
+    const asks = Object.entries(STOP_DISABLED_REASONS).filter(([, t]) => /reconnect first/i.test(t)).map(([p]) => p)
+    expect(asks).toEqual(['server_down'])
   })
 })
 

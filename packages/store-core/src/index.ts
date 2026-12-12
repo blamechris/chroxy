@@ -111,6 +111,8 @@ export {
   deriveRestoreDraftReason,
   SESSION_STARTING_TEXT,
   SESSION_STARTING_REASON,
+  STOP_DISABLED_REASONS,
+  deriveStopDisabledReason,
 } from './disabled-control-reasons'
 export type {
   BlockedConnectionInput,

@@ -7439,7 +7439,14 @@ button.sidebar-token-view-session-row:hover {
   color: #fff;
 }
 
-.btn-interrupt:hover { background: #dc2626; }
+.btn-interrupt:hover:not(:disabled) { background: #dc2626; }
+
+/* #9708: not connected, Stop cannot reach the server. Greyed like Send, still 44px. */
+.btn-interrupt:disabled {
+  background: var(--scrollbar-thumb);
+  color: var(--text-dim);
+  cursor: not-allowed;
+}
 
 .btn-send:focus-visible,
 .btn-interrupt:focus-visible {

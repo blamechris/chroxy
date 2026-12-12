@@ -1675,7 +1675,6 @@ export function clearDeltaBuffers(): void {
 // ---------------------------------------------------------------------------
 const QUEUE_TTLS: Record<string, number> = {
   input: 60_000,
-  interrupt: 5_000,
   permission_response: 300_000,
   user_question_response: 60_000,
 };

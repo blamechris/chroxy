@@ -226,6 +226,32 @@ export function deriveComposerDisabledPlaceholder(phase: ConnectionPhase): strin
 }
 
 // ---------------------------------------------------------------------------
+// Chat composer: why Stop is disabled (#9708).
+// ---------------------------------------------------------------------------
+
+/**
+ * One sentence per phase for the Stop button. An interrupt is never held back and
+ * sent after a reconnect: a Stop that lands seconds later would end a turn the
+ * person may no longer mean to end, and until it lands the turn is still running
+ * on the daemon. So while the dashboard is not connected Stop is disabled, and
+ * this is why, worded for Stop (the composer's own line, which the textarea and
+ * Send point at, talks about the draft). It claims nothing about a button that is
+ * not on screen: only `server_down` always shows the banner's Reconnect.
+ */
+export const STOP_DISABLED_REASONS: Readonly<Record<ComposerDisabledPhase, string>> = {
+  disconnected: 'Stop cannot reach the server: disconnected. The turn may still be running.',
+  connecting: 'Stop cannot reach the server yet: still connecting. The turn may still be running.',
+  reconnecting: 'Stop cannot reach the server: reconnecting. The turn may still be running.',
+  server_restarting: 'Stop cannot reach the server: it is restarting. The turn may still be running.',
+  server_down: 'Stop cannot reach the server: it appears to be down. Reconnect first. The turn may still be running.',
+}
+
+/** The reason Stop is disabled in `phase`, or null when connected (or the phase is unknown). */
+export function deriveStopDisabledReason(phase: ConnectionPhase): string | null {
+  return isComposerDisabledPhase(phase) ? STOP_DISABLED_REASONS[phase] : null
+}
+
+// ---------------------------------------------------------------------------
 // Chat composer: why "Restore draft" is disabled.
 // ---------------------------------------------------------------------------
 

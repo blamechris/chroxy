@@ -4714,6 +4714,18 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // active session, so an operator can interrupt a repo's session without
     // first making it active.
     const sid = sessionId ?? activeSessionId;
+    // #9708: an interrupt is delivered now or not at all. Without an open socket it
+    // is refused before anything else happens: it is not held for a reconnect (it
+    // would land seconds later on a turn the person may no longer mean to end), the
+    // confirm dialog is not opened for a Stop that cannot be sent, and nothing is
+    // touched locally, so the turn and its queued follow-ups still look like what
+    // they are on the daemon. The Stop button is disabled in this state; this is
+    // what the other doors (Cmd+., the palette, the Control Room) get.
+    if (!(socket && socket.readyState === WebSocket.OPEN)) {
+      // A confirm dialog left open by a Stop from before the drop can no longer send; close it.
+      if (get().pendingInterruptConfirm) set({ pendingInterruptConfirm: null });
+      return false;
+    }
     // #8703: the single door for every dashboard Stop (Escape, the Stop button,
     // Cmd+., the palette, the Control Room). Before the turn's first output a
     // Stop ends it before it starts, so ask first: park the target for the
@@ -4728,12 +4740,16 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (get().pendingInterruptConfirm) set({ pendingInterruptConfirm: null });
     const payload: Record<string, unknown> = { type: 'interrupt' };
     if (sid) payload.sessionId = sid;
+    // #6308: wsSend returns false on a closing socket. Nothing has been touched
+    // yet, so the turn keeps looking like the running turn it still is, and the
+    // interrupt is not queued for later (#9708).
+    if (!wsSend(socket, payload)) return false;
     // #5938 — Stop clears the outgoing queue too (server policy #5936: a
     // deliberate interrupt cancels pending follow-ups rather than auto-firing
     // them). Drop the queued bubbles + entries optimistically so they don't
     // linger as phantom "sent" messages (the bubble id IS the clientMessageId);
     // the server's per-item message_dequeued{interrupted} then no-ops against
-    // the cleared queue.
+    // the cleared queue. Only once the interrupt is on the wire (#9708).
     const interruptState = sid ? get().sessionStates[sid] : undefined;
     if (sid && interruptState) {
       const queued = interruptState.queuedMessages ?? [];
@@ -4753,13 +4769,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         }));
       }
     }
-    if (socket && socket.readyState === WebSocket.OPEN) {
-      // #6308: wsSend can return false on a closing socket (see app sendInterrupt);
-      // fall through to the offline queue so the interrupt retries on reconnect
-      // rather than reporting a 'sent' that never reached the server.
-      if (wsSend(socket, payload)) return 'sent';
-    }
-    return enqueueMessage('interrupt', payload);
+    return 'sent';
   },
 
   dismissInterruptConfirm: () => {

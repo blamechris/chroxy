@@ -18,7 +18,7 @@ import { DocumentChip } from './DocumentChip'
 import { FILE_PICKER_ACCEPT } from '../utils/document-utils'
 import { shouldCollapsePaste, findActiveMarkerIds, formatComposerLozenge, type ChatActivityState } from '@chroxy/store-core'
 import { PastedTextChip } from './PastedTextChip'
-import { describedBy, joinDescribedBy } from './DisabledReason'
+import { DisabledReason, describedBy, joinDescribedBy } from './DisabledReason'
 import { tokenizeThinkingKeywords } from './thinking-keyword-tokens'
 import { isImeComposing } from '../utils/ime'
 import { isFreshKeyPress, suppressRepeatedActivation } from '../utils/keyboard'
@@ -82,6 +82,12 @@ export interface InputBarProps {
   /** Inhibit submission without disabling draft editing or attachment controls. */
   sendInhibited?: boolean
   sendStatus?: string
+  /**
+   * #9708 — why Stop is disabled while the dashboard is not connected, worded for Stop.
+   * Shown as visible text while a turn is running and `disabled` is set; Stop points at
+   * it. An interrupt that cannot reach the server is refused, never held for a reconnect.
+   */
+  interruptStatus?: string
   isBusy?: boolean
   isStreaming?: boolean
   /** Chat redesign #6391: the canonical chat-activity state
@@ -263,7 +269,7 @@ function autoResizeComposer(el: HTMLTextAreaElement): void {
   el.style.height = assignedHeight + 'px'
 }
 
-export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendStatus, isBusy, isStreaming, chatActivityState, queuedCount, placeholder, filePickerFiles, mcpResources, onFileTrigger, attachments, onRemoveAttachment, slashCommands, onSlashTrigger, onImagePaste, onImageDrop, onAttachFiles, imageAttachments, onRemoveImage, onFileAttach, controlledValue, onValueChange, sendOnEnter, voiceInput, onEvaluate, onLargePaste, pastedTextBlocks, onInspectPastedText, onRemovePastedText, userMessageHistory, highlightThinkingKeywords }: InputBarProps) {
+export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendStatus, interruptStatus, isBusy, isStreaming, chatActivityState, queuedCount, placeholder, filePickerFiles, mcpResources, onFileTrigger, attachments, onRemoveAttachment, slashCommands, onSlashTrigger, onImagePaste, onImageDrop, onAttachFiles, imageAttachments, onRemoveImage, onFileAttach, controlledValue, onValueChange, sendOnEnter, voiceInput, onEvaluate, onLargePaste, pastedTextBlocks, onInspectPastedText, onRemovePastedText, userMessageHistory, highlightThinkingKeywords }: InputBarProps) {
   const [internalValue, setInternalValue] = useState('')
   const value = controlledValue !== undefined ? controlledValue : internalValue
   const writeValue = onValueChange || setInternalValue
@@ -313,6 +319,11 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
   // ready. A control points at it only while it is disabled AND the line renders.
   const disabledReasonId = disabled ? describedBy(sendStatusId, sendStatus) : undefined
   const sendReasonId = disabled || sendInhibited ? describedBy(sendStatusId, sendStatus) : undefined
+  // #9708: Stop is disabled while the dashboard is not connected and says why in its own
+  // sentence, in addition to the connection line the other controls point at.
+  const stopStatusId = useId()
+  const stopReason = disabled ? interruptStatus : undefined
+  const stopDescribedBy = joinDescribedBy(describedBy(stopStatusId, stopReason), disabledReasonId)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
   // #4306 — thinking-keyword highlight overlay. Mirror div behind a
@@ -1091,6 +1102,8 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
       e.preventDefault()
       // #9243 — a held key auto-repeats; one physical press interrupts once.
       if (!isFreshKeyPress(e)) return
+      // #9708: not connected, the interrupt cannot reach the server, and Stop is disabled.
+      if (disabled) return
       onInterrupt()
     } else if ((e.key === 'l' || e.key === 'L') && (e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey) {
       // #3853: Cmd+L (mac) / Ctrl+L (linux/win) clears the composer. Only
@@ -1537,6 +1550,9 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
           {sendStatus}
         </div>
       )}
+      {(isStreaming || isBusy) && (
+        <DisabledReason id={stopStatusId} reason={stopReason} testId="input-bar-stop-status" />
+      )}
       <div className="input-bar-actions">
         {/* Chat redesign #6391 (slice 5): always-visible Enter-mode keyhint so
             the send key is never a guess. aria-hidden — the sr-only
@@ -1647,6 +1663,10 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
               onClick={onInterrupt}
               // #9271: a held Enter must not click once per auto-repeat.
               onKeyDown={suppressRepeatedActivation}
+              // #9708: not connected, the interrupt cannot reach the server; say why instead of
+              // pressing a control that does nothing, or holding the press for a reconnect.
+              disabled={disabled}
+              aria-describedby={stopDescribedBy}
               type="button"
               aria-label="Stop generation"
             >
