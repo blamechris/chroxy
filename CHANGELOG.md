@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dashboard: a tool call that failed or was denied now looks failed when it is shown on its own, not only inside a group of tool calls: a red edge, a cross in the header and "tool failed" for screen readers. On the Anthropic-compatible (BYOK) provider, pressing Stop before a tool runs now shows the call as stopped instead of failed (#9744).
 - A Codex patch the person declined or that failed to apply, and a Gemini tool call that failed, now reach clients as errors (`isError` on the tool result); before, the result looked like a success, so the card was not styled as a failure and the dashboard's Follow mode treated the file as changed.
 - Dashboard: the New Session permission select lists Plan by the provider chosen in the dialog, not by whether the daemon has a session, and shows it disabled with the reason where that provider has no plan mode (#9729).
 - `GET /diagnostics` reports each live session's last activity time; it was always empty, so the dashboard's Diagnostics tab showed "No activity recorded" for every session (#6786).

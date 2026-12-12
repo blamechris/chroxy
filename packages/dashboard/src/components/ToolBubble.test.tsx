@@ -1244,6 +1244,13 @@ describe('ToolBubble failed result (#9744)', () => {
     expect(screen.getAllByText('tool failed')).toHaveLength(1)
   })
 
+  it('marks a failed result that carries only images', () => {
+    const images = [{ mediaType: 'image/png', data: 'AAAA' }]
+    render(<ToolBubble toolName="Read" toolUseId="fail-1" resultImages={images} resultIsError />)
+    expect(screen.getByTestId('tool-bubble-fail-1')).toHaveClass('tool-bubble--error')
+    expect(screen.getByText('tool failed')).toBeInTheDocument()
+  })
+
   it('shows the mark in the collapsed state', () => {
     render(<ToolBubble {...props} resultIsError />)
     expect(screen.getByTestId('tool-bubble-fail-1')).toHaveAttribute('aria-expanded', 'false')

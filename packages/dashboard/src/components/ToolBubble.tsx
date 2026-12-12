@@ -364,7 +364,7 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
           >
             ✕
           </span>
-          <span className="sr-only">tool failed</span>
+          <span className="sr-only">tool failed{' '}</span>
         </>
       )}
       <span className="tool-name">{formatToolName(toolName, serverName)}</span>
