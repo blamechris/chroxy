@@ -318,10 +318,17 @@
 }
 .header-center .header-select-fit select {
   /* `width: 0` keeps the select's intrinsic width out of the track;
-     `min-width: 100%` then stretches it over the sizer-defined cell. */
+     `min-width: 100%` then stretches it over the sizer-defined cell.
+     `max-width: 0` is what makes that hold in WebKit (#9713): there `width: 0`
+     alone does not stop a native select contributing its intrinsic width (its
+     widest option, disabled ones included) to the `max-content` track, so a
+     long disabled entry ("Auto (disabled on this server)") widened the cell to
+     211px against the 120px its selectable labels need. The cap clamps that
+     contribution to zero; the percentage `min-width` still wins over it once
+     the track is sized, so the select fills the cell exactly as before. */
   width: 0;
   min-width: 100%;
-  max-width: none;
+  max-width: 0;
   box-sizing: border-box;
 }
 

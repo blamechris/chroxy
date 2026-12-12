@@ -17,7 +17,7 @@ import { chromium, webkit } from 'playwright'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 // HEADER_LAYOUT_ENGINE=webkit runs the same cases in WebKit, the Tauri shell's engine. CI runs
-// Chromium (the default); WebKit is a local check, and the #8618 gate-off cases are known to differ there.
+// Chromium (the default); WebKit is a local check (#9713 brought its widths in line with Chromium's).
 // Anything but empty, `chromium` or `webkit` throws (#9420): a typo ran the Chromium suite and said nothing.
 const ENGINES = { '': chromium, chromium, webkit }
 const engineName = process.env.HEADER_LAYOUT_ENGINE ?? ''
@@ -164,7 +164,11 @@ describe('header controls layout (#8618)', () => {
         // shrink; the sizers must govern instead.
         const permission = m.selects.find(s => s.kind === 'permission')
         const widest = Math.max(...permission.needs.map(n => n.needed))
-        assert.ok(permission.width <= widest + 8, `permission select is ${permission.width.toFixed(1)}px for a widest selectable label needing ${widest.toFixed(1)}px — sized by a label it never shows`)
+        // The sizers' arrow allowance (2em) is sized for Chromium's menulist arrow; WebKit's is narrower,
+        // so the same label leaves it about 11px of slack there (120.1px for 109px) against Chromium's few.
+        // A select sized by "Auto (disabled on this server)" is some 90px over either way.
+        const slack = engineName === 'webkit' ? 16 : 8
+        assert.ok(permission.width <= widest + slack, `permission select is ${permission.width.toFixed(1)}px for a widest selectable label needing ${widest.toFixed(1)}px — sized by a label it never shows`)
       }
     }))
 
@@ -193,6 +197,66 @@ describe('header controls layout (#8618)', () => {
     }))
   }
 
+  // #9713: with a long disabled entry in the permission list ("Auto (disabled on this server)"),
+  // each select is exactly as wide as its cell, and the cell exactly as wide as the widest label the
+  // select can show. The sizers define that width; a native select's own intrinsic width (its widest
+  // option, disabled ones included) must not reach the track. Chromium already agrees; WebKit, the
+  // Tauri shell's engine, gave the permission select 211px for a 120px cell before the fix.
+  // CI installs and runs Chromium only, so the WebKit run is local:
+  //   HEADER_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/header-layout.test.mjs
+  // (the browser binary is Playwright's, `npx playwright install webkit`; this change adds nothing to CI's install).
+  test('gate-off: a long disabled entry does not widen the select: select = cell = widest selectable label, within 1px', async () => {
+    const page = await browser.newPage({ viewport: { width: 1660, height: 800 } })
+    try {
+      page.setDefaultTimeout(10000)
+      await page.goto(url)
+      await page.locator('[data-case="gate-off"] select[data-kind="thinking"]').waitFor({ state: 'visible' })
+      await page.waitForFunction(() => document.fonts.status === 'loaded')
+      const m = await page.locator('[data-case="gate-off"]').evaluate(section => {
+        const out = {}
+        for (const kind of ['permission', 'thinking']) {
+          const fit = section.querySelector(`.header-center .header-select-fit[data-kind="${kind}"]`)
+          const cell = fit.querySelector('.header-select-fit-cell')
+          const select = fit.querySelector('select')
+          // Each sizer's own width: a clone out of the track, sized by its content.
+          const sizers = [...cell.querySelectorAll('.header-select-fit-sizer')].map(sizer => {
+            const twin = sizer.cloneNode(true)
+            twin.style.cssText = 'position:absolute;width:max-content'
+            cell.appendChild(twin)
+            const width = twin.getBoundingClientRect().width
+            twin.remove()
+            return { label: sizer.textContent, width }
+          })
+          // What this engine needs for each option, as the select itself would show it.
+          const needs = [...select.options].map(option => {
+            const clone = select.cloneNode(false)
+            const only = document.createElement('option')
+            only.textContent = option.textContent
+            clone.appendChild(only)
+            clone.style.cssText = 'width:auto;min-width:0;max-width:none;flex:none;position:absolute;visibility:hidden'
+            section.querySelector('.header-center').appendChild(clone)
+            const width = clone.getBoundingClientRect().width
+            clone.remove()
+            return { label: option.textContent, disabled: option.disabled, width }
+          })
+          out[kind] = { select: select.getBoundingClientRect().width, cell: cell.getBoundingClientRect().width, sizers, needs }
+        }
+        return out
+      })
+      const disabled = m.permission.needs.filter(n => n.disabled)
+      const widestSelectable = Math.max(...m.permission.needs.filter(n => !n.disabled).map(n => n.width))
+      assert.ok(disabled.length > 0 && Math.max(...disabled.map(n => n.width)) > widestSelectable + 40, `the fixture's disabled entries are much wider than any selectable label (the case is not vacuous): ${JSON.stringify(m.permission.needs.map(n => [n.label, n.width.toFixed(1)]))}`)
+      for (const kind of ['permission', 'thinking']) {
+        const { select, cell, sizers } = m[kind]
+        assert.ok(sizers.length > 0, `${kind} lists its selectable labels as sizers`)
+        const widestSizer = Math.max(...sizers.map(s => s.width))
+        assert.ok(Math.abs(select - cell) <= 1, `${kind}: the select is ${select.toFixed(1)}px in a ${cell.toFixed(1)}px cell`)
+        assert.ok(Math.abs(cell - widestSizer) <= 1, `${kind}: the cell is ${cell.toFixed(1)}px for a widest selectable sizer of ${widestSizer.toFixed(1)}px (a label that cannot be selected must not widen it)`)
+      }
+    } finally {
+      await page.close()
+    }
+  })
 
 // #8629: the real header, every zone, at widths from a roomy desktop down to a
 // phone. The center column cannot always hold the model, permission, sandbox,
@@ -698,6 +762,25 @@ async function measureCollapse(page) {
       }
     })
   }
+
+  // #9713: the same session with the default configuration's permission list, whose "Auto (disabled
+  // on this server)" entry is far wider than any label the select can show. The select's width, and so
+  // every state of the row (which caption is shed, which control is in the menu), must be what it is
+  // without that entry, at every window width of the sweep and at every collapse point. Chromium agrees
+  // already; in WebKit (local run: HEADER_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/header-layout.test.mjs,
+  // CI runs Chromium only) the permission select lost its caption and moved into the menu about 90px early.
+  test('typical session with the CI chip: a long disabled permission entry changes no window width at which a caption is shed or a control moves into the menu', async () => {
+    const plain = await sweepOf(1)
+    const page = await sharedPage('gateOff1', `${SHAPES[1].query}&gateOff=1`)
+    const differing = []
+    for (let width = 1900; width >= 700; width -= SWEEP_STEP) {
+      const h = await settledRead(page, width)
+      const want = summary(plain.entries.get(width))
+      if (summary(h) !== want) differing.push(`${width}px: ${summary(h)} (without the entry: ${want})`)
+    }
+    assert.deepEqual(differing, [], 'a disabled entry moved a caption or a control')
+    assert.deepEqual(await collapsePointsOf(page, new Map()), plain.collapsePoints, 'a disabled entry moved a collapse point')
+  })
 
   test('a click on a caption focuses its select', async () => {
     const { found } = await bandsOf()
