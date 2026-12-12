@@ -1413,6 +1413,15 @@ a.dev-preview-chip__link:focus-visible {
   white-space: nowrap;
 }
 
+/* #7363 — shortcut hint (`data-hint`), drawn after the label. */
+.session-context-menu-item[data-hint]::after {
+  content: attr(data-hint);
+  margin-left: auto;
+  padding-left: 16px;
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
 .session-context-menu-item:hover {
   background: var(--bg-tertiary);
 }

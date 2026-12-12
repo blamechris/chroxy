@@ -37,6 +37,11 @@ export interface ContextMenuItem {
    * existing Close-session window.confirm in App.tsx).
    */
   destructive?: boolean
+  /**
+   * Optional shortcut hint drawn after the label (CSS `attr()`), so it is not
+   * part of the item's text or its accessible name.
+   */
+  hint?: string
   /** Optional separator above this item. */
   separatorAbove?: boolean
 }
@@ -209,6 +214,7 @@ export function SessionContextMenu({
           // from outside the menu.
           tabIndex={focusedIndex === index ? 0 : -1}
           data-testid={`session-context-menu-item-${item.id}`}
+          data-hint={item.hint}
           className={`session-context-menu-item${item.destructive ? ' destructive' : ''}${item.separatorAbove ? ' separator-above' : ''}`}
           onClick={() => activate(item)}
           onKeyDown={(e) => {

@@ -1452,6 +1452,7 @@ function ChatViewImpl({ messages, isStreaming, isBusy, loading, replaying, showE
           onKeyDown={handleKeyDown}
           onPointerDown={handlePointerDown}
           onMouseDown={chatCopyMenu.onMouseDown}
+          onClick={chatCopyMenu.onClick}
           onContextMenu={chatCopyMenu.onContextMenu}
         >
           {/* Top spacer — reserves the height of windowed-out leading rows. The
