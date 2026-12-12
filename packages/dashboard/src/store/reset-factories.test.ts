@@ -178,6 +178,7 @@ describe('#8411 / #7588 controls', () => {
     // derived from the factories, so deleting a field from a factory would otherwise
     // delete its cells too; this line is what turns that red.
     expect([...PANEL_KEYS].sort()).toEqual([
+      'agentDetail', // #6777: the Agents tab's open detail request
       'memoryStackEntries', 'memoryStackError', 'memoryStackFile', 'memoryStackLoading',
       'permissionAudit', 'permissionAuditError', 'permissionAuditLoading',
     ])

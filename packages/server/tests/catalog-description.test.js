@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 const BOM = String.fromCharCode(0xFEFF)
-import { descriptionFromHead, DESCRIPTION_MAX_CHARS } from '../src/ws-file-ops/catalog-description.js'
+import { descriptionFromHead, parseAgentFile, DESCRIPTION_MAX_CHARS } from '../src/ws-file-ops/catalog-description.js'
 
 const hdr = (...lines) => ['---', ...lines, '---', ''].join('\n')
 
@@ -57,5 +57,86 @@ describe('descriptionFromHead', () => {
     assert.equal(out, 'late')
     assert.ok(Date.now() - start < 1000, 'returned promptly')
     assert.equal(descriptionFromHead('---\n' + many.join('\n')), '')
+  })
+})
+
+describe('parseAgentFile (#6777)', () => {
+  const tableCases = [
+    ['tools as a comma-separated scalar', hdr('name: a', 'tools: Read, Grep, Glob'), { tools: ['Read', 'Grep', 'Glob'] }],
+    ['tools as a block list', hdr('tools:', '  - Read', '  - "Bash(git log:*)"', "  - 'Grep'", 'model: sonnet'), { tools: ['Read', 'Bash(git log:*)', 'Grep'], model: 'sonnet' }],
+    ['tools as a flow list', hdr('tools: [Read, Write]'), { tools: ['Read', 'Write'] }],
+    ['tools with each item quoted', hdr('tools: "Read", \'Grep\''), { tools: ['Read', 'Grep'] }],
+    ['tools wholly quoted', hdr('tools: "Read, Grep"'), { tools: ['Read', 'Grep'] }],
+    ['tools key without entries inherits (absent)', hdr('tools:', 'model: opus'), { model: 'opus' }],
+    ['empty tools list inherits (absent)', hdr('tools: []'), {}],
+    ['model quoted', hdr('model: "claude-opus-4"'), { model: 'claude-opus-4' }],
+    ['model with a block indicator is absent', hdr('model: >', '  sonnet'), {}],
+    ['empty model is absent', hdr('model:'), {}],
+    ['unknown keys are ignored', hdr('color: red', 'tools: Read', 'permissionMode: plan', 'skills: x'), { tools: ['Read'] }],
+    ['a nested tools key is not the header\'s', hdr('meta:', '  tools: Bash', '  model: haiku'), {}],
+    ['no tools and no model', hdr('name: a', 'description: d'), {}],
+  ]
+  for (const [name, input, expected] of tableCases) {
+    it(name, () => {
+      const parsed = parseAgentFile(input)
+      assert.deepEqual(parsed.tools, expected.tools)
+      assert.equal(parsed.model, expected.model)
+    })
+  }
+
+  it('returns the full header description, not cut at the list length', () => {
+    const long = 'word '.repeat(100).trim()
+    const parsed = parseAgentFile(hdr('description: ' + long))
+    assert.equal(parsed.description, long)
+    assert.ok(long.length > DESCRIPTION_MAX_CHARS)
+  })
+
+  it('returns the body after the header with line endings normalised', () => {
+    const parsed = parseAgentFile('---\r\nname: a\r\ntools: Read\r\n---\r\n\r\nYou review code.\r\nBe brief.\r\n')
+    assert.equal(parsed.body, 'You review code.\nBe brief.\n')
+    assert.deepEqual(parsed.tools, ['Read'])
+  })
+
+  it('reads a header that follows a byte-order mark', () => {
+    const parsed = parseAgentFile(BOM + hdr('description: d', 'tools: Read', 'model: haiku') + 'Body\n')
+    assert.deepEqual(parsed, { description: 'd', tools: ['Read'], model: 'haiku', body: 'Body\n' })
+  })
+
+  it('treats a file with no header as all body, with no tools and no model', () => {
+    const text = '# Title\n\ntools: Read\nmodel: haiku\n'
+    const parsed = parseAgentFile(text)
+    assert.equal(parsed.body, text)
+    assert.equal(parsed.tools, undefined)
+    assert.equal(parsed.model, undefined)
+  })
+
+  it('treats a header that is never closed as all body with no tools and no model, and does not throw', () => {
+    const text = '---\nname: a\ntools: Read\nmodel: haiku\nBody that is part of nothing\n'
+    const parsed = parseAgentFile(text)
+    assert.equal(parsed.body, text)
+    assert.equal(parsed.tools, undefined)
+    assert.equal(parsed.model, undefined)
+    assert.equal(parsed.description, '')
+  })
+
+  it('gives an empty result for an empty file', () => {
+    assert.deepEqual(parseAgentFile(''), { description: '', body: '' })
+  })
+
+  it('does not throw on odd input', () => {
+    for (const text of ['---', '---\n', '---\n---', '---\ntools:\n- \n---\n', '\u0000\u0000', 'tools: [', '---\ntools: "\n---\nx']) {
+      assert.doesNotThrow(() => parseAgentFile(text), JSON.stringify(text))
+    }
+  })
+
+  it('agrees with descriptionFromHead on every description case', () => {
+    for (const [, input, expected] of [
+      ['a', hdr('description: Reviews code'), 'Reviews code'],
+      ['b', '# T\n\nAfter\n', 'After'],
+      ['c', '---\nname: a\n', ''],
+    ]) {
+      assert.equal(parseAgentFile(input).description, expected)
+      assert.equal(descriptionFromHead(input), expected)
+    }
   })
 })

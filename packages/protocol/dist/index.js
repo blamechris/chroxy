@@ -129,6 +129,8 @@ export * from "./codex.js";
 // predicate for `set_thinking_level` without a circular import through this
 // entry, and store-core / the clients import it without pulling in Zod.
 export * from "./notification-categories.js";
+// #6777: caps on the `agent_detail` reply, shared by the server and the wire schema.
+export * from "./agent-detail.js";
 export * from "./thinking-levels.js";
 // #8970: the roster of AUTH_REQUIRED causes the server tags and the clients present.
 export * from "./auth-causes.js";

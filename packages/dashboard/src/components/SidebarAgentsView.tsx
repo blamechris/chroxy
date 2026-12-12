@@ -5,7 +5,9 @@
  * Custom agents belong to the active session's project directory, so the list
  * lives with the other per-session views (Tokens, MCP) rather than in the global
  * settings page, and it is visible while composing. Clicking a row (or pressing
- * Enter / Space on it) only puts `@name ` into the composer; it never sends.
+ * Enter / Space on it) only puts `@name ` into the composer; it never sends. Each
+ * row's second control, "Details", opens a dialog with the agent's definition
+ * (tools, model, system prompt; AgentDetailDialog).
  *
  * The store keeps one flat `customAgents` list that is replaced by each
  * `agent_list` reply and is NOT cleared when the active session changes, so it
@@ -18,6 +20,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CustomAgent } from '@chroxy/store-core'
 import { useConnectionStore } from '../store/connection'
 import { groupCustomAgents } from '../lib/agent-mention'
+import { AgentDetailDialog } from './AgentDetailDialog'
 
 /** How long a request may go unanswered before the view says it failed. */
 export const AGENTS_LOAD_TIMEOUT_MS = 8000
@@ -79,6 +82,11 @@ export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
     : load.sessionId === activeSessionId ? load.status : 'loading'
 
   const retry = useCallback(() => setAttempt(n => n + 1), [])
+  // The agent whose Details dialog is open. It belongs to the session it was opened
+  // from: a switch to another session drops it here as well as in the dialog.
+  const [detailOf, setDetailOf] = useState<{ name: string; source: 'project' | 'user'; sessionId: string | null } | null>(null)
+  const closeDetail = useCallback(() => setDetailOf(null), [])
+  const detailOpen = detailOf !== null && detailOf.sessionId === activeSessionId
   const groups = useMemo(() => groupCustomAgents(customAgents), [customAgents])
 
   return (
@@ -120,7 +128,7 @@ export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
           aria-label={`${group.label} agents`}
         >
           {group.agents.map(agent => (
-            <li key={`${group.source}:${agent.name}`}>
+            <li key={`${group.source}:${agent.name}`} className="sidebar-agents-view-item">
               <button
                 type="button"
                 className="sidebar-agents-view-row"
@@ -136,10 +144,22 @@ export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
                   <span className="sidebar-agents-view-desc">{agent.description}</span>
                 ) : null}
               </button>
+              <button
+                type="button"
+                className="sidebar-agents-view-details"
+                data-testid={`sidebar-agents-view-details-${group.source}-${agent.name}`}
+                aria-label={`Details of ${agent.name}`}
+                onClick={() => setDetailOf({ name: agent.name, source: group.source, sessionId: activeSessionId })}
+              >
+                Details
+              </button>
             </li>
           ))}
         </ul>
       ))}
+      {detailOpen && detailOf && (
+        <AgentDetailDialog name={detailOf.name} source={detailOf.source} onClose={closeDetail} onMention={onMention} />
+      )}
     </div>
   )
 }

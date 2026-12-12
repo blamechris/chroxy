@@ -45,9 +45,9 @@ export declare const ContextItemSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     id: z.ZodString;
     provenance: z.ZodObject<{
         source: z.ZodEnum<{
+            project: "project";
             file: "file";
             device: "device";
-            project: "project";
             clipboard: "clipboard";
             ocr: "ocr";
             other: "other";
@@ -72,9 +72,9 @@ export declare const ContextItemSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     id: z.ZodString;
     provenance: z.ZodObject<{
         source: z.ZodEnum<{
+            project: "project";
             file: "file";
             device: "device";
-            project: "project";
             clipboard: "clipboard";
             ocr: "ocr";
             other: "other";
@@ -99,9 +99,9 @@ export declare const ContextItemSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     id: z.ZodString;
     provenance: z.ZodObject<{
         source: z.ZodEnum<{
+            project: "project";
             file: "file";
             device: "device";
-            project: "project";
             clipboard: "clipboard";
             ocr: "ocr";
             other: "other";
@@ -132,9 +132,9 @@ export declare const InputContextEnvelopeSchema: z.ZodObject<{
         id: z.ZodString;
         provenance: z.ZodObject<{
             source: z.ZodEnum<{
+                project: "project";
                 file: "file";
                 device: "device";
-                project: "project";
                 clipboard: "clipboard";
                 ocr: "ocr";
                 other: "other";
@@ -159,9 +159,9 @@ export declare const InputContextEnvelopeSchema: z.ZodObject<{
         id: z.ZodString;
         provenance: z.ZodObject<{
             source: z.ZodEnum<{
+                project: "project";
                 file: "file";
                 device: "device";
-                project: "project";
                 clipboard: "clipboard";
                 ocr: "ocr";
                 other: "other";
@@ -186,9 +186,9 @@ export declare const InputContextEnvelopeSchema: z.ZodObject<{
         id: z.ZodString;
         provenance: z.ZodObject<{
             source: z.ZodEnum<{
+                project: "project";
                 file: "file";
                 device: "device";
-                project: "project";
                 clipboard: "clipboard";
                 ocr: "ocr";
                 other: "other";
@@ -294,9 +294,9 @@ export declare const InputSchema: z.ZodObject<{
             id: z.ZodString;
             provenance: z.ZodObject<{
                 source: z.ZodEnum<{
+                    project: "project";
                     file: "file";
                     device: "device";
-                    project: "project";
                     clipboard: "clipboard";
                     ocr: "ocr";
                     other: "other";
@@ -321,9 +321,9 @@ export declare const InputSchema: z.ZodObject<{
             id: z.ZodString;
             provenance: z.ZodObject<{
                 source: z.ZodEnum<{
+                    project: "project";
                     file: "file";
                     device: "device";
-                    project: "project";
                     clipboard: "clipboard";
                     ocr: "ocr";
                     other: "other";
@@ -348,9 +348,9 @@ export declare const InputSchema: z.ZodObject<{
             id: z.ZodString;
             provenance: z.ZodObject<{
                 source: z.ZodEnum<{
+                    project: "project";
                     file: "file";
                     device: "device";
-                    project: "project";
                     clipboard: "clipboard";
                     ocr: "ocr";
                     other: "other";
@@ -1014,6 +1014,16 @@ export declare const ListSlashCommandsSchema: z.ZodObject<{
 export declare const ListAgentsSchema: z.ZodObject<{
     type: z.ZodLiteral<"list_agents">;
 }, z.core.$loose>;
+export declare const GetAgentDetailSchema: z.ZodObject<{
+    type: z.ZodLiteral<"get_agent_detail">;
+    name: z.ZodString;
+    source: z.ZodEnum<{
+        project: "project";
+        user: "user";
+    }>;
+    sessionId: z.ZodOptional<z.ZodString>;
+    requestId: z.ZodOptional<z.ZodString>;
+}, z.core.$loose>;
 export declare const RequestFullHistorySchema: z.ZodObject<{
     type: z.ZodLiteral<"request_full_history">;
     sessionId: z.ZodOptional<z.ZodString>;
@@ -1616,9 +1626,9 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
             id: z.ZodString;
             provenance: z.ZodObject<{
                 source: z.ZodEnum<{
+                    project: "project";
                     file: "file";
                     device: "device";
-                    project: "project";
                     clipboard: "clipboard";
                     ocr: "ocr";
                     other: "other";
@@ -1643,9 +1653,9 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
             id: z.ZodString;
             provenance: z.ZodObject<{
                 source: z.ZodEnum<{
+                    project: "project";
                     file: "file";
                     device: "device";
-                    project: "project";
                     clipboard: "clipboard";
                     ocr: "ocr";
                     other: "other";
@@ -1670,9 +1680,9 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
             id: z.ZodString;
             provenance: z.ZodObject<{
                 source: z.ZodEnum<{
+                    project: "project";
                     file: "file";
                     device: "device";
-                    project: "project";
                     clipboard: "clipboard";
                     ocr: "ocr";
                     other: "other";
@@ -2033,6 +2043,15 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     type: z.ZodLiteral<"list_slash_commands">;
 }, z.core.$loose>, z.ZodObject<{
     type: z.ZodLiteral<"list_agents">;
+}, z.core.$loose>, z.ZodObject<{
+    type: z.ZodLiteral<"get_agent_detail">;
+    name: z.ZodString;
+    source: z.ZodEnum<{
+        project: "project";
+        user: "user";
+    }>;
+    sessionId: z.ZodOptional<z.ZodString>;
+    requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$loose>, z.ZodObject<{
     type: z.ZodLiteral<"request_full_history">;
     sessionId: z.ZodOptional<z.ZodString>;

@@ -306,6 +306,7 @@ function _isSecureRequest(req) {
  *   { type: 'memory_read', requestId? }                 — request the effective merged CLAUDE.md memory stack + auto-memory descriptor (#6864, epic #6760); no client-supplied path (server-chosen locations only)
  *   { type: 'list_slash_commands' }                     — request available slash commands
  *   { type: 'list_agents' }                             — request available custom agents
+ *   { type: 'get_agent_detail', name, source, sessionId?, requestId? } — request ONE custom agent's definition (#6777); name+source select an entry of the `list_agents` listing, never a path; authorised exactly as `list_agents`
  *   { type: 'request_full_history', sessionId? }         — request full JSONL history for a session
  *   { type: 'key_exchange', publicKey }                  — client's ephemeral X25519 public key (E2E encryption)
  *   { type: 'create_checkpoint', name?, description? }  — create a checkpoint for active session
@@ -474,6 +475,7 @@ function _isSecureRequest(req) {
  *   { type: 'references_result', symbol, results: [{ file, line, column, text }], truncated, error } — #6477 find-all-references results (opt-in IDE, features.ide; dashboard-only v1)
  *   { type: 'slash_commands', commands: [{ name, description, source }] } — available slash commands
  *   { type: 'agent_list', agents: [{ name, description, source }] } — available custom agents
+ *   { type: 'agent_detail', name, source, error?, description?, tools?, model?, body?, truncated?, requestId?, sessionId? } — reply to `get_agent_detail` (#6777): the agent's full header description, `tools` as written (absent = inherits every tool), `model` as written (absent = inherits), the system-prompt `body` capped at 32 KiB with `truncated`; or `error` ('not_found' | 'unreadable') and no definition; no path; dashboard-only v1
  *   { type: 'client_joined', client: { clientId, deviceName, deviceType, platform } } — new client connected
  *   { type: 'client_left', clientId }                — client disconnected
  *   { type: 'client_focus_changed', clientId, sessionId, timestamp } — another client changed session focus

@@ -208,6 +208,7 @@ const DASHBOARD_ONLY = new Set<string>([
   'evaluator_rewrite',          // auto-evaluator rewrite banner (#3188) — dashboard-only
   'host_status_snapshot',       // Control Room Host/Repo Status (#5170) — dashboard-only for v1
   'permission_audit_result',    // #6772 query_permission_audit reply — dashboard SettingsPanel "Permission history"; first client caller, dashboard-only for v1 (mobile PermissionHistory reads the chat transcript, not this wire query)
+  'agent_detail',               // #6777 reply to get_agent_detail — dashboard Agents tab detail dialog; dashboard-only for v1, the mobile app has no agent detail view yet
   'memory_stack_result',        // #6867 (epic #6760) reply to memory_read — dashboard memory panel (merged CLAUDE.md hierarchy + provenance); dashboard-only for v1, mobile parity is the sibling slice #6870
   // permission_input removed — the mobile app now handles it too (#6543 PR-4,
   // the pre-write-diff mobile parity fast-follow), so it is no longer

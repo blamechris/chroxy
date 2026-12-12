@@ -165,3 +165,22 @@ export declare const ServerMemoryStackResultSchema: z.ZodObject<{
     error: z.ZodNullable<z.ZodString>;
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
+export declare const ServerAgentDetailSchema: z.ZodObject<{
+    type: z.ZodLiteral<"agent_detail">;
+    name: z.ZodString;
+    source: z.ZodEnum<{
+        project: "project";
+        user: "user";
+    }>;
+    error: z.ZodOptional<z.ZodEnum<{
+        not_found: "not_found";
+        unreadable: "unreadable";
+    }>>;
+    description: z.ZodOptional<z.ZodString>;
+    tools: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    model: z.ZodOptional<z.ZodString>;
+    body: z.ZodOptional<z.ZodString>;
+    truncated: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
+    sessionId: z.ZodOptional<z.ZodString>;
+}, z.core.$strip>;

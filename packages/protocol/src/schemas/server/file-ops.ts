@@ -9,6 +9,7 @@
  * the source of truth and must not depend on store-core (which depends on it).
  */
 import { z } from 'zod'
+import { AGENT_DETAIL_LIMITS, AGENT_SOURCES, AGENT_DETAIL_ERRORS } from '../../agent-detail.ts'
 
 // One staged/unstaged entry in a git_status_result. `untracked` is a flat array
 // of path strings (NOT objects). The status enum is the server STATUS_MAP set.
@@ -242,4 +243,29 @@ export const ServerMemoryStackResultSchema = z.object({
   // rapid session switch can drop a superseded reply (mirrors read_file's
   // #6502 `requestId` pattern).
   requestId: z.string().max(200).optional(),
+})
+
+// #6777: `get_agent_detail` reply -- ONE custom agent's definition. `name` and
+// `source` echo the request. On success the definition follows: `description` is
+// the full header description, `tools` the allowlist as written in the header
+// (ABSENT means the agent inherits every tool), `model` the override as written
+// (ABSENT means it inherits the session's model), and `body` the system prompt cut
+// at AGENT_DETAIL_LIMITS.BODY with `truncated` set when anything was cut. On
+// failure `error` says why ('not_found': no agent of that name and source in the
+// listing this client may see; 'unreadable': the file could not be read) and no
+// definition follows. The reply carries no path. Every string is capped here AND
+// by the server before it sends, from the same limits.
+export const ServerAgentDetailSchema = z.object({
+  type: z.literal('agent_detail'),
+  name: z.string().max(AGENT_DETAIL_LIMITS.NAME),
+  source: z.enum(AGENT_SOURCES),
+  error: z.enum(AGENT_DETAIL_ERRORS).optional(),
+  description: z.string().max(AGENT_DETAIL_LIMITS.DESCRIPTION).optional(),
+  tools: z.array(z.string().max(AGENT_DETAIL_LIMITS.TOOL)).max(AGENT_DETAIL_LIMITS.TOOLS).optional(),
+  model: z.string().max(AGENT_DETAIL_LIMITS.MODEL).optional(),
+  body: z.string().max(AGENT_DETAIL_LIMITS.BODY).optional(),
+  truncated: z.boolean().optional(),
+  // Echoes the `get_agent_detail` request nonce / session when the client sent them.
+  requestId: z.string().max(200).optional(),
+  sessionId: z.string().max(256).optional(),
 })

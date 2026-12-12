@@ -54,7 +54,7 @@ describe('SidebarAgentsView (#6777)', () => {
   it('renders project agents before user agents, alphabetical, source in words', () => {
     const ui = render(<SidebarAgentsView />)
     reply(ui, [agent('zed', 'user'), agent('beta', 'project'), agent('alpha', 'user'), agent('alpha-p', 'project')])
-    const rows = screen.getAllByRole('button').map(b => b.getAttribute('data-testid'))
+    const rows = screen.getAllByRole('button').map(b => b.getAttribute('data-testid')).filter(id => id?.startsWith('sidebar-agents-view-row-'))
     expect(rows).toEqual([
       'sidebar-agents-view-row-project-alpha-p',
       'sidebar-agents-view-row-project-beta',

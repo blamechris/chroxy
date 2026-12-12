@@ -1036,6 +1036,36 @@ export type ArchivePolicy = ServerArchivedSessionsListMessage['policy'];
 /** One session's `folder_trust_state`, as the dashboard keeps it. */
 export type { FolderTrustEntry };
 
+/** Where a custom agent comes from: the session's project, or the user's own folder. */
+export type AgentDetailSource = 'project' | 'user';
+
+/** One custom agent's definition, as the server read it (#6777). */
+export interface AgentDetail {
+  /** The full header description ('' when the file has none). */
+  description: string;
+  /** The tool allowlist as written; undefined means the agent inherits every tool. */
+  tools?: string[];
+  /** The model override as written; undefined means it inherits the session's model. */
+  model?: string;
+  /** The system prompt, cut at the server's cap. */
+  body: string;
+  /** True when the body (or the file) was cut. */
+  truncated: boolean;
+}
+
+/** The detail dialog's request and what came back (#6777). */
+export interface AgentDetailState {
+  requestId: string;
+  name: string;
+  source: AgentDetailSource;
+  /** The session the request was made for. */
+  sessionId: string | null;
+  status: 'loading' | 'loaded' | 'failed';
+  /** Why a lookup failed, when the server said so. */
+  error?: 'not_found' | 'unreadable';
+  detail?: AgentDetail;
+}
+
 export interface ConnectionState {
   // Connection
   connectionPhase: ConnectionPhase;
@@ -1848,6 +1878,12 @@ export interface ConnectionState {
 
   // Custom agents from server
   customAgents: CustomAgent[];
+  // #6777: the one custom agent whose definition the Agents tab's detail dialog
+  // asked for (`get_agent_detail`), or null when no dialog is waiting on one. A
+  // reply is applied only when its echoed requestId is this one's, so a reply for
+  // an agent the person has since moved off, a closed dialog or another session
+  // lands nowhere. Cleared on every session change (createEmptySessionPanels).
+  agentDetail: AgentDetailState | null;
 
   // Conversation history (for resuming past conversations)
   conversationHistory: ConversationSummary[];
@@ -2350,6 +2386,11 @@ export interface ConnectionState {
 
   // Custom agents
   fetchCustomAgents: () => void;
+  // #6777: ask for one agent's definition. Returns false (and sets nothing) when
+  // the socket is not open, so the dialog can say "not connected" with no Retry.
+  requestAgentDetail: (name: string, source: AgentDetailSource) => boolean;
+  // #6777: forget the pending/answered detail (the dialog closed).
+  clearAgentDetail: () => void;
 
   // Conversation history (resume past conversations)
   fetchConversationHistory: () => void;

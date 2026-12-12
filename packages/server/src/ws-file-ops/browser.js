@@ -1,5 +1,5 @@
 import { readdir, stat, lstat, realpath } from 'fs/promises'
-import { readContainedTextFile } from '../utils/regular-file.js'
+import { readContainedTextFile, readContainedBytes } from '../utils/regular-file.js'
 import { homedir } from 'os'
 import { claudeConfigDir } from '../utils/claude-config-dir.js'
 import { join, resolve, normalize, relative, sep, isAbsolute, dirname, basename } from 'path'
@@ -11,8 +11,8 @@ import { realpathOfDeepestAncestor, unresolvablePathError, fileOpErrorMessage } 
 import { truncateForLog } from './reader.js'
 import { isGitRepo } from '../utils/git-repo.js'
 import { validateCwdAllowed } from '../handler-utils.js'
-import { DIRECTORY_LISTING_DENIED_PREFIX } from '@chroxy/protocol'
-import { descriptionFromHead } from './catalog-description.js'
+import { DIRECTORY_LISTING_DENIED_PREFIX, AGENT_DETAIL_LIMITS } from '@chroxy/protocol'
+import { descriptionFromHead, parseAgentFile } from './catalog-description.js'
 
 const log = createLogger('ws')
 
@@ -731,11 +731,11 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
    *   to scan (#2965). When omitted, defaults to [~/.claude/agents].
    */
   /**
-   * Compute the merged custom-agent list (project + user `.claude/agents`)
-   * without touching the socket. Shared by the `list_agents` request path
-   * (`listAgents`) and the connect-time `auth_bootstrap` burst (#5555).
+   * The agent files this caller is shown, each as `{ name, dir, source, filename }`,
+   * one per name (the first directory wins). The ONE enumeration behind both the
+   * list and the detail request, so what a client may read is what the list shows.
    */
-  async function computeAgents(cwd, opts = {}) {
+  async function listAgentWinners(cwd, opts = {}) {
     /**
      * List the candidate agent .md files in a single directory. Returns
      * `{ dir, source, filenames[] }`. Errors (missing dir, unreadable, etc.)
@@ -800,6 +800,16 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
         winners.push({ name, dir, source, filename })
       }
     }
+    return winners
+  }
+
+  /**
+   * Compute the merged custom-agent list (project + user `.claude/agents`)
+   * without touching the socket. Shared by the `list_agents` request path
+   * (`listAgents`) and the connect-time `auth_bootstrap` burst (#5555).
+   */
+  async function computeAgents(cwd, opts = {}) {
+    const winners = await listAgentWinners(cwd, opts)
 
     // Phase 3: read the winning agent files in parallel and parse descriptions.
     const agents = await Promise.all(winners.map(async ({ name, dir, source, filename }) => {
@@ -826,6 +836,79 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
     sendFn(ws, response)
   }
 
+  // The head of an agent file the list reads (and so the most the detail reads).
+  const AGENT_FILE_READ_BYTES = 64 * 1024
+
+  function clampText(value, max) {
+    return typeof value === 'string' ? value.slice(0, max) : ''
+  }
+
+  /**
+   * One custom agent's definition (#6777): description, tools, model and the
+   * system prompt, for a `get_agent_detail` request.
+   *
+   * The agent is picked by listing exactly as `computeAgents` does (same
+   * directories, same project-only confinement, same first-wins order, same
+   * regular-file and no-follow reads) and matching `name` and `source` against
+   * the listing. No path is ever built from the client's text, and what the list
+   * does not show cannot be read here. The file is read to at most the 64 KiB
+   * head the list reads; the body is then cut at AGENT_DETAIL_LIMITS.BODY (32 KiB)
+   * with `truncated` set (also when the file went on past the head). The reply
+   * carries no path.
+   *
+   * @param {*} ws
+   * @param {string|null} cwd
+   * @param {string|null} sessionId
+   * @param {{ name: string, source: string, requestId?: string }} request
+   * @param {Object} [opts] same options as `listAgents`
+   */
+  async function computeAgentDetail(cwd, name, source, opts = {}) {
+    const winners = await listAgentWinners(cwd, opts)
+    const winner = winners.find(w => w.name === name && w.source === source)
+    if (!winner) return { error: 'not_found' }
+    let buf = null
+    try {
+      // One byte past the head the list reads, only to learn that the file went on.
+      buf = await readContainedBytes(join(winner.dir, winner.filename), winner.dir, AGENT_FILE_READ_BYTES + 1, { head: true })
+    } catch (err) {
+      log.error(`Failed to read agent file ${join(winner.dir, winner.filename)}: ${err.message}`)
+    }
+    if (buf === null) return { error: 'unreadable' }
+    let truncated = buf.length > AGENT_FILE_READ_BYTES
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(truncated ? buf.subarray(0, AGENT_FILE_READ_BYTES) : buf)
+    const parsed = parseAgentFile(text)
+    let body = parsed.body
+    if (body.length > AGENT_DETAIL_LIMITS.BODY) {
+      body = body.slice(0, AGENT_DETAIL_LIMITS.BODY)
+      truncated = true
+    }
+    const tools = (parsed.tools || [])
+      .slice(0, AGENT_DETAIL_LIMITS.TOOLS)
+      .map(t => t.slice(0, AGENT_DETAIL_LIMITS.TOOL))
+    return {
+      description: clampText(parsed.description, AGENT_DETAIL_LIMITS.DESCRIPTION),
+      ...(tools.length > 0 ? { tools } : {}),
+      ...(parsed.model ? { model: parsed.model.slice(0, AGENT_DETAIL_LIMITS.MODEL) } : {}),
+      body,
+      truncated,
+    }
+  }
+
+  async function getAgentDetail(ws, cwd, sessionId, request, opts = {}) {
+    const name = clampText(request?.name, AGENT_DETAIL_LIMITS.NAME)
+    const source = request?.source === 'user' ? 'user' : 'project'
+    let result
+    try {
+      result = await computeAgentDetail(cwd, request?.name, request?.source, opts)
+    } catch (err) {
+      log.error(`Failed to look up agent ${truncateForLog(String(request?.name))}: ${err.message}`)
+      result = { error: 'unreadable' }
+    }
+    const response = { type: 'agent_detail', name, source, ...result }
+    if (typeof request?.requestId === 'string' && request.requestId) response.requestId = request.requestId
+    if (sessionId) response.sessionId = sessionId
+    sendFn(ws, response)
+  }
 
   /**
    * #8972 — `check_git_repo`: is the directory the New Session dialog is
@@ -913,7 +996,9 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
     listFiles,
     listSlashCommands,
     listAgents,
+    getAgentDetail,
     computeSlashCommands,
     computeAgents,
+    computeAgentDetail,
   }
 }

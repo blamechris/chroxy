@@ -150,6 +150,8 @@ export * from './codex.ts'
 // predicate for `set_thinking_level` without a circular import through this
 // entry, and store-core / the clients import it without pulling in Zod.
 export * from './notification-categories.ts'
+// #6777: caps on the `agent_detail` reply, shared by the server and the wire schema.
+export * from './agent-detail.ts'
 export * from './thinking-levels.ts'
 
 // #8970: the roster of AUTH_REQUIRED causes the server tags and the clients present.

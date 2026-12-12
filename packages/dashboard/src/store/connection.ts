@@ -1449,6 +1449,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   permissionAuditLoading: false,
   permissionAuditError: false,
   customAgents: [],
+  agentDetail: null,
   checkpoints: [],
   _directoryListingCallback: null,
   _gitRepoCheckCallback: null,
@@ -6038,6 +6039,25 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     if (socket && socket.readyState === WebSocket.OPEN) {
       wsSend(socket, { type: 'list_agents' });
     }
+  },
+
+  // #6777: ask for one custom agent's definition. The request carries a fresh
+  // nonce and the active session; `agentDetail` records both so handleAgentDetail
+  // can drop a reply that is not for the latest request. Returns false when the
+  // socket is not open.
+  requestAgentDetail: (name, source): boolean => {
+    const { socket, activeSessionId } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN) return false;
+    const requestId = `agent-detail-${nextMessageId()}`;
+    set({ agentDetail: { requestId, name, source, sessionId: activeSessionId, status: 'loading' } });
+    const msg: Record<string, unknown> = { type: 'get_agent_detail', name, source, requestId };
+    if (activeSessionId) msg.sessionId = activeSessionId;
+    wsSend(socket, msg);
+    return true;
+  },
+
+  clearAgentDetail: () => {
+    set({ agentDetail: null });
   },
 
   // Session actions

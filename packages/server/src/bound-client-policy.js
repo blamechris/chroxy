@@ -86,6 +86,7 @@ export const BOUND_ALLOWED_MESSAGE_TYPES = Object.freeze({
   git_branches: 'guarded: the bound session\'s own checkout only',
   list_slash_commands: 'guarded: the project\'s commands only (not the user-level catalog); nothing without a resolved session',
   list_agents: 'guarded: the project\'s agents only (not the user-level catalog); nothing without a resolved session',
+  get_agent_detail: 'guarded: one of the project\'s agents only (not the user-level catalog); nothing without a resolved session',
   list_symbols: 'guarded: the workspace of the resolved (bound) session',
   resolve_symbol: 'guarded: the workspace of the resolved (bound) session',
   search_content: 'guarded: the workspace of the resolved (bound) session',
