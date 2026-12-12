@@ -1870,7 +1870,11 @@ export class CodexAppServerSession extends BaseSession {
       this.emit('tool_result', { toolUseId: item.id, result: item.aggregatedOutput ?? '' })
       this._trackToolResult(item.id)
     } else if (item.type === 'fileChange') {
-      this.emit('tool_result', { toolUseId: item.id, result: item.status ?? '' })
+      // A patch the person declined completes `declined`, one that could not be
+      // applied `failed`: flag both, as the mcpToolCall branch below does, so a
+      // client does not treat the file as changed.
+      const isError = item.status === 'failed' || item.status === 'declined'
+      this.emit('tool_result', { toolUseId: item.id, result: item.status ?? '', isError })
       this._trackToolResult(item.id)
       if (item.id != null) this._pendingFileChanges.delete(item.id) // #6638: done — release the cached diff
     } else if (item.type === 'mcpToolCall') {

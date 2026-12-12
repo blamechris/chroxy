@@ -10958,6 +10958,34 @@ button.sidebar-token-view-session-row:hover {
   min-height: 36px;
 }
 
+.file-browser-toolbar {
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border-primary);
+  background: var(--bg-secondary);
+}
+
+/* #7314 — Follow toggle. 44 x 44 minimum hit area; the state is told by its
+   text, the colour only reinforces it. */
+.follow-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 10px;
+  background: none;
+  border: none;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.follow-toggle:hover { color: var(--text-primary); }
+.follow-toggle--on { color: var(--accent-blue); font-weight: 500; }
+.follow-toggle--paused { color: var(--accent-orange); font-weight: 500; }
+
 .file-browser-sep { opacity: 0.5; margin: 0 1px; }
 
 .file-browser-crumb {

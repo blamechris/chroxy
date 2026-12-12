@@ -430,6 +430,19 @@ export class GeminiSession extends JsonlSubprocessSession {
   }
 
   /**
+   * Emit a `tool_result` for a Gemini `tool_result` event. A failure (`status`
+   * 'error', or any truthy `error`, as the turn-result check below reads it)
+   * becomes `isError`, so a failed call is not reported as having succeeded.
+   */
+  _emitToolResult(toolUseId, event) {
+    this.emit('tool_result', {
+      toolUseId,
+      result: event.content || event.output || '',
+      isError: event.status === 'error' || !!event.error,
+    })
+  }
+
+  /**
    * Map a Gemini JSONL event to the standard Chroxy event stream.
    * Called once per JSONL line by the base class sendMessage() runtime.
    *
@@ -522,10 +535,7 @@ export class GeminiSession extends JsonlSubprocessSession {
 
       case 'tool_result': {
         const toolUseId = event.tool_id || event.tool_use_id || event.id || `gemini-tool-${this._messageCounter}`
-        this.emit('tool_result', {
-          toolUseId,
-          result: event.content || event.output || '',
-        })
+        this._emitToolResult(toolUseId, event)
         break
       }
 
@@ -615,10 +625,7 @@ export class GeminiSession extends JsonlSubprocessSession {
 
       case 'tool_result': {
         const toolUseId = event.tool_id || event.tool_use_id || event.id || `gemini-tool-${this._messageCounter}`
-        this.emit('tool_result', {
-          toolUseId,
-          result: event.content || event.output || '',
-        })
+        this._emitToolResult(toolUseId, event)
         break
       }
 

@@ -1,4 +1,5 @@
 import { routeDirectoryListing } from './directory-listing-requests';
+import { hasToolCallListeners, publishToolCall } from '../lib/tool-file-events';
 import { cancelPermissionModeNotice, settlePermissionModeNotice } from './permission-mode-notice';
 import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential } from '@chroxy/store-core';
 /**
@@ -3062,6 +3063,33 @@ function handleToolInputDelta(msg: Record<string, unknown>, get: MsgGet, set: Ms
   }
 }
 
+/**
+ * #7314 — the structured input of a finished tool call, for follow mode. The
+ * result frame's own input when it carries one (Claude SDK / CLI); else the
+ * input the card was built with at `tool_start` (claude-tui, ACP, Codex,
+ * Gemini); else what the card accumulated from `tool_input_delta` (BYOK and
+ * Anthropic-compatible sessions, whose start and result frames carry none),
+ * parsed here from the partial JSON text. `null` when none is a plain object.
+ */
+function toolInputForFollow(
+  resultInput: unknown,
+  card: { toolInput?: unknown; toolInputPartial?: string } | undefined,
+): Record<string, unknown> | null {
+  const isObject = (v: unknown): v is Record<string, unknown> =>
+    v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (isObject(resultInput)) return resultInput;
+  if (card && isObject(card.toolInput)) return card.toolInput;
+  if (card && typeof card.toolInputPartial === 'string' && card.toolInputPartial) {
+    try {
+      const parsed: unknown = JSON.parse(card.toolInputPartial);
+      if (isObject(parsed)) return parsed;
+    } catch {
+      // A truncated or incomplete accumulation names no file.
+    }
+  }
+  return null;
+}
+
 function handleToolResult(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
   const result = sharedToolResult(msg, get().activeSessionId);
   if (!result) return;
@@ -3076,6 +3104,23 @@ function handleToolResult(msg: Record<string, unknown>, get: MsgGet, set: MsgSet
     appendTerminalDataForSession(get, msg, `\x1b[2m${preview}\x1b[0m\r\n`);
   }
   const targetId = result.sessionId;
+  // #7314 — IDE follow mode hears about a tool call ONLY here, once it has
+  // finished: a call the person denied, one that failed (`isError`) or one cut
+  // off by a stopped turn (`terminatedReason`) never moves the view, and a call
+  // still waiting on a permission card has not reached this point. Never a
+  // replayed result. A no-op unless something subscribed.
+  if (
+    hasToolCallListeners()
+    && !isSessionReplaying(targetId)
+    && msg.isError !== true
+    && !(typeof msg.terminatedReason === 'string' && msg.terminatedReason)
+  ) {
+    const card = targetId
+      ? get().sessionStates[targetId]?.messages.find((m) => m.type === 'tool_use' && m.toolUseId === result.toolUseId)
+      : undefined;
+    const input = toolInputForFollow(msg.input, card);
+    if (card?.tool && input) publishToolCall({ sessionId: targetId, toolUseId: result.toolUseId, tool: card.tool, input });
+  }
   if (targetId && get().sessionStates[targetId]) {
     updateSession(targetId, (ss: SessionState) => {
       const updated = result.applyTo(ss.messages);
