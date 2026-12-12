@@ -1480,9 +1480,8 @@ a.dev-preview-chip__link:focus-visible {
    is 44px tall and centres its children: no height change). `white-space: nowrap` keeps the
    text whole. It is a chip on its own background, so its contrast does not depend on the row
    (hover, active) behind it: text-secondary on bg-primary is at least 5.6:1 in every theme. The
-   name keeps four characters' width while there is room, and the provider badge gives way: with
-   the badge in a 160px sidebar (its minimum) or a 40vw one on a phone, the name would be squeezed
-   to nothing. The badge is hidden while the row is starting, at every sidebar width (also at
+   provider badge gives way: with the badge in a 160px sidebar (its minimum) or a 40vw one on a
+   phone, the name would be squeezed to nothing. The badge is hidden while the row is starting, at every sidebar width (also at
    240px, where it would fit), and is back when the session settles.
    The order of giving way does not depend on the font: the chip (one unbreakable word: its text is its minimum width) and the dot never shrink; the
    name's flex basis is four characters, so it only goes below that when nothing else can give;
@@ -3003,8 +3002,9 @@ button.sidebar-token-view-session-row:hover {
    `white-space: nowrap` keeps it whole. It is a chip on its own background, so its contrast
    does not depend on the tab behind it (inactive, active, hover): text-secondary on
    bg-primary is at least 5.6:1 in every theme. The chip does not shrink (one unbreakable word: its text is its minimum width); the name is the
-   part that gives way (it keeps whatever room the strip has, four characters or more at the
-   widths and fonts tested), and the provider chip is hidden at phone width, below. */
+   part that gives way: it takes whatever room the strip has left, which is about 22px at 390px and
+   nothing at 320px, so the chip stays whole and the close button stays reachable (the name is
+   still the tab's title and its accessible name). The provider chip is hidden at phone width, below. */
 .tab-starting {
   color: var(--text-secondary);
   background: var(--bg-primary);

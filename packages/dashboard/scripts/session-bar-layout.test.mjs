@@ -130,10 +130,11 @@ describe('session tab bar layout at phone width (#9422)', () => {
   // expectation is derived from the page's own measurements, so a font that sets "Starting…" a
   // few pixels wider moves the page and the expectation together.
   //   * "Starting…" is whole and inside its tab / row and the sidebar, at every width, always.
-  //   * The name keeps four characters' width where the page has room for them: the host's
+  //   * The name gets up to four characters' width where the page has room for them: the host's
   //     content width, minus the natural width of everything else shown in it and the gaps. Where
-  //     it does not, the name keeps whatever room is left. A separate case below asserts the room
-  //     was there on at least one tested width, so the conditional cannot pass over nothing.
+  //     it does not, it gets whatever room is left (nothing on a 320px tab). That narrow-width
+  //     check is only a lower bound; the order-of-giving-way checks below are the real assertions
+  //     there. A separate case asserts the room was there on at least one tested width.
   //   * What gives way instead is the provider chip (the row hides it while starting, the tab at
   //     phone width, a media query on the viewport), then the stdin and cost badges, then the
   //     worktree badge, then the name below four characters. Never "Starting…".
@@ -199,9 +200,23 @@ describe('session tab bar layout at phone width (#9422)', () => {
         assert.ok(Math.abs(m.row.host.height - before.row.host.height) < 0.5, `the row is ${m.row.host.height}px high while starting and ${before.row.host.height}px otherwise`)
         assertStarting('tab', m.tab, `${width}px tab`)
         assertStarting('row', m.row, `${width}px row`)
-        // The close control is inside the tab wherever the parts that cannot shrink fit at all; at a
-        // width where they do not, the settled tab has the same overhang (not this case's to fix).
-        if (m.tab.room >= -0.5) assert.ok(m.tab.close.right <= m.tab.host.right + 0.5, `the close control ends at ${m.tab.close.right.toFixed(1)}, the tab at ${m.tab.host.right.toFixed(1)}`)
+        // The close control is asserted at every width. Where the parts that cannot shrink (padding, dot,
+        // chip, close control, gaps) fit the tab, it is fully inside it. Where they do not (the 320px strip),
+        // the name has given way completely (under 1px: nothing is left to give) and the control's centre is
+        // still inside the tab and the strip, so it can be hit. Measured here (this fixture's long provider
+        // label, Chromium and WebKit alike): at 320px the close control hangs out of the settled tab by about
+        // 24px and out of the starting tab by 5.6px (33px and 14.6px with 1px of letter spacing); at 390px it
+        // is inside both. The starting tab is not worse than the settled one on these numbers, but with a
+        // short provider label the settled tab would fit, so that is not asserted.
+        const tabClose = m.tab.close
+        const centre = (tabClose.left + tabClose.right) / 2
+        if (m.tab.room >= -0.5) {
+          assert.ok(tabClose.right <= m.tab.host.right + 0.5, `the close control ends at ${tabClose.right.toFixed(1)}, the tab at ${m.tab.host.right.toFixed(1)}`)
+        } else {
+          assert.ok(m.tab.name.width < 1, `the parts that cannot shrink do not fit (room ${m.tab.room.toFixed(1)}px), yet the name is still ${m.tab.name.width.toFixed(1)}px wide`)
+          assert.ok(centre >= m.tab.host.left && centre <= m.tab.host.right, `the close control's centre ${centre.toFixed(1)} is outside the tab ${m.tab.host.left.toFixed(1)}..${m.tab.host.right.toFixed(1)} (settled tab overhang ${(before.tab.close.right - before.tab.host.right).toFixed(1)}px, starting ${(tabClose.right - m.tab.host.right).toFixed(1)}px)`)
+          assert.ok(centre >= m.tab.strip.left && centre <= m.tab.strip.right, `the close control's centre ${centre.toFixed(1)} is outside the strip ${m.tab.strip.left.toFixed(1)}..${m.tab.strip.right.toFixed(1)}`)
+        }
         assert.ok(m.tab.host.left >= m.tab.strip.left - 0.5 && m.tab.host.right <= m.tab.strip.right + 0.5, 'the tab is inside its strip')
         // The provider chip is what gives way: the row hides it while starting, the tab at phone width (the
         // 600px media query, so it follows the viewport and not the fonts).
