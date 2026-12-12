@@ -49,6 +49,13 @@
 //                                  until a session/cancel notification
 //                                  arrives for the same session id; then
 //                                  respond { stopReason: 'cancelled' }.
+//   STREAM_SLOWLY                  — stream STREAM_SLOWLY_CHUNKS numbered chunks
+//                                  ("CHUNK-01 " .. "CHUNK-10 ", one agent_message_chunk
+//                                  each) STREAM_SLOWLY_INTERVAL_MS apart, then end_turn
+//                                  (#8243). A turn long enough that a browser can drop
+//                                  its connection while the reply is still arriving, and
+//                                  the numbering makes a lost, repeated or reordered
+//                                  chunk visible in the final text.
 //   REPORT_ENV:<NAME>             — respond with a single agent_message_chunk
 //                                  "ENV:<NAME>=<value>" (or "ENV:<NAME>=(unset)"
 //                                  when absent from this process's own env),
@@ -75,6 +82,11 @@ import { createInterface } from 'node:readline'
 if (process.env.ACP_FIXTURE_IGNORE_SIGTERM === '1') {
   process.on('SIGTERM', () => {})
 }
+
+// STREAM_SLOWLY shape. The smoke (tests/helpers/smoke-scripted-turns.mjs) names the
+// same numbers: 10 chunks 500 ms apart keep the turn open about five seconds.
+const STREAM_SLOWLY_CHUNKS = 10
+const STREAM_SLOWLY_INTERVAL_MS = 500
 
 const REPORTED_PROTOCOL_VERSION = process.env.ACP_FIXTURE_PROTOCOL_VERSION
   ? Number(process.env.ACP_FIXTURE_PROTOCOL_VERSION)
@@ -108,6 +120,15 @@ async function handlePrompt(id, params) {
   if (stopReasonMatch) {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } })
     send({ jsonrpc: '2.0', id, result: { stopReason: stopReasonMatch[1] } })
+    return
+  }
+
+  if (text.includes('STREAM_SLOWLY')) {
+    for (let n = 1; n <= STREAM_SLOWLY_CHUNKS; n++) {
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `CHUNK-${String(n).padStart(2, '0')} ` } })
+      if (n < STREAM_SLOWLY_CHUNKS) await new Promise((resolve) => setTimeout(resolve, STREAM_SLOWLY_INTERVAL_MS))
+    }
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
     return
   }
 

@@ -14,6 +14,17 @@
  * on a dev machine meant the production daemon. It now refuses port 8765 and a
  * ~/.chroxy config dir unless --i-mean-production is passed, and exits 2 with usage
  * when no target is given. The resolution lives in tests/helpers/smoke-target.mjs.
+ *
+ * Scripted turns (#8243): the last section drives real turns (a plain reply, a tool card,
+ * permission Approve and Deny, Stop, a reply across a dropped connection) with a scripted
+ * ACP agent, provider `smoke-acp`. CI registers it in the daemon's config and sets
+ * SMOKE_REQUIRE_SCRIPTED=1, so a daemon that does not offer it FAILS there; elsewhere the
+ * section skips. Locally, a preview daemon that offers it, with the Default session on it
+ * too (without that the daemon has no Default session and the core sections fail):
+ *   echo '{"provider":"smoke-acp"}' > /tmp/patch.json   # any private path
+ *   scripts/preview-daemon.sh start --expect-head <sha> --stub-acp --config-patch /tmp/patch.json
+ *   SMOKE_REQUIRE_SCRIPTED=1 node tests/smoke-test.mjs --preview <smoke-dir>/preview.json
+ *
  * Screenshots are saved to packages/server/tests/screenshots/ (gitignored).
  * Exit code 0 = all checks pass, 1 = failures found, 2 = usage error, 3 = refused.
  */
@@ -22,7 +33,8 @@ import { mkdirSync } from 'fs'
 import { join, dirname } from 'path'
 import { fileURLToPath } from 'url'
 
-import { harnessVerdict, smokeMinCases, requireIdeFrom } from './helpers/harness-floor.mjs'
+import { harnessVerdict, smokeMinCases, requireIdeFrom, requireScriptedFrom } from './helpers/harness-floor.mjs'
+import { runScriptedTurns } from './helpers/smoke-scripted-turns.mjs'
 import { parseSmokeArgs, resolveSmokeTarget, USAGE } from './helpers/smoke-target.mjs'
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const SCREENSHOT_DIR = join(__dirname, 'screenshots')
@@ -50,12 +62,14 @@ if (parsed.args.dryRun) {
 const headed = parsed.args.headed
 const apiToken = target.token
 const requireIde = requireIdeFrom(process.env)
+const requireScripted = requireScriptedFrom(process.env)
 
 // Playwright is imported only once the target is known, so a refusal never needs a browser.
 const { chromium } = await import('playwright')
 
 const results = []
 let browser = null
+let scriptedSummary = 'did not run'
 
 function log(msg) {
   console.log(`  ${msg}`)
@@ -480,6 +494,24 @@ async function run() {
       fail('IDE Go-to-Definition', e.message)
     }
 
+    // ---- Scripted turns (#8243) ----
+    // A real turn through the real daemon with the scripted ACP agent: plain reply, tool
+    // card, permission Approve and Deny, Stop, and a reply that streams across a dropped
+    // connection. Runs in its own browser context (see the helper). SMOKE_REQUIRE_SCRIPTED
+    // (set in CI) turns "the daemon does not offer the scripted provider" from a skip into
+    // a failure, and the verdict floor below counts the section's cases.
+    log('')
+    log('--- Scripted Turns ---')
+    try {
+      const scripted = await runScriptedTurns({
+        browser, origin: target.origin, token: apiToken, requireScripted, pass, fail, log, screenshot,
+      })
+      scriptedSummary = scripted.skipped ? 'skipped (provider not offered)' : `${scripted.ran} checks`
+      if (!scripted.skipped && scripted.ran === 0) fail('Scripted turns', 'the section ran zero checks')
+    } catch (e) {
+      fail('Scripted turns', e.message)
+    }
+
     // ---- Console errors ----
     log('')
     log('--- Health ---')
@@ -502,10 +534,11 @@ async function run() {
 
   // Summary
   console.log('\n\x1b[1m--- Summary ---\x1b[0m')
-  const verdict = harnessVerdict(results, smokeMinCases(requireIde))
+  const verdict = harnessVerdict(results, smokeMinCases(requireIde, requireScripted))
   const { passed, failed } = verdict
   console.log(`  \x1b[32m${passed} passed\x1b[0m, \x1b[${failed ? '31' : '32'}m${failed} failed\x1b[0m`)
   if (verdict.broken) console.log(`  \x1b[31m${verdict.summary}\x1b[0m`)
+  console.log(`  Scripted turns: ${scriptedSummary}`)
   console.log(`  Screenshots: ${SCREENSHOT_DIR}/\n`)
 
   // Cleanup

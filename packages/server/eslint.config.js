@@ -151,7 +151,8 @@ export default [
     // and `document` does not leak to a sibling test file. So the spread is not
     // a fix; it means a reader does not have to know that, and the block stays
     // correct if the merge semantics ever change (#7679 review).
-    files: ['tests/smoke-test.mjs'],
+    // The scripted-turn section (#8243) keeps its in-page wait function in its own module.
+    files: ['tests/smoke-test.mjs', 'tests/helpers/smoke-scripted-turns.mjs'],
     languageOptions: {
       globals: { ...NODE_GLOBALS, document: 'readonly', window: 'readonly', navigator: 'readonly' },
     },

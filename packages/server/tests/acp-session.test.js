@@ -136,6 +136,21 @@ describe('registerAcpProviders', () => {
     assert.deepEqual(registerAcpProviders(undefined), [])
   })
 
+  it('a config that does not name the scripted smoke agent does not offer it; one that does, does (#8243)', () => {
+    // CI and `preview-daemon.sh --stub-acp` register this fixture as `smoke-acp`. It is a
+    // test fixture that only a config naming it registers: no default, no feature flag.
+    const SMOKE_ID = 'smoke-acp'
+    const offers = () => listProviders().some((p) => p.name === SMOKE_ID) || getRegisteredProviderNames().includes(SMOKE_ID)
+    assert.equal(offers(), false, 'nothing registered it yet')
+    registerAcpProviders({})
+    registerAcpProviders({ providers: {} })
+    registerAcpProviders({ providers: { acp: [{ id: uniqueId('fake-acp-other'), command: process.execPath, args: [FIXTURE] }] } })
+    assert.equal(offers(), false, 'configs without a smoke-acp entry do not offer it')
+    // Positive control: the same probe goes red once a config does name it.
+    assert.deepEqual(registerAcpProviders({ providers: { acp: [{ id: SMOKE_ID, command: process.execPath, args: [FIXTURE] }] } }), [SMOKE_ID])
+    assert.equal(offers(), true, 'a config naming it offers it (the probe can fail)')
+  })
+
   it('registers a configured agent, which then appears in listProviders() with PermissionManager capabilities (#7320)', () => {
     const id = uniqueId('fake-acp-reg')
     const registered = registerAcpProviders({

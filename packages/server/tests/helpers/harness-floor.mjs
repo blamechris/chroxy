@@ -66,9 +66,36 @@ export function requireIdeFrom(env) {
   return Boolean(ci) && ci !== '0' && ci.toLowerCase() !== 'false'
 }
 
-/** @param {boolean} [requireIde=false] The same mode used for IDE preconditions. */
-export function smokeMinCases(requireIde = false) {
-  return requireIde ? SMOKE_MIN_CASES : SMOKE_MIN_CASES_WITHOUT_IDE
+/**
+ * The scripted-turn section (#8243, tests/helpers/smoke-scripted-turns.mjs) records
+ * exactly this many cases when it runs to the end: one per label in its
+ * SCRIPTED_CHECK_LABELS (smoke-test-floor.test.js pins the two together). Required
+ * mode adds them to the floor, so a run that skipped the section, or lost a check
+ * from it, is HARNESS BROKEN rather than a pass.
+ */
+export const SCRIPTED_MIN_CASES = 8
+
+/**
+ * Whether the scripted provider is required, decided exactly as requireIdeFrom decides
+ * the IDE: SMOKE_REQUIRE_SCRIPTED '1' -> strict, '0' -> lenient, anything else is
+ * unset, and unset is strict when CI is truthy (GitHub Actions always sets CI=true).
+ * Dropping the flag from the workflow therefore cannot make the section optional.
+ * @param {Record<string, string | undefined>} env
+ */
+export function requireScriptedFrom(env) {
+  const flag = env.SMOKE_REQUIRE_SCRIPTED
+  if (flag === '1') return true
+  if (flag === '0') return false
+  const ci = env.CI
+  return Boolean(ci) && ci !== '0' && ci.toLowerCase() !== 'false'
+}
+
+/**
+ * @param {boolean} [requireIde=false] The same mode used for IDE preconditions.
+ * @param {boolean} [requireScripted=false] The same mode used for the scripted provider.
+ */
+export function smokeMinCases(requireIde = false, requireScripted = false) {
+  return (requireIde ? SMOKE_MIN_CASES : SMOKE_MIN_CASES_WITHOUT_IDE) + (requireScripted ? SCRIPTED_MIN_CASES : 0)
 }
 
 /**
