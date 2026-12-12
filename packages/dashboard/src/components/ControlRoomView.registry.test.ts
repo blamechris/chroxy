@@ -66,6 +66,17 @@ describe('#5557 — Control Room tab registry derivation', () => {
     }
   })
 
+  it('registers the Diagnostics tab (#6786) as a static tab directly before Settings', () => {
+    // It reads GET /diagnostics itself (an HTTP route, not a WS survey), so it
+    // must stay out of the survey set and its store-key triple.
+    const keys = CONTROL_ROOM_TABS.map((t) => t.key as string)
+    const at = keys.indexOf('diagnostics')
+    expect(at).toBeGreaterThan(-1)
+    expect(keys[at + 1]).toBe('settings')
+    expect(CONTROL_ROOM_TABS[at]!.survey).toBe(false)
+    expect(SURVEY_TABS.has('diagnostics' as never)).toBe(false)
+  })
+
   it('maps each surveyed tab to a distinct store snapshot/loading/request triple', () => {
     const snapshotKeys = new Set<string>()
     const loadingKeys = new Set<string>()

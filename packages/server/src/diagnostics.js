@@ -49,10 +49,11 @@ export function buildDiagnosticsSnapshot({ server, serverVersion, logTailBytes =
         resultTimeoutPaused: !!session._resultTimeoutPaused,
         permissionPauseCount: session._permissionPauseCount ?? 0,
         pendingPermissions: collectPendingPermissions(session),
-        // Last activity timestamp written by SessionManager in restoreState
-        // / serializeState — reading it from the same source the persistence
-        // layer trusts, rather than a fresh derivation.
-        lastActivityAt: entry.lastActivityAt ?? null,
+        // The session manager keeps last-activity times in its own map, not on
+        // the session entry, so ask it through its accessor (the one the
+        // principal-sessions snapshot uses). A manager without the accessor
+        // falls back to a value carried on the entry.
+        lastActivityAt: readLastActivityAt(sm, id, entry),
       })
     }
   }
@@ -75,6 +76,17 @@ export function buildDiagnosticsSnapshot({ server, serverVersion, logTailBytes =
     sessions,
     logs: collectLogTail(logTailBytes),
   }
+}
+
+function readLastActivityAt(sm, id, entry) {
+  let value = null
+  try {
+    if (typeof sm?.getLastActivityAt === 'function') value = sm.getLastActivityAt(id)
+  } catch {
+    value = null
+  }
+  if (typeof value !== 'number' || !Number.isFinite(value)) value = entry?.lastActivityAt
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
 }
 
 /**
