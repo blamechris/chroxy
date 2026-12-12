@@ -16,6 +16,10 @@ import {
 import type { VisibleTreeItem } from './fileTreeLogic'
 import { ViewerPreWriteReview } from './ViewerPreWriteReview'
 import { repoDisplayName } from '../utils/repoLabel'
+import { useFollowModeStore } from '../store/follow-mode'
+import { useFollowMode } from '../hooks/useFollowMode'
+import { FollowToggle, type FollowToggleState } from './FollowToggle'
+import type { ToolFileTarget } from '../lib/tool-file-target'
 
 /** File icon by extension */
 function fileIcon(name: string, isDirectory: boolean): string {
@@ -234,6 +238,12 @@ export function FileBrowserPanel() {
   const symbolsLoading = useConnectionStore(s => s.symbolsLoading)
   const ideEnabled = useConnectionStore(s => s.serverCapabilities.ide === true)
   const fileBrowserPendingOpen = useConnectionStore(s => s.fileBrowserPendingOpen)
+  // #7314 — follow mode: the toggle's state, and the manual-navigation pause.
+  const followEnabled = useFollowModeStore(s => s.enabled)
+  const followPaused = useFollowModeStore(s => s.paused)
+  const setFollowEnabled = useFollowModeStore(s => s.setEnabled)
+  const pauseFollow = useFollowModeStore(s => s.pause)
+  const resumeFollow = useFollowModeStore(s => s.resume)
   // #6475 — go-to-definition: cmd/ctrl+click a token → resolve → jump.
   const requestResolveSymbol = useConnectionStore(s => s.requestResolveSymbol)
   // #6477 — find-all-references: alt/option+click a token → references palette.
@@ -303,6 +313,13 @@ export function FileBrowserPanel() {
   // #6475 — the last go-to-definition nonce we acted on, so a persisted
   // `symbolLocation` doesn't re-fire a jump on remount / tab-switch.
   const lastDefNonce = useRef<number | null>(null)
+  // #7314 — set while a follow-initiated open awaits its reply: what to put back
+  // if the file cannot be opened (deleted, binary, too large, outside the
+  // workspace), so a failed follow leaves the viewer where it was.
+  const followOpenRef = useRef<{ prevPath: string | null } | null>(null)
+  // #7314 — the pending-open nonce present at mount: a stale one is not a fresh
+  // manual open, so it must not pause follow.
+  const mountPendingNonce = useRef<number | null>(fileBrowserPendingOpen?.nonce ?? null)
   // #6475 — transient "Definition not found for X" pill (cleared after a beat).
   const [defNotFound, setDefNotFound] = useState<string | null>(null)
   // The workspace-relative path we last asked symbols for; matched against the
@@ -362,6 +379,28 @@ export function FileBrowserPanel() {
       } else if (!contentReplyMatchesSelection(content.path, selectedFileRef.current)) {
         return
       }
+      // #7314 — a follow-initiated open that could not be opened changes nothing:
+      // put the previous file back instead of showing an error.
+      const followOpen = followOpenRef.current
+      if (followOpen) {
+        followOpenRef.current = null
+        if (content.error) {
+          pendingScrollLine.current = null
+          if (followOpen.prevPath) {
+            setSelectedFile(followOpen.prevPath)
+            setFileLoading(true)
+            setFileError(null)
+            setFileContent(null)
+            requestFileContent(followOpen.prevPath)
+          } else {
+            setSelectedFile(null)
+            setFileLoading(false)
+            setFileError(null)
+            setFileContent(null)
+          }
+          return
+        }
+      }
       setFileContent(content.content)
       setFileLanguage(content.language)
       setFileSize(content.size)
@@ -371,7 +410,7 @@ export function FileBrowserPanel() {
     }
     setFileContentCallback(handleContent)
     return () => setFileContentCallback(null)
-  }, [setFileContentCallback])
+  }, [setFileContentCallback, setSelectedFile, requestFileContent])
 
   useEffect(() => {
     const handleGitStatus = (result: GitStatusResult) => {
@@ -397,6 +436,7 @@ export function FileBrowserPanel() {
     setSymbolScope(null)
     lastSymbolReq.current = null
     setRootPath(null)
+    followOpenRef.current = null
 
     // Restore selected file from session state
     const state = useConnectionStore.getState()
@@ -450,6 +490,7 @@ export function FileBrowserPanel() {
   }, [dirChildren, loadingDirs, requestFileListing, rootPath])
 
   const handleFileClick = useCallback((path: string) => {
+    followOpenRef.current = null
     setSelectedFile(path)
     setFileLoading(true)
     setFileError(null)
@@ -486,18 +527,23 @@ export function FileBrowserPanel() {
   // request. Keyed on the nonce object so repeated opens of the same path fire.
   useEffect(() => {
     if (!fileBrowserPendingOpen) return
+    // #7314 — quick-open, symbol search, go-to-definition and the references
+    // palette all arrive here: the person navigated, so follow pauses.
+    if (fileBrowserPendingOpen.nonce !== mountPendingNonce.current) pauseFollow()
     handleFileClick(fileBrowserPendingOpen.path)
     // #6476 — remember the jump-to line; the scroll fires once content renders.
     pendingScrollLine.current = fileBrowserPendingOpen.line ?? null
-  }, [fileBrowserPendingOpen, handleFileClick])
+  }, [fileBrowserPendingOpen, handleFileClick, pauseFollow])
 
   const handleCloseFile = useCallback(() => {
+    pauseFollow()
+    followOpenRef.current = null
     setSelectedFile(null)
     setFileContent(null)
     setFileError(null)
     setSymbolScope(null)
     lastSymbolReq.current = null
-  }, [])
+  }, [pauseFollow])
 
   // #6472 — request the open file's symbols once the workspace root is known.
   // Single request site: fires when a file is selected AND when the listing lands
@@ -536,6 +582,48 @@ export function FileBrowserPanel() {
     el.classList.add('file-viewer-line--active')
     window.setTimeout(() => el.classList.remove('file-viewer-line--active'), 1400)
   }, [])
+
+  // #7314 — a click in the tree is manual navigation: it pauses follow.
+  const handleManualFileClick = useCallback((path: string) => {
+    pauseFollow()
+    handleFileClick(path)
+  }, [pauseFollow, handleFileClick])
+
+  // #7314 — scrolling, selecting or clicking inside the viewer is manual too.
+  // Wheel / touch / pointer only: the viewer's own scroll-to-line fires scroll
+  // events, which must never pause the follow that caused them.
+  const handleViewerInteraction = useCallback(() => { pauseFollow() }, [pauseFollow])
+
+  // #7314 — a symbol-panel pick scrolls the viewer by hand.
+  const handleSymbolPick = useCallback((line: number) => {
+    pauseFollow()
+    scrollToLine(line)
+  }, [pauseFollow, scrollToLine])
+
+  // #7314 — follow: open the file the agent touched through the SAME action a
+  // tree click uses, revealing it in the tree first. A file that cannot be
+  // opened is put back by the content handler (followOpenRef).
+  const followOpen = useCallback((target: ToolFileTarget) => {
+    const current = selectedFileRef.current
+    if (current === target.path) {
+      if (target.line != null && fileContent !== null) scrollToLine(target.line)
+      return
+    }
+    const norm = target.path.replace(/\\/g, '/')
+    const slash = norm.lastIndexOf('/')
+    if (slash > 0) handleRevealDir(norm.slice(0, slash))
+    handleFileClick(target.path)
+    pendingScrollLine.current = target.line ?? null
+    followOpenRef.current = { prevPath: current }
+  }, [fileContent, scrollToLine, handleRevealDir, handleFileClick])
+
+  const followActive = ideEnabled && followEnabled && !followPaused
+  useFollowMode(followActive, followOpen)
+  const followState: FollowToggleState = !followEnabled ? 'off' : followPaused ? 'paused' : 'on'
+  const handleFollowToggle = useCallback(() => {
+    if (followState === 'paused') resumeFollow()
+    else setFollowEnabled(followState === 'off')
+  }, [followState, resumeFollow, setFollowEnabled])
 
   // #6476 — once an externally-opened file's content has rendered, scroll to the
   // requested jump-to line (symbol-search "jump to definition"). Deferred a tick
@@ -594,6 +682,12 @@ export function FileBrowserPanel() {
     <div className="file-browser-panel" data-testid="file-browser-panel">
       {/* File tree */}
       <div className={`file-browser-tree${selectedFile ? ' with-viewer' : ''}`}>
+        {/* #7314 — Follow toggle (opt-in IDE surface only) */}
+        {ideEnabled && (
+          <div className="file-browser-toolbar">
+            <FollowToggle state={followState} onToggle={handleFollowToggle} />
+          </div>
+        )}
         {/* Breadcrumbs */}
         <nav className="file-browser-breadcrumb" aria-label="File browser breadcrumb">
           {breadcrumbs.map((crumb, i) => (
@@ -638,7 +732,7 @@ export function FileBrowserPanel() {
                   gitStatusMap={gitStatusMap}
                   selected={selectedFile === item.path}
                   onToggle={handleToggleDir}
-                  onFileClick={handleFileClick}
+                  onFileClick={handleManualFileClick}
                 />
               ))}
             </ul>
@@ -675,9 +769,15 @@ export function FileBrowserPanel() {
               otherwise). Approve/Deny route through the same editedInput seam. */}
           <ViewerPreWriteReview filePath={selectedFile} />
           {ideEnabled && fileContent !== null && fileLanguage !== 'image' && (
-            <SymbolsList groups={groupedSymbols} loading={symbolsLoading} onPick={scrollToLine} />
+            <SymbolsList groups={groupedSymbols} loading={symbolsLoading} onPick={handleSymbolPick} />
           )}
-          <div className="file-viewer-content" ref={viewerRef}>
+          <div
+            className="file-viewer-content"
+            ref={viewerRef}
+            onWheel={handleViewerInteraction}
+            onTouchMove={handleViewerInteraction}
+            onPointerDown={handleViewerInteraction}
+          >
             {/* #6475 — transient go-to-definition "not found" feedback. */}
             {defNotFound && (
               <div className="file-viewer-def-notfound" data-testid="def-not-found" role="status">

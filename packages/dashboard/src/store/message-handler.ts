@@ -1,4 +1,5 @@
 import { routeDirectoryListing } from './directory-listing-requests';
+import { hasToolCallListeners, publishToolCall } from '../lib/tool-file-events';
 import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
@@ -3003,6 +3004,12 @@ function handleToolStart(msg: Record<string, unknown>, get: MsgGet, _set: MsgSet
   }
   const toolMsg = result.chatMessage;
   const targetId = result.sessionId;
+  // #7314 — a LIVE tool call (never a replayed one) for IDE follow mode. A no-op
+  // unless something subscribed. Claude SDK / CLI / BYOK start with `input: null`;
+  // their input is published again at `tool_result`.
+  if (!toolStartIsReplay && hasToolCallListeners()) {
+    publishToolCall({ sessionId: targetId, toolUseId: toolMsg.toolUseId ?? null, tool: result.toolName, input: msg.input });
+  }
   if (targetId && get().sessionStates[targetId]) {
     updateSession(targetId, (ss) => {
       const patch: Partial<SessionState> = {
@@ -3079,6 +3086,15 @@ function handleToolResult(msg: Record<string, unknown>, get: MsgGet, set: MsgSet
     appendTerminalDataForSession(get, msg, `\x1b[2m${preview}\x1b[0m\r\n`);
   }
   const targetId = result.sessionId;
+  // #7314 — the finalized input of a LIVE call, for IDE follow mode: the first
+  // moment a Claude SDK / CLI / BYOK call's file path is known. The tool name
+  // lives on the card the start built. A no-op unless something subscribed.
+  if (hasToolCallListeners() && !isSessionReplaying(targetId) && msg.input !== null && typeof msg.input === 'object') {
+    const card = targetId
+      ? get().sessionStates[targetId]?.messages.find((m) => m.type === 'tool_use' && m.toolUseId === result.toolUseId)
+      : undefined;
+    if (card?.tool) publishToolCall({ sessionId: targetId, toolUseId: result.toolUseId, tool: card.tool, input: msg.input });
+  }
   if (targetId && get().sessionStates[targetId]) {
     updateSession(targetId, (ss: SessionState) => {
       const updated = result.applyTo(ss.messages);

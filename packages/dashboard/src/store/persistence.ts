@@ -40,6 +40,9 @@ const KEY_TURN_COMPLETE_NOTIFICATION = `${KEY_PREFIX}turn_complete_notification`
 // #6799 — global "compact" chat filter (hide tool calls + thinking, mobile
 // parity). Defaults off; persisted per-device so the choice survives reload.
 const KEY_COMPACT_CHAT_FILTER = `${KEY_PREFIX}compact_chat_filter`;
+// #7314 — IDE follow mode (the navigator tracks the file the agent touches).
+// Off by default; persisted per-device like the other view preferences.
+const KEY_IDE_FOLLOW = `${KEY_PREFIX}ide_follow`;
 // #4303 — pluggable sidebar panel slot persistence
 const KEY_SIDEBAR_PANEL_HEIGHT = `${KEY_PREFIX}sidebar_panel_height`;
 const KEY_SIDEBAR_PANEL_VIEW = `${KEY_PREFIX}sidebar_panel_view`;
@@ -679,6 +682,27 @@ export function persistCompactChatFilter(enabled: boolean): void {
 export function loadPersistedCompactChatFilter(): boolean {
   try {
     return localStorage.getItem(KEY_COMPACT_CHAT_FILTER) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/** Persist the IDE follow-mode toggle (#7314). */
+export function persistIdeFollow(enabled: boolean): void {
+  try {
+    localStorage.setItem(KEY_IDE_FOLLOW, String(enabled));
+  } catch {
+    // Storage not available
+  }
+}
+
+/**
+ * Load the persisted IDE follow-mode toggle (#7314). Defaults to OFF: only an
+ * explicit `'true'` enables it, and an unavailable store reads as off.
+ */
+export function loadPersistedIdeFollow(): boolean {
+  try {
+    return localStorage.getItem(KEY_IDE_FOLLOW) === 'true';
   } catch {
     return false;
   }
