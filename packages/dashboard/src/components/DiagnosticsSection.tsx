@@ -517,6 +517,11 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
       setFetchedAt(at)
     } else {
       setFailure(result.failure)
+      // Whatever the failure, the last good report stays on screen under it
+      // (labelled with its fetch time): on a mounted tab it is already there, and
+      // on a fresh mount it comes from the holder.
+      setReport((prev) => prev ?? holder.report)
+      setFetchedAt((prev) => prev ?? holder.fetchedAt)
       if (result.failure.retrySeconds !== undefined) armBlock(result.failure.retrySeconds)
     }
     setLoading(false)
@@ -541,6 +546,10 @@ export function DiagnosticsSection({ fetchImpl, getToken, copyImpl, now = Date.n
       busyRef.current = false
     }
     let status: { ok: boolean; text: string; rateLimited?: boolean }
+    if (result.ok) {
+      // A read that worked ends the "wait is over" sentence of an earlier 429.
+      setFailure((f) => (f && f.message === RATE_LIMIT_OVER_MESSAGE ? null : f))
+    }
     if (!result.ok) {
       status = { ok: false, text: `Could not fetch the text report. ${result.failure.message}`, rateLimited: result.failure.retrySeconds !== undefined }
       if (result.failure.retrySeconds !== undefined) {

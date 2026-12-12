@@ -798,4 +798,86 @@ describe('DiagnosticsSection — corrections (#6786)', () => {
     expect(text.includes(exact)).toBe(true)
     expect(text.includes('c\u2026')).toBe(false)
   })
+
+  describe('opening read fails on a fresh mount (correction 3)', () => {
+    const FETCHED = NOW - 90_000
+    // A report landed earlier in this page load: read it once, then close the tab.
+    async function seedAndClose() {
+      const first = render(
+        <DiagnosticsSection fetchImpl={(async () => jsonResponse(snapshot())) as unknown as typeof fetch} getToken={() => TOKEN} now={() => FETCHED} />,
+      )
+      await waitFor(() => expect(screen.getByTestId('diagnostics-version')).toBeTruthy())
+      first.unmount()
+    }
+
+    it('(a) a 429 on the opening read keeps the earlier report under the wait sentence, fetched time shown', async () => {
+      await seedAndClose()
+      const fetchImpl = stubFetch(async () => jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '30' }))
+      renderSection(fetchImpl)
+      await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      expect(screen.getByTestId('diagnostics-error').textContent).toContain('about 30 seconds')
+      expect(screen.getByTestId('diagnostics-version').textContent).toBe('9.8.7')
+      const line = screen.getByTestId('diagnostics-fetched').textContent ?? ''
+      expect(line).toContain('Showing the last report, fetched at')
+      expect(line).toContain(new Date(FETCHED).toLocaleTimeString())
+    })
+
+    it('(b) a 502 on the opening read keeps the earlier report too', async () => {
+      await seedAndClose()
+      const fetchImpl = stubFetch(async () => jsonResponse({ error: 'bad gateway' }, 502))
+      renderSection(fetchImpl)
+      await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+      expect(fetchImpl).toHaveBeenCalledTimes(1)
+      expect(screen.getByTestId('diagnostics-error').textContent).toContain('HTTP 502')
+      expect(screen.getByTestId('diagnostics-version').textContent).toBe('9.8.7')
+      expect(screen.getByTestId('diagnostics-fetched').textContent).toContain('Showing the last report')
+    })
+
+    it('(c) control: with nothing held, a 429 on the opening read shows the wait and no report', async () => {
+      const fetchImpl = stubFetch(async () => jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '30' }))
+      renderSection(fetchImpl)
+      await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+      expect(screen.queryByTestId('diagnostics-version')).toBeNull()
+      expect(screen.queryByTestId('diagnostics-fetched')).toBeNull()
+    })
+
+    it('(d) a report that landed after the tab closed is the one shown when the next opening read gets a 429', async () => {
+      let release: (r: Response) => void = () => {}
+      let n = 0
+      let clock = NOW
+      const fetchImpl = stubFetch(() => {
+        n++
+        if (n === 1) return new Promise<Response>((r) => { release = r })
+        return Promise.resolve(jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '30' }))
+      })
+      const a = render(<DiagnosticsSection fetchImpl={fetchImpl as unknown as typeof fetch} getToken={() => TOKEN} now={() => clock} />)
+      await waitFor(() => expect(fetchImpl).toHaveBeenCalledTimes(1))
+      a.unmount()
+      clock = NOW + 3000
+      await act(async () => { release(jsonResponse(snapshot({ server: { ...snapshot().server, version: '4.5.6' } }))); await Promise.resolve() })
+      clock = NOW + 60_000
+      render(<DiagnosticsSection fetchImpl={fetchImpl as unknown as typeof fetch} getToken={() => TOKEN} now={() => clock} />)
+      await waitFor(() => expect(screen.getByTestId('diagnostics-error')).toBeTruthy())
+      expect(screen.getByTestId('diagnostics-version').textContent).toBe('4.5.6')
+      expect(screen.getByTestId('diagnostics-fetched').textContent).toContain(new Date(NOW + 3000).toLocaleTimeString())
+    })
+
+    it('a successful Copy report clears the "works again now" sentence left by an earlier 429', async () => {
+      vi.useFakeTimers()
+      let n = 0
+      const fetchImpl = stubFetch(async (_input, init) => {
+        if ((init?.headers as Record<string, string>).Accept === 'text/plain') return new Response('chroxy server v9.8.7 (cli)')
+        return n++ === 0 ? jsonResponse({ error: 'rate limited' }, 429, { 'Retry-After': '5' }) : jsonResponse(snapshot())
+      })
+      renderSection(fetchImpl, { copyImpl: vi.fn(async (_text: string) => true) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      await act(async () => { await vi.advanceTimersByTimeAsync(5100) })
+      expect(screen.getByTestId('diagnostics-error').textContent).toContain('works again now')
+      fireEvent.click(screen.getByTestId('diagnostics-copy'))
+      await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+      expect(screen.getByTestId('diagnostics-copy-status').textContent).toContain('copied')
+      expect(screen.queryByTestId('diagnostics-error')).toBeNull()
+    })
+  })
 })
