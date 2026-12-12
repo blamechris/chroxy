@@ -102,6 +102,7 @@ describe('ChatSettingsDropdown', () => {
   // beside it, in the New Session modal's own words.
   describe('why a permission mode is unavailable (#8222)', () => {
     const AUTO_GATE_SENTENCE = 'Auto is disabled on this server: allowAutoPermissionMode is not enabled'
+    const AUTO_GATE_SENTENCE_FULL = 'Auto is disabled on this server: allowAutoPermissionMode is not enabled, so no session can switch to Auto. Set allowAutoPermissionMode: true in the server config file on the dev machine (Settings → Security in the desktop app), then restart the daemon.'
     const gatedRoster = [
       { id: 'approve', label: 'Approve', supported: true, enforcement: 'unknown' as const },
       { id: 'auto', label: 'Auto', description: 'Auto copy', supported: true, enforcement: 'unknown' as const },
@@ -178,6 +179,23 @@ describe('ChatSettingsDropdown', () => {
       other.unmount()
       const inline = renderDropdown({ availablePermissionModes: planRoster, providerLabel: 'claude-tui', permissionMode: 'plan' })
       expect(inline.container.querySelector('.header-overflow-control-sizer')).toBeNull()
+    })
+
+    it('Auto selected while the server gate is off: the sizer, the title and the note all name it, in the menu and inline', () => {
+      const props = { availablePermissionModes: gatedRoster, autoPermissionModeAllowed: false, providerLabel: 'claude-tui', permissionMode: 'auto' }
+      const menu = renderDropdown({ ...props, placement: 'menu', collapsedKinds: new Set(['permission']) })
+      const sizers = menu.container.querySelectorAll('.header-overflow-control-sizer')
+      expect(sizers).toHaveLength(1)
+      expect(sizers[0]!.textContent).toBe('Auto (disabled on this server)')
+      const menuSelect = permissionSelect(menu.container)
+      expect(menuSelect.title).toBe('Permission mode: what the agent may do without asking. Now: Auto (disabled on this server). Auto copy')
+      expect(screen.getByTestId('permission-mode-note').textContent).toBe(AUTO_GATE_SENTENCE_FULL)
+      menu.unmount()
+      const inline = renderDropdown(props)
+      const select = permissionSelect(inline.container)
+      expect(inline.container.querySelector('.header-overflow-control-sizer')).toBeNull()
+      expect(select.title).toBe(`Permission mode: what the agent may do without asking. Now: Auto (disabled on this server). Auto copy ${AUTO_GATE_SENTENCE_FULL}`)
+      expect(describedText(select)).toBe(AUTO_GATE_SENTENCE_FULL)
     })
 
     it('describes an unsupported mode the same way, with the provider named', () => {

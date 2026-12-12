@@ -958,7 +958,8 @@ async function measureCollapse(page) {
   test('Plan selected on a provider with no plan mode: the select shows its whole label in the row or in the menu, and the header stays on the page', async () => {
     const query = '&gateOff=1&mode=plan&provider=claude-tui'
     const places = new Set()
-    for (const width of [1900, 1660, 1200, 900, 640, 390]) {
+    const measured = []
+    for (const width of [1900, 1660, 1200, 900, 640, 390, 320]) {
       const page = await openCollapsePage(width, query)
       try {
         const root = await page.evaluate(() => {
@@ -981,9 +982,15 @@ async function measureCollapse(page) {
           clone.remove()
           const box = sel => { const r = document.querySelector(sel).getBoundingClientRect(); return { left: r.left, right: r.right } }
           const s = select.getBoundingClientRect()
+          // In the menu the room the page gives the select is the cap its sizer is held to (the viewport less
+          // the menu's own padding, border and air): read from the page, as the browser resolved it.
+          const sizer = scope.querySelector('.header-overflow-control-sizer')
+          const room = sizer ? parseFloat(getComputedStyle(sizer).maxWidth) : Infinity
+          const p = inMenu ? document.querySelector('[data-testid="header-overflow-popover"]').getBoundingClientRect() : null
           return {
             selected: select.selectedOptions[0].textContent,
-            width: s.width, left: s.left, right: s.right, needed,
+            width: s.width, left: s.left, right: s.right, needed, room,
+            popLeft: p?.left ?? 0, popRight: p?.right ?? 0,
             vw: innerWidth,
             scrollWidth: document.documentElement.scrollWidth,
             ci: box('[data-testid="session-ci-chip"]'),
@@ -993,7 +1000,12 @@ async function measureCollapse(page) {
         }, { inMenu: root.collapsed })
         const at = `${width}px (${where})`
         assert.equal(m.selected, 'Plan (not available for Claude Code (TUI))', `${at}: the select shows the selected unsupported mode by its option's label`)
-        assert.ok(m.width + 0.5 >= m.needed, `${at}: the select is ${m.width.toFixed(1)}px but its selected label needs ${m.needed.toFixed(1)}px`)
+        // As wide as its label needs, or, where the window cannot give that much, as wide as the page allows
+        // (a label longer than the room is cut there by design).
+        const wanted = Math.min(m.needed, m.room)
+        measured.push(`${at}: select ${m.width.toFixed(1)}px, label needs ${m.needed.toFixed(1)}px, room ${m.room}, menu ${m.popLeft.toFixed(1)}..${m.popRight.toFixed(1)}`)
+        assert.ok(m.width + 0.5 >= wanted, `${at}: the select is ${m.width.toFixed(1)}px but its selected label needs ${m.needed.toFixed(1)}px and the page gives it ${m.room}`)
+        if (root.collapsed) assert.ok(m.popLeft >= -0.5 && m.popRight <= m.vw + 0.5, `${at}: the menu spans ${m.popLeft.toFixed(1)}..${m.popRight.toFixed(1)} of ${m.vw}`)
         assert.ok(m.left >= -0.5 && m.right <= m.vw + 0.5, `${at}: the select is on screen (${m.left.toFixed(1)}..${m.right.toFixed(1)} of ${m.vw})`)
         for (const name of ['ci', 'bell', 'more']) {
           assert.ok(m[name].left >= -0.5 && m[name].right <= m.vw + 0.5, `${at}: ${name} is on screen (${m[name].left.toFixed(1)}..${m[name].right.toFixed(1)} of ${m.vw})`)
@@ -1003,6 +1015,7 @@ async function measureCollapse(page) {
         await page.close()
       }
     }
+    if (process.env.HEADER_LAYOUT_VERBOSE) console.log(measured.join('\n'))
     assert.ok(places.has('row') && places.has('menu'), `the widths took in both places the select can be (saw ${[...places]})`)
   })
 

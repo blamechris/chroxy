@@ -10013,7 +10013,14 @@ button.sidebar-token-view-session-row:hover {
 }
 /* #8222: holds the menu open to the width of a selected label that is longer
    than the menu would otherwise be (a selected mode the provider cannot honour).
-   Invisible and zero-height; the negative margin cancels the column's gap. */
+   Invisible and zero-height; the negative margin cancels the column's gap.
+   The cap is `100vw - 56px` under the page-wide `box-sizing: border-box`, so it
+   covers the sizer's own padding and borders. The 56px is the room the popover
+   needs around its content: 24px of side padding in `.header-overflow-controls`
+   (12px each side), 2px of popover border, and 30px of air, since the popover's
+   right edge sits at the More trigger, inside the header's side padding. In a
+   window too narrow for a long label the popover, and the select that fills it,
+   are as wide as the page allows and the label is cut there by design. */
 .header-overflow-control-sizer {
   visibility: hidden;
   pointer-events: none;
