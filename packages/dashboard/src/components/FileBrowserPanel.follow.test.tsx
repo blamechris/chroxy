@@ -21,6 +21,7 @@ let mockIdeCapability = true
 let mockSessionStates: Record<string, any> = {}
 let mockActiveSessionId: string | null = 's1'
 let mockPendingOpen: any = null
+let mockSymbols: any = null
 
 vi.mock('../store/connection', () => {
   const storeState = () => ({
@@ -33,7 +34,7 @@ vi.mock('../store/connection', () => {
     setGitStatusCallback: mockNoop,
     activeSessionId: mockActiveSessionId,
     sessionStates: mockSessionStates,
-    symbols: null,
+    symbols: mockSymbols,
     symbolsLoading: false,
     serverCapabilities: { ide: mockIdeCapability },
     fileBrowserPendingOpen: mockPendingOpen,
@@ -58,7 +59,7 @@ vi.mock('../lib/syntax', () => ({
   tokenize: (line: string) => [{ text: line, type: 'plain' }],
 }))
 
-import { FileBrowserPanel } from './FileBrowserPanel'
+import { FileBrowserPanel, _resetActedPendingOpen } from './FileBrowserPanel'
 import { useFollowModeStore } from '../store/follow-mode'
 import { publishToolCall } from '../lib/tool-file-events'
 import { FOLLOW_SETTLE_MS } from '../hooks/useFollowMode'
@@ -79,10 +80,14 @@ function loadTree() {
   })
 }
 
-function agentReads(path: string, extra: Record<string, unknown> = {}) {
+function agentCalls(tool: string, path: string, extra: Record<string, unknown> = {}) {
   act(() => {
-    publishToolCall({ sessionId: 's1', toolUseId: `tu-${path}-${Math.random()}`, tool: 'Read', input: { file_path: path, ...extra } })
+    publishToolCall({ sessionId: 's1', toolUseId: `tu-${path}-${Math.random()}`, tool, input: { file_path: path, ...extra } })
   })
+}
+
+function agentReads(path: string, extra: Record<string, unknown> = {}) {
+  agentCalls('Read', path, extra)
 }
 
 function settle() {
@@ -108,6 +113,8 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
     mockSessionStates = { s1: { selectedFilePath: null } }
     mockActiveSessionId = 's1'
     mockPendingOpen = null
+    mockSymbols = null
+    _resetActedPendingOpen()
     useFollowModeStore.setState({ enabled: false, paused: false })
   })
   afterEach(() => {
@@ -205,7 +212,7 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
     }
   })
 
-  it('a file that cannot be opened puts the previous file back and shows no error', () => {
+  it('a file that cannot be opened puts the previous view back, without reading it again, and shows no error', () => {
     followOn()
     render(<FileBrowserPanel />)
     loadTree()
@@ -221,10 +228,12 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
     act(() => {
       fileContentCallback!({ path: `${ROOT}/src/gone.ts`, content: null, language: null, size: null, truncated: false, error: 'File not found' })
     })
+    act(() => { vi.advanceTimersByTime(10) })
     expect(document.querySelector('.file-viewer-error')).toBeNull()
     expect(document.body.textContent).not.toContain('File not found')
-    expect(mockRequestFileContent).toHaveBeenLastCalledWith(`${ROOT}/README.md`)
+    expect(mockRequestFileContent, 'the previous file is restored from what was saved').toHaveBeenCalledTimes(1)
     expect(mockSessionStates.s1.selectedFilePath).toBe(`${ROOT}/README.md`)
+    expect(document.querySelector('.file-viewer-code')!.textContent).toContain('l3')
   })
 
   it('with nothing open, a file that cannot be opened leaves no viewer and no error', () => {
@@ -284,10 +293,154 @@ describe('FileBrowserPanel follow mode (#7314)', () => {
     expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('paused')
   })
 
-  it('a stale pending open present at mount does not pause follow', () => {
+  it('a pending open the panel never acted on (quick-open from another view) opens the file and pauses follow, even at mount', () => {
     followOn()
-    mockPendingOpen = { path: `${ROOT}/src/old.ts`, nonce: 4 }
+    mockPendingOpen = { path: `${ROOT}/src/def.ts`, line: 2, nonce: 7 }
+    render(<FileBrowserPanel />)
+    expect(mockRequestFileContent).toHaveBeenCalledWith(`${ROOT}/src/def.ts`)
+    expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('paused')
+  })
+
+  it('a pending open the panel already acted on (left the Files view and came back) does not pause follow', () => {
+    followOn()
+    mockPendingOpen = { path: `${ROOT}/src/def.ts`, nonce: 7 }
+    const first = render(<FileBrowserPanel />)
+    expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('paused')
+    first.unmount()
+    useFollowModeStore.setState({ enabled: true, paused: false })
     render(<FileBrowserPanel />)
     expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('on')
+  })
+
+  it.each([
+    ['an absolute path', `${ROOT}/src/a.ts`],
+    ['a relative path', 'src/a.ts'],
+    ['a ./ relative path', './src/a.ts'],
+  ])('marks the tree row for %s', (_label, path) => {
+    followOn()
+    render(<FileBrowserPanel />)
+    loadTree()
+    mockRequestFileContent.mockClear()
+    agentReads(path)
+    settle()
+    expect(mockRequestFileContent).toHaveBeenCalledWith(`${ROOT}/src/a.ts`)
+    act(() => {
+      fileBrowserCallback!({
+        path: `${ROOT}/src`, parentPath: ROOT,
+        entries: [{ name: 'a.ts', isDirectory: false, size: 3 }], error: null,
+      })
+    })
+    const row = screen.getByRole('treeitem', { name: /a\.ts/ })
+    expect(row.getAttribute('aria-selected')).toBe('true')
+  })
+
+  it('an edit of the file that is already open reads it again and keeps the old text up until the reply', () => {
+    followOn()
+    render(<FileBrowserPanel />)
+    loadTree()
+    agentReads(`${ROOT}/src/a.ts`)
+    settle()
+    act(() => { fileContentCallback!(contentReplies(`${ROOT}/src/a.ts`, 'old1\nold2')) })
+    mockRequestFileContent.mockClear()
+    agentCalls('Edit', `${ROOT}/src/a.ts`)
+    settle()
+    expect(mockRequestFileContent).toHaveBeenCalledTimes(1)
+    expect(mockRequestFileContent).toHaveBeenCalledWith(`${ROOT}/src/a.ts`)
+    expect(document.querySelector('.file-viewer-code')!.textContent).toContain('old1')
+    act(() => { fileContentCallback!(contentReplies(`${ROOT}/src/a.ts`, 'new1\nnew2')) })
+    expect(document.querySelector('.file-viewer-code')!.textContent).toContain('new1')
+    expect(document.querySelector('.file-viewer-code')!.textContent).not.toContain('old1')
+  })
+
+  it('a failed re-read after an edit changes nothing', () => {
+    followOn()
+    render(<FileBrowserPanel />)
+    loadTree()
+    agentReads(`${ROOT}/src/a.ts`)
+    settle()
+    act(() => { fileContentCallback!(contentReplies(`${ROOT}/src/a.ts`, 'old1\nold2')) })
+    agentCalls('Write', `${ROOT}/src/a.ts`)
+    settle()
+    act(() => {
+      fileContentCallback!({ path: `${ROOT}/src/a.ts`, content: null, language: null, size: null, truncated: false, error: 'File not found' })
+    })
+    expect(document.querySelector('.file-viewer-error')).toBeNull()
+    expect(document.querySelector('.file-viewer-code')!.textContent).toContain('old1')
+  })
+
+  it('a read of the file that is already open does not read it again', () => {
+    followOn()
+    render(<FileBrowserPanel />)
+    loadTree()
+    agentReads(`${ROOT}/src/a.ts`)
+    settle()
+    act(() => { fileContentCallback!(contentReplies(`${ROOT}/src/a.ts`)) })
+    mockRequestFileContent.mockClear()
+    agentReads(`${ROOT}/src/a.ts`)
+    settle()
+    expect(mockRequestFileContent).not.toHaveBeenCalled()
+  })
+
+  it('keeps the line of a follow to the file that is open but still loading', () => {
+    const prev = (Element.prototype as any).scrollIntoView
+    ;(Element.prototype as any).scrollIntoView = vi.fn()
+    try {
+      followOn()
+      render(<FileBrowserPanel />)
+      loadTree()
+      agentReads(`${ROOT}/src/a.ts`)
+      settle()
+      agentReads(`${ROOT}/src/a.ts`, { offset: 4 })
+      settle()
+      act(() => { fileContentCallback!(contentReplies(`${ROOT}/src/a.ts`)) })
+      act(() => { vi.advanceTimersByTime(10) })
+      expect(document.querySelector('[data-line="4"]')!.classList.contains('file-viewer-line--active')).toBe(true)
+    } finally {
+      ;(Element.prototype as any).scrollIntoView = prev
+    }
+  })
+
+  describe('manual navigation inside the open file pauses follow', () => {
+    function openFollowedFile() {
+      followOn()
+      render(<FileBrowserPanel />)
+      loadTree()
+      agentReads(`${ROOT}/README.md`)
+      settle()
+      act(() => { fileContentCallback!(contentReplies(`${ROOT}/README.md`)) })
+      expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state')).toBe('on')
+    }
+    const state = () => screen.getByTestId('follow-toggle').getAttribute('data-follow-state')
+
+    it('touch', () => {
+      openFollowedFile()
+      fireEvent.touchMove(document.querySelector('.file-viewer-content')!)
+      expect(state()).toBe('paused')
+    })
+
+    it('pointer down', () => {
+      openFollowedFile()
+      fireEvent.pointerDown(document.querySelector('.file-viewer-content')!)
+      expect(state()).toBe('paused')
+    })
+
+    it('closing the file', () => {
+      openFollowedFile()
+      fireEvent.click(screen.getByLabelText('Close file'))
+      expect(state()).toBe('paused')
+    })
+
+    it('a pick in the symbol panel', () => {
+      const prev = (Element.prototype as any).scrollIntoView
+      ;(Element.prototype as any).scrollIntoView = vi.fn()
+      try {
+        mockSymbols = { path: 'README.md', symbols: [{ name: 'foo', kind: 'function', line: 2, exported: true }] }
+        openFollowedFile()
+        fireEvent.click(screen.getByTestId('symbol-item-foo'))
+        expect(state()).toBe('paused')
+      } finally {
+        ;(Element.prototype as any).scrollIntoView = prev
+      }
+    })
   })
 })

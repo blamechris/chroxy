@@ -45,7 +45,7 @@ describe('useFollowMode', () => {
     expect(onFollow).not.toHaveBeenCalled()
     act(() => { vi.advanceTimersByTime(1) })
     expect(onFollow).toHaveBeenCalledTimes(1)
-    expect(onFollow).toHaveBeenCalledWith({ path: '/w/a.ts' })
+    expect(onFollow).toHaveBeenCalledWith({ path: '/w/a.ts' }, false)
   })
 
   it('opens only the latest file of a burst, once', () => {
@@ -57,7 +57,7 @@ describe('useFollowMode', () => {
     expect(onFollow).not.toHaveBeenCalled()
     act(() => { vi.advanceTimersByTime(FOLLOW_SETTLE_MS) })
     expect(onFollow).toHaveBeenCalledTimes(1)
-    expect(onFollow).toHaveBeenCalledWith({ path: '/w/f12.ts' })
+    expect(onFollow).toHaveBeenCalledWith({ path: '/w/f12.ts' }, false)
   })
 
   it('carries the line of a read with an offset', () => {
@@ -67,7 +67,17 @@ describe('useFollowMode', () => {
       publishToolCall({ sessionId: 's1', toolUseId: 'tu', tool: 'Read', input: { file_path: '/w/a.ts', offset: 40 } })
       vi.advanceTimersByTime(FOLLOW_SETTLE_MS)
     })
-    expect(onFollow).toHaveBeenCalledWith({ path: '/w/a.ts', line: 40 })
+    expect(onFollow).toHaveBeenCalledWith({ path: '/w/a.ts', line: 40 }, false)
+  })
+
+  it('tells the viewer when the call was an edit, so it can re-read the open file', () => {
+    const onFollow = vi.fn()
+    renderHook(() => useFollowMode(true, onFollow))
+    act(() => {
+      publishToolCall({ sessionId: 's1', toolUseId: 'tu', tool: 'Edit', input: { file_path: '/w/a.ts' } })
+      vi.advanceTimersByTime(FOLLOW_SETTLE_MS)
+    })
+    expect(onFollow).toHaveBeenCalledWith({ path: '/w/a.ts' }, true)
   })
 
   it('ignores a background session and a call with no file', () => {
@@ -91,10 +101,10 @@ describe('useFollowMode', () => {
       vi.advanceTimersByTime(FOLLOW_SETTLE_MS)
     })
     expect(onFollow).toHaveBeenCalledTimes(1)
-    expect(onFollow).toHaveBeenCalledWith({ path: '/w/mine.ts' })
+    expect(onFollow).toHaveBeenCalledWith({ path: '/w/mine.ts' }, false)
   })
 
-  it('counts a call reported twice (start, then result) once', () => {
+  it('counts a call reported twice once', () => {
     const onFollow = vi.fn()
     renderHook(() => useFollowMode(true, onFollow))
     act(() => {
@@ -120,7 +130,7 @@ describe('useFollowMode', () => {
     expect(onFollow, 'resuming never replays an old call').not.toHaveBeenCalled()
     act(() => { publishToolCall(read('/w/next.ts')); vi.advanceTimersByTime(FOLLOW_SETTLE_MS) })
     expect(onFollow).toHaveBeenCalledTimes(1)
-    expect(onFollow).toHaveBeenCalledWith({ path: '/w/next.ts' })
+    expect(onFollow).toHaveBeenCalledWith({ path: '/w/next.ts' }, false)
   })
 
   it('does not open if the active session changed inside the settle window', () => {

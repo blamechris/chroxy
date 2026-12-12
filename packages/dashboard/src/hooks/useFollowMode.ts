@@ -1,6 +1,8 @@
 /**
  * Follow-mode controller (#7314): while `active`, the file the ACTIVE session's
- * agent touches is handed to `onFollow` once the burst of tool calls settles.
+ * agent touched is handed to `onFollow` once the burst of tool calls settles.
+ * A call is heard only when it has FINISHED without error (see
+ * `lib/tool-file-events.ts`): a refused or failed call never moves the view.
  *
  * - Off means off: with `active` false there is no subscription and no timer.
  * - Only the session shown in the dashboard is followed; a background
@@ -8,15 +10,14 @@
  * - A burst opens only its latest file: each file-touching call restarts a
  *   trailing {@link FOLLOW_SETTLE_MS} timer, so twelve reads in two seconds
  *   produce one open, not twelve jumps.
- * - A call reported twice (at `tool_start`, then again with its input at
- *   `tool_result`) counts once.
+ * - A call reported twice counts once.
  * - Deactivating (pause, off, a session switch) drops any pending open, so
  *   resuming follows the NEXT tool call and never jumps back to an old one.
  */
 import { useEffect, useRef } from 'react'
 import { useConnectionStore } from '../store/connection'
 import { subscribeToolCalls } from '../lib/tool-file-events'
-import { fileForToolCall, type ToolFileTarget } from '../lib/tool-file-target'
+import { fileForToolCall, isFileEditTool, type ToolFileTarget } from '../lib/tool-file-target'
 
 /** Quiet time after the latest file-touching tool call before it is opened. */
 export const FOLLOW_SETTLE_MS = 400
@@ -24,7 +25,7 @@ export const FOLLOW_SETTLE_MS = 400
 /** Remembered tool-call ids, so a call reported twice is followed once. */
 const SEEN_LIMIT = 200
 
-export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget) => void): void {
+export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget, edited: boolean) => void): void {
   const onFollowRef = useRef(onFollow)
   onFollowRef.current = onFollow
   const activeSessionId = useConnectionStore(s => s.activeSessionId)
@@ -38,6 +39,7 @@ export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget
       if (event.sessionId !== activeSessionId) return
       const target = fileForToolCall(event.tool, event.input)
       if (!target) return
+      const edited = isFileEditTool(event.tool)
       if (event.toolUseId) {
         if (seen.has(event.toolUseId)) return
         if (seen.size >= SEEN_LIMIT) seen.clear()
@@ -48,7 +50,7 @@ export function useFollowMode(active: boolean, onFollow: (target: ToolFileTarget
         timer = null
         // The person may have switched sessions inside the settle window.
         if (useConnectionStore.getState().activeSessionId !== activeSessionId) return
-        onFollowRef.current(target)
+        onFollowRef.current(target, edited)
       }, FOLLOW_SETTLE_MS)
     })
     return () => {

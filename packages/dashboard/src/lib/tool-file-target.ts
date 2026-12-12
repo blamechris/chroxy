@@ -54,6 +54,16 @@ export const TOOL_FILE_TABLE: Readonly<Record<string, TargetSpec>> = Object.free
   apply_patch: { from: 'changes' },
 })
 
+/** Tools that change the file they name: following one to the file already open re-reads it. */
+const EDITING_TOOLS: ReadonlySet<string> = new Set([
+  'Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'write_file', 'replace', 'edit', 'move', 'apply_patch',
+])
+
+/** True when `tool` writes the file it names (as opposed to reading it). */
+export function isFileEditTool(tool: unknown): boolean {
+  return typeof tool === 'string' && EDITING_TOOLS.has(tool)
+}
+
 /** A path worth asking the server about: a non-empty string without NUL. */
 function cleanPath(value: unknown): string | null {
   if (typeof value !== 'string') return null

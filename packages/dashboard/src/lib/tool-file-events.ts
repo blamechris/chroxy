@@ -1,14 +1,15 @@
 /**
  * A tiny live tool-call event bus (#7314, follow mode).
  *
- * The WebSocket message handler publishes every LIVE tool call here (never a
- * history replay); a consumer subscribes only while it wants them, so with no
- * subscriber a publish costs one size check and nothing else runs.
+ * The WebSocket message handler publishes a tool call here ONCE, when its
+ * `tool_result` arrives and the call finished without error (never a denied,
+ * failed or stopped call, never a history replay). A consumer subscribes only
+ * while it wants them, so with no subscriber a publish costs one size check and
+ * nothing else runs.
  *
- * A tool call can be published more than once: once at `tool_start`, and again
- * at `tool_result` for the providers whose start carries no input (Claude SDK /
- * CLI / BYOK learn the input only when the result lands). Consumers dedupe on
- * `toolUseId`.
+ * The event carries the call's structured input: the result frame's own, else
+ * the one the tool card was built with at `tool_start`, else the one the card
+ * accumulated from `tool_input_delta` (BYOK / Anthropic-compatible).
  */
 
 export interface ToolCallEvent {

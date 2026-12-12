@@ -3,7 +3,7 @@
  * per row of its table plus the shapes that must yield nothing.
  */
 import { describe, it, expect } from 'vitest'
-import { fileForToolCall, TOOL_FILE_TABLE } from './tool-file-target'
+import { fileForToolCall, isFileEditTool, TOOL_FILE_TABLE } from './tool-file-target'
 
 describe('fileForToolCall', () => {
   it('reads file_path for the Claude-family file tools', () => {
@@ -89,5 +89,14 @@ describe('fileForToolCall', () => {
     expect(Object.keys(TOOL_FILE_TABLE).sort()).toEqual(
       ['Edit', 'MultiEdit', 'NotebookEdit', 'Read', 'Write', 'apply_patch', 'edit', 'move', 'read', 'read_file', 'replace', 'write_file'].sort(),
     )
+  })
+
+  it('tells editing tools from reading ones', () => {
+    for (const tool of ['Edit', 'Write', 'MultiEdit', 'NotebookEdit', 'write_file', 'replace', 'edit', 'move', 'apply_patch']) {
+      expect(isFileEditTool(tool), tool).toBe(true)
+    }
+    for (const tool of ['Read', 'read_file', 'read', 'Bash', undefined]) {
+      expect(isFileEditTool(tool), String(tool)).toBe(false)
+    }
   })
 })

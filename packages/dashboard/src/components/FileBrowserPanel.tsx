@@ -225,6 +225,21 @@ function SymbolsList({ groups, loading, onPick }: SymbolsListProps) {
   )
 }
 
+/**
+ * #7314 — the last pending open (`fileBrowserPendingOpen.nonce`) the panel acted
+ * on, kept OUTSIDE the component so it survives the panel unmounting while the
+ * person is in another view. A pending open the panel has not acted on yet is
+ * the person's own navigation (quick-open from the chat view mounts the panel
+ * with it already in the store) and pauses follow; one it already acted on (the
+ * person left the Files view and came back) does not.
+ */
+let lastActedPendingNonce: number | null = null
+
+/** Test seam: forget which pending open was acted on. */
+export function _resetActedPendingOpen(): void {
+  lastActedPendingNonce = null
+}
+
 export function FileBrowserPanel() {
   const requestFileListing = useConnectionStore(s => s.requestFileListing)
   const requestFileContent = useConnectionStore(s => s.requestFileContent)
@@ -316,10 +331,13 @@ export function FileBrowserPanel() {
   // #7314 — set while a follow-initiated open awaits its reply: what to put back
   // if the file cannot be opened (deleted, binary, too large, outside the
   // workspace), so a failed follow leaves the viewer where it was.
-  const followOpenRef = useRef<{ prevPath: string | null } | null>(null)
-  // #7314 — the pending-open nonce present at mount: a stale one is not a fresh
-  // manual open, so it must not pause follow.
-  const mountPendingNonce = useRef<number | null>(fileBrowserPendingOpen?.nonce ?? null)
+  // `prev` is the view to put back WITHOUT a re-read (its scroll position is kept);
+  // `keepOnError` marks a re-read of the file already open, whose failure changes nothing.
+  const followOpenRef = useRef<{
+    prevPath: string | null
+    keepOnError?: boolean
+    prev?: { content: string; language: string | null; size: number | null; truncated: boolean; scrollTop: number }
+  } | null>(null)
   // #6475 — transient "Definition not found for X" pill (cleared after a beat).
   const [defNotFound, setDefNotFound] = useState<string | null>(null)
   // The workspace-relative path we last asked symbols for; matched against the
@@ -386,7 +404,22 @@ export function FileBrowserPanel() {
         followOpenRef.current = null
         if (content.error) {
           pendingScrollLine.current = null
-          if (followOpen.prevPath) {
+          if (followOpen.keepOnError) return
+          if (followOpen.prevPath && followOpen.prev) {
+            // Put the previous view back from what was saved: no re-read, and the
+            // scroll position returns with it.
+            const saved = followOpen.prev
+            setSelectedFile(followOpen.prevPath)
+            setFileContent(saved.content)
+            setFileLanguage(saved.language)
+            setFileSize(saved.size)
+            setFileTruncated(saved.truncated)
+            setFileError(null)
+            setFileLoading(false)
+            window.setTimeout(() => {
+              if (viewerRef.current) viewerRef.current.scrollTop = saved.scrollTop
+            }, 0)
+          } else if (followOpen.prevPath) {
             setSelectedFile(followOpen.prevPath)
             setFileLoading(true)
             setFileError(null)
@@ -529,7 +562,8 @@ export function FileBrowserPanel() {
     if (!fileBrowserPendingOpen) return
     // #7314 — quick-open, symbol search, go-to-definition and the references
     // palette all arrive here: the person navigated, so follow pauses.
-    if (fileBrowserPendingOpen.nonce !== mountPendingNonce.current) pauseFollow()
+    if (fileBrowserPendingOpen.nonce !== lastActedPendingNonce) pauseFollow()
+    lastActedPendingNonce = fileBrowserPendingOpen.nonce
     handleFileClick(fileBrowserPendingOpen.path)
     // #6476 — remember the jump-to line; the scroll fires once content renders.
     pendingScrollLine.current = fileBrowserPendingOpen.line ?? null
@@ -603,19 +637,45 @@ export function FileBrowserPanel() {
   // #7314 — follow: open the file the agent touched through the SAME action a
   // tree click uses, revealing it in the tree first. A file that cannot be
   // opened is put back by the content handler (followOpenRef).
-  const followOpen = useCallback((target: ToolFileTarget) => {
+  //
+  // The target is first brought to the form the tree's rows use: an ABSOLUTE
+  // path with `/` separators (`joinPath(rootPath, name)`), so the row is marked
+  // for an absolute path inside the session folder and for a relative one alike.
+  const followOpen = useCallback((target: ToolFileTarget, edited: boolean) => {
+    const norm = target.path.replace(/\\/g, '/')
+    const absolute = norm.startsWith('/') || /^[A-Za-z]:\//.test(norm)
+    const path = absolute || !rootPath ? norm : joinPath(rootPath, norm.replace(/^(\.\/)+/, ''))
     const current = selectedFileRef.current
-    if (current === target.path) {
-      if (target.line != null && fileContent !== null) scrollToLine(target.line)
+    if (current === path) {
+      if (edited) {
+        // The agent changed the file that is open: read it again so the viewer
+        // shows what is on disk. The old text stays up until the reply lands.
+        followOpenRef.current = { prevPath: current, keepOnError: true }
+        pendingScrollLine.current = target.line ?? null
+        requestFileContent(path)
+        return
+      }
+      if (target.line != null) {
+        if (fileContent !== null) scrollToLine(target.line)
+        else pendingScrollLine.current = target.line // still loading: keep the line
+      }
       return
     }
-    const norm = target.path.replace(/\\/g, '/')
-    const slash = norm.lastIndexOf('/')
-    if (slash > 0) handleRevealDir(norm.slice(0, slash))
-    handleFileClick(target.path)
+    const slash = path.lastIndexOf('/')
+    if (slash > 0) handleRevealDir(path.slice(0, slash))
+    const prev = current && fileContent !== null && !fileError
+      ? {
+          content: fileContent,
+          language: fileLanguage,
+          size: fileSize,
+          truncated: fileTruncated,
+          scrollTop: viewerRef.current?.scrollTop ?? 0,
+        }
+      : undefined
+    handleFileClick(path)
     pendingScrollLine.current = target.line ?? null
-    followOpenRef.current = { prevPath: current }
-  }, [fileContent, scrollToLine, handleRevealDir, handleFileClick])
+    followOpenRef.current = { prevPath: current, prev }
+  }, [rootPath, fileContent, fileError, fileLanguage, fileSize, fileTruncated, scrollToLine, handleRevealDir, handleFileClick, requestFileContent])
 
   const followActive = ideEnabled && followEnabled && !followPaused
   useFollowMode(followActive, followOpen)
