@@ -1458,18 +1458,38 @@ a.dev-preview-chip__link:focus-visible {
 }
 
 .sidebar-session-item.starting {
-  opacity: 0.6;
   cursor: progress;
 }
 
-/* #8222 — a starting row says so after its name. It is never cut: the name
-   (flex: 1, ellipsis) is the part that gives way. Text-xs on a row that is
-   already 44px tall and centres its children, so the row does not change height. */
+/* #8222 — a starting row looks unavailable by dimming what is in it, not the row:
+   an opacity on the row would dim "Starting…" with it (about 1.7:1 text contrast), and a
+   child cannot undo its parent's opacity. The row's own background (the active row's
+   tint) is no longer dimmed. */
+.sidebar-session-item.starting > :not(.sidebar-starting) {
+  opacity: 0.6;
+}
+
+/* #8222 — a starting row says so after its name, on the same line (text-xs on a row that
+   is 44px tall and centres its children: no height change). `white-space: nowrap` keeps the
+   text whole. It is a chip on its own background, so its contrast does not depend on the row
+   (hover, active) behind it: text-secondary on bg-primary is at least 5.6:1 in every theme. The
+   name keeps four characters' width and the provider badge gives way: with the badge in
+   a 160px sidebar (its minimum) or a 40vw one on a phone, the name would be squeezed to nothing. */
 .sidebar-starting {
-  flex-shrink: 0;
   font-size: var(--text-xs);
-  color: var(--text-dim);
+  color: var(--text-secondary);
+  background: var(--bg-primary);
+  border-radius: 3px;
+  padding: 0 4px;
   white-space: nowrap;
+}
+
+.sidebar-session-item.starting .sidebar-session-name {
+  min-width: 4ch;
+}
+
+.sidebar-session-item.starting .sidebar-provider-badge {
+  display: none;
 }
 
 .sidebar-resumable-dot {
@@ -2933,18 +2953,34 @@ button.sidebar-token-view-session-row:hover {
 /* #8875 — a starting tab is not openable (mirrors .sidebar-session-item.starting).
    Dimmed only: no size change, so the 44px tap target is untouched. */
 .session-tab.starting {
-  opacity: 0.6;
   cursor: progress;
 }
 
+/* #8222 — the tab looks unavailable by dimming what is in it, not the tab: an opacity on
+   the tab would dim "Starting…" with it (about 1.8:1 text contrast), and a child cannot
+   undo its parent's opacity. The tab's own background and the active tab's border are no
+   longer dimmed. The close button keeps its own opacity (hidden until hover). */
+.session-tab.starting > :not(.tab-starting):not(.tab-close) {
+  opacity: 0.6;
+}
+
 /* #8222 — "Starting…" takes the working-directory chip's place (same type size, so
-   the tab keeps its height). Unlike the cwd chip it is not hidden at phone width and
-   is never cut: in a strip too narrow for everything, the name gives way (.tab-name). */
+   the tab keeps its height). Unlike the cwd chip it is not hidden at phone width.
+   `white-space: nowrap` keeps it whole. It is a chip on its own background, so its contrast
+   does not depend on the tab behind it (inactive, active, hover): text-secondary on
+   bg-primary is at least 5.6:1 in every theme. The name keeps four characters' width
+   while starting, and the provider chip gives way (it is hidden at phone width, below). */
 .tab-starting {
-  color: var(--text-dim);
+  color: var(--text-secondary);
+  background: var(--bg-primary);
+  border-radius: 3px;
+  padding: 0 4px;
   font-size: var(--text-xs);
   white-space: nowrap;
-  flex-shrink: 0;
+}
+
+.session-tab.starting .tab-name {
+  min-width: 4ch;
 }
 
 .tab-cwd {
@@ -9244,6 +9280,12 @@ button.sidebar-token-view-session-row:hover {
   .session-tab:focus-within { min-height: 44px; padding: 0 8px 0 10px; gap: 4px; }
   .session-tab .tab-cwd,
   .session-tab .tab-model { display: none; }
+  /* #8222: a starting tab has "Starting…" and the name to keep; the provider chip gives way. */
+  .session-tab.starting .tab-provider { display: none; }
+  /* #8222: the sidebar is 128px wide at 320px (40vw). A starting row (dot, a name of at least four
+     characters, "Starting…") only fits there without its 20px indent and with tighter gaps; the
+     provider badge is already hidden while starting. The row sits 8px left of its siblings until it settles. */
+  .sidebar-session-item.starting { padding-left: 12px; gap: 4px; }
   /* There is no hover on a touch screen to reveal the close control (#5205). */
   .tab-close { opacity: 1; min-width: 44px; min-height: 44px; margin-right: -8px; }
   .btn-new-session { width: 44px; height: 44px; }

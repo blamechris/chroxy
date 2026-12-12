@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { before, after, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'vite'
-import { chromium } from 'playwright'
+import { chromium, webkit } from 'playwright'
 
 // #9422: at a 390px window the session tab bar pushed the main column past the
 // screen: the active tab did not shrink, so its name, provider badge and close
@@ -17,6 +17,14 @@ import { chromium } from 'playwright'
 // Dashboard Smoke job beside header-layout.test.mjs.
 
 const root = fileURLToPath(new URL('../', import.meta.url))
+// SESSION_BAR_LAYOUT_ENGINE=webkit runs the same cases in WebKit, the Tauri shell's engine. CI runs
+// Chromium (the default). Anything but empty, `chromium` or `webkit` throws, as in header-layout.test.mjs.
+const ENGINES = { '': chromium, chromium, webkit }
+const engineName = process.env.SESSION_BAR_LAYOUT_ENGINE ?? ''
+if (!Object.prototype.hasOwnProperty.call(ENGINES, engineName)) {
+  throw new Error(`SESSION_BAR_LAYOUT_ENGINE must be empty, "chromium" or "webkit" (got "${engineName}")`)
+}
+const engine = ENGINES[engineName]
 let browser
 let vite
 let url
@@ -58,7 +66,7 @@ describe('session tab bar layout at phone width (#9422)', () => {
     })
     await vite.listen()
     url = `http://127.0.0.1:${vite.httpServer.address().port}/__session-bar-layout`
-    browser = await chromium.launch({ headless: true })
+    browser = await engine.launch({ headless: true })
     const probe = await browser.newPage()
     try {
       await probe.goto(url)
@@ -116,23 +124,37 @@ describe('session tab bar layout at phone width (#9422)', () => {
     }
   })
 
-  // #8222: a starting session says so on its tab and its sidebar row, in the slot
-  // that was already there: neither grows taller, "Starting…" is never cut, and the
-  // name is what gives way, down to the narrowest strip the dashboard allows.
+  // #8222: a starting session says so on its tab and its sidebar row, in the slot that was
+  // already there: neither grows taller, "Starting…" is whole and inside its tab / row, and the
+  // name keeps four characters' width. What gives way instead is the provider chip: the row hides
+  // it while starting (a sidebar at its 160px minimum cannot hold it, the name and "Starting…"),
+  // the tab hides it at phone width. The sidebar row carries a provider badge here, as the real
+  // page's does (without it this case passes where the real page cuts the text).
   for (const width of [1660, 390, 320]) {
-    test(`${width}px: "Starting…" is whole on the tab and the sidebar row, and neither changes height`, async () => {
+    test(`${width}px: "Starting…" is whole on the tab and the sidebar row, the name keeps four characters, and neither changes height`, async () => {
       const measure = page => page.evaluate(() => {
         const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, height: r.height } }
         const tab = document.querySelector('.session-tab.active')
         const row = document.querySelector('.sidebar-session-item')
+        const strip = document.querySelector('.session-tabs')
         const part = (host, sel) => {
           const el = host.querySelector(sel)
-          return el ? { ...box(el), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth } : null
+          return el ? { ...box(el), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, display: getComputedStyle(el).display } : null
         }
+        // Four characters wide, in the name's own font ("0" is the unit `ch` is defined by).
+        const fourChars = el => {
+          const cs = getComputedStyle(el)
+          const ctx = document.createElement('canvas').getContext('2d')
+          ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+          return ctx.measureText('0000').width
+        }
+        const tabName = tab.querySelector('.tab-name')
+        const rowName = row.querySelector('.sidebar-session-name')
         return {
-          tab: box(tab), row: box(row),
-          tabStarting: part(tab, '.tab-starting'), tabName: part(tab, '.tab-name'),
-          rowStarting: part(row, '.sidebar-starting'), rowName: part(row, '.sidebar-session-name'),
+          tab: box(tab), row: box(row), strip: box(strip), sidebar: box(document.querySelector('.sidebar')),
+          tabStarting: part(tab, '.tab-starting'), tabName: part(tab, '.tab-name'), tabProvider: part(tab, '.tab-provider'), tabClose: part(tab, '.tab-close'),
+          rowStarting: part(row, '.sidebar-starting'), rowName: part(row, '.sidebar-session-name'), rowProvider: part(row, '.sidebar-provider-badge'),
+          tabFour: fourChars(tabName), rowFour: fourChars(rowName),
           scrollWidth: document.documentElement.scrollWidth, vw: innerWidth,
         }
       })
@@ -149,9 +171,18 @@ describe('session tab bar layout at phone width (#9422)', () => {
           assert.ok(part.scrollWidth <= part.clientWidth, `the ${label}'s Starting… is cut (${part.clientWidth}px of ${part.scrollWidth}px)`)
           assert.ok(part.left >= host.left - 0.5 && part.right <= host.right + 0.5, `the ${label}'s Starting… spans ${part.left.toFixed(1)}..${part.right.toFixed(1)} in a ${label} of ${host.left.toFixed(1)}..${host.right.toFixed(1)}`)
         }
-        if (width < 1660) {
-          assert.ok(m.tabName.scrollWidth > m.tabName.clientWidth, 'in a narrow strip the name is what gives way')
-        }
+        // The sidebar clips what runs past its edge: the text must be inside it, not only inside the row.
+        assert.ok(m.rowStarting.right <= m.sidebar.right + 0.5, `the row's Starting… ends at ${m.rowStarting.right.toFixed(1)}, the sidebar at ${m.sidebar.right.toFixed(1)}`)
+        assert.ok(m.tab.left >= m.strip.left - 0.5 && m.tab.right <= m.strip.right + 0.5, `the tab spans ${m.tab.left.toFixed(1)}..${m.tab.right.toFixed(1)} in a strip of ${m.strip.left.toFixed(1)}..${m.strip.right.toFixed(1)}`)
+        // At 320px the close control already sticks out of a 122px tab when the session is settled (44px
+        // of control, 20px of it visible); that is not this case's to fix, so it is held from 390px up.
+        if (width >= 390) assert.ok(m.tabClose.right <= m.tab.right + 0.5, 'the close control is inside the tab')
+        // The name keeps room, and the provider chip is what gave way.
+        assert.ok(m.tabName.clientWidth >= m.tabFour - 0.5, `the tab's name is ${m.tabName.clientWidth}px wide, four characters are ${m.tabFour.toFixed(1)}px`)
+        assert.ok(m.rowName.clientWidth >= m.rowFour - 0.5, `the row's name is ${m.rowName.clientWidth}px wide, four characters are ${m.rowFour.toFixed(1)}px`)
+        assert.equal(m.rowProvider.display, 'none', 'the row hides its provider badge while starting')
+        assert.notEqual(before.rowProvider.display, 'none', 'CONTROL: a settled row shows its provider badge')
+        assert.equal(m.tabProvider.display, width < 1660 ? 'none' : before.tabProvider.display, 'the tab hides its provider chip at phone width only')
         assert.ok(m.scrollWidth <= m.vw, `the page is ${m.scrollWidth}px wide on a ${m.vw}px screen`)
       } finally {
         await plain.close()
@@ -159,6 +190,73 @@ describe('session tab bar layout at phone width (#9422)', () => {
       }
     })
   }
+
+  // #8222: "Starting…" is the reason a control is dimmed, so it must be readable (4.5:1) on a tab and a
+  // row, active or not, in every built-in theme. The ratio is measured from the page: the computed text
+  // colour, then each ancestor's background and opacity carried up to the page (white).
+  test('"Starting…" has at least 4.5:1 contrast on an inactive and an active tab and row, in every theme', async () => {
+    const probe = await openPage(1660, '?sessions=2&starting=all')
+    let ids
+    try { ids = await probe.evaluate(() => window.__themeIds) } finally { await probe.close() }
+    assert.ok(ids.includes('default') && ids.length > 1, `the fixture lists the built-in themes (${ids.join(', ')})`)
+    const failures = []
+    let measured = 0
+    for (const id of ids) {
+      const page = await openPage(1660, `?sessions=2&starting=all&theme=${encodeURIComponent(id)}`)
+      try {
+        const ratios = await page.evaluate(() => {
+          const parse = css => {
+            const m = /^rgba?\(([^)]+)\)$/.exec(css) ?? /^color\(srgb ([^)]+)\)$/.exec(css)
+            if (!m) throw new Error(`cannot read the colour ${css}`)
+            const parts = m[1].split(/[\s,/]+/).filter(Boolean).map(Number)
+            const scale = css.startsWith('color(') ? 255 : 1
+            return [parts[0] * scale, parts[1] * scale, parts[2] * scale, parts[3] ?? 1]
+          }
+          // RGBA over RGBA (not premultiplied), then an element's opacity scales the alpha of everything in it.
+          const over = (fg, bg) => {
+            const a = fg[3] + bg[3] * (1 - fg[3])
+            if (a === 0) return [0, 0, 0, 0]
+            return [0, 1, 2].map(i => (fg[i] * fg[3] + bg[i] * bg[3] * (1 - fg[3])) / a).concat(a)
+          }
+          const fade = (c, o) => [c[0], c[1], c[2], c[3] * o]
+          const lum = c => { const f = v => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4 }; return 0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2]) }
+          const ratio = (a, b) => { const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x); return (hi + 0.05) / (lo + 0.05) }
+          // The text and the background right behind it, each carried up through every ancestor:
+          // laid over that ancestor's own background, then faded by that ancestor's opacity (a child
+          // cannot undo its parent's opacity), and finally over the white page.
+          const contrastOf = el => {
+            const cs = getComputedStyle(el)
+            const bg = parse(cs.backgroundColor)
+            let text = fade(over(parse(cs.color), bg), Number(cs.opacity))
+            let behind = fade(bg, Number(cs.opacity))
+            for (let n = el.parentElement; n; n = n.parentElement) {
+              const a = getComputedStyle(n)
+              const nbg = parse(a.backgroundColor)
+              text = fade(over(text, nbg), Number(a.opacity))
+              behind = fade(over(behind, nbg), Number(a.opacity))
+            }
+            const white = [255, 255, 255, 1]
+            return ratio(over(text, white), over(behind, white))
+          }
+          return [
+            ['inactive tab', document.querySelector('.session-tab:not(.active) .tab-starting')],
+            ['active tab', document.querySelector('.session-tab.active .tab-starting')],
+            ['inactive row', document.querySelector('.sidebar-session-item:not(.active) .sidebar-starting')],
+            ['active row', document.querySelector('.sidebar-session-item.active .sidebar-starting')],
+          ].map(([name, el]) => [name, el ? contrastOf(el) : null])
+        })
+        for (const [name, ratio] of ratios) {
+          assert.notEqual(ratio, null, `${id}: no Starting… on the ${name}`)
+          measured++
+          if (!(ratio >= 4.5)) failures.push(`${id} ${name} ${ratio.toFixed(2)}`)
+        }
+      } finally {
+        await page.close()
+      }
+    }
+    assert.equal(measured, ids.length * 4, 'every theme was measured on all four surfaces')
+    assert.deepEqual(failures, [], `Starting… is under 4.5:1: ${failures.join('; ')}`)
+  })
 
   // The footer spans both grid tracks; its nowrap row used to widen the `1fr` track (488px at 390px).
   for (const width of [390, 320]) {
