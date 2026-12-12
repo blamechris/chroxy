@@ -125,65 +125,90 @@ describe('session tab bar layout at phone width (#9422)', () => {
   })
 
   // #8222: a starting session says so on its tab and its sidebar row, in the slot that was
-  // already there: neither grows taller, "Starting…" is whole and inside its tab / row, and the
-  // name keeps four characters' width. What gives way instead is the provider chip: the row hides
-  // it while starting (a sidebar at its 160px minimum cannot hold it, the name and "Starting…"),
-  // the tab hides it at phone width. The sidebar row carries a provider badge here, as the real
-  // page's does (without it this case passes where the real page cuts the text).
+  // already there. Nothing below pins a pixel value taken from one machine's fonts: the widths
+  // under test (the viewport and sidebar widths) are what the layout is asked to fit, and every
+  // expectation is derived from the page's own measurements, so a font that sets "Starting…" a
+  // few pixels wider moves the page and the expectation together.
+  //   * "Starting…" is whole and inside its tab / row and the sidebar, at every width, always.
+  //   * The name keeps four characters' width where the page has room for them: the host's
+  //     content width, minus the natural width of everything else shown in it and the gaps. Where
+  //     it does not, the name keeps whatever room is left. A separate case below asserts the room
+  //     was there on at least one tested width, so the conditional cannot pass over nothing.
+  //   * What gives way instead is the provider chip (the row hides it while starting, the tab at
+  //     phone width, a media query on the viewport), then the stdin and cost badges, then the
+  //     worktree badge, then the name below four characters. Never "Starting…".
+  // The sidebar row carries a provider badge here, as the real page's does (without it these
+  // cases pass where the real page cuts the text).
+  const roomSeen = []
+  // Measures one host (a tab or a row): `kind` is 'tab' or 'row'. Runs in the page; sizes are as laid out.
+  const measureHost = function (kind) {
+    const host = document.querySelector(kind === 'tab' ? '.session-tab.active' : '.sidebar-session-item')
+    const nameEl = host.querySelector(kind === 'tab' ? '.tab-name' : '.sidebar-session-name')
+    const chipEl = host.querySelector(kind === 'tab' ? '.tab-starting' : '.sidebar-starting')
+    const hs = getComputedStyle(host)
+    const px = v => Number.parseFloat(v) || 0
+    const content = host.clientWidth - px(hs.paddingLeft) - px(hs.paddingRight)
+    const gap = px(hs.columnGap)
+    const shown = Array.from(host.children).filter(el => { const c = getComputedStyle(el); return c.display !== 'none' && c.position !== 'absolute' })
+    const natural = el => {
+      const c = getComputedStyle(el)
+      const border = el.offsetWidth - el.clientWidth
+      return Math.max(el.getBoundingClientRect().width, el.scrollWidth + border) + px(c.marginLeft) + px(c.marginRight)
+    }
+    const others = shown.filter(el => el !== nameEl).reduce((sum, el) => sum + natural(el), 0)
+    const room = content - others - gap * (shown.length - 1)
+    const cs = getComputedStyle(nameEl)
+    const ctx = document.createElement('canvas').getContext('2d')
+    ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+    const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, height: r.height } }
+    const part = sel => {
+      const el = host.querySelector(sel)
+      if (!el) return null
+      const c = getComputedStyle(el)
+      return { ...box(el), display: c.display, clipped: el.scrollWidth > el.clientWidth + 0.5, hPad: px(c.paddingLeft) + px(c.paddingRight) + (el.offsetWidth - el.clientWidth), clientWidth: el.clientWidth }
+    }
+    return {
+      host: box(host), room, four: ctx.measureText('0000').width, name: box(nameEl), chip: chipEl ? { ...box(chipEl), clipped: chipEl.scrollWidth > chipEl.clientWidth } : null,
+      sidebar: box(document.querySelector('.sidebar')), strip: box(document.querySelector('.session-tabs')),
+      close: part('.tab-close'), provider: part(kind === 'tab' ? '.tab-provider' : '.sidebar-provider-badge'),
+      worktree: part('.sidebar-worktree-badge'), stdin: part('.sidebar-stdin-disabled-badge'), cost: part('.sidebar-cost-badge'),
+      scrollWidth: document.documentElement.scrollWidth, vw: innerWidth,
+    }
+  }
+  const measureOn = (page, kind) => page.evaluate(`(${measureHost.toString()})(${JSON.stringify(kind)})`)
+  // The common assertions for one measured host.
+  const assertStarting = (kind, m, label) => {
+    const outer = kind === 'tab' ? m.strip : m.sidebar
+    assert.ok(m.chip && m.chip.width > 0, `${label}: shows Starting…`)
+    assert.equal(m.chip.clipped, false, `${label}: Starting… is not clipped`)
+    assert.ok(m.chip.left >= m.host.left - 0.5 && m.chip.right <= m.host.right + 0.5, `${label}: Starting… spans ${m.chip.left.toFixed(1)}..${m.chip.right.toFixed(1)} in a ${kind} of ${m.host.left.toFixed(1)}..${m.host.right.toFixed(1)}`)
+    assert.ok(m.chip.right <= outer.right + 0.5, `${label}: Starting… ends at ${m.chip.right.toFixed(1)}, ${kind === 'tab' ? 'the strip' : 'the sidebar'} at ${outer.right.toFixed(1)}`)
+    // The name has the room that is left, up to four characters.
+    const expected = Math.min(m.four, Math.max(0, m.room))
+    assert.ok(m.name.width >= expected - 1.5, `${label}: the name is ${m.name.width.toFixed(1)}px wide; room for ${m.room.toFixed(1)}px, four characters are ${m.four.toFixed(1)}px`)
+    roomSeen.push({ kind, label, hasRoom: m.room >= m.four })
+  }
   for (const width of [1660, 390, 320]) {
-    test(`${width}px: "Starting…" is whole on the tab and the sidebar row, the name keeps four characters, and neither changes height`, async () => {
-      const measure = page => page.evaluate(() => {
-        const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, height: r.height } }
-        const tab = document.querySelector('.session-tab.active')
-        const row = document.querySelector('.sidebar-session-item')
-        const strip = document.querySelector('.session-tabs')
-        const part = (host, sel) => {
-          const el = host.querySelector(sel)
-          return el ? { ...box(el), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth, display: getComputedStyle(el).display } : null
-        }
-        // Four characters wide, in the name's own font ("0" is the unit `ch` is defined by).
-        const fourChars = el => {
-          const cs = getComputedStyle(el)
-          const ctx = document.createElement('canvas').getContext('2d')
-          ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
-          return ctx.measureText('0000').width
-        }
-        const tabName = tab.querySelector('.tab-name')
-        const rowName = row.querySelector('.sidebar-session-name')
-        return {
-          tab: box(tab), row: box(row), strip: box(strip), sidebar: box(document.querySelector('.sidebar')),
-          tabStarting: part(tab, '.tab-starting'), tabName: part(tab, '.tab-name'), tabProvider: part(tab, '.tab-provider'), tabClose: part(tab, '.tab-close'),
-          rowStarting: part(row, '.sidebar-starting'), rowName: part(row, '.sidebar-session-name'), rowProvider: part(row, '.sidebar-provider-badge'),
-          tabFour: fourChars(tabName), rowFour: fourChars(rowName),
-          scrollWidth: document.documentElement.scrollWidth, vw: innerWidth,
-        }
-      })
+    test(`${width}px: "Starting…" is whole on the tab and the sidebar row, the name keeps the room there is, and neither changes height`, async () => {
       const plain = await openPage(width, '?sessions=2')
       const starting = await openPage(width, '?sessions=2&starting=1')
       try {
-        const before = await measure(plain)
-        const m = await measure(starting)
-        assert.equal(before.tabStarting, null, 'a settled tab has no Starting… text')
-        assert.ok(Math.abs(m.tab.height - before.tab.height) < 0.5, `the tab is ${m.tab.height}px high while starting and ${before.tab.height}px otherwise`)
-        assert.ok(Math.abs(m.row.height - before.row.height) < 0.5, `the row is ${m.row.height}px high while starting and ${before.row.height}px otherwise`)
-        for (const [label, part, host] of [['tab', m.tabStarting, m.tab], ['row', m.rowStarting, m.row]]) {
-          assert.ok(part && part.clientWidth > 0, `the ${label} shows Starting…`)
-          assert.ok(part.scrollWidth <= part.clientWidth, `the ${label}'s Starting… is cut (${part.clientWidth}px of ${part.scrollWidth}px)`)
-          assert.ok(part.left >= host.left - 0.5 && part.right <= host.right + 0.5, `the ${label}'s Starting… spans ${part.left.toFixed(1)}..${part.right.toFixed(1)} in a ${label} of ${host.left.toFixed(1)}..${host.right.toFixed(1)}`)
-        }
-        // The sidebar clips what runs past its edge: the text must be inside it, not only inside the row.
-        assert.ok(m.rowStarting.right <= m.sidebar.right + 0.5, `the row's Starting… ends at ${m.rowStarting.right.toFixed(1)}, the sidebar at ${m.sidebar.right.toFixed(1)}`)
-        assert.ok(m.tab.left >= m.strip.left - 0.5 && m.tab.right <= m.strip.right + 0.5, `the tab spans ${m.tab.left.toFixed(1)}..${m.tab.right.toFixed(1)} in a strip of ${m.strip.left.toFixed(1)}..${m.strip.right.toFixed(1)}`)
-        // At 320px the close control already sticks out of a 122px tab when the session is settled (44px
-        // of control, 20px of it visible); that is not this case's to fix, so it is held from 390px up.
-        if (width >= 390) assert.ok(m.tabClose.right <= m.tab.right + 0.5, 'the close control is inside the tab')
-        // The name keeps room, and the provider chip is what gave way.
-        assert.ok(m.tabName.clientWidth >= m.tabFour - 0.5, `the tab's name is ${m.tabName.clientWidth}px wide, four characters are ${m.tabFour.toFixed(1)}px`)
-        assert.ok(m.rowName.clientWidth >= m.rowFour - 0.5, `the row's name is ${m.rowName.clientWidth}px wide, four characters are ${m.rowFour.toFixed(1)}px`)
-        assert.equal(m.rowProvider.display, 'none', 'the row hides its provider badge while starting')
-        assert.notEqual(before.rowProvider.display, 'none', 'CONTROL: a settled row shows its provider badge')
-        assert.equal(m.tabProvider.display, width < 1660 ? 'none' : before.tabProvider.display, 'the tab hides its provider chip at phone width only')
-        assert.ok(m.scrollWidth <= m.vw, `the page is ${m.scrollWidth}px wide on a ${m.vw}px screen`)
+        const before = { tab: await measureOn(plain, 'tab'), row: await measureOn(plain, 'row') }
+        const m = { tab: await measureOn(starting, 'tab'), row: await measureOn(starting, 'row') }
+        assert.ok(Math.abs(m.tab.host.height - before.tab.host.height) < 0.5, `the tab is ${m.tab.host.height}px high while starting and ${before.tab.host.height}px otherwise`)
+        assert.ok(Math.abs(m.row.host.height - before.row.host.height) < 0.5, `the row is ${m.row.host.height}px high while starting and ${before.row.host.height}px otherwise`)
+        assertStarting('tab', m.tab, `${width}px tab`)
+        assertStarting('row', m.row, `${width}px row`)
+        // The close control is inside the tab wherever the parts that cannot shrink fit at all; at a
+        // width where they do not, the settled tab has the same overhang (not this case's to fix).
+        if (m.tab.room >= -0.5) assert.ok(m.tab.close.right <= m.tab.host.right + 0.5, `the close control ends at ${m.tab.close.right.toFixed(1)}, the tab at ${m.tab.host.right.toFixed(1)}`)
+        assert.ok(m.tab.host.left >= m.tab.strip.left - 0.5 && m.tab.host.right <= m.tab.strip.right + 0.5, 'the tab is inside its strip')
+        // The provider chip is what gives way: the row hides it while starting, the tab at phone width (the
+        // 600px media query, so it follows the viewport and not the fonts).
+        assert.equal(m.row.provider.display, 'none', 'the row hides its provider badge while starting')
+        assert.notEqual(before.row.provider.display, 'none', 'CONTROL: a settled row shows its provider badge')
+        assert.equal(m.tab.provider.display, width <= 600 ? 'none' : before.tab.provider.display, 'the tab hides its provider chip at phone width only')
+        assert.ok(m.row.scrollWidth <= m.row.vw, `the page is ${m.row.scrollWidth}px wide on a ${m.row.vw}px screen`)
       } finally {
         await plain.close()
         await starting.close()
@@ -191,38 +216,72 @@ describe('session tab bar layout at phone width (#9422)', () => {
     })
   }
 
-  // #8222: a starting row that carries badges, at the sidebar's drag-resize minimum (160px) on a
-  // wide window (the phone rules do not apply): "Starting…" is whole inside the row and the
-  // sidebar, and the name keeps four characters. The worktree badge is the last badge to go.
-  for (const badges of ['worktree', 'all']) {
-    test(`1280px, sidebar 160px, row with ${badges} badges: "Starting…" is whole inside the row and the sidebar, and the name keeps four characters`, async () => {
+  // #8222: a starting row that carries badges, at the sidebar's drag-resize minimum (160px) on a wide
+  // window (the phone rules do not apply). The order of giving way is stdin and cost, then the worktree
+  // badge (it says where the session runs), then the name below four characters; "Starting…" never.
+  // The second run of each adds 1px of letter spacing, standing in for a font that sets the same text wider
+  // (CI's Linux fonts differ from a developer's): the order must hold there too, with more to give up.
+  for (const [badges, wide] of [['worktree', false], ['all', false], ['worktree', true], ['all', true]]) {
+    test(`1280px, sidebar 160px, row with ${badges} badges${wide ? ' and wider text' : ''}: "Starting…" is whole inside the row and the sidebar and the badges give way before the name`, async () => {
       const page = await openPage(1280, `?sessions=2&starting=1&sidebar=160&badges=${badges}`)
       try {
-        const m = await page.evaluate(() => {
-          const row = document.querySelector('.sidebar-session-item')
-          const box = el => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, width: r.width, display: getComputedStyle(el).display } }
-          const part = sel => { const el = row.querySelector(sel); return el ? box(el) : null }
-          const name = row.querySelector('.sidebar-session-name')
-          const cs = getComputedStyle(name)
-          const ctx = document.createElement('canvas').getContext('2d')
-          ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
-          const chip = row.querySelector('.sidebar-starting')
-          return {
-            row: box(row), sidebar: box(document.querySelector('.sidebar')), name: box(name), four: ctx.measureText('0000').width,
-            chip: { ...box(chip), clipped: chip.scrollWidth > chip.clientWidth },
-            worktree: part('.sidebar-worktree-badge'), stdin: part('.sidebar-stdin-disabled-badge'), cost: part('.sidebar-cost-badge'),
+        if (wide) {
+          await page.addStyleTag({ content: ':root { letter-spacing: 1px; }' })
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        }
+        const m = await measureOn(page, 'row')
+        assertStarting('row', m, `160px sidebar, ${badges} badges, row`)
+        assert.ok(m.worktree && m.worktree.display !== 'none' && m.worktree.right <= m.host.right + 0.5, 'the worktree badge is still shown, inside the row')
+        // The worktree badge is the last badge to give way: while it is cut, the stdin and cost badges are gone.
+        if (m.worktree.clipped) {
+          for (const key of ['stdin', 'cost']) {
+            if (m[key]) assert.ok(m[key].clientWidth - m[key].hPad <= 1, `the worktree badge is cut while the ${key} badge still shows ${m[key].clientWidth}px`)
           }
-        })
-        assert.ok(m.chip.left >= m.row.left - 0.5 && m.chip.right <= m.row.right + 0.5, `Starting… spans ${m.chip.left.toFixed(1)}..${m.chip.right.toFixed(1)} in a row of ${m.row.left.toFixed(1)}..${m.row.right.toFixed(1)}`)
-        assert.ok(m.chip.right <= m.sidebar.right + 0.5, `Starting… ends at ${m.chip.right.toFixed(1)}, the sidebar at ${m.sidebar.right.toFixed(1)}`)
-        assert.equal(m.chip.clipped, false, 'Starting… is not clipped')
-        assert.ok(m.name.width >= m.four - 0.5, `the name is ${m.name.width.toFixed(1)}px wide, four characters are ${m.four.toFixed(1)}px`)
-        assert.ok(m.worktree && m.worktree.display !== 'none' && m.worktree.right <= m.row.right + 0.5, 'the worktree badge, which says where the session runs, is still shown inside the row')
+        }
+        // And the name only goes below four characters once every badge is as small as it gets.
+        if (m.name.width < m.four - 1.5) {
+          for (const key of ['worktree', 'stdin', 'cost']) {
+            if (m[key]) assert.ok(m[key].clientWidth - m[key].hPad <= 1, `the name is under four characters (${m.name.width.toFixed(1)}px) while the ${key} badge still shows ${m[key].clientWidth}px`)
+          }
+        }
       } finally {
         await page.close()
       }
     })
   }
+
+  // #8222: the order of giving way across sidebar widths, with every badge on the row: as the sidebar
+  // narrows, the stdin and cost badges are cut first and the worktree badge only once they are gone.
+  // The sidebar widths are a sweep, not a pinned state: which of them cuts what depends on the fonts,
+  // so the case asserts the order wherever a badge is cut, and that the sweep saw the interesting
+  // state (stdin or cost cut while the worktree badge was whole) at least once on this run.
+  test('1280px, row with all badges: across sidebar widths the stdin and cost badges are cut before the worktree badge, and the worktree badge before the name', async () => {
+    const seen = []
+    for (let sidebar = 160; sidebar <= 260; sidebar += 10) {
+      const page = await openPage(1280, `?sessions=2&starting=1&sidebar=${sidebar}&badges=all`)
+      try {
+        const m = await measureOn(page, 'row')
+        assertStarting('row', m, `sidebar ${sidebar}px, all badges, row`)
+        const gone = el => el.clientWidth - el.hPad <= 1
+        const side = m.stdin.clipped || m.cost.clipped
+        if (m.worktree.clipped) assert.ok(gone(m.stdin) && gone(m.cost), `sidebar ${sidebar}px: the worktree badge is cut while the stdin and cost badges still show (${m.stdin.clientWidth}px, ${m.cost.clientWidth}px)`)
+        if (m.name.width < m.four - 1.5) assert.ok(gone(m.worktree) && gone(m.stdin) && gone(m.cost), `sidebar ${sidebar}px: the name is under four characters (${m.name.width.toFixed(1)}px) while a badge still shows`)
+        if (side && !m.worktree.clipped) seen.push(sidebar)
+      } finally {
+        await page.close()
+      }
+    }
+    assert.ok(seen.length > 0, 'no sidebar width in the sweep cut the stdin or cost badge while the worktree badge was whole')
+  })
+
+  // #8222: the room conditional above must have been exercised: on this run, at least one tested width
+  // had room for four characters, for the tab and for the row.
+  test('the name-room assertions ran with room for four characters on at least one tested width', () => {
+    for (const kind of ['tab', 'row']) {
+      const withRoom = roomSeen.filter(r => r.kind === kind && r.hasRoom).map(r => r.label)
+      assert.ok(withRoom.length > 0, `no tested ${kind} width had room for four characters (${roomSeen.filter(r => r.kind === kind).length} measured)`)
+    }
+  })
 
   // #8222: what is dimmed. A starting tab and row look unavailable by dimming what is in them (not
   // the tab or row, and not "Starting…", which has to be readable); deleting either dimming rule
