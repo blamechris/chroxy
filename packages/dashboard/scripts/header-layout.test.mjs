@@ -1100,5 +1100,77 @@ async function measureCollapse(page) {
       await page.close()
     }
   })
+
+  // #9707: the reconnect banner's buttons were 20px high. The real ReconnectBanner is the first row
+  // of the grid shell, in each state the dashboard shows it in, at a desktop width and at the narrowest
+  // window the dashboard supports (320x568). Every button in it must be at least 44x44, inside the
+  // banner and the screen, topmost at its centre, and the banner must leave the header on screen under
+  // it and the page unscrolled. Nothing here depends on a text width: the second run of each case adds
+  // 0.6px of letter spacing, standing in for a font that sets the same text wider (CI's Linux fonts).
+  const BANNER_FLOOR = 44
+  const BANNER_STATES = {
+    reconnecting: 1,
+    restarting: 1,
+    down: 1,
+    disconnected: 1,
+    'start-server': 2,
+  }
+  const BANNER_WINDOWS = [['desktop', 1280, 800], ['narrow', 320, 568]]
+  for (const [state, buttons] of Object.entries(BANNER_STATES)) {
+    for (const [windowName, width, height] of BANNER_WINDOWS) {
+      for (const spaced of [false, true]) {
+        test(`reconnect banner "${state}" at ${windowName}${spaced ? ' with letter spacing' : ''}: ${buttons} button(s), each ${BANNER_FLOOR}x${BANNER_FLOOR} and reachable, the header and page intact`, async () => {
+          const page = await browser.newPage({ viewport: { width, height } })
+          page.setDefaultTimeout(10000)
+          try {
+            const errors = []
+            page.on('pageerror', e => { errors.push(String(e)) })
+            await page.goto(`${collapseUrl}&banner=${state}`)
+            if (spaced) await page.addStyleTag({ content: ':root { letter-spacing: 0.6px; }' })
+            await page.locator('[data-testid="reconnect-banner"]').waitFor({ state: 'visible' })
+            await page.waitForFunction(() => document.fonts.status === 'loaded')
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+            const m = await page.evaluate(() => {
+              const banner = document.querySelector('[data-testid="reconnect-banner"]')
+              const b = banner.getBoundingClientRect()
+              const header = document.querySelector('header#header').getBoundingClientRect()
+              const main = document.querySelector('.main-wrapper').getBoundingClientRect()
+              return {
+                banner: { top: b.top, bottom: b.bottom, left: b.left, right: b.right, height: b.height },
+                headerTop: header.top,
+                mainBottom: main.bottom,
+                vw: innerWidth,
+                vh: innerHeight,
+                scrollHeight: document.documentElement.scrollHeight,
+                scrollWidth: document.documentElement.scrollWidth,
+                buttons: [...banner.querySelectorAll('button')].map(el => {
+                  const r = el.getBoundingClientRect()
+                  const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+                  return { label: el.textContent.trim(), width: r.width, height: r.height, left: r.left, right: r.right, top: r.top, bottom: r.bottom, topmost: hit !== null && el.contains(hit), overflowX: el.scrollWidth - el.clientWidth }
+                }),
+              }
+            })
+            assert.deepEqual(errors, [], 'the fixture page raised no error')
+            assert.equal(m.buttons.length, buttons, `the banner rendered ${buttons} button(s): ${m.buttons.map(x => x.label).join(', ')}`)
+            const bad = []
+            for (const x of m.buttons) {
+              if (x.width < BANNER_FLOOR - 0.5 || x.height < BANNER_FLOOR - 0.5) bad.push(`${x.label}: ${x.width.toFixed(1)}x${x.height.toFixed(1)} is under ${BANNER_FLOOR}x${BANNER_FLOOR}`)
+              if (x.left < m.banner.left - 0.5 || x.right > m.banner.right + 0.5 || x.top < m.banner.top - 0.5 || x.bottom > m.banner.bottom + 0.5) bad.push(`${x.label}: outside the banner`)
+              if (x.left < -0.5 || x.right > m.vw + 0.5 || x.top < -0.5 || x.bottom > m.vh + 0.5) bad.push(`${x.label}: outside the screen`)
+              if (!x.topmost) bad.push(`${x.label}: covered at its centre`)
+              if (x.overflowX > 1) bad.push(`${x.label}: its label overflows by ${x.overflowX}px`)
+            }
+            assert.deepEqual(bad, [])
+            assert.ok(m.headerTop >= m.banner.bottom - 0.5, `the header starts at ${m.headerTop.toFixed(1)}, under the banner's bottom ${m.banner.bottom.toFixed(1)}`)
+            assert.ok(m.banner.height <= m.vh * 0.4, `the banner is ${m.banner.height.toFixed(1)}px high on a ${m.vh}px window (more than 40%)`)
+            assert.ok(m.mainBottom <= m.vh + 0.5, `the content row ends at ${m.mainBottom.toFixed(1)}, past the ${m.vh}px window`)
+            assert.ok(m.scrollHeight <= m.vh && m.scrollWidth <= m.vw, `the page scrolls: ${m.scrollWidth}x${m.scrollHeight} in ${m.vw}x${m.vh}`)
+          } finally {
+            await page.close()
+          }
+        })
+      }
+    }
+  }
   })
 })
