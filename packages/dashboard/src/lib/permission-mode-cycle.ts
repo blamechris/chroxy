@@ -60,8 +60,10 @@ export interface CyclePermissionModeArgs {
   getCurrentMode: () => string | null | undefined
   /** The select's own change handler: its confirmation and rollback apply. */
   setPermissionMode: (mode: string) => void
-  /** Status line for a change that took effect. */
-  announce?: (message: string) => void
+  /** Arm the status line for a change just sent; shown only once the daemon accepts it. */
+  armNotice?: (mode: string, message: string) => void
+  /** Drop the armed status line (the change was not sent). */
+  cancelNotice?: () => void
 }
 
 /**
@@ -70,17 +72,38 @@ export interface CyclePermissionModeArgs {
  *
  * The change goes through `setPermissionMode`, the function the select's
  * onChange calls, so a confirmation for Auto, the optimistic update and its
- * rollback behave identically. The status line is announced only when the live
- * mode is the target afterwards: a declined confirmation or a failed send
- * leaves the mode alone and says nothing.
+ * rollback behave identically.
+ *
+ * Declined Auto: the store returns without changing anything when the person
+ * declines the Auto confirmation (or when the send fails), so the live mode is
+ * unchanged right after the call. The same press then moves on to the next
+ * selectable mode after the one that was declined, so repeated presses reach
+ * every selectable mode instead of asking for Auto again. At most one pass
+ * around the roster per press; the current mode is never a target, and Auto is
+ * only ever sent through the store's confirmation (asked once per press).
+ *
+ * Status line: "Permission mode: <label>" is armed when a change is sent and
+ * shown by the store only when the daemon accepts it (`permission_mode_changed`
+ * for that session and mode). A refusal (the daemon refuses non-Auto changes
+ * during a turn), a declined confirmation, a session switch, or the bound
+ * expiring shows nothing.
  */
 export function cyclePermissionMode(args: CyclePermissionModeArgs): void {
   if (!args.enabled) return
-  const target = nextPermissionMode(args.roster, args.getCurrentMode(), args.autoPermissionModeAllowed)
-  if (target === null) return
-  args.setPermissionMode(target)
-  if (args.getCurrentMode() === target) {
+  const start = args.getCurrentMode()
+  const tried = new Set<string>()
+  let from = start
+  for (let pass = 0; pass < args.roster.length; pass++) {
+    const target = nextPermissionMode(args.roster, from, args.autoPermissionModeAllowed)
+    if (target === null || target === start || tried.has(target)) return
+    tried.add(target)
     const label = args.roster.find(m => m.id === target)?.label ?? target
-    args.announce?.(`Permission mode: ${label}`)
+    args.armNotice?.(target, `Permission mode: ${label}`)
+    args.setPermissionMode(target)
+    // The store writes the mode optimistically once it has sent; unchanged
+    // means it declined (or could not send), so move past this target.
+    if (args.getCurrentMode() === target) return
+    args.cancelNotice?.()
+    from = target
   }
 }

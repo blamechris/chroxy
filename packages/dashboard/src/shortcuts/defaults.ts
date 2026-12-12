@@ -26,7 +26,7 @@
  *   focusable control outside a text input. Shift+Tab is no longer bound
  *   to anything in this registry; plain reverse-tab is a platform
  *   convention the dashboard must not intercept. The new chord matches
- *   the Tauri desktop menu's "Toggle Plan Mode" accelerator
+ *   the Tauri desktop menu's "Cycle Permission Mode" accelerator
  *   (`Shift+Alt+P` in `src-tauri/src/lib.rs`), which already used this
  *   combo because a macOS menu item can't represent Shift+Tab. Retains
  *   `disabledInTextInput: true` so Option+Shift+P still types its native
@@ -186,7 +186,7 @@ export const DEFAULT_SHORTCUTS: ShortcutDef[] = [
   {
     // #8084 — moved off Shift+Tab so reverse-tab focus navigation works
     // everywhere. Shift+Alt+P mirrors the Tauri desktop menu's existing
-    // "Toggle Plan Mode" accelerator (src-tauri/src/lib.rs), which had
+    // "Cycle Permission Mode" accelerator (src-tauri/src/lib.rs), which had
     // already picked this chord because macOS menus can't represent
     // Shift+Tab.
     //

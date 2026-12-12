@@ -1538,7 +1538,6 @@ export function App() {
     permissionModes: filteredPermissionModes,
     autoPermissionModeAllowed,
     permissionModeCycleEnabled: dropdownFlags.showPermissionMode && !!activeSessionId && connectionPhase === 'connected',
-    announce: (message: string) => useConnectionStore.getState().addInfoNotification(message),
     appendImageAttachments: appendCheckedAttachments,
     openFilePalette: () => { if (ideEnabled) setFileOpenPaletteOpen(true) },
     openSymbolSearch: () => { if (ideEnabled) setSymbolSearchOpen(true) },
@@ -2731,7 +2730,6 @@ export function App() {
     permissionModes: filteredPermissionModes,
     autoPermissionModeAllowed,
     permissionModeCycleEnabled: dropdownFlags.showPermissionMode && !!activeSessionId && connectionPhase === 'connected',
-    announce: (message: string) => useConnectionStore.getState().addInfoNotification(message),
   })
 
   // #5786 — approving a permission/plan or answering an AskUserQuestion is, like

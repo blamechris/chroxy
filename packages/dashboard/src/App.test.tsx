@@ -1072,13 +1072,16 @@ describe('App', () => {
       })
 
       it('sends the same call the select sends for the same target', () => {
-        const setPermissionMode = vi.fn()
+        // Like the store, the setter writes the mode once it has "sent"; a setter
+        // that leaves it alone reads as a declined Auto and the cycle moves on.
+        const setPermissionMode = vi.fn((m: string) => { (reviewStore.getState() as unknown as { permissionMode: string }).permissionMode = m })
         stateOverrides = base('claude-sdk', { availableProviders: [{ name: 'claude-sdk', capabilities: { planMode: true } }], setPermissionMode })
         const { container } = render(<App />)
         const select = container.querySelector('select[data-kind="permission"]') as HTMLSelectElement
         fireEvent.change(select, { target: { value: 'acceptEdits' } })
         const viaSelect = setPermissionMode.mock.calls.map(c => [...c])
         setPermissionMode.mockClear()
+        ;(reviewStore.getState() as unknown as { permissionMode: string }).permissionMode = 'approve'
         fireEvent.keyDown(window, { key: 'p', altKey: true, shiftKey: true })
         expect(setPermissionMode.mock.calls.map(c => [...c])).toEqual(viaSelect)
         expect(viaSelect).toEqual([['acceptEdits']])
@@ -1128,7 +1131,6 @@ describe('App', () => {
         availableProviders: [{ name: 'claude-tui', capabilities: { planMode: false } }],
         permissionModesByProvider: { 'claude-tui': permissionModes },
         permissionMode: 'plan',
-        previousPermissionMode: 'approve',
         setPermissionMode,
       }
       render(<App />)

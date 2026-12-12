@@ -585,7 +585,6 @@ describe('#6321 — dashboard setPermissionMode does not leave a phantom mode on
         'sess-1': { ...createEmptySessionState(), permissionMode: 'default' } as unknown as SessionState,
       },
       permissionMode: 'default',
-      previousPermissionMode: null,
       socket,
     } as never)
     return useConnectionStore
@@ -597,7 +596,6 @@ describe('#6321 — dashboard setPermissionMode does not leave a phantom mode on
     store.getState().setPermissionMode('plan')
     expect(sendCalls(socket)).toHaveLength(1)
     expect(store.getState().sessionStates['sess-1']!.permissionMode).toBe('default')
-    expect(store.getState().previousPermissionMode).toBeNull()
   })
 
   it('applies the optimistic flip on a healthy send', async () => {

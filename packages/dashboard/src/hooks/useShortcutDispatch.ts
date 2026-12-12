@@ -34,6 +34,7 @@ import { processBase64Image } from '../utils/image-utils'
 import { useConnectionStore } from '../store/connection'
 import { persistSplitMode } from '../store/persistence'
 import { cyclePermissionMode } from '../lib/permission-mode-cycle'
+import { armPermissionModeNotice, cancelPermissionModeNotice } from '../store/permission-mode-notice'
 import { isFreshKeyPress } from '../utils/keyboard'
 
 type ViewMode = 'chat' | 'terminal' | 'files' | 'diff' | 'system' | 'console' | 'snapshots'
@@ -82,8 +83,6 @@ export interface ShortcutDispatchProps {
   permissionModes?: PermissionMode[]
   autoPermissionModeAllowed?: boolean
   permissionModeCycleEnabled?: boolean
-  /** Short status message for the mode the cycle just applied (a toast). */
-  announce?: (message: string) => void
   appendImageAttachments: (attachments: ImageAttachment[]) => void
   // #6473 — open the Cmd+P quick-open file palette (the caller gates it on the
   // `ide` capability). Optional so existing call sites / tests keep working.
@@ -139,7 +138,6 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
     permissionModes,
     autoPermissionModeAllowed,
     permissionModeCycleEnabled,
-    announce,
     appendImageAttachments,
     openFilePalette,
     openSymbolSearch,
@@ -358,7 +356,8 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
               enabled: permissionModeCycleEnabled,
               getCurrentMode: () => useConnectionStore.getState().permissionMode,
               setPermissionMode,
-              announce,
+              armNotice: armPermissionModeNotice,
+              cancelNotice: cancelPermissionModeNotice,
             })
             break
           }
@@ -394,7 +393,6 @@ export function useShortcutDispatch(props: ShortcutDispatchProps): void {
     permissionModes,
     autoPermissionModeAllowed,
     permissionModeCycleEnabled,
-    announce,
     setSplitMode,
     setPaletteOpen,
     setSidebarOpen,

@@ -354,8 +354,9 @@ describe('useShortcutDispatch', () => {
   // #6761 — `session.togglePlanMode` cycles through the modes the header select
   // offers. The pure decision is covered in lib/permission-mode-cycle.test.ts;
   // these pin the wiring: it goes through `setPermissionMode` (the select's
-  // handler), does nothing when the select is unusable, and announces a change
-  // only when it actually took effect.
+  // handler), does nothing when the select is unusable, and moves past a declined
+  // Auto. When the status line appears is pinned in
+  // store/permission-mode-cycle-store.test.ts.
   describe('session.togglePlanMode cycles permission modes (#6761)', () => {
     const ROSTER = [
       { id: 'approve', label: 'Approve' },
@@ -366,14 +367,18 @@ describe('useShortcutDispatch', () => {
     const press = () => fireKey({ key: 'p', altKey: true, shiftKey: true })
     // The store's own setPermissionMode writes the mode synchronously unless a
     // confirmation is declined; model both outcomes with a mutable fake state.
+    let live = { permissionMode: null as string | null }
     function stubStore(mode: string | null) {
-      const state = { permissionMode: mode } as { permissionMode: string | null }
+      live = { permissionMode: mode }
+      const state = live
       const spy = vi.spyOn(useConnectionStore, 'getState').mockImplementation(() => state as never)
       return { state, spy }
     }
+    // Like the store, the default setter writes the mode once it has "sent".
     const cycleProps = (overrides: Partial<ShortcutDispatchProps> = {}) => makeProps({
       permissionModes: ROSTER,
       permissionModeCycleEnabled: true,
+      setPermissionMode: vi.fn((m: string) => { live.permissionMode = m }),
       ...overrides,
     })
 
@@ -466,28 +471,28 @@ describe('useShortcutDispatch', () => {
       spy.mockRestore()
     })
 
-    it('announces the new mode label once the change took effect', () => {
-      const { state, spy } = stubStore('approve')
-      const announce = vi.fn()
+    it('a declined Auto confirmation moves on to the next mode in the same press', () => {
+      const { spy } = stubStore('acceptEdits')
+      // Declines Auto (leaves the mode alone), accepts anything else.
       const props = cycleProps({
-        announce,
-        setPermissionMode: vi.fn((m: string) => { state.permissionMode = m }),
+        permissionModes: ROSTER,
+        autoPermissionModeAllowed: true,
+        setPermissionMode: vi.fn((m: string) => { if (m !== 'auto') live.permissionMode = m }),
       })
       renderHook(() => useShortcutDispatch(props))
       press()
-      expect(announce).toHaveBeenCalledExactlyOnceWith('Permission mode: Accept edits')
+      expect((props.setPermissionMode as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0])).toEqual(['auto', 'plan'])
+      expect(live.permissionMode).toBe('plan')
       spy.mockRestore()
     })
 
-    it('does not announce when the change was declined (Auto confirmation cancelled)', () => {
-      const { spy } = stubStore('acceptEdits')
-      const announce = vi.fn()
-      // setPermissionMode returns without writing: the store's confirm was declined.
-      const props = cycleProps({ announce, setPermissionMode: vi.fn() })
+    it('tries each mode at most once per press when every send is declined', () => {
+      const { spy } = stubStore('approve')
+      const props = cycleProps({ setPermissionMode: vi.fn() })
       renderHook(() => useShortcutDispatch(props))
       press()
-      expect(props.setPermissionMode).toHaveBeenCalledExactlyOnceWith('auto')
-      expect(announce).not.toHaveBeenCalled()
+      const calls = (props.setPermissionMode as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0])
+      expect(calls).toEqual(['acceptEdits', 'auto', 'plan'])
       spy.mockRestore()
     })
   })

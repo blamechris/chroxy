@@ -1,6 +1,7 @@
 import { useCallback } from 'react'
 import { useConnectionStore } from '../store/connection'
 import { useTauriMenuEvents } from './useTauriMenuEvents'
+import { armPermissionModeNotice, cancelPermissionModeNotice } from '../store/permission-mode-notice'
 import { cyclePermissionMode } from '../lib/permission-mode-cycle'
 import type { PermissionMode } from '@chroxy/store-core'
 
@@ -23,7 +24,6 @@ export interface UseTauriMenuWiringArgs {
   permissionModes?: PermissionMode[]
   autoPermissionModeAllowed?: boolean
   permissionModeCycleEnabled?: boolean
-  announce?: (message: string) => void
 }
 
 /**
@@ -53,7 +53,6 @@ export function useTauriMenuWiring({
   permissionModes,
   autoPermissionModeAllowed,
   permissionModeCycleEnabled,
-  announce,
 }: UseTauriMenuWiringArgs): void {
   const menuConnectToServer = useCallback(() => {
     // The dashboard's existing "connect to a different server" surface
@@ -75,9 +74,10 @@ export function useTauriMenuWiring({
       enabled: permissionModeCycleEnabled,
       getCurrentMode: () => useConnectionStore.getState().permissionMode,
       setPermissionMode,
-      announce,
+      armNotice: armPermissionModeNotice,
+      cancelNotice: cancelPermissionModeNotice,
     })
-  }, [setPermissionMode, permissionModes, autoPermissionModeAllowed, permissionModeCycleEnabled, announce])
+  }, [setPermissionMode, permissionModes, autoPermissionModeAllowed, permissionModeCycleEnabled])
   const menuReload = useCallback(() => {
     window.location.reload()
   }, [])
