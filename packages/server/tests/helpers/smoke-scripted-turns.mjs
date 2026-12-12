@@ -83,6 +83,7 @@ async function until(description, locator, state = 'visible', timeout = STEP_TIM
 export const FALLBACK_PROVIDERS = ['claude-sdk', 'claude-cli']
 const PROVIDER_LIST_TIMEOUT_MS = 10_000
 const PROVIDER_LIST_POLL_MS = 100
+const DIALOG_ATTEMPT_MS = 3_000
 
 /**
  * Has the daemon's own provider list reached the dialog? True when the scripted provider
@@ -110,7 +111,7 @@ export async function waitForProviderList(read, { fallback, scripted, timeoutMs,
     if (now() >= deadline) return { values, arrived: false }
     await sleep(intervalMs)
   }
-}const DIALOG_ATTEMPT_MS = 3_000
+}
 
 /**
  * Run the section.
