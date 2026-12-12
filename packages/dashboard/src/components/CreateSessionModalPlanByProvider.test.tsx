@@ -151,7 +151,7 @@ describe('changing the provider', () => {
     expect(permissionSelect().value).toBe('')
     fireEvent.click(screen.getByRole('button', { name: /create/i }))
     expect(onCreate).toHaveBeenCalledTimes(1)
-    expect(onCreate.mock.calls[0][0].permissionMode).toBeUndefined()
+    expect(onCreate.mock.calls[0]![0].permissionMode).toBeUndefined()
   })
 
   it('keeps a picked mode both providers can honour', () => {
@@ -165,7 +165,7 @@ describe('changing the provider', () => {
     const { onCreate } = renderModal()
     fireEvent.change(permissionSelect(), { target: { value: 'plan' } })
     fireEvent.click(screen.getByRole('button', { name: /create/i }))
-    expect(onCreate.mock.calls[0][0].permissionMode).toBe('plan')
+    expect(onCreate.mock.calls[0]![0].permissionMode).toBe('plan')
   })
 })
 
