@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
+import { ClientMessageSchema } from '../src/ws-schemas.js'
 import {
   describeSchemaRejection,
   MAX_REJECTION_ISSUES,
@@ -43,5 +44,19 @@ describe('describeSchemaRejection (#9785)', () => {
 
   it('has a sentence when there are no issues', () => {
     assert.equal(describeSchemaRejection([]), 'Message failed validation')
+  })
+
+  it('with the real schema, a duplicate context item id names context.items and stays within the cap', () => {
+    const item = {
+      id: 'dup-1', kind: 'text', mediaType: 'text/plain', sizeBytes: 1, lifetime: 'one_turn',
+      provenance: { source: 'other' }, content: { type: 'text', text: 'x' },
+    }
+    const parsed = ClientMessageSchema.safeParse({
+      type: 'input', data: 'hi', clientMessageId: 'm1', context: { version: 1, items: [item, item] },
+    })
+    assert.equal(parsed.success, false)
+    const out = describeSchemaRejection(parsed.error.issues)
+    assert.ok(out.startsWith('context.items: '), out)
+    assert.ok(out.length <= MAX_REJECTION_MESSAGE_LENGTH)
   })
 })

@@ -1,18 +1,25 @@
 /**
  * Human-readable reason for a client message the schema check rejected (#9785).
+ * The frame goes only to the authenticated client that sent the message.
  *
- * Built only from field names and the schema library's own messages, so a value
- * the client sent is never echoed back. Two issue kinds are the exception to
- * "the library's own message": an unrecognized key carries the key the client
- * sent in its text, and an invalid-key issue carries the offending key, so
- * those get a fixed sentence instead. Path segments are likewise client text
- * where the schema is a record, so a segment that is not a short identifier is
- * left out of the field name.
+ * Built from field names and the schema library's own messages. What this
+ * guarantees: an unrecognized key and an invalid key are replaced by a fixed
+ * sentence, a record key that is not a short identifier is left out of the
+ * field name, and a wrong-typed or oversized value is never echoed because the
+ * library names types and limits, not values.
+ *
+ * What it does not guarantee: a custom check's own sentence is used as written,
+ * and one of them (the duplicate context item check) names the repeated item id
+ * the client sent, which is bounded to 128 characters of letters, digits, `_`
+ * and `-`. An identifier-shaped record key of up to 40 characters also stays
+ * in the field name.
  */
 
 export const MAX_REJECTION_ISSUES = 3
 export const MAX_REJECTION_MESSAGE_LENGTH = 300
 
+// An identifier-shaped key is kept on purpose: it makes the field name useful, and the
+// text returns only to the client that sent it.
 const SAFE_SEGMENT = /^[A-Za-z_][A-Za-z0-9_]{0,39}$/
 
 function fieldName(path) {
@@ -33,7 +40,7 @@ function issueText(issue) {
   if (issue.code === 'invalid_key') return 'invalid key'
   // The discriminator's message lists every message type the daemon knows.
   if (issue.code === 'invalid_union' && Array.isArray(issue.path) && issue.path[issue.path.length - 1] === 'type') {
-    return 'unknown message type'
+    return 'missing or unknown message type'
   }
   return typeof issue.message === 'string' ? issue.message : 'invalid value'
 }

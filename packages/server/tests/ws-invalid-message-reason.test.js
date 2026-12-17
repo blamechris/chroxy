@@ -110,12 +110,11 @@ describe('INVALID_MESSAGE carries a reason people can read (#9785)', () => {
     assert.equal(typeof frame.correlationId, 'string')
   })
 
-  it('does not echo a long value sent in a wrong-typed field', async (t) => {
-    const secret = ['value', 'sent', 'by', 'client'].join('-').repeat(40)
-    const frame = await rejectionFor({ type: 'rename_session', sessionId: ['x'], name: 12345, extra: secret })
+  it('reports a wrong-typed value by its type, not by its value', async (t) => {
+    const frame = await rejectionFor({ type: 'rename_session', sessionId: ['x'], name: 12345 })
     t.diagnostic(`wrong type: ${frame.message}`)
     assert.ok(frame.message.includes('name'), frame.message)
-    assert.ok(!frame.message.includes(secret.slice(0, 20)), 'the value must not appear')
+    assert.ok(frame.message.includes('received number'), frame.message)
     assert.ok(!frame.message.includes('12345'))
     assert.ok(frame.message.length <= 300)
   })
@@ -125,7 +124,7 @@ describe('INVALID_MESSAGE carries a reason people can read (#9785)', () => {
     const frame = await rejectionFor({ type: junk })
     t.diagnostic(`unknown type: ${frame.message}`)
     assert.ok(!frame.message.includes(junk.slice(0, 20)), frame.message)
-    assert.equal(frame.message, 'type: unknown message type')
+    assert.equal(frame.message, 'type: missing or unknown message type')
     const missing = await rejectionFor({ type: 'rename_session', sessionId: 's1' })
     t.diagnostic(`missing: ${missing.message}`)
     assert.ok(missing.message.startsWith('name: '), missing.message)
