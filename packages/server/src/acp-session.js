@@ -345,7 +345,37 @@ export function createAcpSessionClass(rawEntry) {
     // Lifecycle
     // ------------------------------------------------------------------
 
+    /**
+     * #9735: while the agent is starting, a send is HELD in `_outgoingQueue`
+     * (the same queue a busy session uses) and flushed once the agent is ready,
+     * rather than refused. The wait is bounded by the session manager's provider
+     * start deadline (#8876), which fails and destroys a start that never
+     * settles; no second clock here.
+     */
     async start() {
+      this._starting = true
+      try {
+        await this._doStart()
+      } catch (err) {
+        this._starting = false
+        this._failHeldSends(err)
+        throw err
+      }
+    }
+
+    /** Fail every send held during start: tell the client, deliver nothing. */
+    _failHeldSends(err) {
+      if (this._destroying) return
+      if (this.clearOutgoingQueue({ reason: 'cancelled' }) === 0) return
+      this.emit('error', {
+        message: `Message not sent: the ACP agent failed to start (${err?.message || err})`,
+        // The session is torn down right after this (same as `session_create_failed`,
+        // which is recoverable:false): a warning-styled banner would be untrue.
+        recoverable: false,
+      })
+    }
+
+    async _doStart() {
       const entryRef = this._acpEntry
       const spawnCfg = this._getSpawnConfig()
       const effectiveEntry = { ...entryRef, command: spawnCfg.command, args: spawnCfg.args }
@@ -433,9 +463,14 @@ export function createAcpSessionClass(rawEntry) {
       }
 
       this._processReady = true
+      // Cleared in the same synchronous step as `_processReady`, so a send can
+      // never slip in direct ahead of one that was held.
+      this._starting = false
       this._log = loggerForSession('acp', this._sessionId || entryRef.id)
       ;(this._log || log).info(`ACP agent ready (id=${entryRef.id} pid=${child.pid} session=${this._sessionId})`)
       this.emit('ready', { model: this.model })
+      // #9735: flush sends held during start (one now; the rest follow turn by turn).
+      this._maybeDequeue()
     }
 
     /**
@@ -448,7 +483,7 @@ export function createAcpSessionClass(rawEntry) {
     }
 
     async sendMessage(prompt, attachments, sendOptions = {}) {
-      if (this._isBusy) {
+      if (this._isBusy || (this._starting && !this._destroying)) {
         const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
         reportInputAdmission(sendOptions, queued
           ? { status: 'queued', delivery: 'queued' }
@@ -477,6 +512,16 @@ export function createAcpSessionClass(rawEntry) {
           status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
           reason: 'unsupported_attachments', message: 'This provider does not support attachments.',
         })
+        // #9735: no turn started, so no turn end will flush what is queued behind
+        // this send. Release the next one. `dequeueNextOutgoing` defers its send
+        // to the next tick, so a run of refused sends is a chain of ticks and the
+        // stack does not grow with it. The "not started" refusal above does not
+        // drain: a session that cannot send would only refuse each queued item in
+        // turn. After a failed start `_failHeldSends` has already failed the held
+        // sends, and after destroy() the queue is empty; when the agent exits after
+        // it was ready, items queued behind the failing turn stay queued (older
+        // behaviour, tracked separately).
+        this._maybeDequeue()
         return
       }
 
@@ -945,6 +990,7 @@ export function createAcpSessionClass(rawEntry) {
 
     async destroy() {
       this._destroying = true
+      this._starting = false
       this.clearOutgoingQueue({ emit: false })
       this._clearIntentionalStop()
       this._clearResultTimeout()
