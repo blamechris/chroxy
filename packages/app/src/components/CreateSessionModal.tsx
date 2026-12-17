@@ -16,7 +16,7 @@ import { useConnectionStore } from '../store/connection';
 import { FolderBrowser } from './FolderBrowser';
 import { COLORS } from '../constants/colors';
 import { getProviderLabel } from '../constants/providers';
-import { buildProviderLimitationNote, deriveWorktreeSwitch } from '@chroxy/store-core';
+import { buildProviderLimitationNote, connectionBillingText, deriveWorktreeSwitch } from '@chroxy/store-core';
 import {
   DEFAULT_PROVIDER,
   CODEX_PROVIDER,
@@ -144,7 +144,9 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
     const connections = provider
       ? availableProviders.find((p) => p.name === provider)?.connections || []
       : [];
-    setConnectionId(connections[0]?.id || '');
+    // #9747: a refreshed provider list must not undo the user's choice, which
+    // also decides who pays.
+    setConnectionId((current) => (connections.some((c) => c.id === current) ? current : connections[0]?.id || ''));
   }, [provider, availableProviders]);
 
   const providerChips = [
@@ -155,18 +157,20 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
       // #3404 audit F5: ready=false providers stay visible but get disabled
       // styling. Default to true so older servers without an `auth` field
       // continue to work as before.
-      ready: p.auth?.ready !== false,
+      // #9747: a connection with its own credential is enough.
+      ready: p.auth?.ready !== false || !!p.connections?.some((c) => c.readiness.state === 'ready'),
       // #3404 audit F6: surface the server's billing-identity detail so
       // mobile users see what wallet the chip will charge.
       detail: p.auth?.detail ?? '',
     })),
   ];
 
-  const selectedProviderDetail = providerChips.find((p) => p.id === provider)?.detail ?? '';
   const selectedProviderConnections = availableProviders.find(
     (p) => provider && p.name === provider,
   )?.connections || [];
   const selectedConnection = selectedProviderConnections.find((c) => c.id === connectionId);
+  const selectedProviderDetail = connectionBillingText(selectedConnection)
+    ?? providerChips.find((p) => p.id === provider)?.detail ?? '';
   const selectedConnectionUnavailable = selectedConnection?.readiness.state === 'blocked' || selectedConnection?.readiness.state === 'unsupported';
 
   // #6312 / #6352 — mobile parity with the dashboard's session-creation limitation

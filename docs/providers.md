@@ -27,7 +27,7 @@ The **primary** way to supply provider credentials is the **Settings → Provide
 
 - Supported keys: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `GEMINI_API_KEY`, `OPENAI_API_KEY`.
 - Keys are saved to `~/.chroxy/credentials.json` (mode `0600`, owner-only) and are never shown again after saving — only a masked preview (a short leading prefix followed by `…[N chars redacted]`). Chroxy refuses to read the file unless its mode is exactly `0600`.
-- **Resolution order is env > store > unset.** An exported shell environment variable always wins over a stored value, so power users keep full control; the store fills the gap when no env var is exported.
+- **Resolution order is env > store > unset.** An exported shell environment variable always wins over a stored value, so power users keep full control; the store fills the gap when no env var is exported. The one exception is the `claude-sdk` API-key connection, which [reads only the store](#choose-who-pays-for-a-claude-sdk-session-9747).
 - OAuth status (`claude auth login`) is shown read-only — Chroxy does not manage the OAuth flow from the dashboard. Run `claude auth login` in a terminal for the subscription path.
 - This retires the macOS GUI-launch footgun below for most users: a Tauri/launchd-spawned server (`cwd=/`, minimal PATH, no shell rc sourced) can spawn a working session from stored credentials alone, because Chroxy injects them into the spawned child env when the shell hasn't exported them. (`ANTHROPIC_API_KEY` stays stripped for the Claude CLI/TUI providers so they keep using subscription/OAuth auth.)
 
@@ -37,7 +37,7 @@ The registry lives in [`packages/server/src/providers.js`](../packages/server/sr
 
 | Provider | Binary / SDK | Env vars | Default model | Auth | Notes |
 |----------|--------------|----------|---------------|------|-------|
-| `claude-sdk` *(default)* | `@anthropic-ai/claude-agent-sdk` (npm) | `ANTHROPIC_API_KEY` (or inherits `claude` CLI login) | Deferred to SDK | Anthropic API key or subscription login | In-process, fastest startup, live model/mode switching, resume support. **Billing class (#5629):** explicit `ANTHROPIC_API_KEY` → raw API (per-token, api-key). OAuth/subscription login (`claude auth login`) → a flat Claude **subscription before 2026-06-15 UTC**, and Anthropic's monthly **programmatic credit pool on/after** that date. |
+| `claude-sdk` *(default)* | `@anthropic-ai/claude-agent-sdk` (npm) | `ANTHROPIC_API_KEY` (or inherits `claude` CLI login), or the stored key [per session](#choose-who-pays-for-a-claude-sdk-session-9747) | Deferred to SDK | Anthropic API key or subscription login | In-process, fastest startup, live model/mode switching, resume support. **Billing class (#5629):** explicit `ANTHROPIC_API_KEY` → raw API (per-token, api-key). OAuth/subscription login (`claude auth login`) → a flat Claude **subscription before 2026-06-15 UTC**, and Anthropic's monthly **programmatic credit pool on/after** that date. |
 | `claude-cli` | `claude` (Claude Code CLI) | `ANTHROPIC_API_KEY` (or `claude` CLI login) | Deferred to `claude` CLI | Anthropic API key or subscription login | Subprocess; plan mode supported (also on `claude-sdk`, #8153); permission hook via HTTP. **Billing class (#5629):** the CLI strips `ANTHROPIC_API_KEY` before spawn, so it always auths via the host pool — a flat Claude **subscription before 2026-06-15 UTC**, and the monthly **programmatic credit pool on/after** that date. |
 | `claude-tui` | `claude` (Claude Code CLI, interactive TUI) | `claude` CLI login (rejects `ANTHROPIC_API_KEY` — strips it from spawn env) | Deferred to `claude` TUI | Subscription login only | Persistent PTY, one warmup per session; permission hook via HTTP; deliver-on-complete (no live streaming); bills as interactive subscription. The default from #5819 until #8266. |
 | `claude-channel` *(research preview)* | `claude --channels` (Claude Code CLI, MCP channel transport) | `claude` CLI login (rejects `ANTHROPIC_API_KEY`). Requires `claude` ≥ 2.1.80 + `--dangerously-load-development-channels` | Deferred to `claude` | Subscription login only | **Scaffold — not yet runnable** (`start()` throws; bridge in #3954). Documented MCP contract instead of TUI scrape; live streaming; first-party permission relay; bills as interactive subscription |
@@ -97,6 +97,36 @@ Expected output includes:
 - `cloudflared <version string>`
 
 If `claude` is reported "Not found", ensure it's in one of the paths listed above. Under a GUI-launched server (e.g. the Tauri desktop app), `PATH` is minimal on macOS — Chroxy probes known install locations, but a Homebrew or npm-global install that's neither on `PATH` nor in the probe list will be missed.
+
+### Choose who pays for a `claude-sdk` session (#9747)
+
+A `claude-sdk` session uses the Claude login on the host unless you pick otherwise. To run one session on an Anthropic API key and leave every other session alone:
+
+1. Save the key once under **Settings → Provider credentials** (see [Setting credentials from the dashboard](#setting-credentials-from-the-dashboard)).
+2. In **New Session**, choose `claude-sdk`, then set **Connection** to **Anthropic API key (stored)**. The mobile app has the same choice. Over the WebSocket protocol, send `connectionId: "claude-sdk-api-key"` in `create_session`.
+
+Do not export `ANTHROPIC_API_KEY` in the daemon's environment for this: that switches every `claude-sdk` session on the default connection at once.
+
+Which Anthropic credit covers what:
+
+| Account | Claude Code (`claude`, `claude-cli`, `claude-tui`) | Agent SDK (`claude-sdk`) with an API key | Claude API (`claude-byok`) |
+| --- | --- | --- | --- |
+| Claude subscription | Covered | Not used | Not used |
+| [Monthly API credit for subscribers](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers) | **Not covered** | Covered | Covered |
+| Purchased API credit | Used when Claude Code runs with an API key | Used after the monthly credit runs out | Used after the monthly credit runs out |
+
+Terminal `claude` with an API key therefore spends purchased credit even while monthly credit is left. The key has to belong to the Console organization your plan is linked to, and unused monthly credit expires at the end of the billing cycle. Check the Console billing page after a first short turn to see which balance moved.
+
+What the API-key connection guarantees:
+
+- **The key stays in one process.** It is read from the credential store for each turn and handed to that session's `claude` through a pipe. It is not in the daemon's environment, another session, saved session state, logs or messages, and it is not in the environment of the Bash commands, hooks and MCP servers the session starts.
+- **The key wins.** An exported key or OAuth token, a saved `claude` login, an `apiKeyHelper`, a custom endpoint and the `env` block of a Claude settings file are all ignored for the session. Before each message is sent, Chroxy asks Claude Code which credential it is using and refuses the turn (`API_ROUTE_MISMATCH`) unless it is the key.
+- **It never switches accounts.** With no stored key, the session is not created (`API_CREDENTIAL_MISSING`), a turn is refused, and a restored session waits under failed restores until you save a key and retry. A default session never uses the stored key.
+- **The choice is kept** across a daemon restart, archive restore and checkpoint rewind.
+
+The session's cost badge shows API billing, and cost budgets apply as usual.
+
+Not covered: Docker and environment sessions (`docker-sdk`) keep using the container's `ANTHROPIC_API_KEY`. Session summaries run outside the session, on the host login. A conversation taken over from the Claude conversation list starts on the default connection, because Claude's transcript does not record an account. If the session itself runs `claude` from Bash, that `claude` uses its own login.
 
 ### Claude settings scope
 

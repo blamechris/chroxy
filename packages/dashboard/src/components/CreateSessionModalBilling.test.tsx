@@ -7,7 +7,7 @@
  * assert both eras by mocking the system clock (the fallback reads Date.now()).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { render, screen, cleanup } from '@testing-library/react'
+import { fireEvent, render, screen, cleanup } from '@testing-library/react'
 import type { ProviderInfo } from '../store/types'
 
 vi.mock('../hooks/usePathAutocomplete', () => ({
@@ -119,5 +119,40 @@ describe('CreateSessionModal billing copy — static fallback (#5629, #7333)', (
     const hint = screen.getByTestId('provider-billing-hint')
     expect(hint.textContent).toBe('SERVER-DRIVEN DETAIL WINS')
     expect(hint.getAttribute('data-source')).toBe('oauth')
+  })
+})
+
+describe('CreateSessionModal claude-sdk billing choice (#9747)', () => {
+  const connection = (id: string, label: string, route: 'subscription' | 'api', source: 'legacy' | 'configured') => ({
+    version: 1 as const,
+    id,
+    label,
+    provider: 'claude',
+    runtime: { id: 'claude-sdk', version: null },
+    accountRef: null,
+    authentication: { requested: route === 'api' ? 'api' as const : 'native' as const, observed: 'unknown' as const },
+    entitlement: { route, status: 'unknown' as const },
+    model: { requested: null, resolved: null },
+    execution: { host: 'daemon' as const, inference: 'remote' as const },
+    readiness: { state: 'ready' as const, reasonCode: null, message: 'ok', recoveryAction: null },
+    provenance: { source, observedAt: '2026-12-17T00:00:00.000Z', expiresAt: null },
+  })
+  const CLAUDE_SDK: ProviderInfo = {
+    name: 'claude-sdk',
+    capabilities: { ...baseCaps },
+    auth: { ready: true, source: 'oauth', envVar: null, envVars: [], hint: '', detail: 'Claude subscription (OAuth)', billingClass: 'subscription' },
+    connections: [
+      connection('legacy:claude-sdk', 'Claude subscription (default)', 'subscription', 'legacy'),
+      connection('claude-sdk-api-key', 'Anthropic API key (stored)', 'api', 'configured'),
+    ],
+  }
+
+  it('starts on the host login, and the billing line follows the chosen connection', () => {
+    renderWithState('claude-sdk', [CLAUDE_SDK])
+    const select = screen.getByLabelText('Connection') as HTMLSelectElement
+    expect(select.value).toBe('legacy:claude-sdk')
+    expect(screen.getByTestId('provider-billing-hint').textContent).toBe('Claude subscription (OAuth)')
+    fireEvent.change(select, { target: { value: 'claude-sdk-api-key' } })
+    expect(screen.getByTestId('provider-billing-hint').textContent).toMatch(/API key, not to a subscription/)
   })
 })

@@ -12,7 +12,7 @@ import { DisabledReason, joinDescribedBy } from './DisabledReason'
 import { usePathAutocomplete } from '../hooks/usePathAutocomplete'
 import { DirectoryBrowser } from './DirectoryBrowser'
 import { useConnectionStore } from '../store/connection'
-import { buildProviderLimitationNote, connectionReadinessText, deriveBlockedConnectionNotes, deriveCreatePermissionModeOptions, derivePermissionModeNote, deriveWorktreeSwitch, unsupportedPermissionModeLabel, findModelEntry, isRetainedModel, selectOwnModelsForProvider } from '@chroxy/store-core'
+import { buildProviderLimitationNote, connectionBillingText, connectionReadinessText, deriveBlockedConnectionNotes, deriveCreatePermissionModeOptions, derivePermissionModeNote, deriveWorktreeSwitch, unsupportedPermissionModeLabel, findModelEntry, isRetainedModel, selectOwnModelsForProvider } from '@chroxy/store-core'
 import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
@@ -1197,7 +1197,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
               user isn't reading billing copy for a provider they can't launch. */}
           {(() => {
             const live = availableProviders.find(p => p.name === provider)?.auth
-            const text = selectedProviderUnready ? null : (live?.detail || providerBillingFallback(provider))
+            const text = selectedProviderUnready ? null : (connectionBillingText(selectedConnection) || live?.detail || providerBillingFallback(provider))
             if (text) {
               return (
                 <span

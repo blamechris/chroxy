@@ -11,7 +11,7 @@ import { updateModels, saveModelsCache, updateContextWindow, getModels, getRoste
 import { isWellFormedThinkingLevel, resolveThinkingLevels, LEGACY_DEFAULT_THINKING_LEVEL } from '@chroxy/protocol'
 import { effortRoster, annotateSupportedModels } from './claude-model-refresh.js'
 import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata } from './claude-model-catalog.js'
-import { BaseSession, buildBaseSessionOpts, reportInputAdmission, NOT_ADMITTED_ADMISSION } from './base-session.js'
+import { BaseSession, buildBaseSessionOpts, reportInputAdmission, spawnRefusalAdmission, NOT_ADMITTED_ADMISSION } from './base-session.js'
 import { normalizeSdkModelUsage } from './usage-normalize.js'
 import { buildContentBlocks } from './content-blocks.js'
 import { MessageTransformPipeline } from './message-transform.js'
@@ -33,6 +33,7 @@ import { CLAUDE_LOGIN_COMMAND, CLAUDE_CONTAINER_CREDENTIAL_ADVICE } from './util
 import { CLAUDE_LOGIN_KINDS, apiKeyLoginAuth, cleanLabel, getClaudeLoginKind, refreshClaudeLoginKind } from './claude-login-kind.js'
 import { isRunningInContainer } from './bind-host.js'
 import { buildSpawnEnv } from './utils/spawn-env.js'
+import { ClaudeApiKeyRouteError, assertClaudeUsesApiKey, buildClaudeApiKeyRouteEnv, createKeyedClaudeSpawn, requireStoredAnthropicKey, resolveStoredAnthropicKey } from './utils/claude-api-key-route.js'
 import { classifyAuthCause } from './utils/auth-cause.js'
 import { turnOutcomeField, outcomeFromSdkResult } from './turn-outcome.js'
 
@@ -71,6 +72,8 @@ const AUTH_REQUIRED_CONTAINER_MESSAGE = 'Claude authentication failed inside the
 // #8273: the session authenticates with ANTHROPIC_API_KEY, so a host login is not
 // the fix. Never interpolates the key.
 const AUTH_REQUIRED_API_KEY_MESSAGE = 'Claude authentication failed: the Anthropic API key (ANTHROPIC_API_KEY) was rejected. Check that it is correct and still active, or replace it, then retry.'
+// #9747: the session was created on the stored-key connection.
+const AUTH_REQUIRED_STORED_KEY_MESSAGE = "Claude authentication failed: Anthropic rejected the API key in Chroxy's credential store. Check in the Claude Console that it is still active, or save a new key in Settings, then retry."
 // #8970: the other mechanisms a session can authenticate through. "Log in" is the
 // wrong advice for each of them, and none of these messages carries a value.
 const AUTH_REQUIRED_BEDROCK_MESSAGE = 'Claude authentication failed through Amazon Bedrock (CLAUDE_CODE_USE_BEDROCK is set). Check the AWS credentials, profile and region this host uses, refresh an expired AWS SSO session if you use one, and confirm the Bedrock model is enabled for the account, then retry.'
@@ -462,6 +465,15 @@ export class SdkSession extends BaseSession {
     return resolveClaudeBinary()
   }
 
+  // #9747: one session can use the Anthropic key in Chroxy's credential store.
+  // Own properties on purpose: DockerSdkSession authenticates inside its
+  // container and does not offer the route.
+  static agentConnectionRoutes = ['api']
+  static agentConnectionCredentialKey = 'ANTHROPIC_API_KEY'
+  static resolveAgentConnectionCredential() {
+    return resolveStoredAnthropicKey()
+  }
+
   /**
    * Preflight dependency spec used by `chroxy doctor`.
    *
@@ -699,6 +711,7 @@ export class SdkSession extends BaseSession {
    * @returns {import('@chroxy/protocol').AuthRequiredCause | undefined}
    */
   _authCause() {
+    if (this._connectionAuthRoute === 'api') return 'api_key'
     return classifyAuthCause(buildSpawnEnv('claude-sdk'), {
       containerized: !!this.constructor.capabilities?.containerized,
     })
@@ -708,7 +721,7 @@ export class SdkSession extends BaseSession {
   _authRequiredMessage(authCause = this._authCause()) {
     switch (authCause) {
       case 'container': return AUTH_REQUIRED_CONTAINER_MESSAGE
-      case 'api_key': return AUTH_REQUIRED_API_KEY_MESSAGE
+      case 'api_key': return this._connectionAuthRoute === 'api' ? AUTH_REQUIRED_STORED_KEY_MESSAGE : AUTH_REQUIRED_API_KEY_MESSAGE
       case 'bedrock': return AUTH_REQUIRED_BEDROCK_MESSAGE
       case 'vertex': return AUTH_REQUIRED_VERTEX_MESSAGE
       case 'auth_token': return AUTH_REQUIRED_AUTH_TOKEN_MESSAGE
@@ -766,6 +779,9 @@ export class SdkSession extends BaseSession {
     this._maxToolInput = maxToolInput || DEFAULT_MAX_TOOL_INPUT_LENGTH
     this._transformPipeline = new MessageTransformPipeline(transforms || [])
     this._sandbox = sandbox || null
+    // #9747: 'api' when the session was created on the stored-key connection,
+    // null for the host login. The key itself is never held here.
+    this._connectionAuthRoute = opts.connectionAuthRoute || null
 
     this._sdkSessionId = resumeSessionId || null
     this._sessionId = null
@@ -1258,7 +1274,11 @@ export class SdkSession extends BaseSession {
       // ambiently inherited per-session chroxy values, plus the host
       // identity. A containerised subclass receives it through
       // spawnClaudeCodeProcess's `env` and applies its own allowlist.
-      env: buildSpawnEnv('claude-sdk'),
+      // #9747: on the stored-key route every other credential is removed too;
+      // the key travels by pipe (see `createKeyedClaudeSpawn` below).
+      env: this._connectionAuthRoute === 'api'
+        ? buildClaudeApiKeyRouteEnv(buildSpawnEnv('claude-sdk'))
+        : buildSpawnEnv('claude-sdk'),
     }
 
     // SDK requires this flag when using bypassPermissions
@@ -1541,6 +1561,12 @@ export class SdkSession extends BaseSession {
         spawnPath = this._gatedSpawnBinary('claude')
         options.pathToClaudeCodeExecutable = spawnPath
 
+        // #9747: read per turn, so a key that was removed or replaced takes
+        // effect on the next message. No stored key refuses the turn here.
+        if (this._connectionAuthRoute === 'api') {
+          options.spawnClaudeCodeProcess = createKeyedClaudeSpawn(requireStoredAnthropicKey())
+        }
+
         // Allow subclasses to augment query options (e.g. DockerSdkSession
         // injects spawnClaudeCodeProcess here)
         this._augmentQueryOptions(options)
@@ -1590,13 +1616,36 @@ export class SdkSession extends BaseSession {
         session_id: this._sdkSessionId || '',
         message: { role: 'user', content: promptContent },
         parent_tool_use_id: null,
-      })
+      }, { held: this._connectionAuthRoute === 'api' })
       this._turnInput = input
       const queryArgs = { prompt: input.iterable, options }
       this._query = this._callQuery(queryArgs)
       turnQuery = this._query
       turnDrain = { query: turnQuery, waitTimer: null, forceTimer: null, busyClearedAt: null }
       this._drainingTurn = turnDrain
+      // #9747: the prompt stays here until Claude Code confirms which credential
+      // it will use, so a refusal costs nothing on any account.
+      if (this._connectionAuthRoute === 'api') {
+        try {
+          await assertClaudeUsesApiKey(turnQuery)
+          // A Stop, a close or a timeout during the check ended this turn.
+          if (this._intentionalStop || this._destroying || !this._isBusy || supersededByNewerTurn()) {
+            const err = new Error('The turn was aborted before its prompt was sent')
+            err.name = 'AbortError'
+            throw err
+          }
+        } catch (err) {
+          // Only the route's own refusals are complete messages; a process that
+          // failed to start keeps the usual labelling in the catch below.
+          if (err instanceof ClaudeApiKeyRouteError) spawnRefused = true
+          else reportInputAdmission(sendOptions, spawnRefusalAdmission(err))
+          queryClosed = true
+          input.end()
+          try { turnQuery.close?.() } catch { /* already closed */ }
+          throw err
+        }
+        input.release()
+      }
       // A message already waited while busy had cleared before this query existed.
       if (!this._isBusy && this._outgoingQueue.length) this._armDrainRelease()
       reportInputAdmission(sendOptions, { status: 'accepted', delivery: 'dispatch_started' })
@@ -2616,24 +2665,36 @@ export class SdkSession extends BaseSession {
    * result that answers the prompt has been processed, and `sendMessage`'s
    * `finally` ends it on every other exit so the CLI is never left waiting.
    *
+   * With `held` (#9747) the message is not yielded until `release()`; ending a
+   * held input yields nothing.
+   *
    * @param {object} userMessage - the SDKUserMessage to send
-   * @returns {{ iterable: AsyncIterable<object>, end: () => void, readonly ended: boolean }}
+   * @param {{ held?: boolean }} [opts]
+   * @returns {{ iterable: AsyncIterable<object>, release: () => void, end: () => void, readonly ended: boolean }}
    */
-  _createTurnInput(userMessage) {
+  _createTurnInput(userMessage, { held = false } = {}) {
+    let openGate
+    const gate = held ? new Promise((resolve) => { openGate = resolve }) : null
     let release
     const released = new Promise((resolve) => { release = resolve })
     let ended = false
     const end = () => {
       if (ended) return
       ended = true
+      openGate?.()
       release()
     }
     const iterable = (async function* () {
+      if (gate) {
+        await gate
+        if (ended) return
+      }
       yield userMessage
       await released
     })()
     return {
       iterable,
+      release: () => openGate?.(),
       end,
       get ended() { return ended },
     }

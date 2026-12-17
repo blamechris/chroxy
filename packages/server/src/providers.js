@@ -46,7 +46,7 @@ import {
   cachedResolveCredentialFile,
   resetCachesForTest,
 } from './auth-probes.js'
-import { AgentConnectionRegistry } from './agent-connections.js'
+import { AgentConnectionRegistry, automaticConnectionRuntime, createAutomaticConnectionChoice } from './agent-connections.js'
 import { cachedNodePtyAvailable } from './utils/node-pty-probe.js'
 
 // #6616 — values of CHROXY_CODEX_APPSERVER that opt the codex provider OUT of the
@@ -526,7 +526,14 @@ export function listProviders({ agentConnections = [], nodePtyAvailable } = {}) 
         thinkingLevelLegacyFallback: thinkingLevelLegacyFallbackApplies(name, ProviderClass),
       },
       auth,
-      connections: connections.filter((connection) => connection.runtime.id === name),
+      connections: [
+        // #9747: the automatic route comes first, so a client that selects the
+        // first connection keeps the behaviour it had without any.
+        ...(automaticConnectionRuntime(`legacy:${name}`)
+          ? [createAutomaticConnectionChoice({ runtime: name, ProviderClass, authInfo: auth })]
+          : []),
+        ...connections.filter((connection) => connection.runtime.id === name),
+      ],
       // #8611: what the New Session "Default" sandbox option resolves to on this
       // daemon (CHROXY_CODEX_SANDBOX, else the default) — same function a session uses.
       ...(name === 'codex' ? { codexSandboxDefault: resolveCodexSandbox() } : {}),

@@ -13,6 +13,7 @@ import {
   SESSION_STARTING_REASON,
   SESSION_STARTING_TEXT,
   STOP_DISABLED_REASONS,
+  connectionBillingText,
   connectionReadinessText,
   deriveBlockedConnectionNotes,
   deriveCreatePermissionModeOptions,
@@ -34,6 +35,17 @@ describe('truncateReason', () => {
     const out = truncateReason('x'.repeat(50), 10)
     expect(out.length).toBe(10)
     expect(out.endsWith('…')).toBe(true)
+  })
+})
+
+describe('connectionBillingText (#9747)', () => {
+  const conn = (source: string, route: string) => ({ provenance: { source }, entitlement: { route } })
+
+  it('speaks only for an explicit API connection', () => {
+    expect(connectionBillingText(conn('configured', 'api'))).toMatch(/API key, not to a subscription/)
+    expect(connectionBillingText(conn('configured', 'subscription'))).toBeNull()
+    expect(connectionBillingText(conn('legacy', 'api'))).toBeNull()
+    expect(connectionBillingText(undefined)).toBeNull()
   })
 })
 

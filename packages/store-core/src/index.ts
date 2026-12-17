@@ -98,6 +98,7 @@ export {
   plainModeLabel,
   unsupportedPermissionModeLabel,
   AUTO_GATE_OFF_NOTE,
+  connectionBillingText,
   connectionReadinessText,
   COMPOSER_DISABLED_REASONS,
   COMPOSER_DISABLED_PLACEHOLDERS,
@@ -120,6 +121,7 @@ export {
 export type {
   BlockedConnectionInput,
   BlockedConnectionNote,
+  ConnectionBillingInput,
   PermissionModeNoteInput,
   ComposerDisabledPhase,
   ComposerDisabledReasonOptions,

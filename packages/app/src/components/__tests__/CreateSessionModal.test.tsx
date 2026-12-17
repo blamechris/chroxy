@@ -5,6 +5,7 @@ import { StyleSheet } from 'react-native';
 import { CreateSessionModal } from '../CreateSessionModal';
 import { useConnectionStore } from '../../store/connection';
 import { DEFAULT_PROVIDER } from '@chroxy/protocol';
+import { getProviderLabel } from '../../constants/providers';
 
 jest.mock('../../store/connection', () => ({
   useConnectionStore: jest.fn(),
@@ -352,6 +353,38 @@ describe('CreateSessionModal agent connections', () => {
     expect(mockCreateSession).toHaveBeenCalledTimes(1);
     expect(mockCreateSession.mock.calls[0][0].provider).toBeUndefined();
     expect(mockCreateSession.mock.calls[0][0].connectionId).toBeUndefined();
+  });
+
+  it('keeps the chosen API-key connection, and its billing line, when the provider list refreshes (#9747)', () => {
+    const base = providers[0].connections![0];
+    const sdkProviders = () => [{
+      name: 'claude-sdk',
+      // No login on the host: the stored key alone must be enough to pick the provider.
+      auth: { ready: false, detail: 'Not configured' },
+      connections: [
+        { ...base, id: 'legacy:claude-sdk', provenance: { ...base.provenance, source: 'legacy' } },
+        { ...base, id: 'claude-sdk-api-key', entitlement: { route: 'api', status: 'available' }, readiness: { ...base.readiness, state: 'ready' } },
+      ],
+    }];
+    setupStore(sdkProviders());
+    let component: renderer.ReactTestRenderer;
+    act(() => {
+      component = renderer.create(<CreateSessionModal visible onClose={jest.fn()} />);
+    });
+    const chip = (id: string) => component!.root.findByProps({ testID: `agent-connection-chip-${id}` });
+    act(() => {
+      component!.root.findByProps({ accessibilityLabel: `Provider: ${getProviderLabel('claude-sdk')}` }).props.onPress();
+    });
+    expect(chip('legacy:claude-sdk').props.accessibilityState.selected).toBe(true);
+    act(() => { chip('claude-sdk-api-key').props.onPress(); });
+    setupStore(sdkProviders());
+    act(() => { component!.update(<CreateSessionModal visible onClose={jest.fn()} />); });
+    expect(chip('claude-sdk-api-key').props.accessibilityState.selected).toBe(true);
+    expect(component!.root.findAll((n) => /not to a subscription/.test(n.props.accessibilityLabel ?? '')).length).toBeGreaterThan(0);
+    act(() => {
+      component!.root.findByProps({ accessibilityLabel: 'Create session' }).props.onPress();
+    });
+    expect(mockCreateSession.mock.calls[0][0].connectionId).toBe('claude-sdk-api-key');
   });
 
   it('gives a one-character connection chip a 48dp minimum width', () => {

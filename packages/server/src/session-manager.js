@@ -64,7 +64,7 @@ import {
   serializePerSessionSettings,
   restorePerSessionSettings,
 } from './per-session-settings.js'
-import { AgentConnectionRegistry, createLegacyAgentConnection } from './agent-connections.js'
+import { AgentConnectionRegistry, automaticConnectionRuntime, createLegacyAgentConnection } from './agent-connections.js'
 import { forgetSurveyKey } from './handlers/survey-throttle.js'
 import { busyStateOf } from './session-busy-state.js'
 import { pageHistory } from './history-page.js'
@@ -1835,6 +1835,14 @@ export class SessionManager extends EventEmitter {
     // binary surfaces as an opaque ENOENT after the session has already
     // appeared in the UI. Runs BEFORE worktree creation so a failed preflight
     // doesn't leave an orphan worktree behind. (#2962)
+    // #9747: a client can send the automatic route back as an explicit choice. It
+    // means "no connection", including when an environment has replaced the
+    // provider, so it only fills in a provider nobody named.
+    const automaticRuntime = automaticConnectionRuntime(connectionId)
+    if (automaticRuntime) {
+      connectionId = undefined
+      provider = provider || automaticRuntime
+    }
     const connectionResolution = connectionId
       ? this._agentConnectionRegistry.resolve(connectionId, {
         provider,
