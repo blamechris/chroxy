@@ -2894,6 +2894,45 @@ describe('App', () => {
     })
   })
 
+  // A warning-severity notice lives in `serverErrors` like an error one, so its
+  // close control must dismiss it from there (it used to be sent to the info list
+  // and did nothing).
+  describe('toast close control routes by list, not by colour', () => {
+    const entry = (id: string, severity?: 'warning') => ({
+      id, category: 'general', message: `message ${id}`, recoverable: true, timestamp: 1, ...(severity ? { severity } : {}),
+    })
+
+    it('a warning-severity entry is dismissed through dismissServerError', () => {
+      const dismissServerError = vi.fn()
+      const dismissInfoNotification = vi.fn()
+      stateOverrides = { serverErrors: [entry('w1', 'warning')], dismissServerError, dismissInfoNotification }
+      render(<App />)
+      fireEvent.click(screen.getByTestId('toast-close-w1'))
+      expect(dismissServerError).toHaveBeenCalledWith('w1')
+      expect(dismissInfoNotification).not.toHaveBeenCalled()
+    })
+
+    it('an error entry still goes to dismissServerError', () => {
+      const dismissServerError = vi.fn()
+      const dismissInfoNotification = vi.fn()
+      stateOverrides = { serverErrors: [entry('e1')], dismissServerError, dismissInfoNotification }
+      render(<App />)
+      fireEvent.click(screen.getByTestId('toast-close-e1'))
+      expect(dismissServerError).toHaveBeenCalledWith('e1')
+      expect(dismissInfoNotification).not.toHaveBeenCalled()
+    })
+
+    it('an info notification still goes to dismissInfoNotification', () => {
+      const dismissServerError = vi.fn()
+      const dismissInfoNotification = vi.fn()
+      stateOverrides = { infoNotifications: [{ id: 'i1', message: 'info one' }], dismissServerError, dismissInfoNotification }
+      render(<App />)
+      fireEvent.click(screen.getByTestId('toast-close-i1'))
+      expect(dismissInfoNotification).toHaveBeenCalledWith('i1')
+      expect(dismissServerError).not.toHaveBeenCalled()
+    })
+  })
+
   // #4871 — the sidebar context-menu's copyToClipboard callback (used for
   // "Copy path" on session/repo rows and "Copy Conversation ID" on
   // resumable rows) routed through `clipboardWriteText` but explicitly
