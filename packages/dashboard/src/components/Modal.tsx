@@ -2,7 +2,8 @@
  * Modal — generic modal overlay with backdrop close and Escape key.
  */
 import { useId, useRef, useEffect, useCallback, type ReactNode } from 'react'
-import { useModalOverlay, isEscapeConsumed, FOCUSABLE_SELECTOR } from '../hooks/useModalOverlay'
+import { useModalOverlay, isEscapeConsumed, getTabbables } from '../hooks/useModalOverlay'
+import { takeLastPressedControl } from '../utils/lastPressedControl'
 import { isFreshKeyPress } from '../utils/keyboard'
 
 export interface ModalProps {
@@ -86,19 +87,21 @@ export function Modal({ open, onClose, title, children, maxWidth, closeOnBackdro
     }
   }, [open, handleKeyDown])
 
-  // Focus trap (#2659): save previously-focused element, focus first focusable
-  // inside modal, trap Tab/Shift+Tab within modal, restore focus on close.
+  // Focus trap (#2659): remember where focus came from, focus the first control
+  // inside the modal, keep Tab and Shift+Tab inside it, restore focus on close.
   useEffect(() => {
     if (!open) return
-    const previouslyFocused = document.activeElement as HTMLElement | null
     const content = contentRef.current
     if (!content) return
+    // WebKit does not focus a button on click, so for a dialog opened with the
+    // mouse the active element is the page body: return to the control that was
+    // pressed instead (#9766). Read before focus moves into the dialog.
+    const active = document.activeElement as HTMLElement | null
+    const previouslyFocused = active && active !== document.body && active !== document.documentElement
+      ? active
+      : takeLastPressedControl() ?? active
 
-    const getFocusable = () =>
-      Array.from(content.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
-
-    const initial = Array.from(content.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
-    const firstInitial = initial[0]
+    const firstInitial = getTabbables(content)[0]
     if (firstInitial) {
       firstInitial.focus()
     } else {
@@ -106,30 +109,41 @@ export function Modal({ open, onClose, title, children, maxWidth, closeOnBackdro
       content.focus()
     }
 
+    // #9766: the trap moves focus itself on every Tab. Acting only at the ends
+    // left the middle to the browser's own order, which in WebKit skips buttons
+    // and can land behind the dialog.
     const handleTrapKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab') return
+      if (e.key !== 'Tab' || e.defaultPrevented) return
+      if (e.ctrlKey || e.altKey || e.metaKey) return
       // Only trap for the topmost modal
       const overlays = document.querySelectorAll('[data-modal-overlay]')
       if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return
-      const focusable = getFocusable()
-      const first = focusable[0]
-      const last = focusable[focusable.length - 1]
-      if (!first || !last) {
-        e.preventDefault()
+      e.preventDefault()
+      const focusable = getTabbables(content)
+      if (focusable.length === 0) {
+        content.setAttribute('tabindex', '-1')
+        content.focus()
         return
       }
-      const active = document.activeElement as HTMLElement | null
-      if (e.shiftKey) {
-        if (active === first || !content.contains(active)) {
-          e.preventDefault()
-          last.focus()
+      const current = document.activeElement
+      const inside = current instanceof HTMLElement && current !== content && content.contains(current)
+      let target: HTMLElement | undefined
+      if (inside) {
+        // Position by DOM order, so focus on an element the list leaves out
+        // (a tabindex="-1" control) still moves on to its neighbour.
+        if (e.shiftKey) {
+          for (let i = focusable.length - 1; i >= 0; i--) {
+            const f = focusable[i]!
+            if (current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_PRECEDING) { target = f; break }
+          }
+          target = target ?? focusable[focusable.length - 1]
+        } else {
+          target = focusable.find(f => current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) ?? focusable[0]
         }
       } else {
-        if (active === last || !content.contains(active)) {
-          e.preventDefault()
-          first.focus()
-        }
+        target = e.shiftKey ? focusable[focusable.length - 1] : focusable[0]
       }
+      target?.focus()
     }
 
     document.addEventListener('keydown', handleTrapKeyDown)
