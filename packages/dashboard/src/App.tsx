@@ -49,6 +49,7 @@ import {
 } from '@chroxy/store-core'
 import { useConnectionStore, selectHasRetryTarget } from './store/connection'
 import { resolveSessionUsage, useLiveCumulativeUsage } from './store/live-usage'
+import { findCreateFailure } from './store/create-failure'
 import type { ContextOccupancy } from '@chroxy/store-core'
 import type { SessionNotification } from './store/types'
 import { isSessionListed } from './store/utils'
@@ -321,6 +322,7 @@ export function App() {
   const costBadgeMode = useConnectionStore(s => s.costBadgeMode)
   const availableProviders = useConnectionStore(s => s.availableProviders)
   const serverErrors = useConnectionStore(s => s.serverErrors)
+  const createFailures = useConnectionStore(s => s.createFailures)
   const infoNotifications = useConnectionStore(s => s.infoNotifications ?? [])
   const connectionError = useConnectionStore(s => s.connectionError)
   const serverPhase = useConnectionStore(s => s.serverPhase)
@@ -976,6 +978,8 @@ export function App() {
   // #5553 — the open per-repo settings drawer target (path + name), or null.
   const [repoPresetDrawer, setRepoPresetDrawer] = useState<{ path: string; name: string } | null>(null)
   const [isCreatingSession, setIsCreatingSession] = useState(false)
+  // #9740: the correlation id of the create the dialog sent (null when none).
+  const dialogCreateIdRef = useRef<string | null>(null)
   const [sessionCreateError, setSessionCreateError] = useState<string | null>(null)
   const [fileAttachments, renderFileAttachments] = useState<FileAttachment[]>([])
   const [imageAttachments, renderImageAttachments] = useState<MediaAttachment[]>([])
@@ -1634,16 +1638,18 @@ export function App() {
     }
   }, [activeSessionId, isCreatingSession])
 
-  // Show session_error in modal when creating
+  // Show the create's own refusal in the modal when creating (#9740). Only a
+  // refusal the store attributed to THIS dialog's create counts (see
+  // store/create-failure.ts): the notice list also holds client-side warnings and
+  // earlier errors, none of which say why the create failed.
   useEffect(() => {
-    if (isCreatingSession && serverErrors.length > 0) {
-      const latest = serverErrors[serverErrors.length - 1]
-      if (latest) {
-        setSessionCreateError(latest.message)
-        setIsCreatingSession(false)
-      }
+    if (!isCreatingSession) return
+    const message = findCreateFailure(createFailures, dialogCreateIdRef.current)
+    if (message !== null) {
+      setSessionCreateError(message)
+      setIsCreatingSession(false)
     }
-  }, [serverErrors, isCreatingSession])
+  }, [createFailures, isCreatingSession])
 
   // #6285 — clear a stranded "Creating…" spinner if the socket drops mid-create.
   // The socket onclose only resets ~12 transient flags, NOT isCreatingSession, and
@@ -2626,6 +2632,9 @@ export function App() {
     // closed socket, surface a retryable error instead.
     const sent = createSession({ ...data, cwd: data.cwd || undefined })
     if (sent) {
+      // #9740: remember THIS create's id; other callers (palette, Shell, restart)
+      // create too, and the store keeps one entry per create.
+      dialogCreateIdRef.current = typeof sent === 'string' ? sent : null
       setIsCreatingSession(true)
     } else {
       creatingFromSessionIdsRef.current = null

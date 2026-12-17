@@ -1027,19 +1027,21 @@ describe('useConnectionStore', () => {
     expect(useConnectionStore.getState().repoRuntimeConfigLoading).toBe(false);
   });
 
-  it('#6285: createSession returns true when sent, false when the socket is closed', async () => {
+  it('#6285/#9740: createSession returns its request id when sent, null when the socket is closed', async () => {
     const { useConnectionStore } = await import('./connection');
     const send = vi.fn();
     const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
     useConnectionStore.setState({ socket: openSocket });
-    expect(useConnectionStore.getState().createSession({ name: 'demo' })).toBe(true);
+    const sentId = useConnectionStore.getState().createSession({ name: 'demo' });
+    expect(typeof sentId).toBe('string');
     expect(send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(send.mock.calls[0]![0] as string).type).toBe('create_session');
+    expect(JSON.parse(send.mock.calls[0]![0] as string).requestId).toBe(sentId);
 
     // Closed socket: silent no-op, returns false so the caller skips its spinner.
     send.mockClear();
     useConnectionStore.setState({ socket: null });
-    expect(useConnectionStore.getState().createSession({ name: 'demo' })).toBe(false);
+    expect(useConnectionStore.getState().createSession({ name: 'demo' })).toBeNull();
     expect(send).not.toHaveBeenCalled();
   });
 

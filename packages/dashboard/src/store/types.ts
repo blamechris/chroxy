@@ -14,6 +14,7 @@ import type { ConnectionIdentityTarget } from '@chroxy/store-core';
 // puts it on the public surface but doesn't bring it into this file's
 // type-name scope).
 import type { StaleBundleInfo } from '../utils/stale-bundle'
+import type { CreateFailure } from './create-failure'
 import type { PermissionMode } from '@chroxy/store-core'
 // #5175: Host/Repo Status Control Room snapshot type (epic #5170). The store
 // holds the latest `host_status_snapshot` so the Control Room section can render
@@ -1720,6 +1721,18 @@ export interface ConnectionState {
   // Server errors forwarded over WebSocket (last 10)
   serverErrors: ServerError[];
 
+  // #9740: the create dialog's own failure. `serverErrors` is a shared notice
+  // list (client-side warnings land there too), so the dialog must not read its
+  // failure off the newest entry. `createRecentIds` are the correlation ids of the
+  // last few `create_session` requests this client sent; `createInFlight` is the
+  // subset the daemon has not answered yet; `createFailures` are the refusals
+  // attributed to those creates (see create-failure.ts for the rule). A create
+  // newer than the window drops refusals about creates older than it, and
+  // disconnect clears all three.
+  createRecentIds: string[];
+  createInFlight: string[];
+  createFailures: CreateFailure[];
+
   // Info-level notifications (update available, etc.) — last 10
   infoNotifications: ServerError[];
 
@@ -2370,11 +2383,11 @@ export interface ConnectionState {
    */
   claimPrimary: (sessionId: string, options?: { force?: boolean }) => void;
   /**
-   * #6285 — returns whether the create_session request went on the wire.
-   * `false` means the socket was closed and nothing was sent, so the caller
+   * #6285 — returns the correlation id of the create_session request that went on the wire (#9740).
+   * `null` means the socket was closed and nothing was sent, so the caller
    * must skip latching its "Creating…" spinner (no reply will arrive to clear it).
    */
-  createSession: (opts: { name?: string; cwd?: string; provider?: string; connectionId?: string; model?: string; permissionMode?: string; worktree?: boolean; environmentId?: string; skipPermissions?: boolean; codexSandbox?: CodexSandboxMode }) => boolean;
+  createSession: (opts: { name?: string; cwd?: string; provider?: string; connectionId?: string; model?: string; permissionMode?: string; worktree?: boolean; environmentId?: string; skipPermissions?: boolean; codexSandbox?: CodexSandboxMode }) => string | null;
   destroySession: (sessionId: string, force?: boolean) => void;
   /** #6006 — operator panic button: request an immediate token revoke (primary-token only). */
   revokeToken: () => void;
