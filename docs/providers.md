@@ -123,7 +123,7 @@ What the API-key connection guarantees:
 - **The key wins.** An exported key or OAuth token, a saved `claude` login, an `apiKeyHelper`, a custom endpoint and the `env` block of a Claude settings file are all ignored for the session. Before each message is sent, Chroxy asks Claude Code which credential it is using and refuses the turn (`API_ROUTE_MISMATCH`) unless it is the key.
 - **It never switches accounts.** With no stored key, the session is not created (`API_CREDENTIAL_MISSING`), a turn is refused, and a restored session waits under failed restores until you save a key and retry. A default session never uses the stored key.
 - **The choice is kept** across a daemon restart, archive restore and checkpoint rewind, and when you resume a closed session from the conversation list while Chroxy still has it in the session archive.
-- **Its own extra calls follow it.** The generated title and the session summary of an API-key session use the key too, or are not made.
+- **Its own extra calls follow it.** The generated title, the session summary and the prompt evaluator of an API-key session use the key too, or do not run.
 
 The session's cost badge shows API billing, and cost budgets apply as usual.
 

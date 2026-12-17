@@ -358,7 +358,7 @@ describe('resolveConnectionChoice (#9747)', () => {
     ['the list came back without it: kept, not swapped', 'key', [{ id: 'auto' }], false, 'key'],
     ['the provider changed: the first one of the new provider', 'key', [{ id: 'other' }], true, 'other'],
     ['the provider changed to one that has none', 'key', [], true, ''],
-    ['the provider has no connections at all', 'key', [], false, ''],
+    ['the list came back empty: kept, not cleared', 'key', [], false, 'key'],
   ] as const)('%s', (_name, current, connections, changed, expected) => {
     expect(resolveConnectionChoice(current, connections, changed)).toBe(expected)
   })

@@ -10,7 +10,8 @@ import { SessionManager } from '../src/session-manager.js'
 import { listProviders } from '../src/providers.js'
 import { AgentConnectionRegistry, CLAUDE_SDK_API_KEY_CONNECTION_ID, validateAgentConnections } from '../src/agent-connections.js'
 import { deleteStoredCredential, setStoredCredential } from '../src/credential-store.js'
-import { assertClaudeUsesApiKey, buildClaudeApiKeyRouteEnv } from '../src/utils/claude-api-key-route.js'
+import { assertClaudeUsesApiKey, buildClaudeApiKeyRouteEnv, createKeyedClaudeSpawn } from '../src/utils/claude-api-key-route.js'
+import { evaluateDraft } from '../src/prompt-evaluator.js'
 import { defaultRunOneShot } from '../src/summarize-session.js'
 import { summarizeHandlers } from '../src/handlers/summarize-handlers.js'
 import { readCredentialJsonField } from '../src/credentials-file.js'
@@ -342,6 +343,57 @@ describe('claude-sdk on the stored API key (#9747)', () => {
       if (call === 'summary') assert.ok(/stored Anthropic API key/.test(refused[0].message))
     })
   }
+
+  it('a session closed while its title call is being set up does not move that call to the host login', async () => {
+    setStoredCredential('ANTHROPIC_API_KEY', STORED)
+    const { mgr } = manager()
+    mgr.verifyOneShotExecutable = () => FAKE_CLAUDE
+    const id = mgr.createSession({ name: 'hello there', provider: 'claude-sdk', connectionId: API })
+    const title = mgr._generateSemanticTitle(id, 'hello there', 'hello there')
+    mgr.destroySession(id)
+    await title
+    assert.ok(children().length > 0, 'the call was made')
+    assert.ok(children().every((c) => c.piped === STORED))
+  })
+
+  it('the prompt evaluator of a session on the key uses that key, on Anthropic, or nothing', async () => {
+    setStoredCredential('ANTHROPIC_API_KEY', STORED)
+    const requests = []
+    const realFetch = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      requests.push({ url: String(url), headers: new Headers(init.headers) })
+      return new Response(JSON.stringify({ content: [{ type: 'text', text: '{"verdict":"forward","reasoning":"ok"}' }] }), { headers: { 'content-type': 'application/json' } })
+    }
+    try {
+      await withEnv({ ANTHROPIC_API_KEY: fakeKey('ambient'), ANTHROPIC_AUTH_TOKEN: 'ambient-bearer', ANTHROPIC_BASE_URL: 'https://proxy.example.test' }, async () => {
+        assert.equal((await evaluateDraft({ draft: 'd', storedApiKey: true })).verdict, 'forward')
+        assert.ok(requests[0].url.startsWith('https://api.anthropic.com/'))
+        assert.equal(requests[0].headers.get('x-api-key'), STORED)
+        assert.equal(requests[0].headers.get('authorization'), null)
+        deleteStoredCredential('ANTHROPIC_API_KEY')
+        await assert.rejects(evaluateDraft({ draft: 'd', storedApiKey: true }), { code: 'API_CREDENTIAL_MISSING' })
+        assert.equal(requests.length, 1)
+      })
+    } finally {
+      globalThis.fetch = realFetch
+    }
+  })
+
+  it('a child that ignores SIGTERM is killed after an abort', async () => {
+    const controller = new AbortController()
+    const child = createKeyedClaudeSpawn(STORED, { killGraceMs: 50 })({
+      command: process.execPath,
+      args: ['-e', "process.on('SIGTERM', () => {}); process.stdout.write('up'); setInterval(() => {}, 1000)"],
+      cwd: dir, env: process.env, signal: controller.signal,
+    })
+    child.on('error', () => {})
+    await new Promise((resolve) => child.stdout.once('data', resolve))
+    const exited = new Promise((resolve) => child.once('exit', (_code, signal) => resolve(signal)))
+    const guard = setTimeout(() => process.kill(child.pid, 'SIGINT'), 5000)
+    controller.abort()
+    assert.equal(await exited, process.platform === 'win32' ? 'SIGTERM' : 'SIGKILL')
+    clearTimeout(guard)
+  })
 
   it('a one-shot call on the key gives back the answer text', async () => {
     setStoredCredential('ANTHROPIC_API_KEY', STORED)

@@ -3676,6 +3676,8 @@ export class SessionManager extends EventEmitter {
    */
   async _generateSemanticTitle(sessionId, firstMessage, fallbackLabel) {
     try {
+      // #9747: decided before the first await, while the session surely exists.
+      const storedApiKey = usesStoredClaudeApiKey(this._sessions.get(sessionId))
       // Default runner is the SDK one-shot shared with the #5547 summarizer; loaded
       // lazily so the SDK stays out of SessionManager's static import graph. Tests
       // inject `titleRunOneShot`, short-circuiting the import entirely.
@@ -3698,7 +3700,7 @@ export class SessionManager extends EventEmitter {
       // vanishing into the fallback.
       const runOneShot = (args) => baseRunner({
         ...args,
-        storedApiKey: usesStoredClaudeApiKey(this._sessions.get(sessionId)),
+        storedApiKey,
         resolveExecutable: () => {
           try {
             return this.verifyOneShotExecutable()

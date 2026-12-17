@@ -17,6 +17,7 @@ import { buildClaudeNativeRouteEnv } from './claude-native-route.js'
 
 const KEY_FD = 3
 const ROUTE_CHECK_TIMEOUT_MS = 60_000
+const ABORT_KILL_GRACE_MS = 5_000
 
 // Subscription and federation credentials that could compete with the key. The
 // rest (other endpoints, cloud providers, bearer tokens, an exported API key)
@@ -95,7 +96,7 @@ export function buildClaudeApiKeyRouteEnv(baseEnv = {}) {
  * An Agent SDK `spawnClaudeCodeProcess` that matches the SDK's own local spawn
  * and adds the pipe the key is written to.
  */
-export function createKeyedClaudeSpawn(apiKey, { spawnFn = spawn } = {}) {
+export function createKeyedClaudeSpawn(apiKey, { spawnFn = spawn, killGraceMs = ABORT_KILL_GRACE_MS } = {}) {
   return ({ command, args, cwd, env, signal }) => {
     const stdio = ['pipe', 'pipe', 'ignore']
     stdio[KEY_FD] = 'pipe'
@@ -105,6 +106,16 @@ export function createKeyedClaudeSpawn(apiKey, { spawnFn = spawn } = {}) {
     // is what gets reported.
     pipe?.on('error', () => {})
     pipe?.end(apiKey)
+    // The abort signal sends SIGTERM and sets `killed`, after which the SDK does
+    // not escalate. A child that ignores SIGTERM must still end.
+    const onAbort = () => {
+      const timer = setTimeout(() => child.kill('SIGKILL'), killGraceMs)
+      child.once('exit', () => clearTimeout(timer))
+      timer.unref?.()
+    }
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
+    child.once('exit', () => signal?.removeEventListener('abort', onAbort))
     return child
   }
 }

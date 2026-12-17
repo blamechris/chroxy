@@ -29,6 +29,22 @@ function makeClient(overrides = {}) {
 }
 
 describe('evaluator-handlers', () => {
+  // #9747: the evaluation is billed to the account the session runs on.
+  it('asks for the stored key exactly when the session runs on it', async () => {
+    const session = createMockSession()
+    const api = { provider: 'claude-sdk', session, agentConnection: { entitlement: { route: 'api' } } }
+    for (const [entry, expected] of [
+      [api, true],
+      [{ ...api, agentConnection: { entitlement: { route: 'subscription' } } }, false],
+      [{ ...api, provider: 'codex' }, false],
+    ]) {
+      const evaluator = createSpy(async () => ({ verdict: 'forward' }))
+      const ctx = makeCtx({ sessions: new Map([['s1', entry]]), evaluator })
+      await evaluatorHandlers.evaluate_draft(makeWs(), makeClient({ activeSessionId: 's1' }), { draft: 'do the thing' }, ctx)
+      assert.equal(evaluator.lastCall[0].storedApiKey, expected)
+    }
+  })
+
   describe('evaluate_draft input validation', () => {
     it('returns INVALID_DRAFT error when draft is missing', async () => {
       const ctx = makeCtx()

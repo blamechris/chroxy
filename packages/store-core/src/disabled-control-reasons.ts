@@ -423,8 +423,8 @@ export const SESSION_STARTING_REASON = 'Session starting — not ready to open y
 /**
  * #9747: the New Session connection after the provider list or the provider
  * changed. The connection decides who pays, so a choice is only replaced when
- * the provider changed. While the choice is not in the list (no list yet, or it
- * came back without it) it is kept, and the dialog blocks Create.
+ * the provider changed. While the choice is not offered it is kept, and the
+ * dialog blocks Create.
  */
 export function resolveConnectionChoice(
   current: string,
@@ -432,6 +432,6 @@ export function resolveConnectionChoice(
   providerChanged: boolean,
 ): string {
   if (current && connections?.some((c) => c.id === current)) return current
-  if (current && !providerChanged && (!connections || connections.length > 0)) return current
+  if (current && !providerChanged) return current
   return connections?.[0]?.id ?? ''
 }
