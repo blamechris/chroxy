@@ -13,7 +13,7 @@ import { AGENT_DETAIL_LIMITS } from '@chroxy/protocol'
 export function buildAgentDetailReply(request, sessionId, result) {
   const name = typeof request?.name === 'string' ? request.name.slice(0, AGENT_DETAIL_LIMITS.NAME) : ''
   const source = request?.source === 'user' ? 'user' : 'project'
-  const response = { type: 'agent_detail', name, source, ...result }
+  const response = { ...result, type: 'agent_detail', name, source }
   if (typeof request?.requestId === 'string' && request.requestId) response.requestId = request.requestId
   if (sessionId) response.sessionId = sessionId
   return response

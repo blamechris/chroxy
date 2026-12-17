@@ -1,4 +1,5 @@
 import { describe, it, before, after } from 'node:test'
+import { buildAgentDetailReply } from '../src/ws-file-ops/agent-detail-reply.js'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -312,7 +313,12 @@ describe('get_agent_detail handler authorisation (#6777)', () => {
     const plain = []
     const ops = createFileOps((_ws, m) => plain.push(m), tmpdir())
     return ops.getAgentDetail({}, join(tmpdir(), 'chroxy-no-such-project'), 'theirs', request, { userAgentsDirs: [join(tmpdir(), 'chroxy-no-such-agents')], projectOnly: true })
-      .then(() => assert.deepEqual(ctx.sent[0], plain[0]))
+      .then(() => {
+        assert.deepEqual(ctx.sent[0], plain[0])
+        // A result can never overwrite the frame's own type, name and source.
+        const built = buildAgentDetailReply({ name: 'real', source: 'user' }, null, { type: 'x', name: 'other', source: 'project', error: 'not_found' })
+        assert.deepEqual([built.type, built.name, built.source], ['agent_detail', 'real', 'user'])
+      })
   })
 })
 

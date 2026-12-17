@@ -109,55 +109,63 @@ function headerEntry(header, key) {
   return null
 }
 
-/** Plain split on every comma, each part trimmed and unquoted on its own. */
-function plainSplit(text) {
-  return text.split(',').map(item => unquote(item.trim()).trim()).filter(item => item !== '')
-}
-
 /**
- * Split a tools list on commas that are not inside balanced parentheses (so
- * `Bash(a, b)` stays one entry) and not inside a quoted item (a quote opens only at
- * the start of an item). Each item is unquoted on its own; an item that was wholly
- * quoted and still holds commas outside parentheses once unquoted is split again
- * (`["Read, Write"]` is two tools). When the scan ends inside an open parenthesis or
- * quote the text is not well formed, so it falls back to a plain comma split and
- * no tool name is lost.
+ * Commas outside balanced parentheses and outside a quoted item (a quote opens only at
+ * the start of an item). One linear pass. Returns null when the text is not well
+ * formed (an open parenthesis or quote at the end).
  */
-function splitList(text) {
+function scanSplit(text) {
   const parts = []
-  let depth = 0
   let quote = null
+  let depth = 0
   let start = 0
+  let blank = true // only whitespace so far in the current item
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
     if (quote) {
       if (c === quote) quote = null
-    } else if ((c === '"' || c === "'") && text.slice(start, i).trim() === '') {
-      quote = c
-    } else if (c === '(') {
-      depth++
-    } else if (c === ')') {
-      if (depth > 0) depth--
-    } else if (c === ',' && depth === 0) {
-      parts.push(text.slice(start, i))
-      start = i + 1
+      continue
     }
+    if (blank && (c === '"' || c === "'")) { quote = c; blank = false; continue }
+    if (c === ',' && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; blank = true; continue }
+    if (c === '(') depth++
+    else if (c === ')' && depth > 0) depth--
+    if (blank && c.trim() !== '') blank = false
   }
-  if (depth > 0 || quote) return plainSplit(text)
+  if (depth > 0 || quote) return null
   parts.push(text.slice(start))
+  return parts
+}
+
+/** Split text into list items: scanSplit, or a plain comma split when it is not well formed. */
+function splitParts(text) {
+  return scanSplit(text) || text.split(',')
+}
+
+/**
+ * Split a tools list on commas that are not inside balanced parentheses (so
+ * `Bash(a, b)` stays one entry) or inside a quoted item. Each item is unquoted once; an
+ * item that was wholly quoted is split ONE more level (`["Read, Write"]` is two tools)
+ * and its pieces are unquoted once and kept as they are. Not well-formed text falls
+ * back to a plain comma split, so no tool name is lost. No recursion: linear in the
+ * length of the text however the quotes nest.
+ */
+function splitList(text) {
   const items = []
-  for (const part of parts) {
+  for (const part of splitParts(text)) {
     const trimmed = part.trim()
     const inner = unquote(trimmed).trim()
-    if (inner !== trimmed && inner.length < trimmed.length) {
-      // Wholly quoted: split it again when it holds commas outside parentheses.
-      const again = splitList(inner)
-      items.push(...again)
+    if (inner.length < trimmed.length && inner !== trimmed) {
+      // Wholly quoted: one more level, pieces unquoted once and not looked into again.
+      for (const piece of splitParts(inner)) {
+        const item = unquote(piece.trim()).trim()
+        if (item !== '') items.push(item)
+      }
     } else if (inner !== '') {
       items.push(inner)
     }
   }
-  return items.filter(item => item !== '')
+  return items
 }
 
 /**
@@ -187,9 +195,7 @@ function headerTools(header) {
       // A flow list: each item is unquoted on its own.
       items = splitList(raw.slice(1, -1))
     } else {
-      const first = raw[0]
-      const whole = (first === '"' || first === "'") && raw.length >= 2 && raw[raw.length - 1] === first
-      items = splitList(whole ? unquote(raw) : raw)
+      items = splitList(raw)
     }
   }
   return items.length > 0 ? items : undefined

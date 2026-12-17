@@ -99,7 +99,30 @@ describe('parseAgentFile (#6777)', () => {
     ['a quoted item holding a parenthesised comma', '["Bash(a, b)", "Read"]', ['Bash(a, b)', 'Read']],
     ['an unclosed parenthesis falls back to a plain split', 'Bash(a, Read', ['Bash(a', 'Read']],
     ['an unclosed quote loses no tool name', '["Read, Write]', ['"Read', 'Write']],
+    ['unbracketed double-quoted items', '"Read", "Write"', ['Read', 'Write']],
+    ['unbracketed single-quoted items', "'Read', 'Write'", ['Read', 'Write']],
+    // One level of unquoting only: the inner quoted text is one item, not looked into again.
+    ['a quoted item holding a quoted comma list', '["\'Read, Write\'"]', ['Read, Write']],
   ]
+  it('tools list: hostile long inputs neither throw nor take long', () => {
+    const N = 64000
+    const inputs = [
+      '"'.repeat(N),
+      '[' + '"'.repeat(N) + ']',
+      '"\''.repeat(30000),
+      ' '.repeat(30000) + 'a"'.repeat(17000),
+      ','.repeat(N),
+      '('.repeat(N),
+      ')'.repeat(N),
+    ]
+    const t0 = Date.now()
+    for (const value of inputs) {
+      const tools = parseAgentFile(hdr('tools: ' + value)).tools
+      assert.ok(tools === undefined || Array.isArray(tools), 'array or undefined')
+    }
+    assert.ok(Date.now() - t0 < 5000, 'the long-input group finishes within 5 seconds')
+  })
+
   for (const [name, value, expected] of splitCases) {
     it(`tools list: ${name}`, () => {
       assert.deepEqual(parseAgentFile(hdr('tools: ' + value)).tools, expected)
