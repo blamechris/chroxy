@@ -1720,6 +1720,15 @@ export interface ConnectionState {
   // Server errors forwarded over WebSocket (last 10)
   serverErrors: ServerError[];
 
+  // #9740: the create dialog's own failure. `serverErrors` is a shared notice
+  // list (client-side warnings land there too), so the dialog must not read its
+  // failure off the newest entry. `createSessionRequestId` is the correlation id
+  // of the latest `create_session` this client sent; `createSessionFailure` is
+  // the server's `session_error` that echoed THAT id (null until one does, and
+  // reset by the next create so an earlier create's failure is never reused).
+  createSessionRequestId: string | null;
+  createSessionFailure: { requestId: string; message: string } | null;
+
   // Info-level notifications (update available, etc.) — last 10
   infoNotifications: ServerError[];
 

@@ -5978,6 +5978,16 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // platform-specific surfaces (notification, alert, server error banner)
       // stay here.
       const parsed = sharedSessionError(msg, get().activeSessionId);
+      // #9740: the create dialog's failure is the refusal that echoes the id of the
+      // create this client sent — nothing else (a client notice, a warning, an
+      // earlier error) is ever read as its failure. The toast below is unchanged.
+      if (
+        parsed.message
+        && typeof msg.requestId === 'string'
+        && msg.requestId === get().createSessionRequestId
+      ) {
+        set({ createSessionFailure: { requestId: msg.requestId, message: parsed.message } });
+      }
       // #5277: clear pending "cancelling" state so the ActivityTree button
       // recovers. CANCEL_ACTIVITY_FAILED echoes the exact sessionId+activityId;
       // SESSION_NOT_FOUND means the whole session is gone, so no cancel for it

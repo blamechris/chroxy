@@ -321,6 +321,7 @@ export function App() {
   const costBadgeMode = useConnectionStore(s => s.costBadgeMode)
   const availableProviders = useConnectionStore(s => s.availableProviders)
   const serverErrors = useConnectionStore(s => s.serverErrors)
+  const createSessionFailure = useConnectionStore(s => s.createSessionFailure)
   const infoNotifications = useConnectionStore(s => s.infoNotifications ?? [])
   const connectionError = useConnectionStore(s => s.connectionError)
   const serverPhase = useConnectionStore(s => s.serverPhase)
@@ -1634,16 +1635,16 @@ export function App() {
     }
   }, [activeSessionId, isCreatingSession])
 
-  // Show session_error in modal when creating
+  // Show the create's own refusal in the modal when creating (#9740). Only the
+  // `session_error` that echoed this create's request id counts: the notice list
+  // also holds client-side warnings and earlier errors, none of which say why the
+  // create failed. The store resets the failure on every create.
   useEffect(() => {
-    if (isCreatingSession && serverErrors.length > 0) {
-      const latest = serverErrors[serverErrors.length - 1]
-      if (latest) {
-        setSessionCreateError(latest.message)
-        setIsCreatingSession(false)
-      }
+    if (isCreatingSession && createSessionFailure) {
+      setSessionCreateError(createSessionFailure.message)
+      setIsCreatingSession(false)
     }
-  }, [serverErrors, isCreatingSession])
+  }, [createSessionFailure, isCreatingSession])
 
   // #6285 — clear a stranded "Creating…" spinner if the socket drops mid-create.
   // The socket onclose only resets ~12 transient flags, NOT isCreatingSession, and

@@ -1455,6 +1455,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   connectionQuality: null,
   logEntries: [],
   serverErrors: [],
+  createSessionRequestId: null,
+  createSessionFailure: null,
   infoNotifications: [],
   sessionNotifications: [],
   // #5665 — machine-wide monthly programmatic-credit meter; populated by the
@@ -3965,6 +3967,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       connectionQuality: null,
       logEntries: [],
       serverErrors: [],
+      createSessionRequestId: null,
+      createSessionFailure: null,
       sessionNotifications: [],
       serverPhase: null,
       tunnelProgress: null,
@@ -6332,7 +6336,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   createSession: ({ name, cwd, provider, connectionId, model, permissionMode, worktree, environmentId, skipPermissions, codexSandbox }): boolean => {
     const { socket } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
-      const msg: Record<string, unknown> = { type: 'create_session' };
+      // #9740: tag the create with a correlation id (#7977 — the server echoes it
+      // on every `session_error` for this create) so the dialog can tell its own
+      // failure from any other notice, and forget the previous create's failure.
+      const requestId = `create-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const msg: Record<string, unknown> = { type: 'create_session', requestId };
       if (name) msg.name = name;
       if (cwd) msg.cwd = cwd;
       if (provider) msg.provider = provider;
@@ -6354,6 +6362,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `chroxy start --dangerously-skip-permissions` via #4209).
       if (typeof skipPermissions === 'boolean') msg.skipPermissions = skipPermissions;
       wsSend(socket, msg);
+      set({ createSessionRequestId: requestId, createSessionFailure: null });
       return true;
     }
     console.warn('[chroxy] createSession: socket not open — create request not sent');

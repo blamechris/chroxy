@@ -4186,6 +4186,65 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(screen.getByTestId('create-session-modal-error').textContent).toMatch(/Connection lost/i)
   })
 
+  // #9740 — the dialog's failure is the refusal that echoed THIS create's id
+  // (`createSessionFailure`), never the newest entry of the shared notice list.
+  const notice = (id: string, message: string, severity?: 'warning') => ({
+    id, category: 'general' as const, message, recoverable: true, timestamp: 1, ...(severity ? { severity } : {}),
+  })
+
+  it('(c) a notice raised while a create is in flight is not shown as the create error (#9740)', () => {
+    stateOverrides = freshConnectedState(() => true)
+    const { rerender } = render(<App />)
+    openCreateViaWelcome()
+    fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+    expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+
+    // A client-side warning (e.g. a Stop that could not be sent) and a server
+    // notice land in the list mid-create.
+    stateOverrides = {
+      ...freshConnectedState(() => true),
+      serverErrors: [
+        notice('w1', 'Could not send Stop: connection is not open', 'warning'),
+        notice('e1', 'Tunnel is slow'),
+      ],
+    }
+    rerender(<App />)
+
+    expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+    expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
+  })
+
+  it('(d) an entry already in the notice list when Create is clicked is not taken as the create error (#9740)', () => {
+    stateOverrides = {
+      ...freshConnectedState(() => true),
+      serverErrors: [notice('old', 'An unrelated earlier error')],
+    }
+    render(<App />)
+    openCreateViaWelcome()
+    fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+
+    expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+    expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
+  })
+
+  it('(e) the create\'s own refusal is shown and stops the spinner (#9740)', () => {
+    stateOverrides = freshConnectedState(() => true)
+    const { rerender } = render(<App />)
+    openCreateViaWelcome()
+    fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
+    expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+
+    stateOverrides = {
+      ...freshConnectedState(() => true),
+      serverErrors: [notice('e2', 'Working directory not allowed')],
+      createSessionFailure: { requestId: 'create-abc', message: 'Working directory not allowed' },
+    }
+    rerender(<App />)
+
+    expect(screen.queryByTestId('create-session-modal-creating')).not.toBeInTheDocument()
+    expect(screen.getByTestId('create-session-modal-error').textContent).toBe('Working directory not allowed')
+  })
+
   it('(b) shows the Connection lost error and does NOT latch the spinner when Create is clicked on a closed socket', () => {
     // createSession returns false (closed-socket no-op). The modal is still
     // open (it was opened while connected), but the confirm hits the not-sent
