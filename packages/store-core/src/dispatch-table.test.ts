@@ -2476,43 +2476,42 @@ describe('shared dispatch table', () => {
         expect(notice(env).map((n) => n.content)).toEqual(['Not sent \u2014 Stop discarded 2 queued messages: \u201cone\u201d, \u201ctwo\u201d'])
       })
 
-      const snapC = (queued: string[], recentlyDequeued: Array<{ clientMessageId: string; reason: string }>, recentlyDequeuedComplete?: boolean) => ({
-        ...snap(queued, recentlyDequeued), ...(recentlyDequeuedComplete === undefined ? {} : { recentlyDequeuedComplete }),
-      })
+      const snapC = (queued: string[], recentlyDequeued: Array<{ clientMessageId: string; reason: string }>) =>
+        snap(queued, recentlyDequeued)
 
-      it('not in the record while the record is complete (the daemon restarted): it never ran, so interrupted', () => {
-        const env = env1([conf('a', 'lost with the restart')])
-        dispatch(env, snapC([], [], true))
+      // The daemon knows nothing about the entry (it restarted, or the record rolled
+      // over): it may have run while the page was away, so it leaves with no notice.
+      it('not in the record at all: it may have run, so it leaves quietly with no notice', () => {
+        const env = env1([conf('a', 'maybe ran')], [{ id: 'a', type: 'user_input', content: 'maybe ran' }])
+        dispatch(env, snapC([], []))
         expect(env.sessions.s1.queuedMessages).toEqual([])
-        expect(notice(env).map((n) => n.content)).toEqual(['Not sent \u2014 Stop discarded 1 queued message: \u201clost with the restart\u201d'])
+        expect(notice(env)).toHaveLength(0)
+        expect((env.sessions.s1.messages as Array<{ id: string }>).filter((m) => m.id === 'a')).toHaveLength(1)
       })
 
-      it.each([['not complete', false], ['absent', undefined]] as const)(
-        'not in the record while the record is %s: it may have run, so it leaves quietly with no notice',
-        (_label, complete) => {
-          const env = env1([conf('a', 'maybe ran')])
-          dispatch(env, snapC([], [], complete))
-          expect(env.sessions.s1.queuedMessages).toEqual([])
-          expect(notice(env)).toHaveLength(0)
-        },
-      )
+      it('a stale completeness flag from another daemon version changes nothing', () => {
+        const env = env1([conf('a', 'maybe ran')])
+        dispatch(env, { ...snap([], []), recentlyDequeuedComplete: true })
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(notice(env)).toHaveLength(0)
+      })
 
       it('a pending follow-up with a recorded exit leaves exactly as a confirmed one does (the ack was lost)', () => {
         const env = env1([pend('p', 'ack lost')])
-        dispatch(env, snapC([], [{ clientMessageId: 'p', reason: 'interrupted' }], true))
+        dispatch(env, snapC([], [{ clientMessageId: 'p', reason: 'interrupted' }]))
         expect(env.sessions.s1.queuedMessages).toEqual([])
         expect(notice(env).map((n) => n.content)).toEqual(['Not sent \u2014 Stop discarded 1 queued message: \u201cack lost\u201d'])
         const flushed = env1([pend('p', 'ack lost')])
-        dispatch(flushed, snapC([], [{ clientMessageId: 'p', reason: 'flush' }], true))
+        dispatch(flushed, snapC([], [{ clientMessageId: 'p', reason: 'flush' }]))
         expect(flushed.sessions.s1.queuedMessages).toEqual([])
         expect(notice(flushed)).toHaveLength(0)
       })
 
-      it('a pending follow-up with no record is left to the send path, whatever the flag says', () => {
+      it('a pending follow-up with no record is left to the send path', () => {
         const p = pend('p', 'maybe never arrived')
-        for (const complete of [true, false, undefined]) {
+        {
           const env = env1([p])
-          dispatch(env, snapC([], [], complete))
+          dispatch(env, snapC([], []))
           expect(env.sessions.s1.queuedMessages).toEqual([p])
           expect(notice(env)).toHaveLength(0)
         }
@@ -2520,7 +2519,7 @@ describe('shared dispatch table', () => {
 
       it('a pending follow-up the server lists becomes confirmed', () => {
         const env = env1([pend('p', 'ack lost'), conf('c', 'already confirmed')])
-        dispatch(env, snapC(['p', 'c'], [], true))
+        dispatch(env, snapC(['p', 'c'], []))
         expect(env.sessions.s1.queuedMessages).toEqual([
           { clientMessageId: 'p', text: 'ack lost', queuedAt: 2, status: 'confirmed' },
           conf('c', 'already confirmed'),

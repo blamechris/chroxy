@@ -318,5 +318,4 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
             cancelled: "cancelled";
         }>;
     }, z.core.$strip>>;
-    recentlyDequeuedComplete: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$loose>;

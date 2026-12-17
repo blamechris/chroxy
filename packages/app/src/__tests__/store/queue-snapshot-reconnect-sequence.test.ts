@@ -62,7 +62,7 @@ const baseHistory = (): Frame[] => [
 
 function reconnect(opts: {
   history: Frame[];
-  snapshot: { queued: string[]; recently: Array<{ clientMessageId: string; reason: string }>; complete?: boolean };
+  snapshot: { queued: string[]; recently: Array<{ clientMessageId: string; reason: string }> };
   fullHistory: boolean;
   snapshotFirst?: boolean;
   noReplay?: boolean;
@@ -71,7 +71,6 @@ function reconnect(opts: {
     type: 'outgoing_queue_snapshot', sessionId: SID,
     queuedClientMessageIds: opts.snapshot.queued, queueLength: opts.snapshot.queued.length,
     recentlyDequeued: opts.snapshot.recently,
-    ...(opts.snapshot.complete === undefined ? {} : { recentlyDequeuedComplete: opts.snapshot.complete }),
   };
   send({ type: 'session_switched', sessionId: SID, name: 's', cwd: '/tmp' });
   send({ type: 'activity_snapshot', sessionId: SID, schemaVersion: 1, entries: [] });
@@ -105,7 +104,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
         fullHistory,
         // MUTATION: `snapshotFirst: true` here must turn the full-rebuild case red.
         history: [...baseHistory(), entry('q1', 'follow-up Q2', 3)],
-        snapshot: { queued: [], recently: [{ clientMessageId: 'q1', reason: 'interrupted' }], complete: true },
+        snapshot: { queued: [], recently: [{ clientMessageId: 'q1', reason: 'interrupted' }] },
       });
       expect(state().queuedMessages).toHaveLength(0);
       expect(notices().map((n) => n.content)).toEqual([ONE('follow-up Q2')]);
@@ -117,7 +116,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
       reconnect({
         fullHistory,
         history: [...baseHistory(), entry('q1', 'fu-q4', 3)],
-        snapshot: { queued: [], recently: [{ clientMessageId: 'q1', reason: 'flush' }], complete: true },
+        snapshot: { queued: [], recently: [{ clientMessageId: 'q1', reason: 'flush' }] },
       });
       expect(state().queuedMessages).toHaveLength(0);
       expect(notices()).toHaveLength(0);
@@ -132,7 +131,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
       reconnect({
         fullHistory,
         history: [...baseHistory(), entry('q1', 'fu-one6', 3), entry('q2', 'fu-two6', 4)],
-        snapshot: { queued: [], recently: [{ clientMessageId: 'q1', reason: 'interrupted' }, { clientMessageId: 'q2', reason: 'interrupted' }], complete: true },
+        snapshot: { queued: [], recently: [{ clientMessageId: 'q1', reason: 'interrupted' }, { clientMessageId: 'q2', reason: 'interrupted' }] },
       });
       expect(state().queuedMessages).toHaveLength(0);
       expect(notices().map((n) => n.content)).toEqual(['Not sent — Stop discarded 2 queued messages: “fu-one6”, “fu-two6”']);
@@ -143,7 +142,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
     seed([{ id: 'q1', text: 'follow-up Q2', status: 'confirmed' }]);
     reconnect({
       fullHistory: false, noReplay: true, history: [],
-      snapshot: { queued: [], recently: [{ clientMessageId: 'q1', reason: 'interrupted' }], complete: true },
+      snapshot: { queued: [], recently: [{ clientMessageId: 'q1', reason: 'interrupted' }] },
     });
     expect(state().queuedMessages).toHaveLength(0);
     expect(notices().map((n) => n.content)).toEqual([ONE('follow-up Q2')]);
@@ -153,7 +152,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
     seed([{ id: 'q1', text: 'follow-up Q2', status: 'confirmed' }]);
     const snap = {
       type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0,
-      recentlyDequeued: [{ clientMessageId: 'q1', reason: 'interrupted' }], recentlyDequeuedComplete: true,
+      recentlyDequeued: [{ clientMessageId: 'q1', reason: 'interrupted' }],
     };
     send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 3 });
     send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 3 });
@@ -171,19 +170,16 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
     expect(notices()).toHaveLength(1);
   });
 
-  it.each([
-    ['complete', true, 1],
-    ['not complete', false, 0],
-    ['absent', undefined, 0],
-  ] as const)('N1: no listing and no record, record list %s: %s notice(s)', (_n, complete, count) => {
+  it('N1: no listing and no record (a restart): it may have run, so it leaves quietly with no notice', () => {
     seed([{ id: 'q1', text: 'follow-up Q2', status: 'confirmed' }]);
     reconnect({
-      fullHistory: false,
+      fullHistory: true,
       history: [...baseHistory(), entry('q1', 'follow-up Q2', 3)],
-      snapshot: { queued: [], recently: [], complete },
+      snapshot: { queued: [], recently: [] },
     });
     expect(state().queuedMessages).toHaveLength(0);
-    expect(notices()).toHaveLength(count);
+    expect(notices()).toHaveLength(0);
+    expect(userRows('follow-up Q2')).toHaveLength(1);
   });
 
   it('N2: a pending entry the daemon lists becomes confirmed, and a later live interrupt gives the notice', () => {
@@ -191,7 +187,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
     reconnect({
       fullHistory: false,
       history: [...baseHistory(), entry('q1', 'follow-up Q2', 3)],
-      snapshot: { queued: ['q1'], recently: [], complete: true },
+      snapshot: { queued: ['q1'], recently: [] },
     });
     expect(state().queuedMessages.map((q) => q.status)).toEqual(['confirmed']);
     send({ type: 'message_dequeued', sessionId: SID, clientMessageId: 'q1', queueLength: 0, reason: 'interrupted' });

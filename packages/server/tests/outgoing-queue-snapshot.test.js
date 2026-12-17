@@ -191,19 +191,16 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     })
   })
 
-  it('says its record is complete until one has had to be dropped', async () => {
+  it('carries exactly the three fields, whatever has rolled over', async () => {
     const s = busyWithQueue('m1')
     s.cancelQueuedMessage('m1')
-    const [fresh] = await subscribe({ s1: s }, 's1')
-    assert.equal(fresh.recentlyDequeuedComplete, true)
-    for (let i = 0; i < RECENT_DEQUEUES_MAX; i++) {
+    for (let i = 0; i < RECENT_DEQUEUES_MAX + 3; i++) {
       s._outgoingQueue.push({ prompt: 'p', attachments: undefined, sendOptions: { clientMessageId: `id-${i}` } })
       s.cancelQueuedMessage(`id-${i}`)
     }
-    const [rolled] = await subscribe({ s1: s }, 's1')
-    assert.equal(rolled.recentlyDequeued.length, RECENT_DEQUEUES_MAX)
-    assert.equal(rolled.recentlyDequeuedComplete, false, 'the oldest record was dropped to make room')
-    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(rolled).success)
+    const [frame] = await subscribe({ s1: s }, 's1')
+    assert.deepEqual(Object.keys(frame).sort(), ['queueLength', 'queuedClientMessageIds', 'recentlyDequeued', 'sessionId', 'type'])
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success)
   })
 
   it('leaves out of both lists an id the schema would refuse, through the queue API', async () => {

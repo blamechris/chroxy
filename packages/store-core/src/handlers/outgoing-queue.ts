@@ -491,8 +491,7 @@ function parseSnapshotIds(raw: unknown): string[] | null {
 
 /**
  * #9734 — reconcile the queue against an `outgoing_queue_snapshot` (wire shape
- * `{ sessionId, queuedClientMessageIds, queueLength, recentlyDequeued,
- * recentlyDequeuedComplete? }`), which the server sends once the history replay
+ * `{ sessionId, queuedClientMessageIds, queueLength, recentlyDequeued }`), which the server sends once the history replay
  * has ended, because `message_queued` / `message_dequeued` are live deltas a
  * reconnecting client never saw.
  *
@@ -508,14 +507,13 @@ function parseSnapshotIds(raw: unknown): string[] | null {
  *     counts: the cut can swallow the acknowledgement as well as the dequeue.
  *   - NOT listed, no record, `'pending'`: untouched. It may never have reached
  *     the server; the send path owns it.
- *   - NOT listed, no record, `'confirmed'`: the record is gone. When the server
- *     says its list is complete (`recentlyDequeuedComplete === true`: nothing was
- *     ever dropped from it, so the absence is real) the entry never ran and is
- *     treated as `interrupted` (the daemon restarted, which empties the in-memory
- *     queue). Otherwise the entry may have run, so it leaves quietly, as a flush
- *     does, and the page never claims "Not sent". The transcript cannot settle
- *     it: the server records a follow-up's user message when it ADMITS it, not
- *     when it leaves the queue.
+ *   - NOT listed, no record, `'confirmed'`: the daemon knows nothing about it
+ *     (it restarted, which empties the in-memory queue and record, or the record
+ *     rolled over). The entry may well have run while the page was away, so it
+ *     leaves quietly, as a flush does, and the page never claims "Not sent". Only
+ *     a record that says `interrupted` gives that notice. The transcript cannot
+ *     settle it: the server records a follow-up's user message when it ADMITS it,
+ *     not when it leaves the queue.
  *   - a `'confirmed'` entry with no `clientMessageId` cannot be matched: untouched.
  *
  * Returns null (state untouched) for a malformed payload, and while the session's
@@ -542,7 +540,6 @@ export function handleOutgoingQueueSnapshot(
       reasons.set(clientMessageId, reason as DequeueReason)
     }
   }
-  const complete = msg.recentlyDequeuedComplete === true
   const hasId = (m: QueuedSessionMessage): m is QueuedSessionMessage & { clientMessageId: string } =>
     typeof m.clientMessageId === 'string' && m.clientMessageId.length > 0
   const departed = (current: QueuedSessionMessage[]) =>
@@ -557,7 +554,7 @@ export function handleOutgoingQueueSnapshot(
       {
         sessionId,
         clientMessageId: m.clientMessageId,
-        reason: reasons.get(m.clientMessageId as string) ?? (complete ? 'interrupted' : 'flush'),
+        reason: reasons.get(m.clientMessageId as string) ?? 'flush',
       },
       activeSessionId,
     )
