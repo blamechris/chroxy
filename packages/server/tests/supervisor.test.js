@@ -1078,6 +1078,15 @@ describe('Supervisor', () => {
     })
   })
 
+  describe('token forwarding to child', () => {
+    it('hands config.apiToken to the forked child env', () => {
+      const token = ['fixture', 'api', 'token'].join('-')
+      const { supervisor } = setup({ apiToken: token })
+      supervisor.startChild()
+      assert.equal(supervisor._lastForkOpts.env.API_TOKEN, token)
+    })
+  })
+
   describe('modeLabel instance storage (#1913)', () => {
     it('stores modeLabel on this._modeLabel after start()', async () => {
       const { supervisor } = setup({ tunnel: 'quick' })

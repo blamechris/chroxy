@@ -95,41 +95,44 @@ export const STANDARD_ALLOWLIST = [
   'all_proxy',
 ]
 
-// Chroxy-owned daemon secrets that must NEVER reach any spawned child process,
-// regardless of provider or mode (#6311). API_TOKEN is the full-authority
-// primary bearer token (docs/security/bearer-token-authority.md §1/§3): a tool,
-// MCP server, subagent, or shell command the agent runs could read it from
-// process.env and gain full control of the daemon — every session's history,
-// input, model switching and settings — over the WebSocket/HTTP control surface.
-// The narrowly-scoped per-session CHROXY_HOOK_SECRET is passed explicitly via
-// `extras` instead; it only authorises POST /permission, so it is safe to hand
-// to the child.
+// Chroxy-owned daemon values that no spawned child process receives, whatever
+// the provider or mode (#6311). The daemon removes these names from its own
+// environment once startup has read them (`removeChroxySecretsFromEnv`, called
+// from `startCliServer`), so helper processes that inherit the whole
+// environment (docker compose, git, one-shot `claude` launches) do not see
+// them. Every builder that copies the environment also drops them
+// explicitly, which keeps a child's environment the same when a copy is made
+// in a process that still holds them (the supervisor).
 //
-// CHROXY_INGEST_SECRET (#8113) joins this list for the same reason, at lower
-// severity: it authorises POST /api/events and POST /api/mailbox* (bearer-
-// token-authority.md §6 — notification injection + a bounded, non-attacker-
-// controlled mailbox wakeup string; no reads, no arbitrary input). The daemon
-// itself never assigns it into process.env (it is generated once and
-// persisted to ~/.chroxy/ingest-secret, read back from disk — grepped: no
-// `process.env.CHROXY_INGEST_SECRET =` assignment anywhere in src/), so any
-// value present in a child's copied env can only be something the OPERATOR's
-// own shell happened to export (e.g. for their own claude-hooks testing) —
-// never a value this daemon minted for itself. No spawned child in this
-// audit is an `@chroxy/claude-hooks` emitter (those run inside an entirely
-// separate, non-chroxy Claude Code session), so none has a legitimate use for
-// it either.
+// API_TOKEN is the primary bearer token (docs/security/bearer-token-authority.md
+// §1/§3). CHROXY_INGEST_SECRET (#8113) is the ingest bearer (§6). The
+// narrowly-scoped per-session CHROXY_HOOK_SECRET is passed explicitly via
+// `extras` instead.
 //
-// Allowlist-mode providers (codex, gemini) already exclude these by omission;
-// this set is the belt-and-braces guarantee for denylist-mode providers (claude,
-// and claude-sdk — the env SdkSession hands the Agent SDK's `query()` for the
-// `claude` child it spawns) and is re-used by the claude-tui PTY spawn path
-// (claude-tui-session.js), the BYOK in-process Bash/Grep tool shell
-// (byok-tool-executor.js, #8113), the user-shell PTY, and the
-// MCP-server/statusline child-env builders.
+// Allowlist-mode providers (codex, gemini) exclude these by omission; this set
+// is the explicit guarantee for denylist-mode providers (claude, claude-sdk),
+// and is re-used by the claude-tui PTY spawn path (claude-tui-session.js), the
+// BYOK in-process Bash/Grep tool shell (byok-tool-executor.js, #8113), the
+// user-shell PTY, and the MCP-server/statusline child-env builders.
 export const CHROXY_SECRET_DENYLIST = [
   'API_TOKEN',
   'CHROXY_INGEST_SECRET',
 ]
+
+/**
+ * Remove every CHROXY_SECRET_DENYLIST name from an environment object, IN
+ * PLACE. Startup calls this on `process.env` after it has captured the values
+ * it needs, so the daemon's own environment no longer carries them.
+ *
+ * @param {Record<string, string|undefined>} [env=process.env] - mutated in place
+ * @returns {Record<string, string|undefined>} the same object, for chaining
+ */
+export function removeChroxySecretsFromEnv(env = process.env) {
+  for (const key of CHROXY_SECRET_DENYLIST) {
+    delete env[key]
+  }
+  return env
+}
 
 // Chroxy per-SESSION env that must never reach a spawned child by AMBIENT
 // INHERITANCE — only when THIS session's own builder explicitly (re-)sets it
@@ -235,7 +238,10 @@ export function stripParentClaudeSessionEnv(env) {
  * @returns {Record<string, string|undefined>} a new object
  */
 export function buildClaudeLaunchEnv(base = process.env) {
-  return sanitizeClaudeConfigDirEnv(stripParentClaudeSessionEnv({ ...base }))
+  const env = stripParentClaudeSessionEnv({ ...base })
+  stripInheritedChroxySecrets(env)
+  removeChroxySecretsFromEnv(env)
+  return sanitizeClaudeConfigDirEnv(env)
 }
 
 const PROVIDERS = {

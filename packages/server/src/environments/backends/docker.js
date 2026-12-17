@@ -5,7 +5,7 @@ import { getChroxyHostEnv } from '../../chroxy-host-metadata.js'
 import { remapClaudeSpawn } from './container-claude-spawn.js'
 import { discoverContainerClaude } from './container-cli-discovery.js'
 import { containerUnsetEnvPrefix } from './container-claude-spawn.js'
-import { stripInheritedChroxySecrets, stripParentClaudeSessionEnv } from '../../utils/spawn-env.js'
+import { CHROXY_SECRET_DENYLIST, stripInheritedChroxySecrets, stripParentClaudeSessionEnv } from '../../utils/spawn-env.js'
 
 const log = createLogger('docker-backend')
 
@@ -859,6 +859,20 @@ export class DockerBackend {
     return files.filter((f) => typeof f === 'string' && f.length > 0)
   }
 
+  // #8946: the one environment every `docker compose` call runs with (up,
+  // down, ps), so interpolation resolves identically across them. A service
+  // that passes a parent-session marker through by name (`environment: [NAME]`)
+  // would otherwise inherit the daemon's value. The parent-session markers, the
+  // per-session names and the chroxy-owned daemon names
+  // (CHROXY_SECRET_DENYLIST) are removed; everything else passes through.
+  _composeEnv() {
+    const composeEnv = { ...process.env }
+    stripInheritedChroxySecrets(composeEnv)
+    stripParentClaudeSessionEnv(composeEnv)
+    for (const key of CHROXY_SECRET_DENYLIST) delete composeEnv[key]
+    return composeEnv
+  }
+
   _composeUp(composeFile, project, cwd, envFile) {
     return new Promise((resolve, reject) => {
       // `docker compose --env-file <path>` (before the subcommand) sets the
@@ -887,14 +901,7 @@ export class DockerBackend {
         args.push('-f', file)
       }
       args.push('-p', project, 'up', '-d')
-      // #8946: compose runs with the daemon's ambient env, so a service that
-      // passes a parent-session marker through by name (`environment: [NAME]`)
-      // would inherit the daemon's value. Strip the markers (and the daemon's own
-      // inherited session secrets, as every full-env copy does), keep the rest.
-      const composeEnv = { ...process.env }
-      stripInheritedChroxySecrets(composeEnv)
-      stripParentClaudeSessionEnv(composeEnv)
-      this._execFile('docker', args, { encoding: 'utf-8', timeout: 120_000, cwd, env: composeEnv }, (err, _stdout, stderr) => {
+      this._execFile('docker', args, { encoding: 'utf-8', timeout: 120_000, cwd, env: this._composeEnv() }, (err, _stdout, stderr) => {
         if (err) {
           reject(new Error(stderr ? stderr.trim() : err.message))
           return
@@ -913,7 +920,7 @@ export class DockerBackend {
         args.push('-f', file)
       }
       args.push('-p', project, 'down', '--remove-orphans')
-      this._execFile('docker', args, { encoding: 'utf-8', timeout: 30_000, cwd }, (err) => {
+      this._execFile('docker', args, { encoding: 'utf-8', timeout: 30_000, cwd, env: this._composeEnv() }, (err) => {
         if (err) log.warn(`docker compose down failed: ${err.message}`)
         resolve()
       })
@@ -925,7 +932,7 @@ export class DockerBackend {
       const args = ['compose', '-p', project, 'ps', '--format', 'json']
       if (primaryService) args.push(primaryService)
 
-      this._execFile('docker', args, { encoding: 'utf-8', timeout: 10_000 }, (err, stdout) => {
+      this._execFile('docker', args, { encoding: 'utf-8', timeout: 10_000, env: this._composeEnv() }, (err, stdout) => {
         if (err) {
           reject(new Error(`Failed to list compose containers: ${err.message}`))
           return
@@ -950,7 +957,7 @@ export class DockerBackend {
     return new Promise((resolve) => {
       this._execFile('docker', [
         'compose', '-p', project, 'ps', '--format', 'json',
-      ], { encoding: 'utf-8', timeout: 10_000 }, (err, stdout) => {
+      ], { encoding: 'utf-8', timeout: 10_000, env: this._composeEnv() }, (err, stdout) => {
         if (err) {
           log.warn(`Failed to list compose services for project "${project}": ${err.message}`)
           resolve([])

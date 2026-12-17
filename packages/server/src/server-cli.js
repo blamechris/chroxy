@@ -24,6 +24,7 @@ import { createTunnel, parseTunnelArg } from './tunnel/index.js'
 import { waitForTunnel } from './tunnel-check.js'
 import { PushManager, settlePush } from './push.js'
 import { ensureIngestSecret } from './event-ingest.js'
+import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
 import { getChroxyHostEnv } from './chroxy-host-metadata.js'
 import { boundedRegex } from './utils/bounded-regex.js'
 import { probeNodePtyAvailable } from './utils/node-pty-probe.js'
@@ -876,6 +877,25 @@ export function createDefaultSessionIfNeeded({ sessionManager, defaultSessionId,
   }
 }
 
+/**
+ * Resolve the daemon's bearer token (config > keychain > env) and remove the
+ * CHROXY_SECRET_DENYLIST names from the daemon's own environment. The env value
+ * is captured before the removal, so the token in use is unchanged; no helper
+ * process started afterwards inherits those names.
+ *
+ * @param {object} args
+ * @param {object} args.config
+ * @param {boolean} args.noAuth
+ * @param {() => (string|null|undefined)} [args.readKeychainToken]
+ * @param {Record<string, string|undefined>} [args.env=process.env]
+ * @returns {string|null|undefined}
+ */
+export function resolveStartupApiToken({ config, noAuth, readKeychainToken = getToken, env = process.env }) {
+  const envApiToken = env.API_TOKEN
+  removeChroxySecretsFromEnv(env)
+  return noAuth ? null : (config.apiToken || readKeychainToken() || envApiToken)
+}
+
 export async function startCliServer(config) {
   applyCodexBinaryConfig(config)
   // Enable JSON log format if configured
@@ -947,7 +967,7 @@ export async function startCliServer(config) {
   const NO_AUTH = !!config.noAuth
 
   // Token precedence: config (may be from keychain migration) > keychain > env var
-  let API_TOKEN = NO_AUTH ? null : (config.apiToken || getToken() || process.env.API_TOKEN)
+  let API_TOKEN = resolveStartupApiToken({ config, noAuth: NO_AUTH })
 
   // Migrate plaintext token to keychain and remove from config file
   if (!NO_AUTH && config.apiToken && isKeychainAvailable()) {
