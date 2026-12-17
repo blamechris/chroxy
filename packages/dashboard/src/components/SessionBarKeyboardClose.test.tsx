@@ -241,7 +241,11 @@ describe('SessionBar focus after a close, through the real dialog (#9774)', () =
     fireEvent.keyDown(tabB, { key: 'Delete' })
     confirm()
     remove('b')
-    expect(document.activeElement).toBe(screen.getByTestId('control-room-tab'))
+    const crTab = screen.getByTestId('control-room-tab')
+    // The Control Room tab is also the first tab, so landing on it alone would
+    // pass for the first-tab fallback: it must be the SELECTED tab.
+    expect(crTab.getAttribute('aria-selected')).toBe('true')
+    expect(document.activeElement).toBe(crTab)
   })
 
   it('a pointer close keeps the browser focus behaviour (focus is not moved)', () => {
@@ -391,6 +395,49 @@ describe('SessionBar slow answer to a blocking confirm (#9774)', () => {
     advance(60_000)
     view.rerender(<SessionBar sessions={without('b')} {...props} />)
     expect(document.activeElement).toBe(document.body)
+  })
+
+  // Declined, inside the window. SessionBar cannot tell a decline from an accept
+  // (both return), so the request stays armed for the window, like the in-page
+  // dialog's cancel path. These pin that choice.
+  it('declined, then that session leaves within the window with focus on the body: focus lands on the selected tab', () => {
+    const { view, props, without, advance } = setupBlocking(false, withC())
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    tabB.blur()
+    advance(2_000)
+    view.rerender(<SessionBar sessions={without('b')} {...props} />)
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
+  })
+
+  it('declined, then that session leaves within the window with focus on another control: focus is not taken', () => {
+    const { view, props, without, advance } = setupBlocking(false, withC())
+    const other = render(<input data-testid="elsewhere-input" />)
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    const input = screen.getByTestId('elsewhere-input')
+    input.focus()
+    advance(2_000)
+    view.rerender(<SessionBar sessions={without('b')} {...props} />)
+    expect(document.activeElement).toBe(input)
+    other.unmount()
+  })
+
+  it('declined, then a different session leaves within the window: nothing moves; that session leaving later still lands', () => {
+    const { view, props, advance } = setupBlocking(false, withC())
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    tabB.blur()
+    advance(1_000)
+    const noA = makeSessions().filter(s => s.sessionId !== 'a').map(s => ({ ...s, isActive: s.sessionId === 'c' }))
+    view.rerender(<SessionBar sessions={noA} {...props} />)
+    expect(document.activeElement).toBe(document.body)
+    advance(1_000)
+    view.rerender(<SessionBar sessions={noA.filter(s => s.sessionId !== 'b')} {...props} />)
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
   })
 
   it('a mouse click on the close button leaves no request armed, even through a slow confirm', () => {
