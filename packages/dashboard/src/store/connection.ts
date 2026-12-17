@@ -5837,7 +5837,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const notify = (message: string) => noticeOnce(get(), message);
     clearPendingChatOpen();
     const { socket, activeSessionId } = get();
-    const id = `${CHAT_OPEN_ID_PREFIX}${++chatOpenNonce}`;
+    const nonce = ++chatOpenNonce;
+    const id = `${CHAT_OPEN_ID_PREFIX}${nonce}`;
     if (!(socket && socket.readyState === WebSocket.OPEN) || !wsSend(socket, { type: 'read_file', path, requestId: id })) {
       notify(`Could not open "${written}": not connected.`);
       return;
