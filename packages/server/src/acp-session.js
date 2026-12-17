@@ -810,6 +810,7 @@ export function createAcpSessionClass(rawEntry) {
       return down
     }
 
+    /** @returns {boolean} true when the failure went out as an `error` event carrying `message` (false after Stop: `stopped`). */
     _failTurn(message, { code, drain = true } = {}) {
       const t = this._activeTurn
       this._clearResultTimeout()
@@ -826,6 +827,7 @@ export function createAcpSessionClass(rawEntry) {
       else this.emit('error', code ? { message, code } : { message })
       this._clearMessageState()
       if (drain) this._maybeDequeue()
+      return !wasIntentional
     }
 
     _maybeDequeue() {
@@ -934,13 +936,16 @@ export function createAcpSessionClass(rawEntry) {
       // Reported now, so the grace timer (armed when the connection closed first) has
       // nothing left to say.
       if (this._connectionClosedGraceTimer) { clearTimeout(this._connectionClosedGraceTimer); this._connectionClosedGraceTimer = null }
-      const turnReported = Boolean(this._activeTurn)
-      if (this._activeTurn) this._failTurn(message)
+      // `turnReported` is decided from what was emitted: after Stop the turn ends as
+      // `stopped`, which carries no reason, so the notice must carry it.
+      let turnReported = false
+      if (this._activeTurn) turnReported = this._failTurn(message)
       // The turn already failed on the closed connection and sends are still queued:
       // the queued-sends notice below carries this reason, so it is not said twice.
       else if (this._outgoingQueue.length === 0) this.emit('error', { message, recoverable })
-      // The turn's failure already carries the full reason (label, code or signal,
-      // stderr tail); the notice then says only why the queue was not sent.
+      // When the turn's failure went out as an error it already carries the full
+      // reason (label, code or signal, stderr tail); the notice then says only why the
+      // queue was not sent.
       this._failQueuedSends(turnReported ? 'the agent exited' : message)
     }
 

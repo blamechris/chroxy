@@ -1334,9 +1334,9 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
   // Everything a client sees after the death: wait for the notice, then for the
   // connection to have closed and the grace timer to be spent or cleared, so that an
   // absence check below runs after the point at which a second report could have come.
-  async function seeDeath(s, ev) {
+  async function seeDeath(s, ev, noticeP = noticeOf(s)) {
     const conn = s._connection
-    const notice = await within(noticeOf(s), 10000, 'the notice for the queued messages')
+    const notice = await within(noticeP, 10000, 'the notice for the queued messages')
     await within(conn.closed, 10000, 'the connection to close')
     await within((async () => { while (s._connectionClosedGraceTimer) await settle() })(), 10000, 'the grace timer to be spent')
     await settle()
@@ -1389,11 +1389,18 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
     })
   })
 
-  it('order 2: the connection closes first and the process exits later; the exit event reports with its code', async () => {
+  it('order 2: the connection closes first and the exit is seen after it; the exit report carries the code', async () => {
     await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
       const ev = watch(s)
-      const turn = await queueTwoBehind(s, 'CLOSE_STDOUT_THEN_EXIT:7:100')
-      const notice = await seeDeath(s, ev)
+      const failed = new Promise((resolve) => s.once('error', resolve))
+      const turn = await queueTwoBehind(s, 'CLOSE_STDOUT_ALIVE')
+      // The turn has failed on the closed connection and the queue is held, not drained.
+      await within(failed, 10000, 'the turn failure on the closed connection')
+      assert.equal(s._outgoingQueue.length, 2)
+      assert.equal(s._teardownReported, false, 'no teardown report yet: the exit has not been seen')
+      const noticeP = noticeOf(s)
+      s._onChildExit(7, null, '')
+      const notice = await seeDeath(s, ev, noticeP)
       await turn
       assert.ok(/^2 queued messages were not sent: ACP agent ".*" exited unexpectedly \(code=7\)/.test(notice.message), notice.message)
       assertQueueFailed(s, ev, { turnRe: /^ACP agent error: ACP connection closed/, noticeText: notice.message })
@@ -1401,11 +1408,28 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
     })
   })
 
+  it('a real process that closes stdout and exits 100 ms later: whichever signal comes first, the queue is failed once', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const turn = await queueTwoBehind(s, 'CLOSE_STDOUT_THEN_EXIT:7:100')
+      await seeDeath(s, ev)
+      await turn
+      // Only what holds in either order: the text and its place depend on which signal won.
+      const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.queueLength])
+      assert.deepEqual(deq, [['q1', 'cancelled', 1], ['q2', 'cancelled', 0]])
+      const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+      assert.equal(errs.filter((m) => /not sent/.test(m)).length, 1, errs.join(' | '))
+      assert.equal(ev.filter(([e]) => e === 'result').length, 0, 'nothing delivered')
+      assert.equal(s._outgoingQueue.length, 0)
+    })
+  })
+
   it('order 3: the exit is seen first, while the turn is active and the connection is open', async () => {
     await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
       const ev = watch(s)
       const holding = new Promise((resolve) => s.once('stream_start', resolve))
-      const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
+      // Left pending on purpose: the agent never answers; destroy() settles it.
+      s.sendMessage('HANG_UNTIL_CANCEL', [])
       await within(holding, 10000, 'the agent to hold the turn')
       await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1' })
       await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q2' })
@@ -1427,9 +1451,38 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
       const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
       await within(holding, 10000, 'the agent to hold the turn')
       await s.sendMessage('x', [], { clientMessageId: 'only' })
+      const ev = capture(s, ['error'])
       const noticeP = noticeOf(s)
-      s._onChildExit(2, null, '')
+      // A death by signal, driven through the session's own exit handler (no signal is sent).
+      s._onChildExit(null, 'SIGTERM', '')
       assert.equal((await within(noticeP, 10000, 'the notice')).message, '1 queued message was not sent: the agent exited')
+      const errs = ev.map(([, p]) => p.message)
+      assert.ok(/exited unexpectedly \(code=null signal=SIGTERM\)/.test(errs[0]), `the turn failure names the signal: ${errs[0]}`)
+      assert.ok(turn instanceof Promise)
+    })
+  })
+
+  it('after Stop the turn ends as stopped, so the notice carries the full reason', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const stopped = []
+      s.on('stopped', () => stopped.push(1))
+      const holding = new Promise((resolve) => s.once('stream_start', resolve))
+      const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
+      await within(holding, 10000, 'the agent to hold the turn')
+      // The state between Stop and the agent's answer: the stop flag is set, the turn is
+      // still active, and a new message queues behind it. (interrupt() would also tell
+      // the agent to cancel, which would let it answer: not a forced order.)
+      s.markIntentionalStop()
+      await s.sendMessage('x', [], { clientMessageId: 'only' })
+      const noticeP = noticeOf(s)
+      s._onChildExit(7, null, '')
+      const notice = await within(noticeP, 10000, 'the notice')
+      assert.equal(stopped.length, 1, 'the turn ended as stopped')
+      assert.ok(/^1 queued message was not sent: ACP agent ".*" exited unexpectedly \(code=7\)/.test(notice.message), notice.message)
+      const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+      assert.deepEqual(errs, [notice.message], 'the notice is the only error: the reason is shown once')
+      assert.deepEqual(ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason]), [['only', 'cancelled']])
       assert.ok(turn instanceof Promise)
     })
   })
