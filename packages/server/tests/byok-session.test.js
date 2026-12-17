@@ -3422,6 +3422,86 @@ describe('ClaudeByokSession', () => {
         await session.destroy()
       })
 
+      // #9744 -- Stop while a call waits on its permission card, through the REAL
+      // PermissionManager (the abort resolves the waiting gate as a deny). Every call
+      // the Stop ended reaches the client as stopped, whatever its position in the
+      // round; a call the person denied BEFORE the Stop stays a plain denial.
+      // `answers[n]` is what happens to the n-th prompt: 'allow', 'deny', or 'stop'.
+      function stopAtPromptSession({ blocks, answers }) {
+        const session = new ClaudeByokSession({ cwd: '/tmp' })
+        session.setPermissionMode('approve')
+        let n = 0
+        session._permissions.on('permission_request', (data) => {
+          const answer = answers[n++]
+          setImmediate(() => {
+            if (answer === 'stop') session.interrupt()
+            else session._permissions.respondToPermission(data.requestId, answer)
+          })
+        })
+        session._dispatchBuiltinTool = async () => ({ content: 'real result', isError: false })
+        session._client = {
+          messages: {
+            stream: () => fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }],
+              { stop_reason: 'tool_use', content: blocks, usage: { input_tokens: 1, output_tokens: 1 } },
+            ),
+          },
+        }
+        return session
+      }
+      const FOUR_KEYS = ['content', 'is_error', 'tool_use_id', 'type']
+      async function runStopAtPrompt(opts) {
+        const session = stopAtPromptSession(opts)
+        const captured = captureEvents(session)
+        await session.start()
+        await session.sendMessage('go')
+        const events = captured.filter((e) => e.name === 'tool_result').map((e) => e.payload)
+        const history = session._history[session._history.length - 1].content
+        await session.destroy()
+        return { events, history, ev: (id) => events.find((e) => e.toolUseId === id), blk: (id) => history.find((b) => b.tool_use_id === id) }
+      }
+
+      it('Stop while the FIRST of two calls waits on its card: both results read stopped (#9744)', async () => {
+        const r = await runStopAtPrompt({ blocks: [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' })], answers: ['stop'] })
+        for (const id of ['tu_1', 'tu_2']) {
+          assert.equal(r.ev(id).isError, true)
+          assert.equal(r.ev(id).terminatedReason, 'user_stop', `${id} reads stopped`)
+          assert.deepEqual(Object.keys(r.blk(id)).sort(), FOUR_KEYS)
+        }
+        assert.equal(r.blk('tu_1').content, 'Request cancelled', 'what the model is told is unchanged')
+      })
+
+      it('a call the person denied before the Stop stays a plain denial; the calls the Stop ended read stopped (#9744)', async () => {
+        const r = await runStopAtPrompt({
+          blocks: [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })],
+          answers: ['deny', 'stop'],
+        })
+        assert.equal(r.ev('tu_1').isError, true)
+        assert.equal(r.ev('tu_1').terminatedReason, undefined, 'a denial by the person is not a Stop')
+        assert.equal(r.ev('tu_2').terminatedReason, 'user_stop')
+        assert.equal(r.ev('tu_3').terminatedReason, 'user_stop')
+        for (const id of ['tu_1', 'tu_2', 'tu_3']) assert.deepEqual(Object.keys(r.blk(id)).sort(), FOUR_KEYS)
+      })
+
+      it('Stop while the only call waits on its card reads stopped (#9744)', async () => {
+        const r = await runStopAtPrompt({ blocks: [readBlock('tu_1')], answers: ['stop'] })
+        assert.equal(r.ev('tu_1').isError, true)
+        assert.equal(r.ev('tu_1').terminatedReason, 'user_stop')
+        assert.deepEqual(Object.keys(r.blk('tu_1')).sort(), FOUR_KEYS)
+      })
+
+      it('an allowed call keeps its real result and no reason when a later call is stopped at its card (#9744)', async () => {
+        const r = await runStopAtPrompt({
+          blocks: [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })],
+          answers: ['allow', 'stop'],
+        })
+        assert.equal(r.ev('tu_1').result, 'real result')
+        assert.equal(r.ev('tu_1').isError, false)
+        assert.equal(r.ev('tu_1').terminatedReason, undefined)
+        assert.equal(r.ev('tu_2').terminatedReason, 'user_stop')
+        assert.equal(r.ev('tu_3').terminatedReason, 'user_stop')
+      })
+
       it('a turn after a stopped one starts with a clean record of emitted tool results (#8569)', async () => {
         // Same tool_use id reused on the next turn (a stub, or a provider that numbers
         // ids per request) must still get its closing event.
