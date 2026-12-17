@@ -1963,9 +1963,9 @@ export class ClaudeByokSession extends BaseSession {
     // inter-phase race (every block was gated, but the signal tripped
     // before phase 2 schedules — without this guard, write-side tools
     // that ignore the signal would execute AFTER the user pressed Stop).
-    const fillInterrupted = (startIndex) => {
+    const fillInterrupted = (startIndex, endIndex = toolBlocks.length) => {
       const interrupted = 'Interrupted by user before execution'
-      for (let j = startIndex; j < toolBlocks.length; j++) {
+      for (let j = startIndex; j < endIndex; j++) {
         // Skip slots that already carry a real result (defensive — the
         // inter-phase guard fires when startIndex === 0, but only the
         // blocks that *would* have executed in phase 2 need filling).
@@ -1998,6 +1998,16 @@ export class ClaudeByokSession extends BaseSession {
     // tool_result event.
     if (firstUngatedIndex < toolBlocks.length) {
       fillInterrupted(firstUngatedIndex)
+      // #9746: the Stop also ends the calls that were already allowed before it
+      // arrived: none of them starts (a tool that ignores the signal -- Write,
+      // Edit, TodoWrite -- would otherwise run to completion after the person
+      // pressed Stop). A call the Stop itself denied keeps its own result, which
+      // the executor's deny path emits as stopped.
+      if (signal?.aborted) {
+        for (let j = 0; j < firstUngatedIndex; j++) {
+          if (gateDecisions[j]?.behavior === 'allow') fillInterrupted(j, j + 1)
+        }
+      }
     }
 
     // Inter-phase race guard (#4247): if the signal tripped while the
@@ -2028,6 +2038,8 @@ export class ClaudeByokSession extends BaseSession {
     // double-guard against any future reordering refactor.
     const executions = []
     for (let i = 0; i < firstUngatedIndex; i++) {
+      // #9746: a slot the Stop already answered is not run.
+      if (toolResults[i]) continue
       const block = toolBlocks[i]
       const decision = gateDecisions[i]
       executions.push(
@@ -2158,6 +2170,16 @@ export class ClaudeByokSession extends BaseSession {
     //      `_dispatchBuiltinTool` to redirect execution into an isolated
     //      environment without touching this loop.
     const effectiveInput = resolvedDecision.updatedInput || input
+    // #9746: a Stop that landed before this call was handed to its executor (an
+    // earlier call in the round was running when it arrived) starts nothing: the
+    // call gets the interrupted result a never-asked call gets.
+    if (signal?.aborted) {
+      return this._interruptedToolResult({
+        messageId,
+        toolUseId,
+        content: 'Interrupted by user before execution',
+      })
+    }
     let dispatchResult
     if (toolName === 'Task') {
       dispatchResult = await this._executeTaskTool({
@@ -2177,11 +2199,19 @@ export class ClaudeByokSession extends BaseSession {
     }
     const { content, isError } = dispatchResult
 
+    // #9746: a call that was running when the person pressed Stop keeps the
+    // output it produced but reads as stopped, not failed (the abort made it
+    // report an error). Same condition as a requested Stop elsewhere: not a
+    // teardown, not an abort cascaded from a parent.
+    const stoppedWhileRunning = isError && signal?.aborted === true &&
+      this._stopRequestedThisTurn && !this._destroying && !this._abortCascaded
+
     this._emitToolResult({
       messageId,
       toolUseId,
       result: content,
       isError,
+      ...(stoppedWhileRunning ? { terminatedReason: 'user_stop' } : {}),
     })
 
     return {
