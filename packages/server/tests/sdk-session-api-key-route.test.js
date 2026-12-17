@@ -446,7 +446,11 @@ describe('claude-sdk on the stored API key (#9747)', () => {
     const row = listProviders().find((p) => p.name === 'claude-sdk').connections[1]
     assert.equal(row.readiness.state, 'blocked')
     assert.ok(row.readiness.message.endsWith('unreadable or not valid JSON'), 'fixed text only')
-    assert.equal(readCredentialJsonField(file, 'anthropicApiKey').reason, `${file} unreadable or not valid JSON`)
+    // Windows reports every file as 0666, so this reader refuses on the mode there
+    // and never reaches the parser.
+    if (process.platform !== 'win32') {
+      assert.equal(readCredentialJsonField(file, 'anthropicApiKey').reason, `${file} unreadable or not valid JSON`)
+    }
   })
 
   it('names the stored key when Anthropic rejects it', () => {

@@ -252,9 +252,19 @@ export async function defaultRunOneShot({ prompt, model, cwd, signal, queryFn = 
   if (signal) options.abortController = abortControllerFromSignal(signal)
 
   const parts = []
-  const stream = apiKey
-    ? await queryOnStoredKey({ prompt, options, queryFn })
-    : queryFn({ prompt, options })
+  const held = apiKey ? holdPrompt(prompt) : null
+  const stream = queryFn({ prompt: held ? held.iterable : prompt, options })
+  if (held) {
+    // #9747: sent only once Claude Code reports the stored key as its credential.
+    try {
+      await assertClaudeUsesApiKey(stream)
+    } catch (err) {
+      held.release(false)
+      stream.close?.()
+      throw err
+    }
+    held.release(true)
+  }
   for await (const msg of stream) {
     if (msg?.type === 'assistant' && Array.isArray(msg.message?.content)) {
       for (const block of msg.message.content) {
@@ -270,25 +280,16 @@ export async function defaultRunOneShot({ prompt, model, cwd, signal, queryFn = 
 }
 
 /**
- * #9747: start the query with the prompt held back, and release it only once
- * Claude Code reports the stored key as its credential.
+ * #9747: a prompt the query can start with but not send yet. `release(false)`
+ * ends it with nothing sent.
  */
-async function queryOnStoredKey({ prompt, options, queryFn }) {
+function holdPrompt(prompt) {
   let release
   const released = new Promise((resolve) => { release = resolve })
-  async function* heldPrompt() {
+  async function* held() {
     if (await released) yield { type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null, session_id: '' }
   }
-  const stream = queryFn({ prompt: heldPrompt(), options })
-  try {
-    await assertClaudeUsesApiKey(stream)
-  } catch (err) {
-    release(false)
-    stream.close?.()
-    throw err
-  }
-  release(true)
-  return stream
+  return { iterable: held(), release }
 }
 
 /**
