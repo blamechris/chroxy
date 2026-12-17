@@ -554,6 +554,23 @@ describe('GitPanel outside-session status rows (#8187)', () => {
     expect(mockRequestGitStage).toHaveBeenCalledExactlyOnceWith(['inside', 'old', 'new', 'copy', 'fresh'])
   })
 
+  it('a server-flagged row with an inside-looking path is not selectable and Stage all leaves it out', () => {
+    render(<GitPanel />)
+    showStatus({
+      unstaged: [{ path: 'inside', status: 'modified' }, { path: 'link-out', status: 'modified', outsideCwd: true }],
+      untracked: ['fresh', 'untracked-link'],
+      untrackedOutsideCwd: ['untracked-link'],
+    } as any)
+    for (const path of ['link-out', 'untracked-link']) {
+      expect(checkbox(path)).toBeDisabled()
+      expect(screen.getByTestId(`git-file-row-${path}`)).toHaveTextContent(/outside this session.s folder/i)
+    }
+    expect(checkbox('inside')).toBeEnabled()
+    expect(checkbox('fresh')).toBeEnabled()
+    fireEvent.click(screen.getAllByText('Stage all')[0]!)
+    expect(mockRequestGitStage).toHaveBeenCalledExactlyOnceWith(['inside', 'fresh'])
+  })
+
   it('Unstage all excludes both directions of cross-boundary rename but preserves inside pairs', () => {
     render(<GitPanel />)
     showStatus({ staged: [

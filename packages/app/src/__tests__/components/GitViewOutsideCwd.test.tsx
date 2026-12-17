@@ -110,6 +110,23 @@ describe('GitView session-folder boundary', () => {
     expect(mockStore.requestGitUnstage).not.toHaveBeenCalled();
   });
 
+  it('blocks rows the server flagged although their path text is inside the folder', () => {
+    show({
+      staged: [{ path: 'staged-link', status: 'modified', outsideCwd: true }],
+      unstaged: [{ path: 'changed-link', status: 'modified', outsideCwd: true }, { path: 'plain.ts', status: 'modified' }],
+      untracked: ['new-link', 'fresh.ts'],
+      untrackedOutsideCwd: ['new-link'],
+    });
+    expectBlocked('Staged modified file staged-link');
+    expectBlocked('Unstaged modified file changed-link');
+    expectBlocked('Untracked file new-link');
+    press('Unstaged modified file plain.ts');
+    press('Untracked file fresh.ts');
+    press('Stage selected files');
+    expect([...mockStore.requestGitStage.mock.calls[0][0]].sort()).toEqual(['fresh.ts', 'plain.ts']);
+    expect(mockStore.requestGitUnstage).not.toHaveBeenCalled();
+  });
+
   it.each(['staged', 'unstaged'] as const)('does not re-select a %s row that left and re-entered the folder', (section) => {
     const label = `${section === 'staged' ? 'Staged' : 'Unstaged'} modified file back.ts`;
     show({ [section]: [{ path: 'back.ts', status: 'modified' }] });

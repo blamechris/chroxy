@@ -58,3 +58,42 @@ describe('git status outside-session selection (#8187)', () => {
     expect(git.expandRenamePathsForStaging(['new'], [{ path: 'new', status: 'modified' }])).toEqual(['new'])
   })
 })
+
+// The server resolves symlinks, which no client can do from the path text (#9156).
+describe('server-reported outsideCwd (#9156)', () => {
+  it('a true flag wins over an inside-looking path', () => {
+    const entry: GitFileStatus = { path: 'link-to-elsewhere', status: 'modified', outsideCwd: true }
+    expect(git.isGitFileOutsideCwd(entry)).toBe(true)
+    expect(git.expandRenamePathsForStaging(['link-to-elsewhere', 'ok'], [entry, { path: 'ok', status: 'modified' }])).toEqual(['ok'])
+  })
+  it('a false flag wins over an outside-looking path', () => {
+    const entry: GitFileStatus = { path: '../back-in', status: 'modified', outsideCwd: false }
+    expect(git.isGitFileOutsideCwd(entry)).toBe(false)
+    expect(git.expandRenamePathsForStaging(['../back-in'], [entry])).toEqual(['../back-in'])
+  })
+  it('an absent flag falls back to the path text (older daemon)', () => {
+    expect(git.isGitFileOutsideCwd({ path: '../x', status: 'modified' })).toBe(true)
+    expect(git.isGitFileOutsideCwd({ path: 'x', status: 'modified' })).toBe(false)
+  })
+  it('an untracked path is outside when listed by the server, or by its text when the server says nothing', () => {
+    expect(git.isGitUntrackedOutsideCwd('link', ['link'])).toBe(true)
+    expect(git.isGitUntrackedOutsideCwd('other', ['link'])).toBe(false)
+    expect(git.isGitUntrackedOutsideCwd('other', [])).toBe(false)
+    expect(git.isGitUntrackedOutsideCwd('../x')).toBe(true)
+    expect(git.isGitUntrackedOutsideCwd('x')).toBe(false)
+  })
+  it('parses the flag and the untracked list, defaulting to none', () => {
+    const parsed = git.handleGitStatusResult({
+      branch: 'main',
+      staged: [],
+      unstaged: [{ path: 'l', status: 'modified', outsideCwd: true }, { path: 'bad', status: 'modified', outsideCwd: 'yes' }],
+      untracked: ['u'],
+      untrackedOutsideCwd: ['u', 7],
+      error: null,
+    })
+    expect(parsed.unstaged).toEqual([{ path: 'l', status: 'modified', outsideCwd: true }])
+    expect(parsed.untrackedOutsideCwd).toEqual(['u'])
+    expect(git.handleGitStatusResult({ branch: 'main', staged: [], unstaged: [], untracked: [], error: null }).untrackedOutsideCwd).toEqual([])
+  })
+})
+

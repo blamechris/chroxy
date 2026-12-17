@@ -4368,6 +4368,7 @@ describe('handleGitStatusResult', () => {
       staged: [{ path: 'a', status: 'modified' }],
       unstaged: [{ path: 'b', status: 'added' }],
       untracked: ['c'],
+      untrackedOutsideCwd: [],
       error: null,
     })
   })
@@ -4397,6 +4398,7 @@ describe('handleGitStatusResult', () => {
       staged: [],
       unstaged: [],
       untracked: [],
+      untrackedOutsideCwd: [],
       error: null,
     })
   })
@@ -4407,6 +4409,7 @@ describe('handleGitStatusResult', () => {
       staged: [],
       unstaged: [],
       untracked: [],
+      untrackedOutsideCwd: [],
       error: null,
     })
   })
@@ -4417,6 +4420,7 @@ describe('handleGitStatusResult', () => {
       staged: [],
       unstaged: [],
       untracked: [],
+      untrackedOutsideCwd: [],
       error: null,
     })
   })
@@ -4427,6 +4431,7 @@ describe('handleGitStatusResult', () => {
       staged: [],
       unstaged: [],
       untracked: [],
+      untrackedOutsideCwd: [],
       error: '',
     })
   })

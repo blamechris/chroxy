@@ -914,6 +914,7 @@ export {
   isGitPathOutsideCwd,
   GIT_OUTSIDE_CWD_HINT,
   isGitFileOutsideCwd,
+  isGitUntrackedOutsideCwd,
   // #7292 — expand a rename entry's selected path to include its
   // oldPath before sending git_stage/git_unstage.
   expandRenamePathsForStaging,

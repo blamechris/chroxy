@@ -2539,6 +2539,33 @@ describe('git result handlers', () => {
       staged: [{ path: 'a.ts', status: 'modified' }],
       unstaged: [{ path: 'b.ts', status: 'added' }],
       untracked: ['c.ts'],
+      untrackedOutsideCwd: [],
+      error: null,
+    });
+  });
+
+  it('passes the server-reported outside-folder flags through to the gitStatus callback (#9156)', () => {
+    const cb = jest.fn();
+    setCallback('gitStatus', cb);
+    setStore(createMockStore({ activeSessionId: 's1', sessions: [], sessionStates: {} }) as any);
+    _testMessageHandler.setContext(createMockConnectionContext());
+
+    _testMessageHandler.handle({
+      type: 'git_status_result',
+      branch: 'main',
+      staged: [],
+      unstaged: [{ path: 'link', status: 'modified', outsideCwd: true }],
+      untracked: ['new-link'],
+      untrackedOutsideCwd: ['new-link'],
+      error: null,
+    });
+
+    expect(cb).toHaveBeenCalledWith({
+      branch: 'main',
+      staged: [],
+      unstaged: [{ path: 'link', status: 'modified', outsideCwd: true }],
+      untracked: ['new-link'],
+      untrackedOutsideCwd: ['new-link'],
       error: null,
     });
   });

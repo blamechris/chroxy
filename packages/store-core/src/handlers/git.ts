@@ -71,6 +71,8 @@ function isGitFileStatus(v: unknown): v is GitFileStatus {
   // #7292 — `oldPath` is OPTIONAL (present only on 'renamed'/'copied'
   // entries): absent is valid, but present-and-wrong-type is not.
   if ('oldPath' in o && o.oldPath !== undefined && typeof o.oldPath !== 'string') return false
+  // #9156 — `outsideCwd` is OPTIONAL the same way.
+  if ('outsideCwd' in o && o.outsideCwd !== undefined && typeof o.outsideCwd !== 'boolean') return false
   return true
 }
 
@@ -192,6 +194,8 @@ export interface GitStatusResultPayload {
   unstaged: GitFileStatus[]
   /** Untracked file paths — validated as array of strings (#3132). Non-strings dropped. */
   untracked: string[]
+  /** #9156 — the untracked paths the server found outside the session folder; [] from an older daemon. */
+  untrackedOutsideCwd: string[]
   /** Error string from the server, or null when missing/non-string. */
   error: string | null
 }
@@ -221,6 +225,11 @@ export function handleGitStatusResult(
       (v): v is string => typeof v === 'string',
       'handleGitStatusResult.untracked',
     ),
+    untrackedOutsideCwd: validateGitElements(
+      parseUnknownArrayField(msg, 'untrackedOutsideCwd'),
+      (v): v is string => typeof v === 'string',
+      'handleGitStatusResult.untrackedOutsideCwd',
+    ),
     error: parseRawStringField(msg, 'error'),
   }
 }
@@ -240,8 +249,22 @@ export function isGitPathOutsideCwd(path: string): boolean {
   return path === '..' || path.startsWith('../') || path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path)
 }
 
-/** A rename must stay selectable as a whole, never as just its inside half. */
+/**
+ * #9156 — an untracked path is outside when the server said so (its real path
+ * leaves the folder, e.g. a symlink pointing out) or, with no word from the
+ * server (older daemon), when the path text says so.
+ */
+export function isGitUntrackedOutsideCwd(path: string, serverOutside?: readonly string[]): boolean {
+  return (serverOutside !== undefined && serverOutside.includes(path)) || isGitPathOutsideCwd(path)
+}
+
+/**
+ * A rename must stay selectable as a whole, never as just its inside half.
+ * #9156 — the server's `outsideCwd` flag, when present, decides; the path text
+ * is only the fallback for an entry from an older daemon.
+ */
 export function isGitFileOutsideCwd(entry: GitFileStatus): boolean {
+  if (typeof entry.outsideCwd === 'boolean') return entry.outsideCwd
   return isGitPathOutsideCwd(entry.path)
     || (entry.status === 'renamed' && entry.oldPath !== undefined && isGitPathOutsideCwd(entry.oldPath))
 }
@@ -276,15 +299,18 @@ export function expandRenamePathsForStaging(
   entries: readonly GitFileStatus[],
 ): string[] {
   const oldPathByPath = new Map<string, string>()
-  const outsideEntries = new Set<string>()
+  // #9156 — a path with a status entry is classified by that entry (the
+  // server's flag first, then the text); only a path with no entry falls back
+  // to the text rule.
+  const outsideByPath = new Map<string, boolean>()
   for (const entry of entries) {
-    if (isGitFileOutsideCwd(entry)) outsideEntries.add(entry.path)
+    outsideByPath.set(entry.path, isGitFileOutsideCwd(entry))
     if (entry.status === 'renamed' && entry.oldPath) oldPathByPath.set(entry.path, entry.oldPath)
   }
   const seen = new Set<string>()
   const out: string[] = []
   for (const path of selectedPaths) {
-    if (isGitPathOutsideCwd(path) || outsideEntries.has(path)) continue
+    if (outsideByPath.get(path) ?? isGitPathOutsideCwd(path)) continue
     const oldPath = oldPathByPath.get(path)
     if (oldPath !== undefined && !seen.has(oldPath)) {
       seen.add(oldPath)

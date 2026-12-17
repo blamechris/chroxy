@@ -21,6 +21,10 @@ export interface GitFileStatus {
   // never set for a 'copied' entry even though git reports its source the
   // same way on the wire.
   oldPath?: string;
+  // #9156 — `true` when the server found this entry's REAL path outside the
+  // session folder (e.g. a symlink pointing out) or unresolvable, so staging it
+  // would be refused. Absent from an older daemon: the path text then decides.
+  outsideCwd?: boolean;
 }
 
 export interface GitBranch {
