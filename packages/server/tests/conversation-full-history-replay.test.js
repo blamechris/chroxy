@@ -54,6 +54,7 @@ function build(historyEntries, { ws = makeOpenWs(), managerOverrides = {}, sourc
   const reseeds = []
   const resends = [] // #7457
   const order = [] // #8357: the order the two repair lanes ran in
+  const snapshots = [] // #9734
   const { manager } = createMockSessionManager([{ id: 'sess-1', name: 'Work', cwd: '/repo' }])
   manager.getFullHistoryAsync = async () => (
     legacyArrayShape ? historyEntries : { entries: historyEntries, source, truncated }
@@ -75,8 +76,10 @@ function build(historyEntries, { ws = makeOpenWs(), managerOverrides = {}, sourc
     resendPendingQuestions: (_ws, sid) => { resends.push(sid); order.push('questions') },
     // #8340: the permission-card repair lane.
     resendPendingPermissions: () => { order.push('permissions') },
+    // #9734: the queue snapshot, the last link after the end frame.
+    sendOutgoingQueueSnapshot: (_ws, sid) => { snapshots.push({ sid, afterEnd: sends.some(m => m.type === 'history_replay_end'), framesBefore: sends.length }); order.push('snapshot') },
   })
-  return { ctx, sends, ws, reseeds, resends, order }
+  return { ctx, sends, ws, reseeds, resends, order, snapshots }
 }
 
 const client = () => ({ id: 'c1', activeSessionId: 'sess-1' })
@@ -443,7 +446,35 @@ describe('#7460 — request_full_history sends under the same chunk + bufferedAm
     await handler(ws, client(), { type: 'request_full_history' }, ctx)
     await turn(10)
 
-    assert.deepEqual(order, ['permissions', 'questions'])
+    assert.deepEqual(order, ['permissions', 'questions', 'snapshot'])
+  })
+
+  // #9734 -- `request_full_history` targets a LIVE session, and its end frame swaps
+  // the client's message list, so the queue snapshot goes AFTER that frame, once,
+  // as the last link (a failed re-send cannot drop it).
+  it('sends the outgoing-queue snapshot once, after history_replay_end (#9734)', async () => {
+    const history = [{ type: 'user_input', content: 'hi', timestamp: 1, _seq: 1 }]
+    const { ctx, ws, sends, snapshots } = build(history)
+
+    await handler(ws, client(), { type: 'request_full_history' }, ctx)
+    await turn(10)
+
+    assert.equal(snapshots.length, 1)
+    assert.equal(snapshots[0].sid, 'sess-1')
+    assert.equal(snapshots[0].afterEnd, true, 'the end frame was already on the wire')
+    assert.equal(snapshots[0].framesBefore, sends.length, 'and nothing followed the snapshot but it')
+  })
+
+  it('still sends the snapshot when a permission or question re-send throws (#9734)', async () => {
+    const history = [{ type: 'user_input', content: 'hi', timestamp: 1, _seq: 1 }]
+    const { ctx, ws, snapshots } = build(history)
+    ctx.transport.resendPendingPermissions = () => { throw new Error('boom') }
+    ctx.transport.resendPendingQuestions = () => { throw new Error('boom') }
+
+    await handler(ws, client(), { type: 'request_full_history' }, ctx).catch(() => {})
+    await turn(10)
+
+    assert.equal(snapshots.length, 1)
   })
 
   it('stops sending when the socket closes while parked on back-pressure', async () => {
@@ -828,6 +859,7 @@ describe('#7507 — the JSONL heal is gated on LIVENESS, and a pending backgroun
       reseedActiveAgents: () => {},
       resendPendingQuestions: () => {},
       resendPendingPermissions: () => {},
+      sendOutgoingQueueSnapshot: () => {},
     })
     return { ctx, sends, session, ws: makeOpenWs() }
   }

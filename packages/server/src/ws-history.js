@@ -1647,18 +1647,6 @@ export function sendSessionInfo(ctx, ws, sessionId, opts = {}) {
     const snapshot = session.getActivitySnapshot()
     send(ws, { ...snapshot, sessionId })
   }
-
-  // #9734: snapshot-on-subscribe for the outgoing-message queue. `message_queued`
-  // and `message_dequeued` are live deltas that are never replayed, so a client
-  // that was offline while its queued follow-up left the queue (a Stop from
-  // another page, a flush) would keep the "Queued" badge for ever. This tells it
-  // what is queued now and how recent entries left. Transient: not recorded in
-  // history. Sent on the same path, and so to the same clients and under the same
-  // delivery lists, as the session's other snapshots; it names only THIS session's
-  // ids (the queue is per session), stamped with the canonical sessionId.
-  if (typeof session.getOutgoingQueueSnapshot === 'function') {
-    send(ws, { type: 'outgoing_queue_snapshot', ...session.getOutgoingQueueSnapshot(), sessionId })
-  }
 }
 
 /**
@@ -1774,6 +1762,44 @@ function readProviderList(session, sessionId, method) {
     log.error(`Replay follow-up ${method}() failed on session ${sessionId}: ${err?.message || err} -- skipping it, the replay still finishes`)
     return []
   }
+}
+
+/**
+ * #9734 -- tell ONE client what a live session's outgoing queue holds now and how
+ * recent entries left it, as a LIVE frame sent AFTER the replay's
+ * `history_replay_end`.
+ *
+ * `message_queued` and `message_dequeued` are live deltas that are never replayed,
+ * so a client that was offline while its queued follow-up left the queue (a Stop
+ * from another page, a flush) would keep the "Queued" badge for ever. The frame is
+ * transient (not recorded in history) and names only THIS session's ids.
+ *
+ * Sent after the end frame, never before it, for the reason `finishReplay` sends
+ * pending prompts there: a full-rebuild replay swaps the client's message list at
+ * `history_replay_end`, which drops a "Not sent" notice written to it earlier. The
+ * client also ignores the frame while a replay window of the session is open.
+ *
+ * Sent wherever a LIVE session's replay ends (`replayHistory`, including its
+ * empty-history exit, and `request_full_history`). Not sent for the closed
+ * conversation transcript, whose id is not a session and has no queue, nor from
+ * `sendSessionInfo`: the snapshot would reach a full-rebuild client before the
+ * swap that discards what it wrote.
+ *
+ * A provider that does not extend BaseSession can lack the method: that is logged
+ * and skipped, never thrown out of a replay continuation (#7509 F7).
+ */
+export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
+  const { sessionManager, send } = ctx
+  const session = sessionManager?.getSession(sessionId)?.session
+  if (!session) return
+  let snapshot
+  try {
+    snapshot = session.getOutgoingQueueSnapshot()
+  } catch (err) {
+    log.error(`Outgoing queue snapshot failed on session ${sessionId}: ${err?.message || err} -- skipping it`)
+    return
+  }
+  send(ws, { type: 'outgoing_queue_snapshot', ...snapshot, sessionId })
 }
 
 /**
@@ -1966,7 +1992,12 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     // received the live broadcast (it was not subscribed when the request was
     // raised) still needs the prompt, and an in-place update by `requestId`
     // makes the re-send free for one that did.
-    resendPendingPermissionsForSession(ctx, ws, sessionId)
+    try {
+      resendPendingPermissionsForSession(ctx, ws, sessionId)
+    } finally {
+      // #9734: no replay window, so the snapshot applies at once.
+      sendOutgoingQueueSnapshot(ctx, ws, sessionId)
+    }
     return
   }
 
@@ -2016,30 +2047,36 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     // reconnecting client holds the re-sent question with no permission to gate
     // it, and can show and answer it before the permission lands: not a
     // millisecond race, a whole resend apart.
+    // #9734: the outgoing-queue snapshot is its OWN link, last, after the end frame:
+    // a failed permission or question re-send cannot drop it, and it cannot drop them.
     try {
-      // #9021: an INCOMPLETE end names the gap and carries NO `latestSeq`. The
-      // client leaves "replaying" but must not adopt a cursor past an entry it
-      // never received (a later delta reconnect would skip it for good); with no
-      // `latestSeq` an older client advances nothing either. Pairs with
-      // `handleHistoryReplayEnd` in store-core.
-      // ONE producer site: `pending-question-resend.test.js` pins the count.
-      send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? incompleteInfo : { latestSeq }) })
-      reseedActiveAgents(ctx, ws, sessionId)
-    } finally {
       try {
-        // #8328: AFTER the end frame. A full-rebuild replay swaps in a
-        // history-only message list at `history_replay_end`, dropping the live
-        // permission card the client held for this session; `permission_request`
-        // is transient, so the replay itself cannot restore it. Sent after the
-        // swap, the re-send lands on the rebuilt list and is kept.
-        resendPendingPermissionsForSession(ctx, ws, sessionId)
+        // #9021: an INCOMPLETE end names the gap and carries NO `latestSeq`. The
+        // client leaves "replaying" but must not adopt a cursor past an entry it
+        // never received (a later delta reconnect would skip it for good); with no
+        // `latestSeq` an older client advances nothing either. Pairs with
+        // `handleHistoryReplayEnd` in store-core.
+        // ONE producer site: `pending-question-resend.test.js` pins the count.
+        send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? incompleteInfo : { latestSeq }) })
+        reseedActiveAgents(ctx, ws, sessionId)
       } finally {
-        // #7457: AFTER the end frame, never before it. The client's replay-end
-        // sweep has already run by the time this lands, which is the entire
-        // reason a still-pending question survives the reconnect. In its own
-        // `finally` so a failed permission re-send cannot lose the question.
-        resendPendingQuestions(ctx, ws, sessionId)
+        try {
+          // #8328: AFTER the end frame. A full-rebuild replay swaps in a
+          // history-only message list at `history_replay_end`, dropping the live
+          // permission card the client held for this session; `permission_request`
+          // is transient, so the replay itself cannot restore it. Sent after the
+          // swap, the re-send lands on the rebuilt list and is kept.
+          resendPendingPermissionsForSession(ctx, ws, sessionId)
+        } finally {
+          // #7457: AFTER the end frame, never before it. The client's replay-end
+          // sweep has already run by the time this lands, which is the entire
+          // reason a still-pending question survives the reconnect. In its own
+          // `finally` so a failed permission re-send cannot lose the question.
+          resendPendingQuestions(ctx, ws, sessionId)
+        }
       }
+    } finally {
+      sendOutgoingQueueSnapshot(ctx, ws, sessionId)
     }
   }
 

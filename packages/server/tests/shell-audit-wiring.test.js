@@ -142,6 +142,7 @@ if (typeof mock.module !== 'function') {
       sendSessionInfo: createSpy(),
       reseedActiveAgents: createSpy(), // #7340
       resendPendingQuestions: createSpy(), // #7457
+      sendOutgoingQueueSnapshot: createSpy(), // #9734
       sessionManager: {
         listSessions: createSpy(() => []),
         getSession: createSpy((id) => createdSessions.get(id)),
@@ -188,6 +189,7 @@ if (typeof mock.module !== 'function') {
         sendSessionInfo: createSpy(),
         reseedActiveAgents: createSpy(), // #7340
         resendPendingQuestions: createSpy(), // #7457
+        sendOutgoingQueueSnapshot: createSpy(), // #9734
         sessionManager: {
           listSessions: createSpy(() => []),
           getSession: createSpy((id) => createdSessions.get(id)),

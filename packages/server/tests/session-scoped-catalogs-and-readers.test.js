@@ -279,6 +279,7 @@ describe('request_full_history reports a refusal for load', () => {
       ...makeSessionIndexCtx(),
       reseedActiveAgents: createSpy(),
       resendPendingQuestions: createSpy(),
+      sendOutgoingQueueSnapshot: createSpy(), // #9734
       resendPendingPermissions: createSpy(),
       sessionManager: {
         getSession: () => ({ session: {}, cwd: '/tmp/x' }),

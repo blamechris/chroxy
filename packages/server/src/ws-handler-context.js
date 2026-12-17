@@ -49,6 +49,7 @@
  * @property {(ws: any, sessionId: string) => void} sendSessionInfo - Send a session_info envelope.
  * @property {(ws: any, sessionId: string) => void} replayHistory - Replay a session's history to a client.
  * @property {(ws: any, sessionId: string) => void} reseedActiveAgents - Re-assert a session's live subagents after a replay wiped the client's list (#7340).
+ * @property {(ws: any, sessionId: string) => void} sendOutgoingQueueSnapshot - Tell a client what a live session's outgoing queue holds, after a replay's `history_replay_end` (#9734).
  * @property {(ws: any, sessionId: string) => void} resendPendingQuestions - Re-assert the AskUserQuestions a session is still blocked on, after a replay's `history_replay_end` let the client's sweep stamp them '(resolved)' (#7457).
  * @property {(ws: any, sessionId: string) => void} resendPendingPermissions - Re-assert the permission prompts a session is still blocked on, after a full-rebuild replay's `history_replay_end` swapped away the live card (#8328, #8340). Honours the session-bound-client guard (#8342).
  * @property {(client: object) => boolean} isConnectionAuthorized - True only while the connection is still authenticated AND the credential it authenticated with is still valid. Handlers call it after every await and before any side effect, because a suspended handler keeps its `client` after the connection has ended.
@@ -145,6 +146,7 @@ export const CTX_NAMESPACES = {
     'replayHistory',
     'reseedActiveAgents',
     'resendPendingQuestions',
+    'sendOutgoingQueueSnapshot',
     'resendPendingPermissions',
     'isConnectionAuthorized',
     'clients',

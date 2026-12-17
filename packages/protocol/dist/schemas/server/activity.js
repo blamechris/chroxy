@@ -308,4 +308,7 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
         clientMessageId: z.string().min(1).max(128),
         reason: z.enum(['flush', 'interrupted', 'cancelled']),
     })).max(50),
+    // True only while no record has ever been dropped from `recentlyDequeued`, so an
+    // id absent from both lists never ran. Absent means "not complete".
+    recentlyDequeuedComplete: z.boolean().optional(),
 }).passthrough();

@@ -39,6 +39,7 @@ function makeCtx(overrides = {}) {
     sendSessionInfo: mock.fn(),
     reseedActiveAgents: mock.fn(), // #7340
     resendPendingQuestions: mock.fn(), // #7457
+    sendOutgoingQueueSnapshot: mock.fn(), // #9734
     primaryClients: new Map(),
     updatePrimary: mock.fn(),
     checkpointManager: { createCheckpoint: mock.fn(() => Promise.resolve()) },

@@ -17,6 +17,7 @@ function run(msg) {
     sendSessionInfo: createSpy(),
     reseedActiveAgents: createSpy(),
     resendPendingQuestions: createSpy(),
+    sendOutgoingQueueSnapshot: createSpy(), // #9734
     sessionManager: {
       listSessions: createSpy(() => []),
       getSession: createSpy(() => ({ name: 'n', cwd: '/x', session: { resumeSessionId: null } })),

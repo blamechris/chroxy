@@ -27,6 +27,7 @@ function gateCtx({ requireApproval, store, createSession, enabled = true }) {
     sendSessionInfo: createSpy(),
     reseedActiveAgents: createSpy(), // #7340
     resendPendingQuestions: createSpy(), // #7457
+    sendOutgoingQueueSnapshot: createSpy(), // #9734
     config: { userShell: { enabled, requireApproval } },
     sessionManager: {
       listSessions: () => [],

@@ -200,6 +200,8 @@ export const OUTGOING_QUEUE_MAX = 10
 // #9734: how many recent dequeue outcomes a session remembers for a subscribing
 // client (oldest dropped first). Bounded like the queue itself.
 export const RECENT_DEQUEUES_MAX = 50
+/** The longest `clientMessageId` the `outgoing_queue_snapshot` schema accepts (protocol: `.max(128)`). */
+export const SNAPSHOT_ID_MAX = 128
 
 /**
  * #8281: handoff-blocker codes that are reported but advisory. A caller decides
@@ -833,6 +835,10 @@ export class BaseSession extends EventEmitter {
     // missed the live `message_dequeued` frames can learn their outcome on
     // subscribe (see getOutgoingQueueSnapshot). In memory only, like the queue.
     this._recentDequeues = []
+    // #9734: false from the first time a record had to be dropped to stay within
+    // RECENT_DEQUEUES_MAX. While true, an id that is in neither list was never
+    // here, so the snapshot may say so (`recentlyDequeuedComplete`).
+    this._recentDequeuesComplete = true
     // #9734: the ids of the queued entries that carry one, in queue order. An
     // index kept beside `_outgoingQueue` (appended at enqueue, removed by
     // `_emitMessageDequeued`, emptied with the queue) so the snapshot never has
@@ -1422,6 +1428,7 @@ export class BaseSession extends EventEmitter {
       this._recentDequeues.push({ clientMessageId, reason })
       if (this._recentDequeues.length > RECENT_DEQUEUES_MAX) {
         this._recentDequeues.splice(0, this._recentDequeues.length - RECENT_DEQUEUES_MAX)
+        this._recentDequeuesComplete = false
       }
     }
     this.emit('message_dequeued', payload)
@@ -1429,17 +1436,26 @@ export class BaseSession extends EventEmitter {
 
   /**
    * #9734: what the outgoing queue holds now and how recent entries left it, for
-   * the `outgoing_queue_snapshot` a subscribing client is sent.
+   * the `outgoing_queue_snapshot` a client is sent after a replay.
    *
-   * @returns {{ queuedClientMessageIds: string[], queueLength: number, recentlyDequeued: Array<{ clientMessageId: string, reason: string }> }}
+   * An id the schema would refuse (empty, or longer than SNAPSHOT_ID_MAX; the
+   * orchestration turn driver builds ids of its own with no cap) is left out of
+   * both lists, so the frame always satisfies its own schema. No client holds
+   * such an id: it could not have been echoed to one.
+   *
+   * `recentlyDequeuedComplete` is true only while no record has ever been dropped
+   * from the list, which is what lets a client treat an id absent from both lists
+   * as one that never ran.
+   *
+   * @returns {{ queuedClientMessageIds: string[], queueLength: number, recentlyDequeued: Array<{ clientMessageId: string, reason: string }>, recentlyDequeuedComplete: boolean }}
    */
   getOutgoingQueueSnapshot() {
-    // `?.` / `??`: a session object whose prototype was swapped after construction
-    // (a test double) never ran the constructor that creates these fields.
+    const fits = (id) => typeof id === 'string' && id.length >= 1 && id.length <= SNAPSHOT_ID_MAX
     return {
-      queuedClientMessageIds: this._queuedClientMessageIds?.slice() ?? [],
-      queueLength: this._outgoingQueue?.length ?? 0,
-      recentlyDequeued: this._recentDequeues?.map((d) => ({ ...d })) ?? [],
+      queuedClientMessageIds: this._queuedClientMessageIds.filter(fits),
+      queueLength: this._outgoingQueue.length,
+      recentlyDequeued: this._recentDequeues.filter((d) => fits(d.clientMessageId)).map((d) => ({ ...d })),
+      recentlyDequeuedComplete: this._recentDequeuesComplete,
     }
   }
 

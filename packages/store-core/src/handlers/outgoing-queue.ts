@@ -491,27 +491,36 @@ function parseSnapshotIds(raw: unknown): string[] | null {
 
 /**
  * #9734 — reconcile the queue against an `outgoing_queue_snapshot` (wire shape
- * `{ sessionId, queuedClientMessageIds, queueLength, recentlyDequeued }`), which
- * the server sends on subscribe because `message_queued` / `message_dequeued`
- * are live deltas a reconnecting client never saw.
+ * `{ sessionId, queuedClientMessageIds, queueLength, recentlyDequeued,
+ * recentlyDequeuedComplete? }`), which the server sends once the history replay
+ * has ended, because `message_queued` / `message_dequeued` are live deltas a
+ * reconnecting client never saw.
  *
  * For each entry this client holds:
- *   - `'pending'` (not yet acknowledged): untouched. It may never have reached the
- *     server; the send path owns it.
- *   - `'confirmed'` and listed in `queuedClientMessageIds`: untouched.
- *   - `'confirmed'`, not listed: the server no longer holds it. It leaves exactly
- *     as a live `message_dequeued` with the recorded reason would have removed it
- *     (this builds that very handler per entry, so `interrupted` gives the same
- *     "Not sent" notice and `flush` / `cancelled` the same removal). With no
- *     record (the daemon restarted, which empties the in-memory queue, or the
- *     record rolled over) it is treated as `interrupted`: the transcript cannot
- *     say which happened, because the server records a follow-up's user message
- *     when it ADMITS it, not when it leaves the queue, so a copy in the replayed
- *     transcript proves nothing about delivery.
+ *   - listed in `queuedClientMessageIds`: the server holds it. A `'pending'` one
+ *     becomes `'confirmed'` (its acknowledgement was lost while the page was
+ *     away); a `'confirmed'` one is untouched.
+ *   - NOT listed, with a recorded reason (`recentlyDequeued`), `'pending'` or
+ *     `'confirmed'`: the server held it and has let it go. It leaves exactly as
+ *     a live `message_dequeued` with that reason would have removed it (this
+ *     builds that very handler per entry, so `interrupted` gives the same "Not
+ *     sent" notice and `flush` / `cancelled` the same removal). A pending entry
+ *     counts: the cut can swallow the acknowledgement as well as the dequeue.
+ *   - NOT listed, no record, `'pending'`: untouched. It may never have reached
+ *     the server; the send path owns it.
+ *   - NOT listed, no record, `'confirmed'`: the record is gone. When the server
+ *     says its list is complete (`recentlyDequeuedComplete === true`: nothing was
+ *     ever dropped from it, so the absence is real) the entry never ran and is
+ *     treated as `interrupted` (the daemon restarted, which empties the in-memory
+ *     queue). Otherwise the entry may have run, so it leaves quietly, as a flush
+ *     does, and the page never claims "Not sent". The transcript cannot settle
+ *     it: the server records a follow-up's user message when it ADMITS it, not
+ *     when it leaves the queue.
  *   - a `'confirmed'` entry with no `clientMessageId` cannot be matched: untouched.
  *
  * Returns null (state untouched) for a malformed payload, and while the session's
- * history replay window is open: only a live frame describes the queue now.
+ * history replay window is open: only a frame sent after the replay describes the
+ * queue now.
  */
 export function handleOutgoingQueueSnapshot(
   msg: Record<string, unknown>,
@@ -533,22 +542,42 @@ export function handleOutgoingQueueSnapshot(
       reasons.set(clientMessageId, reason as DequeueReason)
     }
   }
+  const complete = msg.recentlyDequeuedComplete === true
+  const hasId = (m: QueuedSessionMessage): m is QueuedSessionMessage & { clientMessageId: string } =>
+    typeof m.clientMessageId === 'string' && m.clientMessageId.length > 0
   const departed = (current: QueuedSessionMessage[]) =>
     current.filter(
-      (m) => m.status === 'confirmed' && m.clientMessageId !== undefined && !queuedIds.has(m.clientMessageId),
+      (m) =>
+        hasId(m) &&
+        !queuedIds.has(m.clientMessageId) &&
+        (m.status === 'confirmed' || reasons.has(m.clientMessageId)),
     )
   const dequeueFor = (m: QueuedSessionMessage) =>
     handleMessageDequeued(
-      { sessionId, clientMessageId: m.clientMessageId, reason: reasons.get(m.clientMessageId as string) ?? 'interrupted' },
+      {
+        sessionId,
+        clientMessageId: m.clientMessageId,
+        reason: reasons.get(m.clientMessageId as string) ?? (complete ? 'interrupted' : 'flush'),
+      },
       activeSessionId,
     )
   return {
     sessionId,
     applyTo: (current) => {
       const gone = departed(current)
-      if (gone.length === 0) return { queuedMessages: current }
+      const unconfirmed = current.some(
+        (m) => m.status === 'pending' && hasId(m) && queuedIds.has(m.clientMessageId),
+      )
+      if (gone.length === 0 && !unconfirmed) return { queuedMessages: current }
       let next = current
       for (const m of gone) next = dequeueFor(m).applyTo(next).queuedMessages
+      if (unconfirmed) {
+        next = next.map((m) =>
+          m.status === 'pending' && hasId(m) && queuedIds.has(m.clientMessageId)
+            ? { ...m, status: 'confirmed' as const }
+            : m,
+        )
+      }
       return { queuedMessages: next }
     },
     discardNotice: (state, now) => {

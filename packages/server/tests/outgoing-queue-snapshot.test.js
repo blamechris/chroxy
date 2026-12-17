@@ -1,7 +1,11 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { BaseSession, OUTGOING_QUEUE_MAX, RECENT_DEQUEUES_MAX } from '../src/base-session.js'
-import { sendSessionInfo } from '../src/ws-history.js'
+import { sendSessionInfo, sendPostAuthInfo, replayHistory, sendOutgoingQueueSnapshot as sendOutgoingQueueSnapshotFor } from '../src/ws-history.js'
+import { sessionHandlers } from '../src/handlers/session-handlers.js'
+import { conversationHandlers } from '../src/handlers/conversation-handlers.js'
+import { createMockSessionManager, nsCtx } from './test-helpers.js'
+import '../src/providers.js'
 import { frameForBoundClient } from '../src/outgoing-policy.js'
 import { PRINCIPAL_OUTGOING_DENIED, PRINCIPAL_OUTGOING_ALLOWED } from '../src/principal-policy.js'
 import { ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
@@ -35,21 +39,34 @@ class FakeSession extends BaseSession {
 
 const tick = () => new Promise((resolve) => process.nextTick(resolve))
 
-function managerFor(sessions) {
-  return {
-    getSession: (id) => (sessions[id] ? { session: sessions[id], provider: 'claude-sdk' } : undefined),
-  }
+const HISTORY = [
+  { type: 'user_input', content: 'hi', timestamp: 1, _seq: 1 },
+  { type: 'response', content: 'hello', timestamp: 2, _seq: 2 },
+]
+
+/** A manager whose live sessions are the given ones, with a fixed history. */
+function managerFor(sessions, history = HISTORY) {
+  const { manager, sessionsMap } = createMockSessionManager(
+    Object.keys(sessions).map((id) => ({ id, name: id, cwd: '/w', provider: 'claude-sdk' })),
+  )
+  for (const [id, session] of Object.entries(sessions)) sessionsMap.get(id).session = session
+  manager.getHistory = () => history
+  manager.isHistoryTruncated = () => false
+  manager.getFullHistoryAsync = async () => ({ entries: history, source: 'ring', truncated: false })
+  return manager
 }
 
+const flush = async () => { for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r)) }
+const fakeWs = () => ({ readyState: 1, send: () => {}, close: () => {}, bufferedAmount: 0 })
+const typesOf = (frames) => frames.map((f) => f.type)
+const snapshotsOf = (frames) => frames.filter((f) => f.type === 'outgoing_queue_snapshot')
+
+/** What a client receives when it re-reads a live session through the real replay. */
 function subscribe(sessions, sessionId) {
   const frames = []
-  sendSessionInfo(
-    { sessionManager: managerFor(sessions), send: (_ws, msg) => frames.push(msg), clients: new Map() },
-    {},
-    sessionId,
-    { skipModels: true },
-  )
-  return frames.filter((f) => f.type === 'outgoing_queue_snapshot')
+  const ctx = { sessionManager: managerFor(sessions), send: (_ws, msg) => frames.push(msg), clients: new Map() }
+  replayHistory(ctx, fakeWs(), sessionId)
+  return new Promise((resolve) => setImmediate(() => setImmediate(() => resolve(snapshotsOf(frames)))))
 }
 
 function busyWithQueue(...ids) {
@@ -60,9 +77,9 @@ function busyWithQueue(...ids) {
 }
 
 describe('outgoing_queue_snapshot (#9734)', () => {
-  it('lists the queued ids in queue order, with the queue length', () => {
+  it('lists the queued ids in queue order, with the queue length', async () => {
     const s = busyWithQueue('m1', 'm2')
-    const [frame, ...rest] = subscribe({ s1: s }, 's1')
+    const [frame, ...rest] = await subscribe({ s1: s }, 's1')
     assert.equal(rest.length, 0, 'exactly one frame per subscribe')
     assert.deepEqual(frame.queuedClientMessageIds, ['m1', 'm2'])
     assert.equal(frame.queueLength, 2)
@@ -71,20 +88,20 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, 'the schema accepts what the server builds')
   })
 
-  it('counts an entry with no id in queueLength but does not list it', () => {
+  it('counts an entry with no id in queueLength but does not list it', async () => {
     const s = busyWithQueue('m1')
     s.sendMessage('anonymous')
-    const [frame] = subscribe({ s1: s }, 's1')
+    const [frame] = await subscribe({ s1: s }, 's1')
     assert.deepEqual(frame.queuedClientMessageIds, ['m1'])
     assert.equal(frame.queueLength, 2)
   })
 
-  it('after an interrupt clears the queue, the ids are in the record as interrupted', () => {
+  it('after an interrupt clears the queue, the ids are in the record as interrupted', async () => {
     const s = busyWithQueue('m1', 'm2')
     const live = []
     s.on('message_dequeued', (e) => live.push(e))
     s.clearOutgoingQueue()
-    const [frame] = subscribe({ s1: s }, 's1')
+    const [frame] = await subscribe({ s1: s }, 's1')
     assert.deepEqual(frame.queuedClientMessageIds, [])
     assert.equal(frame.queueLength, 0)
     assert.deepEqual(frame.recentlyDequeued, [
@@ -99,15 +116,15 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     const s = busyWithQueue('m1', 'm2')
     s.completeTurn()
     await tick()
-    const [frame] = subscribe({ s1: s }, 's1')
+    const [frame] = await subscribe({ s1: s }, 's1')
     assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'flush' }])
     assert.deepEqual(frame.queuedClientMessageIds, ['m2'])
   })
 
-  it('records a per-item cancel', () => {
+  it('records a per-item cancel', async () => {
     const s = busyWithQueue('m1', 'm2')
     s.cancelQueuedMessage('m1')
-    const [frame] = subscribe({ s1: s }, 's1')
+    const [frame] = await subscribe({ s1: s }, 's1')
     assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'cancelled' }])
     assert.deepEqual(frame.queuedClientMessageIds, ['m2'])
   })
@@ -118,41 +135,41 @@ describe('outgoing_queue_snapshot (#9734)', () => {
     s.sendMessage('later', undefined, { clientMessageId: 'm1', admitAtFlush: () => false })
     s.completeTurn()
     await tick()
-    const [frame] = subscribe({ s1: s }, 's1')
+    const [frame] = await subscribe({ s1: s }, 's1')
     assert.deepEqual(frame.recentlyDequeued, [{ clientMessageId: 'm1', reason: 'cancelled' }])
   })
 
-  it('never keeps more than the newest 50 outcomes, oldest dropped', () => {
+  it('never keeps more than the newest 50 outcomes, oldest dropped', async () => {
     const s = new FakeSession()
     const total = RECENT_DEQUEUES_MAX + 7
     for (let i = 0; i < total; i++) {
       s._outgoingQueue.push({ prompt: 'p', attachments: undefined, sendOptions: { clientMessageId: `id-${i}` } })
       s.cancelQueuedMessage(`id-${i}`)
     }
-    const [frame] = subscribe({ s1: s }, 's1')
+    const [frame] = await subscribe({ s1: s }, 's1')
     assert.equal(frame.recentlyDequeued.length, RECENT_DEQUEUES_MAX)
     assert.equal(frame.recentlyDequeued[0].clientMessageId, 'id-7')
     assert.equal(frame.recentlyDequeued[RECENT_DEQUEUES_MAX - 1].clientMessageId, `id-${total - 1}`)
     assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success)
   })
 
-  it('a subscribe to another session never carries these ids', () => {
+  it('a subscribe to another session never carries these ids', async () => {
     const s1 = busyWithQueue('only-in-s1')
     s1.clearOutgoingQueue()
     s1.sendMessage('again', undefined, { clientMessageId: 'still-s1' })
     const s2 = new FakeSession()
-    const [frame] = subscribe({ s1, s2 }, 's2')
+    const [frame] = await subscribe({ s1, s2 }, 's2')
     assert.equal(frame.sessionId, 's2')
     assert.deepEqual(frame.queuedClientMessageIds, [])
     assert.deepEqual(frame.recentlyDequeued, [])
     assert.ok(!JSON.stringify(frame).includes('s1'), 'no trace of the other session')
   })
 
-  it('the queue cap in the schema covers what the session can hold', () => {
+  it('the queue cap in the schema covers what the session can hold', async () => {
     const s = new FakeSession()
     s.sendMessage('first')
     for (let i = 0; i < OUTGOING_QUEUE_MAX; i++) s.sendMessage('x', undefined, { clientMessageId: `q-${i}` })
-    const [frame] = subscribe({ s1: s }, 's1')
+    const [frame] = await subscribe({ s1: s }, 's1')
     assert.equal(frame.queuedClientMessageIds.length, OUTGOING_QUEUE_MAX)
     assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, 'a full queue still fits the schema')
   })
@@ -173,4 +190,180 @@ describe('outgoing_queue_snapshot (#9734)', () => {
       assert.equal(inAllowed('outgoing_queue_snapshot'), inAllowed('message_queued'))
     })
   })
+
+  it('says its record is complete until one has had to be dropped', async () => {
+    const s = busyWithQueue('m1')
+    s.cancelQueuedMessage('m1')
+    const [fresh] = await subscribe({ s1: s }, 's1')
+    assert.equal(fresh.recentlyDequeuedComplete, true)
+    for (let i = 0; i < RECENT_DEQUEUES_MAX; i++) {
+      s._outgoingQueue.push({ prompt: 'p', attachments: undefined, sendOptions: { clientMessageId: `id-${i}` } })
+      s.cancelQueuedMessage(`id-${i}`)
+    }
+    const [rolled] = await subscribe({ s1: s }, 's1')
+    assert.equal(rolled.recentlyDequeued.length, RECENT_DEQUEUES_MAX)
+    assert.equal(rolled.recentlyDequeuedComplete, false, 'the oldest record was dropped to make room')
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(rolled).success)
+  })
+
+  it('leaves out of both lists an id the schema would refuse, through the queue API', async () => {
+    const s = new FakeSession()
+    s.sendMessage('first')
+    const tooLong = `orch-${'x'.repeat(200)}`
+    s.sendMessage('a', undefined, { clientMessageId: tooLong })
+    s.sendMessage('b', undefined, { clientMessageId: 'ok-1' })
+    s.sendMessage('c', undefined, { clientMessageId: 'x'.repeat(128) })
+    let [frame] = await subscribe({ s1: s }, 's1')
+    assert.deepEqual(frame.queuedClientMessageIds, ['ok-1', 'x'.repeat(128)])
+    assert.equal(frame.queueLength, 3, 'it still counts everything queued')
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success)
+    s.clearOutgoingQueue()
+    ;[frame] = await subscribe({ s1: s }, 's1')
+    assert.deepEqual(frame.recentlyDequeued.map((d) => d.clientMessageId), ['ok-1', 'x'.repeat(128)])
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, 'the frame satisfies its own schema')
+  })
 })
+
+/**
+ * Where the frame goes, in the order a real socket receives it. It must follow the
+ * replay's `history_replay_end`: a full rebuild swaps the client's message list
+ * there, which discards anything written to it earlier.
+ */
+describe('outgoing_queue_snapshot goes after the replay, once per replay (#9734)', () => {
+  const afterEnd = (frames) => {
+    const types = typesOf(frames)
+    const end = types.lastIndexOf('history_replay_end')
+    const at = types.indexOf('outgoing_queue_snapshot')
+    assert.ok(end >= 0, `precondition: the replay ended; got ${JSON.stringify(types)}`)
+    assert.equal(snapshotsOf(frames).length, 1, `exactly one snapshot; got ${JSON.stringify(types)}`)
+    assert.ok(at > end, `the snapshot follows history_replay_end; got ${JSON.stringify(types)}`)
+    assert.ok(types.indexOf('history_replay_start') < end)
+  }
+
+  function replayCtx(session, history = HISTORY) {
+    const frames = []
+    const manager = managerFor({ s1: session }, history)
+    const clients = new Map()
+    const hctx = {
+      sessionManager: manager,
+      send: (_ws, msg) => frames.push(msg),
+      broadcast: () => {},
+      clients,
+      permissions: { resendPendingPermissions: () => {} },
+    }
+    return { frames, manager, clients, hctx }
+  }
+
+  it('connect (sendPostAuthInfo + replay): once, after the end frame, and not from sendSessionInfo', async () => {
+    const s = busyWithQueue('m1')
+    s.clearOutgoingQueue()
+    const { frames, manager, clients, hctx } = replayCtx(s)
+    const ws = fakeWs()
+    clients.set(ws, { id: 'c1', activeSessionId: null, subscribedSessionIds: new Set(), encryptionPending: false, postAuthQueue: null, _flushing: false, _flushOverflow: null, socketIp: '127.0.0.1' })
+    Object.assign(hctx, {
+      defaultSessionId: 's1', serverMode: 'cli', serverVersion: '0.0.0-test', latestVersion: '0.0.0-test',
+      gitInfo: { commit: 'test' }, encryptionEnabled: false, localhostBypass: false, keyExchangeTimeoutMs: 5000,
+      protocolVersion: 3, minProtocolVersion: 1,
+      webTaskManager: { getFeatureStatus: () => ({ available: false, remote: false, teleport: false }) },
+      getConnectedClientList: () => [],
+    })
+    void manager
+    sendPostAuthInfo(hctx, ws)
+    await flush()
+    afterEnd(frames)
+    assert.deepEqual(snapshotsOf(frames)[0].recentlyDequeued, [{ clientMessageId: 'm1', reason: 'interrupted' }])
+  })
+
+  it('sendSessionInfo alone sends no snapshot (it runs ahead of the replay)', () => {
+    const s = busyWithQueue('m1')
+    const { frames, hctx } = replayCtx(s)
+    sendSessionInfo(hctx, fakeWs(), 's1', { skipModels: true })
+    assert.equal(snapshotsOf(frames).length, 0)
+  })
+
+  it('an incremental (cursor) replay: once, after the end frame', async () => {
+    const s = busyWithQueue('m1')
+    const { frames, clients, hctx } = replayCtx(s)
+    const ws = fakeWs()
+    clients.set(ws, { id: 'c1', historyCursors: { s1: 1 } })
+    replayHistory(hctx, ws, 's1')
+    await flush()
+    assert.equal(frames.find((f) => f.type === 'history_replay_start').fullHistory, false)
+    afterEnd(frames)
+  })
+
+  it('an empty history (no replay frames at all): the snapshot is still sent, once', () => {
+    const s = busyWithQueue('m1')
+    const { frames, hctx } = replayCtx(s, [])
+    replayHistory(hctx, fakeWs(), 's1')
+    assert.deepEqual(typesOf(frames), ['outgoing_queue_snapshot'])
+  })
+
+  it('an empty-history exit whose permission re-send throws still sends the snapshot', () => {
+    const s = busyWithQueue('m1')
+    const { frames, hctx } = replayCtx(s, [])
+    hctx.permissions = { resendPendingPermissions: () => { throw new Error('boom') } }
+    assert.throws(() => replayHistory(hctx, fakeWs(), 's1'), /boom/)
+    assert.equal(snapshotsOf(frames).length, 1)
+  })
+
+  it('a session that cannot produce a snapshot is skipped, never thrown out of the replay', async () => {
+    const s = busyWithQueue('m1')
+    s.getOutgoingQueueSnapshot = () => { throw new Error('custom provider') }
+    const { frames, hctx } = replayCtx(s)
+    replayHistory(hctx, fakeWs(), 's1')
+    await flush()
+    assert.equal(snapshotsOf(frames).length, 0)
+    assert.ok(typesOf(frames).includes('history_replay_end'))
+  })
+
+  describe('through the real handlers', () => {
+    function handlerCtx(session) {
+      const { frames, manager, clients, hctx } = replayCtx(session)
+      const transport = {
+        send: (_ws, msg) => frames.push(msg),
+        setActiveSession: (c, id) => { c.activeSessionId = id },
+        subscribeClient: (c, id) => { c.subscribedSessionIds.add(id) },
+        sendSessionInfo: (ws, id) => sendSessionInfo(hctx, ws, id, { skipModels: true }),
+        replayHistory: (ws, id, opts) => replayHistory(hctx, ws, id, opts),
+        broadcastSessionList: () => {},
+        broadcast: () => {},
+        reseedActiveAgents: () => {},
+        resendPendingPermissions: () => {},
+        resendPendingQuestions: () => {},
+        sendOutgoingQueueSnapshot: (ws, id) => sendOutgoingQueueSnapshotFor(hctx, ws, id),
+        clients,
+      }
+      const ctx = nsCtx({ sessionManager: manager, ...transport })
+      ctx.transport = { ...ctx.transport, ...transport }
+      const client = { id: 'c1', activeSessionId: null, subscribedSessionIds: new Set() }
+      return { frames, ctx, client, ws: fakeWs() }
+    }
+
+    it('switch_session: once, after the end frame', async () => {
+      const s = busyWithQueue('m1')
+      const { frames, ctx, client, ws } = handlerCtx(s)
+      sessionHandlers.switch_session(ws, client, { sessionId: 's1' }, ctx)
+      await flush()
+      afterEnd(frames)
+    })
+
+    it('subscribe_sessions: once per newly subscribed session, after its end frame', async () => {
+      const s = busyWithQueue('m1')
+      const { frames, ctx, client, ws } = handlerCtx(s)
+      sessionHandlers.subscribe_sessions(ws, client, { sessionIds: ['s1'] }, ctx)
+      await flush()
+      afterEnd(frames)
+    })
+
+    it('request_full_history (a live session): once, after the end frame', async () => {
+      const s = busyWithQueue('m1')
+      const { frames, ctx, client, ws } = handlerCtx(s)
+      client.activeSessionId = 's1'
+      await conversationHandlers.request_full_history(ws, client, { type: 'request_full_history' }, ctx)
+      await flush()
+      afterEnd(frames)
+    })
+  })
+})
+

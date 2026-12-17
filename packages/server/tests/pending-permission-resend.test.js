@@ -560,6 +560,7 @@ describe('request_full_history — pending permission re-send (#8340)', () => {
       clients: base.clients,
       reseedActiveAgents: () => {},
       resendPendingQuestions: () => {},
+      sendOutgoingQueueSnapshot: () => {}, // #9734
       resendPendingPermissions: (ws, sid) => resendPendingPermissionsForSession(base, ws, sid),
     })
     return { ctx, base }

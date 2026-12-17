@@ -23,7 +23,7 @@ import { PrincipalSubscriptions } from './principal-subscriptions.js'
 import { principalAuditor } from './principal-audit.js'
 import { handleAuthMessage, isLoopbackConnection, handlePairMessage, handlePairRequestMessage, handleKeyExchange, BENIGN_PAIR_WINDOW_MS } from './ws-auth.js'
 import { postPairLinkToDiscord } from './discord-pair-delivery.js'
-import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession } from './ws-history.js'
+import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot } from './ws-history.js'
 import { createDevicePreferences } from './device-preferences.js'
 import { isUserShellEnabled, isIdeFeatureEnabled, isOrchestrationEnabled, DEFAULT_MAX_PAYLOAD_BYTES } from './config.js'
 import { createHttpHandler } from './http-routes.js'
@@ -538,7 +538,7 @@ function _isSecureRequest(req) {
  *   { type: 'cancel_activity_ack', activityId, sessionId?, requestId? } — positive ack for a `cancel_activity`, echoing the activity (scoped by sessionId, #5277) and the request id so the dashboard can correlate the click; failures arrive as a `CANCEL_ACTIVITY_FAILED` session_error
  *   { type: 'message_queued', sessionId, clientMessageId?, text, queueLength } — a send-while-busy follow-up entered the server's outgoing-message queue (#5936/#5937, transient; mirrors `_outgoingQueue`)
  *   { type: 'message_dequeued', sessionId, clientMessageId?, queueLength, reason } — a queued follow-up left the queue (#5936/#5937/#5943, transient; `reason` is `flush` (auto-sent on turn-complete), `interrupted` (whole queue cancelled by a Stop), or `cancelled` (one item cancelled via `cancel_queued`))
- *   { type: 'outgoing_queue_snapshot', sessionId, queuedClientMessageIds, queueLength, recentlyDequeued: [{ clientMessageId, reason }] } — what the session's outgoing queue holds now (ids in queue order) and how recent entries left it (`reason` as on message_dequeued, newest last, at most 50), sent on subscribe so a client that missed the live queue deltas can reconcile its Queued follow-ups (#9734, transient; not replayed)
+ *   { type: 'outgoing_queue_snapshot', sessionId, queuedClientMessageIds, queueLength, recentlyDequeued: [{ clientMessageId, reason }], recentlyDequeuedComplete } — what the session's outgoing queue holds now (ids in queue order) and how recent entries left it (`reason` as on message_dequeued, newest last, at most 50; `recentlyDequeuedComplete` true only while no record was ever dropped), sent AFTER a live session's `history_replay_end` (a full rebuild would discard it before) so a client that missed the live queue deltas can reconcile its Queued follow-ups (#9734, transient; not replayed)
  *   { type: 'host_status_snapshot', requestId?, generatedAt, root, summary, repos, error? } — Control Room Host/Repo Status survey reply (#5171 schema; emitter #5174); reply to a `host_status_request`. Always carries the full snapshot shape (so it is protocol-schema-valid); on failure `repos` is empty, `summary` is zeroed, and an additive `error: { code, message }` annotation is present for the consumer to branch on. `requestId` echoes the request when provided.
  *   { type: 'runner_status_snapshot', requestId?, generatedAt, root, summary, repos, error? } — Control Room self-hosted runner survey reply (#5253 schema + emitter); reply to a `runner_status_request`. Same degraded-snapshot-with-`error` posture as `host_status_snapshot`: always the full shape; on failure `repos` is empty, `summary` is zeroed, and an additive `error: { code, message }` is present. `requestId` echoes the request when provided.
  *   { type: 'containers_status_snapshot', requestId?, generatedAt, summary, containers, dockerStatsNote?, error? } — Control Room containers & environments survey reply (#6133 schema + emitter, epic #5530); reply to a `containers_status_request`. Flat `containers` array of chroxy-managed environments (id, name, cwd, image, status, backend, sessionCount, uptimeMs, best-effort `docker stats`); `dockerStatsNote` is set when the stats enrichment was unavailable (every entry's `stats` then null). Same degraded-snapshot-with-`error` posture as the host/runner surveys. `requestId` echoes the request when provided.
@@ -1003,6 +1003,8 @@ export class WsServer {
         // #7457: re-assert the questions a session is still blocked on, after a
         // replay's end frame let the client's sweep stamp them '(resolved)'.
         resendPendingQuestions: (ws, sid) => self._resendPendingQuestions(ws, sid),
+        // #9734: the queue snapshot, after a full-history replay's end frame.
+        sendOutgoingQueueSnapshot: (ws, sid) => self._sendOutgoingQueueSnapshot(ws, sid),
         // #8340: the permission-card counterpart, for the replay path that ends
         // its own `history_replay_end` outside `replayHistory` (request_full_history).
         // Wired straight to the per-session implementation, NOT through a
@@ -2812,6 +2814,7 @@ export class WsServer {
   _sendSessionInfo(ws, sessionId) { sendSessionInfo(this._historyCtx, ws, sessionId) }
   _reseedActiveAgents(ws, sessionId) { reseedActiveAgents(this._historyCtx, ws, sessionId) }
   _resendPendingQuestions(ws, sessionId) { resendPendingQuestions(this._historyCtx, ws, sessionId) }
+  _sendOutgoingQueueSnapshot(ws, sessionId) { sendOutgoingQueueSnapshot(this._historyCtx, ws, sessionId) }
 
   /** Route incoming client messages */
   async _handleMessage(ws, msg) {

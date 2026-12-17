@@ -280,6 +280,8 @@ describe('@chroxy/protocol schemas', () => {
     assert.ok(!ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, recentlyDequeued: tooManyRecent }).success, 'an over-long record is rejected')
     assert.ok(!ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, queuedClientMessageIds: ['x'.repeat(129)] }).success, 'an over-long id is rejected')
     assert.ok(!ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, recentlyDequeued: [{ clientMessageId: 'm0', reason: 'bogus' }] }).success, 'an unknown reason is rejected')
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, recentlyDequeuedComplete: true }).success, 'the completeness flag is accepted')
+    assert.ok(!ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, recentlyDequeuedComplete: 'yes' }).success, 'the completeness flag must be a boolean')
   })
 
   it('validates server auth_ok message', async () => {
