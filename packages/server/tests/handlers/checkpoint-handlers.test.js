@@ -633,6 +633,21 @@ describe('checkpoint-handlers', () => {
       })
     })
 
+    it('keeps an explicit connection, and only an explicit one, on the rewound session (#9747)', async () => {
+      for (const [source, expected] of [['configured', 'claude-sdk-api-key'], ['legacy', undefined]]) {
+        const sessions = new Map()
+        const orig = createMockSession()
+        orig.isRunning = false
+        orig.agentConnection = { id: source === 'configured' ? 'claude-sdk-api-key' : 'legacy:claude-sdk', provenance: { source } }
+        sessions.set('s1', { session: orig, name: 'S', cwd: '/tmp' })
+        sessions.set('restored-session-id', { session: createMockSession(), name: 'Rewind: Checkpoint 1', cwd: '/tmp' })
+        const ctx = makeCtx(sessions)
+        ctx.sessions.sessionManager.createSession = createSpy(async () => 'restored-session-id')
+        await checkpointHandlers.restore_checkpoint(makeWs(), makeClient({ activeSessionId: 's1' }), { checkpointId: 'cp-1' }, ctx)
+        assert.equal(ctx.sessions.sessionManager.createSession.lastCall[0].connectionId, expected, source)
+      }
+    })
+
     it('re-homes OTHER clients viewing the original session onto the rewound session (#5700)', async () => {
       const sessions = new Map()
       const orig = createMockSession()

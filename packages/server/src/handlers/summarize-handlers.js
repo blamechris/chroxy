@@ -26,6 +26,7 @@
  */
 import { createLogger } from '../logger.js'
 import { summarizeSession as defaultSummarizeSession } from '../summarize-session.js'
+import { ClaudeApiKeyRouteError, usesStoredClaudeApiKey } from '../utils/claude-api-key-route.js'
 import { getErrorMessage } from '../utils/error-message.js'
 
 const log = createLogger('ws')
@@ -145,6 +146,7 @@ async function handleSummarizeSession(ws, client, msg, ctx) {
       cwd: entry.cwd,
       sessionName: entry.name,
       resolveExecutable,
+      storedApiKey: usesStoredClaudeApiKey(entry),
     })
     log.info(`summarize_session completed for ${sessionId} (client=${client?.id}, truncated=${truncated})`)
     ctx.transport.send(ws, {
@@ -167,9 +169,11 @@ async function handleSummarizeSession(ws, client, msg, ctx) {
     // otherwise win and fall through to the generic "model call failed" text.
     const reason = (err && typeof err.code === 'string' && err.code.startsWith('PROVIDER_BINARY_'))
       ? 'binary-unverified'
-      : err && typeof err.reason === 'string' && err.reason.length > 0
-        ? err.reason
-        : 'summarize-failed'
+      : err instanceof ClaudeApiKeyRouteError
+        ? 'api-key-unavailable'
+        : err && typeof err.reason === 'string' && err.reason.length > 0
+          ? err.reason
+          : 'summarize-failed'
     const message = messageForReason(reason)
     log.warn(`summarize_session failed for ${sessionId}: reason=${reason} (${getErrorMessage(err, 'unknown error')})`)
     summarizeError(ws, ctx, sessionId, requestId, reason, message)
@@ -193,6 +197,8 @@ function messageForReason(reason) {
       // #8030: fixed string — never echoes the underlying provenance detail
       // (which can carry a hex hash fragment) onto the wire.
       return 'Could not summarize this session — the Claude binary did not pass verification (see the server log)'
+    case 'api-key-unavailable':
+      return 'Could not summarize this session — it runs on your stored Anthropic API key, and that key could not be used. Check the key in Settings'
     default:
       return 'Could not summarize this session — the model call failed'
   }

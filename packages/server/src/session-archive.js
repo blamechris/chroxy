@@ -209,6 +209,10 @@ function metaFrom(saved, { archiveId, reason, archivedAt, bytes, omittedOldest =
     // Internal restore hints (#8866); SessionManager folds them into the wire
     // `restore` field and strips them, so the roster never carries these keys.
     locator: savedHasLocator(saved),
+    // #9747: which connection this conversation ran on, for a resume that only
+    // knows the conversation id. Internal, like `locator`.
+    conversationId: boundedString(saved.sdkSessionId, MAX_ID_CHARS),
+    connectionId: saved.agentConnection?.provenance?.source === 'configured' ? boundedString(saved.agentConnection.id, MAX_ID_CHARS) : null,
   }
 }
 
@@ -234,6 +238,8 @@ function metaFromIndexRow(row) {
   // A row written before #8866 has no hints: `null` = unknown, decided when a
   // restore is attempted, rather than a false "no locator".
   meta.locator = typeof row.locator === 'boolean' ? row.locator : null
+  meta.conversationId = boundedString(row.conversationId, MAX_ID_CHARS)
+  meta.connectionId = boundedString(row.connectionId, MAX_ID_CHARS)
   return meta
 }
 
@@ -497,6 +503,19 @@ export class SessionArchive {
     return [...this._index]
       .sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0) || (a.archiveId < b.archiveId ? -1 : 1))
       .map((row) => ({ ...row }))
+  }
+
+  /**
+   * The newest record of a provider conversation, one still being written included.
+   * @param {string} conversationId
+   * @returns {object|null}
+   */
+  findConversation(conversationId) {
+    if (typeof conversationId !== 'string' || !conversationId) return null
+    const id = conversationId.toLowerCase()
+    return [...this._pending.map((job) => job.meta), ...this.list()]
+      .filter((row) => row.conversationId?.toLowerCase() === id)
+      .sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0))[0] ?? null
   }
 
   /**

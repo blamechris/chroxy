@@ -46,8 +46,9 @@ export function readCredentialJsonField(path, field) {
   let parsed
   try {
     parsed = JSON.parse(readFileSync(path, 'utf8'))
-  } catch (err) {
-    return { key: null, code: 'parse', reason: `${path} unreadable or not valid JSON: ${err.message}` }
+  } catch {
+    // Never the parser's own message: it quotes the text around the error.
+    return { key: null, code: 'parse', reason: `${path} unreadable or not valid JSON` }
   }
 
   if (typeof parsed?.[field] !== 'string' || parsed[field].length === 0) {

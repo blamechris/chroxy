@@ -1413,6 +1413,15 @@ a.dev-preview-chip__link:focus-visible {
   white-space: nowrap;
 }
 
+/* #7363 — shortcut hint (`data-hint`), drawn after the label. */
+.session-context-menu-item[data-hint]::after {
+  content: attr(data-hint);
+  margin-left: auto;
+  padding-left: 16px;
+  color: var(--text-muted);
+  font-size: 0.85em;
+}
+
 .session-context-menu-item:hover {
   background: var(--bg-tertiary);
 }
@@ -10926,6 +10935,17 @@ button.sidebar-token-view-session-row:hover {
 /* ---- File Browser Panel ---- */
 
 .file-browser-panel {
+  height: 100%;
+  overflow: hidden;
+  /* #9733 — a size container: the tree and the viewer stack when the PANEL is
+     narrow (the sidebar can be open or collapsed, so the window's width says
+     nothing). A container cannot restyle itself, so the row of tree and viewer
+     is its child, .file-browser-split. Safe here: the panel's width comes from
+     its parent, never from its content. */
+  container-type: inline-size;
+}
+
+.file-browser-split {
   display: flex;
   height: 100%;
   overflow: hidden;
@@ -10943,6 +10963,38 @@ button.sidebar-token-view-session-row:hover {
   width: 280px;
   min-width: 200px;
   flex-shrink: 0;
+}
+
+/* #9733 — at 560px of panel or narrower (the 280px tree plus a viewer of at least the
+   same width) the tree sits above the viewer instead of beside it: full width,
+   at most 45% of the height, the viewer taking the rest. The Files panel under a
+   phone-sized window is only a few hundred px tall, and the tree's own header
+   (Follow toggle, breadcrumb) already fills much of that, so the whole column
+   scrolls as one (header and rows together) rather than leaving the rows a strip
+   of no height. Nothing is hidden: file sizes and the branch badge stay visible. */
+@container (max-width: 560px) {
+  .file-browser-split {
+    flex-direction: column;
+  }
+
+  .file-browser-tree.with-viewer {
+    width: 100%;
+    min-width: 0;
+    flex: 0 1 auto;
+    max-height: 45%;
+    overflow-y: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border-primary);
+  }
+
+  .file-browser-tree.with-viewer .file-browser-entries {
+    flex: none;
+    overflow: visible;
+  }
+
+  .file-browser-viewer {
+    min-height: 0;
+  }
 }
 
 .file-browser-breadcrumb {
@@ -11006,6 +11058,10 @@ button.sidebar-token-view-session-row:hover {
 
 .file-browser-branch {
   margin-left: auto;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
   color: var(--accent-blue);
   background: var(--bg-tertiary);
@@ -11259,6 +11315,13 @@ button.sidebar-token-view-session-row:hover {
   overflow: auto;
 }
 
+/* #9743 — keyboard focus ring, drawn inside the scroll area: the viewer column
+   clips (overflow: hidden) anything outside it, so the global 2px outset ring
+   would be cut off on its edges. Width and colour stay the global :focus-visible. */
+.file-viewer-content:focus-visible {
+  outline-offset: -2px;
+}
+
 .file-viewer-image {
   display: flex;
   align-items: center;
@@ -11285,7 +11348,11 @@ button.sidebar-token-view-session-row:hover {
   line-height: 1.5;
   color: var(--text-primary);
   background: var(--bg-primary);
-  overflow-x: auto;
+  /* #9743 — the viewer (.file-viewer-content) is the one scroller, both ways, so
+     keyboard focus has ONE stop and its arrows scroll sideways too. A scroller of
+     its own here would be a second, unnamed Tab stop in Chromium. The block grows
+     to its longest line, so its background and the line highlight still span it. */
+  min-width: max-content;
   tab-size: 2;
 }
 
@@ -11326,6 +11393,10 @@ button.sidebar-token-view-session-row:hover {
 .file-viewer-def-notfound {
   position: sticky;
   top: 0;
+  /* #9743 — the viewer scrolls sideways too: pinned at the left edge as well, so
+     a reader who has scrolled right on a long line still sees the pill. The block
+     keeps the scroller's own width (it is not the width of the longest line). */
+  left: 0;
   z-index: 2;
   padding: 6px 12px;
   background: var(--bg-secondary);

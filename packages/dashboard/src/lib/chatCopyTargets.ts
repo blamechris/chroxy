@@ -10,8 +10,9 @@
  * client rectangles (jsdom has no layout). Scope text is read from the DOM
  * (`collectScopeText`) and `getComputedStyle` decides where a run of text ends.
  *
- * Copy only: nothing here opens a file or a URL, and chat text is never
- * rewritten or styled. The copied strings come from DOM text or an href; menu
+ * Nothing here opens a file or a URL: it only reports what is under the pointer
+ * (`resolveChatTarget`; the caller decides whether a path can be opened, see
+ * `chatOpenPath.ts`). Chat text is never rewritten or styled. The copied strings come from DOM text or an href; menu
  * labels are fixed strings.
  */
 import { isRenderableLinkHref } from './links'
@@ -399,14 +400,34 @@ function pathActions(kind: TokenKind | null, skipPath?: string): CopyAction[] {
   return items
 }
 
+/** A path (and 1-based line, when the text carries one) under the pointer, as written in the message. */
+export interface PathUnderPointer {
+  path: string
+  line?: string
+}
+
+export interface ChatTarget {
+  /** The copy items, in menu order. May be empty when only {@link openPath} applies. */
+  actions: CopyAction[]
+  /** The path the pointer is on, or null. A rendered link never yields one. */
+  openPath: PathUnderPointer | null
+}
+
+function pathOf(kind: TokenKind | null): PathUnderPointer | null {
+  if (kind?.kind !== 'path') return null
+  return kind.line === undefined ? { path: kind.path } : { path: kind.path, line: kind.line }
+}
+
 /**
  * Decide what the cursor is on. `target` is the event target; `x`/`y` the
- * pointer position. Returns the ordered items, or null when nothing is
- * recognised (the caller must then leave the event alone). Links, inline code
- * and code blocks are recognised from the element alone; only "Copy path" and
- * a bare-URL "Copy link" need the token under the pointer.
+ * pointer position. Returns null when nothing is recognised (the caller must
+ * then leave the event alone). Links, inline code and code blocks are
+ * recognised from the element alone; only a path and a bare-URL "Copy link"
+ * need the token under the pointer. `openPath` is the path token itself, also
+ * when it is the whole of an inline code span (which has no "Copy path" item,
+ * since "Copy code" copies the same text).
  */
-export function resolveCopyActions(target: EventTarget | null, x: number, y: number): CopyAction[] | null {
+export function resolveChatTarget(target: EventTarget | null, x: number, y: number): ChatTarget | null {
   const el = target instanceof Element ? target : (target as Node | null)?.parentElement ?? null
   if (!el) return null
   if (el.closest(NATIVE_MENU_SELECTOR)) return null
@@ -415,7 +436,7 @@ export function resolveCopyActions(target: EventTarget | null, x: number, y: num
 
   const anchor = el.closest('a[href]')
   const href = anchor?.getAttribute('href') ?? null
-  if (anchor && isRenderableLinkHref(href)) return [action('copy-link', (href as string).trim())]
+  if (anchor && isRenderableLinkHref(href)) return { actions: [action('copy-link', (href as string).trim())], openPath: null }
 
   // Diagram text (a wrapped or split label has no reliable token) is left to the
   // browser's own menu.
@@ -429,7 +450,7 @@ export function resolveCopyActions(target: EventTarget | null, x: number, y: num
     // Same source as the code-block copy button (lib/codeCopy.ts).
     const text = block.querySelector('code')?.textContent ?? block.textContent ?? ''
     if (text) items.push(action('copy-block', text))
-    return items.length > 0 ? items : null
+    return items.length > 0 ? { actions: items, openPath: pathOf(kind) } : null
   }
 
   const inlineCode = el.closest('code')
@@ -439,15 +460,20 @@ export function resolveCopyActions(target: EventTarget | null, x: number, y: num
     const kind = classifyOrNull(tokenUnderPointer(inlineCode, el, x, y))
     items.push(...pathActions(kind, whole).slice(0, 1))
     if (whole) items.push(action('copy-code', whole))
-    return items.length > 0 ? items : null
+    return items.length > 0 ? { actions: items, openPath: pathOf(kind) } : null
   }
 
   const nearest = el.closest(BLOCK_SELECTOR)
   const scope = nearest && body.contains(nearest) ? nearest : body
   const kind = classifyOrNull(tokenUnderPointer(scope, el, x, y))
-  if (kind?.kind === 'path') return pathActions(kind)
-  if (kind?.kind === 'url') return [action('copy-link', kind.url)]
+  if (kind?.kind === 'path') return { actions: pathActions(kind), openPath: pathOf(kind) }
+  if (kind?.kind === 'url') return { actions: [action('copy-link', kind.url)], openPath: null }
   return null
+}
+
+/** The copy items for the cursor position (see {@link resolveChatTarget}), or null. */
+export function resolveCopyActions(target: EventTarget | null, x: number, y: number): CopyAction[] | null {
+  return resolveChatTarget(target, x, y)?.actions ?? null
 }
 
 function classifyOrNull(token: string | null): TokenKind | null {
