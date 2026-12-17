@@ -13,12 +13,14 @@ export const isNativeResumeVersionVerified = v => typeof v === 'string' && NATIV
 export const NATIVE_RESUME_DRIVER = 'codex-app-server-v1'
 // Auto-style modes (they approve for the person) stay unsupported for native restore (#8744).
 export const NATIVE_RESUME_PERMISSION_MODES = Object.freeze(['approve', 'plan', 'acceptEdits'])
-export function nativeRestoreError(code, message) {
+// `subject` (optional) says which thing an ambiguous code is about; set only where passed.
+export function nativeRestoreError(code, message, subject) {
   const err = new Error(`Codex native restore: ${message}`)
   err.code = `CODEX_NATIVE_${code}`
+  if (subject !== undefined) err.subject = subject
   return err
 }
-const fail = (code, message) => { throw nativeRestoreError(code, message) }
+const fail = (code, message, subject) => { throw nativeRestoreError(code, message, subject) }
 const text = v => typeof v === 'string' && v.length > 0 && v.length <= 4096 && !/[\x00-\x1f]/.test(v)
 const object = v => v && typeof v === 'object' && !Array.isArray(v)
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex')
@@ -40,7 +42,7 @@ export function nativeMachineId() {
 // (#9351), so its exact decimal string is used instead. 0n (no inode numbers) stays 0.
 const exactId = v => (BigInt(Number(v)) === v ? Number(v) : String(v))
 function directoryBinding(path) {
-  if (!text(path) || !isAbsolute(path)) fail('OWNERSHIP_UNKNOWN', 'directory ownership cannot be verified')
+  if (!text(path) || !isAbsolute(path)) fail('OWNERSHIP_UNKNOWN', 'directory ownership cannot be verified', 'directory')
   try {
     const canonical = realpathSync(path), stat = statSync(canonical, { bigint: true })
     if (!stat.isDirectory()) throw new Error('not directory')
@@ -48,7 +50,7 @@ function directoryBinding(path) {
   } catch { return fail('DIRECTORY_UNAVAILABLE', 'the original working directory or native store is unavailable') }
 }
 export function bindNativeOwnership({ cwd, codexHome, machineId = nativeMachineId(), ownerId = process.getuid?.() } = {}) {
-  if (!text(machineId) || ownerId == null) fail('OWNERSHIP_UNKNOWN', 'stable machine and process owner identity could not be verified')
+  if (!text(machineId) || ownerId == null) fail('OWNERSHIP_UNKNOWN', 'stable machine and process owner identity could not be verified', 'identity')
   const store = directoryBinding(codexHome), work = directoryBinding(cwd)
   return { hostBinding: digest(['chroxy-native-owner-v1', machineId, String(ownerId), store.binding]), storeBinding: store.binding, codexHome: store.path, cwdBinding: work.binding, cwd: work.path }
 }

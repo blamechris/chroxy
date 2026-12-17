@@ -350,7 +350,8 @@ export class CodexAppServerSession extends BaseSession {
     this._takeoverThreadId = !this._nativeRestore && typeof opts.takeoverThreadId === 'string' && opts.takeoverThreadId ? opts.takeoverThreadId : null
     this._nativeLocator = null
     this._nativeResumeCapability = 'unknown'
-    // #8744: the one "cannot be restored" note this session may post (start or a later mode switch)
+    // #8744: the one "cannot be restored" note this session object may post (at start or on a later
+    // mode switch). Once per session object: a restored session may say it again after a later switch.
     this._notRestorableNoted = false
     this._nativeSettingsUnverified = false
     this._nativeHostResolver = typeof opts.nativeHostResolver === 'function' ? opts.nativeHostResolver : nativeMachineId
@@ -918,10 +919,10 @@ export class CodexAppServerSession extends BaseSession {
     let reason
     if (err?.code === 'CODEX_NATIVE_VERSION_UNVERIFIED') {
       reason = `this server has only checked restoring saved sessions on Codex ${NATIVE_RESUME_VERIFIED_VERSIONS.join(' and ')}, and Codex ${this.codexVersion || '(unknown version)'} is running`
-    } else if (err?.code === 'CODEX_NATIVE_OWNERSHIP_UNKNOWN') {
+    } else if (err?.code === 'CODEX_NATIVE_OWNERSHIP_UNKNOWN' && err.subject === 'identity') {
       reason = "this server could not verify this computer's identity or the account it runs under, which restoring needs, and it can verify that only on macOS and Linux"
-    } else if (err?.code === 'CODEX_NATIVE_DIRECTORY_UNAVAILABLE') {
-      reason = "this server could not resolve this session's working directory or Codex's own data directory"
+    } else if (err?.code === 'CODEX_NATIVE_OWNERSHIP_UNKNOWN' || err?.code === 'CODEX_NATIVE_DIRECTORY_UNAVAILABLE') {
+      reason = "this server could not verify a directory this session uses (its working directory, Codex's data directory, or a directory it may write to)"
     } else {
       reason = 'this server could not verify what it needs to restore this session later'
     }

@@ -820,7 +820,7 @@ describe('verified Codex versions for native restore (#8744)', () => {
   // One test per cause; each asserts its own sentence and that it is not one of the others.
   const SENTENCES = {
     identity: /computer's identity/,
-    directory: /working directory or Codex's own data directory/,
+    directory: /could not verify a directory this session uses \(its working directory, Codex's data directory, or a directory it may write to\)/,
     neutral: /could not verify what it needs to restore this session later/,
   }
   const only = (text, key) => { for (const [k, re] of Object.entries(SENTENCES)) assert.equal(re.test(text), k === key, `${k} sentence in: ${text}`); assert.ok(!/Codex did not|locator|echo|binding/i.test(text), text) }
@@ -832,6 +832,29 @@ describe('verified Codex versions for native restore (#8744)', () => {
   it('an unresolvable data directory gets the directory sentence, once', async () => {
     const { notes } = await startNotes(f => f.initialize({ ...ua(f, '0.163.0'), codexHome: join(f.dir, 'missing-home') }))
     assert.equal(notes.length, 1); only(notes[0].content, 'directory')
+  })
+  for (const [label, home] of [['a missing', () => undefined], ['a relative', () => 'relative-codex-home']]) it(`${label} Codex data directory (identity resolvers fine) gets the directory sentence, not the identity one`, async () => {
+    const { notes } = await startNotes(f => f.initialize({ ...ua(f, '0.163.0'), codexHome: home() }))
+    assert.equal(notes.length, 1); only(notes[0].content, 'directory')
+  })
+  it('an unavailable extra writable root gets the directory sentence, once', async () => {
+    const { notes, state } = await startNotes(f => f.response({ ...f.echo, sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [join(f.dir, 'no-such-root')], excludeSlashTmp: true, excludeTmpdirEnvVar: true } }), { codexSandbox: 'workspace-write' })
+    assert.equal(state, null)
+    assert.equal(notes.length, 1); only(notes[0].content, 'directory')
+  })
+  it('a restored session switched into an auto-style mode posts the note once', async () => {
+    const f = fixture(); let a, b
+    try {
+      f.initialize(ua(f, '0.163.0'))
+      a = f.session(); await a.start()
+      const state = a.nativeResumeState; await a.destroy()
+      b = f.session({ nativeResume: state, isRestore: true }); const notes = []; b.on('message', m => notes.push(m))
+      await b.start()
+      assert.equal(noteOf(notes).length, 0)
+      assert.equal(b.setPermissionMode('auto'), true)
+      b.setPermissionMode('approve'); b.setPermissionMode('auto')
+      assert.equal(noteOf(notes).length, 1)
+    } finally { await a?.destroy(); await b?.destroy(); f.cleanup() }
   })
   it('an ephemeral thread gets the neutral sentence, once', async () => {
     const { notes, state } = await startNotes(f => f.response({ ...f.echo, thread: { ...f.echo.thread, ephemeral: true } }))
