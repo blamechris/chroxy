@@ -13,6 +13,11 @@ import { chromium, webkit } from 'playwright'
 //          uses, and let Tab leave. WebKit (the desktop app's engine) does not make a scroll area
 //          focusable by itself.
 //
+// The keyboard-focus regression is only red in WebKit (Chromium makes a scroll area focusable by
+// itself), and CI runs this file in Chromium: the two jsdom cases in FileBrowserPanel.follow.test.tsx
+// (the viewer's tabindex, role and name; focus does not pause Follow) are the floor CI has for the
+// attributes, and a WebKit run of this file is the check for the behaviour.
+//
 // FILES_LAYOUT_ENGINE=webkit runs the same cases in WebKit; CI runs Chromium (the default). Anything
 // but empty, `chromium` or `webkit` throws: a typo would run the Chromium suite and say nothing.
 // Every case runs twice, the second time with 0.6px of letter spacing on the root, standing in for
@@ -385,5 +390,44 @@ describe('IDE Files view layout (#9743, #9733)', () => {
       // The sweep crosses the switch: both layouts were measured.
       assert.ok(seen.some(x => x.endsWith('stacked')) && seen.some(x => x.endsWith('beside')), `both layouts occurred (${seen.join('; ')})`)
     })
+
+    test(`the stacking rule includes a panel of exactly 560px and not one of 561px${tag}`, () => withApp(1280, 800, async (page) => {
+      const layoutAt = async (px) => {
+        await page.evaluate((w) => {
+          const panel = document.querySelector('[data-testid="file-browser-panel"]')
+          panel.style.width = `${w}px`
+          panel.style.maxWidth = `${w}px`
+          panel.style.flex = 'none'
+        }, px)
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        const m = await measureFiles(page)
+        return { width: m.panel.width, stacked: m.viewer.top >= m.tree.bottom - 0.5 }
+      }
+      const at560 = await layoutAt(560)
+      const at561 = await layoutAt(561)
+      assert.ok(Math.abs(at560.width - 560) < 0.5 && Math.abs(at561.width - 561) < 0.5, `the panel took the widths asked for (${at560.width}, ${at561.width})`)
+      assert.equal(at560.stacked, true, 'a 560px panel is stacked (the rule says 560px or narrower)')
+      assert.equal(at561.stacked, false, 'a 561px panel is side by side')
+    }))
+
+    test(`the "Definition not found" pill stays inside the viewer after scrolling right on a long line${tag}`, () => withApp(1280, 800, async (page) => {
+      // The pill is shown by a failed go-to-definition, which the fixture cannot trigger; a node of
+      // the same class is placed where the component puts it, ahead of the code.
+      const r = await page.evaluate(() => {
+        const content = document.querySelector('.file-viewer-content')
+        const pill = document.createElement('div')
+        pill.className = 'file-viewer-def-notfound'
+        pill.textContent = 'Definition not found for value'
+        content.insertBefore(pill, content.firstChild)
+        content.scrollLeft = 100000
+        content.scrollTop = 40
+        const p = pill.getBoundingClientRect()
+        const c = content.getBoundingClientRect()
+        return { scrolled: content.scrollLeft, p: { left: p.left, right: p.right, top: p.top, bottom: p.bottom }, c: { left: c.left, right: c.right, top: c.top, bottom: c.bottom } }
+      })
+      assert.ok(r.scrolled > 0, `the viewer scrolled sideways (${r.scrolled})`)
+      assert.ok(r.p.left >= r.c.left - 0.5 && r.p.right <= r.c.right + 0.5 && r.p.top >= r.c.top - 0.5 && r.p.bottom <= r.c.bottom + 0.5,
+        `the pill lies inside the viewer (pill ${JSON.stringify(r.p)}, viewer ${JSON.stringify(r.c)})`)
+    }))
   }
 })

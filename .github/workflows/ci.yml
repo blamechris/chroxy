@@ -2510,13 +2510,13 @@ jobs:
         # area focusable by itself, so the focusability regression is only red in WebKit (the desktop
         # app's engine); that run is local, FILES_LAYOUT_ENGINE=webkit node packages/dashboard/scripts/files-layout.test.mjs,
         # because CI installs Chromium only (WebKit needs its own browser download and system libraries).
-        # 28 = 14 cases x 2 runs (5 focus cases, 3 widths x 2 narrow-window cases, 1 stacking case,
-        # 1 scroll case, 1 sweep); the floor is the exact count, so a run that loses cases fails, not
+        # 32 = 16 cases x 2 runs (5 focus cases, 3 widths x 2 narrow-window cases, 1 stacking case,
+        # 1 scroll case, 1 sweep, 1 exact-560 boundary case, 1 "Definition not found" pill case); the floor is the exact count, so a run that loses cases fails, not
         # only one that discovered nothing (#7447's class).
         run: |
           set -o pipefail
           node packages/dashboard/scripts/files-layout.test.mjs | tee /tmp/chroxy-files-layout.tap
-          node scripts/lib/assert-test-count.mjs --min 28 cat /tmp/chroxy-files-layout.tap > /dev/null
+          node scripts/lib/assert-test-count.mjs --min 32 cat /tmp/chroxy-files-layout.tap > /dev/null
 
       - name: Run dashboard smoke test
         working-directory: packages/server

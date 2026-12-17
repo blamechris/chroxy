@@ -10956,7 +10956,7 @@ button.sidebar-token-view-session-row:hover {
   flex-shrink: 0;
 }
 
-/* #9733 — below 560px of panel (the 280px tree plus a viewer of at least the
+/* #9733 — at 560px of panel or narrower (the 280px tree plus a viewer of at least the
    same width) the tree sits above the viewer instead of beside it: full width,
    at most 45% of the height, the viewer taking the rest. The Files panel under a
    phone-sized window is only a few hundred px tall, and the tree's own header
@@ -11384,6 +11384,10 @@ button.sidebar-token-view-session-row:hover {
 .file-viewer-def-notfound {
   position: sticky;
   top: 0;
+  /* #9743 — the viewer scrolls sideways too: pinned at the left edge as well, so
+     a reader who has scrolled right on a long line still sees the pill. The block
+     keeps the scroller's own width (it is not the width of the longest line). */
+  left: 0;
   z-index: 2;
   padding: 6px 12px;
   background: var(--bg-secondary);
