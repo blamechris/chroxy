@@ -1990,47 +1990,34 @@ export class ClaudeByokSession extends BaseSession {
       })
     }
 
-    // Mid-gate abort: fill synthetic 'Interrupted' tool_results for the
-    // unscheduled remainder (#4108). The early-aborted blocks never
-    // emitted a tool_start (we didn't even get to the executor), but
-    // the SDK already emitted tool_start when streaming the assistant
-    // turn — so the bubble would hang in 'running…' without a closing
-    // tool_result event.
-    if (firstUngatedIndex < toolBlocks.length) {
-      fillInterrupted(firstUngatedIndex)
-      // #9746: the Stop also ends the calls that were already allowed before it
-      // arrived: none of them starts (a tool that ignores the signal -- Write,
-      // Edit, TodoWrite -- would otherwise run to completion after the person
-      // pressed Stop). A call the Stop itself denied keeps its own result, which
-      // the executor's deny path emits as stopped.
-      if (signal?.aborted) {
-        for (let j = 0; j < firstUngatedIndex; j++) {
-          if (gateDecisions[j]?.behavior === 'allow') fillInterrupted(j, j + 1)
+    // After a Stop nothing starts (#9746). One rule per slot, whatever the position
+    // of the card the Stop landed on (or whether every card had been answered, #4247):
+    //   - never asked: the interrupted result (#4108);
+    //   - asked and allowed, not started: the interrupted result too, because a tool
+    //     that ignores the signal (TodoWrite, Edit, ...) would otherwise run to
+    //     completion after the person pressed Stop. When the abort is a teardown or
+    //     a parent's cascade rather than the person's Stop, the call still does not
+    //     start but is not written up as the person's doing;
+    //   - asked and not allowed: left to the executor's deny path, so a denial the
+    //     person gave before the Stop stays word for word, and the call the Stop
+    //     answered on its card reads stopped (#9744).
+    // The early-aborted blocks never emitted a tool_start of their own, but the
+    // stream already did, so each needs a closing tool_result event.
+    if (signal?.aborted) {
+      const notPersonsStop = this._abortIsTeardownOrCascade()
+      for (let j = 0; j < toolBlocks.length; j++) {
+        if (toolResults[j]) continue
+        if (j >= firstUngatedIndex) {
+          fillInterrupted(j, j + 1)
+        } else if (gateDecisions[j]?.behavior === 'allow') {
+          if (notPersonsStop) {
+            toolResults[j] = this._notStartedToolResult({ messageId, toolUseId: toolBlocks[j].id })
+          } else {
+            fillInterrupted(j, j + 1)
+          }
         }
       }
-    }
-
-    // Inter-phase race guard (#4247): if the signal tripped while the
-    // last gate was awaiting — or any time after phase 1's loop check
-    // and before phase 2 schedules — short-circuit the remainder into
-    // synthetic-fills rather than launching write-side tools (Read,
-    // Write, Edit, TodoWrite) that don't honour the signal and would
-    // run to completion AFTER the user pressed Stop. Pre-fix, the
-    // sequential-loop's bottom-of-iteration check caught this; the
-    // parallel refactor (#4062) opened a window between phase 1 and
-    // phase 2 where the abort could go unobserved.
-    //
-    // Only applies when phase 1 completed fully (every block was
-    // successfully gated). The mid-gate path above already handled
-    // the partial-gate case and must keep block N's execution: when its
-    // gate ran BEFORE the abort tripped, the user's permission answer
-    // would be wasted if we re-synthesized it here. When the abort is
-    // what ended that gate (the Stop resolved the waiting prompt as a
-    // deny), the gate decision carries `interruptedByStop` and the
-    // executor's deny path emits the result as stopped (#9744).
-    if (signal?.aborted && firstUngatedIndex === toolBlocks.length) {
-      fillInterrupted(0)
-      firstUngatedIndex = 0
+      firstUngatedIndex = toolBlocks.length
     }
 
     // PHASE 2 — parallel execution of every successfully-gated block.
@@ -2086,7 +2073,7 @@ export class ClaudeByokSession extends BaseSession {
     // (the signal was not aborted yet) stays a plain denial.
     const stoppedDuringGate = (decision) => (
       decision?.behavior !== 'allow' && signal?.aborted === true &&
-      this._stopRequestedThisTurn && !this._destroying && !this._abortCascaded
+      this._stopRequestedThisTurn && !this._abortIsTeardownOrCascade()
         ? { ...decision, interruptedByStop: true }
         : decision
     )
@@ -2170,16 +2157,6 @@ export class ClaudeByokSession extends BaseSession {
     //      `_dispatchBuiltinTool` to redirect execution into an isolated
     //      environment without touching this loop.
     const effectiveInput = resolvedDecision.updatedInput || input
-    // #9746: a Stop that landed before this call was handed to its executor (an
-    // earlier call in the round was running when it arrived) starts nothing: the
-    // call gets the interrupted result a never-asked call gets.
-    if (signal?.aborted) {
-      return this._interruptedToolResult({
-        messageId,
-        toolUseId,
-        content: 'Interrupted by user before execution',
-      })
-    }
     let dispatchResult
     if (toolName === 'Task') {
       dispatchResult = await this._executeTaskTool({
@@ -2201,10 +2178,11 @@ export class ClaudeByokSession extends BaseSession {
 
     // #9746: a call that was running when the person pressed Stop keeps the
     // output it produced but reads as stopped, not failed (the abort made it
-    // report an error). Same condition as a requested Stop elsewhere: not a
-    // teardown, not an abort cascaded from a parent.
+    // report an error). Read when the executor settles, so a call that failed for
+    // its own reason at the same instant, or a tool that takes no signal (an MCP
+    // call) and errors after the Stop, also reads stopped; that is accepted.
     const stoppedWhileRunning = isError && signal?.aborted === true &&
-      this._stopRequestedThisTurn && !this._destroying && !this._abortCascaded
+      this._stopRequestedThisTurn && !this._abortIsTeardownOrCascade()
 
     this._emitToolResult({
       messageId,
@@ -3119,6 +3097,26 @@ export class ClaudeByokSession extends BaseSession {
       isError,
       ...(terminatedReason ? { terminatedReason } : {}),
     })
+  }
+
+  /**
+   * #9746: was the abort in force a teardown (`destroy()`) or a parent's cascade,
+   * rather than something the person (or a scheduler) asked for? One copy of the
+   * condition, shared by the not-started fill and the stopped marks.
+   */
+  _abortIsTeardownOrCascade() {
+    return this._destroying || this._abortCascaded
+  }
+
+  /**
+   * #9746: the result of a call that was allowed but did not start because the
+   * session's abort was a teardown or a parent's cascade, not the person's Stop:
+   * an error with no `user_stop` reason (nobody pressed Stop).
+   */
+  _notStartedToolResult({ messageId, toolUseId }) {
+    const content = 'Not started: the session ended before this tool ran'
+    this._emitToolResult({ messageId, toolUseId, result: content, isError: true })
+    return { type: 'tool_result', tool_use_id: toolUseId, content, is_error: true }
   }
 
   /**

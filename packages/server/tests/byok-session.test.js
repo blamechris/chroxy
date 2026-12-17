@@ -3953,21 +3953,26 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('a Stop that lands while the first call is executing keeps its output as stopped and starts no later call (#9746)', async () => {
+    // Three Read calls where call 1 is allowed and call 2's card is waiting when
+    // `cut(session)` ends the turn; the gate then resolves as a deny, as the real
+    // permission wait does when its signal aborts. Returns what ran and what was sent.
+    async function runCutAtSecondCard(cut) {
       const session = new ClaudeByokSession({ cwd: '/tmp' })
       session.setPermissionMode('auto')
+      let gateCalls = 0
       session._gateToolBlock = async function ({ block }) {
-        return { behavior: 'allow', updatedInput: block.input || {} }
+        gateCalls += 1
+        if (gateCalls === 1) return { behavior: 'allow', updatedInput: block.input || {} }
+        const signal = this._abortController.signal
+        await new Promise((resolve) => {
+          signal.addEventListener('abort', resolve, { once: true })
+          setImmediate(() => cut(this))
+        })
+        return { behavior: 'deny', message: 'Permission wait ended' }
       }
-      const started = []
-      session._dispatchBuiltinTool = async function ({ toolName, input }) {
-        started.push(input.n)
-        if (input.n === 1) {
-          // The person presses Stop while this call is running; it reports the
-          // abort the way the shell tool does, keeping the output it produced.
-          this.interrupt()
-          return { content: 'partial output\n[aborted, exit=0, 22ms]', isError: true }
-        }
+      const executed = []
+      session._dispatchBuiltinTool = async function ({ input }) {
+        executed.push(input.n)
         return { content: 'ran', isError: false }
       }
       session._client = {
@@ -3977,10 +3982,70 @@ describe('ClaudeByokSession', () => {
               [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
               {
                 stop_reason: 'tool_use',
-                content: [
-                  { type: 'tool_use', id: 'tu_r1', name: 'Bash', input: { n: 1 } },
-                  { type: 'tool_use', id: 'tu_r2', name: 'Bash', input: { n: 2 } },
-                ],
+                content: [1, 2, 3].map((n) => ({ type: 'tool_use', id: `tu_c${n}`, name: 'Read', input: { n } })),
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            ),
+        },
+      }
+      // Record at the emit seam: destroy() drops every listener, so an event
+      // subscription would miss the results that follow it.
+      const events = []
+      const emitToolResult = session._emitToolResult.bind(session)
+      session._emitToolResult = (payload) => { events.push(payload); emitToolResult(payload) }
+      await session.start()
+      await session.sendMessage('go')
+      return { session, executed, events, ev: (id) => events.filter((e) => e.toolUseId === id) }
+    }
+
+    it('destroy() while a later card waits starts nothing and does not write the allowed call up as the person\'s Stop (#9746)', async () => {
+      const r = await runCutAtSecondCard((s) => { s.destroy() })
+      assert.deepEqual(r.executed, [], 'no call ran')
+      for (const id of ['tu_c1', 'tu_c2', 'tu_c3']) assert.equal(r.ev(id).length, 1, `exactly one result for ${id}`)
+      assert.equal(r.ev('tu_c1')[0].isError, true)
+      assert.equal(r.ev('tu_c1')[0].terminatedReason, undefined, 'a teardown is not the person\'s Stop')
+      assert.ok(/[Nn]ot started/.test(r.ev('tu_c1')[0].result))
+    })
+
+    it('a parent\'s cascade while a later card waits starts nothing and does not write the allowed call up as the person\'s Stop (#9746)', async () => {
+      const r = await runCutAtSecondCard((s) => { s.interrupt({ cascaded: true }) })
+      assert.deepEqual(r.executed, [], 'no call ran')
+      for (const id of ['tu_c1', 'tu_c2', 'tu_c3']) assert.equal(r.ev(id).length, 1, `exactly one result for ${id}`)
+      assert.equal(r.ev('tu_c1')[0].isError, true)
+      assert.equal(r.ev('tu_c1')[0].terminatedReason, undefined, 'a cascade is not the person\'s Stop')
+      assert.ok(/[Nn]ot started/.test(r.ev('tu_c1')[0].result))
+      await r.session.destroy()
+    })
+
+    it('a person\'s Stop while a later card waits marks the allowed call stopped (#9746)', async () => {
+      const r = await runCutAtSecondCard((s) => { s.interrupt() })
+      assert.deepEqual(r.executed, [])
+      assert.equal(r.ev('tu_c1')[0].terminatedReason, 'user_stop')
+      assert.ok(/[Ii]nterrupted/.test(r.ev('tu_c1')[0].result))
+      await r.session.destroy()
+    })
+
+    it('a denial given before the Stop is kept when the Stop lands on the LAST card; the allowed call is interrupted (#9746)', async () => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      let gateCalls = 0
+      session._gateToolBlock = async function ({ block }) {
+        gateCalls += 1
+        if (gateCalls === 1) return { behavior: 'deny', message: 'Denied by the person' }
+        if (gateCalls === 2) return { behavior: 'allow', updatedInput: block.input || {} }
+        this.interrupt()
+        return { behavior: 'deny', message: 'Permission wait ended', interruptedByStop: true }
+      }
+      let executed = 0
+      session._dispatchBuiltinTool = async function () { executed += 1; return { content: 'ran', isError: false } }
+      session._client = {
+        messages: {
+          stream: () =>
+            fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [1, 2, 3].map((n) => ({ type: 'tool_use', id: `tu_d${n}`, name: 'Read', input: { n } })),
                 usage: { input_tokens: 1, output_tokens: 1 },
               },
             ),
@@ -3989,20 +4054,94 @@ describe('ClaudeByokSession', () => {
       const captured = captureEvents(session)
       await session.start()
       await session.sendMessage('go')
-      assert.deepEqual(started, [1], 'the second call never starts')
-      const events = captured.filter((e) => e.name === 'tool_result')
-      const first = events.find((e) => e.payload.toolUseId === 'tu_r1')
-      const second = events.find((e) => e.payload.toolUseId === 'tu_r2')
-      assert.ok(/partial output/.test(first.payload.result), 'output kept')
-      assert.equal(first.payload.isError, true)
-      assert.equal(first.payload.terminatedReason, 'user_stop')
-      assert.ok(/[Ii]nterrupted/.test(second.payload.result))
-      assert.equal(second.payload.terminatedReason, 'user_stop')
+      assert.equal(executed, 0)
+      const ev = (id) => captured.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === id).map((e) => e.payload)
+      assert.equal(ev('tu_d1').length, 1)
+      assert.equal(ev('tu_d1')[0].result, 'Denied by the person', 'the denial is word for word')
+      assert.equal(ev('tu_d1')[0].terminatedReason, undefined, 'a denial is not a stop')
+      assert.ok(/[Ii]nterrupted/.test(ev('tu_d2')[0].result))
+      assert.equal(ev('tu_d2')[0].terminatedReason, 'user_stop')
+      assert.equal(ev('tu_d3')[0].terminatedReason, 'user_stop')
+      assert.equal(ev('tu_d3').length, 1)
       const userTurns = session._history.filter((m) => m.role === 'user' && Array.isArray(m.content))
-      const toolResultTurn = userTurns[userTurns.length - 1]
-      assert.deepEqual(toolResultTurn.content.map((b) => b.tool_use_id), ['tu_r1', 'tu_r2'])
-      assert.ok(/partial output/.test(toolResultTurn.content[0].content))
-      assert.ok(!('terminatedReason' in toolResultTurn.content[0]), 'model-facing block carries no reason')
+      assert.deepEqual(userTurns[userTurns.length - 1].content.map((b) => b.tool_use_id), ['tu_d1', 'tu_d2', 'tu_d3'])
+      await session.destroy()
+    })
+
+    it('calls that were running when Stop arrived keep their output and read stopped (#9746)', async () => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      session._gateToolBlock = async function ({ block }) {
+        return { behavior: 'allow', updatedInput: block.input || {} }
+      }
+      const started = []
+      session._dispatchBuiltinTool = async function ({ input, signal }) {
+        started.push(input.n)
+        if (started.length === 2) setImmediate(() => this.interrupt())
+        // A real executor: waits, observes the signal, reports what it had.
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }))
+        return { content: `partial ${input.n}\n[aborted, exit=0, 22ms]`, isError: true }
+      }
+      session._client = {
+        messages: {
+          stream: () =>
+            fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [1, 2].map((n) => ({ type: 'tool_use', id: `tu_r${n}`, name: 'Bash', input: { n } })),
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            ),
+        },
+      }
+      const captured = captureEvents(session)
+      await session.start()
+      await session.sendMessage('go')
+      assert.deepEqual(started, [1, 2], 'both were running when the Stop arrived')
+      const events = captured.filter((e) => e.name === 'tool_result').map((e) => e.payload)
+      assert.equal(events.length, 2)
+      for (const [k, ev] of events.entries()) {
+        assert.ok(ev.result.includes(`partial ${k + 1}`), 'output kept')
+        assert.equal(ev.isError, true)
+        assert.equal(ev.terminatedReason, 'user_stop')
+      }
+      const userTurns = session._history.filter((m) => m.role === 'user' && Array.isArray(m.content))
+      const blocks = userTurns[userTurns.length - 1].content
+      assert.deepEqual(blocks.map((b) => b.tool_use_id), ['tu_r1', 'tu_r2'])
+      assert.ok(blocks.every((b) => !('terminatedReason' in b)), 'model-facing blocks carry no reason')
+      await session.destroy()
+    })
+
+    it('a call that errors for its own reason with no Stop is not marked stopped (#9746)', async () => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      session._gateToolBlock = async function ({ block }) {
+        return { behavior: 'allow', updatedInput: block.input || {} }
+      }
+      session._dispatchBuiltinTool = async function () { return { content: 'boom', isError: true } }
+      session._client = {
+        messages: {
+          stream: () =>
+            fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [{ type: 'tool_use', id: 'tu_e1', name: 'Bash', input: {} }],
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            ),
+        },
+      }
+      let streams = 0
+      const origStream = session._client.messages.stream
+      session._client.messages.stream = (...a) => (++streams > 1 ? fakeStream([{ type: 'message_stop' }]) : origStream(...a))
+      const captured = captureEvents(session)
+      await session.start()
+      await session.sendMessage('go')
+      const ev = captured.filter((e) => e.name === 'tool_result')[0].payload
+      assert.equal(ev.isError, true)
+      assert.equal(ev.terminatedReason, undefined)
       await session.destroy()
     })
 
