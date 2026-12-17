@@ -12,6 +12,7 @@ import { tmpdir } from 'os'
 import { execFileSync } from 'child_process'
 import { EventEmitter } from 'events'
 import { SessionManager } from '../src/session-manager.js'
+import { addLogListener, removeLogListener } from '../src/logger.js'
 import { GIT } from '../src/git.js'
 import { disableRepoAutoGc, rmDirRobust } from './test-helpers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
@@ -209,7 +210,9 @@ describe('deleted session worktree warning (#8857)', () => {
     assert.ok(dir)
   })
 
-  it('an error other than "does not exist" (ENOTDIR) is not a deletion', async () => {
+  it('an error other than "does not exist" (ENOTDIR) is not a deletion',
+    { skip: process.platform === 'win32' && 'Windows reports a path through a regular file as "does not exist", so no non-ENOENT error can be produced this way there' },
+    async () => {
     const id = mgr.createSession({ cwd: repo, worktree: true })
     const base = join(repo, 'worktrees')
     // Replace the base directory with a regular file: stat of <base>/<id> gives ENOTDIR.
@@ -220,7 +223,7 @@ describe('deleted session worktree warning (#8857)', () => {
     assert.equal(warnings.length, 0, 'ENOTDIR is not a deletion')
     await turnEdge(id, false)
     assert.equal(warnings.length, 0)
-  })
+    })
 
   it('"does not exist" one level up (the parent directory removed) is a deletion', async () => {
     const id = mgr.createSession({ cwd: repo, worktree: true })
@@ -247,5 +250,32 @@ describe('deleted session worktree warning (#8857)', () => {
     assert.equal(warnings.length, 1, 'the next edge announces it')
     await turnEdge(id)
     assert.equal(warnings.length, 1, 'and only once')
+  })
+  it('a session_event listener that throws does not make the notice repeat', async () => {
+    const warnLines = []
+    const logListener = (e) => { if (e.level === 'warn' && e.message.includes('listener threw')) warnLines.push(e.message) }
+    addLogListener(logListener)
+    const unhandled = []
+    const onUnhandled = (reason) => unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const id = mgr.createSession({ cwd: repo, worktree: true })
+      deleteDir(mgr.getSession(id).worktreePath)
+      const noticeCount = () => mgr.getHistory(id).filter((e) => typeof e.content === 'string' && /worktree directory no longer exists/.test(e.content)).length
+      mgr.on('session_event', ({ event, data }) => {
+        if (event === 'message' && data?.type === 'system' && /worktree directory no longer exists/.test(data.content)) throw new Error('listener failed')
+      })
+      await turnEdge(id)
+      await turnEdge(id, false)
+      await turnEdge(id)
+      await turnEdge(id, false)
+      assert.equal(noticeCount(), 1, 'exactly one history entry')
+      assert.equal(warnLines.length, 1, 'the throw was logged at warn once')
+      await new Promise((r) => setImmediate(r))
+      assert.equal(unhandled.length, 0, 'no unhandled rejection')
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled)
+      removeLogListener(logListener)
+    }
   })
 })

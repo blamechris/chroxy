@@ -6828,8 +6828,9 @@ export class SessionManager extends EventEmitter {
       }
       if (entry._worktreeLossWarned === dir) return
       // From here to the marker below nothing awaits, so two checks cannot both pass.
-      // The marker is set only once the notice is recorded and emitted: a failure there
-      // leaves the loss unannounced, so the next turn edge tries again.
+      // The marker is set as soon as the notice is in history: a failed record leaves the
+      // loss unannounced, so the next turn edge tries again, while a throwing listener
+      // must not make the notice repeat on every later edge.
       const data = {
         type: 'system',
         content: `This session's worktree directory no longer exists. ` +
@@ -6838,8 +6839,13 @@ export class SessionManager extends EventEmitter {
         timestamp: Date.now(),
       }
       this._recordHistory(sessionId, 'message', data)
-      this.emit('session_event', { sessionId, event: 'message', data })
       entry._worktreeLossWarned = dir
+      try {
+        this.emit('session_event', { sessionId, event: 'message', data })
+      } catch (err) {
+        // The notice is in history, so a client sees it on its next replay.
+        log.warn(`A session_event listener threw while announcing the missing worktree of session ${sessionId}: ${getErrorMessage(err, 'unknown error')}`)
+      }
       log.warn(`Worktree directory for session ${sessionId} is missing: ${dir}`)
     }).catch((err) => {
       log.debug(`Worktree check for session ${sessionId} did not complete (not treated as a deletion, or the notice failed and will be retried): ${getErrorMessage(err, 'unknown error')}`)
