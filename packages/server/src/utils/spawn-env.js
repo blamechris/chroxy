@@ -131,8 +131,10 @@ export const STANDARD_ALLOWLIST = [
 //   run before `startCliServer`. Of those, the version and login probes of
 //   `claude`, `cloudflared` and the provider binaries go through
 //   `buildClaudeLaunchEnv` and the binary lookups go through `resolveBinary`,
-//   so both drop the names; the macOS `xattr` and `spctl` checks start with
-//   the daemon's full environment.
+//   so both drop the names; their system-tool checks (for example the macOS
+//   `xattr` and `spctl` checks and the keychain probe, `keychainHealth` in
+//   keychain.js, which starts `security` on macOS, `which secret-tool` on
+//   Linux and PowerShell on Windows) start with the daemon's full environment.
 // The names and `removeChroxySecretsFromEnv` live in utils/chroxy-secret-names.js
 // (no imports) and are re-exported here.
 export { CHROXY_SECRET_DENYLIST, removeChroxySecretsFromEnv }
