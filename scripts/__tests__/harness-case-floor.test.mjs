@@ -188,6 +188,9 @@ const EXCLUDED_HARNESSES = [
   // node:test too (#8779): Dashboard Smoke runs it by name and checks its TAP
   // summary with assert-test-count.mjs (minimum 38 browser cases).
   'packages/dashboard/scripts/modal-buttons-layout.test.mjs',
+  // node:test too (#9766): Dashboard Smoke runs it by name and checks its TAP
+  // summary with assert-test-count.mjs (minimum 7 browser cases).
+  'packages/dashboard/scripts/modal-focus.test.mjs',
   // node:test too (#8943): Dashboard Smoke runs it by name and checks its TAP
   // summary with assert-test-count.mjs (minimum 26 browser cases).
   'packages/dashboard/scripts/panel-header-layout.test.mjs',

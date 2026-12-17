@@ -171,6 +171,21 @@ describe('outgoing-message queue (#5936)', () => {
       assert.deepEqual(dequeued.map((e) => e.queueLength), [1, 0])
     })
 
+    it('clearOutgoingQueue({ reason }) stamps that reason on every item; the default stays interrupted', () => {
+      const s = new FakeSession()
+      s.sendMessage('turn')
+      s.sendMessage('q1', undefined, { clientMessageId: 'r-1' })
+      s.sendMessage('q2', undefined, { clientMessageId: 'r-2' })
+      const dequeued = []
+      s.on('message_dequeued', (e) => dequeued.push(e))
+      assert.equal(s.clearOutgoingQueue({ reason: 'cancelled' }), 2)
+      assert.deepEqual(dequeued.map((e) => [e.clientMessageId, e.reason, e.queueLength]), [['r-1', 'cancelled', 1], ['r-2', 'cancelled', 0]])
+      s.sendMessage('q3', undefined, { clientMessageId: 'r-3' })
+      dequeued.length = 0
+      s.clearOutgoingQueue()
+      assert.deepEqual(dequeued.map((e) => e.reason), ['interrupted'])
+    })
+
     it('clearOutgoingQueue({ emit: false }) tears down silently (destroy path)', () => {
       const s = new FakeSession()
       s.sendMessage('turn')

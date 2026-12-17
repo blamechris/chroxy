@@ -48,6 +48,7 @@ import {
   validateNewMcpServerName,
 } from './byok-mcp-config.js'
 import { MCPFleet, MCP_TOOL_PREFIX, parseMcpToolName } from './byok-mcp-fleet.js'
+import { parseMcpPromptArguments } from './byok-mcp-prompt-args.js'
 import {
   defaultTrustStorePath,
   isTrusted,
@@ -1963,9 +1964,9 @@ export class ClaudeByokSession extends BaseSession {
     // inter-phase race (every block was gated, but the signal tripped
     // before phase 2 schedules — without this guard, write-side tools
     // that ignore the signal would execute AFTER the user pressed Stop).
-    const fillInterrupted = (startIndex) => {
+    const fillInterrupted = (startIndex, endIndex = toolBlocks.length) => {
       const interrupted = 'Interrupted by user before execution'
-      for (let j = startIndex; j < toolBlocks.length; j++) {
+      for (let j = startIndex; j < endIndex; j++) {
         // Skip slots that already carry a real result (defensive — the
         // inter-phase guard fires when startIndex === 0, but only the
         // blocks that *would* have executed in phase 2 need filling).
@@ -1990,37 +1991,32 @@ export class ClaudeByokSession extends BaseSession {
       })
     }
 
-    // Mid-gate abort: fill synthetic 'Interrupted' tool_results for the
-    // unscheduled remainder (#4108). The early-aborted blocks never
-    // emitted a tool_start (we didn't even get to the executor), but
-    // the SDK already emitted tool_start when streaming the assistant
-    // turn — so the bubble would hang in 'running…' without a closing
-    // tool_result event.
-    if (firstUngatedIndex < toolBlocks.length) {
-      fillInterrupted(firstUngatedIndex)
-    }
-
-    // Inter-phase race guard (#4247): if the signal tripped while the
-    // last gate was awaiting — or any time after phase 1's loop check
-    // and before phase 2 schedules — short-circuit the remainder into
-    // synthetic-fills rather than launching write-side tools (Read,
-    // Write, Edit, TodoWrite) that don't honour the signal and would
-    // run to completion AFTER the user pressed Stop. Pre-fix, the
-    // sequential-loop's bottom-of-iteration check caught this; the
-    // parallel refactor (#4062) opened a window between phase 1 and
-    // phase 2 where the abort could go unobserved.
-    //
-    // Only applies when phase 1 completed fully (every block was
-    // successfully gated). The mid-gate path above already handled
-    // the partial-gate case and must keep block N's execution: when its
-    // gate ran BEFORE the abort tripped, the user's permission answer
-    // would be wasted if we re-synthesized it here. When the abort is
-    // what ended that gate (the Stop resolved the waiting prompt as a
-    // deny), the gate decision carries `interruptedByStop` and the
-    // executor's deny path emits the result as stopped (#9744).
-    if (signal?.aborted && firstUngatedIndex === toolBlocks.length) {
-      fillInterrupted(0)
-      firstUngatedIndex = 0
+    // After a Stop nothing starts (#9746). One rule per slot, whatever the position
+    // of the card the Stop landed on (or whether every card had been answered, #4247):
+    //   - never asked, or asked and allowed but not started: the interrupted result
+    //     (#4108), and for an allowed call that is what keeps a tool that ignores the
+    //     signal (TodoWrite, Edit, ...) from running to completion after the person
+    //     pressed Stop. When the abort is a teardown or a parent's cascade rather
+    //     than the person's Stop, neither starts and neither is written up as the
+    //     person's doing: both get the not-started result, with no reason;
+    //   - asked and not allowed: left to the executor's deny path, so a denial the
+    //     person gave before the Stop stays word for word, and the call the Stop
+    //     answered on its card reads stopped (#9744).
+    // The early-aborted blocks never emitted a tool_start of their own, but the
+    // stream already did, so each needs a closing tool_result event.
+    if (signal?.aborted) {
+      const notPersonsStop = this._abortIsTeardownOrCascade()
+      for (let j = 0; j < toolBlocks.length; j++) {
+        if (toolResults[j]) continue
+        if (j >= firstUngatedIndex || gateDecisions[j]?.behavior === 'allow') {
+          if (notPersonsStop) {
+            toolResults[j] = this._notStartedToolResult({ messageId, toolUseId: toolBlocks[j].id })
+          } else {
+            fillInterrupted(j, j + 1)
+          }
+        }
+      }
+      firstUngatedIndex = toolBlocks.length
     }
 
     // PHASE 2 — parallel execution of every successfully-gated block.
@@ -2028,6 +2024,8 @@ export class ClaudeByokSession extends BaseSession {
     // double-guard against any future reordering refactor.
     const executions = []
     for (let i = 0; i < firstUngatedIndex; i++) {
+      // #9746: a slot the Stop already answered is not run.
+      if (toolResults[i]) continue
       const block = toolBlocks[i]
       const decision = gateDecisions[i]
       executions.push(
@@ -2074,7 +2072,7 @@ export class ClaudeByokSession extends BaseSession {
     // (the signal was not aborted yet) stays a plain denial.
     const stoppedDuringGate = (decision) => (
       decision?.behavior !== 'allow' && signal?.aborted === true &&
-      this._stopRequestedThisTurn && !this._destroying && !this._abortCascaded
+      this._stopRequestedThisTurn && !this._abortIsTeardownOrCascade()
         ? { ...decision, interruptedByStop: true }
         : decision
     )
@@ -2177,11 +2175,20 @@ export class ClaudeByokSession extends BaseSession {
     }
     const { content, isError } = dispatchResult
 
+    // #9746: a call that was running when the person pressed Stop keeps the
+    // output it produced but reads as stopped, not failed (the abort made it
+    // report an error). Read when the executor settles, so a call that failed for
+    // its own reason at the same instant, or a tool that takes no signal (an MCP
+    // call) and errors after the Stop, also reads stopped; that is accepted.
+    const stoppedWhileRunning = isError && signal?.aborted === true &&
+      this._stopRequestedThisTurn && !this._abortIsTeardownOrCascade()
+
     this._emitToolResult({
       messageId,
       toolUseId,
       result: content,
       isError,
+      ...(stoppedWhileRunning ? { terminatedReason: 'user_stop' } : {}),
     })
 
     return {
@@ -2813,23 +2820,18 @@ export class ClaudeByokSession extends BaseSession {
    * `prompts/get` (with best-effort argument mapping) and flattens the returned
    * messages into text. No-argument prompts are first-class; when the prompt
    * declares arguments and the user supplied trailing text, that raw text maps
-   * to the FIRST declared argument (a documented single-arg convenience — see
-   * PR #6823). Throws (surfaced to the user) when the server errors or the
+   * to the FIRST declared argument (see PR #6823); a prompt with two or more
+   * declared arguments takes name=value pairs (#6976, byok-mcp-prompt-args.js). Throws (surfaced to the user) when the server errors or the
    * prompt yields no injectable text.
    */
   async _resolveMcpPromptToText(match) {
     const declared = Array.isArray(match.promptDef?.arguments) ? match.promptDef.arguments : []
-    let args
-    // #6844 review: require a NON-EMPTY declared argument name — a server
-    // advertising `arguments: [{ name: '' }]` (or whitespace) must not produce
-    // a bogus `{ "": text }` argument map; treat it as no declared args and
-    // call prompts/get without arguments.
-    const firstArgName = typeof declared[0]?.name === 'string' && declared[0].name.trim()
-      ? declared[0].name
-      : null
-    if (firstArgName && match.rest) {
-      args = { [firstArgName]: match.rest }
-    }
+    // #6976: one declared argument takes the whole text (as before, #6844's
+    // blank-name rule included); two or more take name=value pairs. A bad
+    // call throws here, before any prompts/get, into the caller's catch.
+    const parsed = parseMcpPromptArguments(match.rest, declared, match.prefixedName)
+    if (!parsed.ok) throw new Error(parsed.error)
+    const args = parsed.args
     const result = await this._mcpFleet.getPrompt(
       match.prefixedName,
       args,
@@ -3089,6 +3091,26 @@ export class ClaudeByokSession extends BaseSession {
       isError,
       ...(terminatedReason ? { terminatedReason } : {}),
     })
+  }
+
+  /**
+   * #9746: was the abort in force a teardown (`destroy()`) or a parent's cascade,
+   * rather than something the person (or a scheduler) asked for? One copy of the
+   * condition, shared by the not-started fill and the stopped marks.
+   */
+  _abortIsTeardownOrCascade() {
+    return this._destroying || this._abortCascaded
+  }
+
+  /**
+   * #9746: the result of a call that was allowed but did not start because the
+   * session's abort was a teardown or a parent's cascade, not the person's Stop:
+   * an error with no `user_stop` reason (nobody pressed Stop).
+   */
+  _notStartedToolResult({ messageId, toolUseId }) {
+    const content = 'Not started: the session ended before this tool ran'
+    this._emitToolResult({ messageId, toolUseId, result: content, isError: true })
+    return { type: 'tool_result', tool_use_id: toolUseId, content, is_error: true }
   }
 
   /**
