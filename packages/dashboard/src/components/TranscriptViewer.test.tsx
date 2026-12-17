@@ -706,3 +706,51 @@ describe('TranscriptViewer failure states and Resume wording (#7828)', () => {
     expect(screen.queryByTestId('transcript-viewer-retry')).toBeNull()
   })
 })
+
+describe('TranscriptViewer has no open-in-Files route (#7363 part 2)', () => {
+  it('Ctrl+click and the menu on a path copy only; nothing is sent or opened', async () => {
+    const { useConnectionStore } = await import('../store/connection')
+    const { caretProbe, geometryProbe } = await import('../lib/chatCopyTargets')
+    const { act } = await import('@testing-library/react')
+    const opener = vi.fn()
+    const original = useConnectionStore.getState().openFileFromChat
+    useConnectionStore.setState({
+      activeSessionId: 's1',
+      sessions: [{ sessionId: 's1', name: 'one', cwd: '/work/app' }] as never,
+      serverCapabilities: { ...useConnectionStore.getState().serverCapabilities, ide: true },
+      openFileFromChat: opener,
+    })
+    vi.spyOn(geometryProbe, 'pointInRange').mockReturnValue(true)
+    vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (X11; Linux x86_64)')
+    try {
+      render(
+        <TranscriptViewer
+          conversationId="conv-1"
+          status="ready"
+          messages={[makeMessage({ content: 'It fails at src/a.ts:3 today' })]}
+          error={null}
+          onClose={vi.fn()}
+          onRetry={vi.fn()}
+        />,
+      )
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+      let node: Text | null = null
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        if ((n as Text).data.includes('src/a.ts') && n.parentElement?.closest('.msg')) node = n as Text
+      }
+      expect(node).not.toBeNull()
+      vi.spyOn(caretProbe, 'at').mockReturnValue({ node: node!, offset: node!.data.indexOf('src/a.ts') + 2 })
+      const el = node!.parentElement!
+      const init = { button: 0, ctrlKey: true, clientX: 40, clientY: 50 }
+      const downNotCancelled = fireEvent.mouseDown(el, init)
+      fireEvent.click(el, init)
+      expect(downNotCancelled).toBe(true)
+      expect(opener).not.toHaveBeenCalled()
+      act(() => { el.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 40, clientY: 50 })) })
+      expect(screen.getAllByRole('menuitem').map((li) => li.textContent)).toEqual(['Copy path', 'Copy path with line'])
+    } finally {
+      useConnectionStore.setState({ openFileFromChat: original })
+      vi.restoreAllMocks()
+    }
+  })
+})
