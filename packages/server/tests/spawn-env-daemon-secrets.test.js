@@ -4,14 +4,18 @@ import { execFileSync } from 'node:child_process'
 import {
   CHROXY_SECRET_DENYLIST,
   CHROXY_INHERITED_SESSION_ENV,
+  CLAUDE_PARENT_SESSION_ENV,
   buildClaudeLaunchEnv,
   removeChroxySecretsFromEnv,
 } from '../src/utils/spawn-env.js'
-import { resolveStartupApiToken } from '../src/server-cli.js'
+import { resolveStartupApiToken, takeStartupSecrets } from '../src/server-cli.js'
 
 const tok = (...parts) => ['fixture', ...parts].join('-')
 const API = tok('api', 'value')
 const INGEST = tok('ingest', 'value')
+
+// Alternate spellings of every denylist name.
+const mixedCase = (name) => name.toLowerCase().replace(/(^|_)([a-z])/g, (_m, sep, ch) => sep + ch.toUpperCase())
 
 describe('removeChroxySecretsFromEnv', () => {
   it('deletes every denylist name in place and leaves other keys', () => {
@@ -20,6 +24,16 @@ describe('removeChroxySecretsFromEnv', () => {
     assert.equal(out, env)
     for (const k of CHROXY_SECRET_DENYLIST) assert.equal(Object.hasOwn(env, k), false, k)
     assert.deepEqual(Object.keys(env).sort(), ['HOME', 'PATH'])
+  })
+
+  it('deletes differently cased spellings of the names', () => {
+    const env = { PATH: '/bin' }
+    for (const k of CHROXY_SECRET_DENYLIST) {
+      env[mixedCase(k)] = API
+      env[k.toLowerCase()] = API
+    }
+    removeChroxySecretsFromEnv(env)
+    assert.deepEqual(Object.keys(env), ['PATH'])
   })
 })
 
@@ -30,7 +44,6 @@ describe('buildClaudeLaunchEnv daemon names', () => {
     const before = { ...base }
     const out = buildClaudeLaunchEnv(base)
     assert.notEqual(out, base)
-    assert.equal(CHROXY_INHERITED_SESSION_ENV.length, 4)
     for (const k of [...CHROXY_SECRET_DENYLIST, ...CHROXY_INHERITED_SESSION_ENV]) {
       assert.equal(Object.hasOwn(out, k), false, k)
     }
@@ -38,12 +51,27 @@ describe('buildClaudeLaunchEnv daemon names', () => {
     assert.equal(out.HOME, '/h')
     assert.deepEqual(base, before)
   })
+
+  it('omits differently cased spellings of the denylist names', () => {
+    const base = { PATH: '/bin' }
+    for (const k of CHROXY_SECRET_DENYLIST) base[mixedCase(k)] = API
+    const out = buildClaudeLaunchEnv(base)
+    assert.deepEqual(Object.keys(out), ['PATH'])
+    assert.equal(Object.keys(base).length, 1 + CHROXY_SECRET_DENYLIST.length)
+  })
+
+  it('omits the parent-session markers', () => {
+    const base = { PATH: '/bin' }
+    for (const k of CLAUDE_PARENT_SESSION_ENV) base[k] = 'x'
+    assert.deepEqual(Object.keys(buildClaudeLaunchEnv(base)), ['PATH'])
+  })
 })
 
-describe('resolveStartupApiToken', () => {
+describe('takeStartupSecrets and resolveStartupApiToken', () => {
   let saved
   beforeEach(() => {
-    saved = { API_TOKEN: process.env.API_TOKEN, CHROXY_INGEST_SECRET: process.env.CHROXY_INGEST_SECRET }
+    saved = {}
+    for (const k of CHROXY_SECRET_DENYLIST) saved[k] = process.env[k]
     process.env.API_TOKEN = API
     process.env.CHROXY_INGEST_SECRET = INGEST
   })
@@ -54,27 +82,32 @@ describe('resolveStartupApiToken', () => {
     }
   })
 
-  it('returns the env token and leaves neither name in process.env', () => {
-    const token = resolveStartupApiToken({ config: {}, noAuth: false, readKeychainToken: () => null })
-    assert.equal(token, API)
-    assert.equal(Object.hasOwn(process.env, 'API_TOKEN'), false)
-    assert.equal(Object.hasOwn(process.env, 'CHROXY_INGEST_SECRET'), false)
+  it('returns the captured API_TOKEN and leaves neither name in process.env', () => {
+    assert.equal(takeStartupSecrets(), API)
+    for (const k of CHROXY_SECRET_DENYLIST) assert.equal(Object.hasOwn(process.env, k), false, k)
   })
 
-  it('keeps the precedence config > keychain > env', () => {
-    assert.equal(resolveStartupApiToken({ config: { apiToken: 'c' }, noAuth: false, readKeychainToken: () => 'k' }), 'c')
-    process.env.API_TOKEN = API
-    assert.equal(resolveStartupApiToken({ config: {}, noAuth: false, readKeychainToken: () => 'k' }), 'k')
-    assert.equal(Object.hasOwn(process.env, 'API_TOKEN'), false)
+  it('keeps the precedence config > keychain > captured value', () => {
+    const read = () => 'k'
+    assert.equal(resolveStartupApiToken({ config: { apiToken: 'c' }, noAuth: false, envApiToken: API, readKeychainToken: read }), 'c')
+    assert.equal(resolveStartupApiToken({ config: {}, noAuth: false, envApiToken: API, readKeychainToken: read }), 'k')
+    assert.equal(resolveStartupApiToken({ config: {}, noAuth: false, envApiToken: API, readKeychainToken: () => null }), API)
   })
 
-  it('returns null without auth and still removes the names', () => {
-    assert.equal(resolveStartupApiToken({ config: { apiToken: 'c' }, noAuth: true, readKeychainToken: () => 'k' }), null)
-    assert.equal(Object.hasOwn(process.env, 'API_TOKEN'), false)
+  it('returns null without auth and does not read the keychain', () => {
+    let reads = 0
+    const out = resolveStartupApiToken({ config: { apiToken: 'c' }, noAuth: true, envApiToken: API, readKeychainToken: () => { reads++; return 'k' } })
+    assert.equal(out, null)
+    assert.equal(reads, 0)
+  })
+
+  it('removes every denylist name even when the token is not needed', () => {
+    takeStartupSecrets()
+    for (const k of CHROXY_SECRET_DENYLIST) assert.equal(Object.hasOwn(process.env, k), false, k)
   })
 
   it('a child started afterwards with default inheritance has neither name', () => {
-    resolveStartupApiToken({ config: {}, noAuth: false, readKeychainToken: () => null })
+    takeStartupSecrets()
     const out = execFileSync(process.execPath, ['-e', 'process.stdout.write(JSON.stringify(Object.keys(process.env)))'], { encoding: 'utf-8' })
     const keys = JSON.parse(out)
     assert.ok(Array.isArray(keys) && keys.length > 0, 'child printed its environment')

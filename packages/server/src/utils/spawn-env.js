@@ -95,25 +95,35 @@ export const STANDARD_ALLOWLIST = [
   'all_proxy',
 ]
 
-// Chroxy-owned daemon values that no spawned child process receives, whatever
-// the provider or mode (#6311). The daemon removes these names from its own
-// environment once startup has read them (`removeChroxySecretsFromEnv`, called
-// from `startCliServer`), so helper processes that inherit the whole
-// environment (docker compose, git, one-shot `claude` launches) do not see
-// them. Every builder that copies the environment also drops them
-// explicitly, which keeps a child's environment the same when a copy is made
-// in a process that still holds them (the supervisor).
+// Chroxy-owned daemon credentials (#6311). API_TOKEN is the primary bearer
+// token (docs/security/bearer-token-authority.md §1/§3). CHROXY_INGEST_SECRET
+// (#8113) is the ingest bearer (§6). The daemon does not use
+// CHROXY_INGEST_SECRET itself: it provisions the ingest file and reads it back
+// from disk (event-ingest.js) and never assigns the name into its own
+// environment; the standalone emitters accept the variable
+// (packages/claude-hooks/src/config.js), and no child the daemon starts is one
+// of those emitters. The narrowly-scoped per-session CHROXY_HOOK_SECRET is
+// passed explicitly via `extras` instead.
 //
-// API_TOKEN is the primary bearer token (docs/security/bearer-token-authority.md
-// §1/§3). CHROXY_INGEST_SECRET (#8113) is the ingest bearer (§6). The
-// narrowly-scoped per-session CHROXY_HOOK_SECRET is passed explicitly via
-// `extras` instead.
-//
-// Allowlist-mode providers (codex, gemini) exclude these by omission; this set
-// is the explicit guarantee for denylist-mode providers (claude, claude-sdk),
-// and is re-used by the claude-tui PTY spawn path (claude-tui-session.js), the
-// BYOK in-process Bash/Grep tool shell (byok-tool-executor.js, #8113), the
-// user-shell PTY, and the MCP-server/statusline child-env builders.
+// How these names are kept out of child processes:
+// - `startCliServer` captures `API_TOKEN` and removes both names from the
+//   daemon's own environment as its first statement (`takeStartupSecrets`).
+// - `Supervisor.start()` removes them from the supervisor's own environment
+//   once it has captured the token; it hands `API_TOKEN` to its forked child
+//   explicitly, and the child removes it again at startup.
+// - These builders drop them from the copy they hand to a child: buildSpawnEnv
+//   (allowlist-mode providers exclude them by omission; denylist-mode claude
+//   and claude-sdk strip them), the claude-tui PTY spawn path
+//   (claude-tui-session.js), the BYOK in-process Bash/Grep tool shell
+//   (byok-tool-executor.js, #8113), the user-shell PTY, the MCP-server and
+//   statusline child-env builders, `buildClaudeLaunchEnv` and the compose
+//   environment of the docker backend.
+// - checkpoint-manager.js, ws-file-ops/git.js and ws-file-ops/reader.js strip
+//   only the per-session names (CHROXY_INHERITED_SESSION_ENV) and rely on the
+//   daemon-wide removal above (the roster test lists them as exempt).
+// - Not covered by this removal: the `start` command's startup checks, which
+//   run before `startCliServer` (their one-shot `claude` launches go through
+//   `buildClaudeLaunchEnv`).
 export const CHROXY_SECRET_DENYLIST = [
   'API_TOKEN',
   'CHROXY_INGEST_SECRET',
@@ -121,13 +131,19 @@ export const CHROXY_SECRET_DENYLIST = [
 
 /**
  * Remove every CHROXY_SECRET_DENYLIST name from an environment object, IN
- * PLACE. Startup calls this on `process.env` after it has captured the values
- * it needs, so the daemon's own environment no longer carries them.
+ * PLACE. A key matches when its upper-cased name is a denylist name, so a
+ * differently cased spelling in a copied plain object is removed too (Windows
+ * treats the spellings as one variable). The exact-case `delete` is kept as
+ * well, so a non-enumerable or proxy-backed environment is still covered.
  *
  * @param {Record<string, string|undefined>} [env=process.env] - mutated in place
  * @returns {Record<string, string|undefined>} the same object, for chaining
  */
 export function removeChroxySecretsFromEnv(env = process.env) {
+  const folded = new Set(CHROXY_SECRET_DENYLIST.map((name) => name.toUpperCase()))
+  for (const key of Object.keys(env)) {
+    if (folded.has(key.toUpperCase())) delete env[key]
+  }
   for (const key of CHROXY_SECRET_DENYLIST) {
     delete env[key]
   }

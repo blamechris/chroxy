@@ -1,10 +1,12 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { DockerBackend } from '../src/environments/backends/docker.js'
-import { CHROXY_SECRET_DENYLIST, CHROXY_INHERITED_SESSION_ENV } from '../src/utils/spawn-env.js'
+import { CHROXY_SECRET_DENYLIST, CHROXY_INHERITED_SESSION_ENV, CLAUDE_PARENT_SESSION_ENV } from '../src/utils/spawn-env.js'
 
 describe('DockerBackend compose environment', () => {
-  const touched = [...CHROXY_SECRET_DENYLIST, ...CHROXY_INHERITED_SESSION_ENV, 'DOCKER_HOST', 'DOCKER_CONTEXT', 'FIXTURE_PASSTHROUGH']
+  const MARKER = CLAUDE_PARENT_SESSION_ENV[0]
+  const MIXED = 'Api_Token'
+  const touched = [...CHROXY_SECRET_DENYLIST, ...CHROXY_INHERITED_SESSION_ENV, MARKER, MIXED, 'DOCKER_HOST', 'DOCKER_CONTEXT', 'FIXTURE_PASSTHROUGH']
   let saved
   beforeEach(() => {
     saved = {}
@@ -13,6 +15,8 @@ describe('DockerBackend compose environment', () => {
     process.env.DOCKER_HOST = 'unix:///fixture.sock'
     process.env.DOCKER_CONTEXT = 'fixture-context'
     process.env.FIXTURE_PASSTHROUGH = 'kept'
+    process.env[MARKER] = 'parent'
+    process.env[MIXED] = 'mixed'
   })
   afterEach(() => {
     for (const [k, v] of Object.entries(saved)) {
@@ -40,7 +44,8 @@ describe('DockerBackend compose environment', () => {
       return Object.keys(c.env).sort().join('\n')
     })
     for (const c of calls) {
-      for (const k of [...CHROXY_SECRET_DENYLIST, ...CHROXY_INHERITED_SESSION_ENV]) {
+      assert.equal(Object.keys(c.env).some((k) => k.toUpperCase() === 'API_TOKEN'), false, 'no spelling of API_TOKEN')
+      for (const k of [...CHROXY_SECRET_DENYLIST, ...CHROXY_INHERITED_SESSION_ENV, MARKER]) {
         assert.equal(Object.hasOwn(c.env, k), false, `${k} absent from ${c.args.join(' ')}`)
       }
       assert.equal(c.env.DOCKER_HOST, 'unix:///fixture.sock')

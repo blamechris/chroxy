@@ -1085,6 +1085,47 @@ describe('Supervisor', () => {
       supervisor.startChild()
       assert.equal(supervisor._lastForkOpts.env.API_TOKEN, token)
     })
+
+    describe('token only in the environment', () => {
+      const names = ['API_TOKEN', 'CHROXY_INGEST_SECRET']
+      let savedEnv
+      beforeEach(() => {
+        savedEnv = {}
+        for (const k of names) savedEnv[k] = process.env[k]
+        process.env.API_TOKEN = ['fixture', 'env', 'token'].join('-')
+        process.env.CHROXY_INGEST_SECRET = ['fixture', 'env', 'ingest'].join('-')
+      })
+      afterEach(() => {
+        for (const [k, v] of Object.entries(savedEnv)) {
+          if (v === undefined) delete process.env[k]
+          else process.env[k] = v
+        }
+      })
+
+      it('start() removes the names from its own environment and the child still gets the token', async () => {
+        const { supervisor } = setup({ apiToken: undefined })
+        await supervisor.start()
+        supervisor._shuttingDown = true
+        clearInterval(supervisor._heartbeatInterval)
+        for (const k of names) assert.equal(Object.hasOwn(process.env, k), false, k)
+        const env = supervisor._lastForkOpts.env
+        assert.equal(env.API_TOKEN, ['fixture', 'env', 'token'].join('-'))
+        assert.equal(Object.hasOwn(env, 'CHROXY_INGEST_SECRET'), false)
+      })
+
+      it('a second fork of the child gets the token again', async () => {
+        const { supervisor } = setup({ apiToken: undefined })
+        await supervisor.start()
+        supervisor._shuttingDown = true
+        clearInterval(supervisor._heartbeatInterval)
+        assert.equal(Object.hasOwn(process.env, 'API_TOKEN'), false)
+        supervisor._shuttingDown = false
+        supervisor.startChild()
+        supervisor._shuttingDown = true
+        assert.equal(supervisor._mockChildren.length, 2)
+        assert.equal(supervisor._lastForkOpts.env.API_TOKEN, ['fixture', 'env', 'token'].join('-'))
+      })
+    })
   })
 
   describe('modeLabel instance storage (#1913)', () => {

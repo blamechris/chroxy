@@ -368,6 +368,13 @@ describe('validateConfig environments.rancher block (#5144)', () => {
     assert.equal(result.valid, true, `warnings: ${result.warnings.join('; ')}`)
   })
 
+  it('warns when tokenEnv names a variable reserved for the daemon', () => {
+    const result = validateConfig({
+      environments: { rancher: { ...fullRancher, token: undefined, tokenEnv: 'API_TOKEN' } },
+    })
+    assert.ok(result.warnings.some((w) => w.includes('tokenEnv') && /reserved/.test(w)), result.warnings.join('; '))
+  })
+
   it('treats a partial block (no token) as "not configured" — no warnings', () => {
     const result = validateConfig({
       environments: { rancher: { rancherUrl: 'https://rancher.example.com', clusterId: 'c-m-abc' } },

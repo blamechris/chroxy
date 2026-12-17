@@ -878,25 +878,36 @@ export function createDefaultSessionIfNeeded({ sessionManager, defaultSessionId,
 }
 
 /**
- * Resolve the daemon's bearer token (config > keychain > env) and remove the
- * CHROXY_SECRET_DENYLIST names from the daemon's own environment. The env value
- * is captured before the removal, so the token in use is unchanged; no helper
- * process started afterwards inherits those names.
+ * Capture the environment's `API_TOKEN` and remove every CHROXY_SECRET_DENYLIST
+ * name from the environment. It is the first statement of `startCliServer`, so
+ * nothing the daemon starts afterwards inherits those names.
+ *
+ * @param {Record<string, string|undefined>} [env=process.env]
+ * @returns {string|undefined} the captured `API_TOKEN` value
+ */
+export function takeStartupSecrets(env = process.env) {
+  const envApiToken = env.API_TOKEN
+  removeChroxySecretsFromEnv(env)
+  return envApiToken
+}
+
+/**
+ * The daemon's bearer token: config, then keychain, then the value captured by
+ * `takeStartupSecrets`; null with no-auth (the keychain is not read then).
  *
  * @param {object} args
  * @param {object} args.config
  * @param {boolean} args.noAuth
+ * @param {string|undefined} args.envApiToken
  * @param {() => (string|null|undefined)} [args.readKeychainToken]
- * @param {Record<string, string|undefined>} [args.env=process.env]
  * @returns {string|null|undefined}
  */
-export function resolveStartupApiToken({ config, noAuth, readKeychainToken = getToken, env = process.env }) {
-  const envApiToken = env.API_TOKEN
-  removeChroxySecretsFromEnv(env)
+export function resolveStartupApiToken({ config, noAuth, envApiToken, readKeychainToken = getToken }) {
   return noAuth ? null : (config.apiToken || readKeychainToken() || envApiToken)
 }
 
 export async function startCliServer(config) {
+  const envApiToken = takeStartupSecrets()
   applyCodexBinaryConfig(config)
   // Enable JSON log format if configured
   if (config.logFormat === 'json') {
@@ -967,7 +978,7 @@ export async function startCliServer(config) {
   const NO_AUTH = !!config.noAuth
 
   // Token precedence: config (may be from keychain migration) > keychain > env var
-  let API_TOKEN = resolveStartupApiToken({ config, noAuth: NO_AUTH })
+  let API_TOKEN = resolveStartupApiToken({ config, noAuth: NO_AUTH, envApiToken })
 
   // Migrate plaintext token to keychain and remove from config file
   if (!NO_AUTH && config.apiToken && isKeychainAvailable()) {

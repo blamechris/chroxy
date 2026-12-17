@@ -5,7 +5,7 @@ import { getChroxyHostEnv } from '../../chroxy-host-metadata.js'
 import { remapClaudeSpawn } from './container-claude-spawn.js'
 import { discoverContainerClaude } from './container-cli-discovery.js'
 import { containerUnsetEnvPrefix } from './container-claude-spawn.js'
-import { CHROXY_SECRET_DENYLIST, stripInheritedChroxySecrets, stripParentClaudeSessionEnv } from '../../utils/spawn-env.js'
+import { removeChroxySecretsFromEnv, stripInheritedChroxySecrets, stripParentClaudeSessionEnv } from '../../utils/spawn-env.js'
 
 const log = createLogger('docker-backend')
 
@@ -859,17 +859,15 @@ export class DockerBackend {
     return files.filter((f) => typeof f === 'string' && f.length > 0)
   }
 
-  // #8946: the one environment every `docker compose` call runs with (up,
-  // down, ps), so interpolation resolves identically across them. A service
-  // that passes a parent-session marker through by name (`environment: [NAME]`)
-  // would otherwise inherit the daemon's value. The parent-session markers, the
-  // per-session names and the chroxy-owned daemon names
-  // (CHROXY_SECRET_DENYLIST) are removed; everything else passes through.
+  // #8946: the four compose calls (up, down and the two ps calls) get the same
+  // filtered copy of the daemon's environment: the parent-session markers, the
+  // per-session names and the chroxy-owned daemon names (CHROXY_SECRET_DENYLIST,
+  // any letter case) are removed; everything else passes through.
   _composeEnv() {
     const composeEnv = { ...process.env }
     stripInheritedChroxySecrets(composeEnv)
     stripParentClaudeSessionEnv(composeEnv)
-    for (const key of CHROXY_SECRET_DENYLIST) delete composeEnv[key]
+    removeChroxySecretsFromEnv(composeEnv)
     return composeEnv
   }
 
