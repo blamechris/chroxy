@@ -21,6 +21,7 @@
  * logic is unit-testable without a live provider.
  */
 import { query } from '@anthropic-ai/claude-agent-sdk'
+import { assertClaudeUsesApiKey, buildClaudeApiKeyRouteEnv, createKeyedClaudeSpawn, requireStoredAnthropicKey } from './utils/claude-api-key-route.js'
 import { extractSearchableText } from './conversation-search.js'
 import { createLogger } from './logger.js'
 import { buildSpawnEnv } from './utils/spawn-env.js'
@@ -205,10 +206,13 @@ export function buildSummaryPrompt({ transcript, truncated, sessionName }) {
  * @param {Function} args.resolveExecutable - REQUIRED (#8030): `() => string`,
  *   a verified binary-gate call. Throwing a `PROVIDER_BINARY_*`-coded error
  *   refuses the spawn before `queryFn` is ever invoked.
+ * @param {boolean} [args.storedApiKey] - #9747: the session this call is for
+ *   runs on the stored Anthropic key, so this call does too, or is refused
+ *   with a ClaudeApiKeyRouteError. It never uses the host login instead.
  * @returns {Promise<string>} the model's text reply.
  * @throws {Error} when `resolveExecutable` is not a function, or when it throws.
  */
-export async function defaultRunOneShot({ prompt, model, cwd, signal, queryFn = query, resolveExecutable }) {
+export async function defaultRunOneShot({ prompt, model, cwd, signal, queryFn = query, resolveExecutable, storedApiKey = false }) {
   if (typeof resolveExecutable !== 'function') {
     throw new Error('defaultRunOneShot (#8030): resolveExecutable is required — the caller must supply its verified spawn gate (e.g. SessionManager.verifyOneShotExecutable) instead of relying on an unverified default binary resolve.')
   }
@@ -221,6 +225,7 @@ export async function defaultRunOneShot({ prompt, model, cwd, signal, queryFn = 
     err.code = 'PROVIDER_BINARY_UNVERIFIED'
     throw err
   }
+  const apiKey = storedApiKey ? requireStoredAnthropicKey() : null
   const options = {
     // No tools — a pure text summarization turn. The session must not be able
     // to read/write files or run commands during summarization.
@@ -239,14 +244,27 @@ export async function defaultRunOneShot({ prompt, model, cwd, signal, queryFn = 
     // #8262: without `env` the SDK copies process.env wholesale. Use the same
     // builder the chat-turn SDK provider does, so a one-shot summary claude is a
     // top-level session and no parent-session markers are inherited.
-    env: buildSpawnEnv('claude-sdk'),
+    env: apiKey ? buildClaudeApiKeyRouteEnv(buildSpawnEnv('claude-sdk')) : buildSpawnEnv('claude-sdk'),
   }
+  if (apiKey) options.spawnClaudeCodeProcess = createKeyedClaudeSpawn(apiKey)
   if (typeof cwd === 'string' && cwd) options.cwd = cwd
   if (typeof model === 'string' && model) options.model = model
   if (signal) options.abortController = abortControllerFromSignal(signal)
 
   const parts = []
-  const stream = queryFn({ prompt, options })
+  const held = apiKey ? holdPrompt(prompt) : null
+  const stream = queryFn({ prompt: held ? held.iterable : prompt, options })
+  if (held) {
+    // #9747: sent only once Claude Code reports the stored key as its credential.
+    try {
+      await assertClaudeUsesApiKey(stream)
+    } catch (err) {
+      held.release(false)
+      stream.close?.()
+      throw err
+    }
+    held.release(true)
+  }
   for await (const msg of stream) {
     if (msg?.type === 'assistant' && Array.isArray(msg.message?.content)) {
       for (const block of msg.message.content) {
@@ -259,6 +277,19 @@ export async function defaultRunOneShot({ prompt, model, cwd, signal, queryFn = 
     }
   }
   return parts.join('').trim()
+}
+
+/**
+ * #9747: a prompt the query can start with but not send yet. `release(false)`
+ * ends it with nothing sent.
+ */
+function holdPrompt(prompt) {
+  let release
+  const released = new Promise((resolve) => { release = resolve })
+  async function* held() {
+    if (await released) yield { type: 'user', message: { role: 'user', content: prompt }, parent_tool_use_id: null, session_id: '' }
+  }
+  return { iterable: held(), release }
 }
 
 /**
@@ -289,10 +320,11 @@ function abortControllerFromSignal(signal) {
  * @param {Function} [args.resolveExecutable] - #8030: forwarded to the runner
  *   (`defaultRunOneShot` requires it; an injected `runOneShot` test double may
  *   ignore it). Production wires `SessionManager.verifyOneShotExecutable`.
+ * @param {boolean} [args.storedApiKey] - #9747: forwarded to the runner.
  * @returns {Promise<{ summary: string, truncated: boolean }>}
  * @throws {Error} when there is no history to summarize or the model returns empty.
  */
-export async function summarizeSession({ history, model, cwd, sessionName, runOneShot, signal, resolveExecutable } = {}) {
+export async function summarizeSession({ history, model, cwd, sessionName, runOneShot, signal, resolveExecutable, storedApiKey = false } = {}) {
   const transcript = flattenHistory(history)
   if (!transcript.trim()) {
     const err = new Error('Session has no readable history to summarize')
@@ -304,7 +336,7 @@ export async function summarizeSession({ history, model, cwd, sessionName, runOn
   const prompt = buildSummaryPrompt({ transcript: text, truncated, sessionName })
 
   const runner = typeof runOneShot === 'function' ? runOneShot : defaultRunOneShot
-  const summary = await runner({ prompt, model, cwd, signal, resolveExecutable })
+  const summary = await runner({ prompt, model, cwd, signal, resolveExecutable, storedApiKey })
 
   if (typeof summary !== 'string' || !summary.trim()) {
     const err = new Error('The summarizer returned no text')

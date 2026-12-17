@@ -271,10 +271,15 @@ async function handleRestoreCheckpoint(ws, client, msg, ctx) {
       return
     }
 
+    // #9747: a rewound session keeps the explicit connection of the session it
+    // came from. Without it the same conversation would go on under another
+    // account than the one chosen for it.
+    const origConnection = origSession?.agentConnection
     const newSessionId = await ctx.sessions.sessionManager.createSession({
       resumeSessionId,
       cwd: checkpoint.cwd,
       name: `Rewind: ${checkpoint.name}`,
+      ...(origConnection?.provenance?.source === 'configured' ? { connectionId: origConnection.id } : {}),
     })
     // The new session exists; do not re-home or announce for a connection that has ended.
     if (!stillAuthorized(authorizedFor(ctx, client))) return

@@ -326,6 +326,38 @@ describe('conversation-handlers', () => {
       assert.equal(ctx.sessions.sessionManager.createSession.lastCall[0].name, 'Polish the mobile tabs')
     })
 
+    // #9747: the connection decides which account pays for the conversation.
+    describe('a conversation that ran on a configured connection', () => {
+      const conversationId = '00000000-0000-0000-0000-000000000001'
+      const resume = async (extra, recorded) => {
+        const sessions = new Map([['new-id', { session: createMockSession(), name: 'Resumed', cwd: '/tmp' }]])
+        const ctx = makeCtx(sessions)
+        ctx.sessions.sessionManager.createSession = createSpy(() => 'new-id')
+        ctx.sessions.sessionManager.archivedConversationConnection = createSpy(() => recorded)
+        await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId, ...extra }, ctx)
+        return { ctx, created: ctx.sessions.sessionManager.createSession.lastCall?.[0], errors: ctx._sent.filter((m) => m.type === 'session_error') }
+      }
+      const recorded = { connectionId: 'claude-sdk-api-key', provider: 'claude-sdk' }
+
+      it('resumes on that connection and its provider', async () => {
+        const { created, errors } = await resume({}, recorded)
+        assert.deepEqual(errors, [])
+        assert.equal(created.provider, 'claude-sdk')
+        assert.equal(created.connectionId, 'claude-sdk-api-key')
+      })
+
+      it('refuses another provider instead of moving to another account', async () => {
+        const { created, errors } = await resume({ provider: 'claude-cli' }, recorded)
+        assert.equal(created, undefined)
+        assert.ok(errors[0].message.includes('claude-sdk-api-key'))
+      })
+
+      it('passes no connection when none was recorded', async () => {
+        const { created } = await resume({}, null)
+        assert.ok(!('connectionId' in created))
+      })
+    })
+
     // Issue #2904: bound-token clients get SESSION_TOKEN_MISMATCH when they
     // try to resume a conversation (which creates a new session). The error
     // payload must include the bound session's id + name so the client can
