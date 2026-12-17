@@ -297,7 +297,7 @@ export const DEFAULT_SHORTCUTS: ShortcutDef[] = [
   {
     id: 'session.tab.closeKey',
     defaultBinding: 'delete',
-    description: 'Close the focused session tab (asks to confirm)',
+    description: 'Close the focused session tab (Fn+Delete on a Mac laptop; asks to confirm)',
     category: 'session',
     scope: 'sessionbar',
   },

@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dashboard: a session can be closed from the keyboard through its tab. Delete on a focused tab (Fn+Delete on a Mac laptop) asks to close that session, as the tab's x button does; Enter and Space on the x button now press it instead of switching to the tab; and after a closed session's tab goes away, keyboard focus lands on the selected tab instead of the page. Arrow keys and the context-menu keys still work from the x button (#9774).
 - Dashboard dialogs: in the desktop app (WebKit), Tab and Shift+Tab now stay inside an open dialog from every control, not only the first and last, and a dialog opened with the mouse gives focus back to the button you pressed when it closes (#9766).
 - A message sent right after creating an ACP session, before its agent has finished starting, is now queued and delivered once the agent is ready; it used to get no reply (the daemon logged "ACP session is not started"). If the agent fails to start, you are told the message was not sent and why. A queued message that is refused (an attachment, which ACP agents do not accept yet) no longer holds back the messages queued behind it (#9735).
 - Rewinding to a checkpoint keeps the connection the session was created with; before, the rewound session started on the default one. New Session (dashboard and mobile) keeps the chosen connection when the provider list refreshes, and holds Create while that connection is not offered (#9747).

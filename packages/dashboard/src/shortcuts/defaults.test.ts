@@ -91,7 +91,7 @@ describe('DEFAULT_SHORTCUTS', () => {
     it('shows up in the cheat sheet under Session', () => {
       const registry = createShortcutRegistry(DEFAULT_SHORTCUTS)
       const rows = buildShortcutEntries(registry, true, true)
-      const row = rows.find(r => r.keys === 'Delete' && /close the focused session tab/i.test(r.description))
+      const row = rows.find(r => r.keys === 'Delete' && /close the focused session tab \(fn\+delete on a mac laptop/i.test(r.description))
       expect(row, 'overlay row for Delete missing').toBeDefined()
       expect(row?.section).toBe('Session')
     })
