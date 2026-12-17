@@ -20,6 +20,13 @@
  * `gitUnstage` correctly refuse it via the existing containment check — git
  * ops are confined to the session cwd by design, independent of this fix.
  *
+ * #9156 — a path whose REAL path leaves the session folder (a symlink inside it
+ * pointing out) cannot be told from its text. An entry carries `outsideCwd: true`
+ * (an untracked path is listed in `untrackedOutsideCwd`) exactly when `gitStage`/
+ * `gitUnstage` would refuse it, because the flag is computed by the same check
+ * (`checkStagePath`). A path that cannot be resolved is refused by stage, so it is
+ * flagged too. Both fields are omitted when nothing is outside.
+ *
  * A RENAMED entry additionally carries `oldPath` (the pre-rename path, same
  * base/encoding): git records a rename as two independent index operations
  * (remove the source, add the destination), so a pathspec naming only the
@@ -53,6 +60,9 @@ import { createLogger } from '../logger.js'
 const log = createLogger('ws')
 
 const execFileAsync = promisify(execFileCb)
+
+// #9156 — how many status paths are containment-checked at once.
+const STATUS_CHECK_CONCURRENCY = 16
 
 // #7281 — git REFUSES `--literal-pathspecs` when the environment also selects another
 // global pathspec mode: with GIT_GLOB_PATHSPECS=1 or GIT_ICASE_PATHSPECS=1 inherited from
@@ -367,6 +377,58 @@ function isDegenerateUntrackedPath(untrackedPath) {
 export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, workspaceRoot, execImpl = execFileAsync) {
 
   /**
+   * The ONE stage/unstage containment check (#7281, #8016, #9156): resolve `file`
+   * against the session cwd, validate it, and derive the pathspec git receives.
+   * `gitStage`, `gitUnstage` and the `outsideCwd` flag on `gitStatus` all call
+   * this, so a row is flagged exactly when staging it would be refused.
+   *
+   * @returns {Promise<{ absPath: string, pathspec: string|null, unresolvable: Error|null }>}
+   *   `unresolvable` is the error from resolving the path (refused); otherwise a
+   *   null `pathspec` means the path is outside the session directory (refused).
+   */
+  async function checkStagePath(file, sessionCwd, cwdReal) {
+    const absPath = normalize(resolve(cwdReal, file))
+    let validation
+    try {
+      validation = await validatePathWithinCwd(absPath, sessionCwd)
+    } catch (err) {
+      return { absPath, pathspec: null, unresolvable: err }
+    }
+    const { valid, realPath } = validation
+    const pathspec = valid ? toLiteralPathspec(cwdReal, absPath, realPath) : null
+    return { absPath, pathspec, unresolvable: null }
+  }
+
+  /**
+   * #9156 — the paths in `paths` that `gitStage` would refuse, i.e. whose real
+   * path leaves the session folder (a symlink inside it pointing out) or that
+   * cannot be resolved at all. Each distinct path is checked once per call, a
+   * bounded number at a time so a large status neither stalls the event loop
+   * nor opens thousands of file handles at once.
+   * @returns {Promise<Set<string>>}
+   */
+  async function findUnstageablePaths(paths, sessionCwd, cwdReal) {
+    const distinct = [...new Set(paths)]
+    const refused = new Set()
+    let next = 0
+    const worker = async () => {
+      while (next < distinct.length) {
+        const file = distinct[next++]
+        let stageable = false
+        try {
+          const { pathspec, unresolvable } = await checkStagePath(file, sessionCwd, cwdReal)
+          stageable = !unresolvable && pathspec !== null
+        } catch {
+          stageable = false
+        }
+        if (!stageable) refused.add(file)
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(STATUS_CHECK_CONCURRENCY, distinct.length) }, worker))
+    return refused
+  }
+
+  /**
    * Get git status (branch, staged, unstaged, untracked) for a session CWD.
    *
    * `confineToCwd` (a session-scoped connection) limits the answer to paths at
@@ -530,12 +592,33 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
         const old = typeof entry === 'string' ? null : entry.oldPath
         return [path, old].every((p) => p == null || !(p === '..' || p.startsWith('../') || isAbsolute(p)))
       }
+      const sentStaged = confineToCwd ? staged.filter(inside) : staged
+      const sentUnstaged = confineToCwd ? unstaged.filter(inside) : unstaged
+      const sentUntracked = confineToCwd ? untracked.filter(inside) : untracked
+
+      // #9156 — flag rows whose REAL path leaves the session folder (a symlink
+      // inside it pointing out): a client cannot tell from the path text, and
+      // staging such a row is refused. Same check gitStage/gitUnstage run.
+      const refused = await findUnstageablePaths(
+        [
+          ...sentStaged.flatMap((e) => [e.path, ...(e.oldPath ? [e.oldPath] : [])]),
+          ...sentUnstaged.flatMap((e) => [e.path, ...(e.oldPath ? [e.oldPath] : [])]),
+          ...sentUntracked,
+        ],
+        sessionCwd,
+        cwdReal,
+      )
+      const flag = (entry) => (refused.has(entry.path) || (entry.oldPath != null && refused.has(entry.oldPath))
+        ? { ...entry, outsideCwd: true }
+        : entry)
+      const outsideUntracked = sentUntracked.filter((p) => refused.has(p))
       sendFn(ws, {
         type: 'git_status_result',
         branch,
-        staged: confineToCwd ? staged.filter(inside) : staged,
-        unstaged: confineToCwd ? unstaged.filter(inside) : unstaged,
-        untracked: confineToCwd ? untracked.filter(inside) : untracked,
+        staged: sentStaged.map(flag),
+        unstaged: sentUnstaged.map(flag),
+        untracked: sentUntracked,
+        ...(outsideUntracked.length > 0 ? { untrackedOutsideCwd: outsideUntracked } : {}),
         error: null,
       })
     } catch (err) {
@@ -647,24 +730,19 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
           sendFn(ws, { type: 'git_stage_result', error: `Invalid file path: ${typeof file !== 'string' ? 'not a string' : 'empty'}` })
           return
         }
-        const absPath = normalize(resolve(cwdReal, file))
         const denial = `Access denied: path outside project directory — ${file}`
-        let validation
-        try {
-          validation = await validatePathWithinCwd(absPath, sessionCwd)
-        } catch (err) {
+        const { absPath, pathspec, unresolvable } = await checkStagePath(file, sessionCwd, cwdReal)
+        if (unresolvable) {
           // #8016 — a failure resolving the path used to reach the catch below
           // and send Node's raw message (server path included), even for a
           // path outside the project. Outside is the denial; inside, a reason.
           sendFn(ws, {
             type: 'git_stage_result',
-            error: await unresolvablePathError(err, absPath, cwdReal, gitUnresolvableReasons(file), denial),
+            error: await unresolvablePathError(unresolvable, absPath, cwdReal, gitUnresolvableReasons(file), denial),
           })
           return
         }
-        const { valid, realPath } = validation
-        const pathspec = valid ? toLiteralPathspec(cwdReal, absPath, realPath) : null
-        if (!valid || pathspec === null) {
+        if (pathspec === null) {
           sendFn(ws, { type: 'git_stage_result', error: denial })
           return
         }
@@ -709,24 +787,19 @@ export function createGitOps(sendFn, resolveSessionCwd, validatePathWithinCwd, w
           sendFn(ws, { type: 'git_unstage_result', error: `Invalid file path: ${typeof file !== 'string' ? 'not a string' : 'empty'}` })
           return
         }
-        const absPath = normalize(resolve(cwdReal, file))
         const denial = `Access denied: path outside project directory — ${file}`
-        let validation
-        try {
-          validation = await validatePathWithinCwd(absPath, sessionCwd)
-        } catch (err) {
+        const { absPath, pathspec, unresolvable } = await checkStagePath(file, sessionCwd, cwdReal)
+        if (unresolvable) {
           // #8016 — a failure resolving the path used to reach the catch below
           // and send Node's raw message (server path included), even for a
           // path outside the project. Outside is the denial; inside, a reason.
           sendFn(ws, {
             type: 'git_unstage_result',
-            error: await unresolvablePathError(err, absPath, cwdReal, gitUnresolvableReasons(file), denial),
+            error: await unresolvablePathError(unresolvable, absPath, cwdReal, gitUnresolvableReasons(file), denial),
           })
           return
         }
-        const { valid, realPath } = validation
-        const pathspec = valid ? toLiteralPathspec(cwdReal, absPath, realPath) : null
-        if (!valid || pathspec === null) {
+        if (pathspec === null) {
           sendFn(ws, { type: 'git_unstage_result', error: denial })
           return
         }

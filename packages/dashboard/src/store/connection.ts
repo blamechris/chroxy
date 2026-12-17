@@ -87,6 +87,7 @@ import {
   markServerConnected,
 } from './server-registry';
 import { armDaemonUpdateWatchdog, clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
+import { afterCreateSent } from './create-failure';
 import { stripAnsi, filterThinking, nextMessageId, createEmptyConnectionScope, createEmptySessionPanels, createEmptyConnectionReadings, createEmptyDaemonSnapshots, emptyProviderConnection, createEmptyInFlightMarkers, getOwn, createEmptyFlatSessionMirror, createEmptySessionState, isSessionListed, isClaudeTuiSession } from './utils';
 import { isSessionStarting, buildFolderTrustRequest, deriveStopDisabledReason } from '@chroxy/store-core';
 import { registerSummarizeRequest, cancelSummarizeRequest, rejectAllSummarizeRequests } from './summarizeRequests';
@@ -1455,6 +1456,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   connectionQuality: null,
   logEntries: [],
   serverErrors: [],
+  createRecentIds: [],
+  createInFlight: [],
+  createFailures: [],
   infoNotifications: [],
   sessionNotifications: [],
   // #5665 — machine-wide monthly programmatic-credit meter; populated by the
@@ -3965,6 +3969,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       connectionQuality: null,
       logEntries: [],
       serverErrors: [],
+      createRecentIds: [],
+      createInFlight: [],
+      createFailures: [],
       sessionNotifications: [],
       serverPhase: null,
       tunnelProgress: null,
@@ -4029,6 +4036,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // key of the same name is a TS2783 error. The later literals win and are
       // identical, so the overlap is harmless.
       ...createEmptyInFlightMarkers(),
+      // #9740 — the create dialog's tracking (request ids, unanswered creates, the
+      // refusals about them) belongs to the connection that sent the creates.
+      createRecentIds: [],
+      createInFlight: [],
+      createFailures: [],
       // #8411 / #7588 — the object-shaped transient readings and the active-session
       // panels, the same pair `disconnect()` and `_resetSessionMemory` spread. A
       // direct `connect()` to another URL runs this action and then
@@ -4265,6 +4277,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // key of the same name is a TS2783 error. The later literals win and are
       // identical, so the overlap is harmless.
       ...createEmptyInFlightMarkers(),
+      // #9740 — the create dialog's tracking (request ids, unanswered creates, the
+      // refusals about them) belongs to the connection that sent the creates.
+      createRecentIds: [],
+      createInFlight: [],
+      createFailures: [],
       // #7555 — `messages` and `terminalRawBuffer` used to be spelled out here.
       // They are two of the twelve FLAT_SESSION_FIELDS, so they now come from
       // the `createEmptyFlatSessionMirror()` spread inside the marked block
@@ -6329,10 +6346,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // the socket is closed the create is a silent no-op, so the caller must NOT
   // latch its "Creating…" spinner (it would wedge forever — nothing arrives to
   // clear it). Mirrors revokeToken's not-open guard: false = nothing sent.
-  createSession: ({ name, cwd, provider, connectionId, model, permissionMode, worktree, environmentId, skipPermissions, codexSandbox }): boolean => {
+  createSession: ({ name, cwd, provider, connectionId, model, permissionMode, worktree, environmentId, skipPermissions, codexSandbox }): string | null => {
     const { socket } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
-      const msg: Record<string, unknown> = { type: 'create_session' };
+      // #9740: tag the create with a correlation id (#7977 — the server echoes it
+      // on every `session_error` for this create) so a caller can tell its own
+      // failure from any other notice; the id is returned to the caller.
+      const requestId = `create-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      const msg: Record<string, unknown> = { type: 'create_session', requestId };
       if (name) msg.name = name;
       if (cwd) msg.cwd = cwd;
       if (provider) msg.provider = provider;
@@ -6354,10 +6375,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `chroxy start --dangerously-skip-permissions` via #4209).
       if (typeof skipPermissions === 'boolean') msg.skipPermissions = skipPermissions;
       wsSend(socket, msg);
-      return true;
+      set(afterCreateSent(get(), requestId));
+      return requestId;
     }
     console.warn('[chroxy] createSession: socket not open — create request not sent');
-    return false;
+    return null;
   },
 
   // #6006 — operator panic button. Ask the server to immediately revoke the

@@ -13,6 +13,7 @@ import { safeTokenCompare } from './token-compare.js'
 import { createClientSender } from './ws-client-sender.js'
 import { isAuthorityRevoked } from './connection-authority.js'
 import { ClientMessageSchema, EncryptedEnvelopeSchema } from './ws-schemas.js'
+import { describeSchemaRejection } from './utils/schema-rejection.js'
 import { EventNormalizer } from './event-normalizer.js'
 import { createFileOps } from './ws-file-ops/index.js'
 import { createPermissionHandler } from './ws-permissions.js'
@@ -512,7 +513,7 @@ function _isSecureRequest(req) {
  *   { type: 'git_commit_result', hash, message, error }  — git commit result
  *   { type: 'git_create_pr_result', url, number, branch, base, error, existingUrl? } — in-app PR creation result (#6876; dashboard-only v1)
  *   { type: 'git_stage_result', error }                  — git stage result
- *   { type: 'git_status_result', branch, staged, unstaged, untracked, error }       — git status result
+ *   { type: 'git_status_result', branch, staged, unstaged, untracked, untrackedOutsideCwd?, error }       — git status result
  *   { type: 'git_unstage_result', error }                — git unstage result
  *   { type: 'write_file_result', path, error }           — write file result
  *   { type: 'append_memory_result', path, created, error } — `#`-quick-append ack (#6861)
@@ -2939,7 +2940,7 @@ export class WsServer {
     if (!parsed.success) {
       const details = parsed.error.issues.map(i => i.message).join(', ')
       log.warn(`[${correlationId}] Invalid message from ${client.id}: ${details}`)
-      this._send(ws, { type: 'error', code: 'INVALID_MESSAGE', correlationId, details })
+      this._send(ws, { type: 'error', code: 'INVALID_MESSAGE', correlationId, message: describeSchemaRejection(parsed.error.issues), details })
       this._sendPreviewRefusal(ws, msg, 'Invalid preview request; check the service port and reconnect to this session')
       return
     }
