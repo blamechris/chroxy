@@ -2053,7 +2053,7 @@ export class SdkSession extends BaseSession {
                 })
                 // #7397: the one message that names both ids, so a later
                 // `background_tasks_changed` list can be matched to this agent.
-                this._noteAgentTaskId(msg.tool_use_id, msg.task_id)
+                this._noteAgentTaskId(msg.tool_use_id, msg.task_id, msg.task_type)
               }
               break
             } else if (msg.subtype === 'background_tasks_changed') {

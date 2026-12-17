@@ -1,10 +1,11 @@
-import { describe, it, after, afterEach } from 'node:test'
+import { describe, it, after, afterEach, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CliSession } from '../src/cli-session.js'
 import { SdkSession } from '../src/sdk-session.js'
+import { BACKGROUND_SNAPSHOT_GRACE_MS } from '../src/base-session.js'
 import { parseBackgroundTasksSnapshot } from '../src/background-task-snapshot.js'
 
 /**
@@ -76,15 +77,8 @@ after(() => {
   if (_tmp) rmSync(_tmp, { recursive: true, force: true })
 })
 
-/**
- * One scenario per row, run against a "driver" per session type. A driver
- * starts the tracked work, delivers a list, and reports what is still tracked
- * and which events fired.
- *
- *   agent / shell : a background agent and a background shell are tracked
- *   fg            : a FOREGROUND agent is tracked too (no `is_backgrounded`)
- *   deliver(list) : the provider's stream carries `list`
- */
+const GRACE = BACKGROUND_SNAPSHOT_GRACE_MS
+
 function trackedState(session) {
   return {
     agents: [...session._activeAgents.keys()].sort(),
@@ -92,39 +86,51 @@ function trackedState(session) {
   }
 }
 
-// ---- claude-cli: the stream is fed through _handleEvent directly ----
+/**
+ * A scenario is an array of steps run against one session:
+ *   - a message object         : delivered on the provider's stream
+ *   - { advance: ms }          : time passes (mock clock)
+ *   - { observe: 'label' }     : record tracked state and the events so far
+ *
+ * claude-cli feeds `_handleEvent` and mocks setTimeout AND Date, so the real
+ * per-session timer fires on `advance`. claude-sdk runs the steps inside one
+ * fake-query turn; it mocks Date only (the turn has its own timers, which must
+ * stay real) and `advance` then runs the sweep the timer would have run.
+ */
 const cliDriver = {
   name: 'claude-cli',
-  setup({ agent = true, shell = true, fg = false } = {}) {
+  async run({ agent = true, shell = true, fg = false }, steps) {
+    mock.timers.enable({ apis: ['setTimeout', 'Date'] })
     const session = new CliSession({ cwd: '/tmp' })
     const events = []
-    for (const n of ['agent_spawned', 'agent_completed', 'background_work_changed', 'error']) {
+    for (const n of ['agent_completed', 'background_work_changed', 'error']) {
       session.on(n, (d) => events.push({ name: n, ...d }))
     }
     if (agent) session._handleEvent(agentStarted(AGENT_TOOL, AGENT_TASK))
     if (fg) session._handleEvent(agentStarted(FG_TOOL, FG_TASK, false))
-    // CliSession itself never tracks shells; the shell tracker is BaseSession's,
-    // so a tracked shell is registered through its public method.
+    // CliSession itself never tracks shells; the tracker is BaseSession's, so
+    // a tracked shell is registered through its public method.
     if (shell) session.trackBackgroundShell({ shellId: SHELL_TASK, command: 'sleep 45' })
     events.length = 0
-    return {
-      session,
-      events,
-      deliver: async (data) => { session._handleEvent(data) },
-      state: () => trackedState(session),
-      cleanup: () => { for (const id of session.getTrackedBackgroundShellIds()) session.clearBackgroundShell(id) },
+    const obs = {}
+    for (const step of steps) {
+      if (step.advance !== undefined) mock.timers.tick(step.advance)
+      else if (step.observe) obs[step.observe] = { state: trackedState(session), events: events.slice() }
+      else session._handleEvent(step)
     }
+    obs.final = { state: trackedState(session), events: events.slice() }
+    return { session, obs, cleanup: () => { session.removeAllListeners(); mock.timers.reset() } }
   },
 }
 
-// ---- claude-sdk: the stream is a fake query consumed by sendMessage ----
 const sdkDriver = {
   name: 'claude-sdk',
-  setup({ agent = true, shell = true, fg = false } = {}) {
+  async run({ agent = true, shell = true, fg = false }, steps) {
+    mock.timers.enable({ apis: ['Date'] })
     const session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile() })
     session._fetchSupportedModels = () => {}
     const events = []
-    for (const n of ['agent_spawned', 'agent_completed', 'background_work_changed', 'error']) {
+    for (const n of ['agent_completed', 'background_work_changed', 'error']) {
       session.on(n, (d) => events.push({ name: n, ...d }))
     }
     const toolUse = (id, name, input) => ({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name, input }] } })
@@ -137,90 +143,113 @@ const sdkDriver = {
       pre.push({ type: 'system', subtype: 'task_started', task_id: SHELL_TASK, tool_use_id: 'tu-sh', task_type: 'local_bash', is_backgrounded: true, description: 'sleep 45' })
       pre.push(toolResult('tu-sh', `Command running in background with ID: ${SHELL_TASK}`))
     }
-    const obj = {
-      session,
-      events,
-      // The state is read in the stream right after the list, BEFORE the turn's
-      // own result tears background work down (which would end it anyway).
-      deliver: async (data) => {
-        let observed
-        session._callQuery = () => {
-          const script = [
-            ...pre,
-            () => { events.length = 0 },
-            data,
-            () => { observed = { state: trackedState(session), events: events.slice() } },
-            { type: 'result', subtype: 'success', session_id: 'sdk-1', is_error: false, duration_ms: 5, num_turns: 1, total_cost_usd: 0, usage: {} },
-          ]
-          const gen = (async function* () {
-            for (const step of script) {
-              if (typeof step === 'function') { step(); continue }
-              yield step
-            }
-          })()
-          return { [Symbol.asyncIterator]() { return gen }, interrupt: async () => {}, stopTask: async () => {}, close: () => {} }
+    const obs = {}
+    const script = [
+      ...pre,
+      () => { events.length = 0 },
+      ...steps.map((step) => {
+        if (step.advance !== undefined) return () => { mock.timers.tick(step.advance); session._sweepSnapshotMissing() }
+        if (step.observe) return () => { obs[step.observe] = { state: trackedState(session), events: events.slice() } }
+        return step
+      }),
+      () => { obs.final = { state: trackedState(session), events: events.slice() } },
+      { type: 'result', subtype: 'success', session_id: 'sdk-1', is_error: false, duration_ms: 5, num_turns: 1, total_cost_usd: 0, usage: {} },
+    ]
+    session._callQuery = () => {
+      const gen = (async function* () {
+        for (const step of script) {
+          if (typeof step === 'function') { step(); continue }
+          yield step
         }
-        await session.sendMessage('go')
-        obj.events = observed.events
-        obj.observedState = observed.state
-      },
-      state: () => obj.observedState,
-      cleanup: () => session.destroy(),
+      })()
+      return { [Symbol.asyncIterator]() { return gen }, interrupt: async () => {}, stopTask: async () => {}, close: () => {} }
     }
-    return obj
+    await session.sendMessage('go')
+    return { session, obs, cleanup: () => { session.destroy(); mock.timers.reset() } }
   },
 }
 
+const completedIds = (o) => o.events.filter((e) => e.name === 'agent_completed').map((e) => e.toolUseId)
+const BOTH = { agents: [AGENT_TOOL], shells: [SHELL_TASK] }
+const NONE = { agents: [], shells: [] }
+
 for (const driver of [cliDriver, sdkDriver]) {
-  describe(`${driver.name}: background_tasks_changed ends unlisted background work (#7397)`, () => {
+  describe(`${driver.name}: background_tasks_changed ends unlisted background work after a grace period (#7397)`, () => {
     let ctx
     afterEach(() => { ctx?.cleanup(); ctx = null })
+    const run = async (opts, steps) => { ctx = await driver.run(opts, steps); return ctx.obs }
 
-    async function run(opts, data) {
-      ctx = driver.setup(opts)
-      await ctx.deliver(data)
-      return ctx
-    }
-    const completedIds = (c) => c.events.filter((e) => e.name === 'agent_completed').map((e) => e.toolUseId)
-
-    it('ends a tracked background agent missing from the list, with the same event as its own stop', async () => {
-      const c = await run({ shell: false }, list([shellEntry('other-shell')]))
-      assert.deepEqual(c.state().agents, [])
-      assert.deepEqual(completedIds(c), [AGENT_TOOL])
-      assert.deepEqual(c.events.find((e) => e.name === 'agent_completed'), { name: 'agent_completed', toolUseId: AGENT_TOOL })
+    it('an entry missing from one list is still tracked right after it, and is ended once the grace period passes', async () => {
+      const o = await run({}, [
+        list([]), { observe: 'after' },
+        { advance: GRACE - 1 }, { observe: 'almost' },
+        { advance: 1 }, { observe: 'due' },
+      ])
+      assert.deepEqual(o.after.state, BOTH)
+      assert.deepEqual(o.after.events.filter((e) => e.name === 'agent_completed'), [])
+      assert.deepEqual(o.almost.state, BOTH)
+      assert.deepEqual(o.due.state, NONE)
+      assert.deepEqual(completedIds(o.due), [AGENT_TOOL])
+      assert.deepEqual(o.due.events.find((e) => e.name === 'agent_completed'), { name: 'agent_completed', toolUseId: AGENT_TOOL })
+      const work = o.due.events.filter((e) => e.name === 'background_work_changed')
+      assert.deepEqual(work[work.length - 1].pending, [], 'the shell clear emitted its own empty snapshot')
     })
 
-    it('ends a tracked background shell missing from the list, with the same event as its own clear', async () => {
-      const c = await run({ agent: false }, list([agentEntry('other-agent')]))
-      assert.deepEqual(c.state().shells, [])
-      const work = c.events.filter((e) => e.name === 'background_work_changed')
-      assert.deepEqual(work[work.length - 1].pending, [], 'the last snapshot is empty, as after clearBackgroundShell')
+    it('a later list that names it again keeps it, and the original grace period then ends nothing', async () => {
+      const o = await run({}, [
+        list([]), { advance: 20000 },
+        list([agentEntry(), shellEntry()]), { advance: 15000 }, { observe: 'past original' },
+        { advance: GRACE * 2 }, { observe: 'much later' },
+      ])
+      assert.deepEqual(o['past original'].state, BOTH)
+      assert.deepEqual(o['much later'].state, BOTH)
+      assert.deepEqual(completedIds(o.final), [])
     })
 
-    it('ends neither when the list names both under their own types', async () => {
-      const c = await run({}, list([agentEntry(), shellEntry()]))
-      assert.deepEqual(c.state(), { agents: [AGENT_TOOL], shells: [SHELL_TASK] })
-      assert.deepEqual(completedIds(c), [])
+    it('its own stop event within the grace period ends it once, and nothing more happens when the timer would fire', async () => {
+      const o = await run({}, [
+        list([]), { advance: 10000 },
+        { type: 'system', subtype: 'task_notification', task_id: AGENT_TASK, tool_use_id: AGENT_TOOL, status: 'completed' },
+        { type: 'system', subtype: 'task_notification', task_id: SHELL_TASK, status: 'completed' },
+        { observe: 'stopped' },
+        { advance: GRACE * 2 },
+      ])
+      assert.deepEqual(completedIds(o.stopped), [AGENT_TOOL])
+      assert.deepEqual(completedIds(o.final), [AGENT_TOOL], 'ended exactly once, not again by the grace period')
+      assert.deepEqual(o.stopped.state.agents, [])
     })
 
-    it('compares each tracker only with its own type: ids listed under the OTHER type do not keep an entry', async () => {
-      const c = await run({}, list([
-        { task_id: AGENT_TASK, task_type: 'local_bash' },
-        { task_id: SHELL_TASK, task_type: 'local_agent' },
-      ]))
-      assert.deepEqual(c.state(), { agents: [], shells: [] })
+    it('two entries first missing at different times are each ended at their own time', async () => {
+      const o = await run({}, [
+        list([shellEntry()]), { advance: 10000 },
+        list([]), { advance: GRACE - 10000 }, { observe: 'agent due' },
+        { advance: 10000 }, { observe: 'shell due' },
+      ])
+      assert.deepEqual(o['agent due'].state, { agents: [], shells: [SHELL_TASK] })
+      assert.deepEqual(o['shell due'].state, NONE)
     })
 
-    it('an empty list ends every background entry but never a foreground agent', async () => {
-      const c = await run({ fg: true }, list([]))
-      assert.deepEqual(c.state(), { agents: [FG_TOOL], shells: [] })
-      assert.deepEqual(completedIds(c), [AGENT_TOOL])
+    it('ids listed under the OTHER type do not keep an entry (each tracker is compared with its own type)', async () => {
+      const o = await run({}, [
+        list([{ task_id: AGENT_TASK, task_type: 'local_bash' }, { task_id: SHELL_TASK, task_type: 'local_agent' }]),
+        { advance: GRACE }, { observe: 'due' },
+      ])
+      assert.deepEqual(o.due.state, NONE)
     })
 
-    it('a foreground agent is never ended, even when its task_id is not listed', async () => {
-      const c = await run({ agent: false, shell: false, fg: true }, list([agentEntry('someone-else')]))
-      assert.deepEqual(c.state().agents, [FG_TOOL])
-      assert.deepEqual(completedIds(c), [])
+    it('a list naming both under their own types never ends either', async () => {
+      const o = await run({}, [list([agentEntry(), shellEntry()]), { advance: GRACE * 3 }])
+      assert.deepEqual(o.final.state, BOTH)
+    })
+
+    it('an empty list ends every background entry after the grace period but never a foreground agent', async () => {
+      const o = await run({ fg: true }, [list([]), { advance: GRACE * 3 }])
+      assert.deepEqual(o.final.state, { agents: [FG_TOOL], shells: [] })
+    })
+
+    it('a foreground agent is never ended, however long it is missing', async () => {
+      const o = await run({ agent: false, shell: false, fg: true }, [list([agentEntry('someone-else')]), { advance: GRACE * 10 }])
+      assert.deepEqual(o.final.state.agents, [FG_TOOL])
     })
 
     for (const [name, bad] of [
@@ -229,36 +258,132 @@ for (const driver of [cliDriver, sdkDriver]) {
       ['entry without task_id', list([{ task_type: 'local_agent' }])],
       ['entry without task_type', list([{ task_id: 'x' }])],
     ]) {
-      it(`ignores a malformed list whole: ${name}`, async () => {
-        const c = await run({}, bad)
-        assert.deepEqual(c.state(), { agents: [AGENT_TOOL], shells: [SHELL_TASK] })
-        assert.deepEqual(completedIds(c), [])
+      it(`ignores a malformed list whole, marks included: ${name}`, async () => {
+        const o = await run({}, [bad, { advance: GRACE * 3 }])
+        assert.deepEqual(o.final.state, BOTH)
+        assert.equal(ctx.session._snapshotMissingSince.size, 0)
+        // A malformed list also leaves an EARLIER mark exactly as it was.
       })
     }
 
+    it('a malformed list neither clears nor extends an earlier mark', async () => {
+      const o = await run({}, [
+        list([]), { advance: 20000 },
+        { type: 'system', subtype: 'background_tasks_changed', tasks: 'none' },
+        { advance: 10000 }, { observe: 'due' },
+      ])
+      assert.deepEqual(o.due.state, NONE)
+    })
+
     it('an entry of an unknown task_type removes nothing', async () => {
-      const c = await run({}, list([agentEntry(), shellEntry(), { task_id: 'wf-1', task_type: 'local_workflow' }]))
-      assert.deepEqual(c.state(), { agents: [AGENT_TOOL], shells: [SHELL_TASK] })
+      const o = await run({}, [list([agentEntry(), shellEntry(), { task_id: 'wf-1', task_type: 'local_workflow' }]), { advance: GRACE * 3 }])
+      assert.deepEqual(o.final.state, BOTH)
     })
 
     it('an id the session does not track changes nothing and adds nothing', async () => {
-      const c = await run({ agent: false, shell: false }, list([agentEntry('nobody'), shellEntry('nothing')]))
-      assert.deepEqual(c.state(), { agents: [], shells: [] })
-      assert.deepEqual(c.events.filter((e) => e.name === 'agent_spawned'), [])
-      assert.deepEqual(completedIds(c), [])
+      const o = await run({ agent: false, shell: false }, [list([agentEntry('nobody'), shellEntry('nothing')]), { advance: GRACE * 3 }])
+      assert.deepEqual(o.final.state, NONE)
+      assert.deepEqual(o.final.events.filter((e) => e.name === 'agent_completed'), [])
+      assert.equal(ctx.session._snapshotMissingSince.size, 0)
+    })
+
+    for (const [label, taskType] of [['no task_type', undefined], ['another task_type', 'local_workflow']]) {
+      it(`an agent whose task_started had ${label} is never ended from the list`, async () => {
+        ctx = await driver.run({ agent: false, shell: false }, [])
+        const { session } = ctx
+        session._trackAgent({ toolUseId: 'tu-odd', description: 'odd', background: true, authoritative: true })
+        session._noteAgentTaskId('tu-odd', 'odd-task', taskType)
+        session._reconcileBackgroundTasksFromSnapshot(list([]))
+        assert.equal(session._snapshotMissingSince.size, 0, 'never even marked')
+        mock.timers.tick(GRACE * 20)
+        session._sweepSnapshotMissing()
+        assert.deepEqual([...session._activeAgents.keys()], ['tu-odd'])
+        assert.equal(session._snapshotMissingSince.size, 0)
+      })
+    }
+
+    it("a shell's own clear removes its mark, so the grace period has nothing left to end", async () => {
+      ctx = await driver.run({ agent: false, shell: false }, [])
+      const { session } = ctx
+      session.trackBackgroundShell({ shellId: 'late-shell' })
+      session._reconcileBackgroundTasksFromSnapshot(list([]))
+      assert.equal(session._snapshotMissingSince.size, 1)
+      session.clearBackgroundShell('late-shell')
+      assert.equal(session._snapshotMissingSince.size, 0)
+      mock.timers.tick(GRACE * 2)
+      session._sweepSnapshotMissing()
+      assert.deepEqual(trackedState(session), NONE)
+    })
+
+    it('destroying the session while entries are marked leaves no timer and no marks behind', async () => {
+      ctx = await driver.run({ agent: false, shell: false }, [])
+      const { session } = ctx
+      session.trackBackgroundShell({ shellId: 'late-shell' })
+      session._reconcileBackgroundTasksFromSnapshot(list([]))
+      assert.equal(session._snapshotMissingSince.size, 1, 'an entry is marked')
+      assert.notEqual(session._snapshotTimer, null, 'and the timer is armed')
+      session.removeAllListeners()
+      assert.equal(session._snapshotTimer, null)
+      assert.equal(session._snapshotMissingSince.size, 0)
     })
   })
 }
 
-describe('claude-sdk: an unlisted task is not reported as lost at the turn result (#7397)', () => {
-  it('the roster entry goes with it, so no background_task_ended_with_turn error follows', async () => {
-    const ctx = sdkDriver.setup({})
+describe('claude-cli: the grace timer is one unref\'d per-session timer (#7397)', () => {
+  afterEach(() => mock.timers.reset())
+
+  it('arms one timer for the earliest mark and unrefs it', async () => {
+    const real = globalThis.setTimeout
+    let created = 0
+    let unrefd = 0
+    globalThis.setTimeout = (fn, ms, ...rest) => {
+      created++
+      const t = real(fn, ms, ...rest)
+      const u = t.unref.bind(t)
+      t.unref = () => { unrefd++; return u() }
+      return t
+    }
+    let session
+    try {
+      session = new CliSession({ cwd: '/tmp' })
+      session._handleEvent(agentStarted(AGENT_TOOL, AGENT_TASK))
+      session.trackBackgroundShell({ shellId: SHELL_TASK })
+      const before = created
+      session._handleEvent(list([]))
+      session._handleEvent(list([]))
+      assert.equal(created - before, 2, 'a list re-arms the single timer; it never adds one per entry')
+      assert.ok(unrefd >= 2)
+    } finally {
+      globalThis.setTimeout = real
+      session?.removeAllListeners()
+    }
+  })
+})
+
+describe('claude-sdk: an entry that is only marked still counts as live work at the prompt\'s result (#7397)', () => {
+  it('is stopped with the turn and reported, exactly as before the list arrived', async () => {
+    const session = new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile() })
+    session._fetchSupportedModels = () => {}
     const errors = []
-    ctx.session.on('error', (e) => errors.push(e))
-    await ctx.deliver(list([]))
-    assert.equal(ctx.session._liveBackgroundTasks.has(AGENT_TASK), false)
-    assert.equal(ctx.session._liveBackgroundTasks.has(SHELL_TASK), false)
-    assert.deepEqual(errors, [])
-    ctx.cleanup()
+    const stops = []
+    session.on('error', (e) => errors.push(e))
+    const script = [
+      { type: 'system', subtype: 'init', session_id: 'sdk-1', model: 'claude-x', tools: [] },
+      agentStarted(AGENT_TOOL, AGENT_TASK),
+      list([]),
+      { type: 'result', subtype: 'success', session_id: 'sdk-1', is_error: false, duration_ms: 5, num_turns: 1, total_cost_usd: 0, usage: {} },
+    ]
+    session._callQuery = () => {
+      const gen = (async function* () { for (const m of script) yield m })()
+      return { [Symbol.asyncIterator]() { return gen }, interrupt: async () => {}, stopTask: async (id) => { stops.push(id) }, close: () => {} }
+    }
+    try {
+      await session.sendMessage('go')
+      assert.deepEqual(stops, [AGENT_TASK], 'the CLI was still asked to stop the task the list had only marked')
+      assert.deepEqual(errors.map((e) => e.code), ['background_task_ended_with_turn'])
+      assert.equal(errors[0].taskId, AGENT_TASK)
+    } finally {
+      session.destroy()
+    }
   })
 })

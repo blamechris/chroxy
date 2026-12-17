@@ -1638,7 +1638,7 @@ export class CliSession extends BaseSession {
               })
               // #7397: the one message that names both ids, so a later
               // `background_tasks_changed` list can be matched to this agent.
-              this._noteAgentTaskId(data.tool_use_id, data.task_id)
+              this._noteAgentTaskId(data.tool_use_id, data.task_id, data.task_type)
             }
           } else {
             this._completeAgent(data.tool_use_id)

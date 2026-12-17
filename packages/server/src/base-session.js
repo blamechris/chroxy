@@ -31,6 +31,16 @@ import { PROJECT_INSTRUCTION_BUDGET_BYTES } from './provider-customization.js'
 
 const log = createLogger('base-session')
 
+/**
+ * #7397: how long a tracked background agent or shell must stay missing from
+ * Claude Code's `background_tasks_changed` list, without being named again and
+ * without its own stop event, before it is ended from the list. A list that
+ * arrives late, or names a task under a type we did not expect, must not end
+ * live work (for claude-sdk a task that is no longer tracked is not live work
+ * at the prompt's result, so the query can be closed under it).
+ */
+export const BACKGROUND_SNAPSHOT_GRACE_MS = 30 * 1000
+
 // #8252: the text of a synthesized `tool_result` for a tool whose turn ended
 // with no result and no termination reason (see `_sweepUnresolvedToolStarts`).
 // A termination reason gets its own `describeTurnTermination(reason).summary`;
@@ -807,6 +817,10 @@ export class BaseSession extends EventEmitter {
     // only bridge between the two. Kept beside `_activeAgents`, never on its
     // records: those are spread onto the wire (`agent_spawned` replay).
     this._agentTaskIds = new Map()
+    // #7397: `agent:<toolUseId>` / `shell:<shellId>` -> when a well-formed list
+    // first omitted it. One per-session timer (unref'd) serves the earliest.
+    this._snapshotMissingSince = new Map()
+    this._snapshotTimer = null
     this._resultTimeout = null
     // #3899: parallel hard-cap setTimeout handle. Armed alongside
     // `_resultTimeout` on every activity reset, cleared in lockstep.
@@ -1276,6 +1290,7 @@ export class BaseSession extends EventEmitter {
    * @returns {boolean}
    */
   clearBackgroundShell(shellId) {
+    this._snapshotMissingSince.delete(`shell:${shellId}`)
     return this._backgroundShellTracker.clearBackgroundShell(shellId)
   }
 
@@ -1606,6 +1621,7 @@ export class BaseSession extends EventEmitter {
       // the listeners come off on the next line anyway.
       this._activeAgents.clear()
       this._agentTaskIds.clear()
+      this._clearSnapshotMarks()
       const removed = super.removeAllListeners()
       // A turn aborted by this teardown can still emit 'error' after the
       // listeners are gone; with none attached that throws ERR_UNHANDLED_ERROR.
@@ -1817,6 +1833,7 @@ export class BaseSession extends EventEmitter {
     // no tick fires against a half-torn-down session). The session-level
     // companions are torn down here:
     this._backgroundShellTracker.destroy()
+    this._clearSnapshotMarks()
     this._pendingBackgroundCommands.clear()
     // #5160: tear down the activity registry alongside the other transient
     // per-session work maps. Ends every remaining node (the session is gone,
@@ -2882,6 +2899,7 @@ export class BaseSession extends EventEmitter {
     if (!this._activeAgents.has(toolUseId)) return
     this._activeAgents.delete(toolUseId)
     this._agentTaskIds.delete(toolUseId)
+    this._snapshotMissingSince.delete(`agent:${toolUseId}`)
     // #7396: `reason` is present only when the session ENDED the agent itself
     // (a watchdog gave up waiting for the provider's signal) rather than the
     // provider reporting it finished. In-process only: the wire message is built
@@ -2918,31 +2936,40 @@ export class BaseSession extends EventEmitter {
       if (exempt && exempt.has(toolUseId)) continue
       this._activeAgents.delete(toolUseId)
       this._agentTaskIds.delete(toolUseId)
+      this._snapshotMissingSince.delete(`agent:${toolUseId}`)
       this.emit('agent_completed', { toolUseId })
     }
   }
 
   /**
-   * #7397: remember which provider `task_id` a tracked agent's `tool_use_id`
-   * stands for. Called from `task_started` only, the one message that carries
-   * both ids for the same task. Ignored unless the agent is tracked, so the
-   * map can never outlive `_activeAgents`.
+   * #7397: remember which provider `task_id` and `task_type` a tracked agent's
+   * `tool_use_id` stands for. Called from `task_started` only, the one message
+   * that carries all of them for the same task. Ignored unless the agent is
+   * tracked, so the map can never outlive `_activeAgents`.
    *
    * @param {unknown} toolUseId
    * @param {unknown} taskId
+   * @param {unknown} taskType
    * @protected
    */
-  _noteAgentTaskId(toolUseId, taskId) {
+  _noteAgentTaskId(toolUseId, taskId, taskType) {
     if (typeof toolUseId !== 'string' || !toolUseId) return
     if (typeof taskId !== 'string' || !taskId) return
     if (!this._activeAgents.has(toolUseId)) return
-    this._agentTaskIds.set(toolUseId, taskId)
+    this._agentTaskIds.set(toolUseId, { taskId, taskType: typeof taskType === 'string' ? taskType : null })
   }
 
   /**
-   * #7397: end tracked background work that Claude Code's full-list
-   * `background_tasks_changed` event no longer names. REMOVAL ONLY: an id in
-   * the list that is not tracked changes nothing, and nothing is ever added.
+   * #7397: act on Claude Code's full-list `background_tasks_changed` event for
+   * tracked background work it no longer names. REMOVAL ONLY: an id in the list
+   * that is not tracked changes nothing, and nothing is ever added.
+   *
+   * MARK, WAIT, THEN END. A well-formed list that omits an entry only records
+   * when it was first seen missing; a later well-formed list that names it
+   * again clears that record; its own stop event ends it through the normal
+   * path (and the record goes with it). Only an entry that stays missing for
+   * `BACKGROUND_SNAPSHOT_GRACE_MS` is ended from the list, by
+   * `_sweepSnapshotMissing`. A malformed list changes nothing, marks included.
    *
    * Each tracker is compared ONLY with the list entries of its own
    * `task_type` (`local_agent` -> agents, `local_bash` -> shells); an entry of
@@ -2952,16 +2979,11 @@ export class BaseSession extends EventEmitter {
    *   - Shells: `_pendingBackgroundShells` is keyed by the id of the
    *     "Command running in background with ID: <id>" tool_result, which IS the
    *     task's `task_id` (#8302 already clears by `task_id` on that basis), and
-   *     only backgrounded shells are ever tracked. Cleared through
-   *     `clearBackgroundShell`, the same call a `task_notification` makes.
+   *     only backgrounded shells are ever tracked.
    *   - Agents: `_activeAgents` holds foreground agents too and is keyed by
-   *     `tool_use_id`. Only an entry the provider itself confirmed as
-   *     backgrounded (`backgroundConfirmed`, set from `task_started`'s
-   *     `is_backgrounded`) AND whose `task_id` was recorded from that same
-   *     `task_started` is ever compared. A foreground agent, or one whose
-   *     `task_id` is unknown, is left alone. Ended through
-   *     `_endAgentFromSnapshot`, which defaults to `_completeAgent`, the call
-   *     a `task_notification` makes.
+   *     `tool_use_id`. Only an entry whose own `task_started` said
+   *     `task_type: 'local_agent'` and `is_backgrounded` (`backgroundConfirmed`)
+   *     and whose `task_id` was recorded from that message is ever compared.
    *
    * @param {unknown} data - the system message
    * @protected
@@ -2969,19 +2991,98 @@ export class BaseSession extends EventEmitter {
   _reconcileBackgroundTasksFromSnapshot(data) {
     const snapshot = parseBackgroundTasksSnapshot(data)
     if (!snapshot) return
-    const out = this._log || log
-    for (const [toolUseId, agent] of [...this._activeAgents]) {
-      if (agent?.backgroundConfirmed !== true) continue
-      const taskId = this._agentTaskIds.get(toolUseId)
-      if (!taskId || snapshot.agentTaskIds.has(taskId)) continue
-      out.info(`Background agent ${toolUseId} (task ${taskId}) cleared: no longer in Claude Code's background task list (not by its own task_notification)`)
-      this._endAgentFromSnapshot(toolUseId, taskId)
+    const now = Date.now()
+    const mark = (key, listed) => {
+      if (listed) this._snapshotMissingSince.delete(key)
+      else if (!this._snapshotMissingSince.has(key)) this._snapshotMissingSince.set(key, now)
+    }
+    for (const [toolUseId] of this._eligibleSnapshotAgents()) {
+      const { taskId } = this._agentTaskIds.get(toolUseId)
+      mark(`agent:${toolUseId}`, snapshot.agentTaskIds.has(taskId))
     }
     for (const shellId of this.getTrackedBackgroundShellIds()) {
-      if (snapshot.shellTaskIds.has(shellId)) continue
-      out.info(`Background shell ${shellId} cleared: no longer in Claude Code's background task list (not by its own task_notification)`)
-      this.clearBackgroundShell(shellId)
-      this._onTaskEndedFromSnapshot(shellId)
+      mark(`shell:${shellId}`, snapshot.shellTaskIds.has(shellId))
+    }
+    this._armSnapshotTimer()
+  }
+
+  /**
+   * #7397: tracked agents a list may ever end: confirmed background, with the
+   * task id and a `local_agent` type recorded from their own `task_started`.
+   *
+   * @returns {Array<[string, object]>}
+   * @private
+   */
+  _eligibleSnapshotAgents() {
+    return [...this._activeAgents].filter(([toolUseId, agent]) => {
+      if (agent?.backgroundConfirmed !== true) return false
+      const rec = this._agentTaskIds.get(toolUseId)
+      return !!rec && rec.taskType === 'local_agent'
+    })
+  }
+
+  /**
+   * #7397: (re)arm the single per-session timer for the earliest mark.
+   *
+   * @private
+   */
+  _armSnapshotTimer() {
+    if (this._snapshotTimer) {
+      clearTimeout(this._snapshotTimer)
+      this._snapshotTimer = null
+    }
+    if (this._snapshotMissingSince.size === 0) return
+    const earliest = Math.min(...this._snapshotMissingSince.values())
+    const delay = Math.max(0, earliest + BACKGROUND_SNAPSHOT_GRACE_MS - Date.now())
+    this._snapshotTimer = setTimeout(() => {
+      this._snapshotTimer = null
+      this._sweepSnapshotMissing()
+    }, delay)
+    if (typeof this._snapshotTimer.unref === 'function') this._snapshotTimer.unref()
+  }
+
+  /**
+   * #7397: end every marked entry that has stayed missing for the grace
+   * period and is still tracked; drop marks of entries that are not.
+   *
+   * @private
+   */
+  _sweepSnapshotMissing() {
+    const now = Date.now()
+    const out = this._log || log
+    const eligible = new Map(this._eligibleSnapshotAgents())
+    const shells = new Set(this.getTrackedBackgroundShellIds())
+    for (const [key, since] of [...this._snapshotMissingSince]) {
+      const kind = key.slice(0, key.indexOf(':'))
+      const id = key.slice(key.indexOf(':') + 1)
+      const tracked = kind === 'agent' ? eligible.has(id) : shells.has(id)
+      if (!tracked) { this._snapshotMissingSince.delete(key); continue }
+      if (now - since < BACKGROUND_SNAPSHOT_GRACE_MS) continue
+      this._snapshotMissingSince.delete(key)
+      const secs = Math.round((now - since) / 1000)
+      if (kind === 'agent') {
+        const { taskId } = this._agentTaskIds.get(id)
+        out.info(`Background agent ${id} (task ${taskId}) cleared: missing from Claude Code's background task list for ${secs}s (not by its own task_notification)`)
+        this._endAgentFromSnapshot(id, taskId)
+      } else {
+        out.info(`Background shell ${id} cleared: missing from Claude Code's background task list for ${secs}s (not by its own task_notification)`)
+        this.clearBackgroundShell(id)
+        this._onTaskEndedFromSnapshot(id)
+      }
+    }
+    this._armSnapshotTimer()
+  }
+
+  /**
+   * #7397: drop every mark and the timer (teardown).
+   *
+   * @protected
+   */
+  _clearSnapshotMarks() {
+    this._snapshotMissingSince.clear()
+    if (this._snapshotTimer) {
+      clearTimeout(this._snapshotTimer)
+      this._snapshotTimer = null
     }
   }
 
