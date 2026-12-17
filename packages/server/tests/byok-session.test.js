@@ -3435,7 +3435,11 @@ describe('ClaudeByokSession', () => {
           const answer = answers[n++]
           setImmediate(() => {
             if (answer === 'stop') session.interrupt()
-            else session._permissions.respondToPermission(data.requestId, answer)
+            else if (answer === 'allow-then-stop') {
+              // The last answer, then the Stop before anything has been handed to an executor.
+              session._permissions.respondToPermission(data.requestId, 'allow')
+              session.interrupt()
+            } else session._permissions.respondToPermission(data.requestId, answer)
           })
         })
         session._dispatchBuiltinTool = async () => ({ content: 'real result', isError: false })
@@ -3469,6 +3473,30 @@ describe('ClaudeByokSession', () => {
           assert.deepEqual(Object.keys(r.blk(id)).sort(), FOUR_KEYS)
         }
         assert.equal(r.blk('tu_1').content, 'Request cancelled', 'what the model is told is unchanged')
+      })
+
+      it('a denial given before a Stop on card 2 of 3 is word for word what it is without a Stop (#9746)', async () => {
+        const blocks = [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })]
+        const plain = await runStopAtPrompt({ blocks, answers: ['deny', 'allow', 'allow'] })
+        const stopped = await runStopAtPrompt({ blocks, answers: ['deny', 'stop'] })
+        assert.equal(plain.ev('tu_1').isError, true)
+        assert.equal(stopped.ev('tu_1').result, plain.ev('tu_1').result, 'same denial text')
+        assert.equal(stopped.blk('tu_1').content, stopped.ev('tu_1').result, 'the model is told the same text')
+        assert.equal(stopped.ev('tu_1').terminatedReason, undefined)
+        assert.equal(stopped.events.length, 3, 'one result per call')
+      })
+
+      it('a denial is kept when the Stop comes right after the last answer, before anything ran (#4247 window, #9746)', async () => {
+        const blocks = [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })]
+        const plain = await runStopAtPrompt({ blocks, answers: ['deny', 'allow', 'allow'] })
+        const r = await runStopAtPrompt({ blocks, answers: ['deny', 'allow', 'allow-then-stop'] })
+        assert.equal(r.ev('tu_1').result, plain.ev('tu_1').result, 'the denial is unchanged')
+        assert.equal(r.ev('tu_1').terminatedReason, undefined)
+        for (const id of ['tu_2', 'tu_3']) {
+          assert.ok(/[Ii]nterrupted/.test(r.ev(id).result), `${id} did not start`)
+          assert.equal(r.ev(id).terminatedReason, 'user_stop')
+        }
+        assert.equal(r.events.length, 3, 'one result per call')
       })
 
       it('a call the person denied before the Stop stays a plain denial; the calls the Stop ended read stopped (#9744)', async () => {
@@ -4005,6 +4033,10 @@ describe('ClaudeByokSession', () => {
       assert.equal(r.ev('tu_c1')[0].isError, true)
       assert.equal(r.ev('tu_c1')[0].terminatedReason, undefined, 'a teardown is not the person\'s Stop')
       assert.ok(/[Nn]ot started/.test(r.ev('tu_c1')[0].result))
+      // The never-asked call tells the same story: one batch, one cause.
+      assert.equal(r.ev('tu_c3')[0].isError, true)
+      assert.equal(r.ev('tu_c3')[0].terminatedReason, undefined)
+      assert.ok(/[Nn]ot started/.test(r.ev('tu_c3')[0].result))
     })
 
     it('a parent\'s cascade while a later card waits starts nothing and does not write the allowed call up as the person\'s Stop (#9746)', async () => {
@@ -4014,6 +4046,9 @@ describe('ClaudeByokSession', () => {
       assert.equal(r.ev('tu_c1')[0].isError, true)
       assert.equal(r.ev('tu_c1')[0].terminatedReason, undefined, 'a cascade is not the person\'s Stop')
       assert.ok(/[Nn]ot started/.test(r.ev('tu_c1')[0].result))
+      assert.equal(r.ev('tu_c3')[0].isError, true)
+      assert.equal(r.ev('tu_c3')[0].terminatedReason, undefined)
+      assert.ok(/[Nn]ot started/.test(r.ev('tu_c3')[0].result))
       await r.session.destroy()
     })
 
@@ -4022,6 +4057,9 @@ describe('ClaudeByokSession', () => {
       assert.deepEqual(r.executed, [])
       assert.equal(r.ev('tu_c1')[0].terminatedReason, 'user_stop')
       assert.ok(/[Ii]nterrupted/.test(r.ev('tu_c1')[0].result))
+      assert.equal(r.ev('tu_c3')[0].isError, true)
+      assert.equal(r.ev('tu_c3')[0].terminatedReason, 'user_stop')
+      assert.ok(/[Ii]nterrupted/.test(r.ev('tu_c3')[0].result))
       await r.session.destroy()
     })
 

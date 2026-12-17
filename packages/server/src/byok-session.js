@@ -1993,12 +1993,12 @@ export class ClaudeByokSession extends BaseSession {
 
     // After a Stop nothing starts (#9746). One rule per slot, whatever the position
     // of the card the Stop landed on (or whether every card had been answered, #4247):
-    //   - never asked: the interrupted result (#4108);
-    //   - asked and allowed, not started: the interrupted result too, because a tool
-    //     that ignores the signal (TodoWrite, Edit, ...) would otherwise run to
-    //     completion after the person pressed Stop. When the abort is a teardown or
-    //     a parent's cascade rather than the person's Stop, the call still does not
-    //     start but is not written up as the person's doing;
+    //   - never asked, or asked and allowed but not started: the interrupted result
+    //     (#4108), and for an allowed call that is what keeps a tool that ignores the
+    //     signal (TodoWrite, Edit, ...) from running to completion after the person
+    //     pressed Stop. When the abort is a teardown or a parent's cascade rather
+    //     than the person's Stop, neither starts and neither is written up as the
+    //     person's doing: both get the not-started result, with no reason;
     //   - asked and not allowed: left to the executor's deny path, so a denial the
     //     person gave before the Stop stays word for word, and the call the Stop
     //     answered on its card reads stopped (#9744).
@@ -2008,9 +2008,7 @@ export class ClaudeByokSession extends BaseSession {
       const notPersonsStop = this._abortIsTeardownOrCascade()
       for (let j = 0; j < toolBlocks.length; j++) {
         if (toolResults[j]) continue
-        if (j >= firstUngatedIndex) {
-          fillInterrupted(j, j + 1)
-        } else if (gateDecisions[j]?.behavior === 'allow') {
+        if (j >= firstUngatedIndex || gateDecisions[j]?.behavior === 'allow') {
           if (notPersonsStop) {
             toolResults[j] = this._notStartedToolResult({ messageId, toolUseId: toolBlocks[j].id })
           } else {
