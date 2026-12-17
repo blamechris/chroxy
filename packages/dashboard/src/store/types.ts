@@ -1723,10 +1723,12 @@ export interface ConnectionState {
 
   // #9740: the create dialog's own failure. `serverErrors` is a shared notice
   // list (client-side warnings land there too), so the dialog must not read its
-  // failure off the newest entry. `createSessionRequestId` is the correlation id
-  // of the latest `create_session` this client sent; `createSessionFailure` is
-  // the server's `session_error` that echoed THAT id (null until one does, and
-  // reset by the next create so an earlier create's failure is never reused).
+  // failure off the newest entry. `createRecentIds` are the correlation ids of the
+  // last few `create_session` requests this client sent; `createInFlight` is the
+  // subset the daemon has not answered yet; `createFailures` are the refusals
+  // attributed to those creates (see create-failure.ts for the rule). A create
+  // newer than the window drops refusals about creates older than it, and
+  // disconnect clears all three.
   createRecentIds: string[];
   createInFlight: string[];
   createFailures: CreateFailure[];

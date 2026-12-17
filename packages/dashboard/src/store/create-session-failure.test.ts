@@ -44,8 +44,10 @@ afterEach(async () => {
 
 const refusals: Array<[string, Record<string, unknown>, string]> = [
   ['session_error', { type: 'session_error', message: 'Working directory not allowed' }, 'Working directory not allowed'],
-  ['error (INVALID_MESSAGE)', { type: 'error', code: 'INVALID_MESSAGE', message: 'Invalid message: name too long' }, 'Invalid message: name too long'],
-  ['server_error', { type: 'server_error', message: 'Create handler threw', recoverable: true }, 'Create handler threw'],
+  // The daemon's schema rejection carries `details` and a correlationId and NO `message` (ws-server.js);
+  // the shared parser turns that into its general sentence, which the toast and the dialog show.
+  ['error (INVALID_MESSAGE)', { type: 'error', code: 'INVALID_MESSAGE', correlationId: 'c0ffee01', details: 'Too big: expected string to have <=200 characters' }, 'An unexpected server error occurred'],
+  ['server_error', { type: 'server_error', correlationId: 'c0ffee02', message: 'Create handler threw', recoverable: true }, 'Create handler threw'],
 ]
 
 describe('create dialog failure source (#9740)', () => {
@@ -175,6 +177,6 @@ describe('create dialog failure source (#9740)', () => {
     for (let i = 0; i < 8; i++) create()
     expect(state().createFailures).toEqual([])
     expect(state().createRecentIds).toHaveLength(8)
-    expect(state().createInFlight.length).toBeLessThanOrEqual(8)
+    expect(state().createInFlight).toHaveLength(8)
   })
 })
