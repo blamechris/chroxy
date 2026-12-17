@@ -3435,7 +3435,11 @@ describe('ClaudeByokSession', () => {
           const answer = answers[n++]
           setImmediate(() => {
             if (answer === 'stop') session.interrupt()
-            else session._permissions.respondToPermission(data.requestId, answer)
+            else if (answer === 'allow-then-stop') {
+              // The last answer, then the Stop before anything has been handed to an executor.
+              session._permissions.respondToPermission(data.requestId, 'allow')
+              session.interrupt()
+            } else session._permissions.respondToPermission(data.requestId, answer)
           })
         })
         session._dispatchBuiltinTool = async () => ({ content: 'real result', isError: false })
@@ -3471,6 +3475,30 @@ describe('ClaudeByokSession', () => {
         assert.equal(r.blk('tu_1').content, 'Request cancelled', 'what the model is told is unchanged')
       })
 
+      it('a denial given before a Stop on card 2 of 3 is word for word what it is without a Stop (#9746)', async () => {
+        const blocks = [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })]
+        const plain = await runStopAtPrompt({ blocks, answers: ['deny', 'allow', 'allow'] })
+        const stopped = await runStopAtPrompt({ blocks, answers: ['deny', 'stop'] })
+        assert.equal(plain.ev('tu_1').isError, true)
+        assert.equal(stopped.ev('tu_1').result, plain.ev('tu_1').result, 'same denial text')
+        assert.equal(stopped.blk('tu_1').content, stopped.ev('tu_1').result, 'the model is told the same text')
+        assert.equal(stopped.ev('tu_1').terminatedReason, undefined)
+        assert.equal(stopped.events.length, 3, 'one result per call')
+      })
+
+      it('a denial is kept when the Stop comes right after the last answer, before anything ran (#4247 window, #9746)', async () => {
+        const blocks = [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })]
+        const plain = await runStopAtPrompt({ blocks, answers: ['deny', 'allow', 'allow'] })
+        const r = await runStopAtPrompt({ blocks, answers: ['deny', 'allow', 'allow-then-stop'] })
+        assert.equal(r.ev('tu_1').result, plain.ev('tu_1').result, 'the denial is unchanged')
+        assert.equal(r.ev('tu_1').terminatedReason, undefined)
+        for (const id of ['tu_2', 'tu_3']) {
+          assert.ok(/[Ii]nterrupted/.test(r.ev(id).result), `${id} did not start`)
+          assert.equal(r.ev(id).terminatedReason, 'user_stop')
+        }
+        assert.equal(r.events.length, 3, 'one result per call')
+      })
+
       it('a call the person denied before the Stop stays a plain denial; the calls the Stop ended read stopped (#9744)', async () => {
         const r = await runStopAtPrompt({
           blocks: [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })],
@@ -3490,14 +3518,16 @@ describe('ClaudeByokSession', () => {
         assert.deepEqual(Object.keys(r.blk('tu_1')).sort(), FOUR_KEYS)
       })
 
-      it('an allowed call keeps its real result and no reason when a later call is stopped at its card (#9744)', async () => {
+      it('an allowed call does not start when a later call is stopped at its card, and reads stopped (#9744, #9746)', async () => {
         const r = await runStopAtPrompt({
           blocks: [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })],
           answers: ['allow', 'stop'],
         })
-        assert.equal(r.ev('tu_1').result, 'real result')
-        assert.equal(r.ev('tu_1').isError, false)
-        assert.equal(r.ev('tu_1').terminatedReason, undefined)
+        // #9746: the Stop keeps the already-allowed call from starting, so it reads
+        // stopped too rather than carrying a real result.
+        assert.equal(r.ev('tu_1').isError, true)
+        assert.equal(r.ev('tu_1').terminatedReason, 'user_stop')
+        assert.ok(/[Ii]nterrupted/.test(r.ev('tu_1').result))
         assert.equal(r.ev('tu_2').terminatedReason, 'user_stop')
         assert.equal(r.ev('tu_3').terminatedReason, 'user_stop')
       })
@@ -3728,7 +3758,8 @@ describe('ClaudeByokSession', () => {
       await session.sendMessage('go')
       // Only the first block executed — the abort fired during its
       // executor call, the loop breaks before block 2 / block 3 run.
-      assert.equal(executeCalls, 1, 'only one real execute before abort')
+      // #9746: the Stop also keeps the already-allowed first block from starting.
+      assert.equal(executeCalls, 0, 'no call starts after the Stop')
       // History MUST carry a user message with exactly 3 tool_result
       // blocks: tu_1 real, tu_2 + tu_3 synthetic. The next sendMessage
       // would otherwise 400.
@@ -3739,8 +3770,8 @@ describe('ClaudeByokSession', () => {
       assert.deepEqual(ids, ['tu_1', 'tu_2', 'tu_3'],
         'every tool_use id must have a matching tool_result block')
       // The synthetic ones are explicit errors.
-      const synthetic = toolResultTurn.content.filter((b) => b.tool_use_id !== 'tu_1')
-      assert.equal(synthetic.length, 2)
+      const synthetic = toolResultTurn.content
+      assert.equal(synthetic.length, 3)
       for (const s of synthetic) {
         // #9744: the model-facing block is unchanged -- no reason on it.
         assert.deepEqual(Object.keys(s).sort(), ['content', 'is_error', 'tool_use_id', 'type'])
@@ -3754,8 +3785,8 @@ describe('ClaudeByokSession', () => {
       const toolResultEvents = captured.filter((e) => e.name === 'tool_result')
       const eventIds = toolResultEvents.map((e) => e.payload.toolUseId).sort()
       assert.deepEqual(eventIds, ['tu_1', 'tu_2', 'tu_3'])
-      const syntheticEvents = toolResultEvents.filter((e) => e.payload.toolUseId !== 'tu_1')
-      assert.equal(syntheticEvents.length, 2)
+      const syntheticEvents = toolResultEvents
+      assert.equal(syntheticEvents.length, 3)
       for (const ev of syntheticEvents) {
         assert.equal(ev.payload.isError, true)
         assert.match(ev.payload.result, /[Ii]nterrupted/)
@@ -3855,39 +3886,25 @@ describe('ClaudeByokSession', () => {
       await session.destroy()
     })
 
-    it('still short-circuits when abort fires DURING phase 1 (regression guard for #4247 fix)', async () => {
-      // Regression: the existing mid-gate synthetic-fill path
-      // (firstUngatedIndex < N) must keep working unchanged after we
-      // add the between-phase guard. The two paths share the
-      // synthetic-fill helper but diverge on `firstUngatedIndex` — pin
-      // it so a future refactor that collapses them can't silently
-      // drop the mid-gate semantics.
+    it('after a Stop during phase 1, no call starts: allowed-but-unstarted and never-asked calls all read interrupted (#9746)', async () => {
+      // Three calls; the first was allowed, then Stop arrives while the second
+      // waits on its card. Nothing may be handed to an executor, in any position.
       const session = new ClaudeByokSession({ cwd: '/tmp' })
       session.setPermissionMode('auto')
       let gateCalls = 0
       session._gateToolBlock = async function ({ block }) {
         gateCalls += 1
-        if (gateCalls === 1) {
-          // Trip abort INSIDE the gate so the next iteration's top-of-loop
-          // check sees signal.aborted and bails — block 1 still ran the
-          // gate (firstUngatedIndex = 1, blocks 2/3 synthetic-filled).
+        if (gateCalls === 1) return { behavior: 'allow', updatedInput: block.input || {} }
+        if (gateCalls === 2) {
           this._abortController.abort()
           return { behavior: 'allow', updatedInput: block.input || {} }
         }
         throw new Error('gate must not run after mid-gate abort')
       }
       let executeCalls = 0
-      session._executeToolBlock = async function ({ block, messageId }) {
+      session._executeToolBlock = async function () {
         executeCalls += 1
-        // Mirror the real emit so the dashboard bubble closes for the
-        // one block that actually ran (block 1).
-        this.emit('tool_result', {
-          messageId,
-          toolUseId: block.id,
-          result: 'ok',
-          isError: false,
-        })
-        return { type: 'tool_result', tool_use_id: block.id, content: 'ok', is_error: false }
+        throw new Error('no call may start after the Stop')
       }
       session._client = {
         messages: {
@@ -3906,21 +3923,303 @@ describe('ClaudeByokSession', () => {
             ),
         },
       }
+      const captured = captureEvents(session)
       await session.start()
       await session.sendMessage('go')
-      // Mid-gate semantics preserved: block 1 ran exactly once; blocks
-      // 2/3 were synthetic-filled. The new inter-phase guard must NOT
-      // double-fill block 1 or skip its execution.
-      assert.equal(executeCalls, 1, 'only block 1 executes after mid-gate abort')
+      assert.equal(executeCalls, 0, 'no executor is invoked for any call')
       const userTurns = session._history.filter((m) => m.role === 'user' && Array.isArray(m.content))
       const toolResultTurn = userTurns[userTurns.length - 1]
-      const ids = toolResultTurn.content.map((b) => b.tool_use_id)
-      assert.deepEqual(ids, ['tu_m1', 'tu_m2', 'tu_m3'], 'history order preserved')
-      assert.equal(toolResultTurn.content[0].is_error, false, 'block 1 is a real success')
-      assert.equal(toolResultTurn.content[1].is_error, true)
-      assert.equal(toolResultTurn.content[2].is_error, true)
-      assert.match(toolResultTurn.content[1].content, /[Ii]nterrupted/)
-      assert.match(toolResultTurn.content[2].content, /[Ii]nterrupted/)
+      assert.deepEqual(toolResultTurn.content.map((b) => b.tool_use_id), ['tu_m1', 'tu_m2', 'tu_m3'], 'history order preserved')
+      for (const b of toolResultTurn.content) {
+        assert.equal(b.is_error, true)
+        assert.ok(/[Ii]nterrupted/.test(b.content), 'interrupted result')
+      }
+      const events = captured.filter((e) => e.name === 'tool_result')
+      assert.deepEqual(events.map((e) => e.payload.toolUseId).sort(), ['tu_m1', 'tu_m2', 'tu_m3'])
+      for (const ev of events) assert.equal(ev.payload.terminatedReason, 'user_stop')
+      await session.destroy()
+    })
+
+    it('a tool that ignores the signal does not run after a mid-gate Stop (#9746)', async () => {
+      // TodoWrite never looks at the abort signal and mutates the session's store, so
+      // it is the observable stand-in for the write-side tools: if the allowed call
+      // started after the Stop, the store would hold its item.
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      let gateCalls = 0
+      session._gateToolBlock = async function ({ block }) {
+        gateCalls += 1
+        if (gateCalls === 1) return { behavior: 'allow', updatedInput: block.input || {} }
+        this._abortController.abort()
+        return { behavior: 'deny', message: 'x' }
+      }
+      const todo = (id) => ({ todos: [{ id, content: `item ${id}`, status: 'pending' }] })
+      session._client = {
+        messages: {
+          stream: () =>
+            fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [
+                  { type: 'tool_use', id: 'tu_w1', name: 'TodoWrite', input: todo('a') },
+                  { type: 'tool_use', id: 'tu_w2', name: 'TodoWrite', input: todo('b') },
+                  { type: 'tool_use', id: 'tu_w3', name: 'TodoWrite', input: todo('c') },
+                ],
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            ),
+        },
+      }
+      await session.start()
+      await session.sendMessage('write')
+      assert.equal(session._todos.size, 0, 'the allowed TodoWrite never started')
+      const userTurns = session._history.filter((m) => m.role === 'user' && Array.isArray(m.content))
+      const toolResultTurn = userTurns[userTurns.length - 1]
+      assert.deepEqual(toolResultTurn.content.map((b) => b.tool_use_id), ['tu_w1', 'tu_w2', 'tu_w3'])
+      assert.ok(/[Ii]nterrupted/.test(toolResultTurn.content[0].content))
+      await session.destroy()
+    })
+
+    // Three Read calls where call 1 is allowed and call 2's card is waiting when
+    // `cut(session)` ends the turn; the gate then resolves as a deny, as the real
+    // permission wait does when its signal aborts. Returns what ran and what was sent.
+    async function runCutAtSecondCard(cut) {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      let gateCalls = 0
+      session._gateToolBlock = async function ({ block }) {
+        gateCalls += 1
+        if (gateCalls === 1) return { behavior: 'allow', updatedInput: block.input || {} }
+        const signal = this._abortController.signal
+        await new Promise((resolve) => {
+          signal.addEventListener('abort', resolve, { once: true })
+          setImmediate(() => cut(this))
+        })
+        return { behavior: 'deny', message: 'Permission wait ended' }
+      }
+      const executed = []
+      session._dispatchBuiltinTool = async function ({ input }) {
+        executed.push(input.n)
+        return { content: 'ran', isError: false }
+      }
+      session._client = {
+        messages: {
+          stream: () =>
+            fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [1, 2, 3].map((n) => ({ type: 'tool_use', id: `tu_c${n}`, name: 'Read', input: { n } })),
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            ),
+        },
+      }
+      // Record at the emit seam: destroy() drops every listener, so an event
+      // subscription would miss the results that follow it.
+      const events = []
+      const emitToolResult = session._emitToolResult.bind(session)
+      session._emitToolResult = (payload) => { events.push(payload); emitToolResult(payload) }
+      await session.start()
+      await session.sendMessage('go')
+      return { session, executed, events, ev: (id) => events.filter((e) => e.toolUseId === id) }
+    }
+
+    it('destroy() while a later card waits starts nothing and does not write the allowed call up as the person\'s Stop (#9746)', async () => {
+      const r = await runCutAtSecondCard((s) => { s.destroy() })
+      assert.deepEqual(r.executed, [], 'no call ran')
+      for (const id of ['tu_c1', 'tu_c2', 'tu_c3']) assert.equal(r.ev(id).length, 1, `exactly one result for ${id}`)
+      assert.equal(r.ev('tu_c1')[0].isError, true)
+      assert.equal(r.ev('tu_c1')[0].terminatedReason, undefined, 'a teardown is not the person\'s Stop')
+      assert.ok(/[Nn]ot started/.test(r.ev('tu_c1')[0].result))
+      // The never-asked call tells the same story: one batch, one cause.
+      assert.equal(r.ev('tu_c3')[0].isError, true)
+      assert.equal(r.ev('tu_c3')[0].terminatedReason, undefined)
+      assert.ok(/[Nn]ot started/.test(r.ev('tu_c3')[0].result))
+    })
+
+    it('a parent\'s cascade while a later card waits starts nothing and does not write the allowed call up as the person\'s Stop (#9746)', async () => {
+      const r = await runCutAtSecondCard((s) => { s.interrupt({ cascaded: true }) })
+      assert.deepEqual(r.executed, [], 'no call ran')
+      for (const id of ['tu_c1', 'tu_c2', 'tu_c3']) assert.equal(r.ev(id).length, 1, `exactly one result for ${id}`)
+      assert.equal(r.ev('tu_c1')[0].isError, true)
+      assert.equal(r.ev('tu_c1')[0].terminatedReason, undefined, 'a cascade is not the person\'s Stop')
+      assert.ok(/[Nn]ot started/.test(r.ev('tu_c1')[0].result))
+      assert.equal(r.ev('tu_c3')[0].isError, true)
+      assert.equal(r.ev('tu_c3')[0].terminatedReason, undefined)
+      assert.ok(/[Nn]ot started/.test(r.ev('tu_c3')[0].result))
+      await r.session.destroy()
+    })
+
+    it('a person\'s Stop while a later card waits marks the allowed call stopped (#9746)', async () => {
+      const r = await runCutAtSecondCard((s) => { s.interrupt() })
+      assert.deepEqual(r.executed, [])
+      assert.equal(r.ev('tu_c1')[0].terminatedReason, 'user_stop')
+      assert.ok(/[Ii]nterrupted/.test(r.ev('tu_c1')[0].result))
+      assert.equal(r.ev('tu_c3')[0].isError, true)
+      assert.equal(r.ev('tu_c3')[0].terminatedReason, 'user_stop')
+      assert.ok(/[Ii]nterrupted/.test(r.ev('tu_c3')[0].result))
+      await r.session.destroy()
+    })
+
+    it('a denial given before the Stop is kept when the Stop lands on the LAST card; the allowed call is interrupted (#9746)', async () => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      let gateCalls = 0
+      session._gateToolBlock = async function ({ block }) {
+        gateCalls += 1
+        if (gateCalls === 1) return { behavior: 'deny', message: 'Denied by the person' }
+        if (gateCalls === 2) return { behavior: 'allow', updatedInput: block.input || {} }
+        this.interrupt()
+        return { behavior: 'deny', message: 'Permission wait ended', interruptedByStop: true }
+      }
+      let executed = 0
+      session._dispatchBuiltinTool = async function () { executed += 1; return { content: 'ran', isError: false } }
+      session._client = {
+        messages: {
+          stream: () =>
+            fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [1, 2, 3].map((n) => ({ type: 'tool_use', id: `tu_d${n}`, name: 'Read', input: { n } })),
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            ),
+        },
+      }
+      const captured = captureEvents(session)
+      await session.start()
+      await session.sendMessage('go')
+      assert.equal(executed, 0)
+      const ev = (id) => captured.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === id).map((e) => e.payload)
+      assert.equal(ev('tu_d1').length, 1)
+      assert.equal(ev('tu_d1')[0].result, 'Denied by the person', 'the denial is word for word')
+      assert.equal(ev('tu_d1')[0].terminatedReason, undefined, 'a denial is not a stop')
+      assert.ok(/[Ii]nterrupted/.test(ev('tu_d2')[0].result))
+      assert.equal(ev('tu_d2')[0].terminatedReason, 'user_stop')
+      assert.equal(ev('tu_d3')[0].terminatedReason, 'user_stop')
+      assert.equal(ev('tu_d3').length, 1)
+      const userTurns = session._history.filter((m) => m.role === 'user' && Array.isArray(m.content))
+      assert.deepEqual(userTurns[userTurns.length - 1].content.map((b) => b.tool_use_id), ['tu_d1', 'tu_d2', 'tu_d3'])
+      await session.destroy()
+    })
+
+    it('calls that were running when Stop arrived keep their output and read stopped (#9746)', async () => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      session._gateToolBlock = async function ({ block }) {
+        return { behavior: 'allow', updatedInput: block.input || {} }
+      }
+      const started = []
+      session._dispatchBuiltinTool = async function ({ input, signal }) {
+        started.push(input.n)
+        if (started.length === 2) setImmediate(() => this.interrupt())
+        // A real executor: waits, observes the signal, reports what it had.
+        await new Promise((resolve) => signal.addEventListener('abort', resolve, { once: true }))
+        return { content: `partial ${input.n}\n[aborted, exit=0, 22ms]`, isError: true }
+      }
+      session._client = {
+        messages: {
+          stream: () =>
+            fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [1, 2].map((n) => ({ type: 'tool_use', id: `tu_r${n}`, name: 'Bash', input: { n } })),
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            ),
+        },
+      }
+      const captured = captureEvents(session)
+      await session.start()
+      await session.sendMessage('go')
+      assert.deepEqual(started, [1, 2], 'both were running when the Stop arrived')
+      const events = captured.filter((e) => e.name === 'tool_result').map((e) => e.payload)
+      assert.equal(events.length, 2)
+      for (const [k, ev] of events.entries()) {
+        assert.ok(ev.result.includes(`partial ${k + 1}`), 'output kept')
+        assert.equal(ev.isError, true)
+        assert.equal(ev.terminatedReason, 'user_stop')
+      }
+      const userTurns = session._history.filter((m) => m.role === 'user' && Array.isArray(m.content))
+      const blocks = userTurns[userTurns.length - 1].content
+      assert.deepEqual(blocks.map((b) => b.tool_use_id), ['tu_r1', 'tu_r2'])
+      assert.ok(blocks.every((b) => !('terminatedReason' in b)), 'model-facing blocks carry no reason')
+      await session.destroy()
+    })
+
+    it('a call that errors for its own reason with no Stop is not marked stopped (#9746)', async () => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      session._gateToolBlock = async function ({ block }) {
+        return { behavior: 'allow', updatedInput: block.input || {} }
+      }
+      session._dispatchBuiltinTool = async function () { return { content: 'boom', isError: true } }
+      session._client = {
+        messages: {
+          stream: () =>
+            fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [{ type: 'tool_use', id: 'tu_e1', name: 'Bash', input: {} }],
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            ),
+        },
+      }
+      let streams = 0
+      const origStream = session._client.messages.stream
+      session._client.messages.stream = (...a) => (++streams > 1 ? fakeStream([{ type: 'message_stop' }]) : origStream(...a))
+      const captured = captureEvents(session)
+      await session.start()
+      await session.sendMessage('go')
+      const ev = captured.filter((e) => e.name === 'tool_result')[0].payload
+      assert.equal(ev.isError, true)
+      assert.equal(ev.terminatedReason, undefined)
+      await session.destroy()
+    })
+
+    it('without a Stop every allowed call runs, in order, and none is marked stopped (#9746)', async () => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      session._gateToolBlock = async function ({ block }) {
+        return { behavior: 'allow', updatedInput: block.input || {} }
+      }
+      const started = []
+      session._dispatchBuiltinTool = async function ({ input }) {
+        started.push(input.n)
+        return { content: `out${input.n}`, isError: input.n === 2 }
+      }
+      let streams = 0
+      session._client = {
+        messages: {
+          stream: () => {
+            streams += 1
+            if (streams > 1) return fakeStream([{ type: 'message_stop' }])
+            return fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+              {
+                stop_reason: 'tool_use',
+                content: [1, 2, 3].map((n) => ({ type: 'tool_use', id: `tu_n${n}`, name: 'Bash', input: { n } })),
+                usage: { input_tokens: 1, output_tokens: 1 },
+              },
+            )
+          },
+        },
+      }
+      const captured = captureEvents(session)
+      await session.start()
+      await session.sendMessage('go')
+      assert.deepEqual(started, [1, 2, 3])
+      const events = captured.filter((e) => e.name === 'tool_result')
+      for (const ev of events) assert.ok(!('terminatedReason' in ev.payload), 'a plain failure is not stopped')
+      const userTurns = session._history.filter((m) => m.role === 'user' && Array.isArray(m.content))
+      assert.deepEqual(userTurns[userTurns.length - 1].content.map((b) => b.content), ['out1', 'out2', 'out3'])
+      assert.equal(session._history.filter((m) => m.role === 'user' && Array.isArray(m.content)).length, 1)
       await session.destroy()
     })
 
