@@ -531,6 +531,53 @@ describe('ClaudeByokSession MCP prompts/resources (#6823)', () => {
     assert.deepEqual(captured[2].args, { who: 'Ada' }, 'a real declared arg still receives the raw text')
   })
 
+  describe('prompt arguments (#6976)', () => {
+    function sessionWith(prompts) {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      const calls = []
+      session._mcpFleet = {
+        prompts,
+        getPrompt: async (name, args) => {
+          calls.push({ name, args })
+          return { messages: [{ role: 'user', content: { type: 'text', text: 'ok' } }] }
+        },
+      }
+      return { session, calls }
+    }
+    const TWO_ARGS = [{ name: 'mcp__stub__review', arguments: [{ name: 'file', required: true }, { name: 'focus' }] }]
+    const resolve = (session, text) => session._resolveMcpPromptToText(session._matchMcpPromptCommand(text))
+
+    it('a two-argument prompt receives each named value', async () => {
+      const { session, calls } = sessionWith(TWO_ARGS)
+      await resolve(session, '/mcp__stub__review file="my file.js" focus=perf')
+      assert.deepEqual(calls[0].args, { file: 'my file.js', focus: 'perf' })
+    })
+
+    it('a missing required argument makes no prompts/get call and reports the error to the client', async () => {
+      const { session, calls } = sessionWith(TWO_ARGS)
+      session._processReady = true
+      session._client = { messages: { stream: () => { throw new Error('stream must not be called') } } }
+      const errors = []
+      session.on('error', (e) => errors.push(e))
+      await session.sendMessage('/mcp__stub__review focus=perf')
+      assert.equal(calls.length, 0, 'prompts/get must not be called')
+      assert.equal(session._isBusy, false)
+      assert.ok(errors.some((e) => /MCP prompt \/mcp__stub__review failed: .*required argument "file" is missing/.test(e.message)), JSON.stringify(errors))
+    })
+
+    it('a one-argument prompt still gets the raw text, = and quotes unchanged', async () => {
+      const { session, calls } = sessionWith([{ name: 'mcp__stub__greet', arguments: [{ name: 'who', required: true }] }])
+      await resolve(session, '/mcp__stub__greet a=b "c d" \'e\'')
+      assert.deepEqual(calls[0].args, { who: 'a=b "c d" \'e\'' })
+    })
+
+    it('a two-argument prompt given plain text maps it to the first argument', async () => {
+      const { session, calls } = sessionWith(TWO_ARGS)
+      await resolve(session, '/mcp__stub__review src/a.js please')
+      assert.deepEqual(calls[0].args, { file: 'src/a.js please' })
+    })
+  })
+
   it('a failing MCP prompt releases busy and emits an error (no turn started)', async () => {
     const session = new ClaudeByokSession({ cwd: '/tmp' })
     session._processReady = true
