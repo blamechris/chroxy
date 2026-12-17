@@ -49,6 +49,10 @@
 //                                  until a session/cancel notification
 //                                  arrives for the same session id; then
 //                                  respond { stopReason: 'cancelled' }.
+//   EXIT_MID_TURN[:<code>]        — stream "Partial answer", then exit the process
+//                                  with <code> (default 3) without answering the
+//                                  prompt: the agent dying part-way through a reply
+//                                  (#9780).
 //   STREAM_SLOWLY                  — stream STREAM_SLOWLY_CHUNKS numbered chunks
 //                                  ("CHUNK-01 " .. "CHUNK-10 ", one agent_message_chunk
 //                                  each) STREAM_SLOWLY_INTERVAL_MS apart, then end_turn
@@ -121,6 +125,14 @@ async function handlePrompt(id, params) {
   if (stopReasonMatch) {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } })
     send({ jsonrpc: '2.0', id, result: { stopReason: stopReasonMatch[1] } })
+    return
+  }
+
+  const exitMatch = text.match(/EXIT_MID_TURN(?::(\d+))?/)
+  if (exitMatch) {
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } })
+    // Exit once the chunk is flushed to the pipe.
+    process.stdout.write('', () => process.exit(exitMatch[1] ? Number(exitMatch[1]) : 3))
     return
   }
 

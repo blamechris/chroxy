@@ -519,8 +519,8 @@ export function createAcpSessionClass(rawEntry) {
         // drain: a session that cannot send would only refuse each queued item in
         // turn. After a failed start `_failHeldSends` has already failed the held
         // sends, and after destroy() the queue is empty; when the agent exits after
-        // it was ready, items queued behind the failing turn stay queued (older
-        // behaviour, tracked separately).
+        // it was ready, `_failQueuedSends` (#9780) has failed the items queued
+        // behind the failing turn.
         this._maybeDequeue()
         return
       }
@@ -552,8 +552,9 @@ export function createAcpSessionClass(rawEntry) {
       }
 
       let res
+      const connection = this._connection
       try {
-        const request = this._connection.agent.request(acp.AGENT_METHODS.session_prompt, {
+        const request = connection.agent.request(acp.AGENT_METHODS.session_prompt, {
           sessionId: this._sessionId,
           prompt: [{ type: 'text', text }],
         })
@@ -565,7 +566,14 @@ export function createAcpSessionClass(rawEntry) {
         if (willPrependFirstTurn) this._skillsPrepended = true
       } catch (err) {
         if (this._activeTurn !== turn) return
-        this._failTurn(`ACP agent error: ${err.message}`)
+        // #9780: a prompt rejected because the connection itself closed is the
+        // agent dying, usually before its exit event arrives. Fail the turn but do
+        // not drain the queue into the dead connection: the teardown report that
+        // follows (exit event, or the connection-closed grace timer) fails the
+        // queued sends once, with the exit detail when it is known.
+        const down = await this._connectionIsDown(connection)
+        if (this._activeTurn !== turn) return
+        this._failTurn(`ACP agent error: ${err.message}`, { drain: !down })
         return
       }
       if (this._activeTurn !== turn) return
@@ -789,7 +797,17 @@ export function createAcpSessionClass(rawEntry) {
       this._maybeDequeue()
     }
 
-    _failTurn(message, { code } = {}) {
+    /** True once `connection.closed` has settled (the agent's side of the pipe is gone). */
+    async _connectionIsDown(connection) {
+      let down = false
+      connection.closed.then(() => { down = true }, () => { down = true })
+      // `closed` settles before the pending requests are rejected, so by now the
+      // callback above has run when the connection really is down.
+      await null
+      return down
+    }
+
+    _failTurn(message, { code, drain = true } = {}) {
       const t = this._activeTurn
       this._clearResultTimeout()
       this._closeOpenStreams(t)
@@ -804,10 +822,12 @@ export function createAcpSessionClass(rawEntry) {
       if (wasIntentional) this.emit('stopped', {})
       else this.emit('error', code ? { message, code } : { message })
       this._clearMessageState()
-      this._maybeDequeue()
+      if (drain) this._maybeDequeue()
     }
 
     _maybeDequeue() {
+      // #9780: after the agent exited nothing can be sent; `_failQueuedSends` fails the queue.
+      if (this._teardownReported) return
       if (this._outgoingQueue.length && !this._destroying) this.dequeueNextOutgoing()
     }
 
@@ -909,7 +929,28 @@ export function createAcpSessionClass(rawEntry) {
       this._teardownReported = true
       this._processReady = false
       if (this._activeTurn) this._failTurn(message)
-      else this.emit('error', { message, recoverable })
+      // The turn already failed on the closed connection and sends are still queued:
+      // the queued-sends notice below carries this reason, so it is not said twice.
+      else if (this._outgoingQueue.length === 0) this.emit('error', { message, recoverable })
+      this._failQueuedSends(message)
+    }
+
+    /**
+     * #9780: the agent is gone, so nothing queued behind the running turn can be
+     * delivered. Fail each one through the base class's clearOutgoingQueue
+     * (`message_dequeued` per item, `reason: 'cancelled'`) and tell the person once.
+     * Runs AFTER the turn's own failure report; a client sees: turn error, the
+     * dequeues, then this notice (which carries the exit reason).
+     * Nothing queued: nothing emitted. No agent restarts after an exit, so the
+     * notice is not recoverable.
+     */
+    _failQueuedSends(reason) {
+      const n = this.clearOutgoingQueue({ reason: 'cancelled' })
+      if (n === 0) return
+      this.emit('error', {
+        message: `${n === 1 ? '1 queued message was' : `${n} queued messages were`} not sent: ${reason}`,
+        recoverable: false,
+      })
     }
 
     _onChildExit(code, signal, stderrTail) {

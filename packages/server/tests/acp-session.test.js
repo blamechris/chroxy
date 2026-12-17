@@ -1294,3 +1294,104 @@ describe('AcpSession — permission lifecycle wiring (#7320 review)', () => {
     }
   })
 })
+
+// #9780 — the agent exits during a turn: the messages queued behind it are failed
+// once and the person is told, instead of staying queued for good.
+describe('AcpSession — agent exit during a turn fails the queued messages (#9780)', () => {
+  const noticeOf = (s) => new Promise((resolve) => {
+    s.on('error', (p) => { if (/not sent/.test(p.message)) resolve(p) })
+  })
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+  it('fails each queued message once, tells the person once, delivers nothing', async () => {
+    const { s, cleanup } = mkSession()
+    await s.start()
+    const ev = capture(s, ['message_queued', 'message_dequeued', 'result', 'stream_start', 'error'])
+    const noticeP = noticeOf(s)
+    const admissions = []
+    try {
+      const first = s.sendMessage('EXIT_MID_TURN:7', [])
+      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1', onInputAdmission: (v) => admissions.push(v) })
+      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q2' })
+      const notice = await within(noticeP, 10000, 'the notice for the queued messages')
+      await first
+      await settle()
+      assert.equal(notice.recoverable, false)
+      assert.ok(/2 queued messages were not sent/.test(notice.message), notice.message)
+      assert.ok(/exited unexpectedly \(code=7/.test(notice.message), notice.message)
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
+    const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.queueLength])
+    assert.deepEqual(deq, [['q1', 'cancelled', 1], ['q2', 'cancelled', 0]])
+    const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+    assert.equal(errs.length, 2, `one turn failure and one notice: ${errs.join(' | ')}`)
+    // The turn's own failure: either signal of the same death (exit event, or the prompt
+    // rejected on the closed connection) may reach it first.
+    assert.ok(/exited unexpectedly|connection closed/.test(errs[0]) && !/not sent/.test(errs[0]), `the turn failure comes first: ${errs[0]}`)
+    assert.ok(/not sent/.test(errs[1]))
+    assert.ok(!errs.some((m) => /not started/.test(m)), 'nothing was refused as not started')
+    const order = ev.map(([e]) => e).filter((e) => e === 'error' || e === 'message_dequeued')
+    assert.deepEqual(order, ['error', 'message_dequeued', 'message_dequeued', 'error'])
+    assert.equal(ev.filter(([e]) => e === 'result').length, 0, 'nothing delivered')
+    assert.equal(s._outgoingQueue.length, 0)
+    assert.deepEqual(admissions, [{ status: 'queued', delivery: 'queued' }])
+  })
+
+  it('with nothing queued, the exit adds no queued-sends notice', async () => {
+    const { s, cleanup } = mkSession()
+    await s.start()
+    const ev = capture(s, ['message_dequeued', 'error'])
+    try {
+      await s.sendMessage('EXIT_MID_TURN', [])
+      // The teardown report is the last thing the exit sets off; wait for it.
+      await within((async () => { while (!s._teardownReported) await settle() })(), 10000, 'the teardown report')
+      await settle()
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
+    const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+    assert.ok(errs.length >= 1 && errs.every((m) => !/not sent/.test(m)), errs.join(' | '))
+    assert.equal(ev.filter(([e]) => e === 'message_dequeued').length, 0)
+  })
+
+  it('an exit while idle with nothing queued reports once, as before', async () => {
+    const { s, cleanup } = mkSession()
+    await s.start()
+    const ev = capture(s, ['message_dequeued', 'error'])
+    const errP = waitFor(s, 'error')
+    try {
+      process.kill(s._child.pid, 'SIGTERM')
+      await within(errP, 10000, 'the exit report')
+      await settle()
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
+    assert.equal(ev.filter(([e]) => e === 'error').length, 1)
+    assert.equal(ev.filter(([e]) => e === 'message_dequeued').length, 0)
+  }, { skip: process.platform === 'win32' })
+
+  it('a send after the exit is still refused; destroy right after the exit is clean', async () => {
+    const { s, cleanup } = mkSession()
+    await s.start()
+    const ev = capture(s, ['message_dequeued', 'error'])
+    const noticeP = noticeOf(s)
+    const first = s.sendMessage('EXIT_MID_TURN', [])
+    await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1' })
+    await within(noticeP, 10000, 'the notice')
+    await first
+    const admissions = []
+    await s.sendMessage('later', [], { onInputAdmission: (v) => admissions.push(v) })
+    assert.equal(admissions[0]?.reason, 'not_runnable')
+    await s.destroy()
+    await settle()
+    cleanup()
+    const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+    assert.equal(errs.filter((m) => /not sent/.test(m)).length, 1, 'one notice')
+    assert.equal(errs.filter((m) => /not started/.test(m)).length, 1, 'only the later send is refused')
+    assert.equal(ev.filter(([e]) => e === 'message_dequeued').length, 1)
+  })
+})
