@@ -128,8 +128,11 @@ export const STANDARD_ALLOWLIST = [
 //   daemon's environment through unchanged (it no longer holds the names after
 //   startup). The roster test lists the three as exempt.
 // - Not covered by this removal: the `start` command's startup checks, which
-//   run before `startCliServer` (their one-shot `claude` launches go through
-//   `buildClaudeLaunchEnv`).
+//   run before `startCliServer`. Of those, the version and login probes of
+//   `claude`, `cloudflared` and the provider binaries go through
+//   `buildClaudeLaunchEnv` and the binary lookups go through `resolveBinary`,
+//   so both drop the names; the macOS `xattr` and `spctl` checks start with
+//   the daemon's full environment.
 // The names and `removeChroxySecretsFromEnv` live in utils/chroxy-secret-names.js
 // (no imports) and are re-exported here.
 export { CHROXY_SECRET_DENYLIST, removeChroxySecretsFromEnv }

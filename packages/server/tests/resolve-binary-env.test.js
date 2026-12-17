@@ -39,7 +39,7 @@ describe('child processes started while modules load and by resolveBinary', () =
     for (const fn of ['execFileSync', 'execSync', 'spawnSync', 'execFile', 'exec', 'spawn', 'fork']) {
       wrapped[fn] = (...args) => {
         const opts = args.find((a) => a && typeof a === 'object' && !Array.isArray(a))
-        calls.push({ fn, file: String(args[0]), env: { ...(opts?.env ?? process.env) } })
+        calls.push({ fn, file: String(args[0]), args: Array.isArray(args[1]) ? args[1].map(String) : [], env: { ...(opts?.env ?? process.env) } })
         return real[fn](...args)
       }
     }
@@ -52,7 +52,11 @@ describe('child processes started while modules load and by resolveBinary', () =
     observeChildProcesses()
     await import('../src/server-cli.js')
     assert.ok(calls.length > 0, 'at least one process start was observed while loading')
-    assert.ok(calls.some((c) => c.fn === 'execFileSync'), 'the binary lookup was observed')
+    const finder = process.platform === 'win32' ? 'where' : 'which'
+    assert.ok(
+      calls.some((c) => c.fn === 'execFileSync' && c.file === finder && c.args[0] === 'git'),
+      'the lookup for git was observed',
+    )
     for (const c of calls) assert.deepEqual(names(c.env), [], `${c.fn} ${c.file}`)
   })
 
