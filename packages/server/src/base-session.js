@@ -42,12 +42,17 @@ const log = createLogger('base-session')
 export const BACKGROUND_SNAPSHOT_GRACE_MS = 30 * 1000
 
 /**
- * #7397: how late the grace timer may fire before the wait is restarted rather
- * than acted on. A timer that fires much later than it was due means the
- * process did not run for that long (the machine slept, the process was
- * stopped, the event loop was blocked), so whatever the stream delivered in the
- * meantime has not been read yet. This does not depend on whether the platform
- * clock counts time asleep: on macOS it does.
+ * #7397: the grace timer is a TICK: it is armed for at most this long at a
+ * time, and every tick (and every well-formed task list) checks how late the
+ * timer it replaces fired. Fired more than this late, the process did not run
+ * for that long (the machine slept, the process was stopped, the event loop
+ * was blocked), so whatever the stream delivered in the meantime has not been
+ * read yet: nothing is ended and every mark's wait starts again. This does not
+ * depend on whether the platform clock counts time asleep: on macOS it does.
+ *
+ * With a tick and a slack of 5 s, a pause of 10 s or more anywhere in the wait
+ * is always seen. A shorter pause can go unseen and then shortens the wait by
+ * at most its own length.
  */
 export const BACKGROUND_SNAPSHOT_LATE_SLACK_MS = 5 * 1000
 
@@ -3029,6 +3034,9 @@ export class BaseSession extends EventEmitter {
     const snapshot = parseBackgroundTasksSnapshot(data)
     if (!snapshot) return
     const now = this._monotonicNowMs()
+    // Before any mark is set or withdrawn: a list read after a pause must not
+    // be judged against waits the pause has made meaningless.
+    this._restartSnapshotWaitIfPaused(now)
     const out = this._log || log
     const mark = (key, label, stamp, listed) => {
       const existing = this._snapshotMissingSince.get(key)
@@ -3071,7 +3079,8 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
-   * #7397: (re)arm the single per-session timer for the earliest mark.
+   * #7397: (re)arm the single per-session tick (at most the slack ahead) while
+   * any mark is left; with none, no timer is armed and the due time is null.
    *
    * @private
    */
@@ -3084,13 +3093,34 @@ export class BaseSession extends EventEmitter {
     if (this._snapshotMissingSince.size === 0) return
     const earliest = Math.min(...[...this._snapshotMissingSince.values()].map((m) => m.since))
     const armedAt = this._monotonicNowMs()
-    const delay = Math.max(0, earliest + BACKGROUND_SNAPSHOT_GRACE_MS - armedAt)
+    // A tick, never the whole remaining wait: see BACKGROUND_SNAPSHOT_LATE_SLACK_MS.
+    const delay = Math.min(Math.max(0, earliest + BACKGROUND_SNAPSHOT_GRACE_MS - armedAt), BACKGROUND_SNAPSHOT_LATE_SLACK_MS)
     this._snapshotTimerDueAt = armedAt + delay
     this._snapshotTimer = setTimeout(() => {
       this._snapshotTimer = null
       this._sweepSnapshotMissing()
     }, delay)
     if (typeof this._snapshotTimer.unref === 'function') this._snapshotTimer.unref()
+  }
+
+  /**
+   * #7397: the ONE lateness decision, used by the sweep and by the task-list
+   * path. Reads and clears the armed tick's due time; if that tick is overdue by
+   * more than the slack the daemon did not run, so every mark's wait starts
+   * again (`since = now`) and one line says so. Returns whether it restarted.
+   *
+   * @param {number} now - the monotonic clock's reading
+   * @returns {boolean}
+   * @private
+   */
+  _restartSnapshotWaitIfPaused(now) {
+    const dueAt = this._snapshotTimerDueAt
+    this._snapshotTimerDueAt = null
+    const lateMs = dueAt === null ? 0 : now - dueAt
+    if (lateMs <= BACKGROUND_SNAPSHOT_LATE_SLACK_MS) return false
+    ;(this._log || log).info(`Waiting on Claude Code's background task list restarted: the daemon did not run for about ${Math.round(lateMs / 1000)}s, so nothing was cleared and the ${BACKGROUND_SNAPSHOT_GRACE_MS / 1000}s wait starts again`)
+    for (const mark of this._snapshotMissingSince.values()) mark.since = now
+    return true
   }
 
   /**
@@ -3103,18 +3133,13 @@ export class BaseSession extends EventEmitter {
     try {
       const now = this._monotonicNowMs()
       const out = this._log || log
-      // A timer that fires long after it was due means the daemon did not run,
-      // so nothing the stream delivered meanwhile has been read: end nothing,
-      // give every remaining entry a fresh full wait, and say so once. A sweep
-      // with no timer due (a new list, a hand call) has no due time and is
-      // judged as usual.
-      const dueAt = this._snapshotTimerDueAt
-      this._snapshotTimerDueAt = null
-      const lateMs = dueAt === null ? 0 : now - dueAt
-      const restart = lateMs > BACKGROUND_SNAPSHOT_LATE_SLACK_MS
-      if (restart) {
-        out.info(`Waiting on Claude Code's background task list restarted: the daemon did not run for about ${Math.round(lateMs / 1000)}s, so nothing was cleared and the ${BACKGROUND_SNAPSHOT_GRACE_MS / 1000}s wait starts again`)
-      }
+      // A tick that fires long after it was due means the daemon did not run,
+      // so nothing the stream delivered meanwhile has been read: the helper
+      // gives every mark a fresh full wait (so nothing below is old enough to
+      // end) and says so once. A sweep with no tick due (a hand call) has no
+      // due time and is judged as usual. The task-list path runs the same
+      // helper before it applies a list.
+      this._restartSnapshotWaitIfPaused(now)
       for (const [key, mark] of [...this._snapshotMissingSince]) {
         const kind = key.slice(0, key.indexOf(':'))
         const id = key.slice(key.indexOf(':') + 1)
@@ -3128,7 +3153,6 @@ export class BaseSession extends EventEmitter {
             ? !!rec && rec.taskType === 'local_agent' && agent?.backgroundConfirmed === true && agent.startedAt === mark.stamp
             : !!shell && shell.startedAt === mark.stamp
           if (!tracked) { this._snapshotMissingSince.delete(key); continue }
-          if (restart) { mark.since = now; continue }
           if (now - mark.since < BACKGROUND_SNAPSHOT_GRACE_MS) continue
           this._snapshotMissingSince.delete(key)
           const secs = Math.round((now - mark.since) / 1000)
