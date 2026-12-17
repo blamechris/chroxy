@@ -99,9 +99,18 @@ const MAX_LISTED = 8 // names listed in "declared:", the form and "required:"
 // zero-width and bidirectional-override characters become `?`. Compared by code,
 // not by a pattern: no existing helper replaces (they strip, and sit in a
 // worktree module).
+// Surrogates and the tag block are two UTF-16 units each and are left alone.
 function isHiding(code) {
-  return code < 0x20 || (code >= 0x7f && code <= 0x9f) || (code >= 0x200b && code <= 0x200f) ||
-    (code >= 0x2028 && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0xfeff
+  return code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x00ad || code === 0x061c ||
+    code === 0x180e || (code >= 0x200b && code <= 0x200f) || (code >= 0x2028 && code <= 0x202e) ||
+    (code >= 0x2060 && code <= 0x2064) || (code >= 0x2066 && code <= 0x206f) ||
+    code === 0xfeff || (code >= 0xfff9 && code <= 0xfffb)
+}
+
+// A name that can be typed as `name=value`: no whitespace and no `=`.
+function typable(name) {
+  for (let i = 0; i < name.length; i += 1) if (name[i] === '=' || isSpace(name[i])) return false
+  return true
 }
 
 function clip(s, max = MAX_ECHO) {
@@ -138,11 +147,19 @@ export function parseMcpPromptArguments(text, declaredArgs, prefixedName) {
   const text_ = typeof text === 'string' ? text : ''
   const declared = []
   const seen = new Set()
+  const byName = new Map()
   for (const a of raw) {
     const name = validName(a)
-    if (name === null || seen.has(name)) continue
+    if (name === null) continue
+    // A repeated name is required if ANY of its declarations is.
+    if (seen.has(name)) {
+      if (a.required === true) byName.get(name).required = true
+      continue
+    }
     seen.add(name)
-    declared.push({ name, required: a.required === true })
+    const entry = { name, required: a.required === true }
+    byName.set(name, entry)
+    declared.push(entry)
   }
 
   if (declared.length < 2) {
@@ -162,7 +179,7 @@ export function parseMcpPromptArguments(text, declaredArgs, prefixedName) {
   } else {
     for (const t of tokens) {
       if (t.kind === 'bare') {
-        return fail(`"${clip(t.text)}" is not a name=value pair; a prompt with several arguments takes name=value pairs once one is given. To pass all the text as one value, quote it: ${clip(declared[0].name)}="..."`)
+        return fail(`"${clip(t.text)}" is not a name=value pair; a prompt with several arguments takes name=value pairs once one is given${typable(declared[0].name) ? `. To pass all the text as one value, quote it: ${clip(declared[0].name)}="..."` : ''}`)
       }
       if (!seen.has(t.name)) {
         return fail(`"${clip(t.name)}" is not an argument of this prompt (declared: ${listNames(names, ', ')})`)

@@ -148,6 +148,19 @@ describe('parseMcpPromptArguments (#6976)', () => {
       assert.equal(JSON.stringify(args), '{"__proto__":"x","b":"1"}')
       assert.equal(JSON.stringify(ok('one', [{ name: '__proto__' }])), '{"__proto__":"one"}')
     })
+    it('the quote-it hint is left out when the first declared name cannot be typed as a name', () => {
+      for (const first of ['two words', 'a=b']) {
+        const e = err('hello file=a', [{ name: first }, { name: 'file' }])
+        assert.ok(e.includes('is not a name=value pair'), e)
+        assert.ok(!e.includes('To pass all the text'), e)
+      }
+    })
+    it('a name declared twice is required if any declaration is required', () => {
+      const e = err('b=1', [{ name: 'a' }, { name: 'a', required: true }, { name: 'b' }])
+      assert.ok(e.includes('required argument "a" is missing'), e)
+      assert.ok(e.includes('(required: a)'), e)
+      assert.deepEqual(ok('a=1 b=2', [{ name: 'a', required: true }, { name: 'a' }, { name: 'b' }]), { a: '1', b: '2' })
+    })
     it('a blank first name then two real names is a two-argument prompt (deliberate: main saw no arguments)', () => {
       assert.deepEqual(ok('a=1 b=2', [{ name: '' }, { name: 'a' }, { name: 'b' }]), { a: '1', b: '2' })
     })
@@ -174,6 +187,13 @@ describe('parseMcpPromptArguments (#6976)', () => {
         const c = e.charCodeAt(i)
         assert.ok(!(c < 0x20 || (c >= 0x7f && c <= 0x9f) || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)), `hiding character ${c} at ${i}`)
       }
+      // more hiding characters, by code
+      const more = [0x00ad, 0x061c, 0x180e, 0x2060, 0x2064, 0x206a, 0x206f, 0xfff9, 0xfffb]
+      const name2 = more.map((c) => `x${code(c)}`).join('')
+      const e2 = err('b=1', [{ name: name2, required: true }, { name: 'b' }])
+      assert.ok(e2.includes('x?'.repeat(more.length)), e2)
+      const args2 = ok(`${name2}=v b=1`, [{ name: name2 }, { name: 'b' }])
+      assert.equal(args2[name2], 'v', 'the value sent on keeps the real name')
       // the value sent to prompts/get keeps the real name
       const args = ok(`${hostile}=x b=1`, [{ name: hostile }, { name: 'b' }])
       assert.equal(args[hostile], 'x')
