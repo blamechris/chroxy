@@ -12,6 +12,7 @@ For two or more arguments:
 
 - Quote a value to keep spaces: `focus="the login flow"` or `focus='the login flow'`. Inside double quotes `\"` is a quote. A `=` inside a value is literal.
 - `name=` passes an empty value.
+- An argument whose declared name contains a space or `=` cannot be given by name; it only receives the plain-text form (the whole text, as the first declared argument).
 - If none of your words is `name=` for a declared argument, the whole text goes to the first declared argument, so `/mcp__srv__review src/a.js` still works.
 
 Example, for a prompt `review` that declares `file` (required) and `focus`:

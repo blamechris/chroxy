@@ -123,9 +123,60 @@ describe('parseMcpPromptArguments (#6976)', () => {
       assert.ok(e.includes(NAME), e)
       assert.ok(e.length < 400, 'error must stay short')
     })
-    it('a __proto__ declared name never becomes a key', () => {
-      const r = parseMcpPromptArguments('a=1 __proto__=x', [{ name: 'a' }, { name: '__proto__' }, { name: 'b' }], NAME)
-      assert.ok(!r.ok)
+    it('a bare-words refusal says how to pass the whole text as one value', () => {
+      const e = err('compare file=a.js with b.js', TWO)
+      assert.ok(e.includes('To pass all the text as one value, quote it: file="..."'), e)
+    })
+  })
+
+  describe('names that are object-prototype keys (#6976 review)', () => {
+    for (const key of ['constructor', 'toString', 'hasOwnProperty']) {
+      it(`a required "${key}" is reported missing when not given, and passed through when given`, () => {
+        const declared = [{ name: key, required: true }, { name: 'b' }]
+        assert.ok(err('b=1', declared).includes(`required argument "${key}" is missing`))
+        assert.ok(err('', declared).includes(`required argument "${key}" is missing`))
+        assert.ok(err(`${key}= b=1`, declared).includes(`required argument "${key}" is empty`))
+        const args = ok(`${key}=x b=1`, declared)
+        assert.equal(Object.getPrototypeOf(args), Object.prototype, 'a normal object')
+        assert.deepEqual(JSON.parse(JSON.stringify(args)), { [key]: 'x', b: '1' })
+        assert.deepEqual(ok('plain text', declared), { [key]: 'plain text' })
+      })
+    }
+    it('a declared __proto__ is passed like any other name, as main did', () => {
+      const args = ok('__proto__=x b=1', [{ name: '__proto__' }, { name: 'b' }])
+      assert.equal(Object.getPrototypeOf(args), Object.prototype)
+      assert.equal(JSON.stringify(args), '{"__proto__":"x","b":"1"}')
+      assert.equal(JSON.stringify(ok('one', [{ name: '__proto__' }])), '{"__proto__":"one"}')
+    })
+    it('a blank first name then two real names is a two-argument prompt (deliberate: main saw no arguments)', () => {
+      assert.deepEqual(ok('a=1 b=2', [{ name: '' }, { name: 'a' }, { name: 'b' }]), { a: '1', b: '2' })
+    })
+  })
+
+  describe('error size and echoed characters (#6976 review)', () => {
+    it('stays under 2,000 characters with thousands of long declared names', () => {
+      const declared = []
+      for (let i = 0; i < 5000; i += 1) declared.push({ name: `n${i}${'x'.repeat(200)}`, required: true })
+      const longPrompt = `mcp__srv__${'p'.repeat(5000)}`
+      for (const text of ['n1x=1', 'zzz=1 n1' + 'x'.repeat(200) + '=1', '', 'a b', `${'w'.repeat(5000)} n1${'x'.repeat(200)}=1`]) {
+        const r = parseMcpPromptArguments(text, declared, longPrompt)
+        assert.ok(!r.ok)
+        assert.ok(r.error.length < 2000, `message was ${r.error.length} characters`)
+        assert.ok(r.error.includes('and 4992 more'), 'the cap is stated')
+      }
+    })
+    it('replaces control and direction-override characters in echoed names with ?', () => {
+      const code = String.fromCharCode
+      const hostile = `a${code(0x202e)}b${code(0x01)}c${code(0x7f)}d${code(0x200b)}e${code(0x2066)}f`
+      const e = err('b=1', [{ name: hostile, required: true }, { name: 'b' }])
+      assert.ok(e.includes('a?b?c?d?e?f'), e)
+      for (let i = 0; i < e.length; i += 1) {
+        const c = e.charCodeAt(i)
+        assert.ok(!(c < 0x20 || (c >= 0x7f && c <= 0x9f) || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)), `hiding character ${c} at ${i}`)
+      }
+      // the value sent to prompts/get keeps the real name
+      const args = ok(`${hostile}=x b=1`, [{ name: hostile }, { name: 'b' }])
+      assert.equal(args[hostile], 'x')
     })
   })
 

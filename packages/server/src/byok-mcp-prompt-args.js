@@ -27,7 +27,7 @@ function isSpace(ch) {
 }
 
 function validName(arg) {
-  return typeof arg?.name === 'string' && arg.name.trim() && arg.name !== '__proto__' ? arg.name : null
+  return typeof arg?.name === 'string' && arg.name.trim() ? arg.name : null
 }
 
 /**
@@ -83,14 +83,48 @@ function tokenize(text) {
   return tokens
 }
 
-function clip(s) {
-  return s.length > 40 ? `${s.slice(0, 40)}...` : s
+const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key)
+
+// Set an own, enumerable key even for names like `__proto__` (main passed such a
+// name like any other, as a computed key), and never read an inherited one.
+function setOwn(obj, key, value) {
+  Object.defineProperty(obj, key, { value, writable: true, enumerable: true, configurable: true })
 }
 
+const MAX_ECHO = 40 // characters of any one echoed name or typed word
+const MAX_PROMPT_ECHO = 120 // characters of the prompt name in the expected form
+const MAX_LISTED = 8 // names listed in "declared:", the form and "required:"
+
+// Text echoed from the MCP server or the typed line is shown to a person: control,
+// zero-width and bidirectional-override characters become `?`. Compared by code,
+// not by a pattern: no existing helper replaces (they strip, and sit in a
+// worktree module).
+function isHiding(code) {
+  return code < 0x20 || (code >= 0x7f && code <= 0x9f) || (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x2028 && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0xfeff
+}
+
+function clip(s, max = MAX_ECHO) {
+  const clipped = s.length > max
+  const head = clipped ? s.slice(0, max) : s
+  let out = ''
+  for (let i = 0; i < head.length; i += 1) out += isHiding(head.charCodeAt(i)) ? '?' : head[i]
+  return clipped ? `${out}...` : out
+}
+
+function listNames(names, sep, render = (n) => n) {
+  const shown = names.slice(0, MAX_LISTED).map((n) => render(clip(n))).join(sep)
+  return names.length > MAX_LISTED ? `${shown}${sep}and ${names.length - MAX_LISTED} more` : shown
+}
+
+// Upper bound on one error message: the problem sentence (<= ~600 characters:
+// a clipped word plus the capped "declared:" list) plus the expected form (<= ~1000:
+// the prompt name, the capped form and the capped required list). Pinned below
+// 2,000 by the test with thousands of long declared names.
 function usageLine(prefixedName, declared) {
-  const form = declared.map((a) => `${a.name}=...`).join(' ')
+  const form = listNames(declared.map((a) => a.name), ' ', (n) => `${n}=...`)
   const required = declared.filter((a) => a.required === true).map((a) => a.name)
-  return `Expected form: /${prefixedName} ${form}${required.length ? ` (required: ${required.join(', ')})` : ''}`
+  return `Expected form: /${clip(String(prefixedName), MAX_PROMPT_ECHO)} ${form}${required.length ? ` (required: ${listNames(required, ', ')})` : ''}`
 }
 
 /**
@@ -124,24 +158,26 @@ export function parseMcpPromptArguments(text, declaredArgs, prefixedName) {
 
   let args = {}
   if (!named) {
-    if (text_) args[declared[0].name] = text_
+    if (text_) setOwn(args, declared[0].name, text_)
   } else {
     for (const t of tokens) {
       if (t.kind === 'bare') {
-        return fail(`"${clip(t.text)}" is not a name=value pair; a prompt with several arguments takes name=value pairs once one is given`)
+        return fail(`"${clip(t.text)}" is not a name=value pair; a prompt with several arguments takes name=value pairs once one is given. To pass all the text as one value, quote it: ${clip(declared[0].name)}="..."`)
       }
       if (!seen.has(t.name)) {
-        return fail(`"${clip(t.name)}" is not an argument of this prompt (declared: ${names.join(', ')})`)
+        return fail(`"${clip(t.name)}" is not an argument of this prompt (declared: ${listNames(names, ', ')})`)
       }
-      if (t.problem === 'unterminated') return fail(`The quoted value for "${t.name}" is missing its closing quote`)
-      if (t.problem === 'trailing') return fail(`Text follows the closing quote of the value for "${t.name}"; separate pairs with a space`)
-      if (Object.prototype.hasOwnProperty.call(args, t.name)) return fail(`"${t.name}" is given more than once`)
-      args[t.name] = t.value
+      if (t.problem === 'unterminated') return fail(`The quoted value for "${clip(t.name)}" is missing its closing quote`)
+      if (t.problem === 'trailing') return fail(`Text follows the closing quote of the value for "${clip(t.name)}"; separate pairs with a space`)
+      if (hasOwn(args, t.name)) return fail(`"${clip(t.name)}" is given more than once`)
+      setOwn(args, t.name, t.value)
     }
   }
 
   for (const a of declared) {
-    if (a.required && !args[a.name]) return fail(`The required argument "${a.name}" is ${Object.prototype.hasOwnProperty.call(args, a.name) ? 'empty' : 'missing'}`)
+    if (!a.required) continue
+    if (!hasOwn(args, a.name)) return fail(`The required argument "${clip(a.name)}" is missing`)
+    if (args[a.name] === '') return fail(`The required argument "${clip(a.name)}" is empty`)
   }
   if (Object.keys(args).length === 0) args = undefined
   return { ok: true, args }
