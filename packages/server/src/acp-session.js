@@ -308,6 +308,9 @@ export function createAcpSessionClass(rawEntry) {
       // teardown) don't each independently report the same failure.
       this._teardownReported = false
       this._connectionClosedGraceTimer = null
+      // Instance field (not read off the constant at the call) so a test can pick a
+      // short or a long grace and so force which of the two death signals reports first.
+      this._connectionClosedGraceMs = CONNECTION_CLOSED_GRACE_MS
       this._turnAbort = null
       // #7320 — route `session/request_permission` through the real
       // PermissionManager so the shared protected-path floor and session rules
@@ -928,11 +931,17 @@ export function createAcpSessionClass(rawEntry) {
       if (this._destroying || this._teardownReported) return
       this._teardownReported = true
       this._processReady = false
+      // Reported now, so the grace timer (armed when the connection closed first) has
+      // nothing left to say.
+      if (this._connectionClosedGraceTimer) { clearTimeout(this._connectionClosedGraceTimer); this._connectionClosedGraceTimer = null }
+      const turnReported = Boolean(this._activeTurn)
       if (this._activeTurn) this._failTurn(message)
       // The turn already failed on the closed connection and sends are still queued:
       // the queued-sends notice below carries this reason, so it is not said twice.
       else if (this._outgoingQueue.length === 0) this.emit('error', { message, recoverable })
-      this._failQueuedSends(message)
+      // The turn's failure already carries the full reason (label, code or signal,
+      // stderr tail); the notice then says only why the queue was not sent.
+      this._failQueuedSends(turnReported ? 'the agent exited' : message)
     }
 
     /**
@@ -993,7 +1002,7 @@ export function createAcpSessionClass(rawEntry) {
       this._connectionClosedGraceTimer = setTimeout(() => {
         this._connectionClosedGraceTimer = null
         this._reportTeardown(`ACP agent "${this._acpEntry.label}" connection closed unexpectedly${detail}`)
-      }, CONNECTION_CLOSED_GRACE_MS)
+      }, this._connectionClosedGraceMs)
       if (typeof this._connectionClosedGraceTimer.unref === 'function') this._connectionClosedGraceTimer.unref()
     }
 

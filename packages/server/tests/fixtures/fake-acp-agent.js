@@ -49,10 +49,22 @@
 //                                  until a session/cancel notification
 //                                  arrives for the same session id; then
 //                                  respond { stopReason: 'cancelled' }.
-//   EXIT_MID_TURN[:<code>]        — stream "Partial answer", then exit the process
+//   EXIT_MID_TURN[:<code>[:<ms>]] — stream "Partial answer", then exit the process
 //                                  with <code> (default 3) without answering the
 //                                  prompt: the agent dying part-way through a reply
-//                                  (#9780).
+//                                  (#9780). With <ms> (at most 60000) the exit comes
+//                                  that long after the chunk, so a person can queue
+//                                  messages behind the turn first. Stdout ends and
+//                                  the process exits together, so which of the two
+//                                  the client sees first is not predictable.
+//   CLOSE_STDOUT_ALIVE            — stream "Partial answer", close stdout and stay
+//                                  alive without answering: the connection closes
+//                                  and NO exit event follows (#9780).
+//   CLOSE_STDOUT_THEN_EXIT:<code>:<ms> — stream "Partial answer", close stdout, and
+//                                  exit with <code> <ms> later: the connection closes
+//                                  first, the exit comes after (#9780).
+//   EXIT_AFTER_TURN:<code>:<ms>   — answer the prompt normally, then exit with
+//                                  <code> <ms> later: an exit while idle (#9780).
 //   STREAM_SLOWLY                  — stream STREAM_SLOWLY_CHUNKS numbered chunks
 //                                  ("CHUNK-01 " .. "CHUNK-10 ", one agent_message_chunk
 //                                  each) STREAM_SLOWLY_INTERVAL_MS apart, then end_turn
@@ -83,6 +95,7 @@
 //                                        can prove a version mismatch is
 //                                        rejected rather than silently used.
 import { createInterface } from 'node:readline'
+import { closeSync } from 'node:fs'
 
 if (process.env.ACP_FIXTURE_IGNORE_SIGTERM === '1') {
   process.on('SIGTERM', () => {})
@@ -128,11 +141,39 @@ async function handlePrompt(id, params) {
     return
   }
 
-  const exitMatch = text.match(/EXIT_MID_TURN(?::(\d+))?/)
+  const chunk = () => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } })
+  const MAX_EXIT_DELAY_MS = 60000
+  const delayOf = (v) => Math.min(Number(v), MAX_EXIT_DELAY_MS)
+
+  const exitMatch = text.match(/EXIT_MID_TURN(?::(\d+))?(?::(\d+))?/)
   if (exitMatch) {
-    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Partial answer' } })
+    chunk()
+    const code = exitMatch[1] ? Number(exitMatch[1]) : 3
+    if (exitMatch[2]) setTimeout(() => process.exit(code), delayOf(exitMatch[2]))
     // Exit once the chunk is flushed to the pipe.
-    process.stdout.write('', () => process.exit(exitMatch[1] ? Number(exitMatch[1]) : 3))
+    else process.stdout.write('', () => process.exit(code))
+    return
+  }
+
+  if (text.includes('CLOSE_STDOUT_ALIVE')) {
+    chunk()
+    process.stdout.write('', () => closeSync(1))
+    return
+  }
+
+  const closeThenExit = text.match(/CLOSE_STDOUT_THEN_EXIT:(\d+):(\d+)/)
+  if (closeThenExit) {
+    chunk()
+    process.stdout.write('', () => closeSync(1))
+    setTimeout(() => process.exit(Number(closeThenExit[1])), delayOf(closeThenExit[2]))
+    return
+  }
+
+  const exitAfter = text.match(/EXIT_AFTER_TURN:(\d+):(\d+)/)
+  if (exitAfter) {
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello ' } })
+    send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
+    setTimeout(() => process.exit(Number(exitAfter[1])), delayOf(exitAfter[2]))
     return
   }
 
