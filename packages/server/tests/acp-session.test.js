@@ -998,6 +998,7 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
     const errors = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
     assert.ok(errors.some((m) => /Message not sent: the ACP agent failed to start/.test(m) && /protocol version/.test(m)),
       'an error names the start failure')
+    assert.equal(ev.filter(([e, p]) => e === 'error' && /Message not sent/.test(p.message))[0][1].recoverable, false)
     assert.equal(ev.filter(([e]) => e === 'result' || e === 'stream_start').length, 0, 'nothing was delivered')
     assert.equal(s._outgoingQueue.length, 0)
     await s.destroy()
@@ -1005,7 +1006,7 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
 
   it('destroy during the hold ends the held send cleanly', async () => {
     const { s, cleanup } = mkSession()
-    const ev = capture(s, ['result', 'stream_start', 'error'])
+    const ev = capture(s, ['result', 'stream_start', 'message_queued', 'error'])
     const startP = s.start()
     startP.catch(() => {})
     await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'held' })
@@ -1015,6 +1016,8 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
     cleanup()
     assert.equal(s._outgoingQueue.length, 0)
     assert.equal(ev.filter(([e]) => e === 'result' || e === 'stream_start').length, 0, 'nothing delivered after destroy')
+    assert.equal(ev.filter(([e]) => e === 'message_queued').length, 1, 'the send was held, not refused')
+    assert.equal(ev.filter(([e, p]) => e === 'error' && /not started/.test(p.message)).length, 0, 'no "not started" refusal')
   })
 
   it('Stop during the hold clears it like a busy session\'s queue, with the same notice', async () => {
@@ -1030,6 +1033,78 @@ describe('AcpSession — a send during start is held, not refused (#9735)', () =
     const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason])
     assert.deepEqual(deq, [['held', 'interrupted']])
     assert.equal(ev.filter(([e]) => e === 'result' || e === 'stream_start').length, 0, 'the stopped send is not delivered')
+  })
+
+  it('a refused held send does not strand the sends behind it (during start)', async () => {
+    const { s, cleanup } = mkSession()
+    const ev = capture(s, ['message_dequeued', 'result', 'error'])
+    const startP = s.start()
+    const resultP = waitFor(s, 'result')
+    try {
+      await s.sendMessage('x', [{ type: 'image' }], { clientMessageId: 'att' })
+      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'B' })
+      await startP
+      await within(resultP, 10000, 'the send behind the refused one')
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
+    const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+    assert.equal(errs.length, 1)
+    assert.ok(/does not support attachments yet/.test(errs[0]))
+    assert.equal(ev.filter(([e]) => e === 'result').length, 1, 'the plain send is delivered once')
+    assert.deepEqual(ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => p.clientMessageId), ['att', 'B'])
+  })
+
+  it('a refused queued send behind a busy turn does not strand the sends behind it', async () => {
+    const { s, cleanup } = mkSession()
+    await s.start()
+    const ev = capture(s, ['result', 'error'])
+    const twoResults = new Promise((resolve) => {
+      let n = 0
+      s.on('result', () => { if (++n === 2) resolve() })
+    })
+    try {
+      const first = s.sendMessage('STOP_REASON:end_turn', [])
+      await s.sendMessage('x', [{ type: 'image' }], { clientMessageId: 'att' })
+      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'B' })
+      await first
+      await within(twoResults, 10000, 'the send behind the refused one')
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
+    assert.equal(ev.filter(([e]) => e === 'result').length, 2)
+    assert.equal(ev.filter(([e, p]) => e === 'error' && /attachments/.test(p.message)).length, 1)
+  })
+
+  it('many refused sends in a row drain on separate ticks and still reach the plain send behind them', async () => {
+    const { s, cleanup } = mkSession()
+    // The queue's own cap (OUTGOING_QUEUE_MAX) is far below this, so the items are
+    // placed on the queue directly; what is under test is the drain, not admission.
+    const REFUSED = 2000
+    const startP = s.start()
+    let refusals = 0
+    let maxDepth = 0
+    const savedLimit = Error.stackTraceLimit
+    s.on('error', () => {
+      refusals++
+      Error.stackTraceLimit = Infinity
+      maxDepth = Math.max(maxDepth, new Error().stack.split('\n').length)
+      Error.stackTraceLimit = savedLimit
+    })
+    const resultP = waitFor(s, 'result')
+    try {
+      for (let i = 0; i < REFUSED; i++) s._outgoingQueue.push({ prompt: 'x', attachments: [{ type: 'image' }], sendOptions: {} })
+      s._outgoingQueue.push({ prompt: 'STOP_REASON:end_turn', attachments: [], sendOptions: { clientMessageId: 'last' } })
+      await startP
+      await within(resultP, 30000, 'the plain send behind the refused ones')
+      assert.equal(refusals, REFUSED)
+      assert.ok(maxDepth < 60, `stack grew with the number of refused sends (depth ${maxDepth})`)
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
   })
 
   it('a send after start is unaffected, and a never-started session still refuses', async () => {

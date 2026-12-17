@@ -376,7 +376,9 @@ export function createAcpSessionClass(rawEntry) {
       })
       this.emit('error', {
         message: `Message not sent: the ACP agent failed to start (${err?.message || err})`,
-        recoverable: true,
+        // The session is torn down right after this (same as `session_create_failed`,
+        // which is recoverable:false): a warning-styled banner would be untrue.
+        recoverable: false,
       })
     }
 
@@ -517,6 +519,12 @@ export function createAcpSessionClass(rawEntry) {
           status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
           reason: 'unsupported_attachments', message: 'This provider does not support attachments.',
         })
+        // #9735: no turn started, so no turn end will flush what is queued behind
+        // this send. Release the next one. `dequeueNextOutgoing` defers its send
+        // to the next tick, so a run of refused sends is a chain of ticks and the
+        // stack does not grow with it. (The "not started" refusal above does not
+        // drain: the session cannot send, and destroy() has already cleared the queue.)
+        this._maybeDequeue()
         return
       }
 
