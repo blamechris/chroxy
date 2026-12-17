@@ -6191,6 +6191,37 @@ describe('error handler', () => {
     expect(Alert.alert).toHaveBeenCalledWith('Server Error', 'An unexpected server error occurred');
   });
 
+  // #9785 — a schema rejection carries the reason in `message` (newer daemon) or only
+  // in `details` (older daemon); the shared parser makes both reach the alert.
+  it('shows the reason of an INVALID_MESSAGE rejection, from message or from details', () => {
+    const store = createMockStore({
+      activeSessionId: 's1',
+      sessions: [{ sessionId: 's1', name: 'S1' } as any],
+      sessionStates: { s1: createEmptySessionState() },
+    });
+    setStore(store as any);
+    _testMessageHandler.setContext(createMockConnectionContext());
+    const alertSpy = Alert.alert as jest.Mock;
+    alertSpy.mockClear();
+
+    _testMessageHandler.handle({
+      type: 'error',
+      code: 'INVALID_MESSAGE',
+      correlationId: 'c0ffee01',
+      message: 'name: Too big: expected string to have <=200 characters',
+      details: 'Too big: expected string to have <=200 characters',
+    });
+    expect(alertSpy).toHaveBeenLastCalledWith('Server Error', 'name: Too big: expected string to have <=200 characters');
+
+    _testMessageHandler.handle({
+      type: 'error',
+      code: 'INVALID_MESSAGE',
+      correlationId: 'c0ffee02',
+      details: 'Too big: expected string to have <=200 characters',
+    });
+    expect(alertSpy).toHaveBeenLastCalledWith('Server Error', 'Too big: expected string to have <=200 characters');
+  });
+
   // #5039 — PR #5037 added optional `usage` + `cost` to the server's error
   // envelope when the failed turn folded any parent + Task subagent rounds
   // before erroring out. The mobile Alert must append the pre-formatted

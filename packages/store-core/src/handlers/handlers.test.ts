@@ -1000,6 +1000,39 @@ describe('handleError', () => {
     expect(result.message).toBe('An unexpected server error occurred')
   })
 
+  describe('details as the reason when there is no message (#9785)', () => {
+    const DEFAULT = 'An unexpected server error occurred'
+
+    it('a message that is present wins over details', () => {
+      const r = handleError({ code: 'INVALID_MESSAGE', message: 'name: Too big', details: 'Too big: expected string' })
+      expect(r.message).toBe('name: Too big')
+    })
+
+    it('no message plus string details gives the details', () => {
+      const r = handleError({ code: 'INVALID_MESSAGE', details: 'Too big: expected string to have <=200 characters' })
+      expect(r.message).toBe('Too big: expected string to have <=200 characters')
+    })
+
+    it('a blank message falls through to details', () => {
+      expect(handleError({ message: '  ', details: 'because' }).message).toBe('because')
+    })
+
+    it('neither gives the default, and so do blank or non-string details', () => {
+      expect(handleError({ code: 'INVALID_MESSAGE' }).message).toBe(DEFAULT)
+      expect(handleError({ details: '   ' }).message).toBe(DEFAULT)
+      expect(handleError({ details: { a: 1 } }).message).toBe(DEFAULT)
+    })
+
+    it('an over-long details is cut to 300 characters', () => {
+      const r = handleError({ details: 'd'.repeat(5000) })
+      expect(r.message.length).toBe(300)
+    })
+
+    it('strips ANSI from details', () => {
+      expect(handleError({ details: '\u001b[31mred\u001b[0m' }).message).toBe('red')
+    })
+  })
+
   it('defaults code to "UNKNOWN" when missing or non-string', () => {
     expect(handleError({}).code).toBe('UNKNOWN')
     expect(handleError({ code: 42 }).code).toBe('UNKNOWN')

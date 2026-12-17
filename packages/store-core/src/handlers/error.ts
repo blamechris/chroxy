@@ -25,6 +25,9 @@ import { parseRawStringField } from './_shared'
 
 const DEFAULT_ERROR_MESSAGE = 'An unexpected server error occurred'
 
+/** #9785: longest `details` text used as the display message when `message` is absent. */
+const MAX_DETAILS_LENGTH = 300
+
 /**
  * Parse an `error` message into its display fields and a system ChatMessage.
  *
@@ -35,6 +38,8 @@ const DEFAULT_ERROR_MESSAGE = 'An unexpected server error occurred'
  *   and whitespace), it falls back to the default error string. This matches
  *   the app's `(stripAnsi(...).trim() || ...)` pattern and is a safe widening
  *   of the dashboard's behaviour.
+ * - when `message` is absent or blank and `details` is a string (a daemon that
+ *   predates #9785), `details` is shown instead, cut to 300 characters.
  * - `requestId` is exposed so callers can correlate against in-flight
  *   requests (e.g. `set_permission_mode` rejection handling on the app).
  *
@@ -71,7 +76,15 @@ export function handleError(msg: Record<string, unknown>): {
   const code = typeof msg.code === 'string' ? msg.code : 'UNKNOWN'
   const rawMessage =
     typeof msg.message === 'string' ? stripAnsi(msg.message).trim() : ''
-  const message = rawMessage.length > 0 ? rawMessage : DEFAULT_ERROR_MESSAGE
+  // #9785: a daemon that predates the `message` on INVALID_MESSAGE sends only
+  // `details` (the schema's own text). Show that rather than the general
+  // sentence; it is bounded so a long one cannot flood a toast or alert.
+  const rawDetails =
+    rawMessage.length === 0 && typeof msg.details === 'string'
+      ? stripAnsi(msg.details).trim().slice(0, MAX_DETAILS_LENGTH)
+      : ''
+  const message =
+    rawMessage.length > 0 ? rawMessage : rawDetails.length > 0 ? rawDetails : DEFAULT_ERROR_MESSAGE
   const requestId = parseRawStringField(msg, 'requestId')
   // Strict boolean check — a typo (e.g. fatal: 'false' string) must NOT
   // degrade to a warning toast. Treat anything non-boolean as undefined.
