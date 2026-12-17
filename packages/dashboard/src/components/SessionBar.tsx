@@ -227,6 +227,22 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
   // tree (important if multiple SessionBars are mounted in tests).
   const reorderHintId = useId()
 
+  // #9774 — id of a session closed with the Delete key. Once it has left the
+  // list, focus moves to the tab that became active, but only if focus was
+  // lost with the closed tab (never stolen from a control the user moved to).
+  const pendingCloseFocusRef = useRef<string | null>(null)
+  const tabListRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const pending = pendingCloseFocusRef.current
+    if (!pending || sessions.some(s => s.sessionId === pending)) return
+    pendingCloseFocusRef.current = null
+    const active = document.activeElement
+    if (active && active !== document.body && active !== document.documentElement) return
+    const next = tabListRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?? tabListRef.current?.querySelector<HTMLElement>('[role="tab"]')
+    next?.focus()
+  }, [sessions])
+
   useEffect(() => {
     if (renamingId && inputRef.current) {
       inputRef.current.focus()
@@ -348,7 +364,7 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
 
   return (
     <div className="session-bar" data-testid="session-bar">
-      <div className="session-tabs" role="tablist">
+      <div className="session-tabs" role="tablist" ref={tabListRef}>
         {/* #5204 — pinned, session-independent Control Room tab. Rendered
             first so it sits at the left edge; not draggable / not renamable /
             not a drop target, and its close is always shown (exempt from the
@@ -432,6 +448,9 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
             // so they discover the Space / Arrow shortcut on focus.
             aria-describedby={reorderDisabled ? undefined : reorderHintId}
             tabIndex={0}
+            // #9774 — a cancelled close (dialog dismissed) leaves the session
+            // in place: stop waiting to move focus for it.
+            onFocus={e => { if (e.target === e.currentTarget && pendingCloseFocusRef.current === session.sessionId) pendingCloseFocusRef.current = null }}
             // #4949 — surface the keyboard reorder ladder on the tab
             // itself. The `title` is hover-discoverable for mouse
             // users; `aria-keyshortcuts` is the canonical a11y
@@ -524,7 +543,29 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               if (!isActive && (session.isActive || !session.starting)) onSwitch(session.sessionId)
             }}
             onKeyDown={e => {
+              // #9774 — act only on keys pressed on the tab itself. A key
+              // bubbling up from a control inside it (the close button, the
+              // rename input) belongs to that control: the tab must not
+              // preventDefault it (Enter / Space on the close button would
+              // never become its click) or turn it into a switch / lift.
+              if (e.target !== e.currentTarget) return
               if (renamingId === session.sessionId) return
+              // #9774 — Delete on a focused tab starts the same close flow as
+              // its close button (the optional Delete key of the WAI-ARIA tabs
+              // pattern), for engines where the button is not a Tab stop. Only
+              // for a closable tab, with no modifier, and not while the tab is
+              // lifted for reorder. Focus is restored once the session is gone
+              // (see the effect above); a cancelled confirmation returns focus
+              // to this tab through the dialog's own focus restore.
+              if (
+                e.key === 'Delete' && showClose && keyboardLiftId !== session.sessionId &&
+                !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey
+              ) {
+                e.preventDefault()
+                pendingCloseFocusRef.current = session.sessionId
+                onClose(session.sessionId)
+                return
+              }
               // #7329 — keyboard route to the context menu (ContextMenu key /
               // Shift+F10). Not while the tab is lifted for reorder.
               if (isContextMenuKey(e) && keyboardLiftId !== session.sessionId) {

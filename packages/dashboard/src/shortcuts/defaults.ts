@@ -289,4 +289,16 @@ export const DEFAULT_SHORTCUTS: ShortcutDef[] = [
     category: 'session',
     scope: 'sessionbar',
   },
+  // #9774 — Delete on a focused session tab starts the same close flow as the
+  // tab's × button (for engines where the button is not a Tab stop). Handled
+  // by SessionBar.tsx itself, so like the lift entry it is `sessionbar`-scoped
+  // (listed in the overlay, never matched by the global dispatcher) and not
+  // rebindable.
+  {
+    id: 'session.tab.closeKey',
+    defaultBinding: 'delete',
+    description: 'Close the focused session tab (asks to confirm)',
+    category: 'session',
+    scope: 'sessionbar',
+  },
 ]
