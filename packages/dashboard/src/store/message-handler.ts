@@ -252,6 +252,7 @@ import {
   type EncryptionState,
   type KeyPair,
 } from './crypto';
+import { afterCreateConfirmed, afterRefusalFrame } from './create-failure';
 import { filterThinking, nextMessageId, createEmptySessionPanels, emptyProviderConnection, isClaudeTuiSession } from './utils';
 import { calculateCost } from '../lib/model-pricing';
 import { CLIENT_ESTIMATED_COST_PROVIDERS } from '../lib/client-estimated-cost-providers';
@@ -2621,7 +2622,20 @@ function handleConversationInUse(msg: Record<string, unknown>, conversationId: s
   return true;
 }
 
+// #9740: record a refusal frame against the creates it can be about (see
+// create-failure.ts for the rule). Never called for a client-side notice.
+function noteCreateRefusal(get: MsgGet, set: MsgSet, msg: Record<string, unknown>, message: string, isError: boolean): void {
+  const change = afterRefusalFrame(get(), msg, message, isError);
+  if (change) set(change);
+}
+
 function handleSessionSwitched(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
+  // #9740: the daemon echoes a create's id on the switch that confirms it, which
+  // ends that create's "in flight" (a later id-less error is not its failure).
+  if (typeof msg.requestId === 'string') {
+    const confirmed = afterCreateConfirmed(get(), msg.requestId);
+    if (confirmed) set(confirmed);
+  }
   const switched = sharedSessionSwitched(msg);
   if (!switched) return;
   const { newSessionId: sessionId, conversationId: switchConvId } = switched;
@@ -3428,6 +3442,8 @@ function handleBudgetExceeded(msg: Record<string, unknown>, get: MsgGet, _set: M
 
 function handleServerError(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
   const { serverError, chatMessage: errorMsg } = sharedServerError(msg);
+  // #9740: a handler throw during a create is answered with an id-less `server_error`.
+  noteCreateRefusal(get, set, msg, serverError.message, true);
   set((state: ConnectionState) => ({
     serverErrors: [...state.serverErrors, serverError].slice(-10),
   }));
@@ -5981,13 +5997,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // #9740: the create dialog's failure is the refusal that echoes the id of the
       // create this client sent — nothing else (a client notice, a warning, an
       // earlier error) is ever read as its failure. The toast below is unchanged.
-      if (
-        parsed.message
-        && typeof msg.requestId === 'string'
-        && msg.requestId === get().createSessionRequestId
-      ) {
-        set({ createSessionFailure: { requestId: msg.requestId, message: parsed.message } });
-      }
+      noteCreateRefusal(get, set, msg, parsed.message ?? '', true);
       // #5277: clear pending "cancelling" state so the ActivityTree button
       // recovers. CANCEL_ACTIVITY_FAILED echoes the exact sessionId+activityId;
       // SESSION_NOT_FOUND means the whole session is gone, so no cancel for it
@@ -8187,6 +8197,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // #5039: thread the optional partial-cost sub-line through to the
       // store. addServerError keeps it undefined for every pre-#5037
       // error path so the existing toast layout is unchanged.
+      noteCreateRefusal(get, set, msg, surfaced, severity === 'error');
       get().addServerError(surfaced, action, severity, partialCostLine);
       break;
     }

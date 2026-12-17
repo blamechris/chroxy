@@ -247,6 +247,7 @@ vi.mock('./store/connection', async () => {
     modelsByProvider: {},
     permissionModesByProvider: {},
     serverErrors: [],
+    createFailures: [],
     connectionRetryCount: 0,
     terminalRawBuffer: '',
     // #5206 — mirror the real default (session-close confirmation on).
@@ -4228,16 +4229,29 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
   })
 
   it('(e) the create\'s own refusal is shown and stops the spinner (#9740)', () => {
-    stateOverrides = freshConnectedState(() => true)
+    // createSession returns the id of the create it sent; the dialog remembers it.
+    stateOverrides = freshConnectedState(() => 'create-abc' as unknown as boolean)
     const { rerender } = render(<App />)
     openCreateViaWelcome()
     fireEvent.click(screen.getByTestId('create-session-modal-confirm'))
     expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
 
+    // A refusal attributed to some other caller's create changes nothing.
     stateOverrides = {
-      ...freshConnectedState(() => true),
-      serverErrors: [notice('e2', 'Working directory not allowed')],
-      createSessionFailure: { requestId: 'create-abc', message: 'Working directory not allowed' },
+      ...freshConnectedState(() => 'create-abc' as unknown as boolean),
+      createFailures: [{ ids: ['create-other'], message: 'Someone else was refused' }],
+    }
+    rerender(<App />)
+    expect(screen.getByTestId('create-session-modal-creating')).toBeInTheDocument()
+    expect(screen.queryByTestId('create-session-modal-error')).not.toBeInTheDocument()
+
+    // The notice list is empty: only the attributed failure can show the reason.
+    stateOverrides = {
+      ...freshConnectedState(() => 'create-abc' as unknown as boolean),
+      createFailures: [
+        { ids: ['create-other'], message: 'Someone else was refused' },
+        { ids: ['create-abc'], message: 'Working directory not allowed' },
+      ],
     }
     rerender(<App />)
 

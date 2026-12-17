@@ -14,6 +14,7 @@ import type { ConnectionIdentityTarget } from '@chroxy/store-core';
 // puts it on the public surface but doesn't bring it into this file's
 // type-name scope).
 import type { StaleBundleInfo } from '../utils/stale-bundle'
+import type { CreateFailure } from './create-failure'
 import type { PermissionMode } from '@chroxy/store-core'
 // #5175: Host/Repo Status Control Room snapshot type (epic #5170). The store
 // holds the latest `host_status_snapshot` so the Control Room section can render
@@ -1726,8 +1727,9 @@ export interface ConnectionState {
   // of the latest `create_session` this client sent; `createSessionFailure` is
   // the server's `session_error` that echoed THAT id (null until one does, and
   // reset by the next create so an earlier create's failure is never reused).
-  createSessionRequestId: string | null;
-  createSessionFailure: { requestId: string; message: string } | null;
+  createRecentIds: string[];
+  createInFlight: string[];
+  createFailures: CreateFailure[];
 
   // Info-level notifications (update available, etc.) — last 10
   infoNotifications: ServerError[];
@@ -2379,11 +2381,11 @@ export interface ConnectionState {
    */
   claimPrimary: (sessionId: string, options?: { force?: boolean }) => void;
   /**
-   * #6285 — returns whether the create_session request went on the wire.
-   * `false` means the socket was closed and nothing was sent, so the caller
+   * #6285 — returns the correlation id of the create_session request that went on the wire (#9740).
+   * `null` means the socket was closed and nothing was sent, so the caller
    * must skip latching its "Creating…" spinner (no reply will arrive to clear it).
    */
-  createSession: (opts: { name?: string; cwd?: string; provider?: string; connectionId?: string; model?: string; permissionMode?: string; worktree?: boolean; environmentId?: string; skipPermissions?: boolean; codexSandbox?: CodexSandboxMode }) => boolean;
+  createSession: (opts: { name?: string; cwd?: string; provider?: string; connectionId?: string; model?: string; permissionMode?: string; worktree?: boolean; environmentId?: string; skipPermissions?: boolean; codexSandbox?: CodexSandboxMode }) => string | null;
   destroySession: (sessionId: string, force?: boolean) => void;
   /** #6006 — operator panic button: request an immediate token revoke (primary-token only). */
   revokeToken: () => void;

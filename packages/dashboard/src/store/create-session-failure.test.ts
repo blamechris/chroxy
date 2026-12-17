@@ -1,34 +1,36 @@
 /**
- * #9740 -- the create dialog's failure is the `session_error` that echoes the id
- * of the create this client sent, and nothing else. The notice list
- * (`serverErrors`) also holds client-side warnings, server warnings and earlier
- * errors; none of those say why a create failed. Through the real store, its own
- * `createSession` / `addServerError` actions and the real message handler.
+ * #9740 -- the create dialog's failure is a refusal attributed to the create it
+ * sent, and nothing else. The notice list (`serverErrors`) also holds client-side
+ * warnings, server warnings and earlier errors; none of those say why a create
+ * failed. Through the real store, its own `createSession` / `addServerError`
+ * actions and the real message handler.
  */
 import { describe, it, expect, afterEach, vi } from 'vitest'
 
 async function setup() {
   const { useConnectionStore } = await import('./connection')
   const { _testMessageHandler } = await import('./message-handler')
+  const { findCreateFailure } = await import('./create-failure')
   const send = vi.fn()
   const socket = { send, readyState: WebSocket.OPEN } as unknown as WebSocket
   _testMessageHandler.setContext({
     url: 'ws://localhost:3000', token: 't', isReconnect: false, silent: false, socket,
   })
   useConnectionStore.setState({
-    socket,
-    serverErrors: [],
-    createSessionRequestId: null,
-    createSessionFailure: null,
+    socket, serverErrors: [], createRecentIds: [], createInFlight: [], createFailures: [],
   })
   const state = () => useConnectionStore.getState()
-  /** Send a create and return the correlation id it carried on the wire. */
+  /** Send a create; return the id it carried on the wire (and the id the store returned). */
   const create = () => {
     send.mockClear()
-    expect(state().createSession({ name: 'demo' })).toBe(true)
-    return JSON.parse(send.mock.calls[0]![0] as string).requestId as string
+    const returned = state().createSession({ name: 'demo' })
+    const wire = JSON.parse(send.mock.calls[0]![0] as string).requestId as string
+    expect(returned).toBe(wire)
+    return wire
   }
-  return { handle: _testMessageHandler.handle, state, create }
+  /** What the dialog's effect decides for the create `id`, from the real store state. */
+  const dialogSees = (id: string) => findCreateFailure(state().createFailures, id)
+  return { handle: _testMessageHandler.handle, state, create, dialogSees }
 }
 
 afterEach(async () => {
@@ -36,66 +38,143 @@ afterEach(async () => {
   const { _testMessageHandler } = await import('./message-handler')
   _testMessageHandler.clearContext()
   useConnectionStore.setState({
-    socket: null,
-    serverErrors: [],
-    createSessionRequestId: null,
-    createSessionFailure: null,
+    socket: null, serverErrors: [], createRecentIds: [], createInFlight: [], createFailures: [],
   })
 })
+
+const refusals: Array<[string, Record<string, unknown>, string]> = [
+  ['session_error', { type: 'session_error', message: 'Working directory not allowed' }, 'Working directory not allowed'],
+  ['error (INVALID_MESSAGE)', { type: 'error', code: 'INVALID_MESSAGE', message: 'Invalid message: name too long' }, 'Invalid message: name too long'],
+  ['server_error', { type: 'server_error', message: 'Create handler threw', recoverable: true }, 'Create handler threw'],
+]
 
 describe('create dialog failure source (#9740)', () => {
   it('sends a correlation id the server accepts', async () => {
     const { create } = await setup()
-    const id = create()
-    expect(typeof id).toBe('string')
-    expect(/^[A-Za-z0-9_-]{1,128}$/.test(id)).toBe(true)
+    expect(/^[A-Za-z0-9_-]{1,128}$/.test(create())).toBe(true)
   })
 
   it('a server error that echoes the create id is the create failure, and still toasts', async () => {
-    const { handle, state, create } = await setup()
+    const { handle, state, create, dialogSees } = await setup()
     const id = create()
     handle({ type: 'session_error', message: 'Working directory not allowed', requestId: id })
-    expect(state().createSessionFailure).toEqual({ requestId: id, message: 'Working directory not allowed' })
+    expect(dialogSees(id)).toBe('Working directory not allowed')
     expect(state().serverErrors.map((e) => e.message)).toEqual(['Working directory not allowed'])
+    expect(state().createInFlight).toEqual([])
   })
 
-  it('a client-side warning raised mid-create is not the create failure', async () => {
+  describe.each(refusals)('an id-less %s frame', (_name, frame, text) => {
+    it('during a create is that create\'s failure', async () => {
+      const { handle, state, create, dialogSees } = await setup()
+      const id = create()
+      handle(frame)
+      expect(dialogSees(id)).toBe(text)
+      expect(state().serverErrors).toHaveLength(1)
+      expect(state().createInFlight).toEqual([])
+    })
+
+    it('with no create in flight is not a create failure', async () => {
+      const { handle, state } = await setup()
+      handle(frame)
+      expect(state().createFailures).toEqual([])
+    })
+
+    it('that arrived before the create was sent is not its failure', async () => {
+      const { handle, create, dialogSees } = await setup()
+      handle(frame)
+      const id = create()
+      expect(dialogSees(id)).toBeNull()
+    })
+
+    it('that names a request id which is not one of ours is not a create failure', async () => {
+      const { handle, state, create, dialogSees } = await setup()
+      const id = create()
+      handle({ ...frame, requestId: 'someone-elses-request' })
+      expect(dialogSees(id)).toBeNull()
+      // Nothing is recorded for it, and our create is still unanswered.
+      expect(state().createFailures).toEqual([])
+      expect(state().createInFlight).toEqual([id])
+    })
+
+    it('that names a session is not a create failure', async () => {
+      const { handle, create, dialogSees } = await setup()
+      const id = create()
+      handle({ ...frame, sessionId: 's1' })
+      expect(dialogSees(id)).toBeNull()
+    })
+  })
+
+  it('a warning-severity frame is not a create failure', async () => {
+    const { handle, create, dialogSees } = await setup()
+    const id = create()
+    handle({ type: 'error', code: 'MAX_TOOL_ROUNDS_REACHED', message: 'Tool round limit reached', fatal: false })
+    expect(dialogSees(id)).toBeNull()
+  })
+
+  it('a client-side notice raised mid-create is not the create failure', async () => {
+    const { state, create, dialogSees } = await setup()
+    const id = create()
+    state().addServerError('Could not send Stop: connection is not open', undefined, 'warning')
+    state().addServerError('Client side error, no severity')
+    state().addInfoNotification('Update available')
+    expect(dialogSees(id)).toBeNull()
+    expect(state().createInFlight).toEqual([id])
+  })
+
+  it('the echo on success ends "in flight": a later id-less error is not a failure', async () => {
+    const { handle, state, create, dialogSees } = await setup()
+    const id = create()
+    handle({ type: 'session_switched', sessionId: 's1', name: 'demo', cwd: '/tmp', requestId: id })
+    expect(state().createInFlight).toEqual([])
+    handle({ type: 'session_error', message: 'Unrelated daemon-wide error' })
+    expect(dialogSees(id)).toBeNull()
+  })
+
+  it('disconnect clears the tracking', async () => {
     const { state, create } = await setup()
     create()
-    state().addServerError('Could not send Stop: connection is not open', undefined, 'warning')
-    expect(state().createSessionFailure).toBeNull()
-    expect(state().serverErrors).toHaveLength(1)
+    state().disconnect()
+    expect(state().createInFlight).toEqual([])
+    expect(state().createRecentIds).toEqual([])
+    expect(state().createFailures).toEqual([])
   })
 
-  it('a server warning or info notice mid-create is not the create failure', async () => {
-    const { handle, state, create } = await setup()
+  it('two creates in flight: each echoed refusal is recorded with its own id, and the dialog keeps its own', async () => {
+    const { handle, create, dialogSees } = await setup()
+    const dialog = create()
+    const other = create() // e.g. the Shell button, sent after the dialog's create
+    handle({ type: 'session_error', message: 'Dialog create refused', requestId: dialog })
+    handle({ type: 'session_error', message: 'Other create refused', requestId: other })
+    expect(dialogSees(dialog)).toBe('Dialog create refused')
+    expect(dialogSees(other)).toBe('Other create refused')
+  })
+
+  it('a failure the dialog has not yet shown survives another caller sending a create', async () => {
+    const { handle, create, dialogSees } = await setup()
+    const dialog = create()
+    handle({ type: 'session_error', message: 'Dialog create refused', requestId: dialog })
     create()
-    handle({ type: 'server_error', category: 'general', message: 'Tunnel is slow', recoverable: true })
-    state().addInfoNotification('Update available')
-    expect(state().createSessionFailure).toBeNull()
+    expect(dialogSees(dialog)).toBe('Dialog create refused')
   })
 
-  it('an error for some other request mid-create is not the create failure', async () => {
-    const { handle, state, create } = await setup()
-    create()
-    handle({ type: 'session_error', message: 'Other request refused', requestId: 'someone-else' })
-    handle({ type: 'session_error', message: 'No id at all' })
-    expect(state().createSessionFailure).toBeNull()
-    expect(state().serverErrors).toHaveLength(2)
-  })
-
-  it('an error already in the list before the create is sent is not taken, and a new create forgets the old failure', async () => {
-    const { handle, state, create } = await setup()
-    state().addServerError('Stale failure from before')
+  it('a failure from one create is never shown for another', async () => {
+    const { handle, create, dialogSees } = await setup()
     const first = create()
-    expect(state().createSessionFailure).toBeNull()
-    handle({ type: 'session_error', message: 'First create refused', requestId: first })
-    expect(state().createSessionFailure?.message).toBe('First create refused')
+    handle({ type: 'session_error', message: 'First refused', requestId: first })
     const second = create()
-    expect(second).not.toBe(first)
-    expect(state().createSessionFailure).toBeNull()
-    // The first create's late echo can no longer be mistaken for the second's.
+    expect(dialogSees(second)).toBeNull()
     handle({ type: 'session_error', message: 'Late reply for the first', requestId: first })
-    expect(state().createSessionFailure).toBeNull()
+    expect(dialogSees(second)).toBeNull()
+  })
+
+  it('a refusal about a create that has aged out of the recent window is dropped when another create is sent', async () => {
+    const { handle, state, create } = await setup()
+    const first = create()
+    handle({ type: 'session_error', message: 'First refused', requestId: first })
+    expect(state().createFailures).toHaveLength(1)
+    for (let i = 0; i < 8; i++) create()
+    expect(state().createFailures).toEqual([])
+    expect(state().createRecentIds).toHaveLength(8)
+    expect(state().createInFlight.length).toBeLessThanOrEqual(8)
   })
 })

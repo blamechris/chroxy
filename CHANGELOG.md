@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dashboard: an unrelated notice raised while a session is being created (for example the warning that a Stop could not be sent, or an error from earlier) is no longer shown in the New Session dialog as the reason the create failed, and no longer stops its spinner. The dialog shows the daemon's refusal of that create: the one that names the create's request id, or, from a daemon that does not name it or when the daemon's input check rejects the request (for example an over-long session name), a refusal that names no request and no session and arrives while the create is unanswered (#9740).
 - Rewinding to a checkpoint keeps the connection the session was created with; before, the rewound session started on the default one. New Session (dashboard and mobile) keeps the chosen connection when the provider list refreshes, and holds Create while that connection is not offered (#9747).
 - A credentials file that cannot be parsed or decrypted is reported with a fixed message (#9747).
 - Dashboard: a tool call that failed or was denied now looks failed when it is shown on its own, not only inside a group of tool calls: a red edge, a cross in the header and "tool failed" for screen readers. On the Anthropic-compatible (BYOK) provider, a tool call that Stop cuts off while it waits on its permission card, or before its card is shown, now shows as stopped instead of failed (#9744).
