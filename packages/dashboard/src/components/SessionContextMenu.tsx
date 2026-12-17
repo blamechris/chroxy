@@ -38,8 +38,9 @@ export interface ContextMenuItem {
    */
   destructive?: boolean
   /**
-   * Optional shortcut hint drawn after the label (CSS `attr()`), so it is not
-   * part of the item's text or its accessible name.
+   * Optional shortcut hint drawn after the label (CSS `attr()`). It is not part
+   * of the item's text nodes, but generated content IS part of the accessible
+   * name of a menu item, so a screen reader announces the label and the hint.
    */
   hint?: string
   /** Optional separator above this item. */

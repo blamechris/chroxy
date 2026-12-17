@@ -157,6 +157,12 @@ export interface ChatViewMessage {
 export interface ChatViewProps {
   messages: ChatViewMessage[]
   isStreaming: boolean
+  /**
+   * #7363 (part 2) — Cmd/Ctrl+click and "Open in Files" on a path in a message.
+   * Default on. A view of some OTHER conversation (the transcript viewer) must
+   * pass false: its paths belong to another folder, not the active session's.
+   */
+  openPathInFiles?: boolean
   /** Show thinking indicator during pre-streaming busy state */
   isBusy?: boolean
   /**
@@ -661,7 +667,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
 /** #8231 — how long after a session/phase change an empty list is believed. */
 export const EMPTY_HINT_SETTLE_MS = 500
 
-function ChatViewImpl({ messages, isStreaming, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, queuedIds, onCancelQueued, onEditQueued, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
+function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, queuedIds, onCancelQueued, onEditQueued, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
 
   // #8231 — settle window for the first-run hint: restarts whenever the
@@ -1407,7 +1413,7 @@ function ChatViewImpl({ messages, isStreaming, isBusy, loading, replaying, showE
   const chatViewRef = useRef<HTMLDivElement>(null)
   useToastBottomOffset(chatViewRef)
   // #7363: right-click copy menu, one delegated handler on the message list.
-  const chatCopyMenu = useChatCopyMenu()
+  const chatCopyMenu = useChatCopyMenu({ openPath: openPathInFiles })
 
   return (
     <div ref={chatViewRef} className="chat-view" data-testid="chat-view">

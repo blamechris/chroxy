@@ -636,6 +636,47 @@ function resetTranscriptViewer(): TranscriptViewerState {
 // requests (path-agnostic correlation), instead of tail-matching the path.
 let fileContentRequestNonce = 0;
 
+// #7363 (part 2) — the ONE open from chat that is waiting for its probe read.
+// The probe uses its own id space (never a number, so it cannot equal a
+// viewer id), is never recorded as `lastFileContentRequestId`, and its reply is
+// consumed before the panel's callback is called.
+const CHAT_OPEN_ID_PREFIX = 'chat-open-';
+const CHAT_OPEN_TIMEOUT_MS = 8000;
+let chatOpenNonce = 0;
+let pendingChatOpen: {
+  id: string;
+  path: string;
+  line: number | undefined;
+  written: string;
+  sessionId: string | null;
+  timer: ReturnType<typeof setTimeout>;
+} | null = null;
+
+function clearPendingChatOpen(): void {
+  if (pendingChatOpen) clearTimeout(pendingChatOpen.timer);
+  pendingChatOpen = null;
+}
+
+/** One warning notice; skipped while it is still the newest one on screen (as `notSent()` does for Stop). */
+function noticeOnce(state: { serverErrors: { message: string }[]; addServerError: ConnectionState['addServerError'] }, message: string): void {
+  const shown = state.serverErrors;
+  if (shown.length === 0 || shown[shown.length - 1]!.message !== message) {
+    state.addServerError(message, undefined, 'warning');
+  }
+}
+
+/** The person-readable reason for a refused chat open; never an absolute path the message did not contain. */
+function chatOpenFailureMessage(written: string, serverError: string | null): string {
+  const shown = `"${written}"`;
+  const reason = serverError ?? '';
+  if (reason === 'File not found') return `Could not open ${shown}: file not found.`;
+  if (reason === 'Cannot read a directory') return `Could not open ${shown}: it is a folder, not a file.`;
+  if (reason.startsWith('Access denied')) return `Could not open ${shown}: the server refused it (file reading is restricted to the project directory).`;
+  // Any other server text is used only when it names no path.
+  if (reason && !/[\\/]/.test(reason) && reason.length <= 120) return `Could not open ${shown}: ${reason}.`;
+  return `Could not open ${shown}: the server could not read it.`;
+}
+
 // #8485 — the ONE socket this store is currently speaking to (set when a socket
 // is built, cleared by `disconnect()`). The store's own `socket` field is written
 // at `auth_ok`, so it cannot answer "which socket is live" during a handshake,
@@ -5785,6 +5826,45 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       if (activeSessionId) msg.sessionId = activeSessionId;
       wsSend(socket, msg);
     }
+  },
+
+  // #7363 (part 2) — open a path named in chat: ask the server first, move the
+  // view only on success. See `pendingChatOpen` above.
+  openFileFromChat: (path: string, line: number | undefined, written: string) => {
+    const notify = (message: string) => noticeOnce(get(), message);
+    clearPendingChatOpen();
+    const { socket, activeSessionId } = get();
+    const id = `${CHAT_OPEN_ID_PREFIX}${++chatOpenNonce}`;
+    if (!(socket && socket.readyState === WebSocket.OPEN) || !wsSend(socket, { type: 'read_file', path, requestId: id })) {
+      notify(`Could not open "${written}": not connected.`);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (pendingChatOpen?.id !== id) return;
+      const sameSession = get().activeSessionId === pendingChatOpen.sessionId;
+      pendingChatOpen = null;
+      if (sameSession) notify(`Could not open "${written}": the server did not answer.`);
+    }, CHAT_OPEN_TIMEOUT_MS);
+    pendingChatOpen = { id, path, line, written, sessionId: activeSessionId, timer };
+  },
+
+  // #7363 (part 2) — called by the `file_content` handler before the panel's
+  // callback. True when the reply belongs to a chat-open probe (current or
+  // superseded): it is then consumed and the panel never sees it.
+  settleChatOpenProbe: (content) => {
+    const id = content.requestId;
+    if (typeof id !== 'string' || !id.startsWith(CHAT_OPEN_ID_PREFIX)) return false;
+    const pending = pendingChatOpen;
+    if (!pending || pending.id !== id) return true; // superseded, dropped or timed out: ignored
+    clearPendingChatOpen();
+    // A reply that arrives after a session switch opens nothing under the other session's folder.
+    if (get().activeSessionId !== pending.sessionId) return true;
+    if (content.error) {
+      noticeOnce(get(), chatOpenFailureMessage(pending.written, content.error));
+      return true;
+    }
+    get().openFileInBrowser(pending.path, pending.line);
+    return true;
   },
 
   // #6473 — open a file in the FileBrowserPanel viewer. Persist the selection,

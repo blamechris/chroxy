@@ -10,6 +10,7 @@ import { ChatView, type ChatViewMessage } from './ChatView'
 import { FileBrowserPanel, _resetActedPendingOpen } from './FileBrowserPanel'
 import { caretProbe, geometryProbe } from '../lib/chatCopyTargets'
 import { useConnectionStore } from '../store/connection'
+import { handleMessage } from '../store/message-handler'
 import { useFollowModeStore } from '../store/follow-mode'
 import { createEmptyConnectionReadings, createEmptySessionState } from '../store/utils'
 
@@ -17,7 +18,7 @@ vi.mock('../utils/clipboard', () => ({ writeText: vi.fn().mockResolvedValue(true
 
 const CWD = '/work/app'
 const openSpy = vi.fn()
-let realOpen: ReturnType<typeof useConnectionStore.getState>['openFileInBrowser']
+let realOpen: ReturnType<typeof useConnectionStore.getState>['openFileFromChat']
 
 function setStore(over: { ide?: boolean; cwd?: string | null } = {}) {
   const cwd = over.cwd === undefined ? CWD : over.cwd
@@ -28,12 +29,12 @@ function setStore(over: { ide?: boolean; cwd?: string | null } = {}) {
     sessions: cwd === null ? [] : ([{ sessionId: 's1', name: 'one', cwd }] as never),
     serverCapabilities: { ...useConnectionStore.getState().serverCapabilities, ide: over.ide ?? true },
     serverErrors: [],
-    openFileInBrowser: openSpy,
+    openFileFromChat: openSpy,
   })
 }
 
 beforeEach(() => {
-  realOpen = useConnectionStore.getState().openFileInBrowser
+  realOpen = useConnectionStore.getState().openFileFromChat
   openSpy.mockReset()
   vi.spyOn(geometryProbe, 'pointInRange').mockReturnValue(true)
   _resetActedPendingOpen()
@@ -43,7 +44,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()
-  useConnectionStore.setState({ openFileInBrowser: realOpen })
+  useConnectionStore.setState({ openFileFromChat: realOpen })
   useFollowModeStore.setState({ enabled: false, paused: false })
   window.getSelection()?.removeAllRanges()
 })
@@ -93,7 +94,7 @@ describe('Cmd/Ctrl+click opens a chat path in the Files viewer (#7363 part 2)', 
     const t = pointAt('src/a.ts', 2)
     const r = press(t.parentElement!, { metaKey: true })
     expect(openSpy).toHaveBeenCalledTimes(1)
-    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 12)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 12, 'src/a.ts')
     expect(r.downPrevented, 'no text selection starts').toBe(true)
     expect(r.clickPrevented).toBe(true)
   })
@@ -103,23 +104,23 @@ describe('Cmd/Ctrl+click opens a chat path in the Files viewer (#7363 part 2)', 
     show('Fails at src/a.ts today')
     const t = pointAt('src/a.ts', 2)
     press(t.parentElement!, { ctrlKey: true })
-    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', undefined)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', undefined, 'src/a.ts')
   })
 
   it('an absolute path inside the folder opens as itself', () => {
     linux()
     show('see /work/app/docs/guide.md here')
     press(pointAt('/work/app', 3).parentElement!, { ctrlKey: true })
-    expect(openSpy).toHaveBeenCalledWith('/work/app/docs/guide.md', undefined)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/docs/guide.md', undefined, '/work/app/docs/guide.md')
   })
 
   it('inline code that is exactly a path, and a path in a code block, open too', () => {
     linux()
     show('Use `src/a.ts` and\n\n```\ncat lib/b.ts\n```\n')
     press(pointAt('src/a', 1).parentElement!, { ctrlKey: true })
-    expect(openSpy).toHaveBeenLastCalledWith('/work/app/src/a.ts', undefined)
+    expect(openSpy).toHaveBeenLastCalledWith('/work/app/src/a.ts', undefined, 'src/a.ts')
     press(pointAt('lib/b', 1).parentElement!, { ctrlKey: true })
-    expect(openSpy).toHaveBeenLastCalledWith('/work/app/lib/b.ts', undefined)
+    expect(openSpy).toHaveBeenLastCalledWith('/work/app/lib/b.ts', undefined, 'lib/b.ts')
     expect(openSpy).toHaveBeenCalledTimes(2)
   })
 
@@ -183,7 +184,10 @@ describe('Cmd/Ctrl+click opens a chat path in the Files viewer (#7363 part 2)', 
     linux()
     show('Read [src/a.ts](https://example.com/a/b) now')
     const a = document.querySelector('.msg a[href]')!
-    vi.spyOn(caretProbe, 'at').mockReturnValue(null)
+    // The caret is INSIDE the link text, on a token that classifies as a path:
+    // only the link rule in resolveChatTarget keeps it from being opened.
+    const t = pointAt('src/a.ts', 2)
+    expect(t.parentElement).toBe(a)
     // The app's own link handler decides what a click on a link does; the
     // modifier must change nothing about it.
     const plain = press(a)
@@ -191,6 +195,39 @@ describe('Cmd/Ctrl+click opens a chat path in the Files viewer (#7363 part 2)', 
     expect(openSpy).not.toHaveBeenCalled()
     expect(r.downPrevented).toBe(false)
     expect(r).toEqual(plain)
+    rightClick(a)
+    expect(items()).toEqual(['Copy link'])
+  })
+
+  it('the 1.5 s window: a release after it does not open, one inside it does', () => {
+    linux()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      show('Fails at src/a.ts today')
+      const el = pointAt('src/a.ts', 2).parentElement!
+      const init = { button: 0, ctrlKey: true, clientX: 40, clientY: 50 }
+      fireEvent.mouseDown(el, init)
+      vi.advanceTimersByTime(1501)
+      fireEvent.click(el, init)
+      expect(openSpy).not.toHaveBeenCalled()
+      fireEvent.mouseDown(el, init)
+      vi.advanceTimersByTime(1500)
+      fireEvent.click(el, init)
+      expect(openSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('the IDE surface switched off between the press and the click opens nothing', () => {
+    linux()
+    show('Fails at src/a.ts today')
+    const el = pointAt('src/a.ts', 2).parentElement!
+    const init = { button: 0, ctrlKey: true, clientX: 40, clientY: 50 }
+    fireEvent.mouseDown(el, init)
+    useConnectionStore.setState({ serverCapabilities: { ...useConnectionStore.getState().serverCapabilities, ide: false } })
+    fireEvent.click(el, init)
+    expect(openSpy).not.toHaveBeenCalled()
   })
 
   describe('never offered, never an error', () => {
@@ -245,7 +282,7 @@ describe('"Open in Files" in the right-click menu (#7363 part 2)', () => {
     expect(items()).toEqual(['Open in Files', 'Copy path', 'Copy path with line'])
     expect(screen.getByTestId('session-context-menu-item-open-in-files').getAttribute('data-hint')).toBe('⌘-click')
     fireEvent.click(screen.getByText('Open in Files'))
-    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 12)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 12, 'src/a.ts')
     expect(screen.queryByTestId('session-context-menu')).toBeNull()
   })
 
@@ -266,7 +303,7 @@ describe('"Open in Files" in the right-click menu (#7363 part 2)', () => {
     expect(document.activeElement).toBe(screen.getByTestId('session-context-menu-item-copy-path'))
     fireEvent.keyDown(document.activeElement!, { key: 'Home' })
     fireEvent.keyDown(document.activeElement!, { key: 'Enter' })
-    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', undefined)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', undefined, 'src/a.ts')
   })
 
   it('also leads the menu for inline code that is exactly a path and for a code block path', () => {
@@ -304,9 +341,14 @@ describe('"Open in Files" in the right-click menu (#7363 part 2)', () => {
 })
 
 describe('what happens in the viewer after an open from chat (#7363 part 2)', () => {
-  it('goes to Files, pauses Follow, asks for the resolved path, and shows a refused read without losing the view', () => {
+  it('asks first, then goes to Files and pauses Follow; a refused read changes nothing', () => {
     linux()
-    useConnectionStore.setState({ openFileInBrowser: realOpen })
+    const sent: Array<Record<string, unknown>> = []
+    const hctx = { url: 'wss://t', token: 't', socket: null, isReconnect: false, silent: false } as never
+    useConnectionStore.setState({
+      openFileFromChat: realOpen,
+      socket: { readyState: WebSocket.OPEN, send: (d: string) => { sent.push(JSON.parse(d)) }, close: vi.fn() } as never,
+    })
     const requestFileContent = vi.fn()
     let onContent: ((c: unknown) => void) | null = null
     useConnectionStore.setState({
@@ -315,19 +357,32 @@ describe('what happens in the viewer after an open from chat (#7363 part 2)', ()
     })
     useFollowModeStore.setState({ enabled: true, paused: false })
 
-    const chat = show('Fails at src/gone.ts:9 today')
+    const chat = show('Fails at src/gone.ts:9 today and src/there.ts:4')
+    // a path the server refuses: a notice, nothing moves
     press(pointAt('src/gone.ts', 2).parentElement!, { ctrlKey: true })
+    const probe = sent.find((f) => f.type === 'read_file')!
+    expect(probe.path).toBe('/work/app/src/gone.ts')
+    expect(useConnectionStore.getState().viewMode).not.toBe('files')
+    act(() => {
+      handleMessage({ type: 'file_content', path: probe.path, content: null, language: null, size: null, truncated: false, error: 'File not found', requestId: probe.requestId } as never, hctx)
+    })
+    expect(useConnectionStore.getState().viewMode).not.toBe('files')
+    expect(useConnectionStore.getState().serverErrors.map((e) => e.message)).toEqual(['Could not open "src/gone.ts": file not found.'])
+    expect(useConnectionStore.getState().sessionStates.s1?.selectedFilePath ?? null).toBeNull()
+
+    // a path the server can read: Files opens
+    press(pointAt('src/there.ts', 2).parentElement!, { ctrlKey: true })
+    const probe2 = sent.filter((f) => f.type === 'read_file')[1]!
+    act(() => {
+      handleMessage({ type: 'file_content', path: probe2.path, content: 'x', language: 'typescript', size: 1, truncated: false, error: null, requestId: probe2.requestId } as never, hctx)
+    })
     expect(useConnectionStore.getState().viewMode).toBe('files')
-    expect(useConnectionStore.getState().sessionStates.s1?.selectedFilePath).toBe('/work/app/src/gone.ts')
+    expect(useConnectionStore.getState().sessionStates.s1?.selectedFilePath).toBe('/work/app/src/there.ts')
     chat.unmount()
 
     render(<FileBrowserPanel />)
     expect(screen.getByTestId('follow-toggle').getAttribute('data-follow-state'), 'a manual open pauses Follow').toBe('paused')
-    expect(requestFileContent).toHaveBeenCalledWith('/work/app/src/gone.ts')
-
-    act(() => {
-      onContent?.({ path: '/work/app/src/gone.ts', content: null, language: null, size: null, truncated: false, error: 'File not found', requestId: null })
-    })
-    expect(document.querySelector('.file-viewer-error')?.textContent).toBe('File not found')
+    expect(requestFileContent).toHaveBeenCalledWith('/work/app/src/there.ts')
+    expect(onContent).not.toBeNull()
   })
 })
