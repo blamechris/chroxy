@@ -115,6 +115,8 @@ export function Modal({ open, onClose, title, children, maxWidth, closeOnBackdro
     const handleTrapKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Tab' || e.defaultPrevented) return
       if (e.ctrlKey || e.altKey || e.metaKey) return
+      // A Tab that belongs to text composition (an IME choosing a candidate) is not navigation.
+      if (e.isComposing || e.keyCode === 229) return
       // Only trap for the topmost modal
       const overlays = document.querySelectorAll('[data-modal-overlay]')
       if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return

@@ -3,6 +3,7 @@
  * Toast tests are in Toast.test.tsx
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
+import { useState } from 'react'
 import { render, screen, fireEvent, cleanup } from '@testing-library/react'
 
 vi.mock('../hooks/usePathAutocomplete', () => ({
@@ -421,6 +422,79 @@ describe('Modal focus trap moves focus itself (#9766)', () => {
     expect(document.activeElement).toBe(own)
   })
 
+  it('leaves a Tab that belongs to text composition alone (keyCode 229 and isComposing)', () => {
+    render(
+      <Modal open onClose={vi.fn()} title="Trap">
+        <button>One</button>
+        <button>Two</button>
+      </Modal>
+    )
+    const one = screen.getByText('One')
+    one.focus()
+    expect(fireEvent.keyDown(document, { key: 'Tab', keyCode: 229 })).toBe(true)
+    expect(document.activeElement).toBe(one)
+    expect(fireEvent.keyDown(document, { key: 'Tab', isComposing: true })).toBe(true)
+    expect(document.activeElement).toBe(one)
+  })
+
+  it('leaves Shift+Ctrl+Tab and Shift+Meta+Tab alone', () => {
+    render(
+      <Modal open onClose={vi.fn()} title="Trap">
+        <button>One</button>
+        <button>Two</button>
+      </Modal>
+    )
+    const one = screen.getByText('One')
+    one.focus()
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true, ctrlKey: true })).toBe(true)
+    expect(document.activeElement).toBe(one)
+    expect(fireEvent.keyDown(document, { key: 'Tab', shiftKey: true, metaKey: true })).toBe(true)
+    expect(document.activeElement).toBe(one)
+  })
+
+  it('treats same-named radios in two different forms as two groups', () => {
+    render(
+      <Modal open onClose={vi.fn()} title="Trap">
+        <form><input type="radio" name="g" aria-label="F1 A" defaultChecked /><input type="radio" name="g" aria-label="F1 B" /></form>
+        <form><input type="radio" name="g" aria-label="F2 A" defaultChecked /><input type="radio" name="g" aria-label="F2 B" /></form>
+      </Modal>
+    )
+    screen.getByLabelText('F1 A').focus()
+    tab()
+    expect(document.activeElement).toBe(screen.getByLabelText('F2 A'))
+    tab()
+    expect(document.activeElement).toBe(screen.getByLabelText('F1 A'))
+  })
+
+  it('a dialog opened by a click inside another returns focus to that button, and Tab then cycles in the outer dialog', () => {
+    function Outer() {
+      const [inner, setInner] = useState(false)
+      return (
+        <Modal open onClose={vi.fn()} title="Outer">
+          <button>First</button>
+          <button onClick={() => setInner(true)}>Open inner</button>
+          <button>Last</button>
+          <Modal open={inner} onClose={() => setInner(false)} title="Inner"><button>Inside</button></Modal>
+        </Modal>
+      )
+    }
+    render(<Outer />)
+    const openInner = screen.getByText('Open inner')
+    // WebKit: the press does not focus the button, the body is active.
+    openInner.focus()
+    openInner.blur()
+    fireEvent.mouseDown(openInner)
+    fireEvent.click(openInner)
+    expect(document.activeElement).toBe(screen.getByText('Inside'))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByText('Inside')).toBeNull()
+    expect(document.activeElement).toBe(openInner)
+    tab()
+    expect(document.activeElement).toBe(screen.getByText('Last'))
+    tab()
+    expect(document.activeElement).toBe(screen.getByText('First'))
+  })
+
   it('keeps focus on the dialog container when it has no focusable control', () => {
     render(
       <Modal open onClose={vi.fn()} title="Empty">
@@ -525,6 +599,15 @@ describe('Modal returns focus to the control a mouse press opened it from (#9766
       const b = opener('Open')
       fireEvent.mouseDown(b)
       vi.advanceTimersByTime(1001)
+      openAndClose()
+      expect(document.activeElement).toBe(document.body)
+    })
+
+    it('ignores a press when the clock has stepped back since', () => {
+      vi.useFakeTimers()
+      const b = opener('Open')
+      fireEvent.mouseDown(b)
+      vi.setSystemTime(Date.now() - 10 * 60 * 1000)
       openAndClose()
       expect(document.activeElement).toBe(document.body)
     })

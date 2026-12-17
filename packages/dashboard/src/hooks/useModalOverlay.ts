@@ -94,16 +94,19 @@ export function getTabbables(container: HTMLElement): HTMLElement[] {
     }
     return true
   })
-  // A radio group is one Tab stop (the browser's own rule, which the trap now
-  // applies itself): the checked radio, or the first when none is checked.
-  const stopFor = new Map<string, HTMLInputElement>()
+  // A radio group (same form, same name) is one Tab stop: the checked radio, or the first
+  // when none is checked. Not modelled: a browser's Shift+Tab into a group with nothing
+  // checked lands on its last radio, here it lands on the first.
+  const groupKey = (el: HTMLInputElement) => el.form
+  const stopFor = new Map<HTMLFormElement | null, Map<string, HTMLInputElement>>()
   for (const el of reachable) {
     if (!(el instanceof HTMLInputElement) || el.type !== 'radio' || !el.name) continue
-    const key = `${el.form ? 'form' : 'none'}:${el.name}`
-    const seen = stopFor.get(key)
-    if (!seen || (el.checked && !seen.checked)) stopFor.set(key, el)
+    let names = stopFor.get(groupKey(el))
+    if (!names) stopFor.set(groupKey(el), names = new Map())
+    const seen = names.get(el.name)
+    if (!seen || (el.checked && !seen.checked)) names.set(el.name, el)
   }
-  return reachable.filter(el => !(el instanceof HTMLInputElement && el.type === 'radio' && el.name) || stopFor.get(`${el.form ? 'form' : 'none'}:${el.name}`) === el)
+  return reachable.filter(el => !(el instanceof HTMLInputElement && el.type === 'radio' && el.name) || stopFor.get(groupKey(el))?.get(el.name) === el)
 }
 
 const consumedEscapes = new WeakSet<Event>()

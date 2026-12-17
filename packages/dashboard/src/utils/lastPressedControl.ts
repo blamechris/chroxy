@@ -52,6 +52,7 @@ export function takeLastPressedControl(): HTMLElement | null {
   const el = lastPressed
   const age = Date.now() - pressedAt
   lastPressed = null
-  if (age > LAST_PRESSED_MAX_AGE_MS || !(el instanceof HTMLElement) || !el.isConnected || el.matches(':disabled')) return null
+  // A clock stepped back gives a negative age: that press is not recent.
+  if (age < 0 || age > LAST_PRESSED_MAX_AGE_MS || !(el instanceof HTMLElement) || !el.isConnected || el.matches(':disabled')) return null
   return el
 }
