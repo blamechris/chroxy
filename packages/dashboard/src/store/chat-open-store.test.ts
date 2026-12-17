@@ -1,0 +1,236 @@
+/**
+ * #7363 (part 2) — an open from chat asks the server first. Real store, real
+ * message handler. The probe read has its own request id, is never the viewer's
+ * "latest" read, and its reply never reaches the viewer's callback; the view
+ * moves only when the read succeeds.
+ */
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { useConnectionStore } from './connection'
+import { handleMessage, stopHeartbeat } from './message-handler'
+import { createEmptyConnectionReadings, createEmptySessionState } from './utils'
+
+type Frame = Record<string, unknown>
+let sent: Frame[]
+const openSpy = vi.fn()
+let realOpen: ReturnType<typeof useConnectionStore.getState>['openFileInBrowser']
+
+const ctx = () => ({ url: 'wss://t', token: 'tok', socket: null, isReconnect: false, silent: false })
+const get = () => useConnectionStore.getState()
+const reply = (requestId: string | undefined, error: string | null = null) =>
+  handleMessage({
+    type: 'file_content', path: '/work/app/src/a.ts', content: error ? null : 'x', language: 'typescript',
+    size: 1, truncated: false, error, ...(requestId === undefined ? {} : { requestId }),
+  } as never, ctx() as never)
+const probeId = (i = sent.length - 1) => sent[i]!.requestId as string
+const notices = () => get().serverErrors.map((e) => e.message)
+
+function connect(socket: unknown) {
+  useConnectionStore.setState({
+    ...createEmptyConnectionReadings(),
+    connectionPhase: 'connected',
+    socket,
+    activeSessionId: 's1',
+    sessionStates: { s1: createEmptySessionState(), s2: createEmptySessionState() },
+    serverErrors: [],
+    openFileInBrowser: openSpy,
+  } as never)
+}
+
+beforeEach(() => {
+  realOpen = get().openFileInBrowser
+  sent = []
+  openSpy.mockReset()
+  connect({ readyState: WebSocket.OPEN, send: (d: string) => { sent.push(JSON.parse(d)) }, close: vi.fn() })
+})
+
+afterEach(() => {
+  // Settle any pending open (and its real timer) so nothing leaks into the next
+  // test: an open against a closed socket clears the pending one and sends nothing.
+  useConnectionStore.setState({ socket: null } as never)
+  get().openFileFromChat('/settle', undefined, 'settle')
+  stopHeartbeat()
+  vi.useRealTimers()
+  useConnectionStore.setState({ openFileInBrowser: realOpen, _fileContentCallback: null, lastFileContentRequestId: null } as never)
+})
+
+describe('openFileFromChat (#7363 part 2)', () => {
+  it('sends one read_file with its own id and opens only when the reply is a success', () => {
+    get().openFileFromChat('/work/app/src/a.ts', 12, 'src/a.ts')
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({ type: 'read_file', path: '/work/app/src/a.ts' })
+    expect(Number.isNaN(Number(probeId()))).toBe(true) // never a viewer id
+    expect(openSpy).not.toHaveBeenCalled()
+    reply(probeId())
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 12)
+    expect(notices()).toEqual([])
+  })
+
+  it('a success moves the view to Files for real', () => {
+    useConnectionStore.setState({ openFileInBrowser: realOpen } as never)
+    get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    expect(get().viewMode).not.toBe('files')
+    reply(probeId())
+    expect(get().viewMode).toBe('files')
+    expect(get().sessionStates.s1?.selectedFilePath).toBe('/work/app/src/a.ts')
+  })
+
+  describe('a failed read: one warning, the view and the open file untouched', () => {
+    it.each([
+      ['File not found', 'Could not open "docs/missing.md": file not found.'],
+      ['Cannot read a directory', 'Could not open "docs/missing.md": it is a folder, not a file.'],
+      ['Access denied: file reading is restricted to the project directory', 'Could not open "docs/missing.md": the server refused it (file reading is restricted to the project directory).'],
+      ['File too large (max 512KB)', 'Could not open "docs/missing.md": File too large (max 512KB).'],
+    ])('%s', (serverError, message) => {
+      useConnectionStore.setState({
+        viewMode: 'chat',
+        sessionStates: { s1: { ...createEmptySessionState(), selectedFilePath: '/work/app/keep.txt' }, s2: createEmptySessionState() },
+      } as never)
+      get().openFileFromChat('/work/app/docs/missing.md', undefined, 'docs/missing.md')
+      reply(probeId(), serverError)
+      expect(openSpy).not.toHaveBeenCalled()
+      expect(notices()).toEqual([message])
+      expect(get().serverErrors[0]?.severity).toBe('warning')
+      expect(get().viewMode).toBe('chat')
+      expect(get().sessionStates.s1?.selectedFilePath).toBe('/work/app/keep.txt')
+    })
+
+    it('the config-directory refusal is "refused" and nothing is invented', () => {
+      get().openFileFromChat('/work/app/.chroxy/x', undefined, '.chroxy/x')
+      reply(probeId(), 'Access denied: the chroxy config directory is managed by the daemon')
+      expect(notices()).toEqual(['Could not open ".chroxy/x": the server refused it.'])
+    })
+
+    it('an Access denied with no stated reason is "refused" and nothing more', () => {
+      get().openFileFromChat('/work/app/x.ts', undefined, 'x.ts')
+      reply(probeId(), 'Access denied')
+      expect(notices()).toEqual(['Could not open "x.ts": the server refused it.'])
+    })
+
+    it('server text that names a path is never printed', () => {
+      get().openFileFromChat('/work/app/a.ts', undefined, 'a/b.ts')
+      reply(probeId(), 'EACCES: permission denied, open /home/someone/private/a.ts')
+      expect(notices()).toEqual(['Could not open "a/b.ts": the server could not read it.'])
+    })
+  })
+
+  it('not connected: a notice at once, nothing sent, nothing queued', () => {
+    connect(null)
+    get().openFileFromChat('/work/app/src/a.ts', 3, 'src/a.ts')
+    expect(notices()).toEqual(['Could not open "src/a.ts": not connected.'])
+    expect(sent).toEqual([])
+    connect({ readyState: WebSocket.OPEN, send: (d: string) => { sent.push(JSON.parse(d)) }, close: vi.fn() })
+    expect(sent).toEqual([])
+    expect(openSpy).not.toHaveBeenCalled()
+  })
+
+  it('no reply within 8 seconds gives a notice, and the late reply is ignored', () => {
+    vi.useFakeTimers()
+    get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    const id = probeId()
+    vi.advanceTimersByTime(7999)
+    expect(notices()).toEqual([])
+    vi.advanceTimersByTime(1)
+    expect(notices()).toEqual(['Could not open "src/a.ts": the server did not answer.'])
+    reply(id)
+    expect(openSpy).not.toHaveBeenCalled()
+    expect(notices()).toHaveLength(1)
+  })
+
+  it('a reply in time cancels the timeout', () => {
+    vi.useFakeTimers()
+    get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    expect(vi.getTimerCount()).toBe(1)
+    reply(probeId())
+    expect(vi.getTimerCount(), 'the timeout timer is cleared').toBe(0)
+    vi.advanceTimersByTime(20000)
+    expect(notices()).toEqual([])
+    expect(openSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('a second open replaces the first: the first reply is ignored', () => {
+    get().openFileFromChat('/work/app/one.ts', undefined, 'one.ts')
+    get().openFileFromChat('/work/app/two.ts', undefined, 'two.ts')
+    const [first, second] = [probeId(0), probeId(1)]
+    expect(first).not.toBe(second)
+    reply(first)
+    expect(openSpy).not.toHaveBeenCalled()
+    reply(second)
+    expect(openSpy).toHaveBeenCalledTimes(1)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/two.ts', undefined)
+  })
+
+  it('a session switch drops the pending open: its reply opens nothing and says nothing', () => {
+    get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    const id = probeId()
+    useConnectionStore.setState({ activeSessionId: 's2' } as never)
+    reply(id)
+    expect(openSpy).not.toHaveBeenCalled()
+    expect(notices()).toEqual([])
+    useConnectionStore.setState({ activeSessionId: 's1' } as never)
+    reply(id) // consumed already: nothing opens even after switching back
+    expect(openSpy).not.toHaveBeenCalled()
+  })
+
+  it('a switch away and back before the reply still opens the file, in the same session', () => {
+    get().openFileFromChat('/work/app/src/a.ts', 5, 'src/a.ts')
+    const id = probeId()
+    useConnectionStore.setState({ activeSessionId: 's2' } as never)
+    useConnectionStore.setState({ activeSessionId: 's1' } as never)
+    reply(id)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 5)
+  })
+
+  it('a failure reply after a session switch gives no notice either', () => {
+    get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    const id = probeId()
+    useConnectionStore.setState({ activeSessionId: 's2' } as never)
+    reply(id, 'File not found')
+    expect(notices()).toEqual([])
+  })
+
+  it('the probe reply never reaches the viewer callback and never changes lastFileContentRequestId', () => {
+    const viewer = vi.fn()
+    useConnectionStore.setState({ _fileContentCallback: viewer, lastFileContentRequestId: '41' } as never)
+    get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    expect(get().lastFileContentRequestId).toBe('41')
+    reply(probeId())
+    expect(viewer).not.toHaveBeenCalled()
+    get().openFileFromChat('/work/app/src/b.ts', undefined, 'src/b.ts')
+    reply(probeId(), 'File not found')
+    expect(viewer).not.toHaveBeenCalled()
+    // control: the viewer's own reply still gets through
+    reply('41')
+    expect(viewer).toHaveBeenCalledTimes(1)
+    expect(get().lastFileContentRequestId).toBe('41')
+  })
+
+  it('a superseded probe reply also stays away from the viewer', () => {
+    const viewer = vi.fn()
+    useConnectionStore.setState({ _fileContentCallback: viewer } as never)
+    get().openFileFromChat('/work/app/one.ts', undefined, 'one.ts')
+    get().openFileFromChat('/work/app/two.ts', undefined, 'two.ts')
+    reply(probeId(0))
+    expect(viewer).not.toHaveBeenCalled()
+  })
+
+  it('five rapid clicks on one path: only the last probe is live, so one reply and one notice', () => {
+    for (let i = 0; i < 5; i++) get().openFileFromChat('/work/app/dead.ts', undefined, 'dead.ts')
+    expect(sent).toHaveLength(5)
+    for (let i = 0; i < 5; i++) reply(probeId(i), 'File not found')
+    expect(notices()).toEqual(['Could not open "dead.ts": file not found.'])
+  })
+
+  it('five answered clicks on the same dead path give one notice (the dedupe)', () => {
+    for (let i = 0; i < 5; i++) {
+      get().openFileFromChat('/work/app/dead.ts', undefined, 'dead.ts')
+      reply(probeId(), 'File not found')
+    }
+    expect(sent).toHaveLength(5)
+    expect(notices()).toEqual(['Could not open "dead.ts": file not found.'])
+    // a different failure is a different notice
+    get().openFileFromChat('/work/app/other.ts', undefined, 'other.ts')
+    reply(probeId(), 'File not found')
+    expect(notices()).toHaveLength(2)
+  })
+})

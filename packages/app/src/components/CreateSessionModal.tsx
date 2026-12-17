@@ -16,7 +16,7 @@ import { useConnectionStore } from '../store/connection';
 import { FolderBrowser } from './FolderBrowser';
 import { COLORS } from '../constants/colors';
 import { getProviderLabel } from '../constants/providers';
-import { buildProviderLimitationNote, deriveWorktreeSwitch } from '@chroxy/store-core';
+import { buildProviderLimitationNote, connectionBillingText, deriveWorktreeSwitch, resolveConnectionChoice } from '@chroxy/store-core';
 import {
   DEFAULT_PROVIDER,
   CODEX_PROVIDER,
@@ -141,10 +141,17 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
   // provider round-trip and silently apply to a fresh codex session.
   useEffect(() => {
     setCodexSandbox('');
-    const connections = provider
-      ? availableProviders.find((p) => p.name === provider)?.connections || []
-      : [];
-    setConnectionId(connections[0]?.id || '');
+  }, [provider]);
+
+  // #9747: the connection decides who pays, so only a provider change picks a
+  // new one. A provider list that empties on a reconnect, or comes back without
+  // the choice, keeps the choice and blocks Create instead.
+  const connectionProviderRef = useRef(provider);
+  useEffect(() => {
+    const providerChanged = connectionProviderRef.current !== provider;
+    connectionProviderRef.current = provider;
+    const connections = provider ? availableProviders.find((p) => p.name === provider)?.connections : [];
+    setConnectionId((current) => resolveConnectionChoice(current, connections, providerChanged));
   }, [provider, availableProviders]);
 
   const providerChips = [
@@ -155,19 +162,21 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
       // #3404 audit F5: ready=false providers stay visible but get disabled
       // styling. Default to true so older servers without an `auth` field
       // continue to work as before.
-      ready: p.auth?.ready !== false,
+      // #9747: a connection with its own credential is enough.
+      ready: p.auth?.ready !== false || !!p.connections?.some((c) => c.readiness.state === 'ready'),
       // #3404 audit F6: surface the server's billing-identity detail so
       // mobile users see what wallet the chip will charge.
       detail: p.auth?.detail ?? '',
     })),
   ];
 
-  const selectedProviderDetail = providerChips.find((p) => p.id === provider)?.detail ?? '';
   const selectedProviderConnections = availableProviders.find(
     (p) => provider && p.name === provider,
   )?.connections || [];
   const selectedConnection = selectedProviderConnections.find((c) => c.id === connectionId);
-  const selectedConnectionUnavailable = selectedConnection?.readiness.state === 'blocked' || selectedConnection?.readiness.state === 'unsupported';
+  const selectedProviderDetail = connectionBillingText(selectedConnection)
+    ?? providerChips.find((p) => p.id === provider)?.detail ?? '';
+  const selectedConnectionUnavailable = (connectionId !== '' && !selectedConnection) || selectedConnection?.readiness.state === 'blocked' || selectedConnection?.readiness.state === 'unsupported';
 
   // #6312 / #6352 — mobile parity with the dashboard's session-creation limitation
   // note. When the selected provider reports a capability as `false` (notably

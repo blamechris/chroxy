@@ -7,7 +7,7 @@
  * assert both eras by mocking the system clock (the fallback reads Date.now()).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { render, screen, cleanup } from '@testing-library/react'
+import { fireEvent, render, screen, cleanup } from '@testing-library/react'
 import type { ProviderInfo } from '../store/types'
 
 vi.mock('../hooks/usePathAutocomplete', () => ({
@@ -119,5 +119,75 @@ describe('CreateSessionModal billing copy — static fallback (#5629, #7333)', (
     const hint = screen.getByTestId('provider-billing-hint')
     expect(hint.textContent).toBe('SERVER-DRIVEN DETAIL WINS')
     expect(hint.getAttribute('data-source')).toBe('oauth')
+  })
+})
+
+describe('CreateSessionModal claude-sdk billing choice (#9747)', () => {
+  const connection = (id: string, label: string, route: 'subscription' | 'api', source: 'legacy' | 'configured') => ({
+    version: 1 as const,
+    id,
+    label,
+    provider: 'claude',
+    runtime: { id: 'claude-sdk', version: null },
+    accountRef: null,
+    authentication: { requested: route === 'api' ? 'api' as const : 'native' as const, observed: 'unknown' as const },
+    entitlement: { route, status: 'unknown' as const },
+    model: { requested: null, resolved: null },
+    execution: { host: 'daemon' as const, inference: 'remote' as const },
+    readiness: { state: 'ready' as const, reasonCode: null, message: 'ok', recoveryAction: null },
+    provenance: { source, observedAt: '2026-12-17T00:00:00.000Z', expiresAt: null },
+  })
+  const CLAUDE_SDK: ProviderInfo = {
+    name: 'claude-sdk',
+    capabilities: { ...baseCaps },
+    auth: { ready: true, source: 'oauth', envVar: null, envVars: [], hint: '', detail: 'Claude subscription (OAuth)', billingClass: 'subscription' },
+    connections: [
+      connection('legacy:claude-sdk', 'Claude subscription (default)', 'subscription', 'legacy'),
+      connection('claude-sdk-api-key', 'Anthropic API key (stored)', 'api', 'configured'),
+    ],
+  }
+
+  it('starts on the host login, and the billing line follows the chosen connection', () => {
+    renderWithState('claude-sdk', [CLAUDE_SDK])
+    const select = screen.getByLabelText('Connection') as HTMLSelectElement
+    expect(select.value).toBe('legacy:claude-sdk')
+    expect(screen.getByTestId('provider-billing-hint').textContent).toBe('Claude subscription (OAuth)')
+    fireEvent.change(select, { target: { value: 'claude-sdk-api-key' } })
+    expect(screen.getByTestId('provider-billing-hint').textContent).toMatch(/API key, not to a subscription/)
+  })
+
+  it('keeps the chosen connection while the provider list is empty, and blocks Create until it is back', () => {
+    const { rerender } = renderWithState('claude-sdk', [CLAUDE_SDK])
+    const relist = (providers: ProviderInfo[]) => {
+      ;(globalThis as unknown as { __TEST_STATE__: Record<string, unknown> }).__TEST_STATE__ = buildState('claude-sdk', providers)
+      rerender(<CreateSessionModal open={true} onClose={vi.fn()} onCreate={vi.fn()} initialCwd="" knownCwds={[]} existingNames={[]} />)
+    }
+    const select = () => screen.getByLabelText('Connection') as HTMLSelectElement
+    const create = () => screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement
+    fireEvent.change(select(), { target: { value: 'claude-sdk-api-key' } })
+    expect(create().disabled).toBe(false)
+    relist([])
+    expect(create().disabled).toBe(true)
+    relist([CLAUDE_SDK])
+    expect(select().value).toBe('claude-sdk-api-key')
+    expect(create().disabled).toBe(false)
+    // Back without the choice: it is named as gone, never replaced silently.
+    relist([{ ...CLAUDE_SDK, connections: CLAUDE_SDK.connections!.slice(0, 1) }])
+    expect(select().selectedOptions[0]!.textContent).toMatch(/No longer available/)
+    expect(create().disabled).toBe(true)
+  })
+
+  it('does not call the provider unavailable on a host with no login when the stored key is ready', () => {
+    const noLogin = (apiState: 'ready' | 'blocked'): ProviderInfo => ({
+      ...CLAUDE_SDK,
+      auth: { ...CLAUDE_SDK.auth!, ready: false },
+      connections: CLAUDE_SDK.connections!.map((c, i) => ({ ...c, readiness: { ...c.readiness, state: i === 0 ? 'blocked' as const : apiState } })),
+    })
+    const label = () => (screen.getByLabelText('Select provider') as HTMLSelectElement).selectedOptions[0]!.textContent
+    renderWithState('claude-sdk', [noLogin('ready')])
+    expect(label()).not.toMatch(/unavailable/)
+    cleanup()
+    renderWithState('claude-sdk', [noLogin('blocked')])
+    expect(label()).toMatch(/unavailable/)
   })
 })

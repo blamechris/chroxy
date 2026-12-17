@@ -1618,6 +1618,17 @@ describe('input-handlers', () => {
       assert.equal(broadcasts.length, 0, 'forward verdict must not emit evaluator_* broadcasts')
     })
 
+    it('evaluates on the stored key when the session runs on it (#9747)', async () => {
+      const evaluator = createSpy(async () => ({ verdict: 'forward', rewritten: null, clarification: null, reasoning: '' }))
+      const { ctx } = makeAutoEvalCtx({ promptEvaluator: true, evaluator })
+      const entry = ctx.sessions.sessionManager.getSession('s1')
+      for (const expected of [false, true]) {
+        if (expected) Object.assign(entry, { provider: 'claude-sdk', agentConnection: { entitlement: { route: 'api' }, provenance: { source: 'configured' } } })
+        await inputHandlers.input(makeWs(), makeClient({ activeSessionId: 's1' }), { data: 'please refactor the auth handler thoroughly' }, ctx)
+        assert.equal(evaluator.lastCall[0].storedApiKey, expected)
+      }
+    })
+
     it('broadcasts evaluator_rewrite and forwards rewritten text on rewrite verdict', async () => {
       const evaluator = createSpy(async () => ({
         verdict: 'rewrite',

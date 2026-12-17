@@ -41,6 +41,22 @@ export function connectionReadinessText(state: string, message: string | null | 
   return ''
 }
 
+export interface ConnectionBillingInput {
+  entitlement: { route: string }
+  provenance: { source: string }
+}
+
+/**
+ * #9747: who pays for a session on the selected connection, or null when the
+ * provider's own billing line is right. An explicit API connection bills its key
+ * whatever login the host has, so the provider's line would name the wrong
+ * account.
+ */
+export function connectionBillingText(connection: ConnectionBillingInput | null | undefined): string | null {
+  if (connection?.provenance.source !== 'configured' || connection.entitlement.route !== 'api') return null
+  return 'Billed per token to this API key, not to a subscription'
+}
+
 export interface BlockedConnectionInput {
   id: string
   label: string
@@ -403,3 +419,19 @@ export const SESSION_STARTING_TEXT = 'Starting…'
  * and the description assistive technology reads for the tab or row.
  */
 export const SESSION_STARTING_REASON = 'Session starting — not ready to open yet'
+
+/**
+ * #9747: the New Session connection after the provider list or the provider
+ * changed. The connection decides who pays, so a choice is only replaced when
+ * the provider changed. While the choice is not offered it is kept, and the
+ * dialog blocks Create.
+ */
+export function resolveConnectionChoice(
+  current: string,
+  connections: ReadonlyArray<{ id: string }> | undefined,
+  providerChanged: boolean,
+): string {
+  if (current && connections?.some((c) => c.id === current)) return current
+  if (current && !providerChanged) return current
+  return connections?.[0]?.id ?? ''
+}

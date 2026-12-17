@@ -19,6 +19,7 @@
  */
 import { isSafeRegexSource } from './utils/safe-regex.js'
 import { boundedRegex } from './utils/bounded-regex.js'
+import { requireStoredAnthropicKey } from './utils/claude-api-key-route.js'
 import Anthropic from '@anthropic-ai/sdk'
 import { createLogger } from './logger.js'
 
@@ -196,6 +197,8 @@ export function _resetSkipPatternCache() {
  * @param {string} [args.model] - Anthropic model id (default: claude-opus-4-8
  *   or value of CHROXY_EVALUATOR_MODEL)
  * @param {string} [args.apiKey] - Anthropic API key (default: ANTHROPIC_API_KEY env)
+ * @param {boolean} [args.storedApiKey] - #9747: the draft belongs to a session on
+ *   the stored Anthropic key: use that key on Anthropic's own API, or throw.
  * @param {object} [args.client] - Test seam: pre-built Anthropic client (skips
  *   construction). Used by tests to inject a stub.
  * @param {number} [args.timeoutMs] - Deadline for the Anthropic round-trip
@@ -210,12 +213,12 @@ export function _resetSkipPatternCache() {
  *   reasoning: string,
  * }>}
  */
-export async function evaluateDraft({ draft, cwd, model, apiKey, client, timeoutMs } = {}) {
+export async function evaluateDraft({ draft, cwd, model, apiKey, storedApiKey = false, client, timeoutMs } = {}) {
   if (typeof draft !== 'string' || !draft.trim()) {
     throw new Error('evaluateDraft: draft must be a non-empty string')
   }
 
-  const resolvedKey = apiKey || process.env.ANTHROPIC_API_KEY
+  const resolvedKey = storedApiKey ? requireStoredAnthropicKey() : apiKey || process.env.ANTHROPIC_API_KEY
   if (!client && !resolvedKey) {
     const err = new Error(
       'ANTHROPIC_API_KEY is not set. The prompt evaluator needs an Anthropic API key — set ANTHROPIC_API_KEY in the chroxy server environment to use this feature.',
@@ -224,7 +227,11 @@ export async function evaluateDraft({ draft, cwd, model, apiKey, client, timeout
     throw err
   }
 
-  const anthropic = client || new Anthropic({ apiKey: resolvedKey })
+  const anthropic = client || new Anthropic({
+    apiKey: resolvedKey,
+    // Not the bearer token or endpoint the daemon's environment may carry.
+    ...(storedApiKey ? { authToken: null, baseURL: 'https://api.anthropic.com' } : {}),
+  })
   const resolvedModel = model || process.env.CHROXY_EVALUATOR_MODEL || DEFAULT_MODEL
 
   const userMessage = cwd

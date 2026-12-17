@@ -309,7 +309,7 @@ export function TranscriptViewer({
           // ChatView windows/virtualizes above its own row-count threshold
           // (#5561) — a very large transcript renders exactly like a long
           // live session and never locks the UI.
-          <ChatView messages={chatMessages} isStreaming={false} renderMessage={renderMessage} />
+          <ChatView messages={chatMessages} isStreaming={false} renderMessage={renderMessage} openPathInFiles={false} />
         )}
       </div>
       <div className="transcript-viewer-footer">

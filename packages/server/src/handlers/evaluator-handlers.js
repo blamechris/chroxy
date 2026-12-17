@@ -15,6 +15,7 @@ import { createLogger } from '../logger.js'
 import { resolveSession, buildSessionTokenMismatchPayload } from '../handler-utils.js'
 import { isBoundClient } from '../environments/authority.js'
 import { evaluateDraft as defaultEvaluateDraft } from '../prompt-evaluator.js'
+import { usesStoredClaudeApiKey } from '../utils/claude-api-key-route.js'
 
 const log = createLogger('ws')
 
@@ -73,7 +74,7 @@ async function handleEvaluateDraft(ws, client, msg, ctx) {
 
   let result
   try {
-    result = await evaluator({ draft, cwd })
+    result = await evaluator({ draft, cwd, storedApiKey: usesStoredClaudeApiKey(entry) })
   } catch (err) {
     log.warn(`evaluate_draft failed (${err.code || 'UNKNOWN'}): ${err.message}`)
     // #3100: forward numeric upstream status when present so the dashboard
