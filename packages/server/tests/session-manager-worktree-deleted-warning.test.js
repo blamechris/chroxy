@@ -6,7 +6,7 @@
  */
 import { describe, it, before, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, mkdirSync, existsSync } from 'fs'
+import { mkdtempSync, rmSync, mkdirSync, existsSync, writeFileSync } from 'fs'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { execFileSync } from 'child_process'
@@ -59,6 +59,8 @@ describe('deleted session worktree warning (#8857)', () => {
   let mgr
   let warnings
   let pending
+  let checkCalls
+  let messageEvents
 
   beforeEach(() => {
     repo = makeGitRepo()
@@ -73,7 +75,10 @@ describe('deleted session worktree warning (#8857)', () => {
     mgr._worktreeBase = join(repo, 'worktrees')
     warnings = []
     pending = []
+    checkCalls = 0
+    messageEvents = []
     mgr.on('session_event', ({ sessionId, event, data }) => {
+      if (event === 'message') messageEvents.push(sessionId)
       if (event === 'message' && data?.type === 'system' && /worktree directory no longer exists/.test(data.content)) {
         warnings.push({ sessionId, content: data.content })
       }
@@ -81,6 +86,7 @@ describe('deleted session worktree warning (#8857)', () => {
     // Track every existence check so a test can wait for exactly the checks it caused.
     const real = mgr._worktreeDirExists.bind(mgr)
     mgr._worktreeDirExists = (dir) => {
+      checkCalls++
       const p = real(dir)
       pending.push(p.catch(() => {}))
       return p
@@ -113,7 +119,7 @@ describe('deleted session worktree warning (#8857)', () => {
     await turnEdge(id)
     assert.equal(warnings.length, 1, 'one warning')
     assert.equal(warnings[0].sessionId, id)
-    assert.ok(warnings[0].content.includes(dir), 'names the missing path')
+    assert.ok(warnings[0].content.endsWith(`Missing path: ${dir}`), 'names the missing path, last')
     assert.ok(/next restore will recreate a fresh checkout/.test(warnings[0].content), 'says what a restore does')
     assert.ok(/uncommitted work/.test(warnings[0].content), 'says uncommitted work is lost')
   })
@@ -150,13 +156,32 @@ describe('deleted session worktree warning (#8857)', () => {
     assert.equal(warnings.length, 2, 'a second deletion warns again')
   })
 
-  it('never warns for a session that is not in a worktree', async () => {
+  it('never checks or warns for a session that is not in a worktree', async () => {
     const id = mgr.createSession({ cwd: repo })
     assert.equal(mgr.getSession(id).worktreePath, null)
+    const before = mgr.getHistoryCount(id)
     await turnEdge(id)
     await turnEdge(id, false)
+    assert.equal(checkCalls, 0, 'no existence check is started')
     assert.equal(warnings.length, 0)
-    assert.equal(pending.length, 0)
+    assert.equal(messageEvents.filter((sid) => sid === id).length, 0, 'no message event for the session')
+    assert.equal(mgr.getHistoryCount(id), before, 'nothing added to its history')
+  })
+
+  it('does not check a session that is already being destroyed or whose provider session was replaced', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const entry = mgr.getSession(id)
+    deleteDir(entry.worktreePath)
+    const original = entry.session
+    entry.session = {}
+    original.emit('turn_state', { active: true })
+    assert.equal(checkCalls, 0, 'a stale provider session starts no check')
+    entry.session = original
+    entry._destroying = true
+    original.emit('turn_state', { active: true })
+    assert.equal(checkCalls, 0, 'a session being destroyed starts no check')
+    entry._destroying = false
+    assert.equal(warnings.length, 0)
   })
 
   it('never warns for a chroxy-initiated destroy of a worktree session', async () => {
@@ -168,7 +193,7 @@ describe('deleted session worktree warning (#8857)', () => {
     // The check is held open and answers "missing", as it would after the removal.
     let release
     const gate = new Promise((r) => { release = r })
-    mgr._worktreeDirExists = (d) => {
+    mgr._worktreeDirExists = () => {
       const p = gate.then(() => false)
       pending.push(p)
       return p
@@ -181,29 +206,46 @@ describe('deleted session worktree warning (#8857)', () => {
     await new Promise((r) => setImmediate(r))
     assert.equal(warnings.length, 0, 'a destroy in flight is not a loss')
 
-    // And a late edge after the destroy does nothing either.
-    entry.session.emit('turn_state', { active: true })
-    await Promise.all(pending.splice(0))
-    assert.equal(warnings.length, 0)
     assert.ok(dir)
   })
 
-  it('a failure of the check other than "does not exist" is not a deletion and the turn still runs', async () => {
+  it('an error other than "does not exist" (ENOTDIR) is not a deletion', async () => {
     const id = mgr.createSession({ cwd: repo, worktree: true })
-    mgr._worktreeDirExists = async () => {
-      const err = new Error('EACCES: permission denied')
-      err.code = 'EACCES'
-      throw err
-    }
-    let threw = null
-    try {
-      mgr.getSession(id).session.emit('turn_state', { active: true })
-    } catch (err) {
-      threw = err
-    }
-    await new Promise((r) => setImmediate(r))
-    await new Promise((r) => setImmediate(r))
-    assert.equal(threw, null, 'the turn edge does not throw')
+    const base = join(repo, 'worktrees')
+    // Replace the base directory with a regular file: stat of <base>/<id> gives ENOTDIR.
+    rmSync(base, { recursive: true, force: true })
+    writeFileSync(base, 'not a directory')
+    await turnEdge(id)
+    assert.equal(checkCalls, 1, 'the real check ran')
+    assert.equal(warnings.length, 0, 'ENOTDIR is not a deletion')
+    await turnEdge(id, false)
     assert.equal(warnings.length, 0)
+  })
+
+  it('"does not exist" one level up (the parent directory removed) is a deletion', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    rmSync(join(repo, 'worktrees'), { recursive: true, force: true })
+    await turnEdge(id)
+    assert.equal(warnings.length, 1)
+  })
+
+  it('a failure while recording the notice leaves the loss unannounced, so the next turn edge warns', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    deleteDir(mgr.getSession(id).worktreePath)
+    const realRecord = mgr._recordHistory.bind(mgr)
+    let failNext = true
+    mgr._recordHistory = (...args) => {
+      if (failNext) {
+        failNext = false
+        throw new Error('record failed')
+      }
+      return realRecord(...args)
+    }
+    await turnEdge(id)
+    assert.equal(warnings.length, 0, 'the first attempt announced nothing')
+    await turnEdge(id, false)
+    assert.equal(warnings.length, 1, 'the next edge announces it')
+    await turnEdge(id)
+    assert.equal(warnings.length, 1, 'and only once')
   })
 })

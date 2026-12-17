@@ -6808,7 +6808,8 @@ export class SessionManager extends EventEmitter {
    * Never delays or fails a turn: fire-and-forget, errors caught. Any failure other
    * than "does not exist" is logged at debug and ignored. Silent for a session that is
    * not in a worktree, and for one chroxy itself is tearing down: the session is marked
-   * `_destroying` before `_removeWorktree`, and that is re-read after the await.
+   * `_destroying` and dropped from `_sessions` before `_removeWorktree`, and the
+   * entry's presence is re-read after the await.
    * @param {string} sessionId
    * @param {object} session - the provider session whose turn edge fired
    */
@@ -6817,26 +6818,31 @@ export class SessionManager extends EventEmitter {
     const dir = entry?.worktreePath
     if (!entry || entry.session !== session || !dir || this._destroying || entry._destroying) return
     this._worktreeDirExists(dir).then((exists) => {
-      const live = this._sessions.get(sessionId)
-      if (live !== entry || this._destroying || entry._destroying || entry.worktreePath !== dir) return
+      // Chroxy's own removals (destroy, rollback) take the entry out of `_sessions`
+      // before they remove the directory, so a vanished entry is the only guard needed.
+      if (this._sessions.get(sessionId) !== entry) return
       if (exists) {
         // Back again: a later deletion is a new loss and warns again.
         delete entry._worktreeLossWarned
         return
       }
       if (entry._worktreeLossWarned === dir) return
-      entry._worktreeLossWarned = dir
-      log.warn(`Worktree directory for session ${sessionId} is missing: ${dir}`)
+      // From here to the marker below nothing awaits, so two checks cannot both pass.
+      // The marker is set only once the notice is recorded and emitted: a failure there
+      // leaves the loss unannounced, so the next turn edge tries again.
       const data = {
         type: 'system',
-        content: `This session's worktree directory no longer exists: ${sanitizeNoticeText(dir, 240)}. ` +
-          'The next restore will recreate a fresh checkout there, and any uncommitted work in the deleted directory is lost.',
+        content: `This session's worktree directory no longer exists. ` +
+          'The next restore will recreate a fresh checkout, and any uncommitted work in the deleted directory is lost. ' +
+          `Missing path: ${sanitizeNoticeText(dir, 240)}`,
         timestamp: Date.now(),
       }
       this._recordHistory(sessionId, 'message', data)
       this.emit('session_event', { sessionId, event: 'message', data })
+      entry._worktreeLossWarned = dir
+      log.warn(`Worktree directory for session ${sessionId} is missing: ${dir}`)
     }).catch((err) => {
-      log.debug(`Worktree existence check for session ${sessionId} failed (not treated as a deletion): ${getErrorMessage(err, 'unknown error')}`)
+      log.debug(`Worktree check for session ${sessionId} did not complete (not treated as a deletion, or the notice failed and will be retried): ${getErrorMessage(err, 'unknown error')}`)
     })
   }
 
