@@ -25,7 +25,7 @@ import { getRegistryForProvider } from './models.js'
 import { labelBinarySpawnFailure } from './utils/verify-binary.js'
 import { createLogger, loggerForSession } from './logger.js'
 import { USAGE_LIMIT_CODE } from './claude-tui/usage-limit.js'
-import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_VERSION, nativeRestoreError, nativeMachineId, bindNativeOwnership, validateLocator, validateEcho, policyNoBroader, writeBindings, resumeParams, sandboxMode } from './codex-native-resume.js'
+import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_PERMISSION_MODES, NATIVE_RESUME_VERIFIED_VERSIONS, isNativeResumeVersionVerified, assertNativeVersionPair, nativeRestoreError, nativeMachineId, bindNativeOwnership, validateLocator, validateEcho, policyNoBroader, writeBindings, resumeParams, sandboxMode } from './codex-native-resume.js'
 
 // #9533: the value the clients give the Other option they add to every
 // question (store-core OTHER_OPTION_VALUE). Never a real answer.
@@ -851,7 +851,7 @@ export class CodexAppServerSession extends BaseSession {
 
   _verifyNativeOwnership(init) {
     const saved = this._nativeResumeSaved
-    if (this.codexVersion !== NATIVE_RESUME_VERSION) throw nativeRestoreError('VERSION_UNVERIFIED', 'this serving binary has not verified the saved resume contract')
+    assertNativeVersionPair(saved.binaryVersion, this.codexVersion)
     const current = this._nativeOwnership(init)
     for (const key of ['hostBinding', 'storeBinding', 'codexHome', 'cwdBinding', 'cwd']) {
       if (current[key] !== saved[key]) throw nativeRestoreError('OWNERSHIP_MISMATCH', 'the native store, machine owner or working directory has moved')
@@ -884,7 +884,8 @@ export class CodexAppServerSession extends BaseSession {
 
   _captureNativeStart(started, init) {
     try {
-      if (this.codexVersion !== NATIVE_RESUME_VERSION) throw nativeRestoreError('VERSION_UNVERIFIED', 'native restart continuity is not verified for this binary version')
+      if (!isNativeResumeVersionVerified(this.codexVersion)) throw nativeRestoreError('VERSION_UNVERIFIED', 'native restart continuity is not verified for this binary version')
+      if (!NATIVE_RESUME_PERMISSION_MODES.includes(this.permissionMode)) throw nativeRestoreError('PERMISSION_UNSUPPORTED', 'native restart continuity does not support this permission mode')
       const echo = validateEcho(started), ownership = this._nativeOwnership(init)
       const actualCwd = bindNativeOwnership({ cwd: echo.cwd, codexHome: init.codexHome, machineId: this._nativeHostResolver(), ownerId: this._nativeOwnerResolver() })
       if (actualCwd.cwdBinding !== ownership.cwdBinding || sandboxMode(echo.sandbox) !== this._resolvedCodexSandbox) throw nativeRestoreError('POLICY_MISMATCH', 'native cwd or sandbox differs from the requested boundary')
@@ -901,6 +902,33 @@ export class CodexAppServerSession extends BaseSession {
     } catch (err) {
       this._nativeResumeCapability = 'unknown'
       ;(this._log || log).warn(`Codex native restart continuity unavailable (${err.code || 'CODEX_NATIVE_UNVERIFIED'}): ${err.message}`)
+      this._noteNotRestorable(err)
+    }
+  }
+
+  // #8744 — say so in the chat, once per session, at the start: a session that cannot be
+  // restored after a daemon restart is otherwise only found out about afterwards. A plain
+  // system message, so it is kept in history like the other system notes and replays from
+  // there instead of being emitted again.
+  _noteNotRestorable(err) {
+    if (this._notRestorableNoted) return
+    this._notRestorableNoted = true
+    let reason
+    if (err?.code === 'CODEX_NATIVE_VERSION_UNVERIFIED') {
+      reason = `this server has only checked restoring saved sessions on Codex ${NATIVE_RESUME_VERIFIED_VERSIONS.join(' and ')}, and Codex ${this.codexVersion || '(unknown version)'} is running`
+    } else if (err?.code === 'CODEX_NATIVE_PERMISSION_UNSUPPORTED') {
+      reason = 'sessions in this permission mode cannot be restored'
+    } else {
+      reason = 'Codex did not confirm the working directory and settings this session needs to be restored'
+    }
+    try {
+      this.emit('message', {
+        type: 'system',
+        content: `This session cannot be restored if the Chroxy server restarts: ${reason}. Its history stays readable afterwards, and you can start a new session to continue.`,
+        timestamp: Date.now(),
+      })
+    } catch (e) {
+      ;(this._log || log).warn(`could not record the not-restorable note: ${e?.message || e}`)
     }
   }
 

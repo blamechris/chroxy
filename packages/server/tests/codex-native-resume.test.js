@@ -5,7 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CodexAppServerSession } from '../src/codex-app-server-session.js'
-import { bindNativeOwnership, policyNoBroader, resumeParams } from '../src/codex-native-resume.js'
+import { bindNativeOwnership, policyNoBroader, resumeParams, validateLocator, validateEcho, isNativeResumeVersionVerified, NATIVE_RESUME_VERIFIED_VERSIONS } from '../src/codex-native-resume.js'
 import '../src/providers.js'
 
 function fixture() {
@@ -714,5 +714,141 @@ describe('SessionManager takeoverThreadId guard (#9527)', () => {
       mgr = manager(f)
       assert.throws(() => mgr.createSession({ provider: 'claude-sdk', cwd: f.cwd, takeoverThreadId: 'outside-thread' }), /app-server provider/)
     } finally { mgr?.destroyAll(); f.cleanup() }
+  })
+})
+
+// #8744 — an explicit list of verified Codex versions, the same version on both sides of a
+// restore, and a plain note at session start when a session cannot be restored.
+const bd = (o) => ({ totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, ...o })
+const ua = (f, v) => ({ ...f.init, userAgent: `Codex Desktop/${v} (Mac OS 27.0.1; arm64) chroxy` })
+const noteOf = (messages) => messages.filter(m => m.type === 'system' && /cannot be restored/.test(m.content))
+describe('verified Codex versions for native restore (#8744)', () => {
+  it('lists exactly the checked versions and accepts only those', () => {
+    assert.deepEqual([...NATIVE_RESUME_VERIFIED_VERSIONS], ['0.154.0', '0.163.0'])
+    assert.equal(Object.isFrozen(NATIVE_RESUME_VERIFIED_VERSIONS), true)
+    for (const v of ['0.154.0', '0.163.0']) assert.equal(isNativeResumeVersionVerified(v), true, v)
+    for (const v of ['0.164.0', '0.153.9', '0.163.0-alpha.1', '', null, undefined, 163, {}]) assert.equal(isNativeResumeVersionVerified(v), false, String(v))
+  })
+  it('validateLocator accepts each listed saved version and refuses the rest', async () => {
+    const f = fixture()
+    try {
+      const locator = await saved(f)
+      for (const v of NATIVE_RESUME_VERIFIED_VERSIONS) assert.equal(validateLocator({ ...locator, binaryVersion: v }, 'approve').binaryVersion, v)
+      for (const v of ['0.164.0', '0.153.9', '', null, 154]) {
+        assert.throws(() => validateLocator({ ...locator, binaryVersion: v }, 'approve'), e => e.code === 'CODEX_NATIVE_VERSION_UNVERIFIED', String(v))
+      }
+    } finally { f.cleanup() }
+  })
+  it('validateLocator names both versions when the saved and serving versions differ', async () => {
+    const f = fixture()
+    try {
+      const locator = await saved(f)
+      assert.throws(() => validateLocator(locator, 'approve', '0.163.0'), e => e.code === 'CODEX_NATIVE_VERSION_UNVERIFIED' && e.message.includes('0.154.0') && e.message.includes('0.163.0'))
+      assert.equal(validateLocator(locator, 'approve', '0.154.0'), locator)
+    } finally { f.cleanup() }
+  })
+  it('the resume response seen live on 0.163.0 (four extra fields) still passes validateEcho', () => {
+    const f = fixture()
+    try {
+      const live = { ...f.echo, collaborationMode: { mode: 'default' }, initialTurnsPage: { data: [], nextCursor: null }, itemsBackwardsCursor: null, turnsBackwardsCursor: null }
+      assert.equal(validateEcho(live), live)
+    } finally { f.cleanup() }
+  })
+  it('a session on 0.163.0 captures a locator, says nothing, and restores on 0.163.0', async () => {
+    const f = fixture()
+    try {
+      f.initialize(ua(f, '0.163.0'))
+      const first = f.session(), notes = []; first.on('message', m => notes.push(m))
+      await first.start()
+      const locator = first.nativeResumeState
+      assert.equal(locator.binaryVersion, '0.163.0')
+      assert.equal(noteOf(notes).length, 0, 'a restorable session gets no note')
+      await first.destroy(); f.calls.length = 0
+      const s = f.session({ nativeResume: locator, isRestore: true })
+      await s.start()
+      assert.equal(s.providerRuntimeCapabilities.nativeResume, true)
+      assert.equal(rpc(f)[0][0], 'thread/resume')
+      for (const [k, v] of Object.entries(resumeParams(locator))) assert.deepEqual(rpc(f)[0][1][k], v, k)
+      assert.equal(rpc(f)[0][1].threadId, 'native-original')
+      assert.equal(rpc(f)[0][1].sandbox, 'read-only')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+  for (const [savedV, runningV] of [['0.154.0', '0.163.0'], ['0.163.0', '0.154.0']]) it(`refuses to restore a session saved on ${savedV} while ${runningV} is running`, async () => {
+    const f = fixture()
+    try {
+      f.initialize(ua(f, savedV))
+      const locator = await saved(f)
+      f.initialize(ua(f, runningV))
+      const s = f.session({ nativeResume: locator, isRestore: true })
+      await assert.rejects(s.start(), e => e.code === 'CODEX_NATIVE_VERSION_UNVERIFIED' && e.message.includes(savedV) && e.message.includes(runningV) && /history stays readable/.test(e.message) && /new session/.test(e.message))
+      assert.equal(rpc(f).length, 0, 'no native request was sent')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+  it('an unlisted running version captures no locator and says so exactly once', async () => {
+    const f = fixture()
+    try {
+      f.initialize(ua(f, '0.164.0'))
+      const s = f.session(), notes = []; s.on('message', m => notes.push(m))
+      await s.start()
+      assert.equal(s.nativeResumeState, null)
+      assert.equal(noteOf(notes).length, 1)
+      const text = noteOf(notes)[0].content
+      assert.ok(text.includes('0.164.0') && text.includes('0.154.0') && text.includes('0.163.0'), text)
+      assert.ok(!/locator/i.test(text), 'no internal names')
+      assert.equal(typeof noteOf(notes)[0].timestamp, 'number')
+      await s.sendMessage('one'); await s.sendMessage('two')
+      s._captureNativeStart(f.echo, f.init) // a second capture attempt must stay silent
+      assert.equal(noteOf(notes).length, 1, 'not repeated on later turns')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+  it('an unsupported permission mode says so with its own reason', async () => {
+    const f = fixture()
+    try {
+      f.initialize(ua(f, '0.163.0'))
+      const s = f.session({ permissionMode: 'auto' }), notes = []; s.on('message', m => notes.push(m))
+      await s.start()
+      assert.equal(s.nativeResumeState, null)
+      assert.equal(noteOf(notes).length, 1)
+      assert.ok(/permission mode/.test(noteOf(notes)[0].content), noteOf(notes)[0].content)
+      assert.ok(!/0\.164|only checked/.test(noteOf(notes)[0].content), 'not the version reason')
+      await s.destroy()
+    } finally { f.cleanup() }
+  })
+  it('the note is kept in history once and is not re-added by a history replay', async () => {
+    const f = fixture(); let mgr
+    try {
+      f.initialize(ua(f, '0.164.0'))
+      mgr = manager(f)
+      const id = mgr.createSession({ provider: 'test-native-resume', cwd: f.cwd, name: 'Unlisted version', codexSandbox: 'read-only' })
+      await ManagedNativeFixture.last.startPromise; await settle()
+      await mgr.getSession(id).session.sendMessage('second turn')
+      const count = async () => (await mgr.getFullHistoryAsync(id)).entries.filter(e => e.messageType === 'system' && /cannot be restored/.test(e.content)).length
+      assert.equal(await count(), 1)
+      assert.equal(await count(), 1, 'replaying history does not add another')
+    } finally { mgr?.destroyAll(); f.cleanup() }
+  })
+  // The sequence seen live on 0.163.0: the first thread/tokenUsage/updated after a resume repeats
+  // the saved totals, then the turn's own notification follows with a larger cumulative total.
+  for (const [label, repeatTurn] of [['carrying the previous turn id', 'turn-previous'], ['carrying the new turn id', 'turn-next']]) it(`after a resume, a repeated usage update ${label} is not double counted`, async () => {
+    const f = fixture()
+    try {
+      const locator = await saved(f)
+      const savedTotals = bd({ inputTokens: 1000, outputTokens: 10, totalTokens: 1010 })
+      locator.threadTotals = savedTotals
+      const s = f.session({ nativeResume: locator, isRestore: true }), got = []
+      s.on('result', d => got.push(d.usage))
+      await s.start(); await s.sendMessage('go')
+      const update = (turnId, total, last) => s._onNotification({ method: 'thread/tokenUsage/updated', params: { threadId: locator.threadId, turnId, tokenUsage: { total, last } } })
+      update(repeatTurn, savedTotals, bd({ inputTokens: 900, outputTokens: 9, totalTokens: 909 }))
+      update('turn-next', bd({ inputTokens: 1300, outputTokens: 25, totalTokens: 1325 }), bd({ inputTokens: 300, outputTokens: 15, totalTokens: 315 }))
+      s._onNotification({ method: 'turn/completed', params: { threadId: locator.threadId, turn: { id: 'turn-next', items: [], status: 'completed', error: null, durationMs: 1 } } })
+      await s.destroy()
+      assert.equal(got.length, 1)
+      assert.deepEqual([got[0].input_tokens, got[0].output_tokens], [300, 15])
+      for (const v of Object.values(got[0])) if (typeof v === 'number') assert.ok(v >= 0, 'no negative usage')
+    } finally { f.cleanup() }
   })
 })

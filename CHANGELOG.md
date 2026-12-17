@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Codex sessions now survive a Chroxy server restart on Codex 0.163.0, not only 0.154.0: the list of Codex versions checked for restoring a saved session is now explicit, and a session is restored only by the same version that saved it. A session that cannot be restored (an unchecked Codex version, or a permission mode that does not support it) now says so in its chat when it starts, with the reason, and a refused restore names the version it was saved with and the version now running (#8744).
 - A Codex patch the person declined or that failed to apply, and a Gemini tool call that failed, now reach clients as errors (`isError` on the tool result); before, the result looked like a success, so the card was not styled as a failure and the dashboard's Follow mode treated the file as changed.
 - Dashboard: the New Session permission select lists Plan by the provider chosen in the dialog, not by whether the daemon has a session, and shows it disabled with the reason where that provider has no plan mode (#9729).
 - `GET /diagnostics` reports each live session's last activity time; it was always empty, so the dashboard's Diagnostics tab showed "No activity recorded" for every session (#6786).

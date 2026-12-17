@@ -320,9 +320,19 @@ reviewer, model and reasoning effort before accepting input. Resume sends no
 model, effort or instruction override and never rebuilds native context from the
 displayed Chroxy history.
 
-The initial compatibility contract is Codex **0.154.0** on macOS or Linux with a
-verifiable OS machine identity. Other binary versions may create fresh sessions,
-but native restart continuity remains unknown until their contract is verified.
+The compatibility contract is an explicit list of verified Codex versions
+(`NATIVE_RESUME_VERIFIED_VERSIONS` in `codex-native-resume.js`): **0.154.0** and
+**0.163.0**, on macOS or Linux with a verifiable OS machine identity. It is a
+list, never a range or "at least". A session records the Codex version it was
+saved with, and is restored only when that version is on the list and is the
+same version that is running; a session saved on one listed version is not
+resumed by the other, because that pairing was never checked. Other binary
+versions may create fresh sessions, but native restart continuity remains
+unknown until their contract is verified and added to the list. Permission modes
+other than approve, plan and acceptEdits (the auto-style modes) are not
+restored natively. A session that cannot be restored says so in its chat when it
+starts, with the reason (the Codex version or the permission mode), instead of
+only after a restart.
 A missing native thread, changed ownership, unknown policy or incompatible
 settings leaves the original conversation in failed-restore attention state.
 Retry uses its original native identity; creating a replacement requires an
