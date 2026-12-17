@@ -109,22 +109,55 @@ function headerEntry(header, key) {
   return null
 }
 
-/** Split on commas that are not inside parentheses, so `Bash(a, b)` stays one entry. */
+/** Plain split on every comma, each part trimmed and unquoted on its own. */
+function plainSplit(text) {
+  return text.split(',').map(item => unquote(item.trim()).trim()).filter(item => item !== '')
+}
+
+/**
+ * Split a tools list on commas that are not inside balanced parentheses (so
+ * `Bash(a, b)` stays one entry) and not inside a quoted item (a quote opens only at
+ * the start of an item). Each item is unquoted on its own; an item that was wholly
+ * quoted and still holds commas outside parentheses once unquoted is split again
+ * (`["Read, Write"]` is two tools). When the scan ends inside an open parenthesis or
+ * quote the text is not well formed, so it falls back to a plain comma split and
+ * no tool name is lost.
+ */
 function splitList(text) {
-  const items = []
+  const parts = []
   let depth = 0
+  let quote = null
   let start = 0
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
-    if (c === '(') depth++
-    else if (c === ')') { if (depth > 0) depth-- }
-    else if (c === ',' && depth === 0) {
-      items.push(text.slice(start, i))
+    if (quote) {
+      if (c === quote) quote = null
+    } else if ((c === '"' || c === "'") && text.slice(start, i).trim() === '') {
+      quote = c
+    } else if (c === '(') {
+      depth++
+    } else if (c === ')') {
+      if (depth > 0) depth--
+    } else if (c === ',' && depth === 0) {
+      parts.push(text.slice(start, i))
       start = i + 1
     }
   }
-  items.push(text.slice(start))
-  return items.map(item => unquote(item.trim()).trim()).filter(item => item !== '')
+  if (depth > 0 || quote) return plainSplit(text)
+  parts.push(text.slice(start))
+  const items = []
+  for (const part of parts) {
+    const trimmed = part.trim()
+    const inner = unquote(trimmed).trim()
+    if (inner !== trimmed && inner.length < trimmed.length) {
+      // Wholly quoted: split it again when it holds commas outside parentheses.
+      const again = splitList(inner)
+      items.push(...again)
+    } else if (inner !== '') {
+      items.push(inner)
+    }
+  }
+  return items.filter(item => item !== '')
 }
 
 /**

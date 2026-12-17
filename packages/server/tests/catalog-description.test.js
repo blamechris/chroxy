@@ -81,6 +81,31 @@ describe('parseAgentFile (#6777)', () => {
     ['a nested tools key is not the header\'s', hdr('meta:', '  tools: Bash', '  model: haiku'), {}],
     ['no tools and no model', hdr('name: a', 'description: d'), {}],
   ]
+  // splitList table (#6777 correction 2): quotes, parentheses, and malformed text.
+  const splitCases = [
+    ['flow list, double quotes', '["Read", "Write"]', ['Read', 'Write']],
+    ['flow list, single quotes', "['Read', 'Write']", ['Read', 'Write']],
+    ['flow list, mixed quotes', '["Read", \'Write\', Grep]', ['Read', 'Write', 'Grep']],
+    ['flow list, bare', '[Read, Write]', ['Read', 'Write']],
+    ['scalar list', 'Read, Write', ['Read', 'Write']],
+    ['wholly quoted scalar', '"Read, Write"', ['Read', 'Write']],
+    ['parenthesised commas, then another tool', 'Bash(git log:*, git diff:*), Read', ['Bash(git log:*, git diff:*)', 'Read']],
+    ['parenthesised commas in a flow list', '[Bash(a, b), "Read"]', ['Bash(a, b)', 'Read']],
+    ['empty flow list', '[]', undefined],
+    ['a single item', 'Read', ['Read']],
+    ['a quoted item holding a comma (flow list)', '["Read, Write"]', ['Read', 'Write']],
+    ['a quoted item holding a comma (single quotes)', "['Read, Write']", ['Read', 'Write']],
+    ['a quoted comma item next to another', '["a, b", "c"]', ['a', 'b', 'c']],
+    ['a quoted item holding a parenthesised comma', '["Bash(a, b)", "Read"]', ['Bash(a, b)', 'Read']],
+    ['an unclosed parenthesis falls back to a plain split', 'Bash(a, Read', ['Bash(a', 'Read']],
+    ['an unclosed quote loses no tool name', '["Read, Write]', ['"Read', 'Write']],
+  ]
+  for (const [name, value, expected] of splitCases) {
+    it(`tools list: ${name}`, () => {
+      assert.deepEqual(parseAgentFile(hdr('tools: ' + value)).tools, expected)
+    })
+  }
+
   for (const [name, input, expected] of tableCases) {
     it(name, () => {
       const parsed = parseAgentFile(input)

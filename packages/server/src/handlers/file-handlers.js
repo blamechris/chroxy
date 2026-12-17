@@ -9,6 +9,7 @@ import { resolveSession, sendError } from '../handler-utils.js'
 import { authorizedFor } from '../connection-authority.js'
 import { loggerForSession } from '../logger.js'
 import { isBoundClient } from '../environments/authority.js'
+import { buildAgentDetailReply } from '../ws-file-ops/agent-detail-reply.js'
 
 /**
  * #6541 — file/git MUTATION gate: reject pairing-bound (share-a-session) tokens.
@@ -218,14 +219,7 @@ function handleGetAgentDetail(ws, client, msg, ctx) {
   const sid = msg.sessionId || client.activeSessionId
   const entry = resolveSession(ctx, msg, client)
   if (isBoundClient(client) && !entry) {
-    ctx.transport.send(ws, {
-      type: 'agent_detail',
-      name: msg.name,
-      source: msg.source,
-      error: 'not_found',
-      ...(msg.requestId ? { requestId: msg.requestId } : {}),
-      ...(sid ? { sessionId: sid } : {}),
-    })
+    ctx.transport.send(ws, buildAgentDetailReply(msg, sid, { error: 'not_found' }))
     return
   }
   const opts = { ...(ctx.runtime.userAgentsDirs ? { userAgentsDirs: ctx.runtime.userAgentsDirs } : {}), projectOnly: isBoundClient(client) }

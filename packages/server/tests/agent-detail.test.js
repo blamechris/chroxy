@@ -303,10 +303,16 @@ describe('get_agent_detail handler authorisation (#6777)', () => {
     const asked = []
     const ctx = makeCtx()
     ctx.sessions.sessionManager.getSession = (id) => { asked.push(id); return id === 'mine' ? { cwd: '/mine', provider: null, session: {} } : { cwd: '/theirs', provider: null, session: {} } }
-    fileHandlers.get_agent_detail({}, { id: 'g', boundSessionId: 'mine', activeSessionId: 'mine' }, { sessionId: 'theirs', name: 'a', source: 'project' }, ctx)
+    const request = { sessionId: 'theirs', name: 'a'.repeat(300), source: 'project', requestId: 'r-1' }
+    fileHandlers.get_agent_detail({}, { id: 'g', boundSessionId: 'mine', activeSessionId: 'mine' }, request, ctx)
     // The bound connection is refused: not_found, and the other session's directory is never read.
     assert.deepEqual(ctx.sent.map(m => m.error), ['not_found'])
     assert.deepEqual(ctx.calls, [])
+    // The refusal cannot be told apart from the ordinary not-found for the same request.
+    const plain = []
+    const ops = createFileOps((_ws, m) => plain.push(m), tmpdir())
+    return ops.getAgentDetail({}, join(tmpdir(), 'chroxy-no-such-project'), 'theirs', request, { userAgentsDirs: [join(tmpdir(), 'chroxy-no-such-agents')], projectOnly: true })
+      .then(() => assert.deepEqual(ctx.sent[0], plain[0]))
   })
 })
 

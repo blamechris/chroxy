@@ -13,6 +13,7 @@ import { isGitRepo } from '../utils/git-repo.js'
 import { validateCwdAllowed } from '../handler-utils.js'
 import { DIRECTORY_LISTING_DENIED_PREFIX, AGENT_DETAIL_LIMITS } from '@chroxy/protocol'
 import { descriptionFromHead, parseAgentFile } from './catalog-description.js'
+import { buildAgentDetailReply } from './agent-detail-reply.js'
 
 const log = createLogger('ws')
 
@@ -904,8 +905,6 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
   }
 
   async function getAgentDetail(ws, cwd, sessionId, request, opts = {}) {
-    const name = clampText(request?.name, AGENT_DETAIL_LIMITS.NAME)
-    const source = request?.source === 'user' ? 'user' : 'project'
     let result
     try {
       result = await computeAgentDetail(cwd, request?.name, request?.source, opts)
@@ -913,10 +912,7 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
       log.error(`Failed to look up agent ${truncateForLog(String(request?.name))}: ${err.message}`)
       result = { error: 'unreadable' }
     }
-    const response = { type: 'agent_detail', name, source, ...result }
-    if (typeof request?.requestId === 'string' && request.requestId) response.requestId = request.requestId
-    if (sessionId) response.sessionId = sessionId
-    sendFn(ws, response)
+    sendFn(ws, buildAgentDetailReply(request, sessionId, result))
   }
 
   /**
