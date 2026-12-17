@@ -522,8 +522,12 @@ export function createAcpSessionClass(rawEntry) {
         // #9735: no turn started, so no turn end will flush what is queued behind
         // this send. Release the next one. `dequeueNextOutgoing` defers its send
         // to the next tick, so a run of refused sends is a chain of ticks and the
-        // stack does not grow with it. (The "not started" refusal above does not
-        // drain: the session cannot send, and destroy() has already cleared the queue.)
+        // stack does not grow with it. The "not started" refusal above does not
+        // drain: a session that cannot send would only refuse each queued item in
+        // turn. After a failed start `_failHeldSends` has already failed the held
+        // sends, and after destroy() the queue is empty; when the agent exits after
+        // it was ready, items queued behind the failing turn stay queued (older
+        // behaviour, tracked separately).
         this._maybeDequeue()
         return
       }
