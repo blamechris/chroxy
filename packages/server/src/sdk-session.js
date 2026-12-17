@@ -3679,8 +3679,11 @@ export class SdkSession extends BaseSession {
    * @protected
    */
   _endAgentFromSnapshot(toolUseId, taskId) {
-    this._finalizeAgentByToolUseId(toolUseId)
-    this._onTaskEndedFromSnapshot(taskId)
+    try {
+      this._finalizeAgentByToolUseId(toolUseId)
+    } finally {
+      this._onTaskEndedFromSnapshot(taskId)
+    }
   }
 
   /**

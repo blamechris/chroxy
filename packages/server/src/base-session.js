@@ -50,9 +50,14 @@ export const BACKGROUND_SNAPSHOT_GRACE_MS = 30 * 1000
  * read yet: nothing is ended and every mark's wait starts again. This does not
  * depend on whether the platform clock counts time asleep: on macOS it does.
  *
- * With a tick and a slack of 5 s, a pause of 10 s or more anywhere in the wait
- * is always seen. A shorter pause can go unseen and then shortens the wait by
- * at most its own length.
+ * With a tick and a slack of 5 s, a pause of more than 10 s anywhere in the
+ * wait is always seen. A shorter pause can go unseen and then shortens the wait
+ * by at most its own length, so an entry ends with at least 20 s of awake time.
+ * Unseen stalls are NOT added up: each tick can hide a stall of up to 10 s, so
+ * a process stalled for seconds at every tick can end an entry with far less
+ * than 30 s of running time. Known limit; what is guaranteed when an entry is
+ * ended is that the process ran within the last 10 s and that no list read in
+ * the last 30 s named the entry.
  */
 export const BACKGROUND_SNAPSHOT_LATE_SLACK_MS = 5 * 1000
 
@@ -3116,6 +3121,9 @@ export class BaseSession extends EventEmitter {
   _restartSnapshotWaitIfPaused(now) {
     const dueAt = this._snapshotTimerDueAt
     this._snapshotTimerDueAt = null
+    // Nothing is waiting (the last mark went with its own stop event): there is
+    // no wait to restart, so say nothing.
+    if (this._snapshotMissingSince.size === 0) return false
     const lateMs = dueAt === null ? 0 : now - dueAt
     if (lateMs <= BACKGROUND_SNAPSHOT_LATE_SLACK_MS) return false
     ;(this._log || log).info(`Waiting on Claude Code's background task list restarted: the daemon did not run for about ${Math.round(lateMs / 1000)}s, so nothing was cleared and the ${BACKGROUND_SNAPSHOT_GRACE_MS / 1000}s wait starts again`)
@@ -3161,8 +3169,13 @@ export class BaseSession extends EventEmitter {
             this._endAgentFromSnapshot(id, rec.taskId)
           } else {
             out.info(`Background shell ${id} cleared: missing from Claude Code's background task list for ${secs}s (not by its own task_notification)`)
-            this.clearBackgroundShell(id)
-            this._onTaskEndedFromSnapshot(id)
+            // The roster hook runs even when a listener of the clear throws, so
+            // the roster and the base tracking cannot disagree.
+            try {
+              this.clearBackgroundShell(id)
+            } finally {
+              this._onTaskEndedFromSnapshot(id)
+            }
           }
         } catch (err) {
           ;(this._log || log).warn(`Clearing ${key} from Claude Code's background task list failed: ${err?.message || err}`)
@@ -3196,8 +3209,11 @@ export class BaseSession extends EventEmitter {
    * @protected
    */
   _endAgentFromSnapshot(toolUseId, taskId) {
-    this._completeAgent(toolUseId)
-    this._onTaskEndedFromSnapshot(taskId)
+    try {
+      this._completeAgent(toolUseId)
+    } finally {
+      this._onTaskEndedFromSnapshot(taskId)
+    }
   }
 
   /**

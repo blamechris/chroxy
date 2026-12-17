@@ -382,6 +382,46 @@ for (const driver of [cliDriver, sdkDriver]) {
       assert.equal(r.timer, true, 'and a timer is armed for it')
     })
 
+    it('a failed end is reported: the warning names the entry and the reason, and carries no description text', async () => {
+      let lines
+      await run({ onSession: (session) => { session.on('agent_completed', () => { throw new Error('listener boom') }) } }, [
+        { run: (session) => { lines = captureLog(session) } },
+        list([]), { advance: GRACE },
+      ])
+      const warned = lines.filter((l) => l.includes('from Claude Code\'s background task list failed: listener boom'))
+      assert.equal(warned.length, 1)
+      assert.ok(warned[0].includes(`agent:${AGENT_TOOL}`), 'names the entry')
+      assert.ok(!warned[0].includes('Probe sleep test'), 'no description text')
+    })
+
+    it('does not show the event as a chat message', async () => {
+      const messages = []
+      await run({ onSession: (session) => { session.on('message', (m) => messages.push(m)) } }, [list([agentEntry()]), list([])])
+      assert.ok(!JSON.stringify(messages).includes('background_tasks_changed'), 'no chat line for the event')
+    })
+
+    it('when the last mark goes with its own stop event, a stale tick that runs late logs no restart and arms nothing', async () => {
+      const r = {}
+      let lines
+      await run({ shell: false }, [
+        { run: (session) => { lines = captureLog(session) } },
+        list([]),
+        { type: 'system', subtype: 'task_notification', task_id: AGENT_TASK, tool_use_id: AGENT_TOOL, status: 'completed' },
+        { run: (session, clock) => {
+          r.marks = session._snapshotMissingSince.size
+          clock.jump(13000) // the tick due at 5 s runs 8 s late
+          if (driver.name === 'claude-sdk') session._sweepSnapshotMissing()
+          r.restarted = lines.filter((l) => l.includes('restarted'))
+          r.timer = session._snapshotTimer
+          r.due = session._snapshotTimerDueAt
+        } },
+      ])
+      assert.equal(r.marks, 0)
+      assert.deepEqual(r.restarted, [])
+      assert.equal(r.timer, null)
+      assert.equal(r.due, null)
+    })
+
     it('a re-registered task id does not inherit the old task\'s mark', async () => {
       const r = {}
       await run({}, [list([shellEntry()]), { run: (session, clock) => {
@@ -790,4 +830,62 @@ describe('claude-sdk: an entry that is only marked still counts as live work at 
       session.destroy()
     }
   })
+})
+
+describe('claude-sdk: the live-task roster stays in step when a listener of an end throws (#7397)', () => {
+  let ctx
+  afterEach(() => { ctx?.cleanup(); ctx = null; mock.timers.reset() })
+
+  it('an agent whose agent_completed listener throws is gone from the roster and the tracking, and the shell is still ended', async () => {
+    const r = {}
+    ctx = await sdkDriver.run({}, [list([]), { run: (session, clock) => {
+      r.before = session._liveBackgroundTasks.has(AGENT_TASK)
+      session.on('agent_completed', () => { throw new Error('listener boom') })
+      clock.advance(GRACE)
+      r.roster = session._liveBackgroundTasks.has(AGENT_TASK)
+      r.state = trackedState(session)
+    } }])
+    assert.equal(r.before, true, 'the roster held the task before the sweep')
+    assert.equal(r.roster, false)
+    assert.deepEqual(r.state, NONE)
+  })
+
+  it('a shell whose background_work_changed listener throws is gone from the roster and the tracking, and the agent was ended', async () => {
+    const r = {}
+    ctx = await sdkDriver.run({}, [list([]), { run: (session, clock) => {
+      session._liveBackgroundTasks.set(SHELL_TASK, { taskId: SHELL_TASK })
+      session.on('background_work_changed', () => { throw new Error('listener boom') })
+      clock.advance(GRACE)
+      r.roster = session._liveBackgroundTasks.has(SHELL_TASK)
+      r.state = trackedState(session)
+    } }])
+    assert.equal(r.roster, false)
+    assert.deepEqual(r.state, NONE)
+  })
+})
+
+describe('the default clock is monotonic: a change to the system clock cannot shorten the wait (#7397)', () => {
+  afterEach(() => mock.timers.reset())
+
+  for (const [name, make] of [
+    ['claude-cli', () => new CliSession({ cwd: '/tmp' })],
+    ['claude-sdk', () => new SdkSession({ cwd: '/tmp', stateFilePath: tmpStateFile() })],
+  ]) {
+    it(`${name}: moving the wall clock forward ten minutes ends nothing (no test clock installed)`, () => {
+      mock.timers.enable({ apis: ['setTimeout', 'Date'] })
+      const session = make()
+      try {
+        session.trackBackgroundShell({ shellId: SHELL_TASK, command: 'sleep 45' })
+        session._reconcileBackgroundTasksFromSnapshot(list([]))
+        assert.equal(session._snapshotMissingSince.size, 1)
+        mock.timers.setTime(Date.now() + 10 * 60 * 1000)
+        session._snapshotTimerDueAt = null
+        session._sweepSnapshotMissing()
+        assert.deepEqual(session.getTrackedBackgroundShellIds(), [SHELL_TASK])
+      } finally {
+        session.removeAllListeners()
+        mock.timers.reset()
+      }
+    })
+  }
 })
