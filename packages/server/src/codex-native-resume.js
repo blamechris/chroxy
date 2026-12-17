@@ -104,7 +104,8 @@ export function nativeVersionRefusal(savedVersion, servingVersion) {
   const checked = NATIVE_RESUME_VERIFIED_VERSIONS.join(', ')
   const now = text(servingVersion) ? `Codex ${servingVersion}` : 'an unknown Codex version'
   if (servingVersion !== undefined && !isNativeResumeVersionVerified(servingVersion)) {
-    return `${now} is running now, and this server has only checked saved-session restore on Codex ${checked}. The session's history stays readable; start a new session to continue.`
+    const saved = text(savedVersion) ? `this session was saved with Codex ${savedVersion}; ` : ''
+    return `${saved}${now} is running now, and this server has only checked saved-session restore on Codex ${checked}. The session's history stays readable; start a new session to continue.`
   }
   const was = text(savedVersion) ? `Codex ${savedVersion}` : 'an unknown Codex version'
   if (!isNativeResumeVersionVerified(savedVersion)) {

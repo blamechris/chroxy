@@ -328,11 +328,16 @@ saved with, and is restored only when that version is on the list and is the
 same version that is running; a session saved on one listed version is not
 resumed by the other, because that pairing was never checked. Other binary
 versions may create fresh sessions, but native restart continuity remains
-unknown until their contract is verified and added to the list. Permission modes
-other than approve, plan and acceptEdits (the auto-style modes) are not
-restored natively. A session that cannot be restored says so in its chat when it
-starts, with the reason (the Codex version or the permission mode), instead of
-only after a restart.
+unknown until their contract is verified and added to the list. A session that
+cannot be restored says so once in its chat when it starts, with a reason that
+is true for the cause: the Codex version has not been checked; this server could
+not verify the machine identity (supported on macOS and Linux) or resolve the
+working directory or Codex data directory; or, for anything else, that it could
+not verify what restoring needs. Permission modes other than Approve, Plan and
+Accept Edits (the auto-style modes) are not restorable *while the session is in
+them*: the locator is still saved, so a session started in Auto becomes
+restorable again once it is switched to a supported mode before the restart, and
+a session switched into Auto gets the same note once.
 A missing native thread, changed ownership, unknown policy or incompatible
 settings leaves the original conversation in failed-restore attention state.
 Retry uses its original native identity; creating a replacement requires an
