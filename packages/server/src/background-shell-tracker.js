@@ -88,6 +88,18 @@ export class BackgroundShellTracker {
   }
 
   /**
+   * #7397: the id of EVERY tracked shell, including ones the mtime sweep marked
+   * `quiesced` (which `getPendingBackgroundShells` hides from the banner but
+   * which still count for liveness). Reconciling against Claude Code's own list
+   * must see the same set that keeps the session busy.
+   *
+   * @returns {string[]}
+   */
+  getTrackedBackgroundShellIds() {
+    return Array.from(this._pendingBackgroundShells.keys())
+  }
+
+  /**
    * #4307: record a new pending background shell. Idempotent on shellId —
    * re-registering an existing id is a no-op (preserves the original
    * startedAt + command). Emits `background_work_changed` with the full

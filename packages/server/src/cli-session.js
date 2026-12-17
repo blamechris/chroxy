@@ -1636,10 +1636,20 @@ export class CliSession extends BaseSession {
                 // safe: `task_notification` can arrive.
                 authoritative: true,
               })
+              // #7397: the one message that names both ids, so a later
+              // `background_tasks_changed` list can be matched to this agent.
+              this._noteAgentTaskId(data.tool_use_id, data.task_id)
             }
           } else {
             this._completeAgent(data.tool_use_id)
           }
+        } else if (data.subtype === 'background_tasks_changed') {
+          // #7397: Claude Code's full list of background tasks, sent on every
+          // change. Used only to end tracked entries it no longer names (the
+          // safety net for a missed `task_notification`); see
+          // `_reconcileBackgroundTasksFromSnapshot`. Not chroxy's own
+          // `background_tasks_changed` session event, which is claude-tui's.
+          this._reconcileBackgroundTasksFromSnapshot(data)
         } else if (data.subtype === 'status') {
           // #8153 (review nit): mirrors SdkSession's 'status' branch —
           // `SDKStatusMessage` carries no `message`/`text` field, just

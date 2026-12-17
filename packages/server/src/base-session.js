@@ -16,6 +16,7 @@ import {
 } from './skills-loader.js'
 import { SkillsManager } from './skills-manager.js'
 import { BackgroundShellTracker } from './background-shell-tracker.js'
+import { parseBackgroundTasksSnapshot } from './background-task-snapshot.js'
 import { deriveBusyReason } from './session-busy-state.js'
 import { isOperatorTimeoutInRange } from './duration.js'
 import { createLogger } from './logger.js'
@@ -799,6 +800,13 @@ export class BaseSession extends EventEmitter {
     // boolean, so two shifts landing before the tick cannot clear each other.
     this._dequeuesInFlight = 0
     this._activeAgents = new Map()
+    // #7397: toolUseId -> the provider's `task_id` for the same task, recorded
+    // from `task_started` (which carries both). `_activeAgents` is keyed by
+    // `tool_use_id`, the id space of the tool call, whereas Claude Code's
+    // `background_tasks_changed` list names tasks by `task_id`; this map is the
+    // only bridge between the two. Kept beside `_activeAgents`, never on its
+    // records: those are spread onto the wire (`agent_spawned` replay).
+    this._agentTaskIds = new Map()
     this._resultTimeout = null
     // #3899: parallel hard-cap setTimeout handle. Armed alongside
     // `_resultTimeout` on every activity reset, cleared in lockstep.
@@ -1272,6 +1280,15 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
+   * #7397: ids of every tracked background shell (quiesced ones included).
+   *
+   * @returns {string[]}
+   */
+  getTrackedBackgroundShellIds() {
+    return this._backgroundShellTracker.getTrackedBackgroundShellIds()
+  }
+
+  /**
    * #5936: current depth of the outgoing-message queue. Read-only snapshot for
    * tests + any caller that wants to reflect queued state without reaching into
    * `_outgoingQueue` directly.
@@ -1588,6 +1605,7 @@ export class BaseSession extends EventEmitter {
       // session is being destroyed, its clients drop its state wholesale, and
       // the listeners come off on the next line anyway.
       this._activeAgents.clear()
+      this._agentTaskIds.clear()
       const removed = super.removeAllListeners()
       // A turn aborted by this teardown can still emit 'error' after the
       // listeners are gone; with none attached that throws ERR_UNHANDLED_ERROR.
@@ -2863,6 +2881,7 @@ export class BaseSession extends EventEmitter {
     if (typeof toolUseId !== 'string' || !toolUseId) return
     if (!this._activeAgents.has(toolUseId)) return
     this._activeAgents.delete(toolUseId)
+    this._agentTaskIds.delete(toolUseId)
     // #7396: `reason` is present only when the session ENDED the agent itself
     // (a watchdog gave up waiting for the provider's signal) rather than the
     // provider reporting it finished. In-process only: the wire message is built
@@ -2898,9 +2917,94 @@ export class BaseSession extends EventEmitter {
     for (const toolUseId of [...this._activeAgents.keys()]) {
       if (exempt && exempt.has(toolUseId)) continue
       this._activeAgents.delete(toolUseId)
+      this._agentTaskIds.delete(toolUseId)
       this.emit('agent_completed', { toolUseId })
     }
   }
+
+  /**
+   * #7397: remember which provider `task_id` a tracked agent's `tool_use_id`
+   * stands for. Called from `task_started` only, the one message that carries
+   * both ids for the same task. Ignored unless the agent is tracked, so the
+   * map can never outlive `_activeAgents`.
+   *
+   * @param {unknown} toolUseId
+   * @param {unknown} taskId
+   * @protected
+   */
+  _noteAgentTaskId(toolUseId, taskId) {
+    if (typeof toolUseId !== 'string' || !toolUseId) return
+    if (typeof taskId !== 'string' || !taskId) return
+    if (!this._activeAgents.has(toolUseId)) return
+    this._agentTaskIds.set(toolUseId, taskId)
+  }
+
+  /**
+   * #7397: end tracked background work that Claude Code's full-list
+   * `background_tasks_changed` event no longer names. REMOVAL ONLY: an id in
+   * the list that is not tracked changes nothing, and nothing is ever added.
+   *
+   * Each tracker is compared ONLY with the list entries of its own
+   * `task_type` (`local_agent` -> agents, `local_bash` -> shells); an entry of
+   * any other type removes nothing. A list that is not well formed is ignored
+   * whole (see `parseBackgroundTasksSnapshot`).
+   *
+   *   - Shells: `_pendingBackgroundShells` is keyed by the id of the
+   *     "Command running in background with ID: <id>" tool_result, which IS the
+   *     task's `task_id` (#8302 already clears by `task_id` on that basis), and
+   *     only backgrounded shells are ever tracked. Cleared through
+   *     `clearBackgroundShell`, the same call a `task_notification` makes.
+   *   - Agents: `_activeAgents` holds foreground agents too and is keyed by
+   *     `tool_use_id`. Only an entry the provider itself confirmed as
+   *     backgrounded (`backgroundConfirmed`, set from `task_started`'s
+   *     `is_backgrounded`) AND whose `task_id` was recorded from that same
+   *     `task_started` is ever compared. A foreground agent, or one whose
+   *     `task_id` is unknown, is left alone. Ended through
+   *     `_endAgentFromSnapshot`, which defaults to `_completeAgent`, the call
+   *     a `task_notification` makes.
+   *
+   * @param {unknown} data - the system message
+   * @protected
+   */
+  _reconcileBackgroundTasksFromSnapshot(data) {
+    const snapshot = parseBackgroundTasksSnapshot(data)
+    if (!snapshot) return
+    const out = this._log || log
+    for (const [toolUseId, agent] of [...this._activeAgents]) {
+      if (agent?.backgroundConfirmed !== true) continue
+      const taskId = this._agentTaskIds.get(toolUseId)
+      if (!taskId || snapshot.agentTaskIds.has(taskId)) continue
+      out.info(`Background agent ${toolUseId} (task ${taskId}) cleared: no longer in Claude Code's background task list (not by its own task_notification)`)
+      this._endAgentFromSnapshot(toolUseId, taskId)
+    }
+    for (const shellId of this.getTrackedBackgroundShellIds()) {
+      if (snapshot.shellTaskIds.has(shellId)) continue
+      out.info(`Background shell ${shellId} cleared: no longer in Claude Code's background task list (not by its own task_notification)`)
+      this.clearBackgroundShell(shellId)
+      this._onTaskEndedFromSnapshot(shellId)
+    }
+  }
+
+  /**
+   * #7397: end one agent the snapshot no longer lists. Overridable so a
+   * provider can run the rest of its own `task_notification` path.
+   *
+   * @param {string} toolUseId
+   * @param {string} taskId
+   * @protected
+   */
+  _endAgentFromSnapshot(toolUseId, taskId) {
+    this._completeAgent(toolUseId)
+    this._onTaskEndedFromSnapshot(taskId)
+  }
+
+  /**
+   * #7397: hook for provider-held per-task state keyed by `task_id`.
+   *
+   * @param {string} _taskId
+   * @protected
+   */
+  _onTaskEndedFromSnapshot(_taskId) {}
 
   /**
    * #7340: record a spawned subagent and announce it. Shared by every provider
