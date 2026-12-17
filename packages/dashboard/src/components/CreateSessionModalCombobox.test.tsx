@@ -177,11 +177,14 @@ describe('CreateSessionModal combobox keyboard (#1477)', () => {
     })
     const cwdInput = screen.getByLabelText('Working directory') as HTMLInputElement
     fireEvent.focus(cwdInput)
+    cwdInput.focus()
     fireEvent.keyDown(cwdInput, { key: 'ArrowDown' })
-    // fireEvent returns false when preventDefault was called.
-    const notPrevented = fireEvent.keyDown(cwdInput, { key: 'Tab' })
-    expect(notPrevented).toBe(false)
+    // The dialog's focus trap prevents every Tab it handles, so the return value no longer
+    // shows that the combobox took this one. A Tab the combobox took (it called
+    // preventDefault first) is left alone by the trap, so focus stays on the field.
+    fireEvent.keyDown(cwdInput, { key: 'Tab' })
     expect(cwdInput.value).toBe('/home/user/projects/api/')
+    expect(document.activeElement, 'the combobox took the Tab, so focus stays on Working directory').toBe(cwdInput)
   })
 
   // #8084 — `handleCwdKeyDown`'s Tab-completion branch did not exclude
@@ -233,12 +236,14 @@ describe('CreateSessionModal combobox keyboard (#1477)', () => {
 
   it('Tab with a stale highlight past the end of a shrunk list does not throw or complete (#8227)', () => {
     const { cwdInput } = renderWithShrinkingList()
-    // React reports a throwing handler asynchronously, so also pin that the
-    // handler did not reach its preventDefault (focus must be free to move).
-    let notPrevented = false
-    expect(() => { notPrevented = fireEvent.keyDown(cwdInput, { key: 'Tab' }) }).not.toThrow()
-    expect(notPrevented, 'stale-highlight Tab must not be prevented').toBe(true)
+    // The dialog's focus trap prevents every Tab it handles, so the return value is no longer
+    // the observable for "the combobox did not take this Tab"; focus moving on is.
+    cwdInput.focus()
+    expect(document.activeElement).toBe(cwdInput)
+    expect(() => { fireEvent.keyDown(cwdInput, { key: 'Tab' }) }).not.toThrow()
     expect(cwdInput.value).toBe('')
+    expect(document.activeElement, 'stale-highlight Tab moves focus to the next Tab stop, Browse directories')
+      .toBe(screen.getByRole('button', { name: 'Browse directories' }))
   })
 
   it('Enter with a stale highlight past the end of a shrunk list does not throw, change cwd or submit (#8227)', () => {
