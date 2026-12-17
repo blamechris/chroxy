@@ -7,6 +7,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react'
 import type { ToolResultImage } from '@chroxy/store-core'
 import { ToolBubble } from './ToolBubble'
+import { ToolGroup } from './ToolGroup'
 import { INITIAL_THUMBNAIL_LIMIT } from './ToolResultImageGrid'
 import { installThumbnailStubs, type ThumbnailStubs } from '../utils/tool-image-thumbnail-stubs'
 
@@ -1215,5 +1216,69 @@ describe('ToolBubble — replayed running tool shows its input when expanded (#9
     const preview = screen.getByTestId('tool-input-partial-rp-6')
     expect(preview).toHaveTextContent('from-partial')
     expect(preview.textContent).not.toContain('from-input')
+  })
+})
+
+// #9744 — a failed result is marked on a lone bubble the way a grouped entry is.
+describe('ToolBubble failed result (#9744)', () => {
+  const props = { toolName: 'Read', toolUseId: 'fail-1', input: '/x', result: 'User denied' }
+
+  it('marks a failed result on a lone bubble and on a grouped entry alike', () => {
+    const { unmount } = render(<ToolBubble {...props} resultIsError />)
+    const bubble = screen.getByTestId('tool-bubble-fail-1')
+    expect(bubble).toHaveClass('tool-bubble--error')
+    expect(bubble).toHaveAttribute('data-error', 'true')
+    expect(screen.getByTestId('tool-bubble-error-fail-1')).toHaveTextContent('✕')
+    expect(screen.getByText('tool failed')).toBeInTheDocument()
+    unmount()
+
+    const msgs = ['a', 'b'].map(id => ({
+      id, type: 'tool_use' as const, content: '', timestamp: 0, tool: 'Read',
+      toolResult: 'User denied', toolResultIsError: id === 'a',
+    }))
+    render(<ToolGroup messages={msgs} isActive={false} />)
+    fireEvent.click(screen.getByRole('button', { name: /Read/ }))
+    const entry = screen.getByTestId('tool-group-entry-a')
+    expect(entry).toHaveClass('tool-group-entry--error')
+    expect(entry).toHaveAttribute('data-error', 'true')
+    expect(screen.getAllByText('tool failed')).toHaveLength(1)
+  })
+
+  it('marks a failed result that carries only images', () => {
+    const images = [{ mediaType: 'image/png', data: 'AAAA' }]
+    render(<ToolBubble toolName="Read" toolUseId="fail-1" resultImages={images} resultIsError />)
+    expect(screen.getByTestId('tool-bubble-fail-1')).toHaveClass('tool-bubble--error')
+    expect(screen.getByText('tool failed')).toBeInTheDocument()
+  })
+
+  it('shows the mark in the collapsed state', () => {
+    render(<ToolBubble {...props} resultIsError />)
+    expect(screen.getByTestId('tool-bubble-fail-1')).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.getByTestId('tool-bubble-error-fail-1')).toBeInTheDocument()
+  })
+
+  it('a call cut off with its turn keeps its own mark and wins over failed', () => {
+    render(<ToolBubble {...props} resultIsError terminatedReason="permission_mode_switch" />)
+    const bubble = screen.getByTestId('tool-bubble-fail-1')
+    expect(bubble).toHaveClass('tool-bubble--terminated')
+    expect(bubble).not.toHaveClass('tool-bubble--error')
+    expect(bubble).not.toHaveAttribute('data-error')
+    expect(screen.queryByText('tool failed')).toBeNull()
+  })
+
+  it('success, running and unrecorded calls are unmarked', () => {
+    const cases: Array<[string, Record<string, unknown>]> = [
+      ['success', {}],
+      ['running', { result: undefined, resultIsError: true }],
+      ['unrecorded', { result: undefined, resultIsError: true, resultsNotRecorded: true }],
+    ]
+    for (const [name, extra] of cases) {
+      const { unmount } = render(<ToolBubble {...props} {...extra} />)
+      const bubble = screen.getByTestId('tool-bubble-fail-1')
+      expect(bubble.className, name).not.toContain('tool-bubble--error')
+      expect(bubble.hasAttribute('data-error'), name).toBe(false)
+      expect(screen.queryByText('tool failed'), name).toBeNull()
+      unmount()
+    }
   })
 })

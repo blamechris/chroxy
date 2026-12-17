@@ -4835,6 +4835,19 @@ button.sidebar-token-view-session-row:hover {
   border-left: 2px solid var(--accent-orange);
 }
 
+/* #9744 — a failed result on a lone tool bubble, the same red the grouped
+   entry uses. --accent-red on --bg-tool-bubble (dark) measures 5.4:1. */
+.tool-bubble--error {
+  background: linear-gradient(var(--accent-red-light), var(--accent-red-light)), var(--bg-tool-bubble);
+  border-left: 2px solid var(--accent-red, #d6685f);
+}
+
+.tool-bubble-error-marker {
+  color: var(--accent-red, #d6685f);
+  font-weight: 600;
+  margin-right: 6px;
+}
+
 .tool-group-entry-name {
   color: var(--accent-purple);
   font-weight: 500;

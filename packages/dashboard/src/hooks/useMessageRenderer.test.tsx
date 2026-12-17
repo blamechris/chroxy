@@ -393,6 +393,15 @@ describe('useMessageRenderer — terminated singleton tool bubble (#7376)', () =
     expect(screen.getByTestId('tool-bubble-terminated-tu-1')).toHaveTextContent('Check whether it took effect before retrying')
   })
 
+  it('hands toolResultIsError to the ToolBubble (#9744)', () => {
+    const msg = toolMsg({ toolResult: 'User denied', toolResultIsError: true })
+    const args = makeArgs({ storeMsgMap: new Map([[msg.id, msg]]) })
+    const { result } = renderHook(() => useMessageRenderer(args))
+    render(<>{result.current({ id: msg.id, type: 'tool_use', content: '', timestamp: 0 } as ChatViewMessage)}</>)
+    expect(screen.getByTestId('tool-bubble-tu-1')).toHaveAttribute('data-error', 'true')
+    expect(screen.getByText('tool failed')).toBeInTheDocument()
+  })
+
   it('POSITIVE CONTROL: an ordinary singleton tool renders no terminated note', () => {
     const msg = toolMsg({})
     const args = makeArgs({ storeMsgMap: new Map([[msg.id, msg]]) })

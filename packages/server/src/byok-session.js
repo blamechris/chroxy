@@ -2012,9 +2012,12 @@ export class ClaudeByokSession extends BaseSession {
     //
     // Only applies when phase 1 completed fully (every block was
     // successfully gated). The mid-gate path above already handled
-    // the partial-gate case and must keep block N's execution — its
-    // gate ran BEFORE the abort tripped, so the user's permission
-    // answer would be wasted if we re-synthesized it here.
+    // the partial-gate case and must keep block N's execution: when its
+    // gate ran BEFORE the abort tripped, the user's permission answer
+    // would be wasted if we re-synthesized it here. When the abort is
+    // what ended that gate (the Stop resolved the waiting prompt as a
+    // deny), the gate decision carries `interruptedByStop` and the
+    // executor's deny path emits the result as stopped (#9744).
     if (signal?.aborted && firstUngatedIndex === toolBlocks.length) {
       fillInterrupted(0)
       firstUngatedIndex = 0
@@ -2064,22 +2067,33 @@ export class ClaudeByokSession extends BaseSession {
     // tracking has to live here. Wrap the whole permission gate so
     // both the allow-and-deny paths drain.
     this._pendingPermissionToolUseIds.add(toolUseId)
+    // #9744: a gate that is not an allow and ends with the user's Stop in force was
+    // cut off by the Stop (the abort resolves a waiting prompt as a deny), not
+    // refused by the person: tag it so its tool_result reads "stopped". Read at
+    // the moment the gate returns, so a denial the person gave BEFORE the Stop
+    // (the signal was not aborted yet) stays a plain denial.
+    const stoppedDuringGate = (decision) => (
+      decision?.behavior !== 'allow' && signal?.aborted === true &&
+      this._stopRequestedThisTurn && !this._destroying && !this._abortCascaded
+        ? { ...decision, interruptedByStop: true }
+        : decision
+    )
     try {
-      return await this._permissions.handlePermission(
+      return stoppedDuringGate(await this._permissions.handlePermission(
         toolName,
         input,
         signal,
         this.permissionMode,
         undefined,
         toolUseId,
-      )
+      ))
     } catch (err) {
       // permission_request was rejected (timeout, abort, etc.). Surface
       // as a deny so the executor short-circuits to a tool_result.
-      return {
+      return stoppedDuringGate({
         behavior: 'deny',
         message: `Permission gate error: ${err?.message || String(err)}`,
-      }
+      })
     } finally {
       this._pendingPermissionToolUseIds.delete(toolUseId)
     }
@@ -2119,6 +2133,8 @@ export class ClaudeByokSession extends BaseSession {
         toolUseId,
         result: msg,
         isError: true,
+        // #9744: the Stop ended this call's permission wait; it was not refused.
+        ...(resolvedDecision.interruptedByStop ? { terminatedReason: 'user_stop' } : {}),
       })
       return {
         type: 'tool_result',
@@ -3064,9 +3080,15 @@ export class ClaudeByokSession extends BaseSession {
    * Every tool_result event this session sends goes through here, so "has this tool
    * been closed on the client?" has one answer.
    */
-  _emitToolResult({ messageId, toolUseId, result, isError }) {
+  _emitToolResult({ messageId, toolUseId, result, isError, terminatedReason }) {
     this._toolResultsEmitted.add(toolUseId)
-    this.emit('tool_result', { messageId, toolUseId, result, isError })
+    this.emit('tool_result', {
+      messageId,
+      toolUseId,
+      result,
+      isError,
+      ...(terminatedReason ? { terminatedReason } : {}),
+    })
   }
 
   /**
@@ -3075,9 +3097,16 @@ export class ClaudeByokSession extends BaseSession {
    * returns the content block that answers the tool_use in `_history`. The one
    * place that shape lives -- the tool-phase Stop (`_processToolBlocks`) and the
    * Stop that threw between the history pushes (`_commitStoppedStream`) both use it.
+   *
+   * The EVENT carries `terminatedReason: 'user_stop'` (#9744) so clients render the
+   * "stopped" state rather than a failed command, as the other providers do (#7376,
+   * #8363). `user_stop`, not `user_stop_before_run`: the latter claims the tool was
+   * never approved, which neither path can say (the commit path may follow a tool
+   * that already ran). The history block below is what the model is told; it keeps
+   * its own wording and carries no reason.
    */
   _interruptedToolResult({ messageId, toolUseId, content }) {
-    this._emitToolResult({ messageId, toolUseId, result: content, isError: true })
+    this._emitToolResult({ messageId, toolUseId, result: content, isError: true, terminatedReason: 'user_stop' })
     return { type: 'tool_result', tool_use_id: toolUseId, content, is_error: true }
   }
 

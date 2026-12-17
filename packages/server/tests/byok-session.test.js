@@ -3386,12 +3386,14 @@ describe('ClaudeByokSession', () => {
           )
           for (const { payload } of results) {
             assert.equal(payload.isError, true)
+            assert.equal(payload.terminatedReason, 'user_stop', '#9744: stopped, not failed')
             assert.ok(typeof payload.result === 'string' && payload.result.length > 0)
             assert.equal(payload.messageId, captured.find((e) => e.name === 'stream_start')?.payload.messageId)
           }
           // The event says what the history says.
           const history = session._history[session._history.length - 1].content
           for (const block of history) {
+            assert.deepEqual(Object.keys(block).sort(), ['content', 'is_error', 'tool_use_id', 'type'], '#9744: history block carries no reason')
             assert.equal(results.find((e) => e.payload.toolUseId === block.tool_use_id).payload.result, block.content)
           }
           const names = captured.map((e) => e.name)
@@ -3418,6 +3420,86 @@ describe('ClaudeByokSession', () => {
         // ...and the history still answers both, as before.
         assert.deepEqual(session._history[session._history.length - 1].content.map((b) => b.tool_use_id), ['tu_done', 'tu_slow'])
         await session.destroy()
+      })
+
+      // #9744 -- Stop while a call waits on its permission card, through the REAL
+      // PermissionManager (the abort resolves the waiting gate as a deny). Every call
+      // the Stop ended reaches the client as stopped, whatever its position in the
+      // round; a call the person denied BEFORE the Stop stays a plain denial.
+      // `answers[n]` is what happens to the n-th prompt: 'allow', 'deny', or 'stop'.
+      function stopAtPromptSession({ blocks, answers }) {
+        const session = new ClaudeByokSession({ cwd: '/tmp' })
+        session.setPermissionMode('approve')
+        let n = 0
+        session._permissions.on('permission_request', (data) => {
+          const answer = answers[n++]
+          setImmediate(() => {
+            if (answer === 'stop') session.interrupt()
+            else session._permissions.respondToPermission(data.requestId, answer)
+          })
+        })
+        session._dispatchBuiltinTool = async () => ({ content: 'real result', isError: false })
+        session._client = {
+          messages: {
+            stream: () => fakeStream(
+              [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }],
+              { stop_reason: 'tool_use', content: blocks, usage: { input_tokens: 1, output_tokens: 1 } },
+            ),
+          },
+        }
+        return session
+      }
+      const FOUR_KEYS = ['content', 'is_error', 'tool_use_id', 'type']
+      async function runStopAtPrompt(opts) {
+        const session = stopAtPromptSession(opts)
+        const captured = captureEvents(session)
+        await session.start()
+        await session.sendMessage('go')
+        const events = captured.filter((e) => e.name === 'tool_result').map((e) => e.payload)
+        const history = session._history[session._history.length - 1].content
+        await session.destroy()
+        return { events, history, ev: (id) => events.find((e) => e.toolUseId === id), blk: (id) => history.find((b) => b.tool_use_id === id) }
+      }
+
+      it('Stop while the FIRST of two calls waits on its card: both results read stopped (#9744)', async () => {
+        const r = await runStopAtPrompt({ blocks: [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' })], answers: ['stop'] })
+        for (const id of ['tu_1', 'tu_2']) {
+          assert.equal(r.ev(id).isError, true)
+          assert.equal(r.ev(id).terminatedReason, 'user_stop', `${id} reads stopped`)
+          assert.deepEqual(Object.keys(r.blk(id)).sort(), FOUR_KEYS)
+        }
+        assert.equal(r.blk('tu_1').content, 'Request cancelled', 'what the model is told is unchanged')
+      })
+
+      it('a call the person denied before the Stop stays a plain denial; the calls the Stop ended read stopped (#9744)', async () => {
+        const r = await runStopAtPrompt({
+          blocks: [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })],
+          answers: ['deny', 'stop'],
+        })
+        assert.equal(r.ev('tu_1').isError, true)
+        assert.equal(r.ev('tu_1').terminatedReason, undefined, 'a denial by the person is not a Stop')
+        assert.equal(r.ev('tu_2').terminatedReason, 'user_stop')
+        assert.equal(r.ev('tu_3').terminatedReason, 'user_stop')
+        for (const id of ['tu_1', 'tu_2', 'tu_3']) assert.deepEqual(Object.keys(r.blk(id)).sort(), FOUR_KEYS)
+      })
+
+      it('Stop while the only call waits on its card reads stopped (#9744)', async () => {
+        const r = await runStopAtPrompt({ blocks: [readBlock('tu_1')], answers: ['stop'] })
+        assert.equal(r.ev('tu_1').isError, true)
+        assert.equal(r.ev('tu_1').terminatedReason, 'user_stop')
+        assert.deepEqual(Object.keys(r.blk('tu_1')).sort(), FOUR_KEYS)
+      })
+
+      it('an allowed call keeps its real result and no reason when a later call is stopped at its card (#9744)', async () => {
+        const r = await runStopAtPrompt({
+          blocks: [readBlock('tu_1'), readBlock('tu_2', { file_path: '/b' }), readBlock('tu_3', { file_path: '/c' })],
+          answers: ['allow', 'stop'],
+        })
+        assert.equal(r.ev('tu_1').result, 'real result')
+        assert.equal(r.ev('tu_1').isError, false)
+        assert.equal(r.ev('tu_1').terminatedReason, undefined)
+        assert.equal(r.ev('tu_2').terminatedReason, 'user_stop')
+        assert.equal(r.ev('tu_3').terminatedReason, 'user_stop')
       })
 
       it('a turn after a stopped one starts with a clean record of emitted tool results (#8569)', async () => {
@@ -3660,6 +3742,8 @@ describe('ClaudeByokSession', () => {
       const synthetic = toolResultTurn.content.filter((b) => b.tool_use_id !== 'tu_1')
       assert.equal(synthetic.length, 2)
       for (const s of synthetic) {
+        // #9744: the model-facing block is unchanged -- no reason on it.
+        assert.deepEqual(Object.keys(s).sort(), ['content', 'is_error', 'tool_use_id', 'type'])
         assert.equal(s.type, 'tool_result', 'synthetic block must carry the tool_result type tag')
         assert.equal(s.is_error, true, 'synthetic tool_result must mark is_error')
         assert.match(s.content, /[Ii]nterrupted/, 'synthetic content should reference the abort')
@@ -3675,6 +3759,8 @@ describe('ClaudeByokSession', () => {
       for (const ev of syntheticEvents) {
         assert.equal(ev.payload.isError, true)
         assert.match(ev.payload.result, /[Ii]nterrupted/)
+        // #9744: the event says "stopped", so the client does not show a failure.
+        assert.equal(ev.payload.terminatedReason, 'user_stop')
         // Wire-shape parity (#4261): ServerToolResultSchema does not
         // include `toolName`; the field is dead weight on the wire.
         assert.ok(!('toolName' in ev.payload),
@@ -3761,6 +3847,8 @@ describe('ClaudeByokSession', () => {
       for (const ev of toolResultEvents) {
         assert.equal(ev.payload.isError, true)
         assert.match(ev.payload.result, /[Ii]nterrupted/)
+        // #9744: the event says "stopped", so the client does not show a failure.
+        assert.equal(ev.payload.terminatedReason, 'user_stop')
         assert.ok(!('toolName' in ev.payload),
           'inter-phase synthetic tool_result must not carry the legacy `toolName` key (#4261)')
       }
