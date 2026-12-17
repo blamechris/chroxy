@@ -345,7 +345,42 @@ export function createAcpSessionClass(rawEntry) {
     // Lifecycle
     // ------------------------------------------------------------------
 
+    /**
+     * #9735: while the agent is starting, a send is HELD in `_outgoingQueue`
+     * (the same queue a busy session uses) and flushed once the agent is ready,
+     * rather than refused. The wait is bounded by the session manager's provider
+     * start deadline (#8876), which fails and destroys a start that never
+     * settles; no second clock here.
+     */
     async start() {
+      this._starting = true
+      try {
+        await this._doStart()
+      } catch (err) {
+        this._starting = false
+        this._failHeldSends(err)
+        throw err
+      }
+    }
+
+    /** Fail every send held during start: tell the client, deliver nothing. */
+    _failHeldSends(err) {
+      if (this._destroying) return
+      const held = this._outgoingQueue.splice(0)
+      if (held.length === 0) return
+      held.forEach((item, i) => {
+        const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
+          ? item.sendOptions.clientMessageId
+          : undefined
+        this.emit('message_dequeued', { clientMessageId, queueLength: held.length - i - 1, reason: 'cancelled' })
+      })
+      this.emit('error', {
+        message: `Message not sent: the ACP agent failed to start (${err?.message || err})`,
+        recoverable: true,
+      })
+    }
+
+    async _doStart() {
       const entryRef = this._acpEntry
       const spawnCfg = this._getSpawnConfig()
       const effectiveEntry = { ...entryRef, command: spawnCfg.command, args: spawnCfg.args }
@@ -433,9 +468,14 @@ export function createAcpSessionClass(rawEntry) {
       }
 
       this._processReady = true
+      // Cleared in the same synchronous step as `_processReady`, so a send can
+      // never slip in direct ahead of one that was held.
+      this._starting = false
       this._log = loggerForSession('acp', this._sessionId || entryRef.id)
       ;(this._log || log).info(`ACP agent ready (id=${entryRef.id} pid=${child.pid} session=${this._sessionId})`)
       this.emit('ready', { model: this.model })
+      // #9735: flush sends held during start (one now; the rest follow turn by turn).
+      this._maybeDequeue()
     }
 
     /**
@@ -448,7 +488,7 @@ export function createAcpSessionClass(rawEntry) {
     }
 
     async sendMessage(prompt, attachments, sendOptions = {}) {
-      if (this._isBusy) {
+      if (this._isBusy || (this._starting && !this._destroying)) {
         const queued = this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
         reportInputAdmission(sendOptions, queued
           ? { status: 'queued', delivery: 'queued' }
@@ -945,6 +985,7 @@ export function createAcpSessionClass(rawEntry) {
 
     async destroy() {
       this._destroying = true
+      this._starting = false
       this.clearOutgoingQueue({ emit: false })
       this._clearIntentionalStop()
       this._clearResultTimeout()

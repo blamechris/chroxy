@@ -921,6 +921,137 @@ describe('AcpSession -- StopReason surfaces as the turn outcome (#7326)', () => 
   })
 })
 
+// #9735 — a send that arrives while the agent is still starting is held and
+// delivered after start, instead of refused with "not started". Start is
+// really in flight here: start() is called, not awaited, and the send follows
+// in the same synchronous turn, before the spawned fixture can answer.
+// Bounds a wait so a regression fails fast instead of hanging the file on a
+// result that will never come (the timer is cleared on settle: nothing leaks).
+function within(promise, ms, what) {
+  let timer
+  const bound = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`timed out waiting for ${what}`)), ms) })
+  return Promise.race([promise, bound]).finally(() => clearTimeout(timer))
+}
+
+describe('AcpSession — a send during start is held, not refused (#9735)', () => {
+  it('delivers a send made before start completes, once, after ready', async () => {
+    const { s, cleanup } = mkSession()
+    const ev = capture(s, ['ready', 'message_queued', 'message_dequeued', 'result', 'error'])
+    const admissions = []
+    const startP = s.start()
+    const resultP = waitFor(s, 'result')
+    try {
+      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'early-1', onInputAdmission: (v) => admissions.push(v) })
+      await startP
+      await within(resultP, 10000, 'the held send to be delivered')
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
+    const kinds = ev.map(([e]) => e)
+    assert.equal(kinds.filter((k) => k === 'error').length, 0, 'no "not started" refusal')
+    assert.equal(kinds.filter((k) => k === 'result').length, 1, 'delivered exactly once')
+    assert.ok(kinds.indexOf('ready') < kinds.indexOf('result'), 'delivered after ready')
+    assert.equal(kinds.filter((k) => k === 'message_queued').length, 1, 'the bubble appears once')
+    const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => p)
+    assert.deepEqual(deq.map((p) => [p.clientMessageId, p.reason]), [['early-1', 'flush']])
+    assert.deepEqual(admissions, [
+      { status: 'queued', delivery: 'queued' },
+      { status: 'accepted', delivery: 'dispatch_started' },
+    ], 'held first, then accepted when flushed')
+  })
+
+  it('keeps two early sends in order', async () => {
+    const { s, cleanup } = mkSession()
+    const ev = capture(s, ['message_dequeued', 'result', 'error'])
+    const startP = s.start()
+    const twoResults = new Promise((resolve) => {
+      let n = 0
+      s.on('result', () => { if (++n === 2) resolve() })
+    })
+    try {
+      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'a' })
+      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'b' })
+      await startP
+      await within(twoResults, 10000, 'both held sends to be delivered')
+    } finally {
+      await s.destroy()
+      cleanup()
+    }
+    assert.equal(ev.filter(([e]) => e === 'error').length, 0)
+    const flushed = ev.filter(([e, p]) => e === 'message_dequeued' && p.reason === 'flush').map(([, p]) => p.clientMessageId)
+    assert.deepEqual(flushed, ['a', 'b'])
+    assert.equal(ev.filter(([e]) => e === 'result').length, 2)
+  })
+
+  it('reports a failed start against the held send and never delivers it', async () => {
+    const { s, cleanup } = mkSession({}, { env: { ACP_FIXTURE_PROTOCOL_VERSION: '2' } })
+    const ev = capture(s, ['message_dequeued', 'result', 'stream_start', 'error'])
+    const startP = s.start()
+    startP.catch(() => {})
+    await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'held' })
+    await assert.rejects(startP, /protocol version/)
+    await new Promise((resolve) => setImmediate(resolve))
+    cleanup()
+    const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason])
+    assert.deepEqual(deq, [['held', 'cancelled']])
+    const errors = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+    assert.ok(errors.some((m) => /Message not sent: the ACP agent failed to start/.test(m) && /protocol version/.test(m)),
+      'an error names the start failure')
+    assert.equal(ev.filter(([e]) => e === 'result' || e === 'stream_start').length, 0, 'nothing was delivered')
+    assert.equal(s._outgoingQueue.length, 0)
+    await s.destroy()
+  })
+
+  it('destroy during the hold ends the held send cleanly', async () => {
+    const { s, cleanup } = mkSession()
+    const ev = capture(s, ['result', 'stream_start', 'error'])
+    const startP = s.start()
+    startP.catch(() => {})
+    await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'held' })
+    await s.destroy()
+    await startP.catch(() => {})
+    await new Promise((resolve) => setImmediate(resolve))
+    cleanup()
+    assert.equal(s._outgoingQueue.length, 0)
+    assert.equal(ev.filter(([e]) => e === 'result' || e === 'stream_start').length, 0, 'nothing delivered after destroy')
+  })
+
+  it('Stop during the hold clears it like a busy session\'s queue, with the same notice', async () => {
+    const { s, cleanup } = mkSession()
+    const ev = capture(s, ['message_dequeued', 'result', 'stream_start', 'error'])
+    const startP = s.start()
+    await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'held' })
+    await s.interrupt()
+    await startP
+    await new Promise((resolve) => setImmediate(resolve))
+    await s.destroy()
+    cleanup()
+    const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason])
+    assert.deepEqual(deq, [['held', 'interrupted']])
+    assert.equal(ev.filter(([e]) => e === 'result' || e === 'stream_start').length, 0, 'the stopped send is not delivered')
+  })
+
+  it('a send after start is unaffected, and a never-started session still refuses', async () => {
+    const never = mkSession()
+    const neverEv = capture(never.s, ['error'])
+    await never.s.sendMessage('hi', [])
+    assert.deepEqual(neverEv.map(([, p]) => p.message), ['ACP session is not started'])
+    never.cleanup()
+
+    const { s, cleanup } = mkSession()
+    const ev = capture(s, ['message_queued', 'result', 'error'])
+    await s.start()
+    const resultP = waitFor(s, 'result')
+    await s.sendMessage('STOP_REASON:end_turn', [])
+    await resultP
+    await s.destroy()
+    cleanup()
+    assert.equal(ev.filter(([e]) => e === 'message_queued').length, 0, 'not held once started')
+    assert.equal(ev.filter(([e]) => e === 'error').length, 0)
+  })
+})
+
 // #7320 review — the lifecycle wiring around the permission bridge. These drive the
 // session's own state in memory (no child, no sleeps): a turn is "active" when
 // `_activeTurn` and `_turnAbort` are set, which is exactly what sendMessage()
