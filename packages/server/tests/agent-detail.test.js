@@ -1,10 +1,12 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, symlinkSync, realpathSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AGENT_DETAIL_LIMITS, ServerAgentDetailSchema } from '@chroxy/protocol'
 import { createFileOps } from '../src/ws-file-ops/index.js'
+import { createBrowserOps } from '../src/ws-file-ops/browser.js'
+import { readContainedBytes } from '../src/utils/regular-file.js'
 import { fileHandlers } from '../src/handlers/file-handlers.js'
 import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 
@@ -13,6 +15,10 @@ import { SKIP_NO_SYMLINK } from './helpers/symlink-support.js'
 // real `~/.claude`.
 
 const L = AGENT_DETAIL_LIMITS
+
+// JSON doubles a Windows path's backslashes, so a raw `includes(root)` on serialised
+// text can never match there: look for both spellings.
+const mentionsPath = (text, p) => text.includes(p) || text.includes(JSON.stringify(p).slice(1, -1))
 
 describe('get_agent_detail (#6777)', () => {
   let root, cwd, userDir, fileOps
@@ -155,7 +161,7 @@ describe('get_agent_detail (#6777)', () => {
     assert.equal(over.body.length, L.BODY)
   })
 
-  it('reads no more of a file than the list does (64 KiB) and reports the rest as cut', async () => {
+  it('a file longer than the head is cropped and reported as cut; a header that ends after the head is not found', async () => {
     const proj = join(cwd, '.claude', 'agents')
     writeFileSync(join(proj, 'edge.md'), 'e'.repeat(64 * 1024 + 1))
     const r = await ask('edge', 'project')
@@ -183,8 +189,8 @@ describe('get_agent_detail (#6777)', () => {
   it('carries no absolute path in any reply', async () => {
     for (const [name, source] of [['reviewer', 'project'], ['mine', 'user'], ['nope', 'project'], ['broken', 'project']]) {
       const text = JSON.stringify(await ask(name, source))
-      assert.equal(text.includes(root), false, name)
-      assert.equal(text.includes(tmpdir()), false, name)
+      assert.equal(mentionsPath(text, root), false, name)
+      assert.equal(mentionsPath(text, tmpdir()), false, name)
     }
   })
 
@@ -203,11 +209,44 @@ describe('get_agent_detail (#6777)', () => {
     assert.equal(JSON.stringify(last()).includes('User body'), false)
   })
 
-  it('a session with no directory still gets the user agents, and a missing file reads as unreadable-or-missing without a path', async () => {
+  it('a session with no directory still gets the user agents (and no sessionId is echoed)', async () => {
     out.length = 0
     await fileOps.getAgentDetail({}, null, null, { name: 'mine', source: 'user' }, { userAgentsDirs: [userDir] })
     assert.equal(last().body, 'User body\n')
     assert.equal('sessionId' in last(), false)
+  })
+
+  it('says the file went on past the head when only the probe byte shows it (the body cap does not fire)', async () => {
+    const proj = join(cwd, '.claude', 'agents')
+    // About 40 KiB of closed header, then 30 KiB of body: 70 KiB in all. The head keeps
+    // about 24 KiB of body, under the cap, so only the probe byte can set the flag.
+    const header = '---\ndescription: d\n' + 'k: v\n'.repeat(8000) + '---\n'
+    writeFileSync(join(proj, 'went-on.md'), header + 'b'.repeat(30 * 1024))
+    const r = await ask('went-on', 'project')
+    assert.equal(r.truncated, true)
+    assert.ok(r.body.length > 0 && r.body.length < L.BODY, `body ${r.body.length}`)
+  })
+
+  it('a file of exactly 64 KiB whose body is under the cap is whole', async () => {
+    const proj = join(cwd, '.claude', 'agents')
+    const header = '---\ndescription: d\n' + 'k: v\n'.repeat(8000) + '---\n'
+    const body = 'b'.repeat(64 * 1024 - header.length)
+    assert.ok(body.length < L.BODY)
+    writeFileSync(join(proj, 'exact-head.md'), header + body)
+    const r = await ask('exact-head', 'project')
+    assert.equal(r.truncated, false)
+    assert.equal(r.body.length, body.length)
+  })
+
+  it('does not leave half a surrogate pair at the body cut', async () => {
+    const proj = join(cwd, '.claude', 'agents')
+    // An emoji is two UTF-16 code units; place it so the cap falls between them.
+    writeFileSync(join(proj, 'pair.md'), 'x'.repeat(L.BODY - 1) + '\u{1F600}' + 'tail')
+    const r = await ask('pair', 'project')
+    assert.equal(r.truncated, true)
+    assert.equal(r.body, 'x'.repeat(L.BODY - 1))
+    const last = r.body.charCodeAt(r.body.length - 1)
+    assert.ok(!(last >= 0xD800 && last <= 0xDBFF))
   })
 })
 
@@ -265,7 +304,64 @@ describe('get_agent_detail handler authorisation (#6777)', () => {
     const ctx = makeCtx()
     ctx.sessions.sessionManager.getSession = (id) => { asked.push(id); return id === 'mine' ? { cwd: '/mine', provider: null, session: {} } : { cwd: '/theirs', provider: null, session: {} } }
     fileHandlers.get_agent_detail({}, { id: 'g', boundSessionId: 'mine', activeSessionId: 'mine' }, { sessionId: 'theirs', name: 'a', source: 'project' }, ctx)
-    // Whatever the handler resolves, a bound connection never gets the other session's directory.
-    for (const c of ctx.calls) assert.notEqual(c[1], '/theirs')
+    // The bound connection is refused: not_found, and the other session's directory is never read.
+    assert.deepEqual(ctx.sent.map(m => m.error), ['not_found'])
+    assert.deepEqual(ctx.calls, [])
+  })
+})
+
+describe('get_agent_detail reader seams (#6777)', () => {
+  let root, cwd, proj
+  const out = []
+  const mk = (deps) => createBrowserOps((_ws, m) => out.push(m), () => cwd, () => null, deps)
+
+  before(() => {
+    root = realpathSync.native(mkdtempSync(join(tmpdir(), 'chroxy-agent-detail-seam-')))
+    cwd = join(root, 'proj')
+    proj = join(cwd, '.claude', 'agents')
+    mkdirSync(proj, { recursive: true })
+    writeFileSync(join(proj, 'reviewer.md'), '---\ndescription: d\n---\nBody text\n')
+    writeFileSync(join(root, 'secret.md'), 'LINK-TARGET-TEXT\n')
+  })
+  after(() => { rmSync(root, { recursive: true, force: true }) })
+
+  async function ask(ops, opts = {}) {
+    out.length = 0
+    await ops.getAgentDetail({}, cwd, 's', { name: 'reviewer', source: 'project' }, { userAgentsDirs: [join(root, 'none')], ...opts })
+    return out[out.length - 1]
+  }
+
+  it('asks the reader for at most 64 KiB plus one probe byte, and keeps the head-read mode', async () => {
+    const asked = []
+    const ops = mk({ readContainedBytes: (p, dir, max, o) => { asked.push({ max, head: o?.head }); return readContainedBytes(p, dir, max, o) } })
+    const r = await ask(ops)
+    assert.equal(r.body, 'Body text\n')
+    assert.deepEqual(asked, [{ max: 64 * 1024 + 1, head: true }])
+  })
+
+  it('answers unreadable, with no path and no file text, when the read fails', async () => {
+    const ops = mk({ readContainedBytes: async () => null })
+    const r = await ask(ops)
+    assert.equal(r.error, 'unreadable')
+    assert.equal(mentionsPath(JSON.stringify(r), root), false)
+    assert.equal(JSON.stringify(r).includes('Body text'), false)
+    assert.equal(ServerAgentDetailSchema.safeParse(r).success, true)
+  })
+
+  it('answers unreadable when the reader throws', async () => {
+    const ops = mk({ readContainedBytes: async () => { throw new Error('boom ' + root) } })
+    const r = await ask(ops)
+    assert.equal(r.error, 'unreadable')
+    assert.equal(JSON.stringify(r).includes('boom'), false)
+  })
+
+  it('answers unreadable, and never the link target, when the file is swapped for a symbolic link after the listing', { skip: SKIP_NO_SYMLINK }, async () => {
+    const target = join(proj, 'reviewer.md')
+    const ops = mk()
+    const r = await ask(ops, {
+      readDeps: { beforeOpen: () => { unlinkSync(target); symlinkSync(join(root, 'secret.md'), target) } },
+    })
+    assert.equal(r.error, 'unreadable')
+    assert.equal(JSON.stringify(r).includes('LINK-TARGET-TEXT'), false)
   })
 })

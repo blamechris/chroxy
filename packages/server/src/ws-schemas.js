@@ -40,6 +40,7 @@ export {
   ListFilesSchema,
   ListSlashCommandsSchema,
   ListAgentsSchema,
+  GetAgentDetailSchema,
   RequestFullHistorySchema,
   KeyExchangeSchema,
   PingSchema,

@@ -233,7 +233,7 @@ export const ServerMemoryStackResultSchema = z.object({
 // the full header description, `tools` the allowlist as written in the header
 // (ABSENT means the agent inherits every tool), `model` the override as written
 // (ABSENT means it inherits the session's model), and `body` the system prompt cut
-// at AGENT_DETAIL_LIMITS.BODY with `truncated` set when anything was cut. On
+// at AGENT_DETAIL_LIMITS.BODY (UTF-16 code units) with `truncated` set when the body was cut or the file went on past what was read (description, tools and model are cut at their own caps without it). On
 // failure `error` says why ('not_found': no agent of that name and source in the
 // listing this client may see; 'unreadable': the file could not be read) and no
 // definition follows. The reply carries no path. Every string is capped here AND

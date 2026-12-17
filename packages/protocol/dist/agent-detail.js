@@ -6,10 +6,12 @@
  * sends) and the wire schema (which refuses anything longer) cannot drift. Zod-free
  * on purpose, so `./schemas/*` and the server can both import it.
  *
- * - `BODY` is the system prompt, cut at 32 KiB (a prompt is a few KiB in practice).
- *   Half the 64 KiB head the agent LIST already reads from each file, which is also
- *   the most the detail ever reads of one, so the cut here is the binding one and
- *   the wire frame stays small; the file's own head read bounds what is parsed.
+ * - `BODY` is the system prompt, at most 32 Ki UTF-16 code units (not bytes). The
+ *   server reads at most 64 KiB plus one probe byte of a file (the probe only tells
+ *   whether the file went on) and parses the first 64 KiB, the same head the agent
+ *   LIST reads; the cut at `BODY` is the binding one, so the wire frame stays small.
+ *   `truncated` is about the body only: set when the body was cut at this cap or the
+ *   file went on past what was read, never because a description, tool or model was cut.
  * - `DESCRIPTION` is the full header description (the list's one-line description
  *   is cut at 120).
  * - `TOOLS` / `TOOL` bound the tool allowlist (count and each entry), `MODEL` the

@@ -114,6 +114,17 @@ describe('Agents tab Details control (#6777)', () => {
     expect(document.activeElement).toBe(details)
   })
 
+  it('coming back to the session does not bring the dialog (or its request) back', () => {
+    shown()
+    fireEvent.click(screen.getByTestId('sidebar-agents-view-details-project-reviewer'))
+    expect(sent.filter(m => m.type === 'get_agent_detail')).toHaveLength(1)
+    act(() => { useConnectionStore.setState({ activeSessionId: 's2' }) })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    act(() => { useConnectionStore.setState({ activeSessionId: 's1' }) })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(sent.filter(m => m.type === 'get_agent_detail')).toHaveLength(1)
+  })
+
   it('a session change closes the dialog', () => {
     shown()
     fireEvent.click(screen.getByTestId('sidebar-agents-view-details-project-reviewer'))

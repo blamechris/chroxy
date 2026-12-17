@@ -86,6 +86,10 @@ export function SidebarAgentsView({ onMention }: SidebarAgentsViewProps) {
   // from: a switch to another session drops it here as well as in the dialog.
   const [detailOf, setDetailOf] = useState<{ name: string; source: 'project' | 'user'; sessionId: string | null } | null>(null)
   const closeDetail = useCallback(() => setDetailOf(null), [])
+  // A selection made in another session is forgotten, not merely hidden: coming back
+  // to that session must not bring the dialog (and its request) back by itself.
+  // Reset during render so no frame shows it.
+  if (detailOf !== null && detailOf.sessionId !== activeSessionId) setDetailOf(null)
   const detailOpen = detailOf !== null && detailOf.sessionId === activeSessionId
   const groups = useMemo(() => groupCustomAgents(customAgents), [customAgents])
 

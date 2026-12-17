@@ -853,7 +853,7 @@ describe('@chroxy/protocol schemas', () => {
       'permission_response', 'list_sessions', 'switch_session', 'create_session',
       'destroy_session', 'rename_session', 'register_push_token',
       'user_question_response', 'list_directory', 'browse_files', 'read_file',
-      'write_file', 'list_files', 'list_slash_commands', 'list_agents',
+      'write_file', 'list_files', 'list_slash_commands', 'list_agents', 'get_agent_detail',
       'request_full_history', 'request_session_context',
       'get_diff', 'git_status', 'git_branches', 'git_stage', 'git_unstage', 'git_commit',
       'resume_budget', 'list_checkpoints', 'restore_checkpoint', 'create_checkpoint',

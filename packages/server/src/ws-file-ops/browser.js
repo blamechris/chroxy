@@ -160,6 +160,8 @@ function isBrowsable(realPath, homeReal, opts = {}) {
 export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCwd, deps = {}) {
   const catalogRealpath = deps.realpath ?? realpath
   const catalogReaddir = deps.readdir ?? readdir
+  // Test seam: the byte reader the agent detail uses (tests observe the ceiling asked for).
+  const readAgentBytes = deps.readContainedBytes ?? readContainedBytes
   const gitProbeRealpath = deps.gitProbeRealpath ?? realpath
   const gitProbeTimeoutMs = () => {
     const t = deps.gitProbeTimeoutMs ?? GIT_PROBE_TIMEOUT_MS
@@ -851,10 +853,13 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
    * directories, same project-only confinement, same first-wins order, same
    * regular-file and no-follow reads) and matching `name` and `source` against
    * the listing. No path is ever built from the client's text, and what the list
-   * does not show cannot be read here. The file is read to at most the 64 KiB
-   * head the list reads; the body is then cut at AGENT_DETAIL_LIMITS.BODY (32 KiB)
-   * with `truncated` set (also when the file went on past the head). The reply
-   * carries no path.
+   * does not show cannot be read here. At most 64 KiB plus ONE probe byte of the
+   * file is read (the probe only tells whether the file went on); only the first
+   * 64 KiB is parsed. The body is then cut at AGENT_DETAIL_LIMITS.BODY, counted in
+   * UTF-16 code units (not bytes), never leaving half a surrogate pair. `truncated`
+   * is about the BODY only: set when the body was cut at that cap or the file went
+   * on past what was read; description, tools and model are cut at their own caps
+   * without setting it. The reply carries no path.
    *
    * @param {*} ws
    * @param {string|null} cwd
@@ -869,7 +874,8 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
     let buf = null
     try {
       // One byte past the head the list reads, only to learn that the file went on.
-      buf = await readContainedBytes(join(winner.dir, winner.filename), winner.dir, AGENT_FILE_READ_BYTES + 1, { head: true })
+      // `opts.readDeps` is the reader's own test seam; production never sets it.
+      buf = await readAgentBytes(join(winner.dir, winner.filename), winner.dir, AGENT_FILE_READ_BYTES + 1, { head: true, deps: opts.readDeps })
     } catch (err) {
       log.error(`Failed to read agent file ${join(winner.dir, winner.filename)}: ${err.message}`)
     }
@@ -880,6 +886,9 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
     let body = parsed.body
     if (body.length > AGENT_DETAIL_LIMITS.BODY) {
       body = body.slice(0, AGENT_DETAIL_LIMITS.BODY)
+      // Do not leave the first half of a surrogate pair at the cut.
+      const last = body.charCodeAt(body.length - 1)
+      if (last >= 0xD800 && last <= 0xDBFF) body = body.slice(0, -1)
       truncated = true
     }
     const tools = (parsed.tools || [])

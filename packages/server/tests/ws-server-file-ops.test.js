@@ -836,7 +836,8 @@ describe('agent listing', () => {
       assert.equal(found.model, 'opus')
       assert.equal(found.body, 'You plan.\n')
       assert.equal(found.truncated, false)
-      assert.equal(JSON.stringify(found).includes(tmpDir), false, 'no path on the wire')
+      const wire = JSON.stringify(found)
+      assert.equal(wire.includes(tmpDir) || wire.includes(JSON.stringify(tmpDir).slice(1, -1)), false, 'no path on the wire')
 
       messages.length = 0
       send(ws, { type: 'get_agent_detail', name: '../planner', source: 'project', requestId: 'rq-2' })

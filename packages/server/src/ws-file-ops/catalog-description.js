@@ -109,8 +109,22 @@ function headerEntry(header, key) {
   return null
 }
 
+/** Split on commas that are not inside parentheses, so `Bash(a, b)` stays one entry. */
 function splitList(text) {
-  return text.split(',').map(item => unquote(item.trim()).trim()).filter(item => item !== '')
+  const items = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (c === '(') depth++
+    else if (c === ')') { if (depth > 0) depth-- }
+    else if (c === ',' && depth === 0) {
+      items.push(text.slice(start, i))
+      start = i + 1
+    }
+  }
+  items.push(text.slice(start))
+  return items.map(item => unquote(item.trim()).trim()).filter(item => item !== '')
 }
 
 /**
@@ -123,7 +137,7 @@ function headerTools(header) {
   const entry = headerEntry(header, 'tools')
   if (!entry) return undefined
   let items
-  let raw = entry.raw
+  const raw = entry.raw
   if (raw === '' || BLOCK_INDICATOR.test(raw)) {
     items = []
     for (let j = entry.index + 1; j < header.length; j++) {
@@ -136,10 +150,14 @@ function headerTools(header) {
       if (item !== '') items.push(item)
     }
   } else {
-    if (raw.startsWith('[') && raw.endsWith(']')) raw = raw.slice(1, -1)
-    const first = raw[0]
-    const whole = (first === '"' || first === "'") && raw.length >= 2 && raw[raw.length - 1] === first
-    items = splitList(whole ? unquote(raw) : raw)
+    if (raw.startsWith('[') && raw.endsWith(']')) {
+      // A flow list: each item is unquoted on its own.
+      items = splitList(raw.slice(1, -1))
+    } else {
+      const first = raw[0]
+      const whole = (first === '"' || first === "'") && raw.length >= 2 && raw[raw.length - 1] === first
+      items = splitList(whole ? unquote(raw) : raw)
+    }
   }
   return items.length > 0 ? items : undefined
 }
