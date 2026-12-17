@@ -26,6 +26,7 @@
 import { resolveCredential, isKnownCredentialKey } from '../credential-store.js'
 import { getChroxyHostEnv } from '../chroxy-host-metadata.js'
 import { sanitizeClaudeConfigDirEnv } from './claude-config-dir.js'
+import { CHROXY_SECRET_DENYLIST, removeChroxySecretsFromEnv } from './chroxy-secret-names.js'
 
 // Standard vars every child process needs for its runtime to function.
 // Shell PATH, locale, TERM, TMPDIR, user/home identity.
@@ -111,6 +112,9 @@ export const STANDARD_ALLOWLIST = [
 // - `Supervisor.start()` removes them from the supervisor's own environment
 //   once it has captured the token; it hands `API_TOKEN` to its forked child
 //   explicitly, and the child removes it again at startup.
+// - `resolveBinary` (utils/resolve-binary.js), whose `git` lookup runs while
+//   the module graph loads, gives its lookup process an environment without
+//   them, and `daemon-commit.js` filters them from its own `git` environment.
 // - These builders drop them from the copy they hand to a child: buildSpawnEnv
 //   (allowlist-mode providers exclude them by omission; denylist-mode claude
 //   and claude-sdk strip them), the claude-tui PTY spawn path
@@ -118,37 +122,17 @@ export const STANDARD_ALLOWLIST = [
 //   (byok-tool-executor.js, #8113), the user-shell PTY, the MCP-server and
 //   statusline child-env builders, `buildClaudeLaunchEnv` and the compose
 //   environment of the docker backend.
-// - checkpoint-manager.js, ws-file-ops/git.js and ws-file-ops/reader.js strip
-//   only the per-session names (CHROXY_INHERITED_SESSION_ENV) and rely on the
-//   daemon-wide removal above (the roster test lists them as exempt).
+// - checkpoint-manager.js strips only the per-session names
+//   (CHROXY_INHERITED_SESSION_ENV) from its copy and relies on the daemon-wide
+//   removal above. ws-file-ops/git.js and ws-file-ops/reader.js pass the
+//   daemon's environment through unchanged (it no longer holds the names after
+//   startup). The roster test lists the three as exempt.
 // - Not covered by this removal: the `start` command's startup checks, which
 //   run before `startCliServer` (their one-shot `claude` launches go through
 //   `buildClaudeLaunchEnv`).
-export const CHROXY_SECRET_DENYLIST = [
-  'API_TOKEN',
-  'CHROXY_INGEST_SECRET',
-]
-
-/**
- * Remove every CHROXY_SECRET_DENYLIST name from an environment object, IN
- * PLACE. A key matches when its upper-cased name is a denylist name, so a
- * differently cased spelling in a copied plain object is removed too (Windows
- * treats the spellings as one variable). The exact-case `delete` is kept as
- * well, so a non-enumerable or proxy-backed environment is still covered.
- *
- * @param {Record<string, string|undefined>} [env=process.env] - mutated in place
- * @returns {Record<string, string|undefined>} the same object, for chaining
- */
-export function removeChroxySecretsFromEnv(env = process.env) {
-  const folded = new Set(CHROXY_SECRET_DENYLIST.map((name) => name.toUpperCase()))
-  for (const key of Object.keys(env)) {
-    if (folded.has(key.toUpperCase())) delete env[key]
-  }
-  for (const key of CHROXY_SECRET_DENYLIST) {
-    delete env[key]
-  }
-  return env
-}
+// The names and `removeChroxySecretsFromEnv` live in utils/chroxy-secret-names.js
+// (no imports) and are re-exported here.
+export { CHROXY_SECRET_DENYLIST, removeChroxySecretsFromEnv }
 
 // Chroxy per-SESSION env that must never reach a spawned child by AMBIENT
 // INHERITANCE — only when THIS session's own builder explicitly (re-)sets it

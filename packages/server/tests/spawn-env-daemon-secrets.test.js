@@ -37,6 +37,16 @@ describe('removeChroxySecretsFromEnv', () => {
   })
 })
 
+describe('removeChroxySecretsFromEnv name matching', () => {
+  it('matches ASCII letter case only', () => {
+    const dotlessI = 'AP' + String.fromCodePoint(0x131) + '_TOKEN'
+    const longS = 'CHROXY_INGE' + String.fromCodePoint(0x17f) + 'T_SECRET'
+    const env = { PATH: '/bin', [dotlessI]: API, [longS]: INGEST, chroxy_ingest_secret: INGEST, Api_Token: API }
+    removeChroxySecretsFromEnv(env)
+    assert.deepEqual(Object.keys(env).sort(), ['PATH', dotlessI, longS].sort())
+  })
+})
+
 describe('buildClaudeLaunchEnv daemon names', () => {
   it('omits the denylist and per-session names, passes the rest, does not mutate the input', () => {
     const base = { PATH: '/bin', HOME: '/h', API_TOKEN: API, CHROXY_INGEST_SECRET: INGEST }

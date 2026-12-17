@@ -1,5 +1,6 @@
 import { execFileSync } from 'child_process'
 import { existsSync } from 'fs'
+import { removeChroxySecretsFromEnv } from './chroxy-secret-names.js'
 
 const isWindows = process.platform === 'win32'
 
@@ -71,6 +72,7 @@ export function resolveBinary(name, candidates) {
     const out = execFileSync(finder, [name], {
       encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'pipe'],
+      env: removeChroxySecretsFromEnv({ ...process.env }),
     })
     const lines = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
     if (isWindows) {

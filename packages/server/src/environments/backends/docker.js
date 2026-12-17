@@ -862,7 +862,7 @@ export class DockerBackend {
   // #8946: the four compose calls (up, down and the two ps calls) get the same
   // filtered copy of the daemon's environment: the parent-session markers, the
   // per-session names and the chroxy-owned daemon names (CHROXY_SECRET_DENYLIST,
-  // any letter case) are removed; everything else passes through.
+  // any ASCII letter case) are removed; everything else passes through.
   _composeEnv() {
     const composeEnv = { ...process.env }
     stripInheritedChroxySecrets(composeEnv)

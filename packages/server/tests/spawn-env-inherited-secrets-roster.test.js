@@ -110,6 +110,10 @@ const EXEMPT = {
   'checkpoint-manager.js':
     'spawns `git` only (snapshot plumbing under a private index); the inherited ' +
     'secrets are stripped from its env anyway and it is not a permission-hook consumer.',
+  'utils/resolve-binary.js':
+    'runs the `which`/`where` PATH lookup only (no provider, no hook consumer); ' +
+    'it removes the CHROXY_SECRET_DENYLIST names through the dependency-free ' +
+    'utils/chroxy-secret-names.js, because it must not import spawn-env.js.',
   'ws-file-ops/git.js':
     'spawns the `git` binary only, for dashboard repo staging/diff ' +
     'operations — not an AI provider, an MCP server, or an arbitrary ' +
@@ -489,6 +493,7 @@ describe('spawn-env inherited-secrets roster (#7360 / #8113)', () => {
       'statusline.js',
       'supervisor.js',
       'user-shell-session.js',
+      'utils/resolve-binary.js',
       'utils/spawn-env.js',
       'ws-file-ops/git.js',
       'ws-file-ops/reader.js',

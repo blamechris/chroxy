@@ -2,8 +2,9 @@ import { describe, it, mock, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { CHROXY_SECRET_DENYLIST } from '../src/utils/spawn-env.js'
 
-// `startCliServer` runs this collaborator ahead of the daemon's first helper
-// process; the mock records the environment it sees there and stops startup.
+// The mocked host-metadata call records which denylist names (in any ASCII
+// letter case) are still in process.env when `startCliServer` reaches it, and
+// stops startup there.
 const SENTINEL = new Error('stop startup here')
 
 describe('startCliServer environment at startup', () => {
