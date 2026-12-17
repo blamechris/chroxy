@@ -2051,7 +2051,18 @@ export class SdkSession extends BaseSession {
                   // turn-end exemption safe: `task_notification` can arrive.
                   authoritative: true,
                 })
+                // #7397: the one message that names both ids, so a later
+                // `background_tasks_changed` list can be matched to this agent.
+                this._noteAgentTaskId(msg.tool_use_id, msg.task_id, msg.task_type)
               }
+              break
+            } else if (msg.subtype === 'background_tasks_changed') {
+              // #7397: Claude Code's full list of background tasks, sent on
+              // every change. Used only to end tracked entries it no longer
+              // names (the safety net for a missed `task_notification`); see
+              // `_reconcileBackgroundTasksFromSnapshot`. Not chroxy's own
+              // `background_tasks_changed` session event, which is claude-tui's.
+              this._reconcileBackgroundTasksFromSnapshot(msg)
               break
             } else if (msg.subtype === 'task_notification') {
               // #5269: a Task subagent reached a terminal state (completed /
@@ -3657,6 +3668,32 @@ export class SdkSession extends BaseSession {
     // the single implementation shared with CliSession and ByokSession). This
     // wrapper adds only the SDK-specific task-id mapping cleanup above.
     this._completeAgent(toolUseId)
+  }
+
+  /**
+   * #7397: end an agent Claude Code's task list no longer names, the way its
+   * `task_notification` would: drop the task-id mapping and the agent
+   * (`_finalizeAgentByToolUseId`), then the per-task roster entry below.
+   * @param {string} toolUseId
+   * @param {string} taskId
+   * @protected
+   */
+  _endAgentFromSnapshot(toolUseId, taskId) {
+    try {
+      this._finalizeAgentByToolUseId(toolUseId)
+    } finally {
+      this._onTaskEndedFromSnapshot(taskId)
+    }
+  }
+
+  /**
+   * #7397: a task the list no longer names is no longer live work at the
+   * prompt's result either (same as the `task_notification` branch).
+   * @param {string} taskId
+   * @protected
+   */
+  _onTaskEndedFromSnapshot(taskId) {
+    this._liveBackgroundTasks.delete(taskId)
   }
 
   /**
