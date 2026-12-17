@@ -1947,6 +1947,51 @@ export const DISPATCH_FIXTURES: ContractFixture[] = [
     },
   },
   {
+    // #9734: a reconnect's snapshot retires a confirmed entry the server flushed
+    // while the page was offline and keeps the one it still holds.
+    name: 'outgoing_queue_snapshot drops a confirmed entry the server flushed and keeps one it still holds',
+    type: 'outgoing_queue_snapshot',
+    init: {
+      sessions: {
+        s1: {
+          queuedMessages: [
+            { clientMessageId: 'uin-1', text: 'a', queuedAt: 10, status: 'confirmed' },
+            { clientMessageId: 'uin-2', text: 'b', queuedAt: 11, status: 'confirmed' },
+          ],
+        },
+      },
+    },
+    message: {
+      type: 'outgoing_queue_snapshot',
+      sessionId: 's1',
+      queuedClientMessageIds: ['uin-2'],
+      queueLength: 1,
+      recentlyDequeued: [{ clientMessageId: 'uin-1', reason: 'flush' }],
+    },
+    expect: {
+      sessions: {
+        s1: { queuedMessages: [{ clientMessageId: 'uin-2', text: 'b', queuedAt: 11, status: 'confirmed' }] },
+      },
+    },
+  },
+  {
+    // #9734: an unacknowledged send may never have reached the server; the
+    // snapshot must not read its absence as a discard.
+    name: 'outgoing_queue_snapshot leaves a pending (unacknowledged) entry alone',
+    type: 'outgoing_queue_snapshot',
+    init: {
+      sessions: {
+        s1: { queuedMessages: [{ clientMessageId: 'uin-1', text: 'a', queuedAt: 10, status: 'pending' }] },
+      },
+    },
+    message: { type: 'outgoing_queue_snapshot', sessionId: 's1', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [] },
+    expect: {
+      sessions: {
+        s1: { queuedMessages: [{ clientMessageId: 'uin-1', text: 'a', queuedAt: 10, status: 'pending' }] },
+      },
+    },
+  },
+  {
     // #7822: acceptance is correlated by both session and clientMessageId. The
     // acknowledged request consumes its one-turn context, while a similarly
     // pending request in another session remains untouched. This fixture also

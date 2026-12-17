@@ -197,6 +197,10 @@ export function eventCountsAsTurnOutput(event, data) {
 // burst of owner follow-ups while still bounding memory if a client wedges.
 export const OUTGOING_QUEUE_MAX = 10
 
+// #9734: how many recent dequeue outcomes a session remembers for a subscribing
+// client (oldest dropped first). Bounded like the queue itself.
+export const RECENT_DEQUEUES_MAX = 50
+
 /**
  * #8281: handoff-blocker codes that are reported but advisory. A caller decides
  * whether they block; every other code is hard.
@@ -825,6 +829,15 @@ export class BaseSession extends EventEmitter {
     // input_conflict gate) — by the time a send reaches the queue it is the
     // owner's own follow-up, never a way around primary-client arbitration.
     this._outgoingQueue = []
+    // #9734: how queued follow-ups LEFT the queue, newest last, so a client that
+    // missed the live `message_dequeued` frames can learn their outcome on
+    // subscribe (see getOutgoingQueueSnapshot). In memory only, like the queue.
+    this._recentDequeues = []
+    // #9734: the ids of the queued entries that carry one, in queue order. An
+    // index kept beside `_outgoingQueue` (appended at enqueue, removed by
+    // `_emitMessageDequeued`, emptied with the queue) so the snapshot never has
+    // to read the queue itself: the queue is only touched by its checked drains.
+    this._queuedClientMessageIds = []
     // #8281: prompts `dequeueNextOutgoing()` has shifted off the queue whose
     // deferred send (process.nextTick) has not begun yet. A counter, not a
     // boolean, so two shifts landing before the tick cannot clear each other.
@@ -1381,6 +1394,9 @@ export class BaseSession extends EventEmitter {
     }
     const opts = sendOptions || {}
     this._outgoingQueue.push({ prompt, attachments, sendOptions: opts })
+    if (typeof opts.clientMessageId === 'string' && opts.clientMessageId.length > 0) {
+      this._queuedClientMessageIds.push(opts.clientMessageId)
+    }
     this.emit('message_queued', {
       clientMessageId: typeof opts.clientMessageId === 'string' ? opts.clientMessageId : undefined,
       text: typeof prompt === 'string' ? prompt : '',
@@ -1388,6 +1404,43 @@ export class BaseSession extends EventEmitter {
     })
     ;(this._log || log).info(`Queued follow-up message (${this._outgoingQueue.length} pending)`)
     return true
+  }
+
+  /**
+   * #9734: the single place a follow-up's exit from the queue is announced. The
+   * live `message_dequeued` event and the record a later subscriber reads are
+   * written from the same values, so they cannot disagree. Entries without a
+   * `clientMessageId` cannot be matched by a client and are not recorded.
+   *
+   * @param {{ clientMessageId?: string, queueLength: number, reason: string }} payload
+   */
+  _emitMessageDequeued(payload) {
+    const { clientMessageId, reason } = payload
+    if (typeof clientMessageId === 'string' && clientMessageId.length > 0) {
+      const at = this._queuedClientMessageIds.indexOf(clientMessageId)
+      if (at !== -1) this._queuedClientMessageIds.splice(at, 1)
+      this._recentDequeues.push({ clientMessageId, reason })
+      if (this._recentDequeues.length > RECENT_DEQUEUES_MAX) {
+        this._recentDequeues.splice(0, this._recentDequeues.length - RECENT_DEQUEUES_MAX)
+      }
+    }
+    this.emit('message_dequeued', payload)
+  }
+
+  /**
+   * #9734: what the outgoing queue holds now and how recent entries left it, for
+   * the `outgoing_queue_snapshot` a subscribing client is sent.
+   *
+   * @returns {{ queuedClientMessageIds: string[], queueLength: number, recentlyDequeued: Array<{ clientMessageId: string, reason: string }> }}
+   */
+  getOutgoingQueueSnapshot() {
+    // `?.` / `??`: a session object whose prototype was swapped after construction
+    // (a test double) never ran the constructor that creates these fields.
+    return {
+      queuedClientMessageIds: this._queuedClientMessageIds?.slice() ?? [],
+      queueLength: this._outgoingQueue?.length ?? 0,
+      recentlyDequeued: this._recentDequeues?.map((d) => ({ ...d })) ?? [],
+    }
   }
 
   /**
@@ -1436,12 +1489,12 @@ export class BaseSession extends EventEmitter {
       // A refusal — or a throwing predicate, which fails safe — cancels just this
       // item and goes on to consider the next, so the queue keeps draining.
       if (!this._admitQueuedItem(item)) {
-        this.emit('message_dequeued', { clientMessageId, queueLength: remaining, reason: 'cancelled' })
+        this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled' })
         ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
         this._continueDrainAfterRefusal()
         return
       }
-      this.emit('message_dequeued', { clientMessageId, queueLength: remaining, reason: 'flush' })
+      this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'flush' })
       ;(this._log || log).info(`Dequeuing follow-up message (${remaining} remaining)`)
       this.sendMessage(item.prompt, item.attachments, item.sendOptions)
     })
@@ -1536,6 +1589,7 @@ export class BaseSession extends EventEmitter {
   clearOutgoingQueue({ emit = true, reason = 'interrupted' } = {}) {
     if (this._outgoingQueue.length === 0) return 0
     const cleared = this._outgoingQueue.splice(0)
+    this._queuedClientMessageIds.length = 0
     if (emit) {
       // Report a DESCENDING queueLength as each item is removed (cleared.length
       // - 1, - 2, … 0) so the field keeps its documented "count remaining AFTER
@@ -1546,7 +1600,7 @@ export class BaseSession extends EventEmitter {
         const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
           ? item.sendOptions.clientMessageId
           : undefined
-        this.emit('message_dequeued', {
+        this._emitMessageDequeued({
           clientMessageId,
           queueLength: cleared.length - i - 1,
           reason,
@@ -1591,7 +1645,7 @@ export class BaseSession extends EventEmitter {
     if (idx === -1) return false
     this._outgoingQueue.splice(idx, 1)
     const remaining = this._outgoingQueue.length
-    this.emit('message_dequeued', { clientMessageId, queueLength: remaining, reason: 'cancelled' })
+    this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled' })
     ;(this._log || log).info(`Cancelled queued follow-up message ${clientMessageId} (${remaining} remaining)`)
     return true
   }

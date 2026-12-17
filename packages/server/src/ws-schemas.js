@@ -104,6 +104,7 @@ export {
   ServerMcpServersSchema,
   ServerMessageQueuedSchema,
   ServerMessageDequeuedSchema,
+  ServerOutgoingQueueSnapshotSchema,
   ServerPlanStartedSchema,
   ServerPlanReadySchema,
   ServerSessionListSchema,

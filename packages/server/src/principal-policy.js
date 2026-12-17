@@ -814,7 +814,7 @@ export const PRINCIPAL_OUTGOING_DENIED = Object.freeze([
   'github_webhook_config', 'history_replay_end', 'history_replay_start', 'host_prune_action_ack',
   'host_prune_status_snapshot', 'host_status_snapshot', 'inactivity_warning', 'integration_action_ack',
   'integration_status_snapshot', 'log_entry', 'mailbox_status_snapshot', 'mcp_servers',
-  'memory_stack_result', 'message', 'message_dequeued', 'message_queued', 'model_changed',
+  'memory_stack_result', 'message', 'message_dequeued', 'message_queued', 'model_changed', 'outgoing_queue_snapshot',
   'monthly_budget', 'multi_question_intervention', 'notification_prefs', 'orchestration_action_ack',
   'orchestration_run_delta', 'orchestration_run_snapshot', 'orchestration_runs_snapshot', 'pair_fail',
   'pair_pending', 'pair_request_pending', 'pair_resolved', 'pair_result', 'pairing_refreshed',

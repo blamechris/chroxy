@@ -25,6 +25,7 @@
 
 import type { ChatMessage, QueuedSessionMessage } from '../types'
 import { resolveSessionId } from './_shared'
+import { getReplayWindowDepth } from '../replay-reconcile'
 
 /**
  * Subset of session-state the queue handlers read to reconcile a faked-fresh
@@ -139,8 +140,7 @@ function optionalNumber(msg: Record<string, unknown>, key: string): number | und
  * Behaviour:
  *   - confirmed-count <= target → no-op (returns `current`, referential — React
  *     skips the re-render). Also covers "local SHORTER than server": we never
- *     PAD, since a missing confirmed entry's text was never seen (left for the
- *     planned reconnect snapshot #5937 to backfill).
+ *     PAD, since a missing confirmed entry's text was never seen.
  *   - confirmed-count > target → drop the oldest (FIFO-head) CONFIRMED orphans
  *     until the confirmed count equals `target`, preserving every pending entry
  *     and overall order.
@@ -151,7 +151,8 @@ function optionalNumber(msg: Record<string, unknown>, key: string): number | und
  * dequeue for a mid-queue `cancel_queued` of a confirmed entry is the only case
  * where head-trim could drop a different still-valid confirmed entry; that
  * compound failure is vanishingly unlikely, keeps the correct NUMBER of bubbles,
- * and self-corrects on the reconnect snapshot.
+ * and is resolved by the `outgoing_queue_snapshot` a reconnect delivers
+ * (`handleOutgoingQueueSnapshot`, #9734).
  */
 export function reconcileQueueLength(
   current: QueuedSessionMessage[],
@@ -477,5 +478,91 @@ export function handleResultQueueReconcile(
   return {
     sessionId: resolveSessionId(msg, activeSessionId),
     applyTo: (current) => ({ queuedMessages: reconcileQueueLength(current, queueLength) }),
+  }
+}
+
+const DEQUEUE_REASONS = ['flush', 'interrupted', 'cancelled'] as const
+type DequeueReason = (typeof DEQUEUE_REASONS)[number]
+
+function parseSnapshotIds(raw: unknown): string[] | null {
+  if (!Array.isArray(raw)) return null
+  return raw.filter((v): v is string => typeof v === 'string' && v.length > 0)
+}
+
+/**
+ * #9734 — reconcile the queue against an `outgoing_queue_snapshot` (wire shape
+ * `{ sessionId, queuedClientMessageIds, queueLength, recentlyDequeued }`), which
+ * the server sends on subscribe because `message_queued` / `message_dequeued`
+ * are live deltas a reconnecting client never saw.
+ *
+ * For each entry this client holds:
+ *   - `'pending'` (not yet acknowledged): untouched. It may never have reached the
+ *     server; the send path owns it.
+ *   - `'confirmed'` and listed in `queuedClientMessageIds`: untouched.
+ *   - `'confirmed'`, not listed: the server no longer holds it. It leaves exactly
+ *     as a live `message_dequeued` with the recorded reason would have removed it
+ *     (this builds that very handler per entry, so `interrupted` gives the same
+ *     "Not sent" notice and `flush` / `cancelled` the same removal). With no
+ *     record (the daemon restarted, which empties the in-memory queue, or the
+ *     record rolled over) it is treated as `interrupted`: the transcript cannot
+ *     say which happened, because the server records a follow-up's user message
+ *     when it ADMITS it, not when it leaves the queue, so a copy in the replayed
+ *     transcript proves nothing about delivery.
+ *   - a `'confirmed'` entry with no `clientMessageId` cannot be matched: untouched.
+ *
+ * Returns null (state untouched) for a malformed payload, and while the session's
+ * history replay window is open: only a live frame describes the queue now.
+ */
+export function handleOutgoingQueueSnapshot(
+  msg: Record<string, unknown>,
+  activeSessionId: string | null,
+): QueuedMessagesBuilder | null {
+  const listed = parseSnapshotIds(msg.queuedClientMessageIds)
+  if (listed === null) return null
+  const sessionId = resolveSessionId(msg, activeSessionId)
+  if (sessionId && getReplayWindowDepth(sessionId) > 0) return null
+  const queuedIds = new Set(listed)
+  const reasons = new Map<string, DequeueReason>()
+  if (Array.isArray(msg.recentlyDequeued)) {
+    for (const r of msg.recentlyDequeued as unknown[]) {
+      if (!r || typeof r !== 'object') continue
+      const { clientMessageId, reason } = r as Record<string, unknown>
+      if (typeof clientMessageId !== 'string' || clientMessageId.length === 0) continue
+      if (!(DEQUEUE_REASONS as readonly unknown[]).includes(reason)) continue
+      // Newest last: a later record of the same id wins.
+      reasons.set(clientMessageId, reason as DequeueReason)
+    }
+  }
+  const departed = (current: QueuedSessionMessage[]) =>
+    current.filter(
+      (m) => m.status === 'confirmed' && m.clientMessageId !== undefined && !queuedIds.has(m.clientMessageId),
+    )
+  const dequeueFor = (m: QueuedSessionMessage) =>
+    handleMessageDequeued(
+      { sessionId, clientMessageId: m.clientMessageId, reason: reasons.get(m.clientMessageId as string) ?? 'interrupted' },
+      activeSessionId,
+    )
+  return {
+    sessionId,
+    applyTo: (current) => {
+      const gone = departed(current)
+      if (gone.length === 0) return { queuedMessages: current }
+      let next = current
+      for (const m of gone) next = dequeueFor(m).applyTo(next).queuedMessages
+      return { queuedMessages: next }
+    },
+    discardNotice: (state, now) => {
+      let patch: DiscardNoticePatch | null = null
+      let working: DiscardNoticeState = state
+      for (const m of departed(state.queuedMessages)) {
+        const step = dequeueFor(m).discardNotice?.(working, now)
+        if (!step) continue
+        patch = step
+        // Each step reads the entry's text from the still-present queue; only the
+        // transcript and the stash move on.
+        working = { ...working, messages: step.messages, interruptedQueued: step.interruptedQueued }
+      }
+      return patch
+    },
   }
 }

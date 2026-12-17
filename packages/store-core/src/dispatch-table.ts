@@ -137,6 +137,7 @@ import {
   // --- outgoing-message queue mirror (#5937, epic #5935 part ②) ---
   handleMessageQueued,
   handleMessageDequeued,
+  handleOutgoingQueueSnapshot,
   type QueuedMessagesBuilder,
   // --- permission_outcome (#8348) — the durable record of a finished prompt ---
   handlePermissionOutcome,
@@ -1033,6 +1034,15 @@ export interface DispatchMessageMap {
     // #5943 adds 'cancelled' (per-item cancel via cancel_queued) alongside the
     // slice-① 'flush'/'interrupted'. Mirrors ServerMessageDequeuedSchema.reason.
     reason: 'flush' | 'interrupted' | 'cancelled'
+  }
+  // #9734 — what the queue holds now, sent on subscribe (the live deltas above are
+  // never replayed). Mirrors ServerOutgoingQueueSnapshotSchema.
+  outgoing_queue_snapshot: {
+    type: 'outgoing_queue_snapshot'
+    sessionId: string
+    queuedClientMessageIds: string[]
+    queueLength: number
+    recentlyDequeued: { clientMessageId: string; reason: 'flush' | 'interrupted' | 'cancelled' }[]
   }
   input_ack: {
     type: 'input_ack'
@@ -2887,6 +2897,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
     // --- outgoing-message queue mirror (#5937, epic #5935 part ②) ---
     message_queued: dispatchQueuedMessages<S>(handleMessageQueued),
     message_dequeued: dispatchQueuedMessages<S>(handleMessageDequeued),
+    outgoing_queue_snapshot: dispatchQueuedMessages<S>(handleOutgoingQueueSnapshot),
     input_ack: (msg, adapter) => {
       if (!adapter.hasSession(msg.sessionId)) return
       adapter.updateSession(msg.sessionId, (session) => {
@@ -3000,6 +3011,7 @@ export const DISPATCH_TABLE_TYPES: readonly DispatchMessageType[] = [
   // --- outgoing-message queue mirror (#5937, epic #5935 part ②) ---
   'message_queued',
   'message_dequeued',
+  'outgoing_queue_snapshot',
   'input_ack',
   // --- reconciled divergent case (#5618) ---
   'model_changed',

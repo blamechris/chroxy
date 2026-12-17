@@ -291,3 +291,31 @@ export declare const ServerMessageDequeuedSchema: z.ZodObject<{
         cancelled: "cancelled";
     }>;
 }, z.core.$loose>;
+/**
+ * `outgoing_queue_snapshot` (#9734) — what a session's outgoing queue holds, sent
+ * once per subscribe. `message_queued` / `message_dequeued` are live deltas that
+ * are never replayed, so a client that was offline while a queued follow-up left
+ * the queue could not otherwise learn it was gone. `queuedClientMessageIds` lists
+ * the entries now queued that carry an id, in queue order (`queueLength` counts
+ * all of them); `recentlyDequeued` is how recent entries LEFT the queue, newest
+ * last, with the same `reason` a live `message_dequeued` carries. Transient: not
+ * recorded in history and not replayed.
+ *
+ * Bounds mirror the server: the queue holds at most 10 entries
+ * (`OUTGOING_QUEUE_MAX`), the record at most 50 (`RECENT_DEQUEUES_MAX`), and a
+ * client message id is at most 128 characters.
+ */
+export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
+    type: z.ZodLiteral<"outgoing_queue_snapshot">;
+    sessionId: z.ZodString;
+    queuedClientMessageIds: z.ZodArray<z.ZodString>;
+    queueLength: z.ZodNumber;
+    recentlyDequeued: z.ZodArray<z.ZodObject<{
+        clientMessageId: z.ZodString;
+        reason: z.ZodEnum<{
+            interrupted: "interrupted";
+            flush: "flush";
+            cancelled: "cancelled";
+        }>;
+    }, z.core.$strip>>;
+}, z.core.$loose>;

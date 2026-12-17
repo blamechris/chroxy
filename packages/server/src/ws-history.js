@@ -1647,6 +1647,18 @@ export function sendSessionInfo(ctx, ws, sessionId, opts = {}) {
     const snapshot = session.getActivitySnapshot()
     send(ws, { ...snapshot, sessionId })
   }
+
+  // #9734: snapshot-on-subscribe for the outgoing-message queue. `message_queued`
+  // and `message_dequeued` are live deltas that are never replayed, so a client
+  // that was offline while its queued follow-up left the queue (a Stop from
+  // another page, a flush) would keep the "Queued" badge for ever. This tells it
+  // what is queued now and how recent entries left. Transient: not recorded in
+  // history. Sent on the same path, and so to the same clients and under the same
+  // delivery lists, as the session's other snapshots; it names only THIS session's
+  // ids (the queue is per session), stamped with the canonical sessionId.
+  if (typeof session.getOutgoingQueueSnapshot === 'function') {
+    send(ws, { type: 'outgoing_queue_snapshot', ...session.getOutgoingQueueSnapshot(), sessionId })
+  }
 }
 
 /**

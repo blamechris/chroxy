@@ -263,6 +263,25 @@ describe('@chroxy/protocol schemas', () => {
     assert.ok(!bad.success, 'unknown reason rejected')
   })
 
+  // #9734: the queue snapshot a subscribing client is sent.
+  it('validates outgoing_queue_snapshot and bounds its lists (#9734)', async () => {
+    const { ServerOutgoingQueueSnapshotSchema } = await import('../src/schemas/server.ts')
+    const frame = {
+      type: 'outgoing_queue_snapshot',
+      sessionId: 's1',
+      queuedClientMessageIds: ['m1', 'm2'],
+      queueLength: 3,
+      recentlyDequeued: [{ clientMessageId: 'm0', reason: 'interrupted' }],
+    }
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(frame).success, 'the shape the server builds is accepted')
+    const tooMany = Array.from({ length: 11 }, (_, i) => `q-${i}`)
+    assert.ok(!ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, queuedClientMessageIds: tooMany }).success, 'an over-long queued list is rejected')
+    const tooManyRecent = Array.from({ length: 51 }, (_, i) => ({ clientMessageId: `r-${i}`, reason: 'flush' }))
+    assert.ok(!ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, recentlyDequeued: tooManyRecent }).success, 'an over-long record is rejected')
+    assert.ok(!ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, queuedClientMessageIds: ['x'.repeat(129)] }).success, 'an over-long id is rejected')
+    assert.ok(!ServerOutgoingQueueSnapshotSchema.safeParse({ ...frame, recentlyDequeued: [{ clientMessageId: 'm0', reason: 'bogus' }] }).success, 'an unknown reason is rejected')
+  })
+
   it('validates server auth_ok message', async () => {
     const { ServerAuthOkSchema } = await import('../src/schemas/server.ts')
     const result = ServerAuthOkSchema.safeParse({
