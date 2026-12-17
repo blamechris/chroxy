@@ -129,6 +129,7 @@ import { useTurnCompleteNotification, type TurnCompleteSession } from './hooks/u
 import { sessionStopStamp } from './utils/turn-ended-by-stop'
 import { useShortcutDispatch } from './hooks/useShortcutDispatch'
 import { FileOpenPalette } from './components/FileOpenPalette'
+import { toastDismissList } from './lib/toast-dismiss'
 import { SymbolSearchPalette } from './components/SymbolSearchPalette'
 import { CodeSearchPalette } from './components/CodeSearchPalette'
 import { ReferencesPalette } from './components/ReferencesPalette'
@@ -3980,7 +3981,9 @@ export function App() {
           }
           const item = toastItems.find(t => t.id === id)
           if (!item) return
-          if (item.level === 'error') {
+          // By the list the entry is in, not by colour: a warning-severity
+          // entry is stored in `serverErrors` too.
+          if (toastDismissList(id, serverErrors) === 'server-error') {
             dismissServerError(id)
           } else {
             dismissInfoNotification(id)

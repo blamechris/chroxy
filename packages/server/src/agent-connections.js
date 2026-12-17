@@ -7,6 +7,35 @@ const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/
 const ROUTES = new Set(['native', 'api', 'local', 'imported'])
 const INFERENCE_LOCATIONS = new Set(['local', 'remote', 'unknown'])
 
+// #9747: connections every host has without configuration. A runtime still has
+// to declare the route and the credential itself (see `supportsRoute`).
+export const CLAUDE_SDK_API_KEY_CONNECTION_ID = 'claude-sdk-api-key'
+const BUILTIN_CONNECTIONS = Object.freeze([
+  Object.freeze({
+    id: CLAUDE_SDK_API_KEY_CONNECTION_ID,
+    label: 'Anthropic API key (stored)',
+    provider: 'claude',
+    runtime: 'claude-sdk',
+    authRoute: 'api',
+    accountRef: null,
+    credentialKey: 'ANTHROPIC_API_KEY',
+    inferenceLocation: 'remote',
+  }),
+])
+const BUILTIN_IDS = new Set(BUILTIN_CONNECTIONS.map((row) => row.id))
+
+// #9747: "no explicit connection" as a choice a client can show and send back.
+// It is listed first for a runtime with a built-in connection, because clients
+// select the first one: without it, a client that never asked would start on the
+// API key. Session creation treats the id exactly like an absent one.
+const AUTOMATIC_ID_PREFIX = 'legacy:'
+
+/** The runtime an automatic-route id names, or null for any other id. */
+export function automaticConnectionRuntime(connectionId) {
+  const row = BUILTIN_CONNECTIONS.find((builtin) => connectionId === `${AUTOMATIC_ID_PREFIX}${builtin.runtime}`)
+  return row ? row.runtime : null
+}
+
 // Explicit Claude native connections promise the vendor-owned Claude.ai login
 // route. Build a per-connection environment that cannot select an API key,
 // bearer token, custom endpoint, or third-party cloud provider. This is kept
@@ -51,6 +80,10 @@ export function validateAgentConnections(value, warnings = []) {
     const authRoute = cleanString(row.authRoute, 32)
     if (!id || !ID_RE.test(id)) {
       warnings.push(`Invalid value for '${path}.id': expected 1-128 characters of [A-Za-z0-9._:-] beginning with an alphanumeric`)
+      continue
+    }
+    if (BUILTIN_IDS.has(id) || automaticConnectionRuntime(id)) {
+      warnings.push(`Invalid value for '${path}.id': '${id}' is reserved for a built-in connection`)
       continue
     }
     if (ids.has(id)) {
@@ -193,10 +226,38 @@ export function createLegacyAgentConnection({ runtime, ProviderClass, model = nu
   }
 }
 
+/**
+ * The automatic-route choice for a runtime's connection list (#9747). Described
+ * from the provider's live auth state, so it names the account that will pay.
+ */
+export function createAutomaticConnectionChoice({ runtime, ProviderClass, authInfo, now }) {
+  const legacy = createLegacyAgentConnection({ runtime, ProviderClass, authInfo, ...(now ? { now } : {}) })
+  const ready = authInfo?.ready !== false
+  const billing = authInfo?.billingClass
+  const [label, requested, route] = billing === 'api-key'
+    ? ['Host API key (default)', 'api', 'api']
+    : billing === 'subscription'
+      ? ['Claude subscription (default)', 'native', 'subscription']
+      : ['Host Claude login (default)', 'native', 'unknown']
+  return {
+    ...legacy,
+    label,
+    authentication: { ...legacy.authentication, requested },
+    entitlement: { route, status: ready ? 'unknown' : 'unavailable' },
+    readiness: ready ? unknown(authInfo?.detail || 'Uses the Claude login on this host.', null) : legacy.readiness,
+  }
+}
+
 export class AgentConnectionRegistry {
   constructor({ definitions = [], getProvider, buildSpawnEnvFn = buildSpawnEnv, resolveCredentialFn = resolveCredential, now = () => new Date() } = {}) {
-    this._definitions = validateAgentConnections(definitions)
     this._getProvider = getProvider
+    this._definitions = [
+      ...validateAgentConnections(definitions),
+      ...BUILTIN_CONNECTIONS.filter((row) => {
+        const ProviderClass = getProvider?.(row.runtime)
+        return supportsRoute(row, ProviderClass) && declaredCredentialKey(ProviderClass) === row.credentialKey
+      }),
+    ]
     this._deps = { buildSpawnEnv: buildSpawnEnvFn, resolveCredential: resolveCredentialFn }
     this._now = now
   }
@@ -279,7 +340,11 @@ export class AgentConnectionRegistry {
               'API_ROUTE_UNVERIFIED',
             )
             : { state: 'ready', reasonCode: null, message: 'Configured API credential is available.', recoveryAction: null }
-          : blocked('API_CREDENTIAL_MISSING', `Connection '${definition.id}' has no configured API credential.`, `Set ${credentialKey} in the environment or credential store.`)
+          : blocked(
+            'API_CREDENTIAL_MISSING',
+            credential.reason || `Connection '${definition.id}' has no configured API credential.`,
+            credential.reason ? 'Save the key in Settings, then try again.' : `Set ${credentialKey} in the environment or credential store.`,
+          )
         if (definition.runtime === 'codex') {
           childEnv = this._deps.buildSpawnEnv('codex')
           delete childEnv.OPENAI_BASE_URL

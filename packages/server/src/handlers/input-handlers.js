@@ -9,6 +9,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { authorizedFor, stillAuthorized } from '../connection-authority.js'
 import { InputContextEnvelopeSchema } from '@chroxy/protocol/schemas'
 import { validateAttachments, resolveFileRefAttachments, resolveSession, sendError, sendSessionError, buildSessionTokenMismatchPayload, isSessionViewer, isUserShellSession } from '../handler-utils.js'
+import { usesStoredClaudeApiKey } from '../utils/claude-api-key-route.js'
 import { evaluateDraft as defaultEvaluateDraft, shouldSkipEvaluator, shouldSkipEvaluatorAsync } from '../prompt-evaluator.js'
 import { PushManager } from '../push.js'
 import { isBoundClient } from '../environments/authority.js'
@@ -768,7 +769,7 @@ async function handleInput(ws, client, msg, ctx) {
       let result
       const evalPromise = (async () => {
         try {
-          return await evaluator({ draft: trimmed, cwd: entry.cwd })
+          return await evaluator({ draft: trimmed, cwd: entry.cwd, storedApiKey: usesStoredClaudeApiKey(entry) })
         } catch (err) {
           // Fail-open: logged-then-forwarded keeps the user moving when
           // ANTHROPIC_API_KEY is missing or the upstream is down.

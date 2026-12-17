@@ -7115,9 +7115,12 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     }
 
     case 'file_content': {
+      const payload = sharedFileContent(msg);
+      // #7363 (part 2) — a chat-open probe's reply never reaches the viewer.
+      if (get().settleChatOpenProbe(payload)) break;
       const fileContentCb = get()._fileContentCallback;
       if (fileContentCb) {
-        fileContentCb(sharedFileContent(msg));
+        fileContentCb(payload);
       }
       break;
     }

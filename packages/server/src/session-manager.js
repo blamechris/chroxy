@@ -64,11 +64,12 @@ import {
   serializePerSessionSettings,
   restorePerSessionSettings,
 } from './per-session-settings.js'
-import { AgentConnectionRegistry, createLegacyAgentConnection } from './agent-connections.js'
+import { AgentConnectionRegistry, automaticConnectionRuntime, createLegacyAgentConnection } from './agent-connections.js'
 import { forgetSurveyKey } from './handlers/survey-throttle.js'
 import { busyStateOf } from './session-busy-state.js'
 import { pageHistory } from './history-page.js'
 import { SessionArchive } from './session-archive.js'
+import { usesStoredClaudeApiKey } from './utils/claude-api-key-route.js'
 import { stopClaudeModelRefresh, resumeClaudeModelRefresh } from './claude-model-refresh.js'
 
 // #9014: the largest `tool_input_delta` payload folded into history. Emitters send
@@ -1835,6 +1836,14 @@ export class SessionManager extends EventEmitter {
     // binary surfaces as an opaque ENOENT after the session has already
     // appeared in the UI. Runs BEFORE worktree creation so a failed preflight
     // doesn't leave an orphan worktree behind. (#2962)
+    // #9747: a client can send the automatic route back as an explicit choice. It
+    // means "no connection", including when an environment has replaced the
+    // provider, so it only fills in a provider nobody named.
+    const automaticRuntime = automaticConnectionRuntime(connectionId)
+    if (automaticRuntime) {
+      connectionId = undefined
+      provider = provider || automaticRuntime
+    }
     const connectionResolution = connectionId
       ? this._agentConnectionRegistry.resolve(connectionId, {
         provider,
@@ -3667,6 +3676,8 @@ export class SessionManager extends EventEmitter {
    */
   async _generateSemanticTitle(sessionId, firstMessage, fallbackLabel) {
     try {
+      // #9747: decided before the first await, while the session surely exists.
+      const storedApiKey = usesStoredClaudeApiKey(this._sessions.get(sessionId))
       // Default runner is the SDK one-shot shared with the #5547 summarizer; loaded
       // lazily so the SDK stays out of SessionManager's static import graph. Tests
       // inject `titleRunOneShot`, short-circuiting the import entirely.
@@ -3689,6 +3700,7 @@ export class SessionManager extends EventEmitter {
       // vanishing into the fallback.
       const runOneShot = (args) => baseRunner({
         ...args,
+        storedApiKey,
         resolveExecutable: () => {
           try {
             return this.verifyOneShotExecutable()
@@ -5172,12 +5184,24 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #9747: the configured connection a closed conversation last ran on, so that
+   * resuming it by its conversation id keeps the account that pays for it.
+   * @param {string} conversationId
+   * @returns {{ connectionId: string, provider: string }|null} null when the
+   *   newest record ran without one, or there is no record
+   */
+  archivedConversationConnection(conversationId) {
+    const row = this._sessionArchive.findConversation?.(conversationId)
+    return row?.connectionId && row.provider ? { connectionId: row.connectionId, provider: row.provider } : null
+  }
+
+  /**
    * The archive roster, newest first, plus the retention policy that governs it.
    * @returns {{ policy: object, sessions: object[] }}
    */
   listArchivedSessions() {
     const sessions = this._sessionArchive.list().map((row) => {
-      const { locator, ...wire } = row
+      const { locator, conversationId: _conversationId, connectionId: _connectionId, ...wire } = row
       return { ...wire, restore: this._archiveRestoreOptions(row, locator) }
     })
     return { policy: this._sessionArchive.retentionPolicy(), sessions }
