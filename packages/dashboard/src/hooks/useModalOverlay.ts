@@ -63,6 +63,52 @@ export function useModalOverlay<T extends HTMLElement = HTMLDivElement>(): Modal
 export const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), details > summary, [tabindex]:not([tabindex="-1"])'
 
+// Tab order is DOM order. A browser's querySelectorAll already returns it; jsdom's
+// selector engine can group matches by the selector list's alternatives instead, so
+// the order is made explicit rather than assumed.
+function byDocumentOrder(a: Element, b: Element): number {
+  if (a === b) return 0
+  return a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1
+}
+
+/**
+ * The controls Tab can reach inside `container`, in DOM order, computed when
+ * called (a control may have appeared, vanished or been disabled since the
+ * dialog opened). Starts from FOCUSABLE_SELECTOR and drops what a person
+ * cannot reach: disabled controls, hidden inputs, anything not rendered
+ * (`display: none` on it or an ancestor, `visibility: hidden`, the `hidden`
+ * attribute), a radio that is not its group's one stop, anything inside an `inert` subtree or a closed `<details>` (but
+ * not that details' own summary), and any other negative tabindex.
+ */
+export function getTabbables(container: HTMLElement): HTMLElement[] {
+  const reachable = Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).sort(byDocumentOrder).filter((el) => {
+    if (el.matches(':disabled') || el.hidden) return false
+    if (el instanceof HTMLInputElement && el.type === 'hidden') return false
+    const tabindex = el.getAttribute('tabindex')
+    if (tabindex !== null && Number(tabindex) < 0) return false
+    const visibility = getComputedStyle(el).visibility
+    if (visibility === 'hidden' || visibility === 'collapse') return false
+    for (let node: HTMLElement | null = el; node && node !== container.parentElement; node = node.parentElement) {
+      if (node.hidden || node.hasAttribute('inert') || getComputedStyle(node).display === 'none') return false
+      if (node instanceof HTMLDetailsElement && !node.open && !(el.tagName === 'SUMMARY' && el.parentElement === node)) return false
+    }
+    return true
+  })
+  // A radio group (same form, same name) is one Tab stop: the checked radio, or the first
+  // when none is checked. Not modelled: a browser's Shift+Tab into a group with nothing
+  // checked lands on its last radio, here it lands on the first.
+  const groupKey = (el: HTMLInputElement) => el.form
+  const stopFor = new Map<HTMLFormElement | null, Map<string, HTMLInputElement>>()
+  for (const el of reachable) {
+    if (!(el instanceof HTMLInputElement) || el.type !== 'radio' || !el.name) continue
+    let names = stopFor.get(groupKey(el))
+    if (!names) stopFor.set(groupKey(el), names = new Map())
+    const seen = names.get(el.name)
+    if (!seen || (el.checked && !seen.checked)) names.set(el.name, el)
+  }
+  return reachable.filter(el => !(el instanceof HTMLInputElement && el.type === 'radio' && el.name) || stopFor.get(groupKey(el))?.get(el.name) === el)
+}
+
 const consumedEscapes = new WeakSet<Event>()
 
 /**

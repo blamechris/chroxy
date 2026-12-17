@@ -5,6 +5,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, within } from '@testing-library/react'
 import { FolderTrustBanner } from './FolderTrustBanner'
+import { getTabbables } from '../hooks/useModalOverlay'
 import type { FolderTrustEntry } from '../store/types'
 
 afterEach(() => { cleanup() })
@@ -379,5 +380,26 @@ describe('<FolderTrustBanner> read-only review (#9382)', () => {
     expect(screen.queryByTestId('folder-trust-details')).toBeNull()
     fireEvent.click(screen.getByTestId('folder-trust-confirm'))
     expect(onTrust).toHaveBeenCalledWith(digest)
+  })
+})
+
+describe('<FolderTrustBanner> dialog Tab order (#9766)', () => {
+  const stops = () => getTabbables(screen.getByRole('dialog')).map((n) => n.getAttribute('data-testid'))
+  const newer: FolderTrustEntry = { ...untrusted, digest: 'd'.repeat(64) }
+
+  it('the summary region is a named Tab stop between the heading and the buttons', () => {
+    render(<FolderTrustBanner {...props()} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    const region = screen.getByTestId('folder-trust-summary-scroll')
+    expect(region.getAttribute('tabindex')).toBe('0')
+    expect(region.getAttribute('aria-label')).toBe('What was found')
+    expect(stops()).toEqual(['folder-trust-summary-scroll', 'folder-trust-cancel', 'folder-trust-confirm'])
+  })
+
+  it('the region is still a stop when the "folder changed" notice and its Reload button come first', () => {
+    const { rerender } = render(<FolderTrustBanner {...props()} />)
+    fireEvent.click(screen.getByTestId('folder-trust-review'))
+    rerender(<FolderTrustBanner {...props({ entry: newer })} />)
+    expect(stops()).toEqual(['folder-trust-reload', 'folder-trust-summary-scroll', 'folder-trust-cancel'])
   })
 })

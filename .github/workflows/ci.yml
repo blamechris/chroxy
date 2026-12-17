@@ -2518,6 +2518,22 @@ jobs:
           node packages/dashboard/scripts/files-layout.test.mjs | tee /tmp/chroxy-files-layout.tap
           node scripts/lib/assert-test-count.mjs --min 32 cat /tmp/chroxy-files-layout.tap > /dev/null
 
+      - name: Verify modal focus trap and focus return
+        # #9766 — one real Modal driven with a real keyboard and mouse: from every Tab stop,
+        # Tab and Shift+Tab pressed more times than there are stops walk the stops in order and
+        # never leave the dialog; a dialog opened by a mouse click or from the keyboard returns
+        # focus to its opener on Escape and on its Close control. WebKit (the desktop app's engine)
+        # does not Tab to buttons or focus a clicked button, so the faults are only red there and
+        # this CI run, Chromium, passes on the old trap too; that run is local,
+        # MODAL_FOCUS_ENGINE=webkit node packages/dashboard/scripts/modal-focus.test.mjs, because
+        # CI installs Chromium only. 7 = 1 stop-roster case + 2 Tab directions + 4 focus-return
+        # cases (2 ways to open x 2 ways to close); the floor is the exact count, so a run that
+        # loses cases fails, not only one that discovered nothing (#7447's class).
+        run: |
+          set -o pipefail
+          node packages/dashboard/scripts/modal-focus.test.mjs | tee /tmp/chroxy-modal-focus.tap
+          node scripts/lib/assert-test-count.mjs --min 7 cat /tmp/chroxy-modal-focus.tap > /dev/null
+
       - name: Run dashboard smoke test
         working-directory: packages/server
         # SMOKE_REQUIRE_IDE=1 — the daemon above has features.ide on + the fixture
