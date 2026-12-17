@@ -41,6 +41,16 @@ const log = createLogger('base-session')
  */
 export const BACKGROUND_SNAPSHOT_GRACE_MS = 30 * 1000
 
+/**
+ * #7397: how late the grace timer may fire before the wait is restarted rather
+ * than acted on. A timer that fires much later than it was due means the
+ * process did not run for that long (the machine slept, the process was
+ * stopped, the event loop was blocked), so whatever the stream delivered in the
+ * meantime has not been read yet. This does not depend on whether the platform
+ * clock counts time asleep: on macOS it does.
+ */
+export const BACKGROUND_SNAPSHOT_LATE_SLACK_MS = 5 * 1000
+
 // #8252: the text of a synthesized `tool_result` for a tool whose turn ended
 // with no result and no termination reason (see `_sweepUnresolvedToolStarts`).
 // A termination reason gets its own `describeTurnTermination(reason).summary`;
@@ -821,9 +831,14 @@ export class BaseSession extends EventEmitter {
     // first omitted it. One per-session timer (unref'd) serves the earliest.
     this._snapshotMissingSince = new Map()
     this._snapshotTimer = null
-    // #7397: the clock the grace period is measured on. Monotonic, so the time a
-    // machine spends asleep does not count (a timer that runs on wake, before
-    // queued stream data is read, would otherwise end live work). A field so
+    // #7397: when the armed timer is due, on the clock below; null when no
+    // timer is armed. A timer that fires far past it means the daemon did not
+    // run (see BACKGROUND_SNAPSHOT_LATE_SLACK_MS).
+    this._snapshotTimerDueAt = null
+    // #7397: the clock the grace period is measured on: a monotonic clock that
+    // a change to the system clock cannot move. It does NOT, on every platform,
+    // exclude time the machine spent asleep (on macOS it counts it); that is
+    // handled by the late-timer check in `_sweepSnapshotMissing`. A field so
     // tests advance it by hand together with their mocked timers.
     this._monotonicNowMs = () => performance.now()
     this._resultTimeout = null
@@ -3065,9 +3080,12 @@ export class BaseSession extends EventEmitter {
       clearTimeout(this._snapshotTimer)
       this._snapshotTimer = null
     }
+    this._snapshotTimerDueAt = null
     if (this._snapshotMissingSince.size === 0) return
     const earliest = Math.min(...[...this._snapshotMissingSince.values()].map((m) => m.since))
-    const delay = Math.max(0, earliest + BACKGROUND_SNAPSHOT_GRACE_MS - this._monotonicNowMs())
+    const armedAt = this._monotonicNowMs()
+    const delay = Math.max(0, earliest + BACKGROUND_SNAPSHOT_GRACE_MS - armedAt)
+    this._snapshotTimerDueAt = armedAt + delay
     this._snapshotTimer = setTimeout(() => {
       this._snapshotTimer = null
       this._sweepSnapshotMissing()
@@ -3085,6 +3103,18 @@ export class BaseSession extends EventEmitter {
     try {
       const now = this._monotonicNowMs()
       const out = this._log || log
+      // A timer that fires long after it was due means the daemon did not run,
+      // so nothing the stream delivered meanwhile has been read: end nothing,
+      // give every remaining entry a fresh full wait, and say so once. A sweep
+      // with no timer due (a new list, a hand call) has no due time and is
+      // judged as usual.
+      const dueAt = this._snapshotTimerDueAt
+      this._snapshotTimerDueAt = null
+      const lateMs = dueAt === null ? 0 : now - dueAt
+      const restart = lateMs > BACKGROUND_SNAPSHOT_LATE_SLACK_MS
+      if (restart) {
+        out.info(`Waiting on Claude Code's background task list restarted: the daemon did not run for about ${Math.round(lateMs / 1000)}s, so nothing was cleared and the ${BACKGROUND_SNAPSHOT_GRACE_MS / 1000}s wait starts again`)
+      }
       for (const [key, mark] of [...this._snapshotMissingSince]) {
         const kind = key.slice(0, key.indexOf(':'))
         const id = key.slice(key.indexOf(':') + 1)
@@ -3098,6 +3128,7 @@ export class BaseSession extends EventEmitter {
             ? !!rec && rec.taskType === 'local_agent' && agent?.backgroundConfirmed === true && agent.startedAt === mark.stamp
             : !!shell && shell.startedAt === mark.stamp
           if (!tracked) { this._snapshotMissingSince.delete(key); continue }
+          if (restart) { mark.since = now; continue }
           if (now - mark.since < BACKGROUND_SNAPSHOT_GRACE_MS) continue
           this._snapshotMissingSince.delete(key)
           const secs = Math.round((now - mark.since) / 1000)
@@ -3125,6 +3156,7 @@ export class BaseSession extends EventEmitter {
    */
   _clearSnapshotMarks() {
     this._snapshotMissingSince.clear()
+    this._snapshotTimerDueAt = null
     if (this._snapshotTimer) {
       clearTimeout(this._snapshotTimer)
       this._snapshotTimer = null

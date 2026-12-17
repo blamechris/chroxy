@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CliSession } from '../src/cli-session.js'
 import { SdkSession } from '../src/sdk-session.js'
-import { BACKGROUND_SNAPSHOT_GRACE_MS } from '../src/base-session.js'
+import { BACKGROUND_SNAPSHOT_GRACE_MS, BACKGROUND_SNAPSHOT_LATE_SLACK_MS } from '../src/base-session.js'
 import { parseBackgroundTasksSnapshot } from '../src/background-task-snapshot.js'
 
 /**
@@ -177,7 +177,7 @@ const sdkDriver = {
       ...pre,
       () => { events.length = 0 },
       ...steps.map((step) => {
-        if (step.advance !== undefined) return () => { clock.advance(step.advance); session._sweepSnapshotMissing() }
+        if (step.advance !== undefined) return () => { clock.advance(step.advance); session._snapshotTimerDueAt = null; session._sweepSnapshotMissing() }
         if (step.run) return () => step.run(session, clock)
         if (step.observe) return () => { obs[step.observe] = { state: trackedState(session), events: events.slice() } }
         return step
@@ -208,7 +208,18 @@ const sdkDriver = {
 function installClock(session) {
   const clock = {
     t: 1000,
-    advance(ms) { clock.t += ms; mock.timers.tick(ms) },
+    // Time passing while the process RUNS: moves in 1 s steps so a timer fires
+    // when it is due, as a running event loop would fire it.
+    advance(ms) {
+      for (let left = ms; left > 0; left -= 1000) {
+        const step = Math.min(1000, left)
+        clock.t += step
+        mock.timers.tick(step)
+      }
+    },
+    // Time passing while the process did NOT run (the machine slept): both
+    // clocks move at once and a due timer fires only afterwards, late.
+    jump(ms) { clock.t += ms; mock.timers.tick(ms) },
     jumpWall(ms) { mock.timers.setTime(Date.now() + ms) },
   }
   session._monotonicNowMs = () => clock.t
@@ -223,6 +234,7 @@ function captureLog(session) {
   return lines
 }
 
+const SLACK = BACKGROUND_SNAPSHOT_LATE_SLACK_MS
 const completedIds = (o) => o.events.filter((e) => e.name === 'agent_completed').map((e) => e.toolUseId)
 const BOTH = { agents: [AGENT_TOOL], shells: [SHELL_TASK] }
 const NONE = { agents: [], shells: [] }
@@ -385,6 +397,94 @@ for (const driver of [cliDriver, sdkDriver]) {
       } }])
       assert.equal(r.marked, true)
       assert.deepEqual(r.shells, [SHELL_TASK])
+    })
+
+    describe('a timer that fires late means the daemon did not run', () => {
+      // claude-cli fires the real (mocked) timer on `jump`; claude-sdk's turn
+      // owns its own timers, so its sweep is called by hand with the due time
+      // the real timer armed.
+      const afterJump = (session) => { if (driver.name === 'claude-sdk') session._sweepSnapshotMissing() }
+
+      it('ends nothing, restarts the wait with one log line, and ends both after a full on-time wait', async () => {
+        const r = {}
+        let lines
+        await run({}, [
+          { run: (session) => { lines = captureLog(session) } },
+          list([]),
+          { run: (session, clock) => {
+            clock.jump(10 * 60 * 1000)
+            afterJump(session)
+            r.state = trackedState(session)
+            r.sinces = [...session._snapshotMissingSince.values()].map((m) => m.since)
+            r.now = clock.t
+            r.timer = session._snapshotTimer !== null
+            r.restartLines = lines.filter((l) => l.includes('restarted: the daemon did not run for about 570s'))
+            clock.advance(GRACE)
+            if (driver.name === 'claude-sdk') session._sweepSnapshotMissing()
+            r.later = trackedState(session)
+          } },
+        ])
+        assert.deepEqual(r.state, BOTH)
+        assert.deepEqual(r.sinces, [r.now, r.now], 'both marks restarted at the time the daemon ran again')
+        assert.equal(r.timer, true)
+        assert.equal(r.restartLines.length, 1, 'exactly one line, seconds only')
+        assert.ok(!r.restartLines[0].includes(AGENT_TOOL) && !r.restartLines[0].includes(SHELL_TASK), 'no ids')
+        assert.deepEqual(r.later, NONE, 'after a full wait with the daemon running, both are ended')
+      })
+
+      it('a timer later than the slack ends nothing', async () => {
+        const r = {}
+        await run({}, [list([]), { run: (session, clock) => {
+          clock.jump(GRACE + SLACK + 1000)
+          afterJump(session)
+          r.over = trackedState(session)
+        } }])
+        assert.deepEqual(r.over, BOTH)
+      })
+
+      it('a timer 4 s late (under the slack) is ordinary jitter and still ends the work', async () => {
+        const r = {}
+        await run({}, [list([]), { run: (session, clock) => {
+          clock.jump(GRACE + 4000)
+          afterJump(session)
+          r.under = trackedState(session)
+        } }])
+        assert.deepEqual(r.under, NONE)
+      })
+
+      it('a list naming the entry again during the restarted wait withdraws the mark as before', async () => {
+        const r = {}
+        await run({}, [list([]), { run: (session, clock) => {
+          clock.jump(10 * 60 * 1000)
+          afterJump(session)
+          r.marks = session._snapshotMissingSince.size
+          session._reconcileBackgroundTasksFromSnapshot(list([agentEntry(), shellEntry()]))
+          r.afterList = session._snapshotMissingSince.size
+          clock.advance(GRACE * 2)
+          r.later = trackedState(session)
+        } }])
+        assert.equal(r.marks, 2)
+        assert.equal(r.afterList, 0)
+        assert.deepEqual(r.later, BOTH)
+      })
+
+      it('a hand-called sweep after the timer was cleared is judged as usual, not against a stale due time', async () => {
+        const r = {}
+        await run({ agent: false }, [list([]), { run: (session, clock) => {
+          clock.advance(1000)
+          session._reconcileBackgroundTasksFromSnapshot(list([shellEntry()]))
+          r.timerAfterWithdraw = session._snapshotTimer
+          r.due = session._snapshotTimerDueAt
+          clock.jump(10 * 60 * 1000)
+          // an entry that has really been missing for a full wait, on a session with no timer due
+          session._snapshotMissingSince.set(`shell:${SHELL_TASK}`, { since: clock.t - GRACE - 1000, stamp: session.getTrackedBackgroundShells()[0].startedAt })
+          session._sweepSnapshotMissing()
+          r.state = trackedState(session)
+        } }])
+        assert.equal(r.timerAfterWithdraw, null)
+        assert.equal(r.due, null, 'no timer, so no due time')
+        assert.deepEqual(r.state.shells, [], 'ended: with no timer due, this sweep is not "late"')
+      })
     })
 
     it('logs one line when an entry is marked and one when a mark is withdrawn, with ids and seconds only', async () => {
