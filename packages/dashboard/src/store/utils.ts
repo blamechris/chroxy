@@ -343,6 +343,11 @@ export function createEmptySessionPanels() {
     memoryStackFile: null,
     memoryStackError: null,
     memoryStackLoading: false,
+    // #6777: the Agents tab's open detail request belongs to the session whose
+    // list it was opened from. With it null every reply is dropped (a reply is
+    // applied only to a matching requestId), so clearing here is safe, unlike the
+    // memory nonce above.
+    agentDetail: null,
   } satisfies Partial<ConnectionState>;
 }
 

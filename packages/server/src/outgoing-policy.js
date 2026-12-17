@@ -51,7 +51,7 @@ export const BOUND_OUTGOING_REDACTED = Object.freeze(['auth_bootstrap', 'auth_ok
 
 /** @type {readonly string[]} */
 export const BOUND_OUTGOING_ALLOWED = Object.freeze([
-  'activity_delta', 'activity_snapshot', 'agent_busy', 'agent_completed', 'agent_event',
+  'activity_delta', 'activity_snapshot', 'agent_busy', 'agent_completed', 'agent_detail', 'agent_event',
   'agent_idle', 'agent_spawned', 'append_memory_result', 'auth_fail', 'available_models',
   'background_work_changed', 'budget_exceeded', 'budget_resume_ack', 'budget_warning',
   'cancel_activity_ack', 'checkpoint_created', 'checkpoint_list', 'checkpoint_restored',

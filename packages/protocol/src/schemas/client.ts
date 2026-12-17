@@ -15,6 +15,7 @@
  */
 import { z } from 'zod'
 import { CODEX_SANDBOX_MODES } from '../codex.ts'
+import { AGENT_DETAIL_LIMITS, AGENT_SOURCES } from '../agent-detail.ts'
 import { isWellFormedThinkingLevel, THINKING_LEVEL_MAX_LENGTH } from '../thinking-levels.ts'
 
 // -- Attachment schema (reusable) --
@@ -1203,6 +1204,19 @@ export const ListSlashCommandsSchema = z.object({
 
 export const ListAgentsSchema = z.object({
   type: z.literal('list_agents'),
+}).passthrough()
+
+// #6777: read ONE custom agent's definition (tools, model, system prompt). The
+// agent is named by the two values an `agent_list` row already carries; the server
+// never builds a path from them, it picks the matching entry of the same listing
+// `list_agents` makes (and refuses what that request refuses). `requestId` is an
+// optional nonce echoed on the reply so a client can drop one it no longer wants.
+export const GetAgentDetailSchema = z.object({
+  type: z.literal('get_agent_detail'),
+  name: z.string().min(1).max(AGENT_DETAIL_LIMITS.NAME),
+  source: z.enum(AGENT_SOURCES),
+  sessionId: z.string().max(256).optional(),
+  requestId: z.string().max(200).optional(),
 }).passthrough()
 
 export const RequestFullHistorySchema = z.object({
@@ -2409,6 +2423,7 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   FindReferencesSchema,
   ListSlashCommandsSchema,
   ListAgentsSchema,
+  GetAgentDetailSchema,
   RequestFullHistorySchema,
   RequestSessionContextSchema,
   GetDiffSchema,

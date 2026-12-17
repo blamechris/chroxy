@@ -811,6 +811,46 @@ describe('agent listing', () => {
     }
   })
 
+  it('answers get_agent_detail for a project agent over the socket, and not_found for an unknown one (#6777)', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'chroxy-test-agent-detail-'))
+    const agentDir = join(tmpDir, '.claude', 'agents')
+    mkdirSync(agentDir, { recursive: true })
+    writeFileSync(join(agentDir, 'planner.md'), '---\nname: planner\ndescription: Plans the work\ntools: Read, Grep\nmodel: opus\n---\n\nYou plan.\n')
+    try {
+      const mockSession = createMockSession()
+      mockSession.cwd = tmpDir
+      server = new WsServer({ port: 0, apiToken: TOKEN, cliSession: mockSession, authRequired: true })
+      const port = await startServerAndGetPort(server)
+      const { ws, messages } = await createClient(port, false)
+      send(ws, { type: 'auth', token: TOKEN })
+      await waitForMessage(messages, 'auth_ok', 2000)
+      messages.length = 0
+
+      send(ws, { type: 'get_agent_detail', name: 'planner', source: 'project', requestId: 'rq-1' })
+      const found = await waitForMessage(messages, 'agent_detail', 2000)
+      assert.equal(found.name, 'planner')
+      assert.equal(found.source, 'project')
+      assert.equal(found.requestId, 'rq-1')
+      assert.equal(found.description, 'Plans the work')
+      assert.deepEqual(found.tools, ['Read', 'Grep'])
+      assert.equal(found.model, 'opus')
+      assert.equal(found.body, 'You plan.\n')
+      assert.equal(found.truncated, false)
+      const wire = JSON.stringify(found)
+      assert.equal(wire.includes(tmpDir) || wire.includes(JSON.stringify(tmpDir).slice(1, -1)), false, 'no path on the wire')
+
+      messages.length = 0
+      send(ws, { type: 'get_agent_detail', name: '../planner', source: 'project', requestId: 'rq-2' })
+      const missing = await waitForMessage(messages, 'agent_detail', 2000)
+      assert.equal(missing.error, 'not_found')
+      assert.equal(missing.requestId, 'rq-2')
+
+      ws.close()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
   it('returns empty array when no agents exist', async () => {
     const { mkdirSync, rmSync } = await import('fs')
     const { join } = await import('path')

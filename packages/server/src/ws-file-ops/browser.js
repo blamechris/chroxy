@@ -1,5 +1,5 @@
 import { readdir, stat, lstat, realpath } from 'fs/promises'
-import { readContainedTextFile } from '../utils/regular-file.js'
+import { readContainedTextFile, readContainedBytes } from '../utils/regular-file.js'
 import { homedir } from 'os'
 import { claudeConfigDir } from '../utils/claude-config-dir.js'
 import { join, resolve, normalize, relative, sep, isAbsolute, dirname, basename } from 'path'
@@ -11,8 +11,9 @@ import { realpathOfDeepestAncestor, unresolvablePathError, fileOpErrorMessage } 
 import { truncateForLog } from './reader.js'
 import { isGitRepo } from '../utils/git-repo.js'
 import { validateCwdAllowed } from '../handler-utils.js'
-import { DIRECTORY_LISTING_DENIED_PREFIX } from '@chroxy/protocol'
-import { descriptionFromHead } from './catalog-description.js'
+import { DIRECTORY_LISTING_DENIED_PREFIX, AGENT_DETAIL_LIMITS } from '@chroxy/protocol'
+import { descriptionFromHead, parseAgentFile } from './catalog-description.js'
+import { buildAgentDetailReply } from './agent-detail-reply.js'
 
 const log = createLogger('ws')
 
@@ -160,6 +161,8 @@ function isBrowsable(realPath, homeReal, opts = {}) {
 export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCwd, deps = {}) {
   const catalogRealpath = deps.realpath ?? realpath
   const catalogReaddir = deps.readdir ?? readdir
+  // Test seam: the byte reader the agent detail uses (tests observe the ceiling asked for).
+  const readAgentBytes = deps.readContainedBytes ?? readContainedBytes
   const gitProbeRealpath = deps.gitProbeRealpath ?? realpath
   const gitProbeTimeoutMs = () => {
     const t = deps.gitProbeTimeoutMs ?? GIT_PROBE_TIMEOUT_MS
@@ -731,11 +734,11 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
    *   to scan (#2965). When omitted, defaults to [~/.claude/agents].
    */
   /**
-   * Compute the merged custom-agent list (project + user `.claude/agents`)
-   * without touching the socket. Shared by the `list_agents` request path
-   * (`listAgents`) and the connect-time `auth_bootstrap` burst (#5555).
+   * The agent files this caller is shown, each as `{ name, dir, source, filename }`,
+   * one per name (the first directory wins). The ONE enumeration behind both the
+   * list and the detail request, so what a client may read is what the list shows.
    */
-  async function computeAgents(cwd, opts = {}) {
+  async function listAgentWinners(cwd, opts = {}) {
     /**
      * List the candidate agent .md files in a single directory. Returns
      * `{ dir, source, filenames[] }`. Errors (missing dir, unreadable, etc.)
@@ -800,6 +803,16 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
         winners.push({ name, dir, source, filename })
       }
     }
+    return winners
+  }
+
+  /**
+   * Compute the merged custom-agent list (project + user `.claude/agents`)
+   * without touching the socket. Shared by the `list_agents` request path
+   * (`listAgents`) and the connect-time `auth_bootstrap` burst (#5555).
+   */
+  async function computeAgents(cwd, opts = {}) {
+    const winners = await listAgentWinners(cwd, opts)
 
     // Phase 3: read the winning agent files in parallel and parse descriptions.
     const agents = await Promise.all(winners.map(async ({ name, dir, source, filename }) => {
@@ -826,6 +839,81 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
     sendFn(ws, response)
   }
 
+  // The head of an agent file the list reads (and so the most the detail reads).
+  const AGENT_FILE_READ_BYTES = 64 * 1024
+
+  function clampText(value, max) {
+    return typeof value === 'string' ? value.slice(0, max) : ''
+  }
+
+  /**
+   * One custom agent's definition (#6777): description, tools, model and the
+   * system prompt, for a `get_agent_detail` request.
+   *
+   * The agent is picked by listing exactly as `computeAgents` does (same
+   * directories, same project-only confinement, same first-wins order, same
+   * regular-file and no-follow reads) and matching `name` and `source` against
+   * the listing. No path is ever built from the client's text, and what the list
+   * does not show cannot be read here. At most 64 KiB plus ONE probe byte of the
+   * file is read (the probe only tells whether the file went on); only the first
+   * 64 KiB is parsed. The body is then cut at AGENT_DETAIL_LIMITS.BODY, counted in
+   * UTF-16 code units (not bytes), never leaving half a surrogate pair. `truncated`
+   * is about the BODY only: set when the body was cut at that cap or the file went
+   * on past what was read; description, tools and model are cut at their own caps
+   * without setting it. The reply carries no path.
+   *
+   * @param {*} ws
+   * @param {string|null} cwd
+   * @param {string|null} sessionId
+   * @param {{ name: string, source: string, requestId?: string }} request
+   * @param {Object} [opts] same options as `listAgents`
+   */
+  async function computeAgentDetail(cwd, name, source, opts = {}) {
+    const winners = await listAgentWinners(cwd, opts)
+    const winner = winners.find(w => w.name === name && w.source === source)
+    if (!winner) return { error: 'not_found' }
+    let buf = null
+    try {
+      // One byte past the head the list reads, only to learn that the file went on.
+      // `opts.readDeps` is the reader's own test seam; production never sets it.
+      buf = await readAgentBytes(join(winner.dir, winner.filename), winner.dir, AGENT_FILE_READ_BYTES + 1, { head: true, deps: opts.readDeps })
+    } catch (err) {
+      log.error(`Failed to read agent file ${join(winner.dir, winner.filename)}: ${err.message}`)
+    }
+    if (buf === null) return { error: 'unreadable' }
+    let truncated = buf.length > AGENT_FILE_READ_BYTES
+    const text = new TextDecoder('utf-8', { fatal: false }).decode(truncated ? buf.subarray(0, AGENT_FILE_READ_BYTES) : buf)
+    const parsed = parseAgentFile(text)
+    let body = parsed.body
+    if (body.length > AGENT_DETAIL_LIMITS.BODY) {
+      body = body.slice(0, AGENT_DETAIL_LIMITS.BODY)
+      // Do not leave the first half of a surrogate pair at the cut.
+      const last = body.charCodeAt(body.length - 1)
+      if (last >= 0xD800 && last <= 0xDBFF) body = body.slice(0, -1)
+      truncated = true
+    }
+    const tools = (parsed.tools || [])
+      .slice(0, AGENT_DETAIL_LIMITS.TOOLS)
+      .map(t => t.slice(0, AGENT_DETAIL_LIMITS.TOOL))
+    return {
+      description: clampText(parsed.description, AGENT_DETAIL_LIMITS.DESCRIPTION),
+      ...(tools.length > 0 ? { tools } : {}),
+      ...(parsed.model ? { model: parsed.model.slice(0, AGENT_DETAIL_LIMITS.MODEL) } : {}),
+      body,
+      truncated,
+    }
+  }
+
+  async function getAgentDetail(ws, cwd, sessionId, request, opts = {}) {
+    let result
+    try {
+      result = await computeAgentDetail(cwd, request?.name, request?.source, opts)
+    } catch (err) {
+      log.error(`Failed to look up agent ${truncateForLog(String(request?.name))}: ${err.message}`)
+      result = { error: 'unreadable' }
+    }
+    sendFn(ws, buildAgentDetailReply(request, sessionId, result))
+  }
 
   /**
    * #8972 — `check_git_repo`: is the directory the New Session dialog is
@@ -913,7 +1001,9 @@ export function createBrowserOps(sendFn, resolveSessionCwd, validatePathWithinCw
     listFiles,
     listSlashCommands,
     listAgents,
+    getAgentDetail,
     computeSlashCommands,
     computeAgents,
+    computeAgentDetail,
   }
 }

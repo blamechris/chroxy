@@ -94,6 +94,7 @@ export declare const CLAUDE_TUI_PTY_MIN_SIZE: Readonly<{
 }>;
 export * from './codex.ts';
 export * from './notification-categories.ts';
+export * from './agent-detail.ts';
 export * from './thinking-levels.ts';
 export * from './auth-causes.ts';
 export * from './permission-outcomes.ts';

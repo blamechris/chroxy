@@ -16705,6 +16705,43 @@ a.session-ci-chip__pr:focus-visible {
   cursor: pointer;
 }
 
+.sidebar-agents-view-item {
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+}
+
+.sidebar-agents-view-item > .sidebar-agents-view-row {
+  flex: 1 1 0;
+}
+
+/* The second control on a row (#6777): opens the agent's definition. A real
+ * button, at least 44 by 44, that never shrinks away or wraps its label. */
+.sidebar-agents-view-details {
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.sidebar-agents-view-details:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.06));
+}
+
+.sidebar-agents-view-details:focus-visible {
+  outline: 1px dotted var(--text-muted);
+  outline-offset: 2px;
+}
+
 .sidebar-agents-view-row:hover {
   background: var(--bg-hover, rgba(255, 255, 255, 0.06));
 }
@@ -16735,6 +16772,116 @@ a.session-ci-chip__pr:focus-visible {
   flex-shrink: 0;
   color: var(--text-muted);
   font-size: 10px;
+}
+
+/* #6777 — the agent detail dialog, inside the shared .modal-content. */
+.modal-content.agent-detail-dialog {
+  max-width: min(640px, 92vw);
+  min-width: min(340px, 92vw);
+  box-sizing: border-box;
+}
+
+.agent-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.agent-detail-source {
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.agent-detail-note {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.agent-detail-fields {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.agent-detail-fields dt {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  margin-top: 6px;
+}
+
+.agent-detail-fields dd {
+  margin: 0;
+  min-width: 0;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.agent-detail-tools {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.agent-detail-tools > li {
+  padding: 2px 6px;
+  border: 1px solid var(--border-subtle, var(--text-muted));
+  border-radius: 4px;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+.agent-detail-body {
+  margin: 0;
+  max-height: min(40vh, 360px);
+  overflow: auto;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle, var(--text-muted));
+  border-radius: 6px;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.agent-detail-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.agent-detail-button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle, var(--text-muted));
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.agent-detail-button:focus-visible,
+.agent-detail-body:focus-visible {
+  outline: 1px dotted var(--text-muted);
+  outline-offset: 2px;
 }
 
 .sidebar-agents-view-desc {

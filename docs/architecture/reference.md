@@ -174,6 +174,7 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 | `destroy_environment` | Remove a persistent container environment. Refuses while sessions are running inside it (`environment_error`, `code: ENVIRONMENT_HAS_LIVE_SESSIONS`) unless `force: true`, which destroys those sessions cleanly first — see [docs/decisions/2026-08-destroy-environment-live-sessions.md](../decisions/2026-08-destroy-environment-live-sessions.md) |
 | `destroy_session` | Delete session by ID |
 | `encrypted` | Encrypted message envelope (E2E encryption) |
+| `get_agent_detail` | Request one custom agent's definition (description, tools, model, system prompt) by name and source |
 | `get_diff` | Request git diff for uncommitted changes |
 | `git_branches` | Request git branch list for session project |
 | `git_commit` | Commit staged changes with a message |
@@ -227,6 +228,7 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 |------|---------|
 | `agent_busy` | Agent started processing in session |
 | `agent_completed` | Subagent completed execution |
+| `agent_detail` | One custom agent's definition, reply to `get_agent_detail` |
 | `agent_idle` | Agent finished processing in session |
 | `agent_list` | Available custom agent definitions list |
 | `agent_spawned` | New subagent spawned (transient event) |

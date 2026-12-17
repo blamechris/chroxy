@@ -60,24 +60,179 @@ function headerDescription(header) {
   return ''
 }
 
-export function descriptionFromHead(content) {
+/**
+ * Split a catalog file into its header and the rest. Returns
+ * `{ lines, header, bodyStart }`: `header` is the lines between the `---` fences
+ * (`null` when the file has no header, or one that is not closed), `bodyStart`
+ * the index of the first line after the closing fence (0 with no header).
+ * `unclosed` is true for a header that opens and never closes.
+ */
+function splitHeader(content) {
   let text = String(content)
   if (text.startsWith(BYTE_ORDER_MARK)) text = text.slice(1)
   const lines = text.split(/\r?\n/)
   let start = 0
   while (start < lines.length && lines[start].trim() === '') start++
   if (start >= lines.length || lines[start].trimEnd() !== '---') {
-    return firstBodyLine(lines, 0).slice(0, DESCRIPTION_MAX_CHARS)
+    return { lines, header: null, bodyStart: 0, unclosed: false }
   }
   let end = -1
   for (let i = start + 1; i < lines.length; i++) {
     const t = lines[i].trimEnd()
     if (t === '---' || t === '...') { end = i; break }
   }
-  if (end === -1) return ''
+  if (end === -1) return { lines, header: null, bodyStart: 0, unclosed: true }
+  return { lines, header: lines.slice(start + 1, end), bodyStart: end + 1, unclosed: false }
+}
+
+/** The description of a split file, uncapped ('' for a header that is not closed). */
+function fullDescription({ lines, header, bodyStart, unclosed }) {
+  if (unclosed) return ''
+  if (header === null) return firstBodyLine(lines, 0)
   // A header value that is only a rule line is as unusable as an empty one.
-  const rawHeader = headerDescription(lines.slice(start + 1, end))
+  const rawHeader = headerDescription(header)
   const fromHeader = RULE_LINE.test(rawHeader) ? '' : rawHeader
-  const description = fromHeader || firstBodyLine(lines, end + 1)
-  return description.slice(0, DESCRIPTION_MAX_CHARS)
+  return fromHeader || firstBodyLine(lines, bodyStart)
+}
+
+export function descriptionFromHead(content) {
+  return fullDescription(splitHeader(content)).slice(0, DESCRIPTION_MAX_CHARS)
+}
+
+/** The value of a top-level `key:` line, or null when the header has no such key. */
+function headerEntry(header, key) {
+  const prefix = key + ':'
+  for (let i = 0; i < header.length; i++) {
+    if (!header[i].startsWith(prefix)) continue
+    return { raw: header[i].slice(prefix.length).trim(), index: i }
+  }
+  return null
+}
+
+/**
+ * Commas outside balanced parentheses and outside a quoted item (a quote opens only at
+ * the start of an item). One linear pass. Returns null when the text is not well
+ * formed (an open parenthesis or quote at the end).
+ */
+function scanSplit(text) {
+  const parts = []
+  let quote = null
+  let depth = 0
+  let start = 0
+  let blank = true // only whitespace so far in the current item
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (quote) {
+      if (c === quote) quote = null
+      continue
+    }
+    if (blank && (c === '"' || c === "'")) { quote = c; blank = false; continue }
+    if (c === ',' && depth === 0) { parts.push(text.slice(start, i)); start = i + 1; blank = true; continue }
+    if (c === '(') depth++
+    else if (c === ')' && depth > 0) depth--
+    if (blank && c.trim() !== '') blank = false
+  }
+  if (depth > 0 || quote) return null
+  parts.push(text.slice(start))
+  return parts
+}
+
+/** Split text into list items: scanSplit, or a plain comma split when it is not well formed. */
+function splitParts(text) {
+  return scanSplit(text) || text.split(',')
+}
+
+/**
+ * Split a tools list on commas that are not inside balanced parentheses (so
+ * `Bash(a, b)` stays one entry) or inside a quoted item. Each item is unquoted once; an
+ * item that was wholly quoted is split ONE more level (`["Read, Write"]` is two tools)
+ * and its pieces are unquoted once and kept as they are. Not well-formed text falls
+ * back to a plain comma split, so no tool name is lost. No recursion: linear in the
+ * length of the text however the quotes nest.
+ */
+function splitList(text) {
+  const items = []
+  for (const part of splitParts(text)) {
+    const trimmed = part.trim()
+    const inner = unquote(trimmed).trim()
+    if (inner.length < trimmed.length && inner !== trimmed) {
+      // Wholly quoted: one more level, pieces unquoted once and not looked into again.
+      for (const piece of splitParts(inner)) {
+        const item = unquote(piece.trim()).trim()
+        if (item !== '') items.push(item)
+      }
+    } else if (inner !== '') {
+      items.push(inner)
+    }
+  }
+  return items
+}
+
+/**
+ * The header's `tools` allowlist as written: a comma-separated scalar
+ * (`tools: Read, Grep`), a flow list (`tools: [Read, Grep]`) or a block list of
+ * `- item` lines. Returns undefined when the key is absent or has no entries (the
+ * agent inherits every tool), never an empty array.
+ */
+function headerTools(header) {
+  const entry = headerEntry(header, 'tools')
+  if (!entry) return undefined
+  let items
+  const raw = entry.raw
+  if (raw === '' || BLOCK_INDICATOR.test(raw)) {
+    items = []
+    for (let j = entry.index + 1; j < header.length; j++) {
+      const next = header[j]
+      if (next.trim() === '') continue
+      if (indentOf(next) === 0) break
+      const trimmed = next.trim()
+      if (!trimmed.startsWith('-')) continue
+      const item = unquote(trimmed.slice(1).trim()).trim()
+      if (item !== '') items.push(item)
+    }
+  } else {
+    if (raw.startsWith('[') && raw.endsWith(']')) {
+      // A flow list: each item is unquoted on its own.
+      items = splitList(raw.slice(1, -1))
+    } else {
+      items = splitList(raw)
+    }
+  }
+  return items.length > 0 ? items : undefined
+}
+
+/** The header's `model` scalar as written, or undefined when absent or empty. */
+function headerModel(header) {
+  const entry = headerEntry(header, 'model')
+  if (!entry || entry.raw === '' || BLOCK_INDICATOR.test(entry.raw)) return undefined
+  const model = unquote(entry.raw).trim()
+  return model === '' ? undefined : model
+}
+
+/**
+ * The parts of a custom agent's Markdown file the detail view shows:
+ * `{ description, tools?, model?, body }`.
+ *
+ * `description` is the full header description (collapsed to one line, not cut at
+ * the list's {@link DESCRIPTION_MAX_CHARS}), found by the same rule as
+ * {@link descriptionFromHead}. `tools` and `model` come from the header as
+ * written; an absent key is an ABSENT field (the agent inherits), not an empty
+ * one, and keys other than these are ignored. `body` is everything after the
+ * closing fence, with line endings normalised to `\n` and leading blank lines
+ * dropped. A file with no header, or one that is not closed, is all body with no
+ * tools and no model. Pure; never throws on text input.
+ */
+export function parseAgentFile(content) {
+  const split = splitHeader(content)
+  const description = fullDescription(split)
+  const body = split.lines.slice(split.bodyStart).join('\n').replace(/^\n+/, '')
+  if (split.header === null) return { description, body }
+  const tools = headerTools(split.header)
+  const model = headerModel(split.header)
+  return {
+    description,
+    ...(tools ? { tools } : {}),
+    ...(model ? { model } : {}),
+    body,
+  }
 }

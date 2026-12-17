@@ -3,12 +3,13 @@
  *
  * Handles: list_directory, check_git_repo, browse_files, list_files, read_file, write_file,
  *          get_diff, git_status, git_branches, git_stage, git_unstage,
- *          git_commit, git_create_pr, list_slash_commands, list_agents
+ *          git_commit, git_create_pr, list_slash_commands, list_agents, get_agent_detail
  */
 import { resolveSession, sendError } from '../handler-utils.js'
 import { authorizedFor } from '../connection-authority.js'
 import { loggerForSession } from '../logger.js'
 import { isBoundClient } from '../environments/authority.js'
+import { buildAgentDetailReply } from '../ws-file-ops/agent-detail-reply.js'
 
 /**
  * #6541 — file/git MUTATION gate: reject pairing-bound (share-a-session) tokens.
@@ -209,6 +210,22 @@ function handleListAgents(ws, client, msg, ctx) {
   ctx.services.fileOps.listAgents(ws, entry?.cwd || null, sid, opts)
 }
 
+// #6777: one custom agent's definition. Authorised exactly as `list_agents` is:
+// the same session resolution, the same project-only confinement for a
+// session-scoped connection, and nothing at all without a resolved session. The
+// agent is picked from the listing that request makes, so the client's name and
+// source select an entry and never form a path.
+function handleGetAgentDetail(ws, client, msg, ctx) {
+  const sid = msg.sessionId || client.activeSessionId
+  const entry = resolveSession(ctx, msg, client)
+  if (isBoundClient(client) && !entry) {
+    ctx.transport.send(ws, buildAgentDetailReply(msg, sid, { error: 'not_found' }))
+    return
+  }
+  const opts = { ...(ctx.runtime.userAgentsDirs ? { userAgentsDirs: ctx.runtime.userAgentsDirs } : {}), projectOnly: isBoundClient(client) }
+  ctx.services.fileOps.getAgentDetail(ws, entry?.cwd || null, sid, { name: msg.name, source: msg.source, requestId: msg.requestId }, opts)
+}
+
 export const fileHandlers = {
   list_directory: handleListDirectory,
   check_git_repo: handleCheckGitRepo,
@@ -227,4 +244,5 @@ export const fileHandlers = {
   git_create_pr: handleGitCreatePr,
   list_slash_commands: handleListSlashCommands,
   list_agents: handleListAgents,
+  get_agent_detail: handleGetAgentDetail,
 }

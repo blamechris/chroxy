@@ -800,6 +800,14 @@ describe('outgoing roster is exhaustive: every real server frame is classified e
     assert.ok(deniedOut.includes('file_list'))
   })
 
+  it('regression: agent_detail, built by buildAgentDetailReply (an unresolved send), is a schema-backed denied frame that never reaches a principal', () => {
+    assert.ok(SCHEMA_BACKED_OUTBOUND_TYPES.includes('agent_detail'), 'agent_detail must be a schema-backed outgoing type')
+    assert.ok(deniedOut.includes('agent_detail'), 'agent_detail must be in the denied list')
+    const client = principalClient({ principal: { constraints: { sessionIds: ['sess-1'] } } })
+    assert.ok(frameForPrincipal(client, { type: 'agent_detail', name: 'a', source: 'user' }, {}) === null, 'dropped without a sessionId')
+    assert.ok(frameForPrincipal(client, { type: 'agent_detail', name: 'a', source: 'user', sessionId: 'sess-1' }, {}) === null, 'dropped with the bound sessionId')
+  })
+
   // Send arguments the scanner cannot resolve to a frame type (a helper call, a relay of a frame
   // built elsewhere, a serialized payload). Each file lists how many it has and why that is
   // acceptable; a NEW unresolved send, or one that disappears, fails here so it is decided.
@@ -811,6 +819,7 @@ describe('outgoing roster is exhaustive: every real server frame is classified e
     'event-ingest.js': [3, 'notification titles and bodies handed to the sink, not client frames'],
     'handlers/conversation-handlers.js': [2, 'conversation frames built by the handler (all denied; the CONVERSATION_FRAME marker is for bound clients)'],
     'handlers/feature-handlers.js': [1, 'dev-preview status relayed from the manager (dev_preview_status, denied)'],
+    'handlers/file-handlers.js': [1, 'agent_detail not_found refusal built by buildAgentDetailReply (denied)'],
     'handlers/github-webhook-handlers.js': [1, 'github_webhook_config built by buildWebhookConfig (denied)'],
     'handlers/input-handlers.js': [4, 'session_error input_conflict built by buildInputConflictError (direct reply type, session tagged)'],
     'handlers/scheduler-handlers.js': [1, 'scheduled_tasks snapshot built by buildSnapshot (denied)'],
@@ -827,7 +836,7 @@ describe('outgoing roster is exhaustive: every real server frame is classified e
     'principal-policy.js': [1, 'the raw transport sink, which writes only the output of principalTransportFrame'],
     'ws-broadcaster.js': [3, 'the broadcaster relays frames its callers built'],
     'ws-client-sender.js': [2, 'serialization of the frame being delivered, after the outgoing policy ran'],
-    'ws-file-ops/browser.js': [1, 'a frame built by its caller with an optional requestId merged in (file_content family, denied)'],
+    'ws-file-ops/browser.js': [2, 'a frame built by its caller with an optional requestId merged in (file_content family, denied); and agent_detail built by buildAgentDetailReply (denied)'],
     'ws-file-ops/git.js': [10, 'git_create_pr_result built by prResult() (denied)'],
     'ws-file-ops/memory.js': [2, 'memory frames with an optional requestId merged in (denied)'],
     'ws-file-ops/reader.js': [2, 'file frames with an optional requestId merged in (denied)'],

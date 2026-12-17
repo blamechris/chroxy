@@ -184,6 +184,7 @@ export const PRINCIPAL_DENIED_MESSAGE_TYPES = Object.freeze({
   list_skills: SESSION_READ,
   list_slash_commands: SESSION_READ,
   list_agents: SESSION_READ,
+  get_agent_detail: SESSION_READ,
 
   // -- history, conversations and raw reads --
   request_full_history: SESSION_READ,
@@ -791,7 +792,7 @@ function rebuildSessionRow(row) {
  * @type {readonly string[]}
  */
 export const PRINCIPAL_OUTGOING_DENIED = Object.freeze([
-  'activity_delta', 'activity_snapshot', 'agent_busy', 'agent_completed', 'agent_event', 'agent_idle',
+  'activity_delta', 'activity_snapshot', 'agent_busy', 'agent_completed', 'agent_detail', 'agent_event', 'agent_idle',
   'agent_list', 'agent_spawned', 'append_memory_result', 'archived_session_history',
   'archived_sessions_list', 'auth_bootstrap', 'auth_fail', 'available_models',
   'available_permission_modes', 'background_work_changed', 'billing_canary', 'budget_exceeded',

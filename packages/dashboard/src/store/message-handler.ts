@@ -240,7 +240,7 @@ import { clearTakeoverTimer } from './takeover-timer';
 import type { ServerFailedRestoresListMessage, ServerFailedRestoreHistoryMessage, ServerArchivedSessionsListMessage, ServerArchivedSessionHistoryMessage, ServerDeleteArchivedSessionResultMessage, ServerRestoreArchivedSessionResultMessage, ServerSessionArchivePolicyResultMessage, ServerFolderTrustStateMessage, ServerFolderTrustResultMessage } from '@chroxy/protocol'
 import { applyHistoryReply, pruneHistoryViews } from './history-views'
 import { clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
-import { ServerByokCredentialsStatusSchema, ServerCredentialsStatusSchema, ServerProviderConnectionSchema, ServerCredentialTestResultSchema, ServerActivitySnapshotSchema, ServerActivityDeltaSchema, ServerCancelActivityAckSchema, ServerHostStatusSnapshotSchema, ServerRunnerStatusSnapshotSchema, ServerContainersStatusSnapshotSchema, ServerContainersActionAckSchema, ServerRepoRuntimeConfigSnapshotSchema, ServerByokPoolStatusSnapshotSchema, ServerByokPoolActionAckSchema, ServerHostPruneStatusSnapshotSchema, ServerHostPruneActionAckSchema, ServerSimulatorStatusSnapshotSchema, ServerSimulatorActionAckSchema, ServerEmulatorStatusSnapshotSchema, ServerEmulatorActionAckSchema, ServerWslStatusSnapshotSchema, ServerWslActionAckSchema, ServerIntegrationStatusSnapshotSchema, ServerSkillsInventorySnapshotSchema, ServerMailboxStatusSnapshotSchema, ServerExternalSessionsSnapshotSchema, ServerRepoEventsSnapshotSchema, ServerRepoEventsDeltaSchema, ServerSessionPrStatusSchema, ServerSessionPrThreadsSchema, ServerGithubWebhookConfigSchema, ServerPermissionInputSchema, ServerPermissionAuditResultSchema, ServerIntegrationActionAckSchema, ServerSummarizeSessionResultSchema, ServerSessionPresetSnapshotSchema, ServerPairPendingSchema, ServerPairResolvedSchema, ServerBillingCanarySchema, BillingCanarySnapshotSchema, ServerSymbolsSnapshotSchema, ServerSymbolLocationSchema, ServerSearchResultsSchema, ServerReferencesResultSchema, ServerOrchestrationRunsSnapshotSchema, ServerOrchestrationRunSnapshotSchema, ServerOrchestrationRunDeltaSchema, ServerOrchestrationActionAckSchema, ServerGitCreatePrResultSchema, ServerMemoryStackResultSchema, ServerScheduledTasksSchema, ServerDaemonUpdateStatusSchema, ServerDaemonUpdateConfirmRequiredSchema, ServerDaemonUpdateActionResultSchema } from '@chroxy/protocol/schemas'
+import { ServerAgentDetailSchema, ServerByokCredentialsStatusSchema, ServerCredentialsStatusSchema, ServerProviderConnectionSchema, ServerCredentialTestResultSchema, ServerActivitySnapshotSchema, ServerActivityDeltaSchema, ServerCancelActivityAckSchema, ServerHostStatusSnapshotSchema, ServerRunnerStatusSnapshotSchema, ServerContainersStatusSnapshotSchema, ServerContainersActionAckSchema, ServerRepoRuntimeConfigSnapshotSchema, ServerByokPoolStatusSnapshotSchema, ServerByokPoolActionAckSchema, ServerHostPruneStatusSnapshotSchema, ServerHostPruneActionAckSchema, ServerSimulatorStatusSnapshotSchema, ServerSimulatorActionAckSchema, ServerEmulatorStatusSnapshotSchema, ServerEmulatorActionAckSchema, ServerWslStatusSnapshotSchema, ServerWslActionAckSchema, ServerIntegrationStatusSnapshotSchema, ServerSkillsInventorySnapshotSchema, ServerMailboxStatusSnapshotSchema, ServerExternalSessionsSnapshotSchema, ServerRepoEventsSnapshotSchema, ServerRepoEventsDeltaSchema, ServerSessionPrStatusSchema, ServerSessionPrThreadsSchema, ServerGithubWebhookConfigSchema, ServerPermissionInputSchema, ServerPermissionAuditResultSchema, ServerIntegrationActionAckSchema, ServerSummarizeSessionResultSchema, ServerSessionPresetSnapshotSchema, ServerPairPendingSchema, ServerPairResolvedSchema, ServerBillingCanarySchema, BillingCanarySnapshotSchema, ServerSymbolsSnapshotSchema, ServerSymbolLocationSchema, ServerSearchResultsSchema, ServerReferencesResultSchema, ServerOrchestrationRunsSnapshotSchema, ServerOrchestrationRunSnapshotSchema, ServerOrchestrationRunDeltaSchema, ServerOrchestrationActionAckSchema, ServerGitCreatePrResultSchema, ServerMemoryStackResultSchema, ServerScheduledTasksSchema, ServerDaemonUpdateStatusSchema, ServerDaemonUpdateConfirmRequiredSchema, ServerDaemonUpdateActionResultSchema } from '@chroxy/protocol/schemas'
 import { resolveSummarizeRequest, rejectSummarizeRequest } from './summarizeRequests'
 import { settleSchedulerRequest } from './scheduledTaskRequests'
 import {
@@ -3669,6 +3669,44 @@ function handleMemoryStackResult(msg: Record<string, unknown>, get: MsgGet, set:
 }
 
 /**
+ * #6777 — `agent_detail`: the reply to the Agents tab's `get_agent_detail`. It is
+ * applied only to the request still waiting: the reply's echoed requestId must be
+ * the pending one's, and a reply that names a session must name the one the request
+ * was made for and that is still active. Anything else (another agent opened since,
+ * the dialog closed, the session switched, an older server that echoes nothing) is
+ * dropped without touching state. The wire shape is Zod-validated; a malformed
+ * reply is dropped and the dialog's own timeout reports the failure. Dashboard-only
+ * for v1.
+ */
+function handleAgentDetail(msg: Record<string, unknown>, get: MsgGet, set: MsgSet, _ctx: ConnectionContext): void {
+  const parsed = ServerAgentDetailSchema.safeParse(msg);
+  if (!parsed.success) return;
+  const reply = parsed.data;
+  const pending = get().agentDetail;
+  if (!pending || pending.status !== 'loading') return;
+  if (reply.requestId !== pending.requestId) return;
+  if (reply.name !== pending.name || reply.source !== pending.source) return;
+  if (reply.sessionId != null && (reply.sessionId !== pending.sessionId || reply.sessionId !== get().activeSessionId)) return;
+  if (reply.error) {
+    set({ agentDetail: { ...pending, status: 'failed', error: reply.error } });
+    return;
+  }
+  set({
+    agentDetail: {
+      ...pending,
+      status: 'loaded',
+      detail: {
+        description: reply.description ?? '',
+        ...(reply.tools ? { tools: reply.tools } : {}),
+        ...(reply.model ? { model: reply.model } : {}),
+        body: reply.body ?? '',
+        truncated: reply.truncated === true,
+      },
+    },
+  });
+}
+
+/**
  * Go-to-definition (#6475, epic #6469) — `symbol_location`: store the resolve
  * result (with a fresh nonce so a repeat resolve of the same symbol re-fires the
  * jump effect). FileBrowserPanel reacts to `symbolLocation`: on a hit it opens
@@ -4744,6 +4782,8 @@ const HANDLERS: Record<string, Handler> = {
   append_memory_result: handleAppendMemoryResult,
   // #6867 (epic #6760) — dashboard memory panel: merged CLAUDE.md stack reply.
   memory_stack_result: handleMemoryStackResult,
+  // #6777 — the Agents tab's agent detail dialog.
+  agent_detail: handleAgentDetail,
   tool_start: handleToolStart,
   tool_input_delta: handleToolInputDelta,
   tool_result: handleToolResult,

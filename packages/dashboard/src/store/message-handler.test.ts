@@ -5290,6 +5290,8 @@ describe('dashboard message-handler dispatch', () => {
         permissionAudit: [{ tool: 'Bash', decision: 'allow', at: 1 }],
         permissionAuditLoading: true,
         permissionAuditError: true,
+        // #6777: the Agents tab's open detail request belongs to the dead session too.
+        agentDetail: { requestId: 'agent-detail-1', name: 'a', source: 'project', sessionId: 's1', status: 'loading' },
       }
     }
 
