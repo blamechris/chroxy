@@ -14,6 +14,7 @@ import { writeConnectionInfo, removeConnectionInfo } from './connection-info.js'
 import { PushManager } from './push.js'
 import { configPath } from './config-dir.js'
 import { isGitShaRef } from './utils/argv-safety.js'
+import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
 
 function maskToken(token) {
   if (!token) return ''
@@ -272,6 +273,10 @@ export class Supervisor extends EventEmitter {
       return
     }
 
+    // The token is held in this._apiToken; the supervisor's own environment no
+    // longer carries the names, and the child receives API_TOKEN explicitly.
+    removeChroxySecretsFromEnv()
+
     const bannerText = `Chroxy Supervisor v${SUPERVISOR_VERSION}`
     const padded = bannerText.padEnd(36)
     process.stdout.write('\n')
@@ -478,7 +483,7 @@ export class Supervisor extends EventEmitter {
       CHROXY_TUNNEL: 'none',
     }
 
-    if (this.config.apiToken) childEnv.API_TOKEN = this.config.apiToken
+    if (this._apiToken) childEnv.API_TOKEN = this._apiToken
     if (this.config.port) childEnv.PORT = String(this.config.port)
     if (this.config.cwd) childEnv.CHROXY_CWD = this.config.cwd
     if (this.config.model) childEnv.CHROXY_MODEL = this.config.model

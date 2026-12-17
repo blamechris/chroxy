@@ -18,6 +18,7 @@ import { createLogger } from './logger.js'
 // deliberately a dependency-free module so importing it here never pulls
 // the BYOK/SDK machinery into the config-load path.
 import { validateProvidersConfigBlock } from './anthropic-compatible-config.js'
+import { isChroxySecretName } from './utils/chroxy-secret-names.js'
 // #7319: pure validation helpers for `providers.acp` — same dependency-free
 // rationale (no spawn/ACP-SDK machinery in the config-load path). Called
 // directly here (not from validateProvidersConfigBlock) to avoid a circular
@@ -719,6 +720,8 @@ function validateRancherBlock(rancher, warnings) {
   }
   if (tokenEnv != null && (typeof tokenEnv !== 'string' || tokenEnv.length === 0)) {
     warnings.push(`Invalid value for 'environments.rancher.tokenEnv': when provided, must be a non-empty env-var name`)
+  } else if (typeof tokenEnv === 'string' && isChroxySecretName(tokenEnv)) {
+    warnings.push(`Invalid value for 'environments.rancher.tokenEnv': '${tokenEnv}' is reserved for the daemon and cannot name a token source`)
   }
   if (tokenFile != null && (typeof tokenFile !== 'string' || tokenFile.length === 0)) {
     warnings.push(`Invalid value for 'environments.rancher.tokenFile': when provided, must be a non-empty file path`)

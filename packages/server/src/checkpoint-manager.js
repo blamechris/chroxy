@@ -358,7 +358,7 @@ export class CheckpointManager extends EventEmitter {
         return tagName
       }
 
-      // git-only child: the daemon's inherited secrets are stripped anyway.
+      // git-only child: the per-session names are removed from the copy.
       const env = stripInheritedChroxySecrets({ ...process.env })
       env.GIT_INDEX_FILE = indexFile
 
