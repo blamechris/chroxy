@@ -142,7 +142,7 @@ export function useChatCopyMenu(options: { openPath?: boolean } = {}): {
           signature: selectionSignature(),
         }
       : null
-  }, [])
+  }, [openPathEnabled])
 
   const onClick = useCallback((e: ReactMouseEvent) => {
     const down = pendingOpen.current
@@ -190,7 +190,7 @@ export function useChatCopyMenu(options: { openPath?: boolean } = {}): {
       // Never break the chat over a convenience menu: leave the browser menu alone.
       console.warn('[chat-copy-menu] right-click handling failed; browser menu left alone', err)
     }
-  }, [])
+  }, [openPathEnabled])
 
   const dismiss = useCallback(() => setOpen(null), [])
 

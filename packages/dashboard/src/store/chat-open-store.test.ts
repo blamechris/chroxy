@@ -44,6 +44,10 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  // Settle any pending open (and its real timer) so nothing leaks into the next
+  // test: an open against a closed socket clears the pending one and sends nothing.
+  useConnectionStore.setState({ socket: null } as never)
+  get().openFileFromChat('/settle', undefined, 'settle')
   stopHeartbeat()
   vi.useRealTimers()
   useConnectionStore.setState({ openFileInBrowser: realOpen, _fileContentCallback: null, lastFileContentRequestId: null } as never)
@@ -91,6 +95,18 @@ describe('openFileFromChat (#7363 part 2)', () => {
       expect(get().sessionStates.s1?.selectedFilePath).toBe('/work/app/keep.txt')
     })
 
+    it('the config-directory refusal is "refused" and nothing is invented', () => {
+      get().openFileFromChat('/work/app/.chroxy/x', undefined, '.chroxy/x')
+      reply(probeId(), 'Access denied: the chroxy config directory is managed by the daemon')
+      expect(notices()).toEqual(['Could not open ".chroxy/x": the server refused it.'])
+    })
+
+    it('an Access denied with no stated reason is "refused" and nothing more', () => {
+      get().openFileFromChat('/work/app/x.ts', undefined, 'x.ts')
+      reply(probeId(), 'Access denied')
+      expect(notices()).toEqual(['Could not open "x.ts": the server refused it.'])
+    })
+
     it('server text that names a path is never printed', () => {
       get().openFileFromChat('/work/app/a.ts', undefined, 'a/b.ts')
       reply(probeId(), 'EACCES: permission denied, open /home/someone/private/a.ts')
@@ -124,7 +140,9 @@ describe('openFileFromChat (#7363 part 2)', () => {
   it('a reply in time cancels the timeout', () => {
     vi.useFakeTimers()
     get().openFileFromChat('/work/app/src/a.ts', undefined, 'src/a.ts')
+    expect(vi.getTimerCount()).toBe(1)
     reply(probeId())
+    expect(vi.getTimerCount(), 'the timeout timer is cleared').toBe(0)
     vi.advanceTimersByTime(20000)
     expect(notices()).toEqual([])
     expect(openSpy).toHaveBeenCalledTimes(1)
@@ -152,6 +170,15 @@ describe('openFileFromChat (#7363 part 2)', () => {
     useConnectionStore.setState({ activeSessionId: 's1' } as never)
     reply(id) // consumed already: nothing opens even after switching back
     expect(openSpy).not.toHaveBeenCalled()
+  })
+
+  it('a switch away and back before the reply still opens the file, in the same session', () => {
+    get().openFileFromChat('/work/app/src/a.ts', 5, 'src/a.ts')
+    const id = probeId()
+    useConnectionStore.setState({ activeSessionId: 's2' } as never)
+    useConnectionStore.setState({ activeSessionId: 's1' } as never)
+    reply(id)
+    expect(openSpy).toHaveBeenCalledWith('/work/app/src/a.ts', 5)
   })
 
   it('a failure reply after a session switch gives no notice either', () => {
@@ -187,16 +214,23 @@ describe('openFileFromChat (#7363 part 2)', () => {
     expect(viewer).not.toHaveBeenCalled()
   })
 
-  it('five clicks on the same dead path give one notice', () => {
+  it('five rapid clicks on one path: only the last probe is live, so one reply and one notice', () => {
     for (let i = 0; i < 5; i++) get().openFileFromChat('/work/app/dead.ts', undefined, 'dead.ts')
     expect(sent).toHaveLength(5)
     for (let i = 0; i < 5; i++) reply(probeId(i), 'File not found')
     expect(notices()).toEqual(['Could not open "dead.ts": file not found.'])
-    // and one at a time, each answered, still one
+  })
+
+  it('five answered clicks on the same dead path give one notice (the dedupe)', () => {
     for (let i = 0; i < 5; i++) {
       get().openFileFromChat('/work/app/dead.ts', undefined, 'dead.ts')
       reply(probeId(), 'File not found')
     }
-    expect(notices()).toHaveLength(1)
+    expect(sent).toHaveLength(5)
+    expect(notices()).toEqual(['Could not open "dead.ts": file not found.'])
+    // a different failure is a different notice
+    get().openFileFromChat('/work/app/other.ts', undefined, 'other.ts')
+    reply(probeId(), 'File not found')
+    expect(notices()).toHaveLength(2)
   })
 })

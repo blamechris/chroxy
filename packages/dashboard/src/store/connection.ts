@@ -671,7 +671,10 @@ function chatOpenFailureMessage(written: string, serverError: string | null): st
   const reason = serverError ?? '';
   if (reason === 'File not found') return `Could not open ${shown}: file not found.`;
   if (reason === 'Cannot read a directory') return `Could not open ${shown}: it is a folder, not a file.`;
-  if (reason.startsWith('Access denied')) return `Could not open ${shown}: the server refused it (file reading is restricted to the project directory).`;
+  // The project-directory sentence only when the server said exactly that; any
+  // other refusal (the config directory, ...) is "refused" and nothing more.
+  if (reason.startsWith('Access denied: file reading is restricted')) return `Could not open ${shown}: the server refused it (file reading is restricted to the project directory).`;
+  if (reason.startsWith('Access denied')) return `Could not open ${shown}: the server refused it.`;
   // Any other server text is used only when it names no path.
   if (reason && !/[\\/]/.test(reason) && reason.length <= 120) return `Could not open ${shown}: ${reason}.`;
   return `Could not open ${shown}: the server could not read it.`;
