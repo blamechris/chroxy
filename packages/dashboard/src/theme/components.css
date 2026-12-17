@@ -12014,6 +12014,20 @@ button.sidebar-token-view-session-row:hover {
 /* Dim the row, but not the hint: --text-dim at 0.6 opacity falls well below AA. */
 .git-file-row-outside > :not(.git-file-outside-hint) { opacity: 0.6; }
 .git-file-outside-hint { color: var(--text-muted); }
+/* A refused row carries a hint as well as the name. Let the row wrap: the name
+   keeps a basis of 10rem (about 160px) before the hint may sit beside it, so at
+   narrow widths the hint drops onto its own line under the name instead of
+   taking the name's width. The hint may wrap its own text (no ellipsis, no
+   fixed width), so nothing overflows sideways. */
+.git-file-row-outside { flex-wrap: wrap; }
+.git-file-row-outside .git-file-path { flex: 1 1 10rem; }
+.git-file-row-outside .git-file-outside-hint {
+  flex: 1 1 14rem;
+  min-width: 0;
+  font-size: 12px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .git-file-row-outside:hover { background: transparent; }
 .git-file-row-outside .git-file-checkbox { cursor: default; }
 

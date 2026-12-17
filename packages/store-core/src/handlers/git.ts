@@ -71,7 +71,9 @@ function isGitFileStatus(v: unknown): v is GitFileStatus {
   // #7292 — `oldPath` is OPTIONAL (present only on 'renamed'/'copied'
   // entries): absent is valid, but present-and-wrong-type is not.
   if ('oldPath' in o && o.oldPath !== undefined && typeof o.oldPath !== 'string') return false
-  // #9156 — `outsideCwd` is OPTIONAL the same way.
+  // #9156 — `outsideCwd` is OPTIONAL the same way. A present non-boolean makes
+  // the whole entry malformed and it is dropped (a malformed wire entry is not
+  // shown; this is deliberate, as for `oldPath`).
   if ('outsideCwd' in o && o.outsideCwd !== undefined && typeof o.outsideCwd !== 'boolean') return false
   return true
 }
@@ -250,23 +252,53 @@ export function isGitPathOutsideCwd(path: string): boolean {
 }
 
 /**
- * #9156 — an untracked path is outside when the server said so (its real path
- * leaves the folder, e.g. a symlink pointing out) or, with no word from the
- * server (older daemon), when the path text says so.
+ * Hint for a row the daemon marked although its path text looks inside the
+ * folder. The daemon marks a row when its real location is outside the folder
+ * OR its path cannot be resolved, and does not tell the two apart on the wire,
+ * so the text must be true in both cases.
+ */
+export const GIT_DAEMON_REFUSED_HINT = 'Can’t be staged here: its real location is outside this session’s folder or can’t be read'
+
+/**
+ * #9156 — an untracked path is outside when the server listed it (its real
+ * path leaves the folder, e.g. a symlink pointing out, or it cannot be
+ * resolved) or when the path text says so. Only the server's list can mark a
+ * row; its absence never makes a text-outside row selectable.
  */
 export function isGitUntrackedOutsideCwd(path: string, serverOutside?: readonly string[]): boolean {
   return (serverOutside !== undefined && serverOutside.includes(path)) || isGitPathOutsideCwd(path)
 }
 
-/**
- * A rename must stay selectable as a whole, never as just its inside half.
- * #9156 — the server's `outsideCwd` flag, when present, decides; the path text
- * is only the fallback for an entry from an older daemon.
- */
-export function isGitFileOutsideCwd(entry: GitFileStatus): boolean {
-  if (typeof entry.outsideCwd === 'boolean') return entry.outsideCwd
+/** The path text alone puts this entry (either half of a rename) outside. */
+function isGitFileOutsideByText(entry: GitFileStatus): boolean {
   return isGitPathOutsideCwd(entry.path)
     || (entry.status === 'renamed' && entry.oldPath !== undefined && isGitPathOutsideCwd(entry.oldPath))
+}
+
+/**
+ * A rename must stay selectable as a whole, never as just its inside half.
+ * #9156 — outside when the server's `outsideCwd` is `true`, or when the path
+ * text says so. An absent or `false` flag never makes a text-outside row
+ * selectable (the daemon only ever sends `true`).
+ */
+export function isGitFileOutsideCwd(entry: GitFileStatus): boolean {
+  return entry.outsideCwd === true || isGitFileOutsideByText(entry)
+}
+
+/**
+ * The hint for a non-selectable row, or null for a selectable one: the plain
+ * outside hint when the path text says outside, the daemon hint when only the
+ * daemon marked it.
+ */
+export function gitFileOutsideHint(entry: GitFileStatus): string | null {
+  if (isGitFileOutsideByText(entry)) return GIT_OUTSIDE_CWD_HINT
+  return entry.outsideCwd === true ? GIT_DAEMON_REFUSED_HINT : null
+}
+
+/** {@link gitFileOutsideHint} for an untracked path. */
+export function gitUntrackedOutsideHint(path: string, serverOutside?: readonly string[]): string | null {
+  if (isGitPathOutsideCwd(path)) return GIT_OUTSIDE_CWD_HINT
+  return serverOutside !== undefined && serverOutside.includes(path) ? GIT_DAEMON_REFUSED_HINT : null
 }
 
 /**
@@ -299,9 +331,8 @@ export function expandRenamePathsForStaging(
   entries: readonly GitFileStatus[],
 ): string[] {
   const oldPathByPath = new Map<string, string>()
-  // #9156 — a path with a status entry is classified by that entry (the
-  // server's flag first, then the text); only a path with no entry falls back
-  // to the text rule.
+  // #9156 — a selected path is outside when its entry is (flag `true` or text),
+  // or when its own text says so.
   const outsideByPath = new Map<string, boolean>()
   for (const entry of entries) {
     outsideByPath.set(entry.path, isGitFileOutsideCwd(entry))
@@ -310,7 +341,7 @@ export function expandRenamePathsForStaging(
   const seen = new Set<string>()
   const out: string[] = []
   for (const path of selectedPaths) {
-    if (outsideByPath.get(path) ?? isGitPathOutsideCwd(path)) continue
+    if (outsideByPath.get(path) === true || isGitPathOutsideCwd(path)) continue
     const oldPath = oldPathByPath.get(path)
     if (oldPath !== undefined && !seen.has(oldPath)) {
       seen.add(oldPath)

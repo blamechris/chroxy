@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import { useConnectionStore } from '../store/connection';
 // Renames move both index halves together; copies only act on their destination.
-import { expandRenamePathsForStaging, isGitUntrackedOutsideCwd, isGitFileOutsideCwd, GIT_OUTSIDE_CWD_HINT } from '@chroxy/store-core';
+import { expandRenamePathsForStaging, isGitUntrackedOutsideCwd, isGitFileOutsideCwd, gitFileOutsideHint, gitUntrackedOutsideHint } from '@chroxy/store-core';
 import type {
   GitFileStatus,
   GitStatusResult,
@@ -30,7 +30,6 @@ interface GitViewProps {
 
 type TabId = 'changes' | 'branches';
 
-const OUTSIDE_CWD_HINT = GIT_OUTSIDE_CWD_HINT;
 
 const STATUS_COLORS: Record<string, string> = {
   modified: COLORS.accentOrange,
@@ -61,7 +60,8 @@ function FileStatusItem({
   selected: boolean;
   onToggle: () => void;
 }) {
-  const outsideCwd = isGitFileOutsideCwd(file);
+  const outsideHint = gitFileOutsideHint(file);
+  const outsideCwd = outsideHint !== null;
   const isSelected = selected && !outsideCwd;
   const statusColor = STATUS_COLORS[file.status] || COLORS.textDim;
   const statusLabel = STATUS_LABELS[file.status] || '?';
@@ -79,7 +79,7 @@ function FileStatusItem({
       disabled={outsideCwd}
       accessibilityRole="checkbox"
       accessibilityState={{ checked: isSelected, disabled: outsideCwd }}
-      accessibilityHint={outsideCwd ? OUTSIDE_CWD_HINT : undefined}
+      accessibilityHint={outsideHint ?? undefined}
       accessibilityLabel={`${isStaged ? 'Staged' : 'Unstaged'} ${file.status} file ${file.path}`}
     >
       <View style={[styles.statusBadge, { backgroundColor: statusColor + '22' }]}>
@@ -88,7 +88,7 @@ function FileStatusItem({
       <View style={styles.fileNameContainer}>
         {prefix ? <Text style={styles.fileDirPath}>{prefix}</Text> : null}
         <Text style={styles.fileName}>{fileName}</Text>
-        {outsideCwd && <Text style={styles.outsideCwdHint}>{OUTSIDE_CWD_HINT}</Text>}
+        {outsideHint && <Text style={styles.outsideCwdHint}>{outsideHint}</Text>}
       </View>
       <View style={[styles.checkbox, isSelected && styles.checkboxSelected]}>
         {isSelected && <Icon name="check" size={12} color={COLORS.textPrimary} />}
@@ -98,7 +98,8 @@ function FileStatusItem({
 }
 
 function UntrackedItem({ path, serverOutside, selected, onToggle }: { path: string; serverOutside: boolean; selected: boolean; onToggle: () => void }) {
-  const outsideCwd = isGitUntrackedOutsideCwd(path, serverOutside ? [path] : undefined);
+  const outsideHint = gitUntrackedOutsideHint(path, serverOutside ? [path] : undefined);
+  const outsideCwd = outsideHint !== null;
   const isSelected = selected && !outsideCwd;
   const fileName = path.split('/').pop() || path;
   const dirPath = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
@@ -110,7 +111,7 @@ function UntrackedItem({ path, serverOutside, selected, onToggle }: { path: stri
       disabled={outsideCwd}
       accessibilityRole="checkbox"
       accessibilityState={{ checked: isSelected, disabled: outsideCwd }}
-      accessibilityHint={outsideCwd ? OUTSIDE_CWD_HINT : undefined}
+      accessibilityHint={outsideHint ?? undefined}
       accessibilityLabel={`Untracked file ${path}`}
     >
       <View style={[styles.statusBadge, { backgroundColor: COLORS.accentGreen + '22' }]}>
@@ -119,7 +120,7 @@ function UntrackedItem({ path, serverOutside, selected, onToggle }: { path: stri
       <View style={styles.fileNameContainer}>
         {dirPath ? <Text style={styles.fileDirPath}>{dirPath}</Text> : null}
         <Text style={styles.fileName}>{fileName}</Text>
-        {outsideCwd && <Text style={styles.outsideCwdHint}>{OUTSIDE_CWD_HINT}</Text>}
+        {outsideHint && <Text style={styles.outsideCwdHint}>{outsideHint}</Text>}
       </View>
       <View style={[styles.checkbox, isSelected && styles.checkboxSelected]}>
         {isSelected && <Icon name="check" size={12} color={COLORS.textPrimary} />}

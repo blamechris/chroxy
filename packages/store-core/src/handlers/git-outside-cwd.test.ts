@@ -66,10 +66,23 @@ describe('server-reported outsideCwd (#9156)', () => {
     expect(git.isGitFileOutsideCwd(entry)).toBe(true)
     expect(git.expandRenamePathsForStaging(['link-to-elsewhere', 'ok'], [entry, { path: 'ok', status: 'modified' }])).toEqual(['ok'])
   })
-  it('a false flag wins over an outside-looking path', () => {
-    const entry: GitFileStatus = { path: '../back-in', status: 'modified', outsideCwd: false }
-    expect(git.isGitFileOutsideCwd(entry)).toBe(false)
-    expect(git.expandRenamePathsForStaging(['../back-in'], [entry])).toEqual(['../back-in'])
+  it('a false or absent flag never makes an outside-looking path selectable', () => {
+    for (const outsideCwd of [false, undefined]) {
+      const entry: GitFileStatus = { path: '../back-in', status: 'modified', outsideCwd }
+      expect(git.isGitFileOutsideCwd(entry)).toBe(true)
+      expect(git.expandRenamePathsForStaging(['../back-in'], [entry])).toEqual([])
+    }
+    expect(git.isGitFileOutsideCwd({ path: 'in', status: 'modified', outsideCwd: false })).toBe(false)
+  })
+  it('gives a daemon-marked row the daemon hint and a text-outside row the plain hint', () => {
+    expect(git.gitFileOutsideHint({ path: 'link', status: 'modified', outsideCwd: true })).toBe(git.GIT_DAEMON_REFUSED_HINT)
+    expect(git.gitFileOutsideHint({ path: '../x', status: 'modified', outsideCwd: true })).toBe(git.GIT_OUTSIDE_CWD_HINT)
+    expect(git.gitFileOutsideHint({ path: '../x', status: 'modified' })).toBe(git.GIT_OUTSIDE_CWD_HINT)
+    expect(git.gitFileOutsideHint({ path: 'in', status: 'modified', outsideCwd: false })).toBeNull()
+    expect(git.gitUntrackedOutsideHint('link', ['link'])).toBe(git.GIT_DAEMON_REFUSED_HINT)
+    expect(git.gitUntrackedOutsideHint('../x', ['../x'])).toBe(git.GIT_OUTSIDE_CWD_HINT)
+    expect(git.gitUntrackedOutsideHint('in', ['link'])).toBeNull()
+    expect(git.GIT_DAEMON_REFUSED_HINT).not.toBe(git.GIT_OUTSIDE_CWD_HINT)
   })
   it('an absent flag falls back to the path text (older daemon)', () => {
     expect(git.isGitFileOutsideCwd({ path: '../x', status: 'modified' })).toBe(true)

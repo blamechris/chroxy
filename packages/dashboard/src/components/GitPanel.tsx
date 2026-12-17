@@ -26,7 +26,7 @@ import { ConfirmDialog } from './ConfirmDialog'
 // `oldPath`; expandRenamePathsForStaging inserts it alongside the selected
 // `path` before a git_stage/git_unstage request so both index halves of the
 // rename move together (see @chroxy/store-core's handlers/git.ts).
-import { expandRenamePathsForStaging, isGitFileOutsideCwd, isGitUntrackedOutsideCwd, GIT_OUTSIDE_CWD_HINT } from '@chroxy/store-core'
+import { expandRenamePathsForStaging, isGitFileOutsideCwd, isGitUntrackedOutsideCwd, gitFileOutsideHint, gitUntrackedOutsideHint } from '@chroxy/store-core'
 import type {
   GitFileStatus,
   GitStatusResult,
@@ -71,9 +71,10 @@ function FileRow({
   selected: boolean
   onToggle: () => void
 }) {
-  const outside = status === 'untracked'
-    ? isGitUntrackedOutsideCwd(path, outsideCwd ? [path] : undefined)
-    : isGitFileOutsideCwd({ path, oldPath, status, outsideCwd })
+  const outsideHint = status === 'untracked'
+    ? gitUntrackedOutsideHint(path, outsideCwd ? [path] : undefined)
+    : gitFileOutsideHint({ path, oldPath, status, outsideCwd })
+  const outside = outsideHint !== null
   const hintId = `git-outside-hint-${useId()}`
   const name = path.includes('/') ? path.split('/').pop()! : path
   const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : ''
@@ -99,7 +100,7 @@ function FileRow({
         {!oldPath && dir && <span className="git-file-dir">{dir}</span>}
         <span className="git-file-name">{name}</span>
       </span>
-      {outside && <span id={hintId} className="git-file-outside-hint">{GIT_OUTSIDE_CWD_HINT}</span>}
+      {outside && <span id={hintId} className="git-file-outside-hint">{outsideHint}</span>}
     </label>
   )
 }

@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, act, within } from '@testing-library/react'
 import { GitPanel } from './GitPanel'
+import { GIT_DAEMON_REFUSED_HINT, GIT_OUTSIDE_CWD_HINT } from '@chroxy/store-core'
 
 const mockRequestGitStatus = vi.fn()
 const mockRequestGitBranches = vi.fn()
@@ -604,6 +605,14 @@ describe('GitPanel outside-session status rows (#8187)', () => {
     showStatus({ staged: [{ path: 's', status: 'modified' }, { path: '../s', status: 'modified' }], unstaged: [{ path: '../u', status: 'modified' }], untracked: ['n'] })
     expect(screen.getByText('Unstage all')).toBeEnabled()
     for (const button of screen.getAllByText('Stage all')) expect(button).toBeEnabled()
+  })
+
+  it('gives a daemon-marked row the daemon hint, not the plain outside hint', () => {
+    render(<GitPanel />)
+    showStatus({ unstaged: [{ path: 'link-out', status: 'modified', outsideCwd: true }, { path: '../x', status: 'modified' }] as any })
+    expect(checkbox('link-out')).toHaveAccessibleDescription(GIT_DAEMON_REFUSED_HINT)
+    expect(screen.getByTestId('git-file-row-link-out')).toHaveTextContent(GIT_DAEMON_REFUSED_HINT)
+    expect(checkbox('../x')).toHaveAccessibleDescription(GIT_OUTSIDE_CWD_HINT)
   })
 
   it('describes an outside checkbox with the visible hint, uniquely per row', () => {

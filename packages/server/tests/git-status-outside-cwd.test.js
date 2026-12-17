@@ -6,7 +6,7 @@ import { tmpdir } from 'os'
 import { execFileSync } from 'child_process'
 import { createFileOps } from '../src/ws-file-ops/index.js'
 import { createGitOps } from '../src/ws-file-ops/git.js'
-import { resolveSessionCwd } from '../src/ws-file-ops/common.js'
+import { resolveSessionCwd, validatePathWithinCwd } from '../src/ws-file-ops/common.js'
 import { GIT } from '../src/git.js'
 import { disableRepoAutoGc, rmDirRobustAsync } from './test-helpers.js'
 
@@ -183,5 +183,214 @@ describe('a path that cannot be resolved is flagged because staging refuses it (
     sent.length = 0
     await ops.gitStage({}, ['good.txt'], repoDir)
     assert.equal(sent[0].error, null)
+  })
+})
+
+/**
+ * #9156 — rows a person must still be able to stage, and rows stage refuses,
+ * each in its own real repository. For every row: flagged exactly when stage
+ * (or unstage, for a staged row) refuses it.
+ */
+describe('git status flag agrees with stage for the awkward rows (#9156)', () => {
+  let root
+  let repoDir
+  let outsideDir
+  let fileOps
+  let linkSupported = true
+  const responses = []
+  const send = (_ws, msg) => responses.push(msg)
+
+  const git = (cwd, ...args) => execFileSync(GIT, args, { cwd, encoding: 'utf-8' })
+
+  async function freshRepo(name) {
+    const dir = join(root, name)
+    await mkdir(dir)
+    git(dir, 'init')
+    disableRepoAutoGc(dir)
+    git(dir, 'config', 'user.email', 'test@test.com')
+    git(dir, 'config', 'user.name', 'Test')
+    return dir
+  }
+  async function statusOf(cwd) {
+    responses.length = 0
+    await fileOps.gitStatus({}, cwd)
+    assert.equal(responses[0].error, null, `status errored: ${responses[0].error}`)
+    return responses[0]
+  }
+  const stageRefused = async (cwd, path) => {
+    responses.length = 0
+    await fileOps.gitStage({}, [path], cwd)
+    return responses[0].error !== null
+  }
+  const unstageRefused = async (cwd, path) => {
+    responses.length = 0
+    await fileOps.gitUnstage({}, [path], cwd)
+    return responses[0].error !== null
+  }
+  const flagOf = (res, path) => {
+    const entries = [...res.staged, ...res.unstaged].filter((e) => e.path === path)
+    if (entries.length > 0) return entries.some((e) => e.outsideCwd === true)
+    assert.ok(res.untracked.includes(path), `${path} is listed: ${JSON.stringify(res)}`)
+    return (res.untrackedOutsideCwd || []).includes(path)
+  }
+
+  before(async () => {
+    root = await mkdtemp(join(tmpdir(), 'chroxy-outside-edge-'))
+    outsideDir = join(root, 'outside')
+    await mkdir(outsideDir)
+    await writeFile(join(outsideDir, 'secret.txt'), 'outside')
+    fileOps = createFileOps(send, root)
+    repoDir = await freshRepo('repo')
+    await writeFile(join(repoDir, 'gone.txt'), 'x')
+    git(repoDir, 'add', '--', 'gone.txt')
+    git(repoDir, 'commit', '-m', 'init')
+    try {
+      await symlink(outsideDir, join(root, 'probe-link'))
+      await rm(join(root, 'probe-link'))
+    } catch {
+      linkSupported = false
+    }
+  })
+
+  after(async () => {
+    await rmDirRobustAsync(root)
+  })
+
+  it('a tracked file deleted from the working tree is not flagged and can be staged', async () => {
+    await rm(join(repoDir, 'gone.txt'))
+    const res = await statusOf(repoDir)
+    const entry = res.unstaged.find((e) => e.path === 'gone.txt')
+    assert.ok(entry && entry.status === 'deleted', `listed: ${JSON.stringify(res.unstaged)}`)
+    assert.equal(flagOf(res, 'gone.txt'), false)
+    assert.equal(await stageRefused(repoDir, 'gone.txt'), false)
+    git(repoDir, 'reset', 'HEAD', '--', 'gone.txt')
+  })
+
+  it('a dangling link whose target name is inside the folder is not flagged and can be staged', async (t) => {
+    if (!linkSupported) return t.skip('cannot create symlinks here (skipped, NOT a pass)')
+    await symlink('no-such-file.txt', join(repoDir, 'dangling-in'))
+    const res = await statusOf(repoDir)
+    assert.equal(flagOf(res, 'dangling-in'), false)
+    assert.equal(await stageRefused(repoDir, 'dangling-in'), false)
+  })
+
+  it('a dangling link whose target is outside the folder is flagged and stage refuses it', async (t) => {
+    if (!linkSupported) return t.skip('cannot create symlinks here (skipped, NOT a pass)')
+    await symlink(join(outsideDir, 'missing.txt'), join(repoDir, 'dangling-out'))
+    const res = await statusOf(repoDir)
+    assert.equal(flagOf(res, 'dangling-out'), true)
+    assert.equal(await stageRefused(repoDir, 'dangling-out'), true)
+  })
+
+  it('a symlink loop: the flag and stage agree (both refuse)', async (t) => {
+    if (!linkSupported) return t.skip('cannot create symlinks here (skipped, NOT a pass)')
+    await symlink('loop-b', join(repoDir, 'loop-a'))
+    await symlink('loop-a', join(repoDir, 'loop-b'))
+    const res = await statusOf(repoDir)
+    const refused = await stageRefused(repoDir, 'loop-a')
+    assert.equal(flagOf(res, 'loop-a'), refused)
+    assert.equal(flagOf(res, 'loop-b'), await stageRefused(repoDir, 'loop-b'))
+    assert.equal(refused, true, 'stage refuses a link that cannot be resolved')
+  })
+
+  it('a staged rename whose OLD path is the refused half is flagged, and unstage refuses it', async (t) => {
+    if (!linkSupported) return t.skip('cannot create symlinks here (skipped, NOT a pass)')
+    const dir = await freshRepo('rename-repo')
+    await mkdir(join(dir, 'moved'))
+    await writeFile(join(dir, 'moved', 'file.txt'), 'rename me, with enough text to be matched as a rename')
+    git(dir, 'add', '--', 'moved/file.txt')
+    git(dir, 'commit', '-m', 'init')
+    git(dir, 'mv', 'moved/file.txt', 'top-file.txt')
+    await rm(join(dir, 'moved'), { recursive: true })
+    await symlink(outsideDir, join(dir, 'moved'))
+    const res = await statusOf(dir)
+    const entry = res.staged.find((e) => e.status === 'renamed')
+    assert.ok(entry, `a rename is listed: ${JSON.stringify(res.staged)}`)
+    assert.equal(entry.path, 'top-file.txt')
+    assert.equal(entry.oldPath, 'moved/file.txt')
+    assert.equal(entry.outsideCwd, true)
+    assert.equal(await unstageRefused(dir, entry.oldPath), true, 'the old half is refused')
+    assert.equal(await unstageRefused(dir, entry.path), false, 'the new half alone is not')
+  })
+
+  it('a session folder below the repository root: a changed file above it is flagged and refused', async () => {
+    const dir = await freshRepo('sub-repo')
+    await mkdir(join(dir, 'sub'))
+    await writeFile(join(dir, 'top.txt'), 'a')
+    await writeFile(join(dir, 'sub', 'in.txt'), 'a')
+    git(dir, 'add', '--', 'top.txt', 'sub/in.txt')
+    git(dir, 'commit', '-m', 'init')
+    await writeFile(join(dir, 'top.txt'), 'b')
+    await writeFile(join(dir, 'sub', 'in.txt'), 'b')
+    const res = await statusOf(join(dir, 'sub'))
+    const sub = join(dir, 'sub')
+    assert.equal(flagOf(res, '../top.txt'), true)
+    assert.equal(await stageRefused(sub, '../top.txt'), true)
+    assert.equal(flagOf(res, 'in.txt'), false)
+    assert.equal(await stageRefused(sub, 'in.txt'), false)
+  })
+})
+
+describe('the outside check runs once per distinct path, at most 16 at a time (#9156)', () => {
+  let repoDir
+  const sent = []
+  const send = (_ws, msg) => sent.push(msg)
+  const cwdCache = new Map()
+  const resolveCwd = (cwd) => resolveSessionCwd(cwd, cwdCache, 60_000)
+
+  before(async () => {
+    repoDir = await mkdtemp(join(tmpdir(), 'chroxy-outside-bounds-'))
+    execFileSync(GIT, ['init'], { cwd: repoDir })
+    disableRepoAutoGc(repoDir)
+    execFileSync(GIT, ['config', 'user.email', 'test@test.com'], { cwd: repoDir })
+    execFileSync(GIT, ['config', 'user.name', 'Test'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'both.txt'), 'a')
+    execFileSync(GIT, ['add', '--', 'both.txt'], { cwd: repoDir })
+    execFileSync(GIT, ['commit', '-m', 'init'], { cwd: repoDir })
+    // both.txt appears twice: once staged, once unstaged.
+    await writeFile(join(repoDir, 'both.txt'), 'b')
+    execFileSync(GIT, ['add', '--', 'both.txt'], { cwd: repoDir })
+    await writeFile(join(repoDir, 'both.txt'), 'c')
+    for (let i = 0; i < 40; i++) await writeFile(join(repoDir, `new-${i}.txt`), 'x')
+  })
+  after(async () => {
+    await rmDirRobustAsync(repoDir)
+  })
+
+  async function statusWith(validate) {
+    const ops = createGitOps(send, resolveCwd, validate, repoDir)
+    sent.length = 0
+    await ops.gitStatus({}, repoDir)
+    assert.equal(sent[0].error, null, `status errored: ${sent[0].error}`)
+    return sent[0]
+  }
+
+  it('checks a path that is in two groups once', async () => {
+    const calls = []
+    const res = await statusWith(async (absPath, sessionCwd) => {
+      calls.push(absPath)
+      return validatePathWithinCwd(absPath, sessionCwd, cwdCache, 60_000)
+    })
+    assert.ok(res.staged.some((e) => e.path === 'both.txt') && res.unstaged.some((e) => e.path === 'both.txt'))
+    const both = calls.filter((p) => p.endsWith('both.txt'))
+    assert.equal(both.length, 1, `both.txt checked ${both.length} times`)
+    assert.equal(new Set(calls).size, calls.length, 'no path is checked twice')
+    assert.equal(calls.length, 41)
+  })
+
+  it('never has more than 16 checks in flight, and does use all 16', async () => {
+    let inFlight = 0
+    let peak = 0
+    await statusWith(async (absPath, sessionCwd) => {
+      inFlight++
+      peak = Math.max(peak, inFlight)
+      try {
+        await new Promise((r) => setTimeout(r, 5))
+        return await validatePathWithinCwd(absPath, sessionCwd, cwdCache, 60_000)
+      } finally {
+        inFlight--
+      }
+    })
+    assert.equal(peak, 16, `peak concurrency was ${peak}`)
   })
 })
