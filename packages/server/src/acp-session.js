@@ -366,14 +366,7 @@ export function createAcpSessionClass(rawEntry) {
     /** Fail every send held during start: tell the client, deliver nothing. */
     _failHeldSends(err) {
       if (this._destroying) return
-      const held = this._outgoingQueue.splice(0)
-      if (held.length === 0) return
-      held.forEach((item, i) => {
-        const clientMessageId = typeof item.sendOptions?.clientMessageId === 'string'
-          ? item.sendOptions.clientMessageId
-          : undefined
-        this.emit('message_dequeued', { clientMessageId, queueLength: held.length - i - 1, reason: 'cancelled' })
-      })
+      if (this.clearOutgoingQueue({ reason: 'cancelled' }) === 0) return
       this.emit('error', {
         message: `Message not sent: the ACP agent failed to start (${err?.message || err})`,
         // The session is torn down right after this (same as `session_create_failed`,

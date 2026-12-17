@@ -1455,10 +1455,14 @@ export class BaseSession extends EventEmitter {
    * remove each queued bubble. `emit` defaults true; destroy() passes false to
    * tear the queue down silently (no listeners care once the session is gone).
    *
-   * @param {{ emit?: boolean }} [opts]
+   * `reason` (default `'interrupted'`) is what each `message_dequeued` carries; a
+   * caller that cancels the queue for another cause (a start that failed while
+   * sends were held, #9735) passes `'cancelled'`.
+   *
+   * @param {{ emit?: boolean, reason?: string }} [opts]
    * @returns {number} how many messages were cleared.
    */
-  clearOutgoingQueue({ emit = true } = {}) {
+  clearOutgoingQueue({ emit = true, reason = 'interrupted' } = {}) {
     if (this._outgoingQueue.length === 0) return 0
     const cleared = this._outgoingQueue.splice(0)
     if (emit) {
@@ -1474,10 +1478,10 @@ export class BaseSession extends EventEmitter {
         this.emit('message_dequeued', {
           clientMessageId,
           queueLength: cleared.length - i - 1,
-          reason: 'interrupted',
+          reason,
         })
       })
-      ;(this._log || log).info(`Cleared ${cleared.length} queued follow-up message(s) (interrupted)`)
+      ;(this._log || log).info(`Cleared ${cleared.length} queued follow-up message(s) (${reason})`)
     }
     return cleared.length
   }
