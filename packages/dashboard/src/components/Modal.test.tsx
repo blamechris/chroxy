@@ -504,6 +504,43 @@ describe('Modal returns focus to the control a mouse press opened it from (#9766
     expect(document.activeElement).toBe(document.body)
   })
 
+  describe('the press must be recent (1000 ms)', () => {
+    afterEach(() => { vi.useRealTimers() })
+    const openAndClose = () => {
+      const r = render(<Modal open onClose={vi.fn()} title="T"><button>Inside</button></Modal>)
+      r.rerender(<Modal open={false} onClose={vi.fn()} title="T"><button>Inside</button></Modal>)
+    }
+
+    it('uses a press 999 ms before the dialog opened', () => {
+      vi.useFakeTimers()
+      const b = opener('Open')
+      fireEvent.mouseDown(b)
+      vi.advanceTimersByTime(999)
+      openAndClose()
+      expect(document.activeElement).toBe(b)
+    })
+
+    it('ignores a press 1001 ms before the dialog opened', () => {
+      vi.useFakeTimers()
+      const b = opener('Open')
+      fireEvent.mouseDown(b)
+      vi.advanceTimersByTime(1001)
+      openAndClose()
+      expect(document.activeElement).toBe(document.body)
+    })
+
+    it('uses a long press released just before the dialog opened', () => {
+      vi.useFakeTimers()
+      const b = opener('Open')
+      fireEvent.mouseDown(b)
+      vi.advanceTimersByTime(5000)
+      fireEvent.click(b)
+      vi.advanceTimersByTime(500)
+      openAndClose()
+      expect(document.activeElement).toBe(b)
+    })
+  })
+
   it('prefers the focused element to an earlier press, and a key press forgets it', () => {
     const pressed = opener('Pressed')
     const focused = opener('Focused')

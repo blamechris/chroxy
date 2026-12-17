@@ -13,16 +13,29 @@
 // plus an explicit ARIA button.
 const PRESSABLE = 'button, a[href], summary, input, select, textarea, [role="button"], [tabindex]'
 
+/**
+ * How long a pointer press stays usable as a dialog's opener, in milliseconds.
+ * The press must have happened just before the dialog opened: a control clicked
+ * minutes ago that opened nothing must not receive focus when a later dialog
+ * (opened without a click of the person's) closes.
+ */
+export const LAST_PRESSED_MAX_AGE_MS = 1000
+
 let lastPressed: Element | null = null
+let pressedAt = 0
 let installed = false
 
 function install(): void {
   if (installed || typeof document === 'undefined') return
   installed = true
-  document.addEventListener('mousedown', (e) => {
+  // `click` refreshes the time, so a long press still counts when it is released.
+  const record = (e: Event) => {
     const target = e.target
     lastPressed = target instanceof Element ? target.closest(PRESSABLE) : null
-  }, true)
+    pressedAt = Date.now()
+  }
+  document.addEventListener('mousedown', record, true)
+  document.addEventListener('click', record, true)
   // A keyboard press means the opener (if any) is the focused element, which the
   // dialog reads directly; an older pointer press must not outlive it.
   document.addEventListener('keydown', () => { lastPressed = null }, true)
@@ -31,12 +44,14 @@ function install(): void {
 install()
 
 /**
- * Hand over, and forget, the last pressed control, or null when there is none or
- * it has left the document or cannot take focus now.
+ * Hand over, and forget, the last pressed control, or null when there is none,
+ * the press is older than LAST_PRESSED_MAX_AGE_MS, or it has left the document
+ * or cannot take focus now.
  */
 export function takeLastPressedControl(): HTMLElement | null {
   const el = lastPressed
+  const age = Date.now() - pressedAt
   lastPressed = null
-  if (!(el instanceof HTMLElement) || !el.isConnected || el.matches(':disabled')) return null
+  if (age > LAST_PRESSED_MAX_AGE_MS || !(el instanceof HTMLElement) || !el.isConnected || el.matches(':disabled')) return null
   return el
 }
