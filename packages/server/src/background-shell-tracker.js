@@ -100,6 +100,17 @@ export class BackgroundShellTracker {
   }
 
   /**
+   * #7397: `{ shellId, startedAt }` of every tracked shell (quiesced included),
+   * so a record kept about a shell can tell the SAME shell from a later one
+   * that reuses its id.
+   *
+   * @returns {Array<{ shellId: string, startedAt: number }>}
+   */
+  getTrackedBackgroundShells() {
+    return Array.from(this._pendingBackgroundShells.values(), ({ shellId, startedAt }) => ({ shellId, startedAt }))
+  }
+
+  /**
    * #4307: record a new pending background shell. Idempotent on shellId —
    * re-registering an existing id is a no-op (preserves the original
    * startedAt + command). Emits `background_work_changed` with the full

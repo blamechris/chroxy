@@ -821,6 +821,11 @@ export class BaseSession extends EventEmitter {
     // first omitted it. One per-session timer (unref'd) serves the earliest.
     this._snapshotMissingSince = new Map()
     this._snapshotTimer = null
+    // #7397: the clock the grace period is measured on. Monotonic, so the time a
+    // machine spends asleep does not count (a timer that runs on wake, before
+    // queued stream data is read, would otherwise end live work). A field so
+    // tests advance it by hand together with their mocked timers.
+    this._monotonicNowMs = () => performance.now()
     this._resultTimeout = null
     // #3899: parallel hard-cap setTimeout handle. Armed alongside
     // `_resultTimeout` on every activity reset, cleared in lockstep.
@@ -1301,6 +1306,15 @@ export class BaseSession extends EventEmitter {
    */
   getTrackedBackgroundShellIds() {
     return this._backgroundShellTracker.getTrackedBackgroundShellIds()
+  }
+
+  /**
+   * #7397: `{ shellId, startedAt }` of every tracked shell.
+   *
+   * @returns {Array<{ shellId: string, startedAt: number }>}
+   */
+  getTrackedBackgroundShells() {
+    return this._backgroundShellTracker.getTrackedBackgroundShells()
   }
 
   /**
@@ -2956,7 +2970,14 @@ export class BaseSession extends EventEmitter {
     if (typeof toolUseId !== 'string' || !toolUseId) return
     if (typeof taskId !== 'string' || !taskId) return
     if (!this._activeAgents.has(toolUseId)) return
-    this._agentTaskIds.set(toolUseId, { taskId, taskType: typeof taskType === 'string' ? taskType : null })
+    const type = typeof taskType === 'string' ? taskType : null
+    const old = this._agentTaskIds.get(toolUseId)
+    // A re-registered task id (or type) is a different task: it must not
+    // inherit the old one's mark and be ended on the old time.
+    if (old && (old.taskId !== taskId || old.taskType !== type)) {
+      this._snapshotMissingSince.delete(`agent:${toolUseId}`)
+    }
+    this._agentTaskIds.set(toolUseId, { taskId, taskType: type })
   }
 
   /**
@@ -2972,8 +2993,9 @@ export class BaseSession extends EventEmitter {
    * `_sweepSnapshotMissing`. A malformed list changes nothing, marks included.
    *
    * Each tracker is compared ONLY with the list entries of its own
-   * `task_type` (`local_agent` -> agents, `local_bash` -> shells); an entry of
-   * any other type removes nothing. A list that is not well formed is ignored
+   * `task_type`. An entry counts as LISTED when its id is anywhere in the list,
+   * under any type (the list naming a task is evidence it is alive). A list
+   * that is not well formed, or that carries a `parent_tool_use_id`, is ignored
    * whole (see `parseBackgroundTasksSnapshot`).
    *
    *   - Shells: `_pendingBackgroundShells` is keyed by the id of the
@@ -2991,17 +3013,29 @@ export class BaseSession extends EventEmitter {
   _reconcileBackgroundTasksFromSnapshot(data) {
     const snapshot = parseBackgroundTasksSnapshot(data)
     if (!snapshot) return
-    const now = Date.now()
-    const mark = (key, listed) => {
-      if (listed) this._snapshotMissingSince.delete(key)
-      else if (!this._snapshotMissingSince.has(key)) this._snapshotMissingSince.set(key, now)
+    const now = this._monotonicNowMs()
+    const out = this._log || log
+    const mark = (key, label, stamp, listed) => {
+      const existing = this._snapshotMissingSince.get(key)
+      if (listed) {
+        if (existing) {
+          this._snapshotMissingSince.delete(key)
+          if (existing.stamp === stamp) {
+            out.info(`${label} named again by Claude Code's background task list after ${Math.round((now - existing.since) / 1000)}s missing; mark withdrawn`)
+          }
+        }
+        return
+      }
+      if (existing && existing.stamp === stamp) return
+      this._snapshotMissingSince.set(key, { since: now, stamp })
+      out.info(`${label} missing from Claude Code's background task list; will be cleared after ${BACKGROUND_SNAPSHOT_GRACE_MS / 1000}s unless the list names it again`)
     }
-    for (const [toolUseId] of this._eligibleSnapshotAgents()) {
+    for (const [toolUseId, agent] of this._eligibleSnapshotAgents()) {
       const { taskId } = this._agentTaskIds.get(toolUseId)
-      mark(`agent:${toolUseId}`, snapshot.agentTaskIds.has(taskId))
+      mark(`agent:${toolUseId}`, `Background agent ${toolUseId} (task ${taskId})`, agent.startedAt, snapshot.taskIds.has(taskId))
     }
-    for (const shellId of this.getTrackedBackgroundShellIds()) {
-      mark(`shell:${shellId}`, snapshot.shellTaskIds.has(shellId))
+    for (const { shellId, startedAt } of this.getTrackedBackgroundShells()) {
+      mark(`shell:${shellId}`, `Background shell ${shellId}`, startedAt, snapshot.taskIds.has(shellId))
     }
     this._armSnapshotTimer()
   }
@@ -3032,8 +3066,8 @@ export class BaseSession extends EventEmitter {
       this._snapshotTimer = null
     }
     if (this._snapshotMissingSince.size === 0) return
-    const earliest = Math.min(...this._snapshotMissingSince.values())
-    const delay = Math.max(0, earliest + BACKGROUND_SNAPSHOT_GRACE_MS - Date.now())
+    const earliest = Math.min(...[...this._snapshotMissingSince.values()].map((m) => m.since))
+    const delay = Math.max(0, earliest + BACKGROUND_SNAPSHOT_GRACE_MS - this._monotonicNowMs())
     this._snapshotTimer = setTimeout(() => {
       this._snapshotTimer = null
       this._sweepSnapshotMissing()
@@ -3048,29 +3082,40 @@ export class BaseSession extends EventEmitter {
    * @private
    */
   _sweepSnapshotMissing() {
-    const now = Date.now()
-    const out = this._log || log
-    const eligible = new Map(this._eligibleSnapshotAgents())
-    const shells = new Set(this.getTrackedBackgroundShellIds())
-    for (const [key, since] of [...this._snapshotMissingSince]) {
-      const kind = key.slice(0, key.indexOf(':'))
-      const id = key.slice(key.indexOf(':') + 1)
-      const tracked = kind === 'agent' ? eligible.has(id) : shells.has(id)
-      if (!tracked) { this._snapshotMissingSince.delete(key); continue }
-      if (now - since < BACKGROUND_SNAPSHOT_GRACE_MS) continue
-      this._snapshotMissingSince.delete(key)
-      const secs = Math.round((now - since) / 1000)
-      if (kind === 'agent') {
-        const { taskId } = this._agentTaskIds.get(id)
-        out.info(`Background agent ${id} (task ${taskId}) cleared: missing from Claude Code's background task list for ${secs}s (not by its own task_notification)`)
-        this._endAgentFromSnapshot(id, taskId)
-      } else {
-        out.info(`Background shell ${id} cleared: missing from Claude Code's background task list for ${secs}s (not by its own task_notification)`)
-        this.clearBackgroundShell(id)
-        this._onTaskEndedFromSnapshot(id)
+    try {
+      const now = this._monotonicNowMs()
+      const out = this._log || log
+      for (const [key, mark] of [...this._snapshotMissingSince]) {
+        const kind = key.slice(0, key.indexOf(':'))
+        const id = key.slice(key.indexOf(':') + 1)
+        // Each entry is judged and ended on its own: a throwing listener of the
+        // events one entry's end emits must not skip the entries after it.
+        try {
+          const rec = kind === 'agent' ? this._agentTaskIds.get(id) : null
+          const agent = kind === 'agent' ? this._activeAgents.get(id) : null
+          const shell = kind === 'shell' ? this.getTrackedBackgroundShells().find((x) => x.shellId === id) : null
+          const tracked = kind === 'agent'
+            ? !!rec && rec.taskType === 'local_agent' && agent?.backgroundConfirmed === true && agent.startedAt === mark.stamp
+            : !!shell && shell.startedAt === mark.stamp
+          if (!tracked) { this._snapshotMissingSince.delete(key); continue }
+          if (now - mark.since < BACKGROUND_SNAPSHOT_GRACE_MS) continue
+          this._snapshotMissingSince.delete(key)
+          const secs = Math.round((now - mark.since) / 1000)
+          if (kind === 'agent') {
+            out.info(`Background agent ${id} (task ${rec.taskId}) cleared: missing from Claude Code's background task list for ${secs}s (not by its own task_notification)`)
+            this._endAgentFromSnapshot(id, rec.taskId)
+          } else {
+            out.info(`Background shell ${id} cleared: missing from Claude Code's background task list for ${secs}s (not by its own task_notification)`)
+            this.clearBackgroundShell(id)
+            this._onTaskEndedFromSnapshot(id)
+          }
+        } catch (err) {
+          ;(this._log || log).warn(`Clearing ${key} from Claude Code's background task list failed: ${err?.message || err}`)
+        }
       }
+    } finally {
+      this._armSnapshotTimer()
     }
-    this._armSnapshotTimer()
   }
 
   /**
