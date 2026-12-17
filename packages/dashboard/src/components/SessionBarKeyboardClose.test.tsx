@@ -132,10 +132,22 @@ describe('SessionBar Delete on a focused tab (#9774)', () => {
 // The ordinary close: the bar, the REAL confirmation dialog, and a removal that
 // arrives later (the daemon's reply), in that order. Confirming only closes the
 // dialog; the session leaves the list when `remove()` is called.
-function Harness({ controls }: { controls: { remove: (id: string) => void } }) {
-  const [sessions, setSessions] = useState<SessionTabData[]>(makeSessions())
+interface HarnessControls {
+  remove: (id: string) => void
+  select: (id: string | null) => void
+}
+
+function Harness({ controls, initialActive = 'a', controlRoom = false }: {
+  controls: HarnessControls
+  initialActive?: string | null
+  controlRoom?: boolean
+}) {
+  const [list, setList] = useState<SessionTabData[]>(makeSessions())
+  const [activeId, setActiveId] = useState<string | null>(initialActive)
   const [confirmId, setConfirmId] = useState<string | null>(null)
-  controls.remove = id => setSessions(prev => prev.filter(s => s.sessionId !== id))
+  controls.remove = id => setList(prev => prev.filter(s => s.sessionId !== id))
+  controls.select = id => setActiveId(id)
+  const sessions = list.map(s => ({ ...s, isActive: s.sessionId === activeId }))
   return (
     <>
       <SessionBar
@@ -144,6 +156,7 @@ function Harness({ controls }: { controls: { remove: (id: string) => void } }) {
         onClose={id => setConfirmId(id)}
         onRename={vi.fn()}
         onNewSession={vi.fn()}
+        controlRoom={controlRoom ? { open: true, active: true, onActivate: vi.fn(), onClose: vi.fn() } : undefined}
       />
       <input data-testid="elsewhere" />
       <ConfirmDialog
@@ -158,18 +171,21 @@ function Harness({ controls }: { controls: { remove: (id: string) => void } }) {
   )
 }
 
-function renderHarness() {
-  const controls = { remove: (_id: string) => {} }
-  render(<Harness controls={controls} />)
-  return { remove: (id: string) => act(() => controls.remove(id)) }
+function renderHarness(opts: { initialActive?: string | null; controlRoom?: boolean } = {}) {
+  const controls: HarnessControls = { remove: () => {}, select: () => {} }
+  render(<Harness controls={controls} {...opts} />)
+  return {
+    remove: (id: string) => act(() => controls.remove(id)),
+    select: (id: string | null) => act(() => controls.select(id)),
+  }
 }
 
 const confirm = () => fireEvent.click(screen.getByText('Close session', { selector: 'button' }))
 const cancel = () => fireEvent.click(screen.getByTestId('confirm-dialog-cancel'))
 
 describe('SessionBar focus after a close, through the real dialog (#9774)', () => {
-  it('Delete, confirm, then the removal: focus ends on the selected tab', () => {
-    const { remove } = renderHarness()
+  it('Delete, confirm, then the removal: focus ends on the selected tab (not the first)', () => {
+    const { remove } = renderHarness({ initialActive: 'c' })
     const tabB = screen.getByTestId('session-tab-b')
     tabB.focus()
     fireEvent.keyDown(tabB, { key: 'Delete' })
@@ -179,11 +195,11 @@ describe('SessionBar focus after a close, through the real dialog (#9774)', () =
     // the dialog handed focus back to the tab being closed
     expect(document.activeElement).toBe(tabB)
     remove('b')
-    expect(document.activeElement).toBe(screen.getByTestId('session-tab-a'))
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
   })
 
-  it('Enter on the close button, confirm, removal: focus ends on the selected tab', () => {
-    const { remove } = renderHarness()
+  it('Enter on the close button, confirm, removal: focus ends on the selected tab (not the first)', () => {
+    const { remove } = renderHarness({ initialActive: 'c' })
     const btn = within(screen.getByTestId('session-tab-b')).getByTestId('tab-close')
     btn.focus()
     fireEvent.keyDown(btn, { key: 'Enter' })
@@ -191,18 +207,41 @@ describe('SessionBar focus after a close, through the real dialog (#9774)', () =
     confirm()
     expect(document.activeElement).toBe(btn)
     remove('b')
-    expect(document.activeElement).toBe(screen.getByTestId('session-tab-a'))
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
   })
 
-  it('Space on the close button, confirm, removal: focus ends on the selected tab', () => {
-    const { remove } = renderHarness()
+  it('Space on the close button, confirm, removal: focus ends on the selected tab (not the first)', () => {
+    const { remove } = renderHarness({ initialActive: 'c' })
     const btn = within(screen.getByTestId('session-tab-b')).getByTestId('tab-close')
     btn.focus()
     fireEvent.keyDown(btn, { key: ' ' })
     fireEvent.click(btn)
     confirm()
     remove('b')
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
+  })
+
+  it('with no selected session tab at the removal, focus falls back to the first tab', () => {
+    const { remove, select } = renderHarness({ initialActive: 'c' })
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    confirm()
+    expect(document.activeElement).toBe(tabB)
+    select(null)
+    remove('b')
     expect(document.activeElement).toBe(screen.getByTestId('session-tab-a'))
+  })
+
+  it('with the Control Room tab selected, focus lands on the Control Room tab', () => {
+    // The Control Room tab is the one aria-selected tab while it is the focused view.
+    const { remove } = renderHarness({ initialActive: 'c', controlRoom: true })
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    confirm()
+    remove('b')
+    expect(document.activeElement).toBe(screen.getByTestId('control-room-tab'))
   })
 
   it('a pointer close keeps the browser focus behaviour (focus is not moved)', () => {
@@ -298,5 +337,116 @@ describe('SessionBar keys on the close button other than Enter and Space (#9774)
     const { onClose } = setup()
     fireEvent.keyDown(within(screen.getByTestId('session-tab-b')).getByTestId('tab-close'), { key: 'Delete' })
     expect(onClose).toHaveBeenCalledWith('b')
+  })
+})
+
+describe('SessionBar slow answer to a blocking confirm (#9774)', () => {
+  // A busy session's close asks through window.confirm inside onClose, which
+  // blocks; the stub below takes ten seconds to answer.
+  function setupBlocking(answer: boolean, sessions: SessionTabData[]) {
+    const t0 = Date.now()
+    let now = t0
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    vi.spyOn(window, 'confirm').mockImplementation(() => { now += 10_000; return answer })
+    const props = {
+      onSwitch: vi.fn(),
+      onClose: () => { window.confirm('still running') },
+      onRename: vi.fn(),
+      onNewSession: vi.fn(),
+    }
+    const view = render(<SessionBar sessions={sessions} {...props} />)
+    const without = (id: string) => sessions.filter(s => s.sessionId !== id)
+    return { view, props, without, advance: (ms: number) => { now += ms } }
+  }
+  const withC = () => makeSessions().map(s => ({ ...s, isActive: s.sessionId === 'c' }))
+
+  it('Delete, a ten second wait, accepted, removal: focus ends on the selected tab', () => {
+    const { view, props, without } = setupBlocking(true, withC())
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    tabB.blur()
+    view.rerender(<SessionBar sessions={without('b')} {...props} />)
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
+  })
+
+  it('Enter on the close button, a ten second wait, accepted, removal: focus ends on the selected tab', () => {
+    const { view, props, without } = setupBlocking(true, withC())
+    const btn = within(screen.getByTestId('session-tab-b')).getByTestId('tab-close')
+    btn.focus()
+    fireEvent.keyDown(btn, { key: 'Enter' })
+    fireEvent.click(btn)
+    btn.blur()
+    view.rerender(<SessionBar sessions={without('b')} {...props} />)
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
+  })
+
+  it('declined: nothing moves, and a later unrelated removal moves nothing', () => {
+    const { view, props, without, advance } = setupBlocking(false, withC())
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    expect(document.activeElement).toBe(tabB)
+    tabB.blur()
+    advance(60_000)
+    view.rerender(<SessionBar sessions={without('b')} {...props} />)
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('a mouse click on the close button leaves no request armed, even through a slow confirm', () => {
+    const { view, props, without } = setupBlocking(true, withC())
+    const btn = within(screen.getByTestId('session-tab-b')).getByTestId('tab-close')
+    btn.focus()
+    fireEvent.pointerDown(btn)
+    fireEvent.click(btn)
+    btn.blur()
+    view.rerender(<SessionBar sessions={without('b')} {...props} />)
+    expect(document.activeElement).toBe(document.body)
+  })
+})
+
+describe('SessionBar conditions around the close key (#9774)', () => {
+  it('a key pressed in the rename input is ignored by the tab', () => {
+    const onRename = vi.fn()
+    const sessions = makeSessions().map(s => ({ ...s, isActive: s.sessionId === 'c' }))
+    const props = { onSwitch: vi.fn(), onClose: vi.fn(), onRename, onNewSession: vi.fn() }
+    const view = render(<SessionBar sessions={sessions} {...props} />)
+    fireEvent.doubleClick(within(screen.getByTestId('session-tab-b')).getByText('Beta'))
+    const input = screen.getByDisplayValue('Beta')
+    fireEvent.keyDown(input, { key: 'Delete' })
+    expect(props.onClose).not.toHaveBeenCalled()
+    // Enter commits the rename; it must not also arm a close focus request
+    fireEvent.change(input, { target: { value: 'Beta2' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onRename).toHaveBeenCalledWith('b', 'Beta2')
+    view.rerender(<SessionBar sessions={sessions.filter(s => s.sessionId !== 'b')} {...props} />)
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('Delete on the close button of a lifted tab does nothing', () => {
+    const { onClose } = setup({ onReorder: vi.fn() })
+    const tab = screen.getByTestId('session-tab-b')
+    fireEvent.keyDown(tab, { key: ' ' })
+    expect(tab.classList.contains('lifted')).toBe(true)
+    fireEvent.keyDown(within(tab).getByTestId('tab-close'), { key: 'Delete' })
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('focus arriving on a different tab does not re-stamp a pending request', () => {
+    const t0 = Date.now()
+    let now = t0
+    vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const sessions = makeSessions().map(s => ({ ...s, isActive: s.sessionId === 'c' }))
+    const props = { onSwitch: vi.fn(), onClose: vi.fn(), onRename: vi.fn(), onNewSession: vi.fn() }
+    const view = render(<SessionBar sessions={sessions} {...props} />)
+    const tabB = screen.getByTestId('session-tab-b')
+    tabB.focus()
+    fireEvent.keyDown(tabB, { key: 'Delete' })
+    now += 60_000
+    const tabC = screen.getByTestId('session-tab-c')
+    tabC.focus()
+    tabC.blur()
+    view.rerender(<SessionBar sessions={sessions.filter(s => s.sessionId !== 'b')} {...props} />)
+    expect(document.activeElement).toBe(document.body)
   })
 })

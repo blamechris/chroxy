@@ -244,6 +244,14 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
   // session is removed by some other route much later). The pointer path never
   // arms this: a mouse user keeps the browser's own focus behaviour.
   const pendingCloseFocusRef = useRef<{ id: string; at: number } | null>(null)
+  // `onClose` can block (a busy session asks through the browser's own confirm
+  // box), so a slow answer must not use up the window: take the stamp again
+  // once it returns. A declined answer leaves the request armed, but only for
+  // the same window, after which a later unrelated removal moves nothing.
+  const restampCloseFocus = (id: string) => {
+    const p = pendingCloseFocusRef.current
+    if (p && p.id === id) p.at = Date.now()
+  }
   const tabListRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const pending = pendingCloseFocusRef.current
@@ -577,8 +585,8 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               // (the tab must not preventDefault them or switch / lift), and a
               // close started that way is remembered for the focus landing;
               // every other key there behaves as it did before.
-              const onCloseButton = e.target !== e.currentTarget &&
-                e.target instanceof HTMLElement && e.target.getAttribute('data-testid') === 'tab-close'
+              const closeBtn = e.target instanceof Element ? e.target.closest('button.tab-close') : null
+              const onCloseButton = e.target !== e.currentTarget && closeBtn !== null && e.currentTarget.contains(closeBtn)
               if (e.target !== e.currentTarget && !onCloseButton) return
               if (onCloseButton && (e.key === 'Enter' || e.key === ' ')) {
                 pendingCloseFocusRef.current = { id: session.sessionId, at: Date.now() }
@@ -599,6 +607,7 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                 e.preventDefault()
                 pendingCloseFocusRef.current = { id: session.sessionId, at: Date.now() }
                 onClose(session.sessionId)
+                restampCloseFocus(session.sessionId)
                 return
               }
               // #7329 — keyboard route to the context menu (ContextMenu key /
@@ -842,6 +851,9 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                 onClick={e => {
                   e.stopPropagation()
                   onClose(session.sessionId)
+                  // A close started from the keyboard has a pending request; a
+                  // mouse click does not (the press cleared it) and stays so.
+                  restampCloseFocus(session.sessionId)
                 }}
                 type="button"
               >
