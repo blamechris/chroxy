@@ -48,6 +48,7 @@ import {
   validateNewMcpServerName,
 } from './byok-mcp-config.js'
 import { MCPFleet, MCP_TOOL_PREFIX, parseMcpToolName } from './byok-mcp-fleet.js'
+import { parseMcpPromptArguments } from './byok-mcp-prompt-args.js'
 import {
   defaultTrustStorePath,
   isTrusted,
@@ -2821,23 +2822,18 @@ export class ClaudeByokSession extends BaseSession {
    * `prompts/get` (with best-effort argument mapping) and flattens the returned
    * messages into text. No-argument prompts are first-class; when the prompt
    * declares arguments and the user supplied trailing text, that raw text maps
-   * to the FIRST declared argument (a documented single-arg convenience — see
-   * PR #6823). Throws (surfaced to the user) when the server errors or the
+   * to the FIRST declared argument (see PR #6823); a prompt with two or more
+   * declared arguments takes name=value pairs (#6976, byok-mcp-prompt-args.js). Throws (surfaced to the user) when the server errors or the
    * prompt yields no injectable text.
    */
   async _resolveMcpPromptToText(match) {
     const declared = Array.isArray(match.promptDef?.arguments) ? match.promptDef.arguments : []
-    let args
-    // #6844 review: require a NON-EMPTY declared argument name — a server
-    // advertising `arguments: [{ name: '' }]` (or whitespace) must not produce
-    // a bogus `{ "": text }` argument map; treat it as no declared args and
-    // call prompts/get without arguments.
-    const firstArgName = typeof declared[0]?.name === 'string' && declared[0].name.trim()
-      ? declared[0].name
-      : null
-    if (firstArgName && match.rest) {
-      args = { [firstArgName]: match.rest }
-    }
+    // #6976: one declared argument takes the whole text (as before, #6844's
+    // blank-name rule included); two or more take name=value pairs. A bad
+    // call throws here, before any prompts/get, into the caller's catch.
+    const parsed = parseMcpPromptArguments(match.rest, declared, match.prefixedName)
+    if (!parsed.ok) throw new Error(parsed.error)
+    const args = parsed.args
     const result = await this._mcpFleet.getPrompt(
       match.prefixedName,
       args,
