@@ -1623,7 +1623,7 @@ describe('input-handlers', () => {
       const { ctx } = makeAutoEvalCtx({ promptEvaluator: true, evaluator })
       const entry = ctx.sessions.sessionManager.getSession('s1')
       for (const expected of [false, true]) {
-        if (expected) Object.assign(entry, { provider: 'claude-sdk', agentConnection: { entitlement: { route: 'api' } } })
+        if (expected) Object.assign(entry, { provider: 'claude-sdk', agentConnection: { entitlement: { route: 'api' }, provenance: { source: 'configured' } } })
         await inputHandlers.input(makeWs(), makeClient({ activeSessionId: 's1' }), { data: 'please refactor the auth handler thoroughly' }, ctx)
         assert.equal(evaluator.lastCall[0].storedApiKey, expected)
       }

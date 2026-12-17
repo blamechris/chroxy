@@ -58,10 +58,15 @@ export function resolveStoredAnthropicKey() {
 
 /**
  * Does this SessionManager entry run on the stored key? The session's own
- * one-shot calls (its title, its summary) must then use it too.
+ * other model calls (title, summary, prompt evaluator) must then use it too.
+ * Only a CHOSEN connection counts: a default session on a daemon with an
+ * exported ANTHROPIC_API_KEY is also on the `api` route, but on that key.
  */
 export function usesStoredClaudeApiKey(entry) {
-  return entry?.provider === 'claude-sdk' && entry.agentConnection?.entitlement?.route === 'api'
+  const connection = entry?.agentConnection
+  return entry?.provider === 'claude-sdk'
+    && connection?.provenance?.source === 'configured'
+    && connection.entitlement?.route === 'api'
 }
 
 /** The stored key for one turn. Throws instead of letting the session use another credential. */

@@ -395,6 +395,21 @@ describe('claude-sdk on the stored API key (#9747)', () => {
     clearTimeout(guard)
   })
 
+  it('a default session on an exported key keeps that key for its title, with or without a stored one', async () => {
+    const { mgr } = manager()
+    mgr.verifyOneShotExecutable = () => FAKE_CLAUDE
+    const exported = fakeKey('ambient')
+    await withEnv({ ANTHROPIC_API_KEY: exported }, async () => {
+      const id = mgr.createSession({ name: 'hello there', provider: 'claude-sdk' })
+      assert.equal(mgr.getSession(id).agentConnection.entitlement.route, 'api', 'precondition: the host route is the API')
+      await mgr._generateSemanticTitle(id, 'hello there', 'hello there')
+      setStoredCredential('ANTHROPIC_API_KEY', STORED)
+      await mgr._generateSemanticTitle(id, 'hello there', 'hello there')
+    })
+    const prompts = children().filter((c) => c.event === 'prompt')
+    assert.deepEqual(prompts.map((c) => [c.piped, c.env.ANTHROPIC_API_KEY]), [[null, exported], [null, exported]])
+  })
+
   it('a one-shot call on the key gives back the answer text', async () => {
     setStoredCredential('ANTHROPIC_API_KEY', STORED)
     assert.equal(await defaultRunOneShot({ prompt: 'p', storedApiKey: true, resolveExecutable: () => FAKE_CLAUDE }), 'ok')

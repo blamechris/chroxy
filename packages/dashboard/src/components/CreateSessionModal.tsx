@@ -1092,7 +1092,8 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
             {provider === '' && <option value="" disabled>Choose a provider</option>}
             {availableProviders.length > 0
               ? availableProviders.map(p => {
-                  const unready = p.auth?.ready === false
+                  // #9747: a connection with its own credential is enough.
+                  const unready = p.auth?.ready === false && !p.connections?.some(c => c.readiness.state === 'ready')
                   // #4340: keep <option> labels short. Pre-#4340 the full
                   // auth.hint was inlined here ("Codex (CLI) — set
                   // OPENAI_API_KEY or run `codex login`"); native <select>

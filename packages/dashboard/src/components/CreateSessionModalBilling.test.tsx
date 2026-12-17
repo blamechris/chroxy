@@ -176,4 +176,18 @@ describe('CreateSessionModal claude-sdk billing choice (#9747)', () => {
     expect(select().selectedOptions[0]!.textContent).toMatch(/No longer available/)
     expect(create().disabled).toBe(true)
   })
+
+  it('does not call the provider unavailable on a host with no login when the stored key is ready', () => {
+    const noLogin = (apiState: 'ready' | 'blocked'): ProviderInfo => ({
+      ...CLAUDE_SDK,
+      auth: { ...CLAUDE_SDK.auth!, ready: false },
+      connections: CLAUDE_SDK.connections!.map((c, i) => ({ ...c, readiness: { ...c.readiness, state: i === 0 ? 'blocked' as const : apiState } })),
+    })
+    const label = () => (screen.getByLabelText('Select provider') as HTMLSelectElement).selectedOptions[0]!.textContent
+    renderWithState('claude-sdk', [noLogin('ready')])
+    expect(label()).not.toMatch(/unavailable/)
+    cleanup()
+    renderWithState('claude-sdk', [noLogin('blocked')])
+    expect(label()).toMatch(/unavailable/)
+  })
 })
