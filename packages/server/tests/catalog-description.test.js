@@ -121,7 +121,9 @@ describe('parseAgentFile (#6777)', () => {
     for (const value of inputs) {
       const tools = parseAgentFile(hdr('tools: ' + value)).tools
       assert.ok(tools === undefined || Array.isArray(tools), 'array or undefined')
-      if (value === LONG_BLANK_THEN_QUOTES) assert.deepEqual(tools, ['x', 'a"'.repeat(170000)])
+      if (value === LONG_BLANK_THEN_QUOTES) {
+        assert.ok(Array.isArray(tools) && tools.length === 2 && tools[0] === 'x' && tools[1] === 'a"'.repeat(170000), 'the long input gives x, then the run as one item')
+      }
     }
     assert.ok(Date.now() - t0 < 5000, 'the long-input group finishes within 5 seconds')
   })
