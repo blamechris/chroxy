@@ -13,6 +13,7 @@ import { safeTokenCompare } from './token-compare.js'
 import { createClientSender } from './ws-client-sender.js'
 import { isAuthorityRevoked } from './connection-authority.js'
 import { ClientMessageSchema, EncryptedEnvelopeSchema } from './ws-schemas.js'
+import { describeSchemaRejection } from './utils/schema-rejection.js'
 import { EventNormalizer } from './event-normalizer.js'
 import { createFileOps } from './ws-file-ops/index.js'
 import { createPermissionHandler } from './ws-permissions.js'
@@ -2939,7 +2940,7 @@ export class WsServer {
     if (!parsed.success) {
       const details = parsed.error.issues.map(i => i.message).join(', ')
       log.warn(`[${correlationId}] Invalid message from ${client.id}: ${details}`)
-      this._send(ws, { type: 'error', code: 'INVALID_MESSAGE', correlationId, details })
+      this._send(ws, { type: 'error', code: 'INVALID_MESSAGE', correlationId, message: describeSchemaRejection(parsed.error.issues), details })
       this._sendPreviewRefusal(ws, msg, 'Invalid preview request; check the service port and reconnect to this session')
       return
     }

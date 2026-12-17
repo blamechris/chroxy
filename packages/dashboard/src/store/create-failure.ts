@@ -1,0 +1,106 @@
+/**
+ * #9740 -- which refusal belongs to which `create_session`.
+ *
+ * The notice list (`serverErrors`) is shared with client-side warnings and with
+ * every other refusal, so the create dialog never reads its failure off it. The
+ * store keeps this client's recent create ids, the ones still unanswered, and
+ * the refusals attributed to them; the dialog asks `findCreateFailure` for the
+ * one that is about the create it sent.
+ *
+ * A refusal is attributed in one of two ways:
+ *  - it echoes the id of one of this client's creates (the daemon does, on every
+ *    refusal from the create handler);
+ *  - it is a daemon frame with no request id and no session id that arrives while
+ *    a create is unanswered: a create the daemon's schema check rejects is answered
+ *    with an id-less `error`, a handler throw with an id-less `server_error`, and
+ *    a daemon older than the id echo sends an id-less `session_error`.
+ * The fallback can still mistake an unrelated daemon-wide error with no ids that
+ * arrives during a create for that create's failure; that is the accepted trade.
+ * Client-side notices never pass through here.
+ */
+
+/** How many recent create ids, unanswered creates and refusals are kept. */
+export const CREATE_WINDOW = 8
+
+export interface CreateFailure {
+  /** The creates this refusal can be about: its echoed id, or every unanswered one. */
+  ids: string[]
+  message: string
+}
+
+export interface CreateTrackingState {
+  createRecentIds: string[]
+  createInFlight: string[]
+  createFailures: CreateFailure[]
+}
+
+/** The tracking fields of a store state; a partial state (a test double) reads as empty. */
+function tracked(state: Partial<CreateTrackingState>): CreateTrackingState {
+  return {
+    createRecentIds: state.createRecentIds ?? [],
+    createInFlight: state.createInFlight ?? [],
+    createFailures: state.createFailures ?? [],
+  }
+}
+
+const keep = <T,>(list: T[]): T[] => list.slice(-CREATE_WINDOW)
+
+/** State after a create with `id` went on the wire. */
+export function afterCreateSent(current: Partial<CreateTrackingState>, id: string): CreateTrackingState {
+  const state = tracked(current)
+  const createRecentIds = keep([...state.createRecentIds, id])
+  return {
+    createRecentIds,
+    createInFlight: keep([...state.createInFlight, id]),
+    // Refusals about creates that have aged out of the window are dropped.
+    createFailures: state.createFailures.filter((f) => f.ids.some((x) => createRecentIds.includes(x))),
+  }
+}
+
+/** State after the daemon confirmed the create with `id` (its `session_switched` echoed it). */
+export function afterCreateConfirmed(current: Partial<CreateTrackingState>, id: string): Partial<CreateTrackingState> | null {
+  const state = tracked(current)
+  if (!state.createInFlight.includes(id)) return null
+  return { createInFlight: state.createInFlight.filter((x) => x !== id) }
+}
+
+/**
+ * What a refusal frame changes, or null when it is not about a create.
+ * `message` is the text the toast shows for the frame; `isError` is false for a
+ * warning or info frame, which is never a failure.
+ */
+export function afterRefusalFrame(
+  current: Partial<CreateTrackingState>,
+  frame: { requestId?: unknown; sessionId?: unknown },
+  message: string,
+  isError: boolean,
+): Partial<CreateTrackingState> | null {
+  const state = tracked(current)
+  if (!isError || !message) return null
+  if (frame.requestId !== undefined && frame.requestId !== null) {
+    const id = frame.requestId
+    // Names a request: it is ours only when it is the id of one of our creates.
+    if (typeof id !== 'string' || !state.createRecentIds.includes(id)) return null
+    return {
+      createInFlight: state.createInFlight.filter((x) => x !== id),
+      createFailures: keep([...state.createFailures, { ids: [id], message }]),
+    }
+  }
+  // About an existing session, not a create.
+  if (frame.sessionId !== undefined && frame.sessionId !== null) return null
+  if (state.createInFlight.length === 0) return null
+  return {
+    createInFlight: [],
+    createFailures: keep([...state.createFailures, { ids: [...state.createInFlight], message }]),
+  }
+}
+
+/** The refusal text for the create with `id`, if one was recorded. */
+export function findCreateFailure(failures: CreateFailure[], id: string | null): string | null {
+  if (!id) return null
+  for (let i = failures.length - 1; i >= 0; i--) {
+    const f = failures[i]
+    if (f && f.ids.includes(id)) return f.message
+  }
+  return null
+}
