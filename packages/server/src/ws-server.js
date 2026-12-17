@@ -513,7 +513,7 @@ function _isSecureRequest(req) {
  *   { type: 'git_commit_result', hash, message, error }  — git commit result
  *   { type: 'git_create_pr_result', url, number, branch, base, error, existingUrl? } — in-app PR creation result (#6876; dashboard-only v1)
  *   { type: 'git_stage_result', error }                  — git stage result
- *   { type: 'git_status_result', branch, staged, unstaged, untracked, error }       — git status result
+ *   { type: 'git_status_result', branch, staged, unstaged, untracked, untrackedOutsideCwd?, error }       — git status result
  *   { type: 'git_unstage_result', error }                — git unstage result
  *   { type: 'write_file_result', path, error }           — write file result
  *   { type: 'append_memory_result', path, created, error } — `#`-quick-append ack (#6861)

@@ -30,6 +30,12 @@ const GitStatusEntrySchema = z.object({
     // would touch the source's own, unrelated changes — `oldPath` is omitted
     // entirely for a 'copied' entry and every other status.
     oldPath: z.string().optional(),
+    // #9156 — present (`true`) only when this entry's REAL path leaves the session
+    // folder (for example a symlink inside it that points out) or cannot be
+    // resolved: the same check git_stage/git_unstage enforce, so staging it would
+    // be refused. Omitted otherwise. A client treats the row as outside when this
+    // is true and falls back to reading the path text when it is absent.
+    outsideCwd: z.boolean().optional(),
 });
 // `git_status` response. `branch` is null in detached-HEAD / not-a-repo; the
 // four data fields are always present (defaulted to [] / null on every error
@@ -40,6 +46,10 @@ export const ServerGitStatusResultSchema = z.object({
     staged: z.array(GitStatusEntrySchema),
     unstaged: z.array(GitStatusEntrySchema),
     untracked: z.array(z.string()),
+    // #9156 — the `untracked` paths (a subset of them) that git_stage would refuse
+    // for the same reason as `GitStatusEntrySchema.outsideCwd`; `untracked` itself
+    // stays a flat array of strings. Omitted when there are none.
+    untrackedOutsideCwd: z.array(z.string()).optional(),
     error: z.string().nullable(),
 });
 // `git_branches` response. NOTE the wire field is `currentBranch` (not `current`);

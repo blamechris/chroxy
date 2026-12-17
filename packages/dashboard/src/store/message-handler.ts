@@ -7168,6 +7168,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           staged: payload.staged,
           unstaged: payload.unstaged,
           untracked: payload.untracked,
+          untrackedOutsideCwd: payload.untrackedOutsideCwd,
           error: payload.error,
         });
       }
