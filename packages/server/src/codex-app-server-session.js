@@ -25,7 +25,7 @@ import { getRegistryForProvider } from './models.js'
 import { labelBinarySpawnFailure } from './utils/verify-binary.js'
 import { createLogger, loggerForSession } from './logger.js'
 import { USAGE_LIMIT_CODE } from './claude-tui/usage-limit.js'
-import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_VERSION, nativeRestoreError, nativeMachineId, bindNativeOwnership, validateLocator, validateEcho, policyNoBroader, writeBindings, resumeParams, sandboxMode } from './codex-native-resume.js'
+import { NATIVE_RESUME_DRIVER, NATIVE_RESUME_PERMISSION_MODES, NATIVE_RESUME_VERIFIED_VERSIONS, isNativeResumeVersionVerified, assertNativeVersionPair, nativeRestoreError, nativeMachineId, bindNativeOwnership, validateLocator, validateEcho, policyNoBroader, writeBindings, resumeParams, sandboxMode } from './codex-native-resume.js'
 
 // #9533: the value the clients give the Other option they add to every
 // question (store-core OTHER_OPTION_VALUE). Never a real answer.
@@ -350,6 +350,9 @@ export class CodexAppServerSession extends BaseSession {
     this._takeoverThreadId = !this._nativeRestore && typeof opts.takeoverThreadId === 'string' && opts.takeoverThreadId ? opts.takeoverThreadId : null
     this._nativeLocator = null
     this._nativeResumeCapability = 'unknown'
+    // #8744: the one "cannot be restored" note this session object may post (at start or on a later
+    // mode switch). Once per session object: a restored session may say it again after a later switch.
+    this._notRestorableNoted = false
     this._nativeSettingsUnverified = false
     this._nativeHostResolver = typeof opts.nativeHostResolver === 'function' ? opts.nativeHostResolver : nativeMachineId
     this._nativeOwnerResolver = typeof opts.nativeOwnerResolver === 'function' ? opts.nativeOwnerResolver : () => process.getuid?.()
@@ -851,7 +854,7 @@ export class CodexAppServerSession extends BaseSession {
 
   _verifyNativeOwnership(init) {
     const saved = this._nativeResumeSaved
-    if (this.codexVersion !== NATIVE_RESUME_VERSION) throw nativeRestoreError('VERSION_UNVERIFIED', 'this serving binary has not verified the saved resume contract')
+    assertNativeVersionPair(saved.binaryVersion, this.codexVersion)
     const current = this._nativeOwnership(init)
     for (const key of ['hostBinding', 'storeBinding', 'codexHome', 'cwdBinding', 'cwd']) {
       if (current[key] !== saved[key]) throw nativeRestoreError('OWNERSHIP_MISMATCH', 'the native store, machine owner or working directory has moved')
@@ -884,7 +887,7 @@ export class CodexAppServerSession extends BaseSession {
 
   _captureNativeStart(started, init) {
     try {
-      if (this.codexVersion !== NATIVE_RESUME_VERSION) throw nativeRestoreError('VERSION_UNVERIFIED', 'native restart continuity is not verified for this binary version')
+      if (!isNativeResumeVersionVerified(this.codexVersion)) throw nativeRestoreError('VERSION_UNVERIFIED', 'native restart continuity is not verified for this binary version')
       const echo = validateEcho(started), ownership = this._nativeOwnership(init)
       const actualCwd = bindNativeOwnership({ cwd: echo.cwd, codexHome: init.codexHome, machineId: this._nativeHostResolver(), ownerId: this._nativeOwnerResolver() })
       if (actualCwd.cwdBinding !== ownership.cwdBinding || sandboxMode(echo.sandbox) !== this._resolvedCodexSandbox) throw nativeRestoreError('POLICY_MISMATCH', 'native cwd or sandbox differs from the requested boundary')
@@ -898,9 +901,49 @@ export class CodexAppServerSession extends BaseSession {
         effort: { requested: this._reasoningEffortOverride, observed: echo.reasoningEffort },
         skillsPrepended: false, threadTotals: null, settingsVerified: true,
       }
+      // The locator is kept (restore re-checks the mode), so a session switched to a supported
+      // mode before a restart is restorable; say what the current mode means meanwhile.
+      this._noteUnsupportedMode()
     } catch (err) {
       this._nativeResumeCapability = 'unknown'
       ;(this._log || log).warn(`Codex native restart continuity unavailable (${err.code || 'CODEX_NATIVE_UNVERIFIED'}): ${err.message}`)
+      this._noteNotRestorable(err)
+    }
+  }
+
+  // #8744 — say so in the chat, once per session, at the start: a session that cannot be
+  // restored after a daemon restart is otherwise only found out about afterwards. A plain
+  // system message, so it is kept in history like the other system notes and replays from
+  // there instead of being emitted again.
+  _noteNotRestorable(err) {
+    let reason
+    if (err?.code === 'CODEX_NATIVE_VERSION_UNVERIFIED') {
+      reason = `this server has only checked restoring saved sessions on Codex ${NATIVE_RESUME_VERIFIED_VERSIONS.join(' and ')}, and Codex ${this.codexVersion || '(unknown version)'} is running`
+    } else if (err?.code === 'CODEX_NATIVE_OWNERSHIP_UNKNOWN' && err.subject === 'identity') {
+      reason = "this server could not verify this computer's identity or the account it runs under, which restoring needs, and it can verify that only on macOS and Linux"
+    } else if (err?.code === 'CODEX_NATIVE_OWNERSHIP_UNKNOWN' || err?.code === 'CODEX_NATIVE_DIRECTORY_UNAVAILABLE') {
+      reason = "this server could not verify a directory this session uses (its working directory, Codex's data directory, or a directory it may write to)"
+    } else {
+      reason = 'this server could not verify what it needs to restore this session later'
+    }
+    this._emitRestoreNote(`This session cannot be restored if the Chroxy server restarts: ${reason}. Its history stays readable afterwards, and you can start a new session to continue.`)
+  }
+
+  // An auto-style mode is not restorable while it is the current mode; the locator is still
+  // kept, so switching to a supported mode before a restart makes the session restorable.
+  _noteUnsupportedMode() {
+    if (NATIVE_RESUME_PERMISSION_MODES.includes(this.permissionMode)) return
+    const label = { approve: 'Approve', acceptEdits: 'Accept Edits', auto: 'Auto', plan: 'Plan' }[this.permissionMode] || this.permissionMode
+    this._emitRestoreNote(`While this session is in ${label} mode, it cannot be restored if the Chroxy server restarts. Switching it to Approve, Plan or Accept Edits before a restart makes it restorable. Its history stays readable afterwards, and you can start a new session to continue.`)
+  }
+
+  _emitRestoreNote(content) {
+    if (this._notRestorableNoted) return
+    this._notRestorableNoted = true
+    try {
+      this.emit('message', { type: 'system', content, timestamp: Date.now() })
+    } catch (e) {
+      ;(this._log || log).warn(`could not record the not-restorable note: ${e?.message || e}`)
     }
   }
 
@@ -2988,6 +3031,8 @@ export class CodexAppServerSession extends BaseSession {
   // a human, and `approvalPolicy` stays `on-request` after the switch (#8619).
   _onPermissionModeChanged(mode) {
     if (mode === 'auto') this._permissions.autoAllowPending()
+    // #8744: a restorable session moved into a mode restore refuses says so, once.
+    if (this._nativeLocator) this._noteUnsupportedMode()
   }
 
   /**

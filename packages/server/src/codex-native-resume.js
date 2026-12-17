@@ -3,16 +3,24 @@ import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { isAbsolute, relative, sep } from 'node:path'
 
-// Resume requires the contract observed with this installed binary; new fresh
-// versions remain usable but do not claim verified native restart continuity.
-export const NATIVE_RESUME_VERSION = '0.154.0'
+// Native restart continuity is claimed only for Codex versions whose resume contract
+// was checked live (#8744). An explicit list, never a range or "at least": a newer
+// binary stays usable for fresh sessions but does not claim restore until it is added
+// here after a live check. A saved session is restored only by the SAME listed version
+// that saved it; a pair across two listed versions was never checked.
+export const NATIVE_RESUME_VERIFIED_VERSIONS = Object.freeze(['0.154.0', '0.163.0'])
+export const isNativeResumeVersionVerified = v => typeof v === 'string' && NATIVE_RESUME_VERIFIED_VERSIONS.includes(v)
 export const NATIVE_RESUME_DRIVER = 'codex-app-server-v1'
-export function nativeRestoreError(code, message) {
+// Auto-style modes (they approve for the person) stay unsupported for native restore (#8744).
+export const NATIVE_RESUME_PERMISSION_MODES = Object.freeze(['approve', 'plan', 'acceptEdits'])
+// `subject` (optional) says which thing an ambiguous code is about; set only where passed.
+export function nativeRestoreError(code, message, subject) {
   const err = new Error(`Codex native restore: ${message}`)
   err.code = `CODEX_NATIVE_${code}`
+  if (subject !== undefined) err.subject = subject
   return err
 }
-const fail = (code, message) => { throw nativeRestoreError(code, message) }
+const fail = (code, message, subject) => { throw nativeRestoreError(code, message, subject) }
 const text = v => typeof v === 'string' && v.length > 0 && v.length <= 4096 && !/[\x00-\x1f]/.test(v)
 const object = v => v && typeof v === 'object' && !Array.isArray(v)
 const digest = data => createHash('sha256').update(JSON.stringify(data)).digest('hex')
@@ -34,7 +42,7 @@ export function nativeMachineId() {
 // (#9351), so its exact decimal string is used instead. 0n (no inode numbers) stays 0.
 const exactId = v => (BigInt(Number(v)) === v ? Number(v) : String(v))
 function directoryBinding(path) {
-  if (!text(path) || !isAbsolute(path)) fail('OWNERSHIP_UNKNOWN', 'directory ownership cannot be verified')
+  if (!text(path) || !isAbsolute(path)) fail('OWNERSHIP_UNKNOWN', 'directory ownership cannot be verified', 'directory')
   try {
     const canonical = realpathSync(path), stat = statSync(canonical, { bigint: true })
     if (!stat.isDirectory()) throw new Error('not directory')
@@ -42,7 +50,7 @@ function directoryBinding(path) {
   } catch { return fail('DIRECTORY_UNAVAILABLE', 'the original working directory or native store is unavailable') }
 }
 export function bindNativeOwnership({ cwd, codexHome, machineId = nativeMachineId(), ownerId = process.getuid?.() } = {}) {
-  if (!text(machineId) || ownerId == null) fail('OWNERSHIP_UNKNOWN', 'stable machine and process owner identity could not be verified')
+  if (!text(machineId) || ownerId == null) fail('OWNERSHIP_UNKNOWN', 'stable machine and process owner identity could not be verified', 'identity')
   const store = directoryBinding(codexHome), work = directoryBinding(cwd)
   return { hostBinding: digest(['chroxy-native-owner-v1', machineId, String(ownerId), store.binding]), storeBinding: store.binding, codexHome: store.path, cwdBinding: work.binding, cwd: work.path }
 }
@@ -91,11 +99,34 @@ export function resumeParams(saved) {
     } } } : {}),
   }
 }
-export function validateLocator(saved, permissionMode) {
+// The person-facing sentence for a version that cannot restore: names what saved the
+// session, what is running now, and what to do. `servingVersion` undefined means the
+// running version is not known yet (checking a saved locator before the handshake).
+export function nativeVersionRefusal(savedVersion, servingVersion) {
+  const checked = NATIVE_RESUME_VERIFIED_VERSIONS.join(', ')
+  const now = text(servingVersion) ? `Codex ${servingVersion}` : 'an unknown Codex version'
+  if (servingVersion !== undefined && !isNativeResumeVersionVerified(servingVersion)) {
+    const saved = text(savedVersion) ? `this session was saved with Codex ${savedVersion}; ` : ''
+    return `${saved}${now} is running now, and this server has only checked saved-session restore on Codex ${checked}. The session's history stays readable; start a new session to continue.`
+  }
+  const was = text(savedVersion) ? `Codex ${savedVersion}` : 'an unknown Codex version'
+  if (!isNativeResumeVersionVerified(savedVersion)) {
+    return `this session was saved with ${was}, and this server has only checked saved-session restore on Codex ${checked}. The session's history stays readable; start a new session to continue.`
+  }
+  return `this session was saved with ${was} but ${now} is running now. Restoring across versions has not been checked, so it was not resumed. The session's history stays readable; start a new session to continue.`
+}
+// Both versions must be listed AND equal. Throws the refusal above otherwise.
+export function assertNativeVersionPair(savedVersion, servingVersion) {
+  if (isNativeResumeVersionVerified(savedVersion) && savedVersion === servingVersion) return
+  fail('VERSION_UNVERIFIED', nativeVersionRefusal(savedVersion, servingVersion))
+}
+export function validateLocator(saved, permissionMode, servingVersion) {
   if (!object(saved)) fail('LOCATOR_MISSING', 'this saved session has no native locator; create a new session explicitly')
-  if (JSON.stringify(saved).length > 32 * 1024 || saved.schemaVersion !== 1 || saved.provider !== 'codex' || saved.driver !== NATIVE_RESUME_DRIVER || saved.binaryVersion !== NATIVE_RESUME_VERSION) fail('INCOMPATIBLE', 'saved provider, driver or version contract is incompatible')
+  if (JSON.stringify(saved).length > 32 * 1024 || saved.schemaVersion !== 1 || saved.provider !== 'codex' || saved.driver !== NATIVE_RESUME_DRIVER) fail('INCOMPATIBLE', 'saved provider or driver contract is incompatible')
+  if (servingVersion !== undefined) assertNativeVersionPair(saved.binaryVersion, servingVersion)
+  else if (!isNativeResumeVersionVerified(saved.binaryVersion)) fail('VERSION_UNVERIFIED', nativeVersionRefusal(saved.binaryVersion))
   if (!text(saved.threadId) || !text(saved.cwd) || !text(saved.codexHome) || ![saved.hostBinding, saved.storeBinding, saved.cwdBinding].every(text)) fail('LOCATOR_INVALID', 'saved native identity is incomplete')
-  if (saved.permissionMode !== permissionMode || !['approve', 'plan', 'acceptEdits'].includes(permissionMode) || saved.approvalPolicy !== 'on-request' || saved.approvalsReviewer !== 'user') fail('PERMISSION_MISMATCH', 'saved approval authority cannot be retained')
+  if (saved.permissionMode !== permissionMode || !NATIVE_RESUME_PERMISSION_MODES.includes(permissionMode) || saved.approvalPolicy !== 'on-request' || saved.approvalsReviewer !== 'user') fail('PERMISSION_MISMATCH', 'saved approval authority cannot be retained')
   if (!validNativePolicy(saved.sandboxPolicy) || sandboxMode(saved.sandboxPolicy) !== saved.sandboxMode) fail('POLICY_UNKNOWN', 'saved sandbox policy is unknown')
   if (!object(saved.model) || !text(saved.model.observed) || !text(saved.model.provider) || !(saved.model.requested === null || text(saved.model.requested)) || !object(saved.effort) || !(saved.effort.observed === null || text(saved.effort.observed)) || !(saved.effort.requested === null || text(saved.effort.requested))) fail('SETTINGS_UNKNOWN', 'saved model or reasoning effort is unknown')
   if (saved.settingsVerified !== true) fail('SETTINGS_UNKNOWN', 'a model or effort change was not observed by the native runtime before shutdown')

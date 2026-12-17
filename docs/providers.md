@@ -351,9 +351,26 @@ reviewer, model and reasoning effort before accepting input. Resume sends no
 model, effort or instruction override and never rebuilds native context from the
 displayed Chroxy history.
 
-The initial compatibility contract is Codex **0.154.0** on macOS or Linux with a
-verifiable OS machine identity. Other binary versions may create fresh sessions,
-but native restart continuity remains unknown until their contract is verified.
+The compatibility contract is an explicit list of verified Codex versions
+(`NATIVE_RESUME_VERIFIED_VERSIONS` in `codex-native-resume.js`): **0.154.0** and
+**0.163.0**, on macOS or Linux with a verifiable OS machine identity. It is a
+list, never a range or "at least". A session records the Codex version it was
+saved with, and is restored only when that version is on the list and is the
+same version that is running; a session saved on one listed version is not
+resumed by the other, because that pairing was never checked. Other binary
+versions may create fresh sessions, but native restart continuity remains
+unknown until their contract is verified and added to the list. A session that
+cannot be restored says so in its chat when it starts (once per run of the session), with a reason that
+is true for the cause: the Codex version has not been checked; this server could
+not verify the machine identity (supported on macOS and Linux) or a directory
+the session uses (its working directory, Codex's data directory, or a
+directory it may write to); or, for anything else, that it could
+not verify what restoring needs. Permission modes other than Approve, Plan and
+Accept Edits (the auto-style modes) are not restorable *while the session is in
+them*: the locator is still saved, so a session started in Auto becomes
+restorable again once it is switched to a supported mode before the restart, and
+a session switched into Auto gets the same note once per run of the session
+(a restored session may say it again after a later switch).
 A missing native thread, changed ownership, unknown policy or incompatible
 settings leaves the original conversation in failed-restore attention state.
 Retry uses its original native identity; creating a replacement requires an
