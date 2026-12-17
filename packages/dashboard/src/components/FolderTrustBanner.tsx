@@ -27,7 +27,9 @@ import { canTrustFolderSnapshot, folderTrustReadOnlyReason, folderTrustSplitWarn
 import type { FolderTrustEntry } from '../store/types'
 
 // The summary can be long (absolute paths, many servers and hooks). It scrolls
-// inside the dialog so the title, warning and buttons always stay on screen.
+// inside the dialog so the title, warning and buttons always stay on screen. It is a
+// Tab stop (tabIndex 0) so a keyboard user can scroll it in every engine, as the
+// agent detail dialog's system prompt block is (#9766).
 const SUMMARY_SCROLL_STYLE: CSSProperties = { maxHeight: 'min(50vh, 420px)', overflowY: 'auto', overflowWrap: 'anywhere' }
 
 export interface FolderTrustBannerProps {
@@ -258,13 +260,13 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
             </p>
           )}
           {canTrust ? (
-            <div data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE}>
+            <div className="folder-trust-summary-scroll" data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE} tabIndex={0} role="region" aria-label="What was found">
               <SummaryList entry={shown} />
             </div>
           ) : shown.summary && (
             <details data-testid="folder-trust-details">
               <summary data-testid="folder-trust-details-toggle" style={DETAILS_TOGGLE_STYLE}>What was found</summary>
-              <div data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE}>
+              <div className="folder-trust-summary-scroll" data-testid="folder-trust-summary-scroll" style={SUMMARY_SCROLL_STYLE} tabIndex={0} role="region" aria-label="What was found">
                 <SummaryList entry={shown} />
               </div>
             </details>

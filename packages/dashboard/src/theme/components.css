@@ -16879,7 +16879,8 @@ a.session-ci-chip__pr:focus-visible {
 }
 
 .agent-detail-button:focus-visible,
-.agent-detail-body:focus-visible {
+.agent-detail-body:focus-visible,
+.folder-trust-summary-scroll:focus-visible {
   outline: 1px dotted var(--text-muted);
   outline-offset: 2px;
 }

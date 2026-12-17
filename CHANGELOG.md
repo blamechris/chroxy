@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Dashboard dialogs: in the desktop app (WebKit), Tab and Shift+Tab now stay inside an open dialog from every control, not only the first and last, and a dialog opened with the mouse gives focus back to the button you pressed when it closes (#9766).
 - Rewinding to a checkpoint keeps the connection the session was created with; before, the rewound session started on the default one. New Session (dashboard and mobile) keeps the chosen connection when the provider list refreshes, and holds Create while that connection is not offered (#9747).
 - A credentials file that cannot be parsed or decrypted is reported with a fixed message (#9747).
 - Dashboard: a tool call that failed or was denied now looks failed when it is shown on its own, not only inside a group of tool calls: a red edge, a cross in the header and "tool failed" for screen readers. On the Anthropic-compatible (BYOK) provider, a tool call that Stop cuts off while it waits on its permission card, or before its card is shown, now shows as stopped instead of failed (#9744).
