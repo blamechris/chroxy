@@ -69,6 +69,7 @@ import { forgetSurveyKey } from './handlers/survey-throttle.js'
 import { busyStateOf } from './session-busy-state.js'
 import { pageHistory } from './history-page.js'
 import { SessionArchive } from './session-archive.js'
+import { usesStoredClaudeApiKey } from './utils/claude-api-key-route.js'
 import { stopClaudeModelRefresh, resumeClaudeModelRefresh } from './claude-model-refresh.js'
 
 // #9014: the largest `tool_input_delta` payload folded into history. Emitters send
@@ -3697,6 +3698,7 @@ export class SessionManager extends EventEmitter {
       // vanishing into the fallback.
       const runOneShot = (args) => baseRunner({
         ...args,
+        storedApiKey: usesStoredClaudeApiKey(this._sessions.get(sessionId)),
         resolveExecutable: () => {
           try {
             return this.verifyOneShotExecutable()
@@ -5180,12 +5182,24 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #9747: the configured connection a closed conversation last ran on, so that
+   * resuming it by its conversation id keeps the account that pays for it.
+   * @param {string} conversationId
+   * @returns {{ connectionId: string, provider: string }|null} null when the
+   *   newest record ran without one, or there is no record
+   */
+  archivedConversationConnection(conversationId) {
+    const row = this._sessionArchive.findConversation?.(conversationId)
+    return row?.connectionId && row.provider ? { connectionId: row.connectionId, provider: row.provider } : null
+  }
+
+  /**
    * The archive roster, newest first, plus the retention policy that governs it.
    * @returns {{ policy: object, sessions: object[] }}
    */
   listArchivedSessions() {
     const sessions = this._sessionArchive.list().map((row) => {
-      const { locator, ...wire } = row
+      const { locator, conversationId: _conversationId, connectionId: _connectionId, ...wire } = row
       return { ...wire, restore: this._archiveRestoreOptions(row, locator) }
     })
     return { policy: this._sessionArchive.retentionPolicy(), sessions }

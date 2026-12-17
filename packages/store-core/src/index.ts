@@ -99,6 +99,7 @@ export {
   unsupportedPermissionModeLabel,
   AUTO_GATE_OFF_NOTE,
   connectionBillingText,
+  resolveConnectionChoice,
   connectionReadinessText,
   COMPOSER_DISABLED_REASONS,
   COMPOSER_DISABLED_PLACEHOLDERS,

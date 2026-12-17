@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, readdirSync, existsSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, existsSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,6 +11,9 @@ import { listProviders } from '../src/providers.js'
 import { AgentConnectionRegistry, CLAUDE_SDK_API_KEY_CONNECTION_ID, validateAgentConnections } from '../src/agent-connections.js'
 import { deleteStoredCredential, setStoredCredential } from '../src/credential-store.js'
 import { assertClaudeUsesApiKey, buildClaudeApiKeyRouteEnv } from '../src/utils/claude-api-key-route.js'
+import { defaultRunOneShot } from '../src/summarize-session.js'
+import { summarizeHandlers } from '../src/handlers/summarize-handlers.js'
+import { readCredentialJsonField } from '../src/credentials-file.js'
 import { CLAUDE_NATIVE_ROUTE_FORBIDDEN_ENV } from '../src/utils/claude-native-route.js'
 import { addLogListener, removeLogListener } from '../src/logger.js'
 import { rmDirRobustAsync, waitFor, withEnv } from './test-helpers.js'
@@ -300,6 +303,83 @@ describe('claude-sdk on the stored API key (#9747)', () => {
       assert.deepEqual(validateAgentConnections([{ id, label: 'x', runtime: 'codex', authRoute: 'api' }], warnings), [])
     }
     assert.equal(warnings.filter((w) => w.includes('reserved')).length, 2)
+  })
+
+  // The title and the summary are separate claude calls made for a session.
+  for (const [call, run] of [
+    ['title', (mgr, id) => mgr._generateSemanticTitle(id, 'hello there', 'hello there')],
+    ['summary', async (mgr, id) => {
+      const sent = []
+      await summarizeHandlers.summarize_session({}, { id: 'c1' }, { type: 'summarize_session', sessionId: id, requestId: 'r1' }, {
+        services: { config: {} },
+        sessions: { sessionManager: mgr },
+        transport: { send: (_ws, m) => sent.push(m) },
+      })
+      return sent
+    }],
+  ]) {
+    it(`the ${call} of a session is paid by the account of that session`, async () => {
+      setStoredCredential('ANTHROPIC_API_KEY', STORED)
+      const { mgr } = manager()
+      mgr.verifyOneShotExecutable = () => FAKE_CLAUDE
+      const paid = mgr.createSession({ name: 'hello there', provider: 'claude-sdk', connectionId: API })
+      const plan = mgr.createSession({ name: 'hello there', provider: 'claude-sdk' })
+      for (const id of [paid, plan]) mgr.recordUserInput(id, 'hello there')
+
+      await run(mgr, paid)
+      assert.deepEqual(children().map((c) => [c.event, c.piped]), [['start', STORED], ['prompt', STORED]])
+      assert.ok(!JSON.stringify(children().map((c) => [c.env, c.argv])).includes(STORED))
+      await run(mgr, plan)
+      assert.deepEqual(children().slice(2).map((c) => [c.event, c.piped]), [['start', null], ['prompt', null]])
+
+      // Nothing is sent on a credential that is not the key, or without one.
+      const before = children().length
+      await withEnv({ FAKE_IGNORE_KEY_FD: '1' }, () => run(mgr, paid))
+      assert.deepEqual(children().slice(before).map((c) => c.event), ['start'])
+      deleteStoredCredential('ANTHROPIC_API_KEY')
+      const refused = await run(mgr, paid)
+      assert.equal(children().length, before + 1, 'no claude process without the key')
+      if (call === 'summary') assert.ok(/stored Anthropic API key/.test(refused[0].message))
+    })
+  }
+
+  it('a one-shot call on the key gives back the answer text', async () => {
+    setStoredCredential('ANTHROPIC_API_KEY', STORED)
+    assert.equal(await defaultRunOneShot({ prompt: 'p', storedApiKey: true, resolveExecutable: () => FAKE_CLAUDE }), 'ok')
+  })
+
+  it('a closed conversation remembers its connection, through a daemon restart too', async () => {
+    setStoredCredential('ANTHROPIC_API_KEY', STORED)
+    const conversation = '00000000-0000-4000-8000-0000000000AB'
+    const { mgr } = manager('archive')
+    const close = (connectionId) => {
+      const id = mgr.createSession({ provider: 'claude-sdk', connectionId, resumeSessionId: conversation })
+      mgr.recordUserInput(id, 'hello')
+      mgr.destroySession(id)
+    }
+    const expected = { connectionId: API, provider: 'claude-sdk' }
+    assert.equal(mgr.archivedConversationConnection(conversation), null)
+    close(API)
+    assert.deepEqual(mgr.archivedConversationConnection(conversation), expected, 'while the record is still being written')
+    await mgr.whenArchiveIdle()
+    assert.deepEqual(manager('archive').mgr.archivedConversationConnection(conversation.toLowerCase()), expected)
+    const [row] = mgr.listArchivedSessions().sessions
+    assert.ok(!('connectionId' in row) && !('conversationId' in row), 'the roster sent to clients is unchanged')
+    // The newest record decides.
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    close(undefined)
+    await mgr.whenArchiveIdle()
+    assert.equal(mgr.archivedConversationConnection(conversation), null)
+  })
+
+  it('a credentials file that cannot be parsed is reported without quoting it', () => {
+    setStoredCredential('ANTHROPIC_API_KEY', STORED)
+    const file = join(dir, 'chroxy', 'credentials.json')
+    writeFileSync(file, `{"anthropicApiKey":"${STORED}", "other": undefined}`, { mode: 0o600 })
+    const row = listProviders().find((p) => p.name === 'claude-sdk').connections[1]
+    assert.equal(row.readiness.state, 'blocked')
+    assert.ok(row.readiness.message.endsWith('unreadable or not valid JSON'), 'fixed text only')
+    assert.equal(readCredentialJsonField(file, 'anthropicApiKey').reason, `${file} unreadable or not valid JSON`)
   })
 
   it('names the stored key when Anthropic rejects it', () => {

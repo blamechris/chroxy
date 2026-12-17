@@ -55,6 +55,14 @@ export function resolveStoredAnthropicKey() {
   }
 }
 
+/**
+ * Does this SessionManager entry run on the stored key? The session's own
+ * one-shot calls (its title, its summary) must then use it too.
+ */
+export function usesStoredClaudeApiKey(entry) {
+  return entry?.provider === 'claude-sdk' && entry.agentConnection?.entitlement?.route === 'api'
+}
+
 /** The stored key for one turn. Throws instead of letting the session use another credential. */
 export function requireStoredAnthropicKey() {
   const credential = resolveStoredAnthropicKey()

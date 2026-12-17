@@ -12,7 +12,7 @@ import { DisabledReason, joinDescribedBy } from './DisabledReason'
 import { usePathAutocomplete } from '../hooks/usePathAutocomplete'
 import { DirectoryBrowser } from './DirectoryBrowser'
 import { useConnectionStore } from '../store/connection'
-import { buildProviderLimitationNote, connectionBillingText, connectionReadinessText, deriveBlockedConnectionNotes, deriveCreatePermissionModeOptions, derivePermissionModeNote, deriveWorktreeSwitch, unsupportedPermissionModeLabel, findModelEntry, isRetainedModel, selectOwnModelsForProvider } from '@chroxy/store-core'
+import { buildProviderLimitationNote, connectionBillingText, connectionReadinessText, deriveBlockedConnectionNotes, deriveCreatePermissionModeOptions, derivePermissionModeNote, deriveWorktreeSwitch, unsupportedPermissionModeLabel, findModelEntry, isRetainedModel, resolveConnectionChoice, selectOwnModelsForProvider } from '@chroxy/store-core'
 import type { ModelsByProvider, PermissionMode } from '@chroxy/store-core'
 import {
   CODEX_PROVIDER,
@@ -592,12 +592,16 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     setProvider(current => (current === '' ? current : resolveOfferedProvider(current, availableProviders)))
   }, [open, availableProviders])
 
+  // #9747: the connection decides who pays, so only a provider change picks a
+  // new one. A provider list that empties on a reconnect, or comes back without
+  // the choice, keeps the choice and blocks Create instead.
+  const connectionProviderRef = useRef(provider)
   useEffect(() => {
-    const connections = availableProviders.find(p => p.name === provider)?.connections || []
-    if (!connections.some(connection => connection.id === connectionId)) {
-      setConnectionId(connections[0]?.id || '')
-    }
-  }, [availableProviders, provider, connectionId])
+    const providerChanged = connectionProviderRef.current !== provider
+    connectionProviderRef.current = provider
+    const connections = availableProviders.find(p => p.name === provider)?.connections
+    setConnectionId(current => resolveConnectionChoice(current, connections, providerChanged))
+  }, [availableProviders, provider])
 
   // #4245: reset skipPermissions whenever the provider changes. The
   // checkbox is hidden for non-TUI providers, but the underlying state
@@ -627,6 +631,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   const providerNotChosen = availableProviders.length > 0 && provider === ''
   const codexSandboxDefaultLabel = codexSandboxDefaultText(selectedProviderInfo?.codexSandboxDefault)
   const selectedConnection = selectedProviderInfo?.connections?.find(connection => connection.id === connectionId)
+  const connectionMissing = connectionId !== '' && !selectedConnection
   const selectedConnectionUnready = selectedConnection?.readiness.state === 'blocked' || selectedConnection?.readiness.state === 'unsupported'
   const selectedProviderUnready = selectedConnection
     ? selectedConnectionUnready
@@ -723,7 +728,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     // fix-hint panel tells the user what to do; the Create button is also
     // visually disabled, but the click path checks here for defence in
     // depth (e.g. keyboard activation racing a store update).
-    if (selectedProviderUnready) return
+    if (selectedProviderUnready || connectionMissing) return
     // #8704: no provider chosen (the saved one is not offered): never guess.
     if (!provider) return
     if (permissionMode === 'auto' && selectedProviderAutoBlocked) return
@@ -731,7 +736,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     if (pickedPermissionUnselectable) return
     const model = resolveCreateSessionModel(provider, defaultModel, modelsByProvider)
     onCreate({ name: trimmed || undefined, cwd: cwdValRef.current.trim(), provider, connectionId: connectionId || undefined, model, ...advancedChoices })
-  }, [onCreate, provider, connectionId, defaultModel, modelsByProvider, advancedChoices, selectedProviderUnready, selectedProviderAutoBlocked, pickedPermissionUnselectable, projectNaming])
+  }, [onCreate, provider, connectionId, defaultModel, modelsByProvider, advancedChoices, selectedProviderUnready, connectionMissing, selectedProviderAutoBlocked, pickedPermissionUnselectable, projectNaming])
 
   const selectSuggestion = useCallback((path: string) => {
     setCwd(path)
@@ -1157,6 +1162,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 onChange={e => setConnectionId(e.target.value)}
                 aria-describedby={joinDescribedBy(...blockedConnectionIds, selectedConnectionUnready && 'connection-route')}
               >
+                {connectionMissing && <option value={connectionId} disabled>No longer available, choose another</option>}
                 {selectedProviderInfo.connections.map(connection => (
                   <option
                     key={connection.id}
@@ -1548,7 +1554,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           className="btn-modal-create"
           onClick={submit}
           type="button"
-          disabled={isCreating || selectedProviderUnready || providerNotChosen}
+          disabled={isCreating || selectedProviderUnready || connectionMissing || providerNotChosen}
           // #8222: tie the disabled button to the reason already on screen:
           // the fix hint (provider/connection not ready) or the "choose a
           // provider" notice. Only while that element is rendered.

@@ -122,11 +122,12 @@ What the API-key connection guarantees:
 - **The key stays in one process.** It is read from the credential store for each turn and handed to that session's `claude` through a pipe. It is not in the daemon's environment, another session, saved session state, logs or messages, and it is not in the environment of the Bash commands, hooks and MCP servers the session starts.
 - **The key wins.** An exported key or OAuth token, a saved `claude` login, an `apiKeyHelper`, a custom endpoint and the `env` block of a Claude settings file are all ignored for the session. Before each message is sent, Chroxy asks Claude Code which credential it is using and refuses the turn (`API_ROUTE_MISMATCH`) unless it is the key.
 - **It never switches accounts.** With no stored key, the session is not created (`API_CREDENTIAL_MISSING`), a turn is refused, and a restored session waits under failed restores until you save a key and retry. A default session never uses the stored key.
-- **The choice is kept** across a daemon restart, archive restore and checkpoint rewind.
+- **The choice is kept** across a daemon restart, archive restore and checkpoint rewind, and when you resume a closed session from the conversation list while Chroxy still has it in the session archive.
+- **Its own extra calls follow it.** The generated title and the session summary of an API-key session use the key too, or are not made.
 
 The session's cost badge shows API billing, and cost budgets apply as usual.
 
-Not covered: Docker and environment sessions (`docker-sdk`) keep using the container's `ANTHROPIC_API_KEY`. Session summaries run outside the session, on the host login. A conversation taken over from the Claude conversation list starts on the default connection, because Claude's transcript does not record an account. If the session itself runs `claude` from Bash, that `claude` uses its own login.
+Not covered: Docker and environment sessions (`docker-sdk`) keep using the container's `ANTHROPIC_API_KEY`. A conversation Chroxy has no archive record of (started outside Chroxy, archiving turned off, or the record deleted or expired) resumes on the default connection, because Claude's transcript does not record an account. If the session itself runs `claude` from Bash, that `claude` uses its own login.
 
 ### Claude settings scope
 

@@ -257,8 +257,9 @@ function readStore() {
   let parsed
   try {
     parsed = JSON.parse(result.content)
-  } catch (err) {
-    return { data: {}, fileExists: true, error: `${file} unreadable or not valid JSON: ${err.message}` }
+  } catch {
+    // Never the parser's own message: it quotes the text around the error.
+    return { data: {}, fileExists: true, error: `${file} unreadable or not valid JSON` }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { data: {}, fileExists: true, error: `${file} is not a JSON object` }
@@ -283,11 +284,11 @@ function readStore() {
     }
     try {
       return { data: decryptEnvelope(parsed, key), fileExists: true, error: null, encrypted: true }
-    } catch (err) {
+    } catch {
       // The data key was present but decryption failed — a corrupt/invalid
       // envelope, NOT a keychain-availability problem. No keychainUnavailable
       // flag, so this does not trigger the keychain-unavailable warning.
-      return { data: {}, fileExists: true, error: `${file} could not be decrypted: ${err.message}`, encrypted: true }
+      return { data: {}, fileExists: true, error: `${file} could not be decrypted (wrong key or corrupt data)`, encrypted: true }
     }
   }
 

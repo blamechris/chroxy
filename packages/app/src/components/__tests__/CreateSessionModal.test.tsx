@@ -380,6 +380,14 @@ describe('CreateSessionModal agent connections', () => {
     setupStore(sdkProviders());
     act(() => { component!.update(<CreateSessionModal visible onClose={jest.fn()} />); });
     expect(chip('claude-sdk-api-key').props.accessibilityState.selected).toBe(true);
+    // The list empties while the socket reconnects: the choice stays, Create waits.
+    setupStore([]);
+    act(() => { component!.update(<CreateSessionModal visible onClose={jest.fn()} />); });
+    act(() => { component!.root.findByProps({ accessibilityLabel: 'Create session' }).props.onPress(); });
+    expect(mockCreateSession).not.toHaveBeenCalled();
+    setupStore(sdkProviders());
+    act(() => { component!.update(<CreateSessionModal visible onClose={jest.fn()} />); });
+    expect(chip('claude-sdk-api-key').props.accessibilityState.selected).toBe(true);
     expect(component!.root.findAll((n) => /not to a subscription/.test(n.props.accessibilityLabel ?? '')).length).toBeGreaterThan(0);
     act(() => {
       component!.root.findByProps({ accessibilityLabel: 'Create session' }).props.onPress();

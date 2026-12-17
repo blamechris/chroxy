@@ -155,4 +155,25 @@ describe('CreateSessionModal claude-sdk billing choice (#9747)', () => {
     fireEvent.change(select, { target: { value: 'claude-sdk-api-key' } })
     expect(screen.getByTestId('provider-billing-hint').textContent).toMatch(/API key, not to a subscription/)
   })
+
+  it('keeps the chosen connection while the provider list is empty, and blocks Create until it is back', () => {
+    const { rerender } = renderWithState('claude-sdk', [CLAUDE_SDK])
+    const relist = (providers: ProviderInfo[]) => {
+      ;(globalThis as unknown as { __TEST_STATE__: Record<string, unknown> }).__TEST_STATE__ = buildState('claude-sdk', providers)
+      rerender(<CreateSessionModal open={true} onClose={vi.fn()} onCreate={vi.fn()} initialCwd="" knownCwds={[]} existingNames={[]} />)
+    }
+    const select = () => screen.getByLabelText('Connection') as HTMLSelectElement
+    const create = () => screen.getByRole('button', { name: 'Create' }) as HTMLButtonElement
+    fireEvent.change(select(), { target: { value: 'claude-sdk-api-key' } })
+    expect(create().disabled).toBe(false)
+    relist([])
+    expect(create().disabled).toBe(true)
+    relist([CLAUDE_SDK])
+    expect(select().value).toBe('claude-sdk-api-key')
+    expect(create().disabled).toBe(false)
+    // Back without the choice: it is named as gone, never replaced silently.
+    relist([{ ...CLAUDE_SDK, connections: CLAUDE_SDK.connections!.slice(0, 1) }])
+    expect(select().selectedOptions[0]!.textContent).toMatch(/No longer available/)
+    expect(create().disabled).toBe(true)
+  })
 })

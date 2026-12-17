@@ -14,6 +14,7 @@ import {
   SESSION_STARTING_TEXT,
   STOP_DISABLED_REASONS,
   connectionBillingText,
+  resolveConnectionChoice,
   connectionReadinessText,
   deriveBlockedConnectionNotes,
   deriveCreatePermissionModeOptions,
@@ -345,5 +346,20 @@ describe('deriveCreatePermissionModeOptions (#9729)', () => {
       expect(opts.every((o) => o.selectable)).toBe(true)
       expect(opts.every((o) => o.rosterEntry === null)).toBe(true)
     }
+  })
+})
+
+describe('resolveConnectionChoice (#9747)', () => {
+  const list = [{ id: 'auto' }, { id: 'key' }]
+  it.each([
+    ['nothing chosen yet: the first one', '', list, false, 'auto'],
+    ['the choice is offered', 'key', list, false, 'key'],
+    ['the list is empty during a reconnect: kept', 'key', undefined, false, 'key'],
+    ['the list came back without it: kept, not swapped', 'key', [{ id: 'auto' }], false, 'key'],
+    ['the provider changed: the first one of the new provider', 'key', [{ id: 'other' }], true, 'other'],
+    ['the provider changed to one that has none', 'key', [], true, ''],
+    ['the provider has no connections at all', 'key', [], false, ''],
+  ] as const)('%s', (_name, current, connections, changed, expected) => {
+    expect(resolveConnectionChoice(current, connections, changed)).toBe(expected)
   })
 })

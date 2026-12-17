@@ -283,7 +283,14 @@ async function handleResumeConversation(ws, client, msg, ctx) {
   // #9527: the conversation is resumed on a provider that can read it. The
   // capability is checked on THAT provider, not on whatever session the client
   // happens to have focused.
-  const target = resolveResumeProvider(msg.provider, client, ctx)
+  // #9747: a conversation that ran on a configured connection goes on there, on
+  // the provider that connection belongs to. Never moved to another account.
+  const recorded = msg.provider === 'codex' ? null : ctx.sessions.sessionManager.archivedConversationConnection?.(conversationId) ?? null
+  const target = resolveResumeProvider(msg.provider ?? recorded?.provider, client, ctx)
+  if (recorded && target.ok && target.provider !== recorded.provider) {
+    sendSessionError(ws, ctx, `This conversation ran on the connection "${recorded.connectionId}" of ${recorded.provider}. Resume it there, or start a new session to use ${target.provider}.`)
+    return
+  }
   if (!target.ok) {
     sendSessionError(ws, ctx, target.reason)
     return
@@ -381,6 +388,7 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       cwd: resumeCwd || undefined,
       name,
       provider: target.provider,
+      ...(recorded ? { connectionId: recorded.connectionId } : {}),
     })
     // #9541: history only, before anything can be replayed. A failure here must not
     // undo a takeover that already created the session.
