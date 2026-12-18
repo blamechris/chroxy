@@ -232,87 +232,74 @@ export function buildDiscardNoticeContent(items: { preview: string }[]): string 
   return `Not sent \u2014 Stop discarded ${n} queued message${n === 1 ? '' : 's'}: ${list}`
 }
 
-/** Id prefix of a notice rebuilt from a replayed "not sent" history entry (#9795). */
+/** Id prefix of a notice rebuilt after a replay from the discarded follow-ups it holds (#9795). */
 export const REPLAYED_DISCARD_NOTICE_ID_PREFIX = `${QUEUE_DISCARD_NOTICE_ID_PREFIX}replayed-`
-
-/** The id of the "Not sent" notice that already names this follow-up, if any. */
-function noticeNaming(messages: readonly ChatMessage[], id: string): ChatMessage | undefined {
-  return messages.find((m) => isDiscardNotice(m) && m.discardedFollowUps?.some((item) => item.id === id))
-}
 
 /** True when a "Not sent" notice in `messages` already names the follow-up `id`. */
 export function hasDiscardNoticeFor(messages: readonly ChatMessage[], id: string): boolean {
-  return noticeNaming(messages, id) !== undefined
+  return messages.some((m) => isDiscardNotice(m) && m.discardedFollowUps?.some((item) => item.id === id))
 }
 
+/** The reason a Stop gives for a follow-up it discarded (#9795). */
+export const NOT_SENT_INTERRUPTED = 'interrupted'
+
 /**
- * #9795 — drop the ordinary user bubble a client holds for a follow-up the notice now
- * names, so the message is shown once, as "Not sent". The sender's page appended it
- * when the follow-up was queued; every other page (and every rebuild) never had one.
- * Returns `messages` itself when there is no such bubble.
+ * #9795 — mark the user bubble held for a follow-up a Stop discarded. The bubble keeps
+ * its whole text and says it was not sent. Returns `messages` itself when there is no
+ * such bubble or it is already marked, and never adds or removes a message.
  */
-function withoutFollowUpBubble(messages: ChatMessage[], id: string | undefined): ChatMessage[] {
-  if (id === undefined || !messages.some((m) => m.type === 'user_input' && m.id === id)) return messages
-  return messages.filter((m) => !(m.type === 'user_input' && m.id === id))
+export function markFollowUpNotSent(messages: ChatMessage[], id: string | undefined): ChatMessage[] {
+  if (id === undefined) return messages
+  const at = messages.findIndex((m) => m.type === 'user_input' && m.id === id)
+  if (at === -1 || messages[at]!.notSent === NOT_SENT_INTERRUPTED) return messages
+  return messages.map((m, i) => (i === at ? { ...m, notSent: NOT_SENT_INTERRUPTED } : m))
 }
 
 /**
- * #9795 — the "Not sent" notice for ONE follow-up the daemon's history marks as
- * discarded by a Stop, as a replayed frame delivers it. Built from the same wording
- * as the live notice. Entries of one Stop arrive as separate notices and are joined by
- * {@link settleReplayedDiscardNotices} once the replay is over.
- */
-export function buildReplayedDiscardNotice(messageId: string, text: string, timestamp: number): ChatMessage {
-  const items = [{ id: messageId, preview: previewQueuedText(text) }]
-  return {
-    id: `${REPLAYED_DISCARD_NOTICE_ID_PREFIX}${messageId}`,
-    type: 'system',
-    content: buildDiscardNoticeContent(items),
-    timestamp,
-    discardedFollowUps: items,
-    discardedLastAt: timestamp,
-  }
-}
-
-/**
- * #9795 — once a replay is over, join the per-follow-up notices it rebuilt into one
- * notice per Stop, the way the live path groups the dequeues of one Stop. A Stop's
- * discarded follow-ups all belong to the turn that was running, and a later Stop needs
- * a new turn, which starts with a user message: so a replayed notice joins the notice
- * before it unless a user message sits between them. A follow-up the earlier notice
- * already names adds nothing. Only a REPLAYED notice is ever merged into another, so a
- * live notice is never rewritten. Returns null when nothing changes (idempotent).
+ * #9795 — once a replay is over, give each Stop whose follow-ups the history marks as
+ * not sent its one "Not sent" notice, worded and previewed like the live one. The
+ * replayed bubbles carry the mark; a notice that already names a follow-up (the live one,
+ * an earlier settle) is not repeated, so this is idempotent.
+ *
+ * A Stop's discarded follow-ups all belong to the turn that was running, and a later Stop
+ * needs a new turn, which starts with an unmarked user message: so the unnamed marked
+ * bubbles between two such messages form one group. Its notice sits directly after the
+ * group's last bubble. Returns null when nothing changes.
  */
 export function settleReplayedDiscardNotices(messages: readonly ChatMessage[]): ChatMessage[] | null {
-  if (!messages.some((m) => m.id.startsWith(REPLAYED_DISCARD_NOTICE_ID_PREFIX))) return null
-  const out: ChatMessage[] = []
-  let current = -1
-  let changed = false
+  const groups: ChatMessage[][] = []
+  let group: ChatMessage[] = []
   for (const m of messages) {
-    if (m.type === 'user_input') current = -1
-    if (!isDiscardNotice(m) || m.discardedFollowUps === undefined) {
-      out.push(m)
+    if (m.type !== 'user_input') continue
+    if (m.notSent === undefined) {
+      group = []
       continue
     }
-    const into = current === -1 ? undefined : out[current]
-    if (!m.id.startsWith(REPLAYED_DISCARD_NOTICE_ID_PREFIX) || into === undefined) {
-      out.push(m)
-      current = out.length - 1
-      continue
-    }
-    changed = true
-    const prior = into.discardedFollowUps ?? []
-    const added = m.discardedFollowUps.filter((item) => item.id === undefined || !prior.some((p) => p.id === item.id))
-    if (added.length === 0) continue
-    const items = [...prior, ...added]
-    out[current] = {
-      ...into,
-      content: buildDiscardNoticeContent(items),
-      discardedFollowUps: items,
-      discardedLastAt: Math.max(into.discardedLastAt ?? into.timestamp, m.discardedLastAt ?? m.timestamp),
-    }
+    if (hasDiscardNoticeFor(messages, m.id)) continue
+    if (group.length === 0) groups.push(group)
+    group.push(m)
   }
-  return changed ? out : null
+  if (groups.length === 0) return null
+  const after = new Map<ChatMessage, ChatMessage>()
+  for (const g of groups) {
+    const items = g.map((m) => ({ id: m.id, preview: previewQueuedText(m.content) }))
+    const last = g[g.length - 1]!
+    after.set(last, {
+      id: `${REPLAYED_DISCARD_NOTICE_ID_PREFIX}${g[0]!.id}`,
+      type: 'system',
+      content: buildDiscardNoticeContent(items),
+      timestamp: last.timestamp,
+      discardedFollowUps: items,
+      discardedLastAt: last.timestamp,
+    })
+  }
+  const out: ChatMessage[] = []
+  for (const m of messages) {
+    out.push(m)
+    const notice = after.get(m)
+    if (notice) out.push(notice)
+  }
+  return out
 }
 
 /**
@@ -367,8 +354,8 @@ function buildDiscardNotice(clientMessageId: string | undefined) {
     // #9795: a notice rebuilt from the daemon's history may already name this follow-up
     // (the replay arrives before the queue snapshot that reports the same Stop). It is
     // never named twice; only the entry's leftovers are cleared.
-    if (clientMessageId !== undefined && noticeNaming(state.messages, clientMessageId)) {
-      const messages = withoutFollowUpBubble(state.messages, clientMessageId)
+    if (clientMessageId !== undefined && hasDiscardNoticeFor(state.messages, clientMessageId)) {
+      const messages = markFollowUpNotSent(state.messages, clientMessageId)
       return messages === state.messages && stash === state.interruptedQueued ? null : { messages, interruptedQueued: stash }
     }
     const item = { id: clientMessageId, preview: entry ? previewQueuedText(entry.text) : '(text unavailable)' }
@@ -404,9 +391,9 @@ function buildDiscardNotice(clientMessageId: string | undefined) {
     const placed = extend
       ? [...state.messages.slice(0, idx), notice, ...state.messages.slice(idx + 1)]
       : [...state.messages, notice]
-    // #9795: the notice replaces the sender's own bubble for this follow-up, so the
-    // sender's page reads like every other page and like a rebuild of the transcript.
-    return { messages: withoutFollowUpBubble(placed, clientMessageId), interruptedQueued: stash }
+    // #9795: the sender's own bubble keeps the whole text and is marked "Not sent", the
+    // same as the bubble a rebuild of the transcript brings back.
+    return { messages: markFollowUpNotSent(placed, clientMessageId), interruptedQueued: stash }
   }
 }
 

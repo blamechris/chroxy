@@ -647,7 +647,15 @@ function MessageBubbleImpl({ message, queued, onCancelQueued, onEditQueued, onSe
           a user bubble sent mid-turn. The server flushes it when the current
           turn completes; tapping × cancels it before then. Only on user bubbles
           flagged queued by ChatView (via the per-session queue). */}
-      {isUser && queued && (
+      {/* #9795 — a follow-up a Stop discarded: "Not sent" in the Queued label's row, with
+          no Edit or Cancel (those belong to a message still in the queue). Wins over
+          `queued` if both ever hold. */}
+      {isUser && message.notSent !== undefined && (
+        <View style={styles.queuedRow} testID={`msg-not-sent-${message.id}`}>
+          <Text style={styles.notSentLabel}>Not sent</Text>
+        </View>
+      )}
+      {isUser && queued && message.notSent === undefined && (
         <View style={styles.queuedRow} testID={`msg-queued-${message.id}`}>
           <Text style={styles.queuedLabel}>Queued</Text>
           {onEditQueued && (
@@ -1030,6 +1038,14 @@ const styles = StyleSheet.create({
   },
   queuedLabel: {
     color: COLORS.textMuted,
+    fontSize: 11,
+    fontWeight: '600',
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+  },
+  // #9795 — same slot and type as `queuedLabel`, in the warning hue.
+  notSentLabel: {
+    color: COLORS.accentOrange,
     fontSize: 11,
     fontWeight: '600',
     textTransform: 'uppercase',
