@@ -515,8 +515,9 @@ export class SessionMessageHistory extends EventEmitter {
           // STREAM_KIND_MAX_LENGTH characters) exactly as stored, known or not: a later version
           // may have written a kind this build does not know, and deleting it here would turn
           // that entry into a reply for every build after a downgrade round trip. Unknown
-          // values are kept off the wire where entries are sent (they classify as replies via
-          // `streamKindOf`). A value that can never be valid is removed and the entry kept.
+          // values are kept off the wire where entries are sent (`streamKindOf` reads only
+          // 'thinking' from the field, then falls back to the id: an unknown kind reads as a reply,
+          // or as reasoning when the id says so). A value that can never be valid is removed and the entry kept.
           // An entry with no kind whose id says reasoning gains `kind: 'thinking'`, so the
           // next save carries it.
           if (entry.type === 'message' && entry.messageType === 'response') {

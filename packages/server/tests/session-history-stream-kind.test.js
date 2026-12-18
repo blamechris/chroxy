@@ -7,7 +7,7 @@ import { SessionManager } from '../src/session-manager.js'
 import { SessionMessageHistory, streamKindOf } from '../src/session-message-history.js'
 import { BaseSession } from '../src/base-session.js'
 import { sendHistoryEntry } from '../src/ws-history.js'
-import { historyWireEntry } from '../src/history-page.js'
+import { historyWireEntry, HISTORY_FIELD_CHARS } from '../src/history-page.js'
 import { ServerMessageSchema } from '@chroxy/protocol'
 
 /**
@@ -102,12 +102,27 @@ describe('the recorder stamps the kind of a stream (#8282)', () => {
     })
   }
 
-  it('the flag alone decides: the same id without the flag is a reply', () => {
+  it('the flag alone decides: the SAME opaque id is reasoning with the flag and a reply without it', () => {
+    const flagged = makeManager()
+    streamReasoning(flagged.session, 'same-opaque-1', 'flagged')
+    const reasoningEntry = byId(responses(flagged.mgr), 'same-opaque-1')
+    flagged.mgr.destroyAll()
+    const plain = makeManager()
+    mgr = plain.mgr
+    streamReply(plain.session, 'same-opaque-1', 'unflagged')
+    const replyEntry = byId(responses(mgr), 'same-opaque-1')
+    assert.equal(reasoningEntry.kind, 'thinking')
+    assert.equal(replyEntry.kind, undefined)
+    assert.equal(frameOf(replyEntry).kind, undefined)
+  })
+
+  it('a stream_start flag alone is enough: stream_delta and stream_end carry no flag', () => {
     const made = makeManager()
     mgr = made.mgr
-    streamReply(made.session, 'plain-1', 'text')
-    assert.equal(byId(responses(mgr), 'plain-1').kind, undefined)
-    assert.equal(frameOf(byId(responses(mgr), 'plain-1')).kind, undefined)
+    made.session.emit('stream_start', { messageId: 'start-only-1', thinking: true })
+    made.session.emit('stream_delta', { messageId: 'start-only-1', delta: 'thought' })
+    made.session.emit('stream_end', { messageId: 'start-only-1' })
+    assert.equal(byId(responses(mgr), 'start-only-1').kind, 'thinking')
   })
 })
 
@@ -194,7 +209,8 @@ describe('a state file from before the field (#8282)', () => {
     assert.deepEqual(back.map((e) => e.content), ['later-version kind', 'edge-length kind', 'unknown kind, reasoning id'])
     assert.equal(byId(back, 'u1').kind, 'later-kind')
     assert.equal(byId(back, 'u2').kind, edge)
-    // Not overwritten whatever its id; the classifier (what readers and the wire use) reads it as a reply.
+    // Not overwritten whatever its id. The classifier reads the stored value only when it is 'thinking',
+    // then the id: u1 and u2 are replies, u3-thinking-0 is reasoning by its id.
     assert.equal(byId(back, 'u3-thinking-0').kind, 'later-kind')
     for (const id of ['u1', 'u2', 'u3-thinking-0']) {
       assert.equal(streamKindOf(byId(back, id)), id === 'u3-thinking-0' ? 'thinking' : undefined)
@@ -259,6 +275,20 @@ describe('the history page sends the classifier\'s kind, never the stored one (#
   it('an oversized entry that is shortened keeps the classifier\'s kind', () => {
     const wire = page(resp('t-thinking-0', { content: 'x'.repeat(200 * 1024), kind: 'later-kind' }))
     assert.equal(wire.kind, 'thinking')
+  })
+
+  it('an entry that reaches the page\'s OWN shortening (still over the bound after truncateEntry) keeps the kind', () => {
+    // 50 KiB of quote characters: truncateEntry leaves 50 KiB, but each one serializes as two bytes (~100 KB),
+    // so it is over HISTORY_ENTRY_BYTES; the page shortens the text to HISTORY_FIELD_CHARS (~32 KB serialized).
+    const content = '"'.repeat(50 * 1024)
+    const wire = page(resp('t-thinking-0', { content, kind: 'later-kind' }))
+    assert.ok(wire.content.endsWith('[truncated]') && wire.content.length < content.length, 'the page shortened it itself')
+    assert.ok(wire.content.length <= HISTORY_FIELD_CHARS + 16)
+    assert.equal(wire._truncated, undefined, 'not the last-resort shape')
+    assert.equal(wire.kind, 'thinking')
+    const reply = page(resp('t', { content, kind: 'later-kind' }))
+    assert.ok(reply.content.endsWith('[truncated]'))
+    assert.equal('kind' in reply, false)
   })
 })
 

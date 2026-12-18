@@ -149,3 +149,20 @@ describe('buildContinuationSeed leaves out a follow-up a Stop discarded (#9795)'
   })
 })
 
+describe('buildContinuationSeed leaves out reasoning, recorded or older (#8282)', () => {
+  it('a reasoning response (stored kind, or only a reasoning id from before the field) is not seeded as the model\'s words; a reply is', () => {
+    const resp = (messageId, content, extra = {}) => ({ type: 'message', messageType: 'response', content, messageId, timestamp: 1, ...extra })
+    const seed = buildContinuationSeed([
+      user('question'),
+      resp('t1-thinking-0', 'older reasoning by id'),
+      resp('t1-thinking', 'older acp reasoning by id'),
+      resp('opaque-1', 'recorded reasoning', { kind: 'thinking' }),
+      resp('t1', 'the answer'),
+    ])
+    assert.equal(seed.text.includes('older reasoning by id'), false)
+    assert.equal(seed.text.includes('older acp reasoning by id'), false)
+    assert.equal(seed.text.includes('recorded reasoning'), false)
+    assert.ok(seed.text.includes('Assistant: the answer'))
+    assert.equal(seed.messagesTotal, 2)
+  })
+})
