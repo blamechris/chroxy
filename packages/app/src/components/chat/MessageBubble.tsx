@@ -8,7 +8,7 @@ import {
   Image,
   LayoutAnimation,
 } from 'react-native';
-import { ASK_USER_QUESTION_TOOL, OTHER_OPTION_VALUE, questionEndedNotice, bumpRenderCount, formatThinkingFooter, getErrorPresentation, isRetryableAskUserQuestionError, isSingleMultiSelectForm } from '@chroxy/store-core';
+import { ASK_USER_QUESTION_TOOL, OTHER_OPTION_VALUE, questionEndedNotice, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, getErrorPresentation, isRetryableAskUserQuestionError, isSingleMultiSelectForm } from '@chroxy/store-core';
 // #4875: `OtherFreeformAnswer` moved to @chroxy/store-core/freeform-answer
 // so the mobile store, the mobile screen, and (eventually) the dashboard
 // can converge on a single declaration paired with the shared
@@ -114,6 +114,15 @@ function ThinkingBubble({ content, streaming, truncated, durationMs, tokens }: {
           {expanded ? '▾' : '▸'} {label}
         </Text>
       </TouchableOpacity>
+      {/* #8514: fixed-height window of the last lines while the block streams;
+          gone once it ends. Replayed blocks are never streaming. */}
+      {streaming && !expanded && content.trim().length > 0 && (
+        <View style={styles.thinkingWindow} testID="thinking-window">
+          <Text style={styles.thinkingWindowText} testID="thinking-window-text" numberOfLines={THINKING_WINDOW_LINES} ellipsizeMode="head">
+            {lastThinkingLines(content)}
+          </Text>
+        </View>
+      )}
       {expanded && (
         <Text style={styles.thinkingContent} testID="thinking-content" selectable>
           {content}
@@ -997,6 +1006,23 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 13,
     fontWeight: '600',
+  },
+  // #8514 — live window: fixed height of THINKING_WINDOW_LINES lines (13pt text,
+  // 19pt line height + 8pt padding top and bottom), bottom-anchored so the newest
+  // line stays visible.
+  thinkingWindow: {
+    height: THINKING_WINDOW_LINES * 19 + 16,
+    padding: 8,
+    overflow: 'hidden',
+    justifyContent: 'flex-end',
+    borderWidth: 1,
+    borderColor: COLORS.accentGrayBorder,
+    borderRadius: 6,
+  },
+  thinkingWindowText: {
+    color: COLORS.textMuted,
+    fontSize: 13,
+    lineHeight: 19,
   },
   thinkingContent: {
     marginTop: 6,

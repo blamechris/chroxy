@@ -17,6 +17,8 @@ import {
   isHiddenInCompactMode,
   formatThinkingDuration,
   formatThinkingFooter,
+  lastThinkingLines,
+  THINKING_WINDOW_LINES,
 } from './buildChatViewMessages'
 import type { ChatMessage } from './types'
 
@@ -558,6 +560,33 @@ describe('buildChatViewMessages', () => {
       expect(formatThinkingDuration(19400)).toBe('19s')
       expect(formatThinkingDuration(19600)).toBe('20s')
       expect(formatThinkingDuration(10000)).toBe('10s')
+    })
+  })
+
+  describe('lastThinkingLines (#8514)', () => {
+    it('returns everything when there are fewer lines than the window', () => {
+      expect(lastThinkingLines('a\nb', 5)).toBe('a\nb')
+    })
+    it('returns everything at exactly the window size', () => {
+      expect(lastThinkingLines('1\n2\n3', 3)).toBe('1\n2\n3')
+    })
+    it('keeps only the last N lines of many', () => {
+      expect(lastThinkingLines('1\n2\n3\n4\n5\n6\n7', 3)).toBe('5\n6\n7')
+    })
+    it('ignores one trailing newline instead of counting an empty line', () => {
+      expect(lastThinkingLines('1\n2\n3\n4\n', 3)).toBe('2\n3\n4')
+    })
+    it('returns an empty string for empty text', () => {
+      expect(lastThinkingLines('')).toBe('')
+    })
+    it('trims a very long line to its tail', () => {
+      const out = lastThinkingLines('x'.repeat(5000) + 'END', 5, 100)
+      expect(out.length).toBe(100)
+      expect(out.endsWith('END')).toBe(true)
+    })
+    it('defaults to THINKING_WINDOW_LINES lines', () => {
+      const text = Array.from({ length: THINKING_WINDOW_LINES + 3 }, (_, i) => `l${i}`).join('\n')
+      expect(lastThinkingLines(text).split('\n')).toHaveLength(THINKING_WINDOW_LINES)
     })
   })
 

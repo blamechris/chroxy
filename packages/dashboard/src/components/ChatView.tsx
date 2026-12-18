@@ -17,7 +17,7 @@
  * survives a row scrolling out of and back into the window.
  */
 import { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo, type ReactNode, type CSSProperties } from 'react'
-import { bumpRenderCount, formatThinkingFooter, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
+import { bumpRenderCount, formatThinkingFooter, lastThinkingLines, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
 import { WorkingIndicator } from './WorkingIndicator'
 import { MarkdownBody } from './MarkdownBody'
 import { CopyButton } from './CopyButton'
@@ -503,6 +503,14 @@ function ThinkingBody({ content, streaming, truncated, durationMs, tokens }: { c
       >
         {expanded ? '▾' : '▸'} {label}
       </button>
+      {/* #8514: while the block streams (and is not expanded) show a fixed-height
+          window of its last lines; it is gone once the block ends, leaving only
+          the "thought for" line. Replayed blocks are never streaming. */}
+      {streaming && !expanded && content.trim() !== '' && (
+        <div className="thinking-window" data-testid="thinking-window">
+          {lastThinkingLines(content)}
+        </div>
+      )}
       {expanded && (
         <div className="thinking-full">
           {content}

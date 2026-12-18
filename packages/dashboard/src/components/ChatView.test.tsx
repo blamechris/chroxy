@@ -262,6 +262,54 @@ describe('ChatView', () => {
     expect(toggle).not.toHaveTextContent('thought for')
   })
 
+  // #8514 — live window while streaming, collapsed line once it ends.
+  describe('live thinking window (#8514)', () => {
+    const lines = Array.from({ length: 9 }, (_, i) => `reasoning-line-${i + 1}`).join('\n')
+    const think = (over: Partial<ChatViewMessage>): ChatViewMessage[] => [
+      { id: 't1', type: 'thinking', content: lines, timestamp: 1, ...over },
+    ]
+
+    it('shows only the last lines in a window while the block streams', () => {
+      render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      const win = screen.getByTestId('thinking-window')
+      expect(win).toHaveTextContent('reasoning-line-9')
+      expect(win).toHaveTextContent('reasoning-line-5')
+      expect(win).not.toHaveTextContent('reasoning-line-4')
+    })
+
+    it('follows new text: the window moves with the tail', () => {
+      const { rerender } = render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      rerender(<ChatView messages={think({ thinkingStreaming: true, content: lines + '\nreasoning-line-10' })} isStreaming={false} />)
+      const win = screen.getByTestId('thinking-window')
+      expect(win).toHaveTextContent('reasoning-line-10')
+      expect(win).not.toHaveTextContent('reasoning-line-5')
+    })
+
+    it('collapses to the "thought for" line when the block ends', () => {
+      const { rerender } = render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      rerender(<ChatView messages={think({ thinkingStreaming: false, thinkingDurationMs: 4200 })} isStreaming={false} />)
+      expect(screen.queryByTestId('thinking-window')).not.toBeInTheDocument()
+      expect(screen.getByTestId('thinking-toggle')).toHaveTextContent('thought for 4.2s')
+    })
+
+    it('renders a replayed block collapsed, identical to a live block that ended', () => {
+      const ended = think({ thinkingStreaming: false, thinkingDurationMs: 4200 })
+      const first = render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      first.rerender(<ChatView messages={ended} isStreaming={false} />)
+      const liveHtml = screen.getByTestId('thinking-toggle').closest('.thinking-body')!.outerHTML
+      first.unmount()
+      render(<ChatView messages={ended} isStreaming={false} />)
+      expect(screen.queryByTestId('thinking-window')).not.toBeInTheDocument()
+      expect(screen.getByTestId('thinking-toggle').closest('.thinking-body')!.outerHTML).toBe(liveHtml)
+    })
+
+    it('shows the full text on expand, in place of the window', () => {
+      render(<ChatView messages={think({ thinkingStreaming: false })} isStreaming={false} />)
+      fireEvent.click(screen.getByTestId('thinking-toggle'))
+      expect(document.querySelector('.thinking-full')!.textContent).toBe(lines)
+    })
+  })
+
   it('surfaces a "[thinking truncated]" marker when the content hit the size cap (#6756)', () => {
     const messages: ChatViewMessage[] = [
       { id: 'msg-1-thinking-0', type: 'thinking', content: 'capped reasoning', thinkingStreaming: false, thinkingTruncated: true, timestamp: Date.now() },

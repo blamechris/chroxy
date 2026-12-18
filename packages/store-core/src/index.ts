@@ -567,6 +567,10 @@ export {
   // same `thought for Xs · N tokens` string).
   formatThinkingDuration,
   formatThinkingFooter,
+  // #8514 — live thinking window: last-N-lines helper + sizing constants.
+  lastThinkingLines,
+  THINKING_WINDOW_LINES,
+  THINKING_WINDOW_MAX_CHARS,
 } from './buildChatViewMessages'
 
 // #5793: single source of truth for "is this an AskUserQuestion teardown
