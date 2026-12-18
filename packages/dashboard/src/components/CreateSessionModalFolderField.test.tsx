@@ -204,9 +204,9 @@ describe('a path longer than the daemon accepts (#9792)', () => {
     await settle()
     const sent = [
       ...requestDirectoryListing.mock.calls.map(c => c[0]),
-      ...requestDirectoryListingFor.mock.calls.map(c => c[0]),
+      ...requestDirectoryListingFor.mock.calls.map(c => (c as unknown as string[])[0]),
       ...requestGitRepoCheck.mock.calls.map(c => c[0]),
-      ...requestSessionPreset.mock.calls.map(c => c[0]),
+      ...requestSessionPreset.mock.calls.map(c => (c as unknown as string[])[0]),
     ] as string[]
     expect(sent.length).toBeGreaterThan(0)
     expect(Math.max(...sent.map(p => p.length))).toBeLessThanOrEqual(LIMIT)
