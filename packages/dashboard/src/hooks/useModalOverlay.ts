@@ -111,6 +111,34 @@ export function getTabbables(container: HTMLElement): HTMLElement[] {
 }
 
 /**
+ * The next Tab stop inside `container` in one direction, by DOM order from the
+ * focused element, or null when there is none (focus is on the last stop going
+ * forward, on the first going back, there are no stops, or focus is on the
+ * container itself or outside it and the direction is backward). From the
+ * container or outside it, going forward gives the first stop. Positioning by DOM
+ * order lets focus on an element the list leaves out (a tabindex="-1" control)
+ * still move on to its neighbour. The one place this position logic lives (#9775):
+ * `trapTab` wraps when it returns null, the Skills panel closes.
+ */
+export function nextTabStop(
+  container: HTMLElement,
+  backwards: boolean,
+  stops: HTMLElement[] = getTabbables(container),
+): HTMLElement | null {
+  const current = document.activeElement
+  const inside = current instanceof HTMLElement && current !== container && container.contains(current)
+  if (!inside) return backwards ? null : stops[0] ?? null
+  if (backwards) {
+    for (let i = stops.length - 1; i >= 0; i--) {
+      const f = stops[i]!
+      if (current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_PRECEDING) return f
+    }
+    return null
+  }
+  return stops.find(f => current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) ?? null
+}
+
+/**
  * Handle one Tab / Shift+Tab keydown for a dialog: keep focus inside `container`,
  * wrapping at both ends (#9766, #9775). The trap moves focus itself on every Tab
  * instead of acting only at the ends, because the middle left to the browser's own
@@ -131,24 +159,8 @@ export function trapTab(e: KeyboardEvent, container: HTMLElement): void {
     container.focus()
     return
   }
-  const current = document.activeElement
-  const inside = current instanceof HTMLElement && current !== container && container.contains(current)
-  let target: HTMLElement | undefined
-  if (inside) {
-    // Position by DOM order, so focus on an element the list leaves out
-    // (a tabindex="-1" control) still moves on to its neighbour.
-    if (e.shiftKey) {
-      for (let i = focusable.length - 1; i >= 0; i--) {
-        const f = focusable[i]!
-        if (current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_PRECEDING) { target = f; break }
-      }
-      target = target ?? focusable[focusable.length - 1]
-    } else {
-      target = focusable.find(f => current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) ?? focusable[0]
-    }
-  } else {
-    target = e.shiftKey ? focusable[focusable.length - 1] : focusable[0]
-  }
+  const target = nextTabStop(container, e.shiftKey, focusable)
+    ?? (e.shiftKey ? focusable[focusable.length - 1] : focusable[0])
   target?.focus()
 }
 

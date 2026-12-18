@@ -140,6 +140,8 @@ describe('command palette keeps Tab inside (#9775)', () => {
 })
 
 describe('command palette opened with the mouse (#9775)', () => {
+  // Pins the component's contract for a pointer open. No control opens the palette with a
+  // pointer today (the keyboard shortcut is its only opener), so this guards a future entry point.
   it('returns focus to the pressed control even when the browser did not focus it (WebKit)', async () => {
     render(<Page kind="palette" />)
     const opener = screen.getByTestId('opener')
@@ -205,17 +207,50 @@ describe('Skills panel is a popover that closes on Escape (#9775)', () => {
     render(<SkillsPanel skills={skills} canToggle onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={onClose} />)
     const root = screen.getByRole('dialog')
     root.focus()
-    expect(fireEvent.keyDown(root, { key: 'Tab' })).toBe(true)
+    expect(fireEvent.keyDown(root, { key: 'Tab' })).toBe(false)
+    expect(document.activeElement).toBe(screen.getByTestId('skills-panel-close'))
     expect(onClose).not.toHaveBeenCalled()
+    root.focus()
     expect(fireEvent.keyDown(root, { key: 'Tab', shiftKey: true })).toBe(false)
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 
-  it('Tab between its own stops is left to the browser', () => {
-    render(<SkillsPanel skills={skills} canToggle onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={vi.fn()} />)
-    const close = screen.getByTestId('skills-panel-close')
-    expect(fireEvent.keyDown(close, { key: 'Tab' })).toBe(true)
-    expect(screen.getByRole('dialog')).toBeInTheDocument()
+  it('moves focus itself on every Tab (the browser\'s own Tab is cancelled), closing only past either end', () => {
+    const onClose = vi.fn()
+    const many = [
+      { name: 'm1', activation: 'manual' as const, active: false },
+      { name: 'm2', activation: 'manual' as const, active: false },
+    ]
+    render(<SkillsPanel skills={many} canToggle onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={onClose} />)
+    const root = screen.getByRole('dialog')
+    const [first, second, third] = [
+      screen.getByTestId('skills-panel-close'),
+      screen.getByTestId('skill-toggle-m1'),
+      screen.getByTestId('skill-toggle-m2'),
+    ]
+    const press = (el: HTMLElement, shiftKey = false) => {
+      el.focus()
+      const ev = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true })
+      el.dispatchEvent(ev)
+      return ev.defaultPrevented
+    }
+    // Tab from the root goes to the first stop.
+    root.focus()
+    expect(press(root)).toBe(true)
+    expect(document.activeElement).toBe(first)
+    // Tab from the first focuses the second, then the third; Shift+Tab walks back.
+    expect(press(first)).toBe(true)
+    expect(document.activeElement).toBe(second)
+    expect(press(second)).toBe(true)
+    expect(document.activeElement).toBe(third)
+    expect(press(third, true)).toBe(true)
+    expect(document.activeElement).toBe(second)
+    expect(onClose).not.toHaveBeenCalled()
+    // Past either end it closes.
+    expect(press(first, true)).toBe(true)
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(press(third)).toBe(true)
+    expect(onClose).toHaveBeenCalledTimes(2)
   })
 })
 

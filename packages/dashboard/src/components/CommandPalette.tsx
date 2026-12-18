@@ -89,7 +89,9 @@ export function CommandPalette({ commands, isOpen, onClose, mruList }: CommandPa
   if (isOpen && !capturedRef.current) {
     capturedRef.current = true
     underModalRef.current = getTopmostOverlay() !== null
-    // captureOpener also finds a control just clicked in WebKit, which does not focus a clicked button (#9775).
+    // Recorded the same way as the shortcuts overlay and the Skills panel (#9775). Today the palette opens
+    // from the keyboard only, where this is the focused element; the pointer fallback matters only if a
+    // pointer entry point is ever added.
     savedFocusRef.current = captureOpener()
   }
   useEffect(() => {

@@ -18,7 +18,7 @@
  * the label association.
  */
 import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { captureOpener, consumeEscape, getTabbables, restoreOpener } from '../hooks/useModalOverlay'
+import { captureOpener, consumeEscape, getTabbables, nextTabStop, restoreOpener } from '../hooks/useModalOverlay'
 import { isFreshKeyPress } from '../utils/keyboard'
 import { isImeComposing } from '../utils/ime'
 import type { PendingCommunitySkill, PendingTrustGrant, SessionSkillInfo } from '../store/types'
@@ -182,17 +182,15 @@ export function SkillsPanel({
       onClose()
       return
     }
-    if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey && panelRef.current) {
-      const stops = getTabbables(panelRef.current)
-      // The panel's own root (focused by a click on its empty area) is the first
-      // stop for Shift+Tab, and Tab from it goes on to the first control.
-      const onRoot = e.target === panelRef.current
-      const leaves = stops.length === 0
-        || (e.shiftKey ? onRoot || e.target === stops[0] : !onRoot && e.target === stops[stops.length - 1])
-      if (leaves) {
-        e.preventDefault()
-        onClose()
-      }
+    // Move focus on every Tab ourselves: WebKit's own Tab skips buttons, so leaving
+    // the middle to the browser walks focus out of the panel without closing it.
+    // The panel's root (focused by a click on its empty area) is before the first
+    // stop. Past either end the panel closes.
+    if (e.key === 'Tab' && !e.defaultPrevented && !e.ctrlKey && !e.altKey && !e.metaKey && panelRef.current) {
+      e.preventDefault()
+      const next = nextTabStop(panelRef.current, e.shiftKey)
+      if (next) next.focus()
+      else onClose()
     }
   }
 
