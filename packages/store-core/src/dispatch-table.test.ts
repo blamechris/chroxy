@@ -2694,6 +2694,61 @@ describe('shared dispatch table', () => {
       })
     })
 
+    describe('#9800: an acknowledgement that the input left no queue behind clears its Queued entry', () => {
+      const pendingEntry = (id: string, text: string) => ({ clientMessageId: id, text, queuedAt: 2, status: 'pending' as const })
+      const seed = () => makeAdapter({
+        sessions: {
+          s1: {
+            sessionId: 's1',
+            messages: [
+              { id: 'a', type: 'user_input', content: 'first text', timestamp: 2 },
+              { id: 'b', type: 'user_input', content: 'second text', timestamp: 3 },
+            ],
+            queuedMessages: [pendingEntry('a', 'first text'), pendingEntry('b', 'second text')],
+            inputDeliveries: {},
+          },
+        },
+      })
+      const ack = (id: string, status: string, delivery: string, extra: Record<string, unknown> = {}) => ({
+        type: 'input_ack', sessionId: 's1', clientMessageId: id, status, delivery,
+        retrySafe: false, dedupScope: 'process', ...extra,
+      })
+
+      it('dispatch_started: the entry goes, the message and its text stay, the other entry is untouched', () => {
+        const env = seed()
+        dispatch(env, ack('b', 'accepted', 'dispatch_started', { acceptedAt: 5 }))
+        expect(env.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['a'])
+        expect(env.sessions.s1.messages.map(m => [m.id, m.content])).toEqual([['a', 'first text'], ['b', 'second text']])
+        expect((env.sessions.s1.inputDeliveries as Record<string, any>).b).toMatchObject({ status: 'accepted', delivery: 'dispatch_started' })
+      })
+
+      it('queued: the entry stays (the daemon holds it)', () => {
+        const env = seed()
+        dispatch(env, ack('b', 'queued', 'queued', { acceptedAt: 5 }))
+        expect(env.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['a', 'b'])
+      })
+
+      it('an acknowledgement still waiting on the provider (uncertain, unknown) leaves the entry', () => {
+        const env = seed()
+        dispatch(env, ack('b', 'uncertain', 'unknown', { reason: 'admission_pending' }))
+        expect(env.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['a', 'b'])
+      })
+
+      it('a refusal that is not retry-safe also clears it, and keeps the message', () => {
+        const env = seed()
+        dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'connection_not_authorized' }))
+        expect(env.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['a'])
+        expect(env.sessions.s1.messages.map(m => m.id)).toEqual(['a', 'b'])
+      })
+
+      it('an id with no queued entry changes nothing (the sessions array is not rewritten)', () => {
+        const env = seed()
+        const before = env.sessions.s1.queuedMessages
+        dispatch(env, ack('zzz', 'accepted', 'dispatch_started'))
+        expect(env.sessions.s1.queuedMessages).toBe(before)
+      })
+    })
+
     it('reconciles a server message_queued by appending a confirmed entry', () => {
       const env = makeAdapter({
         sessions: { s1: { sessionId: 's1', messages: [], queuedMessages: [] } },
