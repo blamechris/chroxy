@@ -664,7 +664,7 @@ describe('useConnectionStore', () => {
       expect(ss.messages.map(m => m.id)).toEqual(['uin-2']);
     });
 
-    it('#5938: sendInterrupt clears the queue and drops every never-sent queued bubble', async () => {
+    it('#5938/#9795: sendInterrupt sends the frame and leaves the queue and the bubbles exactly as they are', async () => {
       const { useConnectionStore, createEmptySessionState } = await import('./connection');
       const send = vi.fn();
       const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
@@ -689,19 +689,20 @@ describe('useConnectionStore', () => {
         },
       });
 
-      // #8703: this fixture is a Stop in the no-output window, so confirm it; the test is about queue clearing.
+      // #8703: this fixture is a Stop in the no-output window, so confirm it; the test is that the press leaves the queue alone.
       const result = useConnectionStore.getState().sendInterrupt(undefined, { confirmed: true });
 
       expect(result).toBe('sent');
       const payload = JSON.parse(send.mock.calls[0]![0] as string);
       expect(payload.type).toBe('interrupt');
       const ss = useConnectionStore.getState().sessionStates.s1!;
-      // Queue emptied; both queued bubbles dropped; the live-turn bubble stays.
-      expect(ss.queuedMessages).toHaveLength(0);
-      expect(ss.messages.map(m => m.id)).toEqual(['uin-live']);
+      // #9795: nothing is guessed at the press; the daemon's message_dequeued frames decide.
+      expect(ss.queuedMessages.map(q => q.clientMessageId)).toEqual(['uin-q1', 'uin-q2']);
+      expect(ss.messages.map(m => m.id)).toEqual(['uin-live', 'uin-q1', 'uin-q2']);
+      expect(ss.messages.map(m => m.notSent)).toEqual([undefined, undefined, undefined]);
     });
 
-    it('#5938: sendInterrupt with an explicit sessionId clears THAT session queue + bubbles', async () => {
+    it('#5938/#9795: sendInterrupt with an explicit sessionId sends for THAT session and changes no session state', async () => {
       const { useConnectionStore, createEmptySessionState } = await import('./connection');
       const send = vi.fn();
       const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
@@ -726,10 +727,12 @@ describe('useConnectionStore', () => {
 
       const states = useConnectionStore.getState().sessionStates;
       // The target session is cleared; the ACTIVE session is untouched.
-      expect(states['s-other']!.queuedMessages).toHaveLength(0);
-      expect(states['s-other']!.messages).toHaveLength(0);
+      expect(states['s-other']!.queuedMessages).toHaveLength(1);
+      expect(states['s-other']!.messages.map(m => [m.id, m.notSent])).toEqual([['uin-b', undefined]]);
+      expect(JSON.parse(send.mock.calls[0]![0] as string).sessionId).toBe('s-other');
       expect(states['s-active']!.queuedMessages.map(m => m.clientMessageId)).toEqual(['uin-a']);
       expect(states['s-active']!.messages.map(m => m.id)).toEqual(['uin-a']);
+      expect(states['s-active']!.messages[0]!.notSent).toBeUndefined();
     });
   });
 

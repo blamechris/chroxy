@@ -50,6 +50,7 @@ import {
   // answer it was thought before, not at the end.
   placeThinkingBubble,
   layoutReplayedRepliesAtReplayEnd,
+  settleReplayedDiscardNoticesAtReplayEnd,
   handleAuthOk as sharedAuthOk,
   parseConnectedClients as sharedParseConnectedClients,
   handleAuthFail as sharedAuthFail,
@@ -6433,6 +6434,15 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
           updateSession(endTargetId, (ss) => {
             const laidOut = layoutReplayedRepliesAtReplayEnd(endTargetId, ss.messages);
             return laidOut ? { messages: laidOut as SessionState['messages'] } : {};
+          });
+        }
+        // #9795 — the follow-ups a Stop discarded come back from history one notice
+        // each; join those of one Stop into the single "Not sent" notice now every
+        // entry (and the swap) is in. A delta replay ends here too.
+        if (endTargetId) {
+          updateSession(endTargetId, (ss) => {
+            const settled = settleReplayedDiscardNoticesAtReplayEnd(endTargetId, ss.messages);
+            return settled ? { messages: settled as SessionState['messages'] } : {};
           });
         }
         // #6808 — a checkpoint restore parks "what this restore did" for the NEW

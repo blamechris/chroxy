@@ -55,6 +55,8 @@ export function flattenHistory(history) {
     // #8348: a permission prompt's outcome is a transcript marker, not
     // conversation; its `tool` field would otherwise flatten to a bare "[Bash]".
     if (entry.type === 'permission_outcome') continue
+    // #9795: a follow-up a Stop discarded was never sent; it is not part of the conversation.
+    if (entry.notSentReason) continue
     // extractSearchableText reads entry.message.content; chroxy history entries
     // store their text on `content`. Normalize so the shared flattener sees a
     // message-shaped object regardless of which source produced the entry.

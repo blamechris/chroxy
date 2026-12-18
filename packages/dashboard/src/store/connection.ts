@@ -212,7 +212,6 @@ import {
   // send-while-busy path + per-item cancel.
   enqueueOptimisticQueuedMessage,
   removeQueuedMessage,
-  stashClearedQueue,
   // #7603: the one place the container-lost fields are cleared, shared with
   // the app so a dismiss means the same thing on both clients.
   clearContainerLostPatch,
@@ -4819,31 +4818,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // yet, so the turn keeps looking like the running turn it still is, and the
     // interrupt is not queued for later (#9708).
     if (!wsSend(socket, payload)) return notSent();
-    // #5938 — Stop clears the outgoing queue too (server policy #5936: a
-    // deliberate interrupt cancels pending follow-ups rather than auto-firing
-    // them). Drop the queued bubbles + entries optimistically so they don't
-    // linger as phantom "sent" messages (the bubble id IS the clientMessageId);
-    // the server's per-item message_dequeued{interrupted} then no-ops against
-    // the cleared queue. Only once the interrupt is on the wire (#9708).
-    const interruptState = sid ? get().sessionStates[sid] : undefined;
-    if (sid && interruptState) {
-      const queued = interruptState.queuedMessages ?? [];
-      if (queued.length > 0) {
-        const queuedIds = new Set(
-          queued.map((q) => q.clientMessageId).filter((id): id is string => !!id),
-        );
-        updateSession(sid, (ss) => ({
-          queuedMessages: EMPTY_QUEUED_MESSAGES,
-          // #9069 — the server's interrupted dequeues carry no text; keep it for the notice.
-          interruptedQueued: stashClearedQueue(ss.interruptedQueued, queued),
-          messages: ss.messages.filter((m) => !queuedIds.has(m.id)),
-          inputDeliveries: [...queuedIds].reduce(
-            (records, id) => cancelInputDelivery(records, id),
-            ss.inputDeliveries,
-          ),
-        }));
-      }
-    }
+    // #5938/#9795 — Stop discards the outgoing queue on the daemon (server policy #5936),
+    // and the daemon says so for each follow-up it discards: `message_dequeued` with
+    // reason `interrupted` has been sent since the queue's first commit (#5941). So this
+    // page does NOT guess at the press: nothing is removed, marked or cleared here, exactly as
+    // on a page that is only watching. The `interrupted` frame marks the held bubble "Not
+    // sent", takes it out of the queue and adds the one notice; a `flush` (the turn ended
+    // first and the follow-up went to the model) leaves it an ordinary sent message; and a
+    // reconnect reconciles through the queue snapshot.
     return 'sent';
   },
 

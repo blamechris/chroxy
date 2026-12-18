@@ -135,7 +135,7 @@ export function formatTranscript(selected: ChatMessage[]): string {
   return selected
     .filter((m) => m.type !== 'thinking')
     .map((m) => {
-      const label = m.type === 'user_input' ? 'You'
+      const label = m.type === 'user_input' ? (m.notSent !== undefined ? 'You, not sent' : 'You')
         : m.type === 'tool_use' ? `Tool: ${m.tool || 'unknown'}`
         : m.type === 'error' ? 'Error'
         : m.type === 'prompt' ? 'Prompt'

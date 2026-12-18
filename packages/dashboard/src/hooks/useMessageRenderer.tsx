@@ -1,7 +1,7 @@
 import { useCallback, Fragment } from 'react'
 import type { ReactNode } from 'react'
 import type { ChatMessage, SessionInfo, ExpiredPermissionTurnSummary } from '@chroxy/store-core'
-import { providerSupportsSingleMultiSelect, isRetryableAskUserQuestionError, resolvedPermissionOutcome } from '@chroxy/store-core'
+import { providerSupportsSingleMultiSelect, isRetryableAskUserQuestionError, resolvedPermissionOutcome, lastSentUserInput } from '@chroxy/store-core'
 import type { ChatViewMessage } from '../components/ChatView'
 import type { ConnectionState } from '../store/connection'
 import type { ProviderCapabilities } from '../store/types'
@@ -443,7 +443,7 @@ export function useMessageRenderer(args: UseMessageRendererArgs): (msg: ChatView
     if (storeMsg.type === 'error' && storeMsg.code === 'stream_stall') {
       const isTail = msg.id === chatTailMessageId
       const lastUserInput = isTail
-        ? [...storeMessages].reverse().find(m => m.type === 'user_input')
+        ? lastSentUserInput(storeMessages)
         : undefined
       return (
         <StreamStallChip
@@ -475,7 +475,7 @@ export function useMessageRenderer(args: UseMessageRendererArgs): (msg: ChatView
     if (storeMsg.type === 'error' && isRetryableAskUserQuestionError(storeMsg.code)) {
       const isTail = msg.id === chatTailMessageId
       const lastUserInput = isTail
-        ? [...storeMessages].reverse().find(m => m.type === 'user_input')
+        ? lastSentUserInput(storeMessages)
         : undefined
       return (
         <AskUserQuestionStallChip

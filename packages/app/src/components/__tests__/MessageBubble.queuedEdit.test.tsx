@@ -81,3 +81,47 @@ describe('MessageBubble queued edit/cancel (#6628)', () => {
     expect(tree.root.findAllByProps({ testID: 'msg-queued-cancel-uin-1' }).length).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe('MessageBubble "Not sent" label (#9795)', () => {
+  function renderMarked(message: ChatMessage, queued: boolean) {
+    let tree!: renderer.ReactTestRenderer;
+    act(() => {
+      tree = renderer.create(
+        <MessageBubble
+          message={message}
+          queued={queued}
+          onCancelQueued={jest.fn()}
+          onEditQueued={jest.fn()}
+          isSelected={false}
+          isSelecting={false}
+          onLongPress={() => {}}
+          onPress={() => {}}
+          onOpenDetail={() => {}}
+          onSelectOption={() => {}}
+        />,
+      );
+    });
+    return tree;
+  }
+  const textOf = (tree: renderer.ReactTestRenderer): string => JSON.stringify(tree.toJSON());
+
+  it('shows "Not sent" with the whole text, and neither Edit nor Cancel nor the Queued row, even if queued', () => {
+    const long = 'z'.repeat(300);
+    const tree = renderMarked(makeQueuedUserMessage({ content: long, notSent: 'interrupted' }), true);
+    expect(tree.root.findAllByProps({ testID: 'msg-not-sent-uin-1' }).length).toBeGreaterThanOrEqual(1);
+    expect(textOf(tree).includes('Not sent')).toBe(true);
+    expect(textOf(tree).includes(long)).toBe(true);
+    expect(tree.root.findAllByProps({ testID: 'msg-queued-uin-1' })).toHaveLength(0);
+    expect(tree.root.findAllByProps({ testID: 'msg-queued-edit-uin-1' })).toHaveLength(0);
+    expect(tree.root.findAllByProps({ testID: 'msg-queued-cancel-uin-1' })).toHaveLength(0);
+  });
+
+  it('an unmarked bubble has no "Not sent", and a queued one still shows Queued', () => {
+    const plain = renderMarked(makeQueuedUserMessage(), false);
+    expect(plain.root.findAllByProps({ testID: 'msg-not-sent-uin-1' })).toHaveLength(0);
+    expect(textOf(plain).includes('Not sent')).toBe(false);
+    const queued = renderMarked(makeQueuedUserMessage(), true);
+    expect(textOf(queued).includes('Queued')).toBe(true);
+    expect(textOf(queued).includes('Not sent')).toBe(false);
+  });
+});

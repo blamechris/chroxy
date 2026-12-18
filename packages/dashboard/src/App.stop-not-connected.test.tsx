@@ -13,7 +13,7 @@ import { COMPOSER_DISABLED_REASONS, STOP_DISABLED_REASONS } from '@chroxy/store-
 import type { ChatMessage, ConnectionPhase } from '@chroxy/store-core'
 import { App } from './App'
 import { useConnectionStore, createEmptySessionState } from './store/connection'
-import { setStore, drainMessageQueue, clearMessageQueue, _testQueueInternals } from './store/message-handler'
+import { handleMessage, setStore, drainMessageQueue, clearMessageQueue, _testQueueInternals } from './store/message-handler'
 import type { SessionState } from './store/types'
 import { useCommands } from './store/commands'
 
@@ -151,9 +151,17 @@ describe('Stop while not connected (#9708)', () => {
     expect(screen.queryByTestId('input-bar-stop-status')).toBeNull()
     fireEvent.click(stop())
     expect(interrupts()).toEqual([{ type: 'interrupt', sessionId: 's1' }])
-    // Stop clears the follow-up queue, as it always did (#5938), once the frame is on the wire.
+    // #9795: the pressing page touches nothing locally, exactly like a page that is only
+    // watching. The queue and the follow-up's bubble wait for the daemon's own frame.
+    expect(queued()).toEqual(['q1'])
+    expect(bubbles()).toEqual(['u1', 'r1', 'q1'])
+    // The daemon reports the discard: the follow-up leaves the queue, its bubble stays and
+    // is marked not sent, and the one notice names it.
+    handleMessage({ type: 'message_dequeued', sessionId: 's1', clientMessageId: 'q1', queueLength: 0, reason: 'interrupted' }, { url: 'wss://t' } as never)
     expect(queued()).toEqual([])
-    expect(bubbles()).toEqual(['u1', 'r1'])
+    const after = useConnectionStore.getState().sessionStates.s1!.messages
+    expect(after.filter((m) => m.type === 'user_input').map((m) => [m.id, m.notSent])).toEqual([['u1', undefined], ['q1', 'interrupted']])
+    expect(after.filter((m) => m.id.startsWith('queue-discarded-'))).toHaveLength(1)
   })
 
   it('the connection returns while the turn is still running: Stop is live again without a reload', () => {

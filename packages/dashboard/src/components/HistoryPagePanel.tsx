@@ -67,10 +67,11 @@ export function summarizeToolInput(input: unknown): string {
   return oneLine(asText(input));
 }
 
-function roleLabel(messageType: unknown): string {
+/** #9795: a saved follow-up a Stop discarded reads as not sent, in words, not only by style. */
+function roleLabel(messageType: unknown, notSent = false): string {
   switch (messageType) {
     case 'user_input':
-      return 'You';
+      return notSent ? 'You (not sent)' : 'You';
     case 'response':
       return 'Assistant';
     case 'system':
@@ -101,7 +102,7 @@ function HistoryEntry({ entry }: { entry: ServerFailedRestoreHistoryEntry }) {
       const text = asText(entry.content) || (entry._truncated === true ? TOO_LARGE : '');
       return (
         <li className="fr-hist-entry fr-hist-message" data-testid="fr-hist-message">
-          <span className="fr-hist-role">{roleLabel(entry.messageType)}</span>
+          <span className="fr-hist-role">{roleLabel(entry.messageType, typeof entry.notSentReason === 'string' && entry.notSentReason !== '')}</span>
           <div className="fr-hist-text">{text}</div>
         </li>
       );

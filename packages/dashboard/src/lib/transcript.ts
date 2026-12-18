@@ -48,7 +48,8 @@ export function formatTranscript(messages: ChatMessage[], opts: TranscriptOption
 
     switch (msg.type) {
       case 'user_input':
-        lines.push(`[You] ${msg.content}`.trimEnd())
+        // #9795: a follow-up a Stop discarded was never sent; say so in a copy or export.
+        lines.push(`[${msg.notSent !== undefined ? 'You, not sent' : 'You'}] ${msg.content}`.trimEnd())
         break
 
       case 'response':

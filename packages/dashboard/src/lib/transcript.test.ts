@@ -113,3 +113,14 @@ describe('formatTranscript (#3073)', () => {
     expect(formatTranscript([msg({ id: '1', type: 'system', content: 'x' })])).toBe('')
   })
 })
+
+describe('formatTranscript marks a follow-up a Stop discarded (#9795)', () => {
+  it('a not-sent user message is labelled, with its whole text; an ordinary one is not', () => {
+    const long = 'q'.repeat(300)
+    const out = formatTranscript([
+      msg({ id: '1', type: 'user_input', content: 'sent' }),
+      msg({ id: '2', type: 'user_input', content: long, notSent: 'interrupted' }),
+    ])
+    expect(out).toBe(`[You] sent\n\n[You, not sent] ${long}`)
+  })
+})

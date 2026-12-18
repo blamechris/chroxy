@@ -69,6 +69,7 @@ describe('Queued follow-ups after a reconnect (#9734)', () => {
     expect(state().queuedMessages).toHaveLength(0);
     expect(notices().map((n) => n.content)).toEqual(['Not sent — Stop discarded 1 queued message: “run the migration”']);
     expect(state().messages.some((m) => m.id === 'q1')).toBe(true);
+    expect(state().messages.find((m) => m.id === 'q1')?.notSent).toBe('interrupted'); // #9795
   });
 
   it('keeps the one the server still holds, drops the other', () => {

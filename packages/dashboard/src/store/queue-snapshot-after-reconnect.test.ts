@@ -68,6 +68,7 @@ describe('Queued follow-ups after a reconnect (#9734)', () => {
     expect(notices().map((n) => n.content)).toEqual(['Not sent — Stop discarded 1 queued message: “run the migration”'])
     // The text stays readable in the transcript.
     expect(session().messages.some((m) => m.id === 'q1' && m.content === 'run the migration')).toBe(true)
+    expect(session().messages.find((m) => m.id === 'q1')?.notSent).toBe('interrupted') // #9795
   })
 
   it('shows what a Stop shows while connected', () => {
