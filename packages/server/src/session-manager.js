@@ -7196,8 +7196,10 @@ export class SessionManager extends EventEmitter {
         // goes out, so every replay (and a daemon restart) carries the outcome. Only
         // `interrupted`: a flushed message was sent, and a cancelled one is left as
         // it always was.
-        if (event === 'message_dequeued' && data?.reason === 'interrupted') {
-          if (this._history.markUserInputNotSent(sessionId, data.clientMessageId, 'interrupted')) this._schedulePersist()
+        if (event === 'message_dequeued') {
+          if (data?.reason === 'interrupted') {
+            if (this._history.markUserInputNotSent(sessionId, data.clientMessageId, 'interrupted')) this._schedulePersist()
+          }
         }
         // #8348: journal the prompt's lifecycle BEFORE it is announced, so a
         // client that sees it end can always find the durable record. The
