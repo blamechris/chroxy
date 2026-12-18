@@ -62,6 +62,7 @@ import {
   DIRECTION_SERVER,
   DIRECTION_CLIENT,
 } from '@chroxy/store-core/crypto'
+import { getAdapterBuildInfo, describeAdapter } from './build-info.js'
 import { SessionEventLog, StreamAccumulator, classifyBroadcast, DEFAULT_RETENTION, MAX_WAIT_MS } from './events.js'
 import { redactValue, SENSITIVE_KEY_NAMES } from '../redaction.js'
 // #7973 / #7975 (S3) — the SAME exclusion/allow sets the daemon defines,
@@ -321,6 +322,9 @@ export class AgentControlClient extends EventEmitter {
     this._encryptionState = null // { sharedKey, sendNonce, recvNonce }
     this._encryptionRequired = null
     this._daemonMeta = null
+    // Build identity of THIS adapter (injectable only so a test can stand in
+    // for a stamped bundle); compared against the daemon's on `adapterInfo`.
+    this._buildInfo = opts.buildInfo || getAdapterBuildInfo()
 
     this._eventLog = new SessionEventLog({ retention: opts.eventRetention ?? DEFAULT_RETENTION })
     this._streamAccumulator = new StreamAccumulator()
@@ -383,6 +387,23 @@ export class AgentControlClient extends EventEmitter {
   get daemonInfo() {
     if (!this._daemonMeta) return null
     return { ...this._daemonMeta }
+  }
+
+  /**
+   * This adapter's build identity and its staleness verdict against the daemon
+   * it connected to. Bounded and secret-free (strings pass the same redaction
+   * as `daemonInfo`). Null before the handshake completes.
+   */
+  get adapterInfo() {
+    if (!this._daemonMeta) return null
+    const safe = (v) => typeof v === 'string' ? redactPublicText(v, this._token).slice(0, 64) : null
+    const described = describeAdapter(this._buildInfo, this._daemonMeta)
+    return {
+      serverVersion: safe(described.serverVersion),
+      commit: safe(described.commit),
+      source: described.source,
+      staleness: described.staleness,
+    }
   }
 
   // ---------------------------------------------------------------------

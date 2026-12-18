@@ -48,7 +48,7 @@ different problem this adapter deliberately does not solve:
 
 | Tool | Mutates? | What it does |
 |---|---|---|
-| `chroxy_daemon_info` | no | Safe daemon metadata (server/protocol version, encryption mode, a bounded capabilities map). Never the raw `auth_ok` frame or `connection.json`. |
+| `chroxy_daemon_info` | no | Safe daemon metadata (server/protocol version, encryption mode, a bounded capabilities map) plus an `adapter` block describing this build and its staleness (see "Pinned bundle"). Never the raw `auth_ok` frame or `connection.json`. |
 | `chroxy_list_sessions` | no | Lists ordinary sessions, each annotated with `modelStatus: { requested, observed, unknown, mismatch }`. |
 | `chroxy_create_session` | **yes** | Creates a session. Refuses `provider: 'user-shell'` and any `skipPermissions` option; always sends `skipPermissions: false` explicitly regardless of the daemon's own default. |
 | `chroxy_send_input` | **yes** | Sends text input, returns the daemon's correlated `input_ack` verbatim. *Session-owned* (see below): a session this process did not create is refused with `reason: 'not_owned'`, before any network I/O. Gated on a fresh model-status check when the session has a recorded model expectation (see "Model truth" below). |
@@ -129,7 +129,7 @@ credential that moves these gates into the daemon is designed but not yet implem
 
 `chroxy_respond_permission` lets the planner stand where a person would stand. `allow` runs
 through **four gates, in this fixed order** — every one of them only ever narrows what
-`allow` can do, and `deny` is never gated by any of them:
+`allow` can do. `deny` bypasses gates 2-4 (never-delegable, allowlist, floor) but is still subject to ownership (gate 1): a `deny` for a session this process did not create is refused with `reason: 'not_owned'` like an `allow`:
 
 1. **Ownership (enforced).** Only sessions this MCP-server process created can be answered;
    see the tool table. Ownership is recorded only from the reply to this process's own
@@ -283,13 +283,43 @@ through `CHROXY_AGENT_CONTROL_URL` is held to the same rule, and still needs
 `--allow-insecure-ws` in the arguments that start the process; an MCP host's `args` list is
 where the decision is visible and reviewable.
 
-**Not yet on npm.** `chroxy agent-control` has not shipped in a published `chroxy` release
-yet (this is the PR introducing it) — the published `chroxy@0.11` package does not have this
-subcommand. Every example below therefore invokes the CLI entry point directly with Node 22
-(`node /absolute/path/to/chroxy/packages/server/src/cli.js agent-control --stdio`) instead
-of `npx chroxy agent-control --stdio`. **The `npx chroxy agent-control --stdio` form works
-once this ships in a published release** — swap it back in at that point; until then,
-`src/cli.js` is the entry point every host config below must point at.
+**Not yet on npm.** `chroxy agent-control` has not shipped in a published `chroxy` release,
+so the examples below invoke the CLI entry point directly with Node 22
+(`node /absolute/path/to/chroxy/packages/server/src/cli.js agent-control --stdio`) rather
+than `npx chroxy agent-control --stdio`. That form works once it ships in a published release.
+
+### Pinned bundle
+
+A host config may instead point at a single-file bundle, so the adapter does not depend on a
+checkout. A bundle is frozen: it keeps running that code however far the daemon moves on.
+Build one with the script, which stamps the commit and server version into it:
+
+```bash
+node scripts/build-agent-control-bundle.mjs [--out-dir DIR] [--allow-dirty]
+```
+
+It writes `agent-control-<12-char commit>.mjs` and a sibling `.json` manifest (commit, sha256,
+server version, build time, entry), both mode 0600, into `~/.local/share/chroxy-agent-control`
+by default, and prints the bundle path. It refuses to build from a `packages/` tree with
+uncommitted changes unless `--allow-dirty`, and it never edits any MCP host's config: point
+the host's `command`/`args` at the printed path (`node <printed path> --stdio ...`), and
+rebuild and repoint after you update the daemon.
+
+On the first connection of each process the adapter compares its build with the daemon's
+and, if it may be stale, writes one `WARNING:` line to stderr (no token, URL, host or path in
+it). The same verdict is the `adapter` block of `chroxy_daemon_info`:
+`{ serverVersion, commit, source, staleness }`, where `source` is `bundle`, `checkout` or
+`unknown`, and `staleness` is:
+
+- `current`: same version, and the commits agree or one side does not know its commit;
+- `behind`: the adapter's version is older than the daemon's. Tools or permission gates may
+  be missing; rebuild;
+- `differs`: same version but different known commits;
+- `ahead`: the adapter is newer than the daemon (no warning);
+- `unknown`: the adapter has no build identity (an unstamped or hand-made bundle), or a
+  version could not be compared.
+
+This only ever adds a warning and a field: it does not refuse to start or change any gate.
 
 ## Host configuration examples (token-free, local case)
 
