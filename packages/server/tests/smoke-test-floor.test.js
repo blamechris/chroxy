@@ -305,7 +305,7 @@ describe('smoke-test source wiring (#7657, #8435)', () => {
     assert.ok(src.includes("if (requireIde) fail('IDE go-to-def fixture',"), 'missing required fixture must still fail')
   })
 
-  it('the non-IDE source inventory has 16 base labels plus two best-effort labels', () => {
+  it('the non-IDE source inventory has 20 base labels plus two best-effort labels', () => {
     const core = src.slice(src.indexOf('async function run()'), src.indexOf('    // ---- IDE Go-to-Definition')) +
       src.slice(src.indexOf('    // ---- Console errors ----'), src.indexOf('  // Summary'))
     const labels = [...new Set([...core.matchAll(/\bpass\('([^']+)'/g)].map(m => m[1]))]
@@ -315,10 +315,13 @@ describe('smoke-test source wiring (#7657, #8435)', () => {
       'Dashboard loads', 'WebSocket connects', 'Version badge', 'Sidebar visible',
       'Session tabs', 'Full-width layout', 'Input bar present',
       'New Session modal opens (Ctrl+N)', 'Session name input', 'CWD combobox',
-      'Provider picker', '? opens shortcut help', 'Control Room opens',
+      'Provider picker', 'Folder field keeps all 300 typed characters',
+      'Folder field keeps all 5,000 pasted characters',
+      'A path past the daemon limit is flagged in place and Create is disabled',
+      'Typing and pasting a long path logs no React error', '? opens shortcut help', 'Control Room opens',
       'Control Room tab present', 'Control Room renders', 'No critical console errors',
     ])
-    assert.equal(base.length, 16)
+    assert.equal(base.length, 20)
     assert.deepEqual(labels.filter(label => bestEffort.includes(label)), bestEffort)
   })
 
