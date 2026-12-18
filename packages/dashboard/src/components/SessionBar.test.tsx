@@ -1852,6 +1852,12 @@ describe('SessionBar declared-status ring (#8706)', () => {
     expect(dot.getAttribute('aria-label')).toBe('Session working — response, tool, or agent active')
   })
 
+  it('says background work was stopped with the turn, in place of the running ring (#9808)', () => {
+    const dot = renderTab({ isBusy: false, declaredStatus: decl('running'), lastActivityAt: T0 - MIN, clientActivityAt: T0 - MIN, backgroundStopped: true })
+    expect(dot.getAttribute('data-declared-ring')).toBe('background-stopped')
+    expect(dot.getAttribute('aria-label')!.includes('BACKGROUND WORK STOPPED with the turn (declared RUNNING)')).toBe(true)
+  })
+
   it('goes amber stale when a running claim has been quiet 10 minutes', () => {
     const dot = renderTab({ isBusy: false, declaredStatus: decl('running'), lastActivityAt: T0 - 9 * MIN, clientActivityAt: T0 - 9 * MIN })
     expect(dot.getAttribute('data-declared-ring')).toBe('running')

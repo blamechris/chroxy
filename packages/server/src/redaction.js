@@ -258,6 +258,16 @@ const API_KEY_PATTERNS = [
   // alphanumeric right after `sk-`, so it never matched these. Appended (not
   // inserted) so the bounded-time table's index-keyed rows stay aligned.
   /sk-or-(?:v\d+-)?[A-Za-z0-9_-]{32,}/g,
+  // #9130: the Google and classic-token shapes again, with no check after the token, so one
+  // followed by `_`, a letter or a digit (a tool name such as `mcp__<token>__tool`) is masked too.
+  // They are separate from the bounded entries above, and last, so they never take the start of
+  // something an earlier entry masks: by now every credential those entries match is already the
+  // marker, whose brackets end any run of these characters. They can only add masking. In a longer
+  // run of such characters the token-length part is masked and the rest is left. Known limit: two
+  // shapes that only these two entries match, glued with no separator, can still leave the second
+  // one's body readable (it was readable before too).
+  /AIza[A-Za-z0-9_-]{35}/g,
+  /ghp_[A-Za-z0-9]{36}/g,
 ]
 
 /**

@@ -247,6 +247,12 @@ export const ServerSessionListEntrySchema = z.object({
     // the list. A list refresh follows when the start resolves. Optional because
     // older servers omit it; consumers treat `undefined` as `false`.
     starting: z.boolean().optional(),
+    // #9808: the session's last turn ended with background subagents or shells
+    // stopped (claude-sdk runs background work only within a turn), and no turn
+    // has started since. A row whose declared status still reads `running` says
+    // so instead of looking like work in progress. Optional: older servers omit
+    // it, and it is omitted rather than sent as `false`.
+    backgroundStopped: z.boolean().optional(),
     isBusy: z.boolean().optional(),
     // #8302: WHY the session is busy, beside the unchanged `isBusy`. `isBusy`
     // merges "the model is mid-turn" with "the model is idle but a background
