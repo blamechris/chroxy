@@ -98,7 +98,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
   for (const fullHistory of [false, true]) {
     const mode = fullHistory ? 'full rebuild' : 'incremental replay';
 
-    it(`F1 (${mode}): no badge, ONE notice, the follow-up's text readable once`, () => {
+    it(`F1 (${mode}): no badge, ONE notice, the follow-up's text named once, in the notice`, () => {
       seed([{ id: 'q1', text: 'follow-up Q2', status: 'confirmed' }]);
       reconnect({
         fullHistory,
@@ -108,7 +108,8 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
       });
       expect(state().queuedMessages).toHaveLength(0);
       expect(notices().map((n) => n.content)).toEqual([ONE('follow-up Q2')]);
-      expect(userRows('follow-up Q2')).toHaveLength(1);
+      // #9795: its text is in the notice; it is not ALSO an ordinary sent message.
+      expect(userRows('follow-up Q2')).toHaveLength(0);
     });
 
     it(`F2 (${mode}): sent while cut off, acknowledgement swallowed (pending): no badge, no notice, once`, () => {
