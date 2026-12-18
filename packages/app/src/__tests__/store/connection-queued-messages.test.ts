@@ -160,7 +160,7 @@ describe('#5938 — sendCancelQueued', () => {
   });
 });
 
-describe('#5938 — sendInterrupt clears the queue', () => {
+describe('#5938/#9795 — sendInterrupt leaves the queue to the daemon', () => {
   it('sends the frame and leaves the queue and the bubbles exactly as they are (the daemon reports each discard)', () => {
     const socket: FakeSocket = { readyState: OPEN, send: jest.fn() };
     seedSession({
@@ -180,8 +180,7 @@ describe('#5938 — sendInterrupt clears the queue', () => {
     useConnectionStore.getState().sendInterrupt();
 
     const s = activeState();
-    // Interrupt frame went out; the queue + its phantom bubbles are cleared,
-    // the live response bubble is untouched.
+    // Interrupt frame went out; nothing else changes on this page.
     expect(socket.send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(socket.send.mock.calls[0][0])).toMatchObject({ type: 'interrupt' });
     // #9795: nothing is guessed at the press.

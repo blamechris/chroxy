@@ -689,7 +689,7 @@ describe('useConnectionStore', () => {
         },
       });
 
-      // #8703: this fixture is a Stop in the no-output window, so confirm it; the test is about queue clearing.
+      // #8703: this fixture is a Stop in the no-output window, so confirm it; the test is that the press leaves the queue alone.
       const result = useConnectionStore.getState().sendInterrupt(undefined, { confirmed: true });
 
       expect(result).toBe('sent');
