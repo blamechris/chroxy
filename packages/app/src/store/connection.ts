@@ -138,6 +138,7 @@ import {
   clearSavedCredentials,
   loadConnection,
   drainMessageQueue,
+  notifyStopNotSent,
   registerPendingPermissionModeRequest,
   clearPendingPermissionModeRequestsForSession,
   CLIENT_PROTOCOL_VERSION,
@@ -201,6 +202,7 @@ import {
   beginInputDelivery,
   cancelInputDelivery,
   deriveComposerReadiness,
+  deriveStopDisabledReason,
   providerInputReadinessFallback,
   // #7411 — shared streaming/plan transient-state clear, single-sourced so
   // the app and dashboard onclose sweeps can't drift apart on this trio
@@ -2278,17 +2280,30 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // the daemon says so for each follow-up it discards: `message_dequeued` with reason
     // `interrupted` has been sent since the queue's first commit (#5941). So nothing is
     // removed, marked or cleared here, before or without the send: the page that presses Stop
-    // behaves exactly like a page that is only watching. The `interrupted` frame marks the
-    // held bubble "Not sent", takes it out of the queue and adds the one notice.
-    if (socket && socket.readyState === WebSocket.OPEN) {
+    // behaves exactly like a page that is only watching. The `interrupted` frame marks the held
+    // bubble "Not sent", takes it out of the queue and adds the one notice.
+    //
+    // #9732: an interrupt is delivered now or not at all, as on the dashboard (#9708). It is
+    // never held for a reconnect: sent seconds later it would end a turn the person may no
+    // longer mean to end, and until it lands the turn is still running on the daemon. Stop is
+    // disabled while the app is not connected; the other way in is a socket that closed between
+    // the check and the send, and that one is told plainly.
+    const sent = socket && socket.readyState === WebSocket.OPEN && wsSend(socket, payload);
+    if (sent) {
       hapticMedium();
-      // #6308: the socket can flip OPEN → CLOSING before this synchronous send, so
-      // wsSend can throw and return false. Fall through to the offline queue so the
-      // interrupt retries on reconnect instead of reporting a 'sent' that never
-      // reached the server.
-      if (wsSend(socket, payload)) return 'sent';
+      return 'sent';
     }
-    return enqueueMessage('interrupt', payload);
+    // The turn only needs to be reported on when one is running; a Stop with nothing running stays silent.
+    const running = activeSessionId ? get().sessionStates[activeSessionId] : undefined;
+    if (activeSessionId && running && (running.streamingMessageId || running.isIdle === false)) {
+      // The Stop sentence for the phase, or a plain one when the phase says connected but the frame was refused.
+      const phase = useConnectionLifecycleStore.getState().connectionPhase;
+      notifyStopNotSent(
+        deriveStopDisabledReason(phase) ?? 'Stop was not sent. The turn may still be running.',
+        activeSessionId,
+      );
+    }
+    return false;
   },
 
   // #5938 (#5943) — cancel one still-queued follow-up before it flushes. Unlike

@@ -1213,7 +1213,6 @@ export function clearDeltaBuffers(): void {
 // ---------------------------------------------------------------------------
 const QUEUE_TTLS: Record<string, number> = {
   input: 60_000,
-  interrupt: 5_000,
 };
 const QUEUE_MAX_SIZE = 10;
 // #5699: permission_response / user_question_response are NOT queueable — the
@@ -1230,6 +1229,11 @@ const QUEUE_EXCLUDED = new Set([
   'resize',
   'permission_response',
   'user_question_response',
+  // #9732: an interrupt is delivered now or not at all (#9708). Held for a reconnect it would
+  // land seconds later on a turn the person may no longer mean to end, and until it landed the
+  // turn would still be running on the daemon. `sendInterrupt` refuses it; this keeps any
+  // future path from queueing one.
+  'interrupt',
 ]);
 
 /**
@@ -1270,6 +1274,17 @@ function notifyQueueFailure(content: string, targetSessionId?: string | null): v
   }
 }
 
+/**
+ * #9732: tell the person a Stop was not sent. A server-error notice rather than a transcript row:
+ * pressing Stop changes nothing in the conversation (#9795), so the notice must not either.
+ * Repeated presses do not stack the same notice: it is skipped while it is still the newest.
+ */
+export function notifyStopNotSent(message: string, sessionId: string): void {
+  const shown = getStore().getState().serverErrors;
+  if (shown.length > 0 && shown[shown.length - 1]!.message === message) return;
+  _dispatchAdapter.addServerError?.(message, { category: 'session', recoverable: true, sessionId });
+}
+
 /** Read the `sessionId` off a queued payload, if it carries one (#5633). */
 function payloadSessionId(payload: unknown): string | null {
   if (payload && typeof payload === 'object') {
@@ -1282,11 +1297,9 @@ function payloadSessionId(payload: unknown): string | null {
 /**
  * #5699 — mirror the count of queued *user input* into the store so the
  * reconnect banner + manual-disconnect warning can react to it. Counts only
- * `input` entries, not `interrupt`: an interrupt is an ephemeral control signal
- * (5s TTL, see QUEUE_TTLS) the user never typed as a "message", so including it
- * would make the banner say "1 unsent message queued" — and the discard-warning
- * copy lie — when nothing the user authored is actually pending. No-op when the
- * store isn't wired yet (early enqueue / unit fixtures).
+ * `input` entries (the only kind that can be queued since #9732, but the filter
+ * keeps a future control signal from inflating "1 unsent message queued"). No-op
+ * when the store isn't wired yet (early enqueue / unit fixtures).
  */
 function syncQueueCount(): void {
   if (!_store) return;
@@ -1302,12 +1315,10 @@ export function enqueueMessage(type: string, payload: unknown): 'queued' | false
     // #5633: the queue is full — the 11th+ message would otherwise be dropped
     // silently with sendInput still reporting nothing actionable. Tell the user,
     // in the transcript the dropped action belonged to (not just whatever's
-    // active now), and with action-aware copy so an overflowed `interrupt`
-    // isn't called a "message".
+    // active now).
     console.warn(`[queue] Queue full (${QUEUE_MAX_SIZE}) — dropping ${type}`);
-    const noun = type === 'interrupt' ? 'interrupt' : 'message';
     notifyQueueFailure(
-      `Couldn't ${type === 'interrupt' ? 'deliver' : 'queue'} your ${noun} — too many pending while disconnected (max ${QUEUE_MAX_SIZE}). Please resend after reconnecting.`,
+      `Couldn't queue your message — too many pending while disconnected (max ${QUEUE_MAX_SIZE}). Please resend after reconnecting.`,
       payloadSessionId(payload),
     );
     return false;
@@ -1330,24 +1341,15 @@ export function drainMessageQueue(socket: WebSocket): void {
   _ctx.messageQueue.length = 0;
   syncQueueCount(); // queue emptied on drain — clear the reactive count (#5699)
 
-  // #5633: a queued message can expire before a longer backoff completes —
-  // notably an `interrupt` with its 5s TTL. That drop was invisible: the user
-  // tapped Stop, the reconnect took >5s, and the interrupt silently evaporated.
-  // Surface any expired entry so the user knows it didn't land.
+  // #5633: a queued message can expire before a longer backoff completes. That
+  // drop was invisible; surface any expired entry so the user knows it didn't land.
   if (expired.length > 0) {
     console.warn(`[queue] Dropping ${expired.length} expired queued message(s) on drain`);
     // #5633: route each expiry notice to the session the dropped action
     // belonged to (the queued payload's `sessionId`) — if the user switched
     // sessions while reconnecting, the notice must land in the transcript they
     // were typing into, not the one now active.
-    const expiredInterrupt = expired.find((m) => m.type === 'interrupt');
-    if (expiredInterrupt) {
-      notifyQueueFailure(
-        'Your interrupt expired before reconnecting and was not sent — tap Stop again if still needed.',
-        payloadSessionId(expiredInterrupt.payload),
-      );
-    }
-    const expiredOther = expired.find((m) => m.type !== 'interrupt');
+    const expiredOther = expired[0];
     if (expiredOther) {
       notifyQueueFailure(
         'A queued message expired before reconnecting and was not sent — please resend.',
