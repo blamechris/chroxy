@@ -164,9 +164,15 @@ export const PairDenySchema = z.object({
     type: z.literal('pair_deny'),
     requestId: z.string().min(1).max(128),
 }).passthrough();
+/**
+ * The most characters one `input` message's `data` may carry. The one definition:
+ * `InputSchema` below enforces it, and the dashboard's composer checks the expanded
+ * message against it before Send (#6975) rather than keeping a second literal.
+ */
+export const INPUT_DATA_MAX_CHARS = 100_000;
 export const InputSchema = z.object({
     type: z.literal('input'),
-    data: z.string().max(100_000).optional(),
+    data: z.string().max(INPUT_DATA_MAX_CHARS).optional(),
     attachments: z.array(AttachmentSchema).optional(),
     isVoice: z.boolean().optional(),
     // Legacy plain-input senders were historically allowed to omit or provide

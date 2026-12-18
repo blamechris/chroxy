@@ -35,13 +35,21 @@ export const MCP_RESOURCE_READ_DEADLINE_MS = 40_000
 
 const pending = new Map<string, Pending>()
 
-/** Register one wait; returns an idempotent cancel that settles nothing. */
+/** Register one wait; returns an idempotent cancel (of this registration only) that settles nothing. */
 export function registerMcpResourceRead(
   requestId: string,
   sessionId: string,
   onSettled: Settled,
   deadlineMs: number = MCP_RESOURCE_READ_DEADLINE_MS,
 ): () => void {
+  // An id registered twice (a reused id): the older wait can never be answered
+  // separately, so it is settled as refused rather than silently dropped.
+  const previous = pending.get(requestId)
+  if (previous) {
+    clearTimeout(previous.timer)
+    pending.delete(requestId)
+    previous.onSettled({ ok: false, error: 'This request was replaced by a newer one.', code: 'superseded' })
+  }
   const entry: Pending = {
     sessionId,
     onSettled,
@@ -52,7 +60,12 @@ export function registerMcpResourceRead(
     }, deadlineMs),
   }
   pending.set(requestId, entry)
-  return () => cancelMcpResourceRead(requestId)
+  // Each cancel forgets only the registration that returned it.
+  return () => {
+    if (pending.get(requestId) !== entry) return
+    clearTimeout(entry.timer)
+    pending.delete(requestId)
+  }
 }
 
 /** Forget one wait without settling it (the person cancelled, or the session is gone). */

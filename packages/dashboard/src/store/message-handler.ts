@@ -3703,12 +3703,21 @@ function handleMcpResourceContent(msg: Record<string, unknown>, _get: MsgGet, _s
     return;
   }
   const reply = parsed.data;
-  if (reply.error !== null || reply.text === null) {
+  // Success is exactly "text is a string AND error is null". Anything else (both
+  // null, both set) is a refusal, so a malformed answer never attaches text.
+  if (typeof reply.text !== 'string' || reply.error !== null) {
     settleMcpResourceRead(requestId, reply.sessionId, {
       ok: false,
-      error: reply.error ?? 'The resource has no text to attach.',
+      error: reply.error !== null && reply.text === null ? reply.error : 'The daemon sent an answer that cannot be used.',
       ...(reply.code ? { code: reply.code } : {}),
     });
+    return;
+  }
+  // A success must say which session it is for: without that it cannot be checked
+  // against the session the request was made for, so it is refused. (A refusal
+  // without one is normal: `session_not_found` has no session to name.)
+  if (typeof reply.sessionId !== 'string' || reply.sessionId === '') {
+    settleMcpResourceRead(requestId, undefined, { ok: false, error: 'The daemon sent an answer that does not say which session it is for.', code: 'read_failed' });
     return;
   }
   settleMcpResourceRead(requestId, reply.sessionId, {

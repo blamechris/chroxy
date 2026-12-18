@@ -19,7 +19,7 @@
  * The composer's storage is the caller's: this hook only asks it how much the
  * draft already holds and hands it the finished block.
  */
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MCPResourceItem } from '../store/types'
 import type { McpResourceReadOutcome } from '../store/mcp-resource-reads'
 import {
@@ -162,6 +162,15 @@ export function useMcpResourceAttach(deps: UseMcpResourceAttachDeps): McpResourc
     for (const p of list) depsRef.current.cancelRequest(p.id)
     pendingRef.current.delete(sessionId)
     bump()
+  }, [])
+
+  // Unmounting forgets every wait this component still holds, so a late reply
+  // neither settles into a dead hook nor leaves a registration behind.
+  useEffect(() => () => {
+    for (const list of pendingRef.current.values()) {
+      for (const p of list) depsRef.current.cancelRequest(p.id)
+    }
+    pendingRef.current.clear()
   }, [])
 
   const active = deps.shownSessionId

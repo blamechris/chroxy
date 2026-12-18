@@ -72,4 +72,22 @@ describe('mcp resource read routing (#6975)', () => {
     vi.advanceTimersByTime(MCP_RESOURCE_READ_DEADLINE_MS * 2)
     expect(a).toHaveBeenCalledTimes(1)
   })
+
+  it('registering an id that is already waiting settles the old wait as refused; each cancel is its own', () => {
+    const old = vi.fn()
+    const fresh = vi.fn()
+    const cancelOld = registerMcpResourceRead('r1', 's1', old)
+    const cancelFresh = registerMcpResourceRead('r1', 's1', fresh)
+    expect(old).toHaveBeenCalledTimes(1)
+    expect(old.mock.calls[0]![0]).toMatchObject({ ok: false, code: 'superseded' })
+    expect(fresh).not.toHaveBeenCalled()
+    expect(pendingMcpResourceReadCount()).toBe(1)
+    // The old registration's cancel must not remove the new one.
+    cancelOld()
+    expect(pendingMcpResourceReadCount()).toBe(1)
+    expect(settleMcpResourceRead('r1', 's1', OK)).toBe(true)
+    expect(fresh).toHaveBeenCalledTimes(1)
+    cancelFresh()
+    expect(old).toHaveBeenCalledTimes(1)
+  })
 })

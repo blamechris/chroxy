@@ -143,7 +143,7 @@ import { useControlRoomState } from './hooks/useControlRoomState'
 import { useMessageRenderer } from './hooks/useMessageRenderer'
 import { SplitPane } from './components/SplitPane'
 import { ViewSwitcher } from './components/ViewSwitcher'
-import { USER_SHELL_PROVIDER, thinkingLevelOptions } from '@chroxy/protocol'
+import { USER_SHELL_PROVIDER, thinkingLevelOptions, INPUT_DATA_MAX_CHARS } from '@chroxy/protocol'
 import { persistSidebarWidth, loadPersistedSidebarWidth, persistSplitMode, persistShowConsoleTab, loadPersistedShowConsoleTab, persistInterventionPing, loadPersistedInterventionPing, persistTurnCompleteNotification, loadPersistedTurnCompleteNotification, persistCompactChatFilter, loadPersistedCompactChatFilter, loadPersistedSidebarPanelHeight, loadPersistedSidebarPanelView, loadPersistedSidebarPanelCollapsed } from './store/persistence'
 import { applyOrderById } from './utils/reorderById'
 import { repoDisplayName, sessionGroupKey } from './utils/repoLabel'
@@ -2532,6 +2532,16 @@ export function App() {
     const blocks = sid ? pastedTextBlocksRef.current.get(sid) ?? [] : []
     const blockMap = new Map(blocks.map(b => [b.id, b.content]))
     const expanded = blockMap.size > 0 ? expandPasteMarkers(text, blockMap) : text
+    // #6975: the server refuses an `input` whose data is over the one shared cap, and
+    // attached blocks (pastes, terminal excerpts, MCP resources) only count in full
+    // once expanded here. Check the message that would really be sent, and leave
+    // the draft, the chips and the attachments exactly as they are when it is over.
+    if (expanded.length > INPUT_DATA_MAX_CHARS) {
+      useConnectionStore.getState().addServerError(
+        `This message is too long to send (${expanded.length.toLocaleString('en-US')} characters with everything attached; the limit is ${INPUT_DATA_MAX_CHARS.toLocaleString('en-US')}). Shorten it or remove an attachment.`,
+      )
+      return false
+    }
     // #6632: build transcript previews (composer images → data: URIs, files →
     // chips) so the sent bubble shows what was attached.
     const previews = toMessageAttachments(

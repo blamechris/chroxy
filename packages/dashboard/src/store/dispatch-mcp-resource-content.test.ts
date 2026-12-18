@@ -134,4 +134,28 @@ describe('dashboard mcp_resource_content dispatch (#6975)', () => {
     expect(settled).toHaveBeenCalledTimes(1)
     expect(settled.mock.calls[0]![0]).toMatchObject({ ok: false })
   })
+
+  it('a reply with both text and an error is a refusal with a generic sentence', () => {
+    handleMessage(reply({ text: 'hello', error: 'boom' }), ctx() as never)
+    expect(settled).toHaveBeenCalledTimes(1)
+    const out = settled.mock.calls[0]![0]
+    expect(out.ok).toBe(false)
+    expect(out.error).not.toContain('hello')
+  })
+
+  it('a reply with neither text nor an error is a refusal', () => {
+    handleMessage(reply({ text: null, error: null }), ctx() as never)
+    expect(settled.mock.calls[0]![0]).toMatchObject({ ok: false })
+  })
+
+  it('a success that names no session is refused; a refusal that names none still settles', () => {
+    handleMessage(reply({ sessionId: undefined }), ctx() as never)
+    expect(settled).toHaveBeenCalledTimes(1)
+    expect(settled.mock.calls[0]![0]).toMatchObject({ ok: false })
+    clearMcpResourceReads()
+    settled.mockClear()
+    registerMcpResourceRead('r1', 's1', settled)
+    handleMessage(reply({ sessionId: undefined, text: null, error: 'That session is not open.', code: 'session_not_found' }), ctx() as never)
+    expect(settled).toHaveBeenCalledWith({ ok: false, error: 'That session is not open.', code: 'session_not_found' })
+  })
 })

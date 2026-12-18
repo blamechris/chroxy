@@ -6607,6 +6607,43 @@ describe('Send terminal selection to the agent (#8312)', () => {
     })
   })
 
+  // #6975: an attached block fits when it is added, then the person types past the
+  // cap. Send checks the message that would really go out (blocks expanded).
+  describe('Send checks the expanded message against the input cap (#6975)', () => {
+    const H = HEADER.length + 1
+    const SEL = 50_000
+    const SEND_CAP = 100_000
+    const cases = (extra: number) => {
+      const ctx = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+      expect(ctx.send({ source: 'tui', target: 'tui', selection: 'x'.repeat(SEL) }).ok).toBe(true)
+      const marker = ctx.box().value
+      const typed = 'a'.repeat(SEND_CAP - 1 - H - SEL + extra)
+      fireEvent.change(ctx.box(), { target: { value: `${typed} ${marker}` } })
+      addServerErrorMock.mockClear()
+      return { ...ctx, marker, draft: ctx.box().value }
+    }
+
+    it('over the cap: nothing reaches the socket, the draft and chip stay, one reason with both numbers', () => {
+      const { sendInput, box, draft } = cases(1)
+      fireEvent.keyDown(box(), { key: 'Enter' })
+      expect(sendInput).not.toHaveBeenCalled()
+      expect(box().value).toBe(draft)
+      expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
+      expect(addServerErrorMock).toHaveBeenCalledTimes(1)
+      const msg = addServerErrorMock.mock.calls[0]![0]
+      expect(msg).toContain('100,001')
+      expect(msg).toContain('100,000')
+    })
+
+    it('exactly at the cap: sent, with the block expanded', () => {
+      const { sendInput, box } = cases(0)
+      fireEvent.keyDown(box(), { key: 'Enter' })
+      expect(sendInput).toHaveBeenCalledTimes(1)
+      expect(sendInput.mock.calls[0]![0]).toHaveLength(SEND_CAP)
+      expect(addServerErrorMock).not.toHaveBeenCalled()
+    })
+  })
+
   it('warns on secret-shaped text before send and never rewrites it', () => {
     const { sendInput, box, send } = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
     // Assembled at run time: no credential-looking literal in the source.

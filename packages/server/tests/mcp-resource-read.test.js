@@ -40,7 +40,7 @@ describe('readListedMcpResource', () => {
     const session = fakeSession()
     const r = await readListedMcpResource(session, { server: 'stub', uri: 'file:///notes.md' })
     assert.deepEqual(r, { ok: true, text: 'BODY:stub:file:///notes.md', mimeType: 'text/plain', omittedBinaryParts: 0 })
-    assert.deepEqual(session.readMcpResource.mock.calls[0].arguments, ['stub', 'file:///notes.md'])
+    assert.deepEqual(session.readMcpResource.mock.calls[0].arguments, ['stub', 'file:///notes.md', 30_000])
   })
 
   it('refuses a URI the session did not list, without calling any MCP server', async () => {
@@ -240,12 +240,13 @@ describe('mcp_resource_read handler', () => {
 
 describe('mcp_resource_read through a real BYOK session and the stub MCP server', () => {
   const WS = { readyState: 1 }
-  let tmpHome, originalApiKey, originalMcpTrustPath
+  let tmpHome, originalApiKey, originalMcpTrustPath, originalHome
 
   beforeEach(() => {
     tmpHome = mkdtempSync(join(tmpdir(), 'chroxy-mcp-read-test-'))
     originalApiKey = process.env.ANTHROPIC_API_KEY
     originalMcpTrustPath = process.env.CHROXY_MCP_TRUST_PATH
+    originalHome = process.env.HOME
     process.env.HOME = tmpHome
     process.env.CHROXY_CONFIG_DIR = join(tmpHome, '.chroxy')
     process.env.ANTHROPIC_API_KEY = ['sk', 'ant', 'fixture', 'key'].join('-')
@@ -257,6 +258,8 @@ describe('mcp_resource_read through a real BYOK session and the stub MCP server'
     else delete process.env.ANTHROPIC_API_KEY
     if (originalMcpTrustPath) process.env.CHROXY_MCP_TRUST_PATH = originalMcpTrustPath
     else delete process.env.CHROXY_MCP_TRUST_PATH
+    if (originalHome === undefined) delete process.env.HOME
+    else process.env.HOME = originalHome
     process.env.CHROXY_CONFIG_DIR = __sandboxConfigDir
     rmSync(tmpHome, { recursive: true, force: true })
   })
@@ -268,7 +271,13 @@ describe('mcp_resource_read through a real BYOK session and the stub MCP server'
     writeFileSync(configPath, JSON.stringify({ mcpServers: { stub: { command: process.execPath, args: [STUB], env } } }))
     const session = new ClaudeByokSession({ cwd: '/tmp', mcpConfigPath: configPath })
     session._client = { messages: { stream: () => ({ async *[Symbol.asyncIterator]() {}, async finalMessage() { return { stop_reason: 'end_turn', content: [], usage: {} } } }) } }
-    await session.start()
+    try {
+      await session.start()
+    } catch (err) {
+      // A start-up that rejects must not leave what it started running.
+      await session.destroy().catch(() => {})
+      throw err
+    }
     return session
   }
 
@@ -319,5 +328,25 @@ describe('mcp_resource_read through a real BYOK session and the stub MCP server'
     } finally {
       await failing.destroy()
     }
+  })
+
+  it('the read timeout reaches the fleet call, not only the outer race', async () => {
+    const session = new ClaudeByokSession({ cwd: '/tmp' })
+    let seen = 'unset'
+    session.getMcpResources = () => [{ server: 'stub', uri: 'file:///notes.md' }]
+    session._mcpFleet = {
+      readResource: async (_server, _uri, timeoutMs) => {
+        seen = timeoutMs
+        return { contents: [{ text: 'hello' }] }
+      },
+    }
+    const out = await readListedMcpResource(session, { server: 'stub', uri: 'file:///notes.md' })
+    assert.equal(out.ok, true)
+    assert.equal(seen, 30_000)
+    await session.readMcpResource('stub', 'file:///notes.md', 1234)
+    assert.equal(seen, 1234)
+    session._mcpToolCallTimeoutMs = 7777
+    await session.readMcpResource('stub', 'file:///notes.md')
+    assert.equal(seen, 7777)
   })
 })

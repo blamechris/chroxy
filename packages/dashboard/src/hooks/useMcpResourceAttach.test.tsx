@@ -28,7 +28,8 @@ function setup(initial: { active: string | null; sessions: string[]; connected?:
     shownSessionId: active,
     getActiveSessionId: () => active,
     sessionExists: (id: string) => sessions.has(id),
-    composerUsedChars: (id: string) => (drafts.get(id) ?? '').length,
+    // Like App: the draft with its block markers expanded, which is what would be sent.
+    composerUsedChars: (id: string) => expandPasteMarkers(drafts.get(id) ?? '', new Map((blocks.get(id) ?? []).map(b => [b.id, b.content]))).length,
     stashBlock: (id: string, block: McpResourceBlockInput, _isActive: boolean) => {
       const list = blocks.get(id) ?? []
       const next = { id: list.length + 1, content: block.content, label: block.label }
@@ -183,5 +184,25 @@ describe('useMcpResourceAttach', () => {
     act(() => t.view.result.current.attach(NOTES))
     expect(t.requests).toEqual([])
     expect(t.errors).toHaveLength(1)
+  })
+
+  it('unmounting cancels this hook\'s pending waits', () => {
+    const t = setup({ active: 's1', sessions: ['s1'] })
+    act(() => { t.view.result.current.attach(NOTES); t.view.result.current.attach(USERS) })
+    t.view.unmount()
+    expect(t.cancelled.sort()).toEqual(['req-1', 'req-2'])
+  })
+
+  it('counts the draft with its blocks expanded: an earlier attachment leaves less room', () => {
+    const t = setup({ active: 's1', sessions: ['s1'] })
+    act(() => t.view.result.current.attach(NOTES))
+    act(() => t.requests[0]!.settle(ok('a'.repeat(MCP_RESOURCE_TEXT_MAX_CHARS - 200))))
+    act(() => t.view.result.current.attach(USERS))
+    act(() => t.requests[1]!.settle(ok('b'.repeat(MCP_RESOURCE_TEXT_MAX_CHARS - 200))))
+    expect(t.blocks.get('s1')).toHaveLength(2)
+    act(() => t.view.result.current.attach({ ...NOTES, uri: 'file:///c.md', name: 'C' }))
+    act(() => t.requests[2]!.settle(ok('c'.repeat(1_000))))
+    expect(t.errors).toHaveLength(1)
+    expect(t.blocks.get('s1')).toHaveLength(2)
   })
 })

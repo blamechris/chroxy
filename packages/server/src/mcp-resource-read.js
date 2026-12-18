@@ -79,7 +79,7 @@ export async function readListedMcpResource(session, { server, uri }, { timeoutM
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(Object.assign(new Error('timed out'), { chroxyTimeout: true })), timeoutMs)
     })
-    result = await Promise.race([session.readMcpResource(server, uri), timeout])
+    result = await Promise.race([session.readMcpResource(server, uri, timeoutMs), timeout])
   } catch (err) {
     if (err && err.chroxyTimeout) {
       return refuse('timeout', `The MCP server did not answer within ${Math.round(timeoutMs / 1000)} seconds.`)

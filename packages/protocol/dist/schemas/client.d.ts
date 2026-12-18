@@ -270,6 +270,12 @@ export declare const PairDenySchema: z.ZodObject<{
     type: z.ZodLiteral<"pair_deny">;
     requestId: z.ZodString;
 }, z.core.$loose>;
+/**
+ * The most characters one `input` message's `data` may carry. The one definition:
+ * `InputSchema` below enforces it, and the dashboard's composer checks the expanded
+ * message against it before Send (#6975) rather than keeping a second literal.
+ */
+export declare const INPUT_DATA_MAX_CHARS = 100000;
 export declare const InputSchema: z.ZodObject<{
     type: z.ZodLiteral<"input">;
     data: z.ZodOptional<z.ZodString>;

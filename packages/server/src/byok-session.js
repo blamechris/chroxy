@@ -2834,10 +2834,12 @@ export class ClaudeByokSession extends BaseSession {
   /**
    * Read one MCP resource's contents (`resources/read`) routed by (server, uri).
    * Passthrough to the fleet; throws when no fleet exists or the read fails.
+   * `timeoutMs` (optional) bounds the read at the fleet; without it the session's
+   * tool-call timeout applies.
    */
-  async readMcpResource(serverName, uri) {
+  async readMcpResource(serverName, uri, timeoutMs) {
     if (!this._mcpFleet) throw new Error('No MCP servers configured for this session')
-    return this._mcpFleet.readResource(serverName, uri, this._mcpToolCallTimeoutMs ?? undefined)
+    return this._mcpFleet.readResource(serverName, uri, timeoutMs ?? this._mcpToolCallTimeoutMs ?? undefined)
   }
 
   /**

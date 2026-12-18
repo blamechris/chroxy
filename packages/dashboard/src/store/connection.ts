@@ -586,8 +586,6 @@ function clearConnectionScopedTrackers(): void {
   cancelAllEnvironmentDestroyTimers();
   // #8303: id-correlated listing requests belong to the connection being torn down.
   clearDirectoryListingRequests();
-  // #6975: a resource read still waiting is settled as refused, so the composer stops showing it.
-  clearMcpResourceReads();
   // #9649: the transcript viewer's takeover safety timer belongs to the
   // connection; `disconnect()` / `_resetSessionMemory()` then reset the slice itself.
   clearTakeoverTimer();
@@ -1034,6 +1032,9 @@ function clearSocketScopedCorrelations(
   clearPendingModelReverts();
   clearPendingPermissionModeReverts();
   clearPendingThinkingLevelReverts();
+  // #6975: a pending MCP resource read can only be answered on the socket that
+  // asked, so its wait ends now (refused as "connection closed"), not at its deadline.
+  clearMcpResourceReads();
   // #6954 / #6871 / #6999: git one-shots, scheduler requests and MCP server ops
   // fast-reject so their busy flags clear now, not after the full watchdog.
   clearGitOneshotCallbacks(set, get);
