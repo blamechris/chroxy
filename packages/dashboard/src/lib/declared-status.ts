@@ -27,7 +27,7 @@ export const DECLARED_RUNNING_STALE_MS = 10 * 60 * 1000
 /** Longest agent text rendered in a tooltip or strip (schema caps at 280). */
 export const DECLARED_TEXT_MAX_CHARS = 280
 
-export type DeclaredRing = 'running' | 'idle' | 'done' | 'blocked' | 'stalled' | 'stale' | 'unknown'
+export type DeclaredRing = 'running' | 'idle' | 'done' | 'blocked' | 'stalled' | 'stale' | 'unknown' | 'background-stopped'
 
 export interface DeclaredStatusView {
   /** Ring variant, used as `data-declared-ring` and the CSS modifier. */
@@ -76,6 +76,11 @@ export interface DeclaredActivity {
   serverAt?: number | null
   clientAt?: number | null
   working?: boolean
+  /**
+   * #9808: the session's last turn ended with background work stopped and no
+   * turn has started since. A declared `running` is then not work in progress.
+   */
+  backgroundStopped?: boolean
 }
 
 /**
@@ -133,13 +138,16 @@ export function describeDeclaredStatus(
   if (!status) return null
   const lastEventAt = lastKnownEventAt(activity)
   const stale = isDeclaredRunningStale(status, activity, now)
-  const ring: DeclaredRing = stale ? 'stale' : status.state
-  const label = status.state.toUpperCase()
+  // #9808: declared `running`, nothing working, and the daemon stopped the
+  // session's background work with its last turn: say that instead of RUNNING.
+  const bgStopped = status.state === 'running' && !activity.working && activity.backgroundStopped === true
+  const ring: DeclaredRing = bgStopped ? 'background-stopped' : stale ? 'stale' : status.state
+  const label = bgStopped ? 'BACKGROUND WORK STOPPED' : status.state.toUpperCase()
   const summary = boundText(status.summary)
   const next = status.next ? boundText(status.next) : null
   const declaredAgo = formatAge(now - status.updatedAt)
   const lastEventAgo = lastEventAt !== null ? formatAge(now - lastEventAt) : null
-  const parts = [stale ? `${label} (stale)` : label]
+  const parts = [bgStopped ? `${label} with the turn (declared RUNNING)` : stale ? `${label} (stale)` : label]
   if (summary) parts.push(`"${summary}"`)
   parts.push(`declared ${declaredAgo}`)
   if (lastEventAgo) parts.push(`last event ${lastEventAgo}`)

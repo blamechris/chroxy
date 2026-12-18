@@ -141,6 +141,8 @@ export interface AppHeaderProps {
   clientActivityAt?: number | null
   /** #8706: the active session is observed working. */
   declaredStatusWorking?: boolean
+  /** #9808: the active session's background work was stopped with its last turn. */
+  declaredStatusBackgroundStopped?: boolean
   // Dev-server preview tunnels (#6790) — active session's live devPreviews
   // (explicitly requested and approved HTTP services). Empty array
   // renders nothing; DevPreviewChip self-gates.
@@ -479,7 +481,7 @@ export function AppHeader(props: AppHeaderProps) {
           billingClass={props.billingClass}
         />
       </div>
-      <DeclaredStatusStrip declaredStatus={props.declaredStatus} lastActivityAt={props.lastActivityAt} clientActivityAt={props.clientActivityAt} working={props.declaredStatusWorking} />
+      <DeclaredStatusStrip declaredStatus={props.declaredStatus} lastActivityAt={props.lastActivityAt} clientActivityAt={props.clientActivityAt} working={props.declaredStatusWorking} backgroundStopped={props.declaredStatusBackgroundStopped} />
     </header>
   )
 }

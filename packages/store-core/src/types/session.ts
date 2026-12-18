@@ -104,6 +104,11 @@ export interface SessionInfo {
    * predates the field — treat it as `false`.
    */
   starting?: boolean;
+  /**
+   * #9808: the last turn ended with background work stopped and no turn has
+   * started since. Absent from a server that predates the field.
+   */
+  backgroundStopped?: boolean;
   isBusy: boolean;
   createdAt: number;
   /**

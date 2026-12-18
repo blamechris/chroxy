@@ -30,6 +30,13 @@ describe('toActiveSessionNode (#8624)', () => {
   })
 })
 
+describe('toActiveSessionNode background-stopped mark (#9808)', () => {
+  it('carries the mark only when the row says so', () => {
+    expect(toActiveSessionNode({ ...session, backgroundStopped: true }, 'idle', null).backgroundStopped).toBe(true)
+    expect(toActiveSessionNode(session, 'idle', null).backgroundStopped).toBeUndefined()
+  })
+})
+
 describe('toActiveSessionNode declared status (#8706)', () => {
   it('carries the declared status, the list time and the client-observed time', () => {
     const declared = { state: 'running', summary: 's', updatedAt: 5, source: 'api' } as const

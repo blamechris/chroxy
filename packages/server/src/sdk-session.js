@@ -12,6 +12,7 @@ import { isWellFormedThinkingLevel, resolveThinkingLevels, LEGACY_DEFAULT_THINKI
 import { effortRoster, annotateSupportedModels } from './claude-model-refresh.js'
 import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata } from './claude-model-catalog.js'
 import { BaseSession, buildBaseSessionOpts, reportInputAdmission, spawnRefusalAdmission, NOT_ADMITTED_ADMISSION } from './base-session.js'
+import { buildBackgroundStopFollowupText, BACKGROUND_STOP_FOLLOWUP_ID_PREFIX } from './background-stop-followup.js'
 import { normalizeSdkModelUsage } from './usage-normalize.js'
 import { buildContentBlocks } from './content-blocks.js'
 import { MessageTransformPipeline } from './message-transform.js'
@@ -443,6 +444,106 @@ export class SdkSession extends BaseSession {
   }
 
   /**
+   * #9808: each turn is one `query()` whose CLI process ends with the turn, so a
+   * background subagent or shell cannot outlive it (the turn's end stops them).
+   * Read by `BaseSession._buildSystemPrompt` to tell the model so.
+   */
+  static get backgroundWorkEndsWithTurn() {
+    return true
+  }
+
+  /**
+   * #9808: the manager's half of the follow-up. Called with
+   * `{ text, messageId, stillWanted }` once a turn has fully ended after stopping
+   * background work; it routes `text` through the daemon turn-input seam. Unset
+   * (a session built outside a manager, or the switch off) means no follow-up.
+   *
+   * @param {((request: { text: string, messageId: string, stillWanted: () => boolean }) => void)|null} handler
+   */
+  setBackgroundStopFollowupHandler(handler) {
+    this._backgroundStopFollowupHandler = typeof handler === 'function' ? handler : null
+  }
+
+  /**
+   * #9808: asked at a turn's START whether something else (a TurnDriver:
+   * scheduler, orchestration, build) is driving the session. A driver releases
+   * the session when the turn's result arrives, BEFORE the end-of-turn code
+   * offers a follow-up, so "driven" must be read where the turn starts.
+   *
+   * @param {(() => boolean)|null} probe
+   */
+  setTurnDrivenProbe(probe) {
+    this._turnDrivenProbe = typeof probe === 'function' ? probe : null
+  }
+
+  _probeTurnDriven() {
+    try {
+      return this._turnDrivenProbe ? this._turnDrivenProbe() === true : false
+    } catch {
+      // Cannot tell: not a reason to speak into the session.
+      return true
+    }
+  }
+
+  /**
+   * #9808: true while the last turn ended with background work stopped and no
+   * turn has started since. The session list reads it.
+   */
+  get backgroundStoppedWithTurn() {
+    return this._backgroundStoppedWithTurn !== null
+  }
+
+  /** Bounded: a queued follow-up cleared by Stop never reports back, so the set cannot grow without limit. */
+  _rememberFollowupId(messageId) {
+    this._followupMessageIds.add(messageId)
+    while (this._followupMessageIds.size > 4) {
+      this._followupMessageIds.delete(this._followupMessageIds.values().next().value)
+    }
+  }
+
+  /** The ids minted for the turns this session asked for; see `_offerBackgroundStopFollowup`. */
+  _takeFollowupMessageId(clientMessageId) {
+    return typeof clientMessageId === 'string' && this._followupMessageIds.delete(clientMessageId)
+  }
+
+  /**
+   * #9808: ask for ONE daemon-authored turn telling the model what the turn's end
+   * stopped. Called once the turn has fully ended; every bound is checked here and
+   * again by `stillWanted` when a queued follow-up is about to be dispatched.
+   */
+  _offerBackgroundStopFollowup({ turnSeq, stopped, endedByUserStop, startedByFollowup, drivenAtStart }) {
+    const handler = this._backgroundStopFollowupHandler
+    if (!handler || stopped.length === 0) return
+    // A turn this follow-up started gets no follow-up of its own: one in a row.
+    // Any other input starts a turn without being in `_followupMessageIds`, which
+    // is what returns the allowance.
+    // A session something else is driving gets no daemon-authored turn, like the CI wake.
+    if (startedByFollowup || endedByUserStop || drivenAtStart || this._destroying || this._turnSeq !== turnSeq) return
+    // A person's queued message takes the next turn; the follow-up does not cut in.
+    if (this._outgoingQueue.length > 0 || this.hasDequeueInFlight) return
+    const text = buildBackgroundStopFollowupText(stopped)
+    if (!text) return
+    const messageId = `${BACKGROUND_STOP_FOLLOWUP_ID_PREFIX}${Date.now().toString(36)}-${turnSeq}`
+    const stillWanted = () => !this._destroying && this._turnSeq === turnSeq
+    // Off the finishing turn's stack, as the queue flush is.
+    process.nextTick(() => {
+      if (!stillWanted()) return
+      this._rememberFollowupId(messageId)
+      // The id is spent by the turn it starts. On every path where that turn will
+      // not happen (refused now, withdrawn or refused at flush, the handler threw)
+      // it is removed again.
+      const release = () => { this._followupMessageIds.delete(messageId) }
+      try {
+        const outcome = handler({ text, messageId, stillWanted, release })
+        if (outcome === 'refused' || outcome === 'rejected' || outcome === 'error' || outcome === 'not-tui' || outcome === 'empty-text') release()
+      } catch (err) {
+        release()
+        ;(this._log || log).warn(`Background-stop follow-up handler threw: ${err?.message || err}`)
+      }
+    })
+  }
+
+  /**
    * #3209: SDK is the only provider that rebuilds the system prompt
    * each turn, so manual-skill toggles propagate to the wire here.
    * Subprocess providers (CliSession, CodexSession, GeminiSession)
@@ -858,6 +959,13 @@ export class SdkSession extends BaseSession {
     // message loop to observe `_destroying`. Null between turns.
     this._turnInput = null
 
+    // #9808: see `_offerBackgroundStopFollowup`.
+    this._backgroundStopFollowupHandler = null
+    this._turnDrivenProbe = null
+    this._followupMessageIds = new Set()
+    // The stopped background work of the last turn, or null; cleared at turn start.
+    this._backgroundStoppedWithTurn = null
+
     // Permission handling — delegated to PermissionManager. The pause/resume
     // hooks keep the inactivity timer suspended while a permission is pending:
     // waiting on user input is NOT inactivity, and without this a session with
@@ -1204,6 +1312,27 @@ export class SdkSession extends BaseSession {
     // a follow-up turn has started and ended.
     this._turnSeq = (this._turnSeq || 0) + 1
     const turnSeq = this._turnSeq
+    // #9808: a turn this session's own follow-up started; and no stopped work is
+    // pending for the list any more, whoever started this turn.
+    const startedByFollowup = this._takeFollowupMessageId(sendOptions?.clientMessageId)
+    // Read here, not at the offer: a driver releases the session before the offer.
+    // A person's message queued behind a driver's turn that flushes before the driver
+    // releases the session reads as driven too and gets no follow-up; that is the
+    // safe direction, and the list row still says background work was stopped.
+    const drivenAtStart = this._probeTurnDriven()
+    this._backgroundStoppedWithTurn = null
+    // What this turn's end stops, for the follow-up: { kind, description, stopped }.
+    const stoppedBackground = []
+    // Recorded where the stop is reported, which is BEFORE the turn's result: the
+    // session list a client takes at the turn's end is built after the result and
+    // must already carry the mark (`backgroundStoppedWithTurn`). A superseded turn
+    // leaves the mark to the newer one.
+    const noteStoppedBackground = (item) => {
+      stoppedBackground.push(item)
+      if (this._turnSeq === turnSeq && !this._destroying) {
+        this._backgroundStoppedWithTurn = { at: Date.now(), count: stoppedBackground.length }
+      }
+    }
     this._messageCounter++
     // `msg-{bootPrefix}-{counter}` — see BaseSession constructor for why
     // the boot-unique prefix is needed (#3700). Format change does not
@@ -1512,6 +1641,7 @@ export class SdkSession extends BaseSession {
       for (const { task, outcome, asked } of results) {
         if (reportedShellIds.has(task.taskId)) continue
         reportedShellIds.add(task.taskId)
+        noteStoppedBackground({ kind: 'shell', description: task.description, stopped: outcome === 'stopped' })
         const tail = 'A claude-sdk session runs background work only within the turn that started it.'
         emitTurnEvent('error', {
           code: 'background_task_ended_with_turn',
@@ -1768,6 +1898,7 @@ export class SdkSession extends BaseSession {
         // that turn's, and this one only reports and ends its own process.
         const superseded = supersededByNewerTurn()
         for (const { task, kind, stopped } of stopResults) {
+          noteStoppedBackground({ kind, description: task.description, stopped })
           emitTurnEvent('error', {
             code: 'background_task_ended_with_turn',
             message: stopped
@@ -2625,6 +2756,11 @@ export class SdkSession extends BaseSession {
       } finally {
         // The generator has ended; a follow-up queued behind it may now run.
         if (turnDrain) this._endDrain(turnDrain)
+      }
+      // #9808: the turn has fully ended (drain released). Offer the model one
+      // follow-up about what was stopped.
+      if (stoppedBackground.length > 0 && !supersededByNewerTurn() && !this._destroying) {
+        this._offerBackgroundStopFollowup({ turnSeq, stopped: stoppedBackground, endedByUserStop, startedByFollowup, drivenAtStart })
       }
       // Dequeue any follow-up messages that arrived while busy (#5936: the
       // shared `_outgoingQueue`; flush one item via dequeueNextOutgoing, whose
