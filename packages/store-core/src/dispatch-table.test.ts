@@ -2722,6 +2722,27 @@ describe('shared dispatch table', () => {
         expect((env.sessions.s1.inputDeliveries as Record<string, any>).b).toMatchObject({ status: 'accepted', delivery: 'dispatch_started' })
       })
 
+      it('a pending entry (the client\'s own guess) loses its badge on dispatch_started', () => {
+        const env = seed()
+        expect(env.sessions.s1.queuedMessages!.find(q => q.clientMessageId === 'b')!.status).toBe('pending')
+        dispatch(env, ack('b', 'accepted', 'dispatch_started'))
+        expect(env.sessions.s1.queuedMessages!.some(q => q.clientMessageId === 'b')).toBe(false)
+      })
+
+      it('a confirmed entry (the daemon announced it) keeps its badge on dispatch_started', () => {
+        const env = seed()
+        env.sessions.s1.queuedMessages = [pendingEntry('a', 'first text'), { ...pendingEntry('b', 'second text'), status: 'confirmed' as const }]
+        dispatch(env, ack('b', 'accepted', 'dispatch_started'))
+        expect(env.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['a', 'b'])
+      })
+
+      it('a confirmed entry keeps its badge on a not-retry-safe not_dispatched acknowledgement', () => {
+        const env = seed()
+        env.sessions.s1.queuedMessages = [pendingEntry('a', 'first text'), { ...pendingEntry('b', 'second text'), status: 'confirmed' as const }]
+        dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'payload_mismatch' }))
+        expect(env.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['a', 'b'])
+      })
+
       it('queued: the entry stays (the daemon holds it)', () => {
         const env = seed()
         dispatch(env, ack('b', 'queued', 'queued', { acceptedAt: 5 }))

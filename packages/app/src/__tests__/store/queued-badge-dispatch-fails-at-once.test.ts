@@ -74,6 +74,26 @@ describe('a Queued badge the daemon never backed (#9800)', () => {
     expect(state().messages[state().messages.length - 1]!.content).toContain('ACP connection closed');
   });
 
+  it('through the store\'s own send action: the optimistic Queued entry exists before the acknowledgement, which then clears it', () => {
+    seed([]);
+    const socket = { readyState: 1, send: jest.fn() };
+    useConnectionStore.setState({ socket, sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-sdk' }] } as never);
+    // The app's composer adds the optimistic bubble (queued, as the screen does while a turn is running), then sends.
+    useConnectionStore.getState().addUserMessage('second message', undefined, { clientMessageId: 'second', queued: true });
+    expect(useConnectionStore.getState().sendInput('second message', undefined, { clientMessageId: 'second' })).toBe('sent');
+    expect(socket.send).toHaveBeenCalledTimes(1);
+    expect(state().queuedMessages).toMatchObject([{ clientMessageId: 'second', status: 'pending' }]);
+
+    ack('second', 'accepted', 'dispatch_started');
+    _testMessageHandler.handle({
+      type: 'message', sessionId: 's1', messageType: 'error', content: 'ACP agent error: ACP connection closed', timestamp: 6,
+    });
+
+    expect(queuedIds()).toEqual([]);
+    expect(state().messages.find((m) => m.id === 'second')?.content).toBe('second message');
+    expect(state().messages[state().messages.length - 1]!.content).toContain('ACP connection closed');
+  });
+
   it('a message the daemon really queued keeps its badge', () => {
     seed([{ id: 'q1', text: 'wait for the turn' }]);
     ack('q1', 'queued', 'queued');

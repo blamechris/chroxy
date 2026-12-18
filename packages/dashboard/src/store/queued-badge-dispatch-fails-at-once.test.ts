@@ -8,7 +8,7 @@
  * Real store, real `handleMessage` (the shared store-core dispatch), the frames the daemon sends
  * for such a message (pinned on the daemon side in input-dispatch-fails-at-once-frames.test.js).
  */
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, vi } from 'vitest'
 import type { ChatMessage } from '@chroxy/store-core'
 import { useConnectionStore, createEmptySessionState } from './connection'
 import { handleMessage } from './message-handler'
@@ -74,6 +74,22 @@ describe('a Queued badge the daemon never backed (#9800)', () => {
     expect(bubble?.notSent).toBeUndefined()
     const order = session().messages.map((m) => m.id)
     expect(order.indexOf('second')).toBeLessThan(order.length - 1)
+    expect(session().messages[session().messages.length - 1]!.content).toContain('ACP connection closed')
+  })
+
+  it('through the store\'s own send action: the optimistic Queued entry exists before the acknowledgement, which then clears it', () => {
+    seedBelievedBusy()
+    const socket = { readyState: 1, send: vi.fn() }
+    useConnectionStore.setState({ socket, sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-sdk' }] } as never)
+    expect(useConnectionStore.getState().sendInput('second message', undefined, { clientMessageId: 'second' })).toBe('sent')
+    expect(socket.send).toHaveBeenCalledTimes(1)
+    expect(session().queuedMessages).toMatchObject([{ clientMessageId: 'second', status: 'pending' }])
+
+    handleMessage(ackFrame('second', 'accepted', 'dispatch_started'), ctx)
+    handleMessage(errorRow, ctx)
+
+    expect(queuedIds()).toEqual([])
+    expect(session().messages.find((m) => m.id === 'second')?.content).toBe('second message')
     expect(session().messages[session().messages.length - 1]!.content).toContain('ACP connection closed')
   })
 

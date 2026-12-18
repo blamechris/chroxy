@@ -2925,7 +2925,11 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // error row). An entry the daemon DID queue is acknowledged `queued`, and the flush of
           // it is never acknowledged a second time (the first final admission is the only one).
           const notQueued = delivery?.delivery === 'dispatch_started' || delivery?.delivery === 'not_dispatched'
-          const heldHere = notQueued && session.queuedMessages?.some(item => item.clientMessageId === msg.clientMessageId)
+          // Only a `pending` entry (the client's own guess) goes: a `confirmed` one is announced by the
+          // daemon's `message_queued`, so only its `message_dequeued` or the snapshot may remove it (a
+          // re-used id must not take the badge off a message the daemon really holds).
+          const heldHere = notQueued && session.queuedMessages?.some(
+            item => item.clientMessageId === msg.clientMessageId && item.status === 'pending')
           if (!heldHere) return { inputDeliveries } as Partial<S>
           return {
             inputDeliveries,
