@@ -24,7 +24,8 @@ jest.mock('../../utils/haptics', () => ({
   hapticSuccess: jest.fn(),
 }));
 
-import { useConnectionStore } from '../../store/connection';
+import { useConnectionStore, _testQueueInternals } from '../../store/connection';
+import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import type { SessionState } from '../../store/types';
 
 interface FakeSocket {
@@ -62,8 +63,10 @@ function seedSession(overrides: Partial<SessionState> = {}): void {
     sessions: [{ sessionId: 'sess-1', name: 'sess-1', provider: 'claude-sdk' }],
     sessionStates: { 'sess-1': { ...base, ...overrides } },
     sessionNotifications: [],
+    serverErrors: [],
     socket: null,
   } as never);
+  useConnectionLifecycleStore.setState({ connectionPhase: 'connected' } as never);
 }
 
 function activeState(): SessionState {
@@ -170,7 +173,7 @@ describe('#6308 — sendInterrupt does not report a phantom send on a closing so
   beforeEach(() => { warn = jest.spyOn(console, 'warn').mockImplementation(() => {}); });
   afterEach(() => { warn.mockRestore(); });
 
-  it('falls back to the offline queue (returns queued, not sent) when the send throws', () => {
+  it('returns false (not sent, not queued) and tells the person when the send throws (#9732)', () => {
     const socket = closingSocket();
     seedSession({
       streamingMessageId: 'live-1',
@@ -181,10 +184,12 @@ describe('#6308 — sendInterrupt does not report a phantom send on a closing so
     const result = useConnectionStore.getState().sendInterrupt();
 
     expect(socket.send).toHaveBeenCalledTimes(1);
-    // The interrupt is queueable (5s TTL) — a failed live send routes to the
-    // offline queue so it retries on reconnect, instead of the pre-fix 'sent' lie.
-    expect(result).toBe('queued');
-    expect(result).not.toBe('sent');
+    // #9732: an interrupt is delivered now or not at all. Not the pre-fix 'sent' lie, and not
+    // held for a reconnect either: it would land seconds late on a turn that may be over.
+    expect(result).toBe(false);
+    expect(_testQueueInternals.getQueue()).toHaveLength(0);
+    expect(useConnectionStore.getState().serverErrors.map((e) => e.message))
+      .toEqual(['Stop was not sent. The turn may still be running.']);
   });
 });
 

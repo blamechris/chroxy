@@ -4,8 +4,9 @@
  * Two failure modes are covered:
  *  1. Queue overflow: the 11th message (QUEUE_MAX_SIZE = 10) was dropped and
  *     enqueueMessage returned false with no user-visible signal.
- *  2. TTL expiry on drain: a queued `interrupt` (5s TTL) could expire while a
- *     longer reconnect backoff ran, evaporating without trace.
+ *  2. TTL expiry on drain: a queued message could expire while a longer
+ *     reconnect backoff ran, evaporating without trace. (An `interrupt` is no
+ *     longer queueable at all since #9732.)
  *
  * Both now surface a `system` message into the transcript of the session the
  * dropped action belonged to (the queued payload's `sessionId`), falling back
@@ -167,25 +168,18 @@ describe('offline queue silent-drop surfacing (#5633)', () => {
     expect(sessionMessages('sess-1')).toHaveLength(0);
   });
 
-  it('uses interrupt-specific copy on overflow, distinct from the message copy (#5633)', () => {
-    const { store, sessionMessages } = makeStore({
+  it('refuses an interrupt outright: never queued, so never an overflow notice (#9732)', () => {
+    const { store, added, sessionMessages } = makeStore({
       activeSessionId: 'sess-1',
       sessionIds: ['sess-1'],
     });
     setStore(store as any);
 
-    // Fill the queue with interrupts targeting sess-1, then overflow with one.
-    for (let i = 0; i < 10; i++) {
-      enqueueMessage('interrupt', { type: 'interrupt', sessionId: 'sess-1' });
+    for (let i = 0; i < 12; i++) {
+      expect(enqueueMessage('interrupt', { type: 'interrupt', sessionId: 'sess-1' })).toBe(false);
     }
-    expect(enqueueMessage('interrupt', { type: 'interrupt', sessionId: 'sess-1' })).toBe(false);
-
-    const notices = sessionMessages('sess-1');
-    expect(notices).toHaveLength(1);
-    expect(notices[0].content).toMatch(/interrupt/i);
-    expect(notices[0].content).toMatch(/deliver/i);
-    // The interrupt copy must NOT call the dropped action a "message".
-    expect(notices[0].content).not.toMatch(/your message/i);
+    expect(added).toHaveLength(0);
+    expect(sessionMessages('sess-1')).toHaveLength(0);
   });
 
   it('does NOT surface anything for non-queueable (excluded / no-TTL) types', () => {
@@ -199,50 +193,21 @@ describe('offline queue silent-drop surfacing (#5633)', () => {
     expect(added).toHaveLength(0);
   });
 
-  it('surfaces a dropped interrupt when its TTL expires before drain', () => {
+  it('an interrupt is never held, so nothing expires or is sent on drain (#9732)', () => {
     jest.useFakeTimers();
     const { store, added } = makeStore();
     setStore(store as any);
 
-    expect(enqueueMessage('interrupt', { type: 'interrupt' })).toBe('queued');
-    expect(added).toHaveLength(0);
-
-    // Advance past the interrupt's 5s TTL, then drain.
+    expect(enqueueMessage('interrupt', { type: 'interrupt' })).toBe(false);
     jest.advanceTimersByTime(6_000);
     const socket = { send: jest.fn(), readyState: 1 } as unknown as WebSocket;
     drainMessageQueue(socket);
 
-    expect(added).toHaveLength(1);
-    expect(added[0].type).toBe('system');
-    expect(added[0].content).toMatch(/interrupt expired/i);
-    // The dead interrupt must NOT have been sent.
+    expect(added).toHaveLength(0);
     expect((socket as any).send).not.toHaveBeenCalled();
   });
 
-  it('routes a TTL-expired interrupt notice to the payload session, not the active one (#5633)', () => {
-    jest.useFakeTimers();
-    // Active session is sess-1, but the interrupt was fired against sess-2.
-    const { store, added, sessionMessages } = makeStore({
-      activeSessionId: 'sess-1',
-      sessionIds: ['sess-1', 'sess-2'],
-    });
-    setStore(store as any);
-
-    enqueueMessage('interrupt', { type: 'interrupt', sessionId: 'sess-2' });
-    jest.advanceTimersByTime(6_000);
-    const socket = { send: jest.fn(), readyState: 1 } as unknown as WebSocket;
-    drainMessageQueue(socket);
-
-    // Notice landed in sess-2, not the active sess-1.
-    const target = sessionMessages('sess-2');
-    expect(target).toHaveLength(1);
-    expect(target[0].content).toMatch(/interrupt expired/i);
-    // Negative control: active fallback + sess-1 untouched.
-    expect(added).toHaveLength(0);
-    expect(sessionMessages('sess-1')).toHaveLength(0);
-  });
-
-  it('uses distinct copy for an expired message vs an expired interrupt (#5633)', () => {
+  it('an expired queued message gets the message-expired notice, with no interrupt wording (#5633)', () => {
     jest.useFakeTimers();
     const { store, added } = makeStore();
     setStore(store as any);

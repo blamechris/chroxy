@@ -2915,7 +2915,27 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
       adapter.updateSession(msg.sessionId, (session) => {
         const inputDeliveries = applyInputAcknowledgement(session.inputDeliveries ?? {}, msg)
         const delivery = inputDeliveries[msg.clientMessageId]
-        if (!isRetrySafeNotDispatched(delivery)) return { inputDeliveries } as Partial<S>
+        if (!isRetrySafeNotDispatched(delivery)) {
+          // #9800: an acknowledgement that says the daemon DISPATCHED the input (the session was
+          // idle, so there was nothing to queue behind) or REFUSED it names a message the daemon
+          // does not hold in its outgoing queue. A client that showed it as Queued on a guess that
+          // a turn was running has no `message_queued` / `message_dequeued` coming for it: this
+          // acknowledgement is the only word it gets, so the badge leaves with it. The message
+          // itself stays an ordinary sent message (the failure that follows is the daemon's own
+          // error row). An entry the daemon DID queue is acknowledged `queued`, and the flush of
+          // it is never acknowledged a second time (the first final admission is the only one).
+          const notQueued = delivery?.delivery === 'dispatch_started' || delivery?.delivery === 'not_dispatched'
+          // Only a `pending` entry (the client's own guess) goes: a `confirmed` one is announced by the
+          // daemon's `message_queued`, so only its `message_dequeued` or the snapshot may remove it (a
+          // re-used id must not take the badge off a message the daemon really holds).
+          const heldHere = notQueued && session.queuedMessages?.some(
+            item => item.clientMessageId === msg.clientMessageId && item.status === 'pending')
+          if (!heldHere) return { inputDeliveries } as Partial<S>
+          return {
+            inputDeliveries,
+            queuedMessages: session.queuedMessages?.filter(item => item.clientMessageId !== msg.clientMessageId),
+          } as Partial<S>
+        }
         const ownedPendingTurn = session.pendingClientMessageId === msg.clientMessageId
         return {
           inputDeliveries,

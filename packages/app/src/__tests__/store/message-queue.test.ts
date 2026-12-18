@@ -113,25 +113,27 @@ describe('offline message queue (#5635)', () => {
       expect(_testQueueInternals.getQueue()).toHaveLength(0);
     });
 
-    it('drops only the entries past their own TTL (interrupt 5s vs input 60s)', () => {
-      _testQueueInternals.enqueue('interrupt', { type: 'interrupt' });
+    it('drops only the entries past their own TTL, and an interrupt never gets in (#9732)', () => {
+      expect(_testQueueInternals.enqueue('interrupt', { type: 'interrupt' })).toBe(false);
+      _testQueueInternals.enqueue('input', { type: 'input', data: 'old' });
+      jest.advanceTimersByTime(40_000);
       _testQueueInternals.enqueue('input', { type: 'input', data: 'fresh' });
 
-      // Past interrupt's 5s TTL but well within input's 60s TTL.
-      jest.advanceTimersByTime(6_000);
+      // The first input is past its 60s TTL, the second is not.
+      jest.advanceTimersByTime(30_000);
 
       const { socket, sent } = recordingSocket();
       _testQueueInternals.drain(socket);
 
-      // Only the still-valid input survives; the interrupt is dropped.
+      // Only the still-valid input survives.
       expect(sent).toHaveLength(1);
       expect(sent[0]).toEqual({ type: 'input', data: 'fresh' });
       expect(_testQueueInternals.getQueue()).toHaveLength(0);
     });
 
     it('clears the queue even when every entry is expired', () => {
-      _testQueueInternals.enqueue('interrupt', { type: 'interrupt' });
-      jest.advanceTimersByTime(10_000);
+      _testQueueInternals.enqueue('input', { type: 'input', data: 'old' });
+      jest.advanceTimersByTime(61_000);
 
       const { socket, sent } = recordingSocket();
       _testQueueInternals.drain(socket);
@@ -151,8 +153,8 @@ describe('offline message queue (#5635)', () => {
       expect(
         _testQueueInternals.enqueue('permission_response', { type: 'permission_response', allow: true }),
       ).toBe(false);
-      // `interrupt` IS still queueable — use it to exercise mixed-type FIFO.
-      _testQueueInternals.enqueue('interrupt', { type: 'interrupt' });
+      // `interrupt` is not queueable either (#9732): it is refused, not held.
+      expect(_testQueueInternals.enqueue('interrupt', { type: 'interrupt' })).toBe(false);
       _testQueueInternals.enqueue('input', { type: 'input', data: 'second' });
 
       // Within all TTLs.
@@ -163,7 +165,6 @@ describe('offline message queue (#5635)', () => {
 
       expect(sent).toEqual([
         { type: 'input', data: 'first' },
-        { type: 'interrupt' },
         { type: 'input', data: 'second' },
       ]);
       expect(_testQueueInternals.getQueue()).toHaveLength(0);

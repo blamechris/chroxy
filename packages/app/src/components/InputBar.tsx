@@ -86,6 +86,13 @@ export interface InputBarProps {
   /** Inhibit submission without disabling draft editing or attachments. */
   sendInhibited?: boolean;
   sendStatus?: string;
+  /**
+   * #9732 — why Stop is disabled while the app is not connected, worded for Stop (store-core's
+   * `deriveStopDisabledReason`, the dashboard's sentences). Shown as visible text while a turn is
+   * active and `disabled` is set. An interrupt that cannot reach the server is refused, never held
+   * for a reconnect.
+   */
+  interruptStatus?: string;
   slashCommands?: SlashCommand[];
   /**
    * Chat redesign #6391 (mobile): current chat-activity state, used to tint the
@@ -167,6 +174,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   disabledPlaceholder,
   sendInhibited = false,
   sendStatus,
+  interruptStatus,
   slashCommands = [],
   activityState = 'idle',
   queuedCount = 0,
@@ -450,6 +458,11 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           {sendStatus}
         </Text>
       ) : null}
+      {turnActive && disabled && interruptStatus ? (
+        <Text style={styles.sendStatus} accessibilityRole="text" testID="composer-stop-status">
+          {interruptStatus}
+        </Text>
+      ) : null}
       <View style={styles.inputRow}>
         <HintPressable
           style={styles.enterModeToggle}
@@ -542,6 +555,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
             disabled={disabled}
             accessibilityRole="button"
             accessibilityLabel="Interrupt Claude"
+            accessibilityHint={disabled ? interruptStatus : undefined}
             accessibilityState={a11yDisabled}
             testID="chat-stop-button"
           >
