@@ -107,6 +107,16 @@ export interface InputBarProps {
   filePickerFiles?: FilePickerItem[] | null
   /** #6823 — MCP-server resources surfaced in the `@`-picker (BYOK sessions). */
   mcpResources?: MCPResourceItem[] | null
+  /**
+   * #6975 — choosing an MCP resource in the `@`-picker attaches its CONTENT: the
+   * parent fetches it and adds it to the composer as a chip, and the typed `@…`
+   * token is removed rather than replaced by the URI. When omitted the picker
+   * keeps its earlier behaviour and types the URI.
+   */
+  onAttachMcpResource?: (resource: MCPResourceItem) => void
+  /** #6975 — resources being fetched for this composer; each shows a cancellable chip. */
+  pendingMcpResources?: { id: string; label: string }[]
+  onCancelMcpResource?: (id: string) => void
   onFileTrigger?: () => void
   attachments?: FileAttachment[]
   onRemoveAttachment?: (path: string) => void
@@ -157,7 +167,7 @@ export interface InputBarProps {
    * If the prop is omitted, paste behaviour is unchanged. */
   onLargePaste?: (text: string) => string
   /** #3797 — chips for collapsed pastes currently in the composer. */
-  pastedTextBlocks?: { id: number; content: string; label?: string; secretWarning?: boolean }[]
+  pastedTextBlocks?: { id: number; content: string; label?: string; source?: 'mcp-resource'; secretWarning?: boolean }[]
   /** #3797 — click handler for the eye / chip body (open the inspect modal). */
   onInspectPastedText?: (id: number) => void
   /** #3797 — × handler that removes the chip and strips the inline marker. */
@@ -269,7 +279,7 @@ function autoResizeComposer(el: HTMLTextAreaElement): void {
   el.style.height = assignedHeight + 'px'
 }
 
-export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendStatus, interruptStatus, isBusy, isStreaming, chatActivityState, queuedCount, placeholder, filePickerFiles, mcpResources, onFileTrigger, attachments, onRemoveAttachment, slashCommands, onSlashTrigger, onImagePaste, onImageDrop, onAttachFiles, imageAttachments, onRemoveImage, onFileAttach, controlledValue, onValueChange, sendOnEnter, voiceInput, onEvaluate, onLargePaste, pastedTextBlocks, onInspectPastedText, onRemovePastedText, userMessageHistory, highlightThinkingKeywords }: InputBarProps) {
+export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendStatus, interruptStatus, isBusy, isStreaming, chatActivityState, queuedCount, placeholder, filePickerFiles, mcpResources, onAttachMcpResource, pendingMcpResources, onCancelMcpResource, onFileTrigger, attachments, onRemoveAttachment, slashCommands, onSlashTrigger, onImagePaste, onImageDrop, onAttachFiles, imageAttachments, onRemoveImage, onFileAttach, controlledValue, onValueChange, sendOnEnter, voiceInput, onEvaluate, onLargePaste, pastedTextBlocks, onInspectPastedText, onRemovePastedText, userMessageHistory, highlightThinkingKeywords }: InputBarProps) {
   const [internalValue, setInternalValue] = useState('')
   const value = controlledValue !== undefined ? controlledValue : internalValue
   const writeValue = onValueChange || setInternalValue
@@ -493,13 +503,19 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
     setFileSelectedIndex(0)
   }, [insertAtTrigger, onFileAttach])
 
-  // #6823 — selecting an MCP resource inserts its URI as an @-reference. Content
-  // retrieval (resources/read) is a separate slice; this is listing + insert.
-  const selectResource = useCallback((uri: string) => {
-    insertAtTrigger(uri)
+  // #6823 — selecting an MCP resource. #6975: when the parent can attach it, the
+  // typed `@…` token is removed and the parent fetches the content into a chip;
+  // otherwise the URI is inserted as an @-reference, as before.
+  const selectResource = useCallback((resource: MCPResourceItem) => {
+    if (onAttachMcpResource) {
+      insertAtTrigger('')
+      onAttachMcpResource(resource)
+    } else {
+      insertAtTrigger(resource.uri)
+    }
     setFilePickerOpen(false)
     setFileSelectedIndex(0)
-  }, [insertAtTrigger])
+  }, [insertAtTrigger, onAttachMcpResource])
 
   // Flat-index selection over the RENDERED rows: capped files [0..C), then
   // resources [C..C+M) — C = visibleFileCount (#6844 review).
@@ -510,7 +526,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
       return
     }
     const r = filteredResources[idx - visibleFileCount]
-    if (r) selectResource(r.uri)
+    if (r) selectResource(r)
   }, [filteredFiles, visibleFileCount, filteredResources, selectFile, selectResource])
 
   // The palette is only live while it is open AND the value still starts with
@@ -1434,6 +1450,24 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
           ))}
         </div>
       )}
+      {pendingMcpResources && pendingMcpResources.length > 0 && (
+        <div className="attachment-chips mcp-resource-pending-chips" data-testid="mcp-resource-pending-chips">
+          {pendingMcpResources.map(p => (
+            <span key={p.id} className="attachment-chip" data-testid="mcp-resource-pending-chip" role="status">
+              <span className="chip-filename">Fetching MCP resource · {p.label}…</span>
+              <button
+                type="button"
+                className="chip-remove"
+                data-testid="mcp-resource-pending-cancel"
+                aria-label={`Cancel fetching ${p.label}`}
+                onClick={() => onCancelMcpResource?.(p.id)}
+              >
+                &times;
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
       {pastedTextBlocks && pastedTextBlocks.length > 0 && (
         <div className="attachment-chips pasted-text-chips" data-testid="pasted-text-chips">
           {pastedTextBlocks.map(block => {
@@ -1448,6 +1482,7 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
                 lineCount={lineCount}
                 charCount={block.content.length}
                 label={block.label}
+                source={block.source}
                 secretWarning={block.secretWarning}
                 onInspect={onInspectPastedText ?? (() => {})}
                 onRemove={onRemovePastedText ?? (() => {})}

@@ -66,9 +66,22 @@ export const CLIENT_CAPABILITIES = {
   // card, no running tool, no terminal line). A delta replay sends one for a card the
   // client received before the server learned the input. A client without it is sent
   // none, so its card stays without the input until a full replay, as before.
-  desktop: ['console', 'environment_panel', 'agent_monitor', 'diff_viewer', 'voice_input', 'input_context_v1', 'permission_outcome_stopped_v1', 'history_error_replay_v1', 'history_thinking_replay_v1', 'history_question_superseded_v1', 'history_inflight_reply_v1', 'paired_credential_confirmation_v1', 'history_tool_input_backfill_v1'] as const,
+  //
+  // `mcp_resource_read_v1` (#6975): the client sends `mcp_resource_read` and handles the
+  // `mcp_resource_content` answer (the dashboard's `@`-picker attaches an MCP resource's
+  // text). A client without it is answered with an error and never sent the reply type.
+  desktop: ['console', 'environment_panel', 'agent_monitor', 'diff_viewer', 'voice_input', 'input_context_v1', 'permission_outcome_stopped_v1', 'history_error_replay_v1', 'history_thinking_replay_v1', 'history_question_superseded_v1', 'history_inflight_reply_v1', 'paired_credential_confirmation_v1', 'history_tool_input_backfill_v1', 'mcp_resource_read_v1'] as const,
   mobile: ['push_notifications', 'biometric_lock', 'voice_input', 'live_activity', 'input_context_v1', 'permission_outcome_stopped_v1', 'history_error_replay_v1', 'history_thinking_replay_v1', 'history_question_superseded_v1', 'history_inflight_reply_v1', 'paired_credential_confirmation_v1', 'history_tool_input_backfill_v1'] as const,
 } as const
+
+/**
+ * #6975: the most characters of an MCP resource's text the daemon returns for one
+ * `mcp_resource_read`. Half of the 100,000-character `data` cap of one `input`
+ * message (`InputSchema`), so the text plus a source line, whatever the person types
+ * around it and other attachments still fit one message. Text over it is refused,
+ * never cut. The same figure bounds a terminal excerpt in the dashboard.
+ */
+export const MCP_RESOURCE_TEXT_MAX_CHARS = 50_000
 
 /**
  * Minimum protocol version the server will accept from clients.

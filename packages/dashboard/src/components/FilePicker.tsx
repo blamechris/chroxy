@@ -28,7 +28,7 @@ export interface FilePickerProps {
   /** #6823 — MCP-server resources surfaced alongside project files. */
   resources?: MCPResourceItem[] | null
   /** #6823 — called with the resource URI when a resource row is chosen. */
-  onSelectResource?: (uri: string) => void
+  onSelectResource?: (resource: MCPResourceItem) => void
 }
 
 /**
@@ -147,7 +147,7 @@ export function FilePicker({
               aria-selected={idx === selectedIndex}
               className={`file-picker-item${idx === selectedIndex ? ' selected' : ''}`}
               data-testid="file-picker-resource"
-              onClick={() => onSelectResource?.(res.uri)}
+              onClick={() => onSelectResource?.(res)}
             >
               <span className="file-picker-path">{res.name}</span>
               <span className="file-picker-resource-meta">{res.server}</span>

@@ -210,6 +210,7 @@ const DASHBOARD_ONLY = new Set<string>([
   'permission_audit_result',    // #6772 query_permission_audit reply — dashboard SettingsPanel "Permission history"; first client caller, dashboard-only for v1 (mobile PermissionHistory reads the chat transcript, not this wire query)
   'agent_detail',               // #6777 reply to get_agent_detail — dashboard Agents tab detail dialog; dashboard-only for v1, the mobile app has no agent detail view yet
   'memory_stack_result',        // #6867 (epic #6760) reply to memory_read — dashboard memory panel (merged CLAUDE.md hierarchy + provenance); dashboard-only for v1, mobile parity is the sibling slice #6870
+  'mcp_resource_content',       // #6975 reply to mcp_resource_read — dashboard `@`-picker attaches an MCP resource's text; dashboard-only, the mobile app has no resource picker and never advertises mcp_resource_read_v1
   // permission_input removed — the mobile app now handles it too (#6543 PR-4,
   // the pre-write-diff mobile parity fast-follow), so it is no longer
   // dashboard-only. Both clients dispatch it into `permissionInputs[requestId]`.

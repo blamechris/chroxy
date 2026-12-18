@@ -168,6 +168,28 @@ export declare const ServerMemoryStackResultSchema: z.ZodObject<{
     error: z.ZodNullable<z.ZodString>;
     requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
+export declare const MCP_RESOURCE_READ_ERROR_CODES: readonly ["not_supported", "session_not_found", "not_listed", "too_large", "binary", "empty", "timeout", "read_failed"];
+export declare const ServerMcpResourceContentSchema: z.ZodObject<{
+    type: z.ZodLiteral<"mcp_resource_content">;
+    requestId: z.ZodString;
+    server: z.ZodString;
+    uri: z.ZodString;
+    sessionId: z.ZodOptional<z.ZodString>;
+    text: z.ZodNullable<z.ZodString>;
+    mimeType: z.ZodOptional<z.ZodString>;
+    omittedBinaryParts: z.ZodOptional<z.ZodNumber>;
+    error: z.ZodNullable<z.ZodString>;
+    code: z.ZodOptional<z.ZodEnum<{
+        timeout: "timeout";
+        not_supported: "not_supported";
+        session_not_found: "session_not_found";
+        not_listed: "not_listed";
+        too_large: "too_large";
+        binary: "binary";
+        empty: "empty";
+        read_failed: "read_failed";
+    }>>;
+}, z.core.$strip>;
 export declare const ServerAgentDetailSchema: z.ZodObject<{
     type: z.ZodLiteral<"agent_detail">;
     name: z.ZodString;

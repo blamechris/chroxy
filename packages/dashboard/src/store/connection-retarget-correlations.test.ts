@@ -297,3 +297,39 @@ describe('#9218 close / error / disconnect still clear the same set', () => {
     expect(armed.evaluator.error).toContain('Disconnected')
   })
 })
+
+describe('#6975 a pending MCP resource read ends with its socket (no full teardown)', () => {
+  function startRead() {
+    const outcomes: Array<{ ok: boolean; code?: string }> = []
+    const started = useConnectionStore.getState().requestMcpResourceRead(
+      { server: 'stub', uri: 'file:///notes.md' },
+      o => outcomes.push(o),
+    )
+    expect(started).not.toBeNull()
+    return outcomes
+  }
+
+  it('the socket closing settles the wait as refused at once, and a new socket can start another', async () => {
+    const a = await authenticated(URL_A)
+    const outcomes = startRead()
+    expect(outcomes).toEqual([])
+    a.readyState = 3
+    a.onclose?.()
+    expect(outcomes).toHaveLength(1)
+    expect(outcomes[0]).toMatchObject({ ok: false, code: 'disconnected' })
+    // A new socket opens without disconnect(): its read is its own wait.
+    const b = await authenticated(URL_B)
+    expect(b).not.toBe(a)
+    const next = startRead()
+    expect(next).toEqual([])
+    expect(outcomes).toHaveLength(1)
+  })
+
+  it('replacing a live socket settles the wait too', async () => {
+    await authenticated(URL_A)
+    const outcomes = startRead()
+    useConnectionStore.getState().connect(URL_B, 'tok')
+    expect(outcomes).toHaveLength(1)
+    expect(outcomes[0]).toMatchObject({ ok: false, code: 'disconnected' })
+  })
+})

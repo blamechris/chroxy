@@ -6645,6 +6645,112 @@ describe('Send terminal selection to the agent (#8312)', () => {
     })
   })
 
+  // #6975: an attached block fits when it is added, then the person types past the
+  // cap. Send checks the message that would really go out (blocks expanded).
+  describe('Send checks the expanded message against the input cap (#6975)', () => {
+    const H = HEADER.length + 1
+    const SEL = 50_000
+    const SEND_CAP = 100_000
+    const cases = (extra: number) => {
+      const ctx = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
+      expect(ctx.send({ source: 'tui', target: 'tui', selection: 'x'.repeat(SEL) }).ok).toBe(true)
+      const marker = ctx.box().value
+      const typed = 'a'.repeat(SEND_CAP - 1 - H - SEL + extra)
+      fireEvent.change(ctx.box(), { target: { value: `${typed} ${marker}` } })
+      addServerErrorMock.mockClear()
+      return { ...ctx, marker, draft: ctx.box().value }
+    }
+
+    it('over the cap: nothing reaches the socket, the draft and chip stay, one reason with both numbers', () => {
+      const { sendInput, box, draft } = cases(1)
+      fireEvent.keyDown(box(), { key: 'Enter' })
+      expect(sendInput).not.toHaveBeenCalled()
+      expect(box().value).toBe(draft)
+      expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
+      expect(addServerErrorMock).toHaveBeenCalledTimes(1)
+      const msg = addServerErrorMock.mock.calls[0]![0]
+      expect(msg).toContain('100,001')
+      expect(msg).toContain('100,000')
+    })
+
+    it('over the cap with a PASTED block: nothing is sent and the composer is unchanged', () => {
+      const ctx = setup([mk('c1', 'Chat One', 'claude-sdk')], 'c1')
+      fireEvent.paste(ctx.box(), { clipboardData: { files: [], items: [], getData: (t: string) => (t === 'text/plain' ? 'p\n'.repeat(40) : '') } })
+      expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
+      const marker = ctx.box().value
+      fireEvent.change(ctx.box(), { target: { value: `${'a'.repeat(100_000)} ${marker}` } })
+      const draft = ctx.box().value
+      addServerErrorMock.mockClear()
+      fireEvent.keyDown(ctx.box(), { key: 'Enter' })
+      expect(ctx.sendInput).not.toHaveBeenCalled()
+      expect(ctx.box().value).toBe(draft)
+      expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
+      expect(addServerErrorMock).toHaveBeenCalledTimes(1)
+    })
+
+    it('over the cap with an MCP RESOURCE block: nothing is sent and the composer is unchanged', () => {
+      const settlers: Array<(o: unknown) => void> = []
+      const ctx = setup([mk('c1', 'Chat One', 'claude-sdk')], 'c1')
+      stateOverrides = {
+        ...stateOverrides,
+        filePickerFiles: [],
+        mcpResources: [{ uri: 'file:///notes.md', name: 'notes', server: 'stub' }],
+        requestMcpResourceRead: vi.fn((_args: unknown, onSettled: (o: unknown) => void) => { settlers.push(onSettled); return { requestId: 'r1', sessionId: 'c1' } }),
+      }
+      ctx.view.rerender(<App />)
+      fireEvent.change(ctx.box(), { target: { value: '@notes' } })
+      fireEvent.keyDown(ctx.box(), { key: 'Enter' })
+      expect(settlers).toHaveLength(1)
+      act(() => settlers[0]!({ ok: true, text: 'r'.repeat(50_000), omittedBinaryParts: 0 }))
+      ctx.view.rerender(<App />)
+      expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
+      const marker = ctx.box().value.trim()
+      fireEvent.change(ctx.box(), { target: { value: `${'a'.repeat(60_000)} ${marker}` } })
+      const draft = ctx.box().value
+      addServerErrorMock.mockClear()
+      fireEvent.keyDown(ctx.box(), { key: 'Enter' })
+      expect(ctx.sendInput).not.toHaveBeenCalled()
+      expect(ctx.box().value).toBe(draft)
+      expect(screen.getByTestId('pasted-text-chip-1')).toBeInTheDocument()
+      expect(addServerErrorMock).toHaveBeenCalledTimes(1)
+    })
+
+    it('exactly at the cap: sent, with the block expanded', () => {
+      const { sendInput, box } = cases(0)
+      fireEvent.keyDown(box(), { key: 'Enter' })
+      expect(sendInput).toHaveBeenCalledTimes(1)
+      expect(sendInput.mock.calls[0]![0]).toHaveLength(SEND_CAP)
+      expect(addServerErrorMock).not.toHaveBeenCalled()
+    })
+  })
+
+  // #6975: a `# ` draft that holds an attached block is a message, not a memory note.
+  describe('the # memory shortcut and attached blocks (#6975)', () => {
+    it('a # draft holding a block is sent as one expanded message and saves nothing to memory', () => {
+      const appendMemory = vi.fn(() => true)
+      const ctx = setup([mk('sh', 'Shell', 'user-shell'), mk('c1', 'Chat One', 'claude-sdk')], 'sh')
+      stateOverrides = { ...stateOverrides, appendMemory }
+      expect(ctx.send({ source: 'sh', target: 'c1' }).ok).toBe(true)
+      const marker = ctx.box().value
+      fireEvent.change(ctx.box(), { target: { value: `# summarize ${marker}` } })
+      fireEvent.keyDown(ctx.box(), { key: 'Enter' })
+      expect(appendMemory).not.toHaveBeenCalled()
+      expect(ctx.sendInput).toHaveBeenCalledTimes(1)
+      expect(ctx.sendInput.mock.calls[0]![0]).toBe(`# summarize ${HEADER}\n${SELECTION}`)
+    })
+
+    it('a plain # note still goes to memory and sends nothing', () => {
+      const appendMemory = vi.fn(() => true)
+      const ctx = setup([mk('c1', 'Chat One', 'claude-sdk')], 'c1')
+      stateOverrides = { ...stateOverrides, appendMemory }
+      ctx.view.rerender(<App />)
+      fireEvent.change(ctx.box(), { target: { value: '# remember the port' } })
+      fireEvent.keyDown(ctx.box(), { key: 'Enter' })
+      expect(appendMemory).toHaveBeenCalledWith('remember the port')
+      expect(ctx.sendInput).not.toHaveBeenCalled()
+    })
+  })
+
   it('warns on secret-shaped text before send and never rewrites it', () => {
     const { sendInput, box, send } = setup([mk('tui', 'Shell', 'claude-tui')], 'tui')
     // Assembled at run time: no credential-looking literal in the source.
