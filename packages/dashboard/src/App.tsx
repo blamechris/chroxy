@@ -2501,7 +2501,14 @@ export function App() {
     // terminal and a leading `#` is a shell comment, not a memory command —
     // mirrors the mobile SessionScreen `!hasTerminal` guard. The confirmation
     // lands via the `append_memory_result` ack.
-    if (!isPtyProvider && allFiles.length === 0 && imageAttachments.length === 0) {
+    // A draft that holds an attached block (paste, terminal excerpt, MCP resource)
+    // is a message, not a note: saving it would store the literal marker and then
+    // drop the block's text (#6975). It goes on to the expansion and the cap check.
+    const draftSid = activeSessionId
+    const draftBlocks = draftSid ? pastedTextBlocksRef.current.get(draftSid) ?? [] : []
+    const holdsBlock = draftBlocks.length > 0
+      && expandPasteMarkers(text, new Map(draftBlocks.map(b => [b.id, b.content]))) !== text
+    if (!isPtyProvider && !holdsBlock && allFiles.length === 0 && imageAttachments.length === 0) {
       const memory = parseMemoryAppend(text)
       if (memory.isMemory) {
         const sent = appendMemory(memory.note)

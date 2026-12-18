@@ -90,6 +90,18 @@ describe('InputBar attach button', () => {
     expect(chipRule.includes('min-width: 44px')).toBe(true)
     expect(chipRule.includes('min-height: 44px')).toBe(true)
   })
+
+  it('gives the pending-resource cancel and the block chip controls a 44px hit area (#6975)', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const css = fs.readFileSync(path.resolve(__dirname, '../theme/components.css'), 'utf8')
+    const cancel = /\.mcp-resource-pending-chips \.chip-remove\s*\{([^}]*)\}/.exec(css)?.[1] ?? ''
+    expect(cancel.includes('min-width: 44px')).toBe(true)
+    expect(cancel.includes('min-height: 44px')).toBe(true)
+    const blockButtons = /\.pasted-text-chip button\s*\{([^}]*)\}/.exec(css)?.[1] ?? ''
+    expect(blockButtons.includes('min-width: 44px')).toBe(true)
+    expect(blockButtons.includes('min-height: 44px')).toBe(true)
+  })
 })
 
 describe('InputBar picking files', () => {

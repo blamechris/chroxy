@@ -7282,6 +7282,21 @@ button.sidebar-token-view-session-row:hover {
   min-height: 44px;
 }
 
+/* #6975: the pending-resource Cancel is the only way to end a paused Send early,
+   and the collapsed-block chip's open and remove controls carry the MCP resource;
+   each keeps the 44px hit area the document chips have. */
+.mcp-resource-pending-chips .chip-remove {
+  flex-shrink: 0;
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.pasted-text-chip button {
+  min-width: 44px;
+  min-height: 44px;
+  justify-content: center;
+}
+
 /* Attach rejections (#6763) — plain text, announced by role="alert". */
 .input-bar-attach-notice {
   width: 100%;
