@@ -17,6 +17,10 @@
  * Compact native checkboxes — no extra deps. Accessibility comes from
  * the label association.
  */
+import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from 'react'
+import { captureOpener, consumeEscape, getTabbables, restoreOpener } from '../hooks/useModalOverlay'
+import { isFreshKeyPress } from '../utils/keyboard'
+import { isImeComposing } from '../utils/ime'
 import type { PendingCommunitySkill, PendingTrustGrant, SessionSkillInfo } from '../store/types'
 
 export interface SkillsPanelProps {
@@ -148,6 +152,46 @@ export function SkillsPanel({
   pendingTrustGrants,
   onClose,
 }: SkillsPanelProps) {
+  // A popover, not a modal dialog (#9775): it hangs off the header menu, has no
+  // backdrop and leaves the page behind it usable, so it does not trap Tab and is
+  // not `aria-modal`. Focus moves in when it opens, Escape closes it, Tab off
+  // either end closes it, and focus goes back to the control it was opened from.
+  const panelRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const panel = panelRef.current
+    if (!panel) return
+    const opener = captureOpener()
+    const first = getTabbables(panel)[0]
+    if (first) {
+      first.focus()
+    } else {
+      panel.focus()
+    }
+    return () => restoreOpener(opener, panel)
+  }, [])
+
+  const handlePanelKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (isImeComposing(e)) return
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      // React runs this before any document-level Escape handler (the permission
+      // prompt's deny): mark it handled so a pending prompt is not also denied.
+      consumeEscape(e.nativeEvent)
+      // A held Escape auto-repeats; one press closes once.
+      if (!isFreshKeyPress(e)) return
+      onClose()
+      return
+    }
+    if (e.key === 'Tab' && !e.ctrlKey && !e.altKey && !e.metaKey && panelRef.current) {
+      const stops = getTabbables(panelRef.current)
+      const edge = e.shiftKey ? stops[0] : stops[stops.length - 1]
+      if (stops.length === 0 || e.target === edge) {
+        e.preventDefault()
+        onClose()
+      }
+    }
+  }
+
   // Auto skills are always active and live above manual ones (visual
   // hierarchy: "always-on" first, "operator-controlled" below).
   const autoSkills = (skills || []).filter(s => s.activation !== 'manual')
@@ -202,7 +246,15 @@ export function SkillsPanel({
   }
 
   return (
-    <div className="skills-panel" data-testid="skills-panel" role="dialog" aria-label="Skills">
+    <div
+      ref={panelRef}
+      className="skills-panel"
+      data-testid="skills-panel"
+      role="dialog"
+      aria-label="Skills"
+      tabIndex={-1}
+      onKeyDown={handlePanelKeyDown}
+    >
       <div className="skills-panel-header">
         <h3>Skills</h3>
         <button

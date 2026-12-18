@@ -1,0 +1,208 @@
+/**
+ * #9775: the Keyboard Shortcuts overlay and the command palette keep Tab inside
+ * (they are not built on Modal), and the Skills panel is a popover that closes on
+ * Escape. Escape in any of them never reaches the composer's interrupt.
+ *
+ * jsdom does not move focus on Tab, so each Tab is checked two ways: the keydown
+ * was prevented (the trap took over, so the browser's own move is cancelled) and
+ * focus is where the trap put it. What only a real browser can confirm (the real
+ * Tab order, the keydown order between React and document listeners) is the
+ * coordinator's browser check.
+ */
+import { useState } from 'react'
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react'
+import { ShortcutHelp } from './ShortcutHelp'
+import { CommandPalette, type Command } from './CommandPalette'
+import { SkillsPanel } from './SkillsPanel'
+import { InputBar } from './InputBar'
+
+afterEach(cleanup)
+
+const shortcuts = [{ keys: 'Cmd+N', description: 'New session', section: 'Global' }]
+const commands: Command[] = [
+  { id: 'a', name: 'Alpha', category: 'Cat', action: vi.fn() },
+  { id: 'b', name: 'Beta', category: 'Cat', action: vi.fn() },
+]
+const skills = [{ name: 'manual-1', activation: 'manual' as const, active: false }]
+
+type Kind = 'shortcuts' | 'palette' | 'skills'
+
+/** An opener button, the page behind it (a composer), and one overlay. */
+function Page({ kind, onInterrupt = vi.fn(), onClose = vi.fn() }: { kind: Kind; onInterrupt?: () => void; onClose?: () => void }) {
+  const [open, setOpen] = useState(false)
+  const close = () => { onClose(); setOpen(false) }
+  return (
+    <div>
+      <button type="button" data-testid="opener" onClick={() => setOpen(true)}>open</button>
+      <InputBar onSend={vi.fn()} onInterrupt={onInterrupt} isStreaming />
+      {kind === 'shortcuts' && <ShortcutHelp isOpen={open} onClose={close} shortcuts={shortcuts} />}
+      {kind === 'palette' && <CommandPalette isOpen={open} onClose={close} commands={commands} />}
+      {kind === 'skills' && open && (
+        <SkillsPanel skills={skills} canToggle onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={close} />
+      )}
+    </div>
+  )
+}
+
+function openFrom(el: HTMLElement) {
+  el.focus()
+  fireEvent.click(el)
+}
+
+describe('Keyboard Shortcuts overlay keeps Tab inside (#9775)', () => {
+  it('Tab from the last stop and Shift+Tab from the first stay inside', () => {
+    render(
+      <div>
+        <button type="button">behind</button>
+        <ShortcutHelp isOpen onClose={vi.fn()} shortcuts={shortcuts} />
+      </div>,
+    )
+    const close = screen.getByLabelText('Close shortcuts')
+    expect(document.activeElement).toBe(close)
+    expect(fireEvent.keyDown(close, { key: 'Tab' })).toBe(false)
+    expect(document.activeElement).toBe(close)
+    expect(fireEvent.keyDown(close, { key: 'Tab', shiftKey: true })).toBe(false)
+    expect(document.activeElement).toBe(close)
+  })
+
+  it('a Tab pressed while focus is behind the overlay brings focus back inside', () => {
+    render(
+      <div>
+        <button type="button">behind</button>
+        <ShortcutHelp isOpen onClose={vi.fn()} shortcuts={shortcuts} />
+      </div>,
+    )
+    screen.getByText('behind').focus()
+    fireEvent.keyDown(document, { key: 'Tab' })
+    expect(document.activeElement).toBe(screen.getByLabelText('Close shortcuts'))
+  })
+
+  it('returns focus to the control that opened it when it closes', () => {
+    render(<Page kind="shortcuts" />)
+    openFrom(screen.getByTestId('opener'))
+    expect(document.activeElement).toBe(screen.getByLabelText('Close shortcuts'))
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByTestId('opener'))
+  })
+})
+
+describe('command palette keeps Tab inside (#9775)', () => {
+  it('Tab and Shift+Tab stay on the search input', async () => {
+    render(
+      <div>
+        <button type="button">behind</button>
+        <CommandPalette isOpen onClose={vi.fn()} commands={commands} />
+      </div>,
+    )
+    const input = screen.getByRole('combobox')
+    await waitFor(() => expect(document.activeElement).toBe(input))
+    expect(fireEvent.keyDown(input, { key: 'Tab' })).toBe(false)
+    expect(document.activeElement).toBe(input)
+    expect(fireEvent.keyDown(input, { key: 'Tab', shiftKey: true })).toBe(false)
+    expect(document.activeElement).toBe(input)
+  })
+
+  it('keeps its own keys: arrows move the selection, Enter runs it, Escape closes', async () => {
+    const onClose = vi.fn()
+    const run = vi.fn()
+    const cmds: Command[] = [
+      { id: 'a', name: 'Alpha', category: 'Cat', action: vi.fn() },
+      { id: 'b', name: 'Beta', category: 'Cat', action: run },
+    ]
+    render(<CommandPalette isOpen onClose={onClose} commands={cmds} />)
+    const input = screen.getByRole('combobox')
+    await waitFor(() => expect(document.activeElement).toBe(input))
+    const selected = () => screen.getAllByRole('option').findIndex(o => o.getAttribute('aria-selected') === 'true')
+    expect(selected()).toBe(0)
+    fireEvent.keyDown(input, { key: 'ArrowDown' })
+    expect(selected()).toBe(1)
+    expect(document.activeElement).toBe(input)
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(onClose).toHaveBeenCalledTimes(1)
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(2)
+  })
+
+  it('returns focus to the control that opened it when it closes', async () => {
+    render(<Page kind="palette" />)
+    openFrom(screen.getByTestId('opener'))
+    const input = screen.getByRole('combobox')
+    await waitFor(() => expect(document.activeElement).toBe(input))
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByTestId('opener'))
+  })
+})
+
+describe('Skills panel is a popover that closes on Escape (#9775)', () => {
+  it('says what it is: a dialog that is not aria-modal', () => {
+    render(<SkillsPanel skills={skills} onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={vi.fn()} />)
+    const dialog = screen.getByRole('dialog')
+    expect(dialog.getAttribute('aria-modal')).toBeNull()
+  })
+
+  it('moves focus in on open', () => {
+    render(<Page kind="skills" />)
+    openFrom(screen.getByTestId('opener'))
+    expect(screen.getByRole('dialog').contains(document.activeElement)).toBe(true)
+  })
+
+  it('closes on Escape and returns focus to its opener', () => {
+    const onClose = vi.fn()
+    render(<Page kind="skills" onClose={onClose} />)
+    openFrom(screen.getByTestId('opener'))
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByTestId('opener'))
+  })
+
+  it('a held Escape (auto-repeat) does not close it', () => {
+    const onClose = vi.fn()
+    render(<SkillsPanel skills={skills} onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={onClose} />)
+    fireEvent.keyDown(screen.getByTestId('skills-panel-close'), { key: 'Escape', repeat: true })
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('Tab off the last stop and Shift+Tab off the first close it, focus back on the opener', () => {
+    render(<Page kind="skills" />)
+    openFrom(screen.getByTestId('opener'))
+    const stops = Array.from(screen.getByRole('dialog').querySelectorAll<HTMLElement>('button, input'))
+    const last = stops[stops.length - 1]!
+    last.focus()
+    expect(fireEvent.keyDown(last, { key: 'Tab' })).toBe(false)
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByTestId('opener'))
+
+    openFrom(screen.getByTestId('opener'))
+    const first = screen.getByRole('dialog').querySelector<HTMLElement>('button')!
+    first.focus()
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true })
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('Tab between its own stops is left to the browser', () => {
+    render(<SkillsPanel skills={skills} canToggle onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={vi.fn()} />)
+    const close = screen.getByTestId('skills-panel-close')
+    expect(fireEvent.keyDown(close, { key: 'Tab' })).toBe(true)
+    expect(screen.getByRole('dialog')).toBeInTheDocument()
+  })
+})
+
+describe('Escape in an open overlay never interrupts a running turn (#9775)', () => {
+  it.each<Kind>(['shortcuts', 'palette', 'skills'])('%s: composer focused, overlay opened, Escape closes it and sends no interrupt', async (kind) => {
+    const onInterrupt = vi.fn()
+    render(<Page kind={kind} onInterrupt={onInterrupt} />)
+    screen.getByRole('textbox').focus()
+    fireEvent.click(screen.getByTestId('opener'))
+    if (kind === 'palette') await waitFor(() => expect(document.activeElement).toBe(screen.getByRole('combobox')))
+    // The key lands on whatever holds focus now; with the overlay owning focus that is not the composer.
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(onInterrupt).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('opener')).not.toBeNull()
+    expect(kind === 'palette' ? screen.queryByRole('combobox') : screen.queryByRole('dialog')).toBeNull()
+  })
+})

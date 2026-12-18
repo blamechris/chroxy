@@ -2,7 +2,7 @@
  * CommandPalette — searchable command list overlay with keyboard navigation.
  */
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { useModalOverlay, getTopmostOverlay, consumeEscape, restoreFocusToTopmostOverlay } from '../hooks/useModalOverlay'
+import { useModalOverlay, getTopmostOverlay, consumeEscape, restoreFocusToTopmostOverlay, useFocusTrap, restoreOpener } from '../hooks/useModalOverlay'
 import { formatShortcutKeys } from '../utils/platform'
 import { isImeComposing } from '../utils/ime'
 
@@ -22,10 +22,14 @@ export interface CommandPaletteProps {
 }
 
 export function CommandPalette({ commands, isOpen, onClose, mruList }: CommandPaletteProps) {
-  const { overlayProps } = useModalOverlay()
+  const { overlayRef, overlayProps } = useModalOverlay<HTMLDivElement>()
+  const dialogRef = useRef<HTMLDivElement>(null)
   const [query, setQuery] = useState('')
   const [selectedIndex, setSelectedIndex] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+
+  // Tab and Shift+Tab stay inside the dialog (#9775).
+  useFocusTrap(isOpen, overlayRef, dialogRef)
 
   const filtered = useMemo(() => {
     if (!query) return commands
@@ -94,6 +98,7 @@ export function CommandPalette({ commands, isOpen, onClose, mruList }: CommandPa
     }
     return () => {
       if (underModalRef.current) restoreFocusToTopmostOverlay(savedFocusRef.current)
+      else restoreOpener(savedFocusRef.current)
     }
   }, [isOpen])
 
@@ -143,7 +148,7 @@ export function CommandPalette({ commands, isOpen, onClose, mruList }: CommandPa
         data-testid="command-palette-backdrop"
         onClick={onClose}
       />
-      <div className="command-palette-dialog">
+      <div ref={dialogRef} className="command-palette-dialog">
         <input
           ref={inputRef}
           className="command-palette-search"
