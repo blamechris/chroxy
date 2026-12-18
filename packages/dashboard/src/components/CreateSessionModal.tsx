@@ -602,6 +602,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     setEnvironmentId('')
     setShowSuggestions(false)
     setSelectedSuggestion(-1)
+    returnFocusToBrowseRef.current = false
     setBrowsing(false)
     setBrowseEntries([])
     setDirectoryListingCallback(null)
@@ -867,9 +868,24 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     }
     // Web context (or Tauri fallback): use server-based directory browser
     const startPath = (cwdTooLong ? '' : cwd) || initialCwd || defaultCwd || '/'
+    // #9776: the browser replaces the Browse button; when it closes, focus goes back
+    // to Browse (see the effect on `browsing`).
+    returnFocusToBrowseRef.current = true
     setBrowsing(true)
     handleBrowseNavigate(startPath)
   }, [cwd, cwdTooLong, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName])
+
+  // #9776: Browse is unmounted while the folder browser is open, so closing the
+  // browser (Select or Cancel) remounts it and focus is put back on it. Browse, not
+  // the Working directory field: it is the control the person pressed, so Tab
+  // continues from where they were, and Select has just filled the field in.
+  const browseButtonRef = useRef<HTMLButtonElement>(null)
+  const returnFocusToBrowseRef = useRef(false)
+  useEffect(() => {
+    if (browsing || !returnFocusToBrowseRef.current) return
+    returnFocusToBrowseRef.current = false
+    browseButtonRef.current?.focus()
+  }, [browsing])
 
   const handleBrowseSelect = useCallback((path: string) => {
     setCwd(path)
@@ -1061,6 +1077,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
               )}
             </div>
             <button
+              ref={browseButtonRef}
               type="button"
               className="cwd-browse-btn"
               onClick={handleBrowseOpen}

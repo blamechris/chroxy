@@ -5,6 +5,7 @@
  * Only directories are displayed. Clicking a directory navigates into it.
  * Used in the New Session modal for picking a working directory.
  */
+import { useEffect, useRef } from 'react'
 import type { DirectoryEntry } from '../store/types'
 
 export interface DirectoryBrowserProps {
@@ -42,6 +43,22 @@ export function DirectoryBrowser({
 }: DirectoryBrowserProps) {
   const crumbs = parseBreadcrumbs(currentPath)
   const dirs = entries.filter(e => e.isDirectory)
+  const listRef = useRef<HTMLDivElement>(null)
+
+  // #9776: keyboard focus belongs on the folder list. The button that opened this
+  // browser is gone from the page, so without this focus fell to <body>. The list
+  // region itself takes it (it exists before the listing arrives, and a screen
+  // reader announces its name); Tab then reaches the first folder. It is also the
+  // place focus returns to when the folder just entered was the focused control and
+  // the listing replaces it, so a keyboard user can keep descending.
+  useEffect(() => {
+    listRef.current?.focus()
+  }, [])
+  useEffect(() => {
+    if (loading) return
+    const active = document.activeElement
+    if (!active || active === document.body) listRef.current?.focus()
+  }, [loading, currentPath, entries])
 
   return (
     <div className="directory-browser">
@@ -66,7 +83,13 @@ export function DirectoryBrowser({
         ))}
       </nav>
 
-      <div className="directory-browser-list-container">
+      <div
+        ref={listRef}
+        className="directory-browser-list-container"
+        tabIndex={-1}
+        role="group"
+        aria-label={`Folders in ${currentPath}`}
+      >
         {loading && (
           <div className="directory-browser-loading">Loading...</div>
         )}
