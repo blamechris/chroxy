@@ -76,6 +76,8 @@ function typeOneByOne(path: string) {
   for (const ch of path) {
     value += ch
     fireEvent.change(field(), { target: { value } })
+    // every step: the controlled field holds exactly what has been typed so far
+    if (field().value !== value) throw new Error(`after ${value.length} characters the field holds ${field().value.length}`)
   }
 }
 
@@ -102,12 +104,20 @@ describe('typing a long path (#9792)', () => {
     expect(setGitRepoCheckCallback.mock.calls.length - mountedWrites).toBe(0)
   })
 
-  it('keeps every character of a 5,000-character path, typed or pasted', async () => {
+  it('types 300 characters one event at a time and the field holds all of them after each', () => {
     open()
     typeOneByOne(longPath(300))
+    expect(field().value).toBe(longPath(300))
+  })
+
+  // A 5,000-character value is accepted and shown whole. A lost KEYSTROKE cannot fail
+  // this (the value is set in one event); that is covered by the browser suite
+  // (packages/server/tests/smoke-test.mjs) with real key events.
+  it('accepts a 5,000-character value and shows it whole', async () => {
+    open()
     fireEvent.change(field(), { target: { value: longPath(5000) } })
     await settle()
-    expect(field().value).toHaveLength(5000)
+    expect(field().value).toBe(longPath(5000))
   })
 
   it('sends one lookup of each kind for the settled path, not one per character', async () => {
@@ -168,12 +178,70 @@ describe('a path longer than the daemon accepts (#9792)', () => {
     expect(onCreate).not.toHaveBeenCalled()
   })
 
+  it('ties the disabled Create button to the reason on screen', () => {
+    open()
+    fireEvent.change(field(), { target: { value: longPath(LIMIT + 1) } })
+    const create = screen.getByRole('button', { name: 'Create' })
+    expect(create.getAttribute('aria-describedby')).toBe('cwd-too-long')
+    expect(document.getElementById('cwd-too-long')).not.toBeNull()
+  })
+
+  it('keeps the reason on screen, once, while the folder browser replaces the field', () => {
+    open()
+    fireEvent.change(field(), { target: { value: longPath(LIMIT + 1) } })
+    fireEvent.click(screen.getByRole('button', { name: 'Browse directories' }))
+    expect(screen.queryByLabelText('Working directory')).toBeNull()
+    expect(document.querySelectorAll('#cwd-too-long')).toHaveLength(1)
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled()
+  })
+
+  it('sends nothing longer than the limit when the untrimmed path is over it but the trimmed one is not', async () => {
+    open()
+    const trimmed = '/' + 'a'.repeat(LIMIT - 9) + '/b' // 4090 characters
+    fireEvent.change(field(), { target: { value: ' '.repeat(10) + trimmed } })
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'Browse directories' }))
+    await settle()
+    const sent = [
+      ...requestDirectoryListing.mock.calls.map(c => c[0]),
+      ...requestDirectoryListingFor.mock.calls.map(c => c[0]),
+      ...requestGitRepoCheck.mock.calls.map(c => c[0]),
+      ...requestSessionPreset.mock.calls.map(c => c[0]),
+    ] as string[]
+    expect(sent.length).toBeGreaterThan(0)
+    expect(Math.max(...sent.map(p => p.length))).toBeLessThanOrEqual(LIMIT)
+  })
+
   it('creates normally for a path that fits', () => {
     const { onCreate } = open()
     fireEvent.change(screen.getByLabelText('Session name'), { target: { value: 'my session' } })
     fireEvent.change(field(), { target: { value: longPath(LIMIT) } })
     fireEvent.click(screen.getByRole('button', { name: 'Create' }))
     expect(onCreate).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('the preset preview and a reopened dialog (#9792)', () => {
+  it('starts collapsed after the dialog is closed and reopened on the same path', () => {
+    presetSnapshots = { '/repo': { active: true, trustState: 'trusted', preambleLength: 3, seedLength: 0, preamble: 'hey', seed: '' } }
+    const view = render(<CreateSessionModal open onClose={vi.fn()} onCreate={vi.fn()} knownCwds={[]} existingNames={[]} />)
+    fireEvent.change(field(), { target: { value: '/repo' } })
+    fireEvent.click(screen.getByTestId('repo-preset-summary'))
+    expect(screen.getByTestId('repo-preset-detail')).toBeInTheDocument()
+    view.rerender(<CreateSessionModal open={false} onClose={vi.fn()} onCreate={vi.fn()} knownCwds={[]} existingNames={[]} />)
+    view.rerender(<CreateSessionModal open onClose={vi.fn()} onCreate={vi.fn()} knownCwds={[]} existingNames={[]} />)
+    fireEvent.change(field(), { target: { value: '/repo' } })
+    expect(screen.getByTestId('repo-preset-summary')).toBeInTheDocument()
+    expect(screen.queryByTestId('repo-preset-detail')).toBeNull()
+  })
+})
+
+describe('the autocomplete hook and the shared listing slot (#9792)', () => {
+  it('does not write the slot for text it never registered in', () => {
+    open()
+    const before = setDirectoryListingCallback.mock.calls.length
+    typeOneByOne('abcdefghij') // no separator: nothing to look up, nothing of ours to clear
+    expect(setDirectoryListingCallback.mock.calls.length - before).toBe(0)
   })
 })
 

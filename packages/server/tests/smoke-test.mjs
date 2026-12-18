@@ -129,6 +129,11 @@ async function run() {
     if (msg.type() === 'error') consoleErrors.push(msg.text())
   })
 
+  // Uncaught exceptions never reach the console listener above. React's "Maximum
+  // update depth exceeded" (minified error #185) is thrown, so it arrives here.
+  const pageErrors = []
+  page.on('pageerror', err => pageErrors.push(String((err && err.message) || err)))
+
   try {
     // ---- Test 1: Dashboard loads ----
     log('')
@@ -274,44 +279,58 @@ async function run() {
 
       // ---- Test: a long path in the folder field (#9792) ----
       // Real key events: jsdom cannot reproduce React's update-depth limit, so this
-      // is the check that pins the symptom. 300 characters typed, then 5,000 pasted,
-      // then one past the daemon's 4096-character limit.
+      // is the check that pins the symptom. Per dialog: 300 characters typed, then
+      // 5,000 pasted (past the daemon's 4096-character limit). The fault is
+      // intermittent, so it runs in three fresh dialogs and a label passes only if
+      // every repetition passed.
+      // React's error is thrown, so it lands in `pageErrors`; a logged one lands in
+      // `consoleErrors`. Both are read here, or the check cannot see the fault.
       if (cwdInput) {
-        const reactErrors = () => consoleErrors.filter(e => /Maximum update depth|Minified React error/i.test(e))
+        const reactErrors = () => [...consoleErrors, ...pageErrors].filter(e => /Maximum update depth|Minified React error/i.test(e))
         const before = reactErrors().length
         const typed = '/' + 'a'.repeat(299)
-        await cwdInput.click()
-        await page.keyboard.type(typed, { delay: 0 })
-        const typedValue = await cwdInput.inputValue()
-        if (typedValue === typed) {
-          pass('Folder field keeps all 300 typed characters')
-        } else {
-          fail('Folder field keeps all 300 typed characters', `${typedValue.length} of ${typed.length} arrived`)
-        }
-        await cwdInput.fill('')
         const pasted = '/' + 'b'.repeat(4999)
-        await cwdInput.fill(pasted)
-        const pastedValue = await cwdInput.inputValue()
-        if (pastedValue === pasted) {
-          pass('Folder field keeps all 5,000 pasted characters')
-        } else {
-          fail('Folder field keeps all 5,000 pasted characters', `${pastedValue.length} of ${pasted.length} arrived`)
+        const problems = { typed: [], pasted: [], flagged: [] }
+        for (let rep = 1; rep <= 3; rep++) {
+          if (rep > 1) {
+            await page.keyboard.press('Escape')
+            await page.waitForTimeout(300)
+            await page.keyboard.press('Control+n')
+            await page.waitForTimeout(500)
+          }
+          const field = await page.$('.modal-content input[role="combobox"], .modal-content input[aria-label*="directory" i]')
+          if (!field) {
+            for (const k of Object.keys(problems)) problems[k].push(`run ${rep}: dialog or field missing`)
+            break
+          }
+          await field.click()
+          await page.keyboard.type(typed, { delay: 0 })
+          const typedValue = await field.inputValue()
+          if (typedValue !== typed) problems.typed.push(`run ${rep}: ${typedValue.length} of ${typed.length} arrived`)
+          await field.fill('')
+          await field.fill(pasted)
+          const pastedValue = await field.inputValue()
+          if (pastedValue !== pasted) problems.pasted.push(`run ${rep}: ${pastedValue.length} of ${pasted.length} arrived`)
+          const tooLong = await page.$('.modal-content #cwd-too-long')
+          const createBtn = await page.$('.modal-content .btn-modal-create')
+          if (!(tooLong && await tooLong.isVisible() && createBtn && await createBtn.isDisabled())) {
+            problems.flagged.push(`run ${rep}: message or disabled button missing`)
+          }
+          await page.waitForTimeout(1000)
+          await field.fill('')
         }
-        const tooLong = await page.$('.modal-content #cwd-too-long')
-        const createBtn = await page.$('.modal-content .btn-modal-create')
-        if (tooLong && await tooLong.isVisible() && createBtn && await createBtn.isDisabled()) {
-          pass('A path past the daemon limit is flagged in place and Create is disabled')
-        } else {
-          fail('A path past the daemon limit is flagged in place and Create is disabled', 'message or disabled button missing')
-        }
-        await page.waitForTimeout(1000)
+        if (problems.typed.length === 0) pass('Folder field keeps all 300 typed characters')
+        else fail('Folder field keeps all 300 typed characters', problems.typed.join('; '))
+        if (problems.pasted.length === 0) pass('Folder field keeps all 5,000 pasted characters')
+        else fail('Folder field keeps all 5,000 pasted characters', problems.pasted.join('; '))
+        if (problems.flagged.length === 0) pass('A path past the daemon limit is flagged in place and Create is disabled')
+        else fail('A path past the daemon limit is flagged in place and Create is disabled', problems.flagged.join('; '))
         const logged = reactErrors().slice(before)
         if (logged.length === 0) {
           pass('Typing and pasting a long path logs no React error')
         } else {
           fail('Typing and pasting a long path logs no React error', logged[0].slice(0, 160))
         }
-        await cwdInput.fill('')
       }
 
       // Close modal

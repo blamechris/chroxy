@@ -43,6 +43,14 @@ export function usePathAutocomplete(input: string) {
   const setDirectoryListingCallback = useConnectionStore(s => s.setDirectoryListingCallback)
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const lastParentRef = useRef('')
+  // True while the shared listing slot holds THIS hook's callback, so clearing it
+  // writes the store only when there is something of ours to clear.
+  const registeredRef = useRef(false)
+  const releaseSlot = useCallback(() => {
+    if (!registeredRef.current) return
+    registeredRef.current = false
+    setDirectoryListingCallback(null)
+  }, [setDirectoryListingCallback])
 
   const inputRef = useRef(input)
   inputRef.current = input
@@ -75,7 +83,7 @@ export function usePathAutocomplete(input: string) {
   useEffect(() => {
     if (!input || input.length < 2) {
       setSuggestions(none)
-      setDirectoryListingCallback(null)
+      releaseSlot()
       return
     }
 
@@ -84,7 +92,7 @@ export function usePathAutocomplete(input: string) {
     // Need at least a parent directory to query
     if (!parent) {
       setSuggestions(none)
-      setDirectoryListingCallback(null)
+      releaseSlot()
       return
     }
 
@@ -96,6 +104,7 @@ export function usePathAutocomplete(input: string) {
 
     debounceRef.current = setTimeout(() => {
       lastParentRef.current = queryPath
+      registeredRef.current = true
       setDirectoryListingCallback(handleListing)
       requestDirectoryListing(queryPath)
     }, DEBOUNCE_MS)
@@ -103,7 +112,7 @@ export function usePathAutocomplete(input: string) {
     return () => {
       if (debounceRef.current) clearTimeout(debounceRef.current)
     }
-  }, [input, handleListing, requestDirectoryListing, setDirectoryListingCallback])
+  }, [input, handleListing, requestDirectoryListing, setDirectoryListingCallback, releaseSlot])
 
   // Cleanup callback on unmount
   useEffect(() => {

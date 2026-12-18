@@ -89,8 +89,14 @@ describe('folder browser focus (#9776)', () => {
     expect((screen.getByLabelText('Working directory') as HTMLInputElement).value).toBe('/home/user')
   })
 
-  it('does not steal focus when the dialog is never browsed', () => {
-    openModal()
-    expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Browse directories' }))
+  it('does not move focus to Browse when the dialog is closed mid-browse and reopened', () => {
+    const props = { onClose: vi.fn(), onCreate: vi.fn(), initialCwd: '/home/user', knownCwds: [], existingNames: [] }
+    const view = render(<CreateSessionModal open {...props} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Browse directories' }))
+    view.rerender(<CreateSessionModal open={false} {...props} />)
+    view.rerender(<CreateSessionModal open {...props} />)
+    // the browser was never closed by Select or Cancel, so nothing returns focus to Browse:
+    // the dialog's own first control keeps it
+    expect(document.activeElement).toBe(screen.getByLabelText('Session name'))
   })
 })

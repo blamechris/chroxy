@@ -474,7 +474,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   const lookupCwd = cwdTooLong ? '' : trimmedCwd
 
   // Autocomplete suggestions from server
-  const { suggestions: autocompleteSuggestions } = usePathAutocomplete(cwdTooLong ? '' : cwd)
+  const { suggestions: autocompleteSuggestions } = usePathAutocomplete(lookupCwd)
 
   // Merge autocomplete with known cwds, deduplicate and sort
   const suggestions = useMemo(() => {
@@ -603,6 +603,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     setShowSuggestions(false)
     setSelectedSuggestion(-1)
     returnFocusToBrowseRef.current = false
+    setExpandedPresetCwd(null)
     setBrowsing(false)
     setBrowseEntries([])
     setDirectoryListingCallback(null)
@@ -867,13 +868,13 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
       }
     }
     // Web context (or Tauri fallback): use server-based directory browser
-    const startPath = (cwdTooLong ? '' : cwd) || initialCwd || defaultCwd || '/'
+    const startPath = lookupCwd || initialCwd || defaultCwd || '/'
     // #9776: the browser replaces the Browse button; when it closes, focus goes back
     // to Browse (see the effect on `browsing`).
     returnFocusToBrowseRef.current = true
     setBrowsing(true)
     handleBrowseNavigate(startPath)
-  }, [cwd, cwdTooLong, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName])
+  }, [cwd, lookupCwd, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName])
 
   // #9776: Browse is unmounted while the folder browser is open, so closing the
   // browser (Select or Cancel) remounts it and focus is put back on it. Browse, not
@@ -1086,11 +1087,6 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
               Browse...
             </button>
           </div>
-          {cwdTooLong && (
-            <span id="cwd-too-long" className="form-error" role="alert">
-              That path is too long: the daemon accepts at most {MAX_CWD_LENGTH} characters.
-            </span>
-          )}
           {cwd && !cwdTooLong && !suggestions.includes(cwd) && (
             <span className="cwd-hint">New directory — session will start here</span>
           )}
@@ -1139,6 +1135,13 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
             </div>
           )}
         </>
+      )}
+      {/* Outside the browsing switch: while the folder browser replaces the field, the
+          stored path is still too long and Create is still refused, so the reason stays. */}
+      {cwdTooLong && (
+        <span id="cwd-too-long" className="form-error" role="alert">
+          That path is too long: the daemon accepts at most {MAX_CWD_LENGTH} characters.
+        </span>
       )}
       <div className="provider-section">
         <div className="provider-select">
@@ -1620,7 +1623,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           // #8222: tie the disabled button to the reason already on screen:
           // the fix hint (provider/connection not ready) or the "choose a
           // provider" notice. Only while that element is rendered.
-          aria-describedby={selectedProviderUnready ? 'provider-fix-hint' : providerNotChosen ? 'provider-not-offered-notice' : undefined}
+          aria-describedby={cwdTooLong ? 'cwd-too-long' : selectedProviderUnready ? 'provider-fix-hint' : providerNotChosen ? 'provider-not-offered-notice' : undefined}
           title={cwdTooLong ? 'The working directory path is too long' : providerNotChosen ? 'Choose a provider first' : selectedProviderUnready ? 'Selected provider is not configured — see fix-hint above' : undefined}
         >
           {isCreating ? 'Creating...' : 'Create'}
