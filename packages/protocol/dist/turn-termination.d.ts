@@ -44,6 +44,14 @@ export declare const TURN_TERMINATION_REASONS: readonly ["permission_mode_switch
 export type TurnTerminationReason = (typeof TURN_TERMINATION_REASONS)[number];
 /** Narrow an arbitrary value to a known {@link TurnTerminationReason}. */
 export declare function isTurnTerminationReason(value: unknown): value is TurnTerminationReason;
+/**
+ * Whether a tool call was ended by a turn termination: `terminatedReason` is
+ * present and non-empty. Deliberately NOT {@link isTurnTerminationReason}: a
+ * reason a newer server adds is still a termination, and the chat row, the
+ * activity entry and the tree must all treat it as one (#9816). This is the one
+ * predicate every surface asks; none keeps its own list.
+ */
+export declare function wasTurnTerminated(reason: unknown): reason is string;
 /** What a client shows for a tool cut off by a terminated turn. */
 export interface TurnTerminationDescription {
     /** Short noun phrase for the cause, e.g. `permission-mode switch`. */

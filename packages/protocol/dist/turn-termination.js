@@ -59,6 +59,16 @@ const REASON_SET = new Set(TURN_TERMINATION_REASONS);
 export function isTurnTerminationReason(value) {
     return typeof value === 'string' && REASON_SET.has(value);
 }
+/**
+ * Whether a tool call was ended by a turn termination: `terminatedReason` is
+ * present and non-empty. Deliberately NOT {@link isTurnTerminationReason}: a
+ * reason a newer server adds is still a termination, and the chat row, the
+ * activity entry and the tree must all treat it as one (#9816). This is the one
+ * predicate every surface asks; none keeps its own list.
+ */
+export function wasTurnTerminated(reason) {
+    return typeof reason === 'string' && reason.length > 0;
+}
 const CAUSE = {
     permission_mode_switch: 'permission-mode switch',
     model_switch: 'model switch',

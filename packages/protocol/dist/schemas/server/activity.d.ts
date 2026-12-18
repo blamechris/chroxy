@@ -116,6 +116,16 @@ export declare const ActivityOutputRefSchema: z.ZodObject<{
  *                   `parentId` (parent not in the tree) as a top-level entry
  *                   rather than dropping the node.
  *   - `outputRef?`— see `ActivityOutputRefSchema`.
+ *   - `terminatedReason?` — (#9816) set on an entry whose tool call was cut off
+ *                   by a turn termination (Stop, a model or permission-mode
+ *                   switch, a timeout, ...): an open string, the same value the
+ *                   call's `tool_result` carries. Such an entry ends `done`, NOT
+ *                   `failed`, because the tool did not run and fail; a client
+ *                   that knows the field draws it as stopped / terminated. Open
+ *                   string and an additive field on purpose: a new `status`
+ *                   value would make an older client reject the whole frame,
+ *                   whereas an older client strips this field and draws the
+ *                   entry as `done`.
  *
  * `startedAt` / `endedAt` follow the ms-typed-field discipline at the top of
  * this file (integer, finite, non-negative) but are wall-clock epochs not
@@ -144,6 +154,7 @@ export declare const ActivityEntrySchema: z.ZodObject<{
         kind: z.ZodString;
         id: z.ZodString;
     }, z.core.$strip>>;
+    terminatedReason: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 /**
  * #5161 — full current activity tree for a session. Emitted on subscribe /
@@ -181,6 +192,7 @@ export declare const ServerActivitySnapshotSchema: z.ZodObject<{
             kind: z.ZodString;
             id: z.ZodString;
         }, z.core.$strip>>;
+        terminatedReason: z.ZodOptional<z.ZodString>;
     }, z.core.$strip>>;
 }, z.core.$strip>;
 /**
@@ -234,6 +246,7 @@ export declare const ServerActivityDeltaSchema: z.ZodObject<{
             kind: z.ZodString;
             id: z.ZodString;
         }, z.core.$strip>>;
+        terminatedReason: z.ZodOptional<z.ZodString>;
     }, z.core.$strip>;
 }, z.core.$strip>;
 /**

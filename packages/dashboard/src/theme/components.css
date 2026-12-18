@@ -2447,6 +2447,17 @@ button.sidebar-token-view-session-row:hover {
   border-color: var(--accent-red-border);
 }
 
+/* #9816: a call a turn termination cut off (Stop, a switch, a timeout) is neither a
+   success nor a failure: neutral, with a dashed edge so it never reads as the red
+   of a tool that ran and errored. */
+.control-room-status-badge.status-stopped,
+.control-room-status-badge.status-terminated {
+  color: var(--text-muted);
+  background: var(--surface-raised, rgba(127, 127, 127, 0.12));
+  border-color: var(--border-subtle, rgba(127, 127, 127, 0.25));
+  border-style: dashed;
+}
+
 .control-room-status-badge.status-blocked,
 .control-room-status-badge.status-waiting {
   color: var(--accent-orange);

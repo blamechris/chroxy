@@ -144,6 +144,16 @@ export const ActivityOutputRefSchema = z.object({
  *                   `parentId` (parent not in the tree) as a top-level entry
  *                   rather than dropping the node.
  *   - `outputRef?`— see `ActivityOutputRefSchema`.
+ *   - `terminatedReason?` — (#9816) set on an entry whose tool call was cut off
+ *                   by a turn termination (Stop, a model or permission-mode
+ *                   switch, a timeout, ...): an open string, the same value the
+ *                   call's `tool_result` carries. Such an entry ends `done`, NOT
+ *                   `failed`, because the tool did not run and fail; a client
+ *                   that knows the field draws it as stopped / terminated. Open
+ *                   string and an additive field on purpose: a new `status`
+ *                   value would make an older client reject the whole frame,
+ *                   whereas an older client strips this field and draws the
+ *                   entry as `done`.
  *
  * `startedAt` / `endedAt` follow the ms-typed-field discipline at the top of
  * this file (integer, finite, non-negative) but are wall-clock epochs not
@@ -159,6 +169,7 @@ export const ActivityEntrySchema = z.object({
   endedAt: z.number().int().nonnegative().finite().optional(),
   parentId: z.string().min(1).optional(),
   outputRef: ActivityOutputRefSchema.optional(),
+  terminatedReason: z.string().min(1).optional(),
 }).superRefine((entry, ctx) => {
   const terminal = entry.status === 'done' || entry.status === 'failed'
   if (terminal && entry.endedAt === undefined) {

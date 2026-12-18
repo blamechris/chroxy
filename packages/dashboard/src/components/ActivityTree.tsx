@@ -24,7 +24,7 @@
  */
 import { useCallback, useEffect, useState } from 'react'
 import type { ActivityEntry, ActivityState, ActivityTreeNode } from '@chroxy/store-core'
-import { selectActivityTree } from '@chroxy/store-core'
+import { describeTurnTermination, selectActivityTree, wasTurnTerminated } from '@chroxy/store-core'
 
 export interface ActivityTreeProps {
   /** Whole-store activity state (one tree per session). */
@@ -86,6 +86,22 @@ const STATUS_LABEL: Record<ActivityEntry['status'], string> = {
   blocked: 'Blocked',
   done: 'Done',
   failed: 'Failed',
+}
+
+/**
+ * #9816: how an entry's status reads. A call a turn termination cut off ends
+ * `done` with a `terminatedReason`; it reads as the chat row reads it
+ * (`describeTurnTermination(...).label`: "stopped" for Stop, "terminated" for
+ * the rest), not as the green "Done" of a tool that finished or the red
+ * "Failed" of one that ran and errored.
+ */
+function statusView(entry: ActivityEntry): { key: string; label: string; summary?: string } {
+  if (wasTurnTerminated(entry.terminatedReason)) {
+    const termination = describeTurnTermination(entry.terminatedReason)
+    const label = termination.label === 'stopped' ? 'Stopped' : 'Terminated'
+    return { key: termination.label, label, summary: termination.summary }
+  }
+  return { key: entry.status, label: STATUS_LABEL[entry.status] }
 }
 
 function isTerminal(status: ActivityEntry['status']): boolean {
@@ -159,8 +175,9 @@ function EntryRow({ entry, depth, now, expanded, onToggleExpand, onCancelActivit
   // Terminal entries freeze elapsed at endedAt; live entries tick from `now`.
   const elapsedMs = (terminal && entry.endedAt !== undefined ? entry.endedAt : now) - entry.startedAt
 
+  const view = statusView(entry)
   const rowClass =
-    `control-room-entry status-${entry.status}` + (blocked ? ' control-room-entry-blocked' : '')
+    `control-room-entry status-${view.key}` + (blocked ? ' control-room-entry-blocked' : '')
 
   // #5272: only non-terminal SUBAGENTS are individually cancellable — i.e.
   // `running` OR `blocked` (a blocked subagent is stuck/waiting and is exactly
@@ -190,7 +207,7 @@ function EntryRow({ entry, depth, now, expanded, onToggleExpand, onCancelActivit
           data-status={entry.status}
           data-testid={`control-room-entry-toggle-${entry.id}`}
           onClick={() => onToggleExpand(entry.id)}
-          title={`${KIND_LABEL[entry.kind]} · ${STATUS_LABEL[entry.status]}`}
+          title={`${KIND_LABEL[entry.kind]} · ${view.label}`}
         >
           <span className="control-room-entry-icon" aria-hidden="true">
             {KIND_ICON[entry.kind]}
@@ -199,14 +216,14 @@ function EntryRow({ entry, depth, now, expanded, onToggleExpand, onCancelActivit
             {entry.label || KIND_LABEL[entry.kind]}
           </span>
           <span
-            className={`control-room-status-badge status-${entry.status}`}
+            className={`control-room-status-badge status-${view.key}`}
             data-testid={`control-room-status-${entry.id}`}
             // The badge's colour is the only signal of status; an explicit label
             // keeps it accessible to screen readers and colour-blind users.
             role="status"
-            aria-label={`Status: ${STATUS_LABEL[entry.status]}`}
+            aria-label={`Status: ${view.label}`}
           >
-            {STATUS_LABEL[entry.status]}
+            {view.label}
           </span>
           <span
             className="control-room-entry-elapsed"
@@ -257,8 +274,16 @@ function EntryRow({ entry, depth, now, expanded, onToggleExpand, onCancelActivit
           </div>
           <div className="control-room-output-row">
             <span className="control-room-output-key">Status</span>
-            <span className="control-room-output-val">{STATUS_LABEL[entry.status]}</span>
+            <span className="control-room-output-val">{view.label}</span>
           </div>
+          {view.summary && (
+            <div className="control-room-output-row">
+              <span className="control-room-output-key">Why</span>
+              <span className="control-room-output-val" data-testid={`control-room-output-why-${entry.id}`}>
+                {view.summary}
+              </span>
+            </div>
+          )}
           {entry.outputRef ? (
             <div className="control-room-output-row">
               <span className="control-room-output-key">Output</span>

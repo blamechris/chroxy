@@ -23,6 +23,7 @@ import {
   ACTIVITY_SCHEMA_VERSION,
   ServerActivitySnapshotSchema,
   ServerActivityDeltaSchema,
+  TURN_TERMINATION_REASONS,
 } from '@chroxy/protocol'
 import { ActivityRegistry } from '../src/activity-registry.js'
 import { BaseSession } from '../src/base-session.js'
@@ -571,5 +572,70 @@ describe('ActivityRegistry — BaseSession wiring', () => {
     session.trackBackgroundShell({ shellId: 'brk1', command: 'a' })
     session.removeAllListeners('some_other_event')
     assert.equal(session.getActivitySnapshot().entries.length, 1)
+  })
+})
+
+// --- #9816: a call a turn termination cut off is not a failed call ---------
+
+describe('ActivityRegistry — a call cut off by a turn termination (#9816)', () => {
+  // The reasons come from the protocol's own list, plus one a newer server might
+  // add: the registry asks the shared predicate, it does not keep a list.
+  const reasons = [...TURN_TERMINATION_REASONS, 'a_reason_added_by_a_newer_server']
+
+  it('a stopped call and a failed call side by side end differently', () => {
+    const { r, deltas } = makeRegistry()
+    r.onToolStart({ toolUseId: 'stopped', tool: 'Bash' })
+    r.onToolStart({ toolUseId: 'failed', tool: 'Bash' })
+    r.onToolResult({ toolUseId: 'stopped', isError: true, terminatedReason: 'user_stop' })
+    r.onToolResult({ toolUseId: 'failed', isError: true })
+    const ended = deltas.filter((d) => d.op === 'ended').map((d) => d.entry)
+    const stopped = ended.find((e) => e.id === 'stopped')
+    const failed = ended.find((e) => e.id === 'failed')
+    assert.equal(failed.status, 'failed')
+    assert.equal(failed.terminatedReason, undefined)
+    assert.notEqual(stopped.status, 'failed')
+    assert.equal(stopped.status, 'done')
+    assert.equal(stopped.terminatedReason, 'user_stop')
+  })
+
+  for (const reason of reasons) {
+    it(`ends done, never failed, and carries the reason: ${reason}`, () => {
+      const { r, deltas } = makeRegistry()
+      r.onToolStart({ toolUseId: 't1', tool: 'Bash' })
+      r.onToolResult({ toolUseId: 't1', isError: true, terminatedReason: reason })
+      const ended = lastEntry(deltas)
+      assert.equal(ended.status, 'done')
+      assert.equal(ended.terminatedReason, reason)
+    })
+  }
+
+  it('the frame a client receives validates against the wire schema and keeps the reason', () => {
+    const { r, deltas } = makeRegistry()
+    r.onToolStart({ toolUseId: 't1', tool: 'Bash' })
+    r.onToolResult({ toolUseId: 't1', isError: true, terminatedReason: 'user_stop_before_run' })
+    const parsed = ServerActivityDeltaSchema.safeParse({ type: 'activity_delta', ...deltas[deltas.length - 1] })
+    assert.equal(parsed.success, true, 'the ended delta must validate')
+    assert.equal(parsed.data.entry.terminatedReason, 'user_stop_before_run')
+    assert.equal(parsed.data.entry.status, 'done')
+  })
+
+  it('a child tool of a subagent cut off by a termination ends done with the reason; an errored one fails', () => {
+    const { r, deltas } = makeRegistry()
+    r.onAgentSpawned({ toolUseId: 'agent1', description: 'Review' })
+    r.onAgentEvent({ parentToolUseId: 'agent1', type: 'tool_start', payload: { toolUseId: 'c1', tool: 'Bash' } })
+    r.onAgentEvent({ parentToolUseId: 'agent1', type: 'tool_start', payload: { toolUseId: 'c2', tool: 'Bash' } })
+    r.onAgentEvent({ parentToolUseId: 'agent1', type: 'tool_result', payload: { toolUseId: 'c1', isError: true, terminatedReason: 'user_stop' } })
+    r.onAgentEvent({ parentToolUseId: 'agent1', type: 'tool_result', payload: { toolUseId: 'c2', isError: true } })
+    const byId = Object.fromEntries(deltas.filter((d) => d.op === 'ended').map((d) => [d.entry.id, d.entry]))
+    assert.equal(byId['agent1::c1'].status, 'done')
+    assert.equal(byId['agent1::c1'].terminatedReason, 'user_stop')
+    assert.equal(byId['agent1::c2'].status, 'failed')
+  })
+
+  it('an empty terminatedReason is not a termination: the error still fails', () => {
+    const { r, deltas } = makeRegistry()
+    r.onToolStart({ toolUseId: 't1', tool: 'Bash' })
+    r.onToolResult({ toolUseId: 't1', isError: true, terminatedReason: '' })
+    assert.equal(lastEntry(deltas).status, 'failed')
   })
 })

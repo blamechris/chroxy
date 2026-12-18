@@ -42,7 +42,7 @@
  * durable decision; OS-level work remains owned by the provider.
  */
 
-import { ACTIVITY_SCHEMA_VERSION } from '@chroxy/protocol'
+import { ACTIVITY_SCHEMA_VERSION, wasTurnTerminated } from '@chroxy/protocol'
 
 // Prefix for shell entry ids so a shell token (e.g. `brk57kt6pm`) can never
 // collide with a tool_use id in the flat entry map.
@@ -157,7 +157,8 @@ export class ActivityRegistry {
   /**
    * A tool_use returned a result. Terminates the matching node (tool OR the
    * upgraded agent node sharing the toolUseId). `isError` → `failed`, else
-   * `done`. Unknown ids are a no-op (e.g. a result for a tool whose start we
+   * `done`; a call a turn termination cut off (`terminatedReason`, #9816) ends
+   * `done` and carries the reason, never `failed`. Unknown ids are a no-op (e.g. a result for a tool whose start we
    * never saw).
    * @param {{ toolUseId?: string, isError?: boolean }} data
    */
@@ -177,7 +178,7 @@ export class ActivityRegistry {
       if (this._outlivesTurn.has(toolUseId)) return
       this._endChildrenOf(toolUseId)
     }
-    this._end(toolUseId, data?.isError === true ? 'failed' : 'done')
+    this._end(toolUseId, toolResultStatus(data), terminationExtra(data))
   }
 
   /**
@@ -293,7 +294,7 @@ export class ActivityRegistry {
     } else if (childType === 'tool_result') {
       const childToolUseId = payload.toolUseId
       if (!isNonEmptyString(childToolUseId)) return
-      this._end(childActivityId(parentId, childToolUseId), payload.isError === true ? 'failed' : 'done')
+      this._end(childActivityId(parentId, childToolUseId), toolResultStatus(payload), terminationExtra(payload))
     }
   }
 
@@ -515,15 +516,17 @@ export class ActivityRegistry {
    * or an already-terminated entry.
    * @param {string} id
    * @param {'done'|'failed'} status
+   * @param {{ terminatedReason?: string }} [extra] #9816: carried onto the ended
+   *   entry (only the reason of a call a turn termination cut off)
    * @private
    */
-  _end(id, status) {
+  _end(id, status, extra) {
     const existing = this._entries.get(id)
     if (!existing) return
     // endedAt must be >= startedAt (schema invariant); clamp against a
     // clock that ticked backwards between start and end.
     const endedAt = Math.max(Date.now(), existing.startedAt)
-    const ended = { ...existing, status, endedAt }
+    const ended = { ...existing, ...extra, status, endedAt }
     if (existing.kind === 'decision') this._decisionEndedAt = endedAt
     // Drop it BEFORE emitting so a re-entrant handler observing the emit
     // can't double-end the same node.
@@ -563,6 +566,28 @@ export class ActivityRegistry {
       entry,
     })
   }
+}
+
+/**
+ * #9816: how a tool result ends its entry. A call a turn termination cut off
+ * (any `terminatedReason`, asked of the one protocol predicate the chat row
+ * uses) ended `done`, never `failed`: the tool did not run and fail, and the
+ * result's `isError` is only the daemon's placeholder for "no result arrived".
+ * A tool that ran and returned an error stays `failed`.
+ * @param {{ isError?: boolean, terminatedReason?: unknown } | undefined} data
+ * @returns {'done'|'failed'}
+ */
+function toolResultStatus(data) {
+  if (wasTurnTerminated(data?.terminatedReason)) return 'done'
+  return data?.isError === true ? 'failed' : 'done'
+}
+
+/**
+ * @param {{ terminatedReason?: unknown } | undefined} data
+ * @returns {{ terminatedReason?: string }}
+ */
+function terminationExtra(data) {
+  return wasTurnTerminated(data?.terminatedReason) ? { terminatedReason: data.terminatedReason } : {}
 }
 
 /**

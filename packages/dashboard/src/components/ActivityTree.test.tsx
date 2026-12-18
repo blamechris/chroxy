@@ -13,6 +13,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { render, screen, fireEvent, act, cleanup } from '@testing-library/react'
 import {
+  applyActivityDelta,
   applyActivitySnapshot,
   createEmptyActivityState,
   type ActivityEntry,
@@ -282,5 +283,51 @@ describe('formatElapsed', () => {
 
   it('clamps negative input to 0', () => {
     expect(formatElapsed(-1000)).toBe('0s')
+  })
+})
+
+describe('ActivityTree: a call a turn termination cut off (#9816)', () => {
+  const stopped = entry('t-stopped', { kind: 'tool', label: 'Bash', status: 'done', endedAt: 2000, terminatedReason: 'user_stop' })
+  const failed = entry('t-failed', { kind: 'tool', label: 'Bash', status: 'failed', endedAt: 2000 })
+  const done = entry('t-done', { kind: 'tool', label: 'Bash', status: 'done', endedAt: 2000 })
+
+  it('reads a stopped call as Stopped and a tool that ran and failed as Failed', () => {
+    render(<ActivityTree activity={buildActivity([stopped, failed, done])} sessionId={SESSION_ID} />)
+    expect(screen.getByTestId('control-room-status-t-stopped')).toHaveTextContent('Stopped')
+    expect(screen.getByTestId('control-room-status-t-failed')).toHaveTextContent('Failed')
+    expect(screen.getByTestId('control-room-status-t-done')).toHaveTextContent('Done')
+    // Not the red of a failure: the classes differ, so the colour does too.
+    expect(screen.getByTestId('control-room-status-t-stopped').className).toContain('status-stopped')
+    expect(screen.getByTestId('control-room-status-t-stopped').className).not.toContain('status-failed')
+    expect(screen.getByTestId('control-room-status-t-stopped').getAttribute('aria-label')).toBe('Status: Stopped')
+    expect(screen.getByTestId('control-room-entry-toggle-t-stopped').className).not.toContain('status-failed')
+  })
+
+  it('reads any other termination as Terminated, the way the chat row does', () => {
+    const e = entry('t-timeout', { kind: 'tool', status: 'done', endedAt: 2000, terminatedReason: 'hard_timeout' })
+    render(<ActivityTree activity={buildActivity([e])} sessionId={SESSION_ID} />)
+    expect(screen.getByTestId('control-room-status-t-timeout')).toHaveTextContent('Terminated')
+  })
+
+  it('expanded, says why in the chat row\'s own sentence', () => {
+    render(<ActivityTree activity={buildActivity([stopped])} sessionId={SESSION_ID} />)
+    fireEvent.click(screen.getByTestId('control-room-entry-toggle-t-stopped'))
+    expect(screen.getByTestId('control-room-output-why-t-stopped')).toHaveTextContent('Stopped before this tool returned a result')
+  })
+
+  it('a live ended delta and a snapshot restored later draw the same row', () => {
+    const live = applyActivityDelta(createEmptyActivityState(), {
+      type: 'activity_delta', sessionId: SESSION_ID, schemaVersion: 1, op: 'ended', entry: stopped,
+    })
+    const restored = buildActivity([stopped])
+    const html = (activity: ActivityState) => {
+      const { container, unmount } = render(<ActivityTree activity={activity} sessionId={SESSION_ID} />)
+      const out = container.innerHTML
+      unmount()
+      return out
+    }
+    const a = html(live)
+    expect(a).toContain('Stopped')
+    expect(html(restored)).toBe(a)
   })
 })
