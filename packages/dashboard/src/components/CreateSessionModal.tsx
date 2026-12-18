@@ -343,6 +343,13 @@ export function resolveCreateSessionModel(
     : undefined
 }
 
+// The longest path the daemon accepts. It is the `.max(4096)` on the `path` of
+// `list_directory` and `check_git_repo` and on the `cwd` of `session_preset_get`
+// and `create_session` (packages/protocol/src/schemas/client.ts); anything longer
+// is rejected, each rejection raising an error toast. Exporting the limit from
+// the protocol package is #9797; until then the dialog keeps its own copy.
+const MAX_CWD_LENGTH = 4096
+
 // #8972: request ids for check_git_repo are unique across mounts (module-level
 // counter + per-load random prefix), so a delayed reply from an earlier mount
 // can never match a later mount's request.
@@ -445,7 +452,11 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // surfaced too (so the operator knows one is awaiting approval in the drawer).
   const requestSessionPreset = useConnectionStore(s => s.requestSessionPreset)
   const sessionPresetSnapshots = useConnectionStore(s => s.sessionPresetSnapshots)
-  const [presetExpanded, setPresetExpanded] = useState(false)
+  // The cwd whose preset preview is open. Expansion is DERIVED (`presetExpanded`
+  // below) so a changed cwd collapses it without an effect: the effect that did
+  // (`setPresetExpanded(false)` keyed on the cwd) queued a second render of this
+  // whole form on every character typed.
+  const [expandedPresetCwd, setExpandedPresetCwd] = useState<string | null>(null)
   // Defensive: tests mock the store with a partial slice; treat a missing
   // action/map as "feature unavailable" rather than crashing the modal.
   const requestSessionPresetSafe = typeof requestSessionPreset === 'function' ? requestSessionPreset : undefined
@@ -455,8 +466,15 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   const nameValRef = useRef('')
   const cwdValRef = useRef('')
 
+  const trimmedCwd = cwd.trim()
+  // #9792: a path past the daemon's limit is refused by every request that would
+  // carry it. None is sent: `lookupCwd` is what the lookups below use, and it is
+  // empty for such a path. The dialog says so in place and Create stays disabled.
+  const cwdTooLong = trimmedCwd.length > MAX_CWD_LENGTH
+  const lookupCwd = cwdTooLong ? '' : trimmedCwd
+
   // Autocomplete suggestions from server
-  const { suggestions: autocompleteSuggestions } = usePathAutocomplete(cwd)
+  const { suggestions: autocompleteSuggestions } = usePathAutocomplete(cwdTooLong ? '' : cwd)
 
   // Merge autocomplete with known cwds, deduplicate and sort
   const suggestions = useMemo(() => {
@@ -469,7 +487,6 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // keystroke would spam the server, so wait 400ms after the cwd settles. The
   // reply lands in `sessionPresetSnapshots[cwd]` and the disclosure below reads
   // from there. Only fires when the modal is open and a cwd is present.
-  const trimmedCwd = cwd.trim()
   // #7332 (review): the worktree tick only means something while a working
   // directory is set. Both the checkbox and the submitted payload read this
   // derived value, so a cleared cwd can never submit `worktree: true` (the
@@ -483,21 +500,39 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   const requestGitRepoCheck = useConnectionStore(s => s.requestGitRepoCheck)
   const setGitRepoCheckCallback = useConnectionStore(s => s.setGitRepoCheckCallback)
   const [gitCheck, setGitCheck] = useState<{ path: string; isGitRepo: boolean | null } | null>(null)
+  // #9792: the reply callback is registered ONCE while the dialog is open and
+  // reads the request it is waiting for from this ref. It used to be registered
+  // and cleared by an effect keyed on the typed path, so every character wrote
+  // the shared store twice (`null`, then a new function), waking every store
+  // subscriber in the dashboard, on top of the extra render below. Per
+  // character, the form now renders once and writes nothing to the store.
+  const gitRequestRef = useRef<{ requestId: string; path: string } | null>(null)
   useEffect(() => {
-    if (!open || !trimmedCwd || typeof requestGitRepoCheck !== 'function' || typeof setGitRepoCheckCallback !== 'function') return
-    const requestId = nextGitCheckRequestId()
+    if (!open || typeof setGitRepoCheckCallback !== 'function') return
     setGitRepoCheckCallback((result) => {
       // Superseded request, or a reply for a different path than the one sent
       // (the server echoes the path verbatim).
-      if (result.requestId !== requestId || result.path !== trimmedCwd) return
-      setGitCheck({ path: trimmedCwd, isGitRepo: result.isGitRepo })
+      const waiting = gitRequestRef.current
+      if (!waiting || result.requestId !== waiting.requestId || result.path !== waiting.path) return
+      setGitCheck({ path: waiting.path, isGitRepo: result.isGitRepo })
     })
-    const t = setTimeout(() => { requestGitRepoCheck(trimmedCwd, requestId) }, 300)
     return () => {
-      clearTimeout(t)
+      gitRequestRef.current = null
       setGitRepoCheckCallback(null)
     }
-  }, [open, trimmedCwd, requestGitRepoCheck, setGitRepoCheckCallback])
+  }, [open, setGitRepoCheckCallback])
+  useEffect(() => {
+    if (!open || !lookupCwd || typeof requestGitRepoCheck !== 'function' || typeof setGitRepoCheckCallback !== 'function') return
+    const t = setTimeout(() => {
+      const requestId = nextGitCheckRequestId()
+      gitRequestRef.current = { requestId, path: lookupCwd }
+      requestGitRepoCheck(lookupCwd, requestId)
+    }, 300)
+    return () => {
+      clearTimeout(t)
+      gitRequestRef.current = null
+    }
+  }, [open, lookupCwd, requestGitRepoCheck, setGitRepoCheckCallback])
   // #8303: ask the daemon whether Browse can list the chosen directory, with the
   // same `list_directory` the picker sends, so the daemon's one rule decides.
   // The request carries an id and its reply is routed to THIS callback only —
@@ -510,32 +545,32 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   // nothing either. Informational only — it never gates Create.
   const [browseRefused, setBrowseRefused] = useState<string | null>(null)
   useEffect(() => {
-    if (!open || !trimmedCwd || typeof requestDirectoryListingFor !== 'function') return
+    if (!open || !lookupCwd || typeof requestDirectoryListingFor !== 'function') return
     let cancel: (() => void) | null = null
     const t = setTimeout(() => {
-      cancel = requestDirectoryListingFor(trimmedCwd, nextBrowseProbeId(), (listing: DirectoryListing) => {
-        setBrowseRefused(isDirectoryListingDenial(listing.error) ? trimmedCwd : null)
+      cancel = requestDirectoryListingFor(lookupCwd, nextBrowseProbeId(), (listing: DirectoryListing) => {
+        setBrowseRefused(isDirectoryListingDenial(listing.error) ? lookupCwd : null)
       })
     }, 300)
     return () => {
       clearTimeout(t)
       cancel?.() // drops the registration, so a late reply has no callback to reach
     }
-  }, [open, trimmedCwd, requestDirectoryListingFor])
+  }, [open, lookupCwd, requestDirectoryListingFor])
   const showBrowseNote = browseRefused !== null && browseRefused === trimmedCwd
   const knownIsGitRepo = gitCheck && gitCheck.path === trimmedCwd ? gitCheck.isGitRepo : null
   const worktreeSwitch = deriveWorktreeSwitch(trimmedCwd, worktree, knownIsGitRepo)
   const effectiveWorktree = worktreeSwitch.effectiveWorktree
   useEffect(() => {
-    if (!open || !trimmedCwd || !requestSessionPresetSafe) return
-    const t = setTimeout(() => { requestSessionPresetSafe(trimmedCwd) }, 400)
+    if (!open || !lookupCwd || !requestSessionPresetSafe) return
+    const t = setTimeout(() => { requestSessionPresetSafe(lookupCwd) }, 400)
     return () => clearTimeout(t)
-  }, [open, trimmedCwd, requestSessionPresetSafe])
+  }, [open, lookupCwd, requestSessionPresetSafe])
 
   // The resolved preset for the current cwd (undefined = not fetched; null = no
   // preset). Collapse the expanded preview whenever the cwd changes.
-  const currentPreset = trimmedCwd ? sessionPresetSnapshots?.[trimmedCwd] : undefined
-  useEffect(() => { setPresetExpanded(false) }, [trimmedCwd])
+  const currentPreset = lookupCwd ? sessionPresetSnapshots?.[lookupCwd] : undefined
+  const presetExpanded = expandedPresetCwd !== null && expandedPresetCwd === lookupCwd
 
   const prevOpenRef = useRef(false)
   useEffect(() => {
@@ -719,6 +754,8 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
   }, [advancedChoices, environments])
 
   const submit = useCallback(() => {
+    // #9792: the daemon refuses a path this long, so do not send one.
+    if (cwdValRef.current.trim().length > MAX_CWD_LENGTH) return
     const trimmed = nameValRef.current.trim()
     if (!trimmed && !projectNaming) {
       flushSync(() => setNameError('Session name is required'))
@@ -829,10 +866,10 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
       }
     }
     // Web context (or Tauri fallback): use server-based directory browser
-    const startPath = cwd || initialCwd || defaultCwd || '/'
+    const startPath = (cwdTooLong ? '' : cwd) || initialCwd || defaultCwd || '/'
     setBrowsing(true)
     handleBrowseNavigate(startPath)
-  }, [cwd, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName])
+  }, [cwd, cwdTooLong, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName])
 
   const handleBrowseSelect = useCallback((path: string) => {
     setCwd(path)
@@ -982,6 +1019,8 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 aria-controls={listboxId}
                 aria-autocomplete="list"
                 aria-activedescendant={showSuggestions && selectedSuggestion >= 0 ? `${listboxId}-opt-${selectedSuggestion}` : undefined}
+                aria-invalid={cwdTooLong ? true : undefined}
+                aria-describedby={cwdTooLong ? 'cwd-too-long' : undefined}
               />
               {suggestions.length > 0 && (
                 <button
@@ -1030,7 +1069,12 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
               Browse...
             </button>
           </div>
-          {cwd && !suggestions.includes(cwd) && (
+          {cwdTooLong && (
+            <span id="cwd-too-long" className="form-error" role="alert">
+              That path is too long: the daemon accepts at most {MAX_CWD_LENGTH} characters.
+            </span>
+          )}
+          {cwd && !cwdTooLong && !suggestions.includes(cwd) && (
             <span className="cwd-hint">New directory — session will start here</span>
           )}
           {showBrowseNote && (
@@ -1044,7 +1088,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
                 type="button"
                 className="repo-preset-summary"
                 data-testid="repo-preset-summary"
-                onClick={() => setPresetExpanded(v => !v)}
+                onClick={() => setExpandedPresetCwd(v => (v === lookupCwd ? null : lookupCwd))}
                 aria-expanded={presetExpanded}
               >
                 {currentPreset.trustState === 'pending' ? (
@@ -1555,12 +1599,12 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
           className="btn-modal-create"
           onClick={submit}
           type="button"
-          disabled={isCreating || selectedProviderUnready || connectionMissing || providerNotChosen}
+          disabled={isCreating || selectedProviderUnready || connectionMissing || providerNotChosen || cwdTooLong}
           // #8222: tie the disabled button to the reason already on screen:
           // the fix hint (provider/connection not ready) or the "choose a
           // provider" notice. Only while that element is rendered.
           aria-describedby={selectedProviderUnready ? 'provider-fix-hint' : providerNotChosen ? 'provider-not-offered-notice' : undefined}
-          title={providerNotChosen ? 'Choose a provider first' : selectedProviderUnready ? 'Selected provider is not configured — see fix-hint above' : undefined}
+          title={cwdTooLong ? 'The working directory path is too long' : providerNotChosen ? 'Choose a provider first' : selectedProviderUnready ? 'Selected provider is not configured — see fix-hint above' : undefined}
         >
           {isCreating ? 'Creating...' : 'Create'}
         </button>

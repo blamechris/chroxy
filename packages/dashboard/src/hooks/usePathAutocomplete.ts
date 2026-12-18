@@ -33,6 +33,10 @@ export function splitPath(input: string): { parent: string; partial: string } {
 
 const DEBOUNCE_MS = 200
 
+// Clearing an already-empty list must not queue a render: a fresh `[]` is never
+// equal to the old one, so a plain `setSuggestions([])` re-rendered the form.
+const none = (prev: string[]): string[] => (prev.length === 0 ? prev : [])
+
 export function usePathAutocomplete(input: string) {
   const [suggestions, setSuggestions] = useState<string[]>([])
   const requestDirectoryListing = useConnectionStore(s => s.requestDirectoryListing)
@@ -45,7 +49,7 @@ export function usePathAutocomplete(input: string) {
 
   const handleListing = useCallback((listing: DirectoryListing) => {
     if (listing.error || !listing.entries) {
-      setSuggestions([])
+      setSuggestions(none)
       return
     }
 
@@ -70,7 +74,7 @@ export function usePathAutocomplete(input: string) {
 
   useEffect(() => {
     if (!input || input.length < 2) {
-      setSuggestions([])
+      setSuggestions(none)
       setDirectoryListingCallback(null)
       return
     }
@@ -79,7 +83,7 @@ export function usePathAutocomplete(input: string) {
 
     // Need at least a parent directory to query
     if (!parent) {
-      setSuggestions([])
+      setSuggestions(none)
       setDirectoryListingCallback(null)
       return
     }
