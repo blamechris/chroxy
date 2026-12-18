@@ -294,3 +294,181 @@ describe('following the bottom while the list grows (#8514)', () => {
     expect(scroller.top).toBe(300)
   })
 })
+
+// ---- keyboard paging from the bottom during a thinking turn (#8514) ---------
+//
+// The positions below are the distances from the bottom of a measured Chromium
+// PageUp (a smooth scroll that reports 2, 7, 9, 22, 36, 60, 79 px in turn) with the
+// live thinking window rewriting its lines (a list change that does not make the
+// list taller) between the events.
+
+const PAGING = [2, 7, 9, 22, 36, 60, 79, 130]
+const BOTTOM = 3600 // height 4000, viewport 400
+
+async function streamingAtBottom() {
+  render(<ChatView messages={makeMessages(3)} isStreaming scrollToBottomSignal={0} />)
+  const container = screen.getByTestId('chat-messages')
+  const scroller = installScroller(container, { top: BOTTOM, height: 4000, client: 400 })
+  await act(async () => { fireEvent.scroll(container) })
+  await settleThenFrame()
+  await settleThenFrame()
+  expect(controlShowing()).toBe(false)
+  return { container, scroller }
+}
+
+/**
+ * The window rewrites a line: the DOM changes (the list's mutation observer
+ * schedules a pin for the next frame); no row box changes, so no resize callback
+ * fires.
+ */
+async function mutate(container: HTMLElement) {
+  await act(async () => { container.appendChild(document.createTextNode('.')) })
+  await settleThenFrame()
+}
+
+describe('keyboard paging from the bottom during a thinking turn (#8514)', () => {
+  for (const start of ['PageUp key', 'wheel up'] as const) {
+    it(`(a) after a ${start} from the bottom no step of the smooth scroll resumes the follow or is written back`, async () => {
+      const { container, scroller } = await streamingAtBottom()
+      await act(async () => {
+        if (start === 'PageUp key') fireEvent.keyDown(container, { key: 'PageUp' })
+        else fireEvent.wheel(container, { deltaY: -300 })
+      })
+      expect(controlShowing()).toBe(true)
+      const writes = scroller.writes
+      for (const d of PAGING) {
+        scroller.layout({ top: BOTTOM - d })
+        await act(async () => { fireEvent.scroll(container) })
+        expect(controlShowing()).toBe(true)
+        await mutate(container)
+        expect(scroller.writes).toBe(writes)
+        expect(scroller.top).toBe(BOTTOM - d)
+      }
+    })
+  }
+
+  it('(b) a position-only move up (no gesture) inside the band is not written back by a list change that did not grow it', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    const writes = scroller.writes
+    for (const d of PAGING) {
+      scroller.layout({ top: BOTTOM - d })
+      await act(async () => { fireEvent.scroll(container) })
+      await mutate(container)
+      expect(scroller.writes).toBe(writes)
+      expect(scroller.top).toBe(BOTTOM - d)
+      // Marked as having left only once past the 100 px band.
+      expect(controlShowing()).toBe(d >= 100)
+    }
+  })
+
+  it('(b, other side) inside the band and unmarked, a change that GROWS the list is followed: the view is written to the new bottom', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    scroller.layout({ top: BOTTOM - 2 })
+    await act(async () => { fireEvent.scroll(container) })
+    await mutate(container)
+    expect(scroller.top).toBe(BOTTOM - 2) // no growth yet: no write
+    scroller.layout({ height: 4040 })
+    await mutate(container)
+    expect(scroller.top).toBe(4040 - 400)
+    expect(controlShowing()).toBe(false)
+  })
+
+  it('(d) a marked reader put at the bottom because the list got shorter rejoins the follow', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    await act(async () => { fireEvent.wheel(container, { deltaY: -300 }) })
+    scroller.layout({ top: BOTTOM - 60 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+    // The live window is removed: the list is 100 px shorter and the browser clamps the position.
+    scroller.layout({ height: 3900 })
+    expect(scroller.top).toBe(3500)
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(false)
+  })
+
+  it('(d) a marked reader at 60 px who wheels down to 5 px rejoins the follow', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    await act(async () => { fireEvent.wheel(container, { deltaY: -300 }) })
+    scroller.layout({ top: BOTTOM - 60 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+    await act(async () => {
+      scroller.layout({ top: BOTTOM - 5 })
+      fireEvent.wheel(container, { deltaY: 55 })
+      fireEvent.scroll(container)
+    })
+    expect(controlShowing()).toBe(false)
+    // Rejoining catches up the last few px, exactly as before.
+    await settleThenFrame()
+    expect(scroller.top).toBe(BOTTOM)
+  })
+
+  it('(e) PageUp, a first event 2 px from the bottom, then 40 px of growth before the second event: the reader stays left', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    await act(async () => { fireEvent.keyDown(container, { key: 'PageUp' }) })
+    scroller.layout({ top: BOTTOM - 2 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+    const writes = scroller.writes
+    scroller.layout({ height: 4040 })
+    await mutate(container)
+    scroller.layout({ top: BOTTOM - 7 })
+    await act(async () => { fireEvent.scroll(container) })
+    await mutate(container)
+    expect(scroller.writes).toBe(writes)
+    expect(controlShowing()).toBe(true)
+  })
+})
+
+// ---- the growth rule's clauses, each pinned on its own (#8514) ---------------
+
+describe('the growth rule at the top of the scroll handler (#8514)', () => {
+  it('a reader who has left is not pulled down by a scroll event that did not move up', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    // A pin write holds the programmatic flag (frames not run), then the reader leaves.
+    scroller.layout({ height: 4100 })
+    await mutate(container)
+    expect(scroller.top).toBe(3700)
+    await act(async () => { fireEvent.wheel(container, { deltaY: -300 }) })
+    scroller.layout({ top: 3400 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+    const writes = scroller.writes
+    scroller.layout({ top: 3410 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(scroller.writes).toBe(writes)
+    expect(scroller.top).toBe(3410)
+    expect(controlShowing()).toBe(true)
+  })
+
+  it('the handler itself writes the new bottom when only a scroll event reports growth', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    scroller.layout({ height: 4200 }) // no mutation, no observer callback
+    await act(async () => { fireEvent.scroll(container) })
+    expect(scroller.top).toBe(3800)
+    expect(controlShowing()).toBe(false)
+  })
+
+  it('with no stream and nothing scheduled, a write already in flight is enough for growth under it to be followed', async () => {
+    render(<ChatView messages={makeMessages(3)} isStreaming={false} scrollToBottomSignal={0} />)
+    const container = screen.getByTestId('chat-messages')
+    // The mount's bottom write is still in flight (its frame has not run).
+    const scroller = installScroller(container, { top: 600, height: 1200, client: 400 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(scroller.top).toBe(800)
+    expect(controlShowing()).toBe(false)
+  })
+
+  it('with no stream and no write in flight, a deferred bottom write that is pending is enough for growth under it to be followed', async () => {
+    const view = render(<ChatView messages={makeMessages(3)} isStreaming={false} scrollToBottomSignal={0} />)
+    const container = screen.getByTestId('chat-messages')
+    const scroller = installScroller(container, { top: 600, height: 1000, client: 400 })
+    await runFrame() // the mount write's frame passes
+    await act(async () => { fireEvent.scroll(container) })
+    await act(async () => { view.rerender(<ChatView messages={makeMessages(4)} isStreaming={false} scrollToBottomSignal={0} />) })
+    scroller.layout({ height: 1200 }) // growth; the deferred write has not run
+    await act(async () => { fireEvent.scroll(container) })
+    expect(scroller.top).toBe(800)
+    expect(controlShowing()).toBe(false)
+  })
+})

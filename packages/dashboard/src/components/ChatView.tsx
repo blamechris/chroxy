@@ -727,6 +727,14 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
   // `handleScroll` that tells list growth from the reader moving up.
   const lastScrollTopRef = useRef<number | null>(null)
   const pendingBottomWritesRef = useRef(0)
+  // #8514 — the scrollable range (scrollHeight - clientHeight) at the moment the
+  // view was last known to be at the bottom, or null when the next stream pin
+  // should catch up unconditionally. The stream pin writes only when the range
+  // GREW since then: a taller list, or a shorter viewport. A change that left the
+  // range alone (the live thinking window rewriting its own lines at a constant
+  // height) must not drag back a reader who is mid-way through a smooth scroll
+  // up that began inside the follow band.
+  const knownRangeRef = useRef<number | null>(null)
   // `scrollToBottomNow` is defined below `handleScroll`; the handler reaches it here.
   const scrollToBottomNowRef = useRef<() => void>(() => {})
   const setScrolledUp = useCallback((next: boolean) => {
@@ -893,6 +901,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     // the handler is unchanged.
     const prevTop = lastScrollTopRef.current
     lastScrollTopRef.current = el.scrollTop
+    if (distanceFromBottom < SCROLL_EPSILON) knownRangeRef.current = el.scrollHeight - el.clientHeight
     if (
       prevTop !== null &&
       !userScrolledUpRef.current &&
@@ -917,7 +926,15 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
       // INTENT proof, and it is needed because the stream can append content
       // between the reader's gesture and this event — leaving them a few px
       // short of a bottom that moved, and stranded for the rest of the turn.
-      if (distanceFromBottom <= RESUME_FOLLOW_THRESHOLD || (followIntentRef.current && atBottom)) {
+      //
+      // #8514 — "reaching" the bottom is a move TOWARD it. The first step of an
+      // upward smooth scroll (PageUp) lands a few px above the bottom, inside
+      // RESUME_FOLLOW_THRESHOLD, and used to read as "reached it" and cancel the
+      // gesture. An event that moved the view up only resumes when it is exactly
+      // at the bottom (the list got shorter and the browser clamped the position).
+      const movedUp = prevTop !== null && el.scrollTop < prevTop - SCROLL_EPSILON
+      const atExactBottom = distanceFromBottom < SCROLL_EPSILON
+      if (atExactBottom || (distanceFromBottom <= RESUME_FOLLOW_THRESHOLD && !movedUp) || (followIntentRef.current && atBottom)) {
         followIntentRef.current = false
         setScrolledUp(false)
       }
@@ -1055,7 +1072,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
   // stream is being followed. The pin is event-driven now, so nothing is looping
   // to notice a pause ending: the release has to run it. Without that, content
   // that arrived during the hold would sit below the fold until the next delta.
-  const streamPinRef = useRef<(() => void) | null>(null)
+  const streamPinRef = useRef<((force?: boolean) => void) | null>(null)
   const releasePointerPause = useCallback(() => {
     const wasHeld = pointerDownRef.current
     pointerDownRef.current = false
@@ -1063,7 +1080,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
       clearTimeout(pointerPauseTimerRef.current)
       pointerPauseTimerRef.current = null
     }
-    if (wasHeld) streamPinRef.current?.()
+    if (wasHeld) streamPinRef.current?.(true)
   }, [])
   const handlePointerDown = useCallback(() => {
     pointerDownRef.current = true
@@ -1102,6 +1119,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     programmaticScrollRef.current = true
     el.scrollTop = el.scrollHeight
     lastScrollTopRef.current = el.scrollTop
+    knownRangeRef.current = el.scrollHeight - el.clientHeight
     requestAnimationFrame(() => { programmaticScrollRef.current = false })
   }, [])
 
@@ -1341,14 +1359,28 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     if (!isStreaming || userScrolledUp) return
     const el = containerRef.current
     if (!el) return
-    const pin = () => {
+    // Start of a follow: the first pin catches up whatever the tail is short by.
+    knownRangeRef.current = null
+    const pin = (force = false) => {
       // A gesture flipped the ref; the state update that tears this effect down
       // is still a render away.
       if (userScrolledUpRef.current) return
       // Held pointer (thumb drag): `releasePointerPause` re-runs this.
       if (pointerDownRef.current) return
       // Already there: no write, no programmatic-scroll flag, no scroll event.
-      if (el.scrollHeight - el.clientHeight - el.scrollTop < SCROLL_EPSILON) return
+      if (el.scrollHeight - el.clientHeight - el.scrollTop < SCROLL_EPSILON) {
+        knownRangeRef.current = el.scrollHeight - el.clientHeight
+        return
+      }
+      // #8514 — the pin exists for GROWTH. Unless forced (a released pointer), a
+      // change that left the scrollable range alone writes nothing; a shrunk
+      // range lowers the baseline so later growth is measured from it.
+      const range = el.scrollHeight - el.clientHeight
+      const known = knownRangeRef.current
+      if (!force && known !== null) {
+        if (range < known) knownRangeRef.current = range
+        if (range <= known + SCROLL_EPSILON) return
+      }
       scrollToBottomNow()
     }
     streamPinRef.current = pin
@@ -1360,7 +1392,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
         pin()
       })
     }
-    const rowObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(pin) : null
+    const rowObserver = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => pin()) : null
     const watchRows = () => {
       if (!rowObserver) return
       // `observe` on an already-watched element is a no-op.
