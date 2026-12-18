@@ -6,10 +6,10 @@ import { join } from 'node:path'
 import { SessionManager, withRetainedPermissionOutcomes } from '../src/session-manager.js'
 import { SessionMessageHistory } from '../src/session-message-history.js'
 import { BaseSession } from '../src/base-session.js'
-import { replayHistory } from '../src/ws-history.js'
+import { replayHistory, notSentClientMessageIds } from '../src/ws-history.js'
 import { conversationHandlers } from '../src/handlers/conversation-handlers.js'
 import { createMockSessionManager, nsCtx } from './test-helpers.js'
-import { ServerMessageSchema } from '@chroxy/protocol'
+import { ServerMessageSchema, ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
 
 /**
  * #9795 -- a follow-up a Stop discarded from the queue was recorded as a user
@@ -220,13 +220,86 @@ describe('the mark is replayed on every replay path (#9795)', () => {
     assert.equal(withRetainedPermissionOutcomes(transcript, [{ type: 'message', messageType: 'user_input', content: 'x', timestamp: 3, messageId: 'x' }], false), transcript)
   })
 
-  it('the frame satisfies the wire schema, and so does one without the mark', async () => {
+  it('the frame satisfies the wire schema with the mark KEPT, and so does one without it; a 33-character reason is refused', async () => {
     stopped()
     const sent = await replay({})
     for (const id of ['q-stop', 'u-hold']) {
       const { sessionId: _s, ...frame } = frameFor(sent, id)
-      assert.equal(ServerMessageSchema.safeParse(frame).success, true, id)
+      const parsed = ServerMessageSchema.safeParse(frame)
+      assert.equal(parsed.success, true, id)
+      // A stripping schema also parses a frame it silently strips the field from.
+      assert.equal(parsed.data.notSentReason, id === 'q-stop' ? 'interrupted' : undefined, id)
     }
+    const { sessionId: _s, ...marked } = frameFor(sent, 'q-stop')
+    assert.equal(ServerMessageSchema.safeParse({ ...marked, notSentReason: 'x'.repeat(32) }).success, true)
+    assert.equal(ServerMessageSchema.safeParse({ ...marked, notSentReason: 'x'.repeat(33) }).success, false)
+  })
+
+  describe('a client whose cursor is past the marked entry still learns it (#9795)', () => {
+    const snapshotOf = (sent) => sent.find((m) => m.type === 'outgoing_queue_snapshot')
+
+    it('the snapshot names the marked id from the history, with the in-memory record gone or rolled over', async () => {
+      stopped()
+      const session = mgr.getSession('s1').session
+      const cursor = frameFor(await replay({}), 'q-stop').historySeq
+      // (a) the record still names it: both lists carry it.
+      let sent = await replay({}, cursor)
+      assert.equal(frameFor(sent, 'q-stop'), undefined, 'the cursor is past the entry: the replay does not bring it')
+      assert.deepEqual(snapshotOf(sent).notSentClientMessageIds, ['q-stop'])
+      // (b) after 50 later dequeues the record has rolled over; (c) a restart empties it.
+      session._recentDequeues = Array.from({ length: 50 }, (_, i) => ({ clientMessageId: `later-${i}`, reason: 'flush' }))
+      sent = await replay({}, cursor)
+      assert.equal(snapshotOf(sent).recentlyDequeued.some((d) => d.clientMessageId === 'q-stop'), false)
+      assert.deepEqual(snapshotOf(sent).notSentClientMessageIds, ['q-stop'])
+      session._recentDequeues = []
+      sent = await replay({}, cursor)
+      assert.deepEqual(snapshotOf(sent).recentlyDequeued, [])
+      assert.deepEqual(snapshotOf(sent).notSentClientMessageIds, ['q-stop'])
+      const parsed = ServerOutgoingQueueSnapshotSchema.safeParse(snapshotOf(sent))
+      assert.equal(parsed.success, true)
+      assert.deepEqual(parsed.data.notSentClientMessageIds, ['q-stop'])
+    })
+
+    it('a session with nothing marked sends no such field', async () => {
+      const session = makeBusySession(mgr, 's1')
+      queueFollowUp(mgr, session, 's1', 'q-1', 'still queued')
+      const sent = await replay({})
+      assert.equal('notSentClientMessageIds' in snapshotOf(sent), false)
+    })
+
+    it('after a restart the ids come from the restored history; at most 100, valid ids only, newest kept', () => {
+      const entry = (id) => ({ type: 'message', messageType: 'user_input', content: id, messageId: id, notSentReason: 'interrupted' })
+      const many = Array.from({ length: 120 }, (_, i) => entry(`m-${i}`))
+      const ids = notSentClientMessageIds([...many, entry(''), entry('y'.repeat(129)), entry('m-119'), { ...entry('other'), notSentReason: 'something' }, { type: 'message', messageType: 'response', messageId: 'r', notSentReason: 'interrupted' }])
+      assert.equal(ids.length, 100)
+      assert.equal(ids[0], 'm-20')
+      assert.equal(ids[99], 'm-119')
+      assert.deepEqual(notSentClientMessageIds(undefined), [])
+      const bigFrame = { type: 'outgoing_queue_snapshot', sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], notSentClientMessageIds: ids }
+      assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(bigFrame).success, true)
+      assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse({ ...bigFrame, notSentClientMessageIds: [...ids, 'm-x'] }).success, false)
+    })
+  })
+
+  it('the writer refuses any reason but a known one, and a restored unknown or over-long value is dropped with the entry kept', () => {
+    const h = new SessionMessageHistory()
+    h.recordUserInput('s1', 'a', undefined, 'id-a')
+    assert.equal(h.markUserInputNotSent('s1', 'id-a', 'weird'), false)
+    assert.equal(h.markUserInputNotSent('s1', 'id-a', 'x'.repeat(33)), false)
+    assert.equal(h.getHistory('s1')[0].notSentReason, undefined)
+    assert.equal(h.markUserInputNotSent('s1', 'id-a', 'interrupted'), true)
+    const restored = new SessionMessageHistory()
+    const base = { type: 'message', messageType: 'user_input', timestamp: 1 }
+    restored.setHistory('r1', [
+      { ...base, content: 'long', messageId: 'l', notSentReason: 'x'.repeat(40) },
+      { ...base, content: 'unknown', messageId: 'u', notSentReason: 'something' },
+      { ...base, content: 'known', messageId: 'k', notSentReason: 'interrupted' },
+      { ...base, content: 'plain', messageId: 'p' },
+    ])
+    assert.deepEqual(restored.getHistory('r1').map((e) => [e.messageId, e.content, e.notSentReason]), [
+      ['l', 'long', undefined], ['u', 'unknown', undefined], ['k', 'known', 'interrupted'], ['p', 'plain', undefined],
+    ])
+    assert.equal(restored.getHistory('r1').some((e) => (e.messageId === 'l' || e.messageId === 'u') && 'notSentReason' in e), false)
   })
 })
 

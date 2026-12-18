@@ -213,6 +213,7 @@ import {
   enqueueOptimisticQueuedMessage,
   removeQueuedMessage,
   stashClearedQueue,
+  markQueuedFollowUpsNotSent,
   // #7603: the one place the container-lost fields are cleared, shared with
   // the app so a dismiss means the same thing on both clients.
   clearContainerLostPatch,
@@ -4825,6 +4826,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // linger as phantom "sent" messages (the bubble id IS the clientMessageId);
     // the server's per-item message_dequeued{interrupted} then no-ops against
     // the cleared queue. Only once the interrupt is on the wire (#9708).
+    // #9795: the bubbles stay, marked "Not sent" at the press. A later
+    // message_dequeued{flush} for one of them (the turn ended first) clears the mark.
     const interruptState = sid ? get().sessionStates[sid] : undefined;
     if (sid && interruptState) {
       const queued = interruptState.queuedMessages ?? [];
@@ -4836,7 +4839,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
           queuedMessages: EMPTY_QUEUED_MESSAGES,
           // #9069 — the server's interrupted dequeues carry no text; keep it for the notice.
           interruptedQueued: stashClearedQueue(ss.interruptedQueued, queued),
-          messages: ss.messages.filter((m) => !queuedIds.has(m.id)),
+          // #9795 — keep the bubbles, marked "Not sent", as every other page shows them.
+          messages: markQueuedFollowUpsNotSent(ss.messages, [...queuedIds]),
           inputDeliveries: [...queuedIds].reduce(
             (records, id) => cancelInputDelivery(records, id),
             ss.inputDeliveries,

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { handleMessage } from './stream'
-import { handleMessageDequeued, settleReplayedDiscardNotices, markFollowUpNotSent } from './outgoing-queue'
+import { handleMessageDequeued, handleOutgoingQueueSnapshot, settleReplayedDiscardNotices, markFollowUpNotSent } from './outgoing-queue'
 import type { ChatMessage } from '../types'
 
 /**
@@ -28,12 +28,21 @@ describe('handleMessage: a replayed follow-up marked not sent (#9795)', () => {
 
   it('an unmarked replayed user message has no mark', () => {
     const r = handleMessage(marked('q1', 'hi', { notSentReason: undefined }), 's1', true, [])
-    expect(r.shouldDispatch && 'notSent' in r.chatMessage).toBe(false)
+    // The bubble IS there, as an ordinary message (a dropped frame would also have no field).
+    expect(r.shouldDispatch).toBe(true)
+    if (!r.shouldDispatch) throw new Error('unreachable')
+    expect(r.chatMessage.type).toBe('user_input')
+    expect(r.chatMessage.content).toBe('hi')
+    expect('notSent' in r.chatMessage).toBe(false)
   })
 
   it('a reason this client does not know leaves the ordinary message', () => {
     const r = handleMessage(marked('q1', 'x', { notSentReason: 'something-new' }), 's1', true, [])
-    expect(r.shouldDispatch && 'notSent' in r.chatMessage).toBe(false)
+    expect(r.shouldDispatch).toBe(true)
+    if (!r.shouldDispatch) throw new Error('unreachable')
+    expect(r.chatMessage.type).toBe('user_input')
+    expect(r.chatMessage.content).toBe('x')
+    expect('notSent' in r.chatMessage).toBe(false)
   })
 
   it('a bubble the client already holds under that id is marked in place; a marked one is left alone', () => {
@@ -141,3 +150,63 @@ describe('the live notice marks the sender own bubble and keeps it (#9795)', () 
     expect(handleMessageDequeued({ sessionId: 's', clientMessageId: 'a', reason: 'cancelled', queueLength: 0 }, 's').discardNotice).toBeUndefined()
   })
 })
+
+describe('one notice per Stop: the cases a rebuild groups differently from the live page (#9795)', () => {
+  const user = (id: string): ChatMessage => ({ id, type: 'user_input', content: `text ${id}`, timestamp: 1 })
+  const bubble = (id: string): ChatMessage => ({ id, type: 'user_input', content: `text ${id}`, timestamp: 10, notSent: 'interrupted' })
+  const named = (ms: ChatMessage[]) => ms.flatMap((m) => m.discardedFollowUps?.map((d) => d.id) ?? [])
+  const expectEachNamedOnce = (ms: ChatMessage[], ids: string[]) => {
+    expect(named(ms).slice().sort()).toEqual(ids.slice().sort())
+    expect(settleReplayedDiscardNotices(ms)).toBeNull()
+  }
+
+  it('a follow-up cancelled between two a later Stop discards: two notices, each discarded one named once', () => {
+    const out = settleReplayedDiscardNotices([user('u'), bubble('a'), user('b-cancelled'), bubble('c')])!
+    expectEachNamedOnce(out, ['a', 'c'])
+    expect(out.filter((m) => m.discardedFollowUps)).toHaveLength(2)
+  })
+
+  it('two Stops with no ordinary message between them: one notice naming all of them once', () => {
+    const out = settleReplayedDiscardNotices([user('u'), bubble('a'), bubble('b')])!
+    expectEachNamedOnce(out, ['a', 'b'])
+    expect(out.filter((m) => m.discardedFollowUps)).toHaveLength(1)
+  })
+
+  it('one Stop whose messages arrive in two replay windows: two notices, none named twice', () => {
+    const first = settleReplayedDiscardNotices([user('u'), bubble('a')])!
+    const second = settleReplayedDiscardNotices([...first, bubble('b')])!
+    expectEachNamedOnce(second, ['a', 'b'])
+    expect(second.filter((m) => m.discardedFollowUps)).toHaveLength(2)
+  })
+})
+
+describe('the snapshot names the follow-ups the daemon history marks not sent (#9795)', () => {
+  const user = (id: string, content = id): ChatMessage => ({ id, type: 'user_input', content, timestamp: 1 })
+  const snap = (extra: Record<string, unknown>) =>
+    handleOutgoingQueueSnapshot({ sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], ...extra }, 's')!
+
+  it('marks an unmarked held bubble and adds the one notice; a second snapshot changes nothing', () => {
+    const long = 'w'.repeat(300)
+    const b = snap({ notSentClientMessageIds: ['a', 'b'] })
+    const once = b.reconcileMessages!([user('u'), user('a', long), user('b')])
+    expect(once.map((m) => m.id)).toEqual(['u', 'a', 'b', 'queue-discarded-replayed-a'])
+    expect(once.filter((m) => m.notSent).map((m) => m.id)).toEqual(['a', 'b'])
+    expect(once[1]!.content === long).toBe(true)
+    expect(b.reconcileMessages!(once)).toBe(once)
+  })
+
+  it('no second notice for a bubble a notice already names, and no bubble is invented for an id the page does not hold', () => {
+    const named: ChatMessage = { id: 'queue-discarded-5', type: 'system', content: 'x', timestamp: 2, discardedFollowUps: [{ id: 'a', preview: 'a' }] }
+    const out = snap({ notSentClientMessageIds: ['a', 'ghost'] }).reconcileMessages!([user('a'), named])
+    expect(out.filter((m) => m.discardedFollowUps)).toHaveLength(1)
+    expect(out.map((m) => m.id)).toEqual(['a', 'queue-discarded-5'])
+    expect(out[0]!.notSent).toBe('interrupted')
+  })
+
+  it('an older daemon (no field) and a malformed one give no reconcile', () => {
+    expect(snap({}).reconcileMessages).toBeUndefined()
+    expect(snap({ notSentClientMessageIds: 'a' }).reconcileMessages).toBeUndefined()
+    expect(snap({ notSentClientMessageIds: [] }).reconcileMessages).toBeUndefined()
+  })
+})
+

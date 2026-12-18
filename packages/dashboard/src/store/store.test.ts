@@ -664,7 +664,7 @@ describe('useConnectionStore', () => {
       expect(ss.messages.map(m => m.id)).toEqual(['uin-2']);
     });
 
-    it('#5938: sendInterrupt clears the queue and drops every never-sent queued bubble', async () => {
+    it('#5938/#9795: sendInterrupt clears the queue and marks every never-sent queued bubble Not sent, keeping it', async () => {
       const { useConnectionStore, createEmptySessionState } = await import('./connection');
       const send = vi.fn();
       const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
@@ -696,12 +696,13 @@ describe('useConnectionStore', () => {
       const payload = JSON.parse(send.mock.calls[0]![0] as string);
       expect(payload.type).toBe('interrupt');
       const ss = useConnectionStore.getState().sessionStates.s1!;
-      // Queue emptied; both queued bubbles dropped; the live-turn bubble stays.
+      // Queue emptied; both queued bubbles stay, marked (#9795); the live-turn bubble is unmarked.
       expect(ss.queuedMessages).toHaveLength(0);
-      expect(ss.messages.map(m => m.id)).toEqual(['uin-live']);
+      expect(ss.messages.map(m => m.id)).toEqual(['uin-live', 'uin-q1', 'uin-q2']);
+      expect(ss.messages.map(m => m.notSent)).toEqual([undefined, 'interrupted', 'interrupted']);
     });
 
-    it('#5938: sendInterrupt with an explicit sessionId clears THAT session queue + bubbles', async () => {
+    it('#5938/#9795: sendInterrupt with an explicit sessionId clears THAT session queue and marks its bubbles', async () => {
       const { useConnectionStore, createEmptySessionState } = await import('./connection');
       const send = vi.fn();
       const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
@@ -727,9 +728,10 @@ describe('useConnectionStore', () => {
       const states = useConnectionStore.getState().sessionStates;
       // The target session is cleared; the ACTIVE session is untouched.
       expect(states['s-other']!.queuedMessages).toHaveLength(0);
-      expect(states['s-other']!.messages).toHaveLength(0);
+      expect(states['s-other']!.messages.map(m => [m.id, m.notSent])).toEqual([['uin-b', 'interrupted']]);
       expect(states['s-active']!.queuedMessages.map(m => m.clientMessageId)).toEqual(['uin-a']);
       expect(states['s-active']!.messages.map(m => m.id)).toEqual(['uin-a']);
+      expect(states['s-active']!.messages[0]!.notSent).toBeUndefined();
     });
   });
 

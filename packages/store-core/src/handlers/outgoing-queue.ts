@@ -79,6 +79,12 @@ export interface QueuedMessagesBuilder {
    */
   reconcileFakedFreshTurn?: (state: FakedFreshTurnState) => FakedFreshTurnPatch | null
   /**
+   * #9795 — a `message_dequeued{flush}` for an id the pressing page had already marked
+   * "Not sent": the message was sent after all, so the mark comes off. Returns the
+   * same array when nothing changes.
+   */
+  reconcileMessages?: (messages: ChatMessage[]) => ChatMessage[]
+  /**
    * #9069 — only `handleMessageDequeued` populates this, and only for
    * `reason: 'interrupted'`. Given the session's state BEFORE `applyTo` removes
    * the entry, returns the patch that records the follow-up as "not sent" in a
@@ -256,10 +262,42 @@ export function markFollowUpNotSent(messages: ChatMessage[], id: string | undefi
 }
 
 /**
+ * #9795 — the page that presses Stop marks every queued follow-up it holds at the press,
+ * so it reads like every other page (bubble kept, marked) from the first moment. The
+ * daemon's own report settles it: `message_dequeued{interrupted}` confirms the mark and
+ * adds the notice, while `message_dequeued{flush}` for an id (the turn ended and the
+ * queue flushed just before the interrupt arrived) means that message WAS sent, and
+ * {@link clearFollowUpNotSent} takes the mark back.
+ */
+export function markQueuedFollowUpsNotSent(messages: ChatMessage[], ids: readonly string[]): ChatMessage[] {
+  let next = messages
+  for (const id of ids) next = markFollowUpNotSent(next, id)
+  return next
+}
+
+/** #9795 — take the "Not sent" mark off the bubble `id` (it turned out to be sent). */
+export function clearFollowUpNotSent(messages: ChatMessage[], id: string | undefined): ChatMessage[] {
+  if (id === undefined) return messages
+  const at = messages.findIndex((m) => m.type === 'user_input' && m.id === id)
+  if (at === -1 || messages[at]!.notSent === undefined) return messages
+  return messages.map((m, i) => {
+    if (i !== at) return m
+    const { notSent: _dropped, ...rest } = m
+    return rest
+  })
+}
+
+/**
  * #9795 — once a replay is over, give each Stop whose follow-ups the history marks as
  * not sent its one "Not sent" notice, worded and previewed like the live one. The
  * replayed bubbles carry the mark; a notice that already names a follow-up (the live one,
  * an earlier settle) is not repeated, so this is idempotent.
+ *
+ * Known limits (cosmetic, no message is ever lost or named twice): the grouping can
+ * differ from the live page in three cases. A follow-up cancelled on its own between two
+ * that a later Stop discards splits that Stop into two notices; two Stops with no ordinary
+ * message between them share one notice; and one Stop whose messages arrive in two replay
+ * windows gets one notice per window.
  *
  * A Stop's discarded follow-ups all belong to the turn that was running, and a later Stop
  * needs a new turn, which starts with an unmarked user message: so the unnamed marked
@@ -539,6 +577,10 @@ export function handleMessageDequeued(
     sessionId: resolveSessionId(msg, activeSessionId),
     // #9069 — only an interrupt (Stop) means "discarded, not sent".
     ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId) } : {}),
+    // #9795 — a flush means it was sent, whatever this page assumed at the Stop press.
+    ...(msg.reason === 'flush' && clientMessageId !== undefined
+      ? { reconcileMessages: (messages: ChatMessage[]) => clearFollowUpNotSent(messages, clientMessageId) }
+      : {}),
     // #5950 — after removing the dequeued entry, reconcile against the server's
     // authoritative queueLength so any leftover orphan (from a dropped earlier
     // dequeue) is trimmed too. Referential no-op when already in sync.
@@ -632,6 +674,11 @@ export function handleOutgoingQueueSnapshot(
       reasons.set(clientMessageId, reason as DequeueReason)
     }
   }
+  // #9795 — the daemon's durable list of follow-ups its history marks "not sent". A held
+  // bubble for one of them that is still unmarked (this client's cursor is past the entry,
+  // so no replay brought the mark, and the in-memory record above has rolled over or was
+  // lost in a restart) is marked, and the Stop's notice is made for it unless one names it.
+  const notSentIds = parseSnapshotIds(msg.notSentClientMessageIds) ?? []
   const hasId = (m: QueuedSessionMessage): m is QueuedSessionMessage & { clientMessageId: string } =>
     typeof m.clientMessageId === 'string' && m.clientMessageId.length > 0
   const departed = (current: QueuedSessionMessage[]) =>
@@ -652,6 +699,14 @@ export function handleOutgoingQueueSnapshot(
     )
   return {
     sessionId,
+    ...(notSentIds.length > 0
+      ? {
+          reconcileMessages: (messages: ChatMessage[]) => {
+            const marked = markQueuedFollowUpsNotSent(messages, notSentIds)
+            return settleReplayedDiscardNotices(marked) ?? marked
+          },
+        }
+      : {}),
     applyTo: (current) => {
       const gone = departed(current)
       const unconfirmed = current.some(

@@ -191,6 +191,7 @@ import {
   enqueueOptimisticQueuedMessage,
   removeQueuedMessage,
   stashClearedQueue,
+  markQueuedFollowUpsNotSent,
   // #7603: the one place the container-lost fields are cleared, shared with the
   // dashboard so a dismiss means the same thing on both clients.
   clearContainerLostPatch,
@@ -2288,7 +2289,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
           queuedMessages: [],
           // #9069 — the server's interrupted dequeues carry no text; keep it for the notice.
           interruptedQueued: stashClearedQueue(ss.interruptedQueued, queued),
-          messages: ss.messages.filter((m) => !queuedIds.has(m.id)),
+          // #9795 — keep the bubbles, marked "Not sent", as every other page shows them.
+          messages: markQueuedFollowUpsNotSent(ss.messages, [...queuedIds]),
           inputDeliveries: [...queuedIds].reduce(
             (records, id) => cancelInputDelivery(records, id),
             ss.inputDeliveries,

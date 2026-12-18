@@ -318,4 +318,5 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
             cancelled: "cancelled";
         }>;
     }, z.core.$strip>>;
+    notSentClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
 }, z.core.$loose>;

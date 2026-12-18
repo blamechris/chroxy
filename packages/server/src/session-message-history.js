@@ -171,6 +171,9 @@ function clipRedacted(value, max) {
   return clipText(redactBounded(typeof value === 'string' ? value : ''), max)
 }
 
+/** #9795: the reasons a history entry can be marked "not sent" (the wire field is `.max(32)`). */
+export const NOT_SENT_REASONS = Object.freeze(['interrupted'])
+
 /**
  * Manages per-session message history ring buffers, stream delta accumulation,
  * truncation tracking, and auto-labeling from first user input.
@@ -488,7 +491,13 @@ export class SessionMessageHistory extends EventEmitter {
       const start = Number.isSafeInteger(firstSeq) && firstSeq >= 1 ? firstSeq : 1
       let seq = start
       for (const entry of history) {
-        if (entry && typeof entry === 'object') entry._seq = seq
+        if (entry && typeof entry === 'object') {
+          entry._seq = seq
+          // #9795: a restored mark this build does not know (or one longer than the wire
+          // allows) is dropped, the entry kept as an ordinary message, so a replay can
+          // never put an unknown or over-long value on the wire.
+          if ('notSentReason' in entry && !NOT_SENT_REASONS.includes(entry.notSentReason)) delete entry.notSentReason
+        }
         seq++
       }
       this._seqCounters.set(sessionId, seq)
@@ -811,12 +820,12 @@ export class SessionMessageHistory extends EventEmitter {
    *
    * @param {string} sessionId
    * @param {string} messageId - the follow-up's id (its `clientMessageId`)
-   * @param {string} reason
+   * @param {string} reason - one of {@link NOT_SENT_REASONS}; anything else is refused
    * @returns {boolean} true when an entry was newly marked (the caller persists)
    */
   markUserInputNotSent(sessionId, messageId, reason) {
     if (typeof messageId !== 'string' || messageId.length === 0) return false
-    if (typeof reason !== 'string' || reason.length === 0) return false
+    if (!NOT_SENT_REASONS.includes(reason)) return false
     const history = this._messageHistory.get(sessionId)
     if (!Array.isArray(history)) return false
     for (let i = history.length - 1; i >= 0; i--) {

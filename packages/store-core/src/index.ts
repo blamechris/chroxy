@@ -801,6 +801,8 @@ export {
   isDiscardNotice,
   // #9795 — a "Not sent" notice rebuilt from a replayed history entry, and the replay-end join
   markFollowUpNotSent,
+  markQueuedFollowUpsNotSent,
+  clearFollowUpNotSent,
   NOT_SENT_INTERRUPTED,
   hasDiscardNoticeFor,
   settleReplayedDiscardNotices,

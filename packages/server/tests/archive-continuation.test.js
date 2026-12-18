@@ -118,3 +118,21 @@ describe('coerceContinuationSeed', () => {
     assert.deepEqual([c.messagesIncluded, c.messagesTotal, c.name, c.archivedAt], [0, 0, null, null])
   })
 })
+
+describe('buildContinuationSeed leaves out a follow-up a Stop discarded (#9795)', () => {
+  it('a marked user message is not seeded as something the person said; an unmarked one still is', () => {
+    const seed = buildContinuationSeed([
+      user('first question'),
+      { ...user('discarded follow-up'), notSentReason: 'interrupted' },
+      reply('the answer'),
+      user('sent follow-up'),
+    ])
+    assert.equal(seed.messagesTotal, 3)
+    assert.equal(seed.text.includes('discarded follow-up'), false)
+    assert.ok(seed.text.includes('User: first question'))
+    assert.ok(seed.text.includes('User: sent follow-up'))
+    // Nothing but a discarded follow-up: there is no conversation to carry.
+    assert.equal(buildContinuationSeed([{ ...user('only this'), notSentReason: 'interrupted' }]), null)
+  })
+})
+

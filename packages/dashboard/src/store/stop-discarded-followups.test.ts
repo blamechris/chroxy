@@ -100,3 +100,58 @@ describe('Stop discarding queued follow-ups (#9069)', () => {
     expect(useConnectionStore.getState().sessionStates.s1!.interruptedQueued ?? []).toEqual([])
   })
 })
+
+const sess = () => useConnectionStore.getState().sessionStates.s1!
+const bubbles = () => sess().messages.filter((m) => m.type === 'user_input')
+
+describe('the page that presses Stop shows what every other page shows (#9795)', () => {
+  it('press Stop with two queued follow-ups: both bubbles stay, marked, the strip is empty, then one notice', () => {
+    seed([{ id: 'q1', text: LONG }, { id: 'q2', text: 'second' }])
+    expect(useConnectionStore.getState().sendInterrupt(undefined, { confirmed: true })).toBe('sent')
+    // At the press: bubbles kept with the whole text, marked, queue strip empty.
+    expect(bubbles().map((m) => [m.id, m.content === (m.id === 'q1' ? LONG : 'second'), m.notSent])).toEqual([
+      ['q1', true, 'interrupted'], ['q2', true, 'interrupted'],
+    ])
+    expect(sess().queuedMessages).toHaveLength(0)
+    dequeue('q1', 'interrupted', 1)
+    dequeue('q2', 'interrupted', 0)
+    // The daemon's report adds the one notice and changes nothing else.
+    expect(notices()).toHaveLength(1)
+    expect(bubbles().map((m) => m.id)).toEqual(['q1', 'q2'])
+    expect(bubbles().every((m) => m.notSent === 'interrupted')).toBe(true)
+    expect(sess().queuedMessages).toHaveLength(0)
+  })
+
+  it('the turn ended by itself and the queue flushed first: the daemon reports flush for one, which ends as an ordinary sent message', () => {
+    seed([{ id: 'q1', text: 'went through' }, { id: 'q2', text: 'was discarded' }])
+    useConnectionStore.getState().sendInterrupt(undefined, { confirmed: true })
+    expect(bubbles().every((m) => m.notSent === 'interrupted')).toBe(true) // optimistic, at the press
+    dequeue('q1', 'flush', 1)
+    dequeue('q2', 'interrupted', 0)
+    const byId = new Map(bubbles().map((m) => [m.id, m]))
+    expect(byId.get('q1')!.notSent).toBeUndefined()
+    expect('notSent' in byId.get('q1')!).toBe(false)
+    expect(byId.get('q2')!.notSent).toBe('interrupted')
+    expect(notices()).toHaveLength(1)
+    expect(notices()[0]!.discardedFollowUps?.map((d) => d.id)).toEqual(['q2'])
+  })
+
+  it('an interrupt that never reached the socket changes nothing', () => {
+    seed([{ id: 'q1', text: 'first' }])
+    const closing = { readyState: WebSocket.OPEN, send: vi.fn(() => { throw new Error('closing') }) }
+    useConnectionStore.setState({ socket: closing as unknown as WebSocket } as never)
+    const before = sess()
+    expect(useConnectionStore.getState().sendInterrupt(undefined, { confirmed: true })).not.toBe('sent')
+    expect(sess().messages).toBe(before.messages)
+    expect(sess().queuedMessages).toBe(before.queuedMessages)
+    expect(bubbles()[0]!.notSent).toBeUndefined()
+  })
+
+  it('a flush for a bubble that was never marked changes nothing (another page, an ordinary flush)', () => {
+    seed([{ id: 'q1', text: 'first' }])
+    const before = sess().messages
+    dequeue('q1', 'flush', 0)
+    expect(sess().messages).toBe(before)
+  })
+})
+

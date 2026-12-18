@@ -1779,6 +1779,11 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
           ;(patch as { interruptedQueued?: QueuedSessionMessage[] }).interruptedQueued =
             discard.interruptedQueued
         }
+        if (builder.reconcileMessages) {
+          const held = (patch as { messages?: ChatMessage[] }).messages ?? ss.messages
+          const cleared = builder.reconcileMessages(held)
+          if (cleared !== held) (patch as { messages?: ChatMessage[] }).messages = cleared
+        }
         if (turnPatch) {
           if ('streamingMessageId' in turnPatch) {
             ;(patch as { streamingMessageId?: string | null }).streamingMessageId =

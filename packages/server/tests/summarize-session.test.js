@@ -17,6 +17,19 @@ import {
  * injected so no provider is needed.
  */
 
+describe('flattenHistory leaves out a follow-up a Stop discarded (#9795)', () => {
+  it('skips a marked user message and keeps the unmarked ones', () => {
+    const out = flattenHistory([
+      { type: 'user_input', content: 'sent question' },
+      { type: 'user_input', content: 'discarded follow-up', notSentReason: 'interrupted' },
+      { type: 'response', content: 'the answer' },
+    ])
+    assert.equal(out.includes('discarded follow-up'), false)
+    assert.ok(out.includes('User: sent question'))
+    assert.ok(out.includes('Assistant: the answer'))
+  })
+})
+
 describe('flattenHistory', () => {
   it('flattens chroxy ring-buffer entries with role labels', () => {
     const history = [

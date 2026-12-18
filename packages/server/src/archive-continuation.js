@@ -61,6 +61,10 @@ function shorten(text, max) {
 function conversationEntry(entry) {
   if (!entry || entry.type !== 'message' || typeof entry.content !== 'string') return null
   if (entry.messageType === 'user_input') {
+    // #9795: a follow-up a Stop discarded never reached the provider. Seeding it as
+    // something the person said would hand the model an instruction it never saw
+    // and the person never saw answered, so it is left out.
+    if (entry.notSentReason) return null
     const text = entry.content.trim()
     return text ? { role: 'User', text } : null
   }

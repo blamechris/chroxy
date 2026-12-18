@@ -103,3 +103,52 @@ describe('Stop discarding queued follow-ups (#9069)', () => {
     expect(state().interruptedQueued ?? []).toEqual([]);
   });
 });
+
+const bubbles = () => state().messages.filter((m) => m.type === 'user_input');
+
+describe('the page that presses Stop shows what every other page shows (#9795)', () => {
+  it('press Stop with two queued follow-ups: both bubbles stay, marked, the strip is empty, then one notice', () => {
+    seed([{ id: 'q1', text: LONG }, { id: 'q2', text: 'second' }]);
+    useConnectionStore.getState().sendInterrupt();
+    expect(bubbles().map((m) => [m.id, m.content === (m.id === 'q1' ? LONG : 'second'), m.notSent])).toEqual([
+      ['q1', true, 'interrupted'], ['q2', true, 'interrupted'],
+    ]);
+    expect(state().queuedMessages).toHaveLength(0);
+    dequeue('q1', 'interrupted', 1);
+    dequeue('q2', 'interrupted', 0);
+    expect(notices()).toHaveLength(1);
+    expect(bubbles().map((m) => m.id)).toEqual(['q1', 'q2']);
+    expect(bubbles().every((m) => m.notSent === 'interrupted')).toBe(true);
+    expect(state().queuedMessages).toHaveLength(0);
+  });
+
+  it('the turn ended by itself and the queue flushed first: the daemon reports flush for one, which ends as an ordinary sent message', () => {
+    seed([{ id: 'q1', text: 'went through' }, { id: 'q2', text: 'was discarded' }]);
+    useConnectionStore.getState().sendInterrupt();
+    expect(bubbles().every((m) => m.notSent === 'interrupted')).toBe(true);
+    dequeue('q1', 'flush', 1);
+    dequeue('q2', 'interrupted', 0);
+    const byId = new Map(bubbles().map((m) => [m.id, m]));
+    expect('notSent' in byId.get('q1')!).toBe(false);
+    expect(byId.get('q2')!.notSent).toBe('interrupted');
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.discardedFollowUps?.map((d) => d.id)).toEqual(['q2']);
+  });
+
+  it('a socket that cannot take the frame: the queue is dropped and marked as before (the app has always done this before the send)', () => {
+    seed([{ id: 'q1', text: 'first' }]);
+    const closing = { readyState: OPEN, send: jest.fn(() => { throw new Error('closing'); }) };
+    useConnectionStore.setState({ socket: closing } as never);
+    useConnectionStore.getState().sendInterrupt();
+    expect(state().queuedMessages).toHaveLength(0);
+    expect(bubbles().map((m) => m.notSent)).toEqual(['interrupted']);
+  });
+
+  it('a flush for a bubble that was never marked changes nothing', () => {
+    seed([{ id: 'q1', text: 'first' }]);
+    const before = state().messages;
+    dequeue('q1', 'flush', 0);
+    expect(state().messages).toBe(before);
+  });
+});
+
