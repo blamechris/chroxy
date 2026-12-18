@@ -46,7 +46,7 @@ export interface McpResourceBlockInput {
 
 export interface UseMcpResourceAttachDeps {
   /** The session the composer is showing now (for the pending chips and the Send pause). */
-  activeSessionId: string | null
+  shownSessionId: string | null
   /** The session the person is in at this moment; read when an answer arrives. */
   getActiveSessionId: () => string | null
   sessionExists: (sessionId: string) => boolean
@@ -164,7 +164,7 @@ export function useMcpResourceAttach(deps: UseMcpResourceAttachDeps): McpResourc
     bump()
   }, [])
 
-  const active = deps.activeSessionId
+  const active = deps.shownSessionId
   return {
     pending: (active && pendingRef.current.get(active)) || NONE,
     attach,

@@ -2395,7 +2395,7 @@ export function App() {
   }
 
   const mcpAttach = useMcpResourceAttach({
-    activeSessionId,
+    shownSessionId: activeSessionId,
     getActiveSessionId: () => useConnectionStore.getState().activeSessionId,
     sessionExists: id => useConnectionStore.getState().sessions.some(s => s.sessionId === id),
     composerUsedChars: composerExpandedChars,

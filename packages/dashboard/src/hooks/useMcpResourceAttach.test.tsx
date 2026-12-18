@@ -25,7 +25,7 @@ function setup(initial: { active: string | null; sessions: string[]; connected?:
   let n = 0
 
   const deps = () => ({
-    activeSessionId: active,
+    shownSessionId: active,
     getActiveSessionId: () => active,
     sessionExists: (id: string) => sessions.has(id),
     composerUsedChars: (id: string) => (drafts.get(id) ?? '').length,
