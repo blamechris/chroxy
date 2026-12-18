@@ -32,13 +32,18 @@ describe('DeclaredStatusStrip free-text body', () => {
     expect(screen.queryByTestId('declared-status-next')).toBeNull()
   })
 
-  it('keeps the whole text in the tooltip and the accessible name, with the stopped label', () => {
+  it('keeps the whole summary and next in the tooltip and the accessible name, and the stopped label', () => {
     const long = 'x'.repeat(200)
-    render(<DeclaredStatusStrip declaredStatus={declared({ summary: long })} lastActivityAt={NOW} clientActivityAt={NOW} backgroundStopped />)
+    const next = 'y'.repeat(120)
+    render(<DeclaredStatusStrip declaredStatus={declared({ summary: long, next })} lastActivityAt={NOW} clientActivityAt={NOW} backgroundStopped />)
     const strip = screen.getByTestId('declared-status-strip')
+    for (const attr of ['title', 'aria-label']) {
+      const value = strip.getAttribute(attr)!
+      expect(value.includes(long), `${attr} carries the full summary`).toBe(true)
+      expect(value.includes(`next: ${next}`), `${attr} carries the full next`).toBe(true)
+      expect(value.includes('BACKGROUND WORK STOPPED'), `${attr} carries the stopped label`).toBe(true)
+    }
     expect(strip.textContent!.includes('BACKGROUND WORK STOPPED')).toBe(true)
-    expect(strip.getAttribute('title')).toBe(strip.getAttribute('aria-label'))
-    expect(strip.getAttribute('aria-label')!.includes('next: merge when green')).toBe(true)
     expect(screen.getByTestId('declared-status-summary').textContent).toBe(long)
   })
 })
