@@ -499,9 +499,20 @@ export class SessionMessageHistory extends EventEmitter {
       let seq = start
       let normalised = 0
       let longestNormalised = 0
+      let droppedKinds = 0
       for (const entry of history) {
         if (entry && typeof entry === 'object') {
           entry._seq = seq
+          // #8282: a restored reply or reasoning entry says which it is, by the one classifier.
+          // An entry from before the field (a `-thinking-<n>` id) gains `kind: 'thinking'`; a
+          // `kind` this build does not know (a later version's value, or a damaged or over-long
+          // one) is removed from the entry and the entry stays, read as a reply. Never dropped,
+          // and never put on the wire, where the schema bounds it.
+          if (entry.type === 'message' && entry.messageType === 'response') {
+            const kind = streamKindOf(entry)
+            if (kind) entry.kind = kind
+            else if ('kind' in entry) { delete entry.kind; droppedKinds++ }
+          }
           // #9795: a restored mark this build knows is kept. Any other truthy value (an
           // unknown string, one longer than the wire allows, a non-string) becomes the fixed
           // value 'unknown', so the entry still reads "not sent" and a replay can never put
@@ -521,6 +532,9 @@ export class SessionMessageHistory extends EventEmitter {
       }
       if (normalised > 0) {
         log.warn(`Restored ${normalised} history entr${normalised === 1 ? 'y' : 'ies'} with an unrecognised not-sent reason for ${sessionId}; kept as "${NOT_SENT_UNKNOWN}" (longest reason ${longestNormalised} characters)`)
+      }
+      if (droppedKinds > 0) {
+        log.warn(`Restored ${droppedKinds} history entr${droppedKinds === 1 ? 'y' : 'ies'} with an unrecognised stream kind for ${sessionId}; kept as ordinary replies`)
       }
       this._seqCounters.set(sessionId, seq)
       const excess = history.length - this._maxHistory
