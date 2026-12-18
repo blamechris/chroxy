@@ -15,7 +15,7 @@
  * 353 px viewport; the thinking window then adds 102 px while the working strip
  * takes 20 px off the viewport (1454 / 333), a 122 px gap.
  */
-import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
+import { describe, it, expect, afterEach, beforeEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, act } from '@testing-library/react'
 import { ChatView, type ChatViewMessage } from './ChatView'
 
