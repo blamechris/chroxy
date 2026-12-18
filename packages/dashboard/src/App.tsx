@@ -103,6 +103,7 @@ import { NotificationBanners, permissionNotificationStatus } from './components/
 import { ContinuationOpportunities } from './components/ContinuationOpportunities'
 import { focusComposer } from './utils/focus-composer'
 import { useMentionAgent } from './hooks/useMentionAgent'
+import { useMcpResourceAttach, type McpResourceAttach } from './hooks/useMcpResourceAttach'
 import { PendingPairRequests } from './components/PendingPairRequests'
 import { type ToastItem } from './components/Toast'
 import { FileBrowserPanel } from './components/FileBrowserPanel'
@@ -2177,11 +2178,13 @@ export function App() {
   // the marker. Mirrors the draft-text per-session storage so switching
   // sessions preserves both the marker text and its associated content —
   // expanding back to the original payload on send.
-  type PastedTextBlock = { id: number; content: string; label?: string; secretWarning?: boolean }
+  type PastedTextBlock = { id: number; content: string; label?: string; source?: 'mcp-resource'; secretWarning?: boolean }
   const pastedTextBlocksRef = useRef<Map<string, PastedTextBlock[]>>(new Map())
   const pastedTextNextIdRef = useRef<Map<string, number>>(new Map())
   const [pastedTextBlocks, setPastedTextBlocks] = useState<PastedTextBlock[]>([])
   const [inspectedPastedTextId, setInspectedPastedTextId] = useState<number | null>(null)
+  // #6975: the `@`-picker's MCP resource attach (set below, once its composer helpers exist).
+  const mcpAttachRef = useRef<McpResourceAttach | null>(null)
   type ComposerSubmission = {
     clientMessageId: string
     sessionId: string
@@ -2295,6 +2298,8 @@ export function App() {
     pastedTextBlocksRef.current.delete(sessionId)
     pastedTextNextIdRef.current.delete(sessionId)
     ciPrefillStagedRef.current.delete(sessionId)
+    // #6975: a resource still being fetched for this composer has nowhere to go now.
+    mcpAttachRef.current?.discardSession(sessionId)
   }
 
   // #3977: reconcile per-session composer refs against the live `sessions[]`
@@ -2356,6 +2361,51 @@ export function App() {
     }
   }, [activeSessionId])
 
+  // What one session's draft expands to when sent (collapsed pastes and chips
+  // expanded, plus the separator a new chip would add), against the server's
+  // per-message cap.
+  const composerExpandedChars = (target: string): number => {
+    const draft = inputDraftsRef.current.get(target) ?? ''
+    const blocks = pastedTextBlocksRef.current.get(target) ?? []
+    const needsSeparator = draft.length > 0 && !/\s$/.test(draft)
+    return expandPasteMarkers(draft, new Map(blocks.map(b => [b.id, b.content]))).length + (needsSeparator ? 1 : 0)
+  }
+
+  // Add one labelled block to a session's composer and its marker to the draft
+  // (#8312 terminal excerpts, #6975 MCP resources). It writes the session's own
+  // refs, so it is right for a session that is not the one showing; the screen
+  // state follows only when the target is the active session (the switch effect
+  // above loads the refs for any other).
+  const stashComposerBlock = (target: string, block: Omit<PastedTextBlock, 'id'>, targetIsActive: boolean) => {
+    const draft = inputDraftsRef.current.get(target) ?? ''
+    const blocks = pastedTextBlocksRef.current.get(target) ?? []
+    const needsSeparator = draft.length > 0 && !/\s$/.test(draft)
+    const nextId = (pastedTextNextIdRef.current.get(target) ?? 0) + 1
+    pastedTextNextIdRef.current.set(target, nextId)
+    const updated = [...blocks, { ...block, id: nextId }]
+    pastedTextBlocksRef.current.set(target, updated)
+    const marker = formatPasteMarker(nextId, block.content)
+    const nextDraft = needsSeparator ? `${draft} ${marker}` : `${draft}${marker}`
+    inputDraftsRef.current.set(target, nextDraft)
+    syncRestoredComposer(target)
+    if (targetIsActive) {
+      setPastedTextBlocks(updated)
+      setInputDraftValue(nextDraft)
+    }
+  }
+
+  const mcpAttach = useMcpResourceAttach({
+    activeSessionId,
+    getActiveSessionId: () => useConnectionStore.getState().activeSessionId,
+    sessionExists: id => useConnectionStore.getState().sessions.some(s => s.sessionId === id),
+    composerUsedChars: composerExpandedChars,
+    stashBlock: stashComposerBlock,
+    request: (args, onSettled) => useConnectionStore.getState().requestMcpResourceRead(args, onSettled),
+    cancelRequest: id => useConnectionStore.getState().cancelMcpResourceRead(id),
+    notifyError: message => useConnectionStore.getState().addServerError(message),
+  })
+  mcpAttachRef.current = mcpAttach
+
   const handleLargePaste = useCallback((text: string): string => {
     const sid = activeSessionId
     if (!sid) return text
@@ -2409,12 +2459,7 @@ export function App() {
     const target = args.targetSessionId
     const targetInfo = sessions.find(s => s.sessionId === target)
     if (!targetInfo) return { ok: false, reason: 'That session is no longer open.' }
-    const draft = inputDraftsRef.current.get(target) ?? ''
-    const blocks = pastedTextBlocksRef.current.get(target) ?? []
-    // The separator added before the marker counts too: it is part of the message.
-    const needsSeparator = draft.length > 0 && !/\s$/.test(draft)
-    const usedChars = expandPasteMarkers(draft, new Map(blocks.map(b => [b.id, b.content]))).length
-      + (needsSeparator ? 1 : 0)
+    const usedChars = composerExpandedChars(target)
     const built = buildTerminalExcerpt({
       selection: args.selection,
       terminalName: args.terminalName,
@@ -2432,24 +2477,11 @@ export function App() {
       }
       setViewMode('chat')
     }
-    const nextId = (pastedTextNextIdRef.current.get(target) ?? 0) + 1
-    pastedTextNextIdRef.current.set(target, nextId)
-    const block: PastedTextBlock = {
-      id: nextId,
+    stashComposerBlock(target, {
       content: built.content,
       label: built.label,
       ...(built.secretShaped ? { secretWarning: true } : {}),
-    }
-    const updated = [...blocks, block]
-    pastedTextBlocksRef.current.set(target, updated)
-    const marker = formatPasteMarker(nextId, built.content)
-    const nextDraft = needsSeparator ? `${draft} ${marker}` : `${draft}${marker}`
-    inputDraftsRef.current.set(target, nextDraft)
-    syncRestoredComposer(target)
-    if (target === activeSessionId) {
-      setPastedTextBlocks(updated)
-      setInputDraftValue(nextDraft)
-    }
+    }, target === activeSessionId)
     // For another session the switch effect above loads the refs just written.
     setComposerFocusRequest(n => n + 1)
     return { ok: true }
@@ -2458,6 +2490,8 @@ export function App() {
   // Handlers
   const handleSend = useCallback((text: string, files?: FileAttachment[]) => {
     if (!composerReadiness.canSend) return false
+    // #6975: a resource still being fetched would be left out of this message.
+    if (mcpAttachRef.current && mcpAttachRef.current.pending.length > 0) return false
     const imageAttachments = imageAttachmentsRef.current
     const allFiles = files || fileAttachmentsRef.current
     // #6861 — `#`-prefix quick-append. A leading `# ` (hash + space) routes the
@@ -3805,7 +3839,7 @@ export function App() {
               onSend={handleSend}
               onInterrupt={handleInterrupt}
               disabled={!isConnected}
-              sendInhibited={isConnected && !composerReadiness.canSend}
+              sendInhibited={isConnected && (!composerReadiness.canSend || mcpAttach.pending.length > 0)}
               // #8222: not connected, the line says why every composer control
               // is disabled, per phase; connected but not ready, the two
               // existing sentences.
@@ -3814,7 +3848,10 @@ export function App() {
                     ? (composerReadiness.status === 'initializing'
                         ? 'Session initializing — your draft is kept.'
                         : 'Session synchronizing — your draft is kept.')
-                    : undefined)
+                    // #6975: Send waits for the resource so it is not left out of the message.
+                    : mcpAttach.pending.length > 0
+                      ? 'Fetching an MCP resource — Send is paused until it arrives. Cancel it to send without it.'
+                      : undefined)
                 : deriveComposerDisabledReason(connectionPhase, { reconnectOffered: showDisconnectedBanner }) ?? undefined}
               // #9708: Stop cannot reach the server while not connected; its own sentence.
               interruptStatus={isConnected ? undefined : deriveStopDisabledReason(connectionPhase) ?? undefined}
@@ -3827,6 +3864,9 @@ export function App() {
               onValueChange={handleDraftChange}
               filePickerFiles={filePickerFiles}
               mcpResources={mcpResources}
+              onAttachMcpResource={mcpAttach.attach}
+              pendingMcpResources={mcpAttach.pending}
+              onCancelMcpResource={mcpAttach.cancel}
               onFileTrigger={fetchFileList}
               attachments={fileAttachments}
               onRemoveAttachment={handleRemoveAttachment}

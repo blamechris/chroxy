@@ -1,4 +1,5 @@
 import { routeDirectoryListing } from './directory-listing-requests';
+import { settleMcpResourceRead } from './mcp-resource-reads';
 import { hasToolCallListeners, publishToolCall } from '../lib/tool-file-events';
 import { cancelPermissionModeNotice, settlePermissionModeNotice } from './permission-mode-notice';
 import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential } from '@chroxy/store-core';
@@ -240,7 +241,7 @@ import { clearTakeoverTimer } from './takeover-timer';
 import type { ServerFailedRestoresListMessage, ServerFailedRestoreHistoryMessage, ServerArchivedSessionsListMessage, ServerArchivedSessionHistoryMessage, ServerDeleteArchivedSessionResultMessage, ServerRestoreArchivedSessionResultMessage, ServerSessionArchivePolicyResultMessage, ServerFolderTrustStateMessage, ServerFolderTrustResultMessage } from '@chroxy/protocol'
 import { applyHistoryReply, pruneHistoryViews } from './history-views'
 import { clearDaemonUpdateWatchdog } from './daemon-update-watchdog';
-import { ServerAgentDetailSchema, ServerByokCredentialsStatusSchema, ServerCredentialsStatusSchema, ServerProviderConnectionSchema, ServerCredentialTestResultSchema, ServerActivitySnapshotSchema, ServerActivityDeltaSchema, ServerCancelActivityAckSchema, ServerHostStatusSnapshotSchema, ServerRunnerStatusSnapshotSchema, ServerContainersStatusSnapshotSchema, ServerContainersActionAckSchema, ServerRepoRuntimeConfigSnapshotSchema, ServerByokPoolStatusSnapshotSchema, ServerByokPoolActionAckSchema, ServerHostPruneStatusSnapshotSchema, ServerHostPruneActionAckSchema, ServerSimulatorStatusSnapshotSchema, ServerSimulatorActionAckSchema, ServerEmulatorStatusSnapshotSchema, ServerEmulatorActionAckSchema, ServerWslStatusSnapshotSchema, ServerWslActionAckSchema, ServerIntegrationStatusSnapshotSchema, ServerSkillsInventorySnapshotSchema, ServerMailboxStatusSnapshotSchema, ServerExternalSessionsSnapshotSchema, ServerRepoEventsSnapshotSchema, ServerRepoEventsDeltaSchema, ServerSessionPrStatusSchema, ServerSessionPrThreadsSchema, ServerGithubWebhookConfigSchema, ServerPermissionInputSchema, ServerPermissionAuditResultSchema, ServerIntegrationActionAckSchema, ServerSummarizeSessionResultSchema, ServerSessionPresetSnapshotSchema, ServerPairPendingSchema, ServerPairResolvedSchema, ServerBillingCanarySchema, BillingCanarySnapshotSchema, ServerSymbolsSnapshotSchema, ServerSymbolLocationSchema, ServerSearchResultsSchema, ServerReferencesResultSchema, ServerOrchestrationRunsSnapshotSchema, ServerOrchestrationRunSnapshotSchema, ServerOrchestrationRunDeltaSchema, ServerOrchestrationActionAckSchema, ServerGitCreatePrResultSchema, ServerMemoryStackResultSchema, ServerScheduledTasksSchema, ServerDaemonUpdateStatusSchema, ServerDaemonUpdateConfirmRequiredSchema, ServerDaemonUpdateActionResultSchema } from '@chroxy/protocol/schemas'
+import { ServerAgentDetailSchema, ServerByokCredentialsStatusSchema, ServerCredentialsStatusSchema, ServerProviderConnectionSchema, ServerCredentialTestResultSchema, ServerActivitySnapshotSchema, ServerActivityDeltaSchema, ServerCancelActivityAckSchema, ServerHostStatusSnapshotSchema, ServerRunnerStatusSnapshotSchema, ServerContainersStatusSnapshotSchema, ServerContainersActionAckSchema, ServerRepoRuntimeConfigSnapshotSchema, ServerByokPoolStatusSnapshotSchema, ServerByokPoolActionAckSchema, ServerHostPruneStatusSnapshotSchema, ServerHostPruneActionAckSchema, ServerSimulatorStatusSnapshotSchema, ServerSimulatorActionAckSchema, ServerEmulatorStatusSnapshotSchema, ServerEmulatorActionAckSchema, ServerWslStatusSnapshotSchema, ServerWslActionAckSchema, ServerIntegrationStatusSnapshotSchema, ServerSkillsInventorySnapshotSchema, ServerMailboxStatusSnapshotSchema, ServerExternalSessionsSnapshotSchema, ServerRepoEventsSnapshotSchema, ServerRepoEventsDeltaSchema, ServerSessionPrStatusSchema, ServerSessionPrThreadsSchema, ServerGithubWebhookConfigSchema, ServerPermissionInputSchema, ServerPermissionAuditResultSchema, ServerIntegrationActionAckSchema, ServerSummarizeSessionResultSchema, ServerSessionPresetSnapshotSchema, ServerPairPendingSchema, ServerPairResolvedSchema, ServerBillingCanarySchema, BillingCanarySnapshotSchema, ServerSymbolsSnapshotSchema, ServerSymbolLocationSchema, ServerSearchResultsSchema, ServerReferencesResultSchema, ServerOrchestrationRunsSnapshotSchema, ServerOrchestrationRunSnapshotSchema, ServerOrchestrationRunDeltaSchema, ServerOrchestrationActionAckSchema, ServerGitCreatePrResultSchema, ServerMemoryStackResultSchema, ServerMcpResourceContentSchema, ServerScheduledTasksSchema, ServerDaemonUpdateStatusSchema, ServerDaemonUpdateConfirmRequiredSchema, ServerDaemonUpdateActionResultSchema } from '@chroxy/protocol/schemas'
 import { resolveSummarizeRequest, rejectSummarizeRequest } from './summarizeRequests'
 import { settleSchedulerRequest } from './scheduledTaskRequests'
 import {
@@ -3685,6 +3686,40 @@ function handleMemoryStackResult(msg: Record<string, unknown>, get: MsgGet, set:
 }
 
 /**
+ * #6975 — `mcp_resource_content`: the answer to one `mcp_resource_read`. It settles
+ * the wait registered under its echoed requestId (store/mcp-resource-reads.ts) and
+ * nothing else: it writes no store state, so a reply nobody waits for (cancelled,
+ * session closed, answered twice) changes nothing, and a reply naming another
+ * session than the request was made for is dropped. A reply that fails the schema
+ * settles its wait as a refusal rather than leaving the composer waiting. Dashboard-
+ * only: the mobile app has no resource picker.
+ */
+function handleMcpResourceContent(msg: Record<string, unknown>, _get: MsgGet, _set: MsgSet, _ctx: ConnectionContext): void {
+  const requestId = typeof msg.requestId === 'string' ? msg.requestId : '';
+  if (!requestId) return;
+  const parsed = ServerMcpResourceContentSchema.safeParse(msg);
+  if (!parsed.success) {
+    settleMcpResourceRead(requestId, undefined, { ok: false, error: 'The daemon sent an unreadable answer.', code: 'read_failed' });
+    return;
+  }
+  const reply = parsed.data;
+  if (reply.error !== null || reply.text === null) {
+    settleMcpResourceRead(requestId, reply.sessionId, {
+      ok: false,
+      error: reply.error ?? 'The resource has no text to attach.',
+      ...(reply.code ? { code: reply.code } : {}),
+    });
+    return;
+  }
+  settleMcpResourceRead(requestId, reply.sessionId, {
+    ok: true,
+    text: reply.text,
+    ...(reply.mimeType ? { mimeType: reply.mimeType } : {}),
+    omittedBinaryParts: reply.omittedBinaryParts ?? 0,
+  });
+}
+
+/**
  * #6777 — `agent_detail`: the reply to the Agents tab's `get_agent_detail`. It is
  * applied only to the request still waiting: the reply's echoed requestId must be
  * the pending one's, and a reply that names a session must name the one the request
@@ -4798,6 +4833,8 @@ const HANDLERS: Record<string, Handler> = {
   append_memory_result: handleAppendMemoryResult,
   // #6867 (epic #6760) — dashboard memory panel: merged CLAUDE.md stack reply.
   memory_stack_result: handleMemoryStackResult,
+  // #6975: the `@`-picker's MCP resource read.
+  mcp_resource_content: handleMcpResourceContent,
   // #6777 — the Agents tab's agent detail dialog.
   agent_detail: handleAgentDetail,
   tool_start: handleToolStart,

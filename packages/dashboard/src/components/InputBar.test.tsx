@@ -3676,3 +3676,90 @@ describe('InputBar composer IME guard (#8064)', () => {
     expect(onSend).toHaveBeenCalledWith('hello')
   })
 })
+
+describe('InputBar MCP resource attach (#6975)', () => {
+  const resources = [
+    { uri: 'x://schema', name: 'Schema', server: 'db' },
+    { uri: 'x://notes', name: 'Notes', server: 'docs' },
+  ]
+
+  it('choosing a resource hands the whole resource to the parent and removes the typed @ token', () => {
+    const onAttachMcpResource = vi.fn()
+    render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={[]} mcpResources={resources} onAttachMcpResource={onAttachMcpResource} />)
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(textarea, { target: { value: 'look at @sch' } })
+    fireEvent.click(screen.getAllByTestId('file-picker-resource')[0]!)
+    expect(onAttachMcpResource).toHaveBeenCalledTimes(1)
+    expect(onAttachMcpResource).toHaveBeenCalledWith(resources[0])
+    expect(textarea.value).not.toContain('@')
+    expect(textarea.value).not.toContain('x://schema')
+    expect(textarea.value.startsWith('look at')).toBe(true)
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument()
+  })
+
+  it('Enter on the highlighted resource does the same', () => {
+    const onAttachMcpResource = vi.fn()
+    render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={[]} mcpResources={resources} onAttachMcpResource={onAttachMcpResource} />)
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(textarea, { target: { value: '@notes' } })
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    expect(onAttachMcpResource).toHaveBeenCalledWith(resources[1])
+    expect(textarea.value).not.toContain('x://notes')
+  })
+
+  it('without an attach handler the picker still types the URI', () => {
+    render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} filePickerFiles={[]} mcpResources={resources} />)
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(textarea, { target: { value: '@notes' } })
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    expect(textarea.value).toContain('x://notes')
+  })
+
+  it('shows a cancellable chip for every resource being fetched, as plain text', () => {
+    const onCancelMcpResource = vi.fn()
+    render(
+      <InputBar
+        onSend={vi.fn()}
+        onInterrupt={vi.fn()}
+        pendingMcpResources={[{ id: 'req-1', label: 'db · <b>Schema</b>' }, { id: 'req-2', label: 'docs · Notes' }]}
+        onCancelMcpResource={onCancelMcpResource}
+      />,
+    )
+    const chips = screen.getAllByTestId('mcp-resource-pending-chip')
+    expect(chips).toHaveLength(2)
+    expect(chips[0]!.textContent).toContain('Fetching MCP resource · db · <b>Schema</b>')
+    expect(chips[0]!.querySelector('b')).toBeNull()
+    fireEvent.click(screen.getAllByTestId('mcp-resource-pending-cancel')[1]!)
+    expect(onCancelMcpResource).toHaveBeenCalledWith('req-2')
+  })
+
+  it('shows no pending row when nothing is being fetched', () => {
+    render(<InputBar onSend={vi.fn()} onInterrupt={vi.fn()} pendingMcpResources={[]} />)
+    expect(screen.queryByTestId('mcp-resource-pending-chips')).toBeNull()
+  })
+
+  it('Send is blocked while the parent inhibits it, and says why', () => {
+    const onSend = vi.fn()
+    render(<InputBar onSend={onSend} onInterrupt={vi.fn()} sendInhibited sendStatus="Fetching an MCP resource — Send is paused until it arrives." />)
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    fireEvent.change(textarea, { target: { value: 'hello' } })
+    fireEvent.keyDown(textarea, { key: 'Enter' })
+    expect(onSend).not.toHaveBeenCalled()
+    expect(screen.getByTestId('input-bar-send-status').textContent).toContain('Fetching an MCP resource')
+  })
+
+  it('an attached resource shows as an MCP resource chip, not a terminal excerpt or a plain paste', () => {
+    render(
+      <InputBar
+        onSend={vi.fn()}
+        onInterrupt={vi.fn()}
+        pastedTextBlocks={[{ id: 3, content: '[MCP resource "Notes" from server "docs" (x://notes)]\nbody', label: 'docs · Notes', source: 'mcp-resource' }]}
+      />,
+    )
+    const chip = screen.getByTestId('pasted-text-chip-3')
+    expect(chip.textContent).toContain('MCP resource #3 · docs · Notes')
+    expect(chip.textContent).not.toContain('Terminal excerpt')
+    expect(screen.getByLabelText('View MCP resource #3')).toBeInTheDocument()
+    expect(screen.getByLabelText(/Remove MCP resource #3/)).toBeInTheDocument()
+  })
+})

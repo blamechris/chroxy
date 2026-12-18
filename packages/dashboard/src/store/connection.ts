@@ -14,6 +14,7 @@ import { reconnectConnectionIdentity, captureConnectionIdentity, connectionMatch
 import type { PermissionEditedInput } from '@chroxy/store-core'
 import { create } from 'zustand';
 import { registerDirectoryListingRequest, clearDirectoryListingRequests } from './directory-listing-requests';
+import { registerMcpResourceRead, cancelMcpResourceRead, clearMcpResourceReads } from './mcp-resource-reads';
 
 // Re-export server registry types
 export type { ServerEntry } from './types';
@@ -585,6 +586,8 @@ function clearConnectionScopedTrackers(): void {
   cancelAllEnvironmentDestroyTimers();
   // #8303: id-correlated listing requests belong to the connection being torn down.
   clearDirectoryListingRequests();
+  // #6975: a resource read still waiting is settled as refused, so the composer stops showing it.
+  clearMcpResourceReads();
   // #9649: the transcript viewer's takeover safety timer belongs to the
   // connection; `disconnect()` / `_resetSessionMemory()` then reset the slice itself.
   clearTakeoverTimer();
@@ -6159,6 +6162,27 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
   clearAgentDetail: () => {
     set({ agentDetail: null });
+  },
+
+  // #6975: ask the daemon for one MCP resource's text. The wait is registered
+  // under a fresh request id and the active session (see mcp-resource-reads.ts);
+  // `onSettled` runs once, with the text or a refusal, and never for a wait the
+  // caller cancels. Returns null (and sends nothing) when there is no open
+  // socket or no active session.
+  requestMcpResourceRead: ({ server, uri }, onSettled) => {
+    const { socket, activeSessionId } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || !activeSessionId) return null;
+    const requestId = `mcp-resource-${nextMessageId()}`;
+    registerMcpResourceRead(requestId, activeSessionId, onSettled);
+    if (!wsSend(socket, { type: 'mcp_resource_read', server, uri, requestId, sessionId: activeSessionId })) {
+      cancelMcpResourceRead(requestId);
+      return null;
+    }
+    return { requestId, sessionId: activeSessionId };
+  },
+
+  cancelMcpResourceRead: (requestId) => {
+    cancelMcpResourceRead(requestId);
   },
 
   // Session actions

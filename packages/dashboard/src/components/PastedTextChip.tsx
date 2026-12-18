@@ -17,6 +17,11 @@ export interface PastedTextChipProps {
    * plain paste. When set the chip shows it in place of the paste label.
    */
   label?: string
+  /**
+   * #6975 — what the label names: a resource an MCP server provided. Shown as
+   * "MCP resource", never as a terminal excerpt. Plain text throughout.
+   */
+  source?: 'mcp-resource'
   /** #8312 — advisory: the text looks like it contains a credential. Never blocks sending. */
   secretWarning?: boolean
   onInspect: (id: number) => void
@@ -51,11 +56,14 @@ const removeButtonStyle: CSSProperties = {
   lineHeight: 1,
 }
 
-export function PastedTextChip({ id, lineCount, charCount, label: excerptLabel, secretWarning, onInspect, onRemove }: PastedTextChipProps) {
+export function PastedTextChip({ id, lineCount, charCount, label: excerptLabel, source, secretWarning, onInspect, onRemove }: PastedTextChipProps) {
   const size = lineCount > 1 ? `${lineCount} lines` : `${charCount} chars`
-  const label = excerptLabel
-    ? `Terminal excerpt #${id} · ${excerptLabel} · ${size}`
-    : `Pasted text #${id} · ${size}`
+  const isResource = source === 'mcp-resource' && !!excerptLabel
+  const label = isResource
+    ? `MCP resource #${id} · ${excerptLabel} · ${size}`
+    : excerptLabel
+      ? `Terminal excerpt #${id} · ${excerptLabel} · ${size}`
+      : `Pasted text #${id} · ${size}`
 
   return (
     <span
@@ -67,10 +75,10 @@ export function PastedTextChip({ id, lineCount, charCount, label: excerptLabel, 
         type="button"
         style={viewButtonStyle}
         data-testid={`pasted-text-chip-view-${id}`}
-        aria-label={excerptLabel ? `View terminal excerpt #${id}` : `View pasted text #${id}`}
+        aria-label={isResource ? `View MCP resource #${id}` : excerptLabel ? `View terminal excerpt #${id}` : `View pasted text #${id}`}
         onClick={() => onInspect(id)}
       >
-        <span aria-hidden="true">{excerptLabel ? '⌨' : '📋'}</span>
+        <span aria-hidden="true">{isResource ? '🔌' : excerptLabel ? '⌨' : '📋'}</span>
         <span>{label}</span>
       </button>
       {secretWarning && (
