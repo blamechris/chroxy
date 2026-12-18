@@ -115,3 +115,55 @@ describe('prefix-glued credential shapes are masked on purpose (#8416)', () => {
     })
   }
 })
+
+describe('credentials followed by an identifier character are masked (#9130)', () => {
+  const openrouter = ['sk', 'or', 'v1'].join('-') + '-' + 'V'.repeat(40)
+  // Fixed-length shapes: the match ends exactly where the token does, so the text around it is untouched.
+  const fixed = { github, google }
+  // Variable-length shapes: the character class holds `_` and (but for sk-) `-`, so the match
+  // runs on through the identifier characters that follow and masks them too.
+  const variable = { openaiProj, openai, anthropic, openrouter }
+
+  const contexts = [
+    ['between double underscores', 'mcp__', '__tool'],
+    ['at the start of a string', '', ' rest'],
+    ['at the end of a string', 'lead ', ''],
+    ['followed by an underscore', 'a ', '_x'],
+    ['followed by a letter', 'a ', 'q'],
+    ['followed by a digit', 'a ', '7'],
+  ]
+
+  for (const [name, token] of Object.entries(fixed)) {
+    for (const [form, before, after] of contexts) {
+      it(`masks ${name} ${form}, leaving the surrounding text alone`, () => {
+        assert.equal(redactValue(before + token + after), before + '[REDACTED]' + after)
+        assert.ok(!sanitizeToolInput({ command: before + token + after }).command.includes(token.slice(-24)), 'survived sanitizeToolInput')
+      })
+    }
+  }
+
+  for (const [name, token] of Object.entries(variable)) {
+    for (const [form, before, after] of contexts) {
+      it(`masks ${name} ${form}`, () => {
+        const out = redactValue(before + token + after)
+        assert.ok(out.includes('[REDACTED]'), `not masked: ${out.slice(0, 60)}`)
+        assert.ok(!out.includes(token.slice(-24)), 'credential tail survived')
+        assert.ok(out.startsWith(before), 'text before the token was changed')
+      })
+    }
+  }
+
+  it('masks only the fixed token length when a longer run follows', () => {
+    assert.equal(redactValue(github + 'Z9'), '[REDACTED]Z9')
+    assert.equal(redactValue(google + 'Z9'), '[REDACTED]Z9')
+  })
+
+  it('keeps ordinary identifiers readable', () => {
+    const ids = [
+      'mcp__server__tool', 'ghp_', 'ghp_' + 'a'.repeat(35), 'ghp_' + 'a'.repeat(35) + '_tool', 'ghp_placeholder_name',
+      'AIza', 'AIzawa', 'AIza' + 'a'.repeat(34), 'AIza' + 'a'.repeat(34) + ' tail', 'AIza_not_a_key',
+      'sk_live_name', 'task_ghp', 'my_AIza_helper', 'getGhpToken_v2',
+    ]
+    for (const s of ids) assert.equal(redactValue(s), s)
+  })
+})

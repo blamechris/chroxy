@@ -219,9 +219,10 @@ const API_KEY_PATTERNS = [
     // readable. A word ending in `sk-` (`task-`, `disk-`, `risk-`) followed by 40+ alphanumerics IS masked,
     // on purpose: conservative, and edited-input refuses an edit of such text (fail-closed).
     // Google API keys: AIza + exactly 35 chars of [A-Za-z0-9_-].
-    // The lookahead stops a match running into a longer alphanumeric run (e.g., AIzawa…).
-    // It replaces a trailing \b, which cannot hold after a key whose last char is `-`.
-    /AIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_])/g,
+    // No trailing boundary (#9130): a key followed by `_`, a letter or a digit (a tool name such as
+    // `mcp__<key>__tool`) is still masked; the fixed 35-character length is what keeps short words
+    // such as AIzawa readable.
+    /AIza[A-Za-z0-9_-]{35}/g,
     // #5358: JWTs (incl. claude/OAuth bearer JWTs printed without a "Bearer"/key
     // marker). header.payload.signature, each base64url; the header always starts
     // `eyJ` (base64 of `{"`), which makes this specific enough to avoid matching
@@ -237,9 +238,10 @@ const API_KEY_PATTERNS = [
     // plausible real token.
     /https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d+\/[A-Za-z0-9_-]{20,}/g,
     // #8416: classic GitHub personal access tokens: ghp_ + 36 alphanumeric
-    // characters. The trailing boundary rejects longer identifiers; there is no leading one, so a
-    // token after a word character or a literal backslash-n is still masked.
-    /ghp_[A-Za-z0-9]{36}\b/g,
+    // characters. No boundary on either side (#9130): a token after a word character or a literal
+    // backslash-n, or followed by `_`, a letter or a digit, is still masked; the fixed length is what
+    // keeps shorter identifiers readable.
+    /ghp_[A-Za-z0-9]{36}/g,
     // #9396: a PEM private-key block with no key name in front of it (see PEM_PRIVATE_KEY_SOURCE).
     new RegExp(PEM_PRIVATE_KEY_SOURCE, 'g'),
     // OpenRouter: sk-or-v1-<64 hex> (#9579). The generic sk- rule above needs an
