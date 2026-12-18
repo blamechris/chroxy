@@ -6889,14 +6889,6 @@ describe('ClaudeByokSession', () => {
     })
   })
 
-  // #4482: per-MCP-call timeout knob — operators can stretch the 30s
-  // DEFAULT_TOOL_CALL_TIMEOUT_MS for slow MCP servers (filesystem grep
-  // across large repos, container exec, remote API wrappers) without
-  // patching byok-mcp-client. The session reads opts.mcpToolCallTimeoutMs
-  // (forwarded by session-manager → providerOpts) and passes it as the
-  // third arg to fleet.callTool, which propagates to MCPClient.callTool's
-  // setTimeout. Unset / non-positive falls back to the fleet/client
-  // default — same defensive guard pattern as resultTimeoutMs.
   // #9782 -- Stop while an MCP call is in flight: the turn ends promptly whatever the
   // server does, the call's record says what the client knows, and a later answer or
   // error from the server is never recorded and rejects nothing.
@@ -6910,9 +6902,11 @@ describe('ClaudeByokSession', () => {
       let round = 0
       session._client = {
         messages: {
-          stream: () => {
-            round += 1
-            if (round % 2 === 1) {
+          stream: ({ messages }) => {
+            // A fresh prompt gets a tool_use; the round that follows tool_results gets text.
+            const last = messages[messages.length - 1]
+            if (last.role === 'user' && typeof last.content === 'string') {
+              round += 1
               return fakeStream(
                 [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
                 {
@@ -6928,7 +6922,7 @@ describe('ClaudeByokSession', () => {
       }
       await session.start()
       // Swapped in after start() so no MCP child is spawned; the real fleet is empty here.
-      session._mcpFleet = { callTool, tools: [], destroy: async () => {} }
+      session._mcpFleet = { callTool, tools: [], anthropicTools: [], prompts: [], resources: [], destroy: async () => {} }
       return session
     }
 
@@ -7083,6 +7077,14 @@ describe('ClaudeByokSession', () => {
     })
   })
 
+  // #4482: per-MCP-call timeout knob — operators can stretch the 30s
+  // DEFAULT_TOOL_CALL_TIMEOUT_MS for slow MCP servers (filesystem grep
+  // across large repos, container exec, remote API wrappers) without
+  // patching byok-mcp-client. The session reads opts.mcpToolCallTimeoutMs
+  // (forwarded by session-manager → providerOpts) and passes it as the
+  // third arg to fleet.callTool, which propagates to MCPClient.callTool's
+  // setTimeout. Unset / non-positive falls back to the fleet/client
+  // default — same defensive guard pattern as resultTimeoutMs.
   describe('MCP tools/call timeout configuration (#4482)', () => {
     function buildSessionWithMockFleet(opts = {}) {
       const session = new ClaudeByokSession({ cwd: '/tmp', ...opts })
