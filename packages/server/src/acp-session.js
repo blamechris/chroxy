@@ -308,6 +308,9 @@ export function createAcpSessionClass(rawEntry) {
       // teardown) don't each independently report the same failure.
       this._teardownReported = false
       this._connectionClosedGraceTimer = null
+      // Instance field (not read off the constant at the call) so a test can pick a
+      // short or a long grace and so force which of the two death signals reports first.
+      this._connectionClosedGraceMs = CONNECTION_CLOSED_GRACE_MS
       this._turnAbort = null
       // #7320 — route `session/request_permission` through the real
       // PermissionManager so the shared protected-path floor and session rules
@@ -519,8 +522,8 @@ export function createAcpSessionClass(rawEntry) {
         // drain: a session that cannot send would only refuse each queued item in
         // turn. After a failed start `_failHeldSends` has already failed the held
         // sends, and after destroy() the queue is empty; when the agent exits after
-        // it was ready, items queued behind the failing turn stay queued (older
-        // behaviour, tracked separately).
+        // it was ready, `_failQueuedSends` (#9780) has failed the items queued
+        // behind the failing turn.
         this._maybeDequeue()
         return
       }
@@ -552,8 +555,9 @@ export function createAcpSessionClass(rawEntry) {
       }
 
       let res
+      const connection = this._connection
       try {
-        const request = this._connection.agent.request(acp.AGENT_METHODS.session_prompt, {
+        const request = connection.agent.request(acp.AGENT_METHODS.session_prompt, {
           sessionId: this._sessionId,
           prompt: [{ type: 'text', text }],
         })
@@ -565,7 +569,14 @@ export function createAcpSessionClass(rawEntry) {
         if (willPrependFirstTurn) this._skillsPrepended = true
       } catch (err) {
         if (this._activeTurn !== turn) return
-        this._failTurn(`ACP agent error: ${err.message}`)
+        // #9780: a prompt rejected because the connection itself closed is the
+        // agent dying, usually before its exit event arrives. Fail the turn but do
+        // not drain the queue into the dead connection: the teardown report that
+        // follows (exit event, or the connection-closed grace timer) fails the
+        // queued sends once, with the exit detail when it is known.
+        const down = await this._connectionIsDown(connection)
+        if (this._activeTurn !== turn) return
+        this._failTurn(`ACP agent error: ${err.message}`, { drain: !down })
         return
       }
       if (this._activeTurn !== turn) return
@@ -789,7 +800,18 @@ export function createAcpSessionClass(rawEntry) {
       this._maybeDequeue()
     }
 
-    _failTurn(message, { code } = {}) {
+    /** True once `connection.closed` has settled (the agent's side of the pipe is gone). */
+    async _connectionIsDown(connection) {
+      let down = false
+      connection.closed.then(() => { down = true }, () => { down = true })
+      // `closed` settles before the pending requests are rejected, so by now the
+      // callback above has run when the connection really is down.
+      await null
+      return down
+    }
+
+    /** @returns {boolean} true when the failure went out as an `error` event carrying `message` (false after Stop: `stopped`). */
+    _failTurn(message, { code, drain = true } = {}) {
       const t = this._activeTurn
       this._clearResultTimeout()
       this._closeOpenStreams(t)
@@ -804,10 +826,13 @@ export function createAcpSessionClass(rawEntry) {
       if (wasIntentional) this.emit('stopped', {})
       else this.emit('error', code ? { message, code } : { message })
       this._clearMessageState()
-      this._maybeDequeue()
+      if (drain) this._maybeDequeue()
+      return !wasIntentional
     }
 
     _maybeDequeue() {
+      // #9780: after the agent exited nothing can be sent; `_failQueuedSends` fails the queue.
+      if (this._teardownReported) return
       if (this._outgoingQueue.length && !this._destroying) this.dequeueNextOutgoing()
     }
 
@@ -908,8 +933,38 @@ export function createAcpSessionClass(rawEntry) {
       if (this._destroying || this._teardownReported) return
       this._teardownReported = true
       this._processReady = false
-      if (this._activeTurn) this._failTurn(message)
-      else this.emit('error', { message, recoverable })
+      // Reported now, so the grace timer (armed when the connection closed first) has
+      // nothing left to say.
+      if (this._connectionClosedGraceTimer) { clearTimeout(this._connectionClosedGraceTimer); this._connectionClosedGraceTimer = null }
+      // `turnReported` is decided from what was emitted: after Stop the turn ends as
+      // `stopped`, which carries no reason, so the notice must carry it.
+      let turnReported = false
+      if (this._activeTurn) turnReported = this._failTurn(message)
+      // The turn already failed on the closed connection and sends are still queued:
+      // the queued-sends notice below carries this reason, so it is not said twice.
+      else if (this._outgoingQueue.length === 0) this.emit('error', { message, recoverable })
+      // When the turn's failure went out as an error it already carries the full
+      // reason (label, code or signal, stderr tail); the notice then says only why the
+      // queue was not sent.
+      this._failQueuedSends(turnReported ? 'the agent exited' : message)
+    }
+
+    /**
+     * #9780: the agent is gone, so nothing queued behind the running turn can be
+     * delivered. Fail each one through the base class's clearOutgoingQueue
+     * (`message_dequeued` per item, `reason: 'cancelled'`) and tell the person once.
+     * Runs AFTER the turn's own failure report; a client sees: turn error, the
+     * dequeues, then this notice (which carries the exit reason).
+     * Nothing queued: nothing emitted. No agent restarts after an exit, so the
+     * notice is not recoverable.
+     */
+    _failQueuedSends(reason) {
+      const n = this.clearOutgoingQueue({ reason: 'cancelled' })
+      if (n === 0) return
+      this.emit('error', {
+        message: `${n === 1 ? '1 queued message was' : `${n} queued messages were`} not sent: ${reason}`,
+        recoverable: false,
+      })
     }
 
     _onChildExit(code, signal, stderrTail) {
@@ -952,7 +1007,7 @@ export function createAcpSessionClass(rawEntry) {
       this._connectionClosedGraceTimer = setTimeout(() => {
         this._connectionClosedGraceTimer = null
         this._reportTeardown(`ACP agent "${this._acpEntry.label}" connection closed unexpectedly${detail}`)
-      }, CONNECTION_CLOSED_GRACE_MS)
+      }, this._connectionClosedGraceMs)
       if (typeof this._connectionClosedGraceTimer.unref === 'function') this._connectionClosedGraceTimer.unref()
     }
 

@@ -1294,3 +1294,252 @@ describe('AcpSession — permission lifecycle wiring (#7320 review)', () => {
     }
   })
 })
+
+// #9780 — the agent dies during a turn: the messages queued behind it are failed
+// once and the person is told, instead of staying queued for good. The agent's death
+// reaches the session as two signals (the child's `exit`, and the connection's
+// `closed`), and which comes first decides which code reports it. Each order is forced
+// here, not left to the operating system:
+//   1. the connection closes and the process stays alive (the grace timer reports);
+//   2. the connection closes first, the process exits later (the exit event reports,
+//      with the code), made certain by a grace period too long to expire first;
+//   3. the exit is seen first, while the turn is active and the connection is open
+//      (the session's own exit handler is driven while the agent holds the turn).
+describe('AcpSession — agent death during a turn fails the queued messages (#9780)', () => {
+  const settle = () => new Promise((resolve) => setImmediate(resolve))
+  const isGone = (pid) => { try { process.kill(pid, 0); return false } catch { return true } }
+  const LONG_GRACE_MS = 60000
+
+  // Runs `body` with a started session; always destroys it and checks the child it
+  // started is gone, also when an assertion in `body` throws.
+  async function withSession(opts, body) {
+    const { s, cleanup } = mkSession()
+    if (opts.graceMs !== undefined) s._connectionClosedGraceMs = opts.graceMs
+    await within(s.start(), 10000, 'the session to start')
+    const pid = s._child.pid
+    try {
+      await body(s)
+    } finally {
+      await within(s.destroy(), 10000, 'the session to be destroyed')
+      cleanup()
+    }
+    await within((async () => { while (!isGone(pid)) await settle() })(), 10000, 'the agent process to be gone')
+    assert.equal(s._connectionClosedGraceTimer, null, 'no grace timer left behind')
+  }
+
+  const noticeOf = (s) => new Promise((resolve) => {
+    s.on('error', (p) => { if (/not sent/.test(p.message)) resolve(p) })
+  })
+
+  // Everything a client sees after the death: wait for the notice, then for the
+  // connection to have closed and the grace timer to be spent or cleared, so that an
+  // absence check below runs after the point at which a second report could have come.
+  async function seeDeath(s, ev, noticeP = noticeOf(s)) {
+    const conn = s._connection
+    const notice = await within(noticeP, 10000, 'the notice for the queued messages')
+    await within(conn.closed, 10000, 'the connection to close')
+    await within((async () => { while (s._connectionClosedGraceTimer) await settle() })(), 10000, 'the grace timer to be spent')
+    await settle()
+    return notice
+  }
+
+  function assertQueueFailed(s, ev, { turnRe, noticeText }) {
+    const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p)
+    assert.equal(errs.length, 2, `exactly the turn failure and one notice: ${errs.map((p) => p.message).join(' | ')}`)
+    assert.ok(turnRe.test(errs[0].message) && !/not sent/.test(errs[0].message), `turn failure first: ${errs[0].message}`)
+    assert.equal(errs[1].message, noticeText)
+    assert.equal(errs[1].recoverable, false)
+    const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.queueLength])
+    assert.deepEqual(deq, [['q1', 'cancelled', 1], ['q2', 'cancelled', 0]])
+    const order = ev.map(([e]) => e).filter((e) => e === 'error' || e === 'message_dequeued')
+    assert.deepEqual(order, ['error', 'message_dequeued', 'message_dequeued', 'error'])
+    assert.equal(ev.filter(([e]) => e === 'result').length, 0, 'nothing delivered')
+    assert.equal(ev.filter(([e]) => e === 'stream_start').length, 1, 'only the dying turn streamed')
+    assert.equal(s._outgoingQueue.length, 0)
+  }
+
+  async function laterSendIsRefused(s, ev) {
+    const before = ev.filter(([e]) => e === 'error').length
+    const admissions = []
+    await within(s.sendMessage('later', [], { onInputAdmission: (v) => admissions.push(v) }), 10000, 'the later send to be refused')
+    assert.equal(admissions[0]?.reason, 'not_runnable')
+    const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+    assert.equal(errs.length, before + 1)
+    assert.ok(/not started/.test(errs[errs.length - 1]))
+  }
+
+  // Returns the turn inside an object: an async function that returned the promise
+  // itself would adopt it, and the caller would then wait on the turn outside every
+  // bound (the turn can stay pending when a premise is false).
+  const queueTwoBehind = async (s, first) => {
+    const turn = s.sendMessage(first, [])
+    await within(s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1' }), 10000, 'the first message to queue')
+    await within(s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q2' }), 10000, 'the second message to queue')
+    return { turn }
+  }
+  const watch = (s) => capture(s, ['message_dequeued', 'result', 'stream_start', 'error'])
+
+  it('order 1: the connection closes and the process stays alive; the grace timer reports', { skip: process.platform === 'win32' ? 'a Node child cannot end its stdout pipe while it stays alive on win32; the parent sees the end only at exit' : false }, async () => {
+    await withSession({ graceMs: 20 }, async (s) => {
+      const ev = watch(s)
+      const { turn } = await queueTwoBehind(s, 'CLOSE_STDOUT_ALIVE')
+      const notice = await seeDeath(s, ev)
+      await within(turn, 10000, 'the turn to end')
+      assert.ok(!isGone(s._child.pid), 'the process is still alive: no exit event can have reported')
+      assert.equal(notice.message, '2 queued messages were not sent: ACP agent "' + s._acpEntry.label + '" connection closed unexpectedly')
+      assertQueueFailed(s, ev, { turnRe: /^ACP agent error: ACP connection closed/, noticeText: notice.message })
+      await laterSendIsRefused(s, ev)
+    })
+  })
+
+  it('order 2: the connection closes first and the exit is seen after it; the exit report carries the code', { skip: process.platform === 'win32' ? 'a Node child cannot end its stdout pipe while it stays alive on win32; the parent sees the end only at exit' : false }, async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const failed = new Promise((resolve) => s.once('error', resolve))
+      const { turn } = await queueTwoBehind(s, 'CLOSE_STDOUT_ALIVE')
+      // The turn has failed on the closed connection and the queue is held, not drained.
+      await within(failed, 10000, 'the turn failure on the closed connection')
+      assert.equal(s._outgoingQueue.length, 2)
+      assert.equal(s._teardownReported, false, 'no teardown report yet: the exit has not been seen')
+      const noticeP = noticeOf(s)
+      s._onChildExit(7, null, '')
+      const notice = await seeDeath(s, ev, noticeP)
+      await within(turn, 10000, 'the turn to end')
+      assert.ok(/^2 queued messages were not sent: ACP agent ".*" exited unexpectedly \(code=7\)/.test(notice.message), notice.message)
+      assertQueueFailed(s, ev, { turnRe: /^ACP agent error: ACP connection closed/, noticeText: notice.message })
+      await laterSendIsRefused(s, ev)
+    })
+  })
+
+  it('a real process that closes stdout and exits 100 ms later: whichever signal comes first, the queue is failed once', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const { turn } = await queueTwoBehind(s, 'CLOSE_STDOUT_THEN_EXIT:7:100')
+      await seeDeath(s, ev)
+      await within(turn, 10000, 'the turn to end')
+      // Only what holds in either order: the text and its place depend on which signal won.
+      const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.queueLength])
+      assert.deepEqual(deq, [['q1', 'cancelled', 1], ['q2', 'cancelled', 0]])
+      const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+      assert.equal(errs.filter((m) => /not sent/.test(m)).length, 1, errs.join(' | '))
+      assert.equal(ev.filter(([e]) => e === 'result').length, 0, 'nothing delivered')
+      assert.equal(s._outgoingQueue.length, 0)
+    })
+  })
+
+  it('order 3: the exit is seen first, while the turn is active and the connection is open', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const holding = new Promise((resolve) => s.once('stream_start', resolve))
+      // Left pending on purpose: the agent never answers; destroy() settles it.
+      s.sendMessage('HANG_UNTIL_CANCEL', [])
+      await within(holding, 10000, 'the agent to hold the turn')
+      await within(s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1' }), 10000, 'the first message to queue')
+      await within(s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q2' }), 10000, 'the second message to queue')
+      assert.ok(s._activeTurn && s._connection, 'the turn is active and the connection open when the exit is seen')
+      const noticeP = noticeOf(s)
+      s._onChildExit(7, null, '')
+      const notice = await within(noticeP, 10000, 'the notice')
+      // `turn` stays pending: the agent still holds the prompt on an open connection;
+      // destroy() closes the connection and settles it.
+      assert.equal(notice.message, '2 queued messages were not sent: the agent exited')
+      assertQueueFailed(s, ev, { turnRe: /^ACP agent ".*" exited unexpectedly \(code=7\)/, noticeText: notice.message })
+      await laterSendIsRefused(s, ev)
+    })
+  })
+
+  it('with one message queued the notice is singular', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const holding = new Promise((resolve) => s.once('stream_start', resolve))
+      const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
+      await within(holding, 10000, 'the agent to hold the turn')
+      await within(s.sendMessage('x', [], { clientMessageId: 'only' }), 10000, 'the message to queue')
+      const ev = capture(s, ['error'])
+      const noticeP = noticeOf(s)
+      // A death by signal, driven through the session's own exit handler (no signal is sent).
+      s._onChildExit(null, 'SIGTERM', '')
+      assert.equal((await within(noticeP, 10000, 'the notice')).message, '1 queued message was not sent: the agent exited')
+      const errs = ev.map(([, p]) => p.message)
+      assert.ok(/exited unexpectedly \(code=null signal=SIGTERM\)/.test(errs[0]), `the turn failure names the signal: ${errs[0]}`)
+      assert.ok(turn instanceof Promise)
+    })
+  })
+
+  it('after Stop the turn ends as stopped, so the notice carries the full reason', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const stopped = []
+      s.on('stopped', () => stopped.push(1))
+      const holding = new Promise((resolve) => s.once('stream_start', resolve))
+      const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
+      await within(holding, 10000, 'the agent to hold the turn')
+      // The state between Stop and the agent's answer: the stop flag is set, the turn is
+      // still active, and a new message queues behind it. (interrupt() would also tell
+      // the agent to cancel, which would let it answer: not a forced order.)
+      s.markIntentionalStop()
+      await within(s.sendMessage('x', [], { clientMessageId: 'only' }), 10000, 'the message to queue')
+      const noticeP = noticeOf(s)
+      s._onChildExit(7, null, '')
+      const notice = await within(noticeP, 10000, 'the notice')
+      assert.equal(stopped.length, 1, 'the turn ended as stopped')
+      assert.ok(/^1 queued message was not sent: ACP agent ".*" exited unexpectedly \(code=7\)/.test(notice.message), notice.message)
+      const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+      assert.deepEqual(errs, [notice.message], 'the notice is the only error: the reason is shown once')
+      assert.deepEqual(ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason]), [['only', 'cancelled']])
+      assert.ok(turn instanceof Promise)
+    })
+  })
+
+  it('with nothing queued the death adds no queued-sends notice (agent dies mid-turn)', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const turn = s.sendMessage('CLOSE_STDOUT_THEN_EXIT:7:100', [])
+      await within(new Promise((resolve) => s.once('error', resolve)), 10000, 'the turn failure')
+      await within((async () => { while (!s._teardownReported) await settle() })(), 10000, 'the exit report')
+      await within(turn, 10000, 'the turn to end')
+      assert.equal(s._connectionClosedGraceTimer, null)
+      await settle()
+      const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+      assert.ok(errs.length >= 1 && errs.every((m) => !/not sent/.test(m)), errs.join(' | '))
+      assert.equal(errs.filter((m) => /exited unexpectedly \(code=7\)/.test(m)).length, 1, `the exit is reported once: ${errs.join(' | ')}`)
+      assert.equal(ev.filter(([e]) => e === 'message_dequeued').length, 0)
+    })
+  })
+
+  it('an exit while idle with nothing queued reports once', async () => {
+    await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
+      const ev = watch(s)
+      const conn = s._connection
+      await within(s.sendMessage('EXIT_AFTER_TURN:5:50', []), 10000, 'the turn to end')
+      await within((async () => { while (!s._teardownReported) await settle() })(), 10000, 'the report')
+      await within(conn.closed, 10000, 'the connection to close')
+      assert.equal(s._connectionClosedGraceTimer, null)
+      await settle()
+      const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+      assert.equal(errs.length, 1, errs.join(' | '))
+      assert.equal(ev.filter(([e]) => e === 'message_dequeued').length, 0)
+    })
+  })
+
+  it('destroy right after the death is clean and says nothing more', async () => {
+    const { s, cleanup } = mkSession()
+    s._connectionClosedGraceMs = LONG_GRACE_MS
+    await within(s.start(), 10000, 'the session to start')
+    const pid = s._child.pid
+    const ev = watch(s)
+    const holding = new Promise((resolve) => s.once('stream_start', resolve))
+    const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
+    await within(holding, 10000, 'the agent to hold the turn')
+    await within(s.sendMessage('x', [], { clientMessageId: 'q1' }), 10000, 'the message to queue')
+    s._onChildExit(7, null, '')
+    await within(s.destroy(), 10000, 'the session to be destroyed')
+    await within(turn.catch(() => {}), 10000, 'the turn to settle')
+    cleanup()
+    await within((async () => { while (!isGone(pid)) await settle() })(), 10000, 'the agent process to be gone')
+    assert.equal(s._connectionClosedGraceTimer, null)
+    await settle()
+    const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
+    assert.equal(errs.filter((m) => /not sent/.test(m)).length, 1, `one notice: ${errs.join(' | ')}`)
+    assert.equal(s._outgoingQueue.length, 0)
+  })
+})
