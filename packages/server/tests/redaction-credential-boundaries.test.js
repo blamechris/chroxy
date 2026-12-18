@@ -167,3 +167,44 @@ describe('credentials followed by an identifier character are masked (#9130)', (
     for (const s of ids) assert.equal(redactValue(s), s)
   })
 })
+
+describe('a credential next to a look-alike prefix stays masked (#9130)', () => {
+  const alnum = (n, c = 'k') => c.repeat(n)
+  const jwtHead = 'eyJ' + 'h'.repeat(10) + '.' + 'p'.repeat(10) + '.'
+
+  it('masks a classic token that follows a Google prefix and 33 alphanumerics', () => {
+    const lead = 'AIza' + alnum(33)
+    assert.equal(lead.length, 37)
+    assert.equal(redactValue(lead + github), lead + '[REDACTED]')
+  })
+
+  it('masks an OpenRouter key that follows a classic prefix and 35 alphanumerics', () => {
+    const openrouterKey = ['sk', 'or', 'v1'].join('-') + '-' + 'c'.repeat(64)
+    const lead = 'ghp_' + alnum(35)
+    assert.equal(lead.length, 39)
+    assert.equal(redactValue(lead + openrouterKey), lead + '[REDACTED]')
+  })
+
+  it('masks a whole JWT whose signature holds a Google prefix and 35 class characters', () => {
+    const jwt = jwtHead + 'AIza' + 'g'.repeat(35) + 'more_and-more'
+    assert.equal(redactValue(jwt), '[REDACTED]')
+    assert.equal(redactValue('t=' + jwt + ' end'), 't=[REDACTED] end')
+  })
+
+  it('masks a Discord webhook URL whose token holds a Google prefix and 35 class characters', () => {
+    const url = 'https://discord.com/api/webhooks/123456789/' + 'w'.repeat(5) + 'AIza' + 'g'.repeat(35) + 'tail'
+    assert.equal(redactValue(url), '[REDACTED]')
+    assert.equal(redactValue('see ' + url + ' now'), 'see [REDACTED] now')
+  })
+
+  it('KNOWN LIMIT: two shapes only the unbounded entries match, glued, leave the second body readable', () => {
+    // A Google prefix + 33 alphanumerics + a whole classic token + `_x`: the token is followed by an
+    // identifier character, so only the unbounded entries match. The Google one runs first and takes
+    // 39 characters (its own 37 and the first two of the token), so the classic entry finds no token
+    // left and the rest stays readable. A change that masks all of it should update this test.
+    const lead = 'AIza' + alnum(33)
+    const out = redactValue(lead + github + '_x')
+    assert.ok(out.startsWith('[REDACTED]'), out.slice(0, 20))
+    assert.equal(out, '[REDACTED]' + (github + '_x').slice(2))
+  })
+})

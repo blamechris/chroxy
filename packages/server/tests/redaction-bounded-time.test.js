@@ -102,6 +102,12 @@ const GRAMMAR = [
     'ghp_' + 'a'.repeat(35) + '-', 'ghp_' + 'a'.repeat(36) + ' ',
   ]],
   [API_KEY_PATTERNS[8], ['sk-or-v1-' + 'a'.repeat(31) + ' ', 'sk-or-', ' sk-or-v1-' + 'a-'.repeat(15), 'sk-or-v1-v1-v1-v1-', 'sk-or-v' + '9'.repeat(40)]],
+  // #9130: the unbounded twins of entries 3 and 6, appended after the OpenRouter entry.
+  [API_KEY_PATTERNS[9], ['AIza' + 'a'.repeat(34) + ' ', 'AIza' + 'a'.repeat(35) + 'a', 'AIza' + 'a'.repeat(35) + '_', 'AIza', 'AIza-AIza-']],
+  [API_KEY_PATTERNS[10], [
+    'ghp_', 'ghp_' + 'a'.repeat(35) + ' ', 'ghp_' + 'a'.repeat(37), 'ghp_' + 'a'.repeat(36) + '_',
+    'xghp_' + 'a'.repeat(36), 'ghp_' + 'a'.repeat(35) + '-', 'ghp_' + 'a'.repeat(36) + '7',
+  ]],
   // #9396: the PEM private-key block. Many BEGIN markers and no END, a label run at and past its
   // bound, a body that keeps going with single dashes, the newline-escaped form, a truncated END.
   [API_KEY_PATTERNS[7], [
