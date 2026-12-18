@@ -71,14 +71,18 @@ describe('additive secret grammar', () => {
   })
 
   for (const nearMiss of [
-    'ghp_placeholder', 'ghp_' + 'a'.repeat(35), 'ghp_' + 'a'.repeat(37),
-    'ghp_' + 'a'.repeat(35) + '_', 'ghp_' + 'a'.repeat(36) + '_suffix',
+    'ghp_placeholder', 'ghp_' + 'a'.repeat(35), 'ghp_' + 'a'.repeat(35) + '_',
     'GHP_' + 'a'.repeat(36), 'ghp_' + 'a'.repeat(18) + '-' + 'b'.repeat(17),
   ]) {
     it(`keeps a non-token classic placeholder readable (${nearMiss.slice(0, 20)})`, () => {
       assert.deepEqual(sanitizeToolInput({ command: nearMiss }), { command: nearMiss })
     })
   }
+
+  it('masks the 36 token characters of a longer run or a token followed by an identifier (#9130)', () => {
+    assert.equal(redactValue('ghp_' + 'a'.repeat(37)), '[REDACTED]a')
+    assert.equal(redactValue('ghp_' + 'a'.repeat(36) + '_suffix'), '[REDACTED]_suffix')
+  })
 
   it('does not infer aliases from benign key substrings (a prefixed AWS name is masked, #8416)', () => {
     const input = {
