@@ -38,6 +38,9 @@ function makeCtx(sessions = new Map(), overrides = {}) {
     // #8340: the third post-replay repair — the live permission card, which a
     // full rebuild swaps away and the replay (transient frame) cannot restore.
     resendPendingPermissions: createSpy((_ws, sid) => { sent.push({ type: '__resend_permissions', sessionId: sid }) }),
+    // #9734: the last link of a full-history replay: the outgoing-queue snapshot,
+    // sent after the end frame. Records into the same ordered log as `send`.
+    sendOutgoingQueueSnapshot: createSpy((_ws, sid) => { sent.push({ type: '__queue_snapshot', sessionId: sid }) }),
     // Default test stubs — never touch real ~/.claude/projects
     scanConversations: createSpy(async () => []),
     searchConversations: createSpy(async () => []),
@@ -1421,6 +1424,11 @@ describe('conversation-handlers', () => {
       const end = ctx._sent.find(m => m.type === 'history_replay_end')
       assert.ok(start, 'history_replay_start not sent')
       assert.ok(end, 'history_replay_end not sent')
+      // #9734: the queue snapshot is requested once, for this session, after the end frame
+      assert.equal(ctx.transport.sendOutgoingQueueSnapshot.callCount, 1)
+      assert.equal(ctx.transport.sendOutgoingQueueSnapshot.calls[0][1], 's1')
+      const types = ctx._sent.map((m) => m.type)
+      assert.ok(types.indexOf('__queue_snapshot') > types.indexOf('history_replay_end'), 'the snapshot follows history_replay_end')
     })
 
     // #8374: the capabilities a client advertised live on its CLIENT record (the

@@ -53,7 +53,11 @@ function boot(stateFilePath = join(dir, `state-${++n}.json`)) {
 }
 
 const CAP = new Set([CAPABILITY_HISTORY_TOOL_INPUT_BACKFILL])
-async function replay(mgr, sid, clientRecord = {}, opts) {
+// #9734: a live session's replay ends with `history_replay_end` and is then followed by
+// exactly one `outgoing_queue_snapshot`. `replayRaw` returns every frame; `replay`
+// returns the replay proper, after asserting that order (one snapshot, last, after the
+// end frame), so a test never sees a stripped frame it did not check.
+async function replayRaw(mgr, sid, clientRecord = {}, opts) {
   const sent = []
   const ws = { readyState: 1, send() {}, close() {} }
   const ctx = {
@@ -65,6 +69,14 @@ async function replay(mgr, sid, clientRecord = {}, opts) {
   replayHistory(ctx, ws, sid, opts)
   for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r))
   return sent
+}
+async function replay(mgr, sid, clientRecord = {}, opts) {
+  const all = await replayRaw(mgr, sid, clientRecord, opts)
+  const snapshots = all.filter((m) => m.type === 'outgoing_queue_snapshot')
+  assert.equal(snapshots.length, 1, 'exactly one outgoing_queue_snapshot per replay')
+  assert.equal(all.at(-1), snapshots[0], 'the snapshot is the last frame')
+  assert.equal(all.at(-2).type, 'history_replay_end', 'and it follows the end frame')
+  return all.slice(0, -1)
 }
 const types = (sent) => sent.map((m) => m.type)
 const backfills = (sent) => sent.filter((m) => m.type === 'tool_input_backfill')
@@ -83,6 +95,8 @@ describe('tool_input_backfill on a delta replay (#8415)', () => {
     const seq = recordRunningTool(mgr, sid)
     assert.equal(mgr._history.backfillToolInput(sid, 'toolu_1', INPUT), true)
     assert.equal(mgr.getLatestHistorySeq(sid), seq, 'no new entry')
+    const raw = await replayRaw(mgr, sid, { historyCursors: { [sid]: seq } })
+    assert.deepEqual(types(raw), ['history_replay_start', 'tool_input_backfill', 'history_replay_end', 'outgoing_queue_snapshot'])
     const sent = await replay(mgr, sid, { historyCursors: { [sid]: seq } })
     assert.equal(sent[0].fullHistory, false)
     const frames = backfills(sent)
@@ -98,6 +112,8 @@ describe('tool_input_backfill on a delta replay (#8415)', () => {
     const { mgr, sid } = boot()
     const seq = recordRunningTool(mgr, sid)
     mgr._recordHistory(sid, 'tool_result', { toolUseId: 'toolu_1', result: 'ok', input: INPUT })
+    const raw = await replayRaw(mgr, sid, { historyCursors: { [sid]: seq } })
+    assert.deepEqual(types(raw), ['history_replay_start', 'tool_input_backfill', 'tool_result', 'history_replay_end', 'outgoing_queue_snapshot'])
     const sent = await replay(mgr, sid, { historyCursors: { [sid]: seq } })
     assert.equal(sent[0].fullHistory, false)
     assert.deepEqual(backfills(sent).map((f) => f.input), [INPUT])
