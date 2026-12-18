@@ -1,7 +1,7 @@
 import { routeDirectoryListing } from './directory-listing-requests';
 import { hasToolCallListeners, publishToolCall } from '../lib/tool-file-events';
 import { cancelPermissionModeNotice, settlePermissionModeNotice } from './permission-mode-notice';
-import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential } from '@chroxy/store-core';
+import { getWsCloseMessage, WS_CLOSE_CREDENTIAL_INVALID, captureConnectionIdentity, connectionMatchesEndpoint, effectiveConnectionIdentity, CredentialSettlement, handleAuthBootstrap, type SettledCredential, wasTurnTerminated } from '@chroxy/store-core';
 /**
  * WebSocket message handler — processes all incoming server messages.
  *
@@ -3127,7 +3127,7 @@ function handleToolResult(msg: Record<string, unknown>, get: MsgGet, set: MsgSet
     hasToolCallListeners()
     && !isSessionReplaying(targetId)
     && msg.isError !== true
-    && !(typeof msg.terminatedReason === 'string' && msg.terminatedReason)
+    && !wasTurnTerminated(msg.terminatedReason)
   ) {
     const card = targetId
       ? get().sessionStates[targetId]?.messages.find((m) => m.type === 'tool_use' && m.toolUseId === result.toolUseId)

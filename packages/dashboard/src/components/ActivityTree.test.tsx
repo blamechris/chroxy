@@ -288,31 +288,40 @@ describe('formatElapsed', () => {
 
 describe('ActivityTree: a call a turn termination cut off (#9816)', () => {
   const stopped = entry('t-stopped', { kind: 'tool', label: 'Bash', status: 'done', endedAt: 2000, terminatedReason: 'user_stop' })
+  const crashed = entry('t-crashed', { kind: 'tool', label: 'Bash', status: 'failed', endedAt: 2000, terminatedReason: 'process_exit' })
   const failed = entry('t-failed', { kind: 'tool', label: 'Bash', status: 'failed', endedAt: 2000 })
   const done = entry('t-done', { kind: 'tool', label: 'Bash', status: 'done', endedAt: 2000 })
 
-  it('reads a stopped call as Stopped and a tool that ran and failed as Failed', () => {
-    render(<ActivityTree activity={buildActivity([stopped, failed, done])} sessionId={SESSION_ID} />)
-    expect(screen.getByTestId('control-room-status-t-stopped')).toHaveTextContent('Stopped')
-    expect(screen.getByTestId('control-room-status-t-failed')).toHaveTextContent('Failed')
-    expect(screen.getByTestId('control-room-status-t-done')).toHaveTextContent('Done')
-    // Not the red of a failure: the classes differ, so the colour does too.
-    expect(screen.getByTestId('control-room-status-t-stopped').className).toContain('status-stopped')
+  it('reads Stopped, Terminated, Failed and Done side by side, each with its own text, class and accessible name', () => {
+    render(<ActivityTree activity={buildActivity([stopped, crashed, failed, done])} sessionId={SESSION_ID} />)
+    const cases: Array<[string, string, string]> = [
+      ['t-stopped', 'Stopped', 'status-stopped'],
+      ['t-crashed', 'Terminated', 'status-terminated'],
+      ['t-failed', 'Failed', 'status-failed'],
+      ['t-done', 'Done', 'status-done'],
+    ]
+    for (const [id, text, cls] of cases) {
+      const badge = screen.getByTestId(`control-room-status-${id}`)
+      expect(badge).toHaveTextContent(text)
+      expect(badge.className).toContain(cls)
+      expect(badge.getAttribute('aria-label')).toBe(`Status: ${text}`)
+    }
+    // Stopped is not the failed style; Terminated is (it counts as a failure).
     expect(screen.getByTestId('control-room-status-t-stopped').className).not.toContain('status-failed')
-    expect(screen.getByTestId('control-room-status-t-stopped').getAttribute('aria-label')).toBe('Status: Stopped')
-    expect(screen.getByTestId('control-room-entry-toggle-t-stopped').className).not.toContain('status-failed')
   })
 
-  it('reads any other termination as Terminated, the way the chat row does', () => {
-    const e = entry('t-timeout', { kind: 'tool', status: 'done', endedAt: 2000, terminatedReason: 'hard_timeout' })
+  it('reads any non-Stop reason as Terminated, including one this build does not know', () => {
+    const e = entry('t-new', { kind: 'tool', status: 'failed', endedAt: 2000, terminatedReason: 'a_reason_added_by_a_newer_server' })
     render(<ActivityTree activity={buildActivity([e])} sessionId={SESSION_ID} />)
-    expect(screen.getByTestId('control-room-status-t-timeout')).toHaveTextContent('Terminated')
+    expect(screen.getByTestId('control-room-status-t-new')).toHaveTextContent('Terminated')
   })
 
   it('expanded, says why in the chat row\'s own sentence', () => {
-    render(<ActivityTree activity={buildActivity([stopped])} sessionId={SESSION_ID} />)
+    render(<ActivityTree activity={buildActivity([stopped, crashed])} sessionId={SESSION_ID} />)
     fireEvent.click(screen.getByTestId('control-room-entry-toggle-t-stopped'))
+    fireEvent.click(screen.getByTestId('control-room-entry-toggle-t-crashed'))
     expect(screen.getByTestId('control-room-output-why-t-stopped')).toHaveTextContent('Stopped before this tool returned a result')
+    expect(screen.getByTestId('control-room-output-why-t-crashed')).toHaveTextContent('Turn ended before this tool returned a result')
   })
 
   it('a live ended delta and a snapshot restored later draw the same row', () => {

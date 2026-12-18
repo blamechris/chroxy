@@ -36,6 +36,7 @@ import {
   parseWebSearchResults,
   parseWebFetchResult,
   describeTurnTermination,
+  wasTurnTerminated,
 } from '@chroxy/store-core'
 import type { ChildAgentEvent, ToolResultImage } from '@chroxy/store-core'
 import { TodoList, parseTodoList } from './TodoList'
@@ -178,7 +179,7 @@ export function ToolBubble({ toolName, toolUseId, input, inputPartial, result: r
   // #7376: a terminated tool's `result` is the server's synthesized placeholder
   // text. The note below says it better, so withhold it from every renderer path
   // (the structured parsers, the collapse pill, the `<pre>`) rather than show both.
-  const termination = hasResult && terminatedReason ? describeTurnTermination(terminatedReason) : null
+  const termination = hasResult && wasTurnTerminated(terminatedReason) ? describeTurnTermination(terminatedReason) : null
   const result = termination ? undefined : rawResult
   // #9744: same precedence as ToolGroup's entry: a cut-off call is not "failed".
   const resultIsError = hasResult && !termination && resultIsErrorProp

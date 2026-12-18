@@ -89,11 +89,12 @@ const STATUS_LABEL: Record<ActivityEntry['status'], string> = {
 }
 
 /**
- * #9816: how an entry's status reads. A call a turn termination cut off ends
- * `done` with a `terminatedReason`; it reads as the chat row reads it
- * (`describeTurnTermination(...).label`: "stopped" for Stop, "terminated" for
- * the rest), not as the green "Done" of a tool that finished or the red
- * "Failed" of one that ran and errored.
+ * #9816: how an entry's status reads. A call a turn termination cut off carries
+ * a `terminatedReason` and reads as the chat row reads it
+ * (`describeTurnTermination(...).label`): "Stopped" (muted: a person's Stop,
+ * which ends `done`) or "Terminated" (the failed colours: any other
+ * termination, which ends `failed` and counts as one), never the green "Done" of
+ * a tool that finished nor the plain "Failed" of one that ran and errored.
  */
 function statusView(entry: ActivityEntry): { key: string; label: string; summary?: string } {
   if (wasTurnTerminated(entry.terminatedReason)) {

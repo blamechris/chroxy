@@ -17,7 +17,7 @@ import { getReplayWindowDepth, noteStreamClosed, noteStreamOpen, noteTurnEnded }
 import { postToolSplit } from '../sentence-boundary'
 import { parseResponseSplits } from '../response-splits'
 import { resolveStreamId } from '../stream-id'
-import { isRateLimitMessage, MAX_SANE_DURATION_MS } from '@chroxy/protocol'
+import { isRateLimitMessage, MAX_SANE_DURATION_MS, wasTurnTerminated } from '@chroxy/protocol'
 import { parseRawStringField } from './_shared'
 import { parseAuthCause } from '../error-presentation'
 import type { SessionPatch } from './_shared'
@@ -941,7 +941,7 @@ export function handleToolResult(
   // #7376: the tool was cut off by a terminated turn, not by its own failure.
   // Only a non-empty string counts; anything else (old server, junk) leaves the
   // patch without the key so the bubble keeps its ordinary ok/error rendering.
-  if (typeof msg.terminatedReason === 'string' && msg.terminatedReason) {
+  if (wasTurnTerminated(msg.terminatedReason)) {
     patch.toolResultTerminatedReason = msg.terminatedReason
   }
   // #7346: backfill `toolInput` from the finalized input the server

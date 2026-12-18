@@ -2441,20 +2441,21 @@ button.sidebar-token-view-session-row:hover {
   border-color: var(--accent-green-border);
 }
 
-.control-room-status-badge.status-failed {
+/* #9816: any other termination ends failed and counts as one: failed colours. */
+.control-room-status-badge.status-failed,
+.control-room-status-badge.status-terminated {
   color: var(--accent-red);
   background: var(--accent-red-light);
   border-color: var(--accent-red-border);
 }
 
-/* #9816: a call a turn termination cut off (Stop, a switch, a timeout) is neither a
-   success nor a failure: neutral, with a dashed edge so it never reads as the red
-   of a tool that ran and errored. */
-.control-room-status-badge.status-stopped,
-.control-room-status-badge.status-terminated {
-  color: var(--text-muted);
-  background: var(--surface-raised, rgba(127, 127, 127, 0.12));
-  border-color: var(--border-subtle, rgba(127, 127, 127, 0.25));
+/* #9816: a person's Stop ends the call done, so it is neither a success nor a
+   failure: transparent with a dashed edge, text in --text-secondary (#ccc) so the
+   10px label stays at least 4.5:1 on each surface the tree sits on. */
+.control-room-status-badge.status-stopped {
+  color: var(--text-secondary);
+  background: transparent;
+  border-color: var(--border-subtle);
   border-style: dashed;
 }
 

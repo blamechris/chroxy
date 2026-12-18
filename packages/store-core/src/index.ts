@@ -138,7 +138,7 @@ export { buildInputMessage } from '@chroxy/protocol'
 // so the dashboard and the mobile app import it beside the `toolResultTerminatedReason`
 // field it describes (single source: @chroxy/protocol, also used by the server's
 // fallback result text).
-export { describeTurnTermination, isTurnTerminationReason, wasTurnTerminated } from '@chroxy/protocol'
+export { describeTurnTermination, isTurnTerminationReason, wasStoppedByUser, wasTurnTerminated } from '@chroxy/protocol'
 export type { TurnTerminationReason, TurnTerminationDescription } from '@chroxy/protocol'
 // #7326: how a TURN ended (completed / truncated / refused / stopped) and the
 // shared wording for the chip both clients show. Distinct from the tool-level
