@@ -1315,12 +1315,12 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
   async function withSession(opts, body) {
     const { s, cleanup } = mkSession()
     if (opts.graceMs !== undefined) s._connectionClosedGraceMs = opts.graceMs
-    await s.start()
+    await within(s.start(), 10000, 'the session to start')
     const pid = s._child.pid
     try {
       await body(s)
     } finally {
-      await s.destroy()
+      await within(s.destroy(), 10000, 'the session to be destroyed')
       cleanup()
     }
     await within((async () => { while (!isGone(pid)) await settle() })(), 10000, 'the agent process to be gone')
@@ -1361,27 +1361,30 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
   async function laterSendIsRefused(s, ev) {
     const before = ev.filter(([e]) => e === 'error').length
     const admissions = []
-    await s.sendMessage('later', [], { onInputAdmission: (v) => admissions.push(v) })
+    await within(s.sendMessage('later', [], { onInputAdmission: (v) => admissions.push(v) }), 10000, 'the later send to be refused')
     assert.equal(admissions[0]?.reason, 'not_runnable')
     const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
     assert.equal(errs.length, before + 1)
     assert.ok(/not started/.test(errs[errs.length - 1]))
   }
 
+  // Returns the turn inside an object: an async function that returned the promise
+  // itself would adopt it, and the caller would then wait on the turn outside every
+  // bound (the turn can stay pending when a premise is false).
   const queueTwoBehind = async (s, first) => {
     const turn = s.sendMessage(first, [])
-    await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1' })
-    await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q2' })
-    return turn
+    await within(s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1' }), 10000, 'the first message to queue')
+    await within(s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q2' }), 10000, 'the second message to queue')
+    return { turn }
   }
   const watch = (s) => capture(s, ['message_dequeued', 'result', 'stream_start', 'error'])
 
-  it('order 1: the connection closes and the process stays alive; the grace timer reports', async () => {
+  it('order 1: the connection closes and the process stays alive; the grace timer reports', { skip: process.platform === 'win32' ? 'a Node child cannot end its stdout pipe while it stays alive on win32; the parent sees the end only at exit' : false }, async () => {
     await withSession({ graceMs: 20 }, async (s) => {
       const ev = watch(s)
-      const turn = await queueTwoBehind(s, 'CLOSE_STDOUT_ALIVE')
+      const { turn } = await queueTwoBehind(s, 'CLOSE_STDOUT_ALIVE')
       const notice = await seeDeath(s, ev)
-      await turn
+      await within(turn, 10000, 'the turn to end')
       assert.ok(!isGone(s._child.pid), 'the process is still alive: no exit event can have reported')
       assert.equal(notice.message, '2 queued messages were not sent: ACP agent "' + s._acpEntry.label + '" connection closed unexpectedly')
       assertQueueFailed(s, ev, { turnRe: /^ACP agent error: ACP connection closed/, noticeText: notice.message })
@@ -1389,11 +1392,11 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
     })
   })
 
-  it('order 2: the connection closes first and the exit is seen after it; the exit report carries the code', async () => {
+  it('order 2: the connection closes first and the exit is seen after it; the exit report carries the code', { skip: process.platform === 'win32' ? 'a Node child cannot end its stdout pipe while it stays alive on win32; the parent sees the end only at exit' : false }, async () => {
     await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
       const ev = watch(s)
       const failed = new Promise((resolve) => s.once('error', resolve))
-      const turn = await queueTwoBehind(s, 'CLOSE_STDOUT_ALIVE')
+      const { turn } = await queueTwoBehind(s, 'CLOSE_STDOUT_ALIVE')
       // The turn has failed on the closed connection and the queue is held, not drained.
       await within(failed, 10000, 'the turn failure on the closed connection')
       assert.equal(s._outgoingQueue.length, 2)
@@ -1401,7 +1404,7 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
       const noticeP = noticeOf(s)
       s._onChildExit(7, null, '')
       const notice = await seeDeath(s, ev, noticeP)
-      await turn
+      await within(turn, 10000, 'the turn to end')
       assert.ok(/^2 queued messages were not sent: ACP agent ".*" exited unexpectedly \(code=7\)/.test(notice.message), notice.message)
       assertQueueFailed(s, ev, { turnRe: /^ACP agent error: ACP connection closed/, noticeText: notice.message })
       await laterSendIsRefused(s, ev)
@@ -1411,9 +1414,9 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
   it('a real process that closes stdout and exits 100 ms later: whichever signal comes first, the queue is failed once', async () => {
     await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
       const ev = watch(s)
-      const turn = await queueTwoBehind(s, 'CLOSE_STDOUT_THEN_EXIT:7:100')
+      const { turn } = await queueTwoBehind(s, 'CLOSE_STDOUT_THEN_EXIT:7:100')
       await seeDeath(s, ev)
-      await turn
+      await within(turn, 10000, 'the turn to end')
       // Only what holds in either order: the text and its place depend on which signal won.
       const deq = ev.filter(([e]) => e === 'message_dequeued').map(([, p]) => [p.clientMessageId, p.reason, p.queueLength])
       assert.deepEqual(deq, [['q1', 'cancelled', 1], ['q2', 'cancelled', 0]])
@@ -1431,8 +1434,8 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
       // Left pending on purpose: the agent never answers; destroy() settles it.
       s.sendMessage('HANG_UNTIL_CANCEL', [])
       await within(holding, 10000, 'the agent to hold the turn')
-      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1' })
-      await s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q2' })
+      await within(s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q1' }), 10000, 'the first message to queue')
+      await within(s.sendMessage('STOP_REASON:end_turn', [], { clientMessageId: 'q2' }), 10000, 'the second message to queue')
       assert.ok(s._activeTurn && s._connection, 'the turn is active and the connection open when the exit is seen')
       const noticeP = noticeOf(s)
       s._onChildExit(7, null, '')
@@ -1450,7 +1453,7 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
       const holding = new Promise((resolve) => s.once('stream_start', resolve))
       const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
       await within(holding, 10000, 'the agent to hold the turn')
-      await s.sendMessage('x', [], { clientMessageId: 'only' })
+      await within(s.sendMessage('x', [], { clientMessageId: 'only' }), 10000, 'the message to queue')
       const ev = capture(s, ['error'])
       const noticeP = noticeOf(s)
       // A death by signal, driven through the session's own exit handler (no signal is sent).
@@ -1474,7 +1477,7 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
       // still active, and a new message queues behind it. (interrupt() would also tell
       // the agent to cancel, which would let it answer: not a forced order.)
       s.markIntentionalStop()
-      await s.sendMessage('x', [], { clientMessageId: 'only' })
+      await within(s.sendMessage('x', [], { clientMessageId: 'only' }), 10000, 'the message to queue')
       const noticeP = noticeOf(s)
       s._onChildExit(7, null, '')
       const notice = await within(noticeP, 10000, 'the notice')
@@ -1493,7 +1496,7 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
       const turn = s.sendMessage('CLOSE_STDOUT_THEN_EXIT:7:100', [])
       await within(new Promise((resolve) => s.once('error', resolve)), 10000, 'the turn failure')
       await within((async () => { while (!s._teardownReported) await settle() })(), 10000, 'the exit report')
-      await turn
+      await within(turn, 10000, 'the turn to end')
       assert.equal(s._connectionClosedGraceTimer, null)
       await settle()
       const errs = ev.filter(([e]) => e === 'error').map(([, p]) => p.message)
@@ -1507,7 +1510,7 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
     await withSession({ graceMs: LONG_GRACE_MS }, async (s) => {
       const ev = watch(s)
       const conn = s._connection
-      await s.sendMessage('EXIT_AFTER_TURN:5:50', [])
+      await within(s.sendMessage('EXIT_AFTER_TURN:5:50', []), 10000, 'the turn to end')
       await within((async () => { while (!s._teardownReported) await settle() })(), 10000, 'the report')
       await within(conn.closed, 10000, 'the connection to close')
       assert.equal(s._connectionClosedGraceTimer, null)
@@ -1521,16 +1524,16 @@ describe('AcpSession — agent death during a turn fails the queued messages (#9
   it('destroy right after the death is clean and says nothing more', async () => {
     const { s, cleanup } = mkSession()
     s._connectionClosedGraceMs = LONG_GRACE_MS
-    await s.start()
+    await within(s.start(), 10000, 'the session to start')
     const pid = s._child.pid
     const ev = watch(s)
     const holding = new Promise((resolve) => s.once('stream_start', resolve))
     const turn = s.sendMessage('HANG_UNTIL_CANCEL', [])
     await within(holding, 10000, 'the agent to hold the turn')
-    await s.sendMessage('x', [], { clientMessageId: 'q1' })
+    await within(s.sendMessage('x', [], { clientMessageId: 'q1' }), 10000, 'the message to queue')
     s._onChildExit(7, null, '')
-    await s.destroy()
-    await turn.catch(() => {})
+    await within(s.destroy(), 10000, 'the session to be destroyed')
+    await within(turn.catch(() => {}), 10000, 'the turn to settle')
     cleanup()
     await within((async () => { while (!isGone(pid)) await settle() })(), 10000, 'the agent process to be gone')
     assert.equal(s._connectionClosedGraceTimer, null)

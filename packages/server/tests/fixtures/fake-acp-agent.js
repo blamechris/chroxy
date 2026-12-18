@@ -60,9 +60,17 @@
 //   CLOSE_STDOUT_ALIVE            — stream "Partial answer", close stdout and stay
 //                                  alive without answering: the connection closes
 //                                  and NO exit event follows (#9780).
+//                                  Windows: a Node child cannot end its stdout pipe while
+//                                  it stays alive, so there the parent sees nothing until
+//                                  the process exits; tests that need the close without
+//                                  the exit are skipped on win32.
 //   CLOSE_STDOUT_THEN_EXIT:<code>:<ms> — stream "Partial answer", close stdout, and
 //                                  exit with <code> <ms> later: the connection closes
 //                                  first, the exit comes after (#9780).
+//                                  Windows: the pipe ends only when the process exits, so
+//                                  the two signals arrive together, not one after the
+//                                  other (the test that uses this asserts only what holds
+//                                  in either order).
 //   EXIT_AFTER_TURN:<code>:<ms>   — answer the prompt normally, then exit with
 //                                  <code> <ms> later: an exit while idle (#9780).
 //   STREAM_SLOWLY                  — stream STREAM_SLOWLY_CHUNKS numbered chunks
