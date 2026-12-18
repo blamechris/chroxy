@@ -207,7 +207,7 @@ describe('offline queue silent-drop surfacing (#5633)', () => {
     expect((socket as any).send).not.toHaveBeenCalled();
   });
 
-  it('uses distinct copy for an expired message vs an expired interrupt (#5633)', () => {
+  it('an expired queued message gets the message-expired notice, with no interrupt wording (#5633)', () => {
     jest.useFakeTimers();
     const { store, added } = makeStore();
     setStore(store as any);

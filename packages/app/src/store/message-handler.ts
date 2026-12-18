@@ -1240,7 +1240,8 @@ const QUEUE_EXCLUDED = new Set([
  * #5633: surface a queue failure to the user as a system message in the
  * transcript, matching how the existing "Message queued — waiting for
  * reconnection..." feedback is rendered in SessionScreen. Silently dropping
- * input/interrupts here is exactly the "I sent it and nothing happened" class
+ * queued input here (an overflow or an expiry; an interrupt is never queued)
+ * is exactly the "I sent it and nothing happened" class
  * of bug we're fixing — the user must see that the action did not land.
  *
  * The notice is routed to the session the dropped action belonged to
