@@ -226,9 +226,10 @@ const CONFIG_SCHEMA = {
   // `maxConsecutiveWakes` (#8326, default 3) bounds the wake -> push -> CI ->
   // wake loop: after that many daemon wakes with no user-typed input between,
   // the next is refused (`wake-cap`) while the notification still goes out.
-  // `wakeOnBackgroundStop` (#9808, default true): a claude-sdk turn that ended
-  // with background subagents/shells stopped is followed by ONE daemon-authored
-  // turn telling the model so; `false` leaves the stop to the client notice only.
+  // `wakeOnBackgroundStop` (#9808): a claude-sdk turn that ended with background
+  // subagents/shells stopped is followed by ONE daemon-authored turn telling the
+  // model so. An explicit true/false wins; unset, it is on unless `wakeAgent` is
+  // false. It is not counted by `maxConsecutiveWakes` (one in a row, by itself).
   sessionCi: 'object',
   sandbox: 'object',
   // Optional allowlist of absolute directory paths that sessions may use

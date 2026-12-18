@@ -81,9 +81,9 @@ export const CHROXY_CONTEXT_HINT_TEXT =
 // #9808: for a provider whose background subagents and background shells are
 // stopped when the turn ends (`static backgroundWorkEndsWithTurn === true`),
 // one short paragraph telling the model so up front. Nothing resumes the
-// session after such a turn, so work started in the background is lost to it.
+// session after such a turn except, at most once, the daemon's own follow-up.
 export const BACKGROUND_WORK_ENDS_WITH_TURN_TEXT =
-  'In this session, background subagents and background shells are stopped when your turn ends, and nothing resumes the session afterwards. ' +
+  'In this session, background subagents and background shells are stopped when your turn ends. ' +
   'Run such work in the foreground and wait for it inside the turn instead of starting it in the background.'
 
 // #4660: per-session user-authored preamble, prepended to `_buildSystemPrompt()`

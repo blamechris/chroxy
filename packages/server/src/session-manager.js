@@ -6550,15 +6550,21 @@ export class SessionManager extends EventEmitter {
    * counted against the CI wake cap: the session offers at most one in a row
    * itself, and a person's input returns the allowance.
    */
-  _sendBackgroundStopFollowup(sessionId, session, { text, messageId, stillWanted }) {
+  _sendBackgroundStopFollowup(sessionId, session, { text, messageId, stillWanted, release }) {
     const admit = () => stillWanted() === true && this.daemonTurnRefusal(sessionId) === null
     if (!admit()) return 'refused'
     return wakeSession(session, text, {
       turnInput: true,
       clientMessageId: messageId,
-      admitAtFlush: admit,
+      // Refused when a queued follow-up is about to flush: it will never be a turn.
+      admitAtFlush: () => {
+        const ok = admit()
+        if (!ok) release?.()
+        return ok
+      },
       onAdmission: ({ outcome, line }) => {
         if (outcome === 'injected') this.recordDaemonUserInput(sessionId, line, messageId)
+        else if (outcome === 'rejected') release?.()
       },
     })
   }
@@ -7244,6 +7250,7 @@ export class SessionManager extends EventEmitter {
     // the turn has fully ended, for one daemon-authored follow-up turn.
     if (this._backgroundStopFollowup && typeof session.setBackgroundStopFollowupHandler === 'function') {
       session.setBackgroundStopFollowupHandler((request) => this._sendBackgroundStopFollowup(sessionId, session, request))
+      session.setTurnDrivenProbe?.(() => this.isTurnDriven(sessionId))
     }
 
     // models_updated is global (not per-session) — forward as transient event

@@ -465,11 +465,40 @@ export class SdkSession extends BaseSession {
   }
 
   /**
+   * #9808: asked at a turn's START whether something else (a TurnDriver:
+   * scheduler, orchestration, build) is driving the session. A driver releases
+   * the session when the turn's result arrives, BEFORE the end-of-turn code
+   * offers a follow-up, so "driven" must be read where the turn starts.
+   *
+   * @param {(() => boolean)|null} probe
+   */
+  setTurnDrivenProbe(probe) {
+    this._turnDrivenProbe = typeof probe === 'function' ? probe : null
+  }
+
+  _probeTurnDriven() {
+    try {
+      return this._turnDrivenProbe ? this._turnDrivenProbe() === true : false
+    } catch {
+      // Cannot tell: not a reason to speak into the session.
+      return true
+    }
+  }
+
+  /**
    * #9808: true while the last turn ended with background work stopped and no
    * turn has started since. The session list reads it.
    */
   get backgroundStoppedWithTurn() {
     return this._backgroundStoppedWithTurn !== null
+  }
+
+  /** Bounded: a queued follow-up cleared by Stop never reports back, so the set cannot grow without limit. */
+  _rememberFollowupId(messageId) {
+    this._followupMessageIds.add(messageId)
+    while (this._followupMessageIds.size > 4) {
+      this._followupMessageIds.delete(this._followupMessageIds.values().next().value)
+    }
   }
 
   /** The ids minted for the turns this session asked for; see `_offerBackgroundStopFollowup`. */
@@ -482,13 +511,14 @@ export class SdkSession extends BaseSession {
    * stopped. Called once the turn has fully ended; every bound is checked here and
    * again by `stillWanted` when a queued follow-up is about to be dispatched.
    */
-  _offerBackgroundStopFollowup({ turnSeq, stopped, endedByUserStop, startedByFollowup }) {
+  _offerBackgroundStopFollowup({ turnSeq, stopped, endedByUserStop, startedByFollowup, drivenAtStart }) {
     const handler = this._backgroundStopFollowupHandler
     if (!handler || stopped.length === 0) return
     // A turn this follow-up started gets no follow-up of its own: one in a row.
     // Any other input starts a turn without being in `_followupMessageIds`, which
     // is what returns the allowance.
-    if (startedByFollowup || endedByUserStop || this._destroying || this._turnSeq !== turnSeq) return
+    // A session something else is driving gets no daemon-authored turn, like the CI wake.
+    if (startedByFollowup || endedByUserStop || drivenAtStart || this._destroying || this._turnSeq !== turnSeq) return
     // A person's queued message takes the next turn; the follow-up does not cut in.
     if (this._outgoingQueue.length > 0 || this.hasDequeueInFlight) return
     const text = buildBackgroundStopFollowupText(stopped)
@@ -498,11 +528,16 @@ export class SdkSession extends BaseSession {
     // Off the finishing turn's stack, as the queue flush is.
     process.nextTick(() => {
       if (!stillWanted()) return
-      this._followupMessageIds.add(messageId)
+      this._rememberFollowupId(messageId)
+      // The id is spent by the turn it starts. On every path where that turn will
+      // not happen (refused now, withdrawn or refused at flush, the handler threw)
+      // it is removed again.
+      const release = () => { this._followupMessageIds.delete(messageId) }
       try {
-        handler({ text, messageId, stillWanted })
+        const outcome = handler({ text, messageId, stillWanted, release })
+        if (outcome === 'refused' || outcome === 'rejected' || outcome === 'error' || outcome === 'not-tui' || outcome === 'empty-text') release()
       } catch (err) {
-        this._followupMessageIds.delete(messageId)
+        release()
         ;(this._log || log).warn(`Background-stop follow-up handler threw: ${err?.message || err}`)
       }
     })
@@ -926,6 +961,7 @@ export class SdkSession extends BaseSession {
 
     // #9808: see `_offerBackgroundStopFollowup`.
     this._backgroundStopFollowupHandler = null
+    this._turnDrivenProbe = null
     this._followupMessageIds = new Set()
     // The stopped background work of the last turn, or null; cleared at turn start.
     this._backgroundStoppedWithTurn = null
@@ -1279,6 +1315,7 @@ export class SdkSession extends BaseSession {
     // #9808: a turn this session's own follow-up started; and no stopped work is
     // pending for the list any more, whoever started this turn.
     const startedByFollowup = this._takeFollowupMessageId(sendOptions?.clientMessageId)
+    const drivenAtStart = this._probeTurnDriven()
     this._backgroundStoppedWithTurn = null
     // What this turn's end stops, for the follow-up: { kind, description, stopped }.
     const stoppedBackground = []
@@ -2719,7 +2756,7 @@ export class SdkSession extends BaseSession {
       // #9808: the turn has fully ended (drain released). Offer the model one
       // follow-up about what was stopped.
       if (stoppedBackground.length > 0 && !supersededByNewerTurn() && !this._destroying) {
-        this._offerBackgroundStopFollowup({ turnSeq, stopped: stoppedBackground, endedByUserStop, startedByFollowup })
+        this._offerBackgroundStopFollowup({ turnSeq, stopped: stoppedBackground, endedByUserStop, startedByFollowup, drivenAtStart })
       }
       // Dequeue any follow-up messages that arrived while busy (#5936: the
       // shared `_outgoingQueue`; flush one item via dequeueNextOutgoing, whose

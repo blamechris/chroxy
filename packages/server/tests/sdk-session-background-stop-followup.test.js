@@ -9,6 +9,8 @@ import { SessionManager } from '../src/session-manager.js'
 import { MAX_WAKE_TEXT_CHARS } from '../src/session-wake.js'
 import { buildBackgroundStopFollowupText, BACKGROUND_STOP_FOLLOWUP_ID_PREFIX } from '../src/background-stop-followup.js'
 import { validateConfig } from '../src/config.js'
+import { createDaemonSessionManager } from '../src/server-cli.js'
+import { TurnDriver } from '../src/orchestration/turn-driver.js'
 
 /**
  * #9808 — a claude-sdk turn that ends with background subagents or shells still
@@ -80,7 +82,12 @@ function fakeQuery(script, state) {
   }
 }
 
-/** Every query() call takes the next script (the last one repeats). Records each turn's input. */
+/**
+ * Turn N runs scripts[N]; once the list is spent every further turn is a plain one
+ * that stops no background work. The fake therefore ENDS BY ITSELF, with no timer:
+ * a follow-up that should not have been sent shows up as an extra entry in
+ * `state.turns`, which the tests assert on by exact count, instead of looping.
+ */
 function wireTurns(session, scripts, state) {
   state.turns = []
   session._callQuery = (args) => {
@@ -89,7 +96,7 @@ function wireTurns(session, scripts, state) {
     const st = {}
     consumeInput(args.prompt, st)
     turn.state = st
-    const script = scripts[Math.min(state.turns.length - 1, scripts.length - 1)]
+    const script = scripts[state.turns.length - 1] ?? plainTurn()
     return fakeQuery(script, st)
   }
 }
@@ -103,6 +110,18 @@ async function until(cond, ms = 2000, what = 'condition') {
   }
 }
 const tick = () => new Promise((resolve) => process.nextTick(resolve))
+/** Idle, and no new turn for a few event-loop passes: whatever was going to be sent has been. */
+async function quiesce(session, state, ms = 3000) {
+  const deadline = Date.now() + ms
+  let calm = 0
+  let seen = -1
+  while (calm < 4) {
+    if (Date.now() > deadline) throw new Error('quiesce: the session never went quiet')
+    await new Promise((r) => setImmediate(r))
+    if (!session.isRunning && state.turns.length === seen) calm++
+    else { calm = 0; seen = state.turns.length }
+  }
+}
 
 const init = (sid = 'sdk-1') => ({ type: 'system', subtype: 'init', session_id: sid, model: 'claude-x', tools: [] })
 const promptResult = (numTurns = 2) => ({ type: 'result', subtype: 'success', session_id: 'sdk-1', is_error: false, duration_ms: 5000, num_turns: numTurns, total_cost_usd: 0.01, usage: {} })
@@ -185,7 +204,7 @@ describe('background-stop follow-up (#9808)', () => {
 
   describe('bounds', () => {
     it('at most one in a row: the turn the follow-up started asks for none, and any other input returns the allowance', async () => {
-      wireTurns(session, [subagentTurn()], state)
+      wireTurns(session, [subagentTurn(), subagentTurn(), subagentTurn()], state)
       await session.sendMessage('start a count')
       await tick()
       assert.equal(requests.length, 1)
@@ -200,7 +219,7 @@ describe('background-stop follow-up (#9808)', () => {
     })
 
     it('a minted id is spent by the turn it starts: reusing it does not suppress a later turn', async () => {
-      wireTurns(session, [subagentTurn()], state)
+      wireTurns(session, [subagentTurn(), subagentTurn(), subagentTurn()], state)
       await session.sendMessage('start a count')
       await tick()
       const { text, messageId } = requests[0]
@@ -252,6 +271,36 @@ describe('background-stop follow-up (#9808)', () => {
       await tick()
       assert.equal(requests.length, 0)
       assert.deepEqual(sentTexts(state), ['start a count', 'queued while busy'])
+    })
+
+    it('a minted id that is never dispatched is removed: refused, thrown, or queued and later refused', async () => {
+      const outcomes = ['refused', 'throw', 'queued']
+      for (const outcome of outcomes) {
+        session.setBackgroundStopFollowupHandler((r) => {
+          requests.push(r)
+          if (outcome === 'throw') throw new Error('handler failed')
+          return outcome
+        })
+        wireTurns(session, [subagentTurn()], state)
+        await session.sendMessage(`start ${outcome}`)
+        await tick()
+        if (outcome === 'queued') {
+          assert.equal(session._followupMessageIds.size, 1, 'a queued follow-up keeps its id until it is dispatched or refused')
+          requests.at(-1).release()
+        }
+        assert.equal(session._followupMessageIds.size, 0, `${outcome}: no id left behind`)
+      }
+      assert.equal(requests.length, 3)
+    })
+
+    it('the remembered ids are bounded even when nothing ever reports back', async () => {
+      session.setBackgroundStopFollowupHandler((r) => { requests.push(r); return 'queued' })
+      for (let i = 0; i < 7; i++) {
+        wireTurns(session, [subagentTurn()], state)
+        await session.sendMessage(`start ${i}`)
+        await tick()
+      }
+      assert.ok(session._followupMessageIds.size <= 4)
     })
 
     it('says an unconfirmed stop as unconfirmed', () => {
@@ -337,29 +386,33 @@ describe('background-stop follow-up through the session manager (#9808)', () => 
 
   it('a subagent stopped with the turn reaches the model as the next turn\'s input exactly once, recorded as the daemon\'s', async () => {
     setup()
-    wireTurns(session, [subagentTurn('count lines')], state)
+    // Turn 2 (the follow-up\'s own) stops work again: it must not earn a third.
+    wireTurns(session, [subagentTurn('count lines'), subagentTurn('count again')], state)
     await session.sendMessage('start a count')
-    await until(() => state.turns.length === 2 && !session.isRunning, 2000, 'the follow-up turn to end')
-    await tick()
+    await quiesce(session, state)
     const texts = sentTexts(state)
-    assert.equal(texts.length, 2, 'one follow-up turn, and no third from the follow-up\'s own stop')
+    assert.equal(texts.length, 2, 'the person\'s turn and exactly one follow-up turn')
     assert.equal(texts[0], 'start a count')
     assert.ok(texts[1].includes('subagent "count lines"'))
-    assert.equal(history().length, 1)
+    assert.equal(history().length, 1, 'one daemon entry in history')
     assert.equal(history()[0].source, 'daemon')
     assert.equal(history()[0].content, texts[1])
-    assert.equal(wire.length, 1)
+    assert.equal(wire.length, 1, 'one user_input on the wire')
     assert.equal(wire[0].data.source, 'daemon')
     assert.equal(wire[0].data.text, texts[1])
     assert.equal(wire[0].data.messageId.startsWith(BACKGROUND_STOP_FOLLOWUP_ID_PREFIX), true)
+    assert.equal(session._followupMessageIds.size, 0, 'the minted id was spent by its turn')
   })
 
   it('a shell stopped with the turn reaches the model the same way', async () => {
     setup()
-    wireTurns(session, [shellTurn('npm run watch')], state)
+    wireTurns(session, [shellTurn('npm run watch'), shellTurn('npm run watch')], state)
     await session.sendMessage('start a watcher')
-    await until(() => state.turns.length === 2 && !session.isRunning, 2000, 'the follow-up turn to end')
+    await quiesce(session, state)
+    assert.equal(state.turns.length, 2)
     assert.ok(sentTexts(state)[1].includes('shell "npm run watch"'))
+    assert.equal(history().length, 1)
+    assert.equal(wire.length, 1)
   })
 
   it('a message the person types while the follow-up runs is queued behind it, neither lost nor sent twice', async () => {
@@ -368,22 +421,23 @@ describe('background-stop follow-up through the session manager (#9808)', () => 
     await session.sendMessage('start a count')
     await until(() => state.turns.length === 2, 2000, 'the follow-up turn to start')
     session.sendMessage('typed meanwhile')
-    await until(() => state.turns.length === 3 && !session.isRunning, 2000, 'the typed message\'s turn to end')
+    await quiesce(session, state)
     const texts = sentTexts(state)
+    assert.equal(texts.length, 3)
     assert.equal(texts.filter((t) => t === 'typed meanwhile').length, 1)
     assert.equal(texts.filter((t) => t && t.includes('subagent')).length, 1)
     assert.ok(texts.indexOf('typed meanwhile') > texts.findIndex((t) => t && t.includes('subagent')))
   })
 
-  it('is refused like any daemon turn: nothing is sent while the budget is paused', async () => {
+  it('is refused like any daemon turn: nothing is sent while the budget is paused, and the id is released', async () => {
     setup()
     mgr.daemonTurnRefusal = () => 'budget-paused'
     wireTurns(session, [subagentTurn()], state)
     await session.sendMessage('start a count')
-    await tick()
-    await tick()
+    await quiesce(session, state)
     assert.equal(state.turns.length, 1)
     assert.equal(history().length, 0)
+    assert.equal(session._followupMessageIds.size, 0, 'a refused follow-up leaves no minted id behind')
   })
 
   it('is refused after the person pressed Stop', async () => {
@@ -391,9 +445,52 @@ describe('background-stop follow-up through the session manager (#9808)', () => 
     mgr._userStopped.add('s1')
     wireTurns(session, [subagentTurn()], state)
     await session.sendMessage('start a count')
-    await tick()
+    await quiesce(session, state)
     assert.equal(state.turns.length, 1)
     assert.equal(wire.length, 0)
+  })
+
+  describe('a session something else drives gets no follow-up, and the list still says so', () => {
+    const row = () => mgr.listSessions().find((r) => r.sessionId === 's1')
+
+    it('a TurnDriver turn (the scheduler, orchestration and build runs all use it)', async () => {
+      setup()
+      wireTurns(session, [subagentTurn()], state)
+      const driver = new TurnDriver({ sessionManager: mgr })
+      try {
+        // The driver treats the stop notice (an `error` event) as the turn's failure and
+        // releases the session there, before the result: it is already free at the offer.
+        const outcome = await driver.driveTurn('s1', 'scheduled task', { label: 'sched' }).then(() => 'resolved', (e) => e.code)
+        assert.equal(outcome, 'TURN_ERROR')
+        await quiesce(session, state)
+        assert.equal(mgr.isTurnDriven('s1'), false, 'the driver released the session before the offer: the case under test')
+        assert.equal(state.turns.length, 1, 'no follow-up')
+        assert.equal(history().length, 0)
+        assert.equal(row().backgroundStopped, true, 'the list mark is still set')
+      } finally {
+        driver.dispose()
+      }
+    })
+
+    it('a turn the driver is still holding when the offer is made', async () => {
+      setup()
+      wireTurns(session, [subagentTurn()], state)
+      const owner = {}
+      mgr.markTurnDriven('s1', owner)
+      await session.sendMessage('driven prompt', [], { clientMessageId: 'orch-x' })
+      await quiesce(session, state)
+      mgr.releaseTurnDriven('s1', owner)
+      assert.equal(state.turns.length, 1)
+      assert.equal(row().backgroundStopped, true)
+    })
+
+    it('a person\'s turn on an undriven session is unaffected', async () => {
+      setup()
+      wireTurns(session, [subagentTurn(), plainTurn()], state)
+      await session.sendMessage('typed')
+      await quiesce(session, state)
+      assert.equal(state.turns.length, 2)
+    })
   })
 
   it('the session list row carries the mark after such a turn and loses it when the next turn starts', async () => {
@@ -422,9 +519,37 @@ describe('background-stop follow-up through the session manager (#9808)', () => 
     setup({ backgroundStopFollowup: false })
     wireTurns(session, [subagentTurn()], state)
     await session.sendMessage('start a count')
-    await tick()
-    await tick()
+    await quiesce(session, state)
     assert.equal(state.turns.length, 1)
     assert.equal(history().length, 0)
+  })
+})
+
+describe('the switch is derived from sessionCi (#9808)', () => {
+  const cases = [
+    ['unset, unset', {}, true],
+    ['wakeAgent false', { wakeAgent: false }, false],
+    ['wakeAgent false, wakeOnBackgroundStop true', { wakeAgent: false, wakeOnBackgroundStop: true }, true],
+    ['wakeOnBackgroundStop false', { wakeOnBackgroundStop: false }, false],
+    ['wakeOnBackgroundStop true, wakeAgent true', { wakeAgent: true, wakeOnBackgroundStop: true }, true],
+    ['a non-boolean wakeOnBackgroundStop is ignored', { wakeOnBackgroundStop: 'no' }, true],
+  ]
+  for (const [name, sessionCi, expected] of cases) {
+    it(`${name}: ${expected ? 'on' : 'off'}`, () => {
+      const { sessionManager } = createDaemonSessionManager({ sessionCi }, { skipPreflight: true, maxSessions: 1, stateFilePath: tmpStateFile() })
+      try {
+        assert.equal(sessionManager._backgroundStopFollowup, expected)
+      } finally {
+        sessionManager.destroyAll?.()
+      }
+    })
+  }
+  it('no sessionCi block at all: on', () => {
+    const { sessionManager } = createDaemonSessionManager({}, { skipPreflight: true, maxSessions: 1, stateFilePath: tmpStateFile() })
+    try {
+      assert.equal(sessionManager._backgroundStopFollowup, true)
+    } finally {
+      sessionManager.destroyAll?.()
+    }
   })
 })
