@@ -471,4 +471,30 @@ describe('the growth rule at the top of the scroll handler (#8514)', () => {
     expect(scroller.top).toBe(800)
     expect(controlShowing()).toBe(false)
   })
+
+  it('a pointer released after a thumb drag inside the band pins the view back to the bottom even though nothing grew', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    await act(async () => { fireEvent.pointerDown(container) })
+    scroller.layout({ top: BOTTOM - 40 }) // dragged up 40 px; no scroll event is needed for the point
+    await act(async () => { window.dispatchEvent(new Event('pointerup')) })
+    expect(scroller.top).toBe(BOTTOM)
+  })
+
+  it('the baseline is the bottom the stream pin found: a smooth scroll up that starts after the stream began is not written back', async () => {
+    // Following at the bottom while idle, then the stream starts (the pin's setup forgets the old baseline).
+    const view = render(<ChatView messages={makeMessages(3)} isStreaming={false} scrollToBottomSignal={0} />)
+    const container = screen.getByTestId('chat-messages')
+    const scroller = installScroller(container, { top: BOTTOM, height: 4000, client: 400 })
+    await runFrame()
+    await act(async () => { fireEvent.scroll(container) })
+    await act(async () => { view.rerender(<ChatView messages={makeMessages(3)} isStreaming scrollToBottomSignal={0} />) })
+    await settleThenFrame()
+    await settleThenFrame()
+    const writes = scroller.writes
+    scroller.layout({ top: BOTTOM - 2 })
+    await act(async () => { fireEvent.scroll(container) })
+    await mutate(container)
+    expect(scroller.writes).toBe(writes)
+    expect(scroller.top).toBe(BOTTOM - 2)
+  })
 })
