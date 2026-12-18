@@ -20,6 +20,10 @@
 //                                  (open, no status), a completed
 //                                  tool_call_update carrying content, then a
 //                                  closing message chunk, then end_turn.
+//   THINK_SLOWLY                 — stream twelve numbered lines of reasoning text
+//                                  (agent_thought_chunk, 400 ms apart), then a
+//                                  one-line reply and end_turn. For watching the
+//                                  live thinking window (#8514); cancel ends it.
 //   WITH_TOOL_IMMEDIATE_COMPLETE — send a SINGLE tool_call whose initial
 //                                  message already carries status:'completed'
 //                                  + content (schema-legal: status is
@@ -182,6 +186,20 @@ async function handlePrompt(id, params) {
     update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello ' } })
     send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } })
     setTimeout(() => process.exit(Number(exitAfter[1])), delayOf(exitAfter[2]))
+    return
+  }
+
+  if (text.includes('THINK_SLOWLY')) {
+    let cancelled = false
+    for (let n = 1; n <= 12 && !cancelled; n++) {
+      update({ sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `reasoning step ${String(n).padStart(2, '0')}\n` } })
+      cancelled = await new Promise((resolve) => {
+        const timer = setTimeout(() => { pendingCancel = null; resolve(false) }, 400)
+        pendingCancel = { sessionId, resolve: () => { clearTimeout(timer); resolve(true) } }
+      })
+    }
+    if (!cancelled) update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done thinking.' } })
+    send({ jsonrpc: '2.0', id, result: { stopReason: cancelled ? 'cancelled' : 'end_turn' } })
     return
   }
 
