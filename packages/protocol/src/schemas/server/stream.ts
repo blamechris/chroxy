@@ -296,6 +296,15 @@ export const ServerMessageSchema = z.object({
   // #5555.3 delta-replay cursor — and for user_question the #7420
   // live-vs-replayed guard — key on this field's presence.
   historySeq: z.number().optional(),
+  // #9795: on a REPLAYED `messageType: 'user_input'` frame, why the follow-up never
+  // reached the provider: `'interrupted'` (a Stop discarded it from the queue).
+  // The daemon recorded the user message when it admitted it, so without this a
+  // rebuild reads it as an ordinary message that was sent and never answered.
+  // Absent on every message that was delivered and on every live frame. A plain
+  // string so a reason a newer server adds does not make an older client reject the
+  // frame; a client ignores a reason it does not know. An older client ignores the
+  // field and shows the message as it always did.
+  notSentReason: z.string().max(32).optional(),
 })
 
 export const ServerToolStartSchema = z.object({

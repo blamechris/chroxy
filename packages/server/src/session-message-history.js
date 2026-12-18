@@ -798,6 +798,38 @@ export class SessionMessageHistory extends EventEmitter {
   }
 
   /**
+   * #9795: record that a follow-up the person typed while a turn ran never reached
+   * the provider, because a Stop discarded it from the queue. The user message was
+   * recorded when it was admitted (before it waited in the queue), so without this
+   * every later replay shows it as an ordinary sent message with no reply.
+   *
+   * The entry is marked IN PLACE with `notSentReason` (the reason the queue gave up
+   * the message, today only `'interrupted'`), which travels with the entry on every
+   * replay and into the persisted state. The newest entry with the id wins. No new
+   * seq is issued: a client that already holds the follow-up learns the outcome from
+   * the live `message_dequeued` and `outgoing_queue_snapshot` frames.
+   *
+   * @param {string} sessionId
+   * @param {string} messageId - the follow-up's id (its `clientMessageId`)
+   * @param {string} reason
+   * @returns {boolean} true when an entry was newly marked (the caller persists)
+   */
+  markUserInputNotSent(sessionId, messageId, reason) {
+    if (typeof messageId !== 'string' || messageId.length === 0) return false
+    if (typeof reason !== 'string' || reason.length === 0) return false
+    const history = this._messageHistory.get(sessionId)
+    if (!Array.isArray(history)) return false
+    for (let i = history.length - 1; i >= 0; i--) {
+      const entry = history[i]
+      if (!entry || entry.type !== 'message' || entry.messageType !== 'user_input' || entry.messageId !== messageId) continue
+      if (entry.notSentReason === reason) return false
+      entry.notSentReason = reason
+      return true
+    }
+    return false
+  }
+
+  /**
    * Record an event into the session's message history ring buffer.
    * @param {string} sessionId
    * @param {string} event

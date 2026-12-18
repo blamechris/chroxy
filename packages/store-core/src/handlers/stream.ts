@@ -22,6 +22,7 @@ import { parseRawStringField } from './_shared'
 import { parseAuthCause } from '../error-presentation'
 import type { SessionPatch } from './_shared'
 import { handleContainerLost } from './session-lifecycle'
+import { buildReplayedDiscardNotice, hasDiscardNoticeFor } from './outgoing-queue'
 import { readResultTurnOutcome } from '../turn-outcome-marker'
 import type { TurnOutcomeEvent } from '../turn-outcome-marker'
 
@@ -380,6 +381,17 @@ export function handleMessage(
     }
   }
 
+  // #9795: a replayed user message the daemon's history marks as discarded by a Stop was
+  // never sent. It is rebuilt as the "Not sent" notice, never as an ordinary bubble. A
+  // notice that already names it (the live one, or an earlier replay's) is not added
+  // twice; a bubble the client already holds under its id is left to the dedup below and
+  // to the queue snapshot that follows the replay.
+  const notSentId = receivingHistoryReplay && msgType === 'user_input'
+    && msg.notSentReason === 'interrupted' && stableMessageId !== undefined && stableMessageId.length > 0
+    ? stableMessageId
+    : undefined
+  if (notSentId !== undefined && hasDiscardNoticeFor(cachedMessages, notSentId)) return empty
+
   // Replay dedup: skip if an equivalent entry already exists in cache.
   if (receivingHistoryReplay) {
     if (
@@ -413,7 +425,9 @@ export function handleMessage(
     ? parseAuthCause(msg.authCause)
     : undefined
 
-  const chatMessage: ChatMessage = {
+  const chatMessage: ChatMessage = notSentId !== undefined
+    ? buildReplayedDiscardNotice(notSentId, msg.content, msg.timestamp)
+    : {
     id: resolvedMessageId,
     type: msgType as ChatMessage['type'],
     content: isReplayedThinking

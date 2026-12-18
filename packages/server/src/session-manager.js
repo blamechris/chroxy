@@ -509,6 +509,9 @@ function describePermissionForOutcome(tool, description, input, recordDescriptio
  * would advertise a cursor the client never received, stranding it on the lossy
  * rebuild (#7484). Returns the input slice itself when there is nothing to add.
  *
+ * #9795: a follow-up a Stop discarded (a user message marked `notSentReason`) is kept
+ * the same way: the provider never received it, so its transcript has no row for it.
+ *
  * @param {Array} transcript the JSONL entries
  * @param {Array} ring the session's ring-buffer history
  * @param {boolean} truncated whether the slice is a truncated tail
@@ -521,6 +524,18 @@ export function withRetainedPermissionOutcomes(transcript, ring, truncated) {
     // #8259: an interrupted turn's marker is daemon-written too (the provider's own
     // transcript never saw the turn end), so it is retained the same way. #9241: so
     // is the marker for a turn the user stopped before any reply.
+    // #9795: a follow-up a Stop discarded is a daemon-written outcome too: the provider
+    // never received it, so its transcript has no trace of it.
+    if (entry && entry.type === 'message' && entry.messageType === 'user_input'
+      && typeof entry.notSentReason === 'string' && entry.notSentReason.length > 0) {
+      const notSentKey = `not-sent:${entry.messageId ?? entry.timestamp}`
+      if (!seen.has(notSentKey)) {
+        seen.add(notSentKey)
+        const { _seq: _notSentSeq, ...notSentCopy } = entry
+        outcomes.push(notSentCopy)
+      }
+      continue
+    }
     const markerOutcome = !!entry && entry.type === 'result'
       && (entry.turnOutcome === 'interrupted' || entry.turnOutcome === 'stopped_before_output')
       ? entry.turnOutcome
@@ -7175,6 +7190,14 @@ export class SessionManager extends EventEmitter {
         if (event === 'tool_input_delta') {
           const input = parseWholeToolInput(data?.partialJson)
           if (input !== undefined) this._history.backfillToolInput(sessionId, data.toolUseId, input)
+        }
+        // #9795: a follow-up a Stop discarded from the queue was recorded as a user
+        // message when it was admitted. Mark that entry as not sent BEFORE the frame
+        // goes out, so every replay (and a daemon restart) carries the outcome. Only
+        // `interrupted`: a flushed message was sent, and a cancelled one is left as
+        // it always was.
+        if (event === 'message_dequeued' && data?.reason === 'interrupted') {
+          if (this._history.markUserInputNotSent(sessionId, data.clientMessageId, 'interrupted')) this._schedulePersist()
         }
         // #8348: journal the prompt's lifecycle BEFORE it is announced, so a
         // client that sees it end can always find the durable record. The

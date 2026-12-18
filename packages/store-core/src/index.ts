@@ -799,6 +799,12 @@ export {
   // #9069 — remember what a local Stop cleared so the interrupted dequeue can name it
   stashClearedQueue,
   isDiscardNotice,
+  // #9795 — a "Not sent" notice rebuilt from a replayed history entry, and the replay-end join
+  buildReplayedDiscardNotice,
+  hasDiscardNoticeFor,
+  settleReplayedDiscardNotices,
+  settleReplayedDiscardNoticesAtReplayEnd,
+  REPLAYED_DISCARD_NOTICE_ID_PREFIX,
   // #5950 — orphan-badge safety net: reconcile local queue length to the
   // server's authoritative count so a dropped message_dequeued self-heals.
   reconcileQueueLength,
