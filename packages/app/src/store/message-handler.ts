@@ -1314,9 +1314,16 @@ function clearStopNotSentNotices(): void {
   for (const e of notifications.serverErrors) if (isMine(e)) notifications.dismissServerError(e.id);
 }
 
-useConnectionLifecycleStore.subscribe((state, prev) => {
-  if (state.connectionPhase === 'connected' && prev.connectionPhase !== 'connected') clearStopNotSentNotices();
-});
+let stopNotSentSweepInstalled = false;
+
+/** Sweep the Stop-not-sent notice when the connection comes back. Call once at startup (not at import). */
+export function installStopNotSentSweep(): void {
+  if (stopNotSentSweepInstalled) return;
+  stopNotSentSweepInstalled = true;
+  useConnectionLifecycleStore.subscribe((state, prev) => {
+    if (state.connectionPhase === 'connected' && prev.connectionPhase !== 'connected') clearStopNotSentNotices();
+  });
+}
 
 /** Read the `sessionId` off a queued payload, if it carries one (#5633). */
 function payloadSessionId(payload: unknown): string | null {

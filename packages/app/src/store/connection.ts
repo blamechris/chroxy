@@ -139,6 +139,7 @@ import {
   loadConnection,
   drainMessageQueue,
   notifyStopNotSent,
+  installStopNotSentSweep,
   registerPendingPermissionModeRequest,
   clearPendingPermissionModeRequestsForSession,
   CLIENT_PROTOCOL_VERSION,
@@ -247,6 +248,7 @@ import {
 } from './rejected-credential';
 
 installRejectedCredentialPersistence();
+installStopNotSentSweep();
 
 const STORAGE_KEY_INPUT_SETTINGS = 'chroxy_input_settings';
 
