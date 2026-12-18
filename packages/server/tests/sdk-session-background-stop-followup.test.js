@@ -303,6 +303,15 @@ describe('background-stop follow-up (#9808)', () => {
       assert.ok(session._followupMessageIds.size <= 4)
     })
 
+    it('a driven-turn probe that throws counts as driven: no follow-up, nothing thrown, the mark still set', async () => {
+      session.setTurnDrivenProbe(() => { throw new Error('probe failed') })
+      wireTurns(session, [subagentTurn()], state)
+      await session.sendMessage('start a count')
+      await tick()
+      assert.equal(requests.length, 0)
+      assert.equal(session.backgroundStoppedWithTurn, true)
+    })
+
     it('says an unconfirmed stop as unconfirmed', () => {
       const text = buildBackgroundStopFollowupText([{ kind: 'shell', description: 'tail -f log', stopped: false }])
       assert.ok(text.includes('shell "tail -f log" (stop not confirmed)'))

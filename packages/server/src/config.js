@@ -228,8 +228,8 @@ const CONFIG_SCHEMA = {
   // the next is refused (`wake-cap`) while the notification still goes out.
   // `wakeOnBackgroundStop` (#9808): a claude-sdk turn that ended with background
   // subagents/shells stopped is followed by ONE daemon-authored turn telling the
-  // model so. An explicit true/false wins; unset, it is on unless `wakeAgent` is
-  // false. It is not counted by `maxConsecutiveWakes` (one in a row, by itself).
+  // model so. An explicit true/false wins; unset (or not a boolean, which also
+  // warns), it is on unless `wakeAgent` is false. Read once at daemon start. It is not counted by `maxConsecutiveWakes` (one in a row, by itself).
   sessionCi: 'object',
   sandbox: 'object',
   // Optional allowlist of absolute directory paths that sessions may use

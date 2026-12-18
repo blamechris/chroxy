@@ -1315,6 +1315,10 @@ export class SdkSession extends BaseSession {
     // #9808: a turn this session's own follow-up started; and no stopped work is
     // pending for the list any more, whoever started this turn.
     const startedByFollowup = this._takeFollowupMessageId(sendOptions?.clientMessageId)
+    // Read here, not at the offer: a driver releases the session before the offer.
+    // A person's message queued behind a driver's turn that flushes before the driver
+    // releases the session reads as driven too and gets no follow-up; that is the
+    // safe direction, and the list row still says background work was stopped.
     const drivenAtStart = this._probeTurnDriven()
     this._backgroundStoppedWithTurn = null
     // What this turn's end stops, for the follow-up: { kind, description, stopped }.
