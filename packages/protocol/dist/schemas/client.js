@@ -164,9 +164,15 @@ export const PairDenySchema = z.object({
     type: z.literal('pair_deny'),
     requestId: z.string().min(1).max(128),
 }).passthrough();
+/**
+ * The most characters one `input` message's `data` may carry. The one definition:
+ * `InputSchema` below enforces it, and the dashboard's composer checks the expanded
+ * message against it before Send (#6975) rather than keeping a second literal.
+ */
+export const INPUT_DATA_MAX_CHARS = 100_000;
 export const InputSchema = z.object({
     type: z.literal('input'),
-    data: z.string().max(100_000).optional(),
+    data: z.string().max(INPUT_DATA_MAX_CHARS).optional(),
     attachments: z.array(AttachmentSchema).optional(),
     isVoice: z.boolean().optional(),
     // Legacy plain-input senders were historically allowed to omit or provide
@@ -1046,6 +1052,21 @@ export const MemoryReadSchema = z.object({
     sessionId: z.string().max(256).optional(),
     requestId: z.string().max(200).optional(),
 }).passthrough();
+// #6975: read ONE MCP resource a BYOK session's servers offer, so the dashboard's
+// `@`-picker can attach its content rather than only typing its URI. `server` and
+// `uri` must be a pair the session's own resource listing (`file_list.resources`)
+// offered: the daemon refuses anything else, so this is no way to make it read an
+// arbitrary URI through an MCP server. A pairing-bound token can read only through
+// its own session. Answered by `mcp_resource_content`, and only to a client that
+// advertised `mcp_resource_read_v1`. `requestId` is required: the reply echoes it
+// and the client drops an answer nobody is waiting for.
+export const McpResourceReadSchema = z.object({
+    type: z.literal('mcp_resource_read'),
+    server: z.string().min(1).max(256),
+    uri: z.string().min(1).max(4096),
+    requestId: z.string().min(1).max(256),
+    sessionId: z.string().max(256).optional(),
+});
 export const ListFilesSchema = z.object({
     type: z.literal('list_files'),
     query: z.string().max(1000).optional(),
@@ -2180,6 +2201,7 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
     WriteFileSchema,
     AppendMemorySchema,
     MemoryReadSchema,
+    McpResourceReadSchema,
     ListFilesSchema,
     ListSymbolsSchema,
     ResolveSymbolSchema,

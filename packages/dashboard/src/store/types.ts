@@ -15,6 +15,7 @@ import type { ConnectionIdentityTarget } from '@chroxy/store-core';
 // type-name scope).
 import type { StaleBundleInfo } from '../utils/stale-bundle'
 import type { CreateFailure } from './create-failure'
+import type { McpResourceReadOutcome } from './mcp-resource-reads'
 import type { PermissionMode } from '@chroxy/store-core'
 // #5175: Host/Repo Status Control Room snapshot type (epic #5170). The store
 // holds the latest `host_status_snapshot` so the Control Room section can render
@@ -2413,6 +2414,15 @@ export interface ConnectionState {
   requestAgentDetail: (name: string, source: AgentDetailSource) => boolean;
   // #6777: forget the pending/answered detail (the dialog closed).
   clearAgentDetail: () => void;
+  // #6975: ask the daemon for one MCP resource's text (the `@`-picker attach). Returns
+  // the request id and the session it was asked for, or null when nothing was sent
+  // (no open socket, no active session). `onSettled` runs once with the text or a
+  // refusal, and never after `cancelMcpResourceRead`.
+  requestMcpResourceRead: (
+    args: { server: string; uri: string },
+    onSettled: (outcome: McpResourceReadOutcome) => void,
+  ) => { requestId: string; sessionId: string } | null;
+  cancelMcpResourceRead: (requestId: string) => void;
 
   // Conversation history (resume past conversations)
   fetchConversationHistory: () => void;

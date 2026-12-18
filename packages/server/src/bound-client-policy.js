@@ -81,6 +81,7 @@ export const BOUND_ALLOWED_MESSAGE_TYPES = Object.freeze({
   list_files: 'guarded: confined to the bound session\'s directory',
   read_file: 'guarded: confined to the bound session\'s directory',
   memory_read: 'guarded: the bound session\'s directory; nothing without a resolved session',
+  mcp_resource_read: 'guarded: the bound session\'s own MCP resources only (a session named other than the bound one resolves to no session); the read is confined to resources that session lists',
   get_diff: 'guarded: limited to paths inside the bound session\'s directory',
   git_status: 'guarded: limited to paths inside the bound session\'s directory',
   git_branches: 'guarded: the bound session\'s own checkout only',

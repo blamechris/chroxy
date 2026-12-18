@@ -255,6 +255,34 @@ export const ServerMemoryStackResultSchema = z.object({
   requestId: z.string().max(200).optional(),
 })
 
+// #6975: `mcp_resource_read` reply -- the text of ONE MCP resource, or the reason
+// it could not be read. Exactly one of `text` and `error` is non-null. `server`,
+// `uri` and `requestId` echo the request; `sessionId` is the session that answered
+// (absent when none did). `mimeType` is what the server reported for the text, when
+// it reported one. `omittedBinaryParts` counts `blob` parts of the same resource that
+// were left out because only text is attached. `code` says why a read was refused:
+// 'not_supported' (the session has no MCP resources), 'session_not_found',
+// 'not_listed' (the session did not offer that server and uri), 'too_large' (the
+// text is over MCP_RESOURCE_TEXT_MAX_CHARS, never cut), 'binary' (only binary
+// parts), 'empty' (no text part), 'timeout', 'read_failed'. The text is third-party
+// content: a client treats it as data and never renders it as markup.
+export const MCP_RESOURCE_READ_ERROR_CODES = [
+  'not_supported', 'session_not_found', 'not_listed', 'too_large', 'binary', 'empty', 'timeout', 'read_failed',
+] as const
+
+export const ServerMcpResourceContentSchema = z.object({
+  type: z.literal('mcp_resource_content'),
+  requestId: z.string().max(256),
+  server: z.string().max(256),
+  uri: z.string().max(4096),
+  sessionId: z.string().max(256).optional(),
+  text: z.string().nullable(),
+  mimeType: z.string().max(256).optional(),
+  omittedBinaryParts: z.number().int().nonnegative().optional(),
+  error: z.string().max(1000).nullable(),
+  code: z.enum(MCP_RESOURCE_READ_ERROR_CODES).optional(),
+})
+
 // #6777: `get_agent_detail` reply -- ONE custom agent's definition. `name` and
 // `source` echo the request. On success the definition follows: `description` is
 // the full header description, `tools` the allowlist as written in the header

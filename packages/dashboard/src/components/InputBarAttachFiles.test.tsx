@@ -90,6 +90,33 @@ describe('InputBar attach button', () => {
     expect(chipRule.includes('min-width: 44px')).toBe(true)
     expect(chipRule.includes('min-height: 44px')).toBe(true)
   })
+
+  it('gives the pending-resource cancel and the block chip controls a 44px hit area (#6975)', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const css = fs.readFileSync(path.resolve(__dirname, '../theme/components.css'), 'utf8')
+    const cancel = /\.mcp-resource-pending-chips \.chip-remove\s*\{([^}]*)\}/.exec(css)?.[1] ?? ''
+    expect(cancel.includes('min-width: 44px')).toBe(true)
+    expect(cancel.includes('min-height: 44px')).toBe(true)
+    const blockButtons = /\.pasted-text-chip button\s*\{([^}]*)\}/.exec(css)?.[1] ?? ''
+    expect(blockButtons.includes('min-width: 44px')).toBe(true)
+    expect(blockButtons.includes('min-height: 44px')).toBe(true)
+  })
+
+  it('lets the pending-resource chip shrink to its row, truncating the label, with Cancel kept whole (#6975)', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const css = fs.readFileSync(path.resolve(__dirname, '../theme/components.css'), 'utf8')
+    const chip = /\.mcp-resource-pending-chips \.attachment-chip\s*\{([^}]*)\}/.exec(css)?.[1] ?? ''
+    expect(chip.includes('min-width: 0')).toBe(true)
+    expect(chip.includes('max-width: min(200px, 100%)')).toBe(true)
+    expect(chip.includes('flex: 0 1 auto')).toBe(true)
+    const label = /\.mcp-resource-pending-chips \.chip-filename\s*\{([^}]*)\}/.exec(css)?.[1] ?? ''
+    expect(label.includes('min-width: 0')).toBe(true)
+    expect(label.includes('flex: 1 1 0')).toBe(true)
+    const cancel = /\.mcp-resource-pending-chips \.chip-remove\s*\{([^}]*)\}/.exec(css)?.[1] ?? ''
+    expect(cancel.includes('flex-shrink: 0')).toBe(true)
+  })
 })
 
 describe('InputBar picking files', () => {

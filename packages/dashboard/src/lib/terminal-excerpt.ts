@@ -8,6 +8,7 @@
  * flagging secret-shaped text. It reads no DOM and sends nothing.
  */
 import { redactValue } from '@chroxy/protocol/redaction'
+import { INPUT_DATA_MAX_CHARS } from '@chroxy/protocol'
 
 /**
  * The most selected characters one excerpt may carry.
@@ -22,7 +23,7 @@ import { redactValue } from '@chroxy/protocol/redaction'
 export const TERMINAL_EXCERPT_MAX_CHARS = 50_000
 
 /** The server's per-message `data` cap (`InputSchema.data`). Pinned by a test. */
-export const SERVER_INPUT_MAX_CHARS = 100_000
+export const SERVER_INPUT_MAX_CHARS = INPUT_DATA_MAX_CHARS
 
 /** The longest terminal name kept in an excerpt header. */
 const NAME_MAX = 80

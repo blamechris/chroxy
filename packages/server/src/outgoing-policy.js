@@ -60,7 +60,7 @@ export const BOUND_OUTGOING_ALLOWED = Object.freeze([
   'diff_result', 'error', 'evaluate_draft_result', 'evaluator_clarify', 'evaluator_rewrite',
   'extension_message', 'file_content', 'git_branches_result', 'git_stage_result',
   'git_status_result', 'git_unstage_result', 'inactivity_warning', 'input_ack', 'key_exchange_ok',
-  'memory_stack_result', 'message', 'message_dequeued', 'message_queued', 'model_changed', 'outgoing_queue_snapshot',
+  'mcp_resource_content', 'memory_stack_result', 'message', 'message_dequeued', 'message_queued', 'model_changed', 'outgoing_queue_snapshot',
   'multi_question_intervention', 'pair_fail', 'pair_result', 'permission_audit_result',
   'permission_expired', 'permission_input', 'permission_mode_changed', 'permission_outcome',
   'permission_request', 'permission_resolved', 'plan_ready', 'plan_started', 'pong',

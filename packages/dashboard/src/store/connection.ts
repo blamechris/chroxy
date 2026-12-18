@@ -14,6 +14,7 @@ import { reconnectConnectionIdentity, captureConnectionIdentity, connectionMatch
 import type { PermissionEditedInput } from '@chroxy/store-core'
 import { create } from 'zustand';
 import { registerDirectoryListingRequest, clearDirectoryListingRequests } from './directory-listing-requests';
+import { registerMcpResourceRead, cancelMcpResourceRead, clearMcpResourceReads } from './mcp-resource-reads';
 
 // Re-export server registry types
 export type { ServerEntry } from './types';
@@ -1030,6 +1031,9 @@ function clearSocketScopedCorrelations(
   clearPendingModelReverts();
   clearPendingPermissionModeReverts();
   clearPendingThinkingLevelReverts();
+  // #6975: a pending MCP resource read can only be answered on the socket that
+  // asked, so its wait ends now (refused as "connection closed"), not at its deadline.
+  clearMcpResourceReads();
   // #6954 / #6871 / #6999: git one-shots, scheduler requests and MCP server ops
   // fast-reject so their busy flags clear now, not after the full watchdog.
   clearGitOneshotCallbacks(set, get);
@@ -6141,6 +6145,27 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
   clearAgentDetail: () => {
     set({ agentDetail: null });
+  },
+
+  // #6975: ask the daemon for one MCP resource's text. The wait is registered
+  // under a fresh request id and the active session (see mcp-resource-reads.ts);
+  // `onSettled` runs once, with the text or a refusal, and never for a wait the
+  // caller cancels. Returns null (and sends nothing) when there is no open
+  // socket or no active session.
+  requestMcpResourceRead: ({ server, uri }, onSettled) => {
+    const { socket, activeSessionId } = get();
+    if (!socket || socket.readyState !== WebSocket.OPEN || !activeSessionId) return null;
+    const requestId = `mcp-resource-${nextMessageId()}`;
+    registerMcpResourceRead(requestId, activeSessionId, onSettled);
+    if (!wsSend(socket, { type: 'mcp_resource_read', server, uri, requestId, sessionId: activeSessionId })) {
+      cancelMcpResourceRead(requestId);
+      return null;
+    }
+    return { requestId, sessionId: activeSessionId };
+  },
+
+  cancelMcpResourceRead: (requestId) => {
+    cancelMcpResourceRead(requestId);
   },
 
   // Session actions

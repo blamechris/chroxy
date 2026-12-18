@@ -244,7 +244,7 @@ describe('FilePicker', () => {
       expect(screen.getByText('Users')).toBeInTheDocument()
     })
 
-    it('clicking a resource fires onSelectResource with its uri', () => {
+    it('clicking a resource fires onSelectResource with the whole resource', () => {
       const onSelectResource = vi.fn()
       render(
         <FilePicker
@@ -258,7 +258,7 @@ describe('FilePicker', () => {
         />
       )
       fireEvent.click(screen.getByText('Users'))
-      expect(onSelectResource).toHaveBeenCalledWith('db://users')
+      expect(onSelectResource).toHaveBeenCalledWith(expect.objectContaining({ uri: 'db://users', server: 'stub' }))
     })
 
     it('filters resources by uri or name', () => {
