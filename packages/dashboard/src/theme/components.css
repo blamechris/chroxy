@@ -16605,12 +16605,18 @@ a.session-ci-chip__pr:focus-visible {
   outline-width: 1px;
 }
 
-/* Header strip under the model line: one line, ellipsis, full text on hover/focus. */
+/* Header strip under the model line. Never wider than its container: the parts
+ * WRAP onto further lines (the state label always whole), and a part that is
+ * still too long for a line of its own truncates with an ellipsis. Full text on
+ * hover/focus. */
 .declared-status-strip {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  gap: 2px 8px;
+  box-sizing: border-box;
   min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   color: var(--text-secondary);
   border-left: 3px solid var(--text-muted);
@@ -16624,7 +16630,9 @@ a.session-ci-chip__pr:focus-visible {
 .declared-status-strip[data-declared-ring='stalled'] { border-left-color: var(--accent-red); }
 
 .declared-status-strip-state {
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-weight: 600;
   color: var(--text-primary);
 }
@@ -16632,6 +16640,7 @@ a.session-ci-chip__pr:focus-visible {
 .declared-status-strip-summary,
 .declared-status-strip-next {
   min-width: 0;
+  max-width: 100%;
   flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -16641,8 +16650,12 @@ a.session-ci-chip__pr:focus-visible {
 .declared-status-strip-next { color: var(--text-muted); }
 
 .declared-status-strip-ages {
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-muted);
   white-space: nowrap;
 }
