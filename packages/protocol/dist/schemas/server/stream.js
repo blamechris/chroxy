@@ -288,7 +288,8 @@ export const ServerMessageSchema = z.object({
     // rebuild reads it as an ordinary message that was sent and never answered.
     // Absent on every message that was delivered and on every live frame. A plain
     // string so a reason a newer server adds does not make an older client reject the
-    // frame; a client ignores a reason it does not know. An older client ignores the
+    // frame. A client treats ANY non-empty reason as "not sent", so a reason must never
+    // be added for a message that reached the provider. An older client ignores the
     // field and shows the message as it always did.
     notSentReason: z.string().max(32).optional(),
 });
