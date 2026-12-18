@@ -476,10 +476,13 @@ describe('ChatView', () => {
     expect(screen.queryByTestId('working-indicator')).not.toBeInTheDocument()
   })
 
-  it('shows scroll-to-bottom button when scrolled up', () => {
+  it('shows scroll-to-bottom button when scrolled up', async () => {
     const messages = makeMessages(3)
     render(<ChatView messages={messages} isStreaming={false} />)
     const container = screen.getByTestId('chat-messages')
+    // #8514 — let the mount pin's frame pass: while it is held the component is
+    // 'keeping the view at the bottom' and a same-position event reads as growth.
+    await act(async () => { await new Promise(r => setTimeout(r, 50)) })
 
     // Simulate scroll event with user scrolled up
     Object.defineProperty(container, 'scrollHeight', { value: 1000, configurable: true })
@@ -544,17 +547,20 @@ describe('ChatView', () => {
 
     // At bottom (scrollHeight - scrollTop - clientHeight < threshold)
     Object.defineProperty(container, 'scrollHeight', { value: 1000, configurable: true })
-    Object.defineProperty(container, 'scrollTop', { value: 560, configurable: true })
+    Object.defineProperty(container, 'scrollTop', { value: 560, writable: true, configurable: true })
     Object.defineProperty(container, 'clientHeight', { value: 400, configurable: true })
     fireEvent.scroll(container)
 
     expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument()
   })
 
-  it('scrolls to bottom when button clicked', () => {
+  it('scrolls to bottom when button clicked', async () => {
     const messages = makeMessages(3)
     render(<ChatView messages={messages} isStreaming={false} />)
     const container = screen.getByTestId('chat-messages')
+    // #8514 — let the mount pin's frame pass: while it is held the component is
+    // 'keeping the view at the bottom' and a same-position event reads as growth.
+    await act(async () => { await new Promise(r => setTimeout(r, 50)) })
 
     // Simulate scrolled up
     Object.defineProperty(container, 'scrollHeight', { value: 1000, configurable: true })
@@ -1778,6 +1784,7 @@ describe('ChatView', () => {
     try {
       render(<ChatView messages={makeMessages(3)} isStreaming={false} />)
       const container = screen.getByTestId('chat-messages')
+      await act(async () => { await new Promise(r => setTimeout(r, 50)) }) // #8514: let the mount pin's frame pass
       Object.defineProperty(container, 'scrollHeight', { value: 1000, configurable: true })
       Object.defineProperty(container, 'scrollTop', { value: 100, writable: true, configurable: true })
       Object.defineProperty(container, 'clientHeight', { value: 400, configurable: true })
@@ -1920,6 +1927,9 @@ describe('ChatView', () => {
     Object.defineProperty(container, 'scrollTop', { value: 1000, writable: true, configurable: true })
     Object.defineProperty(container, 'clientHeight', { value: 400, configurable: true })
     await act(() => { vi.advanceTimersByTime(50) })
+    // #8514: the view sat at the bottom and the browser reported it (the stream pin
+    // judges a later move against the last position it knows).
+    await act(() => { fireEvent.scroll(container) })
 
     // User scrolls up while assistant is still streaming
     container.scrollTop = 100
