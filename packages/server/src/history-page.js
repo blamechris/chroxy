@@ -5,6 +5,8 @@
 // serve exactly the same bounded, replay-safe shape. One implementation, so a
 // bound tightened for one cannot stay loose on the other.
 
+import { streamKindOf } from './session-message-history.js'
+
 // Page bounds. Mirrors the protocol's `get_failed_restore_history` /
 // `get_archived_session_history` limit (1..100); the clamp is repeated here
 // because this is the enforcement point for any caller, not just the handler.
@@ -61,6 +63,13 @@ export function clipReplySplits(splits, max) {
 export function historyWireEntry(raw, history) {
   if (!raw || typeof raw !== 'object') return { type: 'unknown' }
   const { sourceToolUseId: _sourceToolUseId, answered: _answered, ...entry } = history.truncateEntry(raw)
+  // #8282: the wire kind is what the one classifier says ('thinking' or absent), never the stored
+  // value: these pages read preserved histories that never passed restore, so an older reasoning entry
+  // would read as a reply and an unknown or over-long stored value would reach the client.
+  if (entry.type === 'message') {
+    delete entry.kind
+    if (streamKindOf(raw) === 'thinking') entry.kind = 'thinking'
+  }
   if (Buffer.byteLength(JSON.stringify(entry)) <= HISTORY_ENTRY_BYTES) return entry
   const max = HISTORY_FIELD_CHARS
   const shorten = (text) => (text.length > max ? `${text.slice(0, max)}[truncated]` : text)

@@ -116,6 +116,14 @@ export function boundPermissionOutcomeInput(input) {
   }
 }
 
+/**
+ * #8282: the longest `kind` a recorded entry may carry. The protocol's message schema
+ * bounds the replayed field the same way (`kind: z.string().max(32)`), so a stored value
+ * within this bound is one a later version may have written and is kept as stored; a
+ * value outside it can never be valid and is removed on restore.
+ */
+export const STREAM_KIND_MAX_LENGTH = 32
+
 // `<turnId>-thinking-<n>` (sdk, byok) and `<turnId>-thinking` (acp).
 const LEGACY_THINKING_ID = /-thinking(?:-\d+)?$/
 
@@ -499,9 +507,29 @@ export class SessionMessageHistory extends EventEmitter {
       let seq = start
       let normalised = 0
       let longestNormalised = 0
+      let droppedKinds = 0
       for (const entry of history) {
         if (entry && typeof entry === 'object') {
           entry._seq = seq
+          // #8282: a restored response entry keeps a `kind` of valid shape (a string of 1 to
+          // STREAM_KIND_MAX_LENGTH characters) exactly as stored, known or not: a later version
+          // may have written a kind this build does not know, and deleting it here would turn
+          // that entry into a reply for every build after a downgrade round trip. Unknown
+          // values are kept off the wire where entries are sent (`streamKindOf` reads only
+          // 'thinking' from the field, then falls back to the id: an unknown kind reads as a reply,
+          // or as reasoning when the id says so). A value that can never be valid is removed and the entry kept.
+          // An entry with no kind whose id says reasoning gains `kind: 'thinking'`, so the
+          // next save carries it.
+          if (entry.type === 'message' && entry.messageType === 'response') {
+            if ('kind' in entry) {
+              const k = entry.kind
+              if (typeof k !== 'string' || k.length < 1 || k.length > STREAM_KIND_MAX_LENGTH) {
+                delete entry.kind
+                droppedKinds++
+              }
+            }
+            if (!('kind' in entry) && streamKindOf(entry) === 'thinking') entry.kind = 'thinking'
+          }
           // #9795: a restored mark this build knows is kept. Any other truthy value (an
           // unknown string, one longer than the wire allows, a non-string) becomes the fixed
           // value 'unknown', so the entry still reads "not sent" and a replay can never put
@@ -521,6 +549,9 @@ export class SessionMessageHistory extends EventEmitter {
       }
       if (normalised > 0) {
         log.warn(`Restored ${normalised} history entr${normalised === 1 ? 'y' : 'ies'} with an unrecognised not-sent reason for ${sessionId}; kept as "${NOT_SENT_UNKNOWN}" (longest reason ${longestNormalised} characters)`)
+      }
+      if (droppedKinds > 0) {
+        log.warn(`Restored ${droppedKinds} history entr${droppedKinds === 1 ? 'y' : 'ies'} with an invalid stream kind for ${sessionId}; the field was removed and the entries kept`)
       }
       this._seqCounters.set(sessionId, seq)
       const excess = history.length - this._maxHistory
