@@ -195,6 +195,7 @@ test('SDK rechecks ownership after awaiting a context snapshot, preserving the s
     releaseB.resolve(); await b
     assert.equal(x.status.decision, 'Successor choice')
     assert.equal(x.m.getSession('s').cumulativeUsage.turnsBilled, 2, 'old accounting result remains recorded')
-    assert.equal(x.m.getSession('s').cumulativeUsage.costUsd, 0.03)
+    // Both turns count, while 0.02 is the SDK's running cost total (#9827).
+    assert.equal(x.m.getSession('s').cumulativeUsage.costUsd, 0.02)
   } finally { releaseSnapshot.resolve(); releaseB.resolve(); await Promise.allSettled([a, b].filter(Boolean)); x.close() }
 })

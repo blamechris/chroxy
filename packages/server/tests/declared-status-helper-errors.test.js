@@ -104,7 +104,8 @@ test('late old SDK oversized helper error cannot veto a successor declaration or
     assert.equal(h.entry().declaredStatus.decision, 'B choice')
     assert.equal(h.saved().declaredStatus.decision, 'B choice')
     assert.equal(h.entry().cumulativeUsage.turnsBilled, 2)
-    assert.equal(h.entry().cumulativeUsage.costUsd, 0.03)
+    // SDK results report the running total: 0.01, then 0.02 (#9827).
+    assert.equal(h.entry().cumulativeUsage.costUsd, 0.02)
   } finally {
     releaseA.resolve(); releaseB.resolve()
     await Promise.allSettled([a, b].filter(Boolean))
@@ -169,7 +170,8 @@ test('late sidecar loss stays session-wide and does not let an old result consum
     assert.equal(h.entry().declaredStatus.decision, 'Keep', 'B completion observes the actual sticky session failure')
     assert.equal(h.saved().declaredStatus.decision, 'Keep')
     assert.equal(h.entry().cumulativeUsage.turnsBilled, 2)
-    assert.equal(h.entry().cumulativeUsage.costUsd, 0.03)
+    // Both turns count, while their running cost totals are differenced.
+    assert.equal(h.entry().cumulativeUsage.costUsd, 0.02)
   } finally {
     releaseA.resolve(); releaseB.resolve()
     await Promise.allSettled([a, b].filter(Boolean))
