@@ -1,11 +1,12 @@
 import { describe, it, afterEach } from 'node:test'
-import { recordTimerArms } from './test-helpers.js'
+import { recordTimerArms, waitFor } from './test-helpers.js'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { createHash } from 'node:crypto'
 import {
   MCPRemoteClient,
   MCPClient,
+  MCP_CANCEL_REASON,
   createMcpClient,
   MCP_STATES,
   MCP_PROTOCOL_VERSION,
@@ -40,6 +41,7 @@ function startMockMcpServer(opts = {}) {
     hangMethods = [], // methods the server never answers (timeout path)
     toolCallError = false,
     expireOnToolCall = false, // #6835: 404 every tools/call (server-side session GC)
+    destroyOnCancel = false, // #9782: close the socket on a notifications/cancelled POST
   } = opts
 
   const captured = []
@@ -54,8 +56,14 @@ function startMockMcpServer(opts = {}) {
       captured.push({
         method: req.method,
         rpcMethod: msg?.method,
+        params: msg?.params,
+        rpcId: msg?.id,
         headers: { ...req.headers },
       })
+      if (destroyOnCancel && msg?.method === 'notifications/cancelled') {
+        req.socket.destroy()
+        return
+      }
 
       if (req.method === 'DELETE') {
         res.writeHead(200).end()
@@ -165,6 +173,46 @@ describe('MCPRemoteClient — Streamable HTTP (#6821)', () => {
     await client.destroy()
     assert.equal(client.state, MCP_STATES.DESTROYED)
   })
+
+  // #9782: a Stop (abort signal) on a tools/call in flight.
+  for (const mode of ['json', 'sse']) {
+    it(`abort on a held tools/call (${mode} response) settles at once, posts one notifications/cancelled, and survives that POST failing`, async () => {
+      const unhandled = []
+      const onUnhandled = (err) => unhandled.push(err)
+      process.on('unhandledRejection', onUnhandled)
+      try {
+        srv = await startMockMcpServer({ mode, hangMethods: ['tools/call'], destroyOnCancel: true })
+        const client = new MCPRemoteClient({ name: 'remote', type: 'http', url: srv.url, headers: {} }, { log: silentLog() })
+        await client.start()
+        const ac = new AbortController()
+        const info = { cancelSent: false }
+        const settled = client.callTool('echo', { a: 1 }, 60_000, { signal: ac.signal, info })
+          .then(() => 'resolved', (e) => `rejected: ${e.message}`)
+        await waitFor(() => srv.captured.some((c) => c.rpcMethod === 'tools/call'), { timeoutMs: 5000, label: 'the server to receive the held tools/call' })
+        const callId = srv.captured.find((c) => c.rpcMethod === 'tools/call').rpcId
+        ac.abort()
+        let timer
+        const outcome = await Promise.race([
+          settled,
+          new Promise((resolve) => { timer = setTimeout(() => resolve('still waiting 3000 ms after the abort'), 3000) }),
+        ])
+        clearTimeout(timer)
+        assert.ok(/^rejected: .*aborted/.test(outcome), outcome)
+        assert.equal(info.cancelSent, false, 'delivery of a remote cancel cannot be confirmed, so none is claimed')
+        await waitFor(() => srv.captured.some((c) => c.rpcMethod === 'notifications/cancelled'), { timeoutMs: 5000, label: 'the server to receive notifications/cancelled' })
+        const cancels = srv.captured.filter((c) => c.rpcMethod === 'notifications/cancelled')
+        assert.equal(cancels.length, 1, 'exactly one cancellation POST')
+        assert.deepEqual(cancels[0].params, { requestId: callId, reason: MCP_CANCEL_REASON })
+        // The server closed the socket on that POST: nothing rejects unhandled.
+        await new Promise((resolve) => setImmediate(resolve))
+        await new Promise((resolve) => setImmediate(resolve))
+        assert.deepEqual(unhandled, [])
+        await client.destroy()
+      } finally {
+        process.off('unhandledRejection', onUnhandled)
+      }
+    })
+  }
 
   it('reads an SSE-upgraded response and reaches READY', async () => {
     srv = await startMockMcpServer({ mode: 'sse' })
@@ -492,7 +540,8 @@ describe('createMcpClient factory (#6821)', () => {
 // endpointOverride: literal absolute url to emit (SSRF tests, e.g. an attacker origin).
 // sameOriginAbsolute: emit this server's OWN absolute origin + /messages (regression guard).
 // notifyStatus: HTTP status for NOTIFICATION posts (id == null) — e.g. 401 for the oauth path.
-function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sameOriginAbsolute = false, notifyStatus = null } = {}) {
+function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sameOriginAbsolute = false, notifyStatus = null, holdToolCall = false, destroyOnCancel = false } = {}) {
+  const posted = [] // #9782: every JSON-RPC message POSTed to the endpoint
   let sseRes = null
   let ownOrigin = null
   const server = createServer((req, res) => {
@@ -510,6 +559,11 @@ function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sa
     req.on('end', () => {
       let msg = null
       try { msg = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { msg = null }
+      if (msg) posted.push(msg)
+      if (destroyOnCancel && msg?.method === 'notifications/cancelled') {
+        req.socket.destroy()
+        return
+      }
       if (notifyStatus && msg && msg.id == null) {
         res.writeHead(notifyStatus).end()
         return
@@ -522,6 +576,7 @@ function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sa
       } else if (msg.method === 'tools/list') {
         result = { tools }
       } else if (msg.method === 'tools/call') {
+        if (holdToolCall) return // #9782: accepted, never answered
         result = { content: [{ type: 'text', text: JSON.stringify(msg.params?.arguments ?? {}) }] }
       } else {
         sseRes.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'nope' } })}\n\n`)
@@ -536,6 +591,7 @@ function startMockSseServer({ tools = DEFAULT_TOOLS, endpointOverride = null, sa
       ownOrigin = `http://127.0.0.1:${port}`
       resolve({
         url: `${ownOrigin}/sse`,
+        posted,
         close: () => new Promise((r) => { try { sseRes?.end() } catch {} ; server.close(r) }),
       })
     })
@@ -555,6 +611,40 @@ describe('MCPRemoteClient — legacy HTTP+SSE (#6821)', () => {
     const result = await client.callTool('echo', { z: 9 })
     assert.equal(result.content[0].text, JSON.stringify({ z: 9 }))
     await client.destroy()
+  })
+
+  it('abort on a held tools/call settles at once, posts one notifications/cancelled to the endpoint, and survives that POST failing (#9782)', async () => {
+    const unhandled = []
+    const onUnhandled = (err) => unhandled.push(err)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      srv = await startMockSseServer({ holdToolCall: true, destroyOnCancel: true })
+      const client = new MCPRemoteClient({ name: 'legacy', type: 'sse', url: srv.url, headers: {} }, { log: silentLog() })
+      await client.start()
+      const ac = new AbortController()
+      const settled = client.callTool('echo', { z: 1 }, 60_000, { signal: ac.signal, info: {} })
+        .then(() => 'resolved', (e) => `rejected: ${e.message}`)
+      await waitFor(() => srv.posted.some((m) => m.method === 'tools/call'), { timeoutMs: 5000, label: 'the server to receive the held tools/call' })
+      const callId = srv.posted.find((m) => m.method === 'tools/call').id
+      ac.abort()
+      let timer
+      const outcome = await Promise.race([
+        settled,
+        new Promise((resolve) => { timer = setTimeout(() => resolve('still waiting 3000 ms after the abort'), 3000) }),
+      ])
+      clearTimeout(timer)
+      assert.ok(/^rejected: .*aborted/.test(outcome), outcome)
+      await waitFor(() => srv.posted.some((m) => m.method === 'notifications/cancelled'), { timeoutMs: 5000, label: 'the server to receive notifications/cancelled' })
+      const cancels = srv.posted.filter((m) => m.method === 'notifications/cancelled')
+      assert.equal(cancels.length, 1, 'exactly one cancellation POST')
+      assert.deepEqual(cancels[0].params, { requestId: callId, reason: MCP_CANCEL_REASON })
+      await new Promise((resolve) => setImmediate(resolve))
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.deepEqual(unhandled, [])
+      await client.destroy()
+    } finally {
+      process.off('unhandledRejection', onUnhandled)
+    }
   })
 
   it('401 on the initialized NOTIFICATION → oauth-required DEAD, not silently ignored', async () => {

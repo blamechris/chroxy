@@ -61,6 +61,9 @@ const KILL_GRACE_MS = 1000
 // handshake budget is up to 2× this (initialize + tools/list).
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 export const DEFAULT_TOOL_CALL_TIMEOUT_MS = 30_000
+// #9782: the `reason` of a notifications/cancelled. One sentence that is true
+// whenever the caller stops waiting (a Stop, a teardown, a superseded turn).
+export const MCP_CANCEL_REASON = 'the request was cancelled'
 
 // #4452: MCP spec version we request on initialize. Bumping this is a
 // deliberate change — when MCP releases a new spec date and we adopt it,
@@ -404,7 +407,7 @@ export class MCPClient extends EventEmitter {
       let timer = null
       const onAbort = () => {
         const writable = !!this._child?.stdin?.writable
-        if (writable) this._notify('notifications/cancelled', { requestId: id, reason: 'stopped by the user' })
+        if (writable) this._notify('notifications/cancelled', { requestId: id, reason: MCP_CANCEL_REASON })
         if (abort.info) abort.info.cancelSent = writable
         settle(new Error(`MCP ${method} aborted`))
       }
@@ -984,7 +987,7 @@ export class MCPRemoteClient extends EventEmitter {
     if (!signal) return () => {}
     const onAbort = () => {
       drop()
-      const params = { requestId: id, reason: 'stopped by the user' }
+      const params = { requestId: id, reason: MCP_CANCEL_REASON }
       const posted = this._transportType === 'sse'
         ? this._notifyViaEndpoint('notifications/cancelled', params)
         : this._notifyPost('notifications/cancelled', params)
@@ -1348,13 +1351,15 @@ export class MCPRemoteClient extends EventEmitter {
       await this._discardBody(res)
     } catch (err) {
       this._pending.delete(id)
+      detach()
       throw err
     } finally {
-      detach()
       clearTimeout(postTimer)
       this._controllers.delete(controller)
     }
-    const msg = await responsePromise
+    // The abort listener stays attached while the response is awaited off the SSE stream.
+    let msg
+    try { msg = await responsePromise } finally { detach() }
     if (msg.error) throw new Error(msg.error?.message || `MCP ${method} RPC error`)
     return msg.result
   }
