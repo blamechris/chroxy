@@ -59,6 +59,16 @@ const REASON_SET = new Set(TURN_TERMINATION_REASONS);
 export function isTurnTerminationReason(value) {
     return typeof value === 'string' && REASON_SET.has(value);
 }
+/**
+ * Whether a tool call was ended by a turn termination: `terminatedReason` is
+ * present and non-empty. Deliberately NOT {@link isTurnTerminationReason}: a
+ * reason a newer server adds is still a termination, and the chat row, the
+ * activity entry and the tree must all treat it as one (#9816). The chat row, the
+ * tree and the registry all ask this one predicate; none keeps its own list.
+ */
+export function wasTurnTerminated(reason) {
+    return typeof reason === 'string' && reason.length > 0;
+}
 const CAUSE = {
     permission_mode_switch: 'permission-mode switch',
     model_switch: 'model switch',
@@ -125,4 +135,15 @@ export function describeTurnTermination(reason) {
         label: 'terminated',
         summary: `Turn ended (${cause}) before this tool returned a result. ${CHECK}`,
     };
+}
+/**
+ * Whether the turn was ended by a PERSON's Stop (#9816): a reason the describer
+ * labels `stopped`. Derived from {@link describeTurnTermination}, not from a
+ * second list, so a reason added there as stopped is picked up here. An
+ * unknown or empty reason is NOT a person's Stop (it describes as terminated).
+ * The activity registry uses it to end such a call's entry `done`; every other
+ * termination ends `failed`, so the session rollup keeps counting it.
+ */
+export function wasStoppedByUser(reason) {
+    return describeTurnTermination(reason).label === 'stopped';
 }

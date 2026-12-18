@@ -23,6 +23,8 @@ import {
   ACTIVITY_SCHEMA_VERSION,
   ServerActivitySnapshotSchema,
   ServerActivityDeltaSchema,
+  TURN_TERMINATION_REASONS,
+  wasStoppedByUser,
 } from '@chroxy/protocol'
 import { ActivityRegistry } from '../src/activity-registry.js'
 import { BaseSession } from '../src/base-session.js'
@@ -571,5 +573,88 @@ describe('ActivityRegistry — BaseSession wiring', () => {
     session.trackBackgroundShell({ shellId: 'brk1', command: 'a' })
     session.removeAllListeners('some_other_event')
     assert.equal(session.getActivitySnapshot().entries.length, 1)
+  })
+})
+
+// --- #9816: the status of a cut-off call follows who ended the turn --------
+
+describe('ActivityRegistry — a call cut off by a turn termination (#9816)', () => {
+  // Reasons come from the protocol's own list, plus ones this build does not know:
+  // the registry asks the shared predicates, it keeps no list of its own.
+  const stopReasons = TURN_TERMINATION_REASONS.filter(wasStoppedByUser)
+  const otherReasons = [...TURN_TERMINATION_REASONS.filter((r) => !wasStoppedByUser(r)), 'a_reason_added_by_a_newer_server']
+
+  it('the protocol list has both kinds, so the loops below are not empty', () => {
+    assert.ok(stopReasons.length >= 1)
+    assert.ok(otherReasons.length >= 2)
+  })
+
+  // Both paths: a top-level tool result, and a tool nested under a subagent.
+  const paths = {
+    'tool result': (r, id, data) => {
+      r.onToolStart({ toolUseId: id, tool: 'Bash' })
+      r.onToolResult({ toolUseId: id, ...data })
+      return id
+    },
+    'subagent child tool': (r, id, data) => {
+      r.onAgentSpawned({ toolUseId: 'agent1', description: 'Review' })
+      r.onAgentEvent({ parentToolUseId: 'agent1', type: 'tool_start', payload: { toolUseId: id, tool: 'Bash' } })
+      r.onAgentEvent({ parentToolUseId: 'agent1', type: 'tool_result', payload: { toolUseId: id, ...data } })
+      return `agent1::${id}`
+    },
+  }
+
+  for (const [pathName, drive] of Object.entries(paths)) {
+    describe(pathName, () => {
+      for (const reason of stopReasons) {
+        it(`a person's Stop (${reason}) ends done and carries the reason`, () => {
+          const { r, deltas } = makeRegistry()
+          const id = drive(r, 't1', { isError: true, terminatedReason: reason })
+          const ended = deltas.filter((d) => d.op === 'ended').map((d) => d.entry).find((e) => e.id === id)
+          assert.equal(ended.status, 'done')
+          assert.equal(ended.terminatedReason, reason)
+        })
+      }
+
+      for (const reason of otherReasons) {
+        it(`any other termination (${reason}) ends failed and carries the reason`, () => {
+          const { r, deltas } = makeRegistry()
+          const id = drive(r, 't1', { isError: true, terminatedReason: reason })
+          const ended = deltas.filter((d) => d.op === 'ended').map((d) => d.entry).find((e) => e.id === id)
+          assert.equal(ended.status, 'failed')
+          assert.equal(ended.terminatedReason, reason)
+        })
+      }
+
+      it('an error with no reason ends failed with none; an empty reason is no reason', () => {
+        for (const data of [{ isError: true }, { isError: true, terminatedReason: '' }]) {
+          const { r, deltas } = makeRegistry()
+          const id = drive(r, 't1', data)
+          const ended = deltas.filter((d) => d.op === 'ended').map((d) => d.entry).find((e) => e.id === id)
+          assert.equal(ended.status, 'failed')
+          assert.equal(ended.terminatedReason, undefined)
+        }
+      })
+
+      it('a successful result ends done with no reason', () => {
+        const { r, deltas } = makeRegistry()
+        const id = drive(r, 't1', {})
+        const ended = deltas.filter((d) => d.op === 'ended').map((d) => d.entry).find((e) => e.id === id)
+        assert.equal(ended.status, 'done')
+        assert.equal(ended.terminatedReason, undefined)
+      })
+    })
+  }
+
+  it('every ended frame validates against the wire schema and keeps status and reason', () => {
+    for (const reason of [...stopReasons, ...otherReasons]) {
+      const { r, deltas } = makeRegistry()
+      r.onToolStart({ toolUseId: 't1', tool: 'Bash' })
+      r.onToolResult({ toolUseId: 't1', isError: true, terminatedReason: reason })
+      const parsed = ServerActivityDeltaSchema.safeParse({ type: 'activity_delta', ...deltas[deltas.length - 1] })
+      assert.equal(parsed.success, true, `the ended delta for ${reason} must validate`)
+      assert.equal(parsed.data.entry.terminatedReason, reason)
+      assert.equal(parsed.data.entry.status, wasStoppedByUser(reason) ? 'done' : 'failed')
+    }
   })
 })

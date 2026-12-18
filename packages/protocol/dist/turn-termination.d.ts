@@ -44,6 +44,14 @@ export declare const TURN_TERMINATION_REASONS: readonly ["permission_mode_switch
 export type TurnTerminationReason = (typeof TURN_TERMINATION_REASONS)[number];
 /** Narrow an arbitrary value to a known {@link TurnTerminationReason}. */
 export declare function isTurnTerminationReason(value: unknown): value is TurnTerminationReason;
+/**
+ * Whether a tool call was ended by a turn termination: `terminatedReason` is
+ * present and non-empty. Deliberately NOT {@link isTurnTerminationReason}: a
+ * reason a newer server adds is still a termination, and the chat row, the
+ * activity entry and the tree must all treat it as one (#9816). The chat row, the
+ * tree and the registry all ask this one predicate; none keeps its own list.
+ */
+export declare function wasTurnTerminated(reason: unknown): reason is string;
 /** What a client shows for a tool cut off by a terminated turn. */
 export interface TurnTerminationDescription {
     /** Short noun phrase for the cause, e.g. `permission-mode switch`. */
@@ -63,3 +71,12 @@ export interface TurnTerminationDescription {
  * still the right thing to tell the user -- it just does not name the cause.
  */
 export declare function describeTurnTermination(reason?: unknown): TurnTerminationDescription;
+/**
+ * Whether the turn was ended by a PERSON's Stop (#9816): a reason the describer
+ * labels `stopped`. Derived from {@link describeTurnTermination}, not from a
+ * second list, so a reason added there as stopped is picked up here. An
+ * unknown or empty reason is NOT a person's Stop (it describes as terminated).
+ * The activity registry uses it to end such a call's entry `done`; every other
+ * termination ends `failed`, so the session rollup keeps counting it.
+ */
+export declare function wasStoppedByUser(reason: unknown): boolean;

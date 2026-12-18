@@ -23,6 +23,7 @@ function entry(over: Partial<ActivityEntry> & Pick<ActivityEntry, 'id'>): Activi
     endedAt: over.endedAt ?? (terminal ? T0 + 1000 : undefined),
     parentId: over.parentId,
     outputRef: over.outputRef,
+    ...(over.terminatedReason !== undefined ? { terminatedReason: over.terminatedReason } : {}),
   }
 }
 
@@ -43,6 +44,15 @@ describe('deriveSessionStatus', () => {
   it('is idle with no entries or only done entries', () => {
     expect(deriveSessionStatus([])).toBe('idle')
     expect(deriveSessionStatus([entry({ id: 'a', status: 'done' })])).toBe('idle')
+  })
+  // #9816: the status already says who ended the turn, so the rollup needs no
+  // knowledge of the reason: a person's Stop (done) is not a failure, any other
+  // termination (failed) is one.
+  it('a call ended by a person\'s Stop (done + user_stop) does not make the session failed', () => {
+    expect(deriveSessionStatus([entry({ id: 'a', status: 'done', terminatedReason: 'user_stop' })])).toBe('idle')
+  })
+  it('a call ended by a crash (failed + process_exit) makes the session failed', () => {
+    expect(deriveSessionStatus([entry({ id: 'a', status: 'failed', terminatedReason: 'process_exit' })])).toBe('failed')
   })
   it('is running when any entry runs (and none blocked)', () => {
     expect(deriveSessionStatus([entry({ id: 'a', status: 'done' }), entry({ id: 'b', status: 'running' })])).toBe('running')

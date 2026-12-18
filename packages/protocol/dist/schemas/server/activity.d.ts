@@ -116,6 +116,17 @@ export declare const ActivityOutputRefSchema: z.ZodObject<{
  *                   `parentId` (parent not in the tree) as a top-level entry
  *                   rather than dropping the node.
  *   - `outputRef?`— see `ActivityOutputRefSchema`.
+ *   - `terminatedReason?` — (#9816) set on an entry whose tool call was cut off
+ *                   by a turn termination: an open string, the same value the
+ *                   call's `tool_result` carries. The status follows who ended
+ *                   the turn: `done` for a person's Stop (not a failure),
+ *                   `failed` for any other termination (a crash, a timeout, a
+ *                   limit, a switch, a reason a newer server adds), so every
+ *                   status-only reader still counts it. A client that knows the
+ *                   field draws the entry as stopped / terminated. Open string
+ *                   and additive on purpose: a new `status` value would make an
+ *                   older client reject the whole frame, whereas an older
+ *                   client strips this field and reads the status alone.
  *
  * `startedAt` / `endedAt` follow the ms-typed-field discipline at the top of
  * this file (integer, finite, non-negative) but are wall-clock epochs not
@@ -144,6 +155,7 @@ export declare const ActivityEntrySchema: z.ZodObject<{
         kind: z.ZodString;
         id: z.ZodString;
     }, z.core.$strip>>;
+    terminatedReason: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 /**
  * #5161 — full current activity tree for a session. Emitted on subscribe /
@@ -181,6 +193,7 @@ export declare const ServerActivitySnapshotSchema: z.ZodObject<{
             kind: z.ZodString;
             id: z.ZodString;
         }, z.core.$strip>>;
+        terminatedReason: z.ZodOptional<z.ZodString>;
     }, z.core.$strip>>;
 }, z.core.$strip>;
 /**
@@ -234,6 +247,7 @@ export declare const ServerActivityDeltaSchema: z.ZodObject<{
             kind: z.ZodString;
             id: z.ZodString;
         }, z.core.$strip>>;
+        terminatedReason: z.ZodOptional<z.ZodString>;
     }, z.core.$strip>;
 }, z.core.$strip>;
 /**
