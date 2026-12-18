@@ -12,7 +12,7 @@ import {
 } from 'react-native';
 import { useConnectionStore } from '../store/connection';
 // Renames move both index halves together; copies only act on their destination.
-import { expandRenamePathsForStaging, isGitPathOutsideCwd, isGitFileOutsideCwd, GIT_OUTSIDE_CWD_HINT } from '@chroxy/store-core';
+import { expandRenamePathsForStaging, isGitUntrackedOutsideCwd, isGitFileOutsideCwd, gitFileOutsideHint, gitUntrackedOutsideHint } from '@chroxy/store-core';
 import type {
   GitFileStatus,
   GitStatusResult,
@@ -30,7 +30,6 @@ interface GitViewProps {
 
 type TabId = 'changes' | 'branches';
 
-const OUTSIDE_CWD_HINT = GIT_OUTSIDE_CWD_HINT;
 
 const STATUS_COLORS: Record<string, string> = {
   modified: COLORS.accentOrange,
@@ -61,7 +60,8 @@ function FileStatusItem({
   selected: boolean;
   onToggle: () => void;
 }) {
-  const outsideCwd = isGitFileOutsideCwd(file);
+  const outsideHint = gitFileOutsideHint(file);
+  const outsideCwd = outsideHint !== null;
   const isSelected = selected && !outsideCwd;
   const statusColor = STATUS_COLORS[file.status] || COLORS.textDim;
   const statusLabel = STATUS_LABELS[file.status] || '?';
@@ -79,7 +79,7 @@ function FileStatusItem({
       disabled={outsideCwd}
       accessibilityRole="checkbox"
       accessibilityState={{ checked: isSelected, disabled: outsideCwd }}
-      accessibilityHint={outsideCwd ? OUTSIDE_CWD_HINT : undefined}
+      accessibilityHint={outsideHint ?? undefined}
       accessibilityLabel={`${isStaged ? 'Staged' : 'Unstaged'} ${file.status} file ${file.path}`}
     >
       <View style={[styles.statusBadge, { backgroundColor: statusColor + '22' }]}>
@@ -88,7 +88,7 @@ function FileStatusItem({
       <View style={styles.fileNameContainer}>
         {prefix ? <Text style={styles.fileDirPath}>{prefix}</Text> : null}
         <Text style={styles.fileName}>{fileName}</Text>
-        {outsideCwd && <Text style={styles.outsideCwdHint}>{OUTSIDE_CWD_HINT}</Text>}
+        {outsideHint && <Text style={styles.outsideCwdHint}>{outsideHint}</Text>}
       </View>
       <View style={[styles.checkbox, isSelected && styles.checkboxSelected]}>
         {isSelected && <Icon name="check" size={12} color={COLORS.textPrimary} />}
@@ -97,8 +97,9 @@ function FileStatusItem({
   );
 }
 
-function UntrackedItem({ path, selected, onToggle }: { path: string; selected: boolean; onToggle: () => void }) {
-  const outsideCwd = isGitPathOutsideCwd(path);
+function UntrackedItem({ path, serverOutside, selected, onToggle }: { path: string; serverOutside: boolean; selected: boolean; onToggle: () => void }) {
+  const outsideHint = gitUntrackedOutsideHint(path, serverOutside ? [path] : undefined);
+  const outsideCwd = outsideHint !== null;
   const isSelected = selected && !outsideCwd;
   const fileName = path.split('/').pop() || path;
   const dirPath = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
@@ -110,7 +111,7 @@ function UntrackedItem({ path, selected, onToggle }: { path: string; selected: b
       disabled={outsideCwd}
       accessibilityRole="checkbox"
       accessibilityState={{ checked: isSelected, disabled: outsideCwd }}
-      accessibilityHint={outsideCwd ? OUTSIDE_CWD_HINT : undefined}
+      accessibilityHint={outsideHint ?? undefined}
       accessibilityLabel={`Untracked file ${path}`}
     >
       <View style={[styles.statusBadge, { backgroundColor: COLORS.accentGreen + '22' }]}>
@@ -119,7 +120,7 @@ function UntrackedItem({ path, selected, onToggle }: { path: string; selected: b
       <View style={styles.fileNameContainer}>
         {dirPath ? <Text style={styles.fileDirPath}>{dirPath}</Text> : null}
         <Text style={styles.fileName}>{fileName}</Text>
-        {outsideCwd && <Text style={styles.outsideCwdHint}>{OUTSIDE_CWD_HINT}</Text>}
+        {outsideHint && <Text style={styles.outsideCwdHint}>{outsideHint}</Text>}
       </View>
       <View style={[styles.checkbox, isSelected && styles.checkboxSelected]}>
         {isSelected && <Icon name="check" size={12} color={COLORS.textPrimary} />}
@@ -136,6 +137,8 @@ export function GitView({ visible, onClose }: GitViewProps) {
   const [staged, setStaged] = useState<GitFileStatus[]>([]);
   const [unstaged, setUnstaged] = useState<GitFileStatus[]>([]);
   const [untracked, setUntracked] = useState<string[]>([]);
+  // #9156 — untracked paths the server found outside the session folder.
+  const [untrackedOutside, setUntrackedOutside] = useState<string[]>([]);
   const [branches, setBranches] = useState<{ name: string; isCurrent: boolean; isRemote: boolean }[]>([]);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [commitMessage, setCommitMessage] = useState('');
@@ -170,6 +173,7 @@ export function GitView({ visible, onClose }: GitViewProps) {
         setStaged(result.staged);
         setUnstaged(result.unstaged);
         setUntracked(result.untracked);
+        setUntrackedOutside(result.untrackedOutsideCwd ?? []);
       }
     };
 
@@ -205,13 +209,13 @@ export function GitView({ visible, onClose }: GitViewProps) {
     const selectablePaths = new Set([
       ...staged.filter((file) => !isGitFileOutsideCwd(file)).map((file) => file.path),
       ...unstaged.filter((file) => !isGitFileOutsideCwd(file)).map((file) => file.path),
-      ...untracked.filter((path) => !isGitPathOutsideCwd(path)),
+      ...untracked.filter((path) => !isGitUntrackedOutsideCwd(path, untrackedOutside)),
     ]);
     setSelectedPaths((previous) => {
       const next = new Set(Array.from(previous).filter((path) => selectablePaths.has(path)));
       return next.size === previous.size ? previous : next;
     });
-  }, [staged, unstaged, untracked]);
+  }, [staged, unstaged, untracked, untrackedOutside]);
 
   const toggleSelection = useCallback((path: string) => {
     setSelectedPaths((prev) => {
@@ -225,7 +229,7 @@ export function GitView({ visible, onClose }: GitViewProps) {
   const handleStageSelected = useCallback(() => {
     // Only stage unstaged + untracked files (not already-staged ones)
     const unstagedPaths = new Set(unstaged.filter((f) => !isGitFileOutsideCwd(f)).map((f) => f.path));
-    const untrackedSet = new Set(untracked.filter((path) => !isGitPathOutsideCwd(path)));
+    const untrackedSet = new Set(untracked.filter((path) => !isGitUntrackedOutsideCwd(path, untrackedOutside)));
     const selectedUnstagedPaths = Array.from(selectedPaths).filter(
       (p) => unstagedPaths.has(p) || untrackedSet.has(p),
     );
@@ -251,6 +255,7 @@ export function GitView({ visible, onClose }: GitViewProps) {
             setStaged(r.staged);
             setUnstaged(r.unstaged);
             setUntracked(r.untracked);
+            setUntrackedOutside(r.untrackedOutsideCwd ?? []);
           }
           setGitStatusCallback(null);
         });
@@ -268,7 +273,7 @@ export function GitView({ visible, onClose }: GitViewProps) {
       setStagingInProgress(false);
       Alert.alert('Not connected', 'Stage not sent — reconnect and try again');
     }
-  }, [selectedPaths, unstaged, untracked, setGitStageCallback, requestGitStage, setGitStatusCallback, requestGitStatus]);
+  }, [selectedPaths, unstaged, untracked, untrackedOutside, setGitStageCallback, requestGitStage, setGitStatusCallback, requestGitStatus]);
 
   const handleUnstageSelected = useCallback(() => {
     // Only unstage staged files (not unstaged/untracked ones)
@@ -295,6 +300,7 @@ export function GitView({ visible, onClose }: GitViewProps) {
             setStaged(r.staged);
             setUnstaged(r.unstaged);
             setUntracked(r.untracked);
+            setUntrackedOutside(r.untrackedOutsideCwd ?? []);
           }
           setGitStatusCallback(null);
         });
@@ -340,6 +346,7 @@ export function GitView({ visible, onClose }: GitViewProps) {
                   setStaged(r.staged);
                   setUnstaged(r.unstaged);
                   setUntracked(r.untracked);
+                  setUntrackedOutside(r.untrackedOutsideCwd ?? []);
                 }
                 setGitStatusCallback(null);
               });
@@ -366,7 +373,7 @@ export function GitView({ visible, onClose }: GitViewProps) {
   const hasChanges = staged.length > 0 || unstaged.length > 0 || untracked.length > 0;
   const hasUnstagedSelected = Array.from(selectedPaths).some(
     (p) => unstaged.some((f) => f.path === p && !isGitFileOutsideCwd(f))
-      || (untracked.includes(p) && !isGitPathOutsideCwd(p)),
+      || (untracked.includes(p) && !isGitUntrackedOutsideCwd(p, untrackedOutside)),
   );
   const hasStagedSelected = Array.from(selectedPaths).some(
     (p) => staged.some((f) => f.path === p && !isGitFileOutsideCwd(f)),
@@ -414,6 +421,7 @@ export function GitView({ visible, onClose }: GitViewProps) {
             <UntrackedItem
               key={`untracked-${path}`}
               path={path}
+              serverOutside={untrackedOutside.includes(path)}
               selected={selectedPaths.has(path)}
               onToggle={() => toggleSelection(path)}
             />

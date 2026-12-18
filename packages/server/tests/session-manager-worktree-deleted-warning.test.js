@@ -1,0 +1,281 @@
+/**
+ * #8857 — a live session whose chroxy-created worktree directory was deleted says so
+ * on the next turn edge, once per deletion, and only for a loss chroxy did not cause.
+ *
+ * Real temp git repos and a stub provider: nothing under the real ~/.chroxy is touched.
+ */
+import { describe, it, before, beforeEach, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, mkdirSync, existsSync, writeFileSync } from 'fs'
+import { join } from 'path'
+import { tmpdir } from 'os'
+import { execFileSync } from 'child_process'
+import { EventEmitter } from 'events'
+import { SessionManager } from '../src/session-manager.js'
+import { addLogListener, removeLogListener } from '../src/logger.js'
+import { GIT } from '../src/git.js'
+import { disableRepoAutoGc, rmDirRobust } from './test-helpers.js'
+import { declareUnknownCustomization } from './helpers/provider-customization.js'
+
+before(async () => {
+  const { registerProvider } = await import('../src/providers.js')
+  class StubSession extends EventEmitter {
+    constructor({ cwd, model, permissionMode }) {
+      super()
+      this.cwd = cwd
+      this.model = model || 'stub'
+      this.permissionMode = permissionMode || 'approve'
+      this.isRunning = false
+      this.resumeSessionId = null
+    }
+    static get capabilities() {
+      return {
+        permissions: false, inProcessPermissions: false, modelSwitch: false,
+        permissionModeSwitch: false, planMode: false, resume: false, terminal: false, thinkingLevel: false,
+      }
+    }
+    start() {}
+    destroy() {}
+    sendMessage() {}
+    interrupt() {}
+    setModel(m) { this.model = m }
+    setPermissionMode(m) { this.permissionMode = m }
+  }
+  declareUnknownCustomization(StubSession)
+  registerProvider('stub-worktree-gone', StubSession)
+})
+
+function makeGitRepo() {
+  const dir = mkdtempSync(join(tmpdir(), 'chroxy-wt-gone-'))
+  execFileSync(GIT, ['init', '--initial-branch=main', dir], { stdio: 'pipe' })
+  disableRepoAutoGc(dir)
+  execFileSync(GIT, ['-C', dir, 'config', 'user.email', 'test@chroxy.test'], { stdio: 'pipe' })
+  execFileSync(GIT, ['-C', dir, 'config', 'user.name', 'Test'], { stdio: 'pipe' })
+  execFileSync(GIT, ['-C', dir, 'commit', '--allow-empty', '-m', 'init'], { stdio: 'pipe' })
+  return dir
+}
+
+describe('deleted session worktree warning (#8857)', () => {
+  let repo
+  let mgr
+  let warnings
+  let pending
+  let checkCalls
+  let messageEvents
+
+  beforeEach(() => {
+    repo = makeGitRepo()
+    mgr = new SessionManager({
+      skipPreflight: true,
+      maxSessions: 5,
+      stateFilePath: join(repo, 'session-state.json'),
+      providerType: 'stub-worktree-gone',
+      defaultCwd: repo,
+      sweepOrphanWorktrees: false,
+    })
+    mgr._worktreeBase = join(repo, 'worktrees')
+    warnings = []
+    pending = []
+    checkCalls = 0
+    messageEvents = []
+    mgr.on('session_event', ({ sessionId, event, data }) => {
+      if (event === 'message') messageEvents.push(sessionId)
+      if (event === 'message' && data?.type === 'system' && /worktree directory no longer exists/.test(data.content)) {
+        warnings.push({ sessionId, content: data.content })
+      }
+    })
+    // Track every existence check so a test can wait for exactly the checks it caused.
+    const real = mgr._worktreeDirExists.bind(mgr)
+    mgr._worktreeDirExists = (dir) => {
+      checkCalls++
+      const p = real(dir)
+      pending.push(p.catch(() => {}))
+      return p
+    }
+  })
+
+  afterEach(() => {
+    try { mgr.destroyAll() } catch { /* ignore */ }
+    rmDirRobust(repo)
+  })
+
+  /** One turn edge, then wait for the check it started to finish. */
+  async function turnEdge(sessionId, active = true) {
+    mgr.getSession(sessionId).session.emit('turn_state', { active })
+    await Promise.all(pending.splice(0))
+    await new Promise((r) => setImmediate(r))
+  }
+
+  function deleteDir(dir) {
+    rmSync(dir, { recursive: true, force: true })
+  }
+
+  it('warns once, naming the path, when the directory is gone at the next turn start', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const dir = mgr.getSession(id).worktreePath
+    await turnEdge(id)
+    assert.equal(warnings.length, 0, 'no warning while the directory exists')
+
+    deleteDir(dir)
+    await turnEdge(id)
+    assert.equal(warnings.length, 1, 'one warning')
+    assert.equal(warnings[0].sessionId, id)
+    assert.ok(warnings[0].content.endsWith(`Missing path: ${dir}`), 'names the missing path, last')
+    assert.ok(/next restore will recreate a fresh checkout/.test(warnings[0].content), 'says what a restore does')
+    assert.ok(/uncommitted work/.test(warnings[0].content), 'says uncommitted work is lost')
+  })
+
+  it('also warns at the end of a turn', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    deleteDir(mgr.getSession(id).worktreePath)
+    await turnEdge(id, false)
+    assert.equal(warnings.length, 1)
+  })
+
+  it('does not warn again on later turns while the directory stays missing', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    deleteDir(mgr.getSession(id).worktreePath)
+    await turnEdge(id)
+    await turnEdge(id, false)
+    await turnEdge(id)
+    assert.equal(warnings.length, 1)
+  })
+
+  it('warns again when the directory comes back and is deleted again', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const dir = mgr.getSession(id).worktreePath
+    deleteDir(dir)
+    await turnEdge(id)
+    assert.equal(warnings.length, 1)
+
+    mkdirSync(dir, { recursive: true })
+    await turnEdge(id)
+    assert.equal(warnings.length, 1, 'no warning while it is back')
+
+    deleteDir(dir)
+    await turnEdge(id)
+    assert.equal(warnings.length, 2, 'a second deletion warns again')
+  })
+
+  it('never checks or warns for a session that is not in a worktree', async () => {
+    const id = mgr.createSession({ cwd: repo })
+    assert.equal(mgr.getSession(id).worktreePath, null)
+    const before = mgr.getHistoryCount(id)
+    await turnEdge(id)
+    await turnEdge(id, false)
+    assert.equal(checkCalls, 0, 'no existence check is started')
+    assert.equal(warnings.length, 0)
+    assert.equal(messageEvents.filter((sid) => sid === id).length, 0, 'no message event for the session')
+    assert.equal(mgr.getHistoryCount(id), before, 'nothing added to its history')
+  })
+
+  it('does not check a session that is already being destroyed or whose provider session was replaced', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const entry = mgr.getSession(id)
+    deleteDir(entry.worktreePath)
+    const original = entry.session
+    entry.session = {}
+    original.emit('turn_state', { active: true })
+    assert.equal(checkCalls, 0, 'a stale provider session starts no check')
+    entry.session = original
+    entry._destroying = true
+    original.emit('turn_state', { active: true })
+    assert.equal(checkCalls, 0, 'a session being destroyed starts no check')
+    entry._destroying = false
+    assert.equal(warnings.length, 0)
+  })
+
+  it('never warns for a chroxy-initiated destroy of a worktree session', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const entry = mgr.getSession(id)
+    const dir = entry.worktreePath
+    // A turn edge fires, the check is in flight, then chroxy destroys the session
+    // (which removes the worktree) before the check resolves.
+    // The check is held open and answers "missing", as it would after the removal.
+    let release
+    const gate = new Promise((r) => { release = r })
+    mgr._worktreeDirExists = () => {
+      const p = gate.then(() => false)
+      pending.push(p)
+      return p
+    }
+    entry.session.emit('turn_state', { active: false })
+    mgr.destroySession(id)
+    assert.ok(!existsSync(dir), 'chroxy removed the worktree')
+    release()
+    await Promise.all(pending.splice(0))
+    await new Promise((r) => setImmediate(r))
+    assert.equal(warnings.length, 0, 'a destroy in flight is not a loss')
+
+    assert.ok(dir)
+  })
+
+  it('an error other than "does not exist" (ENOTDIR) is not a deletion',
+    { skip: process.platform === 'win32' && 'Windows reports a path through a regular file as "does not exist", so no non-ENOENT error can be produced this way there' },
+    async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    const base = join(repo, 'worktrees')
+    // Replace the base directory with a regular file: stat of <base>/<id> gives ENOTDIR.
+    rmSync(base, { recursive: true, force: true })
+    writeFileSync(base, 'not a directory')
+    await turnEdge(id)
+    assert.equal(checkCalls, 1, 'the real check ran')
+    assert.equal(warnings.length, 0, 'ENOTDIR is not a deletion')
+    await turnEdge(id, false)
+    assert.equal(warnings.length, 0)
+    })
+
+  it('"does not exist" one level up (the parent directory removed) is a deletion', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    rmSync(join(repo, 'worktrees'), { recursive: true, force: true })
+    await turnEdge(id)
+    assert.equal(warnings.length, 1)
+  })
+
+  it('a failure while recording the notice leaves the loss unannounced, so the next turn edge warns', async () => {
+    const id = mgr.createSession({ cwd: repo, worktree: true })
+    deleteDir(mgr.getSession(id).worktreePath)
+    const realRecord = mgr._recordHistory.bind(mgr)
+    let failNext = true
+    mgr._recordHistory = (...args) => {
+      if (failNext) {
+        failNext = false
+        throw new Error('record failed')
+      }
+      return realRecord(...args)
+    }
+    await turnEdge(id)
+    assert.equal(warnings.length, 0, 'the first attempt announced nothing')
+    await turnEdge(id, false)
+    assert.equal(warnings.length, 1, 'the next edge announces it')
+    await turnEdge(id)
+    assert.equal(warnings.length, 1, 'and only once')
+  })
+  it('a session_event listener that throws does not make the notice repeat', async () => {
+    const warnLines = []
+    const logListener = (e) => { if (e.level === 'warn' && e.message.includes('listener threw')) warnLines.push(e.message) }
+    addLogListener(logListener)
+    const unhandled = []
+    const onUnhandled = (reason) => unhandled.push(reason)
+    process.on('unhandledRejection', onUnhandled)
+    try {
+      const id = mgr.createSession({ cwd: repo, worktree: true })
+      deleteDir(mgr.getSession(id).worktreePath)
+      const noticeCount = () => mgr.getHistory(id).filter((e) => typeof e.content === 'string' && /worktree directory no longer exists/.test(e.content)).length
+      mgr.on('session_event', ({ event, data }) => {
+        if (event === 'message' && data?.type === 'system' && /worktree directory no longer exists/.test(data.content)) throw new Error('listener failed')
+      })
+      await turnEdge(id)
+      await turnEdge(id, false)
+      await turnEdge(id)
+      await turnEdge(id, false)
+      assert.equal(noticeCount(), 1, 'exactly one history entry')
+      assert.equal(warnLines.length, 1, 'the throw was logged at warn once')
+      await new Promise((r) => setImmediate(r))
+      assert.equal(unhandled.length, 0, 'no unhandled rejection')
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled)
+      removeLogListener(logListener)
+    }
+  })
+})

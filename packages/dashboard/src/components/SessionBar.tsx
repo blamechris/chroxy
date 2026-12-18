@@ -198,6 +198,10 @@ export function reorderTabs(ids: string[], fromIndex: number, toIndex: number): 
   return next
 }
 
+// #9774 — how long after focus returns to a tab being closed a removal of that
+// session still moves focus (covers the daemon's round trip after a confirm).
+const CLOSE_FOCUS_WINDOW_MS = 8000
+
 export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession, onReorder, controlRoom, pendingPermissionTotal = 0, onJumpToPending, renameRequest, onRenameRequestHandled }: SessionBarProps) {
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
@@ -226,6 +230,42 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
   // reference via `aria-describedby`. `useId` keeps it unique per render
   // tree (important if multiple SessionBars are mounted in tests).
   const reorderHintId = useId()
+
+  // #9774 — a session closed from the keyboard (Delete on its tab, or Enter /
+  // Space on its close button). Once it has left the list, focus moves to the
+  // selected tab, because the tab that held it is gone and the page body would
+  // otherwise get it. `at` is when focus was last put on that tab: pressing
+  // the key sets it, and the confirmation dialog gives focus back on confirm or
+  // cancel, which sets it again (so a dialog left open for a long time uses up
+  // none of the window, and while it is open focus is in the dialog, never on
+  // the body). A later key or pointer press in the tab bar means the person
+  // moved on and drops the request; so does a removal more than
+  // CLOSE_FOCUS_WINDOW_MS after focus came back (a cancelled close whose
+  // session is removed by some other route much later). The pointer path never
+  // arms this: a mouse user keeps the browser's own focus behaviour.
+  const pendingCloseFocusRef = useRef<{ id: string; at: number } | null>(null)
+  // `onClose` can block (a busy session asks through the browser's own confirm
+  // box), so a slow answer must not use up the window: take the stamp again
+  // once it returns. A declined answer leaves the request armed, but only for
+  // the same window, after which a later unrelated removal moves nothing.
+  const restampCloseFocus = (id: string) => {
+    const p = pendingCloseFocusRef.current
+    if (p && p.id === id) p.at = Date.now()
+  }
+  const tabListRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const pending = pendingCloseFocusRef.current
+    if (!pending || sessions.some(s => s.sessionId === pending.id)) return
+    pendingCloseFocusRef.current = null
+    if (Date.now() - pending.at > CLOSE_FOCUS_WINDOW_MS) return
+    // Only when focus is on the page body: never take it from a control the
+    // person has moved to.
+    const active = document.activeElement
+    if (active && active !== document.body && active !== document.documentElement) return
+    const next = tabListRef.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
+      ?? tabListRef.current?.querySelector<HTMLElement>('[role="tab"]')
+    next?.focus()
+  }, [sessions])
 
   useEffect(() => {
     if (renamingId && inputRef.current) {
@@ -348,7 +388,16 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
 
   return (
     <div className="session-bar" data-testid="session-bar">
-      <div className="session-tabs" role="tablist">
+      <div
+        className="session-tabs"
+        role="tablist"
+        ref={tabListRef}
+        // #9774 — a later key or pointer press in the tab bar means the person
+        // moved on from a close they started. Capture phase: runs before the
+        // tab's own handler, which re-arms for the press that starts a close.
+        onKeyDownCapture={() => { pendingCloseFocusRef.current = null }}
+        onPointerDownCapture={() => { pendingCloseFocusRef.current = null }}
+      >
         {/* #5204 — pinned, session-independent Control Room tab. Rendered
             first so it sits at the left edge; not draggable / not renamable /
             not a drop target, and its close is always shown (exempt from the
@@ -432,6 +481,12 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
             // so they discover the Space / Arrow shortcut on focus.
             aria-describedby={reorderDisabled ? undefined : reorderHintId}
             tabIndex={0}
+            // #9774 — the confirmation dialog takes focus off the tab and gives
+            // it back on confirm or cancel; see pendingCloseFocusRef.
+            onFocus={() => {
+              const p = pendingCloseFocusRef.current
+              if (p && p.id === session.sessionId) p.at = Date.now()
+            }}
             // #4949 — surface the keyboard reorder ladder on the tab
             // itself. The `title` is hover-discoverable for mouse
             // users; `aria-keyshortcuts` is the canonical a11y
@@ -524,7 +579,37 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               if (!isActive && (session.isActive || !session.starting)) onSwitch(session.sessionId)
             }}
             onKeyDown={e => {
+              // #9774 — a key bubbling up from a control inside the tab belongs
+              // to that control. The rename input keeps its own handling. On
+              // the close button, Enter and Space are the button's own click
+              // (the tab must not preventDefault them or switch / lift), and a
+              // close started that way is remembered for the focus landing;
+              // every other key there behaves as it did before.
+              const closeBtn = e.target instanceof Element ? e.target.closest('button.tab-close') : null
+              const onCloseButton = e.target !== e.currentTarget && closeBtn !== null && e.currentTarget.contains(closeBtn)
+              if (e.target !== e.currentTarget && !onCloseButton) return
+              if (onCloseButton && (e.key === 'Enter' || e.key === ' ')) {
+                pendingCloseFocusRef.current = { id: session.sessionId, at: Date.now() }
+                return
+              }
               if (renamingId === session.sessionId) return
+              // #9774 — Delete on a focused tab starts the same close flow as
+              // its close button (the optional Delete key of the WAI-ARIA tabs
+              // pattern), for engines where the button is not a Tab stop. Only
+              // for a closable tab, with no modifier, and not while the tab is
+              // lifted for reorder. Focus is restored once the session is gone
+              // (see the effect above); a cancelled confirmation returns focus
+              // to this tab through the dialog's own focus restore.
+              if (
+                e.key === 'Delete' && showClose && keyboardLiftId !== session.sessionId &&
+                !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey
+              ) {
+                e.preventDefault()
+                pendingCloseFocusRef.current = { id: session.sessionId, at: Date.now() }
+                onClose(session.sessionId)
+                restampCloseFocus(session.sessionId)
+                return
+              }
               // #7329 — keyboard route to the context menu (ContextMenu key /
               // Shift+F10). Not while the tab is lifted for reorder.
               if (isContextMenuKey(e) && keyboardLiftId !== session.sessionId) {
@@ -766,6 +851,9 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                 onClick={e => {
                   e.stopPropagation()
                   onClose(session.sessionId)
+                  // A close started from the keyboard has a pending request; a
+                  // mouse click does not (the press cleared it) and stays so.
+                  restampCloseFocus(session.sessionId)
                 }}
                 type="button"
               >

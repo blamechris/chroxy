@@ -4,6 +4,7 @@ import { DeclaredStatusInputSchema, DeclaredStatusSchema } from '@chroxy/protoco
 import { extractDeclaredStatus } from './declared-status.js'
 import { randomBytes } from 'crypto'
 import { statSync, mkdirSync, rmSync, realpathSync } from 'fs'
+import { stat as statAsync } from 'fs/promises'
 import { join, resolve, dirname, basename, isAbsolute } from 'path'
 import { execFileSync } from 'child_process'
 import { USER_SHELL_PROVIDER, permissionOutcomeForReason } from '@chroxy/protocol'
@@ -6780,6 +6781,77 @@ export class SessionManager extends EventEmitter {
     this._flushPersistOrWarn(sessionId)
   }
 
+  /**
+   * #8857: does the directory exist? Only a definite "does not exist" (ENOENT) is
+   * `false`; any other failure (permission, I/O) throws and is not a deletion.
+   * @param {string} dir
+   * @returns {Promise<boolean>}
+   */
+  async _worktreeDirExists(dir) {
+    try {
+      await statAsync(dir)
+      return true
+    } catch (err) {
+      if (err?.code === 'ENOENT') return false
+      throw err
+    }
+  }
+
+  /**
+   * #8857: a session in a chroxy-created worktree whose agent deleted that directory
+   * keeps running in a folder that is gone. Called at the start and end of every turn
+   * (the `turn_state` edges every provider emits), it tells the person ONCE per
+   * deletion, as a `system` message in the session's history (the same surface as
+   * #9286's kept-session notice, which both clients already render), that the next
+   * restore recreates a fresh checkout and uncommitted work in the old one is lost.
+   *
+   * Never delays or fails a turn: fire-and-forget, errors caught. Any failure other
+   * than "does not exist" is logged at debug and ignored. Silent for a session that is
+   * not in a worktree, and for one chroxy itself is tearing down: the session is marked
+   * `_destroying` and dropped from `_sessions` before `_removeWorktree`, and the
+   * entry's presence is re-read after the await.
+   * @param {string} sessionId
+   * @param {object} session - the provider session whose turn edge fired
+   */
+  _checkWorktreeStillExists(sessionId, session) {
+    const entry = this._sessions.get(sessionId)
+    const dir = entry?.worktreePath
+    if (!entry || entry.session !== session || !dir || this._destroying || entry._destroying) return
+    this._worktreeDirExists(dir).then((exists) => {
+      // Chroxy's own removals (destroy, rollback) take the entry out of `_sessions`
+      // before they remove the directory, so a vanished entry is the only guard needed.
+      if (this._sessions.get(sessionId) !== entry) return
+      if (exists) {
+        // Back again: a later deletion is a new loss and warns again.
+        delete entry._worktreeLossWarned
+        return
+      }
+      if (entry._worktreeLossWarned === dir) return
+      // From here to the marker below nothing awaits, so two checks cannot both pass.
+      // The marker is set as soon as the notice is in history: a failed record leaves the
+      // loss unannounced, so the next turn edge tries again, while a throwing listener
+      // must not make the notice repeat on every later edge.
+      const data = {
+        type: 'system',
+        content: `This session's worktree directory no longer exists. ` +
+          'The next restore will recreate a fresh checkout, and any uncommitted work in the deleted directory is lost. ' +
+          `Missing path: ${sanitizeNoticeText(dir, 240)}`,
+        timestamp: Date.now(),
+      }
+      this._recordHistory(sessionId, 'message', data)
+      entry._worktreeLossWarned = dir
+      try {
+        this.emit('session_event', { sessionId, event: 'message', data })
+      } catch (err) {
+        // The notice is in history, so a client sees it on its next replay.
+        log.warn(`A session_event listener threw while announcing the missing worktree of session ${sessionId}: ${getErrorMessage(err, 'unknown error')}`)
+      }
+      log.warn(`Worktree directory for session ${sessionId} is missing: ${dir}`)
+    }).catch((err) => {
+      log.debug(`Worktree check for session ${sessionId} did not complete (not treated as a deletion, or the notice failed and will be retried): ${getErrorMessage(err, 'unknown error')}`)
+    })
+  }
+
   /** #8259: the turn's terminal outcome (result, error, stopped) was emitted. */
   _noteTurnEnded(sessionId, session) {
     this._setTurnInFlight(sessionId, session, false)
@@ -6875,6 +6947,8 @@ export class SessionManager extends EventEmitter {
         if (entry) delete entry._pendingDeclaredStatus
       }
       this._setTurnInFlight(sessionId, session, active === true)
+      // #8857: both edges of a turn (start and end) check the worktree is still there.
+      this._checkWorktreeStillExists(sessionId, session)
     })
     // A user Stop is a terminal outcome too (cli/tui emit it instead of a result).
     session.on('stopped', (data) => {
