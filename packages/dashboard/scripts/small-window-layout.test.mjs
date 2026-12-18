@@ -163,11 +163,11 @@ describe('small window layout (#9745)', () => {
   }
 
   // #9745: the active view keeps a usable height. With the "CI unavailable" card up, with and without a
-  // connection banner, in each of the three views. The floor is read off the page (12 root font sizes),
+  // connection banner, in each of the three views. The floor is read off the page (14 root font sizes, the value the page declares),
   // and the view must be the element the person sees: its own box, not only the column around it.
   for (const [view, selector] of VIEWS) {
     for (const [state, query] of [['connected', ''], ['reconnecting banner', 'phase=reconnecting'], ['server down banner', 'phase=server_down']]) {
-      test(`${view} view at 320x568, ${state}, with the CI card: the view keeps at least 12rem of height and the page does not scroll sideways`, () => run(...SMALL, `view=${view}&ci=1&${query}`, async (page) => {
+      test(`${view} view at 320x568, ${state}, with the CI card: the view keeps at least 14rem of height and the page does not scroll sideways`, () => run(...SMALL, `view=${view}&ci=1&${query}`, async (page) => {
         await page.locator(selector).waitFor({ state: 'attached' })
         const m = await page.evaluate((sel) => {
           const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height, width: r.width } }
@@ -177,11 +177,13 @@ describe('small window layout (#9745)', () => {
             content: box(document.querySelector('.main-content')),
             pageW: document.documentElement.scrollWidth,
             vw: window.innerWidth,
+            declared: getComputedStyle(document.documentElement).getPropertyValue('--small-window-view-min').trim(),
           }
         }, selector)
-        const floor = m.rem * 12
-        assert.ok(m.content.height >= floor - 0.5, `the main content is ${m.content.height.toFixed(0)}px, under ${floor}px (12rem)`)
-        assert.ok(m.view.height >= floor - 0.5, `the ${view} view is ${m.view.height.toFixed(0)}px, under ${floor}px (12rem)`)
+        const floor = m.rem * 14
+        assert.equal(m.declared, '14rem', 'the page declares the floor this case asserts')
+        assert.ok(m.content.height >= floor - 0.5, `the main content is ${m.content.height.toFixed(0)}px, under ${floor}px (14rem)`)
+        assert.ok(m.view.height >= floor - 0.5, `the ${view} view is ${m.view.height.toFixed(0)}px, under ${floor}px (14rem)`)
         assert.ok(m.view.width > 0, `the ${view} view has a width`)
         assert.ok(m.pageW <= m.vw + 0.5, `the page is ${m.pageW}px wide in a ${m.vw}px window`)
       }))
@@ -323,6 +325,77 @@ describe('small window layout (#9745)', () => {
       }))
     }
   }
+
+  // The bound is 480x600, and 340x640 for the narrowest phones (#9745): phones whose page fits at a larger height keep it as it was, and the windows
+  // inside it keep the view's floor. Both in the worst state (a turn running, the "CI unavailable" chip up) and plain.
+  const PHONE_STATES = [['turn running, CI chip up', 'ci=1'], ['plain, idle', 'turn=0']]
+  async function bound(page) {
+    return page.evaluate(() => ({
+      vw: innerWidth, vh: innerHeight,
+      pageH: document.documentElement.scrollHeight,
+      declared: getComputedStyle(document.documentElement).getPropertyValue('--small-window-view-min').trim(),
+      flexBasis: getComputedStyle(document.querySelector('.main-content')).flexBasis,
+      appH: document.querySelector('#app').getBoundingClientRect().height,
+      rem: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
+      view: document.querySelector('.main-content').getBoundingClientRect().height,
+      barBottom: document.querySelector('[data-testid="input-bar"]').getBoundingClientRect().bottom,
+    }))
+  }
+  // [width, height, the page fitted the window before this change]
+  const OUTSIDE = [[320, 660, true], [390, 664, true], [375, 667, true], [390, 720, true], [480, 720, true], [480, 601, false], [481, 600, false]]
+  for (const [width, height, fitted] of OUTSIDE) {
+    for (const [state, query] of PHONE_STATES) {
+      test(`${width}x${height}, ${state}: outside the short-window bound, so the rules are off${fitted ? ' and the page still fits the window' : ''}`, () => run(width, height, query, async (page) => {
+        await page.locator('[data-testid="input-bar"]').waitFor({ state: 'visible' })
+        const m = await bound(page)
+        assert.equal(m.declared, '', 'the short-window rules are not in force')
+        assert.equal(m.flexBasis, '0%', 'the view keeps its original flex basis')
+        assert.ok(Math.abs(m.appH - m.vh) <= 0.5, `the app is ${m.appH}px high in a ${m.vh}px window`)
+        if (fitted) {
+          assert.ok(m.pageH <= m.vh + 0.5, `the page is ${m.pageH}px in a ${m.vh}px window`)
+          assert.ok(m.barBottom <= m.vh + 0.5, `the composer ends at ${m.barBottom} of ${m.vh}`)
+        }
+      }))
+    }
+  }
+  for (const [width, height] of [[480, 600], [375, 553], [320, 640]]) {
+    for (const [state, query] of PHONE_STATES) {
+      test(`${width}x${height}, ${state}: inside the bound, the view keeps the floor the page declares and the page scrolls`, () => run(width, height, query, async (page) => {
+        await page.locator('[data-testid="input-bar"]').waitFor({ state: 'visible' })
+        const m = await bound(page)
+        assert.equal(m.declared, '14rem', 'the short-window rules are in force')
+        assert.ok(m.view >= m.rem * 14 - 0.5, `the view is ${m.view.toFixed(0)}px, under 14rem`)
+        assert.ok(m.pageH > m.vh + 0.5, `the page is ${m.pageH}px in a ${m.vh}px window and does not scroll`)
+      }))
+    }
+  }
+
+  // At 320x568 the composer starts below the fold. Focusing it brings it into view: by Tab from the top of the
+  // page, and by the app's own focusComposer (a plain `.focus()` on `.input-bar textarea`, utils/focus-composer.ts;
+  // no path focuses the composer with preventScroll).
+  test('320x568: Tab from the top of the page to the textarea brings it inside the window', () => run(...SMALL, 'ci=1', async (page) => {
+    await page.locator('[data-testid="input-bar"] textarea').waitFor({ state: 'visible' })
+    await page.evaluate(() => { window.scrollTo(0, 0); document.activeElement?.blur() })
+    assert.equal((await probe(page, '[data-testid="input-bar"] textarea')).inside, false, 'the composer starts below the fold')
+    let reached = false
+    for (let i = 0; i < 200 && !reached; i++) {
+      await page.keyboard.press('Tab')
+      reached = await page.evaluate(() => document.activeElement === document.querySelector('.input-bar textarea'))
+    }
+    assert.ok(reached, 'Tab reached the textarea')
+    const p = await probe(page, '[data-testid="input-bar"] textarea')
+    assert.ok(p.inside, `the focused textarea is at ${p.top.toFixed(0)}-${p.bottom.toFixed(0)} of ${p.vh}`)
+  }))
+
+  test('320x568: the focus-composer call brings the textarea inside the window', () => run(...SMALL, 'ci=1', async (page) => {
+    await page.locator('[data-testid="input-bar"] textarea').waitFor({ state: 'visible' })
+    await page.evaluate(() => window.scrollTo(0, 0))
+    assert.equal((await probe(page, '[data-testid="input-bar"] textarea')).inside, false, 'the composer starts below the fold')
+    await page.evaluate(() => document.querySelector('.input-bar textarea')?.focus())
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const p = await probe(page, '[data-testid="input-bar"] textarea')
+    assert.ok(p.inside, `the focused textarea is at ${p.top.toFixed(0)}-${p.bottom.toFixed(0)} of ${p.vh}`)
+  }))
 
   // Measurements for a before/after table; printed, never asserted.
   if (process.env.SMALL_WINDOW_VERBOSE) {
