@@ -321,7 +321,7 @@ describe('ActivityTree: a call a turn termination cut off (#9816)', () => {
     fireEvent.click(screen.getByTestId('control-room-entry-toggle-t-stopped'))
     fireEvent.click(screen.getByTestId('control-room-entry-toggle-t-crashed'))
     expect(screen.getByTestId('control-room-output-why-t-stopped')).toHaveTextContent('Stopped before this tool returned a result')
-    expect(screen.getByTestId('control-room-output-why-t-crashed')).toHaveTextContent('Turn ended before this tool returned a result')
+    expect(screen.getByTestId('control-room-output-why-t-crashed')).toHaveTextContent('Turn ended (session process exit) before this tool returned a result')
   })
 
   it('a live ended delta and a snapshot restored later draw the same row', () => {
