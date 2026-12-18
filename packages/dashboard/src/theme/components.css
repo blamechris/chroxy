@@ -16605,10 +16605,11 @@ a.session-ci-chip__pr:focus-visible {
   outline-width: 1px;
 }
 
-/* Header strip under the model line. Never wider than its container: the parts
- * WRAP onto further lines (the state label always whole), and a part that is
- * still too long for a line of its own truncates with an ellipsis. Full text on
- * hover/focus. */
+/* Header strip under the model line. One line wherever the state label and the
+ * age tail fit together; the summary / "next:" take what is left of it and end in
+ * an ellipsis, and never cause a break. Only when the label and the tail cannot
+ * share a line does the tail move to a second line. Never wider than its
+ * container. Full text on hover/focus. */
 .declared-status-strip {
   display: flex;
   flex-wrap: wrap;
@@ -16637,10 +16638,21 @@ a.session-ci-chip__pr:focus-visible {
   color: var(--text-primary);
 }
 
+/* Wraps summary and "next:". Its flex-basis is 0 so its text length is not part of
+ * the line-break decision (only the label and the tail are); it then grows into
+ * the space left. Inside it the two parts lay out as the strip did before. */
+.declared-status-strip-body {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
 .declared-status-strip-summary,
 .declared-status-strip-next {
   min-width: 0;
-  max-width: 100%;
   flex: 0 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;

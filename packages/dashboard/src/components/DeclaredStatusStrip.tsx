@@ -34,8 +34,14 @@ export function DeclaredStatusStrip({ declaredStatus, lastActivityAt, clientActi
       aria-label={view.tooltip + (view.next ? ` · next: ${view.next}` : '')}
     >
       <span className="declared-status-strip-state">{view.stale ? `${view.label} (stale)` : view.label}</span>
-      {view.summary && <span className="declared-status-strip-summary" data-testid="declared-status-summary">{view.summary}</span>}
-      {view.next && <span className="declared-status-strip-next" data-testid="declared-status-next">next: {view.next}</span>}
+      {(view.summary || view.next) && (
+        // One element for the two free-text parts: it takes whatever the label's line
+        // has left (and never forces a line break), and they share it between them.
+        <span className="declared-status-strip-body" data-testid="declared-status-body">
+          {view.summary && <span className="declared-status-strip-summary" data-testid="declared-status-summary">{view.summary}</span>}
+          {view.next && <span className="declared-status-strip-next" data-testid="declared-status-next">next: {view.next}</span>}
+        </span>
+      )}
       <span className="declared-status-strip-ages" data-testid="declared-status-ages">{ages}</span>
     </div>
   )
