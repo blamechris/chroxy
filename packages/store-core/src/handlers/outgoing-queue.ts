@@ -262,6 +262,19 @@ export function markFollowUpNotSent(messages: ChatMessage[], id: string | undefi
 }
 
 /**
+ * #9795 — the newest user message that WAS sent. A follow-up a Stop discarded is skipped:
+ * a retry or "resend the last message" must never send it as if it were the last thing
+ * the person said. Returns undefined when there is none.
+ */
+export function lastSentUserInput<T extends { type: string; notSent?: string }>(messages: readonly T[]): T | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!
+    if (m.type === 'user_input' && m.notSent === undefined) return m
+  }
+  return undefined
+}
+
+/**
  * #9795 — the page that presses Stop marks every queued follow-up it holds at the press,
  * so it reads like every other page (bubble kept, marked) from the first moment. The
  * daemon's own report settles it: `message_dequeued{interrupted}` confirms the mark and

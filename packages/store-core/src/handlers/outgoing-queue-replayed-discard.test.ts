@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { handleMessage } from './stream'
-import { handleMessageDequeued, handleOutgoingQueueSnapshot, settleReplayedDiscardNotices, markFollowUpNotSent } from './outgoing-queue'
+import { handleMessageDequeued, handleOutgoingQueueSnapshot, settleReplayedDiscardNotices, markFollowUpNotSent, lastSentUserInput } from './outgoing-queue'
 import type { ChatMessage } from '../types'
 
 /**
@@ -210,3 +210,14 @@ describe('the snapshot names the follow-ups the daemon history marks not sent (#
   })
 })
 
+describe('lastSentUserInput skips a discarded follow-up (#9795)', () => {
+  const u = (id: string, notSent?: string): ChatMessage => ({ id, type: 'user_input', content: id, timestamp: 1, ...(notSent ? { notSent } : {}) })
+  it('returns the newest user message that was sent', () => {
+    expect(lastSentUserInput([u('a'), u('b', 'interrupted'), { id: 'r', type: 'response', content: '', timestamp: 2 }])?.id).toBe('a')
+    expect(lastSentUserInput([u('a'), u('b')])?.id).toBe('b')
+  })
+  it('is undefined when every user message was discarded, or there is none', () => {
+    expect(lastSentUserInput([u('a', 'interrupted')])).toBeUndefined()
+    expect(lastSentUserInput([])).toBeUndefined()
+  })
+})

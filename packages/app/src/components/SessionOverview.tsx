@@ -203,7 +203,7 @@ function SessionCard({ session, sessionState, isActive, hasNotification, notific
       {/* Last message preview */}
       {lastMessage && !notification && (
         <Text style={styles.previewText} numberOfLines={2}>
-          {lastMessage.type === 'user_input' ? 'You: ' : ''}{lastMessage.content?.slice(0, 120) || ''}
+          {lastMessage.type === 'user_input' ? (lastMessage.notSent !== undefined ? 'You (not sent): ' : 'You: ') : ''}{lastMessage.content?.slice(0, 120) || ''}
         </Text>
       )}
 

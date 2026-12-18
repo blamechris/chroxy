@@ -24,6 +24,8 @@ import { useConnectionStore } from '../../store/connection';
 import { _testMessageHandler } from '../../store/message-handler';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 import { createEmptySessionState } from '../../store/utils';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { persistSessionMessages, loadSessionMessages, _resetForTesting as resetPersistence } from '../../store/persistence';
 import type { SessionState } from '../../store/types';
 
 const SID = 's1';
@@ -230,3 +232,59 @@ describe('a discarded follow-up keeps its bubble, marked, and its notice survive
     expect(notices()).toHaveLength(0);
   });
 });
+
+describe('the daemon snapshot names the discarded follow-ups the page still holds unmarked (#9795)', () => {
+  it('cursor past the entries, record gone: the snapshot alone marks the bubbles, once, with one notice', () => {
+    seed({ queued: [{ id: 'q1', text: LONG }, { id: 'q2', text: 'follow-up two' }] });
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 3 });
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 3 });
+    const snap = { type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], notSentClientMessageIds: ['q1', 'q2'] };
+    send(snap);
+    expectMarkedBubble('q1', LONG);
+    expectMarkedBubble('q2', 'follow-up two');
+    expect(notices()).toHaveLength(1);
+    expect(state().queuedMessages).toHaveLength(0);
+    const once = JSON.stringify(state().messages);
+    send(snap);
+    expect(JSON.stringify(state().messages)).toBe(once);
+  });
+
+  it('no second notice when the live one already names the bubble', () => {
+    seed({ queued: [{ id: 'q1', text: 'follow-up one' }] });
+    stop(['q1']);
+    send({ type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], notSentClientMessageIds: ['q1'] });
+    expect(notices()).toHaveLength(1);
+    expectMarkedBubble('q1', 'follow-up one');
+  });
+});
+
+describe('the marked bubble survives the persisted message list (#9795)', () => {
+  it('saved, reloaded from storage and rebuilt from it: still marked, still one bubble, no extra notice', async () => {
+    jest.useFakeTimers();
+    try {
+      await AsyncStorage.clear();
+      resetPersistence();
+      seed({ fresh: true });
+      rebuild([...base(), userEntry('q1', LONG, 3), userEntry('q2', 'follow-up two', 4)]);
+      persistSessionMessages(SID, state().messages);
+      await jest.advanceTimersByTimeAsync(500);
+      const loaded = await loadSessionMessages(SID);
+      expect(loaded.filter((m) => m.notSent === 'interrupted').map((m) => m.id)).toEqual(['q1', 'q2']);
+      expect(loaded.find((m) => m.id === 'q1')!.content === LONG).toBe(true);
+      seed({ fresh: true });
+      useConnectionStore.setState({
+        sessionStates: { [SID]: { ...createEmptySessionState(), messages: loaded } as unknown as SessionState, s2: createEmptySessionState() as unknown as SessionState },
+      } as never);
+      expectMarkedBubble('q1', LONG);
+      expect(notices()).toHaveLength(1);
+      send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 4 });
+      send({ ...userEntry('q1', LONG, 3), sessionId: SID });
+      send({ type: 'history_replay_end', sessionId: SID, latestSeq: 4 });
+      expect(bubble('q1')).toHaveLength(1);
+      expect(notices()).toHaveLength(1);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+});
+

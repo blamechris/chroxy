@@ -27,7 +27,7 @@ import { CompactionMarker } from './CompactionMarker';
 import { TurnOutcomeMarker } from './TurnOutcomeMarker';
 import { EarlierHistoryNote } from './EarlierHistoryNote';
 import { insertCompactionMarkers } from './insertCompactionMarkers';
-import { buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease } from '@chroxy/store-core';
+import { buildChatViewMessages, isRetryableAskUserQuestionError, deriveGatedQuestionIds, deriveAwaitingPermissionQuestionIds, msUntilAwaitingPermissionRelease, lastSentUserInput } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
 import { usePermissionAnnouncer } from '../hooks/usePermissionAnnouncer';
 import type { PermissionEditedInput } from '@chroxy/store-core';
@@ -493,10 +493,8 @@ function ChatViewForSession({
   // per bubble.
   const sendInput = useConnectionStore((s) => s.sendInput);
   const lastUserInputContent = useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].type === 'user_input') return messages[i].content;
-    }
-    return null;
+    // #9795: a follow-up a Stop discarded was never sent; Retry resends the last SENT message.
+    return lastSentUserInput(messages)?.content ?? null;
   }, [messages]);
 
   const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {

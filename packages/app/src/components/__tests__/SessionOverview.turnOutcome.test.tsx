@@ -66,3 +66,17 @@ describe('SessionOverview card preview and turn-outcome chips (#8461)', () => {
     expect(texts.some((t) => t.includes('Taken over in Chroxy'))).toBe(false);
   });
 });
+
+describe('SessionOverview card preview of a discarded follow-up (#9795)', () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it('says the last user message was not sent; an ordinary one reads as before', () => {
+    const discarded = msg({ id: 'q1', type: 'user_input', content: 'the follow-up', notSent: 'interrupted' } as Partial<ChatMessage> & Pick<ChatMessage, 'id' | 'type'>);
+    const texts = renderOverview([discarded]);
+    expect(texts.some((t) => t.includes('You (not sent): the follow-up'))).toBe(true);
+    const plain = renderOverview([msg({ id: 'u1', type: 'user_input', content: 'the question' })]);
+    expect(plain.some((t) => t.includes('You: the question'))).toBe(true);
+    expect(plain.some((t) => t.includes('not sent'))).toBe(false);
+  });
+});

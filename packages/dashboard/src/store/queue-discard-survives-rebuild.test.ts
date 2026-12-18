@@ -8,6 +8,7 @@
  * empty here (a restarted daemon has no record) unless a test says otherwise.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { fileURLToPath } from 'node:url'
 import { useConnectionStore } from './connection'
 import {
   _testMessageHandler,
@@ -16,6 +17,19 @@ import {
   resetReplayFlags,
 } from './message-handler'
 import { createEmptySessionState } from './utils'
+// The daemon's own history and replay code produce the frames below (not hand-written ones).
+// Loaded by path at run time: the daemon is plain JavaScript with no type declarations.
+const daemonUrl = (file: string): string => fileURLToPath(new URL(`../../../server/src/${file}`, import.meta.url))
+const daemon = {
+  history: await import(/* @vite-ignore */ daemonUrl('session-message-history.js')),
+  replay: await import(/* @vite-ignore */ daemonUrl('ws-history.js')),
+}
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type HistoryLike = any
+const SessionMessageHistory = daemon.history.SessionMessageHistory as new () => HistoryLike
+const sendHistoryEntry = daemon.replay.sendHistoryEntry as (...a: unknown[]) => void
+const sendOutgoingQueueSnapshot = daemon.replay.sendOutgoingQueueSnapshot as (...a: unknown[]) => void
+import { persistSessionMessages, loadSessionMessages, flushPendingWrites, _resetForTesting as resetPersistence, setServerScope } from './persistence'
 import type { SessionState } from './types'
 
 const SID = 's1'
@@ -249,3 +263,114 @@ describe('a discarded follow-up keeps its bubble, marked, and its notice survive
     expect(notices()).toHaveLength(0)
   })
 })
+
+/** The daemon's real replay frames for `history`, in the order the daemon would send them. */
+function daemonFrames(history: HistoryLike, id = SID): Frame[] {
+  const frames: Frame[] = []
+  for (const entry of history.getHistory(id)) {
+    sendHistoryEntry((_ws: unknown, payload: Frame) => frames.push(payload), {}, id, entry, null)
+  }
+  return frames
+}
+
+/** The daemon's real `outgoing_queue_snapshot` for a session with an empty in-memory record. */
+function daemonSnapshot(history: HistoryLike, id = SID): Frame {
+  const out: Frame[] = []
+  const session = { getOutgoingQueueSnapshot: () => ({ queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [] }) }
+  sendOutgoingQueueSnapshot(
+    { sessionManager: { getSession: () => ({ session }), getHistory: (sid: string) => history.getHistory(sid) }, send: (_ws: unknown, p: Frame) => out.push(p) },
+    {},
+    id,
+  )
+  return out[0]!
+}
+
+function markedHistory(): HistoryLike {
+  const h = new SessionMessageHistory()
+  h.recordUserInput(SID, 'hold the turn', undefined, 'u-hold')
+  h.recordUserInput(SID, LONG, undefined, 'q1')
+  h.recordUserInput(SID, 'follow-up two', undefined, 'q2')
+  expect(h.markUserInputNotSent(SID, 'q1', 'interrupted')).toBe(true)
+  expect(h.markUserInputNotSent(SID, 'q2', 'interrupted')).toBe(true)
+  return h
+}
+
+describe('frames from the real daemon code (#9795)', () => {
+  it('a rebuild from the daemon-produced replay of marked entries gives marked bubbles, whole text, and one notice', () => {
+    boot({ fresh: true })
+    const frames = daemonFrames(markedHistory())
+    expect(frames.filter((f) => f.notSentReason === 'interrupted')).toHaveLength(2)
+    rebuild(frames)
+    expectMarkedBubble('q1', LONG)
+    expectMarkedBubble('q2', 'follow-up two')
+    expect(bubble('u-hold')[0]!.notSent).toBeUndefined()
+    expect(notices()).toHaveLength(1)
+  })
+
+  it('a page holding the unmarked bubbles, cursor past the entries, record gone: the daemon snapshot alone marks them, once', () => {
+    boot()
+    const a = queueFollowUp(LONG, 1)
+    const b = queueFollowUp('follow-up two', 2)
+    // The page replayed the entries while they were queued: same ids, no mark. The daemon history marks them.
+    const h = new SessionMessageHistory()
+    h.recordUserInput(SID, 'hold the turn', undefined, 'u-hold')
+    h.recordUserInput(SID, LONG, undefined, a)
+    h.recordUserInput(SID, 'follow-up two', undefined, b)
+    h.markUserInputNotSent(SID, a, 'interrupted')
+    h.markUserInputNotSent(SID, b, 'interrupted')
+    expect(bubble(a)[0]!.notSent).toBeUndefined()
+    // An incremental replay with nothing new for this page, then the daemon's snapshot.
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 3 })
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 3 })
+    const snap = daemonSnapshot(h)
+    expect(snap.notSentClientMessageIds).toEqual([a, b])
+    send(snap)
+    expectMarkedBubble(a, LONG)
+    expectMarkedBubble(b, 'follow-up two')
+    expect(notices()).toHaveLength(1)
+    expect(session().queuedMessages).toHaveLength(0)
+    const once = JSON.stringify(session().messages)
+    send(snap)
+    expect(JSON.stringify(session().messages)).toBe(once)
+  })
+
+  it('no second notice when the live one already names the bubble', () => {
+    boot()
+    const a = queueFollowUp('follow-up one', 1)
+    stop([a])
+    const h = new SessionMessageHistory()
+    h.recordUserInput(SID, 'follow-up one', undefined, a)
+    h.markUserInputNotSent(SID, a, 'interrupted')
+    send(daemonSnapshot(h))
+    expect(notices()).toHaveLength(1)
+    expectMarkedBubble(a, 'follow-up one')
+  })
+})
+
+describe('the marked bubble survives the persisted message list (#9795)', () => {
+  it('saved, reloaded from storage and rebuilt from it: still marked, still one bubble, no extra notice', () => {
+    localStorage.clear()
+    resetPersistence()
+    setServerScope(null)
+    boot({ fresh: true })
+    rebuild([...base(), userEntry('q1', LONG, 3), userEntry('q2', 'follow-up two', 4)])
+    persistSessionMessages(SID, session().messages)
+    flushPendingWrites()
+    const loaded = loadSessionMessages(SID)
+    expect(loaded.filter((m) => m.notSent === 'interrupted').map((m) => m.id)).toEqual(['q1', 'q2'])
+    expect(loaded.find((m) => m.id === 'q1')!.content === LONG).toBe(true)
+    boot({ fresh: true })
+    useConnectionStore.setState({
+      sessionStates: { [SID]: { ...createEmptySessionState(), messages: loaded } as SessionState, s2: { ...createEmptySessionState() } as SessionState },
+    } as never)
+    expectMarkedBubble('q1', LONG)
+    expect(notices()).toHaveLength(1)
+    // The next replay brings the same entries: nothing doubles.
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 4 })
+    send({ ...userEntry('q1', LONG, 3), sessionId: SID })
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 4 })
+    expect(bubble('q1')).toHaveLength(1)
+    expect(notices()).toHaveLength(1)
+  })
+})
+
