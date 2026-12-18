@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createInterface } from 'node:readline'
+import { appendFileSync } from 'node:fs'
 
 const tools = JSON.parse(process.env.MCP_STUB_TOOLS || '[{"name":"echo","description":"echo input","inputSchema":{"type":"object"}}]')
 
@@ -21,7 +22,14 @@ function replyError(id, code, message) {
 createInterface({ input: process.stdin }).on('line', (line) => {
   let msg
   try { msg = JSON.parse(line) } catch { return }
-  if (msg.id == null) return
+  if (msg.id == null) {
+    // #9782: MCP_STUB_CANCEL_LOG names a file that gets one line per
+    // notifications/cancelled the client sends, so a test can count them.
+    if (msg.method === 'notifications/cancelled' && process.env.MCP_STUB_CANCEL_LOG) {
+      appendFileSync(process.env.MCP_STUB_CANCEL_LOG, `cancelled ${msg.params?.requestId} ${msg.params?.reason}\n`)
+    }
+    return
+  }
   if (msg.method === 'initialize') {
     // #4454: optionally never respond to initialize so the client's handshake
     // timeout branch can be exercised. The stub stays alive (no exit) — the
@@ -69,6 +77,11 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     if (process.env.MCP_STUB_TOOL_DIE === '1') {
       process.exit(1)
     }
+    // #9782: MCP_STUB_CALL_LOG names a file that gets one line per tools/call
+    // with the JSON-RPC id the client sent, so a test can match a cancel to its call.
+    if (process.env.MCP_STUB_CALL_LOG) {
+      appendFileSync(process.env.MCP_STUB_CALL_LOG, `call ${msg.id}\n`)
+    }
     if (process.env.MCP_STUB_TOOL_HANG === '1') {
       return
     }
@@ -77,6 +90,15 @@ createInterface({ input: process.stdin }).on('line', (line) => {
       return
     }
     const args = msg.params?.arguments ?? {}
+    // #9782: answer a tools/call only after this many ms (a late answer).
+    if (process.env.MCP_STUB_TOOL_LATE_MS) {
+      const callId = msg.id
+      setTimeout(() => {
+        if (process.env.MCP_STUB_CALL_LOG) appendFileSync(process.env.MCP_STUB_CALL_LOG, `answered ${callId}\n`)
+        reply(callId, { content: [{ type: 'text', text: JSON.stringify(args) }] })
+      }, Number(process.env.MCP_STUB_TOOL_LATE_MS))
+      return
+    }
     if (process.env.MCP_STUB_TOOL_ERROR === '1') {
       reply(msg.id, { content: [{ type: 'text', text: JSON.stringify(args) }], isError: true })
       return
