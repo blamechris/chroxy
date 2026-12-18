@@ -98,6 +98,19 @@ export function describeAdapter(buildInfo, daemon) {
   }
 }
 
+/**
+ * Why a verdict is 'unknown': 'adapter' (no or malformed build identity here)
+ * or 'daemon' (it reported no comparable version). Null for any other case.
+ * Total: never throws.
+ */
+export function unknownReason(adapter, daemon) {
+  try {
+    if (!parseSemver(adapter?.serverVersion)) return 'adapter'
+    if (!parseSemver(daemon?.serverVersion)) return 'daemon'
+  } catch { /* fall through */ }
+  return null
+}
+
 /** One stderr line for a verdict that deserves a warning, else null. */
 export function stalenessWarning(adapter, daemon) {
   const { staleness } = adapter
@@ -112,6 +125,9 @@ export function stalenessWarning(adapter, daemon) {
   }
   if (staleness === 'differs') {
     return `WARNING: this agent-control build (${me}) is a different commit than the daemon it connected to (${daemon?.serverVersion}, ${short(daemon?.serverCommit)}) at the same version. Permission gates and tools may differ. ${rebuild}`
+  }
+  if (unknownReason(adapter, daemon) === 'daemon') {
+    return `WARNING: the daemon this agent-control build (${me}) connected to did not report a comparable version, so this build cannot be compared with it. ${rebuild}`
   }
   return `WARNING: this agent-control build has no recorded build identity (${me}), so it cannot be compared with the daemon it connected to. It may be an old bundle with missing permission gates or tools. ${rebuild}`
 }

@@ -129,7 +129,7 @@ credential that moves these gates into the daemon is designed but not yet implem
 
 `chroxy_respond_permission` lets the planner stand where a person would stand. `allow` runs
 through **four gates, in this fixed order** — every one of them only ever narrows what
-`allow` can do. `deny` is not subject to gates 2-4 (never-delegable, allowlist, floor) and always goes through them, but it **is** subject to ownership (gate 1): a `deny` for a session this process did not create is refused with `reason: 'not_owned'` like an `allow`:
+`allow` can do. `deny` bypasses gates 2-4 (never-delegable, allowlist, floor) but is still subject to ownership (gate 1): a `deny` for a session this process did not create is refused with `reason: 'not_owned'` like an `allow`:
 
 1. **Ownership (enforced).** Only sessions this MCP-server process created can be answered;
    see the tool table. Ownership is recorded only from the reply to this process's own

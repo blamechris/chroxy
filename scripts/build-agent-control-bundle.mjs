@@ -91,8 +91,8 @@ await build({
 })
 
 const sha256 = createHash('sha256').update(readFileSync(outFile)).digest('hex')
-writeFileSync(manifestFile, JSON.stringify({ commit, sha256, serverVersion, builtAt, entry: ENTRY }, null, 2) + '\n')
+writeFileSync(manifestFile, JSON.stringify({ commit, sha256, serverVersion, builtAt, entry: ENTRY }, null, 2) + '\n', { mode: 0o600 })
 chmodSync(outFile, 0o600)
-chmodSync(manifestFile, 0o600)
+// (manifest is created 0600 by writeFileSync; no window where it is wider)
 
 process.stdout.write(`${outFile}\n`)

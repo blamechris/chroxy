@@ -5,6 +5,7 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { WsServer as _WsServer } from '../../src/ws-server.js'
@@ -64,16 +65,19 @@ describe('adapter staleness (real server)', () => {
     }
   })
 
-  it('is silent when the adapter is current (source checkout against a same-version daemon)', async () => {
+  it('is silent when the adapter is current (same version as the daemon)', async () => {
     const port = await start()
     const lines = captureStderr()
-    const { clientManager } = createAgentControlMcpServer({ url: `ws://127.0.0.1:${port}`, token: TOKEN })
+    const daemonVersion = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')).version
+    const { clientManager } = createAgentControlMcpServer({
+      url: `ws://127.0.0.1:${port}`,
+      token: TOKEN,
+      buildInfo: { serverVersion: daemonVersion, commit: null, source: 'bundle' },
+    })
     try {
       const client = await clientManager.get()
-      assert.ok(['current', 'ahead', 'unknown'].includes(client.adapterInfo.staleness))
-      if (client.adapterInfo.staleness === 'current') {
-        assert.equal(lines.filter((l) => l.includes('WARNING: this agent-control build')).length, 0)
-      }
+      assert.equal(client.adapterInfo.staleness, 'current')
+      assert.equal(lines.filter((l) => l.includes('WARNING: this agent-control build')).length, 0, lines.join('\n'))
     } finally {
       await clientManager.close()
     }

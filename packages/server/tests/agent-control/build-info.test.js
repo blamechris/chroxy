@@ -77,3 +77,27 @@ describe('stalenessWarning', () => {
     assert.equal(stalenessWarning(describeAdapter({ serverVersion: '0.12.0', commit: A, source: 'bundle' }, daemon), daemon), null)
   })
 })
+
+describe('stalenessWarning wording for unknown', () => {
+  it('blames the adapter when it has no build identity', () => {
+    const adapter = describeAdapter({ serverVersion: null, commit: null, source: 'unknown' }, { serverVersion: '0.11.12' })
+    const line = stalenessWarning(adapter, { serverVersion: '0.11.12' })
+    assert.match(line, /has no recorded build identity/)
+    assert.ok(!/daemon .*did not report/.test(line))
+  })
+
+  it('blames the daemon when it reports no or a malformed version', () => {
+    for (const daemon of [{ serverVersion: null }, { serverVersion: 'nope' }, null]) {
+      const adapter = describeAdapter({ serverVersion: '0.11.12', commit: null, source: 'bundle' }, daemon)
+      assert.equal(adapter.staleness, 'unknown')
+      const line = stalenessWarning(adapter, daemon)
+      assert.match(line, /daemon .*did not report a comparable version/)
+      assert.ok(!/no recorded build identity/.test(line))
+    }
+  })
+
+  it('is total: odd inputs never throw', () => {
+    assert.doesNotThrow(() => stalenessWarning({ staleness: 'unknown' }, undefined))
+    assert.equal(stalenessWarning({ staleness: 'current' }, null), null)
+  })
+})
