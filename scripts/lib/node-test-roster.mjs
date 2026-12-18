@@ -386,4 +386,8 @@ export const DIRECT_RUN_EXEMPTIONS = {
     matchSites: 0,
     reason: `${CI_DIRECT}; no assert.match/doesNotMatch, so the payload guard has nothing to bound`,
   },
+  'packages/dashboard/scripts/small-window-layout.test.mjs': {
+    matchSites: 0,
+    reason: `${CI_DIRECT}; no assert.match/doesNotMatch, so the payload guard has nothing to bound`,
+  },
 }
