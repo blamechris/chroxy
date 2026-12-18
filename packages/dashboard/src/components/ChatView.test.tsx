@@ -4,7 +4,7 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { render, screen, fireEvent, cleanup, act, waitFor } from '@testing-library/react'
 import { ChatView, type ChatViewMessage } from './ChatView'
-import { buildChatViewMessages } from '@chroxy/store-core'
+import { buildChatViewMessages, THINKING_WINDOW_LINES } from '@chroxy/store-core'
 import { ThinkingDots } from './ThinkingDots'
 import { writeText } from '../utils/clipboard'
 import * as fs from 'fs'
@@ -262,6 +262,59 @@ describe('ChatView', () => {
     expect(toggle).not.toHaveTextContent('thought for')
   })
 
+  // #8514 — live window while streaming, collapsed line once it ends.
+  describe('live thinking window (#8514)', () => {
+    const lines = Array.from({ length: 9 }, (_, i) => `reasoning-line-${i + 1}`).join('\n')
+    const think = (over: Partial<ChatViewMessage>): ChatViewMessage[] => [
+      { id: 't1', type: 'thinking', content: lines, timestamp: 1, ...over },
+    ]
+
+    it('shows only the last lines in a window while the block streams', () => {
+      render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      const win = screen.getByTestId('thinking-window')
+      expect(win).toHaveTextContent('reasoning-line-9')
+      expect(win).toHaveTextContent('reasoning-line-5')
+      expect(win).not.toHaveTextContent('reasoning-line-4')
+    })
+
+    it('follows new text: the window moves with the tail', () => {
+      const { rerender } = render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      rerender(<ChatView messages={think({ thinkingStreaming: true, content: lines + '\nreasoning-line-10' })} isStreaming={false} />)
+      const win = screen.getByTestId('thinking-window')
+      expect(win).toHaveTextContent('reasoning-line-10')
+      expect(win).not.toHaveTextContent('reasoning-line-5')
+    })
+
+    it('takes its line count from the shared constant (inline custom property)', () => {
+      render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      expect((screen.getByTestId('thinking-window') as HTMLElement).style.getPropertyValue('--thinking-window-lines')).toBe(String(THINKING_WINDOW_LINES))
+    })
+
+    it('collapses to the "thought for" line when the block ends', () => {
+      const { rerender } = render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      rerender(<ChatView messages={think({ thinkingStreaming: false, thinkingDurationMs: 4200 })} isStreaming={false} />)
+      expect(screen.queryByTestId('thinking-window')).not.toBeInTheDocument()
+      expect(screen.getByTestId('thinking-toggle')).toHaveTextContent('thought for 4.2s')
+    })
+
+    it('renders a replayed block collapsed, identical to a live block that ended', () => {
+      const ended = think({ thinkingStreaming: false, thinkingDurationMs: 4200 })
+      const first = render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      first.rerender(<ChatView messages={ended} isStreaming={false} />)
+      const liveHtml = screen.getByTestId('thinking-toggle').closest('.thinking-body')!.outerHTML
+      first.unmount()
+      render(<ChatView messages={ended} isStreaming={false} />)
+      expect(screen.queryByTestId('thinking-window')).not.toBeInTheDocument()
+      expect(screen.getByTestId('thinking-toggle').closest('.thinking-body')!.outerHTML).toBe(liveHtml)
+    })
+
+    it('shows the full text on expand, in place of the window', () => {
+      render(<ChatView messages={think({ thinkingStreaming: false })} isStreaming={false} />)
+      fireEvent.click(screen.getByTestId('thinking-toggle'))
+      expect(document.querySelector('.thinking-full')!.textContent).toBe(lines)
+    })
+  })
+
   it('surfaces a "[thinking truncated]" marker when the content hit the size cap (#6756)', () => {
     const messages: ChatViewMessage[] = [
       { id: 'msg-1-thinking-0', type: 'thinking', content: 'capped reasoning', thinkingStreaming: false, thinkingTruncated: true, timestamp: Date.now() },
@@ -423,10 +476,13 @@ describe('ChatView', () => {
     expect(screen.queryByTestId('working-indicator')).not.toBeInTheDocument()
   })
 
-  it('shows scroll-to-bottom button when scrolled up', () => {
+  it('shows scroll-to-bottom button when scrolled up', async () => {
     const messages = makeMessages(3)
     render(<ChatView messages={messages} isStreaming={false} />)
     const container = screen.getByTestId('chat-messages')
+    // #8514 — let the mount pin's frame pass: while it is held the component is
+    // 'keeping the view at the bottom' and a same-position event reads as growth.
+    await act(async () => { await new Promise(r => setTimeout(r, 50)) })
 
     // Simulate scroll event with user scrolled up
     Object.defineProperty(container, 'scrollHeight', { value: 1000, configurable: true })
@@ -491,17 +547,20 @@ describe('ChatView', () => {
 
     // At bottom (scrollHeight - scrollTop - clientHeight < threshold)
     Object.defineProperty(container, 'scrollHeight', { value: 1000, configurable: true })
-    Object.defineProperty(container, 'scrollTop', { value: 560, configurable: true })
+    Object.defineProperty(container, 'scrollTop', { value: 560, writable: true, configurable: true })
     Object.defineProperty(container, 'clientHeight', { value: 400, configurable: true })
     fireEvent.scroll(container)
 
     expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument()
   })
 
-  it('scrolls to bottom when button clicked', () => {
+  it('scrolls to bottom when button clicked', async () => {
     const messages = makeMessages(3)
     render(<ChatView messages={messages} isStreaming={false} />)
     const container = screen.getByTestId('chat-messages')
+    // #8514 — let the mount pin's frame pass: while it is held the component is
+    // 'keeping the view at the bottom' and a same-position event reads as growth.
+    await act(async () => { await new Promise(r => setTimeout(r, 50)) })
 
     // Simulate scrolled up
     Object.defineProperty(container, 'scrollHeight', { value: 1000, configurable: true })
@@ -634,6 +693,44 @@ describe('ChatView', () => {
   // Prove-it-red shape: every case below streams (`isStreaming`) AND lets frames
   // tick between gesture steps. A scroll-up while idle passes on the pre-fix
   // code and proves nothing.
+  // #8514 — the pin's own scroll event is dispatched after the write, and the
+  // list can grow again in between (the live thinking window appears: one step
+  // above SCROLL_THRESHOLD). That self-induced event must not be read as the
+  // reader leaving the bottom.
+  it('a pinned reader stays pinned when the list grows by more than the threshold before the pin\'s scroll event (#8514)', async () => {
+    vi.useFakeTimers()
+    render(<ChatView messages={makeMessages(3)} isStreaming />)
+    const container = screen.getByTestId('chat-messages')
+    let height = 1000
+    let top = 0
+    const viewport = 400
+    Object.defineProperty(container, 'scrollHeight', { get: () => height, configurable: true })
+    Object.defineProperty(container, 'clientHeight', { get: () => viewport, configurable: true })
+    Object.defineProperty(container, 'scrollTop', {
+      get: () => top,
+      set: (v: number) => { top = Math.max(0, Math.min(v, height - viewport)) },
+      configurable: true,
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    expect(top).toBe(600)
+
+    await act(async () => {
+      // A row grows and the pin writes (its scroll event is still pending)...
+      height += 20
+      container.appendChild(document.createTextNode('x'))
+      await vi.advanceTimersByTimeAsync(17)
+      expect(top).toBe(height - viewport)
+      // ...then the window appears (~113px) before that event is dispatched.
+      height += 113
+      container.appendChild(document.createTextNode('y'))
+      fireEvent.scroll(container)
+    })
+    expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    expect(top).toBe(height - viewport)
+    vi.useRealTimers()
+  })
+
   describe('user scroll-up during a live stream (#7399)', () => {
     // A scroll shim that CLAMPS scrollTop to `scrollHeight - clientHeight` the
     // way a real element does. The older tests here write an unclamped
@@ -1687,6 +1784,7 @@ describe('ChatView', () => {
     try {
       render(<ChatView messages={makeMessages(3)} isStreaming={false} />)
       const container = screen.getByTestId('chat-messages')
+      await act(async () => { await new Promise(r => setTimeout(r, 50)) }) // #8514: let the mount pin's frame pass
       Object.defineProperty(container, 'scrollHeight', { value: 1000, configurable: true })
       Object.defineProperty(container, 'scrollTop', { value: 100, writable: true, configurable: true })
       Object.defineProperty(container, 'clientHeight', { value: 400, configurable: true })
@@ -1829,6 +1927,9 @@ describe('ChatView', () => {
     Object.defineProperty(container, 'scrollTop', { value: 1000, writable: true, configurable: true })
     Object.defineProperty(container, 'clientHeight', { value: 400, configurable: true })
     await act(() => { vi.advanceTimersByTime(50) })
+    // #8514: the view sat at the bottom and the browser reported it (the stream pin
+    // judges a later move against the last position it knows).
+    await act(() => { fireEvent.scroll(container) })
 
     // User scrolls up while assistant is still streaming
     container.scrollTop = 100

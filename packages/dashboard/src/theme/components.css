@@ -3904,9 +3904,32 @@ button.sidebar-token-view-session-row:hover {
   font-style: italic;
   cursor: pointer;
   padding: 0;
+  min-height: 44px;
+  min-width: 44px;
 }
 .thinking-toggle:hover {
   color: var(--text-secondary);
+}
+/* #8514: live window — fixed height (THINKING_WINDOW_LINES lines in
+   @chroxy/store-core) so lines arriving never move the transcript. Content is
+   bottom-anchored inside a flex column, so the newest line stays visible and
+   older ones clip off the top. */
+.thinking-window {
+  --thinking-window-lines: 5;
+  box-sizing: border-box;
+  /* border-box: add the 2px of border so the content box holds whole rows */
+  height: calc(var(--thinking-window-lines) * 1.4em + 2 * var(--space-2, 8px) + 2px);
+  padding: var(--space-2, 8px);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm, 6px);
 }
 .thinking-full {
   margin-top: 4px;
