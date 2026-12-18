@@ -109,6 +109,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups, through t
       expect(state().queuedMessages).toHaveLength(0);
       expect(notices().map((n) => n.content)).toEqual([ONE('follow-up Q2')]);
       expect(userRows('follow-up Q2')).toHaveLength(1);
+      expect(userRows('follow-up Q2')[0]!.notSent).toBe('interrupted'); // #9795
     });
 
     it(`F2 (${mode}): sent while cut off, acknowledgement swallowed (pending): no badge, no notice, once`, () => {

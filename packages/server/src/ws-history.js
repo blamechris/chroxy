@@ -1799,7 +1799,47 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
     log.error(`Outgoing queue snapshot failed on session ${sessionId}: ${err?.message || err} -- skipping it`)
     return
   }
-  send(ws, { type: 'outgoing_queue_snapshot', ...snapshot, sessionId })
+  // #9795: the record of how follow-ups left the queue is in memory, capped, and empty
+  // after a restart, while the "not sent" mark lives in the history. A client whose
+  // replay cursor is already past a marked entry would otherwise keep an ordinary
+  // bubble for it for ever, so the durable ids go with the snapshot.
+  const notSent = notSentClientMessageIds(sessionManager.getHistory(sessionId))
+  send(ws, {
+    type: 'outgoing_queue_snapshot',
+    ...snapshot,
+    ...(notSent.length > 0 ? { notSentClientMessageIds: notSent } : {}),
+    sessionId,
+  })
+}
+
+/**
+ * The most `notSentClientMessageIds` one snapshot carries (the protocol schema's bound).
+ * Only the newest 100 marked ids are named: an entry trimmed from the history has no
+ * record at all, and a full replay repairs anything still retained.
+ */
+export const NOT_SENT_IDS_MAX = 100
+
+/**
+ * #9795 -- ids of the history's user messages marked as discarded by a Stop, oldest
+ * first, the newest {@link NOT_SENT_IDS_MAX}. An id the snapshot schema would refuse
+ * (empty or over 128 characters) is left out, so the frame satisfies its own schema.
+ *
+ * @param {Array|undefined} history
+ * @returns {string[]}
+ */
+export function notSentClientMessageIds(history) {
+  if (!Array.isArray(history)) return []
+  const ids = []
+  const seen = new Set()
+  for (const entry of history) {
+    if (!entry || entry.type !== 'message' || entry.messageType !== 'user_input') continue
+    if (!entry.notSentReason) continue
+    const id = entry.messageId
+    if (typeof id !== 'string' || id.length < 1 || id.length > 128 || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return ids.slice(-NOT_SENT_IDS_MAX)
 }
 
 /**

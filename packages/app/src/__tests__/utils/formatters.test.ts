@@ -102,3 +102,15 @@ describe('formatTranscript', () => {
     expect(result).toContain('[System] info');
   });
 });
+
+describe('formatTranscript marks a follow-up a Stop discarded (#9795)', () => {
+  const mkMsg = (overrides: Partial<ChatMessage>): ChatMessage => ({ id: 'test', type: 'response', content: 'default', timestamp: 1, ...overrides });
+  it('a not-sent user message is labelled, with its whole text; an ordinary one is not', () => {
+    const long = 'q'.repeat(300);
+    const result = formatTranscript([
+      mkMsg({ type: 'user_input', content: 'sent' }),
+      mkMsg({ type: 'user_input', content: long, notSent: 'interrupted' }),
+    ]);
+    expect(result === `[You] sent\n\n[You, not sent] ${long}`).toBe(true);
+  });
+});

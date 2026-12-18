@@ -121,6 +121,8 @@ export interface ChatViewMessage {
    * what the user sent (confirming the attachment after submit / on resume).
    */
   attachments?: MessageAttachment[]
+  /** #9795 — mirrored from the store ChatMessage on a `user_input` follow-up a Stop discarded. */
+  notSent?: string
 }
 
 /**
@@ -215,6 +217,8 @@ export function toChatViewMessage(msg: ChatMessage): ChatViewMessage {
     // Gated to `user_input` to match the contract (attachments live only on user
     // messages) — don't thread attachment data onto non-user bubbles.
     ...(msg.type === 'user_input' && msg.attachments?.length ? { attachments: msg.attachments } : {}),
+    // #9795: a follow-up a Stop discarded says so on its bubble.
+    ...(msg.type === 'user_input' && typeof msg.notSent === 'string' ? { notSent: msg.notSent } : {}),
   }
 }
 

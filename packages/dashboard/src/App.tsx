@@ -45,6 +45,7 @@ import {
   deriveComposerDisabledPlaceholder,
   DISCONNECTED_BANNER_FALLBACK,
   deriveRestoreDraftReason,
+  lastSentUserInput,
   type SessionInfo,
 } from '@chroxy/store-core'
 import { useConnectionStore, selectHasRetryTarget } from './store/connection'
@@ -816,11 +817,8 @@ export function App() {
   // `result` path — or re-surfaces the vanish. Null when the session has no
   // user turn yet, which hides the button rather than rendering a dead one.
   const lastUserInputContent = useMemo(() => {
-    for (let i = storeMessages.length - 1; i >= 0; i--) {
-      const m = storeMessages[i]
-      if (m && m.type === 'user_input') return m.content
-    }
-    return null
+    // #9795: a follow-up a Stop discarded was never sent; Retry resends the last SENT message.
+    return lastSentUserInput(storeMessages)?.content ?? null
   }, [storeMessages])
   const destroySession = useConnectionStore(s => s.destroySession)
   const renameSession = useConnectionStore(s => s.renameSession)

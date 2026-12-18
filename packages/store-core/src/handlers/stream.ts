@@ -380,6 +380,26 @@ export function handleMessage(
     }
   }
 
+  // #9795: a replayed user message the daemon's history marks as discarded by a Stop was
+  // never sent. It is rebuilt as the ordinary bubble, whole text, marked `notSent`; the
+  // one notice per Stop is made at replay end (`settleReplayedDiscardNotices`). A bubble
+  // the client already holds under that id is marked in place instead.
+  // Any non-empty reason counts: a reason a later daemon version writes must fail towards
+  // "not sent", never towards "sent" (the label does not depend on the reason's value).
+  const notSent = receivingHistoryReplay && msgType === 'user_input'
+    && typeof msg.notSentReason === 'string' && msg.notSentReason.length > 0
+    && stableMessageId !== undefined && stableMessageId.length > 0
+    ? msg.notSentReason
+    : undefined
+  if (notSent !== undefined) {
+    const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
+    if (held) {
+      return held.notSent !== undefined
+        ? empty
+        : { shouldDispatch: false, reconcile: { target: held, patch: { notSent } } }
+    }
+  }
+
   // Replay dedup: skip if an equivalent entry already exists in cache.
   if (receivingHistoryReplay) {
     if (
@@ -415,6 +435,7 @@ export function handleMessage(
 
   const chatMessage: ChatMessage = {
     id: resolvedMessageId,
+    ...(notSent !== undefined ? { notSent } : {}),
     type: msgType as ChatMessage['type'],
     content: isReplayedThinking
       ? msg.content.slice(0, MAX_THINKING_CONTENT_LEN)

@@ -308,4 +308,10 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
         clientMessageId: z.string().min(1).max(128),
         reason: z.enum(['flush', 'interrupted', 'cancelled']),
     })).max(50),
+    // #9795 — ids of the follow-ups the daemon's HISTORY holds marked "not sent" (a Stop
+    // discarded them). Unlike `recentlyDequeued` this survives the record's 50-entry
+    // rollover and a daemon restart, so a client that already holds a bubble for one
+    // (its cursor is past the entry, so the replay will not bring the mark) can mark it.
+    // Newest 100, oldest first. Absent from an older daemon.
+    notSentClientMessageIds: z.array(z.string().min(1).max(128)).max(100).optional(),
 }).passthrough();

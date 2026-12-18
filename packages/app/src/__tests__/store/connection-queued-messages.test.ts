@@ -160,8 +160,8 @@ describe('#5938 — sendCancelQueued', () => {
   });
 });
 
-describe('#5938 — sendInterrupt clears the queue', () => {
-  it('drops queued bubbles + entries (Stop cancels pending follow-ups)', () => {
+describe('#5938/#9795 — sendInterrupt leaves the queue to the daemon', () => {
+  it('sends the frame and leaves the queue and the bubbles exactly as they are (the daemon reports each discard)', () => {
     const socket: FakeSocket = { readyState: OPEN, send: jest.fn() };
     seedSession({
       streamingMessageId: 'live-1',
@@ -180,12 +180,13 @@ describe('#5938 — sendInterrupt clears the queue', () => {
     useConnectionStore.getState().sendInterrupt();
 
     const s = activeState();
-    // Interrupt frame went out; the queue + its phantom bubbles are cleared,
-    // the live response bubble is untouched.
+    // Interrupt frame went out; nothing else changes on this page.
     expect(socket.send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(socket.send.mock.calls[0][0])).toMatchObject({ type: 'interrupt' });
-    expect(s.queuedMessages).toHaveLength(0);
-    expect(s.messages.map((m) => m.id)).toEqual(['live-1']);
+    // #9795: nothing is guessed at the press.
+    expect(s.queuedMessages.map((q) => q.clientMessageId)).toEqual(['q-1', 'q-2']);
+    expect(s.messages.map((m) => m.id)).toEqual(['live-1', 'q-1', 'q-2']);
+    expect(s.messages.map((m) => m.notSent)).toEqual([undefined, undefined, undefined]);
   });
 
   it('leaves messages untouched when there is no queue', () => {

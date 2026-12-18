@@ -79,6 +79,17 @@ export interface QueuedMessagesBuilder {
    */
   reconcileFakedFreshTurn?: (state: FakedFreshTurnState) => FakedFreshTurnPatch | null
   /**
+   * #9795 — `message_dequeued{interrupted}`: the follow-up's input-delivery record is
+   * cancelled, so a retry after a reconnect cannot send a discarded message.
+   */
+  cancelDeliveryFor?: string
+  /**
+   * #9795 — the snapshot's `notSentClientMessageIds`: marks held bubbles the daemon's
+   * history says were not sent, and adds the one notice. Returns the same array when
+   * nothing changes.
+   */
+  reconcileMessages?: (messages: ChatMessage[]) => ChatMessage[]
+  /**
    * #9069 — only `handleMessageDequeued` populates this, and only for
    * `reason: 'interrupted'`. Given the session's state BEFORE `applyTo` removes
    * the entry, returns the patch that records the follow-up as "not sent" in a
@@ -232,6 +243,108 @@ export function buildDiscardNoticeContent(items: { preview: string }[]): string 
   return `Not sent \u2014 Stop discarded ${n} queued message${n === 1 ? '' : 's'}: ${list}`
 }
 
+/** Id prefix of a notice rebuilt after a replay from the discarded follow-ups it holds (#9795). */
+export const REPLAYED_DISCARD_NOTICE_ID_PREFIX = `${QUEUE_DISCARD_NOTICE_ID_PREFIX}replayed-`
+
+/** True when a "Not sent" notice in `messages` already names the follow-up `id`. */
+export function hasDiscardNoticeFor(messages: readonly ChatMessage[], id: string): boolean {
+  return messages.some((m) => isDiscardNotice(m) && m.discardedFollowUps?.some((item) => item.id === id))
+}
+
+/** The reason a Stop gives for a follow-up it discarded (#9795). */
+export const NOT_SENT_INTERRUPTED = 'interrupted'
+
+/**
+ * #9795 — mark the user bubble held for a follow-up a Stop discarded. The bubble keeps
+ * its whole text and says it was not sent. Returns `messages` itself when there is no
+ * such bubble or it is already marked, and never adds or removes a message.
+ */
+export function markFollowUpNotSent(messages: ChatMessage[], id: string | undefined): ChatMessage[] {
+  if (id === undefined) return messages
+  const at = messages.findIndex((m) => m.type === 'user_input' && m.id === id)
+  if (at === -1 || messages[at]!.notSent !== undefined) return messages
+  return messages.map((m, i) => (i === at ? { ...m, notSent: NOT_SENT_INTERRUPTED } : m))
+}
+
+/**
+ * #9795 — the newest user message that WAS sent. A follow-up a Stop discarded is skipped:
+ * a retry or "resend the last message" must never send it as if it were the last thing
+ * the person said. Returns undefined when there is none.
+ */
+export function lastSentUserInput<T extends { type: string; notSent?: string }>(messages: readonly T[]): T | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!
+    if (m.type === 'user_input' && m.notSent === undefined) return m
+  }
+  return undefined
+}
+
+/**
+ * #9795 — once a replay is over, give each Stop whose follow-ups the history marks as
+ * not sent its one "Not sent" notice, worded and previewed like the live one. The
+ * replayed bubbles carry the mark; a notice that already names a follow-up (the live one,
+ * an earlier settle) is not repeated, so this is idempotent.
+ *
+ * Known limits (cosmetic, no message is ever lost or named twice): the grouping can
+ * differ from the live page in three cases. A follow-up cancelled on its own between two
+ * that a later Stop discards splits that Stop into two notices; two Stops with no ordinary
+ * message between them share one notice; and one Stop whose messages arrive in two replay
+ * windows gets one notice per window.
+ *
+ * A Stop's discarded follow-ups all belong to the turn that was running, and a later Stop
+ * needs a new turn, which starts with an unmarked user message: so the unnamed marked
+ * bubbles between two such messages form one group. Its notice sits directly after the
+ * group's last bubble. Returns null when nothing changes.
+ */
+export function settleReplayedDiscardNotices(messages: readonly ChatMessage[]): ChatMessage[] | null {
+  const groups: ChatMessage[][] = []
+  let group: ChatMessage[] = []
+  for (const m of messages) {
+    if (m.type !== 'user_input') continue
+    if (m.notSent === undefined) {
+      group = []
+      continue
+    }
+    if (hasDiscardNoticeFor(messages, m.id)) continue
+    if (group.length === 0) groups.push(group)
+    group.push(m)
+  }
+  if (groups.length === 0) return null
+  const after = new Map<ChatMessage, ChatMessage>()
+  for (const g of groups) {
+    const items = g.map((m) => ({ id: m.id, preview: previewQueuedText(m.content) }))
+    const last = g[g.length - 1]!
+    after.set(last, {
+      id: `${REPLAYED_DISCARD_NOTICE_ID_PREFIX}${g[0]!.id}`,
+      type: 'system',
+      content: buildDiscardNoticeContent(items),
+      timestamp: last.timestamp,
+      discardedFollowUps: items,
+      discardedLastAt: last.timestamp,
+    })
+  }
+  const out: ChatMessage[] = []
+  for (const m of messages) {
+    out.push(m)
+    const notice = after.get(m)
+    if (notice) out.push(notice)
+  }
+  return out
+}
+
+/**
+ * The replay-end hook both clients call (after the swap, beside the reply layout):
+ * settles the notices unless another replay window of the session is still open (its
+ * entries may not have arrived; the last end does it). Returns the new messages or null.
+ */
+export function settleReplayedDiscardNoticesAtReplayEnd(
+  sessionId: string | null | undefined,
+  messages: readonly ChatMessage[],
+): ChatMessage[] | null {
+  if (getReplayWindowDepth(sessionId) > 0) return null
+  return settleReplayedDiscardNotices(messages)
+}
+
 /**
  * #9069 — remember what a local Stop cleared, so the server's per-item
  * `message_dequeued{interrupted}` (which carries no text) can still name it.
@@ -268,6 +381,13 @@ function buildDiscardNotice(clientMessageId: string | undefined) {
         : state.interruptedQueued.find((m) => m.clientMessageId === clientMessageId)
     const entry = live ?? stashed
     const stash = stashed ? state.interruptedQueued.filter((m) => m !== stashed) : state.interruptedQueued
+    // #9795: a notice rebuilt from the daemon's history may already name this follow-up
+    // (the replay arrives before the queue snapshot that reports the same Stop). It is
+    // never named twice; only the entry's leftovers are cleared.
+    if (clientMessageId !== undefined && hasDiscardNoticeFor(state.messages, clientMessageId)) {
+      const messages = markFollowUpNotSent(state.messages, clientMessageId)
+      return messages === state.messages && stash === state.interruptedQueued ? null : { messages, interruptedQueued: stash }
+    }
     const item = { id: clientMessageId, preview: entry ? previewQueuedText(entry.text) : '(text unavailable)' }
 
     let idx = -1
@@ -298,10 +418,12 @@ function buildDiscardNotice(clientMessageId: string | undefined) {
       discardedFollowUps: items,
       discardedLastAt: now,
     }
-    const messages = extend
+    const placed = extend
       ? [...state.messages.slice(0, idx), notice, ...state.messages.slice(idx + 1)]
       : [...state.messages, notice]
-    return { messages, interruptedQueued: stash }
+    // #9795: the sender's own bubble keeps the whole text and is marked "Not sent", the
+    // same as the bubble a rebuild of the transcript brings back.
+    return { messages: markFollowUpNotSent(placed, clientMessageId), interruptedQueued: stash }
   }
 }
 
@@ -447,6 +569,8 @@ export function handleMessageDequeued(
     sessionId: resolveSessionId(msg, activeSessionId),
     // #9069 — only an interrupt (Stop) means "discarded, not sent".
     ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId) } : {}),
+    // #9795 — a discarded follow-up must never be re-sent by a delivery retry.
+    ...(msg.reason === 'interrupted' && clientMessageId !== undefined ? { cancelDeliveryFor: clientMessageId } : {}),
     // #5950 — after removing the dequeued entry, reconcile against the server's
     // authoritative queueLength so any leftover orphan (from a dropped earlier
     // dequeue) is trimmed too. Referential no-op when already in sync.
@@ -484,9 +608,20 @@ export function handleResultQueueReconcile(
 const DEQUEUE_REASONS = ['flush', 'interrupted', 'cancelled'] as const
 type DequeueReason = (typeof DEQUEUE_REASONS)[number]
 
-function parseSnapshotIds(raw: unknown): string[] | null {
+/** The most ids a snapshot list carries, and the longest id (the protocol schema's bounds). */
+const SNAPSHOT_QUEUED_IDS_MAX = 10
+const SNAPSHOT_NOT_SENT_IDS_MAX = 100
+const SNAPSHOT_ID_MAX_LENGTH = 128
+
+/** Valid ids (1 to 128 characters) from a snapshot list, the first `max` of them; the rest is ignored. */
+function parseSnapshotIds(raw: unknown, max: number): string[] | null {
   if (!Array.isArray(raw)) return null
-  return raw.filter((v): v is string => typeof v === 'string' && v.length > 0)
+  const ids: string[] = []
+  for (const v of raw) {
+    if (ids.length >= max) break
+    if (typeof v === 'string' && v.length >= 1 && v.length <= SNAPSHOT_ID_MAX_LENGTH) ids.push(v)
+  }
+  return ids
 }
 
 /**
@@ -524,7 +659,7 @@ export function handleOutgoingQueueSnapshot(
   msg: Record<string, unknown>,
   activeSessionId: string | null,
 ): QueuedMessagesBuilder | null {
-  const listed = parseSnapshotIds(msg.queuedClientMessageIds)
+  const listed = parseSnapshotIds(msg.queuedClientMessageIds, SNAPSHOT_QUEUED_IDS_MAX)
   if (listed === null) return null
   const sessionId = resolveSessionId(msg, activeSessionId)
   if (sessionId && getReplayWindowDepth(sessionId) > 0) return null
@@ -540,6 +675,13 @@ export function handleOutgoingQueueSnapshot(
       reasons.set(clientMessageId, reason as DequeueReason)
     }
   }
+  // #9795 — the daemon's durable list of follow-ups its history marks "not sent". A held
+  // bubble for one of them that is still unmarked (this client's cursor is past the entry,
+  // so no replay brought the mark, and the in-memory record above has rolled over or was
+  // lost in a restart) is marked, and the Stop's notice is made for it unless one names it.
+  const notSentIds = parseSnapshotIds(msg.notSentClientMessageIds, SNAPSHOT_NOT_SENT_IDS_MAX) ?? []
+  // An id the departure record no longer names but the history marks left the queue discarded.
+  for (const id of notSentIds) if (!reasons.has(id)) reasons.set(id, 'interrupted')
   const hasId = (m: QueuedSessionMessage): m is QueuedSessionMessage & { clientMessageId: string } =>
     typeof m.clientMessageId === 'string' && m.clientMessageId.length > 0
   const departed = (current: QueuedSessionMessage[]) =>
@@ -560,6 +702,15 @@ export function handleOutgoingQueueSnapshot(
     )
   return {
     sessionId,
+    ...(notSentIds.length > 0
+      ? {
+          reconcileMessages: (messages: ChatMessage[]) => {
+            let marked = messages
+            for (const id of notSentIds) marked = markFollowUpNotSent(marked, id)
+            return settleReplayedDiscardNotices(marked) ?? marked
+          },
+        }
+      : {}),
     applyTo: (current) => {
       const gone = departed(current)
       const unconfirmed = current.some(

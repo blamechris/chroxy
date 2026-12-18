@@ -815,3 +815,28 @@ describe('useMessageRenderer -- compact resolved prompts + groups (#6894)', () =
     expect(screen.getByTestId('perm-group-count')).toHaveTextContent('×2')
   })
 })
+
+// #9795: Retry resends the last SENT message, never a follow-up a Stop discarded.
+describe('useMessageRenderer — stall Retry skips a discarded follow-up (#9795)', () => {
+  it('resends the last sent user message, not the not-sent one after it', () => {
+    const err = { id: 's1', type: 'error', content: 'No response.', timestamp: 0, code: 'stream_stall' } as ChatMessage
+    const sent = { id: 'u1', type: 'user_input', content: 'the sent question', timestamp: 0 } as ChatMessage
+    const discarded = { id: 'q1', type: 'user_input', content: 'the discarded follow-up', timestamp: 1, notSent: 'interrupted' } as ChatMessage
+    const sendInput = vi.fn()
+    const args = makeArgs({ storeMsgMap: new Map([['s1', err]]), chatTailMessageId: 's1', storeMessages: [sent, discarded, err], sendInput })
+    const { result } = renderHook(() => useMessageRenderer(args))
+    render(<>{result.current({ id: 's1', type: 'error', content: err.content, timestamp: 0, code: 'stream_stall' } as ChatViewMessage)}</>)
+    fireEvent.click(screen.getByTestId('stream-stall-chip-retry'))
+    expect(sendInput).toHaveBeenCalledTimes(1)
+    expect(sendInput).toHaveBeenCalledWith('the sent question')
+  })
+
+  it('no sent user message at all: no Retry is offered for a discarded one', () => {
+    const err = { id: 's1', type: 'error', content: 'No response.', timestamp: 0, code: 'stream_stall' } as ChatMessage
+    const discarded = { id: 'q1', type: 'user_input', content: 'the discarded follow-up', timestamp: 1, notSent: 'interrupted' } as ChatMessage
+    const args = makeArgs({ storeMsgMap: new Map([['s1', err]]), chatTailMessageId: 's1', storeMessages: [discarded, err] })
+    const { result } = renderHook(() => useMessageRenderer(args))
+    render(<>{result.current({ id: 's1', type: 'error', content: err.content, timestamp: 0, code: 'stream_stall' } as ChatViewMessage)}</>)
+    expect(screen.queryByTestId('stream-stall-chip-retry')).toBeNull()
+  })
+})

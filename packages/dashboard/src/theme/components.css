@@ -3986,6 +3986,12 @@ button.sidebar-token-view-session-row:hover {
   text-transform: uppercase;
 }
 
+/* #9795 — a follow-up a Stop discarded: same pill slot as Queued, in the warning hue. */
+.msg-queued-label--not-sent {
+  background: color-mix(in srgb, var(--accent-orange) 22%, transparent);
+  color: var(--accent-orange);
+}
+
 /* #6392 — subtle 1-based send position shown next to the Queued pill when more
    than one follow-up is queued (the flex gap on .msg-queued spaces it). */
 .msg-queued-position {

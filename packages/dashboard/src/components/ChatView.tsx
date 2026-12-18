@@ -152,6 +152,8 @@ export interface ChatViewMessage {
   code?: string
   /** #6632: attachments on a user_input message, for transcript previews. */
   attachments?: MessageAttachment[]
+  /** #9795: a follow-up a Stop discarded before it was sent (the reason); drawn as "Not sent". */
+  notSent?: string
 }
 
 export interface ChatViewProps {
@@ -539,6 +541,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   thinkingTokens,
   attachments,
   queued,
+  notSent,
   onCancelQueued,
   onEditQueued,
   queuePosition,
@@ -564,6 +567,8 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   attachments?: ChatViewMessage['attachments']
   /** #5939: this user_input is held in the server's outgoing queue. */
   queued?: boolean
+  /** #9795: this user_input was discarded by a Stop before it was sent. Wins over `queued`. */
+  notSent?: boolean
   /** #5939: cancel this queued follow-up (stable callback from ChatView). */
   onCancelQueued?: (id: string) => void
   /** #6628: edit this queued follow-up — reopen its text in the composer and
@@ -601,7 +606,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   return (
     <>
       {type !== 'user_input' && icon}
-      <div className={`msg ${TYPE_CLASS[type] || 'assistant'}${isStreaming ? ' streaming' : ''}${queued ? ' queued' : ''}`}>
+      <div className={`msg ${TYPE_CLASS[type] || 'assistant'}${isStreaming ? ' streaming' : ''}${queued && !notSent ? ' queued' : ''}`}>
         {/* #6631: a subtle copy control on assistant responses (not while still
             streaming — copy the finished text). Room for future per-response
             actions alongside it. */}
@@ -633,7 +638,12 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
             )}
           </div>
         )}
-        {queued && (
+        {notSent && type === 'user_input' && (
+          <span className="msg-queued" data-testid={`msg-not-sent-${id}`}>
+            <span className="msg-queued-label msg-queued-label--not-sent">Not sent</span>
+          </span>
+        )}
+        {queued && !notSent && (
           <span className="msg-queued" data-testid={`msg-queued-${id}`}>
             <span className="msg-queued-label">Queued</span>
             {queuePosition != null && (
@@ -704,8 +714,11 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     const positions = new Map<string, number>()
     let n = 0
     for (const m of messages) {
-      if (queuedIds.has(m.id)) positions.set(m.id, ++n)
+      // #9795: a follow-up marked "Not sent" is never counted as waiting in the queue.
+      if (queuedIds.has(m.id) && !(m.type === 'user_input' && m.notSent !== undefined)) positions.set(m.id, ++n)
     }
+    // A single waiting follow-up stays a plain "Queued" (no "#1").
+    if (n < 2) return null
     return positions
   }, [messages, queuedIds])
 
@@ -1630,6 +1643,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
                   thinkingTokens={msg.thinkingTokens}
                   attachments={msg.attachments}
                   queued={queuedIds?.has(msg.id) ?? false}
+                  notSent={msg.type === 'user_input' && msg.notSent !== undefined}
                   queuePosition={queuePositions?.get(msg.id)}
                   onCancelQueued={onCancelQueued}
                   onEditQueued={onEditQueued}

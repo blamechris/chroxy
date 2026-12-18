@@ -96,3 +96,12 @@ describe('isAwaitingFirstOutput (#8703)', () => {
     ).toBe(false)
   })
 })
+
+describe('isAwaitingFirstOutput ignores a discarded follow-up (#9795)', () => {
+  it('a marked follow-up is not the turn start: with only it and no earlier user message the window is closed', () => {
+    const marked = msg('q1', 'user_input', { content: 'discarded', notSent: 'interrupted' })
+    expect(isAwaitingFirstOutput({ ...busy, messages: [marked] })).toBe(false)
+    // The running turn's own user message still opens the window, with the marked one after it.
+    expect(isAwaitingFirstOutput({ ...busy, messages: [user(), marked] })).toBe(true)
+  })
+})

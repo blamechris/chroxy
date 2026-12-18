@@ -458,6 +458,12 @@ export interface ChatMessage {
   discardedFollowUps?: { id?: string; preview: string }[];
   /** #9069 — when that notice was last extended; the coalescing window slides from it. */
   discardedLastAt?: number;
+  /**
+   * #9795 — set on a `user_input` follow-up a Stop discarded before it reached the
+   * provider: why it was not sent (today only `'interrupted'`). The bubble keeps the
+   * whole text and shows a "Not sent" label where a queued one shows "Queued".
+   */
+  notSent?: string;
 }
 
 /**

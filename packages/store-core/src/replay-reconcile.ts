@@ -1502,8 +1502,9 @@ function carriedLiveMessages(
   const queuedIds = new Set(live.queuedMessageIds ?? [])
   let currentTurnStart = 0
   for (let i = discardedPrefix.length - 1; i >= 0; i--) {
-    const row = discardedPrefix[i] as { type?: unknown; id?: unknown } | null
-    if (row?.type === 'user_input' && !(typeof row.id === 'string' && queuedIds.has(row.id))) {
+    const row = discardedPrefix[i] as { type?: unknown; id?: unknown; notSent?: unknown } | null
+    // #9795: a discarded follow-up was typed mid-turn and is no turn start, like a queued one.
+    if (row?.type === 'user_input' && row.notSent === undefined && !(typeof row.id === 'string' && queuedIds.has(row.id))) {
       currentTurnStart = i + 1
       break
     }

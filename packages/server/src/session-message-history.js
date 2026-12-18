@@ -171,6 +171,16 @@ function clipRedacted(value, max) {
   return clipText(redactBounded(typeof value === 'string' ? value : ''), max)
 }
 
+/** #9795: the reasons a history entry can be marked "not sent" (the wire field is `.max(32)`). */
+export const NOT_SENT_REASONS = Object.freeze(['interrupted'])
+
+/**
+ * #9795: what a restored mark this build does not recognise becomes. The entry stays marked
+ * (an unknown value fails towards "not sent", never towards "sent"), but the value itself
+ * is never put on the wire or in a log. Written by a restore only, never by the live writer.
+ */
+export const NOT_SENT_UNKNOWN = 'unknown'
+
 /**
  * Manages per-session message history ring buffers, stream delta accumulation,
  * truncation tracking, and auto-labeling from first user input.
@@ -487,9 +497,30 @@ export class SessionMessageHistory extends EventEmitter {
     if (Array.isArray(history)) {
       const start = Number.isSafeInteger(firstSeq) && firstSeq >= 1 ? firstSeq : 1
       let seq = start
+      let normalised = 0
+      let longestNormalised = 0
       for (const entry of history) {
-        if (entry && typeof entry === 'object') entry._seq = seq
+        if (entry && typeof entry === 'object') {
+          entry._seq = seq
+          // #9795: a restored mark this build knows is kept. Any other truthy value (an
+          // unknown string, one longer than the wire allows, a non-string) becomes the fixed
+          // value 'unknown', so the entry still reads "not sent" and a replay can never put
+          // an unknown or over-long value on the wire. A falsy value is removed.
+          if ('notSentReason' in entry && !NOT_SENT_REASONS.includes(entry.notSentReason)) {
+            if (entry.notSentReason) {
+              const length = typeof entry.notSentReason === 'string' ? entry.notSentReason.length : 0
+              entry.notSentReason = NOT_SENT_UNKNOWN
+              normalised++
+              if (length > longestNormalised) longestNormalised = length
+            } else {
+              delete entry.notSentReason
+            }
+          }
+        }
         seq++
+      }
+      if (normalised > 0) {
+        log.warn(`Restored ${normalised} history entr${normalised === 1 ? 'y' : 'ies'} with an unrecognised not-sent reason for ${sessionId}; kept as "${NOT_SENT_UNKNOWN}" (longest reason ${longestNormalised} characters)`)
       }
       this._seqCounters.set(sessionId, seq)
       const excess = history.length - this._maxHistory
@@ -795,6 +826,38 @@ export class SessionMessageHistory extends EventEmitter {
     // typed input — an older client ignores the field either way.
     if (source === 'daemon') entry.source = 'daemon'
     this.recordHistory(sessionId, 'message', entry)
+  }
+
+  /**
+   * #9795: record that a follow-up the person typed while a turn ran never reached
+   * the provider, because a Stop discarded it from the queue. The user message was
+   * recorded when it was admitted (before it waited in the queue), so without this
+   * every later replay shows it as an ordinary sent message with no reply.
+   *
+   * The entry is marked IN PLACE with `notSentReason` (the reason the queue gave up
+   * the message, today only `'interrupted'`), which travels with the entry on every
+   * replay and into the persisted state. The newest entry with the id wins. No new
+   * seq is issued: a client that already holds the follow-up learns the outcome from
+   * the live `message_dequeued` and `outgoing_queue_snapshot` frames.
+   *
+   * @param {string} sessionId
+   * @param {string} messageId - the follow-up's id (its `clientMessageId`)
+   * @param {string} reason - one of {@link NOT_SENT_REASONS}; anything else is refused
+   * @returns {boolean} true when an entry was newly marked (the caller persists)
+   */
+  markUserInputNotSent(sessionId, messageId, reason) {
+    if (typeof messageId !== 'string' || messageId.length === 0) return false
+    if (!NOT_SENT_REASONS.includes(reason)) return false
+    const history = this._messageHistory.get(sessionId)
+    if (!Array.isArray(history)) return false
+    for (let i = history.length - 1; i >= 0; i--) {
+      const entry = history[i]
+      if (!entry || entry.type !== 'message' || entry.messageType !== 'user_input' || entry.messageId !== messageId) continue
+      if (entry.notSentReason === reason) return false
+      entry.notSentReason = reason
+      return true
+    }
+    return false
   }
 
   /**

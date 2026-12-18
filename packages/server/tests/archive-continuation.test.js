@@ -118,3 +118,34 @@ describe('coerceContinuationSeed', () => {
     assert.deepEqual([c.messagesIncluded, c.messagesTotal, c.name, c.archivedAt], [0, 0, null, null])
   })
 })
+
+describe('buildContinuationSeed leaves out a follow-up a Stop discarded (#9795)', () => {
+  it('a marked user message is not seeded as something the person said; an unmarked one still is', () => {
+    const seed = buildContinuationSeed([
+      user('first question'),
+      { ...user('discarded follow-up'), notSentReason: 'interrupted' },
+      reply('the answer'),
+      user('sent follow-up'),
+    ])
+    assert.equal(seed.messagesTotal, 3)
+    assert.equal(seed.text.includes('discarded follow-up'), false)
+    assert.ok(seed.text.includes('User: first question'))
+    assert.ok(seed.text.includes('User: sent follow-up'))
+    // Nothing but a discarded follow-up: there is no conversation to carry.
+    assert.equal(buildContinuationSeed([{ ...user('only this'), notSentReason: 'interrupted' }]), null)
+  })
+
+  it('any other reason (a restored "unknown", a later version\'s value) is left out too; an unmarked message beside it is kept', () => {
+    const seed = buildContinuationSeed([
+      user('kept question'),
+      { ...user('restored-unknown text'), notSentReason: 'unknown' },
+      { ...user('later-version text'), notSentReason: 'some-later-reason' },
+      reply('the answer'),
+    ])
+    assert.equal(seed.text.includes('restored-unknown text'), false)
+    assert.equal(seed.text.includes('later-version text'), false)
+    assert.ok(seed.text.includes('User: kept question'))
+    assert.equal(seed.messagesTotal, 2)
+  })
+})
+

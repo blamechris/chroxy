@@ -135,6 +135,7 @@ describe('a real reconnect after the daemon dropped queued follow-ups (#9734)', 
       expect(session().queuedMessages).toHaveLength(0)
       expect(noticeTexts()).toEqual([NOT_SENT_ONE('follow-up Q2')])
       expect(userRows('follow-up Q2')).toHaveLength(1)
+      expect(userRows('follow-up Q2')[0]!.notSent).toBe('interrupted') // #9795
     })
 
     it(`F2 (${mode}): a follow-up sent and answered while cut off, acknowledged, ends with no badge, no notice, the follow-up and its reply once each`, () => {

@@ -195,7 +195,8 @@ export function isAwaitingFirstOutput(s: AwaitingFirstOutputState): boolean {
     const m = s.messages[i]
     if (!m) continue
     if (m.type === 'user_input') {
-      if (queued.has(m.id)) continue
+      // #9795: a follow-up a Stop discarded is not the turn's start either.
+      if (queued.has(m.id) || m.notSent !== undefined) continue
       sawUser = true
       break
     }
