@@ -105,6 +105,7 @@ describe('late join of a busy session (#8599)', () => {
       sessionManager: manager,
       reseedActiveAgents: () => {},
       resendPendingQuestions: () => {},
+      sendOutgoingQueueSnapshot: () => {}, // #9734
       resendPendingPermissions: () => {},
     })
     await conversationHandlers.request_full_history(ws, { id: 'late', activeSessionId: 's1' }, { type: 'request_full_history' }, ctx)
@@ -117,7 +118,10 @@ describe('late join of a busy session (#8599)', () => {
     assert.equal(listed.isBusy, true, 'precondition: the server knows the session is busy')
     assert.equal(sent.filter((m) => m.type === 'result').length, 2, 'positive control: the replay carried both prior results')
     assert.deepEqual(sent.filter((m) => m.type === 'agent_idle'), [], 'a replayed old result must not read as the live turn ending')
-    assert.equal(sent[sent.length - 1].type, 'history_replay_end')
+    // #9734: the queue snapshot is the one frame that follows the end frame.
+    const replay = sent.filter((m) => m.type !== 'outgoing_queue_snapshot')
+    assert.equal(replay[replay.length - 1].type, 'history_replay_end')
+    assert.equal(sent[sent.length - 1].type, 'outgoing_queue_snapshot', 'sent after the end frame')
   })
 
   it('an idle session still gets agent_idle after each replayed result (orphan-tool cleanup)', async () => {

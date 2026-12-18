@@ -44,6 +44,7 @@ function makeCtx(sources, extra = {}) {
     ...makeSessionIndexCtx(),
     reseedActiveAgents: createSpy(),
     resendPendingQuestions: createSpy(),
+    sendOutgoingQueueSnapshot: createSpy(), // #9734
     sessionManager: { getSession: createSpy(() => undefined), createSession: createSpy(() => 'new-id') },
     ...extra,
   })

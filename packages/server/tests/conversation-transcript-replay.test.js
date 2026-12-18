@@ -70,6 +70,7 @@ function build(transcript, { ws = makeOpenWs(), readerResult, reader, sourceLoca
     ...makeSessionIndexCtx(),
     reseedActiveAgents: createSpy((_ws, sid) => reseeds.push(sid)),
     resendPendingQuestions: createSpy(), // #7457
+    sendOutgoingQueueSnapshot: createSpy(), // #9734
     scanConversations: createSpy(async () => [{ conversationId: CONV_ID, provider: 'claude', cwd: CONV_CWD, ...(sourceLocator ? { sourceLocator } : {}) }]),
     ...(useStore ? { transcriptSources: [{ provider: 'claude', projectsDir: STORE }] } : {}),
     ...(readerFn ? { readConversationTranscript: readerFn } : {}),

@@ -906,10 +906,17 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
       // frame, and this path ends its own, so it must too. Same single
       // implementation (ws-history's resendPendingPermissionsForSession), which
       // keeps the #8342 session-bound-client guard.
+      // #9734: the outgoing-queue snapshot is its own last link, after the end
+      // frame, so a failed re-send cannot drop it. `targetId` is a LIVE session
+      // here (unlike the conversation transcript above, which has no queue).
       try {
-        ctx.transport.resendPendingPermissions(ws, targetId)
+        try {
+          ctx.transport.resendPendingPermissions(ws, targetId)
+        } finally {
+          ctx.transport.resendPendingQuestions(ws, targetId)
+        }
       } finally {
-        ctx.transport.resendPendingQuestions(ws, targetId)
+        ctx.transport.sendOutgoingQueueSnapshot(ws, targetId)
       }
   }
 }

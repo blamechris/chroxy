@@ -44,6 +44,7 @@ function makeCtx(extra = {}, getSession = () => undefined) {
     ...makeSessionIndexCtx(),
     reseedActiveAgents: createSpy(),
     resendPendingQuestions: createSpy(),
+    sendOutgoingQueueSnapshot: createSpy(), // #9734
     // A session-scoped client may read only the conversation its session runs.
     sessionManager: { getSession: createSpy(getSession), getConversationId: createSpy((sid) => (getSession(sid) ? ID : null)), createSession: createSpy() },
     ...extra,

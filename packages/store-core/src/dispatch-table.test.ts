@@ -2416,6 +2416,149 @@ describe('shared dispatch table', () => {
       expect(msgs[0]!.content).toBe('Not sent \u2014 Stop discarded 2 queued messages: \u201cfirst\u201d, \u201csecond\u201d')
     })
 
+    describe('outgoing_queue_snapshot (#9734)', () => {
+      const conf = (id: string, text: string) => ({ clientMessageId: id, text, queuedAt: 1, status: 'confirmed' as const })
+      const pend = (id: string, text: string) => ({ clientMessageId: id, text, queuedAt: 2, status: 'pending' as const })
+      const snap = (queued: string[], recentlyDequeued: Array<{ clientMessageId: string; reason: string }> = []) => ({
+        type: 'outgoing_queue_snapshot', sessionId: 's1', queuedClientMessageIds: queued, queueLength: queued.length, recentlyDequeued,
+      })
+      const env1 = (queuedMessages: unknown[], messages: unknown[] = []) =>
+        makeAdapter({ sessions: { s1: { sessionId: 's1', messages, queuedMessages } } as never })
+      const notice = (env: ReturnType<typeof makeAdapter>) =>
+        (env.sessions.s1.messages as Array<{ id: string; content: string }>).filter((m) => m.id.startsWith('queue-discarded-'))
+      beforeEach(() => { resetReplayReconcile({ clearCursors: true }) })
+
+      it('is routed by the shared table', () => {
+        expect(dispatch(env1([]), snap([]))).toBe(true)
+      })
+
+      it('a confirmed follow-up the server no longer holds, recorded as interrupted, gives the Stop notice and loses its badge', () => {
+        const env = env1([conf('a', 'first follow-up')])
+        dispatch(env, snap([], [{ clientMessageId: 'a', reason: 'interrupted' }]))
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(notice(env).map((n) => n.content)).toEqual(['Not sent \u2014 Stop discarded 1 queued message: \u201cfirst follow-up\u201d'])
+      })
+
+      it('the same outcome as the live message_dequeued with that reason', () => {
+        const live = env1([conf('a', 'first follow-up')])
+        dispatch(live, { type: 'message_dequeued', sessionId: 's1', clientMessageId: 'a', queueLength: 0, reason: 'interrupted' })
+        const viaSnapshot = env1([conf('a', 'first follow-up')])
+        dispatch(viaSnapshot, snap([], [{ clientMessageId: 'a', reason: 'interrupted' }]))
+        expect(viaSnapshot.sessions.s1.queuedMessages).toEqual(live.sessions.s1.queuedMessages)
+        expect(notice(viaSnapshot).map((n) => n.content)).toEqual(notice(live).map((n) => n.content))
+      })
+
+      it('flush and cancelled leave the queue with no notice', () => {
+        const env = env1([conf('a', 'one'), conf('b', 'two')])
+        dispatch(env, snap([], [{ clientMessageId: 'a', reason: 'flush' }, { clientMessageId: 'b', reason: 'cancelled' }]))
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(notice(env)).toHaveLength(0)
+      })
+
+      it('a follow-up the server still holds keeps its badge, untouched', () => {
+        const kept = conf('a', 'still queued')
+        const env = env1([kept])
+        dispatch(env, snap(['a']))
+        expect(env.sessions.s1.queuedMessages).toEqual([kept])
+        expect(notice(env)).toHaveLength(0)
+      })
+
+      it('two follow-ups, one discarded and one still queued', () => {
+        const env = env1([conf('a', 'gone'), conf('b', 'kept')])
+        dispatch(env, snap(['b'], [{ clientMessageId: 'a', reason: 'interrupted' }]))
+        expect((env.sessions.s1.queuedMessages as Array<{ clientMessageId: string }>).map((m) => m.clientMessageId)).toEqual(['b'])
+        expect(notice(env).map((n) => n.content)).toEqual(['Not sent \u2014 Stop discarded 1 queued message: \u201cgone\u201d'])
+      })
+
+      it('two discarded follow-ups share one notice, as a Stop does while connected', () => {
+        const env = env1([conf('a', 'one'), conf('b', 'two')])
+        dispatch(env, snap([], [{ clientMessageId: 'a', reason: 'interrupted' }, { clientMessageId: 'b', reason: 'interrupted' }]))
+        expect(notice(env).map((n) => n.content)).toEqual(['Not sent \u2014 Stop discarded 2 queued messages: \u201cone\u201d, \u201ctwo\u201d'])
+      })
+
+      const snapC = (queued: string[], recentlyDequeued: Array<{ clientMessageId: string; reason: string }>) =>
+        snap(queued, recentlyDequeued)
+
+      // The daemon knows nothing about the entry (it restarted, or the record rolled
+      // over): it may have run while the page was away, so it leaves with no notice.
+      it('not in the record at all: it may have run, so it leaves quietly with no notice', () => {
+        const env = env1([conf('a', 'maybe ran')], [{ id: 'a', type: 'user_input', content: 'maybe ran' }])
+        dispatch(env, snapC([], []))
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(notice(env)).toHaveLength(0)
+        expect((env.sessions.s1.messages as Array<{ id: string }>).filter((m) => m.id === 'a')).toHaveLength(1)
+      })
+
+      it('a stale completeness flag from another daemon version changes nothing', () => {
+        const env = env1([conf('a', 'maybe ran')])
+        dispatch(env, { ...snap([], []), recentlyDequeuedComplete: true })
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(notice(env)).toHaveLength(0)
+      })
+
+      it('a pending follow-up with a recorded exit leaves exactly as a confirmed one does (the ack was lost)', () => {
+        const env = env1([pend('p', 'ack lost')])
+        dispatch(env, snapC([], [{ clientMessageId: 'p', reason: 'interrupted' }]))
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(notice(env).map((n) => n.content)).toEqual(['Not sent \u2014 Stop discarded 1 queued message: \u201cack lost\u201d'])
+        const flushed = env1([pend('p', 'ack lost')])
+        dispatch(flushed, snapC([], [{ clientMessageId: 'p', reason: 'flush' }]))
+        expect(flushed.sessions.s1.queuedMessages).toEqual([])
+        expect(notice(flushed)).toHaveLength(0)
+      })
+
+      it('a pending follow-up with no record is left to the send path', () => {
+        const p = pend('p', 'maybe never arrived')
+        {
+          const env = env1([p])
+          dispatch(env, snapC([], []))
+          expect(env.sessions.s1.queuedMessages).toEqual([p])
+          expect(notice(env)).toHaveLength(0)
+        }
+      })
+
+      it('a pending follow-up the server lists becomes confirmed', () => {
+        const env = env1([pend('p', 'ack lost'), conf('c', 'already confirmed')])
+        dispatch(env, snapC(['p', 'c'], []))
+        expect(env.sessions.s1.queuedMessages).toEqual([
+          { clientMessageId: 'p', text: 'ack lost', queuedAt: 2, status: 'confirmed' },
+          conf('c', 'already confirmed'),
+        ])
+      })
+
+      it('a reconnect with nothing queued changes nothing (same references)', () => {
+        const env = env1([])
+        const before = JSON.stringify(env.sessions.s1)
+        dispatch(env, snap([]))
+        expect(JSON.stringify(env.sessions.s1)).toBe(before)
+      })
+
+      it('a frame arriving during a replay window changes nothing', () => {
+        const env = env1([conf('a', 'one')])
+        reconcileReplayStart('s1', true, env.sessions.s1!.messages)
+        dispatch(env, snap([], [{ clientMessageId: 'a', reason: 'interrupted' }]))
+        expect((env.sessions.s1.queuedMessages as unknown[]).length).toBe(1)
+        expect(notice(env)).toHaveLength(0)
+        reconcileReplayEnd('s1', env.sessions.s1.messages)
+        resetReplayReconcile({ clearCursors: true })
+      })
+
+      it('a malformed frame changes nothing', () => {
+        const env = env1([conf('a', 'one')])
+        dispatch(env, { type: 'outgoing_queue_snapshot', sessionId: 's1' })
+        expect((env.sessions.s1.queuedMessages as unknown[]).length).toBe(1)
+      })
+
+      it('another session is untouched', () => {
+        const env = makeAdapter({ sessions: {
+          s1: { sessionId: 's1', messages: [], queuedMessages: [conf('a', 'one')] },
+          s2: { sessionId: 's2', messages: [], queuedMessages: [conf('b', 'two')] },
+        } as never })
+        dispatch(env, snap([], [{ clientMessageId: 'a', reason: 'flush' }]))
+        expect((env.sessions.s2.queuedMessages as unknown[]).length).toBe(1)
+      })
+    })
+
     describe('#9069 notice coalescing + stash', () => {
       const q = (id: string, text: string) => ({ clientMessageId: id, text, queuedAt: 1, status: 'confirmed' as const })
       const deq = (env: ReturnType<typeof makeAdapter>, id: string | undefined) =>

@@ -57,6 +57,7 @@ function makeCtx(overrides = {}) {
     sendSessionInfo: mock.fn(),
     reseedActiveAgents: mock.fn(), // #7340
     resendPendingQuestions: mock.fn(), // #7457
+    sendOutgoingQueueSnapshot: mock.fn(), // #9734
     updatePrimary: mock.fn((sid, cid) => { primaryMap.set(sid, cid) }),
     claimPrimary: mock.fn((sid, cid, o = {}) => {
       const current = primaryMap.get(sid)

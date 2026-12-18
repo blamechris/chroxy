@@ -298,3 +298,28 @@ export const ServerMessageDequeuedSchema = z.object({
   queueLength: z.number().int().nonnegative(),
   reason: z.enum(['flush', 'interrupted', 'cancelled']),
 }).passthrough()
+
+/**
+ * `outgoing_queue_snapshot` (#9734) — what a session's outgoing queue holds, sent
+ * once per subscribe. `message_queued` / `message_dequeued` are live deltas that
+ * are never replayed, so a client that was offline while a queued follow-up left
+ * the queue could not otherwise learn it was gone. `queuedClientMessageIds` lists
+ * the entries now queued that carry an id, in queue order (`queueLength` counts
+ * all of them); `recentlyDequeued` is how recent entries LEFT the queue, newest
+ * last, with the same `reason` a live `message_dequeued` carries. Transient: not
+ * recorded in history and not replayed.
+ *
+ * Bounds mirror the server: the queue holds at most 10 entries
+ * (`OUTGOING_QUEUE_MAX`), the record at most 50 (`RECENT_DEQUEUES_MAX`), and a
+ * client message id is at most 128 characters.
+ */
+export const ServerOutgoingQueueSnapshotSchema = z.object({
+  type: z.literal('outgoing_queue_snapshot'),
+  sessionId: z.string(),
+  queuedClientMessageIds: z.array(z.string().min(1).max(128)).max(10),
+  queueLength: z.number().int().nonnegative(),
+  recentlyDequeued: z.array(z.object({
+    clientMessageId: z.string().min(1).max(128),
+    reason: z.enum(['flush', 'interrupted', 'cancelled']),
+  })).max(50),
+}).passthrough()

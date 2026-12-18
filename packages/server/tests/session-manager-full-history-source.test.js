@@ -491,6 +491,7 @@ describe('#8348 -- the JSONL rebuild keeps the saved permission outcomes', () =>
       sessionManager: mgr,
       reseedActiveAgents: () => {},
       resendPendingQuestions: () => {},
+      sendOutgoingQueueSnapshot: () => {}, // #9734
       resendPendingPermissions: () => {},
     })
     await conversationHandlers.request_full_history(

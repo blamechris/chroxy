@@ -180,6 +180,7 @@ describe('request_full_history', () => {
       ...makeSessionIndexCtx(),
       reseedActiveAgents: createSpy(),
       resendPendingQuestions: createSpy(),
+      sendOutgoingQueueSnapshot: createSpy(), // #9734
       resendPendingPermissions: createSpy(),
       sessionManager: {
         getSession: () => ({ session: {}, cwd: '/tmp/x', name: 'S' }),
