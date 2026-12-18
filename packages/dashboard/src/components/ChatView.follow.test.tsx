@@ -15,7 +15,8 @@
  * 353 px viewport; the thinking window then adds 102 px while the working strip
  * takes 20 px off the viewport (1454 / 333), a 122 px gap.
  */
-import { describe, it, expect, afterEach, beforeEach } from 'vitest'
+import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
+import { useState } from 'react'
 import { render, screen, fireEvent, cleanup, act } from '@testing-library/react'
 import { ChatView, type ChatViewMessage } from './ChatView'
 
@@ -604,5 +605,141 @@ describe('the stream pin\'s baseline (#8514)', () => {
     await settleThenFrame()
     expect(scroller.writes).toBe(writes)
     expect(scroller.top).toBe(BOTTOM - 10)
+  })
+})
+
+// ---- what the clamp rule reads: the range recorded at each write (#8514) -----
+
+describe('the range the clamp rule compares against (#8514)', () => {
+  it('a pin write records the range it wrote at: a shrink before its own scroll event is delivered is still a clamp', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    scroller.layout({ height: 4100 })
+    await mutate(container) // the pin writes 3700
+    expect(scroller.top).toBe(3700)
+    await runFrame()
+    await act(async () => { fireEvent.keyDown(container, { key: 'PageUp' }) })
+    expect(controlShowing()).toBe(true)
+    // The list shrinks below the grown size (range 3650, above the 3600 of the last event); the position clamps.
+    scroller.layout({ height: 4050 })
+    expect(scroller.top).toBe(3650)
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(false)
+  })
+
+  it('only an event AT the bottom can be a clamp: a 25 px step up in the frame of a shrink does not resume', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    await act(async () => { fireEvent.wheel(container, { deltaY: -300 }) })
+    expect(controlShowing()).toBe(true)
+    // Range 3550 (smaller than the 3600 last seen); the position 25 px short of the new bottom.
+    scroller.layout({ height: 3950, top: 3525 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+  })
+})
+
+// A null previous range cannot be reached after mount: `scrollToBottomNow` runs in
+// the mount effect (before any scroll event can be dispatched) and records the
+// range, and `handleScroll` records it before it branches. So there is no order of
+// events in which a reader who has left meets the resume rule with a null previous
+// range, and no test for "null counts as a clamp" is possible.
+
+// ---- the compensation and search writes record the range too (#8514) ---------
+
+describe('the range recorded by the compensation and search writes (#8514)', () => {
+  const ROW_HEIGHT = 80
+  const VIEWPORT = 400
+  const TOTAL = 200
+  let scrollHeightNow = TOTAL * ROW_HEIGHT // range 15600
+  const rowHeights = new Map<string, number>()
+  const spies: Array<{ mockRestore: () => void }> = []
+
+  beforeEach(() => {
+    scrollHeightNow = TOTAL * ROW_HEIGHT
+    rowHeights.clear()
+    spies.push(
+      vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockImplementation(function (this: HTMLElement) {
+        const key = this.getAttribute('data-row-key')
+        return key && rowHeights.has(key) ? (rowHeights.get(key) as number) : ROW_HEIGHT
+      }),
+      vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(VIEWPORT),
+      vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => scrollHeightNow),
+    )
+  })
+  afterEach(() => { while (spies.length) spies.pop()!.mockRestore() })
+
+  function setTop(el: HTMLElement, value: number) {
+    Object.defineProperty(el, 'scrollTop', { value, writable: true, configurable: true })
+  }
+
+  /** A reader parked 200 px above the bottom of a long, windowed list, marked as having left. */
+  async function parkedReader() {
+    render(<ChatView messages={makeMessages(TOTAL)} isStreaming={false} />)
+    const container = screen.getByTestId('chat-messages')
+    await runFrame() // the mount write's frame
+    setTop(container, 15400)
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+    return container
+  }
+
+  /** Grow a mounted row above the viewport and fire its observer: the compensation write adds `by` to scrollTop. */
+  async function growRowAbove(by: number) {
+    const target = Array.from(observers).find(o => o.targets.some(t => {
+      const key = t.getAttribute('data-row-key')
+      const idx = key ? Number(key.replace('msg-', '')) : -1
+      return idx >= 160 && idx <= 166
+    }))
+    expect(target).toBeTruthy()
+    const row = target!.targets.find(t => t.getAttribute('data-row-key'))!
+    rowHeights.set(row.getAttribute('data-row-key')!, ROW_HEIGHT + by)
+    await act(async () => { target!.cb([{}], target!.self) })
+  }
+
+  it('the compensation write records the range it wrote at (an overscroll that settles back is not a clamp)', async () => {
+    const container = await parkedReader()
+    scrollHeightNow = 15850 // range 15450 at the moment of the write
+    await growRowAbove(100)
+    expect(container.scrollTop).toBe(15500)
+    setTop(container, 15450)
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+  })
+
+  it('the early return for the compensation write\'s own scroll event records the range it saw', async () => {
+    const container = await parkedReader()
+    await growRowAbove(100)
+    expect(container.scrollTop).toBe(15500)
+    scrollHeightNow = 15850 // range 15450 when the write's own event arrives
+    await act(async () => { fireEvent.scroll(container) })
+    setTop(container, 15450)
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+  })
+
+  it('the search write records the range it wrote at', async () => {
+    function Harness() {
+      const [sig, setSig] = useState(0)
+      return (
+        <>
+          <button data-testid="summon" onClick={() => setSig(n => n + 1)}>summon</button>
+          <ChatView messages={makeMessages(TOTAL)} isStreaming={false} openSearchSignal={sig} />
+        </>
+      )
+    }
+    render(<Harness />)
+    const container = screen.getByTestId('chat-messages')
+    await runFrame()
+    setTop(container, 15400)
+    await act(async () => { fireEvent.scroll(container) }) // the last event saw range 15600
+    scrollHeightNow = 13400 // range 13000 when the jump is written
+    await act(async () => { fireEvent.click(screen.getByTestId('summon')) })
+    await act(async () => { fireEvent.change(screen.getByTestId('transcript-search-input'), { target: { value: 'Message 150' } }) })
+    await runFrame()
+    await runFrame() // the follow-up jump and its flag-clearing frame
+    expect(container.scrollTop).toBeGreaterThan(13000)
+    expect(controlShowing()).toBe(true)
+    setTop(container, 13000) // moved up to exactly the bottom of the range the jump saw
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
   })
 })
