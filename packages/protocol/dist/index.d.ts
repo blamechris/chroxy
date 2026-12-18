@@ -30,9 +30,17 @@ export declare function isDirectoryListingDenial(error: unknown): boolean;
  * Single source of truth so app and dashboard stay in sync with the server.
  */
 export declare const CLIENT_CAPABILITIES: {
-    readonly desktop: readonly ["console", "environment_panel", "agent_monitor", "diff_viewer", "voice_input", "input_context_v1", "permission_outcome_stopped_v1", "history_error_replay_v1", "history_thinking_replay_v1", "history_question_superseded_v1", "history_inflight_reply_v1", "paired_credential_confirmation_v1", "history_tool_input_backfill_v1"];
+    readonly desktop: readonly ["console", "environment_panel", "agent_monitor", "diff_viewer", "voice_input", "input_context_v1", "permission_outcome_stopped_v1", "history_error_replay_v1", "history_thinking_replay_v1", "history_question_superseded_v1", "history_inflight_reply_v1", "paired_credential_confirmation_v1", "history_tool_input_backfill_v1", "mcp_resource_read_v1"];
     readonly mobile: readonly ["push_notifications", "biometric_lock", "voice_input", "live_activity", "input_context_v1", "permission_outcome_stopped_v1", "history_error_replay_v1", "history_thinking_replay_v1", "history_question_superseded_v1", "history_inflight_reply_v1", "paired_credential_confirmation_v1", "history_tool_input_backfill_v1"];
 };
+/**
+ * #6975: the most characters of an MCP resource's text the daemon returns for one
+ * `mcp_resource_read`. Half of the 100,000-character `data` cap of one `input`
+ * message (`InputSchema`), so the text plus a source line, whatever the person types
+ * around it and other attachments still fit one message. Text over it is refused,
+ * never cut. The same figure bounds a terminal excerpt in the dashboard.
+ */
+export declare const MCP_RESOURCE_TEXT_MAX_CHARS = 50000;
 /**
  * Minimum protocol version the server will accept from clients.
  * Clients below this version are rejected during auth.

@@ -305,6 +305,7 @@ function _isSecureRequest(req) {
  *   { type: 'read_file', path }                       — request file content for file viewer
  *   { type: 'write_file', path, content }              — write file content (path validated, 5MB limit)
  *   { type: 'memory_read', requestId? }                 — request the effective merged CLAUDE.md memory stack + auto-memory descriptor (#6864, epic #6760); no client-supplied path (server-chosen locations only)
+ *   { type: 'mcp_resource_read', server, uri, requestId, sessionId? } — read ONE MCP resource the session's own listing offers (#6975), so the `@`-picker attaches its text; answered by `mcp_resource_content`, only to a client that advertised `mcp_resource_read_v1`; a bound token reads only through its own session
  *   { type: 'list_slash_commands' }                     — request available slash commands
  *   { type: 'list_agents' }                             — request available custom agents
  *   { type: 'get_agent_detail', name, source, sessionId?, requestId? } — request ONE custom agent's definition (#6777); name+source select an entry of the `list_agents` listing, never a path; authorised exactly as `list_agents`
@@ -517,6 +518,7 @@ function _isSecureRequest(req) {
  *   { type: 'git_unstage_result', error }                — git unstage result
  *   { type: 'write_file_result', path, error }           — write file result
  *   { type: 'append_memory_result', path, created, error } — `#`-quick-append ack (#6861)
+ *   { type: 'mcp_resource_content', requestId, server, uri, sessionId?, text, mimeType?, omittedBinaryParts?, error, code? } — reply to `mcp_resource_read` (#6975): the resource's text (bounded, never cut) or the reason it could not be read; text and error are never both non-null
  *   { type: 'memory_stack_result', entries, memoryFile, error, requestId? } — reply to `memory_read` (#6864, epic #6760): ordered global/project/local CLAUDE.md stack with per-file provenance (+ recursively-resolved @imports, path-confined to the session cwd + ~/.claude) plus the auto-generated MEMORY.md descriptor. Server-only for v1 — no client handler yet; the dashboard/mobile memory-panel consumers are the sibling slices #6867/#6870
  *   { type: 'log_entry', component, level, message, timestamp, sessionId? }    — server log entry for dashboard
  *   { type: 'session_activity', sessionId, isBusy, lastCost } — session busy/idle state change

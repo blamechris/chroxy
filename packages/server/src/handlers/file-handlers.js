@@ -3,13 +3,15 @@
  *
  * Handles: list_directory, check_git_repo, browse_files, list_files, read_file, write_file,
  *          get_diff, git_status, git_branches, git_stage, git_unstage,
- *          git_commit, git_create_pr, list_slash_commands, list_agents, get_agent_detail
+ *          git_commit, git_create_pr, list_slash_commands, list_agents, get_agent_detail,
+ *          mcp_resource_read
  */
 import { resolveSession, sendError } from '../handler-utils.js'
 import { authorizedFor } from '../connection-authority.js'
 import { loggerForSession } from '../logger.js'
 import { isBoundClient } from '../environments/authority.js'
 import { buildAgentDetailReply } from '../ws-file-ops/agent-detail-reply.js'
+import { readListedMcpResource } from '../mcp-resource-read.js'
 
 /**
  * #6541 — file/git MUTATION gate: reject pairing-bound (share-a-session) tokens.
@@ -226,6 +228,55 @@ function handleGetAgentDetail(ws, client, msg, ctx) {
   ctx.services.fileOps.getAgentDetail(ws, entry?.cwd || null, sid, { name: msg.name, source: msg.source, requestId: msg.requestId }, opts)
 }
 
+/** A client that can take the `mcp_resource_content` reply says so in its `auth` capabilities (#6975). */
+const CAPABILITY_MCP_RESOURCE_READ = 'mcp_resource_read_v1'
+
+/**
+ * #6975 — read one MCP resource the session offers, for the `@`-picker.
+ *
+ * Authority: the same own-session rule as `set_mcp_server_enabled`. `resolveSession`
+ * resolves only the connection's own session for a session-scoped (pairing-bound)
+ * token, so a bound token naming another session gets the same `session_not_found`
+ * refusal a missing session gets: no signal about which sessions exist. The read
+ * itself is confined to a (server, uri) pair the session's own listing offers
+ * (`readListedMcpResource`), so it is no route to an arbitrary URI.
+ *
+ * A client that did not advertise `mcp_resource_read_v1` is answered with an
+ * `error` frame carrying its `requestId` and is never sent the reply type, so an
+ * older client never receives a frame it cannot parse. Every other outcome, success
+ * or refusal, is one `mcp_resource_content` frame echoing the request.
+ */
+async function handleMcpResourceRead(ws, client, msg, ctx) {
+  const requestId = typeof msg?.requestId === 'string' ? msg.requestId : ''
+  if (client?.clientCapabilities?.has?.(CAPABILITY_MCP_RESOURCE_READ) !== true) {
+    sendError(ws, requestId || undefined, 'MCP_RESOURCE_CLIENT_UNSUPPORTED',
+      'This client cannot receive MCP resource content.', undefined, ctx)
+    return
+  }
+  const server = typeof msg?.server === 'string' ? msg.server : ''
+  const uri = typeof msg?.uri === 'string' ? msg.uri : ''
+  const reply = (fields) => ctx.transport.send(ws, { type: 'mcp_resource_content', requestId, server, uri, ...fields })
+
+  const entry = resolveSession(ctx, msg, client)
+  if (!entry?.session) {
+    reply({ text: null, error: 'No active session.', code: 'session_not_found' })
+    return
+  }
+  const sessionId = msg.sessionId || client.activeSessionId
+  const result = await readListedMcpResource(entry.session, { server, uri })
+  if (!result.ok) {
+    reply({ ...(sessionId ? { sessionId } : {}), text: null, error: result.error, code: result.code })
+    return
+  }
+  reply({
+    ...(sessionId ? { sessionId } : {}),
+    text: result.text,
+    ...(result.mimeType ? { mimeType: result.mimeType } : {}),
+    ...(result.omittedBinaryParts > 0 ? { omittedBinaryParts: result.omittedBinaryParts } : {}),
+    error: null,
+  })
+}
+
 export const fileHandlers = {
   list_directory: handleListDirectory,
   check_git_repo: handleCheckGitRepo,
@@ -245,4 +296,5 @@ export const fileHandlers = {
   list_slash_commands: handleListSlashCommands,
   list_agents: handleListAgents,
   get_agent_detail: handleGetAgentDetail,
+  mcp_resource_read: handleMcpResourceRead,
 }

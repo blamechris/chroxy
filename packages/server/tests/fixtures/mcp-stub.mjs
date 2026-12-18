@@ -132,6 +132,16 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     reply(msg.id, { resources: resources || [] })
   } else if (msg.method === 'resources/read') {
     const uri = msg.params?.uri
+    // #6975: MCP_STUB_READ_RESULT (JSON) replaces the whole resources/read result,
+    // so a test or a smoke can serve a blob, several parts or oversized text.
+    if (process.env.MCP_STUB_READ_RESULT) {
+      reply(msg.id, JSON.parse(process.env.MCP_STUB_READ_RESULT))
+      return
+    }
+    if (process.env.MCP_STUB_READ_ERROR === '1') {
+      replyError(msg.id, -32002, 'stub: resource unavailable')
+      return
+    }
     reply(msg.id, { contents: [{ uri, mimeType: 'text/plain', text: `CONTENT:${uri}` }] })
   }
 })
