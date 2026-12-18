@@ -489,6 +489,9 @@ export function sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBu
   // entry an older run wrote without the field (classified by its message id),
   // so the client rebuilds the thinking bubble the live stream showed rather than
   // an answer. One classifier; the client reads the field and derives nothing.
+  // #8282: the wire carries only what the classifier says ('thinking' or no field), never a
+  // stored value: a kind this build does not know, or one over the schema's bound, stays off it.
+  if (wireEntry.type === 'message') delete wireEntry.kind
   if (streamKindOf(entry) === 'thinking') wireEntry.kind = 'thinking'
   // #8503: a `permission_outcome` carries the tool input its prompt was shown with
   // (already sanitized and capped when recorded). A restored entry whose `input`

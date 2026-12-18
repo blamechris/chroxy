@@ -7,6 +7,7 @@ import { SessionManager } from '../src/session-manager.js'
 import { SessionMessageHistory, streamKindOf } from '../src/session-message-history.js'
 import { BaseSession } from '../src/base-session.js'
 import { sendHistoryEntry } from '../src/ws-history.js'
+import { historyWireEntry } from '../src/history-page.js'
 import { ServerMessageSchema } from '@chroxy/protocol'
 
 /**
@@ -162,7 +163,7 @@ describe('a state file from before the field (#8282)', () => {
     const restored = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: '/tmp', stateFilePath: file })
     managers.push(restored)
     const sid = restored.restoreState()
-    return { restored, sid }
+    return { restored, sid, file }
   }
   const resp = (messageId, content, extra = {}) => ({ type: 'message', messageType: 'response', content, messageId, timestamp: 1, ...extra })
 
@@ -182,23 +183,82 @@ describe('a state file from before the field (#8282)', () => {
     assert.equal(frameOf(byId(back, 't1')).kind, undefined)
   })
 
-  it('an unknown or damaged kind keeps the entry and reads as a reply; it never reaches the wire', () => {
-    const long = 'k'.repeat(64)
+  it('a kind of valid shape (1 to 32 characters) is kept as stored, known or not; the wire never carries an unknown one', () => {
+    const edge = 'k'.repeat(32)
     const { restored, sid } = restoreFrom([
-      resp('u1', 'later-version kind', { kind: 'summary' }),
-      resp('u2', 'over-long kind', { kind: long }),
-      resp('u3', 'not a string', { kind: 7 }),
-      resp('u4-thinking-0', 'unknown kind, reasoning id', { kind: 'summary' }),
+      resp('u1', 'later-version kind', { kind: 'later-kind' }),
+      resp('u2', 'edge-length kind', { kind: edge }),
+      resp('u3-thinking-0', 'unknown kind, reasoning id', { kind: 'later-kind' }),
     ])
     const back = restored.getHistory(sid)
-    assert.deepEqual(back.map((e) => e.content), ['later-version kind', 'over-long kind', 'not a string', 'unknown kind, reasoning id'])
-    for (const id of ['u1', 'u2', 'u3']) {
-      assert.equal(streamKindOf(byId(back, id)), undefined, `${id} is a reply`)
+    assert.deepEqual(back.map((e) => e.content), ['later-version kind', 'edge-length kind', 'unknown kind, reasoning id'])
+    assert.equal(byId(back, 'u1').kind, 'later-kind')
+    assert.equal(byId(back, 'u2').kind, edge)
+    // Not overwritten whatever its id; the classifier (what readers and the wire use) reads it as a reply.
+    assert.equal(byId(back, 'u3-thinking-0').kind, 'later-kind')
+    for (const id of ['u1', 'u2', 'u3-thinking-0']) {
+      assert.equal(streamKindOf(byId(back, id)), id === 'u3-thinking-0' ? 'thinking' : undefined)
+    }
+    for (const id of ['u1', 'u2']) {
       const frame = frameOf(byId(back, id))
       assert.equal('kind' in frame, false, `${id} sends no kind`)
-      assert.equal(ServerMessageSchema.safeParse(frame).success, true, `${id} still validates`)
+      assert.equal(ServerMessageSchema.safeParse(frame).success, true)
     }
-    assert.equal(byId(back, 'u4-thinking-0').kind, 'thinking')
+  })
+
+  it('a later version\'s kind survives a restore and the next save (downgrade round trip), replay and page send none', () => {
+    const { restored, sid, file } = restoreFrom([resp('u1', 'later-version kind', { kind: 'later-kind' })])
+    const entry = byId(restored.getHistory(sid), 'u1')
+    restored.destroyAll() // the save
+    const saved = JSON.parse(readFileSync(file, 'utf8')).sessions[0].history
+    assert.equal(byId(saved, 'u1').kind, 'later-kind')
+    const page = historyWireEntry(entry, restored._history)
+    assert.equal('kind' in page, false)
+    assert.equal(ServerMessageSchema.safeParse({ ...page }).success, true)
+    assert.equal('kind' in frameOf(entry), false)
+  })
+
+  it('a kind that can never be valid is removed and the entry kept; with a reasoning id it then reads as reasoning', () => {
+    const { restored, sid } = restoreFrom([
+      resp('i1', 'non-string', { kind: 7 }),
+      resp('i2', 'empty', { kind: '' }),
+      resp('i3', 'too long', { kind: 'k'.repeat(33) }),
+      resp('i4-thinking-0', 'invalid kind, reasoning id', { kind: 'k'.repeat(33) }),
+    ])
+    const back = restored.getHistory(sid)
+    assert.equal(back.length, 4, 'nothing is dropped')
+    for (const id of ['i1', 'i2', 'i3']) {
+      assert.equal('kind' in byId(back, id), false, `${id} has no kind`)
+      assert.equal(streamKindOf(byId(back, id)), undefined)
+      assert.equal(ServerMessageSchema.safeParse(frameOf(byId(back, id))).success, true)
+    }
+    assert.equal(byId(back, 'i4-thinking-0').kind, 'thinking')
+  })
+})
+
+describe('the history page sends the classifier\'s kind, never the stored one (#8282)', () => {
+  const h = new SessionMessageHistory()
+  const resp = (messageId, extra = {}) => ({ type: 'message', messageType: 'response', content: 'text', messageId, timestamp: 1, ...extra })
+  const page = (entry) => historyWireEntry(entry, h)
+
+  it('old-shape reasoning ids (-thinking-<n>, -thinking) go out as thinking; a reply has no kind key', () => {
+    assert.equal(page(resp('t-thinking-3')).kind, 'thinking')
+    assert.equal(page(resp('t-thinking')).kind, 'thinking')
+    assert.equal('kind' in page(resp('t')), false)
+  })
+
+  it('an unknown, over-long or non-string stored kind never reaches the page, and the frame validates', () => {
+    for (const kind of ['later-kind', 'k'.repeat(64), 7, '']) {
+      const wire = page(resp('t', { kind }))
+      assert.equal('kind' in wire, false, `kind ${String(kind).slice(0, 8)} stays off`)
+      assert.equal(ServerMessageSchema.safeParse(wire).success, true)
+    }
+    assert.equal(page(resp('t-thinking-0', { kind: 'k'.repeat(64) })).kind, 'thinking')
+  })
+
+  it('an oversized entry that is shortened keeps the classifier\'s kind', () => {
+    const wire = page(resp('t-thinking-0', { content: 'x'.repeat(200 * 1024), kind: 'later-kind' }))
+    assert.equal(wire.kind, 'thinking')
   })
 })
 
