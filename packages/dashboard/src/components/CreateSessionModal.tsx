@@ -478,10 +478,10 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
 
   // Merge autocomplete with known cwds, deduplicate and sort
   const suggestions = useMemo(() => {
-    const known = knownCwds.filter(p => !cwd || p.toLowerCase().includes(cwd.toLowerCase()))
+    const known = knownCwds.filter(p => !trimmedCwd || p.toLowerCase().includes(trimmedCwd.toLowerCase()))
     const merged = [...new Set([...autocompleteSuggestions, ...known])]
     return merged.sort()
-  }, [knownCwds, autocompleteSuggestions, cwd])
+  }, [knownCwds, autocompleteSuggestions, trimmedCwd])
 
   // #5553: debounced preset lookup for the chosen cwd. Requesting on every
   // keystroke would spam the server, so wait 400ms after the cwd settles. The
@@ -851,7 +851,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     if (tauriInternals) {
       try {
         const selected = await tauriInternals.invoke('pick_directory', {
-          defaultPath: cwd || initialCwd || defaultCwd || undefined,
+          defaultPath: trimmedCwd || initialCwd || defaultCwd || undefined,
         }) as string | null
         if (selected) {
           setCwd(selected)
@@ -874,7 +874,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     returnFocusToBrowseRef.current = true
     setBrowsing(true)
     handleBrowseNavigate(startPath)
-  }, [cwd, lookupCwd, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName])
+  }, [trimmedCwd, lookupCwd, initialCwd, defaultCwd, handleBrowseNavigate, nameManuallyEdited, suggestName])
 
   // #9776: Browse is unmounted while the folder browser is open, so closing the
   // browser (Select or Cancel) remounts it and focus is put back on it. Browse, not
@@ -1087,7 +1087,7 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
               Browse...
             </button>
           </div>
-          {cwd && !cwdTooLong && !suggestions.includes(cwd) && (
+          {trimmedCwd && !cwdTooLong && !suggestions.includes(trimmedCwd) && (
             <span className="cwd-hint">New directory — session will start here</span>
           )}
           {showBrowseNote && (

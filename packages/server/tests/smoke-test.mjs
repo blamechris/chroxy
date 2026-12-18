@@ -286,15 +286,21 @@ async function run() {
       // React's error is thrown, so it lands in `pageErrors`; a logged one lands in
       // `consoleErrors`. Both are read here, or the check cannot see the fault.
       if (cwdInput) {
-        const reactErrors = () => [...consoleErrors, ...pageErrors].filter(e => /Maximum update depth|Minified React error/i.test(e))
-        const before = reactErrors().length
+        const isReactError = e => /Maximum update depth|Minified React error/i.test(e)
+        const consoleBefore = consoleErrors.length
+        const pageBefore = pageErrors.length
         const typed = '/' + 'a'.repeat(299)
         const pasted = '/' + 'b'.repeat(4999)
         const problems = { typed: [], pasted: [], flagged: [] }
         for (let rep = 1; rep <= 3; rep++) {
           if (rep > 1) {
             await page.keyboard.press('Escape')
-            await page.waitForTimeout(300)
+            // the dialog must really be gone, or this repetition would reuse it
+            const closed = await page.waitForSelector('.modal-overlay', { state: 'detached', timeout: 3000 }).then(() => true, () => false)
+            if (!closed) {
+              for (const k of Object.keys(problems)) problems[k].push(`run ${rep}: dialog did not close between repetitions`)
+              break
+            }
             await page.keyboard.press('Control+n')
             await page.waitForTimeout(500)
           }
@@ -316,8 +322,8 @@ async function run() {
           if (!(tooLong && await tooLong.isVisible() && createBtn && await createBtn.isDisabled())) {
             problems.flagged.push(`run ${rep}: message or disabled button missing`)
           }
-          await page.waitForTimeout(1000)
           await field.fill('')
+          await page.waitForTimeout(1000)
         }
         if (problems.typed.length === 0) pass('Folder field keeps all 300 typed characters')
         else fail('Folder field keeps all 300 typed characters', problems.typed.join('; '))
@@ -325,7 +331,7 @@ async function run() {
         else fail('Folder field keeps all 5,000 pasted characters', problems.pasted.join('; '))
         if (problems.flagged.length === 0) pass('A path past the daemon limit is flagged in place and Create is disabled')
         else fail('A path past the daemon limit is flagged in place and Create is disabled', problems.flagged.join('; '))
-        const logged = reactErrors().slice(before)
+        const logged = [...consoleErrors.slice(consoleBefore), ...pageErrors.slice(pageBefore)].filter(isReactError)
         if (logged.length === 0) {
           pass('Typing and pasting a long path logs no React error')
         } else {

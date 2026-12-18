@@ -58,11 +58,11 @@ afterEach(() => {
   for (const fn of [requestDirectoryListing, setDirectoryListingCallback, requestDirectoryListingFor, requestGitRepoCheck, setGitRepoCheckCallback, requestSessionPreset]) fn.mockClear()
 })
 
-function open(onCreate = vi.fn()) {
+function open(onCreate = vi.fn(), knownCwds: string[] = []) {
   let commits = 0
   render(
     <Profiler id="modal" onRender={() => { commits++ }}>
-      <CreateSessionModal open onClose={vi.fn()} onCreate={onCreate} knownCwds={[]} existingNames={[]} />
+      <CreateSessionModal open onClose={vi.fn()} onCreate={onCreate} knownCwds={knownCwds} existingNames={[]} />
     </Profiler>,
   )
   return { onCreate, commits: () => commits }
@@ -218,6 +218,39 @@ describe('a path longer than the daemon accepts (#9792)', () => {
     fireEvent.change(field(), { target: { value: longPath(LIMIT) } })
     fireEvent.click(screen.getByRole('button', { name: 'Create' }))
     expect(onCreate).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('spaces around the typed path change nothing the person sees (#9792)', () => {
+  const KNOWN = ['/home/me/repo', '/home/me/other']
+  const options = () => Array.from(document.querySelectorAll('.cwd-suggestion-path')).map(o => o.textContent)
+  const HINT = /new directory/i
+
+  it.each([
+    ['leading', '          /home/me/repo'],
+    ['trailing', '/home/me/repo          '],
+    ['both', '   /home/me/repo   '],
+  ])('an existing folder with %s spaces shows no hint and the same suggestions as without', (_name, typed) => {
+    open(vi.fn(), KNOWN)
+    fireEvent.change(field(), { target: { value: '/home/me/repo' } })
+    const plain = options()
+    expect(plain).toEqual(['/home/me/repo'])
+    expect(screen.queryByText(HINT)).toBeNull()
+    fireEvent.change(field(), { target: { value: typed } })
+    expect(options()).toEqual(plain)
+    expect(screen.queryByText(HINT)).toBeNull()
+  })
+
+  it('a missing folder with spaces around it still shows the hint', () => {
+    open(vi.fn(), KNOWN)
+    fireEvent.change(field(), { target: { value: '   /home/me/nope  ' } })
+    expect(screen.queryByText(HINT)).not.toBeNull()
+  })
+
+  it('a field of only spaces shows no hint', () => {
+    open(vi.fn(), KNOWN)
+    fireEvent.change(field(), { target: { value: '     ' } })
+    expect(screen.queryByText(HINT)).toBeNull()
   })
 })
 
