@@ -3,8 +3,8 @@
  *
  * Triggered by pressing '?'. Shows all available shortcuts grouped by section.
  */
-import { useEffect } from 'react'
-import { useModalOverlay, isEscapeConsumed } from '../hooks/useModalOverlay'
+import { useEffect, useRef } from 'react'
+import { useModalOverlay, isEscapeConsumed, useFocusTrap, getTabbables, captureOpener, restoreOpener } from '../hooks/useModalOverlay'
 
 export interface ShortcutEntry {
   keys: string
@@ -20,6 +20,26 @@ export interface ShortcutHelpProps {
 
 export function ShortcutHelp({ isOpen, onClose, shortcuts }: ShortcutHelpProps) {
   const { overlayRef: backdropRef, overlayProps } = useModalOverlay<HTMLDivElement>()
+  const panelRef = useRef<HTMLDivElement>(null)
+
+  // aria-modal: Tab and Shift+Tab stay inside the panel (#9775).
+  useFocusTrap(isOpen, backdropRef, panelRef)
+
+  // Move focus into the panel on open and give it back to the opener on close.
+  useEffect(() => {
+    if (!isOpen) return
+    const panel = panelRef.current
+    if (!panel) return
+    const opener = captureOpener()
+    const first = getTabbables(panel)[0]
+    if (first) {
+      first.focus()
+    } else {
+      panel.setAttribute('tabindex', '-1')
+      panel.focus()
+    }
+    return () => restoreOpener(opener, panel)
+  }, [isOpen])
 
   useEffect(() => {
     if (!isOpen) return
@@ -51,6 +71,7 @@ export function ShortcutHelp({ isOpen, onClose, shortcuts }: ShortcutHelpProps) 
   return (
     <div {...overlayProps} className="shortcut-help-overlay" onClick={onClose}>
       <div
+        ref={panelRef}
         className="shortcut-help-panel"
         role="dialog"
         aria-modal="true"
