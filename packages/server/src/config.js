@@ -213,7 +213,7 @@ const CONFIG_SCHEMA = {
   // entries, 30 days, 256 MiB; the oldest records are deleted first.
   sessionArchive: 'object',
   // #7424: the session CI-completion watcher. `{ watch?: boolean, wakeAgent?:
-  // boolean, intervalMs?: number, discoveryIntervalMs?: number,
+  // boolean, wakeOnBackgroundStop?: boolean, intervalMs?: number, discoveryIntervalMs?: number,
   // maxSurveysPerTick?: number, maxConsecutiveWakes?: number }` (#7436 added
   // the per-tick cap). `watch`
   // defaults ON — the daemon periodically surveys each session's PR through the
