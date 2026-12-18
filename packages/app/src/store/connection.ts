@@ -190,8 +190,6 @@ import {
   // immediately without waiting on the round-trip.
   enqueueOptimisticQueuedMessage,
   removeQueuedMessage,
-  stashClearedQueue,
-  markQueuedFollowUpsNotSent,
   // #7603: the one place the container-lost fields are cleared, shared with the
   // dashboard so a dismiss means the same thing on both clients.
   clearContainerLostPatch,
@@ -2276,35 +2274,18 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     const { socket, activeSessionId } = get();
     const payload: Record<string, unknown> = { type: 'interrupt' };
     if (activeSessionId) payload.sessionId = activeSessionId;
-    // #5938 — Stop clears the outgoing queue too (server policy #5936: a
-    // deliberate interrupt cancels pending follow-ups rather than auto-firing
-    // them). Drop the queued bubbles + entries optimistically so they don't
-    // linger as phantom "sent" messages; the server's per-item
-    // message_dequeued{interrupted} then no-ops against the cleared queue.
-    if (activeSessionId && get().sessionStates[activeSessionId]) {
-      const queued = get().sessionStates[activeSessionId].queuedMessages ?? [];
-      if (queued.length > 0) {
-        const queuedIds = new Set(queued.map((q) => q.clientMessageId).filter((id): id is string => !!id));
-        updateSession(activeSessionId, (ss) => ({
-          queuedMessages: [],
-          // #9069 — the server's interrupted dequeues carry no text; keep it for the notice.
-          interruptedQueued: stashClearedQueue(ss.interruptedQueued, queued),
-          // #9795 — keep the bubbles, marked "Not sent", as every other page shows them.
-          messages: markQueuedFollowUpsNotSent(ss.messages, [...queuedIds]),
-          inputDeliveries: [...queuedIds].reduce(
-            (records, id) => cancelInputDelivery(records, id),
-            ss.inputDeliveries,
-          ),
-        }));
-      }
-    }
+    // #5938/#9795 — Stop discards the outgoing queue on the daemon (server policy #5936), and
+    // the daemon says so for each follow-up it discards: `message_dequeued` with reason
+    // `interrupted` has been sent since the queue's first commit (#5941). So nothing is
+    // removed, marked or cleared here, before or without the send: the page that presses Stop
+    // behaves exactly like a page that is only watching. The `interrupted` frame marks the
+    // held bubble "Not sent", takes it out of the queue and adds the one notice.
     if (socket && socket.readyState === WebSocket.OPEN) {
       hapticMedium();
       // #6308: the socket can flip OPEN → CLOSING before this synchronous send, so
       // wsSend can throw and return false. Fall through to the offline queue so the
       // interrupt retries on reconnect instead of reporting a 'sent' that never
-      // reached the server (the optimistic queue-drop above already matches the
-      // offline path's behaviour).
+      // reached the server.
       if (wsSend(socket, payload)) return 'sent';
     }
     return enqueueMessage('interrupt', payload);

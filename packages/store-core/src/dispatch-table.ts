@@ -198,7 +198,7 @@ import {
   mergePermissionModesByProvider,
   type PermissionModesByProvider,
 } from './permission-modes-by-provider'
-import { applyInputAcknowledgement, isRetrySafeNotDispatched, type InputDeliveryMap } from './input-delivery'
+import { applyInputAcknowledgement, cancelInputDelivery, isRetrySafeNotDispatched, type InputDeliveryMap } from './input-delivery'
 import type { ProviderRuntimeInfo } from '@chroxy/protocol'
 import { parseDevPreviewStatus } from './handlers/dev-preview'
 import { findModelEntry } from './model-display'
@@ -1778,6 +1778,12 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
           ;(patch as { messages?: ChatMessage[] }).messages = discard.messages
           ;(patch as { interruptedQueued?: QueuedSessionMessage[] }).interruptedQueued =
             discard.interruptedQueued
+        }
+        if (builder.cancelDeliveryFor) {
+          const cancelled = cancelInputDelivery(ss.inputDeliveries, builder.cancelDeliveryFor)
+          if (cancelled !== ss.inputDeliveries) {
+            ;(patch as { inputDeliveries?: InputDeliveryMap }).inputDeliveries = cancelled
+          }
         }
         if (builder.reconcileMessages) {
           const held = (patch as { messages?: ChatMessage[] }).messages ?? ss.messages

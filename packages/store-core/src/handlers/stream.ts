@@ -22,7 +22,6 @@ import { parseRawStringField } from './_shared'
 import { parseAuthCause } from '../error-presentation'
 import type { SessionPatch } from './_shared'
 import { handleContainerLost } from './session-lifecycle'
-import { NOT_SENT_INTERRUPTED } from './outgoing-queue'
 import { readResultTurnOutcome } from '../turn-outcome-marker'
 import type { TurnOutcomeEvent } from '../turn-outcome-marker'
 
@@ -385,14 +384,19 @@ export function handleMessage(
   // never sent. It is rebuilt as the ordinary bubble, whole text, marked `notSent`; the
   // one notice per Stop is made at replay end (`settleReplayedDiscardNotices`). A bubble
   // the client already holds under that id is marked in place instead.
+  // Any non-empty reason counts: a reason a later daemon version writes must fail towards
+  // "not sent", never towards "sent" (the label does not depend on the reason's value).
   const notSent = receivingHistoryReplay && msgType === 'user_input'
-    && msg.notSentReason === NOT_SENT_INTERRUPTED && stableMessageId !== undefined && stableMessageId.length > 0
-  if (notSent) {
+    && typeof msg.notSentReason === 'string' && msg.notSentReason.length > 0
+    && stableMessageId !== undefined && stableMessageId.length > 0
+    ? msg.notSentReason
+    : undefined
+  if (notSent !== undefined) {
     const held = cachedMessages.find((m) => m.id === stableMessageId && m.type === 'user_input')
     if (held) {
-      return held.notSent === NOT_SENT_INTERRUPTED
+      return held.notSent !== undefined
         ? empty
-        : { shouldDispatch: false, reconcile: { target: held, patch: { notSent: NOT_SENT_INTERRUPTED } } }
+        : { shouldDispatch: false, reconcile: { target: held, patch: { notSent } } }
     }
   }
 
@@ -431,7 +435,7 @@ export function handleMessage(
 
   const chatMessage: ChatMessage = {
     id: resolvedMessageId,
-    ...(notSent ? { notSent: NOT_SENT_INTERRUPTED } : {}),
+    ...(notSent !== undefined ? { notSent } : {}),
     type: msgType as ChatMessage['type'],
     content: isReplayedThinking
       ? msg.content.slice(0, MAX_THINKING_CONTENT_LEN)

@@ -36,13 +36,28 @@ describe('handleMessage: a replayed follow-up marked not sent (#9795)', () => {
     expect('notSent' in r.chatMessage).toBe(false)
   })
 
-  it('a reason this client does not know leaves the ordinary message', () => {
-    const r = handleMessage(marked('q1', 'x', { notSentReason: 'something-new' }), 's1', true, [])
-    expect(r.shouldDispatch).toBe(true)
+  it('a reason this client does not know still marks the bubble not sent (fails towards "not sent")', () => {
+    for (const reason of ['something-new', 'unknown']) {
+      const r = handleMessage(marked('q1', 'x', { notSentReason: reason }), 's1', true, [])
+      expect(r.shouldDispatch).toBe(true)
+      if (!r.shouldDispatch) throw new Error('unreachable')
+      expect(r.chatMessage.type).toBe('user_input')
+      expect(r.chatMessage.content).toBe('x')
+      expect(r.chatMessage.notSent).toBe(reason)
+    }
+  })
+
+  it('an empty reason is not a mark', () => {
+    const r = handleMessage(marked('q1', 'x', { notSentReason: '' }), 's1', true, [])
     if (!r.shouldDispatch) throw new Error('unreachable')
-    expect(r.chatMessage.type).toBe('user_input')
-    expect(r.chatMessage.content).toBe('x')
     expect('notSent' in r.chatMessage).toBe(false)
+  })
+
+  it('an unknown reason also marks a bubble the client already holds', () => {
+    const held: ChatMessage = { id: 'q1', type: 'user_input', content: 'x', timestamp: 1 }
+    const r = handleMessage(marked('q1', 'x', { notSentReason: 'something-new' }), 's1', true, [held])
+    expect(r.shouldDispatch).toBe(false)
+    expect(r.shouldDispatch === false && r.reconcile?.patch).toEqual({ notSent: 'something-new' })
   })
 
   it('a bubble the client already holds under that id is marked in place; a marked one is left alone', () => {
@@ -201,6 +216,28 @@ describe('the snapshot names the follow-ups the daemon history marks not sent (#
     expect(out.filter((m) => m.discardedFollowUps)).toHaveLength(1)
     expect(out.map((m) => m.id)).toEqual(['a', 'queue-discarded-5'])
     expect(out[0]!.notSent).toBe('interrupted')
+  })
+
+  it('honours at most 100 ids, each 1 to 128 characters; the rest is ignored', () => {
+    const many = Array.from({ length: 120 }, (_, i) => `id-${i}`)
+    const b = snap({ notSentClientMessageIds: many })
+    const held = many.map((id) => user(id))
+    const out = b.reconcileMessages!(held)
+    expect(out.filter((m) => m.notSent).length).toBe(100)
+    expect(out.find((m) => m.id === 'id-100')!.notSent).toBeUndefined()
+    const long = 'x'.repeat(129)
+    const exact = 'y'.repeat(128)
+    const out2 = snap({ notSentClientMessageIds: [long, exact, ''] }).reconcileMessages!([user(long), user(exact)])
+    expect(out2.find((m) => m.id === long)!.notSent).toBeUndefined()
+    expect(out2.find((m) => m.id === exact)!.notSent).toBe('interrupted')
+  })
+
+  it('lists at most 10 queued ids; an entry past the tenth counts as departed', () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `q${i}`)
+    const r = handleOutgoingQueueSnapshot({ sessionId: 's', queuedClientMessageIds: ids, queueLength: 12, recentlyDequeued: [] }, 's')!
+    const queue = ids.map((id) => ({ clientMessageId: id, text: id, queuedAt: 1, status: 'confirmed' as const }))
+    const after = r.applyTo!(queue).queuedMessages
+    expect(after.map((q) => q.clientMessageId)).toEqual(ids.slice(0, 10))
   })
 
   it('an older daemon (no field) and a malformed one give no reconcile', () => {
