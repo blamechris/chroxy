@@ -79,6 +79,9 @@ const MAX_HISTORY_TURNS = 50
 // up an unbounded API bill.
 const MAX_TOOL_ROUNDS = 25
 
+// #9782: the sentinel the MCP dispatch race settles on when the turn's Stop ends the wait.
+const STOPPED_MCP_CALL = Symbol('stopped-mcp-call')
+
 // #8559: the assistant turn kept in history when a requested Stop lands before the
 // model streamed any text. The API refuses an empty text block, and leaving the
 // assistant slot out would put the stopped prompt and the next one back to back.
@@ -2165,7 +2168,7 @@ export class ClaudeByokSession extends BaseSession {
         signal,
       })
     } else if (toolName.startsWith(MCP_TOOL_PREFIX)) {
-      dispatchResult = await this._dispatchMcpTool(toolName, effectiveInput)
+      dispatchResult = await this._dispatchMcpTool(toolName, effectiveInput, signal)
     } else {
       dispatchResult = await this._dispatchBuiltinTool({
         toolName,
@@ -2730,13 +2733,40 @@ export class ClaudeByokSession extends BaseSession {
    * mid-call) become is_error:true tool_results — same shape as
    * executeBuiltinTool's catch-all. The session keeps running.
    */
-  async _dispatchMcpTool(toolName, input) {
+  async _dispatchMcpTool(toolName, input, signal) {
+    // #9782: the turn's Stop reaches a call already in flight. The call is handed
+    // the signal so a client that can cancel does (and says so in `info`), and the
+    // wait below ends at once either way, so a server that never answers cannot
+    // hold the turn up. What comes back later is dropped, never recorded.
+    const info = { cancelSent: false }
+    let onAbort = null
     try {
+      if (signal?.aborted) return this._stoppedMcpResult(toolName, { cancelSent: false, sent: false })
       // #4482: pass undefined when the operator didn't set a timeout so
       // MCPFleet.callTool's destructured default (DEFAULT_TOOL_CALL_TIMEOUT_MS)
       // fires — duplicating the constant here would silently desync if
       // MCPClient ever retunes its 30s default.
-      const result = await this._mcpFleet.callTool(toolName, input, this._mcpToolCallTimeoutMs ?? undefined)
+      const call = this._mcpFleet.callTool(
+        toolName,
+        input,
+        this._mcpToolCallTimeoutMs ?? undefined,
+        signal ? { signal, info } : undefined,
+      )
+      let result
+      if (signal) {
+        // Whichever way the call ends after the Stop (a late answer, a late error,
+        // the client's own abort error), nothing reads it.
+        Promise.resolve(call).catch(() => {})
+        const stopped = new Promise((resolve) => {
+          // Registered after the client's own listener, so `info` is already set.
+          onAbort = () => resolve(STOPPED_MCP_CALL)
+          signal.addEventListener('abort', onAbort, { once: true })
+        })
+        result = await Promise.race([call, stopped])
+        if (result === STOPPED_MCP_CALL) return this._stoppedMcpResult(toolName, { cancelSent: info.cancelSent === true, sent: true })
+      } else {
+        result = await call
+      }
       const blocks = Array.isArray(result?.content) ? result.content : []
       const text = blocks
         .map((b) => (typeof b?.text === 'string' ? b.text : JSON.stringify(b)))
@@ -2744,7 +2774,23 @@ export class ClaudeByokSession extends BaseSession {
       return { content: text, isError: result?.isError === true }
     } catch (err) {
       return { content: `MCP ${toolName} failed: ${err?.message || String(err)}`, isError: true }
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort)
     }
+  }
+
+  /**
+   * #9782: the record of an MCP call the Stop cut off. Says only what the client
+   * knows: that a cancellation notice was sent, or that it only stopped waiting
+   * and the tool may still be running on the server.
+   */
+  _stoppedMcpResult(toolName, { cancelSent, sent }) {
+    const lead = `MCP ${toolName} was stopped before it returned a result.`
+    let detail
+    if (!sent) detail = 'It was not sent to the server.'
+    else if (cancelSent) detail = 'A cancellation request was sent to the MCP server; the tool may have partly run, and its answer is discarded.'
+    else detail = 'The session stopped waiting for it and could not cancel it, so it may still be running on the MCP server; its answer is discarded.'
+    return { content: `${lead} ${detail}`, isError: true }
   }
 
   // -------------------------------------------------------------------------
