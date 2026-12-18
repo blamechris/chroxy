@@ -1282,6 +1282,16 @@ export class SdkSession extends BaseSession {
     this._backgroundStoppedWithTurn = null
     // What this turn's end stops, for the follow-up: { kind, description, stopped }.
     const stoppedBackground = []
+    // Recorded where the stop is reported, which is BEFORE the turn's result: the
+    // session list a client takes at the turn's end is built after the result and
+    // must already carry the mark (`backgroundStoppedWithTurn`). A superseded turn
+    // leaves the mark to the newer one.
+    const noteStoppedBackground = (item) => {
+      stoppedBackground.push(item)
+      if (this._turnSeq === turnSeq && !this._destroying) {
+        this._backgroundStoppedWithTurn = { at: Date.now(), count: stoppedBackground.length }
+      }
+    }
     this._messageCounter++
     // `msg-{bootPrefix}-{counter}` — see BaseSession constructor for why
     // the boot-unique prefix is needed (#3700). Format change does not
@@ -1590,7 +1600,7 @@ export class SdkSession extends BaseSession {
       for (const { task, outcome, asked } of results) {
         if (reportedShellIds.has(task.taskId)) continue
         reportedShellIds.add(task.taskId)
-        stoppedBackground.push({ kind: 'shell', description: task.description, stopped: outcome === 'stopped' })
+        noteStoppedBackground({ kind: 'shell', description: task.description, stopped: outcome === 'stopped' })
         const tail = 'A claude-sdk session runs background work only within the turn that started it.'
         emitTurnEvent('error', {
           code: 'background_task_ended_with_turn',
@@ -1847,7 +1857,7 @@ export class SdkSession extends BaseSession {
         // that turn's, and this one only reports and ends its own process.
         const superseded = supersededByNewerTurn()
         for (const { task, kind, stopped } of stopResults) {
-          stoppedBackground.push({ kind, description: task.description, stopped })
+          noteStoppedBackground({ kind, description: task.description, stopped })
           emitTurnEvent('error', {
             code: 'background_task_ended_with_turn',
             message: stopped
@@ -2706,10 +2716,9 @@ export class SdkSession extends BaseSession {
         // The generator has ended; a follow-up queued behind it may now run.
         if (turnDrain) this._endDrain(turnDrain)
       }
-      // #9808: the turn has fully ended (drain released). Mark the list row, then
-      // offer the model one follow-up about what was stopped.
+      // #9808: the turn has fully ended (drain released). Offer the model one
+      // follow-up about what was stopped.
       if (stoppedBackground.length > 0 && !supersededByNewerTurn() && !this._destroying) {
-        this._backgroundStoppedWithTurn = { at: Date.now(), count: stoppedBackground.length }
         this._offerBackgroundStopFollowup({ turnSeq, stopped: stoppedBackground, endedByUserStop, startedByFollowup })
       }
       // Dequeue any follow-up messages that arrived while busy (#5936: the

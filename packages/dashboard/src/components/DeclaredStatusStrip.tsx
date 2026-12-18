@@ -13,11 +13,13 @@ interface DeclaredStatusStripProps {
   lastActivityAt?: number
   clientActivityAt?: number | null
   working?: boolean
+  /** #9808: background work was stopped with the last turn; no turn since. */
+  backgroundStopped?: boolean
 }
 
-export function DeclaredStatusStrip({ declaredStatus, lastActivityAt, clientActivityAt, working }: DeclaredStatusStripProps) {
+export function DeclaredStatusStrip({ declaredStatus, lastActivityAt, clientActivityAt, working, backgroundStopped }: DeclaredStatusStripProps) {
   const now = useDeclaredStatusClock()
-  const view = describeDeclaredStatus(declaredStatus, { serverAt: lastActivityAt, clientAt: clientActivityAt, working }, now)
+  const view = describeDeclaredStatus(declaredStatus, { serverAt: lastActivityAt, clientAt: clientActivityAt, working, backgroundStopped }, now)
   if (!view) return null
   const ages = view.lastEventAgo
     ? `declared ${view.declaredAgo} · last event ${view.lastEventAgo}`

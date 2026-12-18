@@ -70,6 +70,8 @@ export interface ActiveSessionNode {
   lastActivityAt?: number
   // #8706: the last event this client saw for the session (`lastClientActivityAt`).
   clientActivityAt?: number | null
+  // #9808: the last turn ended with background work stopped; no turn since.
+  backgroundStopped?: boolean
 }
 
 export interface ResumableSessionNode {
@@ -1098,6 +1100,7 @@ export function Sidebar({
                                 lastActivityAt={session.lastActivityAt}
                                 clientActivityAt={session.clientActivityAt}
                                 working={status === 'working'}
+                                backgroundStopped={session.backgroundStopped}
                               />
                               <span className="sidebar-session-name">{session.name}</span>
                               {session.worktree && (

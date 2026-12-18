@@ -3414,6 +3414,8 @@ export class SessionManager extends EventEmitter {
         // strict boolean so every row carries the same shape.
         starting: entry._starting === true,
         isBusy: entry.session.isRunning,
+        // #9808: the last turn stopped background work and no turn has started since.
+        ...(entry.session.backgroundStoppedWithTurn === true ? { backgroundStopped: true } : {}),
         ...(entry.declaredStatus ? { declaredStatus: { ...entry.declaredStatus } } : {}),
         ...(decisionActivity ? { decisionActivity } : {}),
         // #8302: WHY it is busy, beside the unchanged boolean. `isBusy` merges

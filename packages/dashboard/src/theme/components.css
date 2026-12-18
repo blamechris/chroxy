@@ -16596,7 +16596,8 @@ a.session-ci-chip__pr:focus-visible {
 [data-declared-ring='idle'].has-declared-ring,
 [data-declared-ring='done'].has-declared-ring { outline-color: var(--text-muted); }
 [data-declared-ring='blocked'].has-declared-ring,
-[data-declared-ring='stale'].has-declared-ring { outline-color: var(--accent-orange); }
+[data-declared-ring='stale'].has-declared-ring,
+[data-declared-ring='background-stopped'].has-declared-ring { outline-color: var(--accent-orange); }
 [data-declared-ring='stalled'].has-declared-ring { outline-color: var(--accent-red); }
 [data-declared-ring='unknown'].has-declared-ring {
   outline-color: var(--text-muted);
@@ -16618,7 +16619,8 @@ a.session-ci-chip__pr:focus-visible {
 
 .declared-status-strip[data-declared-ring='running'] { border-left-color: var(--accent-green); }
 .declared-status-strip[data-declared-ring='blocked'],
-.declared-status-strip[data-declared-ring='stale'] { border-left-color: var(--accent-orange); }
+.declared-status-strip[data-declared-ring='stale'],
+.declared-status-strip[data-declared-ring='background-stopped'] { border-left-color: var(--accent-orange); }
 .declared-status-strip[data-declared-ring='stalled'] { border-left-color: var(--accent-red); }
 
 .declared-status-strip-state {

@@ -396,6 +396,28 @@ describe('background-stop follow-up through the session manager (#9808)', () => 
     assert.equal(wire.length, 0)
   })
 
+  it('the session list row carries the mark after such a turn and loses it when the next turn starts', async () => {
+    setup({ backgroundStopFollowup: false })
+    const row = () => mgr.listSessions().find((r) => r.sessionId === 's1')
+    wireTurns(session, [subagentTurn(), [init(), { __delayMs: 30 }, assistantText('ok'), promptResult(1)]], state)
+    assert.equal('backgroundStopped' in row(), false, 'a fresh session is not marked')
+    await session.sendMessage('start a count')
+    assert.equal(row().backgroundStopped, true)
+    const next = session.sendMessage('go on')
+    assert.equal('backgroundStopped' in row(), false, 'cleared the moment the next turn starts')
+    await next
+    assert.equal('backgroundStopped' in row(), false)
+  })
+
+  it('the mark is set before the turn\'s result, so the list built at the turn\'s end already carries it', async () => {
+    setup({ backgroundStopFollowup: false })
+    const seen = []
+    session.on('result', () => seen.push(mgr.listSessions().find((r) => r.sessionId === 's1').backgroundStopped))
+    wireTurns(session, [subagentTurn()], state)
+    await session.sendMessage('start a count')
+    assert.deepEqual(seen, [true])
+  })
+
   it('sends nothing when the switch is off', async () => {
     setup({ backgroundStopFollowup: false })
     wireTurns(session, [subagentTurn()], state)

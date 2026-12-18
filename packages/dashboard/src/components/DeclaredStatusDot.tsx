@@ -22,12 +22,14 @@ interface DeclaredStatusDotProps {
   clientActivityAt?: number | null
   /** Observed working (visual status 'working'). */
   working?: boolean
+  /** #9808: background work was stopped with the last turn; no turn since. */
+  backgroundStopped?: boolean
   testId?: string
 }
 
-export function DeclaredStatusDot({ className, observedLabel, declaredStatus, lastActivityAt, clientActivityAt, working, testId }: DeclaredStatusDotProps) {
+export function DeclaredStatusDot({ className, observedLabel, declaredStatus, lastActivityAt, clientActivityAt, working, backgroundStopped, testId }: DeclaredStatusDotProps) {
   const now = useDeclaredStatusClock()
-  const view = describeDeclaredStatus(declaredStatus, { serverAt: lastActivityAt, clientAt: clientActivityAt, working }, now)
+  const view = describeDeclaredStatus(declaredStatus, { serverAt: lastActivityAt, clientAt: clientActivityAt, working, backgroundStopped }, now)
   const label = view ? `${observedLabel} — ${view.tooltip}` : observedLabel
   return (
     <span

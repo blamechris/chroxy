@@ -37,5 +37,7 @@ export function toActiveSessionNode(
     declaredStatus: pickDeclaredStatus(s.declaredStatus, liveDeclaredStatus),
     lastActivityAt: s.lastActivityAt,
     clientActivityAt,
+    // #9808: background work stopped with the last turn; no turn since.
+    backgroundStopped: s.backgroundStopped === true ? true : undefined,
   }
 }
