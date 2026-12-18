@@ -118,7 +118,7 @@ function ThinkingBubble({ content, streaming, truncated, durationMs, tokens }: {
           gone once it ends. Replayed blocks are never streaming. */}
       {streaming && !expanded && content.trim().length > 0 && (
         <View style={styles.thinkingWindow} testID="thinking-window">
-          <Text style={styles.thinkingWindowText} testID="thinking-window-text" numberOfLines={THINKING_WINDOW_LINES} ellipsizeMode="head">
+          <Text style={styles.thinkingWindowText} testID="thinking-window-text">
             {lastThinkingLines(content)}
           </Text>
         </View>
@@ -1007,19 +1007,23 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: '600',
   },
-  // #8514 — live window: fixed height of THINKING_WINDOW_LINES lines (13pt text,
-  // 19pt line height + 8pt padding top and bottom), bottom-anchored so the newest
-  // line stays visible.
+  // #8514 — live window: fixed height of THINKING_WINDOW_LINES rows of 19pt text
+  // plus 8pt padding and the 1pt border on each side. The text carries no line
+  // limit (a limit keeps the TOP rows once lines wrap); it is anchored to the
+  // bottom of the clipping wrapper so overflow falls off the top and the newest
+  // rows stay visible.
   thinkingWindow: {
-    height: THINKING_WINDOW_LINES * 19 + 16,
-    padding: 8,
+    height: THINKING_WINDOW_LINES * 19 + 16 + 2,
     overflow: 'hidden',
-    justifyContent: 'flex-end',
     borderWidth: 1,
     borderColor: COLORS.accentGrayBorder,
     borderRadius: 6,
   },
   thinkingWindowText: {
+    position: 'absolute',
+    bottom: 8,
+    left: 8,
+    right: 8,
     color: COLORS.textMuted,
     fontSize: 13,
     lineHeight: 19,

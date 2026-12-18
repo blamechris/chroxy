@@ -275,7 +275,13 @@ export function lastThinkingLines(
   const body = text.endsWith('\n') ? text.slice(0, -1) : text
   const lines = body.split('\n')
   let out = lines.length > maxLines ? lines.slice(lines.length - maxLines).join('\n') : body
-  if (maxChars > 0 && out.length > maxChars) out = out.slice(out.length - maxChars)
+  if (maxChars > 0 && out.length > maxChars) {
+    out = out.slice(out.length - maxChars)
+    // A cut that lands between the halves of a surrogate pair leaves a lone low
+    // surrogate at the start; drop it rather than render a broken character.
+    const first = out.charCodeAt(0)
+    if (first >= 0xdc00 && first <= 0xdfff) out = out.slice(1)
+  }
   return out
 }
 

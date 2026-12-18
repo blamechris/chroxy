@@ -4,7 +4,7 @@
 import { describe, it, expect, afterEach, beforeEach, vi } from 'vitest'
 import { render, screen, fireEvent, cleanup, act, waitFor } from '@testing-library/react'
 import { ChatView, type ChatViewMessage } from './ChatView'
-import { buildChatViewMessages } from '@chroxy/store-core'
+import { buildChatViewMessages, THINKING_WINDOW_LINES } from '@chroxy/store-core'
 import { ThinkingDots } from './ThinkingDots'
 import { writeText } from '../utils/clipboard'
 import * as fs from 'fs'
@@ -283,6 +283,11 @@ describe('ChatView', () => {
       const win = screen.getByTestId('thinking-window')
       expect(win).toHaveTextContent('reasoning-line-10')
       expect(win).not.toHaveTextContent('reasoning-line-5')
+    })
+
+    it('takes its line count from the shared constant (inline custom property)', () => {
+      render(<ChatView messages={think({ thinkingStreaming: true })} isStreaming={false} />)
+      expect((screen.getByTestId('thinking-window') as HTMLElement).style.getPropertyValue('--thinking-window-lines')).toBe(String(THINKING_WINDOW_LINES))
     })
 
     it('collapses to the "thought for" line when the block ends', () => {
@@ -682,6 +687,44 @@ describe('ChatView', () => {
   // Prove-it-red shape: every case below streams (`isStreaming`) AND lets frames
   // tick between gesture steps. A scroll-up while idle passes on the pre-fix
   // code and proves nothing.
+  // #8514 — the pin's own scroll event is dispatched after the write, and the
+  // list can grow again in between (the live thinking window appears: one step
+  // above SCROLL_THRESHOLD). That self-induced event must not be read as the
+  // reader leaving the bottom.
+  it('a pinned reader stays pinned when the list grows by more than the threshold before the pin\'s scroll event (#8514)', async () => {
+    vi.useFakeTimers()
+    render(<ChatView messages={makeMessages(3)} isStreaming />)
+    const container = screen.getByTestId('chat-messages')
+    let height = 1000
+    let top = 0
+    const viewport = 400
+    Object.defineProperty(container, 'scrollHeight', { get: () => height, configurable: true })
+    Object.defineProperty(container, 'clientHeight', { get: () => viewport, configurable: true })
+    Object.defineProperty(container, 'scrollTop', {
+      get: () => top,
+      set: (v: number) => { top = Math.max(0, Math.min(v, height - viewport)) },
+      configurable: true,
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    expect(top).toBe(600)
+
+    await act(async () => {
+      // A row grows and the pin writes (its scroll event is still pending)...
+      height += 20
+      container.appendChild(document.createTextNode('x'))
+      await vi.advanceTimersByTimeAsync(17)
+      expect(top).toBe(height - viewport)
+      // ...then the window appears (~113px) before that event is dispatched.
+      height += 113
+      container.appendChild(document.createTextNode('y'))
+      fireEvent.scroll(container)
+    })
+    expect(screen.queryByTestId('scroll-to-bottom')).not.toBeInTheDocument()
+    await act(async () => { await vi.advanceTimersByTimeAsync(50) })
+    expect(top).toBe(height - viewport)
+    vi.useRealTimers()
+  })
+
   describe('user scroll-up during a live stream (#7399)', () => {
     // A scroll shim that CLAMPS scrollTop to `scrollHeight - clientHeight` the
     // way a real element does. The older tests here write an unclamped

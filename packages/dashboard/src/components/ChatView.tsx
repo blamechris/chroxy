@@ -17,7 +17,7 @@
  * survives a row scrolling out of and back into the window.
  */
 import { memo, useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo, type ReactNode, type CSSProperties } from 'react'
-import { bumpRenderCount, formatThinkingFooter, lastThinkingLines, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
+import { bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, type ChatActivityState, type MessageAttachment } from '@chroxy/store-core'
 import { WorkingIndicator } from './WorkingIndicator'
 import { MarkdownBody } from './MarkdownBody'
 import { CopyButton } from './CopyButton'
@@ -507,7 +507,7 @@ function ThinkingBody({ content, streaming, truncated, durationMs, tokens }: { c
           window of its last lines; it is gone once the block ends, leaving only
           the "thought for" line. Replayed blocks are never streaming. */}
       {streaming && !expanded && content.trim() !== '' && (
-        <div className="thinking-window" data-testid="thinking-window">
+        <div className="thinking-window" data-testid="thinking-window" style={{ ['--thinking-window-lines' as string]: THINKING_WINDOW_LINES }}>
           {lastThinkingLines(content)}
         </div>
       )}
@@ -875,6 +875,18 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     const atBottom = distanceFromBottom < SCROLL_THRESHOLD
     // During programmatic scrolls, only update if we're at bottom (don't falsely set scrolledUp)
     if (programmaticScrollRef.current && atBottom) return
+    // #8514 — a pin's own scroll event is dispatched a frame after the write, and
+    // the list can grow again in between (the live thinking window appears: one
+    // step of ~110px, more than SCROLL_THRESHOLD). Judged by position alone that
+    // self-induced event reads "not at the bottom", flips `userScrolledUp` and
+    // tears the pin down for the rest of the turn. While a pin write is in flight
+    // and the reader has not left the follow, intent comes from the gesture
+    // handlers (#7399), not from this distance: ignore the event and re-pin to
+    // the new bottom instead.
+    if (pinWriteInFlightRef.current && !userScrolledUpRef.current) {
+      streamPinRef.current?.()
+      return
+    }
     // #7399 — asymmetric thresholds (see RESUME_FOLLOW_THRESHOLD). A reader who
     // has already left the bottom only rejoins the follow by actually reaching
     // it; the wide band decides the leaving direction only.
@@ -1024,6 +1036,9 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
   // to notice a pause ending: the release has to run it. Without that, content
   // that arrived during the hold would sit below the fold until the next delta.
   const streamPinRef = useRef<(() => void) | null>(null)
+  // #8514 — true from a live-stream pin's write until the next frame: the window
+  // in which that write's own scroll event may arrive after the list grew again.
+  const pinWriteInFlightRef = useRef(false)
   const releasePointerPause = useCallback(() => {
     const wasHeld = pointerDownRef.current
     pointerDownRef.current = false
@@ -1297,6 +1312,8 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
       // Already there: no write, no programmatic-scroll flag, no scroll event.
       if (el.scrollHeight - el.clientHeight - el.scrollTop < SCROLL_EPSILON) return
       scrollToBottomNow()
+      pinWriteInFlightRef.current = true
+      requestAnimationFrame(() => { pinWriteInFlightRef.current = false })
     }
     streamPinRef.current = pin
     let rafId: number | null = null

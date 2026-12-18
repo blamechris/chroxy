@@ -18,6 +18,7 @@ jest.mock('../chat/ThinkingIndicator', () => ({
     return <RNText testID="thinking-indicator-stub">indicator</RNText>;
   },
 }));
+import { THINKING_WINDOW_LINES } from '@chroxy/store-core';
 import { MessageBubble } from '../chat/MessageBubble';
 import type { ChatMessage } from '../../store/types';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
@@ -149,10 +150,21 @@ describe('MessageBubble thinking content (#6756)', () => {
       expect((Array.isArray(content.props.children) ? content.props.children : [content.props.children]).join('')).toContain('reasoning-line-1\n');
     });
 
+    it('clips by height and anchors the text to the bottom, with no line limit (wrapped rows keep the newest)', () => {
+      const tree = render(makeThinking({ content: lines, thinkingStreaming: true }));
+      const text = tree.root.findByProps({ testID: 'thinking-window-text' });
+      expect(text.props.numberOfLines).toBeUndefined();
+      expect(text.props.ellipsizeMode).toBeUndefined();
+      const flat = StyleSheet.flatten(text.props.style);
+      expect(flat.position).toBe('absolute');
+      expect(flat.bottom).toBe(8);
+    });
+
     it('sizes the window from the shared line count', () => {
       const tree = render(makeThinking({ content: lines, thinkingStreaming: true }));
       const flat = StyleSheet.flatten(tree.root.findByProps({ testID: 'thinking-window' }).props.style);
-      expect(flat.height).toBe(5 * 19 + 16);
+      expect(flat.height).toBe(THINKING_WINDOW_LINES * 19 + 16 + 2);
+      expect(flat.overflow).toBe('hidden');
     });
   });
 

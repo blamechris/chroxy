@@ -584,6 +584,12 @@ describe('buildChatViewMessages', () => {
       expect(out.length).toBe(100)
       expect(out.endsWith('END')).toBe(true)
     })
+    it('does not split a surrogate pair at the character cap', () => {
+      // 'a' + one astral char (two UTF-16 units) + 'bc': a cap of 3 cuts between the pair's halves.
+      const out = lastThinkingLines('a\u{1F600}bc', 5, 3)
+      expect(out).toBe('bc')
+      expect(/[\udc00-\udfff]/.test(out[0] ?? '')).toBe(false)
+    })
     it('defaults to THINKING_WINDOW_LINES lines', () => {
       const text = Array.from({ length: THINKING_WINDOW_LINES + 3 }, (_, i) => `l${i}`).join('\n')
       expect(lastThinkingLines(text).split('\n')).toHaveLength(THINKING_WINDOW_LINES)

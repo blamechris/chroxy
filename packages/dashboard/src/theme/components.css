@@ -3917,7 +3917,8 @@ button.sidebar-token-view-session-row:hover {
 .thinking-window {
   --thinking-window-lines: 5;
   box-sizing: border-box;
-  height: calc(var(--thinking-window-lines) * 1.4em + 2 * var(--space-2, 8px));
+  /* border-box: add the 2px of border so the content box holds whole rows */
+  height: calc(var(--thinking-window-lines) * 1.4em + 2 * var(--space-2, 8px) + 2px);
   padding: var(--space-2, 8px);
   display: flex;
   flex-direction: column;
