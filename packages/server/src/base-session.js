@@ -78,6 +78,14 @@ export const CHROXY_CONTEXT_HINT_TEXT =
   'The user may be on a small screen. Prefer concise, copyable answers; keep code blocks narrow (<80 cols); ' +
   'avoid ASCII diagrams and wide tables; chunk long output so it scrolls smoothly on mobile.'
 
+// #9808: for a provider whose background subagents and background shells are
+// stopped when the turn ends (`static backgroundWorkEndsWithTurn === true`),
+// one short paragraph telling the model so up front. Nothing resumes the
+// session after such a turn, so work started in the background is lost to it.
+export const BACKGROUND_WORK_ENDS_WITH_TURN_TEXT =
+  'In this session, background subagents and background shells are stopped when your turn ends, and nothing resumes the session afterwards. ' +
+  'Run such work in the foreground and wait for it inside the turn instead of starting it in the background.'
+
 // #4660: per-session user-authored preamble, prepended to `_buildSystemPrompt()`
 // output every turn so the user can pre-load context once instead of retyping
 // it in every message. Cap at 4000 chars so a hand-edited state file or a
@@ -2395,8 +2403,24 @@ export class BaseSession extends EventEmitter {
     if (this.projectInstructions) parts.push(this.projectInstructions)
     if (this.sessionPreamble) parts.push(this.sessionPreamble)
     if (this.chroxyContextHint) parts.push(CHROXY_CONTEXT_HINT_TEXT)
+    // #9808: a daemon-authored statement of fact about this provider, after the
+    // optional context and before the prunable runtime-skills bucket. Strict
+    // `=== true` on the CLASS, like `daemonTurnInput`: every other provider's
+    // prompt stays byte-identical.
+    if (this.constructor?.backgroundWorkEndsWithTurn === true) parts.push(BACKGROUND_WORK_ENDS_WITH_TURN_TEXT)
     if (skillsText) parts.push(skillsText)
     return parts.length === 0 ? '' : parts.join('\n\n')
+  }
+
+  /**
+   * #9808: true for a provider that stops background subagents and background
+   * shells when a turn ends and does nothing afterwards (claude-sdk: one
+   * `query()` per turn). Read with strict `=== true` on the class. claude-cli
+   * and claude-tui keep a long-lived process, so background work survives their
+   * turns and they leave this false.
+   */
+  static get backgroundWorkEndsWithTurn() {
+    return false
   }
 
   _installProjectInstructionProjection(projection) {

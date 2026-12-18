@@ -226,6 +226,9 @@ const CONFIG_SCHEMA = {
   // `maxConsecutiveWakes` (#8326, default 3) bounds the wake -> push -> CI ->
   // wake loop: after that many daemon wakes with no user-typed input between,
   // the next is refused (`wake-cap`) while the notification still goes out.
+  // `wakeOnBackgroundStop` (#9808, default true): a claude-sdk turn that ended
+  // with background subagents/shells stopped is followed by ONE daemon-authored
+  // turn telling the model so; `false` leaves the stop to the client notice only.
   sessionCi: 'object',
   sandbox: 'object',
   // Optional allowlist of absolute directory paths that sessions may use
@@ -589,7 +592,7 @@ export const SESSION_ARCHIVE_SUPPORTED_KEYS = new Set([
   'enabled', 'maxEntries', 'maxAgeDays', 'maxMegabytes',
 ])
 export const SESSION_CI_SUPPORTED_KEYS = new Set([
-  'watch', 'wakeAgent', 'intervalMs', 'discoveryIntervalMs', 'maxSurveysPerTick', 'maxConsecutiveWakes',
+  'watch', 'wakeAgent', 'wakeOnBackgroundStop', 'intervalMs', 'discoveryIntervalMs', 'maxSurveysPerTick', 'maxConsecutiveWakes',
 ])
 export const RANCHER_SUPPORTED_KEYS = new Set([
   'rancherUrl', 'clusterId', 'token', 'tokenEnv', 'tokenFile', 'caData', 'skipTLSVerify', 'defaultProjectId',
@@ -1610,7 +1613,7 @@ export function validateConfig(config, verbose = false) {
     if (typeof config.sessionCi !== 'object' || config.sessionCi === null || Array.isArray(config.sessionCi)) {
       warnings.push(`Invalid type for 'sessionCi': expected object, got ${Array.isArray(config.sessionCi) ? 'array' : typeof config.sessionCi}`)
     } else {
-      for (const key of ['watch', 'wakeAgent']) {
+      for (const key of ['watch', 'wakeAgent', 'wakeOnBackgroundStop']) {
         if (Object.prototype.hasOwnProperty.call(config.sessionCi, key) && typeof config.sessionCi[key] !== 'boolean') {
           warnings.push(`Invalid type for 'sessionCi.${key}': expected boolean, got ${typeof config.sessionCi[key]}`)
         }

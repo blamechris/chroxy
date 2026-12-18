@@ -1221,6 +1221,7 @@ export async function startCliServer(config) {
     // operator set userShell.enabled:true in the config file. Enforced in
     // SessionManager.createSession so it covers every spawn path.
     userShellEnabled: isUserShellEnabled(config),
+    backgroundStopFollowup: config?.sessionCi?.wakeOnBackgroundStop !== false,
     // Unnamed sessions are named "<project> <n>" unless the operator sets sessionNaming: 'legacy'.
     sessionNaming: resolveSessionNaming(config),
     // #6378: providers opted into unrestricted model validation (serve any

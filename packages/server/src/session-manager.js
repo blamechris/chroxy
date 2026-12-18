@@ -72,6 +72,7 @@ import { pageHistory } from './history-page.js'
 import { SessionArchive } from './session-archive.js'
 import { usesStoredClaudeApiKey } from './utils/claude-api-key-route.js'
 import { stopClaudeModelRefresh, resumeClaudeModelRefresh } from './claude-model-refresh.js'
+import { wakeSession } from './session-wake.js'
 
 // #9014: the largest `tool_input_delta` payload folded into history. Emitters send
 // the sanitised input, already capped near 10KB (`sanitizeToolInput`); anything
@@ -588,6 +589,10 @@ export class SessionManager extends EventEmitter {
     // spawn path — WS create, restoreState, and any internal caller — per the
     // #5985 swarm-audit C3 finding.
     userShellEnabled = false,
+    // #9808: when true (default), a session whose turn ended with background work
+    // stopped (`setBackgroundStopFollowupHandler`) gets ONE daemon-authored turn
+    // saying so. Wired from `sessionCi.wakeOnBackgroundStop` in server-cli.
+    backgroundStopFollowup = true,
     // #6378: provider names that opt OUT of static model-allowlist validation
     // at create time (config.providers.allowAnyModel) — an unlisted-but-API-
     // valid model id passes through verbatim instead of throwing
@@ -881,6 +886,7 @@ export class SessionManager extends EventEmitter {
     // a truthy non-boolean (`'true'`, `1`) must NOT open the shell gate. Matches
     // isUserShellEnabled()'s strictness; production passes that helper's boolean.
     this._userShellEnabled = userShellEnabled === true
+    this._backgroundStopFollowup = backgroundStopFollowup !== false
     // #6378: normalize to a Set so `.has()` is always safe even if a caller
     // passes undefined/null/array. Default = empty Set (strict validation).
     this._allowAnyModelProviders = allowAnyModelProviders instanceof Set
@@ -6532,6 +6538,29 @@ export class SessionManager extends EventEmitter {
     return true
   }
 
+  /**
+   * #9808: deliver the one follow-up a session asked for after its turn's end
+   * stopped background work. It travels the CI wake's seam: `wakeSession` with
+   * `turnInput` (dispatches when idle, queues when busy, scrubs and caps the
+   * text), the same refusals (`daemonTurnRefusal`: no session, budget pause,
+   * user Stop, orchestrated, provider state) asked now and again at flush, and
+   * recorded as `source: 'daemon'` only once it has been DISPATCHED. It is not
+   * counted against the CI wake cap: the session offers at most one in a row
+   * itself, and a person's input returns the allowance.
+   */
+  _sendBackgroundStopFollowup(sessionId, session, { text, messageId, stillWanted }) {
+    const admit = () => stillWanted() === true && this.daemonTurnRefusal(sessionId) === null
+    if (!admit()) return 'refused'
+    return wakeSession(session, text, {
+      turnInput: true,
+      clientMessageId: messageId,
+      admitAtFlush: admit,
+      onAdmission: ({ outcome, line }) => {
+        if (outcome === 'injected') this.recordDaemonUserInput(sessionId, line, messageId)
+      },
+    })
+  }
+
   /** Update durable declared intent without changing provider activity. */
   setDeclaredStatus(sessionId, input, source = 'api') {
     const entry = this._sessions.get(sessionId)
@@ -7208,6 +7237,12 @@ export class SessionManager extends EventEmitter {
     session.on('tool_input_recorded', (data) => {
       this._history.backfillToolInput(sessionId, data?.toolUseId, data?.input)
     })
+
+    // #9808: a session whose turn ended with background work stopped asks, once
+    // the turn has fully ended, for one daemon-authored follow-up turn.
+    if (this._backgroundStopFollowup && typeof session.setBackgroundStopFollowupHandler === 'function') {
+      session.setBackgroundStopFollowupHandler((request) => this._sendBackgroundStopFollowup(sessionId, session, request))
+    }
 
     // models_updated is global (not per-session) — forward as transient event
     session.on('models_updated', (data) => {
