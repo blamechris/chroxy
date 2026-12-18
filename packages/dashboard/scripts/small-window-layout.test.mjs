@@ -1,0 +1,358 @@
+import assert from 'node:assert/strict'
+import { before, after, describe, test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { createServer } from 'vite'
+import { chromium, webkit } from 'playwright'
+
+// #9745 / #9739 / #9710 / #9767: the dashboard in a short and narrow window (320x568).
+// The real <App /> on the real store (app-shell.fixture.tsx) is measured in a real browser.
+// SMALL_WINDOW_ENGINE=webkit runs the same cases in WebKit; CI runs Chromium.
+
+const root = fileURLToPath(new URL('../', import.meta.url))
+const ENGINES = { '': chromium, chromium, webkit }
+const engineName = process.env.SMALL_WINDOW_ENGINE ?? ''
+if (!Object.prototype.hasOwnProperty.call(ENGINES, engineName)) {
+  throw new Error(`SMALL_WINDOW_ENGINE must be empty, "chromium" or "webkit" (got "${engineName}")`)
+}
+const engine = ENGINES[engineName]
+let browser
+let vite
+let appShellUrl
+
+describe('small window layout (#9745)', () => {
+  before(async () => {
+    vite = await createServer({
+      root,
+      base: '/',
+      logLevel: 'error',
+      server: { host: '127.0.0.1', port: 0, hmr: false, watch: null },
+      plugins: [{
+        name: 'small-window-fixture',
+        configureServer(server) {
+          server.middlewares.use(async (req, res, next) => {
+            if (!req.url.startsWith('/__app-shell')) return next()
+            try {
+              const meta = '<meta name="chroxy-config" content=\'{"authRequired":false}\'>'
+              const html = await server.transformIndexHtml(req.url, `<!doctype html><html><head>${meta}</head><body><div id="root"></div><script type="module" src="/scripts/app-shell.fixture.tsx"></script></body></html>`)
+              res.setHeader('Content-Type', 'text/html')
+              res.end(html)
+            } catch (error) {
+              next(error)
+            }
+          })
+        },
+      }],
+    })
+    await vite.listen()
+    appShellUrl = `http://127.0.0.1:${vite.httpServer.address().port}/__app-shell`
+    browser = await engine.launch({ headless: true })
+  })
+
+  after(async () => {
+    await browser?.close()
+    await vite?.close()
+  })
+
+  function isDevServerOwnSocket(raw) {
+    const u = new URL(raw)
+    const ports = new Set([new URL(appShellUrl).port, '0', '5173'])
+    return u.hostname === new URL(appShellUrl).hostname && ports.has(u.port) && u.pathname === '/' && /^\?token=[A-Za-z0-9_-]+$/.test(u.search)
+  }
+
+  async function openApp(width, height, query) {
+    const context = await browser.newContext({ viewport: { width, height }, serviceWorkers: 'block' })
+    const page = await context.newPage()
+    page.setDefaultTimeout(10000)
+    const errors = []
+    page.on('pageerror', e => { errors.push(String(e)) })
+    const blocked = []
+    await context.route(/.*/, (route) => {
+      if (new URL(route.request().url()).origin === new URL(appShellUrl).origin) return route.continue()
+      blocked.push(route.request().url())
+      return route.abort('blockedbyclient')
+    })
+    await context.routeWebSocket(/.*/, (ws) => { if (!isDevServerOwnSocket(ws.url())) blocked.push(`websocket ${ws.url()}`); return ws.close() })
+    await page.goto(`${appShellUrl}?${query}`)
+    await page.locator('[data-testid="input-bar"]').waitFor({ state: 'visible' })
+    await page.waitForFunction(() => document.fonts.status === 'loaded')
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    return { context, page, errors, blocked }
+  }
+
+  // Scroll the DOCUMENT (the only thing a person can scroll here: the page's own columns are
+  // overflow:hidden, which a wheel or a finger does not scroll) so that `selector` sits inside the
+  // window, bottom edge first; returns where it ended up. Scrolling an element into view with the
+  // browser's own call would also move hidden containers, which hides exactly the fault under test.
+  async function reveal(page, selector) {
+    return page.evaluate((sel) => {
+      const el = document.querySelector(sel)
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      const docTop = r.top + window.scrollY
+      const max = document.documentElement.scrollHeight - window.innerHeight
+      const want = Math.min(Math.max(docTop + r.height - window.innerHeight + 8, 0), Math.max(max, 0))
+      window.scrollTo(0, want)
+      return { scrollY: window.scrollY, max }
+    }, selector)
+  }
+
+  // Where `selector` is now, whether it lies inside the window, and whether the element at each of
+  // its centre and four inset corners is the element itself (or inside it).
+  async function probe(page, selector) {
+    return page.evaluate((sel) => {
+      const el = document.querySelector(sel)
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      const points = [[0.5, 0.5], [0.1, 0.15], [0.9, 0.15], [0.1, 0.85], [0.9, 0.85]]
+      const hits = points.map(([fx, fy]) => {
+        const x = r.left + r.width * fx
+        const y = r.top + r.height * fy
+        if (x < 0 || y < 0 || x > window.innerWidth || y > window.innerHeight) return 'outside the window'
+        const hit = document.elementFromPoint(x, y)
+        if (hit && el.contains(hit)) return 'self'
+        return hit ? `${hit.tagName.toLowerCase()}.${[...hit.classList].join('.')}` : 'nothing'
+      })
+      return {
+        top: r.top, bottom: r.bottom, left: r.left, right: r.right, width: r.width, height: r.height,
+        vw: window.innerWidth, vh: window.innerHeight,
+        inside: r.top >= -0.5 && r.bottom <= window.innerHeight + 0.5 && r.left >= -0.5 && r.right <= window.innerWidth + 0.5,
+        hits,
+      }
+    }, selector)
+  }
+
+  const fmt = (name, p) => `${name}: ${p.top.toFixed(0)}-${p.bottom.toFixed(0)} of ${p.vh} (hits ${p.hits.join(', ')})`
+
+  async function revealed(page, selector, name) {
+    const where = await reveal(page, selector)
+    assert.ok(where !== null, `${name} is on the page`)
+    const p = await probe(page, selector)
+    return { p, where, name }
+  }
+
+  function assertReachable({ p, name }) {
+    assert.ok(p.inside, `${fmt(name, p)}: not inside the window after scrolling the page`)
+    assert.deepEqual(p.hits, ['self', 'self', 'self', 'self', 'self'], `${fmt(name, p)}: something else is on top of it`)
+  }
+
+  const rootRem = (page) => page.evaluate(() => Number.parseFloat(getComputedStyle(document.documentElement).fontSize))
+
+  const BANNER_STATES = [
+    ['reconnecting', 'phase=reconnecting'],
+    ['server restarting', 'phase=server_restarting'],
+    ['server down', 'phase=server_down'],
+    ['disconnected', 'phase=disconnected'],
+    ['server down in the desktop app', 'phase=server_down&tauri=1'],
+  ]
+  const VIEWS = [
+    ['chat', '[data-testid="chat-pane"] [data-testid="chat-view"]'],
+    ['files', '[data-testid="file-browser-panel"]'],
+    ['terminal', '[data-testid="multi-terminal-container"]'],
+  ]
+  const SMALL = [320, 568]
+
+  async function run(width, height, query, body) {
+    const { context, page, errors, blocked } = await openApp(width, height, query)
+    try {
+      await body(page)
+      assert.deepEqual(errors, [], 'the page raised no error')
+      assert.deepEqual(blocked, [], 'nothing left the fixture origin')
+    } finally {
+      await context.close()
+    }
+  }
+
+  // #9745: the active view keeps a usable height. With the "CI unavailable" card up, with and without a
+  // connection banner, in each of the three views. The floor is read off the page (12 root font sizes),
+  // and the view must be the element the person sees: its own box, not only the column around it.
+  for (const [view, selector] of VIEWS) {
+    for (const [state, query] of [['connected', ''], ['reconnecting banner', 'phase=reconnecting'], ['server down banner', 'phase=server_down']]) {
+      test(`${view} view at 320x568, ${state}, with the CI card: the view keeps at least 12rem of height and the page does not scroll sideways`, () => run(...SMALL, `view=${view}&ci=1&${query}`, async (page) => {
+        await page.locator(selector).waitFor({ state: 'attached' })
+        const m = await page.evaluate((sel) => {
+          const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, height: r.height, width: r.width } }
+          return {
+            rem: Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
+            view: box(document.querySelector(sel)),
+            content: box(document.querySelector('.main-content')),
+            pageW: document.documentElement.scrollWidth,
+            vw: window.innerWidth,
+          }
+        }, selector)
+        const floor = m.rem * 12
+        assert.ok(m.content.height >= floor - 0.5, `the main content is ${m.content.height.toFixed(0)}px, under ${floor}px (12rem)`)
+        assert.ok(m.view.height >= floor - 0.5, `the ${view} view is ${m.view.height.toFixed(0)}px, under ${floor}px (12rem)`)
+        assert.ok(m.view.width > 0, `the ${view} view has a width`)
+        assert.ok(m.pageW <= m.vw + 0.5, `the page is ${m.pageW}px wide in a ${m.vw}px window`)
+      }))
+    }
+  }
+
+  // #9739: in every banner state with a turn running, Stop and the reason it is disabled can be brought
+  // inside the window by scrolling the page, and nothing else is on top of either; the composer holds
+  // one of the two status lines, not both.
+  for (const [state, query] of BANNER_STATES) {
+    test(`${state} at 320x568 with a turn running: Stop and its reason can be scrolled into the window and are on top; the composer has one status line`, () => run(...SMALL, `${query}&ci=1`, async (page) => {
+      await page.locator('[data-testid="interrupt-button"]').waitFor({ state: 'visible' })
+      assertReachable(await revealed(page, '[data-testid="interrupt-button"]', 'Stop'))
+      assertReachable(await revealed(page, '[data-testid="input-bar-stop-status"]', 'the Stop reason'))
+      const lines = await page.evaluate(() => ['[data-testid="input-bar-send-status"]', '[data-testid="input-bar-stop-status"]']
+        .map(sel => document.querySelector(sel))
+        .filter(el => el !== null && el.getBoundingClientRect().height > 0)
+        .map(el => el.textContent))
+      assert.equal(lines.length, 1, `the composer shows ${lines.length} status lines: ${JSON.stringify(lines)}`)
+      // Both stay in the page for assistive technology: the textarea and Stop still point at lines that exist.
+      const described = await page.evaluate(() => ['[data-testid="input-bar"] textarea', '[data-testid="interrupt-button"]'].map(sel => {
+        const ids = (document.querySelector(sel).getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean)
+        return ids.map(id => document.getElementById(id) !== null)
+      }))
+      for (const found of described) assert.ok(found.length > 0 && found.every(Boolean), 'a control points at a line that is not in the page')
+    }))
+  }
+
+  // #9739: the textarea is on top at its own centre, not only inside the window by its rectangle.
+  for (const [state, query] of [['connected', ''], ...BANNER_STATES]) {
+    test(`${state} at 320x568: the composer's textarea can be scrolled into the window and is the element at its centre`, () => run(...SMALL, `${query}&ci=1`, async (page) => {
+      await page.locator('[data-testid="input-bar"] textarea').waitFor({ state: 'visible' })
+      assertReachable(await revealed(page, '[data-testid="input-bar"] textarea', 'the textarea'))
+    }))
+  }
+
+  // The hit test is not vacuous: with something laid over the textarea, `probe` names what is on top.
+  test('control: a box laid over the textarea is reported as what is on top of it', () => run(...SMALL, 'ci=1', async (page) => {
+    await page.locator('[data-testid="input-bar"] textarea').waitFor({ state: 'visible' })
+    await reveal(page, '[data-testid="input-bar"] textarea')
+    await page.evaluate(() => {
+      const r = document.querySelector('[data-testid="input-bar"] textarea').getBoundingClientRect()
+      const cover = document.createElement('div')
+      cover.id = 'cover'
+      cover.style.cssText = `position:fixed;left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px;z-index:99`
+      document.body.appendChild(cover)
+    })
+    const p = await probe(page, '[data-testid="input-bar"] textarea')
+    assert.ok(p.inside, 'the textarea is inside the window')
+    assert.ok(p.hits.every(h => h !== 'self'), `the covered textarea still reads as on top: ${p.hits.join(', ')}`)
+  }))
+
+  // #9710: Send is fully inside the window and is the element at its centre and corners, at 320x568 (no row)
+  // and at 320x640 with the Restore draft row up and a draft typed. Send is only drawn while there is a draft.
+  test('320x568, a draft typed: Send can be scrolled into the window and is the element at its centre and corners', () => run(...SMALL, 'turn=0&ci=1', async (page) => {
+    await page.locator('[data-testid="input-bar"] textarea').fill('a draft to send')
+    await page.locator('[data-testid="send-button"]').waitFor({ state: 'visible' })
+    assertReachable(await revealed(page, '[data-testid="send-button"]', 'Send'))
+  }))
+
+  test('320x568, a draft typed while a turn runs: Send and Stop can be scrolled into the window and are on top', () => run(...SMALL, 'ci=1', async (page) => {
+    await page.locator('[data-testid="input-bar"] textarea').fill('a follow-up')
+    await page.locator('[data-testid="send-button"]').waitFor({ state: 'visible' })
+    assertReachable(await revealed(page, '[data-testid="send-button"]', 'Send'))
+    assertReachable(await revealed(page, '[data-testid="interrupt-button"]', 'Stop'))
+  }))
+
+  async function offerRestoreRow(page) {
+    const box = page.locator('[data-testid="input-bar"] textarea')
+    await box.fill('the first message')
+    // A DOM click: this step is set-up, and the layout under test must not decide whether it works.
+    await page.evaluate(() => document.querySelector('[data-testid="send-button"]').click())
+    await page.waitForFunction(() => document.querySelector('[data-testid="input-bar"] textarea').value === '')
+    await box.fill('a draft typed after the first one was refused')
+    await page.evaluate(() => window.__rejectLast())
+    await page.locator('[data-testid="composer-recovery"]').waitFor({ state: 'visible' })
+  }
+
+  for (const [width, height] of [[320, 640], [320, 568]]) {
+    test(`${width}x${height} with the Restore draft row up and a draft typed: Send can be scrolled into the window and is the element at its centre and corners`, () => run(width, height, 'turn=0&recovery=1&ci=1', async (page) => {
+      await offerRestoreRow(page)
+      await page.locator('[data-testid="send-button"]').waitFor({ state: 'visible' })
+      assertReachable(await revealed(page, '[data-testid="send-button"]', 'Send'))
+      assertReachable(await revealed(page, '[data-testid="composer-recovery"] button', 'Restore draft'))
+    }))
+  }
+
+  // #9767: the sidebar does not scroll sideways at its narrowest, with the status label shown and whole.
+  for (const [state, query] of [['connected', ''], ['reconnecting', 'phase=reconnecting'], ['disconnected', 'phase=disconnected']]) {
+    test(`the sidebar at 320x568, ${state}: its scroll width equals its client width, and the status label is inside it`, () => run(...SMALL, `${query}&ci=1`, async (page) => {
+      await page.locator('.sidebar-projects-status-label').waitFor({ state: 'visible' })
+      const m = await page.evaluate(() => {
+        const sidebar = document.querySelector('.sidebar')
+        const scroll = document.querySelector('[data-testid="sidebar-scroll"]')
+        const label = document.querySelector('.sidebar-projects-status-label')
+        const s = sidebar.getBoundingClientRect()
+        const l = label.getBoundingClientRect()
+        return {
+          sidebar: [sidebar.scrollWidth, sidebar.clientWidth],
+          scroll: [scroll.scrollWidth, scroll.clientWidth],
+          label: { left: l.left, right: l.right, width: l.width, scrollWidth: label.scrollWidth, clientWidth: label.clientWidth, text: label.textContent },
+          sidebarBox: { left: s.left, right: s.right },
+        }
+      })
+      assert.equal(m.sidebar[0], m.sidebar[1], `the sidebar scrolls ${m.sidebar[0]} against ${m.sidebar[1]}`)
+      assert.equal(m.scroll[0], m.scroll[1], `the sidebar's scroll column scrolls ${m.scroll[0]} against ${m.scroll[1]}`)
+      assert.ok(m.label.text.length > 0 && m.label.width > 0, 'the status label is shown')
+      assert.ok(m.label.left >= m.sidebarBox.left - 0.5 && m.label.right <= m.sidebarBox.right + 0.5, `the status label is at ${m.label.left.toFixed(0)}-${m.label.right.toFixed(0)}, outside the sidebar ${m.sidebarBox.left.toFixed(0)}-${m.sidebarBox.right.toFixed(0)}`)
+      assert.ok(m.label.scrollWidth <= m.label.clientWidth + 1, 'the status label is not cut')
+    }))
+  }
+
+  // Nothing changes at a 390x844 phone or a 1280x800 desktop window: the page fits the window to the pixel
+  // as before (no document scroll, the footer ends at the window's bottom, the column ends at the footer),
+  // the view fills what the rows leave it, and none of the short-window rules is in force.
+  for (const [width, height] of [[390, 844], [1280, 800]]) {
+    for (const [state, query] of [['connected', ''], ['reconnecting banner', 'phase=reconnecting']]) {
+      test(`${width}x${height}, ${state}: the page still fits the window, the view fills the column and the short-window rules are off`, () => run(width, height, `ci=1&${query}`, async (page) => {
+        await page.locator('[data-testid="input-bar"]').waitFor({ state: 'visible' })
+        const m = await page.evaluate(() => {
+          const r = sel => document.querySelector(sel).getBoundingClientRect()
+          const view = document.querySelector('.main-content')
+          const c = getComputedStyle(view)
+          return {
+            vw: innerWidth, vh: innerHeight,
+            pageW: document.documentElement.scrollWidth, pageH: document.documentElement.scrollHeight,
+            footer: r('[data-testid="footer-bar"]'), wrapper: r('.main-wrapper'), view: r('.main-content'), bar: r('[data-testid="input-bar"]'),
+            flexBasis: c.flexBasis, declared: getComputedStyle(document.documentElement).getPropertyValue('--small-window-view-min').trim(),
+          }
+        })
+        assert.equal(m.declared, '', 'the short-window rules are not in force')
+        assert.equal(m.flexBasis, '0%', 'the view keeps its original flex basis')
+        assert.ok(m.pageH <= m.vh + 0.5 && m.pageW <= m.vw + 0.5, `the page is ${m.pageW}x${m.pageH} in ${m.vw}x${m.vh}`)
+        assert.ok(Math.abs(m.footer.bottom - m.vh) <= 0.5, `the footer ends at ${m.footer.bottom} of ${m.vh}`)
+        assert.ok(Math.abs(m.wrapper.bottom - m.footer.top) <= 0.5, 'the main column ends where the footer starts')
+        assert.ok(Math.abs(m.bar.bottom - m.wrapper.bottom) <= 0.5, `the composer ends at ${m.bar.bottom.toFixed(0)}, the column at ${m.wrapper.bottom.toFixed(0)}`)
+        assert.ok(m.view.bottom <= m.bar.top + 0.5, 'the view ends above the composer')
+        assert.ok(m.view.height > 0, 'the view has a height')
+      }))
+    }
+  }
+
+  // Measurements for a before/after table; printed, never asserted.
+  if (process.env.SMALL_WINDOW_VERBOSE) {
+    const ROWS = [
+      ['header', 'header#header'], ['ci', '[data-testid="session-ci-chip"]'], ['sessionBar', '[data-testid="session-bar"]'],
+      ['viewSwitch', '.view-switch-wrapper'], ['view', '.main-content'], ['inputBar', '[data-testid="input-bar"]'],
+      ['textarea', '[data-testid="input-bar"] textarea'], ['stop', '[data-testid="interrupt-button"]'], ['footer', '[data-testid="footer-bar"]'],
+      ['sidebar', '.sidebar'], ['label', '.sidebar-projects-status-label'],
+    ]
+    for (const view of ['chat', 'files', 'terminal']) {
+      for (const [w, h] of [[320, 568], [390, 844], [1280, 800]]) {
+        for (const [state, query] of [['connected', ''], ['banner', 'phase=reconnecting']]) {
+          test(`measure ${view} ${w}x${h} ${state}`, () => run(w, h, `view=${view}&ci=1&${query}`, async (page) => {
+            const d = await page.evaluate((rows) => {
+              const out = {}
+              for (const [name, sel] of rows) {
+                const el = document.querySelector(sel)
+                if (!el) { out[name] = null; continue }
+                const r = el.getBoundingClientRect()
+                out[name] = `${Math.round(r.top)}/${Math.round(r.height)}/${Math.round(r.width)}`
+              }
+              const sb = document.querySelector('.sidebar')
+              out.sidebarScroll = `${sb.scrollWidth}/${sb.clientWidth}`
+              out.doc = `${document.documentElement.scrollWidth}x${document.documentElement.scrollHeight}`
+              return out
+            }, ROWS)
+            console.log('# MEASURE', view, w, h, state, JSON.stringify(d))
+          }))
+        }
+      }
+    }
+  }
+})

@@ -2518,6 +2518,27 @@ jobs:
           node packages/dashboard/scripts/files-layout.test.mjs | tee /tmp/chroxy-files-layout.tap
           node scripts/lib/assert-test-count.mjs --min 32 cat /tmp/chroxy-files-layout.tap > /dev/null
 
+      - name: Verify small window layout
+        # #9745, #9739, #9710, #9767 — the real app on the real store at 320x568 (and 320x640 with
+        # the Restore draft row up), measured in a real browser: in each of Chat, Files and Terminal
+        # (connected, and under a reconnecting and a server-down banner, with the "CI unavailable"
+        # card up) the view keeps at least 12rem of height and the page does not scroll sideways
+        # (9); in each of five banner states with a turn running Stop and its reason scroll into the
+        # window and are on top, and the composer shows one status line (5); the textarea is the
+        # element at its centre in the connected state and the five banner states (6); Send (with a
+        # draft, with a turn running, with the Restore draft row at 640 and 568) is inside the window
+        # and the element at its centre and four corners (4); the sidebar's scroll width equals its
+        # client width with its status label whole inside it (3); at 390x844 and 1280x800 the page
+        # still fits the window and the short-window rules are off (4); and a control that a box laid
+        # over the textarea is reported (1). The window's own columns are overflow:hidden, so only the
+        # document is scrolled. WebKit is a local run, SMALL_WINDOW_ENGINE=webkit node
+        # packages/dashboard/scripts/small-window-layout.test.mjs, because CI installs Chromium only.
+        # 32 is the exact count; the floor catches a run that discovered nothing (#7447's class).
+        run: |
+          set -o pipefail
+          node packages/dashboard/scripts/small-window-layout.test.mjs | tee /tmp/chroxy-small-window-layout.tap
+          node scripts/lib/assert-test-count.mjs --min 32 cat /tmp/chroxy-small-window-layout.tap > /dev/null
+
       - name: Verify modal focus trap and focus return
         # #9766 — one real Modal driven with a real keyboard and mouse: from every Tab stop,
         # Tab and Shift+Tab pressed more times than there are stops walk the stops in order and
