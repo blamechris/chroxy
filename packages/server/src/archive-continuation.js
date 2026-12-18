@@ -23,6 +23,8 @@
  * line, so the omission is never silent.
  */
 
+import { streamKindOf } from './session-message-history.js'
+
 export const CONTINUATION_SEED_MAX_BYTES = 32 * 1024
 /** One message is shortened to this many characters (head kept) so a single huge reply cannot use the whole budget. */
 export const CONTINUATION_ENTRY_MAX_CHARS = 4000
@@ -68,9 +70,9 @@ function conversationEntry(entry) {
     const text = entry.content.trim()
     return text ? { role: 'User', text } : null
   }
-  // A reasoning stream is recorded as a response with kind 'thinking'; it is not
-  // something the assistant said.
-  if (entry.messageType === 'response' && entry.kind !== 'thinking') {
+  // A reasoning stream is a response `streamKindOf` reads as 'thinking' (the stored kind, or the
+  // reasoning id of an entry recorded before the field); it is not something the assistant said.
+  if (entry.messageType === 'response' && streamKindOf(entry) !== 'thinking') {
     const text = entry.content.trim()
     return text ? { role: 'Assistant', text } : null
   }
