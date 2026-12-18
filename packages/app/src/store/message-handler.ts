@@ -1282,8 +1282,41 @@ function notifyQueueFailure(content: string, targetSessionId?: string | null): v
 export function notifyStopNotSent(message: string, sessionId: string): void {
   const shown = getStore().getState().serverErrors;
   if (shown.length > 0 && shown[shown.length - 1]!.message === message) return;
-  _dispatchAdapter.addServerError?.(message, { category: 'session', recoverable: true, sessionId });
+  // Its own id prefix is the marker the reconnect sweep below finds it by.
+  const serverError: ServerError = {
+    id: nextMessageId(STOP_NOT_SENT_ID_PREFIX),
+    category: 'session',
+    message,
+    recoverable: true,
+    timestamp: Date.now(),
+    sessionId,
+  };
+  getStore().setState((state: ConnectionState) => ({
+    serverErrors: [...state.serverErrors, serverError].slice(-10),
+  }));
+  useNotificationStore.getState().addServerError(serverError);
 }
+
+const STOP_NOT_SENT_ID_PREFIX = 'stop-not-sent';
+
+/**
+ * #9732: the "Stop was not sent" notice describes the outage it was raised in, so it goes when the
+ * connection comes back. Found by its own id prefix; every other notice is left alone.
+ */
+function clearStopNotSentNotices(): void {
+  if (!_store) return;
+  const isMine = (e: ServerError) => e.id.startsWith(`${STOP_NOT_SENT_ID_PREFIX}-`);
+  const store = getStore();
+  if (store.getState().serverErrors.some(isMine)) {
+    store.setState((state: ConnectionState) => ({ serverErrors: state.serverErrors.filter((e) => !isMine(e)) }));
+  }
+  const notifications = useNotificationStore.getState();
+  for (const e of notifications.serverErrors) if (isMine(e)) notifications.dismissServerError(e.id);
+}
+
+useConnectionLifecycleStore.subscribe((state, prev) => {
+  if (state.connectionPhase === 'connected' && prev.connectionPhase !== 'connected') clearStopNotSentNotices();
+});
 
 /** Read the `sessionId` off a queued payload, if it carries one (#5633). */
 function payloadSessionId(payload: unknown): string | null {

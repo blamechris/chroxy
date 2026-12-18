@@ -21,6 +21,7 @@ jest.mock('../../utils/haptics', () => ({
 
 import { STOP_DISABLED_REASONS } from '@chroxy/store-core';
 import { useConnectionStore, _testQueueInternals } from '../../store/connection';
+import { useNotificationStore } from '../../store/notifications';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import type { SessionState } from '../../store/types';
 
@@ -48,6 +49,7 @@ function seedSession(overrides: Partial<SessionState> = {}, phase = 'disconnecte
     socket: null,
   } as never);
   useConnectionLifecycleStore.setState({ connectionPhase: phase } as never);
+  useNotificationStore.setState({ serverErrors: [] } as never);
   _testQueueInternals.clear();
 }
 
@@ -143,5 +145,22 @@ describe('#9732 — after a reconnect', () => {
     expect(useConnectionStore.getState().sendInterrupt()).toBe('sent');
     expect(reopened.send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(reopened.send.mock.calls[0][0])).toEqual({ type: 'interrupt', sessionId: 'sess-1' });
+  });
+});
+
+describe('#9732 — the Stop notice does not outlive the outage', () => {
+  it('is removed when the connection comes back; other notices are left alone', () => {
+    seedSession(RUNNING, 'reconnecting');
+    useConnectionStore.getState().sendInterrupt();
+    const other = { id: 'server-error-other', category: 'general', message: 'something else', recoverable: true, timestamp: 1 };
+    useConnectionStore.setState((st) => ({ serverErrors: [...st.serverErrors, other] }) as never);
+    useNotificationStore.getState().addServerError(other as never);
+    expect(notices()).toEqual([STOP_DISABLED_REASONS.reconnecting, 'something else']);
+    expect(useNotificationStore.getState().serverErrors).toHaveLength(2);
+
+    useConnectionLifecycleStore.setState({ connectionPhase: 'connected' } as never);
+
+    expect(notices()).toEqual(['something else']);
+    expect(useNotificationStore.getState().serverErrors.map((e) => e.id)).toEqual(['server-error-other']);
   });
 });
