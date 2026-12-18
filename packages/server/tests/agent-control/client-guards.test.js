@@ -20,6 +20,18 @@ class EncryptedWsServer extends _WsServer {
   }
 }
 
+// Wait for a CONDITION, not for a fixed amount of time: a loaded machine
+// stretches every round trip, so an ordering that a sleep merely hopes for is
+// not an ordering. The bound is generous (it only decides how long a genuine
+// regression takes to read as red) and the failure names what never happened.
+async function waitFor(predicate, what, { timeoutMs = 10000, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for ${what}`)
+    await new Promise((resolve) => setTimeout(resolve, intervalMs))
+  }
+}
+
 async function startServerAndGetPort(server) {
   server.start('127.0.0.1')
   await once(server.httpServer, 'listening')
@@ -254,10 +266,15 @@ describe('ownership gate extends to every mutation targeting an existing session
   it('setThinkingLevel ignores a concurrent mismatched broadcast, then applies on the matching one', async () => {
     const { sessionsMap } = await thinkingFixture(['owned-a'])
     const session = sessionsMap.get('owned-a').session
-    session.setThinkingLevel = createSpy(async (level) => { await new Promise((r) => setTimeout(r, 200)); session.thinkingLevel = level })
+    // The provider holds its answer until the mismatched broadcast has been
+    // injected: the order is the test's, not a pair of timers racing.
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    session.setThinkingLevel = createSpy(async (level) => { await gate; session.thinkingLevel = level })
     const pending = client.setThinkingLevel('owned-a', 'high')
-    await new Promise((r) => setTimeout(r, 80))
+    await waitFor(() => session.setThinkingLevel.callCount === 1, 'the daemon to start applying the thinking level')
     client.emit('message', { type: 'thinking_level_changed', sessionId: 'owned-a', level: 'default' })
+    release()
     const result = await pending
     assert.equal(result.status, 'applied', JSON.stringify(result))
     assert.equal(result.level, 'high')
@@ -266,10 +283,13 @@ describe('ownership gate extends to every mutation targeting an existing session
   it('setThinkingLevel ignores a concurrent mismatched broadcast, then reports the daemon rejection', async () => {
     const { sessionsMap } = await thinkingFixture(['owned-a'])
     const session = sessionsMap.get('owned-a').session
-    session.setThinkingLevel = createSpy(async () => { await new Promise((r) => setTimeout(r, 200)); throw new Error('boom') })
+    let release
+    const gate = new Promise((resolve) => { release = resolve })
+    session.setThinkingLevel = createSpy(async () => { await gate; throw new Error('boom') })
     const pending = client.setThinkingLevel('owned-a', 'high')
-    await new Promise((r) => setTimeout(r, 80))
+    await waitFor(() => session.setThinkingLevel.callCount === 1, 'the daemon to start applying the thinking level')
     client.emit('message', { type: 'thinking_level_changed', sessionId: 'owned-a', level: 'default' })
+    release()
     const result = await pending
     assert.equal(result.status, 'rejected', JSON.stringify(result))
     assert.equal(result.code, 'THINKING_LEVEL_NOT_APPLIED')
@@ -495,13 +515,15 @@ describe('input_ack correlation edge cases', () => {
       { id: 'probe-b', name: 'Probe B', cwd: '/tmp', provider: 'claude-cli' },
     ])
     server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
-    // Delay the REAL ack so the sibling-session frame is deterministically
-    // injected only after sendInput has finished its subscribe round trip
-    // and actually registered its waiting pending-ack entry — not while it
-    // is still a bare reservation (or hasn't even reserved yet).
+    // HOLD the REAL ack until the test releases it, so the sibling-session
+    // frame is injected only after sendInput has finished its subscribe round
+    // trip and actually registered its waiting pending-ack entry — not while
+    // it is still a bare reservation (or hasn't even reserved yet). The order
+    // is decided by the test, not by a timer.
     const originalSend = server._handlerCtx.transport.send
+    let heldAck = null
     server._handlerCtx.transport.send = (ws, msg) => {
-      if (msg.type === 'input_ack') { setTimeout(() => originalSend(ws, msg), 40); return }
+      if (msg.type === 'input_ack') { heldAck = () => originalSend(ws, msg); return }
       originalSend(ws, msg)
     }
     const port = await startServerAndGetPort(server)
@@ -509,15 +531,18 @@ describe('input_ack correlation edge cases', () => {
     await client.connect()
 
     const sendPromise = client.sendInput('probe-a', 'fixture work', { clientMessageId: 'shared-id' })
-    // Give the subscribe_sessions round trip (and the pending-ack
-    // registration that follows it) time to actually land.
-    await new Promise((resolve) => setTimeout(resolve, 15))
-    assert.equal(typeof client._pendingInputAcks.get('probe-a::shared-id')?.resolve, 'function', 'precondition: the real waiter must be installed before we inject the sibling frame')
+    // Wait for the subscribe_sessions round trip and the pending-ack
+    // registration that follows it to actually land.
+    await waitFor(() => typeof client._pendingInputAcks.get('probe-a::shared-id')?.resolve === 'function', 'the real waiter for probe-a::shared-id to be installed before we inject the sibling frame')
 
     // Fabricate a same-id ack for a DIFFERENT session directly through the
     // client's own dispatch path.
     client._processReadyMessage({ type: 'input_ack', sessionId: 'probe-b', clientMessageId: 'shared-id', status: 'accepted', delivery: 'dispatch_started' })
-    // The real ack for probe-a arrives shortly after via the delayed server round trip.
+    // The sibling frame must not have settled the send: the waiter is still pending.
+    assert.equal(typeof client._pendingInputAcks.get('probe-a::shared-id')?.resolve, 'function', 'the sibling-session ack must leave the real waiter pending')
+    // Now release the real ack for probe-a, held until this point.
+    await waitFor(() => heldAck !== null, 'the server to produce the real input_ack for probe-a')
+    heldAck()
     const result = await sendPromise
     assert.equal(result.sessionId, 'probe-a')
     assert.equal(result.status, 'accepted', 'the sibling-session ack must not have satisfied this send')
@@ -613,7 +638,8 @@ describe('input_ack correlation edge cases', () => {
     // which correctly THROWS (a subscription failure is fatal, not
     // uncertain) rather than resolving with status:'uncertain' — that is a
     // different, already-covered code path, not the one this test targets.
-    await new Promise((resolve) => setTimeout(resolve, 15))
+    // Wait for the condition (the real waiter is installed), not a sleep.
+    await waitFor(() => typeof client._pendingInputAcks.get([...client._pendingInputAcks.keys()][0])?.resolve === 'function', 'the pending-ack waiter to be installed before the connection drops')
     server.close()
     const result = await sendPromise
     assert.equal(result.status, 'uncertain')

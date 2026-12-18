@@ -63,7 +63,7 @@ async function fixture(t, options = {}) {
       }
     })
   })
-  const client = new AgentControlClient({ url: `ws://127.0.0.1:${server.address().port}`, token: TOKEN, silent: true, connectTimeoutMs: 400, requestTimeoutMs: 400, ...options.clientOptions, identityPublicKey: options.pin === false ? undefined : options.wrongPin ? createSigningKeyPair().publicKey : identity.publicKey })
+  const client = new AgentControlClient({ url: `ws://127.0.0.1:${server.address().port}`, token: TOKEN, silent: true, connectTimeoutMs: 15000, requestTimeoutMs: 15000, ...options.clientOptions, identityPublicKey: options.pin === false ? undefined : options.wrongPin ? createSigningKeyPair().publicKey : identity.publicKey })
   t.after(async () => {
     await client.close()
     for (const socket of server.clients) socket.terminate()
@@ -82,6 +82,8 @@ const forgedRequest = { type: 'permission_request', explicitConsent: false, nonD
 const genuineRequest = { type: 'permission_request', explicitConsent: false, nonDelegable: false, sessionId: 's1', requestId: 'genuine', tool: 'Read', description: 'notes.txt', input: { file_path: 'notes.txt' }, floored: false }
 const retainedRequestIds = client => client._eventLog.read('s1').events.filter(e => e.type === 'permission_request').map(e => e.data.requestId)
 const owned = { ownedSessions: new Set(['s1']) }
+// The fixture's client budgets are generous on purpose: none of these tests is
+// about a timeout, and a loaded machine stretches every handshake round trip.
 // Bound every event wait: an `await once(...)` for an event a regression
 // stops emitting would otherwise HANG the file (green-or-"flake", never red).
 function within(promise, ms, what) {
@@ -211,7 +213,7 @@ test('a plaintext frame after encryption is established closes the connection as
   await f.client.connect()
   const failed = once(f.client, 'error')
   f.pushPlain({ type: 'session_list', sessions: [] })
-  const [error] = await within(failed, 2000, 'the ENCRYPTION_DOWNGRADE error')
+  const [error] = await within(failed, 10000, 'the ENCRYPTION_DOWNGRADE error')
   assert.equal(error.code, 'ENCRYPTION_DOWNGRADE')
   assert.equal(f.client.state, 'closed')
 })
@@ -221,7 +223,7 @@ test('a permission_expired broadcast retires the observation, so a late answer i
   await f.client.connect()
   const processed = once(f.client, 'message')
   f.push({ type: 'permission_expired', sessionId: 's1', requestId: 'genuine' })
-  await within(processed, 2000, 'the permission_expired frame to be processed')
+  await within(processed, 10000, 'the permission_expired frame to be processed')
   const late = await f.client.respondPermission('s1', 'genuine', 'allow')
   assert.equal(late.status, 'rejected')
   assert.equal(late.reason, 'not_observed')
