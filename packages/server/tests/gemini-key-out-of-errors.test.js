@@ -324,10 +324,11 @@ describe('Google key redaction pattern', () => {
     }
   })
 
-  it('still does not match into a longer alphanumeric run or short words', () => {
-    for (const s of ['AIzawa', 'AIzawa' + 'x'.repeat(40), 'AIza' + 'F'.repeat(40)]) {
+  it('keeps short words readable and masks the 35 key characters of a longer run (#9130)', () => {
+    for (const s of ['AIzawa', 'AIza' + 'F'.repeat(34)]) {
       assert.equal(redactValue(s), s)
     }
+    assert.equal(redactValue('AIza' + 'F'.repeat(40)), '[REDACTED]' + 'F'.repeat(5))
   })
 })
 

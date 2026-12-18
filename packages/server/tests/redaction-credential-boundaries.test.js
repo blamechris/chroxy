@@ -115,3 +115,96 @@ describe('prefix-glued credential shapes are masked on purpose (#8416)', () => {
     })
   }
 })
+
+describe('credentials followed by an identifier character are masked (#9130)', () => {
+  const openrouter = ['sk', 'or', 'v1'].join('-') + '-' + 'V'.repeat(40)
+  // Fixed-length shapes: the match ends exactly where the token does, so the text around it is untouched.
+  const fixed = { github, google }
+  // Variable-length shapes: the character class holds `_` and (but for sk-) `-`, so the match
+  // runs on through the identifier characters that follow and masks them too.
+  const variable = { openaiProj, openai, anthropic, openrouter }
+
+  const contexts = [
+    ['between double underscores', 'mcp__', '__tool'],
+    ['at the start of a string', '', ' rest'],
+    ['at the end of a string', 'lead ', ''],
+    ['followed by an underscore', 'a ', '_x'],
+    ['followed by a letter', 'a ', 'q'],
+    ['followed by a digit', 'a ', '7'],
+  ]
+
+  for (const [name, token] of Object.entries(fixed)) {
+    for (const [form, before, after] of contexts) {
+      it(`masks ${name} ${form}, leaving the surrounding text alone`, () => {
+        assert.equal(redactValue(before + token + after), before + '[REDACTED]' + after)
+        assert.ok(!sanitizeToolInput({ command: before + token + after }).command.includes(token.slice(-24)), 'survived sanitizeToolInput')
+      })
+    }
+  }
+
+  for (const [name, token] of Object.entries(variable)) {
+    for (const [form, before, after] of contexts) {
+      it(`masks ${name} ${form}`, () => {
+        const out = redactValue(before + token + after)
+        assert.ok(out.includes('[REDACTED]'), `not masked: ${out.slice(0, 60)}`)
+        assert.ok(!out.includes(token.slice(-24)), 'credential tail survived')
+        assert.ok(out.startsWith(before), 'text before the token was changed')
+      })
+    }
+  }
+
+  it('masks only the fixed token length when a longer run follows', () => {
+    assert.equal(redactValue(github + 'Z9'), '[REDACTED]Z9')
+    assert.equal(redactValue(google + 'Z9'), '[REDACTED]Z9')
+  })
+
+  it('keeps ordinary identifiers readable', () => {
+    const ids = [
+      'mcp__server__tool', 'ghp_', 'ghp_' + 'a'.repeat(35), 'ghp_' + 'a'.repeat(35) + '_tool', 'ghp_placeholder_name',
+      'AIza', 'AIzawa', 'AIza' + 'a'.repeat(34), 'AIza' + 'a'.repeat(34) + ' tail', 'AIza_not_a_key',
+      'sk_live_name', 'task_ghp', 'my_AIza_helper', 'getGhpToken_v2',
+    ]
+    for (const s of ids) assert.equal(redactValue(s), s)
+  })
+})
+
+describe('a credential next to a look-alike prefix stays masked (#9130)', () => {
+  const alnum = (n, c = 'k') => c.repeat(n)
+  const jwtHead = 'eyJ' + 'h'.repeat(10) + '.' + 'p'.repeat(10) + '.'
+
+  it('masks a classic token that follows a Google prefix and 33 alphanumerics', () => {
+    const lead = 'AIza' + alnum(33)
+    assert.equal(lead.length, 37)
+    assert.equal(redactValue(lead + github), lead + '[REDACTED]')
+  })
+
+  it('masks an OpenRouter key that follows a classic prefix and 35 alphanumerics', () => {
+    const openrouterKey = ['sk', 'or', 'v1'].join('-') + '-' + 'c'.repeat(64)
+    const lead = 'ghp_' + alnum(35)
+    assert.equal(lead.length, 39)
+    assert.equal(redactValue(lead + openrouterKey), lead + '[REDACTED]')
+  })
+
+  it('masks a whole JWT whose signature holds a Google prefix and 35 class characters', () => {
+    const jwt = jwtHead + 'AIza' + 'g'.repeat(35) + 'more_and-more'
+    assert.equal(redactValue(jwt), '[REDACTED]')
+    assert.equal(redactValue('t=' + jwt + ' end'), 't=[REDACTED] end')
+  })
+
+  it('masks a Discord webhook URL whose token holds a Google prefix and 35 class characters', () => {
+    const url = 'https://discord.com/api/webhooks/123456789/' + 'w'.repeat(5) + 'AIza' + 'g'.repeat(35) + 'tail'
+    assert.equal(redactValue(url), '[REDACTED]')
+    assert.equal(redactValue('see ' + url + ' now'), 'see [REDACTED] now')
+  })
+
+  it('KNOWN LIMIT: two shapes only the unbounded entries match, glued, leave the second body readable', () => {
+    // A Google prefix + 33 alphanumerics + a whole classic token + `_x`: the token is followed by an
+    // identifier character, so only the unbounded entries match. The Google one runs first and takes
+    // 39 characters (its own 37 and the first two of the token), so the classic entry finds no token
+    // left and the rest stays readable. A change that masks all of it should update this test.
+    const lead = 'AIza' + alnum(33)
+    const out = redactValue(lead + github + '_x')
+    assert.ok(out.startsWith('[REDACTED]'), out.slice(0, 20))
+    assert.equal(out, '[REDACTED]' + (github + '_x').slice(2))
+  })
+})
