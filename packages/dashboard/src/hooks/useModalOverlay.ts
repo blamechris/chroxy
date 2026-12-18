@@ -11,7 +11,8 @@
  * The registry is a Set of elements, so React StrictMode's attach/detach/attach
  * ref cycle and double-mount cannot leak or underflow a count.
  */
-import { useCallback, useRef, useSyncExternalStore, type MutableRefObject } from 'react'
+import { takeLastPressedControl } from '../utils/lastPressedControl'
+import { useCallback, useEffect, useRef, useSyncExternalStore, type MutableRefObject, type RefObject } from 'react'
 
 const overlays = new Set<Element>()
 const listeners = new Set<() => void>()
@@ -107,6 +108,109 @@ export function getTabbables(container: HTMLElement): HTMLElement[] {
     if (!seen || (el.checked && !seen.checked)) names.set(el.name, el)
   }
   return reachable.filter(el => !(el instanceof HTMLInputElement && el.type === 'radio' && el.name) || stopFor.get(groupKey(el))?.get(el.name) === el)
+}
+
+/**
+ * The next Tab stop inside `container` in one direction, by DOM order from the
+ * focused element, or null when there is none (focus is on the last stop going
+ * forward, on the first going back, there are no stops, or focus is on the
+ * container itself or outside it and the direction is backward). From the
+ * container or outside it, going forward gives the first stop. Positioning by DOM
+ * order lets focus on an element the list leaves out (a tabindex="-1" control)
+ * still move on to its neighbour. The one place this position logic lives (#9775):
+ * `trapTab` wraps when it returns null, the Skills panel closes.
+ */
+export function nextTabStop(
+  container: HTMLElement,
+  backwards: boolean,
+  stops: HTMLElement[] = getTabbables(container),
+): HTMLElement | null {
+  const current = document.activeElement
+  const inside = current instanceof HTMLElement && current !== container && container.contains(current)
+  if (!inside) return backwards ? null : stops[0] ?? null
+  if (backwards) {
+    for (let i = stops.length - 1; i >= 0; i--) {
+      const f = stops[i]!
+      if (current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_PRECEDING) return f
+    }
+    return null
+  }
+  return stops.find(f => current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) ?? null
+}
+
+/**
+ * Handle one Tab / Shift+Tab keydown for a dialog: keep focus inside `container`,
+ * wrapping at both ends (#9766, #9775). The trap moves focus itself on every Tab
+ * instead of acting only at the ends, because the middle left to the browser's own
+ * order can skip buttons in WebKit and land behind the dialog. A no-op for any
+ * other key, for a Tab with Ctrl/Alt/Meta, for one an earlier handler already
+ * handled, and for one that belongs to text composition. The caller decides
+ * whether this dialog is the topmost one.
+ */
+export function trapTab(e: KeyboardEvent, container: HTMLElement): void {
+  if (e.key !== 'Tab' || e.defaultPrevented) return
+  if (e.ctrlKey || e.altKey || e.metaKey) return
+  // A Tab that belongs to text composition (an IME choosing a candidate) is not navigation.
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  const focusable = getTabbables(container)
+  if (focusable.length === 0) {
+    container.setAttribute('tabindex', '-1')
+    container.focus()
+    return
+  }
+  const target = nextTabStop(container, e.shiftKey, focusable)
+    ?? (e.shiftKey ? focusable[focusable.length - 1] : focusable[0])
+  target?.focus()
+}
+
+/**
+ * The control an overlay was opened from, to give focus back to on close:
+ * the focused element, else (WebKit does not focus a button on click) the
+ * control just pressed with a pointer (#9766). Call before focus moves into
+ * the overlay.
+ */
+export function captureOpener(): HTMLElement | null {
+  const active = document.activeElement
+  if (active instanceof HTMLElement && active !== document.body && active !== document.documentElement) return active
+  return takeLastPressedControl()
+}
+
+/**
+ * Give focus back to `opener` when the overlay closes (#9775). Acts only when
+ * focus is lost (on the body, or still inside the overlay being torn down):
+ * focus an action already placed elsewhere is never taken.
+ */
+export function restoreOpener(opener: HTMLElement | null, container?: HTMLElement | null): void {
+  if (!opener || !opener.isConnected || typeof opener.focus !== 'function') return
+  const active = document.activeElement
+  const lost = !active || active === document.body || active === document.documentElement || !!container?.contains(active)
+  if (lost) opener.focus()
+}
+
+/**
+ * Keep Tab inside a modal overlay that is not built on `Modal` (#9775): the
+ * Keyboard Shortcuts overlay and the command palette. Active while `active`,
+ * and only while `overlayRef`'s element is the topmost registered overlay.
+ */
+export function useFocusTrap(
+  active: boolean,
+  overlayRef: RefObject<HTMLElement | null>,
+  containerRef: RefObject<HTMLElement | null>,
+): void {
+  useEffect(() => {
+    if (!active) return
+    const handler = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return
+      const container = containerRef.current
+      if (!container) return
+      const top = getTopmostOverlay()
+      if (top && top !== overlayRef.current) return
+      trapTab(e, container)
+    }
+    document.addEventListener('keydown', handler)
+    return () => document.removeEventListener('keydown', handler)
+  }, [active, overlayRef, containerRef])
 }
 
 const consumedEscapes = new WeakSet<Event>()

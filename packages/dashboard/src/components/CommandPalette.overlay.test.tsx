@@ -161,14 +161,14 @@ describe('focus after the palette closes over a Modal (#9206)', () => {
     expect(document.activeElement).toBe(document.body)
   })
 
-  it('with no modal underneath, focus handling is unchanged', async () => {
+  it('with no modal underneath, focus returns to the control the palette was opened from (#9775)', async () => {
     const btn = document.createElement('button')
     document.body.appendChild(btn)
     btn.focus()
     const { rerender } = render(<CommandPalette commands={commands} isOpen onClose={vi.fn()} />)
     await new Promise(r => requestAnimationFrame(() => r(null)))
     rerender(<CommandPalette commands={commands} isOpen={false} onClose={vi.fn()} />)
-    expect(document.activeElement).toBe(document.body)
+    expect(document.activeElement).toBe(btn)
     btn.remove()
   })
 })

@@ -2,7 +2,7 @@
  * Modal — generic modal overlay with backdrop close and Escape key.
  */
 import { useId, useRef, useEffect, useCallback, type ReactNode } from 'react'
-import { useModalOverlay, isEscapeConsumed, getTabbables } from '../hooks/useModalOverlay'
+import { useModalOverlay, isEscapeConsumed, getTabbables, trapTab } from '../hooks/useModalOverlay'
 import { takeLastPressedControl } from '../utils/lastPressedControl'
 import { isFreshKeyPress } from '../utils/keyboard'
 
@@ -109,43 +109,14 @@ export function Modal({ open, onClose, title, children, maxWidth, closeOnBackdro
       content.focus()
     }
 
-    // #9766: the trap moves focus itself on every Tab. Acting only at the ends
-    // left the middle to the browser's own order, which in WebKit skips buttons
-    // and can land behind the dialog.
+    // #9766: the trap moves focus itself on every Tab; the one implementation is
+    // `trapTab`, shared with the overlays that are not built on Modal (#9775).
     const handleTrapKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Tab' || e.defaultPrevented) return
-      if (e.ctrlKey || e.altKey || e.metaKey) return
-      // A Tab that belongs to text composition (an IME choosing a candidate) is not navigation.
-      if (e.isComposing || e.keyCode === 229) return
+      if (e.key !== 'Tab') return
       // Only trap for the topmost modal
       const overlays = document.querySelectorAll('[data-modal-overlay]')
       if (overlays.length > 0 && overlays[overlays.length - 1] !== overlayRef.current) return
-      e.preventDefault()
-      const focusable = getTabbables(content)
-      if (focusable.length === 0) {
-        content.setAttribute('tabindex', '-1')
-        content.focus()
-        return
-      }
-      const current = document.activeElement
-      const inside = current instanceof HTMLElement && current !== content && content.contains(current)
-      let target: HTMLElement | undefined
-      if (inside) {
-        // Position by DOM order, so focus on an element the list leaves out
-        // (a tabindex="-1" control) still moves on to its neighbour.
-        if (e.shiftKey) {
-          for (let i = focusable.length - 1; i >= 0; i--) {
-            const f = focusable[i]!
-            if (current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_PRECEDING) { target = f; break }
-          }
-          target = target ?? focusable[focusable.length - 1]
-        } else {
-          target = focusable.find(f => current.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) ?? focusable[0]
-        }
-      } else {
-        target = e.shiftKey ? focusable[focusable.length - 1] : focusable[0]
-      }
-      target?.focus()
+      trapTab(e, content)
     }
 
     document.addEventListener('keydown', handleTrapKeyDown)
