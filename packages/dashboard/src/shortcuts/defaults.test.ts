@@ -77,6 +77,26 @@ describe('DEFAULT_SHORTCUTS', () => {
     })
   })
 
+  // #9774 — Delete on a focused session tab closes it; the key is listed in
+  // the overlay next to the other tab keys.
+  describe('#9774 session tab close key', () => {
+    it('is a sessionbar-scoped Delete entry in the session category', () => {
+      const entry = DEFAULT_SHORTCUTS.find(s => s.id === 'session.tab.closeKey')
+      expect(entry, 'missing session.tab.closeKey entry — see #9774').toBeDefined()
+      expect(entry?.defaultBinding.toLowerCase()).toBe('delete')
+      expect(entry?.scope).toBe('sessionbar')
+      expect(entry?.category).toBe('session')
+    })
+
+    it('shows up in the cheat sheet under Session', () => {
+      const registry = createShortcutRegistry(DEFAULT_SHORTCUTS)
+      const rows = buildShortcutEntries(registry, true, true)
+      const row = rows.find(r => r.keys === 'Delete' && /close the focused session tab \(fn\+delete on a mac laptop/i.test(r.description))
+      expect(row, 'overlay row for Delete missing').toBeDefined()
+      expect(row?.section).toBe('Session')
+    })
+  })
+
   describe('device.pairQr entry (pair-a-device QR shortcut)', () => {
     const entry = DEFAULT_SHORTCUTS.find(s => s.id === 'device.pairQr')
 
