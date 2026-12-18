@@ -175,6 +175,13 @@ function clipRedacted(value, max) {
 export const NOT_SENT_REASONS = Object.freeze(['interrupted'])
 
 /**
+ * #9795: what a restored mark this build does not recognise becomes. The entry stays marked
+ * (an unknown value fails towards "not sent", never towards "sent"), but the value itself
+ * is never put on the wire or in a log. Written by a restore only, never by the live writer.
+ */
+export const NOT_SENT_UNKNOWN = 'unknown'
+
+/**
  * Manages per-session message history ring buffers, stream delta accumulation,
  * truncation tracking, and auto-labeling from first user input.
  *
@@ -490,15 +497,30 @@ export class SessionMessageHistory extends EventEmitter {
     if (Array.isArray(history)) {
       const start = Number.isSafeInteger(firstSeq) && firstSeq >= 1 ? firstSeq : 1
       let seq = start
+      let normalised = 0
+      let longestNormalised = 0
       for (const entry of history) {
         if (entry && typeof entry === 'object') {
           entry._seq = seq
-          // #9795: a restored mark this build does not know (or one longer than the wire
-          // allows) is dropped, the entry kept as an ordinary message, so a replay can
-          // never put an unknown or over-long value on the wire.
-          if ('notSentReason' in entry && !NOT_SENT_REASONS.includes(entry.notSentReason)) delete entry.notSentReason
+          // #9795: a restored mark this build knows is kept. Any other truthy value (an
+          // unknown string, one longer than the wire allows, a non-string) becomes the fixed
+          // value 'unknown', so the entry still reads "not sent" and a replay can never put
+          // an unknown or over-long value on the wire. A falsy value is removed.
+          if ('notSentReason' in entry && !NOT_SENT_REASONS.includes(entry.notSentReason)) {
+            if (entry.notSentReason) {
+              const length = typeof entry.notSentReason === 'string' ? entry.notSentReason.length : 0
+              entry.notSentReason = NOT_SENT_UNKNOWN
+              normalised++
+              if (length > longestNormalised) longestNormalised = length
+            } else {
+              delete entry.notSentReason
+            }
+          }
         }
         seq++
+      }
+      if (normalised > 0) {
+        log.warn(`Restored ${normalised} history entr${normalised === 1 ? 'y' : 'ies'} with an unrecognised not-sent reason for ${sessionId}; kept as "${NOT_SENT_UNKNOWN}" (longest reason ${longestNormalised} characters)`)
       }
       this._seqCounters.set(sessionId, seq)
       const excess = history.length - this._maxHistory

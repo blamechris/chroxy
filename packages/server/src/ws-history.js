@@ -1812,7 +1812,11 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   })
 }
 
-/** The most `notSentClientMessageIds` one snapshot carries (the protocol schema's bound). */
+/**
+ * The most `notSentClientMessageIds` one snapshot carries (the protocol schema's bound).
+ * Only the newest 100 marked ids are named: an entry trimmed from the history has no
+ * record at all, and a full replay repairs anything still retained.
+ */
 export const NOT_SENT_IDS_MAX = 100
 
 /**
@@ -1829,7 +1833,7 @@ export function notSentClientMessageIds(history) {
   const seen = new Set()
   for (const entry of history) {
     if (!entry || entry.type !== 'message' || entry.messageType !== 'user_input') continue
-    if (entry.notSentReason !== 'interrupted') continue
+    if (!entry.notSentReason) continue
     const id = entry.messageId
     if (typeof id !== 'string' || id.length < 1 || id.length > 128 || seen.has(id)) continue
     seen.add(id)

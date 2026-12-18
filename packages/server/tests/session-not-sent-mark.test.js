@@ -7,6 +7,7 @@ import { SessionManager, withRetainedPermissionOutcomes } from '../src/session-m
 import { SessionMessageHistory } from '../src/session-message-history.js'
 import { BaseSession } from '../src/base-session.js'
 import { replayHistory, notSentClientMessageIds } from '../src/ws-history.js'
+import { historyWireEntry } from '../src/history-page.js'
 import { conversationHandlers } from '../src/handlers/conversation-handlers.js'
 import { createMockSessionManager, nsCtx } from './test-helpers.js'
 import { ServerMessageSchema, ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
@@ -272,8 +273,10 @@ describe('the mark is replayed on every replay path (#9795)', () => {
       const many = Array.from({ length: 120 }, (_, i) => entry(`m-${i}`))
       const ids = notSentClientMessageIds([...many, entry(''), entry('y'.repeat(129)), entry('m-119'), { ...entry('other'), notSentReason: 'something' }, { type: 'message', messageType: 'response', messageId: 'r', notSentReason: 'interrupted' }])
       assert.equal(ids.length, 100)
-      assert.equal(ids[0], 'm-20')
-      assert.equal(ids[99], 'm-119')
+      // Any truthy reason names its id ('other' carries one this build does not know); the oldest drop off.
+      assert.equal(ids[0], 'm-21')
+      assert.equal(ids[98], 'm-119')
+      assert.equal(ids[99], 'other')
       assert.deepEqual(notSentClientMessageIds(undefined), [])
       const bigFrame = { type: 'outgoing_queue_snapshot', sessionId: 's', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], notSentClientMessageIds: ids }
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(bigFrame).success, true)
@@ -281,7 +284,7 @@ describe('the mark is replayed on every replay path (#9795)', () => {
     })
   })
 
-  it('the writer refuses any reason but a known one, and a restored unknown or over-long value is dropped with the entry kept', () => {
+  it('the writer refuses any reason but a known one, and a restored unknown or over-long value becomes "unknown" with the entry kept (a falsy one is removed)', () => {
     const h = new SessionMessageHistory()
     h.recordUserInput('s1', 'a', undefined, 'id-a')
     assert.equal(h.markUserInputNotSent('s1', 'id-a', 'weird'), false)
@@ -295,11 +298,96 @@ describe('the mark is replayed on every replay path (#9795)', () => {
       { ...base, content: 'unknown', messageId: 'u', notSentReason: 'something' },
       { ...base, content: 'known', messageId: 'k', notSentReason: 'interrupted' },
       { ...base, content: 'plain', messageId: 'p' },
+      { ...base, content: 'number', messageId: 'n', notSentReason: 7 },
+      { ...base, content: 'object', messageId: 'o', notSentReason: { a: 1 } },
+      { ...base, content: 'empty', messageId: 'e', notSentReason: '' },
+      { ...base, content: 'null', messageId: 'z', notSentReason: null },
     ])
     assert.deepEqual(restored.getHistory('r1').map((e) => [e.messageId, e.content, e.notSentReason]), [
-      ['l', 'long', undefined], ['u', 'unknown', undefined], ['k', 'known', 'interrupted'], ['p', 'plain', undefined],
+      ['l', 'long', 'unknown'], ['u', 'unknown', 'unknown'], ['k', 'known', 'interrupted'], ['p', 'plain', undefined],
+      ['n', 'number', 'unknown'], ['o', 'object', 'unknown'], ['e', 'empty', undefined], ['z', 'null', undefined],
     ])
-    assert.equal(restored.getHistory('r1').some((e) => (e.messageId === 'l' || e.messageId === 'u') && 'notSentReason' in e), false)
+    assert.equal(restored.getHistory('r1').some((e) => ['e', 'z', 'p'].includes(e.messageId) && 'notSentReason' in e), false)
+    // The wire still holds: 'unknown' is a short string.
+    assert.equal(ServerMessageSchema.safeParse({ type: 'message', messageType: 'user_input', content: 'x', timestamp: 1, notSentReason: 'unknown' }).success, true)
+    // The ids the snapshot names include a restored unknown mark.
+    assert.deepEqual(notSentClientMessageIds(restored.getHistory('r1')), ['l', 'u', 'k', 'n', 'o'])
+  })
+
+  it('logs once per restore how many marks were normalised and the longest length, never the value', () => {
+    const lines = []
+    const original = console.warn
+    const secret = 'zz-not-for-the-log-zz'
+    console.warn = (...args) => { lines.push(args.map(String).join(' ')) }
+    try {
+      const restored = new SessionMessageHistory()
+      const base = { type: 'message', messageType: 'user_input', timestamp: 1 }
+      restored.setHistory('r2', [
+        { ...base, content: 'a', messageId: 'a', notSentReason: secret },
+        { ...base, content: 'b', messageId: 'b', notSentReason: 3 },
+        { ...base, content: 'c', messageId: 'c', notSentReason: 'interrupted' },
+      ])
+    } finally {
+      console.warn = original
+    }
+    const joined = lines.join('\n')
+    assert.equal(joined.includes(secret), false, 'the value is never logged')
+    assert.equal(/2 history entries/.test(joined), true, 'the count is logged')
+    assert.equal(new RegExp(`longest reason ${secret.length} characters`).test(joined), true, 'the length is logged')
+  })
+})
+
+describe('the mark is applied before the event is announced, and persisted by the Stop itself (#9795)', () => {
+  it('a session_event listener that reads the history at message_dequeued(interrupted) already finds the mark', () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    try {
+      const session = makeBusySession(mgr, 's1')
+      queueFollowUp(mgr, session, 's1', 'q-stop', 'discarded')
+      queueFollowUp(mgr, session, 's1', 'q-flush', 'goes out')
+      const seen = []
+      mgr.on('session_event', ({ sessionId, event, data }) => {
+        if (event === 'message_dequeued') seen.push([data.reason, data.clientMessageId, reasonOf(mgr, sessionId, data.clientMessageId)])
+      })
+      session.clearOutgoingQueue()
+      assert.deepEqual(seen.map((r) => [r[0], r[2]]), [['interrupted', 'interrupted'], ['interrupted', 'interrupted']])
+    } finally {
+      mgr.destroyAll()
+    }
+  })
+
+  it('the state file already holds the mark after the Stop, before any shutdown writes it', async () => {
+    const stateFile = tmpStateFile()
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, defaultCwd: '/tmp', stateFilePath: stateFile, persistDebounceMs: 20 })
+    try {
+      const session = makeBusySession(mgr, 's1')
+      queueFollowUp(mgr, session, 's1', 'q-stop', 'discarded follow-up')
+      // Let every write the admission scheduled finish, so only the Stop's own persist can add the mark.
+      await new Promise((r) => setTimeout(r, 250))
+      session.clearOutgoingQueue()
+      const marked = () => {
+        try {
+          const written = JSON.parse(readFileSync(stateFile, 'utf8'))
+          return written.sessions[0].history.find((e) => e.messageId === 'q-stop')?.notSentReason
+        } catch { return undefined }
+      }
+      for (let i = 0; i < 40 && marked() !== 'interrupted'; i++) await new Promise((r) => setTimeout(r, 25))
+      assert.equal(marked(), 'interrupted')
+    } finally {
+      mgr.destroyAll()
+    }
+  })
+})
+
+describe('the archived and failed-restore history page carries the mark (#9795)', () => {
+  it('historyWireEntry keeps notSentReason on a user entry, and the page reply schema lets it through', async () => {
+    const h = new SessionMessageHistory()
+    h.recordUserInput('s1', 'discarded', undefined, 'q1')
+    h.markUserInputNotSent('s1', 'q1', 'interrupted')
+    const wire = historyWireEntry(h.getHistory('s1')[0], h)
+    assert.equal(wire.notSentReason, 'interrupted')
+    const { ServerFailedRestoreHistorySchema } = await import('@chroxy/protocol')
+    const parsed = ServerFailedRestoreHistorySchema.parse({ type: 'failed_restore_history', sessionId: 's1', ok: true, entries: [wire] })
+    assert.equal(parsed.entries[0].notSentReason, 'interrupted')
   })
 })
 
