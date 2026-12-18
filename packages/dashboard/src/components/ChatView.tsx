@@ -727,6 +727,10 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
   // `handleScroll` that tells list growth from the reader moving up.
   const lastScrollTopRef = useRef<number | null>(null)
   const pendingBottomWritesRef = useRef(0)
+  // #8514 — the scrollable range when the component last looked (a scroll event
+  // or a write of its own), kept next to `lastScrollTopRef`: an upward event only
+  // resumes the follow when the list got shorter, i.e. this range shrank.
+  const lastRangeRef = useRef<number | null>(null)
   // #8514 — the scrollable range (scrollHeight - clientHeight) at the moment the
   // view was last known to be at the bottom, or null when the next stream pin
   // should catch up unconditionally. The stream pin writes only when the range
@@ -878,6 +882,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     if (expectedScrollTopRef.current !== null && Math.abs(el.scrollTop - expectedScrollTopRef.current) < 1) {
       expectedScrollTopRef.current = null
       lastScrollTopRef.current = el.scrollTop
+      lastRangeRef.current = el.scrollHeight - el.clientHeight
       return
     }
     // A real user scroll invalidates any pending expected value.
@@ -900,7 +905,9 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     // Outside "keeping" (nothing streaming, no write in flight or scheduled)
     // the handler is unchanged.
     const prevTop = lastScrollTopRef.current
+    const prevRange = lastRangeRef.current
     lastScrollTopRef.current = el.scrollTop
+    lastRangeRef.current = el.scrollHeight - el.clientHeight
     if (distanceFromBottom < SCROLL_EPSILON) knownRangeRef.current = el.scrollHeight - el.clientHeight
     if (
       prevTop !== null &&
@@ -928,13 +935,20 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
       // short of a bottom that moved, and stranded for the rest of the turn.
       //
       // #8514 — "reaching" the bottom is a move TOWARD it. The first step of an
-      // upward smooth scroll (PageUp) lands a few px above the bottom, inside
-      // RESUME_FOLLOW_THRESHOLD, and used to read as "reached it" and cancel the
-      // gesture. An event that moved the view up only resumes when it is exactly
-      // at the bottom (the list got shorter and the browser clamped the position).
-      const movedUp = prevTop !== null && el.scrollTop < prevTop - SCROLL_EPSILON
-      const atExactBottom = distanceFromBottom < SCROLL_EPSILON
-      if (atExactBottom || (distanceFromBottom <= RESUME_FOLLOW_THRESHOLD && !movedUp) || (followIntentRef.current && atBottom)) {
+      // upward smooth scroll lands a hair above the bottom, inside
+      // RESUME_FOLLOW_THRESHOLD: measured at 2 px in Chromium and at exactly 1 px
+      // in WebKit, and a fractional position can report less than 1 px. So an
+      // event that moved the view up by ANY amount (no tolerance) never resumes,
+      // with one exception: the list got shorter and the browser clamped the
+      // position, which is at the bottom with a scrollable range smaller than the
+      // one this component last saw. Every other event keeps the older rules.
+      const movedUp = prevTop !== null && el.scrollTop < prevTop
+      const range = el.scrollHeight - el.clientHeight
+      const clampedToBottom = distanceFromBottom < SCROLL_EPSILON && prevRange !== null && range < prevRange
+      const resume = movedUp
+        ? clampedToBottom
+        : (distanceFromBottom <= RESUME_FOLLOW_THRESHOLD || (followIntentRef.current && atBottom))
+      if (resume) {
         followIntentRef.current = false
         setScrolledUp(false)
       }
@@ -1119,6 +1133,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     programmaticScrollRef.current = true
     el.scrollTop = el.scrollHeight
     lastScrollTopRef.current = el.scrollTop
+    lastRangeRef.current = el.scrollHeight - el.clientHeight
     knownRangeRef.current = el.scrollHeight - el.clientHeight
     requestAnimationFrame(() => { programmaticScrollRef.current = false })
   }, [])
@@ -1251,6 +1266,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     expectedScrollTopRef.current = target
     el.scrollTop = target
     lastScrollTopRef.current = el.scrollTop
+    lastRangeRef.current = el.scrollHeight - el.clientHeight
     // Keep `scrollTop` state consistent with the DOM so the next windowing
     // recompute starts from the compensated position rather than re-deriving the
     // pre-shift one (which would re-introduce the jump on the following render).
@@ -1459,6 +1475,7 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     programmaticScrollRef.current = true
     el.scrollTop = target
     lastScrollTopRef.current = el.scrollTop
+    lastRangeRef.current = el.scrollHeight - el.clientHeight
     setScrollTop(target)
     setViewportHeight(el.clientHeight)
     if (searchFlagClearRafRef.current !== null) cancelAnimationFrame(searchFlagClearRafRef.current)

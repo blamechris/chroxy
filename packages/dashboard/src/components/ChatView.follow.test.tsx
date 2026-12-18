@@ -31,7 +31,8 @@ function makeMessages(count: number): ChatViewMessage[] {
 // ---- a browser-ordered frame queue and observer stubs ----------------------
 
 let frames: Array<() => void> = []
-const observers = new Set<{ cb: () => void }>()
+type ObserverEntry = { cb: (entries: unknown[], observer: unknown) => void; targets: Element[]; self: unknown }
+const observers = new Set<ObserverEntry>()
 const realRaf = window.requestAnimationFrame
 const realCancel = window.cancelAnimationFrame
 const realRO = (globalThis as { ResizeObserver?: unknown }).ResizeObserver
@@ -54,9 +55,9 @@ beforeEach(() => {
     if (fn) frames = frames.filter(f => f !== fn)
   }) as typeof window.cancelAnimationFrame
   ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = class {
-    entry: { cb: () => void }
-    constructor(cb: () => void) { this.entry = { cb }; observers.add(this.entry) }
-    observe() {}
+    entry: ObserverEntry
+    constructor(cb: ObserverEntry['cb']) { this.entry = { cb, targets: [], self: this }; observers.add(this.entry) }
+    observe(t: Element) { this.entry.targets.push(t) }
     unobserve() {}
     disconnect() { observers.delete(this.entry) }
   }
@@ -80,8 +81,14 @@ async function settleThenFrame() {
   await act(async () => { await Promise.resolve(); await Promise.resolve() })
   await runFrame()
 }
-async function fireObservers() {
-  await act(async () => { for (const o of Array.from(observers)) o.cb() })
+/** A browser calls the callback with the entries array and the observer itself. */
+async function fireObservers(only?: (o: ObserverEntry) => boolean) {
+  await act(async () => { for (const o of Array.from(observers)) if (!only || only(o)) o.cb([{}], o.self) })
+}
+/** The list's row observer: the one that watches the rows, not the container itself. */
+async function fireRowObservers() {
+  const container = screen.getByTestId('chat-messages')
+  await fireObservers(o => !o.targets.includes(container))
 }
 
 function installScroller(el: HTMLElement, geometry: { top: number; height: number; client: number }) {
@@ -98,6 +105,8 @@ function installScroller(el: HTMLElement, geometry: { top: number; height: numbe
   return {
     get top() { return top },
     get writes() { return writes },
+    /** A position the browser reports past the range (an overscroll bounce): not clamped. */
+    raw(next: number) { top = next },
     /** The layout changed under the view; the browser keeps scrollTop (clamped). */
     layout(next: { height?: number; client?: number; top?: number }) {
       if (next.height !== undefined) height = next.height
@@ -496,5 +505,104 @@ describe('the growth rule at the top of the scroll handler (#8514)', () => {
     await mutate(container)
     expect(scroller.writes).toBe(writes)
     expect(scroller.top).toBe(BOTTOM - 2)
+  })
+})
+
+// ---- the first step of a smooth scroll up, whatever its size (#8514) --------
+
+describe('a reader who has left is not brought back by a first step of any size (#8514)', () => {
+  for (const [name, first] of [['the WebKit trace: 1 px, then 25 px', 1], ['a fractional first step of 0.4 px, then 25 px', 0.4]] as const) {
+    it(`PageUp from the bottom during a thinking turn, ${name}: nothing is written and the reader stays left`, async () => {
+      const { container, scroller } = await streamingAtBottom()
+      await act(async () => { fireEvent.keyDown(container, { key: 'PageUp' }) })
+      expect(controlShowing()).toBe(true)
+      const writes = scroller.writes
+      for (const d of [first, 25]) {
+        scroller.layout({ top: BOTTOM - d })
+        await act(async () => { fireEvent.scroll(container) })
+        expect(controlShowing()).toBe(true)
+        await mutate(container)
+        expect(scroller.writes).toBe(writes)
+        expect(controlShowing()).toBe(true)
+      }
+    })
+  }
+
+  it('the list got shorter and the position was clamped to the new bottom: a reader who had left by a few px rejoins', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    await act(async () => { fireEvent.wheel(container, { deltaY: -300 }) })
+    scroller.layout({ top: BOTTOM - 3 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+    scroller.layout({ height: 3900 }) // range 3500; the position clamps to 3500 (it moved up)
+    expect(scroller.top).toBe(3500)
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(false)
+  })
+
+  it('a reader who comes back down by smooth scroll to within 8 px rejoins', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    await act(async () => { fireEvent.wheel(container, { deltaY: -300 }) })
+    scroller.layout({ top: BOTTOM - 60 })
+    await act(async () => { fireEvent.scroll(container) })
+    for (const d of [40, 20, 12]) {
+      scroller.layout({ top: BOTTOM - d })
+      await act(async () => { fireEvent.scroll(container) })
+      expect(controlShowing()).toBe(true)
+    }
+    scroller.layout({ top: BOTTOM - 5 })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(false)
+  })
+
+  it('an event that moved up to exactly the bottom while the range did not change (an overscroll settling back) does not resume', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    scroller.raw(BOTTOM + 20)
+    await act(async () => { fireEvent.scroll(container) })
+    await act(async () => { fireEvent.wheel(container, { deltaY: -300 }) })
+    expect(controlShowing()).toBe(true)
+    scroller.layout({ top: BOTTOM })
+    await act(async () => { fireEvent.scroll(container) })
+    expect(controlShowing()).toBe(true)
+  })
+})
+
+// ---- the pin's baseline, pinned from three sides (#8514) --------------------
+
+describe('the stream pin\'s baseline (#8514)', () => {
+  it('a shrunk range lowers the baseline, so growth after it is measured from the lower value', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    scroller.layout({ top: BOTTOM - 60 })
+    await act(async () => { fireEvent.scroll(container) }) // inside the band, unmarked
+    scroller.layout({ height: 3980 }) // range 3580, still 40 px short of it
+    const writes = scroller.writes
+    await mutate(container)
+    expect(scroller.writes).toBe(writes)
+    scroller.layout({ height: 3995 }) // range 3595: 15 px of growth from 3580
+    await mutate(container)
+    expect(scroller.top).toBe(3595)
+  })
+
+  it('an event at the bottom sets the baseline to that range', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    scroller.layout({ height: 4040, top: 3640 }) // the reader reached the new bottom; no pin ran
+    await act(async () => { fireEvent.scroll(container) })
+    scroller.layout({ top: 3638 })
+    await act(async () => { fireEvent.scroll(container) })
+    const writes = scroller.writes
+    await mutate(container)
+    expect(scroller.writes).toBe(writes)
+    expect(scroller.top).toBe(3638)
+  })
+
+  it('the row observer calls the pin without arguments: a resize callback that did not grow the range writes nothing', async () => {
+    const { container, scroller } = await streamingAtBottom()
+    scroller.layout({ top: BOTTOM - 10 })
+    await act(async () => { fireEvent.scroll(container) })
+    const writes = scroller.writes
+    await fireRowObservers()
+    await settleThenFrame()
+    expect(scroller.writes).toBe(writes)
+    expect(scroller.top).toBe(BOTTOM - 10)
   })
 })
