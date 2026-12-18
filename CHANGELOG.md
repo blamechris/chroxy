@@ -34,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Tool names, tool inputs and log lines now mask a classic GitHub token or a Google API key that is directly followed by an underscore, a letter or a digit (for example inside `mcp__<token>__tool`). In a longer run of such characters the token-length part is masked and the rest is left (#9130).
 - Dashboard: typing or pasting a long path into New Session's Working directory field keeps every character and logs no React error (it used to drop characters and log "Maximum update depth exceeded", two renders and two shared-store writes per character). A path over 4,096 characters, the most the daemon accepts, is flagged next to the field with Create disabled, and no directory, git or preset lookup is sent for it, so no error toast per keystroke (#9792).
 - Dashboard: New Session's folder browser now opens with keyboard focus on the folder list instead of the page body, and Select or Cancel returns focus to the Browse button (#9776).
 - A message the daemon's input check rejects is now shown with its reason and the field it names (for example "name: Too big: expected string to have <=200 characters") in the dashboard toast, the New Session dialog and the mobile alert, instead of "An unexpected server error occurred". The text is built from field names and the check's own wording, and goes only to the client that sent the message.
