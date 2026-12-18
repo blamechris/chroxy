@@ -2518,6 +2518,33 @@ jobs:
           node packages/dashboard/scripts/files-layout.test.mjs | tee /tmp/chroxy-files-layout.tap
           node scripts/lib/assert-test-count.mjs --min 32 cat /tmp/chroxy-files-layout.tap > /dev/null
 
+      - name: Verify small window layout
+        # #9745, #9739, #9710, #9767 — the real app on the real store at 320x568 (and 320x640 with
+        # the Restore draft row up), measured in a real browser: in each of Chat, Files and Terminal
+        # (connected, and under a reconnecting and a server-down banner, with the "CI unavailable"
+        # card up) the view keeps at least 14rem of height and the page does not scroll sideways
+        # (9); in each of five banner states with a turn running Stop and its reason scroll into the
+        # window and are on top, and the composer shows one status line (5); the textarea is the
+        # element at its centre in the connected state and the five banner states (6); Send (with a
+        # draft, with a turn running, with the Restore draft row at 640 and 568) is inside the window
+        # and the element at its centre and four corners (4); the sidebar's scroll width equals its
+        # client width with its status label whole inside it (3); at 390x844 and 1280x800 the page
+        # still fits the window and the short-window rules are off (4); and a control that a box laid
+        # over the textarea is reported (1). The window's own columns are overflow:hidden, so only the
+        # document is scrolled. WebKit is a local run, SMALL_WINDOW_ENGINE=webkit node
+        # packages/dashboard/scripts/small-window-layout.test.mjs, because CI installs Chromium only.
+        # #9745 correction: the short-window rules apply up to 480px wide AND 600px high, or up to
+        # 340px wide and 640px high (320x640 holds #9710's Restore draft case), so a phone whose page
+        # fits (320x660, 390x664, 375x667, 390x720, 480x720) and 480x601 / 481x600 are measured to be
+        # outside (14 cases: 7 windows x 2 states), 480x600, 375x553 and 320x640 inside (6), and focusing the
+        # composer at 320x568 (Tab, and the app's focus-composer call) brings it into view (2); the
+        # view's floor the cases assert is read from the page (14rem).
+        # 54 = 32 + 14 + 6 + 2 is the exact count; the floor catches a run that discovered nothing (#7447's class).
+        run: |
+          set -o pipefail
+          node packages/dashboard/scripts/small-window-layout.test.mjs | tee /tmp/chroxy-small-window-layout.tap
+          node scripts/lib/assert-test-count.mjs --min 54 cat /tmp/chroxy-small-window-layout.tap > /dev/null
+
       - name: Verify modal focus trap and focus return
         # #9766 — one real Modal driven with a real keyboard and mouse: from every Tab stop,
         # Tab and Shift+Tab pressed more times than there are stops walk the stops in order and

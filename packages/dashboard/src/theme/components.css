@@ -1056,6 +1056,9 @@ a.dev-preview-chip__link:focus-visible {
 .sidebar-projects-header {
   display: flex;
   align-items: center;
+  /* #9767: at the narrowest sidebar the status label did not fit beside the title and the dot
+     and pushed the scroll column 5px past the sidebar; it drops to its own row instead. */
+  flex-wrap: wrap;
   gap: 6px;
   padding: 6px 8px;
   font-size: 11px;
@@ -16974,4 +16977,70 @@ a.session-ci-chip__pr:focus-visible {
   white-space: nowrap;
   color: var(--text-secondary);
   font-size: 11px;
+}
+
+/* ---- Short and narrow windows (#9745, #9739, #9710) ----
+   At 320x568 the page's fixed rows (banner, header, session bar, view tabs, composer, footer)
+   added up to more than the window, and the active view was left with 0px (Chat, Files and
+   Terminal alike). On a short phone-width window the page stops fitting the window to the
+   pixel: the document grows to the height its rows need and scrolls, and the active view
+   keeps a floor of its own (`--small-window-view-min`), so what gives way is the page, not
+   the view. Everything above and below the view stays reachable by scrolling, in the order
+   it already has. The main column's rows are not clipped by the footer any more, which is
+   what put Send under it (#9710). The bound is 480px by 600px, and 340px by 640px for the
+   narrowest phones (at 320px wide the header wraps so far that the Restore draft row's Send
+   is under the footer at 640px high, #9710's own case): a phone window whose page
+   still fits at a larger height (390x664, 375x667, 390x720, 480x720) keeps its composer on
+   screen, which matters more there than a taller view, so none of this applies to it, nor to
+   a 390x844 phone or any desktop window. A 375-wide phone with its browser toolbars showing
+   (about 375x553) is inside. */
+@media (max-width: 480px) and (max-height: 600px), (max-width: 340px) and (max-height: 640px) {
+  :root { --small-window-view-min: 14rem; }
+
+  #app.with-sidebar {
+    height: auto;
+    min-height: 100vh;
+  }
+
+  /* The row that holds the sidebar and the main column takes the height its content needs
+     (the view's floor included); the main column no longer clips what does not fit. */
+  #app.with-sidebar > .main-wrapper {
+    min-height: min-content;
+  }
+
+  /* The sidebar scrolls on its own: it must not set the row's height. */
+  #app.with-sidebar > .sidebar {
+    height: 0;
+    min-height: 100%;
+  }
+
+  .main-wrapper > .main-content {
+    height: var(--small-window-view-min);
+    flex: 1 0 auto;
+  }
+
+  /* #9739: with the dashboard not connected and a turn running the composer held two lines
+     that say nearly the same thing (why the controls are disabled, and why Stop is). Stop's
+     own sentence names the state and the turn, so it is the one that stays on screen; the
+     other line stays in the page (the textarea and Send still point at it by
+     `aria-describedby`, which reads hidden text). */
+  .input-bar:has([data-testid="input-bar-stop-status"]) > .input-bar-send-status {
+    display: none;
+  }
+
+  /* #9745: the CI chip's reason takes the rest of its row on one line, not a block of its
+     own in the fixed part of the page; the whole sentence is in the chip's title and shows
+     in full while the chip is hovered or holds focus. */
+  .session-ci-chip__reason {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    max-width: 100%;
+  }
+  .session-ci-chip:hover .session-ci-chip__reason,
+  .session-ci-chip:focus-within .session-ci-chip__reason {
+    white-space: normal;
+    overflow: visible;
+  }
 }

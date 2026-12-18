@@ -1109,9 +1109,10 @@ async function measureCollapse(page) {
   // #9707 / #9708: the REAL app (shell, reconnect banner, header, chat pane, composer) on the real store
   // with a turn running, in each connection phase the banner appears in, at a desktop width and at the
   // narrowest window the dashboard supports (320x568). Every banner button must be at least 44x44 and
-  // reachable, the banner must leave the header under it, and the composer (textarea, Stop, and the lines
-  // under it) must stay inside the window with nothing on the page scrolling: the message area gives up
-  // the height. The second run of each case adds 0.6px of letter spacing, standing in for a font that sets
+  // reachable, the banner must leave the header under it, and the whole composer (textarea, Stop, and the
+  // lines under it) must be inside the window and on top: at 1280x800 with nothing on the page scrolling
+  // (the message area gives up the height), at 320x568 with the page scrolled to its end (#9739, #9745).
+  // The second run of each case adds 0.6px of letter spacing, standing in for a font that sets
   // the same text wider (CI's Linux fonts). Nothing depends on a text width.
   const FLOOR = 44
   const APP_STATES = [
@@ -1137,7 +1138,13 @@ async function measureCollapse(page) {
         ['stop line', '[data-testid="input-bar-stop-status"]'],
       ]) {
         const el = document.querySelector(sel)
-        if (el) pieces[name] = box(el)
+        if (el) {
+          // `topmost`: the element at the piece's own centre is the piece (or inside it), so a
+          // rectangle inside the window is also visible, not covered or clipped by a neighbour (#9739).
+          const r = el.getBoundingClientRect()
+          const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+          pieces[name] = { ...box(el), topmost: hit !== null && el.contains(hit) }
+        }
       }
       // Anything between the composer and the page that scrolls.
       const scrolling = []
@@ -1201,27 +1208,35 @@ async function measureCollapse(page) {
     return { context, page, errors, blocked }
   }
 
-  // `whole`: the whole composer (every line and button) is inside the window. At 320x568 with a banner
-  // the page's fixed rows (banner, header, tab bar, view switch, footer) already take most of the window,
-  // and the message area is down to 0px: what is left cannot hold the whole composer, so there only the
-  // textarea (and the composer's top edge) is required to be inside the window.
-  function composerProblems(m, name, whole) {
+  // The whole composer (every line and button) is inside the window and is what is on top at each piece's own
+  // centre. At 1280x800 it is there as the page lays out; in a short phone-width window (320x568, #9745) the
+  // page is taller than the window and scrolls (the view keeps its own floor), so the same check is made with
+  // the page scrolled to its end, the way a person reaches the composer. Nothing else may scroll.
+  function composerProblems(m, name, scrollingPage) {
     const bad = []
     const inside = (b) => b.top >= -0.5 && b.bottom <= m.vh + 0.5 && b.left >= -0.5 && b.right <= m.vw + 0.5
     for (const [piece, b] of Object.entries(m.pieces)) {
-      if ((whole || piece === 'textarea') && !inside(b)) bad.push(`${name}: the ${piece} is at ${b.top.toFixed(0)}-${b.bottom.toFixed(0)} in a ${m.vh}px window`)
+      // A line kept out of sight (the connection line, while Stop's own line says the same, #9739) has no box.
+      if (b.width === 0 && b.height === 0) continue
+      if (!inside(b)) bad.push(`${name}: the ${piece} is at ${b.top.toFixed(0)}-${b.bottom.toFixed(0)} in a ${m.vh}px window`)
+      else if (!b.topmost) bad.push(`${name}: the ${piece} is covered at its centre`)
     }
-    if (!m.bar || m.bar.top < -0.5 || m.bar.top > m.vh) bad.push(`${name}: the composer starts outside the window`)
-    if (whole && m.bar && !inside(m.bar)) bad.push(`${name}: the composer is outside the window`)
+    if (!m.bar || !inside(m.bar)) bad.push(`${name}: the composer is outside the window`)
     if (m.scrolling.length > 0) bad.push(`${name}: scrolls: ${m.scrolling.join('; ')}`)
-    if (m.pageH > m.vh + 0.5 || m.pageW > m.vw + 0.5 || m.bodyScrolls) bad.push(`${name}: the page is ${m.pageW}x${m.pageH} in ${m.vw}x${m.vh}`)
+    if (m.pageW > m.vw + 0.5) bad.push(`${name}: the page is ${m.pageW} wide in a ${m.vw}px window`)
+    if (!scrollingPage && (m.pageH > m.vh + 0.5 || m.bodyScrolls)) bad.push(`${name}: the page is ${m.pageW}x${m.pageH} in ${m.vw}x${m.vh}`)
     return bad
+  }
+
+  // A short window's page scrolls; the document is the only thing scrolled (its columns are overflow:hidden).
+  async function scrollPageToEnd(page) {
+    await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight))
   }
 
   for (const [state, query, buttons] of APP_STATES) {
     for (const [windowName, width, height] of APP_WINDOWS) {
       for (const spaced of [false, true]) {
-        test(`app "${state}" at ${windowName}${spaced ? ' with letter spacing' : ''}: ${buttons} banner button(s) of ${FLOOR}x${FLOOR}, the header under the banner, the banner at most 40% of the window, ${width >= 800 ? 'the whole composer' : 'the composer\'s textarea'} inside the window`, async () => {
+        test(`app "${state}" at ${windowName}${spaced ? ' with letter spacing' : ''}: ${buttons} banner button(s) of ${FLOOR}x${FLOOR}, the header under the banner, the banner at most 40% of the window, the whole composer inside the window`, async () => {
           const { context, page, errors, blocked } = await openApp(width, height, query, spaced)
           try {
             await page.locator('[data-testid="reconnect-banner"]').waitFor({ state: 'visible' })
@@ -1241,10 +1256,14 @@ async function measureCollapse(page) {
             }
             assert.deepEqual(bad, [])
             assert.ok(m.header.top >= m.banner.bottom - 0.5, `the header starts at ${m.header.top.toFixed(1)}, under the banner's bottom ${m.banner.bottom.toFixed(1)}`)
-            // The banner is bounded by the window it sits in, and the main column never reaches below the window.
+            // The banner is bounded by the window it sits in.
             assert.ok(m.banner.height <= m.vh * 0.4, `the banner is ${m.banner.height.toFixed(1)}px of a ${m.vh}px window (over 40%)`)
-            assert.ok(m.main !== null && m.main.bottom <= m.vh + 0.5, `the main column ends at ${m.main && m.main.bottom.toFixed(1)} in a ${m.vh}px window`)
-            assert.deepEqual(composerProblems(m, state, width >= 800), [])
+            const narrow = width < 800
+            if (narrow) await scrollPageToEnd(page)
+            const end = narrow ? await measureApp(page) : m
+            // The main column ends inside the window (at the end of the page, in a short window).
+            assert.ok(end.main !== null && end.main.bottom <= end.vh + 0.5, `the main column ends at ${end.main && end.main.bottom.toFixed(1)} in a ${end.vh}px window`)
+            assert.deepEqual(composerProblems(end, state, narrow), [])
           } finally {
             await context.close()
           }
@@ -1263,7 +1282,9 @@ async function measureCollapse(page) {
         assert.deepEqual(errors, [], 'the page raised no error')
         assert.deepEqual(blocked, [], 'nothing left the fixture origin')
         assert.equal(m.banner, null, 'no banner while connected')
-        assert.deepEqual(composerProblems(m, 'connected', true), [])
+        const narrow = width < 800
+        if (narrow) await scrollPageToEnd(page)
+        assert.deepEqual(composerProblems(narrow ? await measureApp(page) : m, 'connected', narrow), [])
       } finally {
         await context.close()
       }
