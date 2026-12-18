@@ -42,7 +42,7 @@ import type { SessionIntervention } from '@chroxy/store-core';
 // of truth for which message types compact mode hides. Converging mobile onto
 // it (instead of a hand-maintained duplicate of the same tool_use/thinking
 // check) keeps dashboard and mobile from silently drifting.
-import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, providerInputReadinessFallback, recoverRejectedComposer, ComposerRecoveryQueue } from '@chroxy/store-core';
+import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingleMultiSelect, approvePlanWithAcceptEdits, isHiddenInCompactMode, deriveComposerReadiness, deriveStopDisabledReason, providerInputReadinessFallback, recoverRejectedComposer, ComposerRecoveryQueue } from '@chroxy/store-core';
 import { USER_SHELL_PROVIDER } from '@chroxy/protocol';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { SessionPicker } from '../components/SessionPicker';
@@ -2221,6 +2221,7 @@ export function SessionScreen() {
               ? 'Session initializing — your draft is kept.'
               : 'Session synchronizing — your draft is kept.')
           : undefined}
+        interruptStatus={connectionPhase === 'connected' ? undefined : deriveStopDisabledReason(connectionPhase) ?? undefined}
         disabledPlaceholder={viewingCachedSession ? 'Offline — viewing cached history' : connectionPhase === 'server_restarting' ? 'Server restarting...' : 'Reconnecting...'}
         slashCommands={slashCommands}
         activityState={activityState}

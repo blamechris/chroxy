@@ -635,7 +635,8 @@ export interface MessageInputActions {
   // appends it to the session cwd's project CLAUDE.md and acks with
   // `append_memory_result`. Not offline-queued; returns false when disconnected.
   appendMemory: (note: string) => 'sent' | false;
-  sendInterrupt: () => 'sent' | 'queued' | false;
+  // #9732: delivered now or not at all; never held for a reconnect (false when the app is not connected).
+  sendInterrupt: () => 'sent' | false;
   // Per-folder trust of a session's project settings. `digest` is the one from the
   // snapshot the owner reviewed. Both return false when nothing was sent: the socket
   // is not open, a change for that session is already in flight, or the send failed.

@@ -422,9 +422,10 @@ describe('message queue', () => {
     expect(result).toBe('queued');
   });
 
-  it('queues interrupt when socket is not connected', () => {
+  it('refuses an interrupt when socket is not connected and queues nothing (#9732)', () => {
     const result = useConnectionStore.getState().sendInterrupt();
-    expect(result).toBe('queued');
+    expect(result).toBe(false);
+    expect(_testQueueInternals.getQueue()).toHaveLength(0);
   });
 
   // #6283: the socket can flip OPEN → CLOSING between the readyState check and
@@ -485,10 +486,9 @@ describe('message queue', () => {
     // Refused responses don't bump the count.
     store.sendPermissionResponse('req-z', 'allow');
     expect(useConnectionStore.getState().queuedMessageCount).toBe(2);
-    // A queued interrupt is an ephemeral control signal, not a "message" — it
-    // gets buffered (TTL 5s) but must NOT inflate the unsent-message count that
-    // drives the banner copy + discard warning (#5699 Copilot follow-up).
-    expect(store.sendInterrupt()).toBe('queued');
+    // An interrupt is never queued (#9732), so it cannot inflate the unsent-message
+    // count that drives the banner copy + discard warning either.
+    expect(store.sendInterrupt()).toBe(false);
     expect(useConnectionStore.getState().queuedMessageCount).toBe(2);
     // disconnect() clears the queue → count resets to 0.
     store.disconnect();
@@ -654,11 +654,10 @@ describe('message queue internals', () => {
     expect(_testQueueInternals.getQueue()).toHaveLength(0);
   });
 
-  it('respects per-type TTL (interrupt = 5s)', () => {
-    _testQueueInternals.enqueue('interrupt', { type: 'interrupt' });
+  it('refuses an interrupt and keeps the input within its TTL (#9732)', () => {
+    expect(_testQueueInternals.enqueue('interrupt', { type: 'interrupt' })).toBe(false);
     _testQueueInternals.enqueue('input', { type: 'input', data: 'hello' });
 
-    // Advance past interrupt TTL but within input TTL
     jest.advanceTimersByTime(6_000);
 
     const sent: string[] = [];
@@ -680,8 +679,8 @@ describe('message queue internals', () => {
   });
 
   it('drain clears the queue even when all messages are expired', () => {
-    _testQueueInternals.enqueue('interrupt', { type: 'interrupt' });
-    jest.advanceTimersByTime(10_000);
+    _testQueueInternals.enqueue('input', { type: 'input', data: 'old' });
+    jest.advanceTimersByTime(61_000);
 
     const sent: string[] = [];
     const mockSocket = { send: (data: string) => sent.push(data) } as unknown as WebSocket;
