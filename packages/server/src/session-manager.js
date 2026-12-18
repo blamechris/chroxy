@@ -121,6 +121,9 @@ function sessionHasCanonicalResponses(session) {
 }
 
 const log = createLogger('session-manager')
+// These providers forward Claude's conversation-running total_cost_usd.
+// BYOK and other providers already report per-turn costs, including credits.
+const RUNNING_COST_PROVIDERS = new Set(['claude-sdk', 'claude-cli', 'docker-sdk', 'docker-cli', 'docker'])
 /**
  * The state file a SessionManager falls back to when no `stateFilePath` is
  * injected — i.e. what the running daemon uses (server-cli.js passes none).
@@ -4247,6 +4250,9 @@ export class SessionManager extends EventEmitter {
         // `cumulativeUsage` field. Older state files (pre-#4089) restore
         // as null — restoreState seeds an all-zero block in that case.
         cumulativeUsage: entry.cumulativeUsage || null,
+        // Keep the provider baseline separate from our lifetime accumulator:
+        // a fresh conversation can reset the former without resetting spend.
+        lastReportedCost: Number.isFinite(entry.lastReportedCost) ? entry.lastReportedCost : null,
         // #4124: persist the per-session threshold-notified latch so the
         // "you've spent $X" warning fires once per LOGICAL session, not
         // once per process. Without this the warning re-fires on every
@@ -4572,6 +4578,19 @@ export class SessionManager extends EventEmitter {
       // or corrupt file can carry a fractional / past-2^53 / negative counter straight
       // into the live snapshot. Same coercion as the accumulate path above.
       if (restoredEntry) {
+        if (Number.isFinite(saved.lastReportedCost)) {
+          restoredEntry.lastReportedCost = saved.lastReportedCost
+        } else if (
+          !Object.hasOwn(saved, 'lastReportedCost') &&
+          RUNNING_COST_PROVIDERS.has(restoredEntry.provider) &&
+          Array.isArray(saved.history)
+        ) {
+          // Pre-fix snapshots stored raw running totals in result history.
+          // Recover the last one when available; never infer it from the
+          // already-inflated lifetime accumulator or from newer delta history.
+          const lastResult = saved.history.findLast(e => e?.type === 'result' && Number.isFinite(e.cost))
+          if (lastResult) restoredEntry.lastReportedCost = lastResult.cost
+        }
         const status = DeclaredStatusSchema.safeParse(saved.declaredStatus)
         if (status.success) {
           restoredEntry.declaredStatus = status.data
@@ -7022,38 +7041,19 @@ export class SessionManager extends EventEmitter {
         // and then took a cursor replay compares them to dedup (an error has no
         // message id), and two stamps a millisecond apart read as two errors.
         // Stamp ONCE, here, and let both consumers read it.
-        const data = event === 'error' && emitted && typeof emitted === 'object' && !Number.isFinite(emitted.timestamp)
+        const timedData = event === 'error' && emitted && typeof emitted === 'object' && !Number.isFinite(emitted.timestamp)
           ? { ...emitted, timestamp: Date.now() }
           : emitted
+        // Normalize once, before history, forwarding, budgets and usage consume
+        // this turn. The provider-owned payload remains untouched.
+        const data = event === 'result' || event === 'error'
+          ? this._normalizeTurnCost(sessionId, timedData)
+          : timedData
         // #7393: a `late` thinking frame is a finished turn being decorated, not
         // activity: it must not push the idle timeout back.
         if (ACTIVITY_EVENTS.has(event) && data?.late !== true) this.touchActivity(sessionId)
-        this._recordHistory(sessionId, event, data)
-        // #8259: the turn's terminal outcome has been emitted. Clear the persisted
-        // in-flight flag HERE, whatever the provider process does next: a subprocess
-        // provider emits its result and keeps `_isBusy` true until the child closes,
-        // and a restart in that window must not call a finished turn interrupted. Every
-        // provider's outcome passes this listener. A recoverable error (a rejected
-        // follow-up, say) does not end the turn.
-        if ((event === 'result' || (event === 'error' && data?.recoverable !== true)) && ownsDeclarationEvent(this._sessions.get(sessionId), data)) {
-          this._noteTurnEnded(sessionId, session)
-        }
-        this.emit('session_event', { sessionId, event, data })
-        if (LOGGED_EVENTS.has(event)) {
-          const detail = event === 'error' ? `: ${data?.message || ''}` : ''
-          const logFn = event === 'error' ? sessionLog.error : sessionLog.info
-          logFn(`[${event}]${detail}`)
-        }
-
-        // When SDK session reports ready, emit conversation_id if available
-        if (event === 'ready' && session.resumeSessionId) {
-          this.emit('session_event', {
-            sessionId,
-            event: 'conversation_id',
-            data: { conversationId: session.resumeSessionId },
-          })
-        }
-
+        // Account before the terminal-state flush, so the saved baseline and
+        // saved totals describe the same completed turn after a restart.
         // Track cumulative cost and token usage on turn-terminal events.
         // Both `result` (success path) AND `error` (failure path, partial
         // spend surfaced by #5037) fold into the same cumulative tracker —
@@ -7142,6 +7142,31 @@ export class SessionManager extends EventEmitter {
           if (hasFiniteCost || hasFiniteTokens) {
             this._trackUsage(sessionId, data)
           }
+        }
+        this._recordHistory(sessionId, event, data)
+        // #8259: the turn's terminal outcome has been emitted. Clear the persisted
+        // in-flight flag HERE, whatever the provider process does next: a subprocess
+        // provider emits its result and keeps `_isBusy` true until the child closes,
+        // and a restart in that window must not call a finished turn interrupted. Every
+        // provider's outcome passes this listener. A recoverable error (a rejected
+        // follow-up, say) does not end the turn.
+        if ((event === 'result' || (event === 'error' && data?.recoverable !== true)) && ownsDeclarationEvent(this._sessions.get(sessionId), data)) {
+          this._noteTurnEnded(sessionId, session)
+        }
+        this.emit('session_event', { sessionId, event, data })
+        if (LOGGED_EVENTS.has(event)) {
+          const detail = event === 'error' ? `: ${data?.message || ''}` : ''
+          const logFn = event === 'error' ? sessionLog.error : sessionLog.info
+          logFn(`[${event}]${detail}`)
+        }
+
+        // When SDK session reports ready, emit conversation_id if available
+        if (event === 'ready' && session.resumeSessionId) {
+          this.emit('session_event', {
+            sessionId,
+            event: 'conversation_id',
+            data: { conversationId: session.resumeSessionId },
+          })
         }
       })
     }
@@ -7336,6 +7361,17 @@ export class SessionManager extends EventEmitter {
   // ---------------------------------------------------------------------------
   // Cost budget tracking
   // ---------------------------------------------------------------------------
+
+  /** Convert Claude's running conversation cost into this turn's contribution. */
+  _normalizeTurnCost(sessionId, data) {
+    const entry = this._sessions.get(sessionId)
+    if (!entry || !RUNNING_COST_PROVIDERS.has(entry.provider || this._providerType) || !Number.isFinite(data?.cost)) return data
+    const previous = Number.isFinite(entry.lastReportedCost) ? entry.lastReportedCost : 0
+    // A lower total starts a new segment (fresh conversation/process/resume).
+    const cost = data.cost >= previous ? data.cost - previous : data.cost
+    entry.lastReportedCost = data.cost
+    return { ...data, cost }
+  }
 
   /**
    * Track cumulative cost for a session and check budget thresholds.
