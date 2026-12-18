@@ -30,7 +30,6 @@ export const MCP_RESOURCE_READ_TIMEOUT_MS = 30_000
 
 const REASON_MAX = 300
 const MIME_MAX = 128
-// eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2066-\u2069]+/g
 
 /** Plain, one-line, bounded text for a reason or a MIME type quoted from a server. */
