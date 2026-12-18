@@ -203,3 +203,28 @@ describe('a declaration counts as a sign of life', () => {
     expect(isDeclaredRunningStale(status('running', { updatedAt: NOW - 90 * MIN }), { serverAt: NOW - 90 * MIN, clientAt: NOW - 90 * MIN, working: true }, NOW)).toBe(false)
   })
 })
+
+describe('background work stopped with the last turn (#9808)', () => {
+  it('replaces a declared running mark on a session that is not working', () => {
+    const v = describeDeclaredStatus(status('running'), { serverAt: NOW - MIN, backgroundStopped: true }, NOW)!
+    expect(v.ring).toBe('background-stopped')
+    expect(v.label).toBe('BACKGROUND WORK STOPPED')
+    expect(v.tooltip.startsWith('BACKGROUND WORK STOPPED with the turn (declared RUNNING)')).toBe(true)
+    expect(v.stale).toBe(false)
+  })
+
+  it('wins over the stale reading, which would say the session went quiet', () => {
+    const v = describeDeclaredStatus(status('running'), { serverAt: NOW - 30 * MIN, clientAt: NOW - 30 * MIN, backgroundStopped: true }, NOW)!
+    expect(v.ring).toBe('background-stopped')
+  })
+
+  it('is not drawn for a session that is working (a new turn has started)', () => {
+    const v = describeDeclaredStatus(status('running'), { serverAt: NOW, working: true, backgroundStopped: true }, NOW)!
+    expect(v.ring).toBe('running')
+  })
+
+  it('changes nothing for a declared state other than running, or without the flag', () => {
+    expect(describeDeclaredStatus(status('blocked'), { serverAt: NOW, backgroundStopped: true }, NOW)!.ring).toBe('blocked')
+    expect(describeDeclaredStatus(status('running'), { serverAt: NOW - MIN }, NOW)!.ring).toBe('running')
+  })
+})

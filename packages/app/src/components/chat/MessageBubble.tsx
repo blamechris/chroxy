@@ -8,7 +8,7 @@ import {
   Image,
   LayoutAnimation,
 } from 'react-native';
-import { ASK_USER_QUESTION_TOOL, OTHER_OPTION_VALUE, questionEndedNotice, bumpRenderCount, formatThinkingFooter, getErrorPresentation, isRetryableAskUserQuestionError, isSingleMultiSelectForm } from '@chroxy/store-core';
+import { ASK_USER_QUESTION_TOOL, OTHER_OPTION_VALUE, questionEndedNotice, bumpRenderCount, formatThinkingFooter, lastThinkingLines, THINKING_WINDOW_LINES, getErrorPresentation, isRetryableAskUserQuestionError, isSingleMultiSelectForm } from '@chroxy/store-core';
 // #4875: `OtherFreeformAnswer` moved to @chroxy/store-core/freeform-answer
 // so the mobile store, the mobile screen, and (eventually) the dashboard
 // can converge on a single declaration paired with the shared
@@ -114,6 +114,15 @@ function ThinkingBubble({ content, streaming, truncated, durationMs, tokens }: {
           {expanded ? '▾' : '▸'} {label}
         </Text>
       </TouchableOpacity>
+      {/* #8514: fixed-height window of the last lines while the block streams;
+          gone once it ends. Replayed blocks are never streaming. */}
+      {streaming && !expanded && content.trim().length > 0 && (
+        <View style={styles.thinkingWindow} testID="thinking-window">
+          <Text style={styles.thinkingWindowText} testID="thinking-window-text">
+            {lastThinkingLines(content)}
+          </Text>
+        </View>
+      )}
       {expanded && (
         <Text style={styles.thinkingContent} testID="thinking-content" selectable>
           {content}
@@ -1005,6 +1014,27 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 13,
     fontWeight: '600',
+  },
+  // #8514 — live window: fixed height of THINKING_WINDOW_LINES rows of 19pt text
+  // plus 8pt padding and the 1pt border on each side. The text carries no line
+  // limit (a limit keeps the TOP rows once lines wrap); it is anchored to the
+  // bottom of the clipping wrapper so overflow falls off the top and the newest
+  // rows stay visible.
+  thinkingWindow: {
+    height: THINKING_WINDOW_LINES * 19 + 16 + 2,
+    overflow: 'hidden',
+    borderWidth: 1,
+    borderColor: COLORS.accentGrayBorder,
+    borderRadius: 6,
+  },
+  thinkingWindowText: {
+    position: 'absolute',
+    bottom: 8,
+    left: 8,
+    right: 8,
+    color: COLORS.textMuted,
+    fontSize: 13,
+    lineHeight: 19,
   },
   thinkingContent: {
     marginTop: 6,

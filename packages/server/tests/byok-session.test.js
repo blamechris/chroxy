@@ -12,6 +12,7 @@ import { BUILTIN_TOOLS } from '../src/byok-tools.js'
 import { MCP_STATES } from '../src/byok-mcp-client.js'
 import { recordTrust } from '../src/byok-mcp-trust.js'
 import { installTurnDrivenRegistry } from './helpers/turn-driven-registry.js'
+import { waitFor } from './test-helpers.js'
 
 // #7052 — the sandbox config dir this process started with. Tests below
 // relocate it alongside HOME and restore it here on teardown.
@@ -6884,6 +6885,195 @@ describe('ClaudeByokSession', () => {
       assert.ok(toolResult)
       assert.equal(toolResult.is_error, false)
       assert.match(toolResult.content, /hi from disk/)
+      await session.destroy()
+    })
+  })
+
+  // #9782 -- Stop while an MCP call is in flight: the turn ends promptly whatever the
+  // server does, the call's record says what the client knows, and a later answer or
+  // error from the server is never recorded and rejects nothing.
+  describe('Stop while an MCP call is in flight (#9782)', () => {
+    const STOP_BOUND_MS = 3000
+
+    // One tool_use of mcp__stub__echo, then text. `fleet.callTool` is the seam.
+    async function mcpSession(callTool) {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session.setPermissionMode('auto')
+      let round = 0
+      session._client = {
+        messages: {
+          stream: ({ messages }) => {
+            // A fresh prompt gets a tool_use; the round that follows tool_results gets text.
+            const last = messages[messages.length - 1]
+            if (last.role === 'user' && typeof last.content === 'string') {
+              round += 1
+              return fakeStream(
+                [{ type: 'message_delta', delta: { stop_reason: 'tool_use' } }, { type: 'message_stop' }],
+                {
+                  stop_reason: 'tool_use',
+                  content: [{ type: 'tool_use', id: `tu_mcp_${round}`, name: 'mcp__stub__echo', input: { n: round } }],
+                  usage: { input_tokens: 1, output_tokens: 1 },
+                },
+              )
+            }
+            return fakeStream([{ type: 'content_block_delta', delta: { type: 'text_delta', text: 'done' } }])
+          },
+        },
+      }
+      await session.start()
+      // Swapped in after start() so no MCP child is spawned; the real fleet is empty here.
+      session._mcpFleet = { callTool, tools: [], anthropicTools: [], prompts: [], resources: [], destroy: async () => {} }
+      return session
+    }
+
+    async function endsWithin(promise, what) {
+      let timer
+      const bound = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${what} did not end within ${STOP_BOUND_MS} ms of the Stop`)), STOP_BOUND_MS)
+      })
+      try { return await Promise.race([promise, bound]) } finally { clearTimeout(timer) }
+    }
+
+    function recorded(captured, id) {
+      const events = captured.filter((e) => e.name === 'tool_result' && e.payload.toolUseId === id)
+      assert.equal(events.length, 1, `exactly one record for ${id}`)
+      return events[0].payload
+    }
+
+    it('a server that never answers: the turn ends promptly and the record says it stopped waiting', async () => {
+      let seen = null
+      const session = await mcpSession((name, input, timeoutMs, abort) => {
+        seen = { name, abort }
+        return new Promise(() => {}) // never answers, and ignores the signal
+      })
+      const captured = captureEvents(session)
+      const turn = session.sendMessage('go')
+      await waitFor(() => seen !== null, { timeoutMs: STOP_BOUND_MS, label: 'the MCP call to start' })
+      session.interrupt()
+      await endsWithin(turn, 'the stopped turn')
+      const payload = recorded(captured, 'tu_mcp_1')
+      assert.equal(payload.isError, true)
+      assert.equal(payload.terminatedReason, 'user_stop')
+      assert.ok(/stopped waiting/.test(payload.result) && /may still be running/.test(payload.result), payload.result)
+      assert.ok(!/cancellation request was sent/.test(payload.result), 'no cancellation was sent, none may be claimed')
+      const block = session._history[session._history.length - 1].content[0]
+      assert.equal(block.tool_use_id, 'tu_mcp_1')
+      assert.equal(block.content, payload.result)
+      await session.destroy()
+    })
+
+    it('a client that cancelled says so, and nothing more', async () => {
+      let seen = null
+      const session = await mcpSession((name, input, timeoutMs, abort) => {
+        seen = abort
+        abort.signal.addEventListener('abort', () => { abort.info.cancelSent = true }, { once: true })
+        return new Promise(() => {})
+      })
+      const captured = captureEvents(session)
+      const turn = session.sendMessage('go')
+      await waitFor(() => seen !== null, { timeoutMs: STOP_BOUND_MS, label: 'the MCP call to start' })
+      session.interrupt()
+      await endsWithin(turn, 'the stopped turn')
+      const payload = recorded(captured, 'tu_mcp_1')
+      assert.equal(payload.terminatedReason, 'user_stop')
+      assert.ok(/cancellation request was sent/.test(payload.result), payload.result)
+      assert.ok(!/stopped waiting/.test(payload.result), 'a cancelled call is not described as abandoned')
+      await session.destroy()
+    })
+
+    for (const how of ['answer', 'error']) {
+      it(`a late ${how} after the Stop is not recorded and rejects nothing unhandled`, async () => {
+        const unhandled = []
+        const onUnhandled = (err) => unhandled.push(err)
+        process.on('unhandledRejection', onUnhandled)
+        try {
+          let settle = null
+          const session = await mcpSession(() => new Promise((resolve, reject) => {
+            settle = how === 'answer'
+              ? () => resolve({ content: [{ type: 'text', text: 'LATE-RESULT' }] })
+              : () => reject(new Error('LATE-FAILURE'))
+          }))
+          const captured = captureEvents(session)
+          const turn = session.sendMessage('go')
+          await waitFor(() => settle !== null, { timeoutMs: STOP_BOUND_MS, label: 'the MCP call to start' })
+          session.interrupt()
+          await endsWithin(turn, 'the stopped turn')
+          settle()
+          // Two macrotask turns: any unhandled rejection has been reported by then.
+          await new Promise((resolve) => setImmediate(resolve))
+          await new Promise((resolve) => setImmediate(resolve))
+          const toolResults = captured.filter((e) => e.name === 'tool_result')
+          assert.equal(toolResults.length, 1, 'no second record')
+          assert.ok(!/LATE-/.test(toolResults[0].payload.result), 'the late outcome is not the record')
+          assert.ok(!/LATE-/.test(JSON.stringify(session._history)), 'the late outcome is not in the history')
+          assert.deepEqual(unhandled, [])
+          await session.destroy()
+        } finally {
+          process.off('unhandledRejection', onUnhandled)
+        }
+      })
+    }
+
+    it('leaves no abort listener on the signal once the call has ended', async () => {
+      const session = new ClaudeByokSession({ cwd: '/tmp' })
+      session._mcpFleet = { callTool: async () => ({ content: [{ type: 'text', text: 'ok' }] }) }
+      // Count the abort listeners added to and removed from any signal during the dispatch.
+      let added = 0
+      let removed = 0
+      const ET = globalThis.EventTarget
+      const origAdd = ET.prototype.addEventListener
+      const origRemove = ET.prototype.removeEventListener
+      ET.prototype.addEventListener = function (type, ...rest) {
+        if (type === 'abort' && this instanceof AbortSignal) added += 1
+        return origAdd.call(this, type, ...rest)
+      }
+      ET.prototype.removeEventListener = function (type, ...rest) {
+        if (type === 'abort' && this instanceof AbortSignal) removed += 1
+        return origRemove.call(this, type, ...rest)
+      }
+      try {
+        await session._dispatchMcpTool('mcp__stub__echo', {}, new AbortController().signal)
+      } finally {
+        ET.prototype.addEventListener = origAdd
+        ET.prototype.removeEventListener = origRemove
+      }
+      assert.ok(added >= 1, 'the dispatch listened for the Stop')
+      assert.equal(removed, added, 'every abort listener it added was removed')
+      await session.destroy()
+    })
+
+    it('without a Stop the result and the call timeout are unchanged', async () => {
+      let received = null
+      const session = new ClaudeByokSession({ cwd: '/tmp', mcpToolCallTimeoutMs: 1234 })
+      session._mcpFleet = {
+        callTool: async (...args) => { received = args; return { content: [{ type: 'text', text: 'fine' }], isError: false } },
+      }
+      const out = await session._dispatchMcpTool('mcp__stub__echo', { a: 1 }, new AbortController().signal)
+      assert.deepEqual(out, { content: 'fine', isError: false })
+      assert.equal(received[2], 1234, 'the configured timeout still reaches the fleet')
+      session._mcpFleet = { callTool: async () => { throw new Error('MCP tools/call timeout') } }
+      const failed = await session._dispatchMcpTool('mcp__stub__echo', {}, new AbortController().signal)
+      assert.deepEqual(failed, { content: 'MCP mcp__stub__echo failed: MCP tools/call timeout', isError: true })
+      await session.destroy()
+    })
+
+    it('a new turn after such a Stop runs an MCP call normally', async () => {
+      let calls = 0
+      const session = await mcpSession((name, input) => {
+        calls += 1
+        if (calls === 1) return new Promise(() => {})
+        return Promise.resolve({ content: [{ type: 'text', text: `second ${JSON.stringify(input)}` }] })
+      })
+      const captured = captureEvents(session)
+      const first = session.sendMessage('go')
+      await waitFor(() => calls === 1, { timeoutMs: STOP_BOUND_MS, label: 'the first MCP call to start' })
+      session.interrupt()
+      await endsWithin(first, 'the stopped turn')
+      await endsWithin(session.sendMessage('again'), 'the next turn')
+      const second = captured.filter((e) => e.name === 'tool_result').map((e) => e.payload).pop()
+      assert.equal(second.isError, false)
+      assert.ok(/^second /.test(second.result), second.result)
+      assert.equal(second.terminatedReason, undefined)
       await session.destroy()
     })
   })

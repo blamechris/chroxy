@@ -3904,9 +3904,32 @@ button.sidebar-token-view-session-row:hover {
   font-style: italic;
   cursor: pointer;
   padding: 0;
+  min-height: 44px;
+  min-width: 44px;
 }
 .thinking-toggle:hover {
   color: var(--text-secondary);
+}
+/* #8514: live window — fixed height (THINKING_WINDOW_LINES lines in
+   @chroxy/store-core) so lines arriving never move the transcript. Content is
+   bottom-anchored inside a flex column, so the newest line stays visible and
+   older ones clip off the top. */
+.thinking-window {
+  --thinking-window-lines: 5;
+  box-sizing: border-box;
+  /* border-box: add the 2px of border so the content box holds whole rows */
+  height: calc(var(--thinking-window-lines) * 1.4em + 2 * var(--space-2, 8px) + 2px);
+  padding: var(--space-2, 8px);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-muted);
+  border: 1px solid var(--border-primary);
+  border-radius: var(--radius-sm, 6px);
 }
 .thinking-full {
   margin-top: 4px;
@@ -16602,7 +16625,8 @@ a.session-ci-chip__pr:focus-visible {
 [data-declared-ring='idle'].has-declared-ring,
 [data-declared-ring='done'].has-declared-ring { outline-color: var(--text-muted); }
 [data-declared-ring='blocked'].has-declared-ring,
-[data-declared-ring='stale'].has-declared-ring { outline-color: var(--accent-orange); }
+[data-declared-ring='stale'].has-declared-ring,
+[data-declared-ring='background-stopped'].has-declared-ring { outline-color: var(--accent-orange); }
 [data-declared-ring='stalled'].has-declared-ring { outline-color: var(--accent-red); }
 [data-declared-ring='unknown'].has-declared-ring {
   outline-color: var(--text-muted);
@@ -16610,12 +16634,19 @@ a.session-ci-chip__pr:focus-visible {
   outline-width: 1px;
 }
 
-/* Header strip under the model line: one line, ellipsis, full text on hover/focus. */
+/* Header strip under the model line. One line wherever the state label and the
+ * age tail fit together; the summary / "next:" take what is left of it and end in
+ * an ellipsis, and never cause a break. Only when the label and the tail cannot
+ * share a line does the tail move to a second line. Never wider than its
+ * container. Full text on hover/focus. */
 .declared-status-strip {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
+  gap: 2px 8px;
+  box-sizing: border-box;
   min-width: 0;
+  max-width: 100%;
   font-size: 12px;
   color: var(--text-secondary);
   border-left: 3px solid var(--text-muted);
@@ -16624,13 +16655,28 @@ a.session-ci-chip__pr:focus-visible {
 
 .declared-status-strip[data-declared-ring='running'] { border-left-color: var(--accent-green); }
 .declared-status-strip[data-declared-ring='blocked'],
-.declared-status-strip[data-declared-ring='stale'] { border-left-color: var(--accent-orange); }
+.declared-status-strip[data-declared-ring='stale'],
+.declared-status-strip[data-declared-ring='background-stopped'] { border-left-color: var(--accent-orange); }
 .declared-status-strip[data-declared-ring='stalled'] { border-left-color: var(--accent-red); }
 
 .declared-status-strip-state {
-  flex-shrink: 0;
+  flex: 0 0 auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-weight: 600;
   color: var(--text-primary);
+}
+
+/* Wraps summary and "next:". Its flex-basis is 0 so its text length is not part of
+ * the line-break decision (only the label and the tail are); it then grows into
+ * the space left. Inside it the two parts lay out as the strip did before. */
+.declared-status-strip-body {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .declared-status-strip-summary,
@@ -16645,8 +16691,12 @@ a.session-ci-chip__pr:focus-visible {
 .declared-status-strip-next { color: var(--text-muted); }
 
 .declared-status-strip-ages {
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   margin-left: auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
   color: var(--text-muted);
   white-space: nowrap;
 }

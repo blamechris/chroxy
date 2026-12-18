@@ -18,6 +18,7 @@ jest.mock('../chat/ThinkingIndicator', () => ({
     return <RNText testID="thinking-indicator-stub">indicator</RNText>;
   },
 }));
+import { THINKING_WINDOW_LINES } from '@chroxy/store-core';
 import { MessageBubble } from '../chat/MessageBubble';
 import type { ChatMessage } from '../../store/types';
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
@@ -99,6 +100,72 @@ describe('MessageBubble thinking content (#6756)', () => {
     const label = toggleLabel(tree);
     expect(label).toContain('Thought');
     expect(label).not.toContain('thought for');
+  });
+
+  describe('live thinking window (#8514)', () => {
+    const lines = Array.from({ length: 9 }, (_, i) => `reasoning-line-${i + 1}`).join('\n');
+    const windowText = (tree: renderer.ReactTestRenderer) => {
+      const t = tree.root.findByProps({ testID: 'thinking-window-text' });
+      return (Array.isArray(t.props.children) ? t.props.children : [t.props.children]).join('');
+    };
+
+    it('shows only the last lines in a window while the block streams', () => {
+      const tree = render(makeThinking({ content: lines, thinkingStreaming: true }));
+      const text = windowText(tree);
+      expect(text).toContain('reasoning-line-9');
+      expect(text).toContain('reasoning-line-5');
+      expect(text).not.toContain('reasoning-line-4');
+    });
+
+    it('collapses to the "thought for" line when the block ends', () => {
+      const tree = render(makeThinking({ content: lines, thinkingStreaming: true }));
+      act(() => {
+        tree.update(
+          <MessageBubble
+            message={makeThinking({ content: lines, thinkingStreaming: false, thinkingDurationMs: 4200 })}
+            isSelected={false}
+            isSelecting={false}
+            onLongPress={() => {}}
+            onPress={() => {}}
+            onOpenDetail={() => {}}
+            onSelectOption={jest.fn()}
+          />,
+        );
+      });
+      expect(tree.root.findAllByProps({ testID: 'thinking-window' })).toHaveLength(0);
+      expect(toggleLabel(tree)).toContain('thought for 4.2s');
+    });
+
+    it('renders a replayed block collapsed with no window', () => {
+      const tree = render(makeThinking({ content: lines, thinkingStreaming: false, thinkingDurationMs: 4200 }));
+      expect(tree.root.findAllByProps({ testID: 'thinking-window' })).toHaveLength(0);
+      expect(toggleLabel(tree)).toContain('thought for 4.2s');
+    });
+
+    it('shows the full text on expand, in place of the window', () => {
+      const tree = render(makeThinking({ content: lines, thinkingStreaming: true }));
+      act(() => { tree.root.findByProps({ testID: 'thinking-toggle' }).props.onPress(); });
+      expect(tree.root.findAllByProps({ testID: 'thinking-window' })).toHaveLength(0);
+      const content = tree.root.findByProps({ testID: 'thinking-content' });
+      expect((Array.isArray(content.props.children) ? content.props.children : [content.props.children]).join('')).toContain('reasoning-line-1\n');
+    });
+
+    it('clips by height and anchors the text to the bottom, with no line limit (wrapped rows keep the newest)', () => {
+      const tree = render(makeThinking({ content: lines, thinkingStreaming: true }));
+      const text = tree.root.findByProps({ testID: 'thinking-window-text' });
+      expect(text.props.numberOfLines).toBeUndefined();
+      expect(text.props.ellipsizeMode).toBeUndefined();
+      const flat = StyleSheet.flatten(text.props.style);
+      expect(flat.position).toBe('absolute');
+      expect(flat.bottom).toBe(8);
+    });
+
+    it('sizes the window from the shared line count', () => {
+      const tree = render(makeThinking({ content: lines, thinkingStreaming: true }));
+      const flat = StyleSheet.flatten(tree.root.findByProps({ testID: 'thinking-window' }).props.style);
+      expect(flat.height).toBe(THINKING_WINDOW_LINES * 19 + 16 + 2);
+      expect(flat.overflow).toBe('hidden');
+    });
   });
 
   it('falls back to the ThinkingIndicator animation when there is no content', () => {

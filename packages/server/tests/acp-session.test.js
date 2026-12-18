@@ -315,6 +315,25 @@ describe('AcpSession — real fixture round trip', () => {
     }
   })
 
+  it('THINK_SLOWLY streams multi-line thinking text, then a reply (#8514)', async () => {
+    const { s, cleanup } = mkSession()
+    try {
+      await s.start()
+      const thinking = []
+      const reply = []
+      s.on('stream_delta', (p) => { (p.thinking ? thinking : reply).push(p.delta) })
+      const resultP = waitFor(s, 'result')
+      await s.sendMessage('THINK_SLOWLY', [])
+      await resultP
+      const text = thinking.join('')
+      assert.ok(text.includes('reasoning step 01\n') && text.includes('reasoning step 12\n'), 'thinking carries every numbered line')
+      assert.ok(reply.join('').includes('Done thinking.'))
+    } finally {
+      await s.destroy().catch(() => {})
+      cleanup()
+    }
+  })
+
   it('session/request_permission routes through PermissionManager for allow and deny (#7320)', async () => {
     const { s, cleanup } = mkSession({ permissionMode: 'approve' })
     const deltas = []

@@ -79,6 +79,8 @@ export interface SessionTabData {
   lastActivityAt?: number
   // #8706: the last event this client saw for the session (`lastClientActivityAt`).
   clientActivityAt?: number | null
+  // #9808: the last turn ended with background work stopped; no turn since.
+  backgroundStopped?: boolean
 }
 
 /**
@@ -725,6 +727,7 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
                   lastActivityAt={session.lastActivityAt}
                   clientActivityAt={session.clientActivityAt}
                   working={effectiveStatus === 'working'}
+                  backgroundStopped={session.backgroundStopped}
                 />
               )
             })()}

@@ -257,6 +257,39 @@ export function formatThinkingFooter(opts: { durationMs?: number; tokens?: numbe
 }
 
 /**
+ * #8514 — how many trailing lines of a streaming reasoning block the live
+ * window shows, and the hard cap on characters handed to the renderer (so one
+ * enormous unbroken line cannot make every delta re-lay-out a huge string).
+ * Both clients size their fixed-height region from THIS line count.
+ */
+export const THINKING_WINDOW_LINES = 5
+export const THINKING_WINDOW_MAX_CHARS = 600
+
+/**
+ * #8514 — the text the live thinking window shows: the last `maxLines` lines of
+ * `text`, further trimmed to its last `maxChars` characters. A trailing newline
+ * does not count as an empty last line. Pure; shared by both clients.
+ */
+export function lastThinkingLines(
+  text: string,
+  maxLines: number = THINKING_WINDOW_LINES,
+  maxChars: number = THINKING_WINDOW_MAX_CHARS,
+): string {
+  if (typeof text !== 'string' || text === '' || maxLines < 1) return ''
+  const body = text.endsWith('\n') ? text.slice(0, -1) : text
+  const lines = body.split('\n')
+  let out = lines.length > maxLines ? lines.slice(lines.length - maxLines).join('\n') : body
+  if (maxChars > 0 && out.length > maxChars) {
+    out = out.slice(out.length - maxChars)
+    // A cut that lands between the halves of a surrogate pair leaves a lone low
+    // surrogate at the start; drop it rather than render a broken character.
+    const first = out.charCodeAt(0)
+    if (first >= 0xdc00 && first <= 0xdfff) out = out.slice(1)
+  }
+  return out
+}
+
+/**
  * Build the full chat-view derivation set from a list of store messages.
  *
  * Pure — same inputs yield identical outputs. Callers wrap this in

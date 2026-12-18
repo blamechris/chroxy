@@ -1842,6 +1842,8 @@ export function App() {
         declaredStatus: pickDeclaredStatus(s.declaredStatus, sessionStates[s.sessionId]?.declaredStatus),
         lastActivityAt: s.lastActivityAt,
         clientActivityAt: sessionStates[s.sessionId]?.lastClientActivityAt,
+        // #9808: background work stopped with the last turn; no turn since.
+        backgroundStopped: s.backgroundStopped === true ? true : undefined,
       }))
     },
     [sessions, activeSessionId, getSessionVisualStatus, sessionStates, tabOrder, pendingPermissionCounts],
@@ -3250,6 +3252,7 @@ export function App() {
           const active = sessions.find(s => s.sessionId === activeSessionId)
           return active ? getSessionVisualStatus(active) === 'working' : false
         })()}
+        declaredStatusBackgroundStopped={sessions.find(s => s.sessionId === activeSessionId)?.backgroundStopped === true}
         devPreviews={devPreviews}
         devPreviewRequests={devPreviewRequests}
         previewSessionId={activeSessionId}

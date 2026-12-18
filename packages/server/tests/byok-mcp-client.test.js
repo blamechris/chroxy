@@ -3,9 +3,11 @@ import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 import { spawn } from 'node:child_process'
+import { mkdtempSync, readFileSync, existsSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
 import { recordTimerArms, waitFor } from './test-helpers.js'
-import { MCPClient, MCP_STATES, MCP_PROTOCOL_VERSION, MCP_CLIENT_VERSION, DEFAULT_HANDSHAKE_TIMEOUT_MS } from '../src/byok-mcp-client.js'
+import { MCPClient, MCP_CANCEL_REASON, MCP_STATES, MCP_PROTOCOL_VERSION, MCP_CLIENT_VERSION, DEFAULT_HANDSHAKE_TIMEOUT_MS } from '../src/byok-mcp-client.js'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const STUB = join(__dirname, 'fixtures', 'mcp-stub.mjs')
@@ -580,6 +582,118 @@ describe('MCPClient', () => {
       await waitForState(client, MCP_STATES.READY)
       await assert.rejects(client.callTool('echo', {}), /child exited/)
       await client.destroy()
+    })
+
+    // #9782: a Stop (abort signal) reaches a tools/call already in flight.
+    describe('abort signal on a call in flight (#9782)', () => {
+      function abortScratch() {
+        const dir = mkdtempSync(join(tmpdir(), 'chroxy-mcp-abort-'))
+        return { dir, log: join(dir, 'cancel.log'), done: () => rmSync(dir, { recursive: true, force: true }) }
+      }
+      const cancelLines = (log) => (existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean) : [])
+
+      it('stops waiting at once and sends exactly one notifications/cancelled', async () => {
+        const scratch = abortScratch()
+        const callLog = join(scratch.dir, 'call.log')
+        const client = new MCPClient(
+          stubConfig({ env: { MCP_STUB_TOOL_HANG: '1', MCP_STUB_CANCEL_LOG: scratch.log, MCP_STUB_CALL_LOG: callLog } }),
+          { log: silentLog() },
+        )
+        try {
+          await client.start()
+          await waitForState(client, MCP_STATES.READY)
+          const ac = new AbortController()
+          const info = { cancelSent: false }
+          const call = client.callTool('echo', {}, 60_000, { signal: ac.signal, info })
+          const settled = call.then(() => 'resolved', (e) => `rejected: ${e.message}`)
+          // The stub records the id of the tools/call it received; abort only once it has.
+          await waitFor(() => existsSync(callLog) && readFileSync(callLog, 'utf8').includes('call '), { timeoutMs: 5000, label: 'stub to record the tools/call it received' })
+          ac.abort()
+          const outcome = await Promise.race([
+            settled,
+            new Promise((resolve) => realSetTimeout(() => resolve('still waiting after abort'), 3000)),
+          ])
+          assert.match(outcome, /^rejected: .*aborted/, 'the call must end at once with an abort error')
+          assert.equal(info.cancelSent, true, 'a cancellation notice was handed to the child')
+          assert.equal(client._pending.size, 0, 'no pending entry left behind')
+          await waitFor(() => cancelLines(scratch.log).length >= 1, { timeoutMs: 5000, label: 'stub to log the cancellation notice' })
+        } finally {
+          await client.destroy()
+        }
+        // The child has exited, so the log is complete: one notice, for the call's id.
+        const lines = cancelLines(scratch.log)
+        const calls = readFileSync(callLog, 'utf8').split('\n').filter(Boolean)
+        scratch.done()
+        assert.equal(calls.length, 1, `one tools/call expected, got ${JSON.stringify(calls)}`)
+        assert.equal(lines.length, 1, `exactly one cancellation expected, got ${JSON.stringify(lines)}`)
+        // The notice names the request that was aborted, with the shared neutral reason.
+        assert.equal(lines[0], `cancelled ${calls[0].split(' ')[1]} ${MCP_CANCEL_REASON}`)
+      })
+
+      it('an answer that arrives after the abort is dropped, and the client still serves the next call', async () => {
+        const unhandled = []
+        const onUnhandled = (err) => unhandled.push(err)
+        process.on('unhandledRejection', onUnhandled)
+        const orphans = []
+        const log = { ...silentLog(), debug: (m) => { if (/orphan JSON-RPC response/.test(m)) orphans.push(m) } }
+        const client = new MCPClient(
+          stubConfig({ env: { MCP_STUB_TOOL_LATE_MS: '300' } }),
+          { log },
+        )
+        try {
+          await client.start()
+          await waitForState(client, MCP_STATES.READY)
+          const ac = new AbortController()
+          const call = client.callTool('echo', { n: 1 }, 60_000, { signal: ac.signal, info: {} })
+          const settled = call.then(() => 'resolved', (e) => `rejected: ${e.message}`)
+          ac.abort()
+          assert.match(await settled, /^rejected: .*aborted/)
+          // Wait for the stub's late answer to reach the client: it is logged as an orphan.
+          await waitFor(() => orphans.length >= 1, { timeoutMs: 10_000, label: 'the late answer to reach the client (orphan response)' })
+          assert.equal(orphans.length, 1, 'the late answer arrived once')
+          assert.equal(client._pending.size, 0)
+          const next = await client.callTool('echo', { n: 2 }, 5000)
+          assert.equal(next.content[0].text, JSON.stringify({ n: 2 }))
+          assert.deepEqual(unhandled, [], 'a late answer must not reject anything unhandled')
+        } finally {
+          process.off('unhandledRejection', onUnhandled)
+          await client.destroy()
+        }
+      })
+
+      it('an already-aborted signal sends nothing', async () => {
+        const scratch = abortScratch()
+        const client = new MCPClient(
+          stubConfig({ env: { MCP_STUB_TOOL_HANG: '1', MCP_STUB_CANCEL_LOG: scratch.log } }),
+          { log: silentLog() },
+        )
+        try {
+          await client.start()
+          await waitForState(client, MCP_STATES.READY)
+          const info = { cancelSent: false }
+          await assert.rejects(client.callTool('echo', {}, 60_000, { signal: AbortSignal.abort(), info }), /before it was sent/)
+          assert.equal(info.cancelSent, false)
+          assert.equal(client._pending.size, 0)
+        } finally {
+          await client.destroy()
+        }
+        assert.deepEqual(cancelLines(scratch.log), [])
+        scratch.done()
+      })
+
+      it('without a signal a hung call still times out as before', async () => {
+        const client = new MCPClient(
+          stubConfig({ env: { MCP_STUB_TOOL_HANG: '1' } }),
+          { log: silentLog() },
+        )
+        try {
+          await client.start()
+          await waitForState(client, MCP_STATES.READY)
+          await assert.rejects(client.callTool('echo', {}, 200), /timeout/)
+        } finally {
+          await client.destroy()
+        }
+      })
     })
   })
 

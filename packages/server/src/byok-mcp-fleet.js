@@ -594,8 +594,9 @@ export class MCPFleet {
    * Throws if the prefix is malformed, no client owns that server name,
    * or the client is not READY. JSON-RPC errors from the server
    * propagate as throws — caller turns them into is_error tool_results.
+   * `abort` (#9782) is `{ signal, info }`; see the clients' callTool.
    */
-  async callTool(prefixedName, args, timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS) {
+  async callTool(prefixedName, args, timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS, abort) {
     const parsed = parseMcpToolName(prefixedName)
     if (!parsed) throw new Error(`malformed MCP tool name: ${prefixedName}`)
     const client = this._clients.find((c) => c.name === parsed.serverName)
@@ -603,7 +604,7 @@ export class MCPFleet {
     if (client.state !== MCP_STATES.READY) {
       throw new Error(`MCP server ${parsed.serverName} not ready (state=${client.state})`)
     }
-    return client.callTool(parsed.toolName, args, timeoutMs)
+    return client.callTool(parsed.toolName, args, timeoutMs, abort)
   }
 
   async destroy() {

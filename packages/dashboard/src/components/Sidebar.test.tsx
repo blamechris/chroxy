@@ -1140,6 +1140,17 @@ describe('Sidebar declared-status ring (#8706)', () => {
     expect(dot.getAttribute('aria-label')!.includes('RUNNING (stale)')).toBe(true)
   })
 
+  it('says background work was stopped with the turn, in place of the running mark (#9808)', () => {
+    renderSidebar({
+      repos: makeRepos([{
+        activeSessions: [{ sessionId: 'bg1', name: 'S', isBusy: false, declaredStatus: decl('running'), lastActivityAt: T0 - MIN, clientActivityAt: T0 - MIN, backgroundStopped: true }],
+      }]),
+    })
+    const dot = screen.getByTestId('session-item-bg1').querySelector('.sidebar-session-dot') as HTMLElement
+    expect(dot.getAttribute('data-declared-ring')).toBe('background-stopped')
+    expect(dot.getAttribute('aria-label')!.includes('BACKGROUND WORK STOPPED with the turn (declared RUNNING)')).toBe(true)
+  })
+
   it('a working row with old times stays running: no stale ring, no last-event age', () => {
     const dot = dotFor('d4', decl('running'), T0 - 15 * MIN, T0 - 11 * MIN)
     expect(dot.getAttribute('data-declared-ring')).toBe('running')

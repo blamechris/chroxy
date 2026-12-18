@@ -669,6 +669,11 @@ export function createDaemonSessionManager(config, sessionManagerOptions) {
   const sessionManager = new SessionManager({
     ...sessionManagerOptions,
     ...startupSkillPolicy.sessionManagerOptions,
+    // #9808: an explicit sessionCi.wakeOnBackgroundStop wins; unset, the follow-up is
+    // on unless sessionCi.wakeAgent is false (that operator wants no daemon-typed turns).
+    backgroundStopFollowup: typeof config?.sessionCi?.wakeOnBackgroundStop === 'boolean'
+      ? config.sessionCi.wakeOnBackgroundStop
+      : config?.sessionCi?.wakeAgent !== false,
   })
   return { sessionManager, startupSkillPolicy }
 }

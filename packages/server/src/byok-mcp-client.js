@@ -61,6 +61,9 @@ const KILL_GRACE_MS = 1000
 // handshake budget is up to 2× this (initialize + tools/list).
 export const DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 export const DEFAULT_TOOL_CALL_TIMEOUT_MS = 30_000
+// #9782: the `reason` of a notifications/cancelled. One sentence that is true
+// whenever the caller stops waiting (a Stop, a teardown, a superseded turn).
+export const MCP_CANCEL_REASON = 'the request was cancelled'
 
 // #4452: MCP spec version we request on initialize. Bumping this is a
 // deliberate change — when MCP releases a new spec date and we adopt it,
@@ -377,25 +380,46 @@ export class MCPClient extends EventEmitter {
     return this._request('resources/read', { uri }, timeoutMs)
   }
 
-  async callTool(toolName, args, timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS) {
+  /**
+   * `abort` (#9782) is `{ signal, info }`: when the signal aborts while the call
+   * is in flight the request stops waiting at once, the protocol's
+   * `notifications/cancelled` goes to the child, and `info.cancelSent` says
+   * whether that notice was handed to the child. A response that arrives later
+   * finds no pending entry and is dropped as an orphan.
+   */
+  async callTool(toolName, args, timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS, abort) {
     if (this._state !== MCP_STATES.READY) {
       throw new Error(`MCP server ${this.name} not ready (state=${this._state})`)
     }
-    return this._request('tools/call', { name: toolName, arguments: args || {} }, timeoutMs)
+    return this._request('tools/call', { name: toolName, arguments: args || {} }, timeoutMs, abort)
   }
 
-  _request(method, params, timeoutMs) {
+  _request(method, params, timeoutMs, abort) {
     return new Promise((resolve, reject) => {
+      const signal = abort?.signal
+      if (signal?.aborted) {
+        // Never written: nothing reached the server, so there is nothing to cancel.
+        reject(new Error(`MCP ${method} aborted before it was sent`))
+        return
+      }
       const id = this._nextId++
       const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
       let timer = null
+      const onAbort = () => {
+        const writable = !!this._child?.stdin?.writable
+        if (writable) this._notify('notifications/cancelled', { requestId: id, reason: MCP_CANCEL_REASON })
+        if (abort.info) abort.info.cancelSent = writable
+        settle(new Error(`MCP ${method} aborted`))
+      }
       const settle = (err, val) => {
         if (timer) clearTimeout(timer)
+        if (signal) signal.removeEventListener('abort', onAbort)
         this._pending.delete(id)
         if (err) reject(err); else resolve(val)
       }
       this._pending.set(id, settle)
       timer = setTimeout(() => settle(new Error(`MCP ${method} timeout`)), timeoutMs)
+      if (signal) signal.addEventListener('abort', onAbort, { once: true })
       if (!this._child?.stdin?.writable) {
         settle(new Error('MCP child stdin not writable'))
         return
@@ -947,17 +971,44 @@ export class MCPRemoteClient extends EventEmitter {
    * callTool / getPrompt / readResource so the transport branch lives in one
    * place (#6823).
    */
-  _rpc(method, params, timeoutMs) {
+  _rpc(method, params, timeoutMs, abort) {
     return this._transportType === 'sse'
-      ? this._rpcViaEndpoint(method, params, timeoutMs)
-      : this._rpcPost(method, params, timeoutMs)
+      ? this._rpcViaEndpoint(method, params, timeoutMs, abort)
+      : this._rpcPost(method, params, timeoutMs, { abort })
   }
 
-  async callTool(toolName, args, timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS) {
+  /**
+   * #9782: wire a call's abort signal to its request. `drop` stops the wait and
+   * returns the request id's cleanup; the best-effort cancellation notice goes
+   * out on its own request and never rejects. Returns a detach function.
+   */
+  _attachAbort(abort, id, drop) {
+    const signal = abort?.signal
+    if (!signal) return () => {}
+    const onAbort = () => {
+      drop()
+      const params = { requestId: id, reason: MCP_CANCEL_REASON }
+      const posted = this._transportType === 'sse'
+        ? this._notifyViaEndpoint('notifications/cancelled', params)
+        : this._notifyPost('notifications/cancelled', params)
+      Promise.resolve(posted).catch(() => {})
+    }
+    if (signal.aborted) { drop(); return () => {} } // never sent: nothing to cancel
+    signal.addEventListener('abort', onAbort, { once: true })
+    return () => signal.removeEventListener('abort', onAbort)
+  }
+
+  /**
+   * `abort` (#9782) is `{ signal, info }`. A remote call stops waiting at once
+   * when the signal aborts (the HTTP request is dropped) and a best-effort
+   * `notifications/cancelled` is posted, but delivery cannot be confirmed, so
+   * `info.cancelSent` stays false: the caller treats it as "stopped waiting".
+   */
+  async callTool(toolName, args, timeoutMs = DEFAULT_TOOL_CALL_TIMEOUT_MS, abort) {
     if (this._state !== MCP_STATES.READY) {
       throw new Error(`MCP server ${this.name} not ready (state=${this._state})`)
     }
-    return this._rpc('tools/call', { name: toolName, arguments: args || {} }, timeoutMs)
+    return this._rpc('tools/call', { name: toolName, arguments: args || {} }, timeoutMs, abort)
   }
 
   /** #6823: MCP `prompts/get` — parity with the stdio client's getPrompt. */
@@ -1045,13 +1096,15 @@ export class MCPRemoteClient extends EventEmitter {
   }
 
   /** POST one JSON-RPC request; resolve its result from a JSON or SSE-upgraded response. */
-  async _rpcPost(method, params, timeoutMs, { captureSession = false } = {}) {
+  async _rpcPost(method, params, timeoutMs, { captureSession = false, abort } = {}) {
     const id = this._nextId++
     const payload = JSON.stringify({ jsonrpc: '2.0', id, method, params })
     const controller = new AbortController()
     this._controllers.add(controller)
     let timedOut = false
+    let aborted = false
     const timer = setTimeout(() => { timedOut = true; try { controller.abort() } catch {} }, timeoutMs)
+    const detach = this._attachAbort(abort, id, () => { aborted = true; try { controller.abort() } catch {} })
     try {
       let res
       try {
@@ -1065,6 +1118,7 @@ export class MCPRemoteClient extends EventEmitter {
           signal: controller.signal,
         })
       } catch (err) {
+        if (aborted) throw new Error(`MCP ${method} aborted`)
         if (timedOut) throw new Error(`MCP ${method} timeout`)
         throw err
       }
@@ -1080,18 +1134,21 @@ export class MCPRemoteClient extends EventEmitter {
       } else {
         let text
         try { text = await res.text() } catch (err) {
+          if (aborted) throw new Error(`MCP ${method} aborted`)
           if (timedOut) throw new Error(`MCP ${method} timeout`)
           throw err
         }
         message = extractJsonRpcResponse(text, id)
       }
       if (message == null) {
+        if (aborted) throw new Error(`MCP ${method} aborted`)
         if (timedOut) throw new Error(`MCP ${method} timeout`)
         throw new Error(`MCP ${method}: no matching JSON-RPC response`)
       }
       if (message.error) throw new Error(message.error?.message || `MCP ${method} RPC error`)
       return message.result
     } finally {
+      detach()
       clearTimeout(timer)
       this._controllers.delete(controller)
     }
@@ -1261,19 +1318,27 @@ export class MCPRemoteClient extends EventEmitter {
   }
 
   /** POST a JSON-RPC request to the legacy endpoint; await the response off the persistent SSE stream. */
-  async _rpcViaEndpoint(method, params, timeoutMs) {
+  async _rpcViaEndpoint(method, params, timeoutMs, abort) {
     if (!this._endpointUrl) throw new Error(`MCP server ${this.name}: no SSE endpoint`)
     const id = this._nextId++
+    let dropWait = () => {}
     const responsePromise = new Promise((resolve) => {
       const timer = setTimeout(() => {
         this._pending.delete(id)
         resolve({ id, error: { message: `MCP ${method} timeout` } })
       }, timeoutMs)
       this._pending.set(id, (msg) => { clearTimeout(timer); this._pending.delete(id); resolve(msg) })
+      // #9782: a Stop ends the wait; a response that arrives later is an orphan.
+      dropWait = () => {
+        clearTimeout(timer)
+        this._pending.delete(id)
+        resolve({ id, error: { message: `MCP ${method} aborted` } })
+      }
     })
     const controller = new AbortController()
     this._controllers.add(controller)
     const postTimer = setTimeout(() => { try { controller.abort() } catch {} }, timeoutMs)
+    const detach = this._attachAbort(abort, id, () => { dropWait(); try { controller.abort() } catch {} })
     try {
       const res = await this._fetchImpl(this._endpointUrl, {
         method: 'POST',
@@ -1286,12 +1351,15 @@ export class MCPRemoteClient extends EventEmitter {
       await this._discardBody(res)
     } catch (err) {
       this._pending.delete(id)
+      detach()
       throw err
     } finally {
       clearTimeout(postTimer)
       this._controllers.delete(controller)
     }
-    const msg = await responsePromise
+    // The abort listener stays attached while the response is awaited off the SSE stream.
+    let msg
+    try { msg = await responsePromise } finally { detach() }
     if (msg.error) throw new Error(msg.error?.message || `MCP ${method} RPC error`)
     return msg.result
   }
