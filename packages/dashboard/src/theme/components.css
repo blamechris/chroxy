@@ -7291,6 +7291,20 @@ button.sidebar-token-view-session-row:hover {
   min-height: 44px;
 }
 
+/* The pending chip shrinks with the composer, like the block chips beside it: it
+   may not be wider than its row, its label truncates with an ellipsis, and the
+   44px Cancel stays whole inside it (a 200px chip ran off a 320px screen). */
+.mcp-resource-pending-chips .attachment-chip {
+  min-width: 0;
+  max-width: min(200px, 100%);
+  flex: 0 1 auto;
+}
+
+.mcp-resource-pending-chips .chip-filename {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .pasted-text-chip button {
   min-width: 44px;
   min-height: 44px;
