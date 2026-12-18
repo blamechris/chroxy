@@ -26,7 +26,7 @@ import { ConfirmDialog } from './ConfirmDialog'
 // `oldPath`; expandRenamePathsForStaging inserts it alongside the selected
 // `path` before a git_stage/git_unstage request so both index halves of the
 // rename move together (see @chroxy/store-core's handlers/git.ts).
-import { expandRenamePathsForStaging, isGitFileOutsideCwd, isGitPathOutsideCwd, GIT_OUTSIDE_CWD_HINT } from '@chroxy/store-core'
+import { expandRenamePathsForStaging, isGitFileOutsideCwd, isGitUntrackedOutsideCwd, gitFileOutsideHint, gitUntrackedOutsideHint } from '@chroxy/store-core'
 import type {
   GitFileStatus,
   GitStatusResult,
@@ -61,17 +61,20 @@ function statusClass(status: GitFileStatus['status']): string {
 }
 
 function FileRow({
-  path, oldPath, status, selected, onToggle,
+  path, oldPath, outsideCwd, status, selected, onToggle,
 }: {
   path: string
   oldPath?: string
+  /** The server's verdict (#9156); absent from an older daemon. */
+  outsideCwd?: boolean
   status: GitFileStatus['status'] | 'untracked'
   selected: boolean
   onToggle: () => void
 }) {
-  const outside = status === 'untracked'
-    ? isGitPathOutsideCwd(path)
-    : isGitFileOutsideCwd({ path, oldPath, status })
+  const outsideHint = status === 'untracked'
+    ? gitUntrackedOutsideHint(path, outsideCwd ? [path] : undefined)
+    : gitFileOutsideHint({ path, oldPath, status, outsideCwd })
+  const outside = outsideHint !== null
   const hintId = `git-outside-hint-${useId()}`
   const name = path.includes('/') ? path.split('/').pop()! : path
   const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : ''
@@ -97,7 +100,7 @@ function FileRow({
         {!oldPath && dir && <span className="git-file-dir">{dir}</span>}
         <span className="git-file-name">{name}</span>
       </span>
-      {outside && <span id={hintId} className="git-file-outside-hint">{GIT_OUTSIDE_CWD_HINT}</span>}
+      {outside && <span id={hintId} className="git-file-outside-hint">{outsideHint}</span>}
     </label>
   )
 }
@@ -123,6 +126,8 @@ export function GitPanel() {
   const [staged, setStaged] = useState<GitFileStatus[]>([])
   const [unstaged, setUnstaged] = useState<GitFileStatus[]>([])
   const [untracked, setUntracked] = useState<string[]>([])
+  // #9156 — untracked paths the server found outside the session folder.
+  const [untrackedOutside, setUntrackedOutside] = useState<string[]>([])
   const [branches, setBranches] = useState<{ name: string; isCurrent: boolean; isRemote: boolean }[]>([])
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set())
   const [commitMessage, setCommitMessage] = useState('')
@@ -165,12 +170,13 @@ export function GitPanel() {
       setStaged(result.staged)
       setUnstaged(result.unstaged)
       setUntracked(result.untracked)
+      setUntrackedOutside(result.untrackedOutsideCwd ?? [])
       // A refresh can turn a selected destination into a cross-boundary
       // rename. Drop stale selections rather than restoring them later.
       const selectablePaths = new Set([
         ...result.staged.filter(f => !isGitFileOutsideCwd(f)).map(f => f.path),
         ...result.unstaged.filter(f => !isGitFileOutsideCwd(f)).map(f => f.path),
-        ...result.untracked.filter(p => !isGitPathOutsideCwd(p)),
+        ...result.untracked.filter(p => !isGitUntrackedOutsideCwd(p, result.untrackedOutsideCwd)),
       ])
       setSelectedPaths(prev => new Set(Array.from(prev).filter(p => selectablePaths.has(p))))
     }
@@ -215,7 +221,7 @@ export function GitPanel() {
 
   const stagedPaths = useMemo(() => new Set(staged.filter(f => !isGitFileOutsideCwd(f)).map(f => f.path)), [staged])
   const unstagedPaths = useMemo(() => new Set(unstaged.filter(f => !isGitFileOutsideCwd(f)).map(f => f.path)), [unstaged])
-  const untrackedSet = useMemo(() => new Set(untracked.filter(p => !isGitPathOutsideCwd(p))), [untracked])
+  const untrackedSet = useMemo(() => new Set(untracked.filter(p => !isGitUntrackedOutsideCwd(p, untrackedOutside))), [untracked, untrackedOutside])
 
   // Section-header bulk buttons: nothing selectable means nothing to send.
   const canStageAll = unstagedPaths.size > 0 || untrackedSet.size > 0
@@ -279,9 +285,9 @@ export function GitPanel() {
   }, [selectedPaths, stagedPaths, staged, performMutation, requestGitUnstage])
 
   const handleStageAll = useCallback(() => {
-    const paths = expandRenamePathsForStaging([...unstaged.map(f => f.path), ...untracked], unstaged)
+    const paths = expandRenamePathsForStaging([...unstaged.map(f => f.path), ...untrackedSet], unstaged)
     performMutation(paths, requestGitStage, 'Stage not sent — reconnect and try again')
-  }, [unstaged, untracked, performMutation, requestGitStage])
+  }, [unstaged, untrackedSet, performMutation, requestGitStage])
 
   const handleUnstageAll = useCallback(() => {
     performMutation(expandRenamePathsForStaging(staged.map(f => f.path), staged), requestGitUnstage, 'Unstage not sent — reconnect and try again')
@@ -551,6 +557,7 @@ export function GitPanel() {
                   key={`staged-${f.path}`}
                   path={f.path}
                   oldPath={f.oldPath}
+                  outsideCwd={f.outsideCwd}
                   status={f.status}
                   selected={selectedPaths.has(f.path)}
                   onToggle={() => toggleSelection(f.path)}
@@ -572,6 +579,7 @@ export function GitPanel() {
                   key={`unstaged-${f.path}`}
                   path={f.path}
                   oldPath={f.oldPath}
+                  outsideCwd={f.outsideCwd}
                   status={f.status}
                   selected={selectedPaths.has(f.path)}
                   onToggle={() => toggleSelection(f.path)}
@@ -592,6 +600,7 @@ export function GitPanel() {
                 <FileRow
                   key={`untracked-${p}`}
                   path={p}
+                  outsideCwd={untrackedOutside.includes(p)}
                   status="untracked"
                   selected={selectedPaths.has(p)}
                   onToggle={() => toggleSelection(p)}

@@ -2881,6 +2881,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
         staged: payload.staged,
         unstaged: payload.unstaged,
         untracked: payload.untracked,
+        untrackedOutsideCwd: payload.untrackedOutsideCwd,
         error: payload.error,
       }
     }),

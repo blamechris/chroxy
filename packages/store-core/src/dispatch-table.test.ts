@@ -3226,6 +3226,7 @@ describe('shared dispatch table', () => {
           staged: [{ path: 'a.ts', status: 'modified' }],
           unstaged: [{ path: 'b.ts', status: 'added' }],
           untracked: ['c.ts'],
+          untrackedOutsideCwd: [],
           error: null,
         },
       ])

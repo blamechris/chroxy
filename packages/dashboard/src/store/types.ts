@@ -392,6 +392,8 @@ export interface GitStatusResult {
   staged: GitFileStatus[];
   unstaged: GitFileStatus[];
   untracked: string[];
+  /** #9156 — the untracked paths the server found outside the session folder. */
+  untrackedOutsideCwd?: string[];
   error: string | null;
 }
 

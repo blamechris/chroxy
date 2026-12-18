@@ -8,6 +8,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, fireEvent, cleanup, act, within } from '@testing-library/react'
 import { GitPanel } from './GitPanel'
+import { GIT_DAEMON_REFUSED_HINT, GIT_OUTSIDE_CWD_HINT } from '@chroxy/store-core'
 
 const mockRequestGitStatus = vi.fn()
 const mockRequestGitBranches = vi.fn()
@@ -554,6 +555,23 @@ describe('GitPanel outside-session status rows (#8187)', () => {
     expect(mockRequestGitStage).toHaveBeenCalledExactlyOnceWith(['inside', 'old', 'new', 'copy', 'fresh'])
   })
 
+  it('a server-flagged row with an inside-looking path is not selectable and Stage all leaves it out', () => {
+    render(<GitPanel />)
+    showStatus({
+      unstaged: [{ path: 'inside', status: 'modified' }, { path: 'link-out', status: 'modified', outsideCwd: true }],
+      untracked: ['fresh', 'untracked-link'],
+      untrackedOutsideCwd: ['untracked-link'],
+    } as any)
+    for (const path of ['link-out', 'untracked-link']) {
+      expect(checkbox(path)).toBeDisabled()
+      expect(screen.getByTestId(`git-file-row-${path}`)).toHaveTextContent(/outside this session.s folder/i)
+    }
+    expect(checkbox('inside')).toBeEnabled()
+    expect(checkbox('fresh')).toBeEnabled()
+    fireEvent.click(screen.getAllByText('Stage all')[0]!)
+    expect(mockRequestGitStage).toHaveBeenCalledExactlyOnceWith(['inside', 'fresh'])
+  })
+
   it('Unstage all excludes both directions of cross-boundary rename but preserves inside pairs', () => {
     render(<GitPanel />)
     showStatus({ staged: [
@@ -587,6 +605,14 @@ describe('GitPanel outside-session status rows (#8187)', () => {
     showStatus({ staged: [{ path: 's', status: 'modified' }, { path: '../s', status: 'modified' }], unstaged: [{ path: '../u', status: 'modified' }], untracked: ['n'] })
     expect(screen.getByText('Unstage all')).toBeEnabled()
     for (const button of screen.getAllByText('Stage all')) expect(button).toBeEnabled()
+  })
+
+  it('gives a daemon-marked row the daemon hint, not the plain outside hint', () => {
+    render(<GitPanel />)
+    showStatus({ unstaged: [{ path: 'link-out', status: 'modified', outsideCwd: true }, { path: '../x', status: 'modified' }] as any })
+    expect(checkbox('link-out')).toHaveAccessibleDescription(GIT_DAEMON_REFUSED_HINT)
+    expect(screen.getByTestId('git-file-row-link-out')).toHaveTextContent(GIT_DAEMON_REFUSED_HINT)
+    expect(checkbox('../x')).toHaveAccessibleDescription(GIT_OUTSIDE_CWD_HINT)
   })
 
   it('describes an outside checkbox with the visible hint, uniquely per row', () => {

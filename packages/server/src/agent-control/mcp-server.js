@@ -32,6 +32,7 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprot
 import { isEntryPoint } from '../utils/is-entry-point.js'
 import { getErrorMessage } from '../utils/error-message.js'
 import { AgentControlClient, redactPublicText, CLIENT_MESSAGE_ID_PATTERN, RESERVED_CLIENT_MESSAGE_IDS } from './client.js'
+import { stalenessWarning } from './build-info.js'
 import { resolveConnectionTarget, validateExplicitUrl } from './local-connection.js'
 
 export const SERVER_NAME = 'chroxy-agent-control'
@@ -86,10 +87,10 @@ const PermissionMode = z.enum(['approve', 'acceptEdits', 'plan'])
 // otherwise have lived in a duplicated JSON Schema `description`.
 const TOOLS = {
   chroxy_daemon_info: {
-    description: 'Safe daemon metadata: server/protocol version, encryption mode, and a bounded capabilities map for the connected chroxy daemon. Does not disclose the auth token, connection.json, or any session content.',
+    description: 'Safe daemon metadata: server/protocol version, encryption mode, and a bounded capabilities map for the connected chroxy daemon, plus `adapter: { serverVersion, commit, source, staleness }` describing THIS agent-control build (`source`: bundle | checkout | unknown; `staleness`: current | behind | ahead | differs | unknown). A `staleness` other than current/ahead means this adapter may be older than the daemon and miss permission gates or tools — rebuild it. Does not disclose the auth token, connection.json, or any session content.',
     argsSchema: z.object({}).strict(),
     async handler(client) {
-      return textResult(client.daemonInfo)
+      return textResult({ ...client.daemonInfo, adapter: client.adapterInfo })
     },
   },
 
@@ -171,7 +172,7 @@ const TOOLS = {
   },
 
   chroxy_respond_permission: {
-    description: "Answer a pending permission request (e.g. a Bash tool-use approval) with 'allow' or 'deny' — NEVER 'allowAlways', which persists a durable project rule and is out of scope here. Only sessions created by chroxy_create_session in this same MCP-server process can be answered (reason 'not_owned' otherwise) — prompts in sessions someone else is driving are left for them. Refuses (before any network I/O) to answer a requestId this MCP process has not itself observed as pending for the given sessionId, via chroxy_get_events' permission_request events — an unknown, already-resolved, or sibling-session requestId is rejected, never guessed at. 'allow' is refused unconditionally (reason 'not_delegable', whatever the floor says) for mcp_spawn (an allow persists a permanent MCP-binary trust grant) and codex's request_permissions (a sandbox-scope escalation) — both require a human. 'allow' is ALSO only ever permitted for an ALLOWLISTED tool (#7975): Read, Write, Edit, NotebookEdit, or codex apply_patch (exactly the tools whose ENTIRE file-selecting input the protected-path floor actually inspects), or a command-style tool (Bash, PowerShell, Monitor, codex shell) when this MCP server was started with --allow-command-approvals — a command-style tool without that flag is refused 'command_approval_disabled'; any other tool (an MCP tool, WebFetch/WebSearch, Task/Agent, codex mcp_elicitation, Glob, Grep, or a future Claude Code tool this client doesn't recognize) is refused 'not_allowlisted', because 'floored: false' on a tool the floor cannot see into at all is not a safety signal — Glob and Grep are refused for this same reason despite carrying a floor-inspected 'path' field: Glob's 'pattern' selects files the floor never inspects, and a Grep with no 'glob' reads every non-ignored file under its 'path', a committed secret included, while the floor sees only the path. For an allowlisted or flagged tool, 'allow' is additionally refused when the observed permission_request was marked floor-forced by the daemon (docs/security/permission-floor.md — a secret read, or a write into .git/ or .claude/, that must go to a human): `floored: true` refuses with reason 'floored', and an ABSENT floored flag (an older daemon that predates this check) refuses with reason 'floor_unknown', fail-closed — only `floored: false` (an ordinary, non-floored prompt) permits 'allow'. 'deny' is never gated by any of the above. `status: 'uncertain'` on the result means no confirmation arrived in time; do not assume the decision was or was not applied, and do not retry automatically. A hook-routed prompt that maps to a session (claude-tui, claude-cli, claude-channel) is confirmed like an SDK one (#7976). An UNMAPPED legacy prompt can still go unconfirmed, and 'uncertain' then reflects a real protocol limitation, not a client bug.",
+    description: "Answer a pending permission request (e.g. a Bash tool-use approval) with 'allow' or 'deny' — NEVER 'allowAlways', which persists a durable project rule and is out of scope here. Only sessions created by chroxy_create_session in this same MCP-server process can be answered (reason 'not_owned' otherwise) — prompts in sessions someone else is driving are left for them. Refuses (before any network I/O) to answer a requestId this MCP process has not itself observed as pending for the given sessionId, via chroxy_get_events' permission_request events — an unknown, already-resolved, or sibling-session requestId is rejected, never guessed at. 'allow' is refused unconditionally (reason 'not_delegable', whatever the floor says) for mcp_spawn (an allow persists a permanent MCP-binary trust grant) and codex's request_permissions (a sandbox-scope escalation) — both require a human. 'allow' is ALSO only ever permitted for an ALLOWLISTED tool (#7975): Read, Write, Edit, NotebookEdit, or codex apply_patch (exactly the tools whose ENTIRE file-selecting input the protected-path floor actually inspects), or a command-style tool (Bash, PowerShell, Monitor, codex shell) when this MCP server was started with --allow-command-approvals — a command-style tool without that flag is refused 'command_approval_disabled'; any other tool (an MCP tool, WebFetch/WebSearch, Task/Agent, codex mcp_elicitation, Glob, Grep, or a future Claude Code tool this client doesn't recognize) is refused 'not_allowlisted', because 'floored: false' on a tool the floor cannot see into at all is not a safety signal — Glob and Grep are refused for this same reason despite carrying a floor-inspected 'path' field: Glob's 'pattern' selects files the floor never inspects, and a Grep with no 'glob' reads every non-ignored file under its 'path', a committed secret included, while the floor sees only the path. For an allowlisted or flagged tool, 'allow' is additionally refused when the observed permission_request was marked floor-forced by the daemon (docs/security/permission-floor.md — a secret read, or a write into .git/ or .claude/, that must go to a human): `floored: true` refuses with reason 'floored', and an ABSENT floored flag (an older daemon that predates this check) refuses with reason 'floor_unknown', fail-closed — only `floored: false` (an ordinary, non-floored prompt) permits 'allow'. 'deny' skips the never-delegable, allowlist, command-approval and floor checks above, but is still subject to the ownership check (reason 'not_owned'). `status: 'uncertain'` on the result means no confirmation arrived in time; do not assume the decision was or was not applied, and do not retry automatically. A hook-routed prompt that maps to a session (claude-tui, claude-cli, claude-channel) is confirmed like an SDK one (#7976). An UNMAPPED legacy prompt can still go unconfirmed, and 'uncertain' then reflects a real protocol limitation, not a client bug.",
     argsSchema: z.object({
       sessionId: SessionId,
       requestId: z.string().min(1).max(256).describe("The permission request id, from a chroxy_get_events 'permission_request' event."),
@@ -241,6 +242,7 @@ class ClientManager {
     // subsequent `get()` could reconnect a manager that was told to shut
     // down.
     this._closed = false
+    this._stalenessWarned = false
   }
 
   /** For redacting a resolved token out of error text at the MCP layer too. */
@@ -275,6 +277,7 @@ class ClientManager {
       // `createAgentControlMcpServer`; `main()` never passes it, so it cannot
       // be reached from argv or the environment.
       WebSocketImpl: this._clientOpts.WebSocketImpl,
+      buildInfo: this._clientOpts.buildInfo,
       modelExpectations: this._modelExpectations,
       ownedSessions: this._ownedSessions,
       log: logToStderr,
@@ -305,7 +308,21 @@ class ClientManager {
       try { await this._client.close() } catch { /* best effort */ }
     }
     this._client = client
+    this._warnIfStale(client)
     return client
+  }
+
+  // One line per PROCESS (not per reconnect). Only ever warns: it never
+  // refuses to connect or changes a gate. No token, URL, host or path.
+  _warnIfStale(client) {
+    if (this._stalenessWarned) return
+    try {
+      const line = stalenessWarning(client.adapterInfo, client.daemonInfo)
+      if (line) {
+        this._stalenessWarned = true
+        logToStderr(line)
+      }
+    } catch { /* a diagnostic must never break a connect */ }
   }
 
   async close() {
@@ -373,6 +390,8 @@ function describeConnectionFailure(reason) {
  * @param {boolean} [opts.allowInsecureWs] - #7969: opt in to a cleartext `ws://`
  *   endpoint on a host that is not loopback (only the boolean `true` counts).
  *   Default false: the first connect then fails with `insecure_remote_ws`.
+ * @param {object} [opts.buildInfo] - TEST SEAM: stands in for this adapter's
+ *   build identity (`{ commit, serverVersion, source }`). Programmatic only.
  * @param {typeof WebSocket} [opts.WebSocketImpl] - TEST SEAM: a WebSocket
  *   constructor forwarded to `AgentControlClient`, so a test can observe or
  *   fake the transport instead of letting the `ws` library resolve a name and
@@ -384,7 +403,7 @@ export function createAgentControlMcpServer(opts = {}) {
   const readOnly = opts.readOnly === true
   const clientManager = opts.clientManager || new ClientManager(
     { explicitUrl: opts.url, explicitToken: opts.token, allowInsecureWs: opts.allowInsecureWs === true },
-    { readOnly, identityPublicKey: opts.identityPublicKey, allowCommandApprovals: opts.allowCommandApprovals === true, WebSocketImpl: opts.WebSocketImpl },
+    { readOnly, identityPublicKey: opts.identityPublicKey, allowCommandApprovals: opts.allowCommandApprovals === true, WebSocketImpl: opts.WebSocketImpl, buildInfo: opts.buildInfo },
   )
 
   const toolNames = Object.keys(TOOLS).filter((name) => readOnly ? !MUTATION_TOOL_NAMES.has(name) : true)

@@ -23,6 +23,7 @@ export declare const ServerGitStatusResultSchema: z.ZodObject<{
             copied: "copied";
         }>;
         oldPath: z.ZodOptional<z.ZodString>;
+        outsideCwd: z.ZodOptional<z.ZodBoolean>;
     }, z.core.$strip>>;
     unstaged: z.ZodArray<z.ZodObject<{
         path: z.ZodString;
@@ -35,8 +36,10 @@ export declare const ServerGitStatusResultSchema: z.ZodObject<{
             copied: "copied";
         }>;
         oldPath: z.ZodOptional<z.ZodString>;
+        outsideCwd: z.ZodOptional<z.ZodBoolean>;
     }, z.core.$strip>>;
     untracked: z.ZodArray<z.ZodString>;
+    untrackedOutsideCwd: z.ZodOptional<z.ZodArray<z.ZodString>>;
     error: z.ZodNullable<z.ZodString>;
 }, z.core.$strip>;
 export declare const ServerGitBranchesResultSchema: z.ZodObject<{

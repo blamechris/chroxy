@@ -2,6 +2,7 @@ import React from 'react';
 import TestRenderer, { act, ReactTestRenderer } from 'react-test-renderer';
 import { StyleSheet, Text, TouchableOpacity } from 'react-native';
 import { GitView } from '../../components/GitView';
+import { GIT_DAEMON_REFUSED_HINT } from '@chroxy/store-core';
 import type { GitFileStatus, GitStatusResult } from '../../store/types';
 
 const mockStore = {
@@ -50,14 +51,14 @@ function press(label: string) {
   act(() => { node.props.onPress(); });
 }
 
-function expectBlocked(label: string) {
+function expectBlocked(label: string, hint: string = outsideHint) {
   const row = control(label);
   expect(row).toBeDefined();
   expect(row.props.disabled).toBe(true);
   expect(row.props.accessibilityState).toMatchObject({ checked: false, disabled: true });
-  expect(row.props.accessibilityHint).toBe(outsideHint);
+  expect(row.props.accessibilityHint).toBe(hint);
   expect(StyleSheet.flatten(row.props.style).opacity).toBeLessThan(1);
-  expect(row.findAllByType(Text).some((node) => node.props.children === outsideHint)).toBe(true);
+  expect(row.findAllByType(Text).some((node) => node.props.children === hint)).toBe(true);
   // Invoke the handler too: a disabled native control must not be the only guard.
   press(label);
   expect(control(label).props.accessibilityState.checked).toBe(false);
@@ -107,6 +108,23 @@ describe('GitView session-folder boundary', () => {
     expect(control('Stage selected files')).toBeUndefined();
     expect(control('Unstage selected files')).toBeUndefined();
     expect(mockStore.requestGitStage).not.toHaveBeenCalled();
+    expect(mockStore.requestGitUnstage).not.toHaveBeenCalled();
+  });
+
+  it('blocks rows the server flagged although their path text is inside the folder', () => {
+    show({
+      staged: [{ path: 'staged-link', status: 'modified', outsideCwd: true }],
+      unstaged: [{ path: 'changed-link', status: 'modified', outsideCwd: true }, { path: 'plain.ts', status: 'modified' }],
+      untracked: ['new-link', 'fresh.ts'],
+      untrackedOutsideCwd: ['new-link'],
+    });
+    expectBlocked('Staged modified file staged-link', GIT_DAEMON_REFUSED_HINT);
+    expectBlocked('Unstaged modified file changed-link', GIT_DAEMON_REFUSED_HINT);
+    expectBlocked('Untracked file new-link', GIT_DAEMON_REFUSED_HINT);
+    press('Unstaged modified file plain.ts');
+    press('Untracked file fresh.ts');
+    press('Stage selected files');
+    expect([...mockStore.requestGitStage.mock.calls[0][0]].sort()).toEqual(['fresh.ts', 'plain.ts']);
     expect(mockStore.requestGitUnstage).not.toHaveBeenCalled();
   });
 

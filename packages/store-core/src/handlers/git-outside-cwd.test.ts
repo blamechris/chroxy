@@ -58,3 +58,55 @@ describe('git status outside-session selection (#8187)', () => {
     expect(git.expandRenamePathsForStaging(['new'], [{ path: 'new', status: 'modified' }])).toEqual(['new'])
   })
 })
+
+// The server resolves symlinks, which no client can do from the path text (#9156).
+describe('server-reported outsideCwd (#9156)', () => {
+  it('a true flag wins over an inside-looking path', () => {
+    const entry: GitFileStatus = { path: 'link-to-elsewhere', status: 'modified', outsideCwd: true }
+    expect(git.isGitFileOutsideCwd(entry)).toBe(true)
+    expect(git.expandRenamePathsForStaging(['link-to-elsewhere', 'ok'], [entry, { path: 'ok', status: 'modified' }])).toEqual(['ok'])
+  })
+  it('a false or absent flag never makes an outside-looking path selectable', () => {
+    for (const outsideCwd of [false, undefined]) {
+      const entry: GitFileStatus = { path: '../back-in', status: 'modified', outsideCwd }
+      expect(git.isGitFileOutsideCwd(entry)).toBe(true)
+      expect(git.expandRenamePathsForStaging(['../back-in'], [entry])).toEqual([])
+    }
+    expect(git.isGitFileOutsideCwd({ path: 'in', status: 'modified', outsideCwd: false })).toBe(false)
+  })
+  it('gives a daemon-marked row the daemon hint and a text-outside row the plain hint', () => {
+    expect(git.gitFileOutsideHint({ path: 'link', status: 'modified', outsideCwd: true })).toBe(git.GIT_DAEMON_REFUSED_HINT)
+    expect(git.gitFileOutsideHint({ path: '../x', status: 'modified', outsideCwd: true })).toBe(git.GIT_OUTSIDE_CWD_HINT)
+    expect(git.gitFileOutsideHint({ path: '../x', status: 'modified' })).toBe(git.GIT_OUTSIDE_CWD_HINT)
+    expect(git.gitFileOutsideHint({ path: 'in', status: 'modified', outsideCwd: false })).toBeNull()
+    expect(git.gitUntrackedOutsideHint('link', ['link'])).toBe(git.GIT_DAEMON_REFUSED_HINT)
+    expect(git.gitUntrackedOutsideHint('../x', ['../x'])).toBe(git.GIT_OUTSIDE_CWD_HINT)
+    expect(git.gitUntrackedOutsideHint('in', ['link'])).toBeNull()
+    expect(git.GIT_DAEMON_REFUSED_HINT).not.toBe(git.GIT_OUTSIDE_CWD_HINT)
+  })
+  it('an absent flag falls back to the path text (older daemon)', () => {
+    expect(git.isGitFileOutsideCwd({ path: '../x', status: 'modified' })).toBe(true)
+    expect(git.isGitFileOutsideCwd({ path: 'x', status: 'modified' })).toBe(false)
+  })
+  it('an untracked path is outside when listed by the server, or by its text when the server says nothing', () => {
+    expect(git.isGitUntrackedOutsideCwd('link', ['link'])).toBe(true)
+    expect(git.isGitUntrackedOutsideCwd('other', ['link'])).toBe(false)
+    expect(git.isGitUntrackedOutsideCwd('other', [])).toBe(false)
+    expect(git.isGitUntrackedOutsideCwd('../x')).toBe(true)
+    expect(git.isGitUntrackedOutsideCwd('x')).toBe(false)
+  })
+  it('parses the flag and the untracked list, defaulting to none', () => {
+    const parsed = git.handleGitStatusResult({
+      branch: 'main',
+      staged: [],
+      unstaged: [{ path: 'l', status: 'modified', outsideCwd: true }, { path: 'bad', status: 'modified', outsideCwd: 'yes' }],
+      untracked: ['u'],
+      untrackedOutsideCwd: ['u', 7],
+      error: null,
+    })
+    expect(parsed.unstaged).toEqual([{ path: 'l', status: 'modified', outsideCwd: true }])
+    expect(parsed.untrackedOutsideCwd).toEqual(['u'])
+    expect(git.handleGitStatusResult({ branch: 'main', staged: [], unstaged: [], untracked: [], error: null }).untrackedOutsideCwd).toEqual([])
+  })
+})
+

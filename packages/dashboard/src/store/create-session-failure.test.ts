@@ -44,9 +44,10 @@ afterEach(async () => {
 
 const refusals: Array<[string, Record<string, unknown>, string]> = [
   ['session_error', { type: 'session_error', message: 'Working directory not allowed' }, 'Working directory not allowed'],
-  // The daemon's schema rejection carries `details` and a correlationId and NO `message` (ws-server.js);
-  // the shared parser turns that into its general sentence, which the toast and the dialog show.
-  ['error (INVALID_MESSAGE)', { type: 'error', code: 'INVALID_MESSAGE', correlationId: 'c0ffee01', details: 'Too big: expected string to have <=200 characters' }, 'An unexpected server error occurred'],
+  // The daemon's schema rejection names the field in `message` (#9785) and keeps `details` for older clients.
+  ['error (INVALID_MESSAGE)', { type: 'error', code: 'INVALID_MESSAGE', correlationId: 'c0ffee01', message: 'name: Too big: expected string to have <=200 characters', details: 'Too big: expected string to have <=200 characters' }, 'name: Too big: expected string to have <=200 characters'],
+  // A daemon older than that sent only `details`; the shared parser shows it instead of its general sentence.
+  ['error (INVALID_MESSAGE, no message)', { type: 'error', code: 'INVALID_MESSAGE', correlationId: 'c0ffee01', details: 'Too big: expected string to have <=200 characters' }, 'Too big: expected string to have <=200 characters'],
   ['server_error', { type: 'server_error', correlationId: 'c0ffee02', message: 'Create handler threw', recoverable: true }, 'Create handler threw'],
 ]
 
@@ -104,6 +105,16 @@ describe('create dialog failure source (#9740)', () => {
       handle({ ...frame, sessionId: 's1' })
       expect(dialogSees(id)).toBeNull()
     })
+  })
+
+  it('a create with a 201-character name stops the spinner and the dialog shows the reason (#9785)', async () => {
+    const { handle, state, dialogSees } = await setup()
+    state().createSession({ name: 'n'.repeat(201) })
+    const id = state().createInFlight[0]!
+    expect(state().createInFlight).toEqual([id])
+    handle({ type: 'error', code: 'INVALID_MESSAGE', correlationId: 'c0ffee03', message: 'name: Too big: expected string to have <=200 characters', details: 'Too big: expected string to have <=200 characters' })
+    expect(state().createInFlight).toEqual([])
+    expect(dialogSees(id)).toBe('name: Too big: expected string to have <=200 characters')
   })
 
   it('a warning-severity frame is not a create failure', async () => {

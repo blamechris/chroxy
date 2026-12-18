@@ -47,7 +47,7 @@ export function registerAgentControlCommand(program) {
     .allowExcessArguments(false)
     .description('Run a stdio MCP server exposing chroxy session control to an external agent harness (Codex, Claude, Gemini, …). Requires --stdio (the only supported mode). Remote connections read the token ONLY from CHROXY_AGENT_CONTROL_TOKEN — there is no --token flag.')
     .option('--stdio', 'Run as a stdio MCP server (required — this command has no other mode)')
-    .option('--read-only', 'Disable mutation tools (create/send-input/interrupt/respond-permission)')
+    .option('--read-only', 'Disable mutation tools (create/send-input/interrupt/set-thinking-level/respond-permission)')
     .option('--url <url>', 'Explicit remote daemon URL — never inferred; token via CHROXY_AGENT_CONTROL_TOKEN. Use wss://. A ws:// URL to any host other than loopback (localhost, 127.0.0.0/8, [::1]) is refused unless --allow-insecure-ws is given, because the token is sent in cleartext before any key exchange.')
     .option('--allow-insecure-ws', 'Accept a ws:// --url (or CHROXY_AGENT_CONTROL_URL) to a non-loopback host, sending the bearer token in cleartext before any key exchange — anyone on the network path can read it and --pin-identity cannot protect it. Argv only: there is no environment-variable equivalent. Prints a startup WARNING. Prefer wss://.')
     .option('--pin-identity <key>', "Pin the daemon's Ed25519 identity public key (base64) — or set CHROXY_AGENT_CONTROL_PIN")
