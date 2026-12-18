@@ -2251,6 +2251,44 @@ describe('App', () => {
     })
   })
 
+  describe('Retry resends the last SENT message (#9795)', () => {
+    it('after a turn whose newest user bubble is a discarded follow-up, the container banner Retry sends the earlier, sent message', () => {
+      const sendInput = vi.fn()
+      const active = {
+        messages: [
+          { id: 'u-sent', type: 'user_input', content: 'the sent message', timestamp: 1 },
+          { id: 'u-held', type: 'user_input', content: 'the discarded follow-up', timestamp: 2, notSent: 'interrupted' },
+        ],
+        streamingMessageId: null,
+        activeModel: null,
+        permissionMode: null,
+        contextUsage: null,
+        sessionCost: null,
+        isIdle: true,
+        activeAgents: [],
+        isPlanPending: false,
+      }
+      stateOverrides = {
+        connectionPhase: 'connected',
+        sessions: [
+          {
+            sessionId: 's1', name: 'One', cwd: '/tmp/repo', type: 'cli', hasTerminal: true, model: null,
+            permissionMode: null, isBusy: false, createdAt: Date.now(), conversationId: null,
+            provider: 'claude-sdk', worktree: false,
+          },
+        ],
+        activeSessionId: 's1',
+        sendInput,
+        getActiveSessionState: () => active,
+        sessionStates: { s1: { ...active, containerLostAt: Date.now() } },
+      }
+      render(<App />)
+      fireEvent.click(screen.getByTestId('container-lost-banner-retry'))
+      expect(sendInput).toHaveBeenCalledTimes(1)
+      expect(sendInput).toHaveBeenCalledWith('the sent message')
+    })
+  })
+
   describe('StdinDisabledBanner restart ordering (#3602)', () => {
     // The server rejects `destroy_session` when it would destroy the last
     // remaining session ("Cannot destroy the last session" — see

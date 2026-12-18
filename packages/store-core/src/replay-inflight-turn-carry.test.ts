@@ -363,6 +363,13 @@ describe('in-flight turn content across a full replay swap (#8965)', () => {
       expect(swapped.map((m) => m.id)).toEqual(['tool-cur'])
     })
 
+    it('a follow-up a Stop discarded (marked not sent) is no turn start: the running tool card is kept (#9795)', () => {
+      const discarded = { ...userInput('f1'), notSent: 'interrupted' } as ChatMessage
+      const before: ChatMessage[] = [userInput('u1'), tool('tool-cur', 'tu-cur'), discarded]
+      const swapped = fullReplay(before, [], { streamingMessageId: null, turnInFlight: true, queuedMessageIds: [] })
+      expect(swapped.map((m) => m.id)).toEqual(['tool-cur'])
+    })
+
     it('a user message that is not queued still starts a new turn', () => {
       const before: ChatMessage[] = [userInput('u1'), tool('tool-old', 'tu-old'), userInput('u2')]
       const swapped = fullReplay(before, [], { streamingMessageId: null, turnInFlight: true, queuedMessageIds: [] })

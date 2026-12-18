@@ -598,7 +598,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
   return (
     <>
       {type !== 'user_input' && icon}
-      <div className={`msg ${TYPE_CLASS[type] || 'assistant'}${isStreaming ? ' streaming' : ''}${queued ? ' queued' : ''}`}>
+      <div className={`msg ${TYPE_CLASS[type] || 'assistant'}${isStreaming ? ' streaming' : ''}${queued && !notSent ? ' queued' : ''}`}>
         {/* #6631: a subtle copy control on assistant responses (not while still
             streaming — copy the finished text). Room for future per-response
             actions alongside it. */}
@@ -706,8 +706,11 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
     const positions = new Map<string, number>()
     let n = 0
     for (const m of messages) {
-      if (queuedIds.has(m.id)) positions.set(m.id, ++n)
+      // #9795: a follow-up marked "Not sent" is never counted as waiting in the queue.
+      if (queuedIds.has(m.id) && !(m.type === 'user_input' && m.notSent !== undefined)) positions.set(m.id, ++n)
     }
+    // A single waiting follow-up stays a plain "Queued" (no "#1").
+    if (n < 2) return null
     return positions
   }, [messages, queuedIds])
 

@@ -463,6 +463,33 @@ describe('ChatView', () => {
       expect((screen.getByTestId('msg-uin-1').textContent ?? '').includes(long)).toBe(true)
     })
 
+    it('a bubble that is both marked and still in the queued set is not drawn dimmed as queued and is not counted in the queue positions', () => {
+      const mk = (id: string, extra: Partial<ChatViewMessage> = {}): ChatViewMessage =>
+        ({ id, type: 'user_input', content: id, timestamp: Date.now(), ...extra })
+      render(
+        <ChatView
+          messages={[mk('a'), mk('b', { notSent: 'interrupted' }), mk('c')]}
+          isStreaming
+          queuedIds={new Set(['a', 'b', 'c'])}
+          onCancelQueued={() => {}}
+        />,
+      )
+      const rowClass = (id: string) => (screen.getByTestId(`msg-${id}`).querySelector('.msg') as HTMLElement).className
+      expect(/\bqueued\b/.test(rowClass('b'))).toBe(false)
+      expect(/\bqueued\b/.test(rowClass('a'))).toBe(true)
+      expect(screen.queryByTestId('msg-queued-position-b')).not.toBeInTheDocument()
+      expect(screen.getByTestId('msg-queued-position-a')).toHaveTextContent('#1')
+      expect(screen.getByTestId('msg-queued-position-c')).toHaveTextContent('#2')
+    })
+
+    it('a lone waiting follow-up beside a marked one shows no "#1"', () => {
+      const a: ChatViewMessage = { id: 'a', type: 'user_input', content: 'a', timestamp: Date.now() }
+      const b: ChatViewMessage = { id: 'b', type: 'user_input', content: 'b', timestamp: Date.now(), notSent: 'interrupted' }
+      render(<ChatView messages={[a, b]} isStreaming queuedIds={new Set(['a', 'b'])} onCancelQueued={() => {}} />)
+      expect(screen.getByTestId('msg-queued-a')).toBeInTheDocument()
+      expect(screen.queryByTestId('msg-queued-position-a')).not.toBeInTheDocument()
+    })
+
     it('draws no "Not sent" on an unmarked user bubble, and a queued one still shows Queued', () => {
       render(<ChatView messages={[userMsg]} isStreaming={false} queuedIds={new Set()} />)
       expect(screen.queryByTestId('msg-not-sent-uin-1')).not.toBeInTheDocument()
