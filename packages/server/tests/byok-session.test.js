@@ -7020,21 +7020,22 @@ describe('ClaudeByokSession', () => {
       // Count the abort listeners added to and removed from any signal during the dispatch.
       let added = 0
       let removed = 0
-      const origAdd = EventTarget.prototype.addEventListener
-      const origRemove = EventTarget.prototype.removeEventListener
-      EventTarget.prototype.addEventListener = function (type, ...rest) {
+      const ET = globalThis.EventTarget
+      const origAdd = ET.prototype.addEventListener
+      const origRemove = ET.prototype.removeEventListener
+      ET.prototype.addEventListener = function (type, ...rest) {
         if (type === 'abort' && this instanceof AbortSignal) added += 1
         return origAdd.call(this, type, ...rest)
       }
-      EventTarget.prototype.removeEventListener = function (type, ...rest) {
+      ET.prototype.removeEventListener = function (type, ...rest) {
         if (type === 'abort' && this instanceof AbortSignal) removed += 1
         return origRemove.call(this, type, ...rest)
       }
       try {
         await session._dispatchMcpTool('mcp__stub__echo', {}, new AbortController().signal)
       } finally {
-        EventTarget.prototype.addEventListener = origAdd
-        EventTarget.prototype.removeEventListener = origRemove
+        ET.prototype.addEventListener = origAdd
+        ET.prototype.removeEventListener = origRemove
       }
       assert.ok(added >= 1, 'the dispatch listened for the Stop')
       assert.equal(removed, added, 'every abort listener it added was removed')
