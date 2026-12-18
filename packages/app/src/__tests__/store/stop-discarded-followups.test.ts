@@ -192,6 +192,23 @@ describe('the page that presses Stop behaves exactly like a page that is watchin
     expect(bubbles()[0]!.notSent).toBeUndefined();
   });
 
+  it('an interrupted discard cancels that follow-up\'s delivery record when the frame arrives; a flush leaves it alone', () => {
+    const rec = (id: string) => ({
+      clientMessageId: id, sessionId: 's1', status: 'queued', delivery: 'queued',
+      retrySafe: false, pendingContextItemIds: [], updatedAt: 1,
+    });
+    seed([{ id: 'q1', text: 'a' }, { id: 'q2', text: 'b' }]);
+    useConnectionStore.setState({
+      sessionStates: { s1: { ...state(), inputDeliveries: { q1: rec('q1'), q2: rec('q2') } } },
+    } as never);
+    press();
+    expect(state().inputDeliveries!.q1!.status).toBe('queued'); // the press changes nothing
+    dequeue('q1', 'interrupted', 1);
+    dequeue('q2', 'flush', 0);
+    expect(state().inputDeliveries!.q1!.status).toBe('cancelled');
+    expect(state().inputDeliveries!.q2!.status).toBe('queued');
+  });
+
   it('a flush for a bubble that was never marked changes nothing', () => {
     seed([{ id: 'q1', text: 'first' }]);
     const before = state().messages;

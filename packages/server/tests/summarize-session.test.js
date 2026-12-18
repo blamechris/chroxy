@@ -28,6 +28,19 @@ describe('flattenHistory leaves out a follow-up a Stop discarded (#9795)', () =>
     assert.ok(out.includes('User: sent question'))
     assert.ok(out.includes('Assistant: the answer'))
   })
+
+  it('any other reason (a restored "unknown", a later version\'s value) is skipped too; an unmarked message beside it is kept', () => {
+    const out = flattenHistory([
+      { type: 'user_input', content: 'sent question' },
+      { type: 'user_input', content: 'restored-unknown text', notSentReason: 'unknown' },
+      { type: 'user_input', content: 'later-version text', notSentReason: 'some-later-reason' },
+      { type: 'response', content: 'the answer' },
+    ])
+    assert.equal(out.includes('restored-unknown text'), false)
+    assert.equal(out.includes('later-version text'), false)
+    assert.ok(out.includes('User: sent question'))
+    assert.ok(out.includes('Assistant: the answer'))
+  })
 })
 
 describe('flattenHistory', () => {

@@ -141,6 +141,13 @@ describe('the live notice marks the sender own bubble and keeps it (#9795)', () 
     expect(second.messages[3]!.content).toBe('Not sent — Stop discarded 2 queued messages: “text a”, “text b”')
   })
 
+  it('an interrupted dequeue returns the follow-up to cancel the delivery record of; flush and cancelled do not (#9795)', () => {
+    const live = (reason: string) => handleMessageDequeued({ sessionId: 's', clientMessageId: 'a', reason, queueLength: 0 }, 's')
+    expect(live('interrupted').cancelDeliveryFor).toBe('a')
+    expect(live('flush').cancelDeliveryFor).toBeUndefined()
+    expect(live('cancelled').cancelDeliveryFor).toBeUndefined()
+  })
+
   it('a page with no bubble for it changes nothing but the notice', () => {
     const patch = handleMessageDequeued({ sessionId: 's', clientMessageId: 'a', reason: 'interrupted', queueLength: 0 }, 's')
       .discardNotice!(state([bubbles[0]!]), 99)!
@@ -216,6 +223,16 @@ describe('the snapshot names the follow-ups the daemon history marks not sent (#
     expect(out.filter((m) => m.discardedFollowUps)).toHaveLength(1)
     expect(out.map((m) => m.id)).toEqual(['a', 'queue-discarded-5'])
     expect(out[0]!.notSent).toBe('interrupted')
+  })
+
+  it('a follow-up still pending locally, not listed as queued, with no departure record, named only in notSentClientMessageIds: out of the queue, bubble marked, one notice', () => {
+    const b = snap({ notSentClientMessageIds: ['p'] })
+    const pending = [{ clientMessageId: 'p', text: 'pending text', queuedAt: 1, status: 'pending' as const }]
+    expect(b.applyTo(pending).queuedMessages).toEqual([])
+    const out = b.reconcileMessages!([user('u'), user('p', 'pending text')])
+    expect(out.map((m) => m.id)).toEqual(['u', 'p', 'queue-discarded-replayed-p'])
+    expect(out.find((m) => m.id === 'p')!.notSent).toBe('interrupted')
+    expect(out.filter((m) => m.discardedFollowUps).length).toBe(1)
   })
 
   it('honours at most 100 ids, each 1 to 128 characters; the rest is ignored', () => {

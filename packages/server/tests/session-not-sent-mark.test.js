@@ -221,6 +221,19 @@ describe('the mark is replayed on every replay path (#9795)', () => {
     assert.equal(withRetainedPermissionOutcomes(transcript, [{ type: 'message', messageType: 'user_input', content: 'x', timestamp: 3, messageId: 'x' }], false), transcript)
   })
 
+  it('Sync Full History keeps an entry carrying any reason (a restored "unknown", a later version\'s value), and still not an unmarked one', () => {
+    const transcript = [{ type: 'user_input', content: 'hold the turn', timestamp: 1 }]
+    const entry = (id, ts, extra = {}) => ({ type: 'message', messageType: 'user_input', content: id, timestamp: ts, messageId: id, ...extra })
+    const ring = [
+      entry('restored-unknown', 2, { notSentReason: 'unknown' }),
+      entry('later-version', 3, { notSentReason: 'some-later-reason' }),
+      entry('plain', 4),
+    ]
+    const merged = withRetainedPermissionOutcomes(transcript, ring, false)
+    assert.deepEqual(merged.map((e) => e.content), ['hold the turn', 'restored-unknown', 'later-version'])
+    assert.deepEqual(merged.slice(1).map((e) => e.notSentReason), ['unknown', 'some-later-reason'])
+  })
+
   it('the frame satisfies the wire schema with the mark KEPT, and so does one without it; a 33-character reason is refused', async () => {
     stopped()
     const sent = await replay({})
