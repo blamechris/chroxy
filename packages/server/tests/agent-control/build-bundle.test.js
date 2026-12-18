@@ -25,7 +25,10 @@ describe('build-agent-control-bundle.mjs', () => {
 
       assert.equal(printed, join(outDir, `agent-control-${commit.slice(0, 12)}.mjs`))
       const manifestPath = printed.replace(/\.mjs$/, '.json')
-      for (const f of [printed, manifestPath]) assert.equal(statSync(f).mode & 0o777, 0o600, f)
+      // Windows has no POSIX mode bits to assert on.
+      if (process.platform !== 'win32') {
+        for (const f of [printed, manifestPath]) assert.equal(statSync(f).mode & 0o777, 0o600, f)
+      }
 
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
       assert.equal(manifest.commit, commit)
