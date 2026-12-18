@@ -24,11 +24,13 @@
  * ids that prove the wiring is correct.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { renderHook, cleanup } from '@testing-library/react'
+import { createElement } from 'react'
+import { renderHook, render, cleanup } from '@testing-library/react'
 import { createShortcutRegistry, type ShortcutDef } from '../shortcuts/registry'
 import { DEFAULT_SHORTCUTS } from '../shortcuts/defaults'
 import { useShortcutDispatch, type ShortcutDispatchProps } from './useShortcutDispatch'
 import { useConnectionStore } from '../store/connection'
+import { Modal } from '../components/Modal'
 
 // A minimal registry covering only the ids this test asserts on. This
 // keeps the test independent of the production DEFAULT_SHORTCUTS table
@@ -536,5 +538,21 @@ describe('useShortcutDispatch', () => {
     expect(openTranscriptSearch).not.toHaveBeenCalled()
     expect(event.defaultPrevented).toBe(false)
     document.body.removeChild(input)
+  })
+
+  // #9775: the Keyboard Shortcuts overlay is opened only by this shortcut, so it
+  // can never be opened over a Modal; the overlay's trap and Escape therefore
+  // never compete with a dialog beneath it.
+  it('help.toggle (?) does nothing while a Modal is open, and still opens with none', () => {
+    const props = makeProps()
+    renderHook(() => useShortcutDispatch(props))
+    fireKey({ key: '?' })
+    expect(props.setShortcutHelpOpen).toHaveBeenCalledTimes(1)
+
+    render(createElement(Modal, { open: true, onClose: vi.fn(), title: 'M', children: createElement('button', { type: 'button' }, 'inside') }))
+    const btn = document.querySelector<HTMLElement>('.modal-content button')!
+    btn.focus()
+    btn.dispatchEvent(new KeyboardEvent('keydown', { key: '?', bubbles: true, cancelable: true }))
+    expect(props.setShortcutHelpOpen).toHaveBeenCalledTimes(1)
   })
 })

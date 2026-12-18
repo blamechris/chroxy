@@ -16,6 +16,8 @@ import { ShortcutHelp } from './ShortcutHelp'
 import { CommandPalette, type Command } from './CommandPalette'
 import { SkillsPanel } from './SkillsPanel'
 import { InputBar } from './InputBar'
+import { useChatKeyboard } from '../hooks/useChatKeyboard'
+import type { ChatMessage } from '@chroxy/store-core'
 
 afterEach(cleanup)
 
@@ -137,6 +139,20 @@ describe('command palette keeps Tab inside (#9775)', () => {
   })
 })
 
+describe('command palette opened with the mouse (#9775)', () => {
+  it('returns focus to the pressed control even when the browser did not focus it (WebKit)', async () => {
+    render(<Page kind="palette" />)
+    const opener = screen.getByTestId('opener')
+    // No focus() call: WebKit does not focus a button on click.
+    fireEvent.mouseDown(opener)
+    fireEvent.click(opener)
+    const input = screen.getByRole('combobox')
+    await waitFor(() => expect(document.activeElement).toBe(input))
+    fireEvent.keyDown(input, { key: 'Escape' })
+    expect(document.activeElement).toBe(opener)
+  })
+})
+
 describe('Skills panel is a popover that closes on Escape (#9775)', () => {
   it('says what it is: a dialog that is not aria-modal', () => {
     render(<SkillsPanel skills={skills} onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={vi.fn()} />)
@@ -184,6 +200,17 @@ describe('Skills panel is a popover that closes on Escape (#9775)', () => {
     expect(screen.queryByRole('dialog')).toBeNull()
   })
 
+  it('Shift+Tab from the panel root (a click on its empty area) closes it; Tab from the root goes on to the first control', () => {
+    const onClose = vi.fn()
+    render(<SkillsPanel skills={skills} canToggle onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={onClose} />)
+    const root = screen.getByRole('dialog')
+    root.focus()
+    expect(fireEvent.keyDown(root, { key: 'Tab' })).toBe(true)
+    expect(onClose).not.toHaveBeenCalled()
+    expect(fireEvent.keyDown(root, { key: 'Tab', shiftKey: true })).toBe(false)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
   it('Tab between its own stops is left to the browser', () => {
     render(<SkillsPanel skills={skills} canToggle onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={vi.fn()} />)
     const close = screen.getByTestId('skills-panel-close')
@@ -193,6 +220,7 @@ describe('Skills panel is a popover that closes on Escape (#9775)', () => {
 })
 
 describe('Escape in an open overlay never interrupts a running turn (#9775)', () => {
+  // The palette case is a regression guard: its autofocused input already took focus before #9775.
   it.each<Kind>(['shortcuts', 'palette', 'skills'])('%s: composer focused, overlay opened, Escape closes it and sends no interrupt', async (kind) => {
     const onInterrupt = vi.fn()
     render(<Page kind={kind} onInterrupt={onInterrupt} />)
@@ -202,7 +230,40 @@ describe('Escape in an open overlay never interrupts a running turn (#9775)', ()
     // The key lands on whatever holds focus now; with the overlay owning focus that is not the composer.
     fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
     expect(onInterrupt).not.toHaveBeenCalled()
-    expect(screen.queryByTestId('opener')).not.toBeNull()
     expect(kind === 'palette' ? screen.queryByRole('combobox') : screen.queryByRole('dialog')).toBeNull()
+  })
+})
+
+describe('Skills panel Escape is consumed so a waiting permission prompt is not denied (#9775)', () => {
+  function WithPrompt({ send, onClose }: { send: (id: string, d: string) => void; onClose: () => void }) {
+    const [open, setOpen] = useState(true)
+    const prompt = { id: 'm1', type: 'prompt', tool: 'Bash', requestId: 'req-1', expiresAt: Date.now() + 60000 } as unknown as ChatMessage
+    useChatKeyboard({
+      storeMessages: [prompt],
+      resolvedPermissions: undefined,
+      sendPermissionResponse: send,
+      activeSessionProvider: null,
+      availableProviders: [],
+      connected: true,
+    })
+    return open
+      ? <SkillsPanel skills={skills} onActivate={vi.fn()} onDeactivate={vi.fn()} onClose={() => { onClose(); setOpen(false) }} />
+      : null
+  }
+
+  it('Escape in the panel closes it and does not deny the prompt', () => {
+    const send = vi.fn()
+    const onClose = vi.fn()
+    render(<WithPrompt send={send} onClose={onClose} />)
+    fireEvent.keyDown(screen.getByTestId('skills-panel-close'), { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+  })
+
+  it('control: the same Escape outside the panel does deny the prompt', () => {
+    const send = vi.fn()
+    render(<WithPrompt send={send} onClose={vi.fn()} />)
+    fireEvent.keyDown(document.body, { key: 'Escape' })
+    expect(send).toHaveBeenCalledWith('req-1', 'deny')
   })
 })

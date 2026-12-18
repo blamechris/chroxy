@@ -2,7 +2,7 @@
  * CommandPalette — searchable command list overlay with keyboard navigation.
  */
 import { useState, useEffect, useRef, useMemo } from 'react'
-import { useModalOverlay, getTopmostOverlay, consumeEscape, restoreFocusToTopmostOverlay, useFocusTrap, restoreOpener } from '../hooks/useModalOverlay'
+import { useModalOverlay, getTopmostOverlay, consumeEscape, restoreFocusToTopmostOverlay, useFocusTrap, captureOpener, restoreOpener } from '../hooks/useModalOverlay'
 import { formatShortcutKeys } from '../utils/platform'
 import { isImeComposing } from '../utils/ime'
 
@@ -89,7 +89,8 @@ export function CommandPalette({ commands, isOpen, onClose, mruList }: CommandPa
   if (isOpen && !capturedRef.current) {
     capturedRef.current = true
     underModalRef.current = getTopmostOverlay() !== null
-    savedFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    // captureOpener also finds a control just clicked in WebKit, which does not focus a clicked button (#9775).
+    savedFocusRef.current = captureOpener()
   }
   useEffect(() => {
     if (!isOpen) {
