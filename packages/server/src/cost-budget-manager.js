@@ -133,6 +133,31 @@ export class CostBudgetManager {
     this._budgetPaused.delete(sessionId)
   }
 
+  /** Archives carry one session, without the daemon's top-level budget maps. */
+  serializeSession(sessionId) {
+    return {
+      cost: this.getSessionCost(sessionId),
+      warned: this._budgetWarned.has(sessionId),
+      exceeded: this._budgetExceeded.has(sessionId),
+      paused: this.isPaused(sessionId),
+    }
+  }
+
+  /** Restore a balance without recording a new spend event or replaying alerts. */
+  restoreSession(sessionId, saved, usageCost) {
+    const cost = Number.isFinite(saved?.cost) ? saved.cost : usageCost
+    if (!Number.isFinite(cost)) return
+    this.removeSession(sessionId)
+    this._sessionCosts.set(sessionId, cost)
+    // Old archives lack latches. Infer them at the configured cap. Only an
+    // explicit resume (exceeded but no longer paused) overrides that pause.
+    const atLimit = this._budget !== null && cost >= this._budget
+    if (saved?.warned === true || (!saved && this._budget && cost >= this._budget * 0.8)) this._budgetWarned.add(sessionId)
+    if (saved?.exceeded === true || atLimit) this._budgetExceeded.add(sessionId)
+    const resumed = saved?.exceeded === true && saved.paused === false
+    if (saved?.paused === true || (atLimit && !resumed)) this._budgetPaused.add(sessionId)
+  }
+
   /** Remove tracking for a session. */
   removeSession(sessionId) {
     this._sessionCosts.delete(sessionId)

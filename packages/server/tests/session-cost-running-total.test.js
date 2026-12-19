@@ -22,7 +22,7 @@ class CostSession extends EventEmitter {
   setModel() {}
   setPermissionMode() {}
 }
-CostSession.capabilities = {}
+CostSession.capabilities = { resume: true }
 declareUnknownCustomization(CostSession)
 registerProvider('claude-sdk', CostSession)
 
@@ -97,12 +97,123 @@ describe('Claude running cost totals (#9827)', () => {
     assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 4)
   })
 
+  for (const first of [0.5, 1, 2]) {
+    it(`charges a fresh conversation's full first $${first} after restart`, () => {
+      let mgr = manager()
+      const id = mgr.createSession({ name: 'New conversation' })
+      mgr.getSession(id).session.emit('result', { sessionId: 'conversation-1', cost: 1 })
+      // The resume locator can change before the new conversation is priced.
+      mgr.getSession(id).session.resumeSessionId = 'conversation-2'
+      mgr.serializeState()
+      mgr.destroyAll()
+      mgr = manager()
+      mgr.restoreState()
+      const session = mgr.getSession(id).session
+      session.emit('result', { sessionId: 'conversation-2', cost: first })
+      session.emit('result', { sessionId: 'conversation-2', cost: first + 0.25 })
+      assert.equal(mgr.getSessionCost(id), 1 + first + 0.25)
+      assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 1 + first + 0.25)
+      assert.equal(mgr.serializeState().sessions[0].lastReportedCostSessionId, 'conversation-2')
+    })
+  }
+
+  it('drops the CLI baseline on resume rejection even before a priced result identifies the new conversation', () => {
+    const mgr = manager()
+    const id = mgr.createSession({ name: 'Rejected resume' })
+    const entry = mgr.getSession(id)
+    entry.provider = 'claude-cli'
+    turn(mgr, id, 1)
+    entry.session.resumeSessionId = null
+    entry.session.emit('error', { code: 'resume_unknown', attemptedResumeId: 'conversation-1' })
+    assert.equal(mgr.serializeState().sessions[0].lastReportedCost, null)
+    entry.session.resumeSessionId = 'conversation-2'
+    entry.session.emit('ready', { sessionId: 'conversation-2' })
+    turn(mgr, id, 2)
+    assert.equal(mgr.getSessionCost(id), 3)
+  })
+
+  it('uses the result identity over a lagging resume locator until a new init confirms a change', () => {
+    const mgr = manager()
+    const id = mgr.createSession({ name: 'Provider identity' })
+    const session = mgr.getSession(id).session
+    session.emit('result', { sessionId: 'current', cost: 1 })
+    session.emit('error', { message: 'helper warning', recoverable: true })
+    session.emit('result', { sessionId: 'current', cost: 2 })
+    assert.equal(mgr.getSessionCost(id), 2)
+    session.emit('ready', { sessionId: 'replacement' })
+    assert.equal(mgr.serializeState().sessions[0].lastReportedCost, null)
+    session.emit('result', { sessionId: 'replacement', cost: 2 })
+    assert.equal(mgr.getSessionCost(id), 4)
+  })
+
+  it('retains the higher baseline across a one-step floating-point decrease', () => {
+    const mgr = manager()
+    const id = mgr.createSession({ name: 'Rounding' })
+    turn(mgr, id, 0.1 + 0.2)
+    turn(mgr, id, 0.3)
+    assert.equal(mgr.getSessionCost(id), 0.1 + 0.2)
+    assert.equal(mgr.getSession(id).lastReportedCost, 0.1 + 0.2)
+    turn(mgr, id, 0.299999999)
+    assert.equal(mgr.getSessionCost(id), 0.1 + 0.2 + 0.299999999, 'a genuine small decrease resets')
+  })
+
+  it('restores the archived balance, warning, pause and explicit override without replaying monthly spend', async () => {
+    const mgr = manager()
+    mgr._claudeTranscriptExists = () => true
+    const id = mgr.createSession({ name: 'Archived' })
+    async function reopen() {
+      mgr.destroySession(id)
+      await mgr.whenArchiveIdle()
+      assert.equal(mgr.getSessionCost(id), 0)
+      const row = mgr.listArchivedSessions().sessions.find(r => r.sessionId === id)
+      assert.ok(row)
+      const restored = await mgr.restoreArchivedSession(row.archiveId, 'native')
+      assert.equal(restored.ok, true, restored.message)
+      assert.equal(restored.sessionId, id)
+    }
+    turn(mgr, id, 4)
+    await reopen()
+    const saved = JSON.parse(readFileSync(join(dir, 'sessions.json')))
+    assert.equal(saved.costs[id], 4)
+    assert.ok(saved.budgetWarned.includes(id))
+    assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 4)
+    turn(mgr, id, 5)
+    assert.equal(mgr.getSessionCost(id), 5)
+    assert.equal(mgr.getSession(id).cumulativeUsage.costUsd, 5)
+    assert.equal(mgr.isBudgetPaused(id), true)
+    await reopen()
+    assert.equal(mgr.isBudgetPaused(id), true)
+    mgr.resumeBudget(id)
+    await reopen()
+    turn(mgr, id, 6)
+    assert.equal(mgr.isBudgetPaused(id), false, 'an explicit override survives restore')
+    assert.equal(mgr.getSessionCost(id), 6)
+    assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 6)
+  })
+
   it('reports the ten-turn issue example as $18.76', () => {
     const mgr = manager()
     const id = mgr.createSession({ name: 'Ten turns' })
     for (const cost of [4.85, 5.56, 6.06, 7.22, 10.35, 13.39, 15.26, 16.09, 18.25, 18.76]) turn(mgr, id, cost)
     assert.ok(Math.abs(mgr.getSessionCost(id) - 18.76) < 1e-9)
     assert.ok(Math.abs(mgr.getSession(id).cumulativeUsage.costUsd - 18.76) < 1e-9)
+  })
+
+  it('reconstructs the pause at the cap for an older archive with only usage', async () => {
+    const mgr = manager()
+    mgr._claudeTranscriptExists = () => true
+    const id = mgr.createSession({ name: 'Old archive' })
+    turn(mgr, id, 5)
+    const saved = mgr.serializeState().sessions[0]
+    delete saved.sessionBudget
+    mgr.destroySession(id, { archive: false })
+    mgr._sessionArchive.archiveOutcome(saved)
+    const [row] = mgr.listArchivedSessions().sessions
+    const restored = await mgr.restoreArchivedSession(row.archiveId, 'native')
+    assert.equal(restored.ok, true, restored.message)
+    assert.equal(mgr.getSessionCost(id), 5)
+    assert.equal(mgr.isBudgetPaused(id), true)
+    assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 5)
   })
 
   it('uses the same delta for usage-bearing error results', () => {
@@ -159,6 +270,7 @@ describe('Claude running cost totals (#9827)', () => {
     const state = mgr.serializeState()
     mgr.destroyAll()
     delete state.sessions[0].lastReportedCost
+    delete state.sessions[0].lastReportedCostSessionId
     state.sessions[0].history = [{ type: 'result', cost: 1 }, { type: 'result', cost: 3 }]
     state.sessions[0].cumulativeUsage.costUsd = 4
     state.costs[id] = 4
@@ -174,6 +286,25 @@ describe('Claude running cost totals (#9827)', () => {
     assert.equal(mgr.getSessionCost(id), 5, 'only the new dollar is added to the historical total')
     assert.equal(mgr.getSession(id).cumulativeUsage.costUsd, 5)
     assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 5, 'only the new dollar reaches monthly spend')
+  })
+
+  it('charges the first total in full when legacy history evicted every priced result, then resumes differencing', () => {
+    let mgr = manager()
+    const id = mgr.createSession({ name: 'Evicted result' })
+    turn(mgr, id, 3)
+    const state = mgr.serializeState()
+    mgr.destroyAll()
+    delete state.sessions[0].lastReportedCost
+    delete state.sessions[0].lastReportedCostSessionId
+    state.sessions[0].history = [{ type: 'result', cost: null }]
+    writeFileSync(join(dir, 'sessions.json'), JSON.stringify(state))
+    mgr = manager()
+    mgr.restoreState()
+    turn(mgr, id, 4)
+    turn(mgr, id, 5)
+    assert.equal(mgr.getSessionCost(id), 8)
+    assert.equal(mgr.getSession(id).cumulativeUsage.costUsd, 8)
+    assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 8)
   })
 
   for (const provider of ['claude-cli', 'docker-cli', 'docker-sdk', 'docker']) {

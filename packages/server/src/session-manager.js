@@ -4250,9 +4250,13 @@ export class SessionManager extends EventEmitter {
         // `cumulativeUsage` field. Older state files (pre-#4089) restore
         // as null — restoreState seeds an all-zero block in that case.
         cumulativeUsage: entry.cumulativeUsage || null,
+        // A detached entry (archive or failed restore) travels without the
+        // top-level budget maps, including any explicit resume after a pause.
+        sessionBudget: this._costBudget.serializeSession(id),
         // Keep the provider baseline separate from our lifetime accumulator:
         // a fresh conversation can reset the former without resetting spend.
         lastReportedCost: Number.isFinite(entry.lastReportedCost) ? entry.lastReportedCost : null,
+        lastReportedCostSessionId: entry.lastReportedCostSessionId || null,
         // #4124: persist the per-session threshold-notified latch so the
         // "you've spent $X" warning fires once per LOGICAL session, not
         // once per process. Without this the warning re-fires on every
@@ -4588,8 +4592,14 @@ export class SessionManager extends EventEmitter {
           // Pre-fix snapshots stored raw running totals in result history.
           // Recover the last one when available; never infer it from the
           // already-inflated lifetime accumulator or from newer delta history.
+          // If the ring evicted all priced results the next total is counted
+          // in full once, even though that may repeat some historical spend.
           const lastResult = saved.history.findLast(e => e?.type === 'result' && Number.isFinite(e.cost))
           if (lastResult) restoredEntry.lastReportedCost = lastResult.cost
+        }
+        if (Number.isFinite(restoredEntry.lastReportedCost)) {
+          // Older snapshots carried only the resume locator.
+          restoredEntry.lastReportedCostSessionId = saved.lastReportedCostSessionId || saved.sdkSessionId || null
         }
         const status = DeclaredStatusSchema.safeParse(saved.declaredStatus)
         if (status.success) {
@@ -5450,6 +5460,7 @@ export class SessionManager extends EventEmitter {
         }
         try {
           const restoredId = this._attemptRestoreOne(saved, true)
+          this._costBudget.restoreSession(restoredId, saved.sessionBudget, saved.cumulativeUsage?.costUsd)
           // CONFIRMED durable (file AND directory entry fsync'd): the archive copy is
           // released next, so the state file must really hold the restored session
           // before the record goes.
@@ -5842,6 +5853,7 @@ export class SessionManager extends EventEmitter {
 
       try {
         const restoredId = this._attemptRestoreOne(saved, true)
+        if (saved.sessionBudget) this._costBudget.restoreSession(restoredId, saved.sessionBudget)
         this._flushPersistOrWarn(restoredId)
         // Grab the settle promise NOW, synchronously, while the entry is still
         // mapped: a start() that rejects re-parks the session and drops it from
@@ -6844,12 +6856,12 @@ export class SessionManager extends EventEmitter {
    * Ignored during teardown: a session being destroyed flips busy off, and that is
    * not its turn ending.
    */
-  _setTurnInFlight(sessionId, session, next) {
+  _setTurnInFlight(sessionId, session, next, { priced = false } = {}) {
     const entry = this._sessions.get(sessionId)
     if (!entry || entry.session !== session || this._destroying || entry._destroying) return
-    if ((entry.turnInFlight === true) === next) return
+    if ((entry.turnInFlight === true) === next && !priced) return
     entry.turnInFlight = next
-    this._flushPersistOrWarn(sessionId)
+    this._flushPersistOrWarn(sessionId, null, { durable: priced })
   }
 
   /**
@@ -6924,8 +6936,8 @@ export class SessionManager extends EventEmitter {
   }
 
   /** #8259: the turn's terminal outcome (result, error, stopped) was emitted. */
-  _noteTurnEnded(sessionId, session) {
-    this._setTurnInFlight(sessionId, session, false)
+  _noteTurnEnded(sessionId, session, priced = false) {
+    this._setTurnInFlight(sessionId, session, false, { priced })
   }
 
   /**
@@ -7046,8 +7058,8 @@ export class SessionManager extends EventEmitter {
           : emitted
         // Normalize once, before history, forwarding, budgets and usage consume
         // this turn. The provider-owned payload remains untouched.
-        const data = event === 'result' || event === 'error'
-          ? this._normalizeTurnCost(sessionId, timedData)
+        const data = event === 'result' || event === 'error' || event === 'ready'
+          ? this._normalizeTurnCost(sessionId, event, timedData)
           : timedData
         // #7393: a `late` thinking frame is a finished turn being decorated, not
         // activity: it must not push the idle timeout back.
@@ -7122,10 +7134,10 @@ export class SessionManager extends EventEmitter {
         // Number.isFinite also guards against NaN / Infinity (provider
         // bugs) poisoning cumulative totals or triggering spurious budget
         // events (#4088 review).
+        const priced = (event === 'result' || event === 'error') && Number.isFinite(data?.cost)
         if (event === 'result' || event === 'error') {
-          const hasFiniteCost = Number.isFinite(data?.cost)
           const hasFiniteTokens = Number.isFinite(data?.usage?.input_tokens)
-          if (hasFiniteCost) {
+          if (priced) {
             const sessionEntry = this._sessions.get(sessionId)
             const model = session.currentModel || sessionEntry?.model || null
             this._trackCost(sessionId, data.cost, model)
@@ -7139,7 +7151,7 @@ export class SessionManager extends EventEmitter {
           // #5038: an errored turn DOES count as a billed turn — the user
           // was charged for the partial work — so `turnsBilled` ticks
           // exactly as it would on the success path.
-          if (hasFiniteCost || hasFiniteTokens) {
+          if (priced || hasFiniteTokens) {
             this._trackUsage(sessionId, data)
           }
         }
@@ -7150,8 +7162,12 @@ export class SessionManager extends EventEmitter {
         // and a restart in that window must not call a finished turn interrupted. Every
         // provider's outcome passes this listener. A recoverable error (a rejected
         // follow-up, say) does not end the turn.
+        // A helper error may already have cleared the flag. Checkpoint the
+        // priced result anyway, once, without ending a successor's turn.
         if ((event === 'result' || (event === 'error' && data?.recoverable !== true)) && ownsDeclarationEvent(this._sessions.get(sessionId), data)) {
-          this._noteTurnEnded(sessionId, session)
+          this._noteTurnEnded(sessionId, session, priced)
+        } else if (priced) {
+          this._flushPersistOrWarn(sessionId, null, { durable: true })
         }
         this.emit('session_event', { sessionId, event, data })
         if (LOGGED_EVENTS.has(event)) {
@@ -7363,14 +7379,37 @@ export class SessionManager extends EventEmitter {
   // ---------------------------------------------------------------------------
 
   /** Convert Claude's running conversation cost into this turn's contribution. */
-  _normalizeTurnCost(sessionId, data) {
+  _normalizeTurnCost(sessionId, event, data) {
     const entry = this._sessions.get(sessionId)
-    if (!entry || !RUNNING_COST_PROVIDERS.has(entry.provider || this._providerType) || !Number.isFinite(data?.cost)) return data
+    if (!entry || !RUNNING_COST_PROVIDERS.has(entry.provider || this._providerType) || !data) return data
+    const priced = event !== 'ready' && Number.isFinite(data.cost)
+    const rejected = event === 'error' && data.code === 'resume_unknown'
+    // An unpriced helper error says nothing about which conversation ran.
+    if (event === 'error' && !priced && !rejected) return data
+    // The sequence is local to this SDK instance. A result delivered before
+    // its successor still counts normally. Once the successor has been priced
+    // its total already covers the late turn, whose tokens still count.
+    const { costTurnSeq, ...result } = data
+    if (Number.isSafeInteger(costTurnSeq)) {
+      if (costTurnSeq <= entry._lastPricedTurnSeq) return priced ? { ...result, cost: 0 } : result
+      if (priced) entry._lastPricedTurnSeq = costTurnSeq
+    }
+    const conversationId = data.sessionId || (priced ? entry.session.resumeSessionId : null)
+    if (rejected || (conversationId && entry.lastReportedCostSessionId && conversationId !== entry.lastReportedCostSessionId)) {
+      entry.lastReportedCost = null
+      entry.lastReportedCostSessionId = null
+    }
+    if (!priced) return result
+    entry.lastReportedCostSessionId = conversationId || entry.lastReportedCostSessionId || null
     const previous = Number.isFinite(entry.lastReportedCost) ? entry.lastReportedCost : 0
-    // A lower total starts a new segment (fresh conversation/process/resume).
+    // Ignore a rounding step without lowering the baseline. A real decrease
+    // (including a reset to zero) starts a new segment even with the same ID.
+    if (data.cost < previous && previous - data.cost <= Number.EPSILON * previous) {
+      return { ...result, cost: 0 }
+    }
     const cost = data.cost >= previous ? data.cost - previous : data.cost
     entry.lastReportedCost = data.cost
-    return { ...data, cost }
+    return { ...result, cost }
   }
 
   /**

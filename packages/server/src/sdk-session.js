@@ -1931,7 +1931,8 @@ export class SdkSession extends BaseSession {
           this.emit('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
         }
 
-        if (msg.session_id) {
+        const resultSessionId = msg.session_id || this._sdkSessionId
+        if (msg.session_id && !supersededByNewerTurn()) {
           this._sdkSessionId = msg.session_id
           this._sessionId = msg.session_id
         }
@@ -2005,7 +2006,10 @@ export class SdkSession extends BaseSession {
         // A superseded turn emits its result directly: `_emitResult` would
         // sweep the shared in-flight tool_starts, which are the successor's.
         ;(supersededByNewerTurn() ? (payload) => emitTurnEvent('result', payload) : (payload, reason, opts) => this._emitResult(payload, reason, opts))({
-          sessionId: msg.session_id || this._sdkSessionId,
+          sessionId: resultSessionId,
+          // SessionManager orders running totals by query start, even when
+          // the context snapshot above delays an older result.
+          costTurnSeq: turnSeq,
           cost: msg.total_cost_usd,
           duration: msg.duration_ms,
           usage: msg.usage,

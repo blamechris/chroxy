@@ -373,11 +373,25 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 
 | Providers | Source of `costUsd` |
 |-----------|---------------------|
-| claude-sdk, claude-cli, docker-sdk, docker-cli, docker | The Agent SDK result's `total_cost_usd`, forwarded verbatim (`sdk-session.js`, `cli-session.js`). Claude Code computes it from token counts at its built-in list prices, so on a subscription login it is an API-rate equivalent that is not billed. The SDK types it as a plain `number`. |
+| claude-sdk, claude-cli, docker-sdk, docker-cli, docker | SessionManager counts the increase in the conversation's running `total_cost_usd` on each turn. Claude Code uses built-in token prices, so a subscription login shows an API-rate equivalent. |
 | claude-byok, docker-byok, deepseek, ollama, gemini-byok, config-driven anthropic-compatible endpoints | Chroxy's own estimate: `computePromptCostUsd` over the price table (`byok-session.js`). |
 | codex, gemini, ACP, claude-tui, claude-channel | `cost: null`, so no badge. |
 
 The session's `billingClass` (on `session_list`) says whether the figure is a charge: `api-key` and `programmatic-credit` are charges, `subscription` is not. Both badges use `describeCostFigure` / `formatSessionCostBadge` (`@chroxy/store-core`): a subscription figure renders as `≈$x` labelled "API-rate equivalent", and the tooltip / breakdown sheet names the source and billing class. A missing `billingClass` stays neutral.
+
+SessionManager saves the last priced total and its provider conversation ID.
+A fresh conversation or a genuine decrease starts a new segment. A late SDK
+result already covered by a newer total contributes only its per-turn tokens.
+Native archive restore reinstates the session budget without adding past spend
+to the monthly meter again.
+
+**Upgrading older snapshots (#9827).** Existing lifetime totals stay as recorded,
+including any past overcount. When a snapshot predates the saved baseline, the
+last retained priced result supplies it. If bounded history has evicted every
+priced result, lifetime spend cannot tell us the last provider total. The first
+priced result after restore counts in full and may repeat earlier spend. Later
+turns count only the increase. New snapshots store the baseline separately, so
+evicting history no longer loses it.
 
 ### Server (`packages/server/src/`)
 

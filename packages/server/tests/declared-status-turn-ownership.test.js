@@ -164,7 +164,9 @@ test('an old SDK result before successor output cannot commit the old candidate 
   } finally { releaseA.resolve(); releaseBText.resolve(); releaseBResult.resolve(); await Promise.allSettled([a, b].filter(Boolean)); x.close() }
 })
 
-test('SDK rechecks ownership after awaiting a context snapshot, preserving the successor busy state and accounting', async () => {
+for (const late of [false, true]) test(late
+  ? 'SDK B finishes before A, then C bills only the next delta and all three turns count tokens'
+  : 'SDK rechecks ownership after awaiting a context snapshot, preserving the successor busy state and accounting', async () => {
   const x = h(SdkSession), snapshotStarted = deferred(), releaseSnapshot = deferred(), bSeen = deferred(), releaseB = deferred()
   let a, b
   try {
@@ -180,7 +182,7 @@ test('SDK rechecks ownership after awaiting a context snapshot, preserving the s
       const iterator = (async function* () {
         yield text(index === 1 ? 'A completes' : footer('Successor choice'))
         if (index === 2) { bSeen.resolve(); await releaseB.promise }
-        yield result({ total_cost_usd: index / 100 })
+        yield result({ session_id: 'conversation', total_cost_usd: index / 100, usage: { input_tokens: index } })
       })()
       iterator.interrupt = async () => {}
       return iterator
@@ -188,6 +190,20 @@ test('SDK rechecks ownership after awaiting a context snapshot, preserving the s
     a = x.s.sendMessage('A'); await snapshotStarted.promise
     x.s._handleHardTimeout(x.s._currentMessageId, false)
     b = x.s.sendMessage('B'); await bSeen.promise
+    if (late) {
+      releaseB.resolve(); await b
+      releaseSnapshot.resolve(); await a
+      assert.equal(x.status.decision, 'Successor choice')
+      const entry = x.m.getSession('s')
+      assert.equal(entry.lastReportedCost, 0.02)
+      assert.equal(x.m.getSessionCost('s'), 0.02)
+      await x.s.sendMessage('C')
+      assert.equal(entry.cumulativeUsage.turnsBilled, 3)
+      assert.equal(entry.cumulativeUsage.inputTokens, 6)
+      assert.equal(entry.cumulativeUsage.costUsd, 0.03)
+      assert.equal(x.m.getSessionCost('s'), 0.03)
+      return
+    }
     releaseSnapshot.resolve(); await a
     assert.equal(x.s._isBusy, true, 'an old finish must not clear the successor after an await')
     assert.equal(x.status.decision, 'Keep')

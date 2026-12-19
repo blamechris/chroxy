@@ -27,10 +27,12 @@ function harness() {
   manager.setDeclaredStatus('s', { state: 'blocked', summary: 'Keep', decision: 'Keep' })
   const errors = []
   session.on('error', (data) => errors.push(data))
+  const savedState = () => JSON.parse(readFileSync(stateFilePath, 'utf8'))
   return {
     session, manager, errors,
     entry: () => manager.getSession('s'),
-    saved: () => JSON.parse(readFileSync(stateFilePath, 'utf8')).sessions[0],
+    saved: () => savedState().sessions[0],
+    savedState,
     close() { manager.destroyAll(); rmSync(dir, { recursive: true, force: true }) },
   }
 }
@@ -61,6 +63,11 @@ test('current SDK oversized helper error vetoes its own declaration and preserve
     assert.equal(error.declarationTurnId, origin)
     assert.equal(h.entry().cumulativeUsage.turnsBilled, 1)
     assert.equal(h.entry().cumulativeUsage.costUsd, 0.01)
+    // Inspect immediately, before a debounce or shutdown can mask a stale flush.
+    const state = h.savedState()
+    assert.equal(state.sessions[0].lastReportedCost, 0.01)
+    assert.equal(state.costs.s, 0.01)
+    assert.deepEqual(state.sessions[0].cumulativeUsage, h.entry().cumulativeUsage)
   } finally { h.close() }
 })
 
