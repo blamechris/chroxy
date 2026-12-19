@@ -673,7 +673,11 @@ jobs:
           files-folder-recurse: false
 
       - name: Verify Windows Authenticode signature
-        if: startsWith(github.ref, 'refs/tags/v')
+        # Only when signing was configured (SIGN_ENABLED, set by "Detect Authenticode
+        # signing"): without the Azure secrets the MSI is deliberately unsigned and
+        # this check could only fail every tagged release. When signing IS enabled the
+        # sign step already fails the job on error; this proves the result is Valid.
+        if: startsWith(github.ref, 'refs/tags/v') && env.SIGN_ENABLED == 'true'
         shell: pwsh
         working-directory: packages/desktop
         run: |
