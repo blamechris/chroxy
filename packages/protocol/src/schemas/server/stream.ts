@@ -297,7 +297,9 @@ export const ServerMessageSchema = z.object({
   // live-vs-replayed guard — key on this field's presence.
   historySeq: z.number().optional(),
   // #9795: on a REPLAYED `messageType: 'user_input'` frame, why the follow-up never
-  // reached the provider: `'interrupted'` (a Stop discarded it from the queue).
+  // reached the provider: `'interrupted'` (a Stop discarded it from the queue), and
+  // (#9824) `'cancelled'` (cancelled by hand), `'start_failed'` (its turn failed to
+  // start) or `'refused'` (its admission was refused when it came to be sent).
   // The daemon recorded the user message when it admitted it, so without this a
   // rebuild reads it as an ordinary message that was sent and never answered.
   // Absent on every message that was delivered and on every live frame. A plain

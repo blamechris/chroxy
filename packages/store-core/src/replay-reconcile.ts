@@ -1373,7 +1373,19 @@ export function reconcileReplayEnd(
   const discardedPrefix = messages.slice(0, cut)
   const freshened = freshenInFlightReplies(discardedPrefix, ordered, live, inFlightResponseIds)
   const carried = carriedLiveMessages(discardedPrefix, freshened, live, inFlightResponseIds)
-  return { swappedMessages: carried.length === 0 ? freshened : [...freshened, ...carried] }
+  if (carried.length === 0) return { swappedMessages: freshened }
+  // #9825: a carried live row (the turn's waiting / streaming row) belongs to the turn that
+  // is running, and a queued follow-up is held BEHIND that turn: live, the follow-up's bubble
+  // is appended after the row. Replayed history records the follow-up when it was admitted,
+  // so appending the carried rows last would put them below the queued bubbles.
+  const queuedIds = new Set(live.queuedMessageIds ?? [])
+  let at = freshened.length
+  while (at > 0) {
+    const row = freshened[at - 1] as { type?: unknown; id?: unknown; notSent?: unknown } | null
+    if (row?.type !== 'user_input' || row.notSent !== undefined || typeof row.id !== 'string' || !queuedIds.has(row.id)) break
+    at--
+  }
+  return { swappedMessages: [...freshened.slice(0, at), ...carried, ...freshened.slice(at)] }
 }
 
 /**

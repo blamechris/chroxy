@@ -1790,6 +1790,17 @@ function dispatchQueuedMessages<S extends DispatchSessionBase>(
           const cleared = builder.reconcileMessages(held)
           if (cleared !== held) (patch as { messages?: ChatMessage[] }).messages = cleared
         }
+        // #9825 — a follow-up the daemon still holds whose bubble the page holds (a rebuilt
+        // transcript replays the bubble, not the queue) gets its queue entry back. Runs after
+        // the marks above: a bubble marked "Not sent" is never restored.
+        if (builder.restoreQueued) {
+          const queue = (patch as { queuedMessages?: QueuedSessionMessage[] }).queuedMessages ?? ss.queuedMessages ?? []
+          const restoredQueue = builder.restoreQueued(
+            queue,
+            (patch as { messages?: ChatMessage[] }).messages ?? ss.messages,
+          )
+          if (restoredQueue !== queue) (patch as { queuedMessages?: QueuedSessionMessage[] }).queuedMessages = restoredQueue
+        }
         if (turnPatch) {
           if ('streamingMessageId' in turnPatch) {
             ;(patch as { streamingMessageId?: string | null }).streamingMessageId =

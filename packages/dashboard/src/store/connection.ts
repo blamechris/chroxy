@@ -4890,13 +4890,14 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     // updateActiveSession) so a future cross-session cancel — `sid` resolved
     // from an explicit sessionId rather than the active one — clears the right
     // queue, not whichever session happens to be active.
+    // #9824: the bubble and its queue entry stay until the daemon answers. The daemon's
+    // `message_dequeued` is the verdict: `cancelled` marks the bubble "Not sent" on every
+    // page, and a Stop that got there first (`interrupted`) does the same, so the page
+    // that pressed Cancel ends exactly as a second page and a rebuilt one do. Dropping the
+    // bubble here, before the answer, made the pressing page differ from both. Only the
+    // delivery record is cancelled now: a cancelled message must never be re-sent.
     if (sid && get().sessionStates[sid]) {
       updateSession(sid, (ss) => ({
-        queuedMessages: removeQueuedMessage(ss.queuedMessages, clientMessageId),
-        // #5938 — also drop the optimistic bubble (its id IS the clientMessageId);
-        // a cancelled message was never sent, so it must not linger as a phantom
-        // "sent" bubble once the queued badge clears.
-        messages: ss.messages.filter((m) => m.id !== clientMessageId),
         inputDeliveries: cancelInputDelivery(ss.inputDeliveries, clientMessageId),
       }));
     }

@@ -326,4 +326,10 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
     // (its cursor is past the entry, so the replay will not bring the mark) can mark it.
     // Newest 100, oldest first. Absent from an older daemon.
     notSentClientMessageIds: z.array(z.string().min(1).max(128)).max(100).optional(),
+    // #9824 — likewise for a follow-up the daemon's history marks as never sent for a reason
+    // that is NOT a Stop's discard: cancelled by hand, its turn failed to start, or its
+    // admission was refused. Kept apart from `notSentClientMessageIds` because a client
+    // words a Stop's discards with a notice naming the Stop. Newest 100, oldest first.
+    // Absent from an older daemon.
+    cancelledClientMessageIds: z.array(z.string().min(1).max(128)).max(100).optional(),
 }).passthrough();

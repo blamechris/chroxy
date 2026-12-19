@@ -28,6 +28,8 @@ jest.mock('../../utils/haptics', () => ({
 }));
 
 import { useConnectionStore } from '../../store/connection';
+import { _testMessageHandler } from '../../store/message-handler';
+import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 import type { SessionState } from '../../store/types';
 
 interface FakeSocket {
@@ -108,7 +110,7 @@ describe('#5938 — addUserMessage queued path', () => {
 });
 
 describe('#5938 — sendCancelQueued', () => {
-  it('sends a cancel_queued frame and optimistically drops the entry when connected', () => {
+  it('sends a cancel_queued frame and leaves the entry for the daemon to settle (#9824)', () => {
     const socket: FakeSocket = { readyState: OPEN, send: jest.fn() };
     seedSession({
       queuedMessages: [
@@ -123,12 +125,12 @@ describe('#5938 — sendCancelQueued', () => {
     expect(socket.send).toHaveBeenCalledTimes(1);
     const sent = JSON.parse(socket.send.mock.calls[0][0]);
     expect(sent).toMatchObject({ type: 'cancel_queued', clientMessageId: 'cmid-1', sessionId: 'sess-1' });
-    // Only the cancelled entry is dropped.
+    // #9824: nothing is dropped before the daemon answers.
     const ids = activeState().queuedMessages.map((m) => m.clientMessageId);
-    expect(ids).toEqual(['cmid-2']);
+    expect(ids).toEqual(['cmid-1', 'cmid-2']);
   });
 
-  it('also removes the optimistic bubble from messages (no phantom "sent" bubble)', () => {
+  it('keeps the bubble until the daemon answers, then the daemon\'s cancelled frame marks it Not sent', () => {
     const socket: FakeSocket = { readyState: OPEN, send: jest.fn() };
     seedSession({
       messages: [
@@ -143,8 +145,14 @@ describe('#5938 — sendCancelQueued', () => {
     useConnectionStore.setState({ socket } as never);
 
     useConnectionStore.getState().sendCancelQueued('cmid-1');
-    // The cancelled bubble is gone from messages; the other survives.
-    expect(activeState().messages.map((m) => m.id)).toEqual(['cmid-2']);
+    expect(activeState().messages.map((m) => m.id)).toEqual(['cmid-1', 'cmid-2']);
+    expect(activeState().messages.some((m) => m.notSent !== undefined)).toBe(false);
+
+    _testMessageHandler.setContext(createMockConnectionContext());
+    _testMessageHandler.handle({ type: 'message_dequeued', sessionId: 'sess-1', clientMessageId: 'cmid-1', queueLength: 1, reason: 'cancelled' });
+    _testMessageHandler.clearContext();
+    expect(activeState().queuedMessages.map((m) => m.clientMessageId)).toEqual(['cmid-2']);
+    expect(activeState().messages.map((m) => [m.id, m.notSent])).toEqual([['cmid-1', 'cancelled'], ['cmid-2', undefined]]);
   });
 
   it('refuses (returns false, no mutation) while disconnected', () => {

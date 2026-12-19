@@ -7382,13 +7382,14 @@ export class SessionManager extends EventEmitter {
         }
         // #9795: a follow-up a Stop discarded from the queue was recorded as a user
         // message when it was admitted. Mark that entry as not sent BEFORE the frame
-        // goes out, so every replay (and a daemon restart) carries the outcome. Only
-        // `interrupted`: a flushed message was sent, and a cancelled one is left as
-        // it always was.
+        // goes out, so every replay (and a daemon restart) carries the outcome.
+        // #9824: so is one that left the queue without reaching the provider for another
+        // reason (cancelled by hand, its start failed, its admission refused): the
+        // session names the reason in `notSentReason`. A flushed message was sent and
+        // carries none, so it is never marked.
         if (event === 'message_dequeued') {
-          if (data?.reason === 'interrupted') {
-            if (this._history.markUserInputNotSent(sessionId, data.clientMessageId, 'interrupted')) this._schedulePersist()
-          }
+          const notSentReason = data?.reason === 'interrupted' ? 'interrupted' : data?.notSentReason
+          if (typeof notSentReason === 'string' && this._history.markUserInputNotSent(sessionId, data.clientMessageId, notSentReason)) this._schedulePersist()
         }
         // #8348: journal the prompt's lifecycle BEFORE it is announced, so a
         // client that sees it end can always find the durable record. The

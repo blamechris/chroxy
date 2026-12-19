@@ -333,4 +333,5 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
         }>;
     }, z.core.$strip>>;
     notSentClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    cancelledClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
 }, z.core.$loose>;

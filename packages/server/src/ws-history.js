@@ -1805,44 +1805,82 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   // #9795: the record of how follow-ups left the queue is in memory, capped, and empty
   // after a restart, while the "not sent" mark lives in the history. A client whose
   // replay cursor is already past a marked entry would otherwise keep an ordinary
-  // bubble for it for ever, so the durable ids go with the snapshot.
-  const notSent = notSentClientMessageIds(sessionManager.getHistory(sessionId))
+  // bubble for it for ever, so the durable ids go with the snapshot. #9824: a follow-up
+  // that left the queue some other way (cancelled by hand, start failed, admission
+  // refused) is named separately, because a client words a Stop's discards differently.
+  const history = sessionManager.getHistory(sessionId)
+  const notSent = notSentClientMessageIds(history)
+  const cancelled = cancelledClientMessageIds(history)
   send(ws, {
     type: 'outgoing_queue_snapshot',
     ...snapshot,
     ...(notSent.length > 0 ? { notSentClientMessageIds: notSent } : {}),
+    ...(cancelled.length > 0 ? { cancelledClientMessageIds: cancelled } : {}),
     sessionId,
   })
 }
 
 /**
- * The most `notSentClientMessageIds` one snapshot carries (the protocol schema's bound).
- * Only the newest 100 marked ids are named: an entry trimmed from the history has no
- * record at all, and a full replay repairs anything still retained.
+ * The most `notSentClientMessageIds` (and, separately, `cancelledClientMessageIds`) one
+ * snapshot carries (the protocol schema's bound). Only the newest 100 marked ids are
+ * named: an entry trimmed from the history has no record at all, and a full replay
+ * repairs anything still retained.
  */
 export const NOT_SENT_IDS_MAX = 100
 
 /**
- * #9795 -- ids of the history's user messages marked as discarded by a Stop, oldest
+ * #9824 -- the not-sent reasons for a follow-up that left the queue without a Stop: the
+ * person cancelled it, its start failed, or its admission was refused. A Stop's discards
+ * (`interrupted`) and a reason a restore did not recognise are named in `notSentClientMessageIds`.
+ */
+const NON_STOP_NOT_SENT_REASONS = new Set(['cancelled', 'start_failed', 'refused'])
+
+/**
+ * The ids of the history's user messages marked as not sent for a reason `accepts`, oldest
  * first, the newest {@link NOT_SENT_IDS_MAX}. An id the snapshot schema would refuse
  * (empty or over 128 characters) is left out, so the frame satisfies its own schema.
  *
  * @param {Array|undefined} history
+ * @param {(reason: string) => boolean} accepts
  * @returns {string[]}
  */
-export function notSentClientMessageIds(history) {
+function markedUserInputIds(history, accepts) {
   if (!Array.isArray(history)) return []
   const ids = []
   const seen = new Set()
   for (const entry of history) {
     if (!entry || entry.type !== 'message' || entry.messageType !== 'user_input') continue
-    if (!entry.notSentReason) continue
+    if (!entry.notSentReason || !accepts(entry.notSentReason)) continue
     const id = entry.messageId
     if (typeof id !== 'string' || id.length < 1 || id.length > 128 || seen.has(id)) continue
     seen.add(id)
     ids.push(id)
   }
   return ids.slice(-NOT_SENT_IDS_MAX)
+}
+
+/**
+ * #9795 -- ids of the history's user messages marked as discarded by a Stop (or with a
+ * reason this build does not recognise, which fails towards "not sent"), oldest first,
+ * the newest {@link NOT_SENT_IDS_MAX}.
+ *
+ * @param {Array|undefined} history
+ * @returns {string[]}
+ */
+export function notSentClientMessageIds(history) {
+  return markedUserInputIds(history, (reason) => !NON_STOP_NOT_SENT_REASONS.has(reason))
+}
+
+/**
+ * #9824 -- ids of the history's user messages that left the queue without reaching the
+ * provider and were not a Stop's discards (cancelled by hand, start failed, admission
+ * refused), oldest first, the newest {@link NOT_SENT_IDS_MAX}.
+ *
+ * @param {Array|undefined} history
+ * @returns {string[]}
+ */
+export function cancelledClientMessageIds(history) {
+  return markedUserInputIds(history, (reason) => NON_STOP_NOT_SENT_REASONS.has(reason))
 }
 
 /**

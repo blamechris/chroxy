@@ -1423,7 +1423,12 @@ export class BaseSession extends EventEmitter {
    * written from the same values, so they cannot disagree. Entries without a
    * `clientMessageId` cannot be matched by a client and are not recorded.
    *
-   * @param {{ clientMessageId?: string, queueLength: number, reason: string }} payload
+   * `notSentReason` (#9824) is not part of the wire frame: it tells the session manager
+   * which reason to write on the follow-up's history entry when the message left the
+   * queue WITHOUT reaching the provider and the wire `reason` alone does not say why.
+   * Set it only for such a message; a follow-up that is flushed carries none.
+   *
+   * @param {{ clientMessageId?: string, queueLength: number, reason: string, notSentReason?: string }} payload
    */
   _emitMessageDequeued(payload) {
     const { clientMessageId, reason } = payload
@@ -1507,7 +1512,7 @@ export class BaseSession extends EventEmitter {
       // A refusal — or a throwing predicate, which fails safe — cancels just this
       // item and goes on to consider the next, so the queue keeps draining.
       if (!this._admitQueuedItem(item)) {
-        this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled' })
+        this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
         ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
         this._continueDrainAfterRefusal()
         return
@@ -1599,7 +1604,9 @@ export class BaseSession extends EventEmitter {
    *
    * `reason` (default `'interrupted'`) is what each `message_dequeued` carries; a
    * caller that cancels the queue for another cause (a start that failed while
-   * sends were held, #9735) passes `'cancelled'`.
+   * sends were held, #9735) passes `'cancelled'`. #9824: such a clear marks each
+   * follow-up's history entry `start_failed` (it never reached the provider); a Stop
+   * is marked `interrupted` by the session manager from the wire reason.
    *
    * @param {{ emit?: boolean, reason?: string }} [opts]
    * @returns {number} how many messages were cleared.
@@ -1622,6 +1629,7 @@ export class BaseSession extends EventEmitter {
           clientMessageId,
           queueLength: cleared.length - i - 1,
           reason,
+          ...(reason === 'cancelled' ? { notSentReason: 'start_failed' } : {}),
         })
       })
       ;(this._log || log).info(`Cleared ${cleared.length} queued follow-up message(s) (${reason})`)
@@ -1663,7 +1671,7 @@ export class BaseSession extends EventEmitter {
     if (idx === -1) return false
     this._outgoingQueue.splice(idx, 1)
     const remaining = this._outgoingQueue.length
-    this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled' })
+    this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'cancelled' })
     ;(this._log || log).info(`Cancelled queued follow-up message ${clientMessageId} (${remaining} remaining)`)
     return true
   }

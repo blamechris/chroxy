@@ -155,7 +155,7 @@ describe('#6308 — dashboard sendCancelQueued', () => {
     expect(ss.messages.map((m) => m.id)).toEqual(['cmid-1'])
   })
 
-  it('drops the entry on a healthy send (happy-path regression guard)', async () => {
+  it('sends on a healthy socket and leaves the entry and bubble for the daemon to settle (#9824)', async () => {
     const { useConnectionStore, createEmptySessionState } = await import('./connection')
     const sent: unknown[] = []
     const socket = liveSocket(sent)
@@ -174,8 +174,9 @@ describe('#6308 — dashboard sendCancelQueued', () => {
     expect(useConnectionStore.getState().sendCancelQueued('cmid-1', 'sess-1')).toBe('sent')
     expect(sent).toHaveLength(1)
     const ss = useConnectionStore.getState().sessionStates['sess-1']!
-    expect(ss.queuedMessages).toHaveLength(0)
-    expect(ss.messages).toHaveLength(0)
+    // #9824: the daemon's `message_dequeued` is the verdict; nothing is dropped before it.
+    expect(ss.queuedMessages).toHaveLength(1)
+    expect(ss.messages).toHaveLength(1)
   })
 })
 

@@ -262,7 +262,8 @@ describe('outgoing-message queue (#5936)', () => {
 
       assert.equal(ok, true)
       assert.equal(s.outgoingQueueLength, 2, 'cancelled item removed; the other two remain')
-      assert.deepEqual(dequeued, [{ clientMessageId: 'uin-2', queueLength: 2, reason: 'cancelled' }])
+      // #9824: `notSentReason` is the session's note to the manager (the history mark); the wire frame omits it.
+      assert.deepEqual(dequeued, [{ clientMessageId: 'uin-2', queueLength: 2, reason: 'cancelled', notSentReason: 'cancelled' }])
     })
 
     it('still flushes the surviving entries FIFO after a mid-queue cancel', async () => {

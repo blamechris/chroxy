@@ -1,0 +1,206 @@
+import { describe, it, beforeEach, afterEach, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { SessionManager } from '../src/session-manager.js'
+import { NOT_SENT_REASONS } from '../src/session-message-history.js'
+import { BaseSession } from '../src/base-session.js'
+import { notSentClientMessageIds, cancelledClientMessageIds, replayHistory } from '../src/ws-history.js'
+import { ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
+
+/**
+ * #9824 -- a follow-up that leaves the outgoing queue WITHOUT reaching the provider is
+ * marked on its history entry with its own reason, and the mark is written before the
+ * `message_dequeued` frame goes out (so a second page and every rebuild agree):
+ *   - cancelled by hand               -> `cancelled`
+ *   - its turn failed to start        -> `start_failed`
+ *   - its admission refused at flush  -> `refused`
+ * A follow-up that DID run (flushed) carries no reason at all, and a Stop is still
+ * `interrupted`.
+ *
+ * Every SessionManager here uses a temp stateFilePath (#4633).
+ */
+
+let tmpDir
+function tmpStateFile() {
+  if (!tmpDir) tmpDir = mkdtempSync(join(tmpdir(), 'queue-exit-marks-'))
+  return join(tmpDir, `state-${Date.now()}-${Math.random().toString(36).slice(2)}.json`)
+}
+after(() => { if (tmpDir) rmSync(tmpDir, { recursive: true, force: true }) })
+
+class FakeSession extends BaseSession {
+  constructor(opts = {}) {
+    super({ cwd: '/tmp', ...opts })
+    this.sent = []
+  }
+
+  sendMessage(prompt, attachments, sendOptions) {
+    if (this._isBusy) {
+      this.enqueueOutgoingMessage({ prompt, attachments, sendOptions })
+      return
+    }
+    this._isBusy = true
+    this.sent.push({ prompt, sendOptions })
+  }
+
+  destroy() {}
+
+  completeTurn() {
+    this._isBusy = false
+    this.dequeueNextOutgoing()
+  }
+}
+
+const tick = () => new Promise((resolve) => process.nextTick(resolve))
+const turn = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)) }
+
+function makeBusySession(mgr, sid) {
+  const session = new FakeSession()
+  mgr._sessions.set(sid, { session, name: sid, cwd: '/tmp' })
+  mgr._wireSessionEvents(sid, session)
+  mgr.recordUserInput(sid, 'hold the turn', 'u-hold')
+  session.sendMessage('hold the turn', undefined, { clientMessageId: 'u-hold' })
+  return session
+}
+
+function queueFollowUp(mgr, session, sid, id, text, sendOptions = {}) {
+  mgr.recordUserInput(sid, text, id)
+  session.sendMessage(text, undefined, { clientMessageId: id, ...sendOptions })
+}
+
+const userEntries = (mgr, sid) => mgr.getHistory(sid).filter((e) => e.type === 'message' && e.messageType === 'user_input')
+const reasonOf = (mgr, sid, id) => userEntries(mgr, sid).find((e) => e.messageId === id)?.notSentReason
+
+describe('a follow-up that left the queue without reaching the provider is marked (#9824)', () => {
+  let mgr
+  beforeEach(() => { mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() }) })
+  afterEach(() => { mgr.destroyAll() })
+
+  it('cancelled by hand: marked `cancelled`, before the frame goes out, and the frame is still `cancelled`', () => {
+    const session = makeBusySession(mgr, 's1')
+    queueFollowUp(mgr, session, 's1', 'q-cancel', 'not wanted')
+    const seen = []
+    mgr.on('session_event', ({ event, data }) => {
+      if (event === 'message_dequeued') seen.push({ reasonAtEmit: reasonOf(mgr, 's1', data.clientMessageId), wire: data.reason })
+    })
+    assert.equal(session.cancelQueuedMessage('q-cancel'), true)
+    assert.deepEqual(seen, [{ reasonAtEmit: 'cancelled', wire: 'cancelled' }])
+    assert.equal(reasonOf(mgr, 's1', 'q-cancel'), 'cancelled')
+  })
+
+  it('its turn failed to start: every held follow-up is marked `start_failed`', () => {
+    const session = makeBusySession(mgr, 's1')
+    queueFollowUp(mgr, session, 's1', 'q-a', 'one')
+    queueFollowUp(mgr, session, 's1', 'q-b', 'two')
+    // What a provider does when the start it held sends for fails (acp `_failHeldSends`).
+    assert.equal(session.clearOutgoingQueue({ reason: 'cancelled' }), 2)
+    assert.equal(reasonOf(mgr, 's1', 'q-a'), 'start_failed')
+    assert.equal(reasonOf(mgr, 's1', 'q-b'), 'start_failed')
+  })
+
+  it('refused when it came to be sent: marked `refused`, and nothing is sent', async () => {
+    const session = makeBusySession(mgr, 's1')
+    queueFollowUp(mgr, session, 's1', 'q-refused', 'refused at flush', { admitAtFlush: () => false })
+    session.completeTurn()
+    await tick()
+    assert.equal(reasonOf(mgr, 's1', 'q-refused'), 'refused')
+    assert.deepEqual(session.sent.map((s) => s.sendOptions.clientMessageId), ['u-hold'])
+  })
+
+  it('a Stop is still `interrupted`', () => {
+    const session = makeBusySession(mgr, 's1')
+    queueFollowUp(mgr, session, 's1', 'q-stop', 'discarded')
+    assert.equal(session.clearOutgoingQueue(), 1)
+    assert.equal(reasonOf(mgr, 's1', 'q-stop'), 'interrupted')
+  })
+
+  it('a follow-up that DID run carries no reason, however the queue around it was emptied', async () => {
+    const session = makeBusySession(mgr, 's1')
+    queueFollowUp(mgr, session, 's1', 'q-ran', 'goes out')
+    queueFollowUp(mgr, session, 's1', 'q-cancel', 'cancelled')
+    queueFollowUp(mgr, session, 's1', 'q-late', 'cleared after the first ran')
+    assert.equal(session.cancelQueuedMessage('q-cancel'), true)
+    session.completeTurn()
+    await tick()
+    assert.deepEqual(session.sent.map((s) => s.sendOptions.clientMessageId), ['u-hold', 'q-ran'])
+    assert.equal(session.clearOutgoingQueue({ reason: 'cancelled' }), 1)
+    const ran = userEntries(mgr, 's1').find((e) => e.messageId === 'q-ran')
+    assert.equal('notSentReason' in ran, false, 'the follow-up the provider received has no reason')
+    assert.equal(reasonOf(mgr, 's1', 'u-hold'), undefined)
+    assert.equal(reasonOf(mgr, 's1', 'q-cancel'), 'cancelled')
+    assert.equal(reasonOf(mgr, 's1', 'q-late'), 'start_failed')
+  })
+
+  it('a cancel that finds nothing (already flushed, unknown id) marks nothing and emits nothing', async () => {
+    const session = makeBusySession(mgr, 's1')
+    queueFollowUp(mgr, session, 's1', 'q-ran', 'goes out')
+    session.completeTurn()
+    await tick()
+    let dequeues = 0
+    mgr.on('session_event', ({ event }) => { if (event === 'message_dequeued') dequeues++ })
+    assert.equal(session.cancelQueuedMessage('q-ran'), false)
+    assert.equal(session.cancelQueuedMessage('ghost'), false)
+    assert.equal(dequeues, 0)
+    assert.equal(reasonOf(mgr, 's1', 'q-ran'), undefined)
+  })
+
+  it('the new reasons are known to the history, so a restore keeps them', () => {
+    for (const reason of ['interrupted', 'cancelled', 'start_failed', 'refused']) {
+      assert.ok(NOT_SENT_REASONS.includes(reason), reason)
+    }
+  })
+})
+
+describe('the snapshot keeps a Stop discard and every other exit apart (#9824)', () => {
+  const entry = (id, reason) => ({ type: 'message', messageType: 'user_input', content: id, messageId: id, ...(reason ? { notSentReason: reason } : {}) })
+
+  it('notSentClientMessageIds names Stop discards and unknown reasons; cancelledClientMessageIds names the rest', () => {
+    const history = [
+      entry('stop', 'interrupted'),
+      entry('hand', 'cancelled'),
+      entry('start', 'start_failed'),
+      entry('refused', 'refused'),
+      entry('odd', 'unknown'),
+      entry('ran'),
+    ]
+    assert.deepEqual(notSentClientMessageIds(history), ['stop', 'odd'])
+    assert.deepEqual(cancelledClientMessageIds(history), ['hand', 'start', 'refused'])
+    assert.deepEqual(cancelledClientMessageIds(undefined), [])
+  })
+
+  it('the frame carries the new field only when there is something to name, and satisfies its schema', async () => {
+    const mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() })
+    try {
+      const session = makeBusySession(mgr, 's1')
+      queueFollowUp(mgr, session, 's1', 'q-hand', 'cancelled by the person')
+      queueFollowUp(mgr, session, 's1', 'q-stop', 'discarded by a Stop')
+      session.cancelQueuedMessage('q-hand')
+      const snapshotFor = async () => {
+        const sent = []
+        const ws = { readyState: 1, send() {}, close() {} }
+        const ctx = {
+          sessionManager: mgr,
+          clients: new Map([[ws, { id: 'c1', activeSessionId: 's1' }]]),
+          send: (_ws, payload) => sent.push(payload),
+          permissions: null,
+        }
+        replayHistory(ctx, ws, 's1', {})
+        await turn()
+        return sent.find((m) => m.type === 'outgoing_queue_snapshot')
+      }
+      let snap = await snapshotFor()
+      assert.deepEqual(snap.cancelledClientMessageIds, ['q-hand'])
+      assert.equal('notSentClientMessageIds' in snap, false)
+      assert.deepEqual(snap.queuedClientMessageIds, ['q-stop'])
+      assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(snap).success, true)
+      assert.deepEqual(ServerOutgoingQueueSnapshotSchema.safeParse(snap).data.cancelledClientMessageIds, ['q-hand'])
+      session.clearOutgoingQueue()
+      snap = await snapshotFor()
+      assert.deepEqual(snap.notSentClientMessageIds, ['q-stop'])
+      assert.deepEqual(snap.cancelledClientMessageIds, ['q-hand'])
+    } finally {
+      mgr.destroyAll()
+    }
+  })
+})

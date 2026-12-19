@@ -223,12 +223,12 @@ describe('a discarded follow-up keeps its bubble, marked, and its notice survive
     expect(texts()).toEqual([NOT_SENT_ONE('follow-up one'), NOT_SENT_ONE('follow-up two')]);
   });
 
-  it('a flush or a cancel leaves the bubble unmarked', () => {
+  it('a flush leaves the bubble unmarked; a cancel marks it Not sent without a Stop notice (#9824)', () => {
     seed({ queued: [{ id: 'q1', text: 'follow-up one' }, { id: 'q2', text: 'follow-up two' }] });
     send({ type: 'message_dequeued', sessionId: SID, clientMessageId: 'q1', queueLength: 1, reason: 'flush' });
     send({ type: 'message_dequeued', sessionId: SID, clientMessageId: 'q2', queueLength: 0, reason: 'cancelled' });
     expect(bubble('q1')[0]!.notSent).toBeUndefined();
-    expect(bubble('q2')[0]!.notSent).toBeUndefined();
+    expect(bubble('q2')[0]!.notSent).toBe('cancelled');
     expect(notices()).toHaveLength(0);
   });
 });
