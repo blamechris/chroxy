@@ -225,8 +225,21 @@ export function issuesFor(jobs) {
   if (stepWithInput(stepNamed(rel, STEP_NAMES.releaseBare), 'files') !== 'artifacts/macos/dmg/*.dmg\nartifacts/windows/msi/*.msi') {
     issues.push(`${rel.id}: "${STEP_NAMES.releaseBare}" must attach exactly the DMG and MSI`)
   }
+  // Without these exact wirings the mode step would read empty values, and a missing
+  // verify-updater output would skip BOTH release steps without failing anything.
   for (const [label, j] of [['desktop-macos', mac], ['desktop-windows', win]]) {
-    if (!/steps\.signing_env\.outputs\.updater/.test(j.body.join('\n'))) issues.push(`${label}: must expose updater_signed from the signing env step`)
+    if (!j.body.some((line) => line.trim() === 'updater_signed: ${{ steps.signing_env.outputs.updater }}')) {
+      issues.push(`${label}: must expose updater_signed from the signing env step`)
+    }
+  }
+  if (!gate.body.some((line) => line.trim() === 'signed: ${{ steps.mode.outputs.signed }}')) {
+    issues.push(`${gate.id}: must expose the mode step's signed output`)
+  }
+  {
+    const step = stepNamed(gate, STEP_NAMES.mode)
+    for (const want of ['MAC_SIGNED: ${{ needs.desktop-macos.outputs.updater_signed }}', 'WIN_SIGNED: ${{ needs.desktop-windows.outputs.updater_signed }}']) {
+      if (!step.some((line) => line.trim() === want)) issues.push(`${gate.id}: "${STEP_NAMES.mode}" must read ${want}`)
+    }
   }
   {
     const step = stepNamed(gate, STEP_NAMES.mode)
@@ -668,6 +681,9 @@ function Get-AuthenticodeSignature {
     ['mixed updater signing is accepted', (t) => replaceAfter(t, '            echo "::error::Updater signing differs', 'exit 1', 'exit 0'), /mode \(mac='true', win='false'\)/],
     ['an unsigned release still requires the feed download', (t) => replaceAfter(t, `- name: ${STEP_NAMES.fetchVerified}`, "if: needs.verify-updater.outputs.signed == 'true'", "if: startsWith(github.ref, 'refs/tags/v')"), /Download verified updater feed.*must run only when the updater feed signed output is 'true'/],
     ['the installers-only release also publishes on a signed feed', (t) => replaceAfter(t, `- name: ${STEP_NAMES.releaseBare}`, "signed == 'false'", "signed != 'x'"), /installers only.*must run only when the updater feed signed output is 'false'/],
+    ['verify-updater stops exposing the mode', (t) => replaceAfter(t, '    outputs:\n      signed:', 'steps.mode.outputs.signed', 'steps.mode.outputs.other'), /must expose the mode step's signed output/],
+    ['the mode step reads the wrong desktop output', (t) => replaceAfter(t, 'WIN_SIGNED:', 'needs.desktop-windows.outputs.updater_signed', 'needs.desktop-macos.outputs.updater_signed'), /must read WIN_SIGNED/],
+    ['a desktop job stops exposing updater_signed', (t) => replaceAfter(t, '    outputs:\n      updater_signed:', 'steps.signing_env.outputs.updater', 'steps.signing_env.outputs.x'), /must expose updater_signed/],
     ['verify step renamed away', (t) => t.replace(`- name: ${STEP_NAMES.resign}`, '- name: Something else'), /not found/],
   ]
 
