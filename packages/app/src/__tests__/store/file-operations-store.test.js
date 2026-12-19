@@ -121,6 +121,11 @@ describe('FileOperationsStore', () => {
     expect(wsSendCalls[0].payload).toEqual({ type: 'write_file', path: '/tmp/test.txt', content: 'hello' })
   })
 
+  it('sends write_file with confirmProtected only when confirmed (#8337)', () => {
+    useFileOperationsStore.getState().requestFileWrite('/tmp/.env', 'x', true)
+    expect(wsSendCalls[0].payload).toEqual({ type: 'write_file', path: '/tmp/.env', content: 'x', confirmProtected: true })
+  })
+
   it('sends get_diff message', () => {
     useFileOperationsStore.getState().requestDiff('HEAD~1')
     expect(wsSendCalls[0].payload).toEqual({ type: 'get_diff', base: 'HEAD~1' })

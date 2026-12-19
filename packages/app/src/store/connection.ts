@@ -2811,8 +2811,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     setImperativeCallback('fileWrite', cb);
   },
 
-  requestFileWrite: (path: string, content: string) => {
-    return sendIfOpen({ type: 'write_file', path, content });
+  requestFileWrite: (path: string, content: string, confirmProtected?: boolean) => {
+    return sendIfOpen(confirmProtected === true
+      ? { type: 'write_file', path, content, confirmProtected: true }
+      : { type: 'write_file', path, content });
   },
 
   // Diff viewer

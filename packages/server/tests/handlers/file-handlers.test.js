@@ -139,6 +139,21 @@ describe('file-handlers', () => {
       assert.equal(callContent, '# Hi')
       assert.equal(callCwd, '/proj')
     })
+
+    it('forwards confirmProtected only when it is exactly true (#8337)', () => {
+      const sessions = new Map()
+      sessions.set('s1', { session: createMockSession(), name: 'S', cwd: '/proj' })
+      const client = makeClient({ activeSessionId: 's1' })
+      for (const [flag, expected] of [[true, true], ['true', false], [1, false], [undefined, false]]) {
+        const ctx = makeCtx(sessions)
+        fileHandlers.write_file(makeWs(), client, { path: '.env', content: 'x', confirmProtected: flag }, ctx)
+        const last = ctx.services.fileOps.writeFile.lastCall
+        assert.equal(last[5].confirmProtected, expected, `write_file flag ${String(flag)}`)
+        const ctx2 = makeCtx(sessions)
+        fileHandlers.append_memory(makeWs(), client, { text: 'n', confirmProtected: flag }, ctx2)
+        assert.equal(ctx2.services.fileOps.appendMemory.lastCall[4].confirmProtected, expected, `append_memory flag ${String(flag)}`)
+      }
+    })
   })
 
   describe('append_memory (#6861)', () => {

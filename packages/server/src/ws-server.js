@@ -516,8 +516,8 @@ function _isSecureRequest(req) {
  *   { type: 'git_stage_result', error }                  — git stage result
  *   { type: 'git_status_result', branch, staged, unstaged, untracked, untrackedOutsideCwd?, error }       — git status result
  *   { type: 'git_unstage_result', error }                — git unstage result
- *   { type: 'write_file_result', path, error }           — write file result
- *   { type: 'append_memory_result', path, created, error } — `#`-quick-append ack (#6861)
+ *   { type: 'write_file_result', path, error, code? }    — write file result; code PROTECTED_PATH_CONFIRM_REQUIRED = target is on the permission floor, re-send with confirmProtected (#8337)
+ *   { type: 'append_memory_result', path, created, error, code? } — `#`-quick-append ack (#6861); code as write_file_result
  *   { type: 'mcp_resource_content', requestId, server, uri, sessionId?, text, mimeType?, omittedBinaryParts?, error, code? } — reply to `mcp_resource_read` (#6975): the resource's text (bounded, never cut) or the reason it could not be read; text and error are never both non-null
  *   { type: 'memory_stack_result', entries, memoryFile, error, requestId? } — reply to `memory_read` (#6864, epic #6760): ordered global/project/local CLAUDE.md stack with per-file provenance (+ recursively-resolved @imports, path-confined to the session cwd + ~/.claude) plus the auto-generated MEMORY.md descriptor. Server-only for v1 — no client handler yet; the dashboard/mobile memory-panel consumers are the sibling slices #6867/#6870
  *   { type: 'log_entry', component, level, message, timestamp, sessionId? }    — server log entry for dashboard

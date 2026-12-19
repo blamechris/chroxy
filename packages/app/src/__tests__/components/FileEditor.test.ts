@@ -58,8 +58,16 @@ describe('FileEditor', () => {
       // requestFileWrite returns false when the socket is closed; the editor
       // must Alert immediately and return before arming the 10s timeout so it
       // never shows the misleading "Request timed out".
-      expect(source).toContain('if (!requestFileWrite(filePath, content))');
+      expect(source).toContain('if (!requestFileWrite(filePath, content, confirmProtected))');
       expect(source).toContain("Alert.alert('Save Failed', 'Not connected to server')");
+    });
+
+    it('asks before saving a protected file and re-sends with the flag on confirm (#8337)', () => {
+      expect(source).toContain('PROTECTED_PATH_CONFIRM_REQUIRED');
+      expect(source).toContain("text: 'Save Anyway'");
+      expect(source).toContain('send(true)');
+      // Cancel is the first, cancel-styled button and does nothing: the editor keeps its text.
+      expect(source).toContain("{ text: 'Cancel', style: 'cancel' }");
     });
 
     it('has Cancel editing and Save file accessibility labels', () => {

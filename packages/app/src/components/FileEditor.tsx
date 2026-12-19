@@ -15,6 +15,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useConnectionStore } from '../store/connection';
 import type { FileWriteResult } from '../store/connection';
+import { PROTECTED_PATH_CONFIRM_REQUIRED } from '../store/types';
 import { COLORS } from '../constants/colors';
 import { SyntaxHighlightedCode, langFromPath } from './PermissionDetail';
 import { ViewerPreWriteReview } from './ViewerPreWriteReview';
@@ -78,6 +79,68 @@ export function FileEditor({ visible, filePath, initialContent, onClose, onSave 
 
     confirmingRef.current = true;
 
+    // `confirmProtected` is true only on the re-send after the daemon answered
+    // PROTECTED_PATH_CONFIRM_REQUIRED and the user confirmed (#8337).
+    const send = (confirmProtected: boolean) => {
+      setSaving(true);
+
+      const cb = (result: FileWriteResult) => {
+        if (saveTimeoutRef.current) {
+          clearTimeout(saveTimeoutRef.current);
+          saveTimeoutRef.current = null;
+        }
+        setSaving(false);
+        setFileWriteCallback(null);
+        writeCallbackRef.current = null;
+
+        if (result.code === PROTECTED_PATH_CONFIRM_REQUIRED) {
+          // The target is agent/VCS config or a secret file. Cancel keeps the
+          // editor and its unsaved text; confirming re-sends the same write.
+          Alert.alert(
+            'Protected File',
+            `${fileName}: ${result.error || 'this file is protected'}`,
+            [
+              { text: 'Cancel', style: 'cancel' },
+              { text: 'Save Anyway', style: 'destructive', onPress: () => send(true) },
+            ],
+            { cancelable: true },
+          );
+        } else if (result.error) {
+          Alert.alert('Save Failed', result.error);
+        } else {
+          onSave?.(result.path || filePath);
+          onClose();
+        }
+      };
+
+      writeCallbackRef.current = cb;
+      setFileWriteCallback(cb);
+      if (!requestFileWrite(filePath, content, confirmProtected)) {
+        // Socket closed — the write_file frame never went out, so the
+        // response callback would never fire. Surface an accurate error
+        // immediately instead of arming a 10s timer that resolves with a
+        // misleading "Request timed out" (#6288). The form stays open and
+        // re-submittable.
+        setSaving(false);
+        setFileWriteCallback(null);
+        writeCallbackRef.current = null;
+        Alert.alert('Save Failed', 'Not connected to server');
+        return;
+      }
+
+      // Timeout after 10 seconds — only for a genuinely in-flight save
+      // that the server never answers.
+      saveTimeoutRef.current = setTimeout(() => {
+        saveTimeoutRef.current = null;
+        if (writeCallbackRef.current === cb) {
+          setSaving(false);
+          setFileWriteCallback(null);
+          writeCallbackRef.current = null;
+          Alert.alert('Save Failed', 'Request timed out');
+        }
+      }, 10000);
+    };
+
     Alert.alert(
       'Save Changes',
       `Save changes to ${fileName}?`,
@@ -93,51 +156,7 @@ export function FileEditor({ visible, filePath, initialContent, onClose, onSave 
           text: 'Save',
           onPress: () => {
             confirmingRef.current = false;
-            setSaving(true);
-
-            const cb = (result: FileWriteResult) => {
-              if (saveTimeoutRef.current) {
-                clearTimeout(saveTimeoutRef.current);
-                saveTimeoutRef.current = null;
-              }
-              setSaving(false);
-              setFileWriteCallback(null);
-              writeCallbackRef.current = null;
-
-              if (result.error) {
-                Alert.alert('Save Failed', result.error);
-              } else {
-                onSave?.(result.path || filePath);
-                onClose();
-              }
-            };
-
-            writeCallbackRef.current = cb;
-            setFileWriteCallback(cb);
-            if (!requestFileWrite(filePath, content)) {
-              // Socket closed — the write_file frame never went out, so the
-              // response callback would never fire. Surface an accurate error
-              // immediately instead of arming a 10s timer that resolves with a
-              // misleading "Request timed out" (#6288). The form stays open and
-              // re-submittable.
-              setSaving(false);
-              setFileWriteCallback(null);
-              writeCallbackRef.current = null;
-              Alert.alert('Save Failed', 'Not connected to server');
-              return;
-            }
-
-            // Timeout after 10 seconds — only for a genuinely in-flight save
-            // that the server never answers.
-            saveTimeoutRef.current = setTimeout(() => {
-              saveTimeoutRef.current = null;
-              if (writeCallbackRef.current === cb) {
-                setSaving(false);
-                setFileWriteCallback(null);
-                writeCallbackRef.current = null;
-                Alert.alert('Save Failed', 'Request timed out');
-              }
-            }, 10000);
+            send(false);
           },
         },
       ],

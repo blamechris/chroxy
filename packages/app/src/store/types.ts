@@ -141,9 +141,14 @@ export interface FileContent {
   error: string | null;
 }
 
+/** #8337 — the daemon's code for a write whose target is on the permission floor. */
+export const PROTECTED_PATH_CONFIRM_REQUIRED = 'PROTECTED_PATH_CONFIRM_REQUIRED';
+
 export interface FileWriteResult {
   path: string | null;
   error: string | null;
+  /** Set to PROTECTED_PATH_CONFIRM_REQUIRED when the write needs the user's confirmation. */
+  code?: string | null;
 }
 
 // `GitFileStatus`, `GitBranch`, `DiffHunkLine`, `DiffHunk`, and `DiffFile`
@@ -770,7 +775,7 @@ export interface FileGitDiffActions {
   // Returns false when the socket is closed (frame not sent) so callers can
   // surface a "not connected" error instead of arming a never-resolving
   // callback / timeout (#6288).
-  requestFileWrite: (path: string, content: string) => boolean;
+  requestFileWrite: (path: string, content: string, confirmProtected?: boolean) => boolean;
   // Git operations
   setGitStatusCallback: (cb: ((result: GitStatusResult) => void) | null) => void;
   setGitBranchesCallback: (cb: ((result: GitBranchesResult) => void) | null) => void;

@@ -202,6 +202,9 @@ export const ServerWriteFileResultSchema = z.object({
   type: z.literal('write_file_result'),
   path: z.string().nullable(),
   error: z.string().nullable(),
+  // #8337 — `PROTECTED_PATH_CONFIRM_REQUIRED`: the target is on the permission floor;
+  // re-send the same write with `confirmProtected: true` after the user confirms.
+  code: z.string().optional(),
 })
 
 // #6861 (epic #6760): ack for the `#`-prefix composer quick-append. `path` is
@@ -214,6 +217,7 @@ export const ServerAppendMemoryResultSchema = z.object({
   path: z.string().nullable(),
   created: z.boolean(),
   error: z.string().nullable(),
+  code: z.string().optional(),
 })
 
 // #6864 (epic #6760): `memory_read` reply — the effective merged CLAUDE.md

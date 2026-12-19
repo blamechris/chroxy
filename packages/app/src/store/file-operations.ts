@@ -41,7 +41,7 @@ interface FileOperationsActions {
   // Returns false when the socket is closed (frame not sent) so callers can
   // surface a "not connected" error instead of arming a never-resolving
   // callback / timeout (#6288).
-  requestFileWrite: (path: string, content: string) => boolean;
+  requestFileWrite: (path: string, content: string, confirmProtected?: boolean) => boolean;
   requestDiff: (base?: string) => void;
   requestGitStatus: () => void;
   requestGitBranches: () => void;
@@ -82,8 +82,10 @@ export const useFileOperationsStore = create<FileOperationsActions>(() => ({
     sendIfOpen({ type: 'read_file', path });
   },
 
-  requestFileWrite: (path: string, content: string) => {
-    return sendIfOpen({ type: 'write_file', path, content });
+  requestFileWrite: (path: string, content: string, confirmProtected?: boolean) => {
+    return sendIfOpen(confirmProtected === true
+      ? { type: 'write_file', path, content, confirmProtected: true }
+      : { type: 'write_file', path, content });
   },
 
   requestDiff: (base?: string) => {

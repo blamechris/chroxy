@@ -3,6 +3,7 @@ import { resolve, dirname, basename, join, isAbsolute } from 'path'
 import { resolveTargetComponentwiseAsync, COMPONENTWISE_MAX_SYMLINKS } from '../utils/componentwise-resolver.js'
 import { isPathWithin } from '../utils/path-containment.js'
 import { configDir } from '../config-dir.js'
+import { isFlooredTarget } from '../permission-floor.js'
 
 /**
  * Shared utilities for file operations: CWD resolution, path validation, exec helpers.
@@ -381,6 +382,35 @@ export async function validatePathWithinCwd(absPath, sessionCwd, cwdRealCache, c
  * thing.
  */
 export const CONFIG_DIR_REFUSAL = 'Access denied: the chroxy config directory is managed by the daemon'
+
+/**
+ * The typed code a generic file write answers with when its target is on the
+ * permission floor (docs/security/permission-floor.md) and the request did not
+ * carry `confirmProtected: true` (#8337). Unlike the config-directory refusal this
+ * is a prompt, not a deny: the client confirms and re-sends the same write.
+ */
+export const PROTECTED_PATH_CONFIRM_REQUIRED = 'PROTECTED_PATH_CONFIRM_REQUIRED'
+
+export const PROTECTED_PATH_CONFIRM_MESSAGE =
+  'This file is agent configuration, version-control configuration or a secret file. Confirm to save it.'
+
+/**
+ * Does a generic write to this resolved absolute target need the client's explicit
+ * confirmation? Asks the ONE floor implementation the agent's tools are held to
+ * (`isFlooredTarget`, the full write floor), never a second matcher. The floor
+ * resolves the path itself (symlink-following, `..`, case folding) and treats any
+ * resolution error as floored, so a throw here also counts as floored.
+ * @param {string} absTarget - Absolute target the write will open
+ * @param {string} cwdReal - The session cwd's real path (the floor's resolution base)
+ * @returns {boolean}
+ */
+export function writeNeedsProtectedConfirm(absTarget, cwdReal) {
+  try {
+    return isFlooredTarget('Write', { file_path: absTarget }, cwdReal)
+  } catch {
+    return true
+  }
+}
 
 const sameDir = (a, b) => isPathWithin(a, b) && isPathWithin(b, a)
 

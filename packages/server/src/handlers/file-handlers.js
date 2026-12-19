@@ -109,7 +109,9 @@ function handleReadFile(ws, client, msg, ctx) {
 function handleWriteFile(ws, client, msg, ctx) {
   if (rejectMutationIfBound(ws, client, msg, ctx, 'write_file')) return
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.writeFile(ws, msg.path, msg.content, entry?.cwd || null, authorizedFor(ctx, client))
+  ctx.services.fileOps.writeFile(ws, msg.path, msg.content, entry?.cwd || null, authorizedFor(ctx, client), {
+    confirmProtected: msg.confirmProtected === true,
+  })
 }
 
 function handleAppendMemory(ws, client, msg, ctx) {
@@ -117,7 +119,9 @@ function handleAppendMemory(ws, client, msg, ctx) {
   // a bound (share-a-session) token cannot append to the host's CLAUDE.md.
   if (rejectMutationIfBound(ws, client, msg, ctx, 'append_memory')) return
   const entry = resolveSession(ctx, msg, client)
-  ctx.services.fileOps.appendMemory(ws, msg.text, entry?.cwd || null, authorizedFor(ctx, client))
+  ctx.services.fileOps.appendMemory(ws, msg.text, entry?.cwd || null, authorizedFor(ctx, client), {
+    confirmProtected: msg.confirmProtected === true,
+  })
 }
 
 function handleMemoryRead(ws, client, msg, ctx) {

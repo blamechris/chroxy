@@ -1129,6 +1129,9 @@ export const WriteFileSchema = z.object({
   type: z.literal('write_file'),
   path: z.string().max(4096),
   content: z.string().max(10_000_000),
+  // #8337 — set on the re-send after the daemon answered `PROTECTED_PATH_CONFIRM_REQUIRED`:
+  // the user confirmed saving a file on the permission floor. Never lifts the config-dir refusal.
+  confirmProtected: z.boolean().optional(),
 }).passthrough()
 
 // #6861 (epic #6760): `#`-prefix composer quick-append. The client sends only
@@ -1140,6 +1143,8 @@ export const AppendMemorySchema = z.object({
   type: z.literal('append_memory'),
   text: z.string().min(1).max(10_000),
   sessionId: z.string().max(256).optional(),
+  // #8337 — as on write_file.
+  confirmProtected: z.boolean().optional(),
 }).passthrough()
 
 // #6864 (epic #6760): read the effective merged CLAUDE.md memory stack

@@ -173,6 +173,8 @@ export interface WriteFileResultPayload {
   path: string | null
   /** Error string from the server, if any. Null when missing/non-string. */
   error: string | null
+  /** Typed refusal code (#8337, `PROTECTED_PATH_CONFIRM_REQUIRED`). Absent when none. */
+  code?: string
 }
 
 /**
@@ -185,8 +187,10 @@ export interface WriteFileResultPayload {
 export function handleWriteFileResult(
   msg: Record<string, unknown>,
 ): WriteFileResultPayload {
+  const code = parseRawStringField(msg, 'code')
   return {
     path: parseRawStringField(msg, 'path'),
     error: parseRawStringField(msg, 'error'),
+    ...(code ? { code } : {}),
   }
 }
