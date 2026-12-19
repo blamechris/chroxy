@@ -660,7 +660,7 @@ export function createAcpSessionClass(rawEntry) {
      */
     _endThinkingBlock(t) {
       if (!t?.thinkingMessageId) return
-      this.emit('stream_end', { messageId: t.thinkingMessageId })
+      this.emit('stream_end', { messageId: t.thinkingMessageId, thinking: true })
       t.thinkingMessageId = null
       t.thinkingBlocks = (t.thinkingBlocks || 0) + 1
     }

@@ -157,6 +157,19 @@ describe('live vs replayed transcript -- dashboard (#6630)', () => {
       expect(replay, `${fx.name}: #${divergence.issue} appears fixed -- delete its REPLAY_PARITY_DIVERGENCES entry`).not.toEqual(live)
     })
   }
+  // #9821: the order itself, not only live == replay. An ACP agent thinks, calls a tool,
+  // then replies; after a rebuild the Thought row is above the tool row and the reply.
+  it('acp-thinking-tool-reply: a rebuilt transcript lists the Thought row above the tool row and the reply', async () => {
+    const fx = REPLAY_PARITY_FIXTURES.find((f) => f.name === 'acp-thinking-tool-reply')!
+    expect(fx, 'the scenario must exist').toBeTruthy()
+    const order = (rows: Array<Record<string, unknown>>) => rows.map((r) => r.type)
+    const live = await runLive(fx.live)
+    vi.resetModules()
+    const replay = await runReplay(fx.replay)
+    expect(order(live)).toEqual(['thinking', 'tool_use', 'response'])
+    expect(order(replay)).toEqual(['thinking', 'tool_use', 'response'])
+  })
+
   // The permission scenarios are excluded: the live card is a pending prompt the
   // replay resolves in place (store-core's reconcileHeldPermissionCard, covered by
   // permission-outcome-replay.test.ts), which is not the dedup this checks.

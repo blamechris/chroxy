@@ -2903,6 +2903,220 @@ export const REPLAY_PARITY_DATA = /* json:start */ {
           "historySeq": 3
         }
       ]
+    },
+    {
+      "name": "acp-thinking-tool-reply",
+      "description": "An ACP agent thinks, calls a tool, then replies (#9821): its reasoning block ends before the tool row and the reply begin, so a rebuild lists the Thought row first, as live.",
+      "providers": [
+        "acp"
+      ],
+      "events": [
+        [
+          "stream_start",
+          {
+            "messageId": "m1-thinking",
+            "thinking": true
+          }
+        ],
+        [
+          "stream_delta",
+          {
+            "messageId": "m1-thinking",
+            "delta": "Check the file first.",
+            "thinking": true
+          }
+        ],
+        [
+          "stream_end",
+          {
+            "messageId": "m1-thinking",
+            "thinking": true
+          }
+        ],
+        [
+          "tool_start",
+          {
+            "messageId": "tu1",
+            "toolUseId": "tu1",
+            "tool": "Read",
+            "input": null
+          }
+        ],
+        [
+          "tool_result",
+          {
+            "toolUseId": "tu1",
+            "result": "export const x = 1",
+            "truncated": false,
+            "input": {
+              "file_path": "/repo/a.js"
+            }
+          }
+        ],
+        [
+          "stream_start",
+          {
+            "messageId": "m1"
+          }
+        ],
+        [
+          "stream_delta",
+          {
+            "messageId": "m1",
+            "delta": "It exports one constant."
+          }
+        ],
+        [
+          "stream_end",
+          {
+            "messageId": "m1"
+          }
+        ],
+        [
+          "result",
+          {
+            "cost": 0.0123,
+            "duration": 4200,
+            "usage": {
+              "input_tokens": 120,
+              "output_tokens": 40
+            },
+            "sessionId": "s1"
+          }
+        ]
+      ],
+      "live": [
+        {
+          "type": "stream_start",
+          "messageId": "m1-thinking",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_delta",
+          "messageId": "m1-thinking",
+          "delta": "Check the file first.",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_end",
+          "messageId": "m1-thinking",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "tool_start",
+          "messageId": "tu1",
+          "toolUseId": "tu1",
+          "tool": "Read",
+          "input": null,
+          "sessionId": "s1"
+        },
+        {
+          "type": "tool_result",
+          "toolUseId": "tu1",
+          "result": "export const x = 1",
+          "truncated": false,
+          "input": {
+            "file_path": "/repo/a.js"
+          },
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_start",
+          "messageId": "m1",
+          "sessionId": "s1"
+        },
+        {
+          "type": "agent_busy",
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_delta",
+          "messageId": "m1",
+          "delta": "It exports one constant.",
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_end",
+          "messageId": "m1",
+          "sessionId": "s1"
+        },
+        {
+          "type": "result",
+          "cost": 0.0123,
+          "duration": 4200,
+          "usage": {
+            "input_tokens": 120,
+            "output_tokens": 40
+          },
+          "sessionId": "s1"
+        },
+        {
+          "type": "agent_idle",
+          "sessionId": "s1"
+        }
+      ],
+      "replay": [
+        {
+          "type": "message",
+          "messageType": "response",
+          "content": "Check the file first.",
+          "messageId": "m1-thinking",
+          "timestamp": 1700000000000,
+          "kind": "thinking",
+          "sessionId": "s1",
+          "historySeq": 1
+        },
+        {
+          "type": "tool_start",
+          "messageId": "tu1",
+          "toolUseId": "tu1",
+          "tool": "Read",
+          "input": {
+            "file_path": "/repo/a.js"
+          },
+          "timestamp": 1700000000000,
+          "sessionId": "s1",
+          "historySeq": 2
+        },
+        {
+          "type": "tool_result",
+          "toolUseId": "tu1",
+          "result": "export const x = 1",
+          "truncated": false,
+          "timestamp": 1700000000000,
+          "sessionId": "s1",
+          "historySeq": 3
+        },
+        {
+          "type": "message",
+          "messageType": "response",
+          "content": "It exports one constant.",
+          "messageId": "m1",
+          "timestamp": 1700000000000,
+          "sessionId": "s1",
+          "historySeq": 4
+        },
+        {
+          "type": "result",
+          "cost": 0.0123,
+          "duration": 4200,
+          "usage": {
+            "input_tokens": 120,
+            "output_tokens": 40
+          },
+          "timestamp": 1700000000000,
+          "sessionId": "s1",
+          "historySeq": 5,
+          "replayed": true
+        },
+        {
+          "type": "agent_idle",
+          "sessionId": "s1"
+        }
+      ]
     }
   ]
 } /* json:end */
