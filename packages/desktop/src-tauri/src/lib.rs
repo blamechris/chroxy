@@ -418,10 +418,13 @@ fn run_bounded(cmd: &mut std::process::Command, bound: std::time::Duration) -> O
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    // The read gets the same overall deadline: a grandchild that still holds
+    // stdout after the program exits must not hold the first-run screen.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stdout.read_to_end(&mut buf);
-        buf
+        let _ = tx.send(buf);
     });
     let start = std::time::Instant::now();
     let status = loop {
@@ -430,7 +433,7 @@ fn run_bounded(cmd: &mut std::process::Command, bound: std::time::Duration) -> O
             Ok(None) if start.elapsed() >= bound => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // Not joined: a grandchild could still hold the pipe open.
+                // The reader is detached: a grandchild could still hold the pipe.
                 return None;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
@@ -441,7 +444,8 @@ fn run_bounded(cmd: &mut std::process::Command, bound: std::time::Duration) -> O
             }
         }
     };
-    let stdout = reader.join().unwrap_or_default();
+    let remaining = bound.saturating_sub(start.elapsed());
+    let stdout = rx.recv_timeout(remaining).ok()?;
     Some(std::process::Output { status, stdout, stderr: Vec::new() })
 }
 
@@ -3636,6 +3640,36 @@ mod tests {
         assert!(out.starts_with("/tmp/node22/bin:"), "node bin first: {}", out);
         assert!(out.contains("/opt/homebrew/bin"), "homebrew missing: {}", out);
         assert!(out.contains("/usr/local/bin"), "/usr/local/bin missing: {}", out);
+    }
+
+    /// Write an executable stub script and make sure no handle to it is open
+    /// before it runs (avoids "text file busy").
+    fn write_stub(dir: &std::path::Path, name: &str, body: &str) {
+        let bin = dir.join(name);
+        std::fs::write(&bin, body).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_hanging_lookup_reports_not_found_within_its_bound() {
+        let dir = TempDir::new().unwrap();
+        write_stub(dir.path(), "which", "#!/bin/sh\nexec sleep 30\n");
+        let mut cmd = std::process::Command::new(dir.path().join("which"));
+        let start = std::time::Instant::now();
+        assert!(run_bounded(&mut cmd, std::time::Duration::from_millis(500)).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_cli_that_exits_but_leaves_a_grandchild_holding_stdout_returns_within_its_bound() {
+        let dir = TempDir::new().unwrap();
+        write_stub(dir.path(), "chroxy-fork-cli-8782", "#!/bin/sh\n(sleep 30 &)\necho 'fork-cli 9.9.9'\nexit 0\n");
+        let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
+        let start = std::time::Instant::now();
+        let got = probe_cli_with("chroxy-fork-cli-8782", &path_env);
+        let took = start.elapsed();
+        assert_eq!(got, (true, None));
+        assert!(took < CLI_VERSION_BOUND + std::time::Duration::from_secs(3), "probe took {:?}", took);
     }
 
     #[test]

@@ -78,7 +78,7 @@ const PROBED_PROVIDERS: { key: ProbedProvider; label: string; hint: string }[] =
 ]
 
 /** Registry providers that spawn the `claude` binary (API-key Claude providers do not). */
-const CLAUDE_BINARY_PROVIDERS = ['claude-cli', 'claude-tui', 'claude-sdk']
+const CLAUDE_BINARY_PROVIDERS = ['claude-cli', 'claude-tui', 'claude-sdk', 'claude-channel']
 
 /** Map a registry provider id (`claude-sdk`, `codex`, `gemini`, ...) to its probed CLI, if it needs one. */
 function probedKeyForProvider(provider: string): ProbedProvider | null {

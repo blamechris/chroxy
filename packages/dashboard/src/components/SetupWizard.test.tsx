@@ -284,7 +284,7 @@ describe('SetupWizard', () => {
       expect(screen.getByTestId('setup-wizard-finish')).toBeEnabled()
     })
 
-    it.each(['claude-cli', 'claude-tui', 'claude-sdk'])('marks the Claude CLI row default for %s', async (id) => {
+    it.each(['claude-cli', 'claude-tui', 'claude-sdk', 'claude-channel'])('marks the Claude CLI row default for %s', async (id) => {
       useConnectionStore.setState({ defaultProvider: id, defaultProviderSource: 'user' })
       setupTauriMock({ setupState: FIRST_RUN, dependencies: PASSING_DEPS })
       render(<SetupWizard />)
@@ -321,6 +321,9 @@ describe('SetupWizard tap targets (#8782)', () => {
         const minHeight = Number.parseFloat(getComputedStyle(screen.getByTestId(id)).minHeight)
         expect(minHeight >= 44, `${id}: min-height resolved to ${minHeight}`).toBe(true)
       }
+      // WebKit ignores min-height on a native select: it must be restyled.
+      const select = getComputedStyle(screen.getByTestId('setup-wizard-tunnel-mode')) as CSSStyleDeclaration & { webkitAppearance?: string }
+      expect(select.appearance || select.webkitAppearance, 'select appearance').toBe('none')
       for (const id of ['setup-wizard-recheck', 'setup-wizard-finish']) {
         const minWidth = Number.parseFloat(getComputedStyle(screen.getByTestId(id)).minWidth)
         expect(minWidth >= 44, `${id}: min-width resolved to ${minWidth}`).toBe(true)
