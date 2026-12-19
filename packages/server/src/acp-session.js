@@ -643,6 +643,9 @@ export function createAcpSessionClass(rawEntry) {
       const text = update?.content?.type === 'text' ? update.content.text : ''
       if (!text) return
       const t = this._activeTurn
+      // #9821: the reasoning that came before this text ends here, so history (which
+      // records a stream when it ends) lists the Thought row above the reply, as live.
+      this._endThinkingBlock(t)
       if (!t.didStreamStart) {
         t.didStreamStart = true
         this.emit('stream_start', { messageId: t.messageId })
@@ -650,12 +653,24 @@ export function createAcpSessionClass(rawEntry) {
       this.emit('stream_delta', { messageId: t.messageId, delta: text })
     }
 
+    /**
+     * End the open reasoning block, if any. A later thought chunk opens a new block
+     * under a fresh id, so one turn that thinks, answers and thinks again reads in
+     * that order after a rebuild.
+     */
+    _endThinkingBlock(t) {
+      if (!t?.thinkingMessageId) return
+      this.emit('stream_end', { messageId: t.thinkingMessageId })
+      t.thinkingMessageId = null
+      t.thinkingBlocks = (t.thinkingBlocks || 0) + 1
+    }
+
     _onAgentThoughtChunk(update) {
       const text = update?.content?.type === 'text' ? update.content.text : ''
       if (!text) return
       const t = this._activeTurn
       if (!t.thinkingMessageId) {
-        t.thinkingMessageId = `${t.messageId}-thinking`
+        t.thinkingMessageId = t.thinkingBlocks ? `${t.messageId}-thinking-${t.thinkingBlocks}` : `${t.messageId}-thinking`
         this.emit('stream_start', { messageId: t.thinkingMessageId, thinking: true })
       }
       this.emit('stream_delta', { messageId: t.thinkingMessageId, delta: text, thinking: true })
@@ -676,6 +691,8 @@ export function createAcpSessionClass(rawEntry) {
       const toolUseId = update?.toolCallId
       if (typeof toolUseId !== 'string' || toolUseId.length === 0) return
       const t = this._activeTurn
+      // #9821: reasoning that preceded the tool call is complete; end it so history lists it above the tool row.
+      this._endThinkingBlock(t)
       if (!t.openToolCalls) t.openToolCalls = new Set()
       t.openToolCalls.add(toolUseId)
       this._rememberToolCallContent(t, toolUseId, update.content)
@@ -743,8 +760,10 @@ export function createAcpSessionClass(rawEntry) {
 
     _closeOpenStreams(t) {
       if (!t) return
+      // #9821: reasoning first. History records a stream when it ends, so ending the
+      // reply first listed it above its own Thought row after a rebuild.
+      this._endThinkingBlock(t)
       if (t.didStreamStart) this.emit('stream_end', { messageId: t.messageId })
-      if (t.thinkingMessageId) this.emit('stream_end', { messageId: t.thinkingMessageId })
     }
 
     /**
