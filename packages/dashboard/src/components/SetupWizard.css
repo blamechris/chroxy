@@ -177,3 +177,19 @@
   opacity: 0.6;
   cursor: default;
 }
+
+.setup-wizard-dep-default {
+  font-size: 12px;
+  opacity: 0.75;
+}
+
+.setup-wizard-note {
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.4;
+  opacity: 0.8;
+}
+
+.setup-wizard-note--warn {
+  opacity: 1;
+}

@@ -40,6 +40,9 @@ export interface DependencyCheckResult {
   node22: DependencyStatus
   cloudflared: DependencyStatus
   claude: DependencyStatus
+  /** Absent when talking to a desktop build that predates the Codex/Gemini probes. */
+  codex?: DependencyStatus
+  gemini?: DependencyStatus
 }
 
 /** Invoke a Tauri command (returns null if not in Tauri context) */

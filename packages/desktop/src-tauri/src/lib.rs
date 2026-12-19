@@ -364,6 +364,38 @@ async fn get_qr_code_svg(app: tauri::AppHandle) -> Result<serde_json::Value, Str
     }))
 }
 
+/// Normalise a CLI's `--version` stdout: trimmed text, or `None` when blank.
+fn parse_cli_version(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+/// Probe a provider CLI on PATH: `which`/`where <name>`, then `<path> --version`.
+fn probe_cli(name: &str) -> (bool, Option<String>) {
+    #[cfg(unix)]
+    let which_cmd = "which";
+    #[cfg(windows)]
+    let which_cmd = "where";
+    match std::process::Command::new(which_cmd).arg(name).output() {
+        Ok(output) if output.status.success() => {
+            // `where` may print several matches; use the first.
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let path = stdout.lines().next().unwrap_or("").trim().to_string();
+            let version = std::process::Command::new(&path)
+                .arg("--version")
+                .output()
+                .ok()
+                .and_then(|o| parse_cli_version(&o.stdout));
+            (true, version)
+        }
+        _ => (false, None),
+    }
+}
+
 #[tauri::command]
 fn check_dependencies() -> serde_json::Value {
     // Check Node 22
@@ -383,24 +415,10 @@ fn check_dependencies() -> serde_json::Value {
     // Check cloudflared
     let cloudflared_found = server::ServerManager::check_cloudflared();
 
-    // Check claude CLI
-    #[cfg(unix)]
-    let which_cmd = "which";
-    #[cfg(windows)]
-    let which_cmd = "where";
-    let claude_result = std::process::Command::new(which_cmd).arg("claude").output();
-    let (claude_found, claude_version) = match claude_result {
-        Ok(output) if output.status.success() => {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let version = std::process::Command::new(&path)
-                .arg("--version")
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-            (true, version)
-        }
-        _ => (false, None),
-    };
+    // Provider CLIs (any one is enough; none is required by the daemon itself)
+    let (claude_found, claude_version) = probe_cli("claude");
+    let (codex_found, codex_version) = probe_cli("codex");
+    let (gemini_found, gemini_version) = probe_cli("gemini");
 
     serde_json::json!({
         "node22": {
@@ -414,6 +432,14 @@ fn check_dependencies() -> serde_json::Value {
         "claude": {
             "found": claude_found,
             "version": claude_version,
+        },
+        "codex": {
+            "found": codex_found,
+            "version": codex_version,
+        },
+        "gemini": {
+            "found": gemini_found,
+            "version": gemini_version,
         },
     })
 }
@@ -3511,6 +3537,18 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
+
+    #[test]
+    fn parse_cli_version_trims_and_rejects_blank_output() {
+        assert_eq!(parse_cli_version(b"codex-cli 0.154.0\n"), Some("codex-cli 0.154.0".to_string()));
+        assert_eq!(parse_cli_version(b"  \n"), None);
+        assert_eq!(parse_cli_version(b""), None);
+    }
+
+    #[test]
+    fn probe_cli_reports_a_missing_binary_as_not_found() {
+        assert_eq!(probe_cli("chroxy-no-such-provider-cli-8782"), (false, None));
+    }
 
     #[test]
     fn caller_may_hand_off_is_the_apps_own_page_only() {
