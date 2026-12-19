@@ -1,6 +1,6 @@
 # Release Signing
 
-The release workflow requires a notarized macOS app and a DMG, both signed with Developer ID, a valid Windows Authenticode signature, and a verified updater feed before it publishes a tagged release. A manual branch dispatch builds and uploads diagnostic artifacts and smoke-tests the container locally on the runner. The signing steps report which credentials were available.
+The release workflow requires a notarized macOS app and a DMG, both signed with Developer ID, a valid Windows Authenticode signature (when Authenticode signing is configured), and a verified updater feed (when updater signing is configured) before it publishes a tagged release. A manual branch dispatch builds and uploads diagnostic artifacts and smoke-tests the container locally on the runner. The signing steps report which credentials were available.
 
 ## Tauri updater signing (cross-platform)
 
@@ -27,6 +27,8 @@ There is no `.msi.zip` (that is the `"v1Compatible"` layout). A `.sig` file is t
 ### Cross-platform feed assembly
 
 `cargo tauri build` writes the payload and its `.sig` but **never** a `latest.json` (that file comes from `tauri-action` or by hand). So each desktop job builds its own fragment with `scripts/build-updater-feed.mjs` from the payload and `.sig`, pointing at the tag's release asset (`https://github.com/<repo>/releases/download/v<version>/<file>`), then verifies it in-job (see below). Asset file names must stay within `[A-Za-z0-9._-]`: GitHub renames other characters on upload, which would make the feed URL a 404, and `build-updater-feed.mjs` refuses them. Each fragment contains only the platform entries that job built. The `verify-updater` job downloads the two platform artifacts from the same run. It requires one feed from each build and merges them into `latest.json` with the `darwin-aarch64`, `darwin-x86_64`, and `windows-x86_64` entries. The GitHub release attaches that verified feed for installed clients.
+
+**Updater signing is all or nothing per release.** The `Decide updater feed mode` step reads each desktop job's `updater_signed` output. If both builds had `TAURI_SIGNING_PRIVATE_KEY` and a non-empty `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, every feed check above is mandatory. If neither did, the job logs a warning, skips the feed checks, and the GitHub release attaches the DMG and MSI only, so installed apps are not offered that release. If the two builds disagree, the job fails.
 
 ### Release-time verification gate
 

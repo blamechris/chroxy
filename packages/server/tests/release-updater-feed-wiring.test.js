@@ -51,10 +51,13 @@ const STEP_NAMES = {
   merge: 'Merge Tauri updater feeds',
   verify: 'Verify merged updater feed',
   release: 'Create GitHub Release',
+  releaseBare: 'Create GitHub Release (installers only)',
+  mode: 'Decide updater feed mode',
 }
 
 const REPO = 'octo/chroxy'
 const TAG_ONLY = "startsWith(github.ref, 'refs/tags/v')"
+const FEED_SIGNED = `${TAG_ONLY} && steps.mode.outputs.signed == 'true'`
 const MAC_DIR = 'packages/desktop/src-tauri/target/universal-apple-darwin/release/bundle/macos'
 const WIN_REL = 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi'
 const WIN_DIR = `packages/desktop/${WIN_REL}`
@@ -108,7 +111,7 @@ function sandbox() {
     mkdirSync(join(full, '..'), { recursive: true })
     writeFileSync(full, text)
   }
-  return { dir, bin, touch, rec: join(dir, 'rec.txt'), ghEnv: join(dir, 'github_env.txt') }
+  return { dir, bin, touch, rec: join(dir, 'rec.txt'), ghEnv: join(dir, 'github_env.txt'), ghOut: join(dir, 'github_output.txt') }
 }
 
 /** Execute a step's run block. Returns {status, stdout, stderr, calls, ghEnv}. */
@@ -117,6 +120,7 @@ function exec(step, sb, { cwd = '.', env = {} } = {}) {
   assert.ok(run, 'step has a run block')
   writeFileSync(sb.rec, '')
   writeFileSync(sb.ghEnv, '')
+  writeFileSync(sb.ghOut, '')
   const r = spawnSync('bash', ['-e', '-c', run], {
     cwd: join(sb.dir, cwd),
     encoding: 'utf8',
@@ -126,13 +130,14 @@ function exec(step, sb, { cwd = '.', env = {} } = {}) {
       HOME: sb.dir,
       REC: sb.rec,
       GITHUB_ENV: sb.ghEnv,
+      GITHUB_OUTPUT: sb.ghOut,
       GITHUB_REPOSITORY: REPO,
       STUB_VERSION: '1.2.3',
       ...env,
     },
   })
   const calls = readFileSync(sb.rec, 'utf8').split('---\n').filter(Boolean).map((c) => c.split('\n').filter((l) => l !== ''))
-  return { status: r.status, stdout: r.stdout, stderr: r.stderr, calls, ghEnv: readFileSync(sb.ghEnv, 'utf8') }
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr, calls, ghEnv: readFileSync(sb.ghEnv, 'utf8'), ghOut: readFileSync(sb.ghOut, 'utf8') }
 }
 
 const hasPair = (args, flag, value) => args.some((a, i) => a === flag && args[i + 1] === value)
@@ -164,7 +169,7 @@ export function issuesFor(jobs) {
   }
   order(win, win.id, STEP_NAMES.sign, STEP_NAMES.winSignature, STEP_NAMES.resign, STEP_NAMES.winFeed, STEP_NAMES.upload)
   order(mac, mac.id, 'Build Tauri app (universal)', STEP_NAMES.macSignature, STEP_NAMES.macFeed, STEP_NAMES.upload)
-  order(gate, gate.id, STEP_NAMES.fetchMac, STEP_NAMES.fetchWin, STEP_NAMES.inventory, STEP_NAMES.merge, STEP_NAMES.verify, STEP_NAMES.uploadVerified)
+  order(gate, gate.id, STEP_NAMES.mode, STEP_NAMES.inventory, STEP_NAMES.merge, STEP_NAMES.verify, STEP_NAMES.uploadVerified)
   order(rel, rel.id, STEP_NAMES.fetchVerified, STEP_NAMES.release)
   if (issues.length) return issues
 
@@ -182,7 +187,7 @@ export function issuesFor(jobs) {
   }
   for (const [job, stepNames] of [
     [mac, [STEP_NAMES.macSignature]],
-    [gate, [STEP_NAMES.fetchMac, STEP_NAMES.fetchWin, STEP_NAMES.inventory, STEP_NAMES.merge, STEP_NAMES.verify, STEP_NAMES.uploadVerified]],
+    [gate, [STEP_NAMES.mode, STEP_NAMES.fetchMac, STEP_NAMES.fetchWin]],
     [docker, [STEP_NAMES.login]],
   ]) {
     for (const name of stepNames) {
@@ -202,6 +207,41 @@ export function issuesFor(jobs) {
     }
     const ignoreErrors = step && stepInput(step, 'continue-on-error')
     if (ignoreErrors && ignoreErrors !== 'false') issues.push(`${win.id}: "${STEP_NAMES.winSignature}" must fail the job on error`)
+  }
+  // The feed checks are mandatory whenever updater signing is on in both desktop builds,
+  // and only then: with it off in both, the release ships the installers alone.
+  for (const name of [STEP_NAMES.inventory, STEP_NAMES.merge, STEP_NAMES.verify, STEP_NAMES.uploadVerified]) {
+    const step = stepNamed(gate, name)
+    if ((step && stepInput(step, 'if')) !== FEED_SIGNED) issues.push(`${gate.id}: "${name}" must run only for release tags when the updater feed is signed`)
+    const ignoreErrors = step && stepInput(step, 'continue-on-error')
+    if (ignoreErrors && ignoreErrors !== 'false') issues.push(`${gate.id}: "${name}" must fail the job on error`)
+  }
+  for (const [name, want] of [[STEP_NAMES.fetchVerified, 'true'], [STEP_NAMES.release, 'true'], [STEP_NAMES.releaseBare, 'false']]) {
+    const step = stepNamed(rel, name)
+    if ((step && stepInput(step, 'if')) !== `needs.${gate.id}.outputs.signed == '${want}'`) {
+      issues.push(`${rel.id}: "${name}" must run only when the updater feed signed output is '${want}'`)
+    }
+  }
+  if (stepWithInput(stepNamed(rel, STEP_NAMES.releaseBare), 'files') !== 'artifacts/macos/dmg/*.dmg\nartifacts/windows/msi/*.msi') {
+    issues.push(`${rel.id}: "${STEP_NAMES.releaseBare}" must attach exactly the DMG and MSI`)
+  }
+  for (const [label, j] of [['desktop-macos', mac], ['desktop-windows', win]]) {
+    if (!/steps\.signing_env\.outputs\.updater/.test(j.body.join('\n'))) issues.push(`${label}: must expose updater_signed from the signing env step`)
+  }
+  {
+    const step = stepNamed(gate, STEP_NAMES.mode)
+    const mode = (mac, win) => {
+      const sb = sandbox()
+      try {
+        return exec(step, sb, { env: { MAC_SIGNED: mac, WIN_SIGNED: win } })
+      } finally {
+        rmSync(sb.dir, { recursive: true, force: true })
+      }
+    }
+    for (const [mac, win, status, out] of [['true', 'true', 0, 'signed=true\n'], ['false', 'false', 0, 'signed=false\n'], ['true', 'false', 1, ''], ['false', 'true', 1, ''], ['', '', 1, ''], ['true', '', 1, '']]) {
+      const r = mode(mac, win)
+      if (r.status !== status || r.ghOut !== out) issues.push(`${gate.id} mode (mac='${mac}', win='${win}'): exit ${r.status} wrote ${JSON.stringify(r.ghOut)}, want exit ${status} ${JSON.stringify(out)}`)
+    }
   }
   const imagePushes = docker.steps.filter(stepPublishesImage)
   if (imagePushes.length === 0) issues.push('docker: no publishing step found')
@@ -624,6 +664,10 @@ function Get-AuthenticodeSignature {
     ['the Windows signature check is disabled for tags', (t) => replaceAfter(t, `- name: ${STEP_NAMES.winSignature}`, TAG_ONLY, 'false'), /Verify Windows Authenticode signature.*must run only for release tags/],
     ['the Windows signature check runs without signing enabled', (t) => replaceAfter(t, `- name: ${STEP_NAMES.winSignature}`, " && env.SIGN_ENABLED == 'true'", ''), /Verify Windows Authenticode signature.*must run only for release tags when Authenticode signing is enabled/],
     ['the Windows signature check always passes', (t) => replaceAfter(t, `- name: ${STEP_NAMES.winSignature}`, "        shell: pwsh", "        continue-on-error: true\n        shell: pwsh"), /Verify Windows Authenticode signature.*must fail the job on error/],
+    ['the signed-feed verifier no longer depends on the mode', (t) => inVerifyStep(t, " && steps.mode.outputs.signed == 'true'", ''), /Verify merged updater feed.*must run only for release tags when the updater feed is signed/],
+    ['mixed updater signing is accepted', (t) => replaceAfter(t, '            echo "::error::Updater signing differs', 'exit 1', 'exit 0'), /mode \(mac='true', win='false'\)/],
+    ['an unsigned release still requires the feed download', (t) => replaceAfter(t, `- name: ${STEP_NAMES.fetchVerified}`, "if: needs.verify-updater.outputs.signed == 'true'", "if: startsWith(github.ref, 'refs/tags/v')"), /Download verified updater feed.*must run only when the updater feed signed output is 'true'/],
+    ['the installers-only release also publishes on a signed feed', (t) => replaceAfter(t, `- name: ${STEP_NAMES.releaseBare}`, "signed == 'false'", "signed != 'x'"), /installers only.*must run only when the updater feed signed output is 'false'/],
     ['verify step renamed away', (t) => t.replace(`- name: ${STEP_NAMES.resign}`, '- name: Something else'), /not found/],
   ]
 
