@@ -211,8 +211,7 @@ export interface SessionListPatches {
 /**
  * Reference-comparison-friendly equality check for two
  * {@link CumulativeUsage} snapshots. Returns `true` when both are non-null
- * and all six tracked fields (`inputTokens`, `outputTokens`,
- * `cacheReadTokens`, `cacheCreationTokens`, `costUsd`, `turnsBilled`) match.
+ * and all counters, cost and the optional approximation flag match.
  *
  * Two nulls return `false` — there is no current snapshot to short-circuit
  * against, so the caller would apply the (also-null) candidate as a no-op
@@ -233,6 +232,7 @@ export function cumulativeUsageEquals(
     a.cacheReadTokens === b.cacheReadTokens &&
     a.cacheCreationTokens === b.cacheCreationTokens &&
     a.costUsd === b.costUsd &&
+    a.costApproximate === b.costApproximate &&
     a.turnsBilled === b.turnsBilled
   )
 }

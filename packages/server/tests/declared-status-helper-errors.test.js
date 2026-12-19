@@ -27,10 +27,12 @@ function harness() {
   manager.setDeclaredStatus('s', { state: 'blocked', summary: 'Keep', decision: 'Keep' })
   const errors = []
   session.on('error', (data) => errors.push(data))
+  const savedState = () => JSON.parse(readFileSync(stateFilePath, 'utf8'))
   return {
     session, manager, errors,
     entry: () => manager.getSession('s'),
-    saved: () => JSON.parse(readFileSync(stateFilePath, 'utf8')).sessions[0],
+    saved: () => savedState().sessions[0],
+    savedState,
     close() { manager.destroyAll(); rmSync(dir, { recursive: true, force: true }) },
   }
 }
@@ -44,7 +46,7 @@ function oversizedAssistant(session) {
   }
 }
 
-test('current SDK oversized helper error vetoes its own declaration and preserves accounting', async () => {
+test('current SDK oversized helper error vetoes its own declaration and preserves accounting', async (t) => {
   const h = harness()
   let origin
   try {
@@ -53,7 +55,9 @@ test('current SDK oversized helper error vetoes its own declaration and preserve
       yield oversizedAssistant(h.session)
       yield result(0.01)
     })()
+    const writes = t.mock.method(h.manager._persistence, 'serializeState')
     await h.session.sendMessage('active oversized error')
+    assert.equal(writes.mock.calls.at(-1)?.arguments[1]?.durable, true)
     const error = h.errors.find((entry) => entry.message?.includes('Tool input too large'))
     assert.ok(error, 'the real oversized tool guard must have emitted its error')
     assert.equal(h.entry().declaredStatus.decision, 'Keep', 'own nonrecoverable helper error must discard the candidate')
@@ -61,10 +65,15 @@ test('current SDK oversized helper error vetoes its own declaration and preserve
     assert.equal(error.declarationTurnId, origin)
     assert.equal(h.entry().cumulativeUsage.turnsBilled, 1)
     assert.equal(h.entry().cumulativeUsage.costUsd, 0.01)
+    // Inspect immediately, before a debounce or shutdown can mask a stale flush.
+    const state = h.savedState()
+    assert.equal(state.sessions[0].lastReportedCost, 0.01)
+    assert.equal(state.costs.s, 0.01)
+    assert.deepEqual(state.sessions[0].cumulativeUsage, h.entry().cumulativeUsage)
   } finally { h.close() }
 })
 
-test('late old SDK oversized helper error cannot veto a successor declaration or its accounting', { timeout: 5000 }, async () => {
+test('late old SDK oversized helper error cannot veto a successor declaration or its accounting', { timeout: 5000 }, async (t) => {
   const h = harness(), aSeen = deferred(), releaseA = deferred(), bSeen = deferred(), releaseB = deferred()
   let a, b, originA, originB
   try {
@@ -89,8 +98,11 @@ test('late old SDK oversized helper error cannot veto a successor declaration or
     h.session._handleHardTimeout(originA, false)
     b = h.session.sendMessage('B')
     await bSeen.promise
+    const writes = t.mock.method(h.manager._persistence, 'serializeState')
     releaseA.resolve()
     await a
+    assert.equal(writes.mock.calls.at(-1)?.arguments[1]?.durable, true)
+    assert.equal(h.saved().cumulativeUsage.costApproximate, true)
     const error = h.errors.find((entry) => entry.message?.includes('Tool input too large'))
     assert.ok(error, 'the late old query must actually reach the helper error')
     assert.equal(error.declarationTurnId, originA)
@@ -104,7 +116,8 @@ test('late old SDK oversized helper error cannot veto a successor declaration or
     assert.equal(h.entry().declaredStatus.decision, 'B choice')
     assert.equal(h.saved().declaredStatus.decision, 'B choice')
     assert.equal(h.entry().cumulativeUsage.turnsBilled, 2)
-    assert.equal(h.entry().cumulativeUsage.costUsd, 0.03)
+    assert.equal(h.saved().cumulativeUsage.costApproximate, true, 'only B contributes cost')
+    assert.equal(h.entry().cumulativeUsage.costUsd, 0.02)
   } finally {
     releaseA.resolve(); releaseB.resolve()
     await Promise.allSettled([a, b].filter(Boolean))
@@ -169,7 +182,8 @@ test('late sidecar loss stays session-wide and does not let an old result consum
     assert.equal(h.entry().declaredStatus.decision, 'Keep', 'B completion observes the actual sticky session failure')
     assert.equal(h.saved().declaredStatus.decision, 'Keep')
     assert.equal(h.entry().cumulativeUsage.turnsBilled, 2)
-    assert.equal(h.entry().cumulativeUsage.costUsd, 0.03)
+    assert.equal(h.saved().cumulativeUsage.costApproximate, true, 'only B contributes cost')
+    assert.equal(h.entry().cumulativeUsage.costUsd, 0.02)
   } finally {
     releaseA.resolve(); releaseB.resolve()
     await Promise.allSettled([a, b].filter(Boolean))
