@@ -34,7 +34,7 @@ export interface ContextMenuItem {
    * on the item and for a click with no pointer behind it (`detail === 0`, what
    * assistive technology sends), false for a mouse or touch click.
    */
-  onClick?: (via: { keyboard: boolean }) => void
+  onClick?: (via?: { keyboard: boolean }) => void
   /**
    * Optional "destructive" flag — renders the row in the danger colour so
    * Close/Delete read as risky relative to Duplicate/Reveal. The menu does

@@ -313,7 +313,8 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
         label: 'Close',
         destructive: true,
         separatorAbove: true,
-        onClick: showClose ? ({ keyboard }) => {
+        onClick: showClose ? via => {
+          const keyboard = via?.keyboard === true
           // #9794 — a close chosen from the menu with the keyboard is remembered
           // exactly like Delete on the tab (see pendingCloseFocusRef), so focus
           // lands on the selected tab once the session is gone. A mouse choice
