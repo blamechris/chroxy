@@ -373,6 +373,14 @@ hook cases in `permission-hook-floor.test.js`.
 directory (`<claude config dir>/sessions/*.key` with no `path`) is not inspected.
 `Bash` reaches both families, as it does `.env` (see Known limits).
 
+**The editor's generic writes use the same floor (#8337).** `write_file` and the
+`#` quick-append resolve their target the way the write will open it, then ask
+`isFlooredTarget('Write', ...)`. A floored target answers
+`PROTECTED_PATH_CONFIRM_REQUIRED` (on `write_file_result` / `append_memory_result`) and
+writes nothing, unless the request carries `confirmProtected: true`, which the client
+sends only after the user confirms. The chroxy config-directory refusal (#8331) runs
+first and is never lifted by the flag.
+
 ## 2. Precedence — the floor beats every lenient mode
 
 The floor is checked **before** any short-circuit, on **both** pipelines:
