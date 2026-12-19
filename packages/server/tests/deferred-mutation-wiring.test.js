@@ -45,8 +45,10 @@ describe('handlers pass the connection authority to the work they start', () => 
     const f = flag()
     const grabbed = {}
     const grab = (name) => createSpy((...args) => { grabbed[name] = args[args.length - 1] })
+    // write_file and append_memory also carry a trailing options bag (#8337); the authority is the function.
+    const grabFn = (name) => createSpy((...args) => { grabbed[name] = args.find((a) => typeof a === 'function') })
     const fileOps = {
-      writeFile: grab('write'), appendMemory: grab('append'), gitStage: grab('stage'),
+      writeFile: grabFn('write'), appendMemory: grabFn('append'), gitStage: grab('stage'),
       gitUnstage: grab('unstage'), gitCommit: grab('commit'), gitCreatePR: grab('pr'),
     }
     const ctx = nsCtx({

@@ -157,7 +157,9 @@ describe('appendMemory handler', () => {
   })
 
   it('retains a legacy in-bounds CLAUDE.md symlink destination', { skip: SKIP_NO_SYMLINK }, async t => {
-    const dir = await mkdtemp(join(tmpdir(), 'chroxy-memory-local-link-'))
+    // realpath: the Windows runner's tmpdir has 8.3 short names; the floor resolves links with the sync
+    // realpath (which keeps them), so a link spelled short would read as outside the expanded cwd.
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'chroxy-memory-local-link-')))
     t.after(() => rm(dir, { recursive: true, force: true }))
     await writeFile(join(dir, 'legacy.md'), '# Legacy rules\n')
     await symlink(join(dir, 'legacy.md'), join(dir, 'CLAUDE.md'))
@@ -205,8 +207,8 @@ describe('appendMemory handler', () => {
   })
 
   it('refuses authored-target symlink escapes and a symlink introduced after validation', { skip: SKIP_NO_SYMLINK }, async t => {
-    const dir = await mkdtemp(join(tmpdir(), 'chroxy-memory-authored-link-'))
-    const outsideDir = await mkdtemp(join(tmpdir(), 'chroxy-memory-authored-outside-'))
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'chroxy-memory-authored-link-')))
+    const outsideDir = await realpath(await mkdtemp(join(tmpdir(), 'chroxy-memory-authored-outside-')))
     t.after(() => Promise.all([rm(dir, { recursive: true, force: true }), rm(outsideDir, { recursive: true, force: true })]))
     const outside = join(outsideDir, 'outside.md')
     const authored = join(dir, 'AGENTS.md')

@@ -12,7 +12,8 @@ import { createLogger } from '../logger.js'
 import { isSafeArgvValue } from '../utils/argv-safety.js'
 import { isPathWithin } from '../utils/path-containment.js'
 import { readPinnedHandle, readContainedBytes, assertRegularHandle } from '../utils/regular-file.js'
-import { unresolvablePathError, isConfigDirOrDirectChild, fileOpErrorMessage, clientSafeError, CONFIG_DIR_REFUSAL } from './common.js'
+import { unresolvablePathError, isConfigDirOrDirectChild, fileOpErrorMessage, clientSafeError, CONFIG_DIR_REFUSAL,
+  PROTECTED_PATH_CONFIRM_REQUIRED, PROTECTED_PATH_CONFIRM_MESSAGE, writeNeedsProtectedConfirm } from './common.js'
 
 /**
  * #7957 — refuse a write target that is not a regular file, on the OPENED
@@ -481,7 +482,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
   }
 
   /** Write file content at a given path within the session CWD */
-  async function writeFileContent(ws, requestedPath, content, sessionCwd, isAuthorized) {
+  async function writeFileContent(ws, requestedPath, content, sessionCwd, isAuthorized, opts = {}) {
     if (!sessionCwd) {
       sendFn(ws, {
         type: 'write_file_result',
@@ -574,6 +575,20 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       // BEFORE the mkdir below: a refused write must not create anything either.
       if (await isConfigDirOrDirectChild(absPath)) {
         sendFn(ws, { type: 'write_file_result', path: requestedPath, error: CONFIG_DIR_REFUSAL })
+        return
+      }
+
+      // #8337 — a target on the permission floor needs the client's explicit confirm
+      // (`confirmProtected: true`), the same prompt the agent's tools get. After the
+      // config-directory refusal above, so the flag can never lift that one; before the
+      // mkdir below, so an unconfirmed write creates nothing.
+      if (opts.confirmProtected !== true && writeNeedsProtectedConfirm(cwdReal, absInCwd, absPath)) {
+        sendFn(ws, {
+          type: 'write_file_result',
+          path: requestedPath,
+          error: PROTECTED_PATH_CONFIRM_MESSAGE,
+          code: PROTECTED_PATH_CONFIRM_REQUIRED,
+        })
         return
       }
 
@@ -670,7 +685,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
    * is needed; a race there is benign (a stray/missing separator at worst — the
    * note line itself is always written atomically and in full).
    */
-  async function appendMemory(ws, note, sessionCwd, isAuthorized) {
+  async function appendMemory(ws, note, sessionCwd, isAuthorized, opts = {}) {
     if (!sessionCwd) {
       sendFn(ws, { type: 'append_memory_result', path: null, created: false, error: 'Memory is not available in this mode' })
       return
@@ -739,6 +754,19 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       // Same rule as write_file: generic writes refuse the config directory.
       if (await isConfigDirOrDirectChild(absPath)) {
         sendFn(ws, { type: 'append_memory_result', path: null, created: false, error: CONFIG_DIR_REFUSAL })
+        return
+      }
+
+      // #8337 — same floor as write_file (the memory file can be a link into a floored path).
+      if (opts.confirmProtected !== true && writeNeedsProtectedConfirm(cwdReal, target, absPath)) {
+        sendFn(ws, {
+          type: 'append_memory_result',
+          path: null,
+          created: false,
+          // No client offers a confirm step for quick-append, so the message says where to edit it.
+          error: 'This memory file links to agent configuration, version-control configuration or a secret file. Quick-append will not write to it; open it in the file editor to change it.',
+          code: PROTECTED_PATH_CONFIRM_REQUIRED,
+        })
         return
       }
 

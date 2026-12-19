@@ -133,12 +133,14 @@ export declare const ServerWriteFileResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"write_file_result">;
     path: z.ZodNullable<z.ZodString>;
     error: z.ZodNullable<z.ZodString>;
+    code: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export declare const ServerAppendMemoryResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"append_memory_result">;
     path: z.ZodNullable<z.ZodString>;
     created: z.ZodBoolean;
     error: z.ZodNullable<z.ZodString>;
+    code: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export declare const ServerMemoryStackResultSchema: z.ZodObject<{
     type: z.ZodLiteral<"memory_stack_result">;

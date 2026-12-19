@@ -976,11 +976,13 @@ export declare const WriteFileSchema: z.ZodObject<{
     type: z.ZodLiteral<"write_file">;
     path: z.ZodString;
     content: z.ZodString;
+    confirmProtected: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$loose>;
 export declare const AppendMemorySchema: z.ZodObject<{
     type: z.ZodLiteral<"append_memory">;
     text: z.ZodString;
     sessionId: z.ZodOptional<z.ZodString>;
+    confirmProtected: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$loose>;
 export declare const MemoryReadSchema: z.ZodObject<{
     type: z.ZodLiteral<"memory_read">;
@@ -2022,10 +2024,12 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     type: z.ZodLiteral<"write_file">;
     path: z.ZodString;
     content: z.ZodString;
+    confirmProtected: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$loose>, z.ZodObject<{
     type: z.ZodLiteral<"append_memory">;
     text: z.ZodString;
     sessionId: z.ZodOptional<z.ZodString>;
+    confirmProtected: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$loose>, z.ZodObject<{
     type: z.ZodLiteral<"memory_read">;
     sessionId: z.ZodOptional<z.ZodString>;

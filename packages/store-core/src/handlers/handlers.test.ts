@@ -4222,6 +4222,12 @@ describe('handleWriteFileResult', () => {
   it('preserves empty-string path verbatim', () => {
     expect(handleWriteFileResult({ path: '' })).toEqual({ path: '', error: null })
   })
+
+  it('carries the typed refusal code when present (#8337)', () => {
+    expect(
+      handleWriteFileResult({ path: '/r/.env', error: 'x', code: 'PROTECTED_PATH_CONFIRM_REQUIRED' }),
+    ).toEqual({ path: '/r/.env', error: 'x', code: 'PROTECTED_PATH_CONFIRM_REQUIRED' })
+  })
 })
 
 // ---------------------------------------------------------------------------
