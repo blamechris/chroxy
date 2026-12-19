@@ -157,7 +157,7 @@ describe('Claude running cost totals (#9827)', () => {
     assert.equal(mgr.getSessionCost(id), 0.1 + 0.2 + 0.299999999, 'a genuine small decrease resets')
   })
 
-  it('restores the archived balance, warning, pause and explicit override without replaying monthly spend', async () => {
+  it('rebuilds the archived budget without carrying a resume or replaying monthly spend', async () => {
     const mgr = manager()
     mgr._claudeTranscriptExists = () => true
     const id = mgr.createSession({ name: 'Archived' })
@@ -185,13 +185,16 @@ describe('Claude running cost totals (#9827)', () => {
     assert.equal(mgr.isBudgetPaused(id), true)
     mgr.resumeBudget(id)
     await reopen()
+    assert.equal(mgr.isBudgetPaused(id), true, 'archive restore requires a new resume')
+    mgr.resumeBudget(id)
     turn(mgr, id, 6)
-    assert.equal(mgr.isBudgetPaused(id), false, 'an explicit override survives restore')
+    assert.equal(mgr.isBudgetPaused(id), false)
     assert.equal(mgr.getSessionCost(id), 6)
     assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 6)
   })
 
   for (const { name, limit, override, warned, paused } of [
+    { name: 'unchanged after override', limit: 5, override: true, warned: true, paused: true },
     { name: 'raised after override', limit: 10, override: true, warned: false, paused: false },
     { name: 'raised while paused', limit: 6, override: false, warned: true, paused: false },
     { name: 'lowered after override', limit: 4, override: true, warned: true, paused: true },
@@ -204,6 +207,13 @@ describe('Claude running cost totals (#9827)', () => {
       turn(mgr, id, 5)
       assert.equal(mgr.isBudgetPaused(id), true)
       if (override) mgr.resumeBudget(id)
+      // A live restart preserves the original latches even if the cap changed.
+      // Closing afterwards must not stamp those latches with the new limit.
+      mgr.serializeState()
+      mgr.destroyAll()
+      mgr = manager(limit)
+      mgr.restoreState()
+      assert.equal(mgr.isBudgetPaused(id), !override)
       mgr.destroySession(id)
       await mgr.whenArchiveIdle()
       mgr.destroyAll()
@@ -211,6 +221,8 @@ describe('Claude running cost totals (#9827)', () => {
       mgr = manager(limit)
       mgr._claudeTranscriptExists = () => true
       const [row] = mgr.listArchivedSessions().sessions
+      const { saved: archived } = await mgr._sessionArchive.getSaved(row.archiveId)
+      assert.deepEqual(archived.sessionBudget, { cost: 5 })
       const restored = await mgr.restoreArchivedSession(row.archiveId, 'native')
       assert.equal(restored.ok, true, restored.message)
       assert.equal(mgr.getSessionCost(id), 5)
@@ -264,6 +276,21 @@ describe('Claude running cost totals (#9827)', () => {
     assert.equal(mgr.getSessionCost(id), 2)
     assert.equal(mgr.getSession(id).cumulativeUsage.costUsd, 2)
     assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 2)
+  })
+
+  it('keeps approximate cost visible after restart and later ordered results', () => {
+    let mgr = manager()
+    const id = mgr.createSession({ name: 'Approximate' })
+    turn(mgr, id, 2)
+    const state = mgr.serializeState()
+    mgr.destroyAll()
+    state.sessions[0].cumulativeUsage.costApproximate = true
+    writeFileSync(join(dir, 'sessions.json'), JSON.stringify(state))
+    mgr = manager()
+    mgr.restoreState()
+    turn(mgr, id, 3)
+    assert.equal(mgr.listSessions()[0].cumulativeUsage.costApproximate, true)
+    assert.equal(mgr.getSessionCost(id), 3)
   })
 
   it('persists the baseline across daemon restarts, including a new lower segment', () => {

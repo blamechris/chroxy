@@ -70,6 +70,8 @@ export interface CumulativeUsage {
   cacheReadTokens: number;
   cacheCreationTokens: number;
   costUsd: number;
+  /** The server skipped pricing an overlapping result. */
+  costApproximate?: boolean;
   turnsBilled: number;
 }
 

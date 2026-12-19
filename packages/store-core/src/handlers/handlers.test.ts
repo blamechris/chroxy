@@ -2537,7 +2537,7 @@ describe('cumulativeUsageEquals', () => {
     turnsBilled: 3,
   }
 
-  it('returns true when both snapshots match across all six fields', () => {
+  it('returns true when both snapshots match across all fields', () => {
     expect(cumulativeUsageEquals(base, { ...base })).toBe(true)
   })
 
@@ -2547,6 +2547,7 @@ describe('cumulativeUsageEquals', () => {
     expect(cumulativeUsageEquals(base, { ...base, cacheReadTokens: 11 })).toBe(false)
     expect(cumulativeUsageEquals(base, { ...base, cacheCreationTokens: 6 })).toBe(false)
     expect(cumulativeUsageEquals(base, { ...base, costUsd: 0.13 })).toBe(false)
+    expect(cumulativeUsageEquals(base, { ...base, costApproximate: true })).toBe(false)
     expect(cumulativeUsageEquals(base, { ...base, turnsBilled: 4 })).toBe(false)
   })
 
@@ -5676,6 +5677,7 @@ describe('handleSessionUsage', () => {
           cacheReadTokens: 8000,
           cacheCreationTokens: 200,
           costUsd: 0.0345,
+          costApproximate: true,
           turnsBilled: 3,
         },
       },
@@ -5690,6 +5692,7 @@ describe('handleSessionUsage', () => {
           cacheReadTokens: 8000,
           cacheCreationTokens: 200,
           costUsd: 0.0345,
+          costApproximate: true,
           turnsBilled: 3,
         },
       },

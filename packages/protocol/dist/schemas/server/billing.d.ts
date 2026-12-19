@@ -150,6 +150,7 @@ export declare const ServerSessionUsageSchema: z.ZodObject<{
         cacheReadTokens: z.ZodNumber;
         cacheCreationTokens: z.ZodNumber;
         costUsd: z.ZodNumber;
+        costApproximate: z.ZodOptional<z.ZodBoolean>;
         turnsBilled: z.ZodNumber;
     }, z.core.$strip>;
     agentConnection: z.ZodOptional<z.ZodObject<{

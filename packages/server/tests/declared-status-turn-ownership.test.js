@@ -1,10 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { SessionManager } from '../src/session-manager.js'
 import { BaseSession } from '../src/base-session.js'
+import { addLogListener, removeLogListener } from '../src/logger.js'
 import { SdkSession } from '../src/sdk-session.js'
 import { GeminiSession } from '../src/gemini-session.js'
 const footer = (decision='none', task='Continue tests (reviewer)') => `**Status:**\n- ✅ Verified\n- 🔄 none\n- ⛔ none\n- 🔶 DECISION: ${decision}\n\n**Next:** ⚪ IDLE — ${task}`
@@ -16,7 +17,7 @@ function h(Session=BaseSession) {
   m._sessions.set('s',{session:s,name:'Review',cwd:dir,provider:'claude-sdk',createdAt:Date.now()})
   m._wireSessionEvents('s',s)
   m.setDeclaredStatus('s',{state:'blocked',summary:'Keep',decision:'Keep'})
-  return {s,m, get status(){return m.getSession('s').declaredStatus},close(){m.destroyAll();rmSync(dir,{recursive:true,force:true})}}
+  return {s,m, saved: () => JSON.parse(readFileSync(join(dir, 'state.json'))).sessions[0], get status(){return m.getSession('s').declaredStatus},close(){m.destroyAll();rmSync(dir,{recursive:true,force:true})}}
 }
 const text = t=>({type:'assistant',message:{content:[{type:'text',text:t}]}})
 const result=(extra={})=>({type:'result',subtype:'success',num_turns:1,total_cost_usd:0,duration_ms:1,usage:{},...extra})
@@ -195,6 +196,7 @@ for (const late of [false, true]) test(late
       releaseSnapshot.resolve(); await a
       assert.equal(x.status.decision, 'Successor choice')
       const entry = x.m.getSession('s')
+      assert.equal(entry.cumulativeUsage.costApproximate, true)
       assert.equal(entry.lastReportedCost, 0.02)
       assert.equal(x.m.getSessionCost('s'), 0.02)
       await x.s.sendMessage('C')
@@ -205,6 +207,8 @@ for (const late of [false, true]) test(late
       return
     }
     releaseSnapshot.resolve(); await a
+    assert.equal(x.m.getSessionCost('s'), 0)
+    assert.equal(x.m.getSession('s').cumulativeUsage.costApproximate, true)
     assert.equal(x.s._isBusy, true, 'an old finish must not clear the successor after an await')
     assert.equal(x.status.decision, 'Keep')
     assert.equal(x.m.getSession('s')._pendingDeclaredStatus.decision, 'Successor choice')
@@ -216,66 +220,123 @@ for (const late of [false, true]) test(late
   } finally { releaseSnapshot.resolve(); releaseB.resolve(); await Promise.allSettled([a, b].filter(Boolean)); x.close() }
 })
 
-for (const { name, totals, ids, charges, lifetime } of [
-  { name: 'B resets', totals: [4, 5, 1, 2], ids: ['x', 'x', 'x', 'x'], charges: [4, 1, 1, 1], lifetime: 7 },
-  { name: 'A resets before B climbs past the old baseline', totals: [4, 1, 5, 5], ids: ['x', 'x', 'x', 'x'], charges: [4, 1, 4, 0], lifetime: 9 },
-  { name: 'B starts a distinct conversation', totals: [4, 5, 6, 7], ids: ['x', 'x', 'y', 'y'], charges: [4, 1, 6, 1], lifetime: 12 },
-]) for (const delay of ['snapshot', 'raw result', 'raw result during C']) {
-  test(`SDK reconciles B before A when ${name} (delayed ${delay})`, { timeout: 5000 }, async () => {
-    const x = h(SdkSession), waiting = deferred(), release = deferred()
-    const cStarted = deferred(), releaseC = deferred()
-    let a, c
+// Pin the advertised class, but use the real SDK init and observed-credential
+// correction. No host login or credential lookup is needed.
+class CreditSdkSession extends SdkSession {
+  static resolveAuth() { return { billingClass: 'programmatic-credit' } }
+}
+
+for (const order of ['ABC', 'ACB', 'BAC', 'BCA', 'CAB', 'CBA']) {
+  test(`only C owns cost when superseded SDK results arrive in order ${order}`, { timeout: 5000 }, async () => {
+    const x = h(CreditSdkSession)
+    const started = [deferred(), deferred(), deferred()]
+    const gates = [deferred(), deferred(), deferred()]
+    const turns = []
+    const warnings = [], updates = [], delivered = []
+    const listen = e => {
+      if (e.level === 'warn' && /superseded/i.test(e.message) && /approximate/i.test(e.message)) warnings.push(e)
+    }
+    addLogListener(listen)
     try {
       x.s._processReady = true
       x.s._fetchSupportedModels = () => {}
-      x.m._billingClassFromObservedCredential = () => 'programmatic-credit'
-      const delivered = []
+      const entry = x.m.getSession('s')
+      entry.agentConnection = { provenance: { source: 'legacy' } }
       x.m.on('session_event', ({ event, data }) => {
-        if (event === 'result' && data.usage) delivered.push([data.usage.input_tokens, data.cost])
+        if (event === 'session_usage') updates.push(data.cumulativeUsage)
+        if (event === 'result' && data.usage) delivered.push([data.sessionId, data.cost])
       })
       let ordinal = 0
-      x.s._getContextUsageSnapshot = async () => {
-        if (ordinal === 2 && delay === 'snapshot') { waiting.resolve(); await release.promise }
-        return null
-      }
       x.s._callQuery = () => {
         const i = ordinal++
         const iterator = (async function* () {
-          yield { type: 'system', subtype: 'init', session_id: ids[i] }
-          if (i === 1 && delay !== 'snapshot') { waiting.resolve(); await release.promise }
-          if (i === 3 && delay === 'raw result during C') { cStarted.resolve(); await releaseC.promise }
-          // No result ID: use this query's init, even if B has replaced it.
-          yield result({ total_cost_usd: totals[i], usage: { input_tokens: 2 ** i } })
+          yield { type: 'system', subtype: 'init', session_id: ['x', 'y', 'x', 'x'][i], apiKeySource: 'oauth' }
+          if (i < 3) { started[i].resolve(); await gates[i].promise }
+          yield result({ total_cost_usd: [5, 1, 6, 7][i], usage: { input_tokens: 2 ** i } })
         })()
         iterator.interrupt = async () => {}
         return iterator
       }
-      await x.s.sendMessage('baseline')
+      for (const [i, name] of [...'ABC'].entries()) {
+        turns.push(x.s.sendMessage(name))
+        await started[i].promise
+        if (i < 2) x.s._handleHardTimeout(x.s._currentMessageId, false)
+      }
+      let tokens = 0, approximate = false
+      for (const name of order) {
+        const i = 'ABC'.indexOf(name)
+        const before = [entry.lastReportedCost, entry.lastReportedCostSessionId]
+        gates[i].resolve()
+        await turns[i]
+        tokens += 2 ** i
+        if (name !== 'C') {
+          approximate = true
+          assert.deepEqual([entry.lastReportedCost, entry.lastReportedCostSessionId], before)
+        }
+        assert.deepEqual(delivered.at(-1), [i === 1 ? 'y' : 'x', i === 2 ? 6 : 0])
+        assert.equal(x.s.resumeSessionId, 'x')
+        assert.equal(updates.at(-1).inputTokens, tokens)
+        assert.equal(updates.at(-1).turnsBilled, delivered.length)
+        assert.equal(updates.at(-1).costApproximate, approximate || undefined)
+        assert.equal(x.saved().cumulativeUsage.costApproximate, approximate || undefined)
+      }
+      assert.equal(entry.lastReportedCost, 6)
+      assert.equal(entry.lastReportedCostSessionId, 'x')
+      await x.s.sendMessage('D')
+      assert.equal(warnings.length, 2, 'warn once per superseded result')
+      assert.equal(x.m.getSessionCost('s'), 7)
+      assert.equal(x.m.getMonthlyBudgetStatus().spentUsd, 7)
+      assert.equal(entry.cumulativeUsage.costUsd, 7)
+      assert.equal(entry.cumulativeUsage.turnsBilled, 4)
+      assert.equal(entry.cumulativeUsage.inputTokens, 15)
+      assert.equal(x.m.listSessions()[0].cumulativeUsage.costApproximate, true)
+    } finally {
+      removeLogListener(listen)
+      for (const gate of gates) gate.resolve()
+      await Promise.allSettled(turns)
+      x.close()
+    }
+  })
+}
+
+for (const [aSource, bSource] of [['user', 'oauth'], ['oauth', 'user']]) {
+  test(`superseded ${aSource} result cannot charge the monthly meter under ${bSource}`, { timeout: 5000 }, async () => {
+    const x = h(CreditSdkSession), waiting = deferred(), release = deferred()
+    let a
+    try {
+      x.s._processReady = true
+      x.s._fetchSupportedModels = () => {}
+      x.m.getSession('s').agentConnection = { provenance: { source: 'legacy' } }
+      let ordinal = 0
+      x.s._getContextUsageSnapshot = async () => {
+        if (ordinal === 1) { waiting.resolve(); await release.promise }
+        return null
+      }
+      x.s._callQuery = () => {
+        const i = ++ordinal
+        const iterator = (async function* () {
+          yield { type: 'system', subtype: 'init', session_id: 'conv-' + i, apiKeySource: i === 1 ? aSource : bSource }
+          yield result({ total_cost_usd: i, usage: { input_tokens: i } })
+        })()
+        iterator.interrupt = async () => {}
+        return iterator
+      }
       a = x.s.sendMessage('A')
       await waiting.promise
+      assert.equal(x.s.observedApiKeySource, aSource)
       x.s._handleHardTimeout(x.s._currentMessageId, false)
       await x.s.sendMessage('B')
-      if (delay === 'raw result during C') {
-        c = x.s.sendMessage('C')
-        await cStarted.promise
-      }
+      assert.equal(x.s.observedApiKeySource, bSource)
+      const before = x.m.getMonthlyBudgetStatus()
+      assert.equal(before.spentUsd, bSource === 'oauth' ? 2 : 0)
+      assert.equal(before.turnsBilled, bSource === 'oauth' ? 1 : 0)
       release.resolve()
       await a
-      const entry = x.m.getSession('s')
-      assert.equal(entry.lastReportedCost, totals[2])
-      assert.equal(entry.lastReportedCostSessionId, ids[2])
-      assert.equal(x.m.getSessionCost('s'), lifetime - charges[3])
-      releaseC.resolve()
-      await (c ?? x.s.sendMessage('C'))
-      assert.equal(x.m.getSessionCost('s'), lifetime)
-      assert.equal(x.m.getMonthlyBudgetStatus().spentUsd, lifetime)
-      assert.equal(x.m.getMonthlyBudgetStatus().turnsBilled, 4)
-      assert.equal(entry.cumulativeUsage.costUsd, lifetime)
-      assert.equal(entry.cumulativeUsage.inputTokens, 15)
-      assert.equal(entry.cumulativeUsage.turnsBilled, 4)
-      assert.deepEqual(delivered.map(([tokens]) => tokens), [1, 4, 2, 8])
-      if (delay === 'snapshot') assert.deepEqual(delivered.map(([, cost]) => cost), [4, charges[2], charges[1], charges[3]])
-    } finally { release.resolve(); releaseC.resolve(); await Promise.allSettled([a, c]); x.close() }
+      assert.deepEqual(x.m.getMonthlyBudgetStatus(), before)
+      assert.equal(x.m.getSessionCost('s'), 2)
+      assert.equal(x.m.getSession('s').cumulativeUsage.turnsBilled, 2)
+      assert.equal(x.m.getSession('s').cumulativeUsage.inputTokens, 3)
+    } finally { release.resolve(); await Promise.allSettled([a]); x.close() }
   })
 }
 
@@ -313,7 +374,8 @@ test('late SDK init belongs only to A after B is priced and cannot redirect the 
     assert.equal(x.m.getSession('s').lastReportedCostSessionId, 'B')
     await x.s.sendMessage('C')
     assert.deepEqual(results, ['B', 'A', 'B'])
-    assert.equal(x.m.getSessionCost('s'), 4, 'one dollar from A and three from B')
+    assert.equal(x.m.getSessionCost('s'), 3, 'only the current conversation contributes cost')
+    assert.equal(x.m.getSession('s').cumulativeUsage.costApproximate, true)
     assert.equal(x.m.getSession('s').cumulativeUsage.inputTokens, 6)
     assert.equal(x.m.getSession('s').cumulativeUsage.turnsBilled, 3)
   } finally { release.resolve(); await Promise.allSettled([a]); x.close() }

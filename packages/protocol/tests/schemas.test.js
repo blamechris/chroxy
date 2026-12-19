@@ -2044,10 +2044,11 @@ describe('@chroxy/protocol schemas', () => {
           cacheReadTokens: 0,
           cacheCreationTokens: 0,
           costUsd: 0.001,
-          turnsBilled: 1,
+          turnsBilled: 1, costApproximate: true,
         },
       })
       assert.ok(result.success)
+      assert.equal(result.data.cumulativeUsage?.costApproximate, true)
     })
 
     it('ServerSessionUsageSchema permits omitting sessionId (pre-broadcast shape)', async () => {
@@ -2130,10 +2131,11 @@ describe('@chroxy/protocol schemas', () => {
         name: 'Session 1',
         cumulativeUsage: {
           inputTokens: 100, outputTokens: 50, cacheReadTokens: 0,
-          cacheCreationTokens: 0, costUsd: 0.001, turnsBilled: 1,
+          cacheCreationTokens: 0, costUsd: 0.001, turnsBilled: 1, costApproximate: true,
         },
       })
       assert.ok(result.success)
+      assert.equal(result.data.cumulativeUsage?.costApproximate, true)
       assert.equal(result.data.cumulativeUsage?.costUsd, 0.001)
     })
 

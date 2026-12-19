@@ -206,6 +206,8 @@ export const CumulativeUsageSchema = z.object({
     cacheReadTokens: z.number().int().nonnegative(),
     cacheCreationTokens: z.number().int().nonnegative(),
     costUsd: z.number().finite(),
+    // A superseded query may have incurred spend missing from this total.
+    costApproximate: z.boolean().optional(),
     turnsBilled: z.number().int().nonnegative(),
 });
 /**

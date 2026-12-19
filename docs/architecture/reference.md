@@ -380,18 +380,20 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 The session's `billingClass` (on `session_list`) says whether the figure is a charge: `api-key` and `programmatic-credit` are charges, `subscription` is not. Both badges use `describeCostFigure` / `formatSessionCostBadge` (`@chroxy/store-core`): a subscription figure renders as `≈$x` labelled "API-rate equivalent", and the tooltip / breakdown sheet names the source and billing class. A missing `billingClass` stays neutral.
 
 SessionManager saves the last priced total and its provider conversation ID.
-A fresh conversation or a genuine decrease starts a new segment. Each SDK
-query keeps its own conversation ID and reports its raw total before waiting
-for background tasks or a context snapshot. If a newer result finishes first,
-the manager accounts for both observations in query order. When even the raw
-total arrives late, it recomputes the two adjacent changes and adds only the
-spend missing from the earlier estimate. Each turn's tokens count once.
+A fresh conversation or a genuine decrease starts a new segment. A decrease
+within floating-point rounding tolerance leaves the higher baseline intact.
+Each SDK query keeps its own conversation ID. Once a newer query starts, an
+older query's result counts its tokens and billed turn once and contributes
+zero cost. It cannot change the baseline, resume locator or monthly meter.
+An overlap can therefore undercount spend. The server logs one warning per
+superseded result and persists `cumulativeUsage.costApproximate: true` for
+the rest of the session, including `session_usage` updates and session lists.
 
 Native archive restore keeps the session balance without adding past spend to
-the monthly meter again. A manual resume applies only to the original budget
-limit. If the limit changed or the archive lacks the old limit, the restored
-balance determines whether the session has reached the warning or pause
-threshold. Removing the limit clears both.
+the monthly meter again. It recomputes warning, exceeded and paused state from
+the balance and current limit. With no limit all three clear. An explicit
+budget resume does not survive archive restore, even under an unchanged limit.
+Ordinary daemon restarts retain their existing budget state.
 
 **Upgrading older snapshots (#9827).** Existing lifetime totals stay as recorded,
 including any past overcount. When a snapshot predates the saved baseline, the

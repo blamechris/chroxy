@@ -27,7 +27,6 @@ import { readSessionContext } from './session-context.js'
 import { parseDuration, isOperatorTimeoutInRange } from './duration.js'
 import { SessionLockManager } from './session-lock.js'
 import { CostBudgetManager } from './cost-budget-manager.js'
-import { runningCostStep, SdkTurnCosts } from './running-cost.js'
 import { SessionStatePersistence } from './session-state-persistence.js'
 import { SessionTimeoutManager, formatIdleDuration } from './session-timeout-manager.js'
 import { ContainerLivenessMonitor } from './container-liveness-monitor.js'
@@ -4251,9 +4250,8 @@ export class SessionManager extends EventEmitter {
         // `cumulativeUsage` field. Older state files (pre-#4089) restore
         // as null — restoreState seeds an all-zero block in that case.
         cumulativeUsage: entry.cumulativeUsage || null,
-        // A detached entry (archive or failed restore) travels without the
-        // top-level budget maps, including any explicit resume after a pause.
-        sessionBudget: this._costBudget.serializeSession(id),
+        // Detached entries travel without the daemon's top-level budget maps.
+        sessionBudget: { cost: this.getSessionCost(id) },
         // Keep the provider baseline separate from our lifetime accumulator:
         // a fresh conversation can reset the former without resetting spend.
         lastReportedCost: Number.isFinite(entry.lastReportedCost) ? entry.lastReportedCost : null,
@@ -4618,6 +4616,7 @@ export class SessionManager extends EventEmitter {
             // legitimately negative for a refund / credit adjustment (#4099).
             costUsd: Number.isFinite(u.costUsd) ? u.costUsd : 0,
             turnsBilled: toWireCount(u.turnsBilled),
+            ...(u.costApproximate === true ? { costApproximate: true } : {}),
           }
         }
         if (saved.costThresholdNotified === true) {
@@ -5461,7 +5460,10 @@ export class SessionManager extends EventEmitter {
         }
         try {
           const restoredId = this._attemptRestoreOne(saved, true)
-          this._costBudget.restoreSession(restoredId, saved.sessionBudget, saved.cumulativeUsage?.costUsd)
+          // Older archives have only cumulative usage. Ignore any previously
+          // saved latches and evaluate the balance against today's limit.
+          const balance = Number.isFinite(saved.sessionBudget?.cost) ? saved.sessionBudget.cost : saved.cumulativeUsage?.costUsd
+          this._costBudget.restoreSessionBalance(restoredId, balance)
           // CONFIRMED durable (file AND directory entry fsync'd): the archive copy is
           // released next, so the state file must really hold the restored session
           // before the record goes.
@@ -5854,7 +5856,7 @@ export class SessionManager extends EventEmitter {
 
       try {
         const restoredId = this._attemptRestoreOne(saved, true)
-        if (saved.sessionBudget) this._costBudget.restoreSession(restoredId, saved.sessionBudget)
+        if (saved.sessionBudget) this._costBudget.restoreSessionBalance(restoredId, saved.sessionBudget.cost)
         this._flushPersistOrWarn(restoredId)
         // Grab the settle promise NOW, synchronously, while the entry is still
         // mapped: a start() that rejects re-parks the session and drops it from
@@ -6946,24 +6948,9 @@ export class SessionManager extends EventEmitter {
    * Handles both CliSession and PtySession events.
    */
   _wireSessionEvents(sessionId, session) {
-    const sdkCosts = new SdkTurnCosts()
-    const accountTurn = data => {
-      const entry = this._sessions.get(sessionId)
-      if (!entry || entry.session !== session) return
-      const priced = Number.isFinite(data?.cost)
-      if (priced) this._trackCost(sessionId, data.cost, session.currentModel || entry.model || null)
-      if (priced || Number.isFinite(data?.usage?.input_tokens)) this._trackUsage(sessionId, data)
-    }
-    session.on('sdk_cost_observation', data => sdkCosts.observe(data))
-    session.on('sdk_turn_end', ({ turnSeq }) => sdkCosts.end(turnSeq))
     session.on('declaration_turn', (data) => {
       const entry = this._sessions.get(sessionId)
       if (!entry || entry._destroying || typeof data?.declarationTurnId !== 'string') return
-      if (Number.isSafeInteger(data.costTurnSeq) && RUNNING_COST_PROVIDERS.has(entry.provider || this._providerType)) {
-        sdkCosts.begin(data.costTurnSeq, {
-          sessionId: entry.lastReportedCostSessionId, cost: entry.lastReportedCost,
-        })
-      }
       entry._declarationTurnId = data.declarationTurnId
       delete entry._pendingDeclaredStatus
     })
@@ -7074,20 +7061,16 @@ export class SessionManager extends EventEmitter {
           : emitted
         // Normalize once, before history, forwarding, budgets and usage consume
         // this turn. The provider-owned payload remains untouched.
+        const owner = this._sessions.get(sessionId)
+        // The SDK tags the result with the original query ID even after an
+        // await. Once a newer query starts, neither its baseline nor its
+        // credential can be used to price the previous query.
+        const superseded = event === 'result' && typeof timedData?.declarationTurnId === 'string' &&
+          !ownsDeclarationEvent(owner, timedData)
         let data = timedData
-        let sdkAccounted = false
-        if (event === 'result' && Number.isSafeInteger(timedData?.costTurnSeq)) {
-          const { costTurnSeq, ...result } = timedData
-          const entry = this._sessions.get(sessionId)
-          const delta = sdkCosts.settle(costTurnSeq, (charge, baseline) => {
-            if (baseline && entry?.session === session) {
-              entry.lastReportedCost = baseline.cost
-              entry.lastReportedCostSessionId = baseline.sessionId
-            }
-            accountTurn(charge)
-          })
-          sdkAccounted = delta !== null
-          data = sdkAccounted ? { ...result, cost: delta } : result
+        if (superseded) {
+          data = { ...timedData, cost: 0 }
+          sessionLog.warn('Skipped cost for a superseded SDK result. Session cost is approximate.')
         } else if (event === 'result' || event === 'error' || event === 'ready') {
           data = this._normalizeTurnCost(sessionId, event, timedData)
         }
@@ -7157,15 +7140,17 @@ export class SessionManager extends EventEmitter {
         //     `result` carries `cost: null` AND `usage: null`, so BOTH gates
         //     filter it. The `error` half is plain stream-stall metadata
         //     (no cost / no usage field), also filtered by both gates.
-        //   - Overlapping SDK queries: settle() above can account an earlier
-        //     query before its decorated result arrives. Use its saved delta
-        //     for history and forwarding without billing that turn again.
+        //   - Superseded SDK results count their own tokens and billed
+        //     turn, without posting a charge to either budget.
         //
         // Number.isFinite also guards against NaN / Infinity (provider
         // bugs) poisoning cumulative totals or triggering spurious budget
         // events (#4088 review).
         const priced = (event === 'result' || event === 'error') && Number.isFinite(data?.cost)
-        if (!sdkAccounted && (event === 'result' || event === 'error')) accountTurn(data)
+        if (owner?.session === session && (event === 'result' || event === 'error')) {
+          if (priced && !superseded) this._trackCost(sessionId, data.cost, session.currentModel || owner.model || null)
+          if (priced || Number.isFinite(data?.usage?.input_tokens)) this._trackUsage(sessionId, data, { superseded })
+        }
         this._recordHistory(sessionId, event, data)
         // #8259: the turn's terminal outcome has been emitted. Clear the persisted
         // in-flight flag HERE, whatever the provider process does next: a subprocess
@@ -7404,9 +7389,14 @@ export class SessionManager extends EventEmitter {
     }
     if (!priced) return data
     entry.lastReportedCostSessionId = conversationId || entry.lastReportedCostSessionId || null
-    const { delta, baseline } = runningCostStep({ cost: entry.lastReportedCost }, { cost: data.cost })
-    entry.lastReportedCost = baseline.cost
-    return { ...data, cost: delta }
+    const previous = entry.lastReportedCost ?? 0
+    // Preserve the higher baseline on a rounding step. A real decrease
+    // starts a fresh segment even if the provider reused the same ID.
+    if (data.cost < previous && previous - data.cost <= Number.EPSILON * previous) {
+      return { ...data, cost: 0 }
+    }
+    entry.lastReportedCost = data.cost
+    return { ...data, cost: data.cost < previous ? data.cost : data.cost - previous }
   }
 
   /**
@@ -7460,13 +7450,15 @@ export class SessionManager extends EventEmitter {
    * lazily initialize on first use so subsequent calls accumulate.
    * @param {string} sessionId
    * @param {{ usage?: object, cost?: number }} resultData
+   * @param {{ superseded?: boolean }} [options] Skip monthly billing for a replaced SDK turn.
    */
-  _trackUsage(sessionId, resultData) {
+  _trackUsage(sessionId, resultData, { superseded = false } = {}) {
     const entry = this._sessions.get(sessionId)
     if (!entry) return
     if (!entry.cumulativeUsage) entry.cumulativeUsage = makeZeroCumulativeUsage()
     const u = resultData?.usage || {}
     const acc = entry.cumulativeUsage
+    if (superseded) acc.costApproximate = true
     // #5115: coerce each delta defensively before accumulating. Plain
     // `Number(x) || 0` does NOT reject Infinity (Infinity is truthy), so a
     // provider bug that reports Infinity tokens / cost would poison the
@@ -7530,7 +7522,7 @@ export class SessionManager extends EventEmitter {
     // (claude-cli/sdk on/after the 2026-06-15 era). The era gate is implicit:
     // billingClass only resolves to PROGRAMMATIC_CREDIT post-boundary. Broadcast
     // the updated meter to ALL clients (it's per-machine, not per-session).
-    if (billingClass === BILLING_CLASSES.PROGRAMMATIC_CREDIT) {
+    if (!superseded && billingClass === BILLING_CLASSES.PROGRAMMATIC_CREDIT) {
       // Pass the RAW cost (not finiteCost-coerced) so recordSpend's own
       // Number.isFinite guard drops a non-finite turn entirely — coercing to 0
       // here would still bump turnsBilled for a turn with no real cost.

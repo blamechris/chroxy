@@ -1345,7 +1345,7 @@ export class SdkSession extends BaseSession {
     // This immutable request id remains this query's identity across awaits,
     // timeout recovery and a successor query taking over the session.
     const emitTurnEvent = (event, payload) => this.emit(event, { ...payload, declarationTurnId: messageId })
-    this.emit('declaration_turn', { declarationTurnId: messageId, costTurnSeq: turnSeq })
+    this.emit('declaration_turn', { declarationTurnId: messageId })
     // Shared ref so _handleResultTimeout can observe the latest value
     // when it fires (the timer was armed when hasStreamStarted was still
     // false, but the turn may have streamed before the timeout landed).
@@ -2016,9 +2016,6 @@ export class SdkSession extends BaseSession {
         // sweep the shared in-flight tool_starts, which are the successor's.
         ;(supersededByNewerTurn() ? (payload) => emitTurnEvent('result', payload) : (payload, reason, opts) => this._emitResult(payload, reason, opts))({
           sessionId: resultSessionId,
-          // SessionManager orders running totals by query start, even when
-          // the context snapshot above delays an older result.
-          costTurnSeq: turnSeq,
           cost: msg.total_cost_usd,
           duration: msg.duration_ms,
           usage: msg.usage,
