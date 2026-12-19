@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.14] - 2026-12-19
+
+v0.11.13 was tagged but its release run failed before publishing, so it has no GitHub release; this release also carries everything in v0.11.13.
+
+### Fixed
+
+- A `claude-sdk` session's cost no longer over-counts: the SDK reports a running total for the whole conversation, and Chroxy now records only each turn's increase. Session cost, the monthly meter and cost budgets follow the true spend, including after a restart or when you take over an earlier conversation. (#9827)
+- The release build no longer fails on a Windows installer that is intentionally unsigned, and a release made without updater signing now ships the DMG and MSI without an updater feed instead of failing.
+
 ## [0.11.13] - 2026-12-18
 
 ### Added
