@@ -1,9 +1,10 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { getProvider, getRegisteredProviderNames } from '../src/providers.js'
+import { join, dirname, basename } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { BaseSession } from '../src/base-session.js'
 import { ClaudeByokSession } from '../src/byok-session.js'
 import { CliSession } from '../src/cli-session.js'
 import { settingsHandlers } from '../src/handlers/settings-handlers.js'
@@ -61,36 +62,108 @@ function makeWs() {
   }
 }
 
-describe('skill toggle: advertised capability and daemon gate are one source (#9826)', () => {
-  it('every registered provider class agrees with its advertised skillToggle', () => {
-    const names = getRegisteredProviderNames()
-    assert.ok(names.length > 0, 'the registry must enumerate at least one provider')
-    const classes = new Map()
-    for (const name of names) classes.set(name, getProvider(name))
-    assert.ok(classes.size > 0, 'the derived class list must be non-empty')
+// The expectation is WRITTEN BY HAND, per class. It is deliberately not derived
+// from the code under test: `supportsRuntimeSkillToggle()` reads the advertised
+// capability, so comparing the two would stay green if a subclass dropped its
+// parent's capabilities spread. A new session class fails the discovery check
+// below until someone decides here whether it can honour a toggle on the next turn.
+const EXPECTED_SKILL_TOGGLE = {
+  // Rebuild the system prompt on every turn from _buildSystemPrompt(): true.
+  SdkSession: true,
+  DockerSdkSession: true,
+  ClaudeByokSession: true,
+  DockerByokSession: true,
+  DeepSeekSession: true,
+  OllamaSession: true,
+  GeminiByokSession: true,
+  AnthropicCompatibleSession: true,
+  OpenAiCompatibleSession: true,
+  // Snapshot the skills text at session start (or have no system prompt): false.
+  BaseSession: false,
+  JsonlSubprocessSession: false,
+  CliSession: false,
+  DockerSession: false,
+  ClaudeTuiSession: false,
+  ClaudeChannelSession: false,
+  CodexSession: false,
+  CodexAppServerSession: false,
+  GeminiSession: false,
+  GeminiAcpSession: false,
+  AcpSession: false,
+  UserShellSession: false,
+}
 
-    const disagreements = []
-    let advertisingTrue = 0
-    for (const [name, Cls] of classes) {
-      const advertised = Cls.capabilities?.skillToggle === true
-      if (advertised) advertisingTrue += 1
-      // Read the gate off the class without constructing a session (some
-      // providers need binaries or credentials to construct).
-      const instance = Object.create(Cls.prototype)
-      const accepts = instance.supportsRuntimeSkillToggle()
-      if (accepts !== advertised) disagreements.push(`${name}: advertised=${advertised} gate=${accepts}`)
+// Minimal fixture configs for classes that only a factory makes. A factory
+// found in a session module with no fixture here fails the test loudly.
+const FACTORY_FIXTURES = {
+  createAnthropicCompatibleSessionClass: { id: 'fixture-anthropic', baseUrl: 'http://127.0.0.1:1', defaultModel: 'fixture-model' },
+  createOpenAiCompatibleSessionClass: { id: 'fixture-openai', baseUrl: 'http://127.0.0.1:1', defaultModel: 'fixture-model' },
+  createAcpSessionClass: { id: 'fixture-acp', command: 'fixture-agent' },
+}
+
+function walkSessionFiles(dir) {
+  const out = []
+  for (const ent of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, ent.name)
+    if (ent.isDirectory()) out.push(...walkSessionFiles(full))
+    else if (ent.isFile() && ent.name.endsWith('-session.js')) out.push(full)
+  }
+  return out.sort()
+}
+
+async function discoverSessionClasses() {
+  const srcDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'src')
+  const found = new Map()
+  const isSession = (v) => typeof v === 'function' && (v === BaseSession || v.prototype instanceof BaseSession)
+  for (const file of walkSessionFiles(srcDir)) {
+    const mod = await import(pathToFileURL(file).href)
+    for (const [exportName, value] of Object.entries(mod)) {
+      if (isSession(value)) {
+        found.set(value.name, value)
+      } else if (typeof value === 'function' && /^create\w*SessionClass$/.test(exportName)) {
+        const fixture = FACTORY_FIXTURES[exportName]
+        assert.ok(fixture, `${basename(file)} exports factory ${exportName}: add a fixture config to FACTORY_FIXTURES`)
+        const made = value(fixture)
+        assert.ok(isSession(made), `${exportName} must return a BaseSession subclass`)
+        found.set(made.name, made)
+      }
     }
-    assert.deepEqual(disagreements, [], 'advertised skillToggle and supportsRuntimeSkillToggle() must agree')
-    assert.ok(advertisingTrue > 0, 'at least the SDK and BYOK providers advertise skillToggle')
+  }
+  return found
+}
+
+describe('skill toggle: advertised capability and daemon gate (#9826)', () => {
+  it('every session class is decided in the table, both directions', async () => {
+    const found = await discoverSessionClasses()
+    assert.ok(found.size > 0, 'discovery must find session classes')
+    const discovered = [...found.keys()].sort()
+    const expected = Object.keys(EXPECTED_SKILL_TOGGLE).sort()
+    assert.deepEqual(
+      discovered.filter((n) => !expected.includes(n)),
+      [],
+      'a session class is not in EXPECTED_SKILL_TOGGLE: decide whether it can honour a toggle next turn',
+    )
+    assert.deepEqual(
+      expected.filter((n) => !discovered.includes(n)),
+      [],
+      'EXPECTED_SKILL_TOGGLE lists a class that was not discovered',
+    )
   })
 
-  it('a provider that advertises false refuses and one that advertises true accepts', () => {
-    const cli = Object.create(CliSession.prototype)
-    assert.equal(CliSession.capabilities.skillToggle === true, false)
-    assert.equal(cli.supportsRuntimeSkillToggle(), false)
-    const byok = Object.create(ClaudeByokSession.prototype)
-    assert.equal(ClaudeByokSession.capabilities.skillToggle, true)
-    assert.equal(byok.supportsRuntimeSkillToggle(), true)
+  it('advertised skillToggle and supportsRuntimeSkillToggle() both equal the table, per class', async () => {
+    const found = await discoverSessionClasses()
+    assert.ok(found.size > 0, 'discovery must find session classes')
+    const wrong = []
+    for (const [name, Cls] of found) {
+      const want = EXPECTED_SKILL_TOGGLE[name]
+      if (typeof want !== 'boolean') continue // reported by the roster test
+      const advertised = Cls.capabilities?.skillToggle === true
+      // Read the gate off the class without constructing a session (some
+      // providers need binaries or credentials to construct).
+      const gate = Object.create(Cls.prototype).supportsRuntimeSkillToggle()
+      if (advertised !== want || gate !== want) wrong.push(`${name}: want=${want} advertised=${advertised} gate=${gate}`)
+    }
+    assert.deepEqual(wrong, [], 'skill toggle capability/gate disagree with the hand-written table')
   })
 })
 

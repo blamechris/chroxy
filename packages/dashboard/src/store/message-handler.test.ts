@@ -37,6 +37,7 @@ import {
   clearPendingTrustGrants,
   registerSkillToggleRequest,
   clearPendingSkillToggles,
+  _testSkillTogglePendingSize,
   _testTrustGrantPendingSize,
   registerModelChangeRequest,
   clearPendingModelReverts,
@@ -8506,6 +8507,17 @@ describe('dashboard message-handler dispatch', () => {
           type: 'error', requestId: 'other-1', code: 'SKILL_TOGGLE_UNSUPPORTED', message: 'm',
         }, ctx() as any)
         expect((store.getState() as any).sessionStates.s1.refusedSkillToggles).toBeUndefined()
+      })
+
+      it('a successful toggle removes its pending request entry', () => {
+        seed()
+        registerSkillToggleRequest('skill-toggle-1', { skillName: 'x', sessionId: 's1' })
+        registerSkillToggleRequest('skill-toggle-2', { skillName: 'y', sessionId: 's1' })
+        expect(_testSkillTogglePendingSize()).toBe(2)
+        handleMessage({ type: 'skill_activated', skillName: 'x' }, ctx() as any)
+        expect(_testSkillTogglePendingSize()).toBe(1)
+        handleMessage({ type: 'skill_deactivated', skillName: 'y' }, ctx() as any)
+        expect(_testSkillTogglePendingSize()).toBe(0)
       })
 
       it('skill_activated clears that skill\'s note', () => {

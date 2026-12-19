@@ -446,8 +446,16 @@ function clearAllSessionPendingTrustGrants(
   for (const sid of Object.keys(prev)) {
     const ss = prev[sid];
     if (!ss) continue;
-    if (Array.isArray(ss.pendingTrustGrants) && ss.pendingTrustGrants.length > 0) {
-      cleaned[sid] = { ...ss, pendingTrustGrants: [] };
+    // #9826: a skill-toggle refusal note describes the connection that was
+    // refused; it does not outlive that connection.
+    const clearGrants = Array.isArray(ss.pendingTrustGrants) && ss.pendingTrustGrants.length > 0;
+    const clearRefused = ss.refusedSkillToggles !== undefined;
+    if (clearGrants || clearRefused) {
+      cleaned[sid] = {
+        ...ss,
+        ...(clearGrants ? { pendingTrustGrants: [] } : {}),
+        ...(clearRefused ? { refusedSkillToggles: {} } : {}),
+      };
     } else {
       cleaned[sid] = ss;
     }

@@ -437,6 +437,18 @@ export function clearPendingSkillToggles(): void {
   _pendingSkillToggles.clear();
 }
 
+/** Test seam: how many skill toggle requests are awaiting an answer. */
+export function _testSkillTogglePendingSize(): number {
+  return _pendingSkillToggles.size;
+}
+
+// A toggle that succeeded will never produce an error: drop its pending entries.
+function dropPendingSkillToggles(skillName: string, sessionId: string): void {
+  for (const [requestId, entry] of _pendingSkillToggles) {
+    if (entry.skillName === skillName && entry.sessionId === sessionId) _pendingSkillToggles.delete(requestId);
+  }
+}
+
 /** Clear all pending trust-grant entries — called on WebSocket close. */
 export function clearPendingTrustGrants(): void {
   _pendingTrustGrants.clear();
@@ -2379,6 +2391,7 @@ function handleSkillActivated(msg: Record<string, unknown>, get: MsgGet, _set: M
   if (!skillName) return;
   const targetId = resolveSessionId(msg, get().activeSessionId);
   if (!targetId || !get().sessionStates[targetId]) return;
+  dropPendingSkillToggles(skillName, targetId);
   updateSession(targetId, (state) => ({
     skills: (state.skills || []).map(s =>
       s.name === skillName ? { ...s, active: true } : s,
@@ -2392,6 +2405,7 @@ function handleSkillDeactivated(msg: Record<string, unknown>, get: MsgGet, _set:
   if (!skillName) return;
   const targetId = resolveSessionId(msg, get().activeSessionId);
   if (!targetId || !get().sessionStates[targetId]) return;
+  dropPendingSkillToggles(skillName, targetId);
   updateSession(targetId, (state) => ({
     skills: (state.skills || []).map(s =>
       s.name === skillName ? { ...s, active: false } : s,
