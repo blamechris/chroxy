@@ -167,7 +167,7 @@ describe('SdkSession', () => {
     // prompt each turn (see _callQuery), so manual-skill toggles
     // propagate to the wire. Subprocess providers inherit
     // BaseSession's `false` default.
-    it('supportsRuntimeSkillToggle returns true (override of BaseSession default)', () => {
+    it('supportsRuntimeSkillToggle returns true (from the advertised skillToggle capability)', () => {
       assert.equal(session.supportsRuntimeSkillToggle(), true)
     })
 

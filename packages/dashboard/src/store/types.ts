@@ -890,6 +890,12 @@ export interface SessionState extends BaseSessionState {
   // error path. Not persisted across reconnects — the WS request would
   // be stale anyway, and the disconnect handler clears the field.
   pendingTrustGrants?: PendingTrustGrant[];
+  // #9826: manual-skill toggles the daemon refused (`SKILL_TOGGLE_UNSUPPORTED`),
+  // skill name -> the daemon's reason. The Skills panel shows it beside the skill
+  // so the refusal is not only a toast. Set from the `error` envelope whose
+  // requestId was registered by activateSkill/deactivateSkill; cleared when that
+  // skill is next toggled or its `skill_activated` / `skill_deactivated` lands.
+  refusedSkillToggles?: Record<string, string>;
   // #3188: pending clarify question from the auto-evaluator (#3186).
   // Set when an `evaluator_clarify` event arrives for this session and
   // cleared on the next user_input echo or follow-up `evaluator_rewrite`.

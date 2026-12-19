@@ -103,6 +103,28 @@ describe('SkillsPanel (#3209)', () => {
   // honour mid-session toggles — the SkillsPanel must surface this
   // as a disabled checkbox + explanatory note rather than silently
   // letting the user click a non-functional control.
+  // #9826: a toggle the daemon refused is shown beside the skill, not only as a toast.
+  describe('refused toggle note (#9826)', () => {
+    it('shows the daemon reason beside the refused skill only', () => {
+      renderPanel({
+        skills: [
+          { name: 'manual-1', activation: 'manual', active: false },
+          { name: 'manual-2', activation: 'manual', active: false },
+        ],
+        refusedToggles: { 'manual-1': 'Provider does not support runtime skill toggling.' },
+      })
+      const note = screen.getByTestId('skill-toggle-refused-manual-1')
+      expect(note.textContent).toContain('does not support runtime skill toggling')
+      expect(note.className).toContain('skills-panel-note')
+      expect(screen.queryByTestId('skill-toggle-refused-manual-2')).toBeNull()
+    })
+
+    it('shows no note when nothing was refused', () => {
+      renderPanel({ skills: [{ name: 'manual-1', activation: 'manual', active: false }] })
+      expect(screen.queryByTestId('skill-toggle-refused-manual-1')).toBeNull()
+    })
+  })
+
   describe('canToggle gate (#3246)', () => {
     it('disables manual-skill checkboxes when canToggle is false', () => {
       renderPanel({

@@ -544,16 +544,6 @@ export class SdkSession extends BaseSession {
   }
 
   /**
-   * #3209: SDK is the only provider that rebuilds the system prompt
-   * each turn, so manual-skill toggles propagate to the wire here.
-   * Subprocess providers (CliSession, CodexSession, GeminiSession)
-   * inherit the BaseSession default of `false`.
-   */
-  supportsRuntimeSkillToggle() {
-    return true
-  }
-
-  /**
    * #7986 — the exact path `query()` will spawn via `pathToClaudeCodeExecutable`
    * (see the per-turn options builder below). Preflight prefers this over a
    * fresh candidate resolve when a provider exposes it (#6708 defect #3), so

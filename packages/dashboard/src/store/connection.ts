@@ -142,6 +142,8 @@ import {
   rejectAllEvaluatorRequests,
   registerTrustGrantRequest,
   clearPendingTrustGrants,
+  registerSkillToggleRequest,
+  clearPendingSkillToggles,
   registerModelChangeRequest,
   clearPendingModelReverts,
   registerPermissionModeChangeRequest,
@@ -1028,6 +1030,7 @@ function clearSocketScopedCorrelations(
   // #3587: a stale toast action would call grantCommunitySkillTrust on a dead
   // socket; the revert maps likewise belong to the dead socket's replies.
   clearPendingTrustGrants();
+  clearPendingSkillToggles();
   clearPendingModelReverts();
   clearPendingPermissionModeReverts();
   clearPendingThinkingLevelReverts();
@@ -5632,18 +5635,40 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   activateSkill: (skillName: string) => {
     const { socket, activeSessionId } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
-      const payload: Record<string, unknown> = { type: 'skill_activate', skillName };
+      // #9826: the requestId pairs a SKILL_TOGGLE_UNSUPPORTED refusal to this skill.
+      const requestId = `skill-toggle-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const payload: Record<string, unknown> = { type: 'skill_activate', skillName, requestId };
       if (activeSessionId) payload.sessionId = activeSessionId;
-      wsSend(socket, payload);
+      if (!wsSend(socket, payload)) return;
+      registerSkillToggleRequest(requestId, { skillName, sessionId: activeSessionId ?? null });
+      // A fresh attempt replaces the previous refusal note for this skill.
+      if (activeSessionId && get().sessionStates[activeSessionId]?.refusedSkillToggles?.[skillName] !== undefined) {
+        updateActiveSession((ss) => {
+          const next = { ...(ss.refusedSkillToggles || {}) };
+          delete next[skillName];
+          return { refusedSkillToggles: next };
+        });
+      }
     }
   },
 
   deactivateSkill: (skillName: string) => {
     const { socket, activeSessionId } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
-      const payload: Record<string, unknown> = { type: 'skill_deactivate', skillName };
+      // #9826: the requestId pairs a SKILL_TOGGLE_UNSUPPORTED refusal to this skill.
+      const requestId = `skill-toggle-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const payload: Record<string, unknown> = { type: 'skill_deactivate', skillName, requestId };
       if (activeSessionId) payload.sessionId = activeSessionId;
-      wsSend(socket, payload);
+      if (!wsSend(socket, payload)) return;
+      registerSkillToggleRequest(requestId, { skillName, sessionId: activeSessionId ?? null });
+      // A fresh attempt replaces the previous refusal note for this skill.
+      if (activeSessionId && get().sessionStates[activeSessionId]?.refusedSkillToggles?.[skillName] !== undefined) {
+        updateActiveSession((ss) => {
+          const next = { ...(ss.refusedSkillToggles || {}) };
+          delete next[skillName];
+          return { refusedSkillToggles: next };
+        });
+      }
     }
   },
 

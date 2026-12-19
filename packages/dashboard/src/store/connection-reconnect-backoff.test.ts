@@ -504,6 +504,9 @@ const ALL_SESSION_STATE_KEYS = {
   mismatchedSkillNames: true,
   pendingCommunitySkills: true,
   pendingTrustGrants: true,
+  // #9826: the daemon's refusal reasons for skill toggles; a note, not transient
+  // connection state, so the onclose sweep leaves it.
+  refusedSkillToggles: true,
   pendingEvaluatorClarify: true,
 } satisfies Record<keyof Required<SessionState>, true>
 
