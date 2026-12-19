@@ -587,6 +587,7 @@
    shrinkable (ellipsis, full text in `title`), so when the center column
    really cannot fit every control it is the badge that gives way, never an
    interactive select. */
+.chat-settings-readonly-badge[data-kind="permission"],
 .chat-settings-readonly-badge[data-kind="codex-sandbox"] {
   width: auto;
   min-width: 0;
@@ -9408,6 +9409,7 @@ button.sidebar-token-view-session-row:hover {
     padding: 3px 6px;
   }
   /* #8618: the sandbox badge keeps its own-text sizing on phones too. */
+  .header-center .chat-settings-readonly-badge[data-kind="permission"],
   .header-center .chat-settings-readonly-badge[data-kind="codex-sandbox"] {
     min-width: 0;
     max-width: none;

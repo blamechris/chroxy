@@ -199,7 +199,7 @@ describe('small window layout (#9745)', () => {
     assertReachable(newSelector)
     const { width, height } = newSelector.p
     assert.ok(width >= 44 && height >= 44, `the permission tap target is ${width} × ${height} px, under 44 × 44 px`)
-    assert.equal(await page.getByTestId('chat-settings-trigger').isVisible(), false, 'the longer model moved into More actions')
+    assert.equal(await page.getByTestId('chat-settings-trigger').getAttribute('data-collapsed'), 'true', 'the longer model moved into More actions')
     assert.equal(await mode.inputValue(), 'approve')
 
     await existing.click()
@@ -217,15 +217,15 @@ describe('small window layout (#9745)', () => {
       mode.selectOption('auto'),
     ])
     assert.equal(confirmation.type, 'confirm')
-    assert.match(confirmation.message, /Auto/)
+    assert.ok(confirmation.message.includes('Auto'), 'the confirmation describes Auto mode')
     const changes = await page.evaluate(() => window.__codexSmoke.sent.filter(frame => frame.type === 'set_permission_mode'))
     assert.equal(changes.length, 1)
     const { requestId, ...change } = changes[0]
     assert.ok(requestId)
     assert.deepEqual(change, { type: 'set_permission_mode', mode: 'auto', confirmed: true, sessionId: 's2' })
-    await page.evaluate((requestId) => window.__codexSmoke.receive({
-      type: 'permission_mode_changed', sessionId: 's2', mode: 'auto', requestId,
-    }), requestId)
+    await page.evaluate(() => window.__codexSmoke.receive({
+      type: 'permission_mode_changed', sessionId: 's2', mode: 'auto',
+    }))
     assert.equal(await mode.inputValue(), 'auto')
     await existing.click()
     assert.equal(await mode.inputValue(), 'approve')

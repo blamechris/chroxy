@@ -332,10 +332,12 @@ describe('ChatSettingsDropdown', () => {
     expect(screen.getAllByRole('combobox')).toHaveLength(2)
   })
 
-  it('explains a fixed Codex mode without offering a switch (#9857)', () => {
+  it('explains an unsupported Codex switch without claiming the driver prompts (#9857)', () => {
     renderDropdown({ providerLabel: 'codex', showPermissionMode: false })
     expect(screen.queryByRole('combobox')).toBeNull()
-    expect(screen.getByText('Approve (fixed)')).toHaveAccessibleName(/Codex.*does not support permission mode switching/i)
+    const badge = screen.getByText('Modes unavailable')
+    expect(badge).toHaveAccessibleName(/Codex.*does not support permission mode switching/i)
+    expect(badge).not.toHaveAccessibleName(/Approve/i)
   })
 
   it('explains a missing Codex roster in overflow without inventing modes (#9857)', () => {

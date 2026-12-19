@@ -367,15 +367,12 @@ export function ChatSettingsDropdown({
     </div>
   ) : node)
 
-  // A legacy Codex driver cannot switch. A missing roster is different:
-  // don't offer another provider's modes or claim this session is fixed.
-  const currentModeLabel = availablePermissionModes.find(m => m.id === permissionMode)?.label ?? permissionMode
+  // Legacy codex exec reports a fallback mode but has no Chroxy approval
+  // surface. Never present that value as a promise that it will prompt.
   const showModeStatus = providerLabel === 'codex' && (!showPermissionMode || availablePermissionModes.length === 0)
   const restriction = !showPermissionMode
     ? 'This Codex session does not support permission mode switching.'
     : 'The server has not sent permission modes for Codex.'
-
-  const statusLabel = !showPermissionMode && currentModeLabel ? `${currentModeLabel} (fixed)` : 'Modes unavailable'
 
   return (
     <>
@@ -387,10 +384,10 @@ export function ChatSettingsDropdown({
           className="chat-settings-readonly-badge"
           role="status"
           title={restriction}
-          aria-label={currentModeLabel ? `Permission mode: ${currentModeLabel}. ${restriction}` : restriction}
+          aria-label={restriction}
           {...hidden('permission')}
         >
-          {inMenu ? restriction : statusLabel}
+          {inMenu ? restriction : showPermissionMode ? 'Waiting for modes' : 'Modes unavailable'}
         </span>
       ))}
       {showPermissionMode && availablePermissionModes.length > 0 && shows('permission') && row('permission', 'Permission mode', (
