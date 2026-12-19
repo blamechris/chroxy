@@ -345,15 +345,21 @@ async function handleResumeConversation(ws, client, msg, ctx) {
   // that cannot be served does not stop the takeover: the seed then says so.
   // Codex keeps today's behaviour: its thread is not in a transcript we can read.
   let earlier = null
-  if (target.provider !== 'codex' && typeof ctx.sessions.sessionManager.readEarlierTurns === 'function') {
+  let takeoverAccounting = null
+  if (target.provider !== 'codex') {
     const closing = signalOnClose(ws)
     try {
-      earlier = await ctx.sessions.sessionManager.readEarlierTurns({
+      earlier = await ctx.sessions.sessionManager.readEarlierTurns?.({
         conversationId,
         cwd: resumeCwd,
         sources: ctx.runtime?.transcriptSources,
         readOpts: { ...admissionFor(client, isBoundClient), signal: closing.signal },
       })
+      // Like the transcript, read the saved accounting before the final
+      // ownership check. Nothing can yield between that check and creation.
+      if (!closing.signal.aborted) {
+        takeoverAccounting = await ctx.sessions.sessionManager.readTakeoverAccounting?.(conversationId)
+      }
     } finally {
       closing.dispose()
     }
@@ -389,6 +395,7 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       name,
       provider: target.provider,
       ...(recorded ? { connectionId: recorded.connectionId } : {}),
+      ...(takeoverAccounting ? { takeoverAccounting } : {}),
     })
     // #9541: history only, before anything can be replayed. A failure here must not
     // undo a takeover that already created the session.

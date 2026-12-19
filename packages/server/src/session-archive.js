@@ -185,6 +185,18 @@ function positiveNumber(value, fallback, name, { integer = false, max = Infinity
   return fallback
 }
 
+// A session's current resume locator can differ from the conversation
+// that produced its last price. Index the other IDs for accounting lookup
+// only. Prices and credential labels stay in the saved record.
+function accountingHints(ids, locator) {
+  const extra = new Set()
+  for (const id of ids) {
+    if (typeof id !== 'string' || !id || id.length > MAX_ID_CHARS) continue
+    if (typeof locator !== 'string' || id.toLowerCase() !== locator.toLowerCase()) extra.add(id.toLowerCase())
+  }
+  return extra.size ? { accountingIds: [...extra] } : {}
+}
+
 /**
  * Copy ONLY the typed fields of a roster row from a saved session entry.
  * @returns {object|null} null when the entry has no usable session id
@@ -212,6 +224,7 @@ function metaFrom(saved, { archiveId, reason, archivedAt, bytes, omittedOldest =
     // #9747: which connection this conversation ran on, for a resume that only
     // knows the conversation id. Internal, like `locator`.
     conversationId: boundedString(saved.sdkSessionId, MAX_ID_CHARS),
+    ...accountingHints([saved.lastReportedCostSessionId, ...Object.keys(saved.billingByConversation || {})], saved.sdkSessionId),
     connectionId: saved.agentConnection?.provenance?.source === 'configured' ? boundedString(saved.agentConnection.id, MAX_ID_CHARS) : null,
   }
 }
@@ -239,6 +252,7 @@ function metaFromIndexRow(row) {
   // restore is attempted, rather than a false "no locator".
   meta.locator = typeof row.locator === 'boolean' ? row.locator : null
   meta.conversationId = boundedString(row.conversationId, MAX_ID_CHARS)
+  if (Array.isArray(row.accountingIds)) Object.assign(meta, accountingHints(row.accountingIds, meta.conversationId))
   meta.connectionId = boundedString(row.connectionId, MAX_ID_CHARS)
   return meta
 }
@@ -508,13 +522,14 @@ export class SessionArchive {
   /**
    * The newest record of a provider conversation, one still being written included.
    * @param {string} conversationId
+   * @param {{accounting?: boolean}} [options] Include retained IDs for accounting lookups only.
    * @returns {object|null}
    */
-  findConversation(conversationId) {
+  findConversation(conversationId, { accounting = false } = {}) {
     if (typeof conversationId !== 'string' || !conversationId) return null
     const id = conversationId.toLowerCase()
     return [...this._pending.map((job) => job.meta), ...this.list()]
-      .filter((row) => row.conversationId?.toLowerCase() === id)
+      .filter((row) => row.conversationId?.toLowerCase() === id || (accounting && row.accountingIds?.includes(id)))
       .sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0))[0] ?? null
   }
 

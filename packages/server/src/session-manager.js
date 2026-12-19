@@ -124,6 +124,50 @@ const log = createLogger('session-manager')
 // These providers forward Claude's conversation-running total_cost_usd.
 // BYOK and other providers already report per-turn costs, including credits.
 const RUNNING_COST_PROVIDERS = new Set(['claude-sdk', 'claude-cli', 'docker-sdk', 'docker-cli', 'docker'])
+
+// Restore and Take over share the same price boundary. Old snapshots held
+// raw totals in history. A newer explicit null means the price was cleared.
+function savedCostBaseline(saved, provider) {
+  let cost = saved.lastReportedCost
+  if (!Object.hasOwn(saved, 'lastReportedCost') && RUNNING_COST_PROVIDERS.has(provider) && Array.isArray(saved.history)) {
+    // A rejection ends the old conversation even if a new locator was saved.
+    // Never infer a provider total from lifetime spend or newer delta history.
+    for (let i = saved.history.length - 1; i >= 0; i--) {
+      const event = saved.history[i]
+      if (event?.code === 'resume_unknown' || event?.attemptedResumeId) break
+      if (event?.type === 'result' && Number.isFinite(event.cost)) {
+        cost = event.cost
+        break
+      }
+    }
+  }
+  if (!Number.isFinite(cost)) return null
+  return { cost, conversationId: saved.lastReportedCostSessionId || saved.sdkSessionId || null }
+}
+
+function savedBillingRecord(first) {
+  if (!first || typeof first !== 'object') return null
+  return {
+    source: cleanLabel(first.source),
+    billingClass: Object.values(BILLING_CLASSES).includes(first.billingClass) ? first.billingClass : null,
+    monthlyAmbiguous: first.monthlyAmbiguous === true,
+  }
+}
+
+function collectConversationAccounting(accounting, saved) {
+  const { conversationId } = accounting
+  const baseline = savedCostBaseline(saved, saved.provider)
+  if (typeof baseline?.conversationId === 'string' && baseline.conversationId.toLowerCase() === conversationId) {
+    accounting.cost ??= baseline.cost
+  }
+  const records = saved.billingByConversation
+  const key = records && Object.keys(records).find(id => id.toLowerCase() === conversationId)
+  if (!key) return
+  // A retained exclusion survives even if the matching price is elsewhere.
+  const billing = savedBillingRecord(records[key])
+  if (!accounting.billing || billing?.monthlyAmbiguous) accounting.billing = billing
+}
+
 /**
  * The state file a SessionManager falls back to when no `stateFilePath` is
  * injected — i.e. what the running daemon uses (server-cli.js passes none).
@@ -2186,6 +2230,7 @@ export class SessionManager extends EventEmitter {
    * @param {string} [options.model]
    * @param {string} [options.permissionMode]
    * @param {string} [options.resumeSessionId]
+   * @param {object} [options.takeoverAccounting] Internal provider baseline and billing record for Take over.
    * @param {string} [options.provider]
    * @param {boolean} [options.worktree] - When true, creates a git worktree for isolation
    * @param {object} [options.sandbox] - SDK sandbox settings for lightweight isolation
@@ -2263,7 +2308,7 @@ export class SessionManager extends EventEmitter {
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
    * @returns {string} sessionId
    */
-  createSession({ name, cwd, model, permissionMode, resumeSessionId, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2603,6 +2648,21 @@ export class SessionManager extends EventEmitter {
       containerId: (typeof containerId === 'string' && containerId.length > 0) ? containerId : null,
       containerUser: (typeof containerUser === 'string' && containerUser.length > 0) ? containerUser : null,
       containerCliPath: (typeof containerCliPath === 'string' && containerCliPath.length > 0) ? containerCliPath : null,
+    }
+
+    // Install provider accounting before start() can emit anything. The new
+    // Chroxy session keeps its own zero usage counters and budget balance.
+    if (resumeSessionId && takeoverAccounting?.conversationId === resumeSessionId && RUNNING_COST_PROVIDERS.has(resolvedProvider)) {
+      const { cost, billing } = takeoverAccounting
+      if (Number.isFinite(cost)) {
+        entry.lastReportedCost = cost
+        entry.lastReportedCostSessionId = resumeSessionId
+      }
+      if (billing) {
+        entry.billingByConversation = Object.create(null)
+        entry.billingByConversation[resumeSessionId] = billing
+        if (billing.monthlyAmbiguous) entry.cumulativeUsage.costApproximate = true
+      }
     }
 
     this._sessions.set(sessionId, entry)
@@ -4601,42 +4661,16 @@ export class SessionManager extends EventEmitter {
       // or corrupt file can carry a fractional / past-2^53 / negative counter straight
       // into the live snapshot. Same coercion as the accumulate path above.
       if (restoredEntry) {
-        if (Number.isFinite(saved.lastReportedCost)) {
-          restoredEntry.lastReportedCost = saved.lastReportedCost
-        } else if (
-          !Object.hasOwn(saved, 'lastReportedCost') &&
-          RUNNING_COST_PROVIDERS.has(restoredEntry.provider) &&
-          Array.isArray(saved.history)
-        ) {
-          // Pre-fix snapshots stored raw running totals in result history.
-          // Recover the last one when available; never infer it from the
-          // already-inflated lifetime accumulator or from newer delta history.
-          // If the ring evicted all priced results the next total is counted
-          // in full once, even though that may repeat some historical spend.
-          // A rejected resume ends the old conversation even if the new
-          // locator is already saved and has no priced result of its own.
-          for (let i = saved.history.length - 1; i >= 0; i--) {
-            const event = saved.history[i]
-            if (event?.code === 'resume_unknown' || event?.attemptedResumeId) break
-            if (event?.type === 'result' && Number.isFinite(event.cost)) {
-              restoredEntry.lastReportedCost = event.cost
-              break
-            }
-          }
-        }
-        if (Number.isFinite(restoredEntry.lastReportedCost)) {
-          // Older snapshots carried only the resume locator.
-          restoredEntry.lastReportedCostSessionId = saved.lastReportedCostSessionId || saved.sdkSessionId || null
+        const baseline = savedCostBaseline(saved, restoredEntry.provider)
+        if (baseline) {
+          restoredEntry.lastReportedCost = baseline.cost
+          restoredEntry.lastReportedCostSessionId = baseline.conversationId
         }
         if (saved.billingByConversation && typeof saved.billingByConversation === 'object') {
           restoredEntry.billingByConversation = Object.create(null)
           for (const [id, first] of Object.entries(saved.billingByConversation)) {
-            if (!first || typeof first !== 'object') continue
-            restoredEntry.billingByConversation[id] = {
-              source: cleanLabel(first.source),
-              billingClass: Object.values(BILLING_CLASSES).includes(first.billingClass) ? first.billingClass : null,
-              monthlyAmbiguous: first.monthlyAmbiguous === true,
-            }
+            const record = savedBillingRecord(first)
+            if (record) restoredEntry.billingByConversation[id] = record
           }
         }
         const status = DeclaredStatusSchema.safeParse(saved.declaredStatus)
@@ -5287,13 +5321,36 @@ export class SessionManager extends EventEmitter {
     return row?.connectionId && row.provider ? { connectionId: row.connectionId, provider: row.provider } : null
   }
 
+  /** Read only the provider accounting needed by a new session taking over a conversation. */
+  async readTakeoverAccounting(conversationId) {
+    const accounting = { conversationId, cost: null, billing: null }
+    // findConversation includes queued writes. A just-closed record must
+    // finish writing before getSaved can read it.
+    const row = this._sessionArchive.findConversation?.(conversationId, { accounting: true })
+    if (row) {
+      await this.whenArchiveIdle()
+      const read = await this._sessionArchive.getSaved(row.archiveId)
+      if (read.ok) collectConversationAccounting(accounting, read.saved)
+    }
+    // A session may have moved to another conversation while retaining
+    // this ID's billing decision. Current owners are refused by the handler.
+    for (const saved of [
+      ...this._sessions.values(),
+      ...Array.from(this._failedRestores.values(), parked => parked.saved),
+      ...this._unarchivedStale.values(),
+    ]) {
+      collectConversationAccounting(accounting, saved)
+    }
+    return accounting.cost === null && !accounting.billing ? null : accounting
+  }
+
   /**
    * The archive roster, newest first, plus the retention policy that governs it.
    * @returns {{ policy: object, sessions: object[] }}
    */
   listArchivedSessions() {
     const sessions = this._sessionArchive.list().map((row) => {
-      const { locator, conversationId: _conversationId, connectionId: _connectionId, ...wire } = row
+      const { locator, conversationId: _conversationId, connectionId: _connectionId, accountingIds: _accountingIds, ...wire } = row
       return { ...wire, restore: this._archiveRestoreOptions(row, locator) }
     })
     return { policy: this._sessionArchive.retentionPolicy(), sessions }
@@ -6990,8 +7047,11 @@ export class SessionManager extends EventEmitter {
     session.on('sdk_billing_identity', data => {
       const entry = this._sessions.get(sessionId)
       if (!entry || entry.session !== session || entry._destroying || typeof data.sessionId !== 'string' || !data.sessionId) return
-      const billingClass = Object.values(BILLING_CLASSES).includes(data.billingClass)
-        ? data.billingClass : this._usageBillingClass(sessionId, entry, data.source)
+      // Missing query labels cannot establish a change. In particular,
+      // never compare a host default with a previously observed project key.
+      const reported = Object.values(BILLING_CLASSES).includes(data.billingClass)
+      if (!data.source && !reported) return
+      const billingClass = reported ? data.billingClass : this._usageBillingClass(sessionId, entry, data.source)
       this._noteConversationBilling(entry, data.sessionId, data.source, billingClass)
     })
     session.on('declaration_turn', (data) => {
@@ -7196,9 +7256,9 @@ export class SessionManager extends EventEmitter {
         if (owner?.session === session && (event === 'result' || event === 'error')) {
           if (priced && !superseded) this._trackCost(sessionId, data.cost, session.currentModel || owner.model || null)
           if (priced || Number.isFinite(data?.usage?.input_tokens)) {
-            const billingClass = this._usageBillingClass(sessionId, owner)
             const conversation = data.sessionId || owner.lastReportedCostSessionId
             const first = owner.billingByConversation?.[conversation]
+            const billingClass = this._usageBillingClass(sessionId, owner, session.observedApiKeySource ?? first?.source)
             // Live classification can change while the SDK decorates a
             // result. Check the actual posting class before using the meter.
             if (first && !superseded && priced) this._noteConversationBilling(owner, conversation, null, billingClass)

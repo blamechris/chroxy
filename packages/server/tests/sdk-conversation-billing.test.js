@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { conversationHandlers } from '../src/handlers/conversation-handlers.js'
+import { makeSessionIndexCtx, nsCtx } from './test-helpers.js'
 import { registerProvider } from '../src/providers.js'
 import { SdkSession } from '../src/sdk-session.js'
 import { SessionManager } from '../src/session-manager.js'
@@ -44,12 +47,12 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true })
 })
 
-function send(source, total, { conversation = 'X', beforeInit, afterInit, afterResult, result = {} } = {}) {
+function send(source, total, { conversation = 'X', omitInit = false, beforeInit, afterInit, afterResult, result = {} } = {}) {
   const sdk = session()
   sdk._callQuery = () => {
     const iterator = (async function* () {
       if (beforeInit) await beforeInit()
-      yield { type: 'system', subtype: 'init', session_id: conversation, apiKeySource: source }
+      if (!omitInit) yield { type: 'system', subtype: 'init', session_id: conversation, apiKeySource: source }
       if (afterInit) await afterInit()
       yield {
         type: 'result', subtype: 'success', num_turns: 1, duration_ms: 1,
@@ -153,12 +156,28 @@ test('a change of billing class while sampling context cannot charge the success
   check(3, 2, 0)
 })
 
-test('a billing class switch with the same source is sticky until resume rejection', async () => {
+test('missing init after a project key supplies no evidence of a billing switch', async () => {
+  await send('project', 2)
+  await send(null, 3, { omitInit: true })
+  check(3, 2, 0, false)
+  restart()
+  await send(null, 4, { omitInit: true, result: { session_id: 'X' } })
+  check(4, 3, 0, false)
+  await send(null, 5)
+  check(5, 4, 0, false)
+  assert.equal(saved().billingByConversation.X.billingClass, 'api-key')
+  assert.equal(saved().billingByConversation.X.monthlyAmbiguous, false)
+  await send('oauth', 6)
+  check(6, 5, 0)
+})
+
+test('SessionManager invalidates the billing record on receipt of resume_unknown', async () => {
   advertised = 'subscription'
   await send('oauth', 2)
   advertised = 'programmatic-credit'
   await send('oauth', 5)
   check(5, 2, 0)
+  // Exercise the manager contract. CliSession produces this event. SdkSession does not.
   session().emit('error', { code: 'resume_unknown', attemptedResumeId: 'X', message: 'Resume rejected' })
   await send('oauth', 3)
   check(8, 3, 3)
@@ -264,3 +283,115 @@ for (const held of [false, true]) {
     }
   })
 }
+
+const conversation = '9846abcd-0000-4000-8000-000000009846'
+
+async function takeOver() {
+  const ws = new EventEmitter()
+  ws.readyState = 1
+  const client = { id: 'dashboard', activeSessionId: null, subscribedSessionIds: new Set() }
+  const index = makeSessionIndexCtx()
+  index.clientManager.clients.set(ws, client)
+  const sent = []
+  const ctx = nsCtx({
+    ...index,
+    sessionManager: manager,
+    config: { homeOverride: dir },
+    findLiveClaudeHolder: () => ({ state: 'free' }),
+    transcriptSources: [{ provider: 'claude', projectsDir: join(dir, 'projects') }],
+    send: (_ws, message) => sent.push(message),
+    sendSessionInfo() {}, replayHistory() {}, broadcastSessionList() {}, broadcast() {}, broadcastToSession() {},
+  })
+  await conversationHandlers.resume_conversation(ws, client, {
+    type: 'resume_conversation', provider: 'claude-sdk', cwd: dir, conversationId: conversation.toUpperCase(),
+  }, ctx)
+  const switched = sent.find(m => m.type === 'session_switched')
+  assert.ok(switched, sent.find(m => m.type === 'session_error')?.message)
+  assert.notEqual(switched.sessionId, id)
+  id = switched.sessionId
+  manager.getSession(id).agentConnection = { provenance: { source: 'legacy' } }
+  assert.equal(session().resumeSessionId, conversation)
+}
+
+for (const [kind, first, oldMonthly, newCost, newMonthly] of [
+  ['ambiguous', 'user', 0, 1, 0],
+  ['stable credit', 'oauth', 5, 1, 6],
+  ['first switch on takeover', 'user', 0, 1, 0],
+  ['unknown', 'oauth', 5, 6, 11],
+]) {
+  test(`resume_conversation preserves accounting without replaying spend (${kind})`, async () => {
+    const previous = kind === 'unknown' ? 'different' : conversation
+    await send(first, 2, { conversation: previous })
+    await send(kind === 'first switch on takeover' ? 'user' : 'oauth', 5, { conversation: previous })
+    check(5, 2, oldMonthly, kind === 'ambiguous')
+    manager.destroySession(id)
+    await manager.whenArchiveIdle()
+    assert.equal(manager.listArchivedSessions().sessions.length, 1)
+    await takeOver()
+    assert.equal(manager.getSessionCost(id), 0)
+    assert.equal(manager.getSession(id).cumulativeUsage.turnsBilled, 0)
+    assert.equal(manager.getSession(id).cumulativeUsage.costApproximate === true, kind === 'ambiguous')
+    assert.equal(manager.getMonthlyBudgetStatus().spentUsd, oldMonthly)
+    await send('oauth', 6, { conversation })
+    check(newCost, 1, newMonthly, first === 'user')
+    assert.equal(saved().lastReportedCost, 6)
+    assert.equal(saved().lastReportedCostSessionId, conversation)
+    if (kind !== 'unknown') assert.equal(saved().billingByConversation[conversation].source, first)
+  })
+}
+
+test('takeover ignores a price and billing record belonging to another provider conversation', async () => {
+  await send('user', 2)
+  await send('oauth', 5)
+  // The resume locator can advance before the replacement earns a price.
+  session()._sdkSessionId = conversation
+  manager.destroySession(id)
+  await manager.whenArchiveIdle()
+  await takeOver()
+  await send('oauth', 6, { conversation })
+  check(6, 1, 6, false)
+  assert.equal(saved().billingByConversation.X, undefined)
+})
+
+test('takeover finds matching accounting after the archived resume locator has moved on', async () => {
+  await send('user', 2, { conversation })
+  await send('oauth', 5, { conversation })
+  session()._sdkSessionId = 'replacement'
+  manager.destroySession(id)
+  await manager.whenArchiveIdle()
+  manager.destroyAll()
+  manager = new SessionManager({ providerType: 'claude-sdk', defaultCwd: dir, skipPreflight: true, stateFilePath })
+  assert.equal(JSON.stringify(manager.listArchivedSessions()).includes(conversation), false)
+  await takeOver()
+  check(0, 0, 0)
+  await send('oauth', 6, { conversation })
+  check(1, 1, 0)
+})
+
+test('takeover preserves a retained billing decision even when its former session now owns another ID', async () => {
+  await send('user', 2, { conversation })
+  await send('oauth', 5, { conversation })
+  await send('oauth', 1, { conversation: 'another' })
+  const former = id
+  await takeOver()
+  await send('oauth', 6, { conversation })
+  // No price for this ID remains, but its exclusion is still known.
+  assert.equal(manager.getSessionCost(id), 6)
+  assert.equal(manager.getMonthlyBudgetStatus().spentUsd, 1)
+  assert.equal(manager.getSession(id).cumulativeUsage.costApproximate, true)
+  assert.equal(manager.getSession(former).session.resumeSessionId, 'another')
+})
+
+test('an older stable archive cannot undo a switch retained by a later session', async () => {
+  await send('oauth', 2, { conversation })
+  manager.destroySession(id)
+  await manager.whenArchiveIdle()
+  await takeOver()
+  await send('user', 5, { conversation })
+  await send('oauth', 1, { conversation: 'another' })
+  await takeOver()
+  await send('oauth', 6, { conversation })
+  assert.equal(manager.getSessionCost(id), 4)
+  assert.equal(manager.getMonthlyBudgetStatus().spentUsd, 3)
+  assert.equal(manager.getSession(id).cumulativeUsage.costApproximate, true)
+})

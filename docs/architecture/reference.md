@@ -393,9 +393,10 @@ the rest of the session, including `session_usage` updates and session lists.
 saves the first known credential source label and billing class alongside
 the cost baseline. Each query reports its own identity at init and on receipt
 of a result, even if the query was superseded. The server also checks the
-billing class used when posting the increase. Missing labels alone do not
-establish a switch. A query that never initializes or reports a result has
-no effect on billing.
+billing class used when posting the increase. A result without an init or
+credential label supplies no evidence of a switch. The server keeps the
+known source for that conversation when classifying the charge. A query
+that never initializes or reports a result has no effect on billing.
 
 If a source or class changes, the server marks that conversation
 `monthlyAmbiguous` and sets the session's `cumulativeUsage.costApproximate`.
@@ -406,9 +407,21 @@ billed turns follow the same rules as before.
 
 The decision survives restarts, returning to the original credential and
 decreases in the running total. A fresh conversation ID starts clean.
-Returning to a previously seen ID restores its own decision. A rejected
-resume clears the rejected ID's record. The lifetime approximation flag
-remains set even when a fresh conversation bills normally.
+Returning to a previously seen ID restores its own decision. When SessionManager
+receives an error with code `resume_unknown`, it clears the baseline and
+the rejected ID's billing record. CliSession emits this event. SdkSession
+does not. The lifetime approximation flag remains set even when a fresh
+conversation bills normally.
+
+**Dashboard Take over** (`resume_conversation`) creates a new Chroxy session.
+Before the provider starts, the server looks up the conversation ID in the
+archive and retained session records. It carries over only a matching price
+baseline and billing decision, including any monthly exclusion. Usage and
+session budget spend start at zero. With a saved total of $5, the next $6
+total adds $1 to the new session and, for stable credit billing, $1 to the
+monthly meter. An ambiguous conversation adds nothing to the monthly meter
+and stays marked approximate. Without a matching price the first total
+counts in full.
 
 Native archive restore keeps the session balance without adding past spend to
 the monthly meter again. It recomputes warning, exceeded and paused state from
