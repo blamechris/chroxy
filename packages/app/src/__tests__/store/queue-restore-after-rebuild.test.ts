@@ -4,7 +4,7 @@
  * outgoing_queue_snapshot):
  *   - a follow-up the daemon still holds is a queue entry again (the app shows the Queued
  *     badge, Cancel and Edit from `queuedMessages`, as it does live);
- *   - one cancelled by hand or whose start failed reads "Not sent", with no Stop notice;
+ *   - one cancelled (or edited) by hand disappears; one whose start failed reads "Not sent", with no Stop notice;
  *   - one that ran carries no mark.
  */
 jest.mock('expo-secure-store', () => ({
@@ -106,26 +106,37 @@ describe('a follow-up the daemon still holds is a queue entry again after a rebu
     expect(bubble('ran')!.notSent).toBeUndefined();
   });
 
-  it('the restored entry is cancelled by the daemon verdict: the bubble reads Not sent and the entry leaves', () => {
+  it('the restored entry is cancelled by the daemon verdict: the bubble and the entry leave', () => {
     seed({ fresh: true });
     rebuild([...base(), userEntry('q1', 'restored', 3)], { queuedClientMessageIds: ['q1'], queueLength: 1 });
     send({ type: 'message_dequeued', sessionId: SID, clientMessageId: 'q1', queueLength: 0, reason: 'cancelled' });
     expect(queueIds()).toEqual([]);
-    expect(bubble('q1')!.notSent).toBe('cancelled');
+    expect(bubble('q1')).toBeUndefined();
     expect(notices()).toHaveLength(0);
   });
 });
 
-describe('a follow-up cancelled by hand or whose start failed reads Not sent everywhere, through the app store (#9824)', () => {
-  it('a second page that only receives the daemon frame ends as a rebuild does', () => {
+describe('a follow-up cancelled by hand disappears and one whose start failed reads Not sent, through the app store (#9824)', () => {
+  it('a second page that only receives the daemon frame ends as a rebuild does: no bubble', () => {
     seed({ queued: [{ id: 'q1', text: 'changed my mind' }] });
     send({ type: 'message_dequeued', sessionId: SID, clientMessageId: 'q1', queueLength: 0, reason: 'cancelled' });
-    expect(bubble('q1')!.notSent).toBe('cancelled');
+    expect(bubble('q1')).toBeUndefined();
     expect(queueIds()).toEqual([]);
 
-    rebuild([...base(), userEntry('q1', 'changed my mind', 3, 'cancelled')]);
-    expect(bubble('q1')!.notSent).toBe('cancelled');
-    expect(bubble('q1')!.content).toBe('changed my mind');
+    // The daemon keeps the entry in its history but does not replay it.
+    rebuild([...base()], { cancelledClientMessageIds: ['q1'] });
+    expect(bubble('q1')).toBeUndefined();
+    expect(notices()).toHaveLength(0);
+  });
+
+  it('a page whose cursor is past the entry removes it from the snapshot ids and marks a dropped one', () => {
+    seed({ queued: [{ id: 'q1', text: 'cancelled away' }, { id: 'q2', text: 'dropped away' }] });
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 4 });
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 4 });
+    send({ type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], cancelledClientMessageIds: ['q1'], droppedClientMessageIds: ['q2'] });
+    expect(bubble('q1')).toBeUndefined();
+    expect(bubble('q2')!.notSent).toBe('start_failed');
+    expect(queueIds()).toEqual([]);
     expect(notices()).toHaveLength(0);
   });
 

@@ -807,8 +807,9 @@ export {
   markFollowUpNotSent,
   lastSentUserInput,
   NOT_SENT_INTERRUPTED,
-  // #9824 — a follow-up cancelled by hand / whose start failed / that was refused
-  NOT_SENT_CANCELLED,
+  // #9824 — a follow-up whose start failed / that was refused is marked; one cancelled by hand is removed
+  NOT_SENT_START_FAILED,
+  removeFollowUpBubble,
   isNotSentWithoutStop,
   hasDiscardNoticeFor,
   settleReplayedDiscardNotices,

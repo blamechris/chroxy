@@ -17,7 +17,7 @@ import type { ChatMessage, QueuedSessionMessage } from '../types'
  * #9825 / #9824 -- after a rebuild a follow-up the daemon still holds is a queue entry
  * again, the turn's waiting row sits above the queued follow-ups as it does live, and a
  * follow-up that left the queue without reaching the provider (cancelled by hand, its
- * start failed) is rebuilt as "Not sent" while one that ran carries no mark.
+ * start failed) is removed or rebuilt as "Not sent" while one that ran carries no mark.
  */
 
 const user = (id: string, content = id, extra: Partial<ChatMessage> = {}): ChatMessage => ({
@@ -72,7 +72,7 @@ describe('the snapshot restores the queue entry of a replayed follow-up (#9825)'
   })
 })
 
-describe('a follow-up that left the queue without reaching the provider is rebuilt as Not sent (#9824)', () => {
+describe('a follow-up cancelled by hand is removed, one the daemon dropped reads Not sent (#9824)', () => {
   const replayed = (id: string, reason?: string) =>
     handleMessage(
       {
@@ -89,8 +89,8 @@ describe('a follow-up that left the queue without reaching the provider is rebui
       [],
     )
 
-  it('a replayed entry marked cancelled or start_failed or refused is a marked bubble', () => {
-    for (const reason of ['cancelled', 'start_failed', 'refused']) {
+  it('a replayed entry marked start_failed or refused is a marked bubble', () => {
+    for (const reason of ['start_failed', 'refused']) {
       const r = replayed('q1', reason)
       if (!r.shouldDispatch) throw new Error('unreachable')
       expect(r.chatMessage.notSent).toBe(reason)
@@ -103,66 +103,86 @@ describe('a follow-up that left the queue without reaching the provider is rebui
     expect('notSent' in r.chatMessage).toBe(false)
   })
 
-  it('no Stop notice names a cancelled or start_failed bubble, and it does not split a Stop group', () => {
+  it('no Stop notice names a start_failed or refused bubble, and it does not split a Stop group', () => {
     const msgs = [
       user('u'),
       user('a', 'a', { notSent: 'interrupted' }),
-      user('c', 'c', { notSent: 'cancelled' }),
       user('f', 'f', { notSent: 'start_failed' }),
+      user('r', 'r', { notSent: 'refused' }),
       user('b', 'b', { notSent: 'interrupted' }),
     ]
     const out = settleReplayedDiscardNotices(msgs)!
     const notices = out.filter((m) => m.discardedFollowUps)
     expect(notices).toHaveLength(1)
     expect(notices[0]!.discardedFollowUps!.map((i) => i.id)).toEqual(['a', 'b'])
-    expect(settleReplayedDiscardNotices([user('u'), user('c', 'c', { notSent: 'cancelled' })])).toBeNull()
+    expect(settleReplayedDiscardNotices([user('u'), user('f', 'f', { notSent: 'start_failed' })])).toBeNull()
   })
 
-  it('the live cancelled frame marks the held bubble on every page; flush and an unknown id mark nothing', () => {
-    const b = handleMessageDequeued({ sessionId: 's', clientMessageId: 'q1', queueLength: 0, reason: 'cancelled' }, 's')
+  it('the live cancelled frame REMOVES the held bubble on every page; start_failed marks it; flush and an unknown id change nothing', () => {
     const held = [user('u'), user('q1', 'text')]
-    const out = b.reconcileMessages!(held)
-    expect(out.find((m) => m.id === 'q1')!.notSent).toBe('cancelled')
-    expect(out.find((m) => m.id === 'u')!.notSent).toBeUndefined()
-    expect(b.discardNotice).toBeUndefined()
-    expect(b.cancelDeliveryFor).toBeUndefined()
-    expect(b.reconcileMessages!(out)).toBe(out)
-    expect(b.reconcileMessages!([user('u')]).length).toBe(1)
+    const hand = handleMessageDequeued({ sessionId: 's', clientMessageId: 'q1', queueLength: 0, reason: 'cancelled' }, 's')
+    const out = hand.reconcileMessages!(held)
+    expect(out.map((m) => m.id)).toEqual(['u'])
+    expect(hand.discardNotice).toBeUndefined()
+    expect(hand.cancelDeliveryFor).toBeUndefined()
+    expect(hand.reconcileMessages!(out)).toBe(out)
+    expect(hand.reconcileMessages!([user('u')]).length).toBe(1)
+    // A bubble a Stop already marked is not removed.
+    const marked = [user('q1', 'text', { notSent: 'interrupted' })]
+    expect(hand.reconcileMessages!(marked)).toBe(marked)
+
+    for (const reason of ['start_failed', 'refused']) {
+      const dropped = handleMessageDequeued(
+        { sessionId: 's', clientMessageId: 'q1', queueLength: 0, reason: 'cancelled', notSentReason: reason },
+        's',
+      )
+      const marks = dropped.reconcileMessages!(held)
+      expect(marks.map((m) => m.id)).toEqual(['u', 'q1'])
+      expect(marks.find((m) => m.id === 'q1')!.notSent).toBe(reason)
+    }
+    // A reason the client does not know on a cancelled frame is a plain cancel.
+    const odd = handleMessageDequeued({ sessionId: 's', clientMessageId: 'q1', queueLength: 0, reason: 'cancelled', notSentReason: 'something' }, 's')
+    expect(odd.reconcileMessages!(held).map((m) => m.id)).toEqual(['u'])
     const flush = handleMessageDequeued({ sessionId: 's', clientMessageId: 'q1', queueLength: 0, reason: 'flush' }, 's')
     expect(flush.reconcileMessages).toBeUndefined()
-    expect(flush.cancelDeliveryFor).toBeUndefined()
   })
 
-  it('the snapshot marks a held bubble for a cancelled departure, and for cancelledClientMessageIds, without a Stop notice', () => {
+  it('the snapshot removes a held bubble for a cancelled departure and for cancelledClientMessageIds; dropped ids are marked, no notice', () => {
     const viaRecord = snap({ recentlyDequeued: [{ clientMessageId: 'q1', reason: 'cancelled' }] })
-    const out = viaRecord.reconcileMessages!([user('u'), user('q1')])
-    expect(out.map((m) => m.id)).toEqual(['u', 'q1'])
-    expect(out[1]!.notSent).toBe('cancelled')
+    expect(viaRecord.reconcileMessages!([user('u'), user('q1')]).map((m) => m.id)).toEqual(['u'])
 
     const viaHistory = snap({ cancelledClientMessageIds: ['q2', 'ghost', ''] })
     const out2 = viaHistory.reconcileMessages!([user('u'), user('q2')])
-    expect(out2.map((m) => m.id)).toEqual(['u', 'q2'])
-    expect(out2[1]!.notSent).toBe('cancelled')
+    expect(out2.map((m) => m.id)).toEqual(['u'])
     expect(viaHistory.reconcileMessages!(out2)).toBe(out2)
+
+    // The daemon's record says `cancelled` for a dropped follow-up too: the history list decides.
+    const dropped = snap({ recentlyDequeued: [{ clientMessageId: 'd', reason: 'cancelled' }], droppedClientMessageIds: ['d'] })
+    const out3 = dropped.reconcileMessages!([user('u'), user('d')])
+    expect(out3.map((m) => m.id)).toEqual(['u', 'd'])
+    expect(out3[1]!.notSent).toBe('start_failed')
+    expect(out3.filter((m) => m.discardedFollowUps)).toHaveLength(0)
   })
 
-  it('a departed entry for a cancelled id leaves the queue, and a Stop id in the same snapshot still gets its notice', () => {
+  it('departed entries leave the queue, a Stop id in the same snapshot still gets its notice, a removed bubble is not restored', () => {
     const b = snap({
       queuedClientMessageIds: [],
       cancelledClientMessageIds: ['c'],
+      droppedClientMessageIds: ['d'],
       notSentClientMessageIds: ['s1'],
     })
-    const queue = [entry('c'), entry('s1')]
-    expect(b.applyTo(queue).queuedMessages).toEqual([])
-    const out = b.reconcileMessages!([user('u'), user('c'), user('s1')])
-    expect(out.find((m) => m.id === 'c')!.notSent).toBe('cancelled')
+    expect(b.applyTo([entry('c'), entry('d'), entry('s1')]).queuedMessages).toEqual([])
+    const out = b.reconcileMessages!([user('u'), user('c'), user('d'), user('s1')])
+    expect(out.find((m) => m.id === 'c')).toBeUndefined()
+    expect(out.find((m) => m.id === 'd')!.notSent).toBe('start_failed')
     expect(out.find((m) => m.id === 's1')!.notSent).toBe('interrupted')
     expect(out.filter((m) => m.discardedFollowUps)).toHaveLength(1)
   })
 
-  it('an older daemon (no cancelledClientMessageIds, no cancelled record) gives no reconcile', () => {
+  it('an older daemon (no lists, no cancelled record) gives no reconcile', () => {
     expect(snap({}).reconcileMessages).toBeUndefined()
     expect(snap({ cancelledClientMessageIds: 'a' }).reconcileMessages).toBeUndefined()
+    expect(snap({ droppedClientMessageIds: [] }).reconcileMessages).toBeUndefined()
   })
 })
 

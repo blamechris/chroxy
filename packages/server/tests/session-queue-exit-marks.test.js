@@ -6,16 +6,17 @@ import { join } from 'node:path'
 import { SessionManager } from '../src/session-manager.js'
 import { NOT_SENT_REASONS } from '../src/session-message-history.js'
 import { BaseSession } from '../src/base-session.js'
-import { notSentClientMessageIds, cancelledClientMessageIds, replayHistory } from '../src/ws-history.js'
+import { notSentClientMessageIds, cancelledClientMessageIds, droppedClientMessageIds, replayHistory } from '../src/ws-history.js'
+import { EventNormalizer } from '../src/event-normalizer.js'
 import { ServerOutgoingQueueSnapshotSchema } from '@chroxy/protocol'
 
 /**
  * #9824 -- a follow-up that leaves the outgoing queue WITHOUT reaching the provider is
  * marked on its history entry with its own reason, and the mark is written before the
  * `message_dequeued` frame goes out (so a second page and every rebuild agree):
- *   - cancelled by hand               -> `cancelled`
- *   - its turn failed to start        -> `start_failed`
- *   - its admission refused at flush  -> `refused`
+ *   - cancelled (or edited) by hand   -> `cancelled`: kept in the history, never replayed
+ *   - its turn failed to start        -> `start_failed`: replayed marked "not sent"
+ *   - its admission refused at flush  -> `refused`: replayed marked "not sent"
  * A follow-up that DID run (flushed) carries no reason at all, and a Stop is still
  * `interrupted`.
  *
@@ -155,7 +156,7 @@ describe('a follow-up that left the queue without reaching the provider is marke
 describe('the snapshot keeps a Stop discard and every other exit apart (#9824)', () => {
   const entry = (id, reason) => ({ type: 'message', messageType: 'user_input', content: id, messageId: id, ...(reason ? { notSentReason: reason } : {}) })
 
-  it('notSentClientMessageIds names Stop discards and unknown reasons; cancelledClientMessageIds names the rest', () => {
+  it('notSentClientMessageIds names Stop discards and unknown reasons; cancelled and dropped ids are apart', () => {
     const history = [
       entry('stop', 'interrupted'),
       entry('hand', 'cancelled'),
@@ -165,7 +166,8 @@ describe('the snapshot keeps a Stop discard and every other exit apart (#9824)',
       entry('ran'),
     ]
     assert.deepEqual(notSentClientMessageIds(history), ['stop', 'odd'])
-    assert.deepEqual(cancelledClientMessageIds(history), ['hand', 'start', 'refused'])
+    assert.deepEqual(cancelledClientMessageIds(history), ['hand'])
+    assert.deepEqual(droppedClientMessageIds(history), ['start', 'refused'])
     assert.deepEqual(cancelledClientMessageIds(undefined), [])
   })
 
@@ -191,6 +193,7 @@ describe('the snapshot keeps a Stop discard and every other exit apart (#9824)',
       }
       let snap = await snapshotFor()
       assert.deepEqual(snap.cancelledClientMessageIds, ['q-hand'])
+      assert.equal('droppedClientMessageIds' in snap, false)
       assert.equal('notSentClientMessageIds' in snap, false)
       assert.deepEqual(snap.queuedClientMessageIds, ['q-stop'])
       assert.equal(ServerOutgoingQueueSnapshotSchema.safeParse(snap).success, true)
@@ -202,5 +205,47 @@ describe('the snapshot keeps a Stop discard and every other exit apart (#9824)',
     } finally {
       mgr.destroyAll()
     }
+  })
+})
+
+describe('a replay never brings back a follow-up the person cancelled by hand (#9824)', () => {
+  let mgr
+  beforeEach(() => { mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() }) })
+  afterEach(() => { mgr.destroyAll() })
+
+  async function replay(cursor) {
+    const sent = []
+    const ws = { readyState: 1, send() {}, close() {} }
+    const ctx = {
+      sessionManager: mgr,
+      clients: new Map([[ws, { id: 'c1', activeSessionId: 's1', ...(cursor === undefined ? {} : { historyCursors: { s1: cursor } }) }]]),
+      send: (_ws, payload) => sent.push(payload),
+      permissions: null,
+    }
+    replayHistory(ctx, ws, 's1', {})
+    await turn()
+    return sent
+  }
+  const userFrames = (sent) => sent.filter((m) => m.type === 'message' && m.messageType === 'user_input').map((m) => [m.messageId, m.notSentReason])
+
+  it('the hand-cancelled entry is not replayed (full replay and incremental), the dropped ones are, marked; the history keeps all of them', async () => {
+    const session = makeBusySession(mgr, 's1')
+    queueFollowUp(mgr, session, 's1', 'q-hand', 'cancelled by the person')
+    session.cancelQueuedMessage('q-hand')
+    queueFollowUp(mgr, session, 's1', 'q-start', 'start failed')
+    queueFollowUp(mgr, session, 's1', 'q-refused', 'refused', { admitAtFlush: () => false })
+    session.clearOutgoingQueue({ reason: 'cancelled' }) // q-start and q-refused: the start failed
+    assert.deepEqual(userFrames(await replay()), [['u-hold', undefined], ['q-start', 'start_failed'], ['q-refused', 'start_failed']])
+    assert.deepEqual(userFrames(await replay(0)), [['u-hold', undefined], ['q-start', 'start_failed'], ['q-refused', 'start_failed']])
+    assert.equal(userEntries(mgr, 's1').find((e) => e.messageId === 'q-hand').notSentReason, 'cancelled', 'the saved history still holds the entry')
+  })
+
+  it('the dequeued frame says whether the daemon dropped it: only start_failed and refused carry a reason', () => {
+    const frameFor = (data) => new EventNormalizer().normalize('message_dequeued', data, { sessionId: 's1' }).messages[0].msg
+    assert.equal('notSentReason' in frameFor({ clientMessageId: 'a', queueLength: 0, reason: 'cancelled', notSentReason: 'cancelled' }), false)
+    assert.equal(frameFor({ clientMessageId: 'a', queueLength: 0, reason: 'cancelled', notSentReason: 'start_failed' }).notSentReason, 'start_failed')
+    assert.equal(frameFor({ clientMessageId: 'a', queueLength: 0, reason: 'cancelled', notSentReason: 'refused' }).notSentReason, 'refused')
+    assert.equal('notSentReason' in frameFor({ clientMessageId: 'a', queueLength: 0, reason: 'flush', notSentReason: 'start_failed' }), false)
+    assert.equal('notSentReason' in frameFor({ clientMessageId: 'a', queueLength: 0, reason: 'interrupted' }), false)
   })
 })

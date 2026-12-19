@@ -633,7 +633,7 @@ describe('useConnectionStore', () => {
       expect(useConnectionStore.getState().sessionStates.s1!.queuedMessages).toHaveLength(1);
     });
 
-    it('#9824: sendCancelQueued keeps the bubble and the badge until the daemon answers, then the daemon\'s frame marks the bubble Not sent', async () => {
+    it('#9824: sendCancelQueued keeps the bubble and the badge until the daemon answers, then the daemon\'s frame removes both', async () => {
       const { useConnectionStore, createEmptySessionState } = await import('./connection');
       const send = vi.fn();
       const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
@@ -668,7 +668,7 @@ describe('useConnectionStore', () => {
       handleMessage({ type: 'message_dequeued', sessionId: 's1', clientMessageId: 'uin-1', queueLength: 1, reason: 'cancelled' }, { url: 'wss://t' } as never);
       const ss = useConnectionStore.getState().sessionStates.s1!;
       expect(ss.queuedMessages.map(m => m.clientMessageId)).toEqual(['uin-2']);
-      expect(ss.messages.map(m => [m.id, m.notSent])).toEqual([['uin-1', 'cancelled'], ['uin-2', undefined]]);
+      expect(ss.messages.map(m => m.id)).toEqual(['uin-2']);
     });
 
     it('#5938/#9795: sendInterrupt sends the frame and leaves the queue and the bubbles exactly as they are', async () => {

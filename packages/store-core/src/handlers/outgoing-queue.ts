@@ -263,15 +263,29 @@ export function hasDiscardNoticeFor(messages: readonly ChatMessage[], id: string
 export const NOT_SENT_INTERRUPTED = 'interrupted'
 
 /**
- * #9824 — the reason for a follow-up that left the queue without reaching the provider and
- * without a Stop: the person cancelled it, its turn failed to start, or its admission was
- * refused. The wire says only `cancelled`; a replayed bubble may carry the daemon's own
- * word (`start_failed`, `refused`). The bubble reads "Not sent" either way.
+ * #9824 — the reasons for a follow-up the daemon dropped without a Stop and without the
+ * person asking: its turn failed to start, or its admission was refused. The bubble reads
+ * "Not sent" and no "Stop discarded" notice names it. (A follow-up the person cancelled or
+ * edited by hand is REMOVED, not marked: see {@link removeFollowUpBubble}.)
  */
-export const NOT_SENT_CANCELLED = 'cancelled'
+export const NOT_SENT_START_FAILED = 'start_failed'
+const NOT_SENT_WITHOUT_STOP = new Set<string>([NOT_SENT_START_FAILED, 'refused'])
 
-/** Reasons that are NOT a Stop's discard: no "Stop discarded" notice names such a bubble. */
-const NOT_SENT_WITHOUT_STOP = new Set<string>([NOT_SENT_CANCELLED, 'start_failed', 'refused'])
+/** The mark for a `cancelled` frame: the daemon's own word when it dropped the follow-up, else null (the person's cancel). */
+function droppedReasonOf(value: unknown): string | null {
+  return typeof value === 'string' && NOT_SENT_WITHOUT_STOP.has(value) ? value : null
+}
+
+/**
+ * #9824 — remove the user bubble held for a follow-up the person cancelled or edited by
+ * hand. Only a bubble that is not already marked: one a Stop discarded stays, marked.
+ * Returns `messages` itself when there is no such bubble.
+ */
+export function removeFollowUpBubble(messages: ChatMessage[], id: string | undefined): ChatMessage[] {
+  if (id === undefined) return messages
+  const at = messages.findIndex((m) => m.type === 'user_input' && m.id === id && m.notSent === undefined)
+  return at === -1 ? messages : [...messages.slice(0, at), ...messages.slice(at + 1)]
+}
 
 /** True when `reason` is a follow-up that left without a Stop (so no Stop notice names it). */
 export function isNotSentWithoutStop(reason: string | undefined): boolean {
@@ -604,12 +618,20 @@ export function handleMessageDequeued(
     ...(msg.reason === 'interrupted' ? { discardNotice: buildDiscardNotice(clientMessageId) } : {}),
     // #9795 — a discarded follow-up must never be re-sent by a delivery retry.
     ...(msg.reason === 'interrupted' && clientMessageId !== undefined ? { cancelDeliveryFor: clientMessageId } : {}),
-    // #9824 — `cancelled` means the follow-up never reached the provider (cancelled by
-    // hand, its start failed, its admission was refused). The daemon marks its history
-    // entry, so a rebuild shows it "Not sent"; every page marks the held bubble the same
-    // way when this frame arrives, instead of dropping it, so the pages and a rebuild agree.
+    // #9824 — `cancelled` means the follow-up never reached the provider. When the daemon
+    // dropped it (its start failed, its admission was refused) the frame says so and every
+    // page marks the held bubble "Not sent". Otherwise it is the person's own cancel or
+    // edit: every page removes the bubble when this frame arrives (the daemon never replays
+    // it either), so the pressing page, a second page and a rebuild agree.
     ...(msg.reason === 'cancelled' && clientMessageId !== undefined
-      ? { reconcileMessages: (messages: ChatMessage[]) => markFollowUpNotSent(messages, clientMessageId, NOT_SENT_CANCELLED) }
+      ? {
+          reconcileMessages: (messages: ChatMessage[]) => {
+            const dropped = droppedReasonOf(msg.notSentReason)
+            return dropped !== null
+              ? markFollowUpNotSent(messages, clientMessageId, dropped)
+              : removeFollowUpBubble(messages, clientMessageId)
+          },
+        }
       : {}),
     // #5950 — after removing the dequeued entry, reconcile against the server's
     // authoritative queueLength so any leftover orphan (from a dropped earlier
@@ -695,8 +717,9 @@ function parseSnapshotIds(raw: unknown, max: number): string[] | null {
  *     replays the queue) gets its entry back as `'confirmed'`, in the snapshot's order,
  *     with the bubble's text: "Queued", its position, Cancel and Edit all work again.
  *     A bubble already marked "Not sent" is never restored.
- *   - #9824: `cancelledClientMessageIds` and a `cancelled` departure mark the held bubble
- *     "Not sent" (no Stop notice), exactly as the live `message_dequeued` does.
+ *   - #9824: `cancelledClientMessageIds` (and a `cancelled` departure the record names) remove
+ *     the held bubble, exactly as the live `message_dequeued` does for the person's own
+ *     cancel; `droppedClientMessageIds` mark it "Not sent" (no Stop notice).
  *
  * Returns null (state untouched) for a malformed payload, and while the session's
  * history replay window is open: only a frame sent after the replay describes the
@@ -732,7 +755,11 @@ export function handleOutgoingQueueSnapshot(
   // #9824 — likewise for a follow-up the history marks as cancelled, failed to start or refused.
   const cancelledIds = parseSnapshotIds(msg.cancelledClientMessageIds, SNAPSHOT_NOT_SENT_IDS_MAX) ?? []
   for (const id of cancelledIds) if (!reasons.has(id)) reasons.set(id, 'cancelled')
-  const markCancelledIds = [...reasons].filter(([, reason]) => reason === 'cancelled').map(([id]) => id)
+  const droppedIds = parseSnapshotIds(msg.droppedClientMessageIds, SNAPSHOT_NOT_SENT_IDS_MAX) ?? []
+  for (const id of droppedIds) if (!reasons.has(id)) reasons.set(id, 'cancelled')
+  const droppedSet = new Set(droppedIds)
+  // A `cancelled` departure is the person's own cancel unless the history says the daemon dropped it.
+  const removeIds = [...reasons].filter(([id, reason]) => reason === 'cancelled' && !droppedSet.has(id)).map(([id]) => id)
   const hasId = (m: QueuedSessionMessage): m is QueuedSessionMessage & { clientMessageId: string } =>
     typeof m.clientMessageId === 'string' && m.clientMessageId.length > 0
   const departed = (current: QueuedSessionMessage[]) =>
@@ -753,11 +780,12 @@ export function handleOutgoingQueueSnapshot(
     )
   return {
     sessionId,
-    ...(notSentIds.length > 0 || markCancelledIds.length > 0
+    ...(notSentIds.length > 0 || removeIds.length > 0 || droppedIds.length > 0
       ? {
           reconcileMessages: (messages: ChatMessage[]) => {
             let marked = messages
-            for (const id of markCancelledIds) marked = markFollowUpNotSent(marked, id, NOT_SENT_CANCELLED)
+            for (const id of removeIds) marked = removeFollowUpBubble(marked, id)
+            for (const id of droppedIds) marked = markFollowUpNotSent(marked, id, NOT_SENT_START_FAILED)
             for (const id of notSentIds) marked = markFollowUpNotSent(marked, id)
             return settleReplayedDiscardNotices(marked) ?? marked
           },

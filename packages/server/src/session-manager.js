@@ -576,6 +576,8 @@ export function withRetainedPermissionOutcomes(transcript, ring, truncated) {
     // never received it, so its transcript has no trace of it.
     if (entry && entry.type === 'message' && entry.messageType === 'user_input'
       && typeof entry.notSentReason === 'string' && entry.notSentReason.length > 0) {
+      // #9824: a follow-up the person cancelled or edited by hand is not an outcome to keep.
+      if (entry.notSentReason === 'cancelled') continue
       const notSentKey = `not-sent:${entry.messageId ?? entry.timestamp}`
       if (!seen.has(notSentKey)) {
         seen.add(notSentKey)

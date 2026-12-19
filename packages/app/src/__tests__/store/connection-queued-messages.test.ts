@@ -130,7 +130,7 @@ describe('#5938 — sendCancelQueued', () => {
     expect(ids).toEqual(['cmid-1', 'cmid-2']);
   });
 
-  it('keeps the bubble until the daemon answers, then the daemon\'s cancelled frame marks it Not sent', () => {
+  it('keeps the bubble until the daemon answers, then the daemon\'s cancelled frame removes it', () => {
     const socket: FakeSocket = { readyState: OPEN, send: jest.fn() };
     seedSession({
       messages: [
@@ -152,7 +152,7 @@ describe('#5938 — sendCancelQueued', () => {
     _testMessageHandler.handle({ type: 'message_dequeued', sessionId: 'sess-1', clientMessageId: 'cmid-1', queueLength: 1, reason: 'cancelled' });
     _testMessageHandler.clearContext();
     expect(activeState().queuedMessages.map((m) => m.clientMessageId)).toEqual(['cmid-2']);
-    expect(activeState().messages.map((m) => [m.id, m.notSent])).toEqual([['cmid-1', 'cancelled'], ['cmid-2', undefined]]);
+    expect(activeState().messages.map((m) => m.id)).toEqual(['cmid-2']);
   });
 
   it('refuses (returns false, no mutation) while disconnected', () => {

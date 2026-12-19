@@ -131,7 +131,7 @@ describe('a follow-up the daemon still holds is a queue entry again after a rebu
     expect(bubbleOf('ran')!.notSent).toBeUndefined()
   })
 
-  it('the restored entry cancels: Cancel sends the frame, the daemon verdict marks the bubble and clears the entry', () => {
+  it('the restored entry cancels: Cancel sends the frame, the daemon verdict removes the bubble and the entry', () => {
     boot({ fresh: true })
     rebuild(
       [...base(), userEntry('q1', 'restored', 3)],
@@ -145,7 +145,7 @@ describe('a follow-up the daemon still holds is a queue entry again after a rebu
     expect(queueIds()).toEqual(['q1'])
     send({ type: 'message_dequeued', sessionId: SID, clientMessageId: 'q1', queueLength: 0, reason: 'cancelled' })
     expect(queueIds()).toEqual([])
-    expect(bubbleOf('q1')!.notSent).toBe('cancelled')
+    expect(bubbleOf('q1')).toBeUndefined()
   })
 
   it('the live waiting row stays above the queued follow-ups across a switch away and back', () => {
@@ -181,24 +181,40 @@ describe('a follow-up the daemon still holds is a queue entry again after a rebu
   })
 })
 
-describe('a follow-up cancelled by hand or whose start failed reads Not sent everywhere (#9824)', () => {
-  it('cancelled by hand: the pressing page, a second page and a rebuild all show the same marked bubble, with no Stop notice', () => {
+describe('a follow-up cancelled by hand disappears everywhere; one the daemon dropped reads Not sent (#9824)', () => {
+  it('cancelled by hand: the second page that only receives the daemon frame, and a rebuild (the daemon does not replay it), both end without the bubble', () => {
     boot()
     const a = queueFollowUp('changed my mind', 1)
-    // The second page never pressed anything: it only receives the daemon's frame.
     send({ type: 'message_dequeued', sessionId: SID, clientMessageId: a, queueLength: 0, reason: 'cancelled' })
     expect(queueIds()).toEqual([])
-    expect(bubbleOf(a)!.notSent).toBe('cancelled')
+    expect(bubbleOf(a)).toBeUndefined()
     expect(notices()).toHaveLength(0)
 
-    rebuild([...base(), userEntry(a, 'changed my mind', 3, 'cancelled')], SID, [{ clientMessageId: a, reason: 'cancelled' }])
-    expect(bubbleOf(a)!.notSent).toBe('cancelled')
-    expect(bubbleOf(a)!.content).toBe('changed my mind')
+    // The daemon keeps the entry in its history but never sends it; its snapshot lists the id.
+    rebuild([...base()], SID, [{ clientMessageId: a, reason: 'cancelled' }], { cancelledClientMessageIds: [a] })
+    expect(bubbleOf(a)).toBeUndefined()
     expect(notices()).toHaveLength(0)
     expect(queueIds()).toEqual([])
   })
 
-  it('a start that failed: a rebuild shows the replayed entry marked, with no queue entry and no Stop notice', () => {
+  it('an edit is a cancel: the original leaves no trace, the edited text is the only message', () => {
+    boot()
+    const a = queueFollowUp('first draft', 1)
+    expect(useConnectionStore.getState().sendCancelQueued(a, SID)).toBe('sent')
+    send({ type: 'message_dequeued', sessionId: SID, clientMessageId: a, queueLength: 0, reason: 'cancelled' })
+    const b = queueFollowUp('edited text', 1)
+    expect(session().messages.filter((m) => m.type === 'user_input' && m.id !== 'u-hold').map((m) => m.content)).toEqual(['edited text'])
+    expect(queueIds()).toEqual([b])
+  })
+
+  it('a start that failed: the live frame and a rebuild both show the bubble marked, with no queue entry and no Stop notice', () => {
+    boot()
+    const a = queueFollowUp('never started', 1)
+    send({ type: 'message_dequeued', sessionId: SID, clientMessageId: a, queueLength: 0, reason: 'cancelled', notSentReason: 'start_failed' })
+    expect(bubbleOf(a)!.notSent).toBe('start_failed')
+    expect(queueIds()).toEqual([])
+    expect(notices()).toHaveLength(0)
+
     boot({ fresh: true })
     rebuild([...base(), userEntry('q1', 'never started', 3, 'start_failed')])
     expect(bubbleOf('q1')!.notSent).toBe('start_failed')
@@ -206,45 +222,57 @@ describe('a follow-up cancelled by hand or whose start failed reads Not sent eve
     expect(notices()).toHaveLength(0)
   })
 
-  it('a page whose replay cursor is past the entry learns it from the snapshot ids, in every daemon state', () => {
+  it('a page whose replay cursor is past the entry removes a hand-cancelled bubble and marks a dropped one, from the snapshot ids', () => {
     boot()
     const a = queueFollowUp('cancelled while away', 1)
-    // The page missed the live frame; the record has rolled over, so only the durable list names it.
-    // Its cursor is past the entry: a delta replay with nothing in it, then the snapshot.
-    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 3 })
-    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 3 })
-    send({ type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], cancelledClientMessageIds: [a] })
+    const d = queueFollowUp('dropped while away', 2)
+    // The page missed the live frames; the record has rolled over, so only the durable lists name them.
+    // Its cursor is past the entries: a delta replay with nothing in it, then the snapshot.
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: false, truncated: false, latestSeq: 4 })
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 4 })
+    send({ type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [], cancelledClientMessageIds: [a], droppedClientMessageIds: [d] })
     vi.runAllTimers()
-    expect(bubbleOf(a)!.notSent).toBe('cancelled')
+    expect(bubbleOf(a)).toBeUndefined()
+    expect(bubbleOf(d)!.notSent).toBe('start_failed')
     expect(queueIds()).toEqual([])
     expect(notices()).toHaveLength(0)
   })
 
-  it('a Stop and a hand cancel in one rebuild: one notice naming the Stop discard only', () => {
+  it('a Stop and a start failure in one rebuild: one notice naming the Stop discard only', () => {
     boot({ fresh: true })
     rebuild([
       ...base(),
-      userEntry('hand', 'by hand', 3, 'cancelled'),
+      userEntry('failed', 'start failed', 3, 'start_failed'),
       userEntry('stopped', 'by a Stop', 4, 'interrupted'),
     ])
     expect(notices()).toHaveLength(1)
     expect(notices()[0]!.content).toBe('Not sent \u2014 Stop discarded 1 queued message: \u201cby a Stop\u201d')
-    expect(bubbleOf('hand')!.notSent).toBe('cancelled')
+    expect(bubbleOf('failed')!.notSent).toBe('start_failed')
   })
 
-  it('Cancel racing Stop: the Stop frame arrives first, then the cancel finds nothing; the pressing page ends as a rebuild does', () => {
+  it('Cancel racing Stop, the Stop first: the pressing page ends as a rebuilt page does (marked, one notice)', () => {
     boot()
     const a = queueFollowUp('racing', 1)
-    ;(useConnectionStore.getState().socket as unknown as { send: ReturnType<typeof vi.fn> }).send.mockClear()
     expect(useConnectionStore.getState().sendCancelQueued(a, SID)).toBe('sent')
     stop([a])
     expect(bubbleOf(a)!.notSent).toBe('interrupted')
     expect(bubbleOf(a)!.content).toBe('racing')
     expect(notices().map((n) => n.content)).toEqual(['Not sent \u2014 Stop discarded 1 queued message: \u201cracing\u201d'])
-    const pressing = ids()
+    const pressing = ids().filter((x) => x === a || x.startsWith('queue-discarded-')).length
     rebuild([...base(), userEntry(a, 'racing', 3, 'interrupted')], SID, [{ clientMessageId: a, reason: 'interrupted' }])
-    expect(ids().filter((x) => x === a || x.startsWith('queue-discarded-')).length).toBe(pressing.filter((x) => x === a || x.startsWith('queue-discarded-')).length)
+    expect(ids().filter((x) => x === a || x.startsWith('queue-discarded-')).length).toBe(pressing)
     expect(bubbleOf(a)!.notSent).toBe('interrupted')
+  })
+
+  it('Cancel racing Stop, the cancel first: gone on the pressing page and after a rebuild; a late Stop frame for it does not bring it back', () => {
+    boot()
+    const a = queueFollowUp('cancel wins', 1)
+    expect(useConnectionStore.getState().sendCancelQueued(a, SID)).toBe('sent')
+    send({ type: 'message_dequeued', sessionId: SID, clientMessageId: a, queueLength: 0, reason: 'cancelled' })
+    expect(bubbleOf(a)).toBeUndefined()
+    rebuild([...base()], SID, [{ clientMessageId: a, reason: 'cancelled' }], { cancelledClientMessageIds: [a] })
+    expect(bubbleOf(a)).toBeUndefined()
+    expect(notices()).toHaveLength(0)
   })
 
   it('a follow-up that ran is an ordinary bubble: no mark, no entry', () => {
@@ -252,5 +280,34 @@ describe('a follow-up cancelled by hand or whose start failed reads Not sent eve
     rebuild([...base(), userEntry('ran', 'sent and answered', 3), replyEntry('r2', 'done', 4)])
     expect(bubbleOf('ran')!.notSent).toBeUndefined()
     expect(queueIds()).toEqual([])
+  })
+})
+
+describe('a cold reload of a running turn with two queued follow-ups (#9825)', () => {
+  it('has no waiting row to misplace: the daemon replays no placeholder, the follow-ups are queued entries in order, and the turn reads as busy', () => {
+    boot({ fresh: true })
+    // The daemon's frames for a page with nothing: the held turn, then both follow-ups recorded
+    // when they were admitted, then the snapshot that says the queue still holds them.
+    send({ type: 'session_switched', sessionId: SID, name: SID, cwd: '/tmp' })
+    send({ type: 'history_replay_start', sessionId: SID, fullHistory: true, truncated: false, latestSeq: 3 })
+    for (const e of [userEntry('u-hold', 'hold the turn', 1), userEntry('q1', 'follow-up one', 2), userEntry('q2', 'follow-up two', 3)]) {
+      send({ ...e, sessionId: SID })
+    }
+    send({ type: 'history_replay_end', sessionId: SID, latestSeq: 3 })
+    send({ type: 'outgoing_queue_snapshot', sessionId: SID, queuedClientMessageIds: ['q1', 'q2'], queueLength: 2, recentlyDequeued: [] })
+    vi.runAllTimers()
+    // No `thinking` row exists on a cold load: the optimistic waiting row is made by the page that
+    // sent the turn, and a reasoning stream is only replayed once it has closed. So there is no row
+    // that could land below the follow-ups; this pins that nothing synthesises one in the wrong place.
+    expect(session().messages.filter((m) => m.type === 'thinking')).toEqual([])
+    expect(ids()).toEqual(['u-hold', 'q1', 'q2'])
+    expect(queueIds()).toEqual(['q1', 'q2'])
+
+    // A reasoning stream that opens AFTER the reload is a live row in arrival order, as it is
+    // for a page that never reloaded: it follows the follow-ups the daemon already held.
+    send({ type: 'stream_start', sessionId: SID, messageId: 'think-1', kind: 'thinking' })
+    send({ type: 'stream_delta', sessionId: SID, messageId: 'think-1', delta: 'working' })
+    vi.runAllTimers()
+    expect(ids().slice(0, 3)).toEqual(['u-hold', 'q1', 'q2'])
   })
 })

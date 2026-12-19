@@ -522,6 +522,13 @@ Object.assign(EVENT_MAP, {
         // slice-① reasons; anything unrecognised collapses to 'flush' (the
         // benign default — the client transitions the bubble to sent).
         reason: data?.reason === 'interrupted' || data?.reason === 'cancelled' ? data.reason : 'flush',
+        // #9824: a `cancelled` frame is the person's own cancel (or edit) unless this says the
+        // daemon dropped the follow-up: its start failed or its admission was refused. Both
+        // never reached the provider; a client reads the field to tell them apart. Absent for
+        // every other frame, so an older client sees exactly what it always did.
+        ...(data?.reason === 'cancelled' && (data?.notSentReason === 'start_failed' || data?.notSentReason === 'refused')
+          ? { notSentReason: data.notSentReason }
+          : {}),
       },
     }],
   }),
