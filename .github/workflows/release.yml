@@ -258,6 +258,8 @@ jobs:
     # native build runs rather than after.
     needs: [test, verify-artifacts]
     runs-on: macos-latest
+    outputs:
+      updater_signed: ${{ steps.signing_env.outputs.updater }}
     permissions:
       contents: read
     steps:
@@ -314,6 +316,7 @@ jobs:
           security list-keychain -d user -s $KEYCHAIN_PATH
 
       - name: Configure signing env
+        id: signing_env
         shell: bash
         env:
           TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -338,10 +341,12 @@ jobs:
               echo "TAURI_CONFIG_OVERRIDE={}"
               echo "UPDATER_SIGN_ENABLED=true"
             } >> "$GITHUB_ENV"
+            echo "updater=true" >> "$GITHUB_OUTPUT"
             echo "::notice::Tauri updater signing enabled"
           else
             echo 'TAURI_CONFIG_OVERRIDE={"bundle":{"createUpdaterArtifacts":false}}' >> "$GITHUB_ENV"
             echo "UPDATER_SIGN_ENABLED=false" >> "$GITHUB_ENV"
+            echo "updater=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Tauri updater signing disabled (TAURI_SIGNING_PRIVATE_KEY and/or TAURI_SIGNING_PRIVATE_KEY_PASSWORD not configured) — createUpdaterArtifacts overridden to false"
           fi
 
@@ -498,6 +503,8 @@ jobs:
     # build runs, not just after, at github-release.
     needs: [test, verify-artifacts]
     runs-on: windows-latest
+    outputs:
+      updater_signed: ${{ steps.signing_env.outputs.updater }}
     permissions:
       contents: read
     steps:
@@ -564,6 +571,7 @@ jobs:
         run: npm ci
 
       - name: Configure signing env
+        id: signing_env
         shell: bash
         env:
           TAURI_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -581,10 +589,12 @@ jobs:
               echo "TAURI_CONFIG_OVERRIDE={}"
               echo "UPDATER_SIGN_ENABLED=true"
             } >> "$GITHUB_ENV"
+            echo "updater=true" >> "$GITHUB_OUTPUT"
             echo "::notice::Tauri updater signing enabled"
           else
             echo 'TAURI_CONFIG_OVERRIDE={"bundle":{"createUpdaterArtifacts":false}}' >> "$GITHUB_ENV"
             echo "UPDATER_SIGN_ENABLED=false" >> "$GITHUB_ENV"
+            echo "updater=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Tauri updater signing disabled (TAURI_SIGNING_PRIVATE_KEY and/or TAURI_SIGNING_PRIVATE_KEY_PASSWORD not configured) — createUpdaterArtifacts overridden to false"
           fi
 
@@ -759,7 +769,32 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      signed: ${{ steps.mode.outputs.signed }}
     steps:
+      # Updater signing needs TAURI_SIGNING_PRIVATE_KEY and a non-empty password. When
+      # neither desktop job had them, no job can produce a signed updater payload or feed:
+      # the release ships the installers alone (as before the feed was published) and
+      # installed apps are not offered the update. Exactly one job signing is a broken
+      # setup and fails. When both signed, every feed check below is mandatory.
+      - name: Decide updater feed mode
+        id: mode
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          MAC_SIGNED: ${{ needs.desktop-macos.outputs.updater_signed }}
+          WIN_SIGNED: ${{ needs.desktop-windows.outputs.updater_signed }}
+        run: |
+          if [ "$MAC_SIGNED" = "true" ] && [ "$WIN_SIGNED" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          elif [ "$MAC_SIGNED" = "false" ] && [ "$WIN_SIGNED" = "false" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Updater signing was disabled in both desktop builds: this release has no updater feed. Installed apps will not be offered it. Set TAURI_SIGNING_PRIVATE_KEY and a non-empty TAURI_SIGNING_PRIVATE_KEY_PASSWORD (docs/release-signing.md)."
+          else
+            echo "::error::Updater signing differs between the desktop builds (macOS='$MAC_SIGNED', Windows='$WIN_SIGNED')"
+            exit 1
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: startsWith(github.ref, 'refs/tags/v')
         with:
@@ -787,7 +822,7 @@ jobs:
           path: artifacts/windows
 
       - name: Verify release asset inventory
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.signed == 'true'
         shell: bash
         run: |
           # The upload action preserves paths relative to the common bundle directory.
@@ -815,7 +850,7 @@ jobs:
           done
 
       - name: Merge Tauri updater feeds
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.signed == 'true'
         shell: bash
         run: |
           # The artifact downloads are kept separate so each desktop job has
@@ -831,7 +866,7 @@ jobs:
           node scripts/merge-updater-feeds.mjs --output artifacts/updater/latest.json "$MACOS_FEED" "$WINDOWS_FEED"
 
       - name: Verify merged updater feed
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.signed == 'true'
         shell: bash
         run: |
           node scripts/verify-updater-feed.mjs \
@@ -845,7 +880,7 @@ jobs:
             --require-platform windows-x86_64
 
       - name: Upload verified updater feed
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') && steps.mode.outputs.signed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: chroxy-updater
@@ -892,6 +927,7 @@ jobs:
           path: artifacts/windows
 
       - name: Download verified updater feed
+        if: needs.verify-updater.outputs.signed == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           digest-mismatch: error
@@ -899,6 +935,7 @@ jobs:
           path: artifacts/updater
 
       - name: Create GitHub Release
+        if: needs.verify-updater.outputs.signed == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           body: ${{ steps.changelog.outputs.body }}
@@ -909,6 +946,21 @@ jobs:
             artifacts/windows/msi/*.msi
             artifacts/windows/msi/*.msi.sig
             artifacts/updater/latest.json
+          fail_on_unmatched_files: true
+          draft: false
+          prerelease: false
+
+      # No updater feed (updater signing disabled in both builds, see "Decide updater feed
+      # mode"): ship the installers only. The mode step guarantees neither desktop build
+      # emitted updater payloads or signatures, so there is nothing else to attach.
+      - name: Create GitHub Release (installers only)
+        if: needs.verify-updater.outputs.signed == 'false'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          body: ${{ steps.changelog.outputs.body }}
+          files: |
+            artifacts/macos/dmg/*.dmg
+            artifacts/windows/msi/*.msi
           fail_on_unmatched_files: true
           draft: false
           prerelease: false
