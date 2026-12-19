@@ -104,7 +104,7 @@ export interface ChatSettingsDropdownProps {
   permissionMode: string | null
   onPermissionModeChange: (mode: string) => void
   // Hide the permission-mode picker when the active provider doesn't expose
-  // a permission-mode switch (e.g. Codex). Default true keeps Claude behavior
+  // a permission-mode switch (e.g. legacy codex exec). Default true keeps Claude behavior
   // unchanged. #3835.
   showPermissionMode?: boolean
   // #8619: the server's `allowAutoPermissionMode` opt-in, from
@@ -367,8 +367,76 @@ export function ChatSettingsDropdown({
     </div>
   ) : node)
 
+  // Legacy codex exec reports a fallback mode but has no Chroxy approval
+  // surface. Never present that value as a promise that it will prompt.
+  const showModeStatus = providerLabel === 'codex' && (!showPermissionMode || availablePermissionModes.length === 0)
+  const restriction = !showPermissionMode
+    ? 'This Codex session does not support permission mode switching.'
+    : 'The server has not sent permission modes for Codex.'
+
   return (
     <>
+      {/* #9857: collapse follows DOM order. Keep the permission selector
+          ahead of variable-width model labels and pin badges. */}
+      {showModeStatus && shows('permission') && row('permission', 'Permission mode', (
+        <span
+          data-kind="permission"
+          className="chat-settings-readonly-badge"
+          role="status"
+          title={restriction}
+          aria-label={restriction}
+          {...hidden('permission')}
+        >
+          {inMenu ? restriction : showPermissionMode ? 'Waiting for modes' : 'Modes unavailable'}
+        </span>
+      ))}
+      {showPermissionMode && availablePermissionModes.length > 0 && shows('permission') && row('permission', 'Permission mode', (
+        <>
+        <SelectFit kind="permission" caption="Permissions" selectId={permissionId} fit={!inMenu} rootProps={hidden('permission')} captionShed={captionShed('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)} description={permissionNote ? { id: permissionNoteId, text: permissionNote } : undefined}>
+          <select
+            id={permissionId}
+            data-kind="permission"
+            aria-label={inMenu ? 'Permission mode' : 'Permissions'}
+            value={permissionMode || ''}
+            onChange={e => onPermissionModeChange(e.target.value)}
+            aria-describedby={permissionNote ? permissionNoteId : undefined}
+            // #4019: server-side PERMISSION_MODES carries a `description` for
+            // every mode (including the Auto protected-path exception).
+            // Surface the description for the currently-selected option as a
+            // title so the user gets the same trade-off explanation mid-session
+            // they get at creation time. Each <option> also carries its own
+            // title — most browsers don't show option tooltips reliably, but
+            // it's harmless and feeds AT-friendly machinery for those that do.
+            title={(() => {
+              const mode = availablePermissionModes.find(m => m.id === permissionMode)
+              // #8222: "Now:" names the mode by the label its option shows, so
+              // a selected mode the provider cannot honour reads the same in
+              // both. In the menu the note is on screen under the select, so
+              // the title does not repeat it there.
+              const nowLabel = permissionOptions.find(o => o.id === permissionMode)?.label ?? permissionMode ?? 'unknown'
+              return `Permission mode: what the agent may do without asking. Now: ${nowLabel}.${mode?.description ? ` ${mode.description}` : ''}${permissionNote && !inMenu ? ` ${permissionNote}` : ''}`
+            })()}
+          >
+            {permissionOptions.map(o => (
+              <option key={o.id} value={o.id} title={o.title} disabled={o.disabled}>{o.label}</option>
+            ))}
+          </select>
+        </SelectFit>
+        {/* In the menu there is room: the reason is a visible line under the
+            select. Inline it is the description `SelectFit` carries. */}
+        {/* The menu is as wide as its content, and a select there fills it. The
+            selected label of a mode the provider cannot honour is the longest
+            one the select ever shows, so it is sized for here, as the header
+            row sizes it (`SelectFit`); no other selection needs this. */}
+        {inMenu && permissionOptions.find(o => o.id === permissionMode)?.disabled && (
+          <span className="header-overflow-control-sizer" aria-hidden="true">{permissionOptions.find(o => o.id === permissionMode)?.label}</span>
+        )}
+        {inMenu && permissionNote && (
+          <div id={permissionNoteId} className="header-overflow-control-note" role="note" data-testid="permission-mode-note">{permissionNote}</div>
+        )}
+        </>
+      ), permissionId)}
+
       {/* Model — #6220: a button that opens the modal picker. Reads
           "Default (<label>)" when the active model is the server default, else
           the active model's label. */}
@@ -437,54 +505,6 @@ export function ChatSettingsDropdown({
           {readOnlyModel || 'Provider default'}
         </span>
       ))}
-
-      {/* Permission Mode */}
-      {showPermissionMode && availablePermissionModes.length > 0 && shows('permission') && row('permission', 'Permission mode', (
-        <>
-        <SelectFit kind="permission" caption="Permissions" selectId={permissionId} fit={!inMenu} rootProps={hidden('permission')} captionShed={captionShed('permission')} labels={permissionOptions.filter(o => !o.disabled || o.id === permissionMode).map(o => o.label)} description={permissionNote ? { id: permissionNoteId, text: permissionNote } : undefined}>
-          <select
-            id={permissionId}
-            data-kind="permission"
-            aria-label={inMenu ? 'Permission mode' : 'Permissions'}
-            value={permissionMode || ''}
-            onChange={e => onPermissionModeChange(e.target.value)}
-            aria-describedby={permissionNote ? permissionNoteId : undefined}
-            // #4019: server-side PERMISSION_MODES carries a `description` for
-            // every mode (including the Auto protected-path exception).
-            // Surface the description for the currently-selected option as a
-            // title so the user gets the same trade-off explanation mid-session
-            // they get at creation time. Each <option> also carries its own
-            // title — most browsers don't show option tooltips reliably, but
-            // it's harmless and feeds AT-friendly machinery for those that do.
-            title={(() => {
-              const mode = availablePermissionModes.find(m => m.id === permissionMode)
-              // #8222: "Now:" names the mode by the label its option shows, so
-              // a selected mode the provider cannot honour reads the same in
-              // both. In the menu the note is on screen under the select, so
-              // the title does not repeat it there.
-              const nowLabel = permissionOptions.find(o => o.id === permissionMode)?.label ?? permissionMode ?? 'unknown'
-              return `Permission mode: what the agent may do without asking. Now: ${nowLabel}.${mode?.description ? ` ${mode.description}` : ''}${permissionNote && !inMenu ? ` ${permissionNote}` : ''}`
-            })()}
-          >
-            {permissionOptions.map(o => (
-              <option key={o.id} value={o.id} title={o.title} disabled={o.disabled}>{o.label}</option>
-            ))}
-          </select>
-        </SelectFit>
-        {/* In the menu there is room: the reason is a visible line under the
-            select. Inline it is the description `SelectFit` carries. */}
-        {/* The menu is as wide as its content, and a select there fills it. The
-            selected label of a mode the provider cannot honour is the longest
-            one the select ever shows, so it is sized for here, as the header
-            row sizes it (`SelectFit`); no other selection needs this. */}
-        {inMenu && permissionOptions.find(o => o.id === permissionMode)?.disabled && (
-          <span className="header-overflow-control-sizer" aria-hidden="true">{permissionOptions.find(o => o.id === permissionMode)?.label}</span>
-        )}
-        {inMenu && permissionNote && (
-          <div id={permissionNoteId} className="header-overflow-control-note" role="note" data-testid="permission-mode-note">{permissionNote}</div>
-        )}
-        </>
-      ), permissionId)}
 
       {/* #6901: read-only Codex sandbox badge. Codex applies the sandbox once at
           thread start, so it can't be switched mid-session — a change needs a new

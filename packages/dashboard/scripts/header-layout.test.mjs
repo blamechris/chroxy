@@ -269,7 +269,7 @@ describe('header controls layout (#8618)', () => {
 // inside the column or offered from the overflow menu (never cut at the column
 // edge, which is what `overflow: hidden` used to do), and that the right-hand
 // group (CI chip, bell, More actions) is on screen at every width.
-const KINDS = ['model', 'permission', 'codex-sandbox', 'thinking', 'thinking-effective']
+const KINDS = ['permission', 'model', 'codex-sandbox', 'thinking', 'thinking-effective']
 const COLLAPSE_WIDTHS = [1660, 1200, 900, 760, 640, 520, 390]
 // A non-Claude provider (the smoke-acp stub): the read-only model badge instead of selects, the
 // widest CI chip state (no GitHub remote), a dev-preview link and a v0.11.10 left zone.
