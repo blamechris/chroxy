@@ -257,9 +257,9 @@ jobs:
     # too means a broken publish artifact is caught BEFORE this expensive
     # native build runs rather than after.
     needs: [test, verify-artifacts]
+    runs-on: macos-latest
     outputs:
       updater_signed: ${{ steps.signing_env.outputs.updater }}
-    runs-on: macos-latest
     permissions:
       contents: read
     steps:
@@ -502,9 +502,9 @@ jobs:
     # so a broken publish artifact is caught before this expensive native
     # build runs, not just after, at github-release.
     needs: [test, verify-artifacts]
+    runs-on: windows-latest
     outputs:
       updater_signed: ${{ steps.signing_env.outputs.updater }}
-    runs-on: windows-latest
     permissions:
       contents: read
     steps:
