@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.13] - 2026-12-18
+
 ### Added
 
 - Dashboard: choosing an MCP resource in the `@`-picker now attaches its text to your message as a block (a chip you can open or remove, like a large paste) instead of only typing its URI. The daemon reads only a resource the session's own MCP servers list; a binary, empty or too-large (over 50,000 characters) resource, a server error and a read that takes over 30 seconds are refused with a reason and attach nothing, and a resource with some binary parts attaches its text and says how many parts were left out. While a fetch is pending the chip shows it, you can cancel it, and Send waits for it; if the connection drops it is refused at once. Send also checks the whole message, with everything attached, against the 100,000-character limit and refuses with both numbers instead of sending it, and a `# ` note that holds an attached block is sent as a message instead of being saved to memory (#6975).
