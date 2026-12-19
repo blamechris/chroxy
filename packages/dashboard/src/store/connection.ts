@@ -212,7 +212,6 @@ import {
   // #5939 (epic #5935 ④): optimistic queued-message helpers for the
   // send-while-busy path + per-item cancel.
   enqueueOptimisticQueuedMessage,
-  removeQueuedMessage,
   // #7603: the one place the container-lost fields are cleared, shared with
   // the app so a dismiss means the same thing on both clients.
   clearContainerLostPatch,
