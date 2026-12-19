@@ -1,6 +1,6 @@
 import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, readFile, mkdir, writeFile, symlink } from 'fs/promises'
+import { mkdtemp, rm, readFile, mkdir, writeFile, symlink, realpath } from 'fs/promises'
 import { openSync, closeSync, constants as fsConstants } from 'fs'
 import { execFileSync } from 'child_process'
 import { join } from 'path'
@@ -26,7 +26,9 @@ describe('writeFile handler', () => {
   const mockWs = {}
 
   before(async () => {
-    tmpDir = await mkdtemp(join(tmpdir(), 'chroxy-write-'))
+    // realpath: the Windows runner's tmpdir has 8.3 short names, and the floor resolves links with the sync
+    // realpath (which keeps them), so a link spelled short would read as outside the expanded cwd (#8337).
+    tmpDir = await realpath(await mkdtemp(join(tmpdir(), 'chroxy-write-')))
     fileOps = createFileOps(mockSend)
   })
 
