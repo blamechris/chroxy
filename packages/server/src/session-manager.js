@@ -12,7 +12,7 @@ import { getProvider, getProviderAuthInfo, DEFAULT_PROVIDER } from './providers.
 import { isClaudeProvider, CLAUDE_NEW_SESSION_DEFAULT_MODEL } from './models.js'
 import { classifyClaudeModelRequest } from './claude-model-request.js'
 import { billingClassForProvider, BILLING_CLASSES } from './billing-class.js'
-import { keySourceContradictsBillingClass } from './claude-login-kind.js'
+import { cleanLabel, keySourceContradictsBillingClass } from './claude-login-kind.js'
 import { MonthlyProgrammaticBudgetManager } from './billing-budget.js'
 import { runProviderPreflight, buildBinaryProvenanceOptions, ProviderBinaryNotFoundError, ProviderBinaryQuarantinedError, ProviderBinaryProvenanceError, ProviderBinaryUnsupportedError, ProviderBinaryVersionError, ProviderCredentialMissingError } from './utils/preflight.js'
 import { GIT } from './git.js'
@@ -121,6 +121,53 @@ function sessionHasCanonicalResponses(session) {
 }
 
 const log = createLogger('session-manager')
+// These providers forward Claude's conversation-running total_cost_usd.
+// BYOK and other providers already report per-turn costs, including credits.
+const RUNNING_COST_PROVIDERS = new Set(['claude-sdk', 'claude-cli', 'docker-sdk', 'docker-cli', 'docker'])
+
+// Restore and Take over share the same price boundary. Old snapshots held
+// raw totals in history. A newer explicit null means the price was cleared.
+function savedCostBaseline(saved, provider) {
+  let cost = saved.lastReportedCost
+  if (!Object.hasOwn(saved, 'lastReportedCost') && RUNNING_COST_PROVIDERS.has(provider) && Array.isArray(saved.history)) {
+    // A rejection ends the old conversation even if a new locator was saved.
+    // Never infer a provider total from lifetime spend or newer delta history.
+    for (let i = saved.history.length - 1; i >= 0; i--) {
+      const event = saved.history[i]
+      if (event?.code === 'resume_unknown' || event?.attemptedResumeId) break
+      if (event?.type === 'result' && Number.isFinite(event.cost)) {
+        cost = event.cost
+        break
+      }
+    }
+  }
+  if (!Number.isFinite(cost)) return null
+  return { cost, conversationId: saved.lastReportedCostSessionId || saved.sdkSessionId || null }
+}
+
+function savedBillingRecord(first) {
+  if (!first || typeof first !== 'object') return null
+  return {
+    source: cleanLabel(first.source),
+    billingClass: Object.values(BILLING_CLASSES).includes(first.billingClass) ? first.billingClass : null,
+    monthlyAmbiguous: first.monthlyAmbiguous === true,
+  }
+}
+
+function collectConversationAccounting(accounting, saved) {
+  const { conversationId } = accounting
+  const baseline = savedCostBaseline(saved, saved.provider)
+  if (typeof baseline?.conversationId === 'string' && baseline.conversationId.toLowerCase() === conversationId) {
+    accounting.cost ??= baseline.cost
+  }
+  const records = saved.billingByConversation
+  const key = records && Object.keys(records).find(id => id.toLowerCase() === conversationId)
+  if (!key) return
+  // A retained exclusion survives even if the matching price is elsewhere.
+  const billing = savedBillingRecord(records[key])
+  if (!accounting.billing || billing?.monthlyAmbiguous) accounting.billing = billing
+}
+
 /**
  * The state file a SessionManager falls back to when no `stateFilePath` is
  * injected — i.e. what the running daemon uses (server-cli.js passes none).
@@ -1579,14 +1626,56 @@ export class SessionManager extends EventEmitter {
     })
   }
 
+  // Use the same classification for SDK init, live usage and session lists.
+  // Explicit connection routes are immutable. Only legacy sessions consult
+  // live provider auth, falling back to the provider's era-based class.
+  _usageBillingClass(sessionId, entry, observed) {
+    const usageProvider = entry.provider || this._providerType
+    let billingClass = entry.agentConnection?.entitlement?.route === 'api'
+      ? BILLING_CLASSES.API_KEY
+      : entry.agentConnection?.entitlement?.route === 'subscription'
+        ? BILLING_CLASSES.SUBSCRIPTION
+        : undefined
+    if (!billingClass && entry.agentConnection?.provenance?.source === 'legacy') {
+      try {
+        billingClass = getProviderAuthInfo(usageProvider, entry.session.constructor)?.billingClass
+      } catch {
+        billingClass = undefined
+      }
+      if (!billingClass) billingClass = billingClassForProvider(usageProvider, Date.now())
+    }
+    return this._billingClassFromObservedCredential(sessionId, entry, billingClass, observed)
+  }
+
+  // Retain the first source and class for each conversation. A switch
+  // stays ambiguous regardless of query completion or result order.
+  _noteConversationBilling(entry, conversation, source, billingClass) {
+    const records = entry.billingByConversation ??= Object.create(null)
+    const first = records[conversation] ??= { source: null, billingClass: null, monthlyAmbiguous: false }
+    if (first.monthlyAmbiguous) return
+    const sourceChanged = first.source && source && first.source !== source
+    const classChanged = first.billingClass && billingClass && first.billingClass !== billingClass
+    if (sourceChanged || classChanged) {
+      first.monthlyAmbiguous = true
+      entry.cumulativeUsage ??= makeZeroCumulativeUsage()
+      entry.cumulativeUsage.costApproximate = true
+    } else if ((source && !first.source) || (billingClass && !first.billingClass)) {
+      // An omitted label carries no evidence of a switch.
+      first.source ??= source
+      first.billingClass ??= billingClass
+    } else {
+      return
+    }
+    this._schedulePersist()
+  }
+
   /**
    * #9659: the credential a session reports using (SDK `init` `apiKeySource`)
    * beats the label derived from the host's login. A key in use under a
    * subscription or credit-pool label is returned as api-key, and the mismatch is
    * logged once per session (not on every list build).
    */
-  _billingClassFromObservedCredential(sessionId, entry, billingClass) {
-    const observed = entry.session?.observedApiKeySource
+  _billingClassFromObservedCredential(sessionId, entry, billingClass, observed = entry.session?.observedApiKeySource) {
     if (!keySourceContradictsBillingClass(observed, billingClass)) return billingClass
     if (!entry._billingMismatchLogged) {
       entry._billingMismatchLogged = true
@@ -2141,6 +2230,7 @@ export class SessionManager extends EventEmitter {
    * @param {string} [options.model]
    * @param {string} [options.permissionMode]
    * @param {string} [options.resumeSessionId]
+   * @param {object} [options.takeoverAccounting] Internal provider baseline and billing record for Take over.
    * @param {string} [options.provider]
    * @param {boolean} [options.worktree] - When true, creates a git worktree for isolation
    * @param {object} [options.sandbox] - SDK sandbox settings for lightweight isolation
@@ -2218,7 +2308,7 @@ export class SessionManager extends EventEmitter {
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
    * @returns {string} sessionId
    */
-  createSession({ name, cwd, model, permissionMode, resumeSessionId, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2558,6 +2648,21 @@ export class SessionManager extends EventEmitter {
       containerId: (typeof containerId === 'string' && containerId.length > 0) ? containerId : null,
       containerUser: (typeof containerUser === 'string' && containerUser.length > 0) ? containerUser : null,
       containerCliPath: (typeof containerCliPath === 'string' && containerCliPath.length > 0) ? containerCliPath : null,
+    }
+
+    // Install provider accounting before start() can emit anything. The new
+    // Chroxy session keeps its own zero usage counters and budget balance.
+    if (resumeSessionId && takeoverAccounting?.conversationId === resumeSessionId && RUNNING_COST_PROVIDERS.has(resolvedProvider)) {
+      const { cost, billing } = takeoverAccounting
+      if (Number.isFinite(cost)) {
+        entry.lastReportedCost = cost
+        entry.lastReportedCostSessionId = resumeSessionId
+      }
+      if (billing) {
+        entry.billingByConversation = Object.create(null)
+        entry.billingByConversation[resumeSessionId] = billing
+        if (billing.monthlyAmbiguous) entry.cumulativeUsage.costApproximate = true
+      }
     }
 
     this._sessions.set(sessionId, entry)
@@ -3385,31 +3490,7 @@ export class SessionManager extends EventEmitter {
       const stdinDroppedBytes = totals && Number.isFinite(totals.bytes) ? totals.bytes : 0
       const stdinDroppedCount = totals && Number.isFinite(totals.count) ? totals.count : 0
       const resolvedProvider = entry.provider || this._providerType
-      // Explicit connection routes are immutable session state. Historical
-      // usage must never be relabelled by a later process.env/store change.
-      // Prefer the provider's live resolveAuth().billingClass (it already folds
-      // in the era gate + the claude-sdk/claude-cli explicit-key refinement);
-      // fall back to billingClassForProvider() for any provider whose
-      // resolveAuth predates the field. Wrapped defensively so a misbehaving
-      // custom provider's resolveAuth can't crash the snapshot.
-      let billingClass = entry.agentConnection?.entitlement?.route === 'api'
-        ? BILLING_CLASSES.API_KEY
-        : entry.agentConnection?.entitlement?.route === 'subscription'
-          ? BILLING_CLASSES.SUBSCRIPTION
-          : undefined
-      if (!billingClass && entry.agentConnection?.provenance?.source === 'legacy') {
-        try {
-          billingClass = getProviderAuthInfo(resolvedProvider, ProviderClass)?.billingClass
-        } catch {
-          billingClass = undefined
-        }
-        if (!billingClass) billingClass = billingClassForProvider(resolvedProvider, Date.now())
-      }
-      // #9659: the credential the session itself reported using beats the label
-      // derived from the host's login. A key in use under a subscription label
-      // is shown as api-key, so the dashboard never says "Included" for a turn
-      // that bills an API account.
-      billingClass = this._billingClassFromObservedCredential(sessionId, entry, billingClass)
+      const billingClass = this._usageBillingClass(sessionId, entry)
       list.push({
         sessionId,
         name: entry.name,
@@ -4247,6 +4328,14 @@ export class SessionManager extends EventEmitter {
         // `cumulativeUsage` field. Older state files (pre-#4089) restore
         // as null — restoreState seeds an all-zero block in that case.
         cumulativeUsage: entry.cumulativeUsage || null,
+        // Detached entries travel without the daemon's top-level budget maps.
+        sessionBudget: { cost: this.getSessionCost(id) },
+        // Keep the provider baseline separate from our lifetime accumulator:
+        // a fresh conversation can reset the former without resetting spend.
+        lastReportedCost: Number.isFinite(entry.lastReportedCost) ? entry.lastReportedCost : null,
+        lastReportedCostSessionId: entry.lastReportedCostSessionId || null,
+        // An init may establish billing before a conversation has a price.
+        billingByConversation: entry.billingByConversation || undefined,
         // #4124: persist the per-session threshold-notified latch so the
         // "you've spent $X" warning fires once per LOGICAL session, not
         // once per process. Without this the warning re-fires on every
@@ -4572,6 +4661,18 @@ export class SessionManager extends EventEmitter {
       // or corrupt file can carry a fractional / past-2^53 / negative counter straight
       // into the live snapshot. Same coercion as the accumulate path above.
       if (restoredEntry) {
+        const baseline = savedCostBaseline(saved, restoredEntry.provider)
+        if (baseline) {
+          restoredEntry.lastReportedCost = baseline.cost
+          restoredEntry.lastReportedCostSessionId = baseline.conversationId
+        }
+        if (saved.billingByConversation && typeof saved.billingByConversation === 'object') {
+          restoredEntry.billingByConversation = Object.create(null)
+          for (const [id, first] of Object.entries(saved.billingByConversation)) {
+            const record = savedBillingRecord(first)
+            if (record) restoredEntry.billingByConversation[id] = record
+          }
+        }
         const status = DeclaredStatusSchema.safeParse(saved.declaredStatus)
         if (status.success) {
           restoredEntry.declaredStatus = status.data
@@ -4588,6 +4689,7 @@ export class SessionManager extends EventEmitter {
             // legitimately negative for a refund / credit adjustment (#4099).
             costUsd: Number.isFinite(u.costUsd) ? u.costUsd : 0,
             turnsBilled: toWireCount(u.turnsBilled),
+            ...(u.costApproximate === true ? { costApproximate: true } : {}),
           }
         }
         if (saved.costThresholdNotified === true) {
@@ -5219,13 +5321,36 @@ export class SessionManager extends EventEmitter {
     return row?.connectionId && row.provider ? { connectionId: row.connectionId, provider: row.provider } : null
   }
 
+  /** Read only the provider accounting needed by a new session taking over a conversation. */
+  async readTakeoverAccounting(conversationId) {
+    const accounting = { conversationId, cost: null, billing: null }
+    // findConversation includes queued writes. A just-closed record must
+    // finish writing before getSaved can read it.
+    const row = this._sessionArchive.findConversation?.(conversationId, { accounting: true })
+    if (row) {
+      await this.whenArchiveIdle()
+      const read = await this._sessionArchive.getSaved(row.archiveId)
+      if (read.ok) collectConversationAccounting(accounting, read.saved)
+    }
+    // A session may have moved to another conversation while retaining
+    // this ID's billing decision. Current owners are refused by the handler.
+    for (const saved of [
+      ...this._sessions.values(),
+      ...Array.from(this._failedRestores.values(), parked => parked.saved),
+      ...this._unarchivedStale.values(),
+    ]) {
+      collectConversationAccounting(accounting, saved)
+    }
+    return accounting.cost === null && !accounting.billing ? null : accounting
+  }
+
   /**
    * The archive roster, newest first, plus the retention policy that governs it.
    * @returns {{ policy: object, sessions: object[] }}
    */
   listArchivedSessions() {
     const sessions = this._sessionArchive.list().map((row) => {
-      const { locator, conversationId: _conversationId, connectionId: _connectionId, ...wire } = row
+      const { locator, conversationId: _conversationId, connectionId: _connectionId, accountingIds: _accountingIds, ...wire } = row
       return { ...wire, restore: this._archiveRestoreOptions(row, locator) }
     })
     return { policy: this._sessionArchive.retentionPolicy(), sessions }
@@ -5431,6 +5556,10 @@ export class SessionManager extends EventEmitter {
         }
         try {
           const restoredId = this._attemptRestoreOne(saved, true)
+          // Older archives have only cumulative usage. Ignore any previously
+          // saved latches and evaluate the balance against today's limit.
+          const balance = Number.isFinite(saved.sessionBudget?.cost) ? saved.sessionBudget.cost : saved.cumulativeUsage?.costUsd
+          this._costBudget.restoreSessionBalance(restoredId, balance)
           // CONFIRMED durable (file AND directory entry fsync'd): the archive copy is
           // released next, so the state file must really hold the restored session
           // before the record goes.
@@ -5823,6 +5952,7 @@ export class SessionManager extends EventEmitter {
 
       try {
         const restoredId = this._attemptRestoreOne(saved, true)
+        if (saved.sessionBudget) this._costBudget.restoreSessionBalance(restoredId, saved.sessionBudget.cost)
         this._flushPersistOrWarn(restoredId)
         // Grab the settle promise NOW, synchronously, while the entry is still
         // mapped: a start() that rejects re-parks the session and drops it from
@@ -6825,12 +6955,12 @@ export class SessionManager extends EventEmitter {
    * Ignored during teardown: a session being destroyed flips busy off, and that is
    * not its turn ending.
    */
-  _setTurnInFlight(sessionId, session, next) {
+  _setTurnInFlight(sessionId, session, next, { priced = false } = {}) {
     const entry = this._sessions.get(sessionId)
     if (!entry || entry.session !== session || this._destroying || entry._destroying) return
-    if ((entry.turnInFlight === true) === next) return
+    if ((entry.turnInFlight === true) === next && !priced) return
     entry.turnInFlight = next
-    this._flushPersistOrWarn(sessionId)
+    this._flushPersistOrWarn(sessionId, null, { durable: priced })
   }
 
   /**
@@ -6905,8 +7035,8 @@ export class SessionManager extends EventEmitter {
   }
 
   /** #8259: the turn's terminal outcome (result, error, stopped) was emitted. */
-  _noteTurnEnded(sessionId, session) {
-    this._setTurnInFlight(sessionId, session, false)
+  _noteTurnEnded(sessionId, session, priced = false) {
+    this._setTurnInFlight(sessionId, session, false, { priced })
   }
 
   /**
@@ -6914,6 +7044,16 @@ export class SessionManager extends EventEmitter {
    * Handles both CliSession and PtySession events.
    */
   _wireSessionEvents(sessionId, session) {
+    session.on('sdk_billing_identity', data => {
+      const entry = this._sessions.get(sessionId)
+      if (!entry || entry.session !== session || entry._destroying || typeof data.sessionId !== 'string' || !data.sessionId) return
+      // Missing query labels cannot establish a change. In particular,
+      // never compare a host default with a previously observed project key.
+      const reported = Object.values(BILLING_CLASSES).includes(data.billingClass)
+      if (!data.source && !reported) return
+      const billingClass = reported ? data.billingClass : this._usageBillingClass(sessionId, entry, data.source)
+      this._noteConversationBilling(entry, data.sessionId, data.source, billingClass)
+    })
     session.on('declaration_turn', (data) => {
       const entry = this._sessions.get(sessionId)
       if (!entry || entry._destroying || typeof data?.declarationTurnId !== 'string') return
@@ -7022,38 +7162,29 @@ export class SessionManager extends EventEmitter {
         // and then took a cursor replay compares them to dedup (an error has no
         // message id), and two stamps a millisecond apart read as two errors.
         // Stamp ONCE, here, and let both consumers read it.
-        const data = event === 'error' && emitted && typeof emitted === 'object' && !Number.isFinite(emitted.timestamp)
+        const timedData = event === 'error' && emitted && typeof emitted === 'object' && !Number.isFinite(emitted.timestamp)
           ? { ...emitted, timestamp: Date.now() }
           : emitted
+        // Normalize once, before history, forwarding, budgets and usage consume
+        // this turn. The provider-owned payload remains untouched.
+        const owner = this._sessions.get(sessionId)
+        // The SDK tags the result with the original query ID even after an
+        // await. Once a newer query starts, neither its baseline nor its
+        // credential can be used to price the previous query.
+        const superseded = event === 'result' && typeof timedData?.declarationTurnId === 'string' &&
+          !ownsDeclarationEvent(owner, timedData)
+        let data = timedData
+        if (superseded) {
+          data = { ...timedData, cost: 0 }
+          sessionLog.warn('Skipped cost for a superseded SDK result. Session cost is approximate.')
+        } else if (event === 'result' || event === 'error' || event === 'ready') {
+          data = this._normalizeTurnCost(sessionId, event, timedData)
+        }
         // #7393: a `late` thinking frame is a finished turn being decorated, not
         // activity: it must not push the idle timeout back.
         if (ACTIVITY_EVENTS.has(event) && data?.late !== true) this.touchActivity(sessionId)
-        this._recordHistory(sessionId, event, data)
-        // #8259: the turn's terminal outcome has been emitted. Clear the persisted
-        // in-flight flag HERE, whatever the provider process does next: a subprocess
-        // provider emits its result and keeps `_isBusy` true until the child closes,
-        // and a restart in that window must not call a finished turn interrupted. Every
-        // provider's outcome passes this listener. A recoverable error (a rejected
-        // follow-up, say) does not end the turn.
-        if ((event === 'result' || (event === 'error' && data?.recoverable !== true)) && ownsDeclarationEvent(this._sessions.get(sessionId), data)) {
-          this._noteTurnEnded(sessionId, session)
-        }
-        this.emit('session_event', { sessionId, event, data })
-        if (LOGGED_EVENTS.has(event)) {
-          const detail = event === 'error' ? `: ${data?.message || ''}` : ''
-          const logFn = event === 'error' ? sessionLog.error : sessionLog.info
-          logFn(`[${event}]${detail}`)
-        }
-
-        // When SDK session reports ready, emit conversation_id if available
-        if (event === 'ready' && session.resumeSessionId) {
-          this.emit('session_event', {
-            sessionId,
-            event: 'conversation_id',
-            data: { conversationId: session.resumeSessionId },
-          })
-        }
-
+        // Account before the terminal-state flush, so the saved baseline and
+        // saved totals describe the same completed turn after a restart.
         // Track cumulative cost and token usage on turn-terminal events.
         // Both `result` (success path) AND `error` (failure path, partial
         // spend surfaced by #5037) fold into the same cumulative tracker —
@@ -7115,33 +7246,54 @@ export class SessionManager extends EventEmitter {
         //     `result` carries `cost: null` AND `usage: null`, so BOTH gates
         //     filter it. The `error` half is plain stream-stall metadata
         //     (no cost / no usage field), also filtered by both gates.
-        // No emit topology change is needed to add new failure paths as long
-        // as they keep this invariant (terminal turn ⇒ at most one event
-        // carrying a finite cost and/or finite input_tokens).
+        //   - Superseded SDK results count their own tokens and billed
+        //     turn, without posting a charge to either budget.
         //
         // Number.isFinite also guards against NaN / Infinity (provider
         // bugs) poisoning cumulative totals or triggering spurious budget
         // events (#4088 review).
-        if (event === 'result' || event === 'error') {
-          const hasFiniteCost = Number.isFinite(data?.cost)
-          const hasFiniteTokens = Number.isFinite(data?.usage?.input_tokens)
-          if (hasFiniteCost) {
-            const sessionEntry = this._sessions.get(sessionId)
-            const model = session.currentModel || sessionEntry?.model || null
-            this._trackCost(sessionId, data.cost, model)
+        const priced = (event === 'result' || event === 'error') && Number.isFinite(data?.cost)
+        if (owner?.session === session && (event === 'result' || event === 'error')) {
+          if (priced && !superseded) this._trackCost(sessionId, data.cost, session.currentModel || owner.model || null)
+          if (priced || Number.isFinite(data?.usage?.input_tokens)) {
+            const conversation = data.sessionId || owner.lastReportedCostSessionId
+            const first = owner.billingByConversation?.[conversation]
+            const billingClass = this._usageBillingClass(sessionId, owner, session.observedApiKeySource ?? first?.source)
+            // Live classification can change while the SDK decorates a
+            // result. Check the actual posting class before using the meter.
+            if (first && !superseded && priced) this._noteConversationBilling(owner, conversation, null, billingClass)
+            const skipMonthly = superseded || first?.monthlyAmbiguous === true
+            this._trackUsage(sessionId, data, { billingClass, skipMonthly })
           }
-          // #4072 / #5115: accumulate token usage for cumulative-display.
-          // Runs when EITHER cost OR input_tokens is finite, so
-          // subscription-only providers (cost: null, finite tokens) ratchet
-          // the header meter (#5115) while NaN/Infinity-only payloads still
-          // can't poison the accumulator.
-          //
-          // #5038: an errored turn DOES count as a billed turn — the user
-          // was charged for the partial work — so `turnsBilled` ticks
-          // exactly as it would on the success path.
-          if (hasFiniteCost || hasFiniteTokens) {
-            this._trackUsage(sessionId, data)
-          }
+        }
+        this._recordHistory(sessionId, event, data)
+        // #8259: the turn's terminal outcome has been emitted. Clear the persisted
+        // in-flight flag HERE, whatever the provider process does next: a subprocess
+        // provider emits its result and keeps `_isBusy` true until the child closes,
+        // and a restart in that window must not call a finished turn interrupted. Every
+        // provider's outcome passes this listener. A recoverable error (a rejected
+        // follow-up, say) does not end the turn.
+        // A helper error may already have cleared the flag. Checkpoint the
+        // priced result anyway, once, without ending a successor's turn.
+        if ((event === 'result' || (event === 'error' && data?.recoverable !== true)) && ownsDeclarationEvent(this._sessions.get(sessionId), data)) {
+          this._noteTurnEnded(sessionId, session, priced)
+        } else if (priced) {
+          this._flushPersistOrWarn(sessionId, null, { durable: true })
+        }
+        this.emit('session_event', { sessionId, event, data })
+        if (LOGGED_EVENTS.has(event)) {
+          const detail = event === 'error' ? `: ${data?.message || ''}` : ''
+          const logFn = event === 'error' ? sessionLog.error : sessionLog.info
+          logFn(`[${event}]${detail}`)
+        }
+
+        // When SDK session reports ready, emit conversation_id if available
+        if (event === 'ready' && session.resumeSessionId) {
+          this.emit('session_event', {
+            sessionId,
+            event: 'conversation_id',
+            data: { conversationId: session.resumeSessionId },
+          })
         }
       })
     }
@@ -7337,6 +7489,34 @@ export class SessionManager extends EventEmitter {
   // Cost budget tracking
   // ---------------------------------------------------------------------------
 
+  /** Convert Claude's running conversation cost into this turn's contribution. */
+  _normalizeTurnCost(sessionId, event, data) {
+    const entry = this._sessions.get(sessionId)
+    if (!entry || !RUNNING_COST_PROVIDERS.has(entry.provider || this._providerType) || !data) return data
+    const priced = event !== 'ready' && Number.isFinite(data.cost)
+    const rejected = event === 'error' && data.code === 'resume_unknown'
+    // An unpriced helper error says nothing about which conversation ran.
+    if (event === 'error' && !priced && !rejected) return data
+    const conversationId = data.sessionId || (priced ? entry.session.resumeSessionId : null)
+    if (rejected && entry.billingByConversation) {
+      delete entry.billingByConversation[data.attemptedResumeId || entry.lastReportedCostSessionId || entry.session.resumeSessionId]
+    }
+    if (rejected || (conversationId && entry.lastReportedCostSessionId && conversationId !== entry.lastReportedCostSessionId)) {
+      entry.lastReportedCost = null
+      entry.lastReportedCostSessionId = null
+    }
+    if (!priced) return data
+    entry.lastReportedCostSessionId = conversationId || entry.lastReportedCostSessionId || null
+    const previous = entry.lastReportedCost ?? 0
+    // Preserve the higher baseline on a rounding step. A real decrease
+    // starts a fresh segment even if the provider reused the same ID.
+    if (data.cost < previous && previous - data.cost <= Number.EPSILON * previous) {
+      return { ...data, cost: 0 }
+    }
+    entry.lastReportedCost = data.cost
+    return { ...data, cost: data.cost < previous ? data.cost : data.cost - previous }
+  }
+
   /**
    * Track cumulative cost for a session and check budget thresholds.
    * @param {string} sessionId
@@ -7388,13 +7568,16 @@ export class SessionManager extends EventEmitter {
    * lazily initialize on first use so subsequent calls accumulate.
    * @param {string} sessionId
    * @param {{ usage?: object, cost?: number }} resultData
+   * @param {{ billingClass?: string, skipMonthly?: boolean }} [options] Withhold superseded or mixed-credential SDK spend.
    */
-  _trackUsage(sessionId, resultData) {
+  _trackUsage(sessionId, resultData, options = {}) {
     const entry = this._sessions.get(sessionId)
     if (!entry) return
     if (!entry.cumulativeUsage) entry.cumulativeUsage = makeZeroCumulativeUsage()
     const u = resultData?.usage || {}
     const acc = entry.cumulativeUsage
+    const { skipMonthly, billingClass = this._usageBillingClass(sessionId, entry) } = options
+    if (skipMonthly) acc.costApproximate = true
     // #5115: coerce each delta defensively before accumulating. Plain
     // `Number(x) || 0` does NOT reject Infinity (Infinity is truthy), so a
     // provider bug that reports Infinity tokens / cost would poison the
@@ -7428,24 +7611,6 @@ export class SessionManager extends EventEmitter {
     // #5630/#5629: carry the per-session billing class on the live usage
     // event so a client that joined before the first session_list (or after a
     // mid-session era flip) labels the cost row correctly without a refetch.
-    // Resolved the same way as listSessions; defensive so a misbehaving
-    // provider can't break the usage broadcast.
-    const usageProvider = entry.provider || this._providerType
-    let billingClass = entry.agentConnection?.entitlement?.route === 'api'
-      ? BILLING_CLASSES.API_KEY
-      : entry.agentConnection?.entitlement?.route === 'subscription'
-        ? BILLING_CLASSES.SUBSCRIPTION
-        : undefined
-    if (!billingClass && entry.agentConnection?.provenance?.source === 'legacy') {
-      try {
-        billingClass = getProviderAuthInfo(usageProvider, entry.session.constructor)?.billingClass
-      } catch {
-        billingClass = undefined
-      }
-      if (!billingClass) billingClass = billingClassForProvider(usageProvider, Date.now())
-    }
-    // #9659: same correction as the session list — a key in use is api-key.
-    billingClass = this._billingClassFromObservedCredential(sessionId, entry, billingClass)
     // Shallow-copy on emit so a subscriber that mutates the payload
     // can't corrupt the canonical accumulator (#4072 review-prep).
     this.emit('session_event', {
@@ -7458,7 +7623,7 @@ export class SessionManager extends EventEmitter {
     // (claude-cli/sdk on/after the 2026-06-15 era). The era gate is implicit:
     // billingClass only resolves to PROGRAMMATIC_CREDIT post-boundary. Broadcast
     // the updated meter to ALL clients (it's per-machine, not per-session).
-    if (billingClass === BILLING_CLASSES.PROGRAMMATIC_CREDIT) {
+    if (!skipMonthly && billingClass === BILLING_CLASSES.PROGRAMMATIC_CREDIT) {
       // Pass the RAW cost (not finiteCost-coerced) so recordSpend's own
       // Number.isFinite guard drops a non-finite turn entirely — coercing to 0
       // here would still bump turnsBilled for a turn with no real cost.

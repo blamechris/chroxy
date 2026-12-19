@@ -373,11 +373,71 @@ Docker providers (`docker`, `docker-sdk`) require `--environments` flag. See [Co
 
 | Providers | Source of `costUsd` |
 |-----------|---------------------|
-| claude-sdk, claude-cli, docker-sdk, docker-cli, docker | The Agent SDK result's `total_cost_usd`, forwarded verbatim (`sdk-session.js`, `cli-session.js`). Claude Code computes it from token counts at its built-in list prices, so on a subscription login it is an API-rate equivalent that is not billed. The SDK types it as a plain `number`. |
+| claude-sdk, claude-cli, docker-sdk, docker-cli, docker | SessionManager counts the increase in the conversation's running `total_cost_usd` on each turn. Claude Code uses built-in token prices, so a subscription login shows an API-rate equivalent. |
 | claude-byok, docker-byok, deepseek, ollama, gemini-byok, config-driven anthropic-compatible endpoints | Chroxy's own estimate: `computePromptCostUsd` over the price table (`byok-session.js`). |
 | codex, gemini, ACP, claude-tui, claude-channel | `cost: null`, so no badge. |
 
 The session's `billingClass` (on `session_list`) says whether the figure is a charge: `api-key` and `programmatic-credit` are charges, `subscription` is not. Both badges use `describeCostFigure` / `formatSessionCostBadge` (`@chroxy/store-core`): a subscription figure renders as `≈$x` labelled "API-rate equivalent", and the tooltip / breakdown sheet names the source and billing class. A missing `billingClass` stays neutral.
+
+SessionManager saves the last priced total and its provider conversation ID.
+A fresh conversation or a genuine decrease starts a new segment. A decrease
+within floating-point rounding tolerance leaves the higher baseline intact.
+Each SDK query keeps its own conversation ID. Once a newer query starts, an
+older query's result counts its tokens and billed turn once and contributes
+zero cost. It cannot change the baseline, resume locator or monthly meter.
+An overlap can therefore undercount spend. The server logs one warning per
+superseded result and persists `cumulativeUsage.costApproximate: true` for
+the rest of the session, including `session_usage` updates and session lists.
+
+**Monthly credit accounting.** For each SDK conversation ID, the server
+saves the first known credential source label and billing class alongside
+the cost baseline. Each query reports its own identity at init and on receipt
+of a result, even if the query was superseded. The server also checks the
+billing class used when posting the increase. A result without an init or
+credential label supplies no evidence of a switch. The server keeps the
+known source for that conversation when classifying the charge. A query
+that never initializes or reports a result has no effect on billing.
+
+If a source or class changes, the server marks that conversation
+`monthlyAmbiguous` and sets the session's `cumulativeUsage.costApproximate`.
+The monthly meter skips the increase that revealed the switch and every
+later increase for that conversation. This can undercount monthly credit
+spend. Prior charges remain in place. Session cost, budget, token counts and
+billed turns follow the same rules as before.
+
+The decision survives restarts, returning to the original credential and
+decreases in the running total. A fresh conversation ID starts clean.
+Returning to a previously seen ID restores its own decision. When SessionManager
+receives an error with code `resume_unknown`, it clears the baseline and
+the rejected ID's billing record. CliSession emits this event. SdkSession
+does not. The lifetime approximation flag remains set even when a fresh
+conversation bills normally.
+
+**Dashboard Take over** (`resume_conversation`) creates a new Chroxy session.
+Before the provider starts, the server looks up the conversation ID in the
+archive and retained session records. It carries over only a matching price
+baseline and billing decision, including any monthly exclusion. Usage and
+session budget spend start at zero. With a saved total of $5, the next $6
+total adds $1 to the new session and, for stable credit billing, $1 to the
+monthly meter. An ambiguous conversation adds nothing to the monthly meter
+and stays marked approximate. Without a matching price the first total
+counts in full.
+
+Native archive restore keeps the session balance without adding past spend to
+the monthly meter again. It recomputes warning, exceeded and paused state from
+the balance and current limit. With no limit all three clear. An explicit
+budget resume does not survive archive restore, even under an unchanged limit.
+Ordinary daemon restarts retain their existing budget state.
+
+**Upgrading older snapshots (#9827).** Existing lifetime totals stay as recorded,
+including any past overcount. When a snapshot predates the saved baseline, the
+last retained priced result after the most recent resume rejection supplies it.
+A rejection invalidates all earlier prices even when a replacement locator
+is already saved. Without a usable result, lifetime spend cannot tell us the
+last provider total. The first priced result after restore counts in full and
+may repeat earlier spend if history evicted the last price. Later
+turns count only the increase. New snapshots store the baseline separately, so
+evicting history no longer loses it.
 
 ### Server (`packages/server/src/`)
 

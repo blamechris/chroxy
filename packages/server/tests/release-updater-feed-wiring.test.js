@@ -182,7 +182,6 @@ export function issuesFor(jobs) {
   }
   for (const [job, stepNames] of [
     [mac, [STEP_NAMES.macSignature]],
-    [win, [STEP_NAMES.winSignature]],
     [gate, [STEP_NAMES.fetchMac, STEP_NAMES.fetchWin, STEP_NAMES.inventory, STEP_NAMES.merge, STEP_NAMES.verify, STEP_NAMES.uploadVerified]],
     [docker, [STEP_NAMES.login]],
   ]) {
@@ -192,6 +191,17 @@ export function issuesFor(jobs) {
       const ignoreErrors = step && stepInput(step, 'continue-on-error')
       if (ignoreErrors && ignoreErrors !== 'false') issues.push(`${job.id}: "${name}" must fail the job on error`)
     }
+  }
+  // The Authenticode check runs for tags only, and only when signing is configured:
+  // with no Azure secrets the MSI is intentionally unsigned (docs/release-signing.md).
+  {
+    const step = stepNamed(win, STEP_NAMES.winSignature)
+    const condition = step && stepInput(step, 'if')
+    if (condition !== `${TAG_ONLY} && env.SIGN_ENABLED == 'true'`) {
+      issues.push(`${win.id}: "${STEP_NAMES.winSignature}" must run only for release tags when Authenticode signing is enabled (got "${condition}")`)
+    }
+    const ignoreErrors = step && stepInput(step, 'continue-on-error')
+    if (ignoreErrors && ignoreErrors !== 'false') issues.push(`${win.id}: "${STEP_NAMES.winSignature}" must fail the job on error`)
   }
   const imagePushes = docker.steps.filter(stepPublishesImage)
   if (imagePushes.length === 0) issues.push('docker: no publishing step found')
@@ -612,6 +622,8 @@ function Get-AuthenticodeSignature {
     ['feed written after the artifact upload', (t) => swapSteps(t, STEP_NAMES.winFeed, STEP_NAMES.upload), /must come before/],
     ['verified feed uploaded before the verifier', (t) => swapSteps(t, STEP_NAMES.verify, STEP_NAMES.uploadVerified), /must come before/],
     ['the Windows signature check is disabled for tags', (t) => replaceAfter(t, `- name: ${STEP_NAMES.winSignature}`, TAG_ONLY, 'false'), /Verify Windows Authenticode signature.*must run only for release tags/],
+    ['the Windows signature check runs without signing enabled', (t) => replaceAfter(t, `- name: ${STEP_NAMES.winSignature}`, " && env.SIGN_ENABLED == 'true'", ''), /Verify Windows Authenticode signature.*must run only for release tags when Authenticode signing is enabled/],
+    ['the Windows signature check always passes', (t) => replaceAfter(t, `- name: ${STEP_NAMES.winSignature}`, "        shell: pwsh", "        continue-on-error: true\n        shell: pwsh"), /Verify Windows Authenticode signature.*must fail the job on error/],
     ['verify step renamed away', (t) => t.replace(`- name: ${STEP_NAMES.resign}`, '- name: Something else'), /not found/],
   ]
 

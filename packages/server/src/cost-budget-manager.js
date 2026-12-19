@@ -133,6 +133,21 @@ export class CostBudgetManager {
     this._budgetPaused.delete(sessionId)
   }
 
+  /** Rebuild enforcement from the balance alone. An explicit resume ends
+   * at archive close. Do not replay spend or send historical alerts. */
+  restoreSessionBalance(sessionId, cost) {
+    if (!Number.isFinite(cost)) return
+    this.removeSession(sessionId)
+    this._sessionCosts.set(sessionId, cost)
+    if (this._budget === null) return
+    const percent = cost / this._budget
+    if (percent >= 0.8) this._budgetWarned.add(sessionId)
+    if (percent >= 1) {
+      this._budgetExceeded.add(sessionId)
+      this._budgetPaused.add(sessionId)
+    }
+  }
+
   /** Remove tracking for a session. */
   removeSession(sessionId) {
     this._sessionCosts.delete(sessionId)

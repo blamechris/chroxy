@@ -137,6 +137,10 @@ We use [Azure Trusted Signing](https://learn.microsoft.com/azure/trusted-signing
 step is skipped — the MSI still builds and uploads, just unsigned (SmartScreen
 warning persists, as it does today). No partial state.
 
+For a release tag, the `Verify Windows Authenticode signature` step then asserts the
+signed `.msi` is `Valid`. It runs only when signing is enabled; with no Azure secrets it
+is skipped (the unsigned MSI above) instead of failing every tagged release.
+
 **Ordering.** With `createUpdaterArtifacts: true` the Windows updater payload is the
 raw `.msi`, so Authenticode signing (which rewrites the file) must come *before* the
 updater signature is final. The job therefore runs: build (minisigns the `.msi`) ->

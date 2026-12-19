@@ -88,6 +88,7 @@ export function handleSessionUsage(
     cacheReadTokens: toFiniteNumber(raw.cacheReadTokens),
     cacheCreationTokens: toFiniteNumber(raw.cacheCreationTokens),
     costUsd: toFiniteNumber(raw.costUsd),
+    ...(raw.costApproximate === true ? { costApproximate: true } : {}),
     turnsBilled: toFiniteNumber(raw.turnsBilled),
   }
   const rawSessionId = parseRawStringField(msg, 'sessionId')

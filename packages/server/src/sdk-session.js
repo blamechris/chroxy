@@ -1312,6 +1312,19 @@ export class SdkSession extends BaseSession {
     // a follow-up turn has started and ended.
     this._turnSeq = (this._turnSeq || 0) + 1
     const turnSeq = this._turnSeq
+    // The session's resume locator belongs to the newest query. Keep this
+    // query's own identity even if it initializes or finishes after a timeout.
+    let querySessionId = this._sdkSessionId
+    let querySource = null
+    // The source label belongs to this query. A late init must still inform
+    // billing without changing the successor's resume locator or credential.
+    const reportBillingIdentity = msg => {
+      this.emit('sdk_billing_identity', {
+        sessionId: msg.session_id || querySessionId,
+        source: cleanLabel(msg.apiKeySource) || querySource,
+        billingClass: msg.billingClass,
+      })
+    }
     // #9808: a turn this session's own follow-up started; and no stopped work is
     // pending for the list any more, whoever started this turn.
     const startedByFollowup = this._takeFollowupMessageId(sendOptions?.clientMessageId)
@@ -1488,8 +1501,8 @@ export class SdkSession extends BaseSession {
     }
 
     // Resume existing session if we have one
-    if (this._sdkSessionId) {
-      options.resume = this._sdkSessionId
+    if (querySessionId) {
+      options.resume = querySessionId
     }
 
     // Safety timeouts: SOFT warning + HARD cap + STREAM-STALL recovery,
@@ -1743,7 +1756,7 @@ export class SdkSession extends BaseSession {
       // the turn either.
       input = this._createTurnInput({
         type: 'user',
-        session_id: this._sdkSessionId || '',
+        session_id: querySessionId || '',
         message: { role: 'user', content: promptContent },
         parent_tool_use_id: null,
       }, { held: this._connectionAuthRoute === 'api' })
@@ -1850,6 +1863,13 @@ export class SdkSession extends BaseSession {
       const finishTurn = async (msg, { heldPath = false } = {}) => {
         if (turnFinished) return
         turnFinished = true
+        // Capture the accepted result before task stops or context sampling
+        // can let a successor finish first. Held orphan notices never get here.
+        const resultSessionId = msg.session_id || querySessionId
+        if (msg.session_id && !supersededByNewerTurn()) {
+          this._sdkSessionId = msg.session_id
+          this._sessionId = msg.session_id
+        }
         // #8300: background work the CLI started this turn and has not
         // closed. The turn's process cannot outlive the turn, and the SDK
         // provider cannot service a task past the result (its tool calls
@@ -1931,11 +1951,6 @@ export class SdkSession extends BaseSession {
           this.emit('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
         }
 
-        if (msg.session_id) {
-          this._sdkSessionId = msg.session_id
-          this._sessionId = msg.session_id
-        }
-
         // Correct any static context-window guess using the SDK's
         // authoritative per-model values. Only cache + broadcast when
         // a value actually changed to avoid thrashy writes / UI churn.
@@ -2005,7 +2020,7 @@ export class SdkSession extends BaseSession {
         // A superseded turn emits its result directly: `_emitResult` would
         // sweep the shared in-flight tool_starts, which are the successor's.
         ;(supersededByNewerTurn() ? (payload) => emitTurnEvent('result', payload) : (payload, reason, opts) => this._emitResult(payload, reason, opts))({
-          sessionId: msg.session_id || this._sdkSessionId,
+          sessionId: resultSessionId,
           cost: msg.total_cost_usd,
           duration: msg.duration_ms,
           usage: msg.usage,
@@ -2095,6 +2110,10 @@ export class SdkSession extends BaseSession {
               // held result was the orphan-task notice. Say so once and keep
               // the turn open; the prompt's result is still to come.
               confirmHeldNotice('a second init followed it')
+              querySessionId = msg.session_id || querySessionId
+              querySource = cleanLabel(msg.apiKeySource)
+              reportBillingIdentity(msg)
+              if (supersededByNewerTurn()) break
               this._sdkSessionId = msg.session_id
               this._sessionId = msg.session_id
               // #4828: bind the session-scoped logger now that session_id
@@ -2532,6 +2551,7 @@ export class SdkSession extends BaseSession {
           }
 
           case 'result': {
+            reportBillingIdentity(msg)
             // #8300: on `--resume` the CLI can run an orphan-task notice as its
             // own zero-cost turn BEFORE the prompt: `init` → this result with
             // `num_turns: 0` → a second `init`. Taking it as the prompt's

@@ -191,6 +191,7 @@ export declare const CumulativeUsageSchema: z.ZodObject<{
     cacheReadTokens: z.ZodNumber;
     cacheCreationTokens: z.ZodNumber;
     costUsd: z.ZodNumber;
+    costApproximate: z.ZodOptional<z.ZodBoolean>;
     turnsBilled: z.ZodNumber;
 }, z.core.$strip>;
 /**
@@ -280,6 +281,7 @@ export declare const ServerSessionListEntrySchema: z.ZodObject<{
         cacheReadTokens: z.ZodNumber;
         cacheCreationTokens: z.ZodNumber;
         costUsd: z.ZodNumber;
+        costApproximate: z.ZodOptional<z.ZodBoolean>;
         turnsBilled: z.ZodNumber;
     }, z.core.$strip>>;
     pendingBackgroundShells: z.ZodOptional<z.ZodArray<z.ZodObject<{
@@ -438,6 +440,7 @@ export declare const ServerSessionListSchema: z.ZodObject<{
             cacheReadTokens: z.ZodNumber;
             cacheCreationTokens: z.ZodNumber;
             costUsd: z.ZodNumber;
+            costApproximate: z.ZodOptional<z.ZodBoolean>;
             turnsBilled: z.ZodNumber;
         }, z.core.$strip>>;
         pendingBackgroundShells: z.ZodOptional<z.ZodArray<z.ZodObject<{
