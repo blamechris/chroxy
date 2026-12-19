@@ -763,7 +763,8 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
           type: 'append_memory_result',
           path: null,
           created: false,
-          error: PROTECTED_PATH_CONFIRM_MESSAGE,
+          // No client offers a confirm step for quick-append, so the message says where to edit it.
+          error: 'This memory file links to agent configuration, version-control configuration or a secret file. Quick-append will not write to it; open it in the file editor to change it.',
           code: PROTECTED_PATH_CONFIRM_REQUIRED,
         })
         return
