@@ -313,7 +313,15 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
         label: 'Close',
         destructive: true,
         separatorAbove: true,
-        onClick: showClose ? () => onClose(session.sessionId) : undefined,
+        onClick: showClose ? ({ keyboard }) => {
+          // #9794 — a close chosen from the menu with the keyboard is remembered
+          // exactly like Delete on the tab (see pendingCloseFocusRef), so focus
+          // lands on the selected tab once the session is gone. A mouse choice
+          // arms nothing: the browser's own focus behaviour stays.
+          if (keyboard) pendingCloseFocusRef.current = { id: session.sessionId, at: Date.now() }
+          onClose(session.sessionId)
+          if (keyboard) restampCloseFocus(session.sessionId)
+        } : undefined,
       },
     ]
   }, [tabMenu, sessions, showClose, startRename, onClose])
@@ -570,6 +578,16 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               e.currentTarget.focus()
               setTabMenu({ sessionId: session.sessionId, x: e.clientX, y: e.clientY })
             }}
+            // #9789 — the name span has `pointer-events: none` (so a press on it
+            // is a press on the tab: it switches and drags), so a double-click
+            // lands here, on the tab. Controls inside the tab (the close button,
+            // the rename input) keep their own double-clicks.
+            onDoubleClick={e => {
+              if (renamingId === session.sessionId) return
+              if (e.target instanceof Element && e.target.closest('button, input, a, [role="button"]')) return
+              e.preventDefault()
+              startRename(session)
+            }}
             onClick={() => {
               // Use the CR-aware `isActive`: while the Control Room is the
               // focused view, even the underlying-active session should fire
@@ -776,11 +794,6 @@ export function SessionBar({ sessions, onSwitch, onClose, onRename, onNewSession
               <span
                 className="tab-name"
                 title={RENAME_HINT}
-                onDoubleClick={e => {
-                  e.preventDefault()
-                  e.stopPropagation()
-                  startRename(session)
-                }}
               >
                 {session.name}
               </span>

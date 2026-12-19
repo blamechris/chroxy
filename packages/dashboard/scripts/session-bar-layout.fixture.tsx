@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import '../src/theme/theme.css'
 import '../src/theme/global.css'
@@ -56,6 +57,14 @@ const noop = () => {}
 // The tab's close control reports here, so the test can prove a click on it lands.
 const closed: string[] = []
 ;(window as unknown as { __closed: string[] }).__closed = closed
+// ?removable=1: a close takes the session out of the bar at once (no confirmation), the way a
+// daemon reply does, so the focus the bar leaves behind can be read (#9794).
+const REMOVABLE = params.get('removable') === '1'
+// A tab press that switches reports here, and a rename that commits (#9789).
+const switched: string[] = []
+const renamed: Array<[string, string]> = []
+;(window as unknown as { __switched: string[]; __renamed: Array<[string, string]> }).__switched = switched
+;(window as unknown as { __renamed: Array<[string, string]> }).__renamed = renamed
 const sessions: SessionTabData[] = [{
   sessionId: 's1',
   name: NAME,
@@ -73,6 +82,7 @@ if (params.get('sessions') === '2') {
 }
 
 function Fixture() {
+  const [tabs, setTabs] = useState(sessions)
   return (
     <div id="app" className="with-sidebar">
       <header style={{ height: 56, boxSizing: 'border-box' }} />
@@ -95,10 +105,13 @@ function Fixture() {
       />
       <div className="main-wrapper">
         <SessionBar
-          sessions={sessions}
-          onSwitch={noop}
-          onClose={id => { closed.push(id) }}
-          onRename={noop}
+          sessions={tabs}
+          onSwitch={id => { switched.push(id) }}
+          onClose={id => {
+            closed.push(id)
+            if (REMOVABLE) setTabs(prev => prev.filter(t => t.sessionId !== id))
+          }}
+          onRename={(id, name) => { renamed.push([id, name]) }}
           onNewSession={noop}
           onReorder={noop}
         />

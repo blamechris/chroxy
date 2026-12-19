@@ -608,4 +608,93 @@ describe('session tab bar layout at phone width (#9422)', () => {
       }
     })
   }
+
+  // #9789: the name span has pointer-events: none, so a double-click on a tab lands on the tab. A
+  // vitest case on the span passed while the real thing never fired, because jsdom ignores
+  // pointer-events; this presses at the name's own pixels with a real mouse.
+  async function nameCentre(page, which) {
+    return page.evaluate(sel => {
+      const r = document.querySelector(sel).getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+    }, `.session-tab${which} .tab-name`)
+  }
+
+  test('1280px: a double-click on a tab name starts the rename, and a single click still switches', async () => {
+    const page = await openPage(1280, '?sessions=2')
+    try {
+      const pointer = await page.evaluate(() => getComputedStyle(document.querySelector('.session-tab:not(.active) .tab-name')).pointerEvents)
+      assert.equal(pointer, 'none', 'the name still passes presses to the tab (the case is not vacuous)')
+      const at = await nameCentre(page, ':not(.active)')
+      await page.mouse.click(at.x, at.y)
+      assert.deepEqual(await page.evaluate(() => window.__switched), ['s2'], 'a single click on the name switches')
+      assert.equal(await page.locator('.tab-rename-input').count(), 0, 'a single click does not rename')
+      await page.mouse.dblclick(at.x, at.y)
+      await page.locator('.tab-rename-input').waitFor({ state: 'visible', timeout: 3000 })
+      assert.equal(await page.inputValue('.tab-rename-input'), 'Second', 'the editor holds the tab name')
+      await page.keyboard.press('ControlOrMeta+a')
+      await page.keyboard.type('Renamed')
+      await page.keyboard.press('Enter')
+      assert.deepEqual(await page.evaluate(() => window.__renamed), [['s2', 'Renamed']])
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('1280px: a double-click on the close control does not start a rename', async () => {
+    const page = await openPage(1280, '?sessions=2')
+    try {
+      await page.locator('.session-tab:not(.active) .tab-close').dblclick({ timeout: 3000 })
+      assert.equal(await page.locator('.tab-rename-input').count(), 0, 'no editor opened')
+      assert.ok((await page.evaluate(() => window.__closed)).length > 0, 'the control took its clicks')
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('1280px: dragging a tab by its name still reorders (the name keeps passing presses to the draggable tab)', async () => {
+    const page = await openPage(1280, '?sessions=2')
+    try {
+      const draggable = await page.evaluate(() => document.querySelector('.session-tab:not(.active)').getAttribute('draggable'))
+      assert.equal(draggable, 'true', 'the tab is draggable')
+      const at = await nameCentre(page, ':not(.active)')
+      const hit = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('.session-tab')?.getAttribute('data-testid'), at)
+      assert.equal(hit, 'session-tab-s2', 'a press on the name reaches the tab, which owns the drag')
+    } finally {
+      await page.close()
+    }
+  })
+
+  // #9794: Close chosen from the tab menu with the keyboard. The menu hands focus back to the tab,
+  // then the tab leaves the bar; focus has to end on the selected tab, not the page body.
+  async function focusedTab(page) {
+    return page.evaluate(() => document.activeElement?.getAttribute('data-testid') ?? document.activeElement?.tagName)
+  }
+
+  test('1280px: Close from the tab menu with the keyboard leaves focus on the selected tab', async () => {
+    const page = await openPage(1280, '?sessions=2&removable=1')
+    try {
+      await page.focus('[data-testid="session-tab-s2"]')
+      await page.keyboard.press('Shift+F10')
+      await page.locator('[data-testid="session-context-menu"]').waitFor({ state: 'visible', timeout: 3000 })
+      await page.keyboard.press('ArrowDown')
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(() => !document.querySelector('[data-testid="session-tab-s2"]'))
+      assert.deepEqual(await page.evaluate(() => window.__closed), ['s2'])
+      assert.equal(await focusedTab(page), 'session-tab-s1', 'focus is on the selected tab')
+    } finally {
+      await page.close()
+    }
+  })
+
+  test('1280px: Close from the tab menu with the mouse does not move focus to a tab', async () => {
+    const page = await openPage(1280, '?sessions=2&removable=1')
+    try {
+      await page.locator('[data-testid="session-tab-s2"]').click({ button: 'right' })
+      await page.locator('[data-testid="session-context-menu-item-close"]').click({ timeout: 3000 })
+      await page.waitForFunction(() => !document.querySelector('[data-testid="session-tab-s2"]'))
+      assert.equal(await focusedTab(page), 'BODY', 'a mouse close keeps the browser focus behaviour')
+    } finally {
+      await page.close()
+    }
+  })
 })
