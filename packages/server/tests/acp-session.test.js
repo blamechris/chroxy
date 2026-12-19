@@ -9,6 +9,7 @@ import { BINARY_STATUS } from '../src/utils/verify-binary.js'
 import { validateAcpProviders } from '../src/acp-config.js'
 import { getProvider, listProviders, getRegisteredProviderNames } from '../src/providers.js'
 import { EventNormalizer } from '../src/event-normalizer.js'
+import { SessionMessageHistory } from '../src/session-message-history.js'
 import { ServerResultSchema } from '@chroxy/protocol'
 import { PermissionRuleStore } from '../src/permission-rule-store.js'
 
@@ -313,6 +314,56 @@ describe('AcpSession — real fixture round trip', () => {
       await s.destroy().catch(() => {})
       cleanup()
     }
+  })
+
+  it('a turn that thinks, calls a tool, then replies is recorded with the Thought row first (#9821)', async () => {
+    const { s, cleanup } = mkSession()
+    const ev = capture(s, ['stream_start', 'stream_delta', 'stream_end', 'tool_start', 'tool_result', 'result', 'error'])
+    await s.start()
+    const resultP = waitFor(s, 'result')
+    await s.sendMessage('WITH_TOOL', [])
+    await resultP
+    await s.destroy()
+    cleanup()
+
+    // The reasoning stream ends before the tool row and the reply begin.
+    const thinkingStart = ev.find(([e, p]) => e === 'stream_start' && p.thinking === true)[1]
+    const thinkingEndIdx = ev.findIndex(([e, p]) => e === 'stream_end' && p.messageId === thinkingStart.messageId)
+    const toolIdx = ev.findIndex(([e]) => e === 'tool_start')
+    const replyStartIdx = ev.findIndex(([e, p]) => e === 'stream_start' && !p.thinking)
+    assert.ok(thinkingEndIdx >= 0 && thinkingEndIdx < toolIdx, 'thinking stream_end precedes the tool row')
+    assert.ok(thinkingEndIdx < replyStartIdx, 'thinking stream_end precedes the reply')
+
+    // History records a stream when it ends, so a rebuild lists entries in that order.
+    const history = new SessionMessageHistory()
+    for (const [event, payload] of ev) history.recordHistory('s1', event, payload)
+    const rows = history.getHistory('s1').filter((e) => e.type === 'message' || e.type === 'tool_start')
+    const labels = rows.map((e) => (e.type === 'tool_start' ? 'tool' : e.kind === 'thinking' ? 'thinking' : 'reply'))
+    assert.deepEqual(labels, ['thinking', 'tool', 'reply'])
+  })
+
+  it('reasoning that follows a reply opens a new block (#9821)', async () => {
+    const { s, cleanup } = mkSession()
+    const ev = capture(s, ['stream_start', 'stream_end'])
+    await s.start()
+    s._activeTurn = { messageId: 'm-1', thinkingMessageId: null, didStreamStart: false }
+    s._onAgentThoughtChunk({ content: { type: 'text', text: 'first' } })
+    s._onAgentMessageChunk({ content: { type: 'text', text: 'reply' } })
+    s._onAgentThoughtChunk({ content: { type: 'text', text: 'second' } })
+    s._closeOpenStreams(s._activeTurn)
+    await s.destroy()
+    cleanup()
+    assert.deepEqual(
+      ev.map(([e, p]) => `${e}:${p.messageId}`),
+      [
+        'stream_start:m-1-thinking',
+        'stream_end:m-1-thinking',
+        'stream_start:m-1',
+        'stream_start:m-1-thinking-1',
+        'stream_end:m-1-thinking-1',
+        'stream_end:m-1',
+      ],
+    )
   })
 
   it('THINK_SLOWLY streams multi-line thinking text, then a reply (#8514)', async () => {
