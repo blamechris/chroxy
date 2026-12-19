@@ -82,6 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dashboard: the file viewer in the IDE Files view takes keyboard focus by Tab in the desktop app (WebKit) as well as in Chromium, with a visible focus ring and a name that includes the file, so an open file can be scrolled with the arrow keys, Page Up and Down, Space, Home and End; the viewer is the one scroller, so long lines scroll sideways from the keyboard too (#9743).
 - A search tool call (Grep, Glob) now summarises as what it searched for, with the path as a qualifier ("TODO in src"), instead of showing only the path, in the dashboard, the transcript viewer and the mobile app (#9668).
 - A message sent to a claude-sdk session ten seconds or more after the previous turn finished no longer waits another ten seconds when that turn's process is still lingering (#8322).
+- With an ACP agent, a reply no longer shows above its "Thought" row after you switch to another session and back or reload. The reasoning block now ends before the tool call or reply that follows it, so the rebuilt conversation lists the rows in the order they appeared live (#9821).
 
 ## [0.11.12] - 2026-12-09
 
