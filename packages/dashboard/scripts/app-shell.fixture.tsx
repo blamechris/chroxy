@@ -4,7 +4,8 @@ import '../src/theme/global.css'
 import '../src/theme/components.css'
 import { App } from '../src/App'
 import { useConnectionStore, createEmptySessionState } from '../src/store/connection'
-import type { SessionState } from '../src/store/types'
+import { handleMessage } from '../src/store/message-handler'
+import type { SessionInfo, SessionState } from '../src/store/types'
 
 // #9707 / #9708: mount the REAL <App /> (the shell, the reconnect banner, the header, the chat
 // pane and the composer) on the real store with a seeded session, in the connection phase the page
@@ -29,9 +30,11 @@ if (params.get('tauri') === '1') (window as unknown as Record<string, unknown>).
 // session the PTY-backed provider); `?ci=1` gives the header's CI chip a "CI unavailable" snapshot with a reason;
 // `?recovery=1` lets the page offer a kept draft: a message is sent through a stand-in sendInput, and
 // `window.__rejectLast()` marks it rejected, which (with a new draft in the composer) puts the Restore draft row up.
+// `?codex=1` seeds an idle Codex session on an Auto-enabled server and exposes the in-memory wire.
 const VIEW = params.get('view') ?? 'chat'
 const CI = params.get('ci') === '1'
 const RECOVERY = params.get('recovery') === '1'
+const CODEX = params.get('codex') === '1'
 
 const noop = () => {}
 let lastSentId: string | null = null
@@ -78,6 +81,55 @@ if (RECOVERY) {
     const state = useConnectionStore.getState()
     useConnectionStore.setState({ sessionStates: { ...state.sessionStates, s1: { ...state.sessionStates.s1, inputDeliveries: { [lastSentId]: delivery } } } } as never)
   }
+}
+
+if (CODEX) {
+  const provider = 'codex'
+  const model = 'gpt-5-codex'
+  const defaultModel = 'gpt-5.1-codex'
+  const session: SessionInfo = {
+    sessionId: 's1', name: 'Existing Codex', cwd: '/tmp/work', type: 'cli', provider,
+    hasTerminal: false, model, permissionMode: 'approve', isBusy: false, createdAt: 1, conversationId: null,
+    codexSandbox: 'workspace-write',
+  }
+  const sent: Array<Record<string, unknown>> = []
+  // Keep the real store's send and receive paths with an in-memory transport.
+  const socket = { readyState: WebSocket.OPEN, send: (data: string) => sent.push(JSON.parse(data)) } as unknown as WebSocket
+  const receive = (frame: Record<string, unknown>) => handleMessage(frame, {
+    socket, url: window.location.origin, token: '', isReconnect: false, silent: false,
+  })
+  useConnectionStore.setState({
+    socket,
+    serverCapabilities: { autoPermissionMode: true },
+    availableProviders: [{
+      name: provider,
+      capabilities: {
+        permissions: true, inProcessPermissions: true, autoPermissionMode: true,
+        nativeSandbox: true, modelSwitch: true, permissionModeSwitch: true,
+        planMode: false, resume: false, terminal: false,
+      },
+    }],
+    sessions: [session],
+  })
+  receive({
+    type: 'available_models', provider, defaultModel,
+    models: [
+      { id: model, fullId: model, label: 'GPT-5 Codex' },
+      { id: defaultModel, fullId: defaultModel, label: 'GPT-5.1 Codex with a long enterprise model label' },
+    ],
+  })
+  receive({
+    type: 'available_permission_modes', provider,
+    modes: [
+      { id: 'approve', label: 'Approve' },
+      { id: 'acceptEdits', label: 'Accept Edits' },
+      { id: 'auto', label: 'Auto' },
+      { id: 'plan', label: 'Plan', supported: false },
+    ],
+  })
+  receive({ type: 'model_changed', sessionId: session.sessionId, model })
+  receive({ type: 'permission_mode_changed', sessionId: session.sessionId, mode: session.permissionMode })
+  Object.assign(window, { __codexSmoke: { sent, receive, session, defaultModel } })
 }
 
 createRoot(document.getElementById('root')!).render(<App />)

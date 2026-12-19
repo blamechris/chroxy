@@ -162,6 +162,77 @@ describe('small window layout (#9745)', () => {
     }
   }
 
+  // The compact header can fit Approve beside the existing tab's short model name.
+  // The new tab's longer default model should give way so Approve stays reachable.
+  test('#9857: a new Codex tab keeps its own reachable permission selector in a narrow window', () => run(840, 700, 'turn=0&codex=1', async (page) => {
+    const selector = '#header .header-center select[data-kind="permission"]'
+    const mode = page.locator(selector)
+    assertReachable(await revealed(page, selector, 'the existing Codex permission selector'))
+    assert.equal(await mode.inputValue(), 'approve')
+
+    await page.getByTestId('new-session-btn').click()
+    const modal = page.getByRole('dialog', { name: 'New Session' })
+    await modal.getByLabel('Session name').fill('New Codex')
+    await modal.getByRole('combobox', { name: 'Select provider' }).selectOption('codex')
+    await modal.getByRole('button', { name: 'Create', exact: true }).click()
+
+    const created = await page.evaluate(() => window.__codexSmoke.sent.find(frame => frame.type === 'create_session'))
+    assert.ok(created?.requestId, 'New Session sent a correlated create request')
+    assert.equal(created.provider, 'codex')
+    assert.equal(created.name, 'New Codex')
+    assert.equal(created.permissionMode, undefined, 'the modal leaves permission mode at the default')
+    await page.evaluate(({ name, requestId }) => {
+      const { receive, session, defaultModel } = window.__codexSmoke
+      const sessionId = 's2'
+      const newSession = { ...session, sessionId, name, model: defaultModel, createdAt: 2 }
+      receive({ type: 'session_switched', sessionId, requestId, name, cwd: newSession.cwd })
+      receive({ type: 'model_changed', sessionId, model: newSession.model })
+      receive({ type: 'permission_mode_changed', sessionId, mode: newSession.permissionMode })
+      receive({ type: 'session_list', sessions: [session, newSession] })
+    }, created)
+    await modal.waitFor({ state: 'hidden' })
+
+    const existing = page.getByTestId('session-tab-s1')
+    const added = page.getByTestId('session-tab-s2')
+    await page.getByRole('tab', { selected: true }).and(added).waitFor({ state: 'visible' })
+    const newSelector = await revealed(page, selector, 'the new Codex permission selector')
+    assertReachable(newSelector)
+    const { width, height } = newSelector.p
+    assert.ok(width >= 44 && height >= 44, `the permission tap target is ${width} × ${height} px, under 44 × 44 px`)
+    assert.equal(await page.getByTestId('chat-settings-trigger').isVisible(), false, 'the longer model moved into More actions')
+    assert.equal(await mode.inputValue(), 'approve')
+
+    await existing.click()
+    assert.equal(await mode.inputValue(), 'approve')
+    await added.click()
+    assert.equal(await mode.inputValue(), 'approve')
+
+    const accept = async (dialog) => {
+      const confirmation = { type: dialog.type(), message: dialog.message() }
+      await dialog.accept()
+      return confirmation
+    }
+    const [confirmation] = await Promise.all([
+      page.waitForEvent('dialog').then(accept),
+      mode.selectOption('auto'),
+    ])
+    assert.equal(confirmation.type, 'confirm')
+    assert.match(confirmation.message, /Auto/)
+    const changes = await page.evaluate(() => window.__codexSmoke.sent.filter(frame => frame.type === 'set_permission_mode'))
+    assert.equal(changes.length, 1)
+    const { requestId, ...change } = changes[0]
+    assert.ok(requestId)
+    assert.deepEqual(change, { type: 'set_permission_mode', mode: 'auto', confirmed: true, sessionId: 's2' })
+    await page.evaluate((requestId) => window.__codexSmoke.receive({
+      type: 'permission_mode_changed', sessionId: 's2', mode: 'auto', requestId,
+    }), requestId)
+    assert.equal(await mode.inputValue(), 'auto')
+    await existing.click()
+    assert.equal(await mode.inputValue(), 'approve')
+    await added.click()
+    assert.equal(await mode.inputValue(), 'auto')
+  }))
+
   // #9745: the active view keeps a usable height. With the "CI unavailable" card up, with and without a
   // connection banner, in each of the three views. The floor is read off the page (14 root font sizes, the value the page declares),
   // and the view must be the element the person sees: its own box, not only the column around it.

@@ -332,6 +332,21 @@ describe('ChatSettingsDropdown', () => {
     expect(screen.getAllByRole('combobox')).toHaveLength(2)
   })
 
+  it('explains a fixed Codex mode without offering a switch (#9857)', () => {
+    renderDropdown({ providerLabel: 'codex', showPermissionMode: false })
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(screen.getByText('Approve (fixed)')).toHaveAccessibleName(/Codex.*does not support permission mode switching/i)
+  })
+
+  it('explains a missing Codex roster in overflow without inventing modes (#9857)', () => {
+    renderDropdown({
+      providerLabel: 'codex', availablePermissionModes: [], permissionMode: null,
+      placement: 'menu', collapsedKinds: new Set(['permission']),
+    })
+    expect(screen.queryByRole('combobox')).toBeNull()
+    expect(screen.getByText(/server has not sent permission modes/i)).toBeVisible()
+  })
+
   it('hides permission mode select when showPermissionMode is false (#3835)', () => {
     renderDropdown({ showPermissionMode: false })
     // Model is a button (not a combobox); with permission + thinking hidden none remain.
@@ -1086,7 +1101,7 @@ describe('model header clarity (#9580)', () => {
   })
 
   it('lists model-pin as a collapsible kind right after model', () => {
-    expect(COLLAPSIBLE_HEADER_KINDS.slice(0, 2)).toEqual(['model', 'model-pin'])
+    expect(COLLAPSIBLE_HEADER_KINDS.slice(0, 3)).toEqual(['permission', 'model', 'model-pin'])
   })
 })
 

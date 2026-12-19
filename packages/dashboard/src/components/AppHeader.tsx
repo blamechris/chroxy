@@ -164,7 +164,7 @@ export interface AppHeaderProps {
 export function AppHeader(props: AppHeaderProps) {
   // #8629: the center column's controls that do not fit it are offered from the
   // overflow menu instead of being cut at the column edge. Priority is the row's
-  // own order (model, permission, sandbox, thinking, effective): the last in the
+  // own order (permission, model, sandbox, thinking, effective): the last in the
   // row leaves first.
   const centerRef = useRef<HTMLDivElement>(null)
   const { collapsed: collapsedKinds, shedCaptions } = useCollapsedHeaderControls(centerRef)
@@ -428,6 +428,7 @@ export function AppHeader(props: AppHeaderProps) {
           return (
             <HeaderOverflowMenu
               items={overflowItems}
+              triggerLabel={collapsedKinds.has('permission') ? 'More actions and permission mode' : undefined}
               hasControls={collapsedKinds.size > 0}
               controls={({ close }) => (
                 <ChatSettingsDropdown

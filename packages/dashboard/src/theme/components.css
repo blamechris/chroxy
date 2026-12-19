@@ -332,6 +332,16 @@
   box-sizing: border-box;
 }
 
+/* #9857: both ways into permission mode need a full tap target. */
+.header-center select[data-kind="permission"] {
+  /* Like the overflow select, WebKit needs an explicit height. */
+  height: 44px;
+}
+.header-overflow-trigger {
+  min-width: 44px;
+  min-height: 44px;
+}
+
 .header-center select:focus {
   outline: none;
   border-color: var(--accent-blue);
