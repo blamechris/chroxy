@@ -582,7 +582,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       // (`confirmProtected: true`), the same prompt the agent's tools get. After the
       // config-directory refusal above, so the flag can never lift that one; before the
       // mkdir below, so an unconfirmed write creates nothing.
-      if (opts.confirmProtected !== true && writeNeedsProtectedConfirm(absPath, cwdReal)) {
+      if (opts.confirmProtected !== true && writeNeedsProtectedConfirm(cwdReal, absInCwd, absPath)) {
         sendFn(ws, {
           type: 'write_file_result',
           path: requestedPath,
@@ -758,7 +758,7 @@ export function createReaderOps(sendFn, resolveSessionCwd, validatePathWithinCwd
       }
 
       // #8337 — same floor as write_file (the memory file can be a link into a floored path).
-      if (opts.confirmProtected !== true && writeNeedsProtectedConfirm(absPath, cwdReal)) {
+      if (opts.confirmProtected !== true && writeNeedsProtectedConfirm(cwdReal, target, absPath)) {
         sendFn(ws, {
           type: 'append_memory_result',
           path: null,

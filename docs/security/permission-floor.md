@@ -380,6 +380,9 @@ directory (`<claude config dir>/sessions/*.key` with no `path`) is not inspected
 writes nothing, unless the request carries `confirmProtected: true`, which the client
 sends only after the user confirms. The chroxy config-directory refusal (#8331) runs
 first and is never lifted by the flag.
+The floor is consulted on both the requested path (links not followed) and the resolved
+path, so a protected name that links to an ordinary file still prompts. This client-write
+check shares the check-to-open race in §5 Known limits.
 
 ## 2. Precedence — the floor beats every lenient mode
 

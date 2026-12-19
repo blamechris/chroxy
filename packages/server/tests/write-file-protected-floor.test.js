@@ -112,6 +112,34 @@ describe('generic file writes confirm protected paths (#8337)', () => {
     }
   })
 
+  it('a protected NAME that links to an ordinary directory is refused without the flag (.claude -> config)', { skip: process.platform === 'win32' && 'symlinks need privileges on win32' }, async () => {
+    const dir = join(root, 'namelink')
+    await mkdir(join(dir, 'config'), { recursive: true })
+    await writeFile(join(dir, 'config', 'settings.json'), 'ORIGINAL', 'utf8')
+    await symlink(join(dir, 'config'), join(dir, '.claude'))
+    await fileOps.writeFile(ws, '.claude/settings.json', 'CHANGED', dir)
+    assert.equal(out[0].code, PROTECTED_PATH_CONFIRM_REQUIRED)
+    assert.equal(await readFile(join(dir, 'config', 'settings.json'), 'utf8'), 'ORIGINAL')
+    out.length = 0
+    await fileOps.writeFile(ws, '.claude/settings.json', 'CHANGED', dir, undefined, { confirmProtected: true })
+    assert.equal(out[0].error, null)
+    assert.equal(await readFile(join(dir, 'config', 'settings.json'), 'utf8'), 'CHANGED')
+  })
+
+  it('a protected final name that links to an ordinary file is refused without the flag (.env -> plain.txt)', { skip: process.platform === 'win32' && 'symlinks need privileges on win32' }, async () => {
+    const dir = join(root, 'namelink2')
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'plain.txt'), 'ORIGINAL', 'utf8')
+    await symlink(join(dir, 'plain.txt'), join(dir, '.env'))
+    await fileOps.writeFile(ws, '.env', 'CHANGED', dir)
+    assert.equal(out[0].code, PROTECTED_PATH_CONFIRM_REQUIRED)
+    assert.equal(await readFile(join(dir, 'plain.txt'), 'utf8'), 'ORIGINAL')
+    out.length = 0
+    await fileOps.writeFile(ws, '.env', 'CHANGED', dir, undefined, { confirmProtected: true })
+    assert.equal(out[0].error, null)
+    assert.equal(await readFile(join(dir, 'plain.txt'), 'utf8'), 'CHANGED')
+  })
+
   it('the config directory stays an outright refusal, flag or not', async () => {
     await fileOps.writeFile(ws, '.chroxy/deploy-request.json', '{}', home, undefined, { confirmProtected: true })
     assert.equal(out[0].error, CONFIG_DIR_REFUSAL)
@@ -137,9 +165,16 @@ describe('generic file writes confirm protected paths (#8337)', () => {
     assert.ok((await readFile(join(dir, '.claude', 'real.md'), 'utf8')).includes('a note'))
   })
 
-  it('quick-append to an ordinary memory file needs no flag', async () => {
-    await fileOps.appendMemory(ws, 'a note', project)
+  it('quick-append to an ordinary memory file needs no flag, and the bytes land (creating and appending)', async () => {
+    const dir = join(root, 'memordinary')
+    await mkdir(dir, { recursive: true })
+    await fileOps.appendMemory(ws, 'first note', dir)
     assert.equal(out[0].error, null)
     assert.equal(out[0].code, undefined)
+    assert.equal(await readFile(join(dir, 'CLAUDE.md'), 'utf8'), 'first note\n')
+    out.length = 0
+    await fileOps.appendMemory(ws, 'second note', dir)
+    assert.equal(out[0].error, null)
+    assert.equal(await readFile(join(dir, 'CLAUDE.md'), 'utf8'), 'first note\nsecond note\n')
   })
 })

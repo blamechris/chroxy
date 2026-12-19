@@ -400,13 +400,16 @@ export const PROTECTED_PATH_CONFIRM_MESSAGE =
  * (`isFlooredTarget`, the full write floor), never a second matcher. The floor
  * resolves the path itself (symlink-following, `..`, case folding) and treats any
  * resolution error as floored, so a throw here also counts as floored.
- * @param {string} absTarget - Absolute target the write will open
+ * A write is floored when ANY of the given targets is. Callers pass both the requested
+ * path (normalized, links not followed: a protected NAME that links to an ordinary file
+ * is still that name) and the resolved path the write will open.
  * @param {string} cwdReal - The session cwd's real path (the floor's resolution base)
+ * @param {...string} absTargets - Absolute targets: requested spelling and resolved path
  * @returns {boolean}
  */
-export function writeNeedsProtectedConfirm(absTarget, cwdReal) {
+export function writeNeedsProtectedConfirm(cwdReal, ...absTargets) {
   try {
-    return isFlooredTarget('Write', { file_path: absTarget }, cwdReal)
+    return absTargets.some((t) => isFlooredTarget('Write', { file_path: t }, cwdReal))
   } catch {
     return true
   }
