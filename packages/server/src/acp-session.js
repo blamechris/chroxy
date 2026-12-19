@@ -655,8 +655,9 @@ export function createAcpSessionClass(rawEntry) {
 
     /**
      * End the open reasoning block, if any. A later thought chunk opens a new block
-     * under a fresh id, so one turn that thinks, answers and thinks again reads in
-     * that order after a rebuild.
+     * under a fresh id. Known limit: a thought that resumes after the reply has started
+     * is listed before the reply after a rebuild, because history records the reply
+     * as one entry when its stream ends, which is last.
      */
     _endThinkingBlock(t) {
       if (!t?.thinkingMessageId) return
