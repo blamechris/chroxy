@@ -389,6 +389,14 @@ An overlap can therefore undercount spend. The server logs one warning per
 superseded result and persists `cumulativeUsage.costApproximate: true` for
 the rest of the session, including `session_usage` updates and session lists.
 
+A successor's running total may include spend from a superseded query in the
+same conversation. When their credential sources or billing classes differ,
+or the source is unknown, the session still counts the increase but the
+monthly credit meter skips it entirely. The server marks the cost approximate
+immediately, even if the older result is still waiting for context sampling.
+Monthly billing resumes with the next unambiguous increase. Skipped amounts
+are never replayed.
+
 Native archive restore keeps the session balance without adding past spend to
 the monthly meter again. It recomputes warning, exceeded and paused state from
 the balance and current limit. With no limit all three clear. An explicit
@@ -397,9 +405,11 @@ Ordinary daemon restarts retain their existing budget state.
 
 **Upgrading older snapshots (#9827).** Existing lifetime totals stay as recorded,
 including any past overcount. When a snapshot predates the saved baseline, the
-last retained priced result supplies it. If bounded history has evicted every
-priced result, lifetime spend cannot tell us the last provider total. The first
-priced result after restore counts in full and may repeat earlier spend. Later
+last retained priced result after the most recent resume rejection supplies it.
+A rejection invalidates all earlier prices even when a replacement locator
+is already saved. Without a usable result, lifetime spend cannot tell us the
+last provider total. The first priced result after restore counts in full and
+may repeat earlier spend if history evicted the last price. Later
 turns count only the increase. New snapshots store the baseline separately, so
 evicting history no longer loses it.
 

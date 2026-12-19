@@ -1862,7 +1862,7 @@ export class SdkSession extends BaseSession {
         }
         if (Number.isFinite(msg.total_cost_usd)) {
           this.emit('sdk_cost_observation', {
-            turnSeq, sessionId: resultSessionId, cost: msg.total_cost_usd, usage: msg.usage,
+            declarationTurnId: messageId, sessionId: resultSessionId,
           })
         }
         // #8300: background work the CLI started this turn and has not
@@ -2728,7 +2728,7 @@ export class SdkSession extends BaseSession {
       if (timerFinish) {
         try { await timerFinish } catch { /* logged where it was started */ }
       }
-      if (!this._destroying) this.emit('sdk_turn_end', { turnSeq })
+      if (!this._destroying) this.emit('sdk_turn_end', { declarationTurnId: messageId })
       if (input) input.end()
       if (this._turnInput === input) this._turnInput = null
       if (this._query === turnQuery) this._query = null

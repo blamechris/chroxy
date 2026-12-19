@@ -313,14 +313,16 @@ describe('Claude running cost totals (#9827)', () => {
     }
   })
 
-  it('persists the baseline and totals together when a turn ends', () => {
+  it('persists the baseline and totals together when a turn ends', (t) => {
     const mgr = manager()
     const id = mgr.createSession({ name: 'Terminal snapshot' })
     const session = mgr.getSession(id).session
     session.emit('turn_state', { active: true })
     turn(mgr, id, 1)
     session.emit('turn_state', { active: true })
+    const writes = t.mock.method(mgr._persistence, 'serializeState')
     turn(mgr, id, 3)
+    assert.equal(writes.mock.calls.at(-1)?.arguments[1]?.durable, true)
     // Read the immediate terminal-state flush, without a manual serialize or
     // graceful destroy that could mask an out-of-date persisted accumulator.
     const state = JSON.parse(readFileSync(join(dir, 'sessions.json')))
@@ -354,6 +356,38 @@ describe('Claude running cost totals (#9827)', () => {
     assert.equal(mgr.getSession(id).cumulativeUsage.costUsd, 5)
     assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 5, 'only the new dollar reaches monthly spend')
   })
+
+  for (const [locator, replacementPrice] of [[null, null], ['replacement', null], ['replacement', 1]]) {
+    it(`legacy recovery stops at the last rejection (locator ${locator}, replacement price ${replacementPrice})`, () => {
+      let mgr = manager()
+      const id = mgr.createSession({ name: 'Rejected legacy resume' })
+      turn(mgr, id, 3)
+      if (replacementPrice) turn(mgr, id, replacementPrice)
+      const state = mgr.serializeState()
+      mgr.destroyAll()
+      const saved = state.sessions[0]
+      delete saved.lastReportedCost
+      delete saved.lastReportedCostSessionId
+      saved.sdkSessionId = locator
+      saved.history = [
+        { type: 'result', cost: 3 },
+        { type: 'message', messageType: 'error', code: 'resume_unknown', attemptedResumeId: 'conversation-1' },
+        { type: 'result', cost: replacementPrice },
+      ]
+      writeFileSync(join(dir, 'sessions.json'), JSON.stringify(state))
+      mgr = manager()
+      mgr.restoreState()
+      const entry = mgr.getSession(id)
+      assert.equal(entry.lastReportedCost ?? null, replacementPrice)
+      entry.session.resumeSessionId = 'replacement'
+      entry.session.emit('ready', { sessionId: 'replacement' })
+      turn(mgr, id, 4)
+      assert.equal(mgr.getSessionCost(id), 7)
+      assert.equal(entry.cumulativeUsage.costUsd, 7)
+      assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 7)
+      assert.equal(mgr.isBudgetPaused(id), true)
+    })
+  }
 
   it('charges the first total in full when legacy history evicted every priced result, then resumes differencing', () => {
     let mgr = manager()

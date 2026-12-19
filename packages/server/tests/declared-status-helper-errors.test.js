@@ -46,7 +46,7 @@ function oversizedAssistant(session) {
   }
 }
 
-test('current SDK oversized helper error vetoes its own declaration and preserves accounting', async () => {
+test('current SDK oversized helper error vetoes its own declaration and preserves accounting', async (t) => {
   const h = harness()
   let origin
   try {
@@ -55,7 +55,9 @@ test('current SDK oversized helper error vetoes its own declaration and preserve
       yield oversizedAssistant(h.session)
       yield result(0.01)
     })()
+    const writes = t.mock.method(h.manager._persistence, 'serializeState')
     await h.session.sendMessage('active oversized error')
+    assert.equal(writes.mock.calls.at(-1)?.arguments[1]?.durable, true)
     const error = h.errors.find((entry) => entry.message?.includes('Tool input too large'))
     assert.ok(error, 'the real oversized tool guard must have emitted its error')
     assert.equal(h.entry().declaredStatus.decision, 'Keep', 'own nonrecoverable helper error must discard the candidate')
@@ -71,7 +73,7 @@ test('current SDK oversized helper error vetoes its own declaration and preserve
   } finally { h.close() }
 })
 
-test('late old SDK oversized helper error cannot veto a successor declaration or its accounting', { timeout: 5000 }, async () => {
+test('late old SDK oversized helper error cannot veto a successor declaration or its accounting', { timeout: 5000 }, async (t) => {
   const h = harness(), aSeen = deferred(), releaseA = deferred(), bSeen = deferred(), releaseB = deferred()
   let a, b, originA, originB
   try {
@@ -96,8 +98,11 @@ test('late old SDK oversized helper error cannot veto a successor declaration or
     h.session._handleHardTimeout(originA, false)
     b = h.session.sendMessage('B')
     await bSeen.promise
+    const writes = t.mock.method(h.manager._persistence, 'serializeState')
     releaseA.resolve()
     await a
+    assert.equal(writes.mock.calls.at(-1)?.arguments[1]?.durable, true)
+    assert.equal(h.saved().cumulativeUsage.costApproximate, true)
     const error = h.errors.find((entry) => entry.message?.includes('Tool input too large'))
     assert.ok(error, 'the late old query must actually reach the helper error')
     assert.equal(error.declarationTurnId, originA)
