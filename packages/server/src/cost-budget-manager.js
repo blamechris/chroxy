@@ -137,6 +137,7 @@ export class CostBudgetManager {
   serializeSession(sessionId) {
     return {
       cost: this.getSessionCost(sessionId),
+      limit: this._budget,
       warned: this._budgetWarned.has(sessionId),
       exceeded: this._budgetExceeded.has(sessionId),
       paused: this.isPaused(sessionId),
@@ -149,13 +150,14 @@ export class CostBudgetManager {
     if (!Number.isFinite(cost)) return
     this.removeSession(sessionId)
     this._sessionCosts.set(sessionId, cost)
-    // Old archives lack latches. Infer them at the configured cap. Only an
-    // explicit resume (exceeded but no longer paused) overrides that pause.
-    const atLimit = this._budget !== null && cost >= this._budget
-    if (saved?.warned === true || (!saved && this._budget && cost >= this._budget * 0.8)) this._budgetWarned.add(sessionId)
-    if (saved?.exceeded === true || atLimit) this._budgetExceeded.add(sessionId)
-    const resumed = saved?.exceeded === true && saved.paused === false
-    if (saved?.paused === true || (atLimit && !resumed)) this._budgetPaused.add(sessionId)
+    if (this._budget === null) return
+    // A resume overrides only the cap the operator saw. Rebuild the latches
+    // for changed limits and old archives that did not record their limit.
+    const sameLimit = saved?.limit === this._budget
+    const percent = cost / this._budget
+    if (sameLimit ? saved.warned === true : percent >= 0.8) this._budgetWarned.add(sessionId)
+    if (sameLimit ? saved.exceeded === true : percent >= 1) this._budgetExceeded.add(sessionId)
+    if (sameLimit ? saved.paused === true : percent >= 1) this._budgetPaused.add(sessionId)
   }
 
   /** Remove tracking for a session. */

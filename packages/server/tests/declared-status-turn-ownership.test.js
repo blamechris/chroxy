@@ -215,3 +215,106 @@ for (const late of [false, true]) test(late
     assert.equal(x.m.getSession('s').cumulativeUsage.costUsd, 0.02)
   } finally { releaseSnapshot.resolve(); releaseB.resolve(); await Promise.allSettled([a, b].filter(Boolean)); x.close() }
 })
+
+for (const { name, totals, ids, charges, lifetime } of [
+  { name: 'B resets', totals: [4, 5, 1, 2], ids: ['x', 'x', 'x', 'x'], charges: [4, 1, 1, 1], lifetime: 7 },
+  { name: 'A resets before B climbs past the old baseline', totals: [4, 1, 5, 5], ids: ['x', 'x', 'x', 'x'], charges: [4, 1, 4, 0], lifetime: 9 },
+  { name: 'B starts a distinct conversation', totals: [4, 5, 6, 7], ids: ['x', 'x', 'y', 'y'], charges: [4, 1, 6, 1], lifetime: 12 },
+]) for (const delay of ['snapshot', 'raw result', 'raw result during C']) {
+  test(`SDK reconciles B before A when ${name} (delayed ${delay})`, { timeout: 5000 }, async () => {
+    const x = h(SdkSession), waiting = deferred(), release = deferred()
+    const cStarted = deferred(), releaseC = deferred()
+    let a, c
+    try {
+      x.s._processReady = true
+      x.s._fetchSupportedModels = () => {}
+      x.m._billingClassFromObservedCredential = () => 'programmatic-credit'
+      const delivered = []
+      x.m.on('session_event', ({ event, data }) => {
+        if (event === 'result' && data.usage) delivered.push([data.usage.input_tokens, data.cost])
+      })
+      let ordinal = 0
+      x.s._getContextUsageSnapshot = async () => {
+        if (ordinal === 2 && delay === 'snapshot') { waiting.resolve(); await release.promise }
+        return null
+      }
+      x.s._callQuery = () => {
+        const i = ordinal++
+        const iterator = (async function* () {
+          yield { type: 'system', subtype: 'init', session_id: ids[i] }
+          if (i === 1 && delay !== 'snapshot') { waiting.resolve(); await release.promise }
+          if (i === 3 && delay === 'raw result during C') { cStarted.resolve(); await releaseC.promise }
+          // No result ID: use this query's init, even if B has replaced it.
+          yield result({ total_cost_usd: totals[i], usage: { input_tokens: 2 ** i } })
+        })()
+        iterator.interrupt = async () => {}
+        return iterator
+      }
+      await x.s.sendMessage('baseline')
+      a = x.s.sendMessage('A')
+      await waiting.promise
+      x.s._handleHardTimeout(x.s._currentMessageId, false)
+      await x.s.sendMessage('B')
+      if (delay === 'raw result during C') {
+        c = x.s.sendMessage('C')
+        await cStarted.promise
+      }
+      release.resolve()
+      await a
+      const entry = x.m.getSession('s')
+      assert.equal(entry.lastReportedCost, totals[2])
+      assert.equal(entry.lastReportedCostSessionId, ids[2])
+      assert.equal(x.m.getSessionCost('s'), lifetime - charges[3])
+      releaseC.resolve()
+      await (c ?? x.s.sendMessage('C'))
+      assert.equal(x.m.getSessionCost('s'), lifetime)
+      assert.equal(x.m.getMonthlyBudgetStatus().spentUsd, lifetime)
+      assert.equal(x.m.getMonthlyBudgetStatus().turnsBilled, 4)
+      assert.equal(entry.cumulativeUsage.costUsd, lifetime)
+      assert.equal(entry.cumulativeUsage.inputTokens, 15)
+      assert.equal(entry.cumulativeUsage.turnsBilled, 4)
+      assert.deepEqual(delivered.map(([tokens]) => tokens), [1, 4, 2, 8])
+      if (delay === 'snapshot') assert.deepEqual(delivered.map(([, cost]) => cost), [4, charges[2], charges[1], charges[3]])
+    } finally { release.resolve(); releaseC.resolve(); await Promise.allSettled([a, c]); x.close() }
+  })
+}
+
+test('late SDK init belongs only to A after B is priced and cannot redirect the next resume', { timeout: 5000 }, async () => {
+  const x = h(SdkSession), waiting = deferred(), release = deferred()
+  let a
+  try {
+    x.s._processReady = true
+    x.s._fetchSupportedModels = () => {}
+    const ready = [], results = []
+    x.s.on('ready', data => ready.push(data.sessionId))
+    x.s.on('result', data => results.push(data.sessionId))
+    let ordinal = 0
+    x.s._callQuery = () => {
+      const index = ++ordinal
+      const iterator = (async function* () {
+        if (index === 1) { waiting.resolve(); await release.promise }
+        if (index < 3) yield { type: 'system', subtype: 'init', session_id: index === 1 ? 'A' : 'B' }
+        yield result({ total_cost_usd: index, usage: { input_tokens: index } })
+      })()
+      iterator.interrupt = async () => {}
+      return iterator
+    }
+    a = x.s.sendMessage('A')
+    await waiting.promise
+    x.s._handleHardTimeout(x.s._currentMessageId, false)
+    await x.s.sendMessage('B')
+    assert.equal(x.m.getSessionCost('s'), 2)
+    release.resolve()
+    await a
+    assert.deepEqual(ready, ['B'])
+    assert.equal(x.s.resumeSessionId, 'B')
+    assert.equal(x.s._sessionId, 'B')
+    assert.equal(x.m.getSession('s').lastReportedCost, 2)
+    assert.equal(x.m.getSession('s').lastReportedCostSessionId, 'B')
+    await x.s.sendMessage('C')
+    assert.deepEqual(results, ['B', 'A', 'B'])
+    assert.equal(x.m.getSessionCost('s'), 4, 'one dollar from A and three from B')
+    assert.equal(x.m.getSession('s').cumulativeUsage.inputTokens, 6)
+    assert.equal(x.m.getSession('s').cumulativeUsage.turnsBilled, 3)
+  } finally { release.resolve(); await Promise.allSettled([a]); x.close() }
+})

@@ -1312,6 +1312,9 @@ export class SdkSession extends BaseSession {
     // a follow-up turn has started and ended.
     this._turnSeq = (this._turnSeq || 0) + 1
     const turnSeq = this._turnSeq
+    // The session's resume locator belongs to the newest query. Keep this
+    // query's own identity even if it initializes or finishes after a timeout.
+    let querySessionId = this._sdkSessionId
     // #9808: a turn this session's own follow-up started; and no stopped work is
     // pending for the list any more, whoever started this turn.
     const startedByFollowup = this._takeFollowupMessageId(sendOptions?.clientMessageId)
@@ -1342,7 +1345,7 @@ export class SdkSession extends BaseSession {
     // This immutable request id remains this query's identity across awaits,
     // timeout recovery and a successor query taking over the session.
     const emitTurnEvent = (event, payload) => this.emit(event, { ...payload, declarationTurnId: messageId })
-    this.emit('declaration_turn', { declarationTurnId: messageId })
+    this.emit('declaration_turn', { declarationTurnId: messageId, costTurnSeq: turnSeq })
     // Shared ref so _handleResultTimeout can observe the latest value
     // when it fires (the timer was armed when hasStreamStarted was still
     // false, but the turn may have streamed before the timeout landed).
@@ -1488,8 +1491,8 @@ export class SdkSession extends BaseSession {
     }
 
     // Resume existing session if we have one
-    if (this._sdkSessionId) {
-      options.resume = this._sdkSessionId
+    if (querySessionId) {
+      options.resume = querySessionId
     }
 
     // Safety timeouts: SOFT warning + HARD cap + STREAM-STALL recovery,
@@ -1743,7 +1746,7 @@ export class SdkSession extends BaseSession {
       // the turn either.
       input = this._createTurnInput({
         type: 'user',
-        session_id: this._sdkSessionId || '',
+        session_id: querySessionId || '',
         message: { role: 'user', content: promptContent },
         parent_tool_use_id: null,
       }, { held: this._connectionAuthRoute === 'api' })
@@ -1850,6 +1853,18 @@ export class SdkSession extends BaseSession {
       const finishTurn = async (msg, { heldPath = false } = {}) => {
         if (turnFinished) return
         turnFinished = true
+        // Capture the accepted result before task stops or context sampling
+        // can let a successor finish first. Held orphan notices never get here.
+        const resultSessionId = msg.session_id || querySessionId
+        if (msg.session_id && !supersededByNewerTurn()) {
+          this._sdkSessionId = msg.session_id
+          this._sessionId = msg.session_id
+        }
+        if (Number.isFinite(msg.total_cost_usd)) {
+          this.emit('sdk_cost_observation', {
+            turnSeq, sessionId: resultSessionId, cost: msg.total_cost_usd, usage: msg.usage,
+          })
+        }
         // #8300: background work the CLI started this turn and has not
         // closed. The turn's process cannot outlive the turn, and the SDK
         // provider cannot service a task past the result (its tool calls
@@ -1929,12 +1944,6 @@ export class SdkSession extends BaseSession {
         if (streamState.hasStreamStarted) {
           const outcome = outcomeFromSdkResult(msg)
           this.emit('stream_end', { messageId, ...(msg.is_error === true || (outcome && outcome !== 'completed') ? { interrupted: true } : {}) })
-        }
-
-        const resultSessionId = msg.session_id || this._sdkSessionId
-        if (msg.session_id && !supersededByNewerTurn()) {
-          this._sdkSessionId = msg.session_id
-          this._sessionId = msg.session_id
         }
 
         // Correct any static context-window guess using the SDK's
@@ -2099,6 +2108,8 @@ export class SdkSession extends BaseSession {
               // held result was the orphan-task notice. Say so once and keep
               // the turn open; the prompt's result is still to come.
               confirmHeldNotice('a second init followed it')
+              querySessionId = msg.session_id || querySessionId
+              if (supersededByNewerTurn()) break
               this._sdkSessionId = msg.session_id
               this._sessionId = msg.session_id
               // #4828: bind the session-scoped logger now that session_id
@@ -2720,6 +2731,7 @@ export class SdkSession extends BaseSession {
       if (timerFinish) {
         try { await timerFinish } catch { /* logged where it was started */ }
       }
+      if (!this._destroying) this.emit('sdk_turn_end', { turnSeq })
       if (input) input.end()
       if (this._turnInput === input) this._turnInput = null
       if (this._query === turnQuery) this._query = null

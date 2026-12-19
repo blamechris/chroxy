@@ -27,6 +27,7 @@ import { readSessionContext } from './session-context.js'
 import { parseDuration, isOperatorTimeoutInRange } from './duration.js'
 import { SessionLockManager } from './session-lock.js'
 import { CostBudgetManager } from './cost-budget-manager.js'
+import { runningCostStep, SdkTurnCosts } from './running-cost.js'
 import { SessionStatePersistence } from './session-state-persistence.js'
 import { SessionTimeoutManager, formatIdleDuration } from './session-timeout-manager.js'
 import { ContainerLivenessMonitor } from './container-liveness-monitor.js'
@@ -6945,9 +6946,24 @@ export class SessionManager extends EventEmitter {
    * Handles both CliSession and PtySession events.
    */
   _wireSessionEvents(sessionId, session) {
+    const sdkCosts = new SdkTurnCosts()
+    const accountTurn = data => {
+      const entry = this._sessions.get(sessionId)
+      if (!entry || entry.session !== session) return
+      const priced = Number.isFinite(data?.cost)
+      if (priced) this._trackCost(sessionId, data.cost, session.currentModel || entry.model || null)
+      if (priced || Number.isFinite(data?.usage?.input_tokens)) this._trackUsage(sessionId, data)
+    }
+    session.on('sdk_cost_observation', data => sdkCosts.observe(data))
+    session.on('sdk_turn_end', ({ turnSeq }) => sdkCosts.end(turnSeq))
     session.on('declaration_turn', (data) => {
       const entry = this._sessions.get(sessionId)
       if (!entry || entry._destroying || typeof data?.declarationTurnId !== 'string') return
+      if (Number.isSafeInteger(data.costTurnSeq) && RUNNING_COST_PROVIDERS.has(entry.provider || this._providerType)) {
+        sdkCosts.begin(data.costTurnSeq, {
+          sessionId: entry.lastReportedCostSessionId, cost: entry.lastReportedCost,
+        })
+      }
       entry._declarationTurnId = data.declarationTurnId
       delete entry._pendingDeclaredStatus
     })
@@ -7058,9 +7074,23 @@ export class SessionManager extends EventEmitter {
           : emitted
         // Normalize once, before history, forwarding, budgets and usage consume
         // this turn. The provider-owned payload remains untouched.
-        const data = event === 'result' || event === 'error' || event === 'ready'
-          ? this._normalizeTurnCost(sessionId, event, timedData)
-          : timedData
+        let data = timedData
+        let sdkAccounted = false
+        if (event === 'result' && Number.isSafeInteger(timedData?.costTurnSeq)) {
+          const { costTurnSeq, ...result } = timedData
+          const entry = this._sessions.get(sessionId)
+          const delta = sdkCosts.settle(costTurnSeq, (charge, baseline) => {
+            if (baseline && entry?.session === session) {
+              entry.lastReportedCost = baseline.cost
+              entry.lastReportedCostSessionId = baseline.sessionId
+            }
+            accountTurn(charge)
+          })
+          sdkAccounted = delta !== null
+          data = sdkAccounted ? { ...result, cost: delta } : result
+        } else if (event === 'result' || event === 'error' || event === 'ready') {
+          data = this._normalizeTurnCost(sessionId, event, timedData)
+        }
         // #7393: a `late` thinking frame is a finished turn being decorated, not
         // activity: it must not push the idle timeout back.
         if (ACTIVITY_EVENTS.has(event) && data?.late !== true) this.touchActivity(sessionId)
@@ -7127,34 +7157,15 @@ export class SessionManager extends EventEmitter {
         //     `result` carries `cost: null` AND `usage: null`, so BOTH gates
         //     filter it. The `error` half is plain stream-stall metadata
         //     (no cost / no usage field), also filtered by both gates.
-        // No emit topology change is needed to add new failure paths as long
-        // as they keep this invariant (terminal turn ⇒ at most one event
-        // carrying a finite cost and/or finite input_tokens).
+        //   - Overlapping SDK queries: settle() above can account an earlier
+        //     query before its decorated result arrives. Use its saved delta
+        //     for history and forwarding without billing that turn again.
         //
         // Number.isFinite also guards against NaN / Infinity (provider
         // bugs) poisoning cumulative totals or triggering spurious budget
         // events (#4088 review).
         const priced = (event === 'result' || event === 'error') && Number.isFinite(data?.cost)
-        if (event === 'result' || event === 'error') {
-          const hasFiniteTokens = Number.isFinite(data?.usage?.input_tokens)
-          if (priced) {
-            const sessionEntry = this._sessions.get(sessionId)
-            const model = session.currentModel || sessionEntry?.model || null
-            this._trackCost(sessionId, data.cost, model)
-          }
-          // #4072 / #5115: accumulate token usage for cumulative-display.
-          // Runs when EITHER cost OR input_tokens is finite, so
-          // subscription-only providers (cost: null, finite tokens) ratchet
-          // the header meter (#5115) while NaN/Infinity-only payloads still
-          // can't poison the accumulator.
-          //
-          // #5038: an errored turn DOES count as a billed turn — the user
-          // was charged for the partial work — so `turnsBilled` ticks
-          // exactly as it would on the success path.
-          if (priced || hasFiniteTokens) {
-            this._trackUsage(sessionId, data)
-          }
-        }
+        if (!sdkAccounted && (event === 'result' || event === 'error')) accountTurn(data)
         this._recordHistory(sessionId, event, data)
         // #8259: the turn's terminal outcome has been emitted. Clear the persisted
         // in-flight flag HERE, whatever the provider process does next: a subprocess
@@ -7386,30 +7397,16 @@ export class SessionManager extends EventEmitter {
     const rejected = event === 'error' && data.code === 'resume_unknown'
     // An unpriced helper error says nothing about which conversation ran.
     if (event === 'error' && !priced && !rejected) return data
-    // The sequence is local to this SDK instance. A result delivered before
-    // its successor still counts normally. Once the successor has been priced
-    // its total already covers the late turn, whose tokens still count.
-    const { costTurnSeq, ...result } = data
-    if (Number.isSafeInteger(costTurnSeq)) {
-      if (costTurnSeq <= entry._lastPricedTurnSeq) return priced ? { ...result, cost: 0 } : result
-      if (priced) entry._lastPricedTurnSeq = costTurnSeq
-    }
     const conversationId = data.sessionId || (priced ? entry.session.resumeSessionId : null)
     if (rejected || (conversationId && entry.lastReportedCostSessionId && conversationId !== entry.lastReportedCostSessionId)) {
       entry.lastReportedCost = null
       entry.lastReportedCostSessionId = null
     }
-    if (!priced) return result
+    if (!priced) return data
     entry.lastReportedCostSessionId = conversationId || entry.lastReportedCostSessionId || null
-    const previous = Number.isFinite(entry.lastReportedCost) ? entry.lastReportedCost : 0
-    // Ignore a rounding step without lowering the baseline. A real decrease
-    // (including a reset to zero) starts a new segment even with the same ID.
-    if (data.cost < previous && previous - data.cost <= Number.EPSILON * previous) {
-      return { ...result, cost: 0 }
-    }
-    const cost = data.cost >= previous ? data.cost - previous : data.cost
-    entry.lastReportedCost = data.cost
-    return { ...result, cost }
+    const { delta, baseline } = runningCostStep({ cost: entry.lastReportedCost }, { cost: data.cost })
+    entry.lastReportedCost = baseline.cost
+    return { ...data, cost: delta }
   }
 
   /**

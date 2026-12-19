@@ -38,12 +38,12 @@ describe('Claude running cost totals (#9827)', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  function manager() {
+  function manager(costBudget = 5) {
     const mgr = new SessionManager({
       skipPreflight: true,
       providerType: 'claude-sdk',
       defaultCwd: process.cwd(),
-      costBudget: 5,
+      costBudget,
       costThresholdUsd: 4,
       billing: { monthlyCreditBudgetUsd: 5 },
       stateFilePath: join(dir, 'sessions.json'),
@@ -190,6 +190,46 @@ describe('Claude running cost totals (#9827)', () => {
     assert.equal(mgr.getSessionCost(id), 6)
     assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 6)
   })
+
+  for (const { name, limit, override, warned, paused } of [
+    { name: 'raised after override', limit: 10, override: true, warned: false, paused: false },
+    { name: 'raised while paused', limit: 6, override: false, warned: true, paused: false },
+    { name: 'lowered after override', limit: 4, override: true, warned: true, paused: true },
+    { name: 'removed while paused', limit: null, override: false, warned: false, paused: false },
+  ]) {
+    it(`re-evaluates the native archive budget when the cap is ${name}`, async () => {
+      let mgr = manager()
+      const id = mgr.createSession({ name: 'Changed budget' })
+      turn(mgr, id, 4)
+      turn(mgr, id, 5)
+      assert.equal(mgr.isBudgetPaused(id), true)
+      if (override) mgr.resumeBudget(id)
+      mgr.destroySession(id)
+      await mgr.whenArchiveIdle()
+      mgr.destroyAll()
+
+      mgr = manager(limit)
+      mgr._claudeTranscriptExists = () => true
+      const [row] = mgr.listArchivedSessions().sessions
+      const restored = await mgr.restoreArchivedSession(row.archiveId, 'native')
+      assert.equal(restored.ok, true, restored.message)
+      assert.equal(mgr.getSessionCost(id), 5)
+      assert.equal(mgr.getMonthlyBudgetStatus().spentUsd, 5)
+      assert.equal(mgr.isBudgetPaused(id), paused)
+      const saved = JSON.parse(readFileSync(join(dir, 'sessions.json')))
+      assert.equal(saved.budgetWarned.includes(id), warned)
+      assert.equal(saved.budgetExceeded.includes(id), paused)
+      assert.equal(saved.budgetPaused.includes(id), paused)
+      if (limit === 10) {
+        const events = []
+        mgr.on('session_event', ({ event }) => events.push(event))
+        turn(mgr, id, 8)
+        turn(mgr, id, 10)
+        assert.deepEqual(events.filter(e => e.startsWith('budget_')), ['budget_warning', 'budget_exceeded'])
+        assert.equal(mgr.isBudgetPaused(id), true)
+      }
+    })
+  }
 
   it('reports the ten-turn issue example as $18.76', () => {
     const mgr = manager()
