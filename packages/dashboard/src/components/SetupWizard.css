@@ -46,6 +46,8 @@
   border: 1px solid var(--accent-blue-border);
   border-radius: var(--radius-sm);
   padding: 4px 10px;
+  min-height: 44px;
+  min-width: 44px;
   font-size: 0.8rem;
   cursor: pointer;
 }
@@ -135,6 +137,8 @@
   border: 1px solid var(--scrollbar-thumb);
   border-radius: var(--radius-sm);
   padding: 8px 10px;
+  min-height: 44px;
+  box-sizing: border-box;
   font-size: 0.9rem;
 }
 
@@ -164,6 +168,8 @@
   border: none;
   border-radius: var(--radius-sm);
   padding: 10px 20px;
+  min-height: 44px;
+  min-width: 44px;
   font-size: 0.9rem;
   font-weight: 600;
   cursor: pointer;

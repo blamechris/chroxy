@@ -22,6 +22,7 @@
  * it can be mounted unconditionally at the top of <App/>.
  */
 import { useCallback, useEffect, useState } from 'react'
+import { getProviderLabel } from '@chroxy/store-core'
 import { isTauri } from '../utils/tauri'
 import { isMacPlatform } from '../utils/platform'
 import { Modal } from './Modal'
@@ -71,15 +72,18 @@ const PROVIDER_STATUS_TEXT: Record<DepStatus, string> = {
 type ProbedProvider = 'claude' | 'codex' | 'gemini'
 
 const PROBED_PROVIDERS: { key: ProbedProvider; label: string; hint: string }[] = [
-  { key: 'claude', label: 'Claude CLI', hint: 'Install with: npm install -g @anthropic-ai/claude-code' },
-  { key: 'codex', label: 'Codex CLI', hint: 'Install with: npm install -g @openai/codex' },
-  { key: 'gemini', label: 'Gemini CLI', hint: 'Install with: npm install -g @google/gemini-cli' },
+  { key: 'claude', label: getProviderLabel('claude-cli'), hint: 'Install with: npm install -g @anthropic-ai/claude-code' },
+  { key: 'codex', label: getProviderLabel('codex'), hint: 'Install with: npm install -g @openai/codex' },
+  { key: 'gemini', label: getProviderLabel('gemini'), hint: 'Install with: npm install -g @google/gemini-cli' },
 ]
 
-/** Map a registry provider id (`claude-sdk`, `codex`, `gemini`, ...) to its probed CLI, if it has one. */
+/** Registry providers that spawn the `claude` binary (API-key Claude providers do not). */
+const CLAUDE_BINARY_PROVIDERS = ['claude-cli', 'claude-tui', 'claude-sdk']
+
+/** Map a registry provider id (`claude-sdk`, `codex`, `gemini`, ...) to its probed CLI, if it needs one. */
 function probedKeyForProvider(provider: string): ProbedProvider | null {
   if (provider === 'codex' || provider === 'gemini') return provider
-  if (provider.startsWith('claude')) return 'claude'
+  if (CLAUDE_BINARY_PROVIDERS.includes(provider)) return 'claude'
   return null
 }
 
@@ -265,7 +269,7 @@ export function SetupWizard() {
           <p className="setup-wizard-note" data-testid="setup-wizard-api-providers">
             Providers that use an API key or endpoint (Anthropic-compatible, OpenAI-compatible, DeepSeek, Ollama and others) need no CLI: add the key or endpoint later in Settings.
             {configuredDefault && !defaultKey
-              ? ` Your default provider (${configuredDefault}) is one of these.`
+              ? ` Your default provider (${getProviderLabel(configuredDefault)}) is one of these.`
               : ''}
           </p>
           {noProviderReady && (
