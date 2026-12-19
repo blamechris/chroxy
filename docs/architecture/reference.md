@@ -389,13 +389,26 @@ An overlap can therefore undercount spend. The server logs one warning per
 superseded result and persists `cumulativeUsage.costApproximate: true` for
 the rest of the session, including `session_usage` updates and session lists.
 
-A successor's running total may include spend from a superseded query in the
-same conversation. When their credential sources or billing classes differ,
-or the source is unknown, the session still counts the increase but the
-monthly credit meter skips it entirely. The server marks the cost approximate
-immediately, even if the older result is still waiting for context sampling.
-Monthly billing resumes with the next unambiguous increase. Skipped amounts
-are never replayed.
+**Monthly credit accounting.** For each SDK conversation ID, the server
+saves the first known credential source label and billing class alongside
+the cost baseline. Each query reports its own identity at init and on receipt
+of a result, even if the query was superseded. The server also checks the
+billing class used when posting the increase. Missing labels alone do not
+establish a switch. A query that never initializes or reports a result has
+no effect on billing.
+
+If a source or class changes, the server marks that conversation
+`monthlyAmbiguous` and sets the session's `cumulativeUsage.costApproximate`.
+The monthly meter skips the increase that revealed the switch and every
+later increase for that conversation. This can undercount monthly credit
+spend. Prior charges remain in place. Session cost, budget, token counts and
+billed turns follow the same rules as before.
+
+The decision survives restarts, returning to the original credential and
+decreases in the running total. A fresh conversation ID starts clean.
+Returning to a previously seen ID restores its own decision. A rejected
+resume clears the rejected ID's record. The lifetime approximation flag
+remains set even when a fresh conversation bills normally.
 
 Native archive restore keeps the session balance without adding past spend to
 the monthly meter again. It recomputes warning, exceeded and paused state from

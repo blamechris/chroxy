@@ -12,7 +12,7 @@ import { getProvider, getProviderAuthInfo, DEFAULT_PROVIDER } from './providers.
 import { isClaudeProvider, CLAUDE_NEW_SESSION_DEFAULT_MODEL } from './models.js'
 import { classifyClaudeModelRequest } from './claude-model-request.js'
 import { billingClassForProvider, BILLING_CLASSES } from './billing-class.js'
-import { keySourceContradictsBillingClass } from './claude-login-kind.js'
+import { cleanLabel, keySourceContradictsBillingClass } from './claude-login-kind.js'
 import { MonthlyProgrammaticBudgetManager } from './billing-budget.js'
 import { runProviderPreflight, buildBinaryProvenanceOptions, ProviderBinaryNotFoundError, ProviderBinaryQuarantinedError, ProviderBinaryProvenanceError, ProviderBinaryUnsupportedError, ProviderBinaryVersionError, ProviderCredentialMissingError } from './utils/preflight.js'
 import { GIT } from './git.js'
@@ -1585,7 +1585,7 @@ export class SessionManager extends EventEmitter {
   // Use the same classification for SDK init, live usage and session lists.
   // Explicit connection routes are immutable. Only legacy sessions consult
   // live provider auth, falling back to the provider's era-based class.
-  _usageBillingClass(sessionId, entry) {
+  _usageBillingClass(sessionId, entry, observed) {
     const usageProvider = entry.provider || this._providerType
     let billingClass = entry.agentConnection?.entitlement?.route === 'api'
       ? BILLING_CLASSES.API_KEY
@@ -1600,7 +1600,29 @@ export class SessionManager extends EventEmitter {
       }
       if (!billingClass) billingClass = billingClassForProvider(usageProvider, Date.now())
     }
-    return this._billingClassFromObservedCredential(sessionId, entry, billingClass)
+    return this._billingClassFromObservedCredential(sessionId, entry, billingClass, observed)
+  }
+
+  // Retain the first source and class for each conversation. A switch
+  // stays ambiguous regardless of query completion or result order.
+  _noteConversationBilling(entry, conversation, source, billingClass) {
+    const records = entry.billingByConversation ??= Object.create(null)
+    const first = records[conversation] ??= { source: null, billingClass: null, monthlyAmbiguous: false }
+    if (first.monthlyAmbiguous) return
+    const sourceChanged = first.source && source && first.source !== source
+    const classChanged = first.billingClass && billingClass && first.billingClass !== billingClass
+    if (sourceChanged || classChanged) {
+      first.monthlyAmbiguous = true
+      entry.cumulativeUsage ??= makeZeroCumulativeUsage()
+      entry.cumulativeUsage.costApproximate = true
+    } else if ((source && !first.source) || (billingClass && !first.billingClass)) {
+      // An omitted label carries no evidence of a switch.
+      first.source ??= source
+      first.billingClass ??= billingClass
+    } else {
+      return
+    }
+    this._schedulePersist()
   }
 
   /**
@@ -1609,8 +1631,7 @@ export class SessionManager extends EventEmitter {
    * subscription or credit-pool label is returned as api-key, and the mismatch is
    * logged once per session (not on every list build).
    */
-  _billingClassFromObservedCredential(sessionId, entry, billingClass) {
-    const observed = entry.session?.observedApiKeySource
+  _billingClassFromObservedCredential(sessionId, entry, billingClass, observed = entry.session?.observedApiKeySource) {
     if (!keySourceContradictsBillingClass(observed, billingClass)) return billingClass
     if (!entry._billingMismatchLogged) {
       entry._billingMismatchLogged = true
@@ -4253,6 +4274,8 @@ export class SessionManager extends EventEmitter {
         // a fresh conversation can reset the former without resetting spend.
         lastReportedCost: Number.isFinite(entry.lastReportedCost) ? entry.lastReportedCost : null,
         lastReportedCostSessionId: entry.lastReportedCostSessionId || null,
+        // An init may establish billing before a conversation has a price.
+        billingByConversation: entry.billingByConversation || undefined,
         // #4124: persist the per-session threshold-notified latch so the
         // "you've spent $X" warning fires once per LOGICAL session, not
         // once per process. Without this the warning re-fires on every
@@ -4604,6 +4627,17 @@ export class SessionManager extends EventEmitter {
         if (Number.isFinite(restoredEntry.lastReportedCost)) {
           // Older snapshots carried only the resume locator.
           restoredEntry.lastReportedCostSessionId = saved.lastReportedCostSessionId || saved.sdkSessionId || null
+        }
+        if (saved.billingByConversation && typeof saved.billingByConversation === 'object') {
+          restoredEntry.billingByConversation = Object.create(null)
+          for (const [id, first] of Object.entries(saved.billingByConversation)) {
+            if (!first || typeof first !== 'object') continue
+            restoredEntry.billingByConversation[id] = {
+              source: cleanLabel(first.source),
+              billingClass: Object.values(BILLING_CLASSES).includes(first.billingClass) ? first.billingClass : null,
+              monthlyAmbiguous: first.monthlyAmbiguous === true,
+            }
+          }
         }
         const status = DeclaredStatusSchema.safeParse(saved.declaredStatus)
         if (status.success) {
@@ -6953,42 +6987,16 @@ export class SessionManager extends EventEmitter {
    * Handles both CliSession and PtySession events.
    */
   _wireSessionEvents(sessionId, session) {
-    // Remember SDK billing identities until a new running total can cover
-    // them. No prices or usage are buffered.
-    const sdkBilling = new Map()
-    let latestObservation
-    session.on('sdk_cost_observation', ({ declarationTurnId, sessionId: conversation }) => {
-      const turn = sdkBilling.get(declarationTurnId)
-      if (!turn) return
-      turn.conversation = conversation
-      turn.observed = true
-      latestObservation = turn
+    session.on('sdk_billing_identity', data => {
+      const entry = this._sessions.get(sessionId)
+      if (!entry || entry.session !== session || entry._destroying || typeof data.sessionId !== 'string' || !data.sessionId) return
+      const billingClass = Object.values(BILLING_CLASSES).includes(data.billingClass)
+        ? data.billingClass : this._usageBillingClass(sessionId, entry, data.source)
+      this._noteConversationBilling(entry, data.sessionId, data.source, billingClass)
     })
-    session.on('sdk_turn_end', ({ declarationTurnId }) => {
-      // A superseded price still matters when its result was delivered first.
-      if (!sdkBilling.get(declarationTurnId)?.observed) sdkBilling.delete(declarationTurnId)
-    })
-    const ambiguousMonthlyCost = (data, billingClass) => {
-      const current = sdkBilling.get(data.declarationTurnId)
-      if (!current) return false
-      sdkBilling.delete(data.declarationTurnId)
-      let ambiguous = false
-      for (const [id, prior] of sdkBilling) {
-        // An unrelated conversation cannot cover this query's spend.
-        if (prior.conversation && data.sessionId && prior.conversation !== data.sessionId) continue
-        const sameBilling = prior.source && prior.source === current.source &&
-          prior.billingClass === current.billingClass && current.billingClass === billingClass
-        if (!sameBilling) ambiguous = true
-        // If another price arrived during this result's context sampling,
-        // its spend may first appear in the NEXT increase. Stay conservative.
-        if (prior.observed && current === latestObservation) sdkBilling.delete(id)
-      }
-      return ambiguous
-    }
     session.on('declaration_turn', (data) => {
       const entry = this._sessions.get(sessionId)
       if (!entry || entry._destroying || typeof data?.declarationTurnId !== 'string') return
-      if (session.constructor.declarationTurnOwnership) sdkBilling.set(data.declarationTurnId, {})
       entry._declarationTurnId = data.declarationTurnId
       delete entry._pendingDeclaredStatus
     })
@@ -7100,13 +7108,6 @@ export class SessionManager extends EventEmitter {
         // Normalize once, before history, forwarding, budgets and usage consume
         // this turn. The provider-owned payload remains untouched.
         const owner = this._sessions.get(sessionId)
-        if (event === 'ready' && sdkBilling.has(owner?._declarationTurnId)) {
-          sdkBilling.set(owner._declarationTurnId, {
-            conversation: timedData.sessionId,
-            source: session.observedApiKeySource,
-            billingClass: this._usageBillingClass(sessionId, owner),
-          })
-        }
         // The SDK tags the result with the original query ID even after an
         // await. Once a newer query starts, neither its baseline nor its
         // credential can be used to price the previous query.
@@ -7196,7 +7197,12 @@ export class SessionManager extends EventEmitter {
           if (priced && !superseded) this._trackCost(sessionId, data.cost, session.currentModel || owner.model || null)
           if (priced || Number.isFinite(data?.usage?.input_tokens)) {
             const billingClass = this._usageBillingClass(sessionId, owner)
-            const skipMonthly = superseded || (priced && ambiguousMonthlyCost(data, billingClass))
+            const conversation = data.sessionId || owner.lastReportedCostSessionId
+            const first = owner.billingByConversation?.[conversation]
+            // Live classification can change while the SDK decorates a
+            // result. Check the actual posting class before using the meter.
+            if (first && !superseded && priced) this._noteConversationBilling(owner, conversation, null, billingClass)
+            const skipMonthly = superseded || first?.monthlyAmbiguous === true
             this._trackUsage(sessionId, data, { billingClass, skipMonthly })
           }
         }
@@ -7432,6 +7438,9 @@ export class SessionManager extends EventEmitter {
     // An unpriced helper error says nothing about which conversation ran.
     if (event === 'error' && !priced && !rejected) return data
     const conversationId = data.sessionId || (priced ? entry.session.resumeSessionId : null)
+    if (rejected && entry.billingByConversation) {
+      delete entry.billingByConversation[data.attemptedResumeId || entry.lastReportedCostSessionId || entry.session.resumeSessionId]
+    }
     if (rejected || (conversationId && entry.lastReportedCostSessionId && conversationId !== entry.lastReportedCostSessionId)) {
       entry.lastReportedCost = null
       entry.lastReportedCostSessionId = null
@@ -7499,7 +7508,7 @@ export class SessionManager extends EventEmitter {
    * lazily initialize on first use so subsequent calls accumulate.
    * @param {string} sessionId
    * @param {{ usage?: object, cost?: number }} resultData
-   * @param {{ billingClass?: string, skipMonthly?: boolean }} [options] Withhold ambiguous SDK overlap spend.
+   * @param {{ billingClass?: string, skipMonthly?: boolean }} [options] Withhold superseded or mixed-credential SDK spend.
    */
   _trackUsage(sessionId, resultData, options = {}) {
     const entry = this._sessions.get(sessionId)
