@@ -293,12 +293,10 @@ jobs:
     # this job moved to hosted. If they ever fail, check the runner's uid/image
     # and filesystem first, not the tests.
     runs-on: ubuntu-24.04  # always GitHub-hosted — see LONG JOBS ON GITHUB-HOSTED RUNNERS (header)
-    # 20: the first hosted run took 10m09s end to end (tests 8m56s) on the
-    # standard 4-vCPU runner; the winbox VM peaked at 9m42s. 15 would leave one
-    # sample's worth of ~5 min of slack on a REQUIRED check, and a timeout reads
-    # as red. 20 still catches a hang. Queue wait does NOT count toward
-    # timeout-minutes; only execution time does.
-    timeout-minutes: 20
+    # #9657: healthy hosted runs measured 12.6–19.2 minutes. PR #9871's
+    # tests and coverage upload passed, but job finalization hit 20 minutes.
+    # Keep a 25-minute execution limit to give the required check headroom.
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: packages/server

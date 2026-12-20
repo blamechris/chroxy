@@ -82,12 +82,12 @@ describe('DiagnosticsSettingsSection', () => {
     expect(screen.getByTestId('diagnostics-copy-status').textContent).toBe('')
   })
 
-  it('expands only one row when two errors collide on the same hash', () => {
-    vi.useFakeTimers()
+  it('expands only one row when two errors collide on the same hash', ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
     vi.setSystemTime(new Date('2026-11-20T00:00:00.000Z'))
     recordDashboardError({ category: 'window-error', error: collidingError('ludibaba') })
     recordDashboardError({ category: 'window-error', error: collidingError('sadobaba') })
-    vi.useRealTimers()
     render(<DiagnosticsSettingsSection />)
     const rows = screen.getByTestId('diagnostics-list').querySelectorAll('li')
     expect(rows).toHaveLength(2)
