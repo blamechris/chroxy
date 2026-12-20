@@ -28,8 +28,13 @@ export interface ContextMenuItem {
   id: string
   /** Display label. */
   label: string
-  /** Action — when falsy, the item is skipped entirely (capability gate). */
-  onClick?: () => void
+  /**
+   * Action — when falsy, the item is skipped entirely (capability gate). The
+   * argument says how the item was chosen: `keyboard` is true for Enter / Space
+   * on the item and for a click with no pointer behind it (`detail === 0`, what
+   * assistive technology sends), false for a mouse or touch click.
+   */
+  onClick?: (via?: { keyboard: boolean }) => void
   /**
    * Optional "destructive" flag — renders the row in the danger colour so
    * Close/Delete read as risky relative to Duplicate/Reveal. The menu does
@@ -177,9 +182,9 @@ export function SessionContextMenu({
   // #4248: activate the current item the same way the click handler does
   // (try/finally so a throwing handler still dismisses the menu). Shared
   // by Enter / Space and the mouse click path.
-  const activate = (item: ContextMenuItem) => {
+  const activate = (item: ContextMenuItem, keyboard: boolean) => {
     try {
-      item.onClick?.()
+      item.onClick?.({ keyboard })
     } finally {
       onDismiss()
     }
@@ -217,7 +222,7 @@ export function SessionContextMenu({
           data-testid={`session-context-menu-item-${item.id}`}
           data-hint={item.hint}
           className={`session-context-menu-item${item.destructive ? ' destructive' : ''}${item.separatorAbove ? ' separator-above' : ''}`}
-          onClick={() => activate(item)}
+          onClick={e => activate(item, e.detail === 0)}
           onKeyDown={(e) => {
             switch (e.key) {
               case 'ArrowDown': {
@@ -253,7 +258,7 @@ export function SessionContextMenu({
                 // avoids the default scroll-the-page behaviour.
                 e.preventDefault()
                 e.stopPropagation()
-                activate(item)
+                activate(item, true)
                 break
               }
               // Escape is handled by the document-level listener so it

@@ -497,3 +497,100 @@ describe('SessionBar conditions around the close key (#9774)', () => {
     expect(document.activeElement).toBe(document.body)
   })
 })
+
+// #9794 — Close chosen from the tab's context menu. The menu hands focus back to
+// the tab on unmount, and the tab then leaves the list, so the keyboard path needs
+// the same landing as Delete; a mouse choice must not arm anything.
+describe('SessionBar Close from the tab context menu (#9794)', () => {
+  const openMenuWithKey = (tab: HTMLElement) => {
+    tab.focus()
+    fireEvent.keyDown(tab, { key: 'ContextMenu' })
+    return screen.getByTestId('session-context-menu-item-close')
+  }
+
+  it('keyboard Close, confirm, removal: focus ends on the selected tab', () => {
+    const { remove } = renderHarness({ initialActive: 'c' })
+    const tabB = screen.getByTestId('session-tab-b')
+    const item = openMenuWithKey(tabB)
+    fireEvent.keyDown(item, { key: 'Enter' })
+    expect(screen.getByTestId('confirm-dialog')).toBeInTheDocument()
+    confirm()
+    expect(document.activeElement).toBe(tabB)
+    remove('b')
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
+  })
+
+  it('keyboard Close with Space behaves the same', () => {
+    const { remove } = renderHarness({ initialActive: 'c' })
+    const item = openMenuWithKey(screen.getByTestId('session-tab-b'))
+    fireEvent.keyDown(item, { key: ' ' })
+    confirm()
+    remove('b')
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
+  })
+
+  it('keyboard Close with no confirmation (the session leaves directly): focus ends on the selected tab', () => {
+    const sessions = makeSessions().map(s => ({ ...s, isActive: s.sessionId === 'c' }))
+    const props = { onSwitch: vi.fn(), onClose: vi.fn(), onRename: vi.fn(), onNewSession: vi.fn() }
+    const view = render(<SessionBar sessions={sessions} {...props} />)
+    const item = openMenuWithKey(screen.getByTestId('session-tab-b'))
+    fireEvent.keyDown(item, { key: 'Enter' })
+    expect(props.onClose).toHaveBeenCalledWith('b')
+    view.rerender(<SessionBar sessions={sessions.filter(s => s.sessionId !== 'b')} {...props} />)
+    expect(document.activeElement).toBe(screen.getByTestId('session-tab-c'))
+  })
+
+  it('keyboard Close, cancel: focus returns to the tab the menu was opened on', () => {
+    renderHarness({ initialActive: 'c' })
+    const tabB = screen.getByTestId('session-tab-b')
+    const item = openMenuWithKey(tabB)
+    fireEvent.keyDown(item, { key: 'Enter' })
+    expect(document.activeElement).not.toBe(tabB)
+    cancel()
+    expect(document.activeElement).toBe(tabB)
+  })
+
+  it('a mouse choice of Close, confirm, removal: focus is not moved', () => {
+    const { remove } = renderHarness({ initialActive: 'c' })
+    const tabB = screen.getByTestId('session-tab-b')
+    fireEvent.contextMenu(tabB)
+    fireEvent.click(screen.getByTestId('session-context-menu-item-close'), { detail: 1 })
+    confirm()
+    remove('b')
+    expect(document.activeElement).toBe(document.body)
+  })
+
+  it('a mouse choice of Close with no confirmation: focus is not moved', () => {
+    const sessions = makeSessions().map(s => ({ ...s, isActive: s.sessionId === 'c' }))
+    const props = { onSwitch: vi.fn(), onClose: vi.fn(), onRename: vi.fn(), onNewSession: vi.fn() }
+    const view = render(<SessionBar sessions={sessions} {...props} />)
+    fireEvent.contextMenu(screen.getByTestId('session-tab-b'))
+    fireEvent.click(screen.getByTestId('session-context-menu-item-close'), { detail: 1 })
+    expect(props.onClose).toHaveBeenCalledWith('b')
+    view.rerender(<SessionBar sessions={sessions.filter(s => s.sessionId !== 'b')} {...props} />)
+    expect(document.activeElement).toBe(document.body)
+  })
+})
+
+describe('SessionBar double-click rename (#9789)', () => {
+  it('a double-click on the tab itself starts the rename', () => {
+    setup()
+    fireEvent.doubleClick(screen.getByTestId('session-tab-b'))
+    expect(screen.getByDisplayValue('Beta')).toBeInTheDocument()
+  })
+
+  it('a double-click on the close button does not start a rename', () => {
+    setup()
+    fireEvent.doubleClick(within(screen.getByTestId('session-tab-b')).getByTestId('tab-close'))
+    expect(screen.queryByDisplayValue('Beta')).toBeNull()
+  })
+
+  it('a double-click inside the rename input does not restart the rename', () => {
+    setup()
+    fireEvent.doubleClick(screen.getByTestId('session-tab-b'))
+    const input = screen.getByDisplayValue('Beta')
+    fireEvent.change(input, { target: { value: 'Beta2' } })
+    fireEvent.doubleClick(input)
+    expect(screen.getByDisplayValue('Beta2')).toBeInTheDocument()
+  })
+})
