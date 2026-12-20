@@ -168,6 +168,7 @@ describe('#7968 end to end: agent-control against the daemon\'s real floor verdi
     const sdkFrames = countResolvedFrames(client)
     const allowed = await client.respondPermission(sessionId, ordinaryId, 'allow')
     assert.equal(allowed.status, 'resolved', JSON.stringify(allowed))
+    assert.equal(allowed.decisionMatched, true)
     assert.equal((await ordinary).behavior, 'allow', 'an ordinary owned prompt must be approvable end to end')
     // #7976: the unified pipeline already announces an in-process answer; the WS
     // handler must not add a second one.
@@ -182,6 +183,37 @@ describe('#7968 end to end: agent-control against the daemon\'s real floor verdi
 
     pm.respondToPermission(envId, 'deny') // the "human" clears the last prompt
     await env
+  })
+
+  it('reports the decision that won when another client answers while our response is in flight', async () => {
+    cwd = realpathSync(mkdtempSync(join(tmpdir(), 'chroxy-ac-race-')))
+    const sessionId = 'owned-race'
+    const { manager, pm } = inProcessFixture(sessionId, cwd)
+    pms.push(pm)
+    server = new EncryptedWsServer({ port: 0, apiToken: TOKEN, sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    const agent = await connect(port, new Set([sessionId]))
+    const human = await connect(port, new Set())
+    await agent.getEvents(sessionId)
+
+    const outcome = pm.handlePermission('Read', { file_path: join(cwd, 'fixture.txt') }, undefined, 'approve')
+    const [requestId] = pm._lastPermissionData.keys()
+    await waitFor(() => agent._observedPermissions.has(requestId), 'agent sees pending permission')
+
+    // Hold the agent's outgoing frame until the other authenticated client wins.
+    const send = agent._send.bind(agent)
+    let delayed
+    agent._send = (frame) => { delayed = frame }
+    const answer = agent.respondPermission(sessionId, requestId, 'deny')
+    agent._send = send
+    assert.equal(delayed?.decision, 'deny')
+    human._send({ type: 'permission_response', requestId, decision: 'allow' })
+    assert.equal((await outcome).behavior, 'allow')
+    const resolved = await answer
+    assert.equal(resolved.status, 'resolved')
+    assert.equal(resolved.decision, 'allow')
+    assert.equal(resolved.decisionMatched, false)
+    send(delayed)
   })
 
   it('in-process pipeline: mcp_spawn arrives floored:false and is still refused not_delegable', async () => {
