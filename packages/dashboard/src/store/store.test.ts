@@ -567,7 +567,7 @@ describe('useConnectionStore', () => {
       expect(ss.queuedMessages).toHaveLength(0);
     });
 
-    it('sendCancelQueued sends cancel_queued and optimistically removes the local entry', async () => {
+    it('sendCancelQueued sends cancel_queued and leaves the local entry for the daemon to settle (#9824)', async () => {
       const { useConnectionStore, createEmptySessionState } = await import('./connection');
       const send = vi.fn();
       const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
@@ -590,12 +590,12 @@ describe('useConnectionStore', () => {
       expect(result).toBe('sent');
       const payload = JSON.parse(send.mock.calls[0]![0] as string);
       expect(payload).toEqual({ type: 'cancel_queued', clientMessageId: 'uin-1', sessionId: 's1' });
-      // Optimistic local removal — only uin-2 remains.
+      // #9824: nothing is dropped before the daemon answers; its `message_dequeued` removes the entry.
       const ss = useConnectionStore.getState().sessionStates.s1!;
-      expect(ss.queuedMessages.map(m => m.clientMessageId)).toEqual(['uin-2']);
+      expect(ss.queuedMessages.map(m => m.clientMessageId)).toEqual(['uin-1', 'uin-2']);
     });
 
-    it('sendCancelQueued with an explicit sessionId clears THAT session, not the active one', async () => {
+    it('sendCancelQueued with an explicit sessionId targets THAT session, not the active one', async () => {
       const { useConnectionStore, createEmptySessionState } = await import('./connection');
       const send = vi.fn();
       const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
@@ -611,8 +611,8 @@ describe('useConnectionStore', () => {
       useConnectionStore.getState().sendCancelQueued('uin-b', 's-other');
 
       const states = useConnectionStore.getState().sessionStates;
-      // The target session's entry is removed; the ACTIVE session is untouched.
-      expect(states['s-other']!.queuedMessages).toHaveLength(0);
+      // Neither queue is touched before the daemon answers; the frame names the target session.
+      expect(states['s-other']!.queuedMessages).toHaveLength(1);
       expect(states['s-active']!.queuedMessages.map(m => m.clientMessageId)).toEqual(['uin-a']);
       const payload = JSON.parse(send.mock.calls[0]![0] as string);
       expect(payload.sessionId).toBe('s-other');
@@ -633,7 +633,7 @@ describe('useConnectionStore', () => {
       expect(useConnectionStore.getState().sessionStates.s1!.queuedMessages).toHaveLength(1);
     });
 
-    it('#5938: sendCancelQueued also drops the never-sent optimistic bubble (not just the badge)', async () => {
+    it('#9824: sendCancelQueued keeps the bubble and the badge until the daemon answers, then the daemon\'s frame removes both', async () => {
       const { useConnectionStore, createEmptySessionState } = await import('./connection');
       const send = vi.fn();
       const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
@@ -658,8 +658,15 @@ describe('useConnectionStore', () => {
 
       useConnectionStore.getState().sendCancelQueued('uin-1');
 
+      const before = useConnectionStore.getState().sessionStates.s1!;
+      expect(before.queuedMessages.map(m => m.clientMessageId)).toEqual(['uin-1', 'uin-2']);
+      expect(before.messages.map(m => m.id)).toEqual(['uin-1', 'uin-2']);
+      expect(before.messages.some(m => m.notSent !== undefined)).toBe(false);
+
+      // The daemon's verdict: the follow-up never reached the provider.
+      const { handleMessage } = await import('./message-handler');
+      handleMessage({ type: 'message_dequeued', sessionId: 's1', clientMessageId: 'uin-1', queueLength: 1, reason: 'cancelled' }, { url: 'wss://t' } as never);
       const ss = useConnectionStore.getState().sessionStates.s1!;
-      // Badge cleared AND the phantom bubble removed — only uin-2 lingers.
       expect(ss.queuedMessages.map(m => m.clientMessageId)).toEqual(['uin-2']);
       expect(ss.messages.map(m => m.id)).toEqual(['uin-2']);
     });

@@ -79,7 +79,7 @@ describe('a Stop marks the follow-ups it discarded in the history (#9795)', () =
   beforeEach(() => { mgr = new SessionManager({ skipPreflight: true, maxSessions: 5, stateFilePath: tmpStateFile() }) })
   afterEach(() => { mgr.destroyAll() })
 
-  it('marks an interrupted follow-up and nothing else; a flushed and a cancelled one are left as they were', async () => {
+  it('marks an interrupted follow-up with `interrupted`; a flushed one is left as it was and a cancelled one has its own reason (#9824)', async () => {
     const session = makeBusySession(mgr, 's1')
     queueFollowUp(mgr, session, 's1', 'q-flush', 'goes out')
     queueFollowUp(mgr, session, 's1', 'q-cancel', 'cancelled by the person')
@@ -94,18 +94,18 @@ describe('a Stop marks the follow-ups it discarded in the history (#9795)', () =
     assert.equal(reasonOf(mgr, 's1', 'q-stop-1'), 'interrupted')
     assert.equal(reasonOf(mgr, 's1', 'q-stop-2'), 'interrupted')
     assert.equal(reasonOf(mgr, 's1', 'q-flush'), undefined, 'a flushed follow-up was sent')
-    assert.equal(reasonOf(mgr, 's1', 'q-cancel'), undefined, 'a cancelled follow-up is recorded as it always was')
+    assert.equal(reasonOf(mgr, 's1', 'q-cancel'), 'cancelled', 'a follow-up cancelled by hand never reached the provider (#9824)')
     assert.equal(reasonOf(mgr, 's1', 'u-hold'), undefined)
-    // The record of a cancelled follow-up is a plain user message: no mark of any kind.
-    const cancelled = userEntries(mgr, 's1').find((e) => e.messageId === 'q-cancel')
-    assert.deepEqual(Object.keys(cancelled).sort(), ['_seq', 'content', 'messageId', 'messageType', 'timestamp', 'tool', 'options', 'type'].sort())
+    // The record of a flushed follow-up is a plain user message: no mark of any kind.
+    const flushed = userEntries(mgr, 's1').find((e) => e.messageId === 'q-flush')
+    assert.deepEqual(Object.keys(flushed).sort(), ['_seq', 'content', 'messageId', 'messageType', 'timestamp', 'tool', 'options', 'type'].sort())
   })
 
-  it('a clear that is not a Stop (reason cancelled) marks nothing', () => {
+  it('a clear that is not a Stop (reason cancelled: a start that failed) marks the follow-up start_failed (#9824)', () => {
     const session = makeBusySession(mgr, 's1')
     queueFollowUp(mgr, session, 's1', 'q-1', 'one')
     assert.equal(session.clearOutgoingQueue({ reason: 'cancelled' }), 1)
-    assert.equal(reasonOf(mgr, 's1', 'q-1'), undefined)
+    assert.equal(reasonOf(mgr, 's1', 'q-1'), 'start_failed')
   })
 
   it('a message with no entry in the history (never recorded) is a quiet no-op', () => {

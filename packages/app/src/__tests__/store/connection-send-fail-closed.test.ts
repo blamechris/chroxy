@@ -154,7 +154,7 @@ describe('#6308 — sendCancelQueued does not lie on a closing socket', () => {
     expect(activeState().messages.map((m) => m.id)).toEqual(['cmid-1']);
   });
 
-  it('still drops the entry on a healthy send (happy-path regression guard)', () => {
+  it('sends on a healthy socket and leaves the entry and bubble for the daemon to settle (#9824)', () => {
     const socket = liveSocket();
     seedSession({
       messages: [{ id: 'cmid-1', type: 'user_input', content: 'a', timestamp: 1 }],
@@ -163,8 +163,9 @@ describe('#6308 — sendCancelQueued does not lie on a closing socket', () => {
     useConnectionStore.setState({ socket } as never);
 
     expect(useConnectionStore.getState().sendCancelQueued('cmid-1')).toBe('sent');
-    expect(activeState().queuedMessages).toHaveLength(0);
-    expect(activeState().messages).toHaveLength(0);
+    // The daemon's `message_dequeued` is the verdict; nothing is dropped before it.
+    expect(activeState().queuedMessages).toHaveLength(1);
+    expect(activeState().messages).toHaveLength(1);
   });
 });
 

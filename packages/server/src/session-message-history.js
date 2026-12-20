@@ -179,8 +179,15 @@ function clipRedacted(value, max) {
   return clipText(redactBounded(typeof value === 'string' ? value : ''), max)
 }
 
-/** #9795: the reasons a history entry can be marked "not sent" (the wire field is `.max(32)`). */
-export const NOT_SENT_REASONS = Object.freeze(['interrupted'])
+/**
+ * #9795: the reasons a history entry can be marked "not sent" (the wire field is `.max(32)`).
+ * `interrupted`: a Stop discarded it from the queue. #9824: `cancelled`: the person
+ * cancelled it by hand; `start_failed`: the turn that would have sent it failed to start
+ * (or the provider went away); `refused`: its admission was refused when it came to be
+ * sent. Every one of them is a message that never reached the provider; a client reads
+ * any reason as "not sent", so a reason must never be added for a message that ran.
+ */
+export const NOT_SENT_REASONS = Object.freeze(['interrupted', 'cancelled', 'start_failed', 'refused'])
 
 /**
  * #9795: what a restored mark this build does not recognise becomes. The entry stays marked
@@ -866,7 +873,7 @@ export class SessionMessageHistory extends EventEmitter {
    * every later replay shows it as an ordinary sent message with no reply.
    *
    * The entry is marked IN PLACE with `notSentReason` (the reason the queue gave up
-   * the message, today only `'interrupted'`), which travels with the entry on every
+   * the message, one of {@link NOT_SENT_REASONS}), which travels with the entry on every
    * replay and into the persisted state. The newest entry with the id wins. No new
    * seq is issued: a client that already holds the follow-up learns the outcome from
    * the live `message_dequeued` and `outgoing_queue_snapshot` frames.

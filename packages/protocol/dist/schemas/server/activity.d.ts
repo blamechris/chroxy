@@ -304,6 +304,7 @@ export declare const ServerMessageDequeuedSchema: z.ZodObject<{
         flush: "flush";
         cancelled: "cancelled";
     }>;
+    notSentReason: z.ZodOptional<z.ZodString>;
 }, z.core.$loose>;
 /**
  * `outgoing_queue_snapshot` (#9734) — what a session's outgoing queue holds, sent
@@ -333,4 +334,6 @@ export declare const ServerOutgoingQueueSnapshotSchema: z.ZodObject<{
         }>;
     }, z.core.$strip>>;
     notSentClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    cancelledClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
+    droppedClientMessageIds: z.ZodOptional<z.ZodArray<z.ZodString>>;
 }, z.core.$loose>;

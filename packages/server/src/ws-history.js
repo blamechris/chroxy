@@ -443,6 +443,14 @@ export function sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBu
   if (client === undefined) {
     throw new TypeError('sendHistoryEntry: `client` is required (pass clients.get(ws), or null for a deliberately capability-less replay)')
   }
+  // #9824: a follow-up the person cancelled by hand (or edited) is never replayed: it
+  // never reached the provider and the person removed it on purpose, so a rebuild must
+  // not bring it back. The entry stays in the history with its reason (nothing is
+  // deleted from the saved state); a page whose cursor is already past it learns to
+  // remove it from the snapshot's `cancelledClientMessageIds`.
+  if (entry && entry.type === 'message' && entry.messageType === 'user_input' && entry.notSentReason === HAND_CANCELLED_REASON) {
+    return
+  }
   // #6630: a recorded error goes only to a client that said it can take one in a
   // replay (see CAPABILITY_HISTORY_ERROR_REPLAY). Skipped, not downgraded: there is
   // no older shape of an error bubble that is safe. Nothing else about the entry
@@ -1805,44 +1813,100 @@ export function sendOutgoingQueueSnapshot(ctx, ws, sessionId) {
   // #9795: the record of how follow-ups left the queue is in memory, capped, and empty
   // after a restart, while the "not sent" mark lives in the history. A client whose
   // replay cursor is already past a marked entry would otherwise keep an ordinary
-  // bubble for it for ever, so the durable ids go with the snapshot.
-  const notSent = notSentClientMessageIds(sessionManager.getHistory(sessionId))
+  // bubble for it for ever, so the durable ids go with the snapshot. #9824: a follow-up
+  // that left the queue some other way (cancelled by hand, start failed, admission
+  // refused) is named separately, because a client words a Stop's discards differently:
+  // `cancelledClientMessageIds` are removed by the client (the person took them back),
+  // `droppedClientMessageIds` read "Not sent".
+  const history = sessionManager.getHistory(sessionId)
+  const notSent = notSentClientMessageIds(history)
+  const cancelled = cancelledClientMessageIds(history)
+  const dropped = droppedClientMessageIds(history)
   send(ws, {
     type: 'outgoing_queue_snapshot',
     ...snapshot,
     ...(notSent.length > 0 ? { notSentClientMessageIds: notSent } : {}),
+    ...(cancelled.length > 0 ? { cancelledClientMessageIds: cancelled } : {}),
+    ...(dropped.length > 0 ? { droppedClientMessageIds: dropped } : {}),
     sessionId,
   })
 }
 
 /**
- * The most `notSentClientMessageIds` one snapshot carries (the protocol schema's bound).
- * Only the newest 100 marked ids are named: an entry trimmed from the history has no
- * record at all, and a full replay repairs anything still retained.
+ * The most `notSentClientMessageIds` (and, separately, `cancelledClientMessageIds`) one
+ * snapshot carries (the protocol schema's bound). Only the newest 100 marked ids are
+ * named: an entry trimmed from the history has no record at all, and a full replay
+ * repairs anything still retained.
  */
 export const NOT_SENT_IDS_MAX = 100
 
+/** #9824 -- the history reason of a follow-up the person cancelled (or edited) by hand. */
+const HAND_CANCELLED_REASON = 'cancelled'
+
 /**
- * #9795 -- ids of the history's user messages marked as discarded by a Stop, oldest
+ * #9824 -- the reasons for a follow-up the daemon dropped without the person asking: its
+ * start failed or its admission was refused. It reads "Not sent". A Stop's discards
+ * (`interrupted`) and a reason a restore did not recognise are named in `notSentClientMessageIds`.
+ */
+const DROPPED_NOT_SENT_REASONS = new Set(['start_failed', 'refused'])
+
+/**
+ * The ids of the history's user messages marked as not sent for a reason `accepts`, oldest
  * first, the newest {@link NOT_SENT_IDS_MAX}. An id the snapshot schema would refuse
  * (empty or over 128 characters) is left out, so the frame satisfies its own schema.
  *
  * @param {Array|undefined} history
+ * @param {(reason: string) => boolean} accepts
  * @returns {string[]}
  */
-export function notSentClientMessageIds(history) {
+function markedUserInputIds(history, accepts) {
   if (!Array.isArray(history)) return []
   const ids = []
   const seen = new Set()
   for (const entry of history) {
     if (!entry || entry.type !== 'message' || entry.messageType !== 'user_input') continue
-    if (!entry.notSentReason) continue
+    if (!entry.notSentReason || !accepts(entry.notSentReason)) continue
     const id = entry.messageId
     if (typeof id !== 'string' || id.length < 1 || id.length > 128 || seen.has(id)) continue
     seen.add(id)
     ids.push(id)
   }
   return ids.slice(-NOT_SENT_IDS_MAX)
+}
+
+/**
+ * #9795 -- ids of the history's user messages marked as discarded by a Stop (or with a
+ * reason this build does not recognise, which fails towards "not sent"), oldest first,
+ * the newest {@link NOT_SENT_IDS_MAX}.
+ *
+ * @param {Array|undefined} history
+ * @returns {string[]}
+ */
+export function notSentClientMessageIds(history) {
+  return markedUserInputIds(history, (reason) => reason !== HAND_CANCELLED_REASON && !DROPPED_NOT_SENT_REASONS.has(reason))
+}
+
+/**
+ * #9824 -- ids of the history's user messages the person cancelled (or edited) by hand,
+ * oldest first, the newest {@link NOT_SENT_IDS_MAX}. A client removes such a bubble.
+ *
+ * @param {Array|undefined} history
+ * @returns {string[]}
+ */
+export function cancelledClientMessageIds(history) {
+  return markedUserInputIds(history, (reason) => reason === HAND_CANCELLED_REASON)
+}
+
+/**
+ * #9824 -- ids of the history's user messages the daemon dropped without a Stop and
+ * without the person asking (start failed, admission refused), oldest first, the newest
+ * {@link NOT_SENT_IDS_MAX}. A client marks such a bubble "Not sent".
+ *
+ * @param {Array|undefined} history
+ * @returns {string[]}
+ */
+export function droppedClientMessageIds(history) {
+  return markedUserInputIds(history, (reason) => DROPPED_NOT_SENT_REASONS.has(reason))
 }
 
 /**

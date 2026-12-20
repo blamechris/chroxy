@@ -309,6 +309,11 @@ export const ServerMessageDequeuedSchema = z.object({
   clientMessageId: z.string().optional(),
   queueLength: z.number().int().nonnegative(),
   reason: z.enum(['flush', 'interrupted', 'cancelled']),
+  // #9824: on a `cancelled` frame only. `cancelled` alone is the person's own cancel (or edit):
+  // the client removes the bubble. `'start_failed'` (the turn that would have sent it failed to
+  // start) or `'refused'` (its admission was refused) mean the daemon dropped it: the client marks
+  // the bubble "Not sent". Absent from an older daemon (read as the person's cancel).
+  notSentReason: z.string().max(32).optional(),
 }).passthrough()
 
 /**
@@ -340,4 +345,13 @@ export const ServerOutgoingQueueSnapshotSchema = z.object({
   // (its cursor is past the entry, so the replay will not bring the mark) can mark it.
   // Newest 100, oldest first. Absent from an older daemon.
   notSentClientMessageIds: z.array(z.string().min(1).max(128)).max(100).optional(),
+  // #9824 — ids of the follow-ups the person cancelled (or edited) by hand. The daemon's replay
+  // no longer sends such an entry, so a page whose replay cursor is already past it removes the
+  // bubble it holds on this list. Newest 100, oldest first. Absent from an older daemon.
+  cancelledClientMessageIds: z.array(z.string().min(1).max(128)).max(100).optional(),
+  // #9824 — ids of the follow-ups the daemon dropped without the person asking (its turn failed
+  // to start, or its admission was refused): they read "Not sent", with no notice naming a Stop
+  // (a Stop's discards are in `notSentClientMessageIds`). Newest 100, oldest first. Absent from
+  // an older daemon.
+  droppedClientMessageIds: z.array(z.string().min(1).max(128)).max(100).optional(),
 }).passthrough()
