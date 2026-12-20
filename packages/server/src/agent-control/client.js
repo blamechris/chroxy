@@ -653,7 +653,9 @@ export class AgentControlClient extends EventEmitter {
 
   async listSessions() {
     this._assertReady()
-    const msg = await this._sessionRosterRequest('list_sessions')
+    const msg = await this._sessionRosterRequest('list_sessions', (fields) => {
+      this._send({ type: 'list_sessions', ...fields })
+    })
     const sessions = Array.isArray(msg.sessions) ? msg.sessions.map((s) => this._annotateModelStatus(s)) : []
     return { sessions }
   }
@@ -1350,7 +1352,9 @@ export class AgentControlClient extends EventEmitter {
    */
   async _ensureSubscribed(sessionId) {
     if (this._subscribedSessionIds.has(sessionId)) return
-    const result = await this._sessionRosterRequest('subscribe_sessions', { sessionIds: [sessionId] })
+    const result = await this._sessionRosterRequest('subscribe_sessions', (fields) => {
+      this._send({ type: 'subscribe_sessions', sessionIds: [sessionId], ...fields })
+    })
     const granted = Array.isArray(result.subscribedSessionIds) ? result.subscribedSessionIds : []
     for (const sid of granted) this._subscribedSessionIds.add(sid)
     if (!granted.includes(sessionId)) {
@@ -1360,13 +1364,13 @@ export class AgentControlClient extends EventEmitter {
     }
   }
 
-  _sessionRosterRequest(type, fields = {}) {
+  _sessionRosterRequest(type, dispatchRequest) {
     // A legacy daemon does not echo request IDs. Preserve its serialized
     // behavior while matching only direct replies from newer daemons.
     const requestId = this._daemonMeta?.capabilities?.sessionRosterRequestIdV1 ? randomUUID() : undefined
-    const payload = { type, ...fields, ...(requestId ? { requestId } : {}) }
+    const fields = requestId ? { requestId } : {}
     const accept = requestId ? (msg) => msg.requestId === requestId : undefined
-    return this._runSerial(type, this._requestTimeoutMs, () => this._send(payload), { accept, closeOnTimeout: !requestId })
+    return this._runSerial(type, this._requestTimeoutMs, () => dispatchRequest(fields), { accept, closeOnTimeout: !requestId })
   }
 
   _waitForOpen(ws, timeoutMs) {
