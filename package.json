@@ -28,6 +28,9 @@
   "overrides": {
     "@expo/cli": {
       "zod": "^4.6.6"
+    },
+    "mermaid@11": {
+      "katex": "~0.18.10"
     }
   }
 }
