@@ -4,8 +4,8 @@
  * Wires the three orphaned Tauri commands (`get_setup_state`,
  * `check_dependencies`, `save_setup_config`) to a minimal onboarding UI. On
  * mount inside the Tauri shell, checks whether this is a first run; if so,
- * shows a blocking panel with a dependency checklist (Node 22 / cloudflared
- * / claude CLI) and the port + tunnel-mode choices `save_setup_config`
+ * shows a blocking panel with a dependency checklist (Node 22 / cloudflared,
+ * plus the AI provider CLIs: Claude, Codex, Gemini) and the port + tunnel-mode choices `save_setup_config`
  * expects. Finishing saves the config (which clears the Rust-side
  * `IS_FIRST_RUN` flag so the panel never shows again) and starts the
  * embedded server, same as the existing "Start Server" affordance.
@@ -22,15 +22,18 @@
  * it can be mounted unconditionally at the top of <App/>.
  */
 import { useCallback, useEffect, useState } from 'react'
+import { getProviderLabel } from '@chroxy/store-core'
 import { isTauri } from '../utils/tauri'
 import { isMacPlatform } from '../utils/platform'
 import { Modal } from './Modal'
+import { useConnectionStore } from '../store/connection'
 import {
   checkDependencies,
   getSetupState,
   saveSetupConfig,
   startServer,
   type DependencyCheckResult,
+  type DependencyStatus,
 } from '../hooks/useTauriIPC'
 import './SetupWizard.css'
 
@@ -54,6 +57,36 @@ const DEP_STATUS_TEXT: Record<DepStatus, string> = {
   fail: 'missing',
 }
 
+/** Spoken/visible state wording for AI provider rows (ready / not found). */
+const PROVIDER_STATUS_TEXT: Record<DepStatus, string> = {
+  ...DEP_STATUS_TEXT,
+  pass: 'ready',
+  fail: 'not found',
+}
+
+/**
+ * The provider CLIs `check_dependencies` probes. API-key providers (BYOK,
+ * DeepSeek, OpenAI-compatible, Anthropic-compatible, Ollama) have no CLI to
+ * probe and are configured later in Settings.
+ */
+type ProbedProvider = 'claude' | 'codex' | 'gemini'
+
+const PROBED_PROVIDERS: { key: ProbedProvider; label: string; hint: string }[] = [
+  { key: 'claude', label: getProviderLabel('claude-cli'), hint: 'Install with: npm install -g @anthropic-ai/claude-code' },
+  { key: 'codex', label: getProviderLabel('codex'), hint: 'Install with: npm install -g @openai/codex' },
+  { key: 'gemini', label: getProviderLabel('gemini'), hint: 'Install with: npm install -g @google/gemini-cli' },
+]
+
+/** Registry providers that spawn the `claude` binary (API-key Claude providers do not). */
+const CLAUDE_BINARY_PROVIDERS = ['claude-cli', 'claude-tui', 'claude-sdk', 'claude-channel']
+
+/** Map a registry provider id (`claude-sdk`, `codex`, `gemini`, ...) to its probed CLI, if it needs one. */
+function probedKeyForProvider(provider: string): ProbedProvider | null {
+  if (provider === 'codex' || provider === 'gemini') return provider
+  if (CLAUDE_BINARY_PROVIDERS.includes(provider)) return 'claude'
+  return null
+}
+
 interface DependencyRowProps {
   testId: string
   label: string
@@ -61,9 +94,11 @@ interface DependencyRowProps {
   detail?: string | null
   hint: string
   checking: boolean
+  statusText?: Record<DepStatus, string>
+  isDefault?: boolean
 }
 
-function DependencyRow({ testId, label, found, detail, hint, checking }: DependencyRowProps) {
+function DependencyRow({ testId, label, found, detail, hint, checking, statusText = DEP_STATUS_TEXT, isDefault }: DependencyRowProps) {
   const status: DepStatus = checking
     ? 'checking'
     : found === undefined
@@ -77,7 +112,8 @@ function DependencyRow({ testId, label, found, detail, hint, checking }: Depende
       <span className="setup-wizard-dep-icon" aria-hidden="true">{icon}</span>
       <span className="setup-wizard-dep-label">
         {label}
-        <span className="sr-only">{`: ${DEP_STATUS_TEXT[status]}`}</span>
+        <span className="sr-only">{`: ${statusText[status]}`}</span>
+        {isDefault ? <span className="setup-wizard-dep-default"> (default)</span> : null}
         {detail ? <span className="setup-wizard-dep-detail"> ({detail})</span> : null}
       </span>
       {(status === 'fail' || status === 'unknown') && (
@@ -95,6 +131,17 @@ export function SetupWizard() {
   const [depsChecking, setDepsChecking] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
+  // Only a provider the user chose (or the daemon reported) counts as
+  // "configured"; the built-in fallback is not a configured default.
+  const defaultProvider = useConnectionStore(s => s.defaultProvider)
+  const defaultProviderSource = useConnectionStore(s => s.defaultProviderSource)
+  const configuredDefault = defaultProviderSource === 'builtin' ? null : defaultProvider
+  const defaultKey = configuredDefault ? probedKeyForProvider(configuredDefault) : null
+  const orderedProviders = [...PROBED_PROVIDERS].sort(
+    (a, b) => Number(b.key === defaultKey) - Number(a.key === defaultKey),
+  )
+  const noProviderReady = !!deps && !depsChecking
+    && !PROBED_PROVIDERS.some(p => (deps[p.key] as DependencyStatus | undefined)?.found)
 
   const runDependencyCheck = useCallback(() => {
     setDepsChecking(true)
@@ -160,7 +207,7 @@ export function SetupWizard() {
 
         <section className="setup-wizard-section">
           <div className="setup-wizard-section-header">
-            <h3>Dependencies</h3>
+            <h3>Required to run Chroxy</h3>
             <button
               type="button"
               className="setup-wizard-recheck-btn"
@@ -193,15 +240,43 @@ export function SetupWizard() {
                 : 'See the cloudflared install docs: https://pkg.cloudflare.com/'}
               checking={depsChecking}
             />
-            <DependencyRow
-              testId="setup-wizard-dep-claude"
-              label="Claude CLI"
-              found={deps?.claude.found}
-              detail={deps?.claude.version}
-              hint="Install with: npm install -g @anthropic-ai/claude-code"
-              checking={depsChecking}
-            />
           </ul>
+          <p className="setup-wizard-note" data-testid="setup-wizard-cloudflared-note">
+            cloudflared is only needed for remote access through a Quick or Named tunnel; local network use works without it.
+          </p>
+        </section>
+
+        <section className="setup-wizard-section" data-testid="setup-wizard-providers">
+          <h3>AI providers (set up at least one)</h3>
+          <ul className="setup-wizard-dep-list">
+            {orderedProviders.map(p => {
+              const status = deps ? (deps[p.key] as DependencyStatus | undefined) : undefined
+              return (
+                <DependencyRow
+                  key={p.key}
+                  testId={`setup-wizard-dep-${p.key}`}
+                  label={p.label}
+                  found={status?.found}
+                  detail={status?.version}
+                  hint={p.hint}
+                  checking={depsChecking}
+                  statusText={PROVIDER_STATUS_TEXT}
+                  isDefault={p.key === defaultKey}
+                />
+              )
+            })}
+          </ul>
+          <p className="setup-wizard-note" data-testid="setup-wizard-api-providers">
+            Providers that use an API key or endpoint (Anthropic-compatible, OpenAI-compatible, DeepSeek, Ollama and others) need no CLI: add the key or endpoint later in Settings.
+            {configuredDefault && !defaultKey
+              ? ` Your default provider (${getProviderLabel(configuredDefault)}) is one of these.`
+              : ''}
+          </p>
+          {noProviderReady && (
+            <p className="setup-wizard-note setup-wizard-note--warn" data-testid="setup-wizard-no-provider">
+              No provider CLI was found. Set up at least one provider (install a CLI above, or add an API key in Settings) before starting a session. You can still finish setup now.
+            </p>
+          )}
         </section>
 
         <section className="setup-wizard-section">

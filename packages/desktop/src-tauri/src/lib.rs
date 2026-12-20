@@ -364,6 +364,116 @@ async fn get_qr_code_svg(app: tauri::AppHandle) -> Result<serde_json::Value, Str
     }))
 }
 
+/// Normalise a CLI's `--version` stdout: trimmed text, or `None` when blank.
+fn parse_cli_version(stdout: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+const CLI_LOOKUP_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+const CLI_VERSION_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// PATH for the provider probes: the same enriched PATH the daemon spawn uses
+/// (`server::build_enriched_path`), so a Finder-launched app with a bare GUI
+/// PATH still finds Homebrew, `~/.local/bin` and npm-global installs.
+fn probe_path(node_bin: &str) -> String {
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    #[cfg(unix)]
+    let path_sep = ":";
+    #[cfg(windows)]
+    let path_sep = ";";
+    server::build_enriched_path(&base_path, node_bin, dirs::home_dir().as_deref(), path_sep)
+}
+
+/// Pick the executable from `which`/`where` output. On Windows `where` can list
+/// an extensionless npm shim before `codex.cmd`, so prefer the first line that
+/// ends in .cmd/.exe/.bat and fall back to the first line.
+fn pick_lookup_line(stdout: &str, windows: bool) -> Option<String> {
+    let lines: Vec<&str> = stdout.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if windows {
+        let runnable = lines.iter().find(|l| {
+            let l = l.to_ascii_lowercase();
+            l.ends_with(".cmd") || l.ends_with(".exe") || l.ends_with(".bat")
+        });
+        if let Some(l) = runnable {
+            return Some((*l).to_string());
+        }
+    }
+    lines.first().map(|l| (*l).to_string())
+}
+
+/// Run `cmd` with stdin closed and stdout captured, giving up after `bound`.
+/// On expiry only the child spawned here is killed and reaped; returns `None`.
+fn run_bounded(cmd: &mut std::process::Command, bound: std::time::Duration) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // The read gets the same overall deadline: a grandchild that still holds
+    // stdout after the program exits must not hold the first-run screen.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        let _ = tx.send(buf);
+    });
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= bound => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // The reader is detached: a grandchild could still hold the pipe.
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let remaining = bound.saturating_sub(start.elapsed());
+    let stdout = rx.recv_timeout(remaining).ok()?;
+    Some(std::process::Output { status, stdout, stderr: Vec::new() })
+}
+
+/// Probe a provider CLI: `which`/`where <name>` then `<path> --version`, both
+/// bounded and run with `path_env` as PATH. A lookup timeout means not found;
+/// a `--version` timeout means found with no version.
+fn probe_cli_with(name: &str, path_env: &str) -> (bool, Option<String>) {
+    #[cfg(unix)]
+    let which_cmd = "which";
+    #[cfg(windows)]
+    let which_cmd = "where";
+    let mut lookup = std::process::Command::new(which_cmd);
+    lookup.arg(name).env("PATH", path_env);
+    let Some(output) = run_bounded(&mut lookup, CLI_LOOKUP_BOUND) else {
+        return (false, None);
+    };
+    if !output.status.success() {
+        return (false, None);
+    }
+    let Some(path) = pick_lookup_line(&String::from_utf8_lossy(&output.stdout), cfg!(windows)) else {
+        return (false, None);
+    };
+    let mut version = std::process::Command::new(&path);
+    version.arg("--version").env("PATH", path_env);
+    let version = run_bounded(&mut version, CLI_VERSION_BOUND).and_then(|o| parse_cli_version(&o.stdout));
+    (true, version)
+}
+
 #[tauri::command]
 fn check_dependencies() -> serde_json::Value {
     // Check Node 22
@@ -383,24 +493,15 @@ fn check_dependencies() -> serde_json::Value {
     // Check cloudflared
     let cloudflared_found = server::ServerManager::check_cloudflared();
 
-    // Check claude CLI
-    #[cfg(unix)]
-    let which_cmd = "which";
-    #[cfg(windows)]
-    let which_cmd = "where";
-    let claude_result = std::process::Command::new(which_cmd).arg("claude").output();
-    let (claude_found, claude_version) = match claude_result {
-        Ok(output) if output.status.success() => {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let version = std::process::Command::new(&path)
-                .arg("--version")
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
-            (true, version)
-        }
-        _ => (false, None),
-    };
+    // Provider CLIs (any one is enough; none is required by the daemon itself)
+    let node_bin = node_path
+        .as_ref()
+        .and_then(|p| std::path::Path::new(p).parent().map(|d| d.display().to_string()))
+        .unwrap_or_default();
+    let path_env = probe_path(&node_bin);
+    let (claude_found, claude_version) = probe_cli_with("claude", &path_env);
+    let (codex_found, codex_version) = probe_cli_with("codex", &path_env);
+    let (gemini_found, gemini_version) = probe_cli_with("gemini", &path_env);
 
     serde_json::json!({
         "node22": {
@@ -414,6 +515,14 @@ fn check_dependencies() -> serde_json::Value {
         "claude": {
             "found": claude_found,
             "version": claude_version,
+        },
+        "codex": {
+            "found": codex_found,
+            "version": codex_version,
+        },
+        "gemini": {
+            "found": gemini_found,
+            "version": gemini_version,
         },
     })
 }
@@ -3511,6 +3620,95 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
+
+    #[test]
+    fn parse_cli_version_trims_and_rejects_blank_output() {
+        assert_eq!(parse_cli_version(b"codex-cli 0.154.0\n"), Some("codex-cli 0.154.0".to_string()));
+        assert_eq!(parse_cli_version(b"  \n"), None);
+        assert_eq!(parse_cli_version(b""), None);
+    }
+
+    #[test]
+    fn probe_cli_reports_a_missing_binary_as_not_found() {
+        let path_env = probe_path("");
+        assert_eq!(probe_cli_with("chroxy-no-such-provider-cli-8782", &path_env), (false, None));
+    }
+
+    #[test]
+    fn probe_path_adds_the_places_provider_clis_are_installed() {
+        let out = probe_path("/tmp/node22/bin");
+        assert!(out.starts_with("/tmp/node22/bin:"), "node bin first: {}", out);
+        assert!(out.contains("/opt/homebrew/bin"), "homebrew missing: {}", out);
+        assert!(out.contains("/usr/local/bin"), "/usr/local/bin missing: {}", out);
+    }
+
+    /// Write an executable stub script and make sure no handle to it is open
+    /// before it runs (avoids "text file busy").
+    fn write_stub(dir: &std::path::Path, name: &str, body: &str) {
+        let bin = dir.join(name);
+        std::fs::write(&bin, body).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_hanging_lookup_reports_not_found_within_its_bound() {
+        let dir = TempDir::new().unwrap();
+        write_stub(dir.path(), "which", "#!/bin/sh\nexec sleep 30\n");
+        let mut cmd = std::process::Command::new(dir.path().join("which"));
+        let start = std::time::Instant::now();
+        assert!(run_bounded(&mut cmd, std::time::Duration::from_millis(500)).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(3), "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_cli_that_exits_but_leaves_a_grandchild_holding_stdout_returns_within_its_bound() {
+        let dir = TempDir::new().unwrap();
+        write_stub(dir.path(), "chroxy-fork-cli-8782", "#!/bin/sh\n(sleep 30 &)\necho 'fork-cli 9.9.9'\nexit 0\n");
+        let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
+        let start = std::time::Instant::now();
+        let got = probe_cli_with("chroxy-fork-cli-8782", &path_env);
+        let took = start.elapsed();
+        assert_eq!(got, (true, None));
+        assert!(took < CLI_VERSION_BOUND + std::time::Duration::from_secs(3), "probe took {:?}", took);
+    }
+
+    #[test]
+    fn probe_finds_a_cli_that_only_the_supplied_path_contains() {
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("chroxy-fake-cli-8782");
+        std::fs::write(&bin, "#!/bin/sh\necho 'fake-cli 1.2.3'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bare = "/usr/bin:/bin";
+        assert_eq!(probe_cli_with("chroxy-fake-cli-8782", bare), (false, None));
+        let enriched = format!("{}:{}", dir.path().display(), bare);
+        assert_eq!(
+            probe_cli_with("chroxy-fake-cli-8782", &enriched),
+            (true, Some("fake-cli 1.2.3".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_hanging_version_call_returns_within_its_bound_as_found_without_version() {
+        let dir = TempDir::new().unwrap();
+        let bin = dir.path().join("chroxy-hang-cli-8782");
+        std::fs::write(&bin, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_env = format!("{}:/usr/bin:/bin", dir.path().display());
+        let start = std::time::Instant::now();
+        let got = probe_cli_with("chroxy-hang-cli-8782", &path_env);
+        let took = start.elapsed();
+        assert_eq!(got, (true, None));
+        assert!(took < CLI_VERSION_BOUND + std::time::Duration::from_secs(3), "probe took {:?}", took);
+    }
+
+    #[test]
+    fn pick_lookup_line_prefers_a_runnable_extension_on_windows() {
+        let out = "C:\\npm\\codex\r\nC:\\npm\\codex.cmd\r\n";
+        assert_eq!(pick_lookup_line(out, true), Some("C:\\npm\\codex.cmd".to_string()));
+        assert_eq!(pick_lookup_line(out, false), Some("C:\\npm\\codex".to_string()));
+        assert_eq!(pick_lookup_line("C:\\npm\\codex\n", true), Some("C:\\npm\\codex".to_string()));
+        assert_eq!(pick_lookup_line("\n", true), None);
+    }
 
     #[test]
     fn caller_may_hand_off_is_the_apps_own_page_only() {

@@ -6,9 +6,12 @@
  * does, since SetupWizard talks to Tauri commands directly rather than
  * through a WS-driven store.
  */
+import fs from 'node:fs'
+import path from 'node:path'
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react'
 import { SetupWizard } from './SetupWizard'
+import { useConnectionStore } from '../store/connection'
 
 type InvokeResponses = {
   setupState?: unknown
@@ -45,16 +48,21 @@ const PASSING_DEPS = {
   node22: { found: true, path: '/usr/local/bin/node', version: 'v22.1.0' },
   cloudflared: { found: true },
   claude: { found: true, version: '1.0.0' },
+  codex: { found: true, version: 'codex-cli 0.1.0' },
+  gemini: { found: true, version: '0.2.0' },
 }
 
 const FAILING_DEPS = {
   node22: { found: false, path: null, version: null },
   cloudflared: { found: false },
   claude: { found: false, version: null },
+  codex: { found: false, version: null },
+  gemini: { found: false, version: null },
 }
 
 afterEach(() => {
   cleanup()
+  useConnectionStore.setState({ defaultProvider: 'claude-sdk', defaultProviderSource: 'builtin' })
   clearTauriMock()
 })
 
@@ -95,7 +103,7 @@ describe('SetupWizard', () => {
     // so each row must also carry the state as (visually-hidden) text.
     expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node 22: missing')
     expect(screen.getByTestId('setup-wizard-dep-cloudflared')).toHaveTextContent('cloudflared: missing')
-    expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude CLI: missing')
+    expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude Code (CLI): not found')
   })
 
   it('shows passing dependency rows when all tools are found', async () => {
@@ -116,7 +124,7 @@ describe('SetupWizard', () => {
     // #6814 review — accessible state text for the pass state.
     expect(screen.getByTestId('setup-wizard-dep-node')).toHaveTextContent('Node 22: found')
     expect(screen.getByTestId('setup-wizard-dep-cloudflared')).toHaveTextContent('cloudflared: found')
-    expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude CLI: found')
+    expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude Code (CLI): ready')
   })
 
   it('moves focus into the dialog when the wizard appears (#6814 review)', async () => {
@@ -190,5 +198,138 @@ describe('SetupWizard', () => {
 
     await screen.findByTestId('setup-wizard-error')
     expect(screen.getByTestId('setup-wizard')).toBeInTheDocument()
+  })
+
+  describe('provider guidance (#8782)', () => {
+    const FIRST_RUN = { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false }
+    const ONLY_CODEX = {
+      node22: { found: true, path: '/usr/local/bin/node', version: 'v22.1.0' },
+      cloudflared: { found: false },
+      claude: { found: false, version: null },
+      codex: { found: true, version: 'codex-cli 0.154.0' },
+      gemini: { found: false, version: null },
+    }
+
+    it('renders the required group and the AI providers group', async () => {
+      setupTauriMock({ setupState: FIRST_RUN, dependencies: PASSING_DEPS })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      expect(screen.getByText('Required to run Chroxy')).toBeInTheDocument()
+      expect(screen.getByText('AI providers (set up at least one)')).toBeInTheDocument()
+      const providers = screen.getByTestId('setup-wizard-providers')
+      expect(providers).toContainElement(screen.getByTestId('setup-wizard-dep-claude'))
+      expect(providers).toContainElement(screen.getByTestId('setup-wizard-dep-codex'))
+      expect(providers).toContainElement(screen.getByTestId('setup-wizard-dep-gemini'))
+      expect(providers).not.toContainElement(screen.getByTestId('setup-wizard-dep-node'))
+      expect(screen.getByTestId('setup-wizard-api-providers')).toHaveTextContent('later in Settings')
+    })
+
+    it('with only Codex found, shows Codex ready and never says Claude is required', async () => {
+      setupTauriMock({ setupState: FIRST_RUN, dependencies: ONLY_CODEX })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      await waitFor(() => {
+        expect(screen.getByTestId('setup-wizard-dep-codex')).toHaveTextContent('Codex (CLI): ready')
+      })
+      expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('Claude Code (CLI): not found')
+      expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveTextContent('npm install -g @anthropic-ai/claude-code')
+      expect(screen.queryByTestId('setup-wizard-no-provider')).not.toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: 'AI providers (set up at least one)' })).toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: 'Required to run Chroxy' })).toBeInTheDocument()
+      // The required group lists exactly Node and cloudflared, never a provider.
+      const required = screen.getByTestId('setup-wizard-dep-node').closest('ul') as HTMLElement
+      expect(required.querySelectorAll('li')).toHaveLength(2)
+      expect(required.textContent ?? '').not.toMatch(/claude|codex|gemini/i)
+      expect(screen.getByTestId('setup-wizard').textContent ?? '').not.toMatch(/required[^.]*claude|claude[^.]*required/i)
+    })
+
+    it('with no provider found, says to set one up and still lets setup finish', async () => {
+      setupTauriMock({ setupState: FIRST_RUN, dependencies: FAILING_DEPS })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      const note = await screen.findByTestId('setup-wizard-no-provider')
+      expect(note).toHaveTextContent('Set up at least one provider')
+      expect(note).toHaveTextContent('still finish setup')
+      expect(screen.getByTestId('setup-wizard-finish')).toBeEnabled()
+    })
+
+    it('lists the configured default provider first and marks it default', async () => {
+      useConnectionStore.setState({ defaultProvider: 'gemini', defaultProviderSource: 'user' })
+      setupTauriMock({ setupState: FIRST_RUN, dependencies: PASSING_DEPS })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      const rows = screen.getByTestId('setup-wizard-providers').querySelectorAll('li')
+      expect(rows[0]).toHaveAttribute('data-testid', 'setup-wizard-dep-gemini')
+      expect(rows[0]).toHaveTextContent('(default)')
+      expect(rows[1]).not.toHaveTextContent('(default)')
+    })
+
+    it('does not mark the built-in fallback as a configured default', async () => {
+      setupTauriMock({ setupState: FIRST_RUN, dependencies: PASSING_DEPS })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      expect(screen.getByTestId('setup-wizard-providers').textContent ?? '').not.toContain('(default)')
+    })
+
+    it('an older desktop payload without codex/gemini renders those rows as not found', async () => {
+      setupTauriMock({
+        setupState: FIRST_RUN,
+        dependencies: { node22: { found: true, path: '/n', version: 'v22.1.0' }, cloudflared: { found: true }, claude: { found: false, version: null } },
+      })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      await waitFor(() => expect(screen.getByTestId('setup-wizard-dep-claude')).toHaveClass('setup-wizard-dep-row--fail'))
+      expect(screen.getByTestId('setup-wizard-dep-codex')).toHaveTextContent('npm install -g @openai/codex')
+      expect(screen.getByTestId('setup-wizard-dep-gemini')).toHaveTextContent('npm install -g @google/gemini-cli')
+      expect(screen.getByTestId('setup-wizard-finish')).toBeEnabled()
+    })
+
+    it.each(['claude-cli', 'claude-tui', 'claude-sdk', 'claude-channel'])('marks the Claude CLI row default for %s', async (id) => {
+      useConnectionStore.setState({ defaultProvider: id, defaultProviderSource: 'user' })
+      setupTauriMock({ setupState: FIRST_RUN, dependencies: PASSING_DEPS })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      const rows = screen.getByTestId('setup-wizard-providers').querySelectorAll('li')
+      expect(rows[0]).toHaveAttribute('data-testid', 'setup-wizard-dep-claude')
+      expect(rows[0]).toHaveTextContent('(default)')
+    })
+
+    it.each(['claude-byok', 'docker-byok'])('does not mark any CLI row default for API-key provider %s', async (id) => {
+      useConnectionStore.setState({ defaultProvider: id, defaultProviderSource: 'user' })
+      setupTauriMock({ setupState: FIRST_RUN, dependencies: PASSING_DEPS })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      expect(screen.getByTestId('setup-wizard-providers').textContent ?? '').not.toContain('(default)')
+      expect(screen.getByTestId('setup-wizard-api-providers')).toHaveTextContent('Your default provider (')
+    })
+  })
+})
+
+describe('SetupWizard tap targets (#8782)', () => {
+  it('gives the buttons, port input and tunnel select a 44px floor', async () => {
+    const style = document.createElement('style')
+    style.textContent = fs.readFileSync(path.resolve(__dirname, './SetupWizard.css'), 'utf-8')
+    document.head.appendChild(style)
+    try {
+      setupTauriMock({
+        setupState: { isFirstRun: true, port: 8765, tunnelMode: 'none', isRunning: false },
+        dependencies: PASSING_DEPS,
+      })
+      render(<SetupWizard />)
+      await screen.findByTestId('setup-wizard')
+      for (const id of ['setup-wizard-recheck', 'setup-wizard-finish', 'setup-wizard-port', 'setup-wizard-tunnel-mode']) {
+        const minHeight = Number.parseFloat(getComputedStyle(screen.getByTestId(id)).minHeight)
+        expect(minHeight >= 44, `${id}: min-height resolved to ${minHeight}`).toBe(true)
+      }
+      // WebKit ignores min-height on a native select: it must be restyled.
+      const select = getComputedStyle(screen.getByTestId('setup-wizard-tunnel-mode')) as CSSStyleDeclaration & { webkitAppearance?: string }
+      expect(select.appearance || select.webkitAppearance, 'select appearance').toBe('none')
+      for (const id of ['setup-wizard-recheck', 'setup-wizard-finish']) {
+        const minWidth = Number.parseFloat(getComputedStyle(screen.getByTestId(id)).minWidth)
+        expect(minWidth >= 44, `${id}: min-width resolved to ${minWidth}`).toBe(true)
+      }
+    } finally {
+      style.remove()
+    }
   })
 })
