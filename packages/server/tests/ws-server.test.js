@@ -3480,6 +3480,7 @@ describe('conversation history messages', () => {
   })
 
   it('list_conversations passes schema validation and returns conversations_list', async () => {
+    const conversation = { conversationId: 'a215ecd5-8db1-428b-9435-4231dbb43d58', provider: 'claude', cwd: tmpdir() }
     const mockSession = createMockSession()
     const manager = new EventEmitter()
     const sessionsMap = new Map()
@@ -3494,6 +3495,9 @@ describe('conversation history messages', () => {
       sessionManager: manager,
       authRequired: true,
     })
+    server._handlerCtx.scanConversations = async () => [conversation]
+    server._handlerCtx.scanCodexThreads = async () => []
+    server._handlerCtx.readLiveClaudeHolders = () => ({ ok: true, holders: new Map() })
     const port = await startServerAndGetPort(server)
     const { ws, messages } = await createClient(port, false)
     send(ws, { type: 'auth', token: TOKEN })
@@ -3504,8 +3508,7 @@ describe('conversation history messages', () => {
 
     // Should get conversations_list, NOT an error/INVALID_MESSAGE
     const result = await waitForMessage(messages, 'conversations_list', 5000)
-    assert.ok(result, 'Should receive conversations_list response')
-    assert.ok(Array.isArray(result.conversations), 'conversations should be an array')
+    assert.deepEqual(result.conversations, [conversation])
 
     // Must NOT have received an INVALID_MESSAGE error
     const error = messages.find(m => m.type === 'error' && m.code === 'INVALID_MESSAGE')
