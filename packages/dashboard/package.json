@@ -17,8 +17,8 @@
     "@chroxy/store-core": "^0.11.14",
     "@xterm/addon-fit": "^0.10.0",
     "@xterm/xterm": "^5.5.0",
-    "dompurify": "^3.4.17",
-    "mermaid": "^11.6.0",
+    "dompurify": "^3.5.1",
+    "mermaid": "^12.4.1",
     "react-resizable-panels": "^4.7.1",
     "zustand": "^5.0.11"
   },
@@ -34,7 +34,7 @@
     "react": "^19.2.4",
     "react-dom": "^19.2.4",
     "typescript": "^5.9.3",
-    "vite": "^7.3.1",
+    "vite": "^7.3.8",
     "vitest": "4.1.12"
   }
 }
