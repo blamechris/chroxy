@@ -31,6 +31,23 @@
     },
     "mermaid@11": {
       "katex": "~0.18.10"
+    },
+    "@expo/fingerprint": {
+      "minimatch": "^11.0.19"
+    },
+    "test-exclude@8": {
+      "minimatch": "^11.0.19",
+      "glob": "^15.0.9"
+    },
+    "glob@13": "^15.0.9",
+    "@react-native/dev-middleware@0.83": {
+      "chromium-edge-launcher": "0.3.0"
+    },
+    "react-native@0.83": {
+      "glob": "^15.0.9"
+    },
+    "@react-native/codegen@0.83": {
+      "glob": "^15.0.9"
     }
   }
 }
