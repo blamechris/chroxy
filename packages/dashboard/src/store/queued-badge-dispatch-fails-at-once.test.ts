@@ -109,6 +109,7 @@ describe('a Queued badge the daemon never backed (#9800)', () => {
     expect(queuedIds()).toEqual(['first'])
     handleMessage({ type: 'message_dequeued', sessionId: 's1', clientMessageId: 'first', queueLength: 0, reason: 'cancelled' }, ctx)
     expect(queuedIds()).toEqual([])
-    expect(session().messages.filter((m) => m.type === 'user_input').map((m) => m.content)).toEqual(['one', 'two'])
+    // #9824: a follow-up cancelled while queued disappears everywhere, so only the dispatched one remains.
+    expect(session().messages.filter((m) => m.type === 'user_input').map((m) => m.content)).toEqual(['two'])
   })
 })
