@@ -38,11 +38,11 @@ different problem this adapter deliberately does not solve:
   task database, and does not spawn or supervise other sessions on the daemon's behalf. It
   CAN list/create/drive multiple ordinary sessions concurrently on one daemon connection —
   correlated calls (`chroxy_send_input`, `chroxy_get_events`, `chroxy_respond_permission`)
-  for different sessions may be in flight at the same time. Only the three uncorrelated
-  operations (`list_sessions`/`create_session`/`subscribe_sessions` — the protocol carries
-  no `requestId` for them) are serialized on the wire per connection; that is an
-  implementation detail of this one connection, not a "one session at a time" limit on what
-  the adapter can drive.
+  for different sessions may be in flight at the same time. The adapter serializes
+  `list_sessions`, `create_session`, and `subscribe_sessions` per connection. On daemons
+  advertising `sessionRosterRequestIdV1`, list and subscribe each match the reply to its
+  own request and can time out without resetting the connection. Creation already uses a
+  separate request ID capability.
 
 ## The eight tools
 

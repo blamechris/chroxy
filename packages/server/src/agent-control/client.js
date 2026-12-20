@@ -94,7 +94,7 @@ const ALLOWED_PERMISSION_DECISIONS = new Set(['allow', 'deny'])
 export const CLIENT_MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 export const RESERVED_CLIENT_MESSAGE_IDS = new Set(['thinking', 'pending', 'queued', 'null', 'undefined', '__proto__', 'constructor', 'prototype'])
 
-// (kind of the one in-flight uncorrelated op) -> the reply type(s) that
+// (kind of the one in-flight serialized op) -> the reply type(s) that
 // satisfy it. `list_sessions`/`create_session`/`subscribe_sessions` have NO
 // requestId on the wire, so this connection serializes them (see
 // `_runSerial`) and matches strictly by kind -> allowed reply type, never by
@@ -343,7 +343,7 @@ export class AgentControlClient extends EventEmitter {
     // permission".
     this._observedPermissions = new Map()
 
-    // one in-flight "uncorrelated" op (list_sessions / create_session /
+    // one in-flight serialized op (list_sessions / create_session /
     // subscribe_sessions) at a time on this connection — see SERIAL_REPLY_TYPES.
     this._serialQueue = Promise.resolve()
     this._pendingSerialOp = null // { kind, resolve, reject, timer }
