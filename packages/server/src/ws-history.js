@@ -845,6 +845,7 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     // hide exactly the banner that tells an operator their saved tasks will never
     // fire. Clients read the real gate state off the snapshot's `scheduler` block.
     scheduledTasks: true,
+    sessionRosterRequestIdV1: true,
     // #7822 — this server validates a versioned selected-context envelope,
     // correlates acceptance with clientMessageId, and rejects unsupported
     // kinds/lifetimes instead of letting an older passthrough schema drop them.

@@ -762,6 +762,7 @@ export declare const QueryPermissionAuditSchema: z.ZodObject<{
 }, z.core.$strip>;
 export declare const ListSessionsSchema: z.ZodObject<{
     type: z.ZodLiteral<"list_sessions">;
+    requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export declare const SwitchSessionSchema: z.ZodObject<{
     type: z.ZodLiteral<"switch_session">;
@@ -1162,6 +1163,7 @@ export declare const RequestCostSummarySchema: z.ZodObject<{
 export declare const SubscribeSessionsSchema: z.ZodObject<{
     type: z.ZodLiteral<"subscribe_sessions">;
     sessionIds: z.ZodArray<z.ZodString>;
+    requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 export declare const UnsubscribeSessionsSchema: z.ZodObject<{
     type: z.ZodLiteral<"unsubscribe_sessions">;
@@ -1917,6 +1919,7 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     requestId: z.ZodString;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"list_sessions">;
+    requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"switch_session">;
     sessionId: z.ZodString;
@@ -2165,6 +2168,7 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"subscribe_sessions">;
     sessionIds: z.ZodArray<z.ZodString>;
+    requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"unsubscribe_sessions">;
     sessionIds: z.ZodArray<z.ZodString>;

@@ -532,6 +532,7 @@ export declare const ServerSessionListSchema: z.ZodObject<{
             }, z.core.$strip>;
         }, z.core.$strict>>;
     }, z.core.$loose>>;
+    requestId: z.ZodOptional<z.ZodString>;
 }, z.core.$strip>;
 /**
  * #7745 / #7835: provider runtime identity and instruction-customization seam.

@@ -606,6 +606,7 @@ export class AgentControlClient extends EventEmitter {
       encryption: safeString(authOk.encryption) ?? 'disabled',
       connectedClients: typeof authOk.connectedClients === 'number' && Number.isFinite(authOk.connectedClients) ? authOk.connectedClients : null,
       capabilities: {
+        sessionRosterRequestIdV1: rawCaps.sessionRosterRequestIdV1 === true,
         inputContextV1: rawCaps.inputContextV1 === true,
         createRequestIdV1: rawCaps.createRequestIdV1 === true,
       },
@@ -656,9 +657,7 @@ export class AgentControlClient extends EventEmitter {
 
   async listSessions() {
     this._assertReady()
-    const msg = await this._runSerial('list_sessions', this._requestTimeoutMs, () => {
-      this._send({ type: 'list_sessions' })
-    })
+    const msg = await this._sessionRosterRequest('list_sessions')
     const sessions = Array.isArray(msg.sessions) ? msg.sessions.map((s) => this._annotateModelStatus(s)) : []
     return { sessions }
   }
@@ -1355,9 +1354,7 @@ export class AgentControlClient extends EventEmitter {
    */
   async _ensureSubscribed(sessionId) {
     if (this._subscribedSessionIds.has(sessionId)) return
-    const result = await this._runSerial('subscribe_sessions', this._requestTimeoutMs, () => {
-      this._send({ type: 'subscribe_sessions', sessionIds: [sessionId] })
-    })
+    const result = await this._sessionRosterRequest('subscribe_sessions', { sessionIds: [sessionId] })
     const granted = Array.isArray(result.subscribedSessionIds) ? result.subscribedSessionIds : []
     for (const sid of granted) this._subscribedSessionIds.add(sid)
     if (!granted.includes(sessionId)) {
@@ -1365,6 +1362,15 @@ export class AgentControlClient extends EventEmitter {
       err.code = 'SUBSCRIPTION_DENIED'
       throw err
     }
+  }
+
+  _sessionRosterRequest(type, fields = {}) {
+    // A legacy daemon does not echo request IDs. Preserve its serialized
+    // behavior while matching only direct replies from newer daemons.
+    const requestId = this._daemonMeta?.capabilities?.sessionRosterRequestIdV1 ? randomUUID() : undefined
+    const payload = { type, ...fields, ...(requestId ? { requestId } : {}) }
+    const accept = requestId ? (msg) => msg.requestId === requestId : undefined
+    return this._runSerial(type, this._requestTimeoutMs, () => this._send(payload), { accept, closeOnTimeout: !requestId })
   }
 
   _waitForOpen(ws, timeoutMs) {
@@ -1434,18 +1440,14 @@ export class AgentControlClient extends EventEmitter {
    *   which reply of an accepted TYPE may settle this op (see createSession's
    *   re-home filter); a frame it rejects is left for the op to keep waiting.
    */
-  _runSerial(kind, timeoutMs, sendFn, { accept } = {}) {
+  _runSerial(kind, timeoutMs, sendFn, { accept, closeOnTimeout = true } = {}) {
     const run = () => new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pendingSerialOp = null
-        // "Invalidate the ambiguous connection after an uncorrelated
-        // timeout": with no requestId on the wire for these operations, a
-        // reply that arrives AFTER we gave up waiting could otherwise be
-        // mistaken for the answer to a LATER call of the same kind. Rather
-        // than accept that ambiguity, the whole connection is torn down —
-        // callers must open a fresh one. This is deliberately conservative.
-        this._failConnection(new TimeoutError(kind, timeoutMs))
-        reject(new TimeoutError(kind, timeoutMs))
+        const error = new TimeoutError(kind, timeoutMs)
+        // A legacy reply without an ID could otherwise settle a later caller.
+        if (closeOnTimeout) this._failConnection(error)
+        reject(error)
       }, timeoutMs)
       this._pendingSerialOp = { kind, resolve, reject, timer, accept }
       try {

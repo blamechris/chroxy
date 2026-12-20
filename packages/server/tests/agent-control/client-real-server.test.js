@@ -202,4 +202,64 @@ describe('AgentControlClient against a real encrypted WsServer', () => {
     assert.equal(wrongSession.status, 'rejected')
     assert.equal(wrongSession.reason, 'sibling_session')
   })
+
+  it('ignores a roster broadcast that arrives before the requested roster reply', async () => {
+    const { manager } = createMockSessionManager([{ id: 'current-session', name: 'Current', cwd: '/tmp' }])
+    server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 1000, silent: true })
+    await client.connect()
+    assert.equal(client.daemonInfo.capabilities.sessionRosterRequestIdV1, true)
+    const send = server._handlerCtx.transport.send
+    server._handlerCtx.transport.send = (ws, msg) => {
+      if (msg.type === 'session_list') send(ws, { type: 'session_list', sessions: [{ sessionId: 'old-session', name: 'Old' }] })
+      return send(ws, msg)
+    }
+    const result = await client.listSessions()
+    assert.deepEqual(result.sessions.map((session) => session.sessionId), ['current-session'])
+  })
+
+  it('ignores a subscription reply from a timed-out operation while a new subscription waits', async () => {
+    const { manager } = createMockSessionManager([
+      { id: 'default-session', name: 'Default', cwd: '/tmp' },
+      { id: 'first-session', name: 'First', cwd: '/tmp' },
+      { id: 'second-session', name: 'Second', cwd: '/tmp' },
+    ])
+    server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 200, silent: true })
+    await client.connect()
+    const send = server._handlerCtx.transport.send
+    let held
+    server._handlerCtx.transport.send = (ws, msg) => {
+      if (msg.type === 'subscriptions_updated') {
+        if (!held) {
+          held = msg
+          return
+        }
+        send(ws, held)
+      }
+      return send(ws, msg)
+    }
+    await assert.rejects(client.getEvents('first-session'), { code: 'TIMEOUT' })
+    const result = await client.getEvents('second-session')
+    assert.equal(typeof result.cursor, 'string')
+    assert.ok(client._subscribedSessionIds.has('second-session'))
+  })
+
+  it('preserves legacy roster and subscription replies when correlation is unavailable', async () => {
+    const { manager } = createMockSessionManager([{ id: 'legacy-session', name: 'Legacy', cwd: '/tmp' }])
+    server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 1000, silent: true })
+    await client.connect()
+    client._daemonMeta.capabilities.sessionRosterRequestIdV1 = false
+    const send = server._handlerCtx.transport.send
+    server._handlerCtx.transport.send = (ws, msg) => {
+      if (msg.type === 'session_list' || msg.type === 'subscriptions_updated') assert.equal('requestId' in msg, false)
+      return send(ws, msg)
+    }
+    assert.equal((await client.listSessions()).sessions[0].sessionId, 'legacy-session')
+    assert.equal(typeof (await client.getEvents('legacy-session')).cursor, 'string')
+  })
 })

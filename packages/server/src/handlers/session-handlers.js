@@ -19,12 +19,12 @@ import { createLogger, loggerForSession } from '../logger.js'
 
 const log = createLogger('ws')
 
-function handleListSessions(ws, client, _msg, ctx) {
+function handleListSessions(ws, client, msg, ctx) {
   let sessions = ctx.sessions.sessionManager.listSessions()
   if (isBoundClient(client)) {
     sessions = sessions.filter(s => s.sessionId === client.boundSessionId)
   }
-  ctx.transport.send(ws, { type: 'session_list', sessions })
+  ctx.transport.send(ws, { type: 'session_list', sessions, ...(msg.requestId ? { requestId: msg.requestId } : {}) })
 }
 
 const pendingDeviceSelections = new WeakMap()
@@ -552,6 +552,7 @@ function handleSubscribeSessions(ws, client, msg, ctx) {
   ctx.transport.send(ws, {
     type: 'subscriptions_updated',
     subscribedSessionIds: [...client.subscribedSessionIds],
+    ...(msg.requestId ? { requestId: msg.requestId } : {}),
   })
   for (const sid of newlySubscribed) {
     ctx.transport.sendSessionInfo(ws, sid)
