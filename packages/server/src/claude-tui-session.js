@@ -7195,10 +7195,10 @@ export class ClaudeTuiSession extends BaseSession {
 
   _onPermissionModeChanged(mode) {
     if (!this._permissionModeFile) {
-      if (this._term && this._port && this._hookSecret && !this.skipPermissions) {
+      if ((this._term || this._spawnInFlight) && this._port && this._hookSecret && !this.skipPermissions) {
         // Startup can continue after its initial write failed. Without a
         // sidecar path the running hook can only use its spawn-time mode.
-        log.warn('Permission mode change failed because the running hook has no mode sidecar')
+        log.warn('Permission mode change failed because the provider hook has no mode sidecar')
         return false
       }
       log.info(`Permission mode changed to ${mode} (no sidecar — hook script not active)`)

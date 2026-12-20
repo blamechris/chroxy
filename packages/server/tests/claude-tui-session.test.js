@@ -9394,10 +9394,18 @@ describe('ClaudeTuiSession — atomic permission-mode sidecar write (#5334)', ()
     const write = mock.method(session, '_writePermissionModeSidecarAtomic', () => {
       throw new Error('fixture initial write failure')
     })
+    const originalSpawn = session._spawnPty.bind(session)
+    const spawn = mock.method(session, '_spawnPty', (...args) => {
+      assert.equal(session._term, null)
+      assert.equal(session.setPermissionMode('approve'), false, 'the mode is fenced while the PTY starts')
+      assert.equal(session.permissionMode, 'acceptEdits')
+      return originalSpawn(...args)
+    })
     try {
       await session.start()
     } finally {
       write.mock.restore()
+      spawn.mock.restore()
     }
     assert.ok(session._term)
     assert.equal(session._permissionModeFile, null)
