@@ -42,7 +42,7 @@ export const SERVER_VERSION = '0.1.0'
 // when readOnly, so "read-only" is enforced by the dispatch gate, not merely
 // by which tools got advertised (an MCP host could in principle call an
 // un-advertised tool name).
-const MUTATION_TOOL_NAMES = new Set(['chroxy_create_session', 'chroxy_send_input', 'chroxy_interrupt_session', 'chroxy_set_thinking_level', 'chroxy_respond_permission'])
+const MUTATION_TOOL_NAMES = new Set(['chroxy_create_session', 'chroxy_send_input', 'chroxy_interrupt_session', 'chroxy_set_thinking_level', 'chroxy_respond_permission', 'chroxy_set_permission_mode', 'chroxy_close_session'])
 
 function logToStderr(...args) {
   console.error(`[${SERVER_NAME}]`, ...args)
@@ -133,6 +133,22 @@ const TOOLS = {
     async handler(client, args) {
       const ack = await client.sendInput(args.sessionId, args.data, { clientMessageId: args.clientMessageId, acknowledgeModelMismatch: args.acknowledgeModelMismatch })
       return textResult(ack)
+    },
+  },
+
+  chroxy_set_permission_mode: {
+    description: 'Set approve, acceptEdits, or plan on a session created by this MCP process. Returns applied when the daemon confirms its recorded mode, rejected when refused, or uncertain when the reply is lost. Check chroxy_list_sessions before retrying an uncertain result.',
+    argsSchema: z.object({ sessionId: SessionId, mode: PermissionMode }).strict(),
+    async handler(client, args) {
+      return textResult(await client.setPermissionMode(args.sessionId, args.mode))
+    },
+  },
+
+  chroxy_close_session: {
+    description: 'Close an idle session created by this MCP process. The daemon may archive it and remove its worktree. It refuses a running session, the last remaining session, or a worktree with unsaved work. Returns closed when the daemon confirms removal, rejected when refused, or uncertain when the reply is lost. Check chroxy_list_sessions before retrying.',
+    argsSchema: z.object({ sessionId: SessionId }).strict(),
+    async handler(client, args) {
+      return textResult(await client.closeSession(args.sessionId))
     },
   },
 

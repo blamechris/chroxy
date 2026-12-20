@@ -7,9 +7,13 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { WsServer as _WsServer } from '../../src/ws-server.js'
 import { AgentControlClient } from '../../src/agent-control/client.js'
-import { createMockSessionManager } from '../test-helpers.js'
+import { createAgentControlMcpServer } from '../../src/agent-control/mcp-server.js'
+import { PermissionManager, wirePermissionManager } from '../../src/permission-manager.js'
+import { createMockSession, createMockSessionManager } from '../test-helpers.js'
 
 class EncryptedWsServer extends _WsServer {
   constructor(opts = {}) {
@@ -30,6 +34,113 @@ describe('AgentControlClient against a real encrypted WsServer', () => {
   afterEach(async () => {
     if (client) { try { await client.close() } catch { /* already closed */ } client = null }
     if (server) { try { server.close() } catch { /* already closed */ } server = null }
+  })
+
+  it('drives an entire owned session through MCP and the real encrypted daemon', async (t) => {
+    const { manager, sessionsMap } = createMockSessionManager([
+      { id: 'human-session', name: 'Human session', cwd: '/tmp', provider: 'claude-sdk' },
+    ])
+    const pm = new PermissionManager({ cwd: '/tmp' })
+    t.after(() => pm.destroy())
+    const sessionId = 'agent-session'
+    const provider = createMockSession()
+    wirePermissionManager(provider, pm)
+    provider.respondToPermission = (id, decision) => pm.respondToPermission(id, decision)
+    for (const event of ['permission_request', 'permission_resolved']) {
+      provider.on(event, (data) => manager.emit('session_event', { sessionId, event, data }))
+    }
+    let permission
+    provider.sendMessage = (text, _attachments, options) => {
+      assert.equal(text, 'fixture work')
+      options.onInputAdmission({ status: 'accepted', delivery: 'dispatch_started' })
+      permission = pm.handlePermission('Read', { file_path: '/tmp/fixture.txt' }, undefined, provider.permissionMode)
+    }
+    manager.createSession = ({ name, permissionMode }) => {
+      provider.permissionMode = permissionMode
+      sessionsMap.set(sessionId, { session: provider, name, cwd: '/tmp', provider: 'claude-sdk' })
+      return sessionId
+    }
+    let unsaved = true
+    manager.destroySessionLocked = async (id, { requireCleanWorktree }) => {
+      if (unsaved && requireCleanWorktree) {
+        throw Object.assign(new Error('Unsaved fixture work'), { code: 'UNSAVED_WORKTREE_WORK' })
+      }
+      return sessionsMap.delete(id)
+    }
+
+    server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 1000, silent: true })
+    await client.connect()
+    assert.equal(client.daemonInfo.encryption, 'required')
+    const { mcp } = createAgentControlMcpServer({ clientManager: { get: async () => client } })
+    const sdk = new Client({ name: 'lifecycle-fixture', version: '1' })
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair()
+    t.after(async () => {
+      await sdk.close()
+      await mcp.close()
+    })
+    await mcp.connect(serverTransport)
+    await sdk.connect(clientTransport)
+    const call = async (operation, args = {}) => {
+      const result = await sdk.callTool({ name: `chroxy_${operation}`, arguments: args })
+      assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent))
+      return result.structuredContent
+    }
+
+    for (const [operation, fields] of [['set_permission_mode', { mode: 'acceptEdits' }], ['close_session', {}]]) {
+      assert.equal((await call(operation, { sessionId: 'human-session', ...fields })).reason, 'not_owned')
+    }
+    const created = await call('create_session', { name: 'Agent session', provider: 'claude-sdk' })
+    assert.equal(created.sessionId, sessionId)
+    assert.equal(provider.permissionMode, 'approve')
+    assert.deepEqual(await call('set_permission_mode', { sessionId, mode: 'acceptEdits' }),
+      { status: 'applied', sessionId, mode: 'acceptEdits' })
+    assert.equal(provider.permissionMode, 'acceptEdits')
+    assert.equal((await call('set_permission_mode', { sessionId, mode: 'plan' })).code, 'CAPABILITY_NOT_SUPPORTED')
+    assert.equal((await call('set_permission_mode', { sessionId, mode: 'approve' })).status, 'applied')
+
+    const { cursor } = await call('get_events', { sessionId })
+    assert.equal((await call('send_input', { sessionId, data: 'fixture work' })).status, 'accepted')
+    const observed = await call('get_events', { sessionId, cursor, waitMs: 1000 })
+    const prompt = observed.events.find((event) => event.type === 'permission_request')
+    assert.equal(prompt?.data.tool, 'Read')
+    const answer = await call('respond_permission', { sessionId, requestId: prompt.data.requestId, decision: 'deny' })
+    assert.equal(answer.decision, 'deny')
+    assert.equal((await permission).behavior, 'deny')
+
+    provider.isRunning = true
+    assert.equal((await call('close_session', { sessionId })).code, 'SESSION_RUNNING')
+    assert.ok(manager.getSession(sessionId))
+    provider.isRunning = false
+    assert.equal((await call('close_session', { sessionId })).code, 'UNSAVED_WORKTREE_WORK')
+    assert.ok(manager.getSession(sessionId))
+    const beforeClose = await call('get_events', { sessionId })
+    unsaved = false
+    assert.deepEqual(await call('close_session', { sessionId }), { status: 'closed', sessionId })
+    const afterClose = await call('get_events', { sessionId, cursor: beforeClose.cursor })
+    assert.ok(afterClose.events.some((event) => event.type === 'session_destroyed'))
+    assert.deepEqual((await call('list_sessions')).sessions.map((row) => row.sessionId), ['human-session'])
+    assert.equal((await call('close_session', { sessionId })).reason, 'not_owned')
+  })
+
+  it('refuses to close the last session and refuses to send on an older daemon', async () => {
+    const sessionId = 'last-session'
+    const { manager, sessionsMap } = createMockSessionManager([
+      { id: sessionId, name: 'Last session', cwd: '/tmp', provider: 'claude-sdk' },
+    ])
+    manager.destroySessionLocked = async (id) => sessionsMap.delete(id)
+    server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 1000, silent: true, ownedSessions: new Set([sessionId]) })
+    await client.connect()
+    assert.equal((await client.closeSession(sessionId)).code, 'LAST_SESSION')
+    assert.ok(manager.getSession(sessionId))
+
+    client._daemonMeta.capabilities.sessionActionAckV1 = false
+    client._send = () => assert.fail('an older daemon must not receive a session mutation')
+    assert.equal((await client.closeSession(sessionId)).reason, 'daemon_unsupported')
+    assert.equal((await client.setPermissionMode(sessionId, 'acceptEdits')).reason, 'daemon_unsupported')
   })
 
   it('connects, lists sessions, sends input, and observes the resulting event via a long-poll', async () => {

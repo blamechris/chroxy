@@ -269,6 +269,7 @@ const APP_ONLY = new Set<string>([
 // short-lived socket), so neither client's main switch covers them. Mirrors
 // handler-coverage's INTENTIONALLY_UNHANDLED.
 const UNHANDLED_BY_DESIGN = new Set<string>([
+  'session_action_ack', // direct reply used by agent-control; dashboard and app use session broadcasts
   // rate_limited — now handled in both clients' switch (#6334): a system throttle
   // notice (handleRateLimited), with a both-clients SWITCH_FIXTURES entry. Removed
   // from this set (it has a real handler + contract fixture now).

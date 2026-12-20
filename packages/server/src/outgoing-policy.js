@@ -66,7 +66,7 @@ export const BOUND_OUTGOING_ALLOWED = Object.freeze([
   'permission_request', 'permission_resolved', 'plan_ready', 'plan_started', 'pong',
   'prompt_evaluator_changed', 'prompt_evaluator_skip_pattern_changed', 'provider_runtime_info',
   'push_token_error', 'rate_limited', 'references_result', 'result', 'server_error',
-  'server_shutdown', 'session_activity', 'session_cost_threshold_crossed', 'session_error',
+  'server_shutdown', 'session_action_ack', 'session_activity', 'session_cost_threshold_crossed', 'session_error',
   'session_list', 'session_persist_failed', 'session_pr_status', 'session_pr_threads',
   'session_preamble_changed', 'session_restore_failed', 'session_status', 'session_stopped', 'session_timeout',
   'session_updated', 'session_usage', 'session_warning', 'skill_activated', 'skill_changed',

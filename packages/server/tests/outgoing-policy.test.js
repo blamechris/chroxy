@@ -279,4 +279,20 @@ describe('what a session-scoped connection is sent, over a real socket', () => {
     assert.ok(all.includes('own session status'))
     assert.equal(all.includes('other session status'), false)
   })
+
+  it('acknowledges a permission mode change directly to the bound session requester', async () => {
+    const port = await start()
+    const scoped = pm.validatePairing(pm.generateBoundPairing('session-1').pairingId).sessionToken
+    const guest = await authed(port, scoped)
+    const owner = await authed(port, 'primary-tok')
+    guest.ws.send(JSON.stringify({
+      type: 'set_permission_mode', sessionId: 'session-1', mode: 'acceptEdits',
+      requestId: 'fixture-mode-request', requestAck: true,
+    }))
+    const ack = await waitFor(() => guest.messages.find((msg) => msg.type === 'session_action_ack'), { label: 'bound mode ack' })
+    assert.equal(ack.requestId, 'fixture-mode-request')
+    assert.equal(ack.sessionId, 'session-1')
+    await waitFor(() => owner.messages.find((msg) => msg.type === 'permission_mode_changed' && msg.mode === 'acceptEdits'), { label: 'owner sees mode broadcast' })
+    assert.equal(owner.messages.some((msg) => msg.requestId === ack.requestId), false)
+  })
 })

@@ -86,12 +86,13 @@ describe('MCP stdio: real `chroxy agent-control --stdio` CLI entrypoint', () => 
     }
   })
 
-  it('read-write mode: lists all eight tools and round-trips a daemon_info + list_sessions call', async () => {
+  it('read-write mode lists the complete tool roster and round-trips info and list calls', async () => {
     const { client, transport } = await connectSdkClient()
     try {
       const { tools } = await client.listTools()
       const names = tools.map((t) => t.name).sort()
       assert.deepEqual(names, [
+        'chroxy_close_session',
         'chroxy_create_session',
         'chroxy_daemon_info',
         'chroxy_get_events',
@@ -99,6 +100,7 @@ describe('MCP stdio: real `chroxy agent-control --stdio` CLI entrypoint', () => 
         'chroxy_list_sessions',
         'chroxy_respond_permission',
         'chroxy_send_input',
+        'chroxy_set_permission_mode',
         'chroxy_set_thinking_level',
       ])
 

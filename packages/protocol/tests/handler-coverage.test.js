@@ -69,6 +69,7 @@ const INTENTIONALLY_UNHANDLED = new Set([
   'status',             // sent on every connect (ws-history.js: { type: 'status', connected: true }) but no client case reads it — server_status is the active status frame
   // 'error' removed — both handlers now implement case 'error': (PR #2742)
   'session_destroyed',  // ack handled via session_list refresh, no dedicated case needed
+  'session_action_ack', // request/reply for agent-control; UI still uses broadcasts
   // rate_limited — now handled in both clients' switch (#6334): a system throttle notice.
   'extension_message',  // extension framework, routed to extension handlers not main switch
   'stdin_dropped_totals', // #3544 transient counter event — surface is the SessionInfo.stdinForwardingDisabled flag from session_list (#3567/#3593), not the wire event; live counter consumers tracked in #3573

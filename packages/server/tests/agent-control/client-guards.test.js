@@ -124,34 +124,31 @@ describe('permission routing (real server-side resolver)', () => {
     const { manager, sessionsMap } = createMockSessionManager([{ id: 'perm-a', cwd: '/tmp', provider: 'claude-sdk' }])
     const pending = new Set(['same-request'])
     const calls = []
-    let confirmationTimer
+    let resolution
     sessionsMap.get('perm-a').session.respondToPermission = (requestId, decision) => {
       calls.push([requestId, decision])
       if (!pending.delete(requestId)) return false
-      confirmationTimer = setTimeout(() => manager.emit('session_event', { sessionId: 'perm-a', event: 'permission_resolved', data: { requestId, decision, reason: 'user' } }), 40)
+      resolution = { requestId, decision, reason: 'user' }
       return true
     }
     server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
     const port = await startServerAndGetPort(server)
-    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 250, silent: true, ownedSessions: new Set(['perm-a']) })
+    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 5000, silent: true, ownedSessions: new Set(['perm-a']) })
     await client.connect()
-    try {
-      const first = await client.getEvents('perm-a')
-      const waiting = client.getEvents('perm-a', { cursor: first.cursor, waitMs: 500 })
-      manager.emit('session_event', { sessionId: 'perm-a', event: 'permission_request', data: { requestId: 'same-request', tool: 'Read', input: { file_path: '/tmp/fixture' }, remainingMs: 5000, floored: false, explicitConsent: false, nonDelegable: false } })
-      assert.ok((await waiting).events.some((e) => e.type === 'permission_request'))
+    const cursor = (await client.getEvents('perm-a')).cursor
+    const waiting = client.getEvents('perm-a', { cursor, waitMs: 5000 })
+    manager.emit('session_event', { sessionId: 'perm-a', event: 'permission_request', data: { requestId: 'same-request', tool: 'Read', input: { file_path: '/tmp/fixture' }, remainingMs: 15000, floored: false, explicitConsent: false, nonDelegable: false } })
+    assert.ok((await waiting).events.some((e) => e.type === 'permission_request'))
 
-      const responses = await Promise.all([
-        client.respondPermission('perm-a', 'same-request', 'allow'),
-        client.respondPermission('perm-a', 'same-request', 'deny'),
-      ])
-      assert.equal(responses[0].status, 'resolved', 'the first caller must retain the provider confirmation')
-      assert.equal(responses[1].status, 'rejected', 'the second concurrent call must be refused before any I/O')
-      assert.equal(responses[1].reason, 'already_in_flight')
-      assert.deepEqual(calls, [['same-request', 'allow']], 'the provider must only ever see the FIRST caller\'s decision')
-    } finally {
-      clearTimeout(confirmationTimer)
-    }
+    const firstReply = client.respondPermission('perm-a', 'same-request', 'allow')
+    const duplicate = await client.respondPermission('perm-a', 'same-request', 'deny')
+    assert.equal(duplicate.status, 'rejected', 'the second concurrent call must be refused before any I/O')
+    assert.equal(duplicate.reason, 'already_in_flight')
+
+    await waitFor(() => resolution, 'the first caller\'s decision at the provider')
+    manager.emit('session_event', { sessionId: 'perm-a', event: 'permission_resolved', data: resolution })
+    assert.equal((await firstReply).status, 'resolved', 'the first caller must retain the provider confirmation')
+    assert.deepEqual(calls, [['same-request', 'allow']], 'the provider must only ever see the FIRST caller\'s decision')
   })
 })
 

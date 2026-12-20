@@ -1,6 +1,6 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
@@ -29,6 +29,34 @@ function manager() {
 }
 
 describe('destroySession when a step throws (#9034)', () => {
+  it('keeps a session visible if a guarded close finds unsaved work', async () => {
+    const { mgr, session } = manager()
+    let unsaved = true
+    mgr.hasUnsavedWorktreeWork = (id) => {
+      assert.equal(id, 's1')
+      assert.equal(mgr.isSessionLocked(id), true, 'check inside the mutation lock')
+      return unsaved
+    }
+    await assert.rejects(mgr.destroySessionLocked('s1', { requireCleanWorktree: true }), { code: 'UNSAVED_WORKTREE_WORK' })
+    assert.ok(mgr.getSession('s1'))
+    assert.equal(session.destroyCalls, 0)
+    unsaved = false
+    assert.equal(await mgr.destroySessionLocked('s1', { requireCleanWorktree: true }), true)
+    assert.equal(session.destroyCalls, 1)
+  })
+
+  it('leaves the worktree directory intact when Git refuses a guarded removal', async () => {
+    const { mgr } = manager()
+    const worktree = mkdtempSync(join(tmpdir(), 'chroxy-guarded-close-'))
+    dirs.push(worktree)
+    const file = join(worktree, 'keep.txt')
+    writeFileSync(file, 'fixture work')
+    Object.assign(mgr.getSession('s1'), { worktreePath: worktree, worktreeRepoDir: join(worktree, 'absent-repo') })
+    mgr.hasUnsavedWorktreeWork = () => false
+    assert.equal(await mgr.destroySessionLocked('s1', { requireCleanWorktree: true }), true)
+    assert.ok(existsSync(file))
+  })
+
   it('a throwing session_event listener does not strand the session', () => {
     const { mgr, session } = manager()
     mgr._history.closePendingStreams = () => ['m1']

@@ -1079,6 +1079,12 @@ export const ServerSessionActivitySchema = z.object({
 // errors). `.passthrough()` because the control-room path spreads open-ended
 // `correlate(msg)` correlation fields onto the envelope (mirrors auth_ok's
 // passthrough rationale) — the named fields document the stable contract.
+/** A direct acknowledgment of a completed session mutation, separate from broadcasts. */
+export const ServerSessionActionAckSchema = z.object({
+    type: z.literal('session_action_ack'),
+    requestId: z.string().min(1).max(128),
+    sessionId: z.string().min(1).max(256),
+});
 export const ServerSessionErrorSchema = z.object({
     type: z.literal('session_error'),
     message: z.string(),

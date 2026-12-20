@@ -1606,6 +1606,12 @@ export declare const ServerSessionActivitySchema: z.ZodObject<{
     isBusy: z.ZodBoolean;
     lastCost: z.ZodNullable<z.ZodNumber>;
 }, z.core.$strip>;
+/** A direct acknowledgment of a completed session mutation, separate from broadcasts. */
+export declare const ServerSessionActionAckSchema: z.ZodObject<{
+    type: z.ZodLiteral<"session_action_ack">;
+    requestId: z.ZodString;
+    sessionId: z.ZodString;
+}, z.core.$strip>;
 export declare const ServerSessionErrorSchema: z.ZodObject<{
     type: z.ZodLiteral<"session_error">;
     message: z.ZodString;

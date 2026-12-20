@@ -865,6 +865,7 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     // that lacks this flag: an older daemon would create the session and never
     // echo, orphaning it behind a timeout.
     createRequestIdV1: true,
+    sessionActionAckV1: true,
     // #5986 (epic #5982) — the embedded user-shell terminal is available to THIS
     // client: the server has it enabled (userShell.enabled) AND this connection
     // holds the primary token. Both conditions of the create gate are reflected

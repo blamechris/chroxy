@@ -337,7 +337,11 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
       }
 
       if (msg.mode === 'plan' && !entry.session.constructor.capabilities?.planMode) {
-        sendSessionError(ws, ctx, 'This provider does not support plan mode')
+        if (msg.requestAck) {
+          sendError(ws, msg.requestId, 'CAPABILITY_NOT_SUPPORTED', 'This provider does not support plan mode', undefined, ctx)
+        } else {
+          sendSessionError(ws, ctx, 'This provider does not support plan mode')
+        }
         return
       }
       // #7825 — reject unsupported adapter/mode combinations before the Auto
@@ -461,7 +465,12 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
           })
         }
         ctx.transport.broadcastToSession(permModeSessionId, { type: 'permission_mode_changed', mode: msg.mode })
+        if (msg.requestAck && msg.requestId && permModeSessionId) {
+          ctx.transport.send(ws, { type: 'session_action_ack', requestId: msg.requestId, sessionId: permModeSessionId })
+        }
       }
+    } else if (msg.requestAck) {
+      sendError(ws, msg.requestId, 'SESSION_NOT_FOUND', 'Session is unavailable', undefined, ctx)
     }
   } else {
     log.warn(`Rejected invalid permission mode from ${client.id}: ${JSON.stringify(msg.mode)}`)
