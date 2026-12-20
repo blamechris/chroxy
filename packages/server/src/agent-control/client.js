@@ -94,13 +94,9 @@ const ALLOWED_PERMISSION_DECISIONS = new Set(['allow', 'deny'])
 export const CLIENT_MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 export const RESERVED_CLIENT_MESSAGE_IDS = new Set(['thinking', 'pending', 'queued', 'null', 'undefined', '__proto__', 'constructor', 'prototype'])
 
-// (kind of the one in-flight serialized op) -> the reply type(s) that
-// satisfy it. `list_sessions`/`create_session`/`subscribe_sessions` have NO
-// requestId on the wire, so this connection serializes them (see
-// `_runSerial`) and matches strictly by kind -> allowed reply type, never by
-// "any reply of a type ANY pending kind might accept" (that OR-precedence
-// bug let a stray `session_list` broadcast satisfy a pending `create_session`
-// op).
+// Reply types that may settle an operation in the shared serial queue.
+// Match the active operation's type first, then apply its request-ID filter
+// when the operation has one.
 const SERIAL_REPLY_TYPES = {
   list_sessions: ['session_list'],
   create_session: ['session_switched', 'session_error'],
@@ -1436,9 +1432,10 @@ export class AgentControlClient extends EventEmitter {
    * @param {string} kind - a SERIAL_REPLY_TYPES key
    * @param {number} timeoutMs
    * @param {() => void} sendFn
-   * @param {{ accept?: (msg: object) => boolean }} [opts] - `accept` narrows
-   *   which reply of an accepted TYPE may settle this op (see createSession's
-   *   re-home filter); a frame it rejects is left for the op to keep waiting.
+   * @param {{ accept?: (msg: object) => boolean, closeOnTimeout?: boolean }} [opts]
+   *   `accept` can narrow which replies of the expected type may settle the
+   *   request. `closeOnTimeout` defaults to true. Correlated roster requests
+   *   can keep the connection open because they ignore late replies.
    */
   _runSerial(kind, timeoutMs, sendFn, { accept, closeOnTimeout = true } = {}) {
     const run = () => new Promise((resolve, reject) => {
@@ -1458,9 +1455,7 @@ export class AgentControlClient extends EventEmitter {
         reject(err)
       }
     })
-    // Chain so a second caller's op waits for the first to resolve/timeout —
-    // list_sessions/create_session/subscribe_sessions have no requestId, so
-    // this connection only ever has ONE such op in flight (see class doc).
+    // Keep one operation from this queue in flight per connection.
     const chained = this._serialQueue.then(run, run)
     this._serialQueue = chained.catch(() => {})
     return chained
