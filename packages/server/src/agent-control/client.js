@@ -1204,7 +1204,7 @@ export class AgentControlClient extends EventEmitter {
         })
       }, timeoutMs)
       // Registered BEFORE the send below.
-      this._pendingPermissionResponses.set(requestId, { sessionId, resolve, timer })
+      this._pendingPermissionResponses.set(requestId, { sessionId, requestedDecision: decision, resolve, timer })
     })
 
     try {
@@ -1636,7 +1636,11 @@ export class AgentControlClient extends EventEmitter {
         this._pendingPermissionResponses.delete(msg.requestId)
         clearTimeout(pending.timer)
         const status = msg.type === 'permission_resolved' ? 'resolved' : msg.type === 'permission_expired' ? 'expired' : 'rejected'
-        pending.resolve({ status, requestId: msg.requestId, sessionId: pending.sessionId, decision: msg.decision, detail: msg })
+        const result = { status, requestId: msg.requestId, sessionId: pending.sessionId, decision: msg.decision, detail: msg }
+        if (status === 'resolved') {
+          result.decisionMatched = msg.decision === pending.requestedDecision
+        }
+        pending.resolve(result)
       }
     } else if (msg.type === 'history_replay_start' && msg.sessionId) {
       this._replayingSessions.add(msg.sessionId)
