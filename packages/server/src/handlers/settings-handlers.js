@@ -442,19 +442,17 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
         // regardless of the real previous mode (Copilot review on PR #3730).
         // Reuse `previousMode` from above (line 203) — same source of truth.
         entry.session.setPermissionMode(msg.mode)
-        // #3729: setPermissionMode silently rejects mid-turn changes (and
-        // same-mode no-ops). Use the post-call value as ground truth — if
-        // the session is still on the previous mode, the call was rejected
-        // and we must not broadcast a misleading `permission_mode_changed`.
+        // Mid-turn changes and failed provider updates can leave the mode
+        // unchanged. Use the post-call value to decide whether to broadcast.
         // Pre-fix the dashboard's optimistic update + this unconditional
         // broadcast both confirmed an "auto" switch that never landed,
         // leaving the user staring at fresh prompts in supposed bypass mode.
         const actualMode = entry.session.permissionMode
         if (actualMode !== msg.mode) {
           // #4828: session-scoped (single-session fallback).
-          ;sessionLogger(permModeSessionId).warn(`set_permission_mode rejected (session busy or no-op): requested ${msg.mode}, still ${actualMode}`)
+          _pmLog.warn(`set_permission_mode did not apply: requested ${msg.mode}, still ${actualMode}`)
           sendError(ws, msg?.requestId, 'PERMISSION_MODE_NOT_APPLIED',
-            `Permission mode change to '${msg.mode}' was not applied (session busy or already in that mode).`,
+            `Permission mode change to '${msg.mode}' was not applied. Current mode: '${actualMode}'.`,
             undefined, ctx)
           return
         }

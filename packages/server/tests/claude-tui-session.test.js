@@ -5559,15 +5559,7 @@ describe('ClaudeTuiSession', () => {
       rmSync(sinkDir, { recursive: true, force: true })
     })
 
-    it('setPermissionMode swallows sidecar write failures (instance state still updates)', () => {
-      // Production failure mode: disk fills mid-session, or a tmpdir
-      // remount changes permissions. setPermissionMode must NOT throw
-      // out to its caller (the WS handler) — the handler treats a throw
-      // as session-fatal. Verify both that:
-      //   (a) the call returns without throwing, and
-      //   (b) instance permissionMode still reflects the requested mode
-      //       (super.setPermissionMode updates state before the file
-      //       write, so the in-process bookkeeping is still consistent).
+    it('setPermissionMode refuses a failed sidecar write without throwing', () => {
       const sinkParent = mkdtempSync(join(tmpdir(), 'chroxy-tui-perm-fail-'))
       session = new ClaudeTuiSession({ cwd: '/tmp', skillsDir: emptySkillsDir, repoSkillsDir: null })
       // Point sidecar at a path whose PARENT directory doesn't exist.
@@ -5577,11 +5569,8 @@ describe('ClaudeTuiSession', () => {
       session.permissionMode = 'approve'
       session._term = { write: () => {}, kill: () => {} }
 
-      // Must not throw.
-      session.setPermissionMode('auto')
-
-      assert.equal(session.permissionMode, 'auto',
-        'instance state updated even though sidecar write failed')
+      assert.equal(session.setPermissionMode('auto'), false)
+      assert.equal(session.permissionMode, 'approve')
       rmSync(sinkParent, { recursive: true, force: true })
     })
   })
@@ -9377,6 +9366,51 @@ describe('ClaudeTuiSession — atomic permission-mode sidecar write (#5334)', ()
     session._onPermissionModeChanged('plan')
     assert.equal(spy.mock.callCount(), 1, 'update path must use the atomic helper')
     assert.deepEqual(spy.mock.calls[0].arguments, [session._permissionModeFile, 'plan'])
+  })
+
+  it('keeps the effective mode when a sidecar update fails and can retry', () => {
+    session = makeSession()
+    session._permissionModeFile = join(dir, 'permission-mode')
+    session.permissionMode = 'acceptEdits'
+    writeFileSync(session._permissionModeFile, session.permissionMode)
+    const write = mock.method(session, '_writePermissionModeSidecarAtomic', () => {
+      throw new Error('fixture write failure')
+    })
+    try {
+      assert.equal(session.setPermissionMode('approve'), false)
+      assert.equal(session.permissionMode, 'acceptEdits')
+      assert.equal(readFileSync(session._permissionModeFile, 'utf8'), 'acceptEdits')
+    } finally {
+      write.mock.restore()
+    }
+    assert.equal(session.setPermissionMode('approve'), true)
+    assert.equal(session.permissionMode, 'approve')
+    assert.equal(readFileSync(session._permissionModeFile, 'utf8'), 'approve')
+  })
+
+  it('rejects live mode changes when the initial sidecar write failed', async () => {
+    session = makeSession()
+    session.permissionMode = 'acceptEdits'
+    const write = mock.method(session, '_writePermissionModeSidecarAtomic', () => {
+      throw new Error('fixture initial write failure')
+    })
+    const originalSpawn = session._spawnPty.bind(session)
+    const spawn = mock.method(session, '_spawnPty', (...args) => {
+      assert.equal(session._term, null)
+      assert.equal(session.setPermissionMode('approve'), false, 'the mode is fenced while the PTY starts')
+      assert.equal(session.permissionMode, 'acceptEdits')
+      return originalSpawn(...args)
+    })
+    try {
+      await session.start()
+    } finally {
+      write.mock.restore()
+      spawn.mock.restore()
+    }
+    assert.ok(session._term)
+    assert.equal(session._permissionModeFile, null)
+    assert.equal(session.setPermissionMode('approve'), false)
+    assert.equal(session.permissionMode, 'acceptEdits')
   })
 
   it('the initial sidecar write at start() uses the atomic helper', async () => {
