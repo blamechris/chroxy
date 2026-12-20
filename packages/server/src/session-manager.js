@@ -3147,8 +3147,10 @@ export class SessionManager extends EventEmitter {
    */
   _removeWorktree(worktreePath, repoDir, sessionId, { force = true } = {}) {
     try {
-      const flags = force ? ['--force'] : []
-      execFileSync(GIT, ['-C', repoDir, 'worktree', 'remove', ...flags, worktreePath], {
+      const args = ['-C', repoDir, 'worktree', 'remove']
+      if (force) args.push('--force')
+      args.push(worktreePath)
+      execFileSync(GIT, args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         encoding: 'utf-8',
       })
