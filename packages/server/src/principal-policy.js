@@ -826,7 +826,7 @@ export const PRINCIPAL_OUTGOING_DENIED = Object.freeze([
   'references_result', 'repo_events_delta', 'repo_events_snapshot', 'repo_list',
   'repo_runtime_config_snapshot', 'restore_archived_session_result', 'result',
   'retry_failed_restore_result', 'runner_status_snapshot', 'scheduled_tasks', 'search_results',
-  'server_mode', 'server_shutdown', 'server_status', 'session_activity', 'session_archive_policy_result',
+  'server_mode', 'server_shutdown', 'server_status', 'session_action_ack', 'session_activity', 'session_archive_policy_result',
   'session_context', 'session_cost_threshold_crossed', 'session_destroyed', 'session_list',
   'session_persist_failed', 'session_pr_status', 'session_pr_threads', 'session_preamble_changed',
   'session_preset_snapshot', 'session_restore_failed', 'session_role', 'session_status', 'session_stopped',

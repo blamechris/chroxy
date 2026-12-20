@@ -30,7 +30,7 @@ async function harness(readOnly, run) {
 }
 
 describe('MCP dispatch gate (in-memory transport, no real daemon)', () => {
-  it('read-only mode refuses all five mutation tools before any connection I/O', async () => {
+  it('read-only mode refuses every mutation tool before any connection I/O', async () => {
     await harness(true, async (sdk, count) => {
       for (const [name, args] of [
         ['chroxy_create_session', {}],
@@ -38,6 +38,8 @@ describe('MCP dispatch gate (in-memory transport, no real daemon)', () => {
         ['chroxy_interrupt_session', { sessionId: 's' }],
         ['chroxy_set_thinking_level', { sessionId: 's', level: 'high' }],
         ['chroxy_respond_permission', { sessionId: 's', requestId: 'r', decision: 'deny' }],
+        ['chroxy_close_session', { sessionId: 's' }],
+        ['chroxy_set_permission_mode', { sessionId: 's', mode: 'approve' }],
       ]) {
         const result = await sdk.callTool({ name, arguments: args })
         assert.equal(result.structuredContent.code, 'READ_ONLY_MODE', name)
@@ -51,6 +53,7 @@ describe('MCP dispatch gate (in-memory transport, no real daemon)', () => {
       for (const [name, args] of [
         ['chroxy_create_session', { provider: ' user-shell ' }],
         ['chroxy_create_session', { permissionMode: 'auto' }],
+        ['chroxy_set_permission_mode', { sessionId: 's', mode: 'auto' }],
         ['chroxy_create_session', { skipPermissions: true }],
         ['chroxy_send_input', { sessionId: 's', data: 'hello', clientMessageId: 'Thinking' }],
         ['chroxy_send_input', { sessionId: 's', data: 'hello', clientMessageId: 'has spaces' }],

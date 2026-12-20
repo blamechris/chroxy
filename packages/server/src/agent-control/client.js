@@ -608,6 +608,7 @@ export class AgentControlClient extends EventEmitter {
       capabilities: {
         inputContextV1: rawCaps.inputContextV1 === true,
         createRequestIdV1: rawCaps.createRequestIdV1 === true,
+        sessionActionAckV1: rawCaps.sessionActionAckV1 === true,
       },
     }
   }
@@ -635,10 +636,10 @@ export class AgentControlClient extends EventEmitter {
    * retried, so an uncertain outcome is reported as uncertain.
    * @param {string} type
    * @param {object} fields
-   * @param {{ replyType: string, timeoutMs?: number }} opts
+   * @param {{ replyType: string, timeoutMs?: number, acceptError?: boolean }} opts
    * @returns {Promise<object>}
    */
-  async request(type, fields, { replyType, timeoutMs = this._requestTimeoutMs }) {
+  async request(type, fields, { replyType, timeoutMs = this._requestTimeoutMs, acceptError = false }) {
     this._assertReady()
     const requestId = randomUUID()
     return new Promise((resolve, reject) => {
@@ -648,9 +649,14 @@ export class AgentControlClient extends EventEmitter {
       const done = (fn, v) => { clearTimeout(timer); this.removeListener('message', onMsg); this._pendingRequests.delete(abort); fn(v) }
       const timer = setTimeout(() => done(reject, new TimeoutError(type, timeoutMs)), timeoutMs)
       this._pendingRequests.add(abort)
-      const onMsg = (msg) => { if (msg?.type === replyType && msg.requestId === requestId) done(resolve, msg) }
+      const onMsg = (msg) => {
+        if (msg?.requestId !== requestId) return
+        if (msg.type === replyType || (acceptError && (msg.type === 'error' || msg.type === 'session_error'))) {
+          done(resolve, msg)
+        }
+      }
       this.on('message', onMsg)
-      try { this._send({ type, requestId, ...fields }) } catch (err) { done(reject, err) }
+      try { this._send({ ...fields, type, requestId }) } catch (err) { done(reject, err) }
     })
   }
 
@@ -661,6 +667,57 @@ export class AgentControlClient extends EventEmitter {
     })
     const sessions = Array.isArray(msg.sessions) ? msg.sessions.map((s) => this._annotateModelStatus(s)) : []
     return { sessions }
+  }
+
+  async setPermissionMode(sessionId, mode) {
+    this._assertMutationAllowed('setPermissionMode')
+    if (!['approve', 'acceptEdits', 'plan'].includes(mode)) {
+      throw new Error("setPermissionMode requires 'approve', 'acceptEdits', or 'plan'")
+    }
+    const result = await this._requestSessionAction('set_permission_mode', sessionId, { mode, requestAck: true })
+    return result.status === 'applied' ? { ...result, mode } : result
+  }
+
+  async closeSession(sessionId) {
+    this._assertMutationAllowed('closeSession')
+    const result = await this._requestSessionAction('destroy_session', sessionId)
+    if (result.status !== 'applied') return result
+    this._forgetSession(sessionId)
+    return { status: 'closed', sessionId }
+  }
+
+  async _requestSessionAction(type, sessionId, fields) {
+    this._assertReady()
+    if (typeof sessionId !== 'string' || !sessionId) throw new Error(`${type} requires sessionId`)
+    const ownershipRejection = this._ownershipRejection(sessionId, 'be changed')
+    if (ownershipRejection) return ownershipRejection
+    if (this._daemonMeta?.capabilities?.sessionActionAckV1 !== true) {
+      return { status: 'rejected', sessionId, reason: 'daemon_unsupported', message: 'Upgrade the daemon for confirmed session actions.' }
+    }
+
+    let reply
+    try {
+      reply = await this.request(type, { ...fields, sessionId }, { replyType: 'session_action_ack', acceptError: true })
+    } catch {
+      // The daemon may have completed the action before the reply was lost.
+      return { status: 'uncertain', sessionId, message: 'No confirmation received. Check the session roster before retrying.' }
+    }
+    if (reply.type !== 'session_action_ack') {
+      return { status: 'rejected', sessionId, code: reply.code, message: reply.message }
+    }
+    if (reply.sessionId !== sessionId) {
+      return { status: 'uncertain', sessionId, message: 'The daemon confirmed a different session. Check the session roster.' }
+    }
+    return { status: 'applied', sessionId }
+  }
+
+  _forgetSession(sessionId) {
+    this._ownedSessions.delete(sessionId)
+    this._modelExpectations.delete(sessionId)
+    this._subscribedSessionIds.delete(sessionId)
+    for (const [requestId, pending] of this._observedPermissions) {
+      if (pending.sessionId === sessionId) this._observedPermissions.delete(requestId)
+    }
   }
 
   /**
@@ -1638,6 +1695,8 @@ export class AgentControlClient extends EventEmitter {
         const status = msg.type === 'permission_resolved' ? 'resolved' : msg.type === 'permission_expired' ? 'expired' : 'rejected'
         pending.resolve({ status, requestId: msg.requestId, sessionId: pending.sessionId, decision: msg.decision, detail: msg })
       }
+    } else if (msg.type === 'session_destroyed' && msg.sessionId) {
+      this._forgetSession(msg.sessionId)
     } else if (msg.type === 'history_replay_start' && msg.sessionId) {
       this._replayingSessions.add(msg.sessionId)
     } else if (msg.type === 'history_replay_end' && msg.sessionId) {

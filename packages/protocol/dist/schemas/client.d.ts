@@ -410,6 +410,8 @@ export declare const SetPermissionModeSchema: z.ZodObject<{
         acceptEdits: "acceptEdits";
     }>;
     confirmed: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
+    requestAck: z.ZodOptional<z.ZodLiteral<true>>;
 }, z.core.$loose>;
 /**
  * #7730 — a BOUNDED string, not an enum.
@@ -827,6 +829,7 @@ export declare const CreateSessionSchema: z.ZodObject<{
 export declare const DestroySessionSchema: z.ZodObject<{
     type: z.ZodLiteral<"destroy_session">;
     sessionId: z.ZodString;
+    requestId: z.ZodOptional<z.ZodString>;
     force: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strip>;
 export declare const RenameSessionSchema: z.ZodObject<{
@@ -1746,6 +1749,8 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
         acceptEdits: "acceptEdits";
     }>;
     confirmed: z.ZodOptional<z.ZodBoolean>;
+    requestId: z.ZodOptional<z.ZodString>;
+    requestAck: z.ZodOptional<z.ZodLiteral<true>>;
 }, z.core.$loose>, z.ZodObject<{
     type: z.ZodLiteral<"set_thinking_level">;
     level: z.ZodNullable<z.ZodString & z.ZodType<string, string, z.core.$ZodTypeInternals<string, string>>>;
@@ -1965,6 +1970,7 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"destroy_session">;
     sessionId: z.ZodString;
+    requestId: z.ZodOptional<z.ZodString>;
     force: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"rename_session">;

@@ -9,7 +9,7 @@ import { authorizedFor } from '../connection-authority.js'
 import { isBoundClient } from '../environments/authority.js'
 import { isPrincipalClient, refusePrincipalHandler } from '../principal-policy.js'
 import { auditShellCreate } from '../shell-audit.js'
-import { validateCwdAllowed, broadcastFocusChanged, autoSubscribeOtherClients, buildSessionTokenMismatchPayload, sendSessionError, isSessionViewer, isUserShellSession, ALLOWED_PERMISSION_MODE_IDS } from '../handler-utils.js'
+import { validateCwdAllowed, broadcastFocusChanged, autoSubscribeOtherClients, buildSessionTokenMismatchPayload, sendError, sendSessionError, isSessionViewer, isUserShellSession, ALLOWED_PERMISSION_MODE_IDS } from '../handler-utils.js'
 import { getRegistryForProvider, resolveRosterProvider } from '../models.js'
 import { resolveDaemonDefaultProvider } from '../providers.js'
 import { CODEX_SANDBOX_MODES } from '../codex-session.js'
@@ -409,6 +409,9 @@ async function handleDestroySession(ws, client, msg, ctx) {
   // Principal branch: the target resolves through principalMaySee, never the host path.
   if (isPrincipalClient(client)) return refusePrincipalHandler(ws, client, msg, ctx, 'drive')
   const targetId = msg.sessionId
+  const reject = (code, message) => msg.requestId
+    ? sendError(ws, msg.requestId, code, message, undefined, ctx)
+    : sendSessionError(ws, ctx, message)
 
   if (client.boundSessionId && client.boundSessionId !== targetId) {
     ctx.transport.send(ws, {
@@ -417,23 +420,24 @@ async function handleDestroySession(ws, client, msg, ctx) {
         sessionManager: ctx.sessions.sessionManager,
         boundSessionId: client.boundSessionId,
       }),
+      ...(msg.requestId ? { requestId: msg.requestId } : {}),
     })
     return
   }
 
   const targetEntry = ctx.sessions.sessionManager.getSession(targetId)
   if (!targetEntry) {
-    sendSessionError(ws, ctx, `Session not found: ${targetId}`)
+    reject('SESSION_NOT_FOUND', `Session not found: ${targetId}`)
     return
   }
 
   if (ctx.sessions.sessionManager.listSessions().length <= 1) {
-    sendSessionError(ws, ctx, 'Cannot destroy the last session')
+    reject('LAST_SESSION', 'Cannot destroy the last session')
     return
   }
 
   if (ctx.sessions.sessionManager.isSessionLocked?.(targetId)) {
-    sendSessionError(ws, ctx, 'Session is being modified by another operation')
+    reject('SESSION_LOCKED', 'Session is being modified by another operation')
     return
   }
 
@@ -451,15 +455,18 @@ async function handleDestroySession(ws, client, msg, ctx) {
     if (msg.force === true) {
       log.warn(`Force-destroying session ${targetId} while isRunning=true (client ${client.id}) — bypassing #5695 busy guard`)
     } else {
-      sendSessionError(ws, ctx, 'Cannot destroy a session while it is running — interrupt it first, then delete.')
+      reject('SESSION_RUNNING', 'Cannot destroy a session while it is running — interrupt it first, then delete.')
       return
     }
   }
 
-  if (typeof ctx.sessions.sessionManager.destroySessionLocked === 'function') {
-    await ctx.sessions.sessionManager.destroySessionLocked(targetId, { isAuthorized: authorizedFor(ctx, client) })
-  } else {
-    ctx.sessions.sessionManager.destroySession(targetId)
+  const manager = ctx.sessions.sessionManager
+  const destroyed = typeof manager.destroySessionLocked === 'function'
+    ? await manager.destroySessionLocked(targetId, { isAuthorized: authorizedFor(ctx, client) })
+    : manager.destroySession(targetId)
+  if (destroyed === false) {
+    reject('SESSION_NOT_FOUND', `Session not found: ${targetId}`)
+    return
   }
   ctx.transport.clearPrimary(targetId)
 
@@ -495,6 +502,9 @@ async function handleDestroySession(ws, client, msg, ctx) {
 
   ctx.transport.broadcast({ type: 'session_destroyed', sessionId: targetId })
   ctx.transport.broadcastSessionList()
+  if (msg.requestId) {
+    ctx.transport.send(ws, { type: 'session_action_ack', requestId: msg.requestId, sessionId: targetId })
+  }
 }
 
 function handleRenameSession(ws, client, msg, ctx) {
