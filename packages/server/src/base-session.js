@@ -2165,14 +2165,19 @@ export class BaseSession extends EventEmitter {
     if (mode === this.permissionMode) {
       return false
     }
+    const previousMode = this.permissionMode
     this.permissionMode = mode
-    this._onPermissionModeChanged(mode)
+    if (this._onPermissionModeChanged(mode) === false) {
+      this.permissionMode = previousMode
+      return false
+    }
     return true
   }
 
   /**
    * #5374: protected hook fired by setPermissionMode() AFTER validation + the
-   * field is set, only when the mode actually changed. Default no-op;
+   * field is tentatively set. Return false if a synchronous provider update
+   * failed so the setter can restore the previous mode. Default no-op;
    * subclasses override with their provider-specific action (and their own
    * logging). JsonlSubprocessSession deliberately overrides the whole setter
    * to a no-op (it suppresses the field update too), so it does not use this.
