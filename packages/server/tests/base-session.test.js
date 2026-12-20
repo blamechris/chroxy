@@ -451,10 +451,11 @@ describe('BaseSession', () => {
       assert.deepEqual(s.getActiveManualSkills(), [])
     })
 
-    // #3209/#3246: the runtime-toggle capability defaults to false at
-    // BaseSession; only providers that rebuild the system prompt each
-    // turn (SdkSession) override to true. Other providers' WS
-    // handlers reject the toggle with `SKILL_TOGGLE_UNSUPPORTED`.
+    // #3209/#3246/#9826: the runtime-toggle gate reads the class's advertised
+    // `capabilities.skillToggle`; BaseSession advertises none, so it is false.
+    // Providers that rebuild the system prompt each turn (SdkSession, the BYOK
+    // family) advertise true. Other providers' WS handlers reject the toggle
+    // with `SKILL_TOGGLE_UNSUPPORTED`.
     it('supportsRuntimeSkillToggle defaults to false on BaseSession', () => {
       const s = new BaseSession({ cwd: '/tmp', skillsDir: dir, repoSkillsDir: null })
       assert.equal(s.supportsRuntimeSkillToggle(), false)

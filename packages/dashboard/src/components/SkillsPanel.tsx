@@ -25,8 +25,9 @@ import type { PendingCommunitySkill, PendingTrustGrant, SessionSkillInfo } from 
 
 export interface SkillsPanelProps {
   skills: SessionSkillInfo[] | undefined
-  // #3209/#3246: only providers that rebuild the system prompt each
-  // turn (Claude SDK) can honour mid-session toggles. Subprocess
+  // #3209/#3246/#9826: only providers that rebuild the system prompt each
+  // turn (Claude SDK, the BYOK family) can honour mid-session toggles; the
+  // daemon's gate reads the same advertised `skillToggle` capability. Subprocess
   // providers (Codex, Gemini, Claude CLI) snapshot the prompt at
   // session start. Default `false` so the panel is read-only on
   // unknown / older servers — operators see the skill list but the
@@ -69,6 +70,10 @@ export interface SkillsPanelProps {
   // TRUST_FLUSH_FAILED). Optional so older callers and tests that don't
   // surface in-flight state still work.
   pendingTrustGrants?: PendingTrustGrant[]
+  // #9826: manual skills whose toggle the daemon refused, skill name -> reason.
+  // Rendered as a note beside the skill (same `.skills-panel-note` style as the
+  // provider-wide note) so a refusal is not only an error toast.
+  refusedToggles?: Record<string, string>
   onClose: () => void
 }
 
@@ -150,6 +155,7 @@ export function SkillsPanel({
   onGrantTrust,
   capabilities,
   pendingTrustGrants,
+  refusedToggles,
   onClose,
 }: SkillsPanelProps) {
   // A popover, not a modal dialog (#9775): it hangs off the header menu, has no
@@ -415,6 +421,11 @@ export function SkillsPanel({
                       checkbox — same defense as MismatchFlag. */}
                   <AcceptTrustButton name={s.name} />
                 </div>
+                {refusedToggles?.[s.name] && (
+                  <p className="skills-panel-note" role="status" data-testid={`skill-toggle-refused-${s.name}`}>
+                    {refusedToggles[s.name]}
+                  </p>
+                )}
                 <SkillMeta skill={s} />
               </li>
             ))}

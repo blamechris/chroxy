@@ -415,6 +415,40 @@ export function consumePendingTrustGrant(requestId: string): PendingTrustGrant |
   return entry;
 }
 
+// #9826: skill toggle requests in flight, requestId -> skill. The daemon's
+// SKILL_TOGGLE_UNSUPPORTED error names no skill, so the client remembers which
+// skill each request was for to show the refusal beside it. Bounded like the
+// trust-grant map; cleared on WebSocket close.
+const _pendingSkillToggles = new Map<string, { skillName: string; sessionId: string | null }>();
+const SKILL_TOGGLE_PENDING_CAP = 32;
+
+export function registerSkillToggleRequest(
+  requestId: string,
+  entry: { skillName: string; sessionId: string | null },
+): void {
+  if (_pendingSkillToggles.size >= SKILL_TOGGLE_PENDING_CAP) {
+    const oldestKey = _pendingSkillToggles.keys().next().value;
+    if (oldestKey !== undefined) _pendingSkillToggles.delete(oldestKey);
+  }
+  _pendingSkillToggles.set(requestId, { ...entry });
+}
+
+export function clearPendingSkillToggles(): void {
+  _pendingSkillToggles.clear();
+}
+
+/** Test seam: how many skill toggle requests are awaiting an answer. */
+export function _testSkillTogglePendingSize(): number {
+  return _pendingSkillToggles.size;
+}
+
+// A toggle that succeeded will never produce an error: drop its pending entries.
+function dropPendingSkillToggles(skillName: string, sessionId: string): void {
+  for (const [requestId, entry] of _pendingSkillToggles) {
+    if (entry.skillName === skillName && entry.sessionId === sessionId) _pendingSkillToggles.delete(requestId);
+  }
+}
+
 /** Clear all pending trust-grant entries — called on WebSocket close. */
 export function clearPendingTrustGrants(): void {
   _pendingTrustGrants.clear();
@@ -2342,15 +2376,27 @@ function handleSkillChanged(msg: Record<string, unknown>, get: MsgGet, _set: Msg
 // skills list for the affected session so the toggle UI re-renders.
 // If we don't have a cached list yet (rare — list_skills hasn't been
 // requested), the next list_skills response will be authoritative.
+// #9826: drop one skill's refusal note. Returns a patch ({} when there is none
+// to drop, so an ordinary toggle does not touch the field).
+function withoutRefusedSkillToggle(state: SessionState, skillName: string): Partial<SessionState> {
+  const refused = state.refusedSkillToggles;
+  if (!refused || !(skillName in refused)) return {};
+  const next = { ...refused };
+  delete next[skillName];
+  return { refusedSkillToggles: next };
+}
+
 function handleSkillActivated(msg: Record<string, unknown>, get: MsgGet, _set: MsgSet, _ctx: ConnectionContext): void {
   const skillName = typeof msg.skillName === 'string' ? msg.skillName : null;
   if (!skillName) return;
   const targetId = resolveSessionId(msg, get().activeSessionId);
   if (!targetId || !get().sessionStates[targetId]) return;
+  dropPendingSkillToggles(skillName, targetId);
   updateSession(targetId, (state) => ({
     skills: (state.skills || []).map(s =>
       s.name === skillName ? { ...s, active: true } : s,
     ),
+    ...withoutRefusedSkillToggle(state, skillName),
   }));
 }
 
@@ -2359,10 +2405,12 @@ function handleSkillDeactivated(msg: Record<string, unknown>, get: MsgGet, _set:
   if (!skillName) return;
   const targetId = resolveSessionId(msg, get().activeSessionId);
   if (!targetId || !get().sessionStates[targetId]) return;
+  dropPendingSkillToggles(skillName, targetId);
   updateSession(targetId, (state) => ({
     skills: (state.skills || []).map(s =>
       s.name === skillName ? { ...s, active: false } : s,
     ),
+    ...withoutRefusedSkillToggle(state, skillName),
   }));
 }
 
@@ -8060,6 +8108,20 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       const errReqId = typeof msg.requestId === 'string' ? msg.requestId : null;
       if (errReqId) {
         clearPendingTrustGrantByRequestId(errReqId, get);
+      }
+      // #9826: a refused skill toggle is shown beside the skill in the panel,
+      // not only in the toast below.
+      if (errReqId && errCode === 'SKILL_TOGGLE_UNSUPPORTED') {
+        const toggle = _pendingSkillToggles.get(errReqId);
+        _pendingSkillToggles.delete(errReqId);
+        const refusedSid = toggle?.sessionId ?? get().activeSessionId;
+        if (toggle && refusedSid && get().sessionStates[refusedSid]) {
+          updateSession(refusedSid, (state) => ({
+            refusedSkillToggles: { ...(state.refusedSkillToggles || {}), [toggle.skillName]: errMsg },
+          }));
+        }
+      } else if (errReqId) {
+        _pendingSkillToggles.delete(errReqId);
       }
       // #6999: resolve any in-flight add_mcp_server / remove_mcp_server whose
       // requestId matches — a no-op when the error belongs to some other

@@ -1084,23 +1084,26 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
-   * Indicates whether runtime skill toggles take effect on the wire
-   * for this provider (#3209 / #3246). The default is `false` — only
-   * SdkSession overrides to `true` because the SDK rebuilds
-   * `systemPrompt.append` on every turn from `_buildSystemPrompt()`.
+   * Whether a runtime skill toggle takes effect on the wire for this provider
+   * (#3209 / #3246 / #9826). There is ONE source: the class's advertised
+   * `capabilities.skillToggle`. The dashboard gates its checkboxes on that
+   * capability and the WS handler gates the toggle on this method, so deriving
+   * one from the other means the panel can never offer a toggle the daemon
+   * refuses (BYOK advertised `true` while this method said `false`).
    *
-   * Subprocess providers (CliSession, CodexSession, GeminiSession)
-   * embed the skills text into the persistent subprocess at start
-   * (claude `--append-system-prompt`) or onto the first user message
-   * (Codex / Gemini's `_skillsPrepended` flag). Mutating in-memory
-   * state mid-session does NOT propagate to the running model, so the
-   * WS handler refuses the toggle with `SKILL_TOGGLE_UNSUPPORTED` for
-   * those providers and the dashboard hides / disables the checkbox.
+   * A provider advertises `skillToggle: true` only if it rebuilds its prompt
+   * from `_buildSystemPrompt()` on every turn (the Claude SDK and the BYOK
+   * family). Subprocess providers (CliSession, CodexSession, GeminiSession)
+   * embed the skills text into the persistent subprocess at start (claude
+   * `--append-system-prompt`) or onto the first user message (Codex / Gemini's
+   * `_skillsPrepended` flag); mutating in-memory state mid-session does NOT
+   * reach the running model, so they leave it unset and the handler refuses
+   * with `SKILL_TOGGLE_UNSUPPORTED`.
    *
    * @returns {boolean}
    */
   supportsRuntimeSkillToggle() {
-    return false
+    return this.constructor?.capabilities?.skillToggle === true
   }
 
   /**

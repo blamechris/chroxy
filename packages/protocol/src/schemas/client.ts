@@ -722,12 +722,18 @@ export const SkillActivateSchema = z.object({
   type: z.literal('skill_activate'),
   skillName: z.string().min(1).max(256),
   sessionId: z.string().max(256).optional(),
+  // #9826: echoed on a SKILL_TOGGLE_UNSUPPORTED refusal so a client can pair
+  // the refusal to the skill it clicked (the error does not name the skill).
+  requestId: z.string().max(256).optional(),
 })
 
 export const SkillDeactivateSchema = z.object({
   type: z.literal('skill_deactivate'),
   skillName: z.string().min(1).max(256),
   sessionId: z.string().max(256).optional(),
+  // #9826: echoed on a SKILL_TOGGLE_UNSUPPORTED refusal so a client can pair
+  // the refusal to the skill it clicked (the error does not name the skill).
+  requestId: z.string().max(256).optional(),
 })
 
 // #3235: re-trust a skill after a content-hash mismatch (skill_changed

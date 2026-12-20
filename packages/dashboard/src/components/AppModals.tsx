@@ -70,6 +70,7 @@ export interface AppModalsProps {
   onGrantSkillTrust: ComponentProps<typeof SkillsPanel>['onGrantTrust']
   skillsPanelCapabilities: ComponentProps<typeof SkillsPanel>['capabilities']
   pendingTrustGrants: ComponentProps<typeof SkillsPanel>['pendingTrustGrants']
+  refusedSkillToggles: ComponentProps<typeof SkillsPanel>['refusedToggles']
   onSkillsPanelClose: () => void
   // Sidebar right-click context menu (#4045)
   sidebarContextMenu: { x: number; y: number } | null
@@ -184,6 +185,7 @@ export function AppModals(props: AppModalsProps) {
           onGrantTrust={props.onGrantSkillTrust}
           capabilities={props.skillsPanelCapabilities}
           pendingTrustGrants={props.pendingTrustGrants}
+          refusedToggles={props.refusedSkillToggles}
           onClose={props.onSkillsPanelClose}
         />
       )}

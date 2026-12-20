@@ -35,6 +35,9 @@ import {
   cancelEvaluatorRequest,
   registerTrustGrantRequest,
   clearPendingTrustGrants,
+  registerSkillToggleRequest,
+  clearPendingSkillToggles,
+  _testSkillTogglePendingSize,
   _testTrustGrantPendingSize,
   registerModelChangeRequest,
   clearPendingModelReverts,
@@ -8470,6 +8473,59 @@ describe('dashboard message-handler dispatch', () => {
         expect(() =>
           handleMessage({ type: 'skills_list', skills: [{ name: 'a' }] }, ctx() as any),
         ).not.toThrow()
+      })
+    })
+
+    // #9826: the daemon's SKILL_TOGGLE_UNSUPPORTED error names no skill, so the
+    // client pairs it by requestId and records the reason on the session.
+    describe('refused skill toggle (#9826)', () => {
+      function seed() {
+        const empty = createEmptySessionState()
+        store = createMockStore(baseState({
+          activeSessionId: 's1',
+          sessionStates: {
+            s1: { ...empty, skills: [{ name: 'x', activation: 'manual', active: false }] },
+          },
+        }))
+        setStore(store)
+      }
+
+      afterEach(() => { clearPendingSkillToggles() })
+
+      it('records the refusal reason against the skill the request was for', () => {
+        seed()
+        registerSkillToggleRequest('skill-toggle-1', { skillName: 'x', sessionId: 's1' })
+        handleMessage({
+          type: 'error', requestId: 'skill-toggle-1', code: 'SKILL_TOGGLE_UNSUPPORTED', message: 'no runtime toggling here',
+        }, ctx() as any)
+        expect((store.getState() as any).sessionStates.s1.refusedSkillToggles).toEqual({ x: 'no runtime toggling here' })
+      })
+
+      it('ignores a refusal whose requestId was not a skill toggle', () => {
+        seed()
+        handleMessage({
+          type: 'error', requestId: 'other-1', code: 'SKILL_TOGGLE_UNSUPPORTED', message: 'm',
+        }, ctx() as any)
+        expect((store.getState() as any).sessionStates.s1.refusedSkillToggles).toBeUndefined()
+      })
+
+      it('a successful toggle removes its pending request entry', () => {
+        seed()
+        registerSkillToggleRequest('skill-toggle-1', { skillName: 'x', sessionId: 's1' })
+        registerSkillToggleRequest('skill-toggle-2', { skillName: 'y', sessionId: 's1' })
+        expect(_testSkillTogglePendingSize()).toBe(2)
+        handleMessage({ type: 'skill_activated', skillName: 'x' }, ctx() as any)
+        expect(_testSkillTogglePendingSize()).toBe(1)
+        handleMessage({ type: 'skill_deactivated', skillName: 'y' }, ctx() as any)
+        expect(_testSkillTogglePendingSize()).toBe(0)
+      })
+
+      it('skill_activated clears that skill\'s note', () => {
+        seed()
+        registerSkillToggleRequest('skill-toggle-1', { skillName: 'x', sessionId: 's1' })
+        handleMessage({ type: 'error', requestId: 'skill-toggle-1', code: 'SKILL_TOGGLE_UNSUPPORTED', message: 'm' }, ctx() as any)
+        handleMessage({ type: 'skill_activated', skillName: 'x' }, ctx() as any)
+        expect((store.getState() as any).sessionStates.s1.refusedSkillToggles).toEqual({})
       })
     })
 

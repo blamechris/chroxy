@@ -422,6 +422,7 @@ export function App() {
     mismatchedSkillNames: activeMismatched,
     pendingCommunitySkills: activePendingCommunitySkills,
     pendingTrustGrants: activePendingTrustGrants,
+    refusedSkillToggles: activeRefusedSkillToggles,
     pendingEvaluatorClarify,
     // #4653: surface chroxy-side interventions (currently only the
     // multi-question AskUserQuestion deny shipped in #4648) in the
@@ -3987,6 +3988,7 @@ export function App() {
         onGrantSkillTrust={skillTrustGrantSupported ? grantCommunitySkillTrust : undefined}
         skillsPanelCapabilities={{ skillTrustGrant: skillTrustGrantSupported }}
         pendingTrustGrants={activePendingTrustGrants}
+        refusedSkillToggles={activeRefusedSkillToggles}
         onSkillsPanelClose={() => setSkillsPanelOpen(false)}
         sidebarContextMenu={sidebarContextMenu}
         sidebarContextMenuItems={sidebarContextMenuItems}

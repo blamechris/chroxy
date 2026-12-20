@@ -504,6 +504,10 @@ const ALL_SESSION_STATE_KEYS = {
   mismatchedSkillNames: true,
   pendingCommunitySkills: true,
   pendingTrustGrants: true,
+  // #9826: the daemon's refusal reasons for skill toggles; cleared on socket close
+  // by clearAllSessionPendingTrustGrants (like pendingTrustGrants), not by the
+  // transient sweep.
+  refusedSkillToggles: true,
   pendingEvaluatorClarify: true,
 } satisfies Record<keyof Required<SessionState>, true>
 
@@ -549,6 +553,7 @@ const OPTIONAL_FIELD_SEEDS: Partial<Record<keyof SessionState, unknown>> = {
   mismatchedSkillNames: [],
   pendingCommunitySkills: [],
   pendingTrustGrants: [],
+  refusedSkillToggles: {},
 }
 
 /**
@@ -568,8 +573,28 @@ function buildFullyDirtySessionState(): Record<string, unknown> {
   return dirty
 }
 
+describe('a skill-toggle refusal note does not outlive the connection (#9826)', () => {
+  it('socket close clears refusedSkillToggles on every session', async () => {
+    const ws = await openConnected()
+    useConnectionStore.setState({
+      activeSessionId: 'a',
+      sessionStates: {
+        a: { ...createEmptySessionState(), refusedSkillToggles: { x: 'no runtime toggling' } },
+        b: createEmptySessionState(),
+      },
+    })
+
+    ws.onclose?.({ code: 1006 })
+    await vi.advanceTimersByTimeAsync(0)
+
+    const states = useConnectionStore.getState().sessionStates
+    expect(states.a?.refusedSkillToggles).toEqual({})
+    expect(states.b?.refusedSkillToggles).toBeUndefined()
+  })
+})
+
 describe('reverse-direction parity guard: onclose sweeps nothing OUTSIDE the canonical list (#8147)', () => {
-  it('changes exactly TRANSIENT_SESSION_SWEEP_FIELDS plus the documented pendingEvaluatorClarify/pendingTrustGrants exceptions — no more, no fewer', async () => {
+  it('changes exactly TRANSIENT_SESSION_SWEEP_FIELDS plus the documented pendingEvaluatorClarify/pendingTrustGrants/refusedSkillToggles exceptions — no more, no fewer', async () => {
     const ws = await openConnected()
 
     const dirty = buildFullyDirtySessionState()
@@ -603,7 +628,7 @@ describe('reverse-direction parity guard: onclose sweeps nothing OUTSIDE the can
     // showing up here — listed or not — is exactly the #8147 mutant shape: an
     // extra clear nothing catches.
     expect(changed.sort()).toEqual(
-      [...TRANSIENT_SESSION_SWEEP_FIELDS, 'pendingEvaluatorClarify', 'pendingTrustGrants'].sort(),
+      [...TRANSIENT_SESSION_SWEEP_FIELDS, 'pendingEvaluatorClarify', 'pendingTrustGrants', 'refusedSkillToggles'].sort(),
     )
   })
 })
