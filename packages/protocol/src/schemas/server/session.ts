@@ -356,6 +356,7 @@ export const ServerSessionListEntrySchema = z.object({
 export const ServerSessionListSchema = z.object({
   type: z.literal('session_list'),
   sessions: z.array(ServerSessionListEntrySchema),
+  requestId: z.string().min(1).max(128).optional(),
 })
 
 /**

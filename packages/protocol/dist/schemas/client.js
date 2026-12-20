@@ -760,6 +760,7 @@ export const QueryPermissionAuditSchema = z.object({
 });
 export const ListSessionsSchema = z.object({
     type: z.literal('list_sessions'),
+    requestId: z.string().min(1).max(128).optional(),
 });
 export const SwitchSessionSchema = z.object({
     type: z.literal('switch_session'),
@@ -1338,6 +1339,7 @@ export const RequestCostSummarySchema = z.object({
 export const SubscribeSessionsSchema = z.object({
     type: z.literal('subscribe_sessions'),
     sessionIds: z.array(z.string().max(256)).min(1).max(20),
+    requestId: z.string().min(1).max(128).optional(),
 });
 export const UnsubscribeSessionsSchema = z.object({
     type: z.literal('unsubscribe_sessions'),

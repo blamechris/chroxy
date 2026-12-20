@@ -94,13 +94,9 @@ const ALLOWED_PERMISSION_DECISIONS = new Set(['allow', 'deny'])
 export const CLIENT_MESSAGE_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
 export const RESERVED_CLIENT_MESSAGE_IDS = new Set(['thinking', 'pending', 'queued', 'null', 'undefined', '__proto__', 'constructor', 'prototype'])
 
-// (kind of the one in-flight uncorrelated op) -> the reply type(s) that
-// satisfy it. `list_sessions`/`create_session`/`subscribe_sessions` have NO
-// requestId on the wire, so this connection serializes them (see
-// `_runSerial`) and matches strictly by kind -> allowed reply type, never by
-// "any reply of a type ANY pending kind might accept" (that OR-precedence
-// bug let a stray `session_list` broadcast satisfy a pending `create_session`
-// op).
+// Reply types that may settle an operation in the shared serial queue.
+// Match the active operation's type first, then apply its request-ID filter
+// when the operation has one.
 const SERIAL_REPLY_TYPES = {
   list_sessions: ['session_list'],
   create_session: ['session_switched', 'session_error'],
@@ -343,7 +339,7 @@ export class AgentControlClient extends EventEmitter {
     // permission".
     this._observedPermissions = new Map()
 
-    // one in-flight "uncorrelated" op (list_sessions / create_session /
+    // one in-flight serialized op (list_sessions / create_session /
     // subscribe_sessions) at a time on this connection — see SERIAL_REPLY_TYPES.
     this._serialQueue = Promise.resolve()
     this._pendingSerialOp = null // { kind, resolve, reject, timer }
@@ -606,6 +602,7 @@ export class AgentControlClient extends EventEmitter {
       encryption: safeString(authOk.encryption) ?? 'disabled',
       connectedClients: typeof authOk.connectedClients === 'number' && Number.isFinite(authOk.connectedClients) ? authOk.connectedClients : null,
       capabilities: {
+        sessionRosterRequestIdV1: rawCaps.sessionRosterRequestIdV1 === true,
         inputContextV1: rawCaps.inputContextV1 === true,
         createRequestIdV1: rawCaps.createRequestIdV1 === true,
         sessionActionAckV1: rawCaps.sessionActionAckV1 === true,
@@ -662,8 +659,8 @@ export class AgentControlClient extends EventEmitter {
 
   async listSessions() {
     this._assertReady()
-    const msg = await this._runSerial('list_sessions', this._requestTimeoutMs, () => {
-      this._send({ type: 'list_sessions' })
+    const msg = await this._sessionRosterRequest('list_sessions', (fields) => {
+      this._send({ type: 'list_sessions', ...fields })
     })
     const sessions = Array.isArray(msg.sessions) ? msg.sessions.map((s) => this._annotateModelStatus(s)) : []
     return { sessions }
@@ -1413,8 +1410,8 @@ export class AgentControlClient extends EventEmitter {
    */
   async _ensureSubscribed(sessionId) {
     if (this._subscribedSessionIds.has(sessionId)) return
-    const result = await this._runSerial('subscribe_sessions', this._requestTimeoutMs, () => {
-      this._send({ type: 'subscribe_sessions', sessionIds: [sessionId] })
+    const result = await this._sessionRosterRequest('subscribe_sessions', (fields) => {
+      this._send({ type: 'subscribe_sessions', sessionIds: [sessionId], ...fields })
     })
     const granted = Array.isArray(result.subscribedSessionIds) ? result.subscribedSessionIds : []
     for (const sid of granted) this._subscribedSessionIds.add(sid)
@@ -1423,6 +1420,15 @@ export class AgentControlClient extends EventEmitter {
       err.code = 'SUBSCRIPTION_DENIED'
       throw err
     }
+  }
+
+  _sessionRosterRequest(type, dispatchRequest) {
+    // A legacy daemon does not echo request IDs. Preserve its serialized
+    // behavior while matching only direct replies from newer daemons.
+    const requestId = this._daemonMeta?.capabilities?.sessionRosterRequestIdV1 ? randomUUID() : undefined
+    const fields = requestId ? { requestId } : {}
+    const accept = requestId ? (msg) => msg.requestId === requestId : undefined
+    return this._runSerial(type, this._requestTimeoutMs, () => dispatchRequest(fields), { accept, closeOnTimeout: !requestId })
   }
 
   _waitForOpen(ws, timeoutMs) {
@@ -1488,22 +1494,19 @@ export class AgentControlClient extends EventEmitter {
    * @param {string} kind - a SERIAL_REPLY_TYPES key
    * @param {number} timeoutMs
    * @param {() => void} sendFn
-   * @param {{ accept?: (msg: object) => boolean }} [opts] - `accept` narrows
-   *   which reply of an accepted TYPE may settle this op (see createSession's
-   *   re-home filter); a frame it rejects is left for the op to keep waiting.
+   * @param {{ accept?: (msg: object) => boolean, closeOnTimeout?: boolean }} [opts]
+   *   `accept` can narrow which replies of the expected type may settle the
+   *   request. `closeOnTimeout` defaults to true. Correlated roster requests
+   *   can keep the connection open because they ignore late replies.
    */
-  _runSerial(kind, timeoutMs, sendFn, { accept } = {}) {
+  _runSerial(kind, timeoutMs, sendFn, { accept, closeOnTimeout = true } = {}) {
     const run = () => new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._pendingSerialOp = null
-        // "Invalidate the ambiguous connection after an uncorrelated
-        // timeout": with no requestId on the wire for these operations, a
-        // reply that arrives AFTER we gave up waiting could otherwise be
-        // mistaken for the answer to a LATER call of the same kind. Rather
-        // than accept that ambiguity, the whole connection is torn down —
-        // callers must open a fresh one. This is deliberately conservative.
-        this._failConnection(new TimeoutError(kind, timeoutMs))
-        reject(new TimeoutError(kind, timeoutMs))
+        const error = new TimeoutError(kind, timeoutMs)
+        // A legacy reply without an ID could otherwise settle a later caller.
+        if (closeOnTimeout) this._failConnection(error)
+        reject(error)
       }, timeoutMs)
       this._pendingSerialOp = { kind, resolve, reject, timer, accept }
       try {
@@ -1514,9 +1517,7 @@ export class AgentControlClient extends EventEmitter {
         reject(err)
       }
     })
-    // Chain so a second caller's op waits for the first to resolve/timeout —
-    // list_sessions/create_session/subscribe_sessions have no requestId, so
-    // this connection only ever has ONE such op in flight (see class doc).
+    // Keep one operation from this queue in flight per connection.
     const chained = this._serialQueue.then(run, run)
     this._serialQueue = chained.catch(() => {})
     return chained

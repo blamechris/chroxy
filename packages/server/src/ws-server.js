@@ -292,7 +292,7 @@ function _isSecureRequest(req) {
  *   { type: 'set_model', model: '...' }              — change model on active session
  *   { type: 'set_permission_mode', mode: '...', confirmed? } — change permission mode (confirmed: true required for 'auto')
  *   { type: 'permission_response', requestId, decision, scope? } — respond to permission prompt; `scope: 'session'` beside `allow` labels an "Allow for Session" answer (#8517: a label only, shown on permission_resolved and in the journal; the session rule is a separate set_permission_rules)
- *   { type: 'list_sessions' }                         — request session list
+ *   { type: 'list_sessions', requestId? }             — request the visible session roster
  *   { type: 'switch_session', sessionId }             — switch to a different session
  *   { type: 'create_session', name?, cwd?, provider?, agentCommId? } — create a new session
  *   { type: 'destroy_session', sessionId }            — destroy a session
@@ -347,7 +347,7 @@ function _isSecureRequest(req) {
  *   { type: 'resume_budget' }                           — resume after budget exceeded
  *   { type: 'resume_conversation', conversationId }     — resume a saved conversation
  *   { type: 'search_conversations', query }             — search saved conversations
- *   { type: 'subscribe_sessions' }                      — subscribe to session discovery events
+ *   { type: 'subscribe_sessions', sessionIds, requestId? } — subscribe to session events
  *   { type: 'unsubscribe_sessions' }                    — unsubscribe from session discovery
  *   { type: 'terminal_subscribe', sessionId }           — #5835 opt IN to a session's live PTY mirror (terminal_output); only opted-in clients receive raw bytes
  *   { type: 'terminal_unsubscribe', sessionId }         — #5835 opt OUT of a session's live PTY mirror
@@ -432,7 +432,7 @@ function _isSecureRequest(req) {
  *   { type: 'confirm_permission_mode', mode, warning } — server challenges auto mode (client must re-send with confirmed: true)
  *   { type: 'permission_mode_changed', mode: '...' } — permission mode updated
  *   { type: 'available_permission_modes', modes: [...], provider? } — permission modes for ONE provider (#8224: `provider` names it; clients file the roster under it and derive the active session's picker, so a session of a provider that has no roster yet never inherits another provider's "Plan (unavailable)"). Sent with the connect burst and by `sendSessionInfo` for every session surfaced to a client
- *   { type: 'session_list', sessions: [...] }         — all sessions
+ *   { type: 'session_list', sessions: [...], requestId? } — visible session roster, with a request ID on a correlated direct reply
  *   { type: 'session_switched', sessionId, name, cwd, conversationId?, agentConnection?, sessionPreset?, requestId? } — switched active session. #7977: the create-confirm echoes the `create_session` `requestId` when one was sent; a re-home/switch never carries one. On a fresh create-confirm `sessionPreset` (#5553) discloses the resolved per-repo preset (length-only preamble — the text is already folded into the prompt server-side — plus the seed staged editable into the composer + trust metadata); omitted when the session has no preset.
  *   { type: 'session_destroyed', sessionId }          — session removed
  *   { type: 'session_action_ack', requestId, sessionId } — direct confirmation for a requested permission-mode change or session close
