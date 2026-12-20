@@ -9379,6 +9379,26 @@ describe('ClaudeTuiSession — atomic permission-mode sidecar write (#5334)', ()
     assert.deepEqual(spy.mock.calls[0].arguments, [session._permissionModeFile, 'plan'])
   })
 
+  it('keeps the effective mode when a sidecar update fails and can retry', () => {
+    session = makeSession()
+    session._permissionModeFile = join(dir, 'permission-mode')
+    session.permissionMode = 'acceptEdits'
+    writeFileSync(session._permissionModeFile, session.permissionMode)
+    const write = mock.method(session, '_writePermissionModeSidecarAtomic', () => {
+      throw new Error('fixture write failure')
+    })
+    try {
+      assert.equal(session.setPermissionMode('approve'), false)
+      assert.equal(session.permissionMode, 'acceptEdits')
+      assert.equal(readFileSync(session._permissionModeFile, 'utf8'), 'acceptEdits')
+    } finally {
+      write.mock.restore()
+    }
+    assert.equal(session.setPermissionMode('approve'), true)
+    assert.equal(session.permissionMode, 'approve')
+    assert.equal(readFileSync(session._permissionModeFile, 'utf8'), 'approve')
+  })
+
   it('the initial sidecar write at start() uses the atomic helper', async () => {
     session = makeSession()
     const spy = mock.method(session, '_writePermissionModeSidecarAtomic')

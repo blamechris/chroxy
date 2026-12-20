@@ -7209,6 +7209,7 @@ export class ClaudeTuiSession extends BaseSession {
       // reads the stale FILE value (not the env var). Be explicit so
       // the operator isn't misled.
       log.warn(`failed to write permission-mode sidecar (${err.message}) — next tool call will use the previously written mode from the sidecar file`)
+      return false
     }
   }
 
