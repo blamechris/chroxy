@@ -933,7 +933,10 @@ jobs:
   dashboard-tests:
     name: Dashboard Tests
     runs-on: ubuntu-24.04  # always GitHub-hosted — see LONG JOBS ON GITHUB-HOSTED RUNNERS (header)
-    timeout-minutes: 10
+    # Healthy runs took 6.3–9.7 minutes (#9772). On #9866 the tests and
+    # coverage upload passed, and cancellation still arrived at 10m06s.
+    # Fifteen minutes is about 1.5× that sample and gives cleanup room.
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: packages/dashboard
