@@ -84,7 +84,7 @@ describe('DiagnosticsSettingsSection', () => {
 
   it('expands only one row when two errors collide on the same hash', ({ onTestFinished }) => {
     vi.useFakeTimers({ toFake: ['Date'] })
-    onTestFinished(() => vi.useRealTimers())
+    onTestFinished(() => { vi.useRealTimers() })
     vi.setSystemTime(new Date('2026-11-20T00:00:00.000Z'))
     recordDashboardError({ category: 'window-error', error: collidingError('ludibaba') })
     recordDashboardError({ category: 'window-error', error: collidingError('sadobaba') })
