@@ -3143,16 +3143,22 @@ export class SessionManager extends EventEmitter {
    * @param {string} worktreePath - Absolute path to the worktree directory
    * @param {string} repoDir - The original git repo directory (needed for git context)
    * @param {string} sessionId - Used for log messages only
+   * @param {{ force?: boolean }} [options] - Keep the worktree if Git refuses a guarded removal.
    */
-  _removeWorktree(worktreePath, repoDir, sessionId) {
+  _removeWorktree(worktreePath, repoDir, sessionId, { force = true } = {}) {
     try {
-      execFileSync(GIT, ['-C', repoDir, 'worktree', 'remove', '--force', worktreePath], {
+      const flags = force ? ['--force'] : []
+      execFileSync(GIT, ['-C', repoDir, 'worktree', 'remove', ...flags, worktreePath], {
         stdio: ['pipe', 'pipe', 'pipe'],
         encoding: 'utf-8',
       })
       log.info(`Removed worktree for session ${sessionId}: ${worktreePath}`)
       return
     } catch (err) {
+      if (!force) {
+        log.warn(`Kept worktree for session ${sessionId} after Git refused removal: ${err?.stderr?.trim() || err?.message || String(err)}`)
+        return
+      }
       log.warn(`git worktree remove failed for session ${sessionId}, falling back to direct removal: ${err?.stderr?.trim() || err?.message || String(err)}`)
     }
     try {
@@ -3689,7 +3695,7 @@ export class SessionManager extends EventEmitter {
    * Sets _destroying immediately (before lock acquisition) so concurrent
    * getSession() calls see the session as unavailable right away.
    * @param {string} sessionId
-   * @param {{ archiveReason?: string, archive?: boolean }} [opts] see destroySession
+   * @param {{ archiveReason?: string, archive?: boolean, requireCleanWorktree?: boolean, isAuthorized?: () => boolean }} [opts]
    * @returns {Promise<boolean>}
    */
   async destroySessionLocked(sessionId, opts) {
@@ -3701,21 +3707,15 @@ export class SessionManager extends EventEmitter {
     }
     const release = await this._locks.acquire(sessionId)
     try {
-      try {
-        assertAuthorized(isAuthorized)
-      } catch (err) {
-        // Not destroyed after all: the session must not stay marked as going away -
-        // unless another destroy of it is still queued behind this one.
-        this._releaseDestroyMark(sessionId, true)
-        throw err
+      assertAuthorized(isAuthorized)
+      if (destroyOpts.requireCleanWorktree && this.hasUnsavedWorktreeWork(sessionId)) {
+        throw new SessionError('The session worktree contains unsaved work or could not be checked.', 'UNSAVED_WORKTREE_WORK')
       }
-      try {
-        return this.destroySession(sessionId, opts === undefined ? undefined : destroyOpts)
-      } catch (err) {
-        // #9034: a failed destroy must not strand the entry as going away.
-        this._releaseDestroyMark(sessionId, true)
-        throw err
-      }
+      return this.destroySession(sessionId, opts === undefined ? undefined : destroyOpts)
+    } catch (err) {
+      // #9034: a refusal or failed destroy must leave the entry visible again.
+      this._releaseDestroyMark(sessionId, true)
+      throw err
     } finally {
       release()
     }
@@ -3881,7 +3881,7 @@ export class SessionManager extends EventEmitter {
    *   skips archiving (a session that never started has nothing worth keeping).
    * @returns {boolean}
    */
-  destroySession(sessionId, { archiveReason = 'closed', archive = true } = {}) {
+  destroySession(sessionId, { archiveReason = 'closed', archive = true, requireCleanWorktree = false } = {}) {
     const entry = this._sessions.get(sessionId)
     if (!entry) {
       log.error(`Cannot destroy: session ${sessionId} not found`)
@@ -3921,7 +3921,7 @@ export class SessionManager extends EventEmitter {
       throw err
     }
     if (entry.worktreePath) {
-      this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId)
+      this._removeWorktree(entry.worktreePath, entry.worktreeRepoDir, sessionId, { force: !requireCleanWorktree })
     }
     log.info(`Destroyed session ${sessionId} "${entry.name}" (${this._sessions.size}/${this.maxSessions})`)
     // #5985 audit — close the user-shell trail opened at create. Exit code is

@@ -60,7 +60,13 @@ describe('AgentControlClient against a real encrypted WsServer', () => {
       sessionsMap.set(sessionId, { session: provider, name, cwd: '/tmp', provider: 'claude-sdk' })
       return sessionId
     }
-    manager.destroySessionLocked = async (id) => sessionsMap.delete(id)
+    let unsaved = true
+    manager.destroySessionLocked = async (id, { requireCleanWorktree }) => {
+      if (unsaved && requireCleanWorktree) {
+        throw Object.assign(new Error('Unsaved fixture work'), { code: 'UNSAVED_WORKTREE_WORK' })
+      }
+      return sessionsMap.delete(id)
+    }
 
     server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
     const port = await startServerAndGetPort(server)
@@ -107,7 +113,13 @@ describe('AgentControlClient against a real encrypted WsServer', () => {
     assert.equal((await call('close_session', { sessionId })).code, 'SESSION_RUNNING')
     assert.ok(manager.getSession(sessionId))
     provider.isRunning = false
+    assert.equal((await call('close_session', { sessionId })).code, 'UNSAVED_WORKTREE_WORK')
+    assert.ok(manager.getSession(sessionId))
+    const beforeClose = await call('get_events', { sessionId })
+    unsaved = false
     assert.deepEqual(await call('close_session', { sessionId }), { status: 'closed', sessionId })
+    const afterClose = await call('get_events', { sessionId, cursor: beforeClose.cursor })
+    assert.ok(afterClose.events.some((event) => event.type === 'session_destroyed'))
     assert.deepEqual((await call('list_sessions')).sessions.map((row) => row.sessionId), ['human-session'])
     assert.equal((await call('close_session', { sessionId })).reason, 'not_owned')
   })

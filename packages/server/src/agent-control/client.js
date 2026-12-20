@@ -680,7 +680,7 @@ export class AgentControlClient extends EventEmitter {
 
   async closeSession(sessionId) {
     this._assertMutationAllowed('closeSession')
-    const result = await this._requestSessionAction('destroy_session', sessionId)
+    const result = await this._requestSessionAction('destroy_session', sessionId, { requireCleanWorktree: true })
     if (result.status !== 'applied') return result
     this._forgetSession(sessionId)
     return { status: 'closed', sessionId }
@@ -714,7 +714,8 @@ export class AgentControlClient extends EventEmitter {
   _forgetSession(sessionId) {
     this._ownedSessions.delete(sessionId)
     this._modelExpectations.delete(sessionId)
-    this._subscribedSessionIds.delete(sessionId)
+    // Keep the session readable in this connection's retained event log.
+    // The daemon no longer accepts a new subscription after removal.
     for (const [requestId, pending] of this._observedPermissions) {
       if (pending.sessionId === sessionId) this._observedPermissions.delete(requestId)
     }

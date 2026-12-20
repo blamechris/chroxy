@@ -819,6 +819,7 @@ export const DestroySessionSchema = z.object({
     type: z.literal('destroy_session'),
     sessionId: z.string().max(256),
     requestId: z.string().min(1).max(128).optional(),
+    requireCleanWorktree: z.literal(true).optional(),
     // #5710 — force escape hatch: bypass the #5695 "is running" guard to delete a
     // wedged session whose `isRunning` is stuck true (a crashed provider that never
     // emits turn-end, or a leaked background-shell tracker entry). The client gates

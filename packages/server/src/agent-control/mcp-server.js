@@ -137,7 +137,7 @@ const TOOLS = {
   },
 
   chroxy_set_permission_mode: {
-    description: 'Set approve, acceptEdits, or plan on a session created by this MCP process. Returns applied when the daemon confirms the mode, rejected when refused, or uncertain when the reply is lost. Check chroxy_list_sessions before retrying an uncertain result.',
+    description: 'Set approve, acceptEdits, or plan on a session created by this MCP process. Returns applied when the daemon confirms its recorded mode, rejected when refused, or uncertain when the reply is lost. Check chroxy_list_sessions before retrying an uncertain result.',
     argsSchema: z.object({ sessionId: SessionId, mode: PermissionMode }).strict(),
     async handler(client, args) {
       return textResult(await client.setPermissionMode(args.sessionId, args.mode))
@@ -145,7 +145,7 @@ const TOOLS = {
   },
 
   chroxy_close_session: {
-    description: 'Close an idle session created by this MCP process. The daemon may archive it and remove its worktree. A running or last remaining session is refused. Returns closed when the daemon confirms removal, rejected when refused, or uncertain when the reply is lost. Check chroxy_list_sessions before retrying.',
+    description: 'Close an idle session created by this MCP process. The daemon may archive it and remove its worktree. It refuses a running session, the last remaining session, or a worktree with unsaved work. Returns closed when the daemon confirms removal, rejected when refused, or uncertain when the reply is lost. Check chroxy_list_sessions before retrying.',
     argsSchema: z.object({ sessionId: SessionId }).strict(),
     async handler(client, args) {
       return textResult(await client.closeSession(args.sessionId))

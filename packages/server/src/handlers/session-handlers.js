@@ -461,9 +461,25 @@ async function handleDestroySession(ws, client, msg, ctx) {
   }
 
   const manager = ctx.sessions.sessionManager
-  const destroyed = typeof manager.destroySessionLocked === 'function'
-    ? await manager.destroySessionLocked(targetId, { isAuthorized: authorizedFor(ctx, client) })
-    : manager.destroySession(targetId)
+  let destroyed
+  try {
+    if (typeof manager.destroySessionLocked === 'function') {
+      destroyed = await manager.destroySessionLocked(targetId, {
+        isAuthorized: authorizedFor(ctx, client),
+        ...(msg.requireCleanWorktree ? { requireCleanWorktree: true } : {}),
+      })
+    } else {
+      if (msg.requireCleanWorktree && targetEntry.worktreePath) {
+        reject('UNSAVED_WORKTREE_WORK', 'The session worktree could not be checked.')
+        return
+      }
+      destroyed = manager.destroySession(targetId)
+    }
+  } catch (err) {
+    if (err?.code !== 'UNSAVED_WORKTREE_WORK') throw err
+    reject(err.code, err.message)
+    return
+  }
   if (destroyed === false) {
     reject('SESSION_NOT_FOUND', `Session not found: ${targetId}`)
     return

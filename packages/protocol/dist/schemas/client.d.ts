@@ -830,6 +830,7 @@ export declare const DestroySessionSchema: z.ZodObject<{
     type: z.ZodLiteral<"destroy_session">;
     sessionId: z.ZodString;
     requestId: z.ZodOptional<z.ZodString>;
+    requireCleanWorktree: z.ZodOptional<z.ZodLiteral<true>>;
     force: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strip>;
 export declare const RenameSessionSchema: z.ZodObject<{
@@ -1971,6 +1972,7 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     type: z.ZodLiteral<"destroy_session">;
     sessionId: z.ZodString;
     requestId: z.ZodOptional<z.ZodString>;
+    requireCleanWorktree: z.ZodOptional<z.ZodLiteral<true>>;
     force: z.ZodOptional<z.ZodBoolean>;
 }, z.core.$strip>, z.ZodObject<{
     type: z.ZodLiteral<"rename_session">;
