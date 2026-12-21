@@ -1035,7 +1035,7 @@ transcript.
 - **Needs Chris** comes from a pending declared decision, routed permission,
   or actionable question. Existing permission and question pushes continue to
   use the ordinary Chroxy path. The relay uses that same push manager for
-  declared decisions and multi-question interventions.
+  declared decisions and nested permissions.
 
 Each notice contains the state, timestamp, Chroxy session ID, a folder label
 (the last path component), and a session label. To share specific display names,

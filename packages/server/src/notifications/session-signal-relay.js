@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { redactBounded } from '../redaction.js'
@@ -12,11 +12,8 @@ const SESSION_ID = /^[a-f0-9]{32}$/
 const STATES = new Set(['finished', 'blocked', 'needs-chris'])
 const MAIL_SUBJECT = '[Chroxy Session Signal]'
 
-function declaredSignal(status) {
-  if (status?.decision && !/^none$/i.test(status.decision)) return 'needs-chris'
-  if (status?.state === 'done') return 'finished'
-  if (status?.state === 'blocked' || status?.state === 'stalled') return 'blocked'
-  return null
+function isBlocked(status) {
+  return status?.state === 'blocked' || status?.state === 'stalled'
 }
 
 function signalLabel(value, fallback) {
@@ -98,6 +95,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   }
 
   const shareNames = new Set(config.shareSessionNames)
+  const providerIncidents = new WeakMap()
   let immediate
   const enqueue = (sessionId, entry, state, source, { time = now(), push = false } = {}) => {
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || !entry || !Number.isFinite(time)) return
@@ -120,33 +118,56 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     }
   }
 
-  const onSessionEvent = ({ sessionId, event, data, previousDeclaredStatus }) => {
+  const onPermission = ({ sessionId, requestId, toolUseId }, push = false) => {
+    const id = toolUseId || requestId
+    if (typeof id !== 'string' || !id) return
+    enqueue(sessionId, sessionManager.getSession(sessionId), 'needs-chris', ['intervention', id], { push })
+  }
+
+  const onProviderStopped = (sessionId, entry) => {
+    if (!entry) return
+    let incident = providerIncidents.get(entry)
+    if (!incident) {
+      incident = randomUUID()
+      providerIncidents.set(entry, incident)
+    }
+    enqueue(sessionId, entry, 'blocked', ['provider-stopped', incident])
+  }
+
+  const onSessionEvent = ({ sessionId, event, data, previousDeclaredStatus: previous }) => {
     if (event === 'session_status') {
-      const state = declaredSignal(data?.declaredStatus)
-      if (state && state !== declaredSignal(previousDeclaredStatus)) {
-        const time = data.declaredStatus.updatedAt
-        if (Number.isFinite(time)) {
-          enqueue(sessionId, sessionManager.getSession(sessionId), state, ['declaration', time], { time, push: state === 'needs-chris' })
-        }
+      const status = data?.declaredStatus
+      const time = status?.updatedAt
+      if (!Number.isFinite(time)) return
+      const entry = sessionManager.getSession(sessionId)
+      const source = ['declaration', time, previous?.updatedAt]
+      if (status.decision && status.decision !== previous?.decision) {
+        enqueue(sessionId, entry, 'needs-chris', source, { time, push: true })
+      }
+      if (status.state === 'done' && previous?.state !== 'done') {
+        enqueue(sessionId, entry, 'finished', source, { time })
+      } else if (!status.decision && isBlocked(status) && (!isBlocked(previous) || previous.decision)) {
+        enqueue(sessionId, entry, 'blocked', source, { time })
       }
     } else if (event === 'user_question' || event === 'multi_question_intervention') {
-      // An approval-gated question is not actionable until its permission path
-      // admits it. Both routes can report the same tool-use ID.
-      if (data?.awaitingPermission !== true && typeof data?.toolUseId === 'string' && data.toolUseId) {
-        enqueue(sessionId, sessionManager.getSession(sessionId), 'needs-chris', ['intervention', data.toolUseId], {
-          push: event === 'multi_question_intervention',
-        })
-      }
-    } else if (event === 'respawn_exhausted' || (event === 'error' && data?.recoverable === false)) {
-      enqueue(sessionId, sessionManager.getSession(sessionId), 'blocked', 'provider-stopped')
+      // Claude TUI follows a multi-question intervention with the ordinary
+      // question event and its existing push, using the same tool-use ID.
+      if (data?.awaitingPermission !== true) onPermission({ sessionId, toolUseId: data?.toolUseId })
+    } else if (event === 'agent_event' && data?.type === 'permission_request') {
+      // BYOK child and descendant prompts are routed to the parent session
+      // and have no top-level permission push.
+      onPermission({ sessionId, requestId: data.payload?.requestId }, true)
+    } else if (event === 'respawn_exhausted' || (event === 'error' && data?.code === 'stdin_disabled' && data.recoverable === false)) {
+      onProviderStopped(sessionId, sessionManager.getSession(sessionId))
+    } else if (event === 'ready') {
+      providerIncidents.delete(sessionManager.getSession(sessionId))
     }
   }
 
-  const onPermission = ({ sessionId, requestId, toolUseId }) => {
-    enqueue(sessionId, sessionManager.getSession(sessionId), 'needs-chris', ['intervention', toolUseId || requestId])
-  }
-  const onRestoreFailed = (entry) => enqueue(entry.sessionId, entry, 'blocked', 'restore-failed')
-  const onStartFailed = (entry) => enqueue(entry.sessionId, entry, 'blocked', 'provider-stopped')
+  const onRestoreFailed = (entry, failureId) =>
+    enqueue(entry.sessionId, entry, 'blocked', ['restore-failed', failureId])
+  const onStartFailed = (entry) =>
+    onProviderStopped(entry.sessionId, sessionManager.getSession(entry.sessionId) ?? entry)
 
   function drain() {
     try {

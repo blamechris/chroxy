@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
 import { startSessionSignalRelay } from '../src/notifications/session-signal-relay.js'
+import { PushNotificationHandler } from '../src/server-cli/push-notification-handler.js'
 
 const SESSION_ID = 'a'.repeat(32)
 
@@ -20,17 +21,19 @@ function fixture(t) {
   let pushConfigured = true
   let nextPushResult = true
   let now = Date.now()
+  const getPushManager = () => ({
+    hasConfiguredSinks: () => pushConfigured,
+    send(...args) { pushes.push(args); return Promise.resolve(nextPushResult) },
+  })
+  const logger = { warn(message) { warnings.push(message) }, debug() {}, info() {}, error() {} }
   const start = (config = { enabled: true }) => {
     const relay = startSessionSignalRelay({
       config,
       directory,
       sessionManager: source,
       now: () => now,
-      getPushManager: () => ({
-        hasConfiguredSinks: () => pushConfigured,
-        send(...args) { pushes.push(args); return Promise.resolve(nextPushResult) },
-      }),
-      logger: { warn(message) { warnings.push(message) } },
+      getPushManager,
+      logger,
     })
     if (relay) t.after(() => relay.stop())
     return relay
@@ -46,7 +49,7 @@ function fixture(t) {
   const records = (dir) => files(dir).map(file => JSON.parse(readFileSync(join(directory, dir, file), 'utf8')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   return {
-    start, entry, source, event, declared, directory, pushes, warnings, files, records,
+    start, entry, source, event, declared, directory, pushes, warnings, files, records, getPushManager, logger,
     advance: ms => { now += ms },
     configurePush: value => { pushConfigured = value },
     setPushResult: value => { nextPushResult = value },
@@ -106,13 +109,18 @@ test('interventions share a dedupe ID and existing permission and question pushe
   f.source.emit('session_permission_raised', { sessionId: SESSION_ID, requestId: 'request-1', toolUseId: 'tool-1' })
   f.event('user_question', { toolUseId: 'tool-1', questions: ['private'] })
   f.event('user_question', { toolUseId: 'tool-2', questions: ['private'] })
-  f.event('multi_question_intervention', { toolUseId: 'tool-3', reason: 'private' })
+  const childPrompt = { requestId: 'child-1', input: { command: 'private child' } }
+  const descendantPrompt = { requestId: 'child-2', parentToolUseId: 'inner-task', input: { command: 'private descendant' } }
+  for (const payload of [childPrompt, descendantPrompt, descendantPrompt]) {
+    f.event('agent_event', { type: 'permission_request', parentToolUseId: 'task', payload })
+  }
   f.declared('blocked', { decision: 'private' })
-  assert.equal(f.files('outbox').length, 4)
+  assert.equal(f.files('outbox').length, 5)
   assert.deepEqual(f.pushes, [])
   await setImmediate()
-  assert.deepEqual(f.records('codex-indy').map(x => x.state), Array(4).fill('needs-chris'))
-  assert.equal(f.pushes.length, 2)
+  assert.deepEqual(f.records('codex-indy').map(x => x.state), Array(5).fill('needs-chris'))
+  assert.equal(f.pushes.length, 3)
+  assert.ok(f.records('codex-indy').every(notice => !JSON.stringify(notice).includes('private')))
   assert.deepEqual(f.pushes[0], [
     'activity_waiting', 'Input needed', 'A Chroxy session needs your input',
     { sessionId: SESSION_ID, sessionName: 'Session aaaaaaaa', state: 'waiting' },
@@ -158,17 +166,20 @@ test('a crash before the worker runs does not lose the queued signal', async (t)
   const f = fixture(t)
   const first = f.start()
   const restore = { sessionId: SESSION_ID, name: 'private', cwd: '/sample-project', errorMessage: 'private' }
-  f.source.emit('session_restore_failed', restore)
+  f.source.emit('session_restore_failed', restore, '1'.repeat(32))
   assert.equal(f.files('outbox').length, 1)
   first.stop()
   await setImmediate()
   assert.deepEqual(f.files('codex-indy'), [])
 
   f.start()
-  f.source.emit('session_restore_failed', restore)
+  f.source.emit('session_restore_failed', restore, '1'.repeat(32))
   await setImmediate()
   assert.deepEqual(f.records('codex-indy').map(x => x.state), ['blocked'])
   assert.equal(f.files('outbox').length, 0)
+  f.source.emit('session_restore_failed', restore, '2'.repeat(32))
+  await setImmediate()
+  assert.deepEqual(f.records('codex-indy').map(x => x.state), ['blocked', 'blocked'])
 })
 
 test('a decision waits durably for configured push while both local deliveries settle', async (t) => {
@@ -189,4 +200,33 @@ test('a decision waits durably for configured push while both local deliveries s
   await setImmediate()
   assert.equal(f.pushes.length, 1)
   assert.equal(f.files('outbox').length, 0)
+})
+
+test('paired Claude TUI events produce one ordinary question push and one notice per recipient', async (t) => {
+  const f = fixture(t)
+  new PushNotificationHandler({
+    sessionManager: f.source,
+    pushManager: f.getPushManager(),
+    logger: f.logger,
+  }).start()
+  f.start()
+  f.event('multi_question_intervention', { toolUseId: 'multi' })
+  f.event('user_question', { toolUseId: 'multi', questions: ['private'] })
+  await setImmediate()
+  assert.equal(f.pushes.length, 1)
+  assert.equal(f.files('codex-indy').length, 1)
+  assert.equal(f.files('claude-mail').length, 1)
+})
+
+test('a replaced decision pings again and a carried decision does not hide completion', async (t) => {
+  const f = fixture(t)
+  f.start()
+  const first = f.declared('blocked', { decision: 'first' })
+  f.advance(1)
+  const replacement = f.declared('blocked', { decision: 'replacement' }, first)
+  f.advance(1)
+  f.declared('done', { decision: 'replacement' }, replacement)
+  await setImmediate()
+  assert.deepEqual(f.records('codex-indy').map(x => x.state).sort(), ['finished', 'needs-chris', 'needs-chris'])
+  assert.equal(f.pushes.length, 2)
 })
