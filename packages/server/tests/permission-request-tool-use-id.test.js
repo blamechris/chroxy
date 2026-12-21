@@ -1,5 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
 import { createServer } from 'node:http'
 import http from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
@@ -208,11 +209,11 @@ describe('#8357 the journaled permission_outcome keeps the id', () => {
 
   it('SessionManager.notePermissionRequest + recordPermissionOutcome carry it into the entry', () => {
     const recorded = []
-    const fake = {
+    const fake = Object.assign(new EventEmitter(), {
       _permissionRequests: new Map(),
       _sessions: new Map([['s1', {}]]),
       _recordHistory: (sid, kind, data) => recorded.push({ sid, kind, data }),
-    }
+    })
     SessionManager.prototype.notePermissionRequest.call(fake, 's1', { requestId: 'a', tool: 'AskUserQuestion', description: 'd', input: {}, toolUseId: 'toolu_abc' })
     assert.equal(SessionManager.prototype.recordPermissionOutcome.call(fake, 'a', 'allowed', 'allow'), true)
     assert.equal(recorded[0].data.toolUseId, 'toolu_abc')
