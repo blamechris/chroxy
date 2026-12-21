@@ -1031,7 +1031,7 @@ transcript.
   the equivalent declared-status API write. Turn results and idle events are
   insufficient evidence of completion.
 - **Blocked** comes from a declared blocked or stalled state, a failed restore,
-  a failed provider start, or exhausted provider respawns. A manual stop is ignored.
+  a failed provider start, or a nonrecoverable provider stop. A manual stop is ignored.
 - **Needs Chris** comes from a pending declared decision, routed permission,
   or actionable question. Existing permission and question pushes continue to
   use the ordinary Chroxy path. The relay uses that same push manager for

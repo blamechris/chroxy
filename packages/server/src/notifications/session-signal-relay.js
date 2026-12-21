@@ -157,8 +157,11 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       // BYOK child and descendant prompts are routed to the parent session
       // and have no top-level permission push.
       onPermission({ sessionId, requestId: data.payload?.requestId }, true)
-    } else if (event === 'respawn_exhausted' || (event === 'error' && data?.code === 'stdin_disabled' && data.recoverable === false)) {
-      onProviderStopped(sessionId, sessionManager.getSession(sessionId))
+    } else if (event === 'respawn_exhausted' || (event === 'error' && data?.recoverable === false)) {
+      const entry = sessionManager.getSession(sessionId)
+      // Startup failures have dedicated events. A provider can emit an error
+      // for queued input before the manager settles and announces the failure.
+      if (event === 'respawn_exhausted' || !entry?._starting) onProviderStopped(sessionId, entry)
     } else if (event === 'ready') {
       providerIncidents.delete(sessionManager.getSession(sessionId))
     }

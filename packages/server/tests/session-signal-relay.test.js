@@ -230,3 +230,24 @@ test('a replaced decision pings again and a carried decision does not hide compl
   assert.deepEqual(f.records('codex-indy').map(x => x.state).sort(), ['finished', 'needs-chris', 'needs-chris'])
   assert.equal(f.pushes.length, 2)
 })
+
+test('a nonrecoverable provider error reports one blocker per incident outside startup', async (t) => {
+  const f = fixture(t)
+  f.start()
+  const fatal = { recoverable: false, message: 'private ACP error' }
+  f.entry._starting = true
+  f.event('error', fatal)
+  assert.equal(f.files('outbox').length, 0, 'startup is reported by the session failure event')
+  f.entry._starting = false
+  f.event('error', { recoverable: true, message: 'temporary' })
+  f.event('error', fatal)
+  f.event('error', fatal)
+  await setImmediate()
+  assert.deepEqual(f.records('codex-indy').map(x => x.state), ['blocked'])
+  f.event('ready')
+  f.event('error', fatal)
+  await setImmediate()
+  const notices = f.records('codex-indy')
+  assert.deepEqual(notices.map(x => x.state), ['blocked', 'blocked'])
+  assert.ok(notices.every(notice => !JSON.stringify(notice).includes('private')))
+})
