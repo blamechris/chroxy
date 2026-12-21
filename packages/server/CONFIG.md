@@ -196,7 +196,7 @@ of `~/.chroxy/config.json` regardless of which group it appears in.
 
 | Key | Type | CLI Flag | Environment Variable | Description |
 |-----|------|----------|---------------------|-------------|
-| `notifications` | object | - | *(unmapped — see [note](#environment-variable-names))* | Notification-sink settings. Today the only sub-block is `notifications.discord` — see [Discord notifications](#discord-notifications-notificationsdiscord). The webhook URL is a **secret** and deliberately *not* a config key. |
+| `notifications` | object | - | *(unmapped — see [note](#environment-variable-names))* | Settings for [Discord](#discord-notifications-notificationsdiscord), [ingested-event forwarding](#ingested-event-forwarding-notificationsingest) and [session signals](#session-signal-relay-notificationssessionsignals). |
 | `billing` | object | - | *(unmapped — see [note](#environment-variable-names))* | Monthly programmatic-credit budget meter (#5665). `creditTier` (`pro` \| `max5x` \| `max20x`), `monthlyCreditBudgetUsd` (a raw USD cap that wins over the tier preset), `budgetWarningPercent` (1–100, default `80`), plus the #5828 canary knobs `egressCheck` (boolean, default off — an outbound public-IP lookup that warns when a subscription-billed provider runs from a cloud host) and `datacenterPrefixes` (extra IPv4 prefixes merged into the built-in datacenter classifier). See [Nested config blocks](#nested-config-blocks-at-a-glance). |
 | `features` | object | - | `CHROXY_ENABLE_IDE`, `CHROXY_ENABLE_ORCHESTRATION`, `CHROXY_ENABLE_SCHEDULER`, `CHROXY_SEMANTIC_TITLES` | Opt-in feature flags, all **off by default** and all fail-closed — only a literal `true` in config (or a literal `"1"` in the env) enables one. `ide` (IDE navigation surface, epic #6469), `orchestration` (delegation harness, epic #6691), `scheduler` (headless execution of scheduled tasks, #6865), and `semanticTitles` (model-generated session titles, #6764 — `CHROXY_SEMANTIC_TITLES=0` also force-*disables*). Full inventory in [Opt-in features](#opt-in-features-features); the title flag has its own section under [Semantic session titles](#semantic-session-titles-featuressemantictitles). Each env var is read directly by its feature gate, so it overrides config regardless of the merge layer. |
 | `orchestration` | object | - | `CHROXY_ORCHESTRATION` | Tuning for the orchestration engine, which only runs when `features.orchestration` is on. `maxParallelWorkers` (default `2`), `reserveSessions` (`1`), `maxCommitteeIterations` (`4`), `maxParseRetries` (`2`), `turnTimeoutMs` (`1800000` / 30 min), `diff: { maxBytes: 65536, maxFileBytes: 8192 }`, `bash: { implementAllowlist: [] }`, and `roles` (per-role provider/model overrides). Declared in the schema so a configured block doesn't trip the misleading "unknown key" warning. See [`docs/design/orchestration/`](../../docs/design/orchestration/README.md). |
@@ -1019,6 +1019,48 @@ Status-message state (message ids, current state per project) persists in
 `~/.chroxy/discord-webhook-state.json`; the billing-alert message tracks its own
 id in `~/.chroxy/discord-billing-state.json`. Full setup walkthrough:
 [docs/guides/discord-notifications.md](../../docs/guides/discord-notifications.md).
+
+### Session signal relay (`notifications.sessionSignals`)
+
+Off by default. Set `"notifications": { "sessionSignals": { "enabled": true } }`
+in the daemon's `config.json` to enable it at startup. Merge this block into any
+existing notification settings. The worker opens no listener and reads no
+transcript.
+
+- **Finished** comes from an explicit `[chroxy-status] done: …` declaration or
+  the equivalent declared-status API write. Turn results and idle events are
+  insufficient evidence of completion.
+- **Blocked** comes from a declared blocked or stalled state, a failed restore,
+  a failed provider start, or exhausted provider respawns. A manual stop is ignored.
+- **Needs Chris** comes from a pending declared decision, routed permission,
+  or actionable question. Existing permission and question pushes continue to
+  use the ordinary Chroxy path. The relay uses that same push manager for
+  declared decisions and multi-question interventions.
+
+Each notice contains the state, timestamp, Chroxy session ID, a folder label
+(the last path component), and a session label. To share specific display names,
+list safe, intentional names in `shareSessionNames`. Other names use a stable
+session label derived from its ID because automatic titles can contain user
+input. Choose folder names and allowlisted labels that are safe to share.
+
+The outbox is under `session-signals/outbox` in the Chroxy config root. It saves
+each notice before either local delivery and retries a failed destination with
+backoff. Delivered notices use stable filenames. Keep the files until their
+outbox entry clears and keep the completed receipts for replay deduplication.
+Ordinary Chroxy push delivery follows your configured sinks and preferences.
+Supplemental pushes use one recorded attempt per event because these sinks
+cannot confirm or deduplicate an ambiguous send.
+
+- **Indy pulls** JSON notices from `session-signals/codex-indy`. Use
+  `indyMailboxDir` to place them in an absolute local directory, for example a
+  dedicated `chroxy-signals` subfolder of an existing agent mailbox. Read that
+  subfolder's files directly. The relay does not write the mailbox tool's shared
+  index or wake a Codex thread.
+- **Claude mail stub** writes a subject and JSON body to
+  `session-signals/claude-mail`. The subject is `[Chroxy Session Signal]` so a
+  future Gmail subject filter can apply a dedicated label. Real delivery
+  requires a separately configured sender, Gmail filter, and Claude Duet's
+  hourly check. The stub never sends mail.
 
 ### Ingested-event forwarding (`notifications.ingest`)
 

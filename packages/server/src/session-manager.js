@@ -6737,7 +6737,7 @@ export class SessionManager extends EventEmitter {
     entry.declaredStatus = status
     entry.session.setDeclaredStatusActivity?.(status)
     this._schedulePersist()
-    this.emit('session_event', { sessionId, event: 'session_status', data: { declaredStatus: { ...status } } })
+    this.emit('session_event', { sessionId, event: 'session_status', data: { declaredStatus: { ...status } }, previousDeclaredStatus: previous })
     return { ...status }
   }
 
@@ -6821,6 +6821,7 @@ export class SessionManager extends EventEmitter {
       if (oldest === undefined) break
       this._permissionRequests.delete(oldest)
     }
+    this.emit('session_permission_raised', { sessionId, requestId, toolUseId: request.toolUseId })
   }
 
   /**

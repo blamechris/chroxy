@@ -34,6 +34,7 @@
 
 import * as realFs from 'node:fs'
 import { randomBytes } from 'node:crypto'
+import { dirname } from 'node:path'
 import { _openTrustedFdSync, defaultTrustedFileReadDeps } from '../trusted-file-read.js'
 
 /** Every file here is a few hundred bytes. A bigger one is not ours. */
@@ -109,18 +110,28 @@ export function readBoundedJson(file, o) {
  * descriptor, rename, and the temp file removed on any failure.
  * @param {string} file
  * @param {string} text
- * @param {{ fs?: object, mode?: number }} [o]
+ * @param {{ fs?: object, mode?: number, exclusive?: boolean, flush?: boolean }} [o]
  */
-export function writeFileAtomic(file, text, { fs = realFs, mode = 0o600 } = {}) {
+export function writeFileAtomic(file, text, { fs = realFs, mode = 0o600, exclusive = false, flush = false } = {}) {
   const tmp = `${file}.tmp-${randomBytes(8).toString('hex')}`
   let fd
   try {
     fd = fs.openSync(tmp, C.O_WRONLY | C.O_CREAT | C.O_EXCL | (C.O_NOFOLLOW ?? 0) | (C.O_NONBLOCK ?? 0), mode)
     const data = Buffer.from(text, 'utf8')
     for (let off = 0; off < data.length;) off += fs.writeSync(fd, data, off, data.length - off)
+    if (flush) fs.fsyncSync(fd)
     fs.closeSync(fd)
     fd = undefined
-    fs.renameSync(tmp, file)
+    if (exclusive) {
+      fs.linkSync(tmp, file)
+      fs.unlinkSync(tmp)
+    } else {
+      fs.renameSync(tmp, file)
+    }
+    if (flush && process.platform !== 'win32') {
+      const parentFd = fs.openSync(dirname(file), C.O_RDONLY)
+      try { fs.fsyncSync(parentFd) } finally { fs.closeSync(parentFd) }
+    }
   } catch (err) {
     if (fd !== undefined) { try { fs.closeSync(fd) } catch { /* already closed */ } }
     try { fs.unlinkSync(tmp) } catch { /* never created, or already gone */ }

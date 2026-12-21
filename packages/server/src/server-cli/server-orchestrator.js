@@ -34,6 +34,7 @@ export class ServerOrchestrator {
     tokenManager,
     pairingManager,
     pushManager = null,
+    sessionSignalRelay = null,
     billingCanaryMonitor = null,
     sessionCiWatcher = null,
     orchestrationManager = null,
@@ -57,6 +58,7 @@ export class ServerOrchestrator {
     this._tokenManager = tokenManager
     this._pairingManager = pairingManager
     this._pushManager = pushManager
+    this._sessionSignalRelay = sessionSignalRelay
     this._billingCanaryMonitor = billingCanaryMonitor
     // #7424: the session CI-completion watcher (null when sessionCi.watch is
     // off). Stopped on shutdown so a sweep can't spawn `gh` into a tearing-down
@@ -105,6 +107,7 @@ export class ServerOrchestrator {
       try { this._bonjourInstance.destroy?.() } catch {}
     }
     if (this._tokenManager) this._tokenManager.destroy()
+    this._sessionSignalRelay?.stop()
     // #5413: stop the Discord sink's heartbeat. It's unref'd so it wouldn't
     // block exit, but clearing it avoids a refresh PATCH racing shutdown.
     if (this._pushManager) {
