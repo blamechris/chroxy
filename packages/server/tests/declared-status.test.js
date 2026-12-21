@@ -1,10 +1,11 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { extractDeclaredStatus, MAX_DECLARATION_MESSAGE_CHARS } from '../src/declared-status.js'
 import { SessionManager } from '../src/session-manager.js'
+import { startSessionSignalRelay } from '../src/notifications/session-signal-relay.js'
 import { BaseSession } from '../src/base-session.js'
 import { GeminiSession } from '../src/gemini-session.js'
 import { EventNormalizer } from '../src/event-normalizer.js'
@@ -247,5 +248,37 @@ it('SDK query failure and Codex failed/interrupted completion do not clear a pen
       codex.session._onNotification({ method: 'turn/completed', params: { turn: { status, durationMs: 1, error: { message: 'Not completed' } } } })
       assert.equal(codex.manager.getSession('s1').declaredStatus.decision, 'Keep')
     } finally { codex.close() }
+  }
+})
+
+it('feeds completed declarations and both permission pipelines into the local signal outbox', async () => {
+  const { dir, session, manager, close } = harness()
+  const id = 'b'.repeat(32)
+  const work = new BaseSession({ cwd: dir, skillsDir: dir, repoSkillsDir: null })
+  work.destroy = () => { work._destroyPendingBackgroundShells(); work.removeAllListeners() }
+  manager._sessions.set(id, { session: work, name: 'Status test', cwd: dir, createdAt: Date.now() })
+  manager._wireSessionEvents(id, work)
+  const directory = join(dir, 'signals')
+  const relay = startSessionSignalRelay({
+    config: { enabled: true },
+    directory,
+    sessionManager: manager,
+    getPushManager: () => null,
+    logger: { warn() {} },
+  })
+  try {
+    complete(session, '[chroxy-status] done: unrelated session with an invalid ID')
+    complete(work, '[chroxy-status] done: private result')
+    work.emit('permission_request', { requestId: 'in-process', tool: 'Bash', input: { command: 'private text' } })
+    manager.notePermissionRequest(id, { requestId: 'hook-owned', tool: 'Bash', input: { command: 'private text' } })
+    assert.equal(readdirSync(join(directory, 'outbox')).length, 3)
+    await new Promise(resolve => setImmediate(resolve))
+    const inbox = join(directory, 'codex-indy')
+    const notices = readdirSync(inbox).map(file => JSON.parse(readFileSync(join(inbox, file), 'utf8')))
+    assert.deepEqual(notices.map(notice => notice.state).sort(), ['finished', 'needs-chris', 'needs-chris'])
+    assert.ok(notices.every(notice => notice.sessionId === id && !JSON.stringify(notice).includes('private')))
+  } finally {
+    relay.stop()
+    close()
   }
 })

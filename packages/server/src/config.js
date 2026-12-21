@@ -32,6 +32,7 @@ import { DEFAULT_SEMANTIC_TITLE_MODEL, DEFAULT_SEMANTIC_TITLE_TIMEOUT_MS } from 
 import { configPath } from './config-dir.js'
 import { SESSION_ARCHIVE_MAX_ENTRIES } from './session-archive-limits.js'
 import { validateAgentConnections } from './agent-connections.js'
+import { validateSessionSignalsConfig } from './notifications/session-signals-config.js'
 
 const log = createLogger('config')
 
@@ -173,8 +174,7 @@ const CONFIG_SCHEMA = {
   showToken: 'boolean',
   logFormat: 'string',
   environments: 'object',
-  // #5413: notification-sink settings. Currently one sub-block,
-  // `notifications.discord`, carrying the Discord status-embed sink's
+  // #5413: notification-sink settings. `notifications.discord` carries the sink's
   // non-secret knobs: `botName` (string), `colors` (project → decimal
   // 24-bit RGB map for the embed sidebar), `defaultColor` /
   // `permissionColor` / `errorColor` (decimal RGB), `updateThrottleMs`
@@ -1630,8 +1630,7 @@ export function validateConfig(config, verbose = false) {
     }
   }
 
-  // #5413: notifications block. Only `notifications.discord` is recognised
-  // today. All warnings here are "Invalid value" (not "Invalid type") so a
+  // #5413: notifications block. Warnings here are "Invalid value" (not "Invalid type") so a
   // typo in a cosmetic color can never become a fatal startup error via the
   // loadAndMergeConfig "Invalid type" escalation — the sink clamps bad
   // values to its defaults at runtime.
@@ -1656,6 +1655,10 @@ export function validateConfig(config, verbose = false) {
     } else {
       if (config.notifications.discord !== undefined) {
         validateDiscordNotificationsBlock(config.notifications.discord, warnings)
+      }
+      if (config.notifications.sessionSignals !== undefined) {
+        const invalid = validateSessionSignalsConfig(config.notifications.sessionSignals)
+        if (invalid) warnings.push(`Invalid value for 'notifications.sessionSignals': ${invalid}`)
       }
       // `notifications.ingest.forward` (#9529): warn-only, like the discord block.
       const ingest = config.notifications.ingest

@@ -2906,19 +2906,8 @@ export class SessionManager extends EventEmitter {
     // failure would surface as START_FAILED to clients present at failure time
     // and RESTORE_FAILED to clients that reconnect afterwards.
     if (err && !err.code) err.code = 'START_FAILED'
-    this._failedRestores.set(sessionId, { saved, error: err })
-    this.emit('session_restore_failed', {
-      sessionId,
-      name: saved.name,
-      provider: saved.provider || this._providerType,
-      cwd: saved.cwd,
-      model: saved.model || null,
-      permissionMode: saved.permissionMode || null,
-      errorCode: err?.code || 'START_FAILED',
-      errorMessage: message,
-      originalHistoryPreserved: true,
-      historyLength: Array.isArray(saved.history) ? saved.history.length : 0,
-    })
+    this._registerFailedRestore(saved, err)
+    this._emitFailedRestore(sessionId, 'START_FAILED', message)
     // Persist now so the preserved history survives an abrupt shutdown before
     // the next debounced write.
     this._flushPersist()
@@ -4144,14 +4133,14 @@ export class SessionManager extends EventEmitter {
     // user's history is permanently lost. We write them back exactly as
     // they were loaded so a retry (after the user sets the missing env var
     // and restarts) can fully re-hydrate history.
-    // #8858 — stamp each with `failedRestore: { code, message }`. The entry is
+    // #8858 — stamp each with `failedRestore` metadata. The entry is
     // otherwise byte-identical to an ordinary session, so the next boot's 24h
     // staleness filter could not tell a PARKED entry from one that merely aged
     // out, and dropped it when its container binding resolved. The marker is
     // what lets `restoreState` keep it parked until Retry, Dismiss or the
     // failed-restore TTL. An older file has no marker and behaves as before.
-    for (const [, { saved, error }] of this._failedRestores) {
-      state.sessions.push({ ...saved, failedRestore: this._failedRestoreMarker(error) })
+    for (const [sessionId, { saved, error, failureId }] of this._failedRestores) {
+      state.sessions.push({ ...saved, id: sessionId, failedRestore: { ...this._failedRestoreMarker(error), failureId } })
     }
 
     // Stale snapshots whose archive failed: written back verbatim (NOT stamped
@@ -4824,24 +4813,13 @@ export class SessionManager extends EventEmitter {
         // so serializeState() rewrites it back to disk (preserving history)
         // and surface an event so clients can show a "needs attention" UI.
         anyFailure = true
-        const failedId = this._registerFailedRestore(saved, err)
+        const failedId = this._registerFailedRestore(saved, err, { replay: true })
         // Advance _sessionCounter past failed "Session N" names too, so any
         // new sessions created during this boot don't collide with the name
         // still occupying disk state.
         this._advanceSessionCounterPast(saved.name)
         log.error(`Failed to restore session ${JSON.stringify(String(saved.name))} (${saved.provider || 'default'}): ${err.message}`)
-        this.emit('session_restore_failed', {
-          sessionId: failedId,
-          name: saved.name,
-          provider: saved.provider || this._providerType,
-          cwd: saved.cwd,
-          model: saved.model || null,
-          permissionMode: saved.permissionMode || null,
-          errorCode: err?.code || 'RESTORE_FAILED',
-          errorMessage: err?.message || String(err),
-          originalHistoryPreserved: true,
-          historyLength: Array.isArray(saved.history) ? saved.history.length : 0,
-        })
+        this._emitFailedRestore(failedId)
       }
     }
     } finally {
@@ -4888,21 +4866,10 @@ export class SessionManager extends EventEmitter {
       if (parked) {
         anyFailure = true
         const err = Object.assign(new Error(parked.message), { code: parked.code })
-        const failedId = this._registerFailedRestore(saved, err)
+        const failedId = this._registerFailedRestore(saved, err, { replay: true })
         this._advanceSessionCounterPast(saved.name)
         log.warn(`Stale session ${JSON.stringify(String(saved.name))} stays parked as a failed restore: ${err.message}`)
-        this.emit('session_restore_failed', {
-          sessionId: failedId,
-          name: saved.name,
-          provider: saved.provider || this._providerType,
-          cwd: saved.cwd,
-          model: saved.model || null,
-          permissionMode: saved.permissionMode || null,
-          errorCode: err.code,
-          errorMessage: err.message,
-          originalHistoryPreserved: true,
-          historyLength: Array.isArray(saved.history) ? saved.history.length : 0,
-        })
+        this._emitFailedRestore(failedId)
         continue
       }
       try {
@@ -4919,21 +4886,10 @@ export class SessionManager extends EventEmitter {
         droppedStale++
       } catch (err) {
         anyFailure = true
-        const failedId = this._registerFailedRestore(saved, err)
+        const failedId = this._registerFailedRestore(saved, err, { replay: true })
         this._advanceSessionCounterPast(saved.name)
         log.warn(`Stale session ${JSON.stringify(String(saved.name))} cannot be restored and was kept for review: ${err.message}`)
-        this.emit('session_restore_failed', {
-          sessionId: failedId,
-          name: saved.name,
-          provider: saved.provider || this._providerType,
-          cwd: saved.cwd,
-          model: saved.model || null,
-          permissionMode: saved.permissionMode || null,
-          errorCode: err?.code || 'RESTORE_FAILED',
-          errorMessage: err?.message || String(err),
-          originalHistoryPreserved: true,
-          historyLength: Array.isArray(saved.history) ? saved.history.length : 0,
-        })
+        this._emitFailedRestore(failedId)
       }
     }
 
@@ -5087,12 +5043,34 @@ export class SessionManager extends EventEmitter {
     return { code: m.code, message: m.message.slice(0, FAILED_RESTORE_MARKER_MAX_MESSAGE) }
   }
 
-  _registerFailedRestore(saved, err) {
+  _registerFailedRestore(saved, err, { replay = false } = {}) {
     // Reuse the saved id when present so the client-visible identity is
     // stable across restart attempts; fall back to a random id otherwise.
     const sessionId = saved.id || randomBytes(16).toString('hex')
-    this._failedRestores.set(sessionId, { saved, error: err })
+    const savedFailureId = saved.failedRestore?.failureId
+    // A boot that reannounces the parked failure keeps its identity. An
+    // explicit retry or new asynchronous provider failure is a new attempt.
+    const failureId = replay && typeof savedFailureId === 'string' && /^[a-f0-9]{32}$/.test(savedFailureId)
+      ? savedFailureId
+      : randomBytes(16).toString('hex')
+    this._failedRestores.set(sessionId, { saved, error: err, failureId })
     return sessionId
+  }
+
+  _emitFailedRestore(sessionId, fallbackCode = 'RESTORE_FAILED', fallbackMessage) {
+    const { saved, error, failureId } = this._failedRestores.get(sessionId)
+    this.emit('session_restore_failed', {
+      sessionId,
+      name: saved.name,
+      provider: saved.provider || this._providerType,
+      cwd: saved.cwd,
+      model: saved.model || null,
+      permissionMode: saved.permissionMode || null,
+      errorCode: error?.code || fallbackCode,
+      errorMessage: error?.message || fallbackMessage || String(error),
+      originalHistoryPreserved: true,
+      historyLength: Array.isArray(saved.history) ? saved.history.length : 0,
+    }, failureId)
   }
 
   /** 'project' or 'legacy': how this manager names a session created without a name. */
@@ -5970,26 +5948,16 @@ export class SessionManager extends EventEmitter {
         // at this level would be keyed on the wrong id in exactly the case that
         // matters (Copilot, #7630 review).
         //
-        // Re-park with the SAME `saved` object. #7627: a failed restore's
+        // Re-park with the previous snapshot fields. #7627: a failed restore's
         // lastActivityAt is frozen at the value it had when first parked, and
         // re-using `saved` rather than re-serializing is what keeps it frozen —
         // re-stamping it here would push the entry's 30-day TTL out on every
         // retry, so a chronically-failing session could never age out.
-        this._registerFailedRestore(saved, err)
+        this._registerFailedRestore({ ...saved, id: sessionId }, err)
         this._advanceSessionCounterPast(saved.name)
         log.error(`Retry failed to restore session ${JSON.stringify(String(saved.name))}: ${err?.message || err}`)
-        this.emit('session_restore_failed', {
-          sessionId,
-          name: saved.name,
-          provider: saved.provider || this._providerType,
-          cwd: saved.cwd,
-          model: saved.model || null,
-          permissionMode: saved.permissionMode || null,
-          errorCode: err?.code || 'RESTORE_FAILED',
-          errorMessage: err?.message || String(err),
-          originalHistoryPreserved: true,
-          historyLength: Array.isArray(saved.history) ? saved.history.length : 0,
-        })
+        this._emitFailedRestore(sessionId)
+        this._flushPersistOrWarn(sessionId)
         return {
           ok: false,
           code: err?.code || 'RESTORE_FAILED',
@@ -6737,7 +6705,12 @@ export class SessionManager extends EventEmitter {
     entry.declaredStatus = status
     entry.session.setDeclaredStatusActivity?.(status)
     this._schedulePersist()
-    this.emit('session_event', { sessionId, event: 'session_status', data: { declaredStatus: { ...status } } })
+    this.emit('session_event', {
+      sessionId,
+      event: 'session_status',
+      data: { declaredStatus: { ...status } },
+      previousDeclaredStatus: previous,
+    })
     return { ...status }
   }
 
@@ -6821,6 +6794,7 @@ export class SessionManager extends EventEmitter {
       if (oldest === undefined) break
       this._permissionRequests.delete(oldest)
     }
+    this.emit('session_permission_raised', { sessionId, requestId, toolUseId: request.toolUseId })
   }
 
   /**

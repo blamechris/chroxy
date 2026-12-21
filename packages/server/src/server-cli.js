@@ -28,6 +28,7 @@ import { removeChroxySecretsFromEnv } from './utils/spawn-env.js'
 import { getChroxyHostEnv } from './chroxy-host-metadata.js'
 import { boundedRegex } from './utils/bounded-regex.js'
 import { probeNodePtyAvailable } from './utils/node-pty-probe.js'
+import { startSessionSignalRelay } from './notifications/session-signal-relay.js'
 import { PushNotificationHandler } from './server-cli/push-notification-handler.js'
 import { StartupDisplay } from './server-cli/startup-display.js'
 import { TunnelLifecycleHandler } from './server-cli/tunnel-lifecycle-handler.js'
@@ -1321,6 +1322,17 @@ export async function startCliServer(config) {
 
   setInUseModelsProvider(() => sessionManager.listSessions().map((s) => s.model).filter(Boolean))
 
+  // Attach before restore so startup restore failures reach the durable outbox.
+  // Delivery runs on the next tick, after the existing push manager is ready.
+  let pushManager
+  const sessionSignalRelay = startSessionSignalRelay({
+    config: config.notifications?.sessionSignals,
+    directory: configPath('session-signals'),
+    sessionManager,
+    getPushManager: () => pushManager,
+    logger: log,
+  })
+
   // 2. Try restoring session state from a previous instance
   let defaultSessionId
   defaultSessionId = sessionManager.restoreState()
@@ -1421,7 +1433,7 @@ export async function startCliServer(config) {
   // (dropped) broadcast until the script's text next changed.
 
   // 3. Create push notification manager, token manager, and WebSocket server
-  const pushManager = new PushManager({
+  pushManager = new PushManager({
     storagePath: configPath('push-tokens.json'),
     // #4541: notification preferences persistence. Co-located in
     // ~/.chroxy alongside push-tokens.json so cleanup is one step.
@@ -1976,6 +1988,7 @@ export async function startCliServer(config) {
     tokenManager,
     pairingManager,
     pushManager,
+    sessionSignalRelay,
     billingCanaryMonitor,
     sessionCiWatcher,
     orchestrationManager,
