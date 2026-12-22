@@ -77,7 +77,7 @@ export function createGmailSignalSender({
   const receipts = join(stateDir, 'receipts')
   let authRetryAt = 0
 
-  return async function send(eventId, signal, { test = false } = {}) {
+  return async function sendSignal(eventId, signal, { test = false } = {}) {
     if (typeof eventId !== 'string' || !EVENT_ID.test(eventId)) throw new Error('Invalid signal event ID')
     for (const path of [directory, stateDir, slots, receipts]) privateSignalDirectory(path)
     const receipt = join(receipts, `${eventId}.json`)
@@ -151,8 +151,8 @@ export async function sendGmailSignalTest({
   const credential = await keychain.read()
   if (!credential) return { outcome: 'credential-unavailable' }
   const eventId = createHash('sha256').update(`chroxy-gmail-test:${credential.grantId}`).digest('hex')
-  const send = createGmailSignalSender({ directory, keychain: { read: () => credential }, fetchImpl, now })
-  const result = await send(eventId, {
+  const sendSignal = createGmailSignalSender({ directory, keychain: { read: () => credential }, fetchImpl, now })
+  const result = await sendSignal(eventId, {
     sessionName: 'Chroxy relay test', project: 'Chroxy', state: 'finished', time: new Date(now()).toISOString(),
   }, { test: true })
   if (result.outcome === 'previously-accepted' && !await refreshGmailToken(credential, fetchImpl)) {
