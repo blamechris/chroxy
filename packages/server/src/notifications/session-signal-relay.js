@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readdirSync, unlinkSync } from 'node:fs'
-import { basename, join, resolve, sep } from 'node:path'
+import { existsSync, readdirSync, realpathSync, unlinkSync } from 'node:fs'
+import { basename, dirname, join, resolve, sep } from 'node:path'
+import { canonicalPath, sameDir } from '../config-dir.js'
 import { readBoundedJson, writeFileAtomic } from '../utils/small-file.js'
 import { resolveGmailSignalRoute, validateSessionSignalRelayConfig } from './session-signals-config.js'
 import { privateSignalDirectory, publishSignalFile, signalLabel } from './session-signal-files.js'
@@ -19,23 +20,41 @@ function isBlocked(status) {
 }
 
 function mailboxIdentity(path) {
-  const absolute = resolve(path)
+  const absolute = canonicalPath(path, realpathSync.native)
   return process.platform === 'win32' ? absolute.toLowerCase() : absolute
 }
 
+function containsDirectory(parent, path) {
+  let current = path
+  for (;;) {
+    if (sameDir(parent, current)) return true
+    const ancestor = dirname(current)
+    if (ancestor === current) return false
+    current = ancestor
+  }
+}
+
 function pathOverlaps(a, b) {
-  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep) || b.startsWith(a.endsWith(sep) ? a : a + sep)
+  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep) || b.startsWith(a.endsWith(sep) ? a : a + sep) ||
+    containsDirectory(a, b) || containsDirectory(b, a)
 }
 
 function routeId(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+function publishDirectSignal(mailbox, expectedRoute, key, payload) {
+  if (routeId(mailboxIdentity(mailbox)) !== expectedRoute) throw new Error('Direct mailbox identity changed')
+  privateSignalDirectory(mailbox)
+  if (routeId(mailboxIdentity(mailbox)) !== expectedRoute) throw new Error('Direct mailbox identity changed')
+  publishSignalFile(join(mailbox, key), payload)
+}
+
 function readJob(path) {
   const record = readBoundedJson(path)
   if (record.state === 'none') return null
   if (record.state !== 'ok') throw new Error('Outbox entry could not be read')
-  const { payload, push, attempts, retryAt, indy, claude, gmail, gmailRoute, gmailRetryAt, agents } = record.value
+  const { payload, push, attempts, retryAt, indy, indyRoute, claude, gmail, gmailRoute, gmailRetryAt, agents } = record.value
   if (!payload || typeof payload.sessionId !== 'string' || !SESSION_ID.test(payload.sessionId) || !STATES.has(payload.state) ||
       typeof payload.time !== 'string' || !Number.isFinite(Date.parse(payload.time)) ||
       !Number.isSafeInteger(attempts) || attempts < 0 || !Number.isFinite(retryAt)) {
@@ -55,6 +74,7 @@ function readJob(path) {
     attempts,
     retryAt,
     indy: indy === true,
+    indyRoute: typeof indyRoute === 'string' && ROUTE_ID.test(indyRoute) ? indyRoute : null,
     claude: claude === true,
     gmail: gmail === true,
     gmailRoute: typeof gmailRoute === 'string' && ROUTE_ID.test(gmailRoute) ? gmailRoute : null,
@@ -81,7 +101,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   const statePaths = [pending, completed, pushClaims, claudeSpool, gmailState].map(mailboxIdentity)
   const root = mailboxIdentity(directory)
   const gmailEnabled = config.claudeDelivery === 'gmail'
-  if (directPaths.some((path, index) => path === root || statePaths.some(statePath => pathOverlaps(statePath, path)) ||
+  if (directPaths.some((path, index) => sameDir(path, root) || statePaths.some(statePath => pathOverlaps(statePath, path)) ||
       directPaths.slice(0, index).some(other => pathOverlaps(path, other)))) {
     logger.warn('Session signal relay disabled because direct mailbox directories overlap each other or relay state')
     return null
@@ -95,7 +115,9 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
 
   const shareNames = new Set(config.shareSessionNames)
   const shareProjects = new Set(config.shareProjectNames)
-  const agentMailboxes = new Map((config.agentMailboxDirs ?? []).map(path => [routeId(mailboxIdentity(path)), resolve(path)]))
+  const [indyIdentity, ...agentIdentities] = directPaths
+  const indyRoute = routeId(indyIdentity)
+  const agentMailboxes = new Map((config.agentMailboxDirs ?? []).map((path, index) => [routeId(agentIdentities[index]), resolve(path)]))
   const gmailRoute = resolveGmailSignalRoute(config)
   const gmailRouteId = gmailRoute && routeId(gmailRoute)
   const sendGmail = gmailEnabled && gmailRoute ? makeGmailSender({
@@ -122,7 +144,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
         sessionId,
       }
       publishSignalFile(join(pending, key), {
-        payload, push, gmail: gmailEnabled, gmailRoute: gmailEnabled ? gmailRouteId : null,
+        payload, push, indyRoute, gmail: gmailEnabled, gmailRoute: gmailEnabled ? gmailRouteId : null,
         agents: Object.fromEntries([...agentMailboxes.keys()].map(id => [id, false])), attempts: 0, retryAt: 0,
       })
       if (!immediate) immediate = setImmediate(() => { immediate = null; drain() }).unref()
@@ -238,8 +260,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
 
     if (!job.indy) {
       try {
-        privateSignalDirectory(indyMailbox)
-        publishSignalFile(join(indyMailbox, key), payload)
+        if (job.indyRoute === indyRoute) publishDirectSignal(indyMailbox, indyRoute, key, payload)
         job.indy = true
         directProgress = true
       } catch {
@@ -250,10 +271,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       if (delivered) continue
       try {
         const mailbox = agentMailboxes.get(id)
-        if (mailbox) {
-          privateSignalDirectory(mailbox)
-          publishSignalFile(join(mailbox, key), payload)
-        }
+        if (mailbox) publishDirectSignal(mailbox, id, key, payload)
         job.agents[id] = true
         directProgress = true
       } catch {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -313,6 +313,34 @@ test('missing Gmail settings leave local direct delivery active', async (t) => {
   assert.match(f.warnings[0], /requires an explicit sender and recipient/)
 })
 
+test('a mailbox under a filesystem alias cannot overlap relay state that has yet to be created', (t) => {
+  const f = fixture(t)
+  mkdirSync(f.directory)
+  const alias = join(f.directory, '..', 'alias')
+  symlinkSync(f.directory, alias, 'junction')
+  assert.equal(f.start({ enabled: true, agentMailboxDirs: [join(alias, 'completed')] }), null)
+  assert.equal(f.source.listenerCount('session_event'), 0)
+  assert.equal(existsSync(join(f.directory, 'completed')), false)
+})
+
+test('a direct mailbox alias that moves during a run cannot redirect a pending notice', async (t) => {
+  const f = fixture(t)
+  const original = join(f.directory, '..', 'original')
+  const replacement = join(f.directory, '..', 'replacement')
+  const alias = join(f.directory, '..', 'alias')
+  mkdirSync(original)
+  mkdirSync(replacement)
+  symlinkSync(original, alias, 'junction')
+  f.start({ enabled: true, agentMailboxDirs: [join(alias, 'notices')] })
+  f.declared('done')
+  rmSync(alias)
+  symlinkSync(replacement, alias, 'junction')
+  await setImmediate()
+  assert.equal(existsSync(join(replacement, 'notices')), false)
+  assert.equal(f.files('codex-indy').length, 1)
+  assert.equal(f.files('outbox').length, 1)
+})
+
 test('changing Claude or agent destinations never redirects a pending notice', async (t) => {
   const f = fixture(t)
   const before = f.start({ enabled: true, ...GMAIL, agentMailboxDirs: [join(f.directory, 'agent-a')] })
@@ -327,17 +355,34 @@ test('changing Claude or agent destinations never redirects a pending notice', a
   assert.deepEqual(f.files('outbox'), [])
 })
 
-test('an old unbound Gmail notice is never sent when the dedicated route is configured', async (t) => {
+test('a changed Indy mailbox is used only by new notices', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, indyMailboxDir: join(f.directory, 'old-indy') })
+  f.declared('done')
+  before.stop()
+  f.start({ enabled: true, indyMailboxDir: join(f.directory, 'new-indy') })
+  await setImmediate()
+  assert.deepEqual(f.files('old-indy'), [])
+  assert.deepEqual(f.files('new-indy'), [])
+  assert.equal(f.files('claude-mail').length, 1)
+  f.advance(1)
+  f.declared('done')
+  await setImmediate()
+  assert.equal(f.files('new-indy').length, 1)
+})
+
+test('old unbound deliveries are never sent when new destinations are configured', async (t) => {
   const f = fixture(t)
   const before = f.start({ enabled: true, ...GMAIL })
   f.declared('done')
   before.stop()
   const [job] = f.records('outbox')
   delete job.gmailRoute
+  delete job.indyRoute
   writeFileSync(join(f.directory, 'outbox', f.files('outbox')[0]), JSON.stringify(job))
   f.start({ enabled: true, ...GMAIL }, () => async () => assert.fail('unbound mail must not be sent'))
   await setImmediate()
-  assert.equal(f.files('codex-indy').length, 1)
+  assert.deepEqual(f.files('codex-indy'), [])
   assert.deepEqual(f.files('outbox'), [])
 })
 

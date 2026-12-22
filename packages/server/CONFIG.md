@@ -1059,6 +1059,10 @@ cannot confirm or deduplicate an ambiguous send.
 - **Other agents pull** the same JSON notices directly from dedicated local
   directories in `agentMailboxDirs`. Supply an absolute directory for each
   agent. These directories must be distinct and separate from relay state.
+- Local notices are bound to their destinations at enqueue time. Changing or
+  removing a mailbox setting skips that destination for its queued notices.
+  Older pending Indy deliveries without a recorded destination are skipped
+  during upgrade.
 - **Claude mail stub** writes a subject and JSON body to
   `session-signals/claude-mail` with the subject `[Chroxy Session Signal]`.
 
