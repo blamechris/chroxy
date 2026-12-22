@@ -4891,7 +4891,7 @@ export class SessionManager extends EventEmitter {
         droppedStale++
       } catch (err) {
         anyFailure = true
-        const failedId = this._registerFailedRestore(saved, err, { replay: true, stale: true })
+        const failedId = this._registerFailedRestore(saved, err, { replay: true })
         this._advanceSessionCounterPast(saved.name)
         log.warn(`Stale session ${JSON.stringify(String(saved.name))} cannot be restored and was kept for review: ${err.message}`)
         this._emitFailedRestore(failedId)
@@ -5048,7 +5048,7 @@ export class SessionManager extends EventEmitter {
     return { code: m.code, message: m.message.slice(0, FAILED_RESTORE_MARKER_MAX_MESSAGE) }
   }
 
-  _registerFailedRestore(saved, err, { replay = false, stale = false } = {}) {
+  _registerFailedRestore(saved, err, { replay = false } = {}) {
     // Reuse the saved id when present so the client-visible identity is
     // stable across restart attempts; fall back to a random id otherwise.
     const sessionId = saved.id || randomBytes(16).toString('hex')
@@ -5058,7 +5058,7 @@ export class SessionManager extends EventEmitter {
     const failureId = replay && typeof savedFailureId === 'string' && /^[a-f0-9]{32}$/.test(savedFailureId)
       ? savedFailureId
       : randomBytes(16).toString('hex')
-    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: stale || (replay && this._parkedMarker(saved) !== null) })
+    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay && this._parkedMarker(saved) !== null })
     return sessionId
   }
 

@@ -168,18 +168,27 @@ test('a failed destination retries after restart without replaying successful or
 test('a crash before the worker runs does not lose the queued signal', async (t) => {
   const f = fixture(t)
   const first = f.start()
-  const restore = { sessionId: SESSION_ID, name: 'private', cwd: '/sample-project', errorMessage: 'private' }
-  f.source.emit('session_restore_failed', restore, '1'.repeat(32))
+  f.declared('done')
   assert.equal(f.files('outbox').length, 1)
   first.stop()
   await setImmediate()
   assert.deepEqual(f.files('codex-indy'), [])
 
   f.start()
+  await setImmediate()
+  assert.deepEqual(f.records('codex-indy').map(x => x.state), ['finished'])
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('a new restore failure reaches the outbox, and a reannounced one does not', async (t) => {
+  const f = fixture(t)
+  f.start()
+  const restore = { sessionId: SESSION_ID, name: 'private', cwd: '/sample-project', errorMessage: 'private' }
   f.source.emit('session_restore_failed', restore, '1'.repeat(32))
   await setImmediate()
   assert.deepEqual(f.records('codex-indy').map(x => x.state), ['blocked'])
-  assert.equal(f.files('outbox').length, 0)
+  f.source.emit('session_restore_failed', restore, '1'.repeat(32))
+  assert.equal(f.files('outbox').length, 0, 'the same incident is already delivered')
   f.source.emit('session_restore_failed', restore, '2'.repeat(32))
   await setImmediate()
   assert.deepEqual(f.records('codex-indy').map(x => x.state), ['blocked', 'blocked'])
@@ -336,11 +345,13 @@ test('a legacy Gmail job falls back without relaying its old display title', asy
   assert.equal(deliveries[0].sessionName, 'sample-project aaaaaaaa')
 })
 
-test('a previous boot and a replayed status cannot send an old blocked declaration', async (t) => {
+test('a previous boot and a replayed status cannot send old blockers', async (t) => {
   const f = fixture(t)
   const before = f.start({ enabled: true, ...GMAIL })
   const stale = f.declared('blocked')
-  assert.equal(f.files('outbox').length, 1)
+  f.event('error', { recoverable: false })
+  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '1'.repeat(32))
+  assert.equal(f.files('outbox').length, 3)
   before.stop()
   f.advance(1)
   const deliveries = []
@@ -373,6 +384,51 @@ test('provider restart or recovery invalidates a blocked declaration still in th
   assert.deepEqual(f.files('codex-indy'), [])
   assert.deepEqual(f.files('outbox'), [])
   assert.equal(f.files('completed').length, 2)
+})
+
+test('a recovered provider and a replacement after restore failure invalidate queued blockers', async (t) => {
+  const f = fixture(t)
+  const attempts = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    attempts.push(signal.state)
+    return { outcome: 'rate-limited', retryAt: Date.now() + 60000 }
+  })
+  f.event('error', { recoverable: false })
+  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '1'.repeat(32))
+  await setImmediate()
+  assert.deepEqual(attempts, ['blocked', 'blocked'])
+  assert.equal(f.files('outbox').length, 2)
+
+  f.event('ready')
+  // A replacement can still be warming up when session_created arrives.
+  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '2'.repeat(32))
+  f.source.emit('session_created', { sessionId: SESSION_ID })
+  f.declared('done') // Schedule a drain without waiting for the normal interval.
+  await setImmediate()
+  assert.deepEqual(attempts, ['blocked', 'blocked', 'finished'])
+  assert.equal(f.files('outbox').length, 1)
+  assert.equal(f.records('outbox')[0].payload.state, 'finished')
+  assert.equal(f.files('completed').length, 3)
+})
+
+test('a blocker can be invalidated while the Gmail sender is preparing to send', async (t) => {
+  const f = fixture(t)
+  const { promise, resolve } = Promise.withResolvers()
+  const checks = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, _signal, { isCurrent }) => {
+    checks.push(isCurrent())
+    await promise
+    checks.push(isCurrent())
+    return { outcome: 'superseded' }
+  })
+  f.event('error', { recoverable: false })
+  await setImmediate()
+  assert.deepEqual(checks, [true])
+  f.event('ready')
+  resolve()
+  await setImmediate()
+  assert.deepEqual(checks, [true, false])
+  assert.equal(f.files('outbox').length, 0)
 })
 
 test('a pre-opt-in outbox entry stays in the local Claude stub', async (t) => {

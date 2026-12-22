@@ -1032,9 +1032,9 @@ transcript.
   insufficient evidence of completion.
 - **Blocked** comes from a declared blocked or stalled state, a failed restore,
   a failed provider start, or a nonrecoverable provider stop. The relay skips
-  reannounced restore failures and queued declarations invalidated by recovery,
-  provider restart, or daemon restart. Older queued blockers without provenance
-  are skipped during upgrade. A manual stop is ignored.
+  reannounced restore failures. Queued blocked notices are retried while the
+  incident is current and expire on recovery, provider restart, or daemon
+  restart. A manual stop is ignored.
 - **Needs Chris** comes from a pending declared decision, routed permission,
   or actionable question. Existing permission and question pushes continue to
   use the ordinary Chroxy path. The relay uses that same push manager for
