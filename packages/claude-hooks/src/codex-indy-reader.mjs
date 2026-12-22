@@ -1,10 +1,12 @@
 // Self-contained: the installer copies this file into the user's Codex directory.
 import {
   closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync,
-  opendirSync, openSync, readSync,
+  openSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs'
-import { isAbsolute, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { pathToFileURL } from 'node:url'
 
 const NOTICE_FILE = /^[a-f0-9]{64}\.json$/
 const LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._()-]{0,79}$/u
@@ -21,6 +23,39 @@ const SAFE_OPEN = constants.O_NOFOLLOW | constants.O_NONBLOCK
 
 function trusted(stat, uid) {
   return stat.uid === uid && (stat.mode & 0o022) === 0
+}
+
+/**
+ * Walk original and symlink target paths from trusted parents. Root-owned
+ * sticky ancestors such as /private/tmp cannot let another user replace a
+ * root-owned or current-user-owned child. The caller still owns the leaf.
+ */
+export function trustedIndyPath(path, { file = false, allowMissing = false, allowLeafLink = false } = {}) {
+  const uid = process.getuid()
+  function inspect(candidate, leaf, links) {
+    const parent = dirname(candidate)
+    const effective = parent === candidate ? candidate : join(inspect(parent, false, links), basename(candidate))
+    const stat = lstatSync(effective, { throwIfNoEntry: false })
+    if (!stat && allowMissing) return effective
+    const unsafe = () => new Error('Indy requires directories and files protected from other local writers')
+    if (!stat || (stat.uid !== uid && stat.uid !== 0)) throw unsafe()
+    if (stat.isSymbolicLink()) {
+      if ((leaf && !allowLeafLink) || links >= 40) throw unsafe()
+      const target = inspect(resolve(dirname(effective), readlinkSync(effective)), leaf, links + 1)
+      // Confirm the OS resolves the same target even for links whose text
+      // uses traversal components.
+      if (realpathSync.native(effective) !== realpathSync.native(target)) throw unsafe()
+      return target
+    }
+    if (leaf) {
+      if (!trusted(stat, uid) || (file ? !stat.isFile() : !stat.isDirectory())) throw unsafe()
+    } else {
+      const rootSticky = stat.uid === 0 && (stat.mode & 0o1000) !== 0
+      if (!stat.isDirectory() || ((stat.mode & 0o022) !== 0 && !rootSticky)) throw unsafe()
+    }
+    return effective
+  }
+  return inspect(resolve(path), true, 0)
 }
 
 function safeLabel(value) {
@@ -74,11 +109,40 @@ function flushDirectory(path) {
   }
 }
 
+function readCursor(path, uid) {
+  try {
+    const stat = lstatSync(path)
+    if (!stat.isFile() || !trusted(stat, uid) || stat.size !== 69) return ''
+    const fd = openSync(path, constants.O_RDONLY | SAFE_OPEN)
+    try {
+      const opened = fstatSync(fd)
+      if (!opened.isFile() || !trusted(opened, uid) || opened.dev !== stat.dev || opened.ino !== stat.ino) return ''
+      const bytes = Buffer.alloc(70)
+      const count = readSync(fd, bytes, 0, bytes.length, 0)
+      const key = bytes.toString('utf8', 0, count)
+      return NOTICE_FILE.test(key) ? key : ''
+    } finally {
+      closeSync(fd)
+    }
+  } catch {
+    return ''
+  }
+}
+
+function saveCursor(path, key) {
+  const temp = `${path}.${randomUUID()}.tmp`
+  try {
+    writeFileSync(temp, key, { flag: 'wx', mode: 0o600 })
+    renameSync(temp, path)
+  } finally {
+    try { unlinkSync(temp) } catch { /* Already renamed, or creation failed. */ }
+  }
+}
+
 function collectNotices(mailbox) {
   if (!mailbox || !isAbsolute(mailbox) || !process.getuid || !constants.O_NOFOLLOW) return []
   const uid = process.getuid()
-  const mailboxStat = lstatSync(mailbox)
-  if (!mailboxStat.isDirectory() || !trusted(mailboxStat, uid)) return []
+  mailbox = trustedIndyPath(mailbox)
 
   const claimDirectory = join(mailbox, '.indy-claims')
   try {
@@ -92,25 +156,31 @@ function collectNotices(mailbox) {
   const notices = []
   const deadline = performance.now() + SCAN_BUDGET_MS
   const now = Date.now()
-  const directory = opendirSync(mailbox)
-  try {
-    for (let scanned = 0; scanned < MAX_SCAN && notices.length < MAX_NOTICES && performance.now() < deadline; scanned++) {
-      const entry = directory.readSync()
-      if (!entry) break
-      if (!entry.isFile() || !NOTICE_FILE.test(entry.name)) continue
-      const claimPath = join(claimDirectory, entry.name)
-      try {
-        if (lstatSync(claimPath, { throwIfNoEntry: false })) continue
-        const notice = readNotice(join(mailbox, entry.name), uid, now)
-        if (!notice) continue
-        claim(claimPath, claimDirectory)
-        notices.push(notice)
-      } catch {
-        // A bad notice or losing a claim race must not hide the next notice.
-      }
+  // Listing names is cheap compared to reading notice files. A persistent
+  // cursor lets later startups work through large retained mailboxes in order.
+  const keys = readdirSync(mailbox).filter((name) => NOTICE_FILE.test(name)).sort()
+  const cursorPath = join(claimDirectory, '.scan-cursor')
+  const cursor = readCursor(cursorPath, uid)
+  const first = keys.findIndex((key) => key > cursor)
+  const start = first < 0 ? 0 : first
+  let last
+  for (let scanned = 0; scanned < Math.min(MAX_SCAN, keys.length) &&
+      notices.length < MAX_NOTICES && (scanned === 0 || performance.now() < deadline); scanned++) {
+    const key = keys[(start + scanned) % keys.length]
+    last = key
+    const claimPath = join(claimDirectory, key)
+    try {
+      if (lstatSync(claimPath, { throwIfNoEntry: false })) continue
+      const notice = readNotice(join(mailbox, key), uid, now)
+      if (!notice) continue
+      claim(claimPath, claimDirectory)
+      notices.push(notice)
+    } catch {
+      // A bad notice or losing a claim race must not hide the next notice.
     }
-  } finally {
-    directory.closeSync()
+  }
+  if (last && last !== cursor) {
+    try { saveCursor(cursorPath, last) } catch { /* Try again on a later startup. */ }
   }
   // Also persist the claim directory's own entry in case a different reader
   // created it and exited before flushing the mailbox.
@@ -118,11 +188,13 @@ function collectNotices(mailbox) {
   return notices
 }
 
-try {
-  const notices = collectNotices(process.argv[2])
-  if (notices.length) {
-    process.stdout.write(JSON.stringify({ systemMessage: ['Chroxy session notices', ...notices].join('\n') }) + '\n')
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    const notices = collectNotices(process.argv[2])
+    if (notices.length) {
+      process.stdout.write(JSON.stringify({ systemMessage: ['Chroxy session notices', ...notices].join('\n') }) + '\n')
+    }
+  } catch {
+    // Mailbox problems should leave Codex startup quiet.
   }
-} catch {
-  // Mailbox problems should leave Codex startup quiet.
 }

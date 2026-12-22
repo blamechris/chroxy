@@ -32,6 +32,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { trustedIndyPath } from './codex-indy-reader.mjs'
 
 /** Substring identifying our own hook commands (install/uninstall/dedupe key). */
 export const COMMAND_MARKER = 'chroxy-hooks'
@@ -549,7 +550,7 @@ function deleteEmptied(settingsPath, destPath, snapshot, seams) {
  * the merge is recomputed from the fresh file (bounded retries). Nothing on
  * disk is touched (not even the parent directory) until a write is required.
  */
-function updateSettings(settingsPath, mutate, { _seams = {} } = {}) {
+function updateSettings(settingsPath, mutate, { _seams = {}, validatePath } = {}) {
   const seams = {
     onWindows: _seams.platform ? _seams.platform === 'win32' : process.platform === 'win32',
     exec: _seams.exec ?? execFileSync,
@@ -559,6 +560,7 @@ function updateSettings(settingsPath, mutate, { _seams = {} } = {}) {
     unlink: _seams.unlink ?? unlinkSync,
   }
   for (let attempt = 1; attempt <= MAX_UPDATE_ATTEMPTS; attempt++) {
+    validatePath?.()
     let path = resolveSettingsWritePath(settingsPath, seams)
     const raw = readRawOrNull(path)
     const mode = raw === null ? null : modeOf(path)
@@ -610,17 +612,19 @@ const INDY_READER_PREFIX = 'chroxy-codex-indy-'
 const QUOTED_WORD = /'(?:[^']|'\\'')*'/
 const INDY_COMMAND = new RegExp(`^${QUOTED_WORD.source} (${QUOTED_WORD.source}) ${QUOTED_WORD.source}$`)
 
-function isIndyHook(entry, directory) {
+function isIndyHook(entry, directories) {
   if (entry?.type !== 'command' || typeof entry.command !== 'string') return false
   const script = INDY_COMMAND.exec(entry.command)?.[1]
-  const prefix = shellQuote(join(directory, INDY_READER_PREFIX)).slice(0, -1)
-  return script?.startsWith(prefix) && /^[a-f0-9]{64}\.mjs'$/.test(script.slice(prefix.length))
+  return directories.some((directory) => {
+    const prefix = shellQuote(join(directory, INDY_READER_PREFIX)).slice(0, -1)
+    return script?.startsWith(prefix) && /^[a-f0-9]{64}\.mjs'$/.test(script.slice(prefix.length))
+  })
 }
 
-function removeIndyGroup(groups, directory) {
+function removeIndyGroup(groups, directories) {
   return groups.flatMap((group) => {
     if (!Array.isArray(group?.hooks)) return [group]
-    const hooks = group.hooks.filter((entry) => !isIndyHook(entry, directory))
+    const hooks = group.hooks.filter((entry) => !isIndyHook(entry, directories))
     if (hooks.length === group.hooks.length) return [group]
     return hooks.length ? [{ ...group, hooks }] : []
   })
@@ -661,25 +665,34 @@ export function installIndyHook({
   if (!isAbsolute(mailbox) || !isAbsolute(nodePath) || mailbox.includes('\0') || nodePath.includes('\0')) {
     throw new Error('The Indy mailbox and Node must use absolute paths')
   }
-  const directory = dirname(resolve(settingsPath))
+  const hookFile = resolve(settingsPath)
+  const configDirectory = dirname(hookFile)
+  const directory = trustedIndyPath(configDirectory, { allowMissing: true, allowLeafLink: true })
+  const validatePath = () => {
+    if (trustedIndyPath(configDirectory, { allowMissing: true, allowLeafLink: true }) !== directory) {
+      throw new Error('The Indy Codex configuration directory changed during installation')
+    }
+    trustedIndyPath(hookFile, { file: true, allowMissing: true, allowLeafLink: true })
+  }
   const reader = readFileSync(INDY_READER)
   // Changing the installed script changes its command and Codex can require
   // trust for the new definition. An already trusted entry stays pinned.
   const script = join(directory, `${INDY_READER_PREFIX}${sha256(reader)}.mjs`)
-  const command = `${shellQuote(nodePath)} ${shellQuote(script)} ${shellQuote(mailbox)}`
+  const command = `${shellQuote(nodePath)} ${shellQuote(script)} ${shellQuote(resolve(mailbox))}`
   const group = { matcher: '^startup$', hooks: [{ type: 'command', command, timeout: 2, async: true }] }
   let backupPath
-  updateSettings(settingsPath, (settings, raw) => {
+  updateSettings(hookFile, (settings, raw) => {
     assertHooksShape(settings.hooks)
     const groups = settings.hooks?.SessionStart ?? []
     if (!Array.isArray(groups) || settings.hooks?.SessionStart === null) {
       throw new Error('hooks.SessionStart has an unexpected shape (expected an array)')
     }
-    const kept = removeIndyGroup(groups, directory)
+    const kept = removeIndyGroup(groups, [configDirectory, directory])
     const otherGroups = groups.filter((existing) => JSON.stringify(existing) !== JSON.stringify(group))
     const unchanged = groups.length === otherGroups.length + 1 &&
       kept.length === otherGroups.length && kept.every((existing, i) => existing === otherGroups[i])
     mkdirSync(directory, { recursive: true, mode: 0o700 })
+    validatePath()
     try {
       publishIndyAsset(script, reader)
     } catch (err) {
@@ -696,17 +709,20 @@ export function installIndyHook({
       publishIndyAsset(backupPath, raw)
     }
     return { ...settings, hooks: { ...settings.hooks, SessionStart: [...kept, group] } }
-  })
+  }, { validatePath })
   return { settingsPath, backupPath }
 }
 
 /** Remove only the registered Indy command. Keep the backup and copied reader. */
 export function uninstallIndyHook({ settingsPath = defaultCodexHooksPath() } = {}) {
-  const directory = dirname(resolve(settingsPath))
-  updateSettings(settingsPath, (settings) => {
+  if (!process.getuid) throw new Error('The Indy startup hook requires macOS or Linux')
+  const hookFile = resolve(settingsPath)
+  const configDirectory = dirname(hookFile)
+  const directory = trustedIndyPath(configDirectory, { allowMissing: true, allowLeafLink: true })
+  updateSettings(hookFile, (settings) => {
     const groups = settings.hooks?.SessionStart
     if (!Array.isArray(groups)) return null
-    const kept = removeIndyGroup(groups, directory)
+    const kept = removeIndyGroup(groups, [configDirectory, directory])
     if (groups.every((group, i) => group === kept[i]) && kept.length === groups.length) return null
     const hooks = { ...settings.hooks }
     if (kept.length) hooks.SessionStart = kept
@@ -714,6 +730,8 @@ export function uninstallIndyHook({ settingsPath = defaultCodexHooksPath() } = {
     const next = { ...settings, hooks }
     if (!Object.keys(hooks).length) delete next.hooks
     return Object.keys(next).length ? next : DELETE_FILE
+  }, {
+    validatePath: () => trustedIndyPath(hookFile, { file: true, allowMissing: true, allowLeafLink: true }),
   })
   return settingsPath
 }

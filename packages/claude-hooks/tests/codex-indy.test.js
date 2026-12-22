@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFile, execFileSync, execSync } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -44,7 +44,7 @@ test('concurrent startup readers claim a filename once, including after the prod
   const printed = results.filter(({ stdout }) => stdout)
   assert.equal(printed.length, 1)
   assert.deepEqual(JSON.parse(printed[0].stdout), message(now))
-  assert.deepEqual(readdirSync(join(mailbox, '.indy-claims')), [key(1)])
+  assert.deepEqual(readdirSync(join(mailbox, '.indy-claims')), ['.scan-cursor', key(1)])
   put(1, { state: 'finished' })
   assert.equal((await run(mailbox)).stdout, '')
 })
@@ -70,7 +70,7 @@ test('reader skips old, malformed, oversized, insecure and linked notices', posi
   const { stdout, stderr } = await run(mailbox)
   assert.equal(stderr, '')
   assert.deepEqual(JSON.parse(stdout), message(now))
-  assert.deepEqual(readdirSync(join(mailbox, '.indy-claims')), [key(11)])
+  assert.deepEqual(readdirSync(join(mailbox, '.indy-claims')), ['.scan-cursor', key(11)])
 })
 
 test('reader fails silently for missing, unsafe or linked mailboxes and linked claim directories', posix, async (t) => {
@@ -102,6 +102,52 @@ test('reader leaves fresh notices beyond the output cap for another startup', po
   }
   assert.deepEqual(results.map((notices) => notices.length), [8, 2])
   assert.equal(new Set(results.flat()).size, 10)
+})
+
+test('reader advances beyond 4096 retained entries and repairs an unsafe cursor', posix, async (t) => {
+  const { root, mailbox, now, put } = fixture(t)
+  const claims = join(mailbox, '.indy-claims')
+  mkdirSync(claims, { mode: 0o700 })
+  for (let id = 1; id <= 4096; id++) {
+    writeFileSync(join(mailbox, key(id)), '')
+    mkdirSync(join(claims, key(id)))
+  }
+  put(4097)
+  const outside = join(root, 'outside-cursor')
+  writeFileSync(outside, key(4096))
+  const cursor = join(claims, '.scan-cursor')
+  symlinkSync(outside, cursor)
+  assert.deepEqual(await run(mailbox), { stdout: '', stderr: '' })
+  assert.equal(lstatSync(cursor).isSymbolicLink(), false)
+  assert.equal(readFileSync(outside, 'utf8'), key(4096))
+
+  let output = ''
+  for (let i = 0; i < 16 && !output; i++) {
+    const result = await run(mailbox)
+    assert.equal(result.stderr, '')
+    output = result.stdout
+  }
+  assert.ok(output, 'the cursor must advance to the fresh notice behind the retained entries')
+  assert.deepEqual(JSON.parse(output), message(now))
+  assert.equal(existsSync(join(mailbox, key(1))), true)
+  assert.equal(existsSync(join(claims, key(1))), true)
+})
+
+test('reader rejects writable mailbox ancestors including the target of a parent symlink', posix, async (t) => {
+  const { root, mailbox, put } = fixture(t)
+  put(1)
+  const unsafe = join(root, 'writable')
+  mkdirSync(unsafe)
+  chmodSync(unsafe, 0o777)
+  const child = join(unsafe, 'private')
+  mkdirSync(child, { mode: 0o700 })
+  writeFileSync(join(child, key(1)), readFileSync(join(mailbox, key(1))))
+  const alias = join(root, 'alias')
+  symlinkSync(unsafe, alias)
+  for (const path of [child, join(alias, 'private')]) {
+    assert.deepEqual(await run(path), { stdout: '', stderr: '' })
+  }
+  assert.equal(existsSync(join(child, '.indy-claims')), false)
 })
 
 test('Indy install backs up exact bytes, preserves all existing hooks and runs the durable copy', posix, (t) => {
@@ -146,6 +192,27 @@ test('Indy install refuses malformed settings and never writes Codex trust', pos
     assert.equal(readFileSync(settingsPath, 'utf8'), malformed)
   }
   assert.deepEqual(readdirSync(root).sort(), ['hooks.json', 'mailbox'])
+})
+
+test('Indy install refuses writable config ancestors and an unsafe settings link target', posix, (t) => {
+  const { root, mailbox, settingsPath } = fixture(t)
+  const unsafe = join(root, 'writable')
+  mkdirSync(unsafe)
+  chmodSync(unsafe, 0o777)
+  const privateConfig = join(unsafe, 'codex')
+  mkdirSync(privateConfig, { mode: 0o700 })
+  const target = join(privateConfig, 'hooks.json')
+  const preserved = '{ "description": "Preserve these bytes" }'
+  writeFileSync(target, preserved)
+  const alias = join(root, 'codex-alias')
+  symlinkSync(privateConfig, alias)
+  symlinkSync(target, settingsPath)
+  for (const path of [target, join(alias, 'hooks.json'), settingsPath]) {
+    assert.throws(() => installIndyHook({ settingsPath: path, mailbox }), /protected from other local writers/)
+    assert.equal(readFileSync(target, 'utf8'), preserved)
+  }
+  assert.deepEqual(readdirSync(privateConfig), ['hooks.json'])
+  assert.deepEqual(readdirSync(root).sort(), ['codex-alias', 'hooks.json', 'mailbox', 'writable'])
 })
 
 test('CLI installs and uninstalls Indy independently in a fixture CODEX_HOME', posix, (t) => {
