@@ -9,7 +9,7 @@ import { promisify } from 'node:util'
 import { CODEX_TARGET, installHooks, installIndyHook, uninstallHooks, uninstallIndyHook } from '../src/installer.js'
 
 const exec = promisify(execFile)
-const READER = fileURLToPath(new URL('../src/codex-indy-reader.mjs', import.meta.url))
+const READER = new URL('../src/codex-indy-reader.mjs', import.meta.url).href
 const BIN = fileURLToPath(new URL('../bin/chroxy-hooks.js', import.meta.url))
 const DAY = 24 * 60 * 60 * 1000
 const key = (id) => id.toString(16).padStart(64, '0') + '.json'
@@ -27,7 +27,8 @@ function fixture(t) {
 }
 
 function run(mailbox) {
-  return exec(process.execPath, [READER, mailbox], { timeout: 2000 })
+  const script = `import { runIndyStartup } from ${JSON.stringify(READER)}; runIndyStartup(process.argv.at(-1))`
+  return exec(process.execPath, ['--input-type=module', '-e', script, mailbox], { timeout: 2000 })
 }
 
 function message(now) {

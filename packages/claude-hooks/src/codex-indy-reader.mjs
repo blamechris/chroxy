@@ -7,7 +7,6 @@ import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
-import { pathToFileURL } from 'node:url'
 
 const NOTICE_FILE = /^[a-f0-9]{64}\.json$/
 const LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._()-]{0,79}$/u
@@ -210,9 +209,9 @@ function collectNotices(mailbox) {
   return notices
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+export function runIndyStartup(mailbox) {
   try {
-    const notices = collectNotices(process.argv[2])
+    const notices = collectNotices(mailbox)
     if (notices.length) {
       process.stdout.write(JSON.stringify({ systemMessage: ['Chroxy session notices', ...notices].join('\n') }) + '\n')
     }

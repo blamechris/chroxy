@@ -675,7 +675,12 @@ export function installIndyHook({
     }
     trustedIndyPath(hookFile, { file: true, allowMissing: true, allowLeafLink: true })
   }
-  const reader = readFileSync(INDY_READER)
+  // Run only in the installed standalone script. Importing its source here
+  // for path validation must never consume mailbox notices.
+  const reader = Buffer.concat([
+    readFileSync(INDY_READER),
+    Buffer.from('\nrunIndyStartup(process.argv[2])\n'),
+  ])
   // Changing the installed script changes its command and Codex can require
   // trust for the new definition. An already trusted entry stays pinned.
   const script = join(directory, `${INDY_READER_PREFIX}${sha256(reader)}.mjs`)
