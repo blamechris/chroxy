@@ -177,6 +177,34 @@ describe('useVoiceInput', () => {
       expect(result.current.transcript).toBe('hello world')
     })
 
+    it('clears the native transcript and stops even when the start command is pending', async () => {
+      let finishStart!: () => void
+      const pendingStart = new Promise<void>(resolve => { finishStart = resolve })
+      const { result } = renderHook(() => useVoiceInput())
+      await waitFor(() => expect(result.current.isAvailable).toBe(true))
+      mockInvoke.mockImplementationOnce(() => pendingStart)
+
+      act(() => result.current.start())
+      act(() => emit('voice_transcription', { text: 'old draft', is_final: false }))
+      expect(result.current.transcript).toBe('old draft')
+
+      act(() => result.current.stop({ discardTranscript: true }))
+      expect(result.current.transcript).toBe('')
+      expect(mockInvoke.mock.lastCall).toEqual(['start_voice_input'])
+
+      await act(async () => finishStart())
+      expect(mockInvoke.mock.lastCall).toEqual(['stop_voice_input'])
+      act(() => emit('voice_transcription', { text: 'late result', is_final: true }))
+      expect(result.current.transcript).toBe('')
+      expect(result.current.isRecording).toBe(true)
+
+      act(() => emit('voice_stopped'))
+      expect(result.current.isRecording).toBe(false)
+      act(() => result.current.start())
+      act(() => emit('voice_transcription', { text: 'new draft', is_final: false }))
+      expect(result.current.transcript).toBe('new draft')
+    })
+
     it('prefers native even when window.SpeechRecognition is also defined', async () => {
       installWebSpeechMock()
       const { result } = renderHook(() => useVoiceInput())
@@ -779,6 +807,39 @@ describe('useVoiceInput', () => {
         result.current.stop()
       })
       expect(recognition.stop).toHaveBeenCalled()
+    })
+
+    it('discards the web transcript and ignores delayed callbacks after a new start', async () => {
+      const { result } = renderHook(() => useVoiceInput({ mode: 'continuous' }))
+      await waitFor(() => expect(result.current.isAvailable).toBe(true))
+      act(() => result.current.start())
+      const previous = lastRecognition!
+      const onResult = previous.onresult!
+      const onEnd = previous.onend!
+      act(() => onResult({
+        resultIndex: 0,
+        results: [{ isFinal: true, 0: { transcript: 'old draft' } }],
+      }))
+      expect(result.current.transcript).toBe('old draft')
+
+      act(() => result.current.stop({ discardTranscript: true }))
+      expect(previous.abort).toHaveBeenCalledOnce()
+      expect(result.current.isRecording).toBe(false)
+      expect(result.current.transcript).toBe('')
+
+      act(() => result.current.start())
+      act(() => {
+        onResult({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'late result' } }] })
+        onEnd()
+      })
+      expect(previous.start).toHaveBeenCalledOnce()
+      expect(result.current.isRecording).toBe(true)
+      expect(result.current.transcript).toBe('')
+      act(() => lastRecognition!.onresult?.({
+        resultIndex: 0,
+        results: [{ isFinal: true, 0: { transcript: 'new draft' } }],
+      }))
+      expect(result.current.transcript).toBe('new draft')
     })
   })
 

@@ -47,10 +47,13 @@ struct HelperOutput {
 
 /// State for managing the speech helper process.
 pub struct SpeechState {
-    child: Arc<Mutex<Option<Child>>>,
-    /// Set true when the user explicitly stops (or the 3s safety-net fires) so
-    /// the reader thread doesn't surface a clean/forced shutdown as an error.
-    /// Reset to false on each `start()`. (#5668)
+    child: Arc<Mutex<Option<SpeechChild>>>,
+}
+
+struct SpeechChild {
+    process: Child,
+    /// Per recording. The reader suppresses errors on intentional stop, and
+    /// the delayed stop timer uses this same allocation to identify its child.
     stopping: Arc<AtomicBool>,
 }
 
@@ -58,7 +61,6 @@ impl SpeechState {
     pub fn new() -> Self {
         Self {
             child: Arc::new(Mutex::new(None)),
-            stopping: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -144,30 +146,28 @@ fn wait_for_drain(reader_done: &AtomicBool, deadline: std::time::Instant) {
 
 /// The 3s safety-net decision (#6282): nudge a hung helper with SIGTERM, but ONLY
 /// when we can take the child lock (`try_lock` succeeds → the reader is not
-/// mid-reap) AND the `Child` is still present (the reader hasn't reaped it yet).
+/// mid-reap) AND the same recording's child is still present.
 ///
 /// The supplied `kill` closure runs **while the lock is still held** — that is the
 /// load-bearing invariant: holding the lock guarantees the reader can't reap
 /// concurrently, so the pid handed to `kill` is still ours and can never be a
 /// recycled pid. Returns the pid that was signalled, or `None` when the safety net
-/// correctly did nothing (`Err(_)` from `try_lock` → reader mid-reap; `None` child
-/// → already reaped). Extracted so the gate can be regression-tested without
-/// spawning the real helper (#6362).
-fn run_safety_net<F: FnOnce(u32)>(child: &Mutex<Option<Child>>, kill: F) -> Option<u32> {
-    match child.try_lock() {
-        Ok(guard) => match guard.as_ref() {
-            Some(c) => {
-                let pid = c.id();
-                // Fired under the held lock — pid cannot have been recycled.
-                kill(pid);
-                Some(pid)
-            }
-            // try_lock succeeded but the reader already reaped → nothing to do.
-            None => None,
-        },
-        // try_lock failed → the reader holds the lock mid-reap → leave it alone.
-        Err(_) => None,
+/// correctly did nothing. Extracted so the gate can be regression-tested
+/// without spawning the real helper (#6362).
+fn run_safety_net<F: FnOnce(u32)>(
+    child: &Mutex<Option<SpeechChild>>,
+    stopping: &Arc<AtomicBool>,
+    kill: F,
+) -> Option<u32> {
+    let guard = child.try_lock().ok()?;
+    let capture = guard.as_ref()?;
+    if !Arc::ptr_eq(&capture.stopping, stopping) {
+        return None;
     }
+    let pid = capture.process.id();
+    // Fired under the held lock — pid cannot have been recycled.
+    kill(pid);
+    Some(pid)
 }
 
 /// Start recording and recognizing speech. Streams results as Tauri events.
@@ -194,10 +194,8 @@ pub fn start(state: &SpeechState, app: &tauri::AppHandle) -> Result<(), String> 
     let stderr = child.stderr.take()
         .ok_or("Failed to capture speech helper stderr")?;
 
-    // Fresh session — this run hasn't been asked to stop yet.
-    state.stopping.store(false, Ordering::SeqCst);
-
-    *child_lock = Some(child);
+    let stopping = Arc::new(AtomicBool::new(false));
+    *child_lock = Some(SpeechChild { process: child, stopping: Arc::clone(&stopping) });
     drop(child_lock);
 
     // Drain stderr on its own thread into a SHARED bounded tail buffer (#6281).
@@ -235,7 +233,6 @@ pub fn start(state: &SpeechState, app: &tauri::AppHandle) -> Result<(), String> 
     // Spawn reader thread — clears child handle when helper exits
     let app_handle = app.clone();
     let child_ref = Arc::clone(&state.child);
-    let stopping = Arc::clone(&state.stopping);
     let reader_tail = Arc::clone(&stderr_tail_buf);
     let reader_done = Arc::clone(&stderr_done);
     thread::spawn(move || {
@@ -283,7 +280,7 @@ pub fn start(state: &SpeechState, app: &tauri::AppHandle) -> Result<(), String> 
         // Helper exited — reap the child process, capture its exit status, and
         // clear the handle.
         let exit_status = if let Ok(mut lock) = child_ref.lock() {
-            let status = lock.as_mut().and_then(|child| child.wait().ok());
+            let status = lock.as_mut().and_then(|child| child.process.wait().ok());
             *lock = None;
             status
         } else {
@@ -328,12 +325,15 @@ pub fn start(state: &SpeechState, app: &tauri::AppHandle) -> Result<(), String> 
 
 /// Stop recording and finalize recognition.
 pub fn stop(state: &SpeechState) {
-    // Mark this as an intentional stop so the reader thread treats the
-    // resulting exit (clean, or a 3s safety-net SIGTERM) as expected and does
-    // not surface it as a voice_error. (#5668)
-    state.stopping.store(true, Ordering::SeqCst);
     let mut child_lock = state.child.lock().unwrap();
-    if let Some(ref mut child) = *child_lock {
+    if let Some(capture) = child_lock.as_mut() {
+        // Suppress shutdown errors and send the stop command only once per
+        // recording, even if push-to-talk release raced with composer submit.
+        if capture.stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let stopping = Arc::clone(&capture.stopping);
+        let child = &mut capture.process;
         // Send "stop" to the helper's stdin — triggers clean shutdown
         if let Some(ref mut stdin) = child.stdin {
             let _ = stdin.write_all(b"stop\n");
@@ -345,8 +345,8 @@ pub fn stop(state: &SpeechState) {
         // Wait briefly for clean exit, then nudge with SIGTERM if still hung.
         match child.try_wait() {
             Ok(Some(_)) => {
-                // Already exited — reaped here under the lock; clear the handle.
-                *child_lock = None;
+                // Already exited. Let the reader clear the slot after it drains
+                // stdout so it cannot clear a replacement recording's child.
             }
             _ => {
                 // Still running — the reader thread's child.wait() will reap it
@@ -371,7 +371,7 @@ pub fn stop(state: &SpeechState) {
                     // run_safety_net fires the closure only while it holds the
                     // child lock with the Child present, so the SIGTERM below
                     // targets a pid that cannot have been recycled (#6282).
-                    run_safety_net(&child_ref, |pid| {
+                    run_safety_net(&child_ref, &stopping, |pid| {
                         eprintln!(
                             "[speech] WARN: helper (pid {}) did not exit within 3s of clean shutdown; sending SIGTERM. \
 This usually means the helper crashed or hung — voice transcription may have silently failed for this session.",
@@ -389,10 +389,10 @@ This usually means the helper crashed or hung — voice transcription may have s
 
 #[cfg(test)]
 mod tests {
-    use super::{run_safety_net, should_surface_failure, wait_for_drain};
-    use std::process::{Child, Command};
+    use super::{run_safety_net, should_surface_failure, wait_for_drain, SpeechChild};
+    use std::process::Command;
     use std::sync::atomic::AtomicBool;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -461,10 +461,10 @@ mod tests {
     fn safety_net_skips_while_reader_holds_lock() {
         // Reader mid-reap = lock held → try_lock fails → leave the in-progress
         // reap alone, never signal.
-        let child: Mutex<Option<Child>> = Mutex::new(None);
+        let child = Mutex::new(None);
         let _held = child.lock().unwrap(); // simulate the reader holding the lock
         let mut killed = false;
-        let pid = run_safety_net(&child, |_p| killed = true);
+        let pid = run_safety_net(&child, &Arc::new(AtomicBool::new(true)), |_p| killed = true);
         assert_eq!(pid, None);
         assert!(!killed, "must NOT signal while the reader holds the lock (recycled-pid race)");
     }
@@ -472,9 +472,9 @@ mod tests {
     #[test]
     fn safety_net_skips_when_child_already_reaped() {
         // try_lock succeeds but the Child is None (reader already reaped) → no-op.
-        let child: Mutex<Option<Child>> = Mutex::new(None);
+        let child = Mutex::new(None);
         let mut killed = false;
-        let pid = run_safety_net(&child, |_p| killed = true);
+        let pid = run_safety_net(&child, &Arc::new(AtomicBool::new(true)), |_p| killed = true);
         assert_eq!(pid, None);
         assert!(!killed, "must NOT signal when the child was already reaped");
     }
@@ -487,11 +487,15 @@ mod tests {
         // reap the helper ourselves afterwards.
         let sleeper = Command::new("sleep").arg("30").spawn().expect("spawn sleep helper");
         let expected_pid = sleeper.id();
-        let child: Mutex<Option<Child>> = Mutex::new(Some(sleeper));
+        let stopping = Arc::new(AtomicBool::new(true));
+        let child = Mutex::new(Some(SpeechChild {
+            process: sleeper,
+            stopping: Arc::clone(&stopping),
+        }));
 
         let mut calls = 0;
         let mut seen_pid = None;
-        let pid = run_safety_net(&child, |p| {
+        let pid = run_safety_net(&child, &stopping, |p| {
             calls += 1;
             seen_pid = Some(p);
         });
@@ -504,8 +508,26 @@ mod tests {
         // statement so the temporary MutexGuard drops before `child` does.
         let leftover = child.lock().unwrap().take();
         if let Some(mut c) = leftover {
-            let _ = c.kill();
-            let _ = c.wait();
+            let _ = c.process.kill();
+            let _ = c.process.wait();
         }
+    }
+
+    #[test]
+    fn safety_net_skips_a_replacement_recording() {
+        let previous_stop = Arc::new(AtomicBool::new(true));
+        let sleeper = Command::new("sleep").arg("30").spawn().expect("spawn sleep helper");
+        let child = Mutex::new(Some(SpeechChild {
+            process: sleeper,
+            stopping: Arc::new(AtomicBool::new(false)),
+        }));
+        let mut killed = false;
+        let pid = run_safety_net(&child, &previous_stop, |_| killed = true);
+
+        let mut capture = child.into_inner().unwrap().unwrap();
+        let _ = capture.process.kill();
+        let _ = capture.process.wait();
+        assert_eq!(pid, None);
+        assert!(!killed);
     }
 }

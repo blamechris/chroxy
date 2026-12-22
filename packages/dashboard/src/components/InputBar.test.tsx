@@ -7,9 +7,62 @@ import { useState } from 'react'
 import fs from 'node:fs'
 import path from 'node:path'
 import { InputBar } from './InputBar'
+import { useVoiceInput } from '../hooks/useVoiceInput'
 import type { EvaluatorResultPayload } from '../store/types'
 
 afterEach(cleanup)
+
+describe('InputBar submitting with native dictation (#9899)', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it.each(['Enter', 'Send'])('discards active dictation when submitted by %s', async (method) => {
+    const listeners = new Map<string, (event: { payload: unknown }) => void>()
+    const emit = (event: string, payload?: unknown) => {
+      act(() => listeners.get(event)?.({ payload }))
+    }
+    const invoke = vi.fn(async (command: string) => command === 'voice_available')
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke })
+    vi.stubGlobal('__TAURI__', { event: {
+      async listen(event: string, handler: (event: { payload: unknown }) => void) {
+        listeners.set(event, handler)
+        return () => listeners.delete(event)
+      },
+    } })
+
+    const onSend = vi.fn()
+    function DictationComposer() {
+      const voiceInput = useVoiceInput({ mode: 'continuous' })
+      return <InputBar onSend={onSend} onInterrupt={vi.fn()} sendOnEnter voiceInput={voiceInput} />
+    }
+
+    render(<DictationComposer />)
+    const mic = await screen.findByRole('button', { name: 'Start voice input' })
+    await waitFor(() => expect(listeners.has('voice_stopped')).toBe(true))
+    const textbox = screen.getByRole('textbox')
+    fireEvent.click(mic)
+    expect(screen.getByRole('button', { name: 'Stop recording' })).toBeInTheDocument()
+    emit('voice_transcription', { text: 'First message', is_final: false })
+    expect(textbox).toHaveValue('First message')
+
+    if (method === 'Enter') fireEvent.keyDown(textbox, { key: 'Enter' })
+    else fireEvent.click(screen.getByTestId('send-button'))
+
+    expect(onSend).toHaveBeenCalledExactlyOnceWith('First message')
+    expect(textbox).toHaveValue('')
+    emit('voice_transcription', { text: 'First message with extra words', is_final: false })
+    expect(textbox).toHaveValue('')
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith('stop_voice_input'))
+    emit('voice_transcription', { text: 'First message with a late final result', is_final: true })
+    emit('voice_stopped')
+    expect(textbox).toHaveValue('')
+    expect(screen.getByRole('button', { name: 'Start voice input' })).toBeInTheDocument()
+    expect(invoke.mock.calls.filter(([command]) => command === 'start_voice_input')).toHaveLength(1)
+
+    fireEvent.click(mic)
+    emit('voice_transcription', { text: 'Second message', is_final: false })
+    expect(textbox).toHaveValue('Second message')
+  })
+})
 
 describe('InputBar', () => {
   it('renders textarea and send button', () => {
