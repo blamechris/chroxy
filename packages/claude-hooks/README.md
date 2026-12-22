@@ -63,6 +63,33 @@ else", and an empty file is inert either way. A symlinked file is rewritten as `
 instead of deleted. A file with nothing of ours in it is never rewritten. (Edges: a pre-existing `{}` or `{"hooks":{}}` file ends up deleted after install then uninstall, not restored; an
 original `"hooks": {}` or `[]` event array that held only our entry is not restored.)
 
+### Indy startup notices for Codex (`--codex-indy`)
+
+On macOS or Linux, opt in to a user-wide Codex startup reader for the Chroxy
+session signal mailbox. Run these commands with Node 22 or later.
+
+```bash
+node packages/claude-hooks/bin/chroxy-hooks.js install --codex-indy
+node packages/claude-hooks/bin/chroxy-hooks.js uninstall --codex-indy
+```
+
+Install appends one background `SessionStart` group for fresh starts to
+`$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). It preserves the
+existing hook entries and stores a private byte-for-byte backup of the original
+file beside it. Review and trust the new hook using **Settings > Hooks** or
+`/hooks`. The registered command uses a copy of the reader in the Codex
+configuration directory, so it survives moving or removing this checkout.
+
+The default mailbox is `~/.chroxy/session-signals/codex-indy`. For a custom
+relay mailbox, set `CHROXY_INDY_MAILBOX_DIR` to its absolute path when
+installing. If set, `CHROXY_CONFIG_DIR` supplies the Chroxy directory for the
+default mailbox. Every startup using the same mailbox shares its on-disk claims.
+The reader shows at most eight notices per startup with the project, session
+name, state and time. It skips notices older than 24 hours. A notice is claimed
+before it is shown, so it stays claimed if the Codex session exits before the
+UI displays it. Uninstall removes the reader's hook entry and keeps the backup,
+copied reader, mailbox contents and claims.
+
 ### What each target sends, and never sends
 
 Sent: the event type, `cwd`, session id, derived project name, the tool name

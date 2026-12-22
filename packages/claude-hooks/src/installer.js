@@ -26,12 +26,14 @@
  * Tests inject `settingsPath` — never the real ~/.claude/settings.json.
  */
 
-import { chmodSync, closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs'
+import { chmodSync, closeSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { trustedIndyPath } from './codex-indy-reader.mjs'
+import { configDir } from './config.js'
 
 /** Substring identifying our own hook commands (install/uninstall/dedupe key). */
 export const COMMAND_MARKER = 'chroxy-hooks'
@@ -353,7 +355,7 @@ function parseSettings(raw, settingsPath) {
 /** Read the file's current text, or null when it does not exist. */
 function readRawOrNull(path) {
   try {
-    return readFileSync(path, 'utf-8')
+    return readFileSync(path)
   } catch (err) {
     if (err.code === 'ENOENT') return null
     throw new Error(`Cannot read ${path}: ${err.message}`)
@@ -544,12 +546,12 @@ function deleteEmptied(settingsPath, destPath, snapshot, seams) {
 
 /**
  * Read-merge-write with optimistic lost-update detection (see
- * writeSettingsAtomic for the residual window): `mutate(settings)` returns the
+ * writeSettingsAtomic for the residual window): `mutate(settings, raw)` returns the
  * next settings object, or null for "nothing to write". On a detected change
  * the merge is recomputed from the fresh file (bounded retries). Nothing on
  * disk is touched (not even the parent directory) until a write is required.
  */
-function updateSettings(settingsPath, mutate, { _seams = {} } = {}) {
+function updateSettings(settingsPath, mutate, { _seams = {}, validatePath } = {}) {
   const seams = {
     onWindows: _seams.platform ? _seams.platform === 'win32' : process.platform === 'win32',
     exec: _seams.exec ?? execFileSync,
@@ -559,10 +561,11 @@ function updateSettings(settingsPath, mutate, { _seams = {} } = {}) {
     unlink: _seams.unlink ?? unlinkSync,
   }
   for (let attempt = 1; attempt <= MAX_UPDATE_ATTEMPTS; attempt++) {
+    validatePath?.()
     let path = resolveSettingsWritePath(settingsPath, seams)
     const raw = readRawOrNull(path)
     const mode = raw === null ? null : modeOf(path)
-    const next = mutate(raw === null ? {} : parseSettings(raw, settingsPath))
+    const next = mutate(raw === null ? {} : parseSettings(raw.toString('utf8'), settingsPath), raw)
     if (!next) return
     if (next === DELETE_FILE) {
       deleteEmptied(settingsPath, path, { path, mode, hash: sha256(raw) }, seams)
@@ -602,5 +605,138 @@ export function uninstallHooks({ settingsPath = defaultSettingsPath(), _seams } 
     if (JSON.stringify(removed) === JSON.stringify(settings)) return null
     return Object.keys(removed).length === 0 ? DELETE_FILE : removed
   }, { _seams })
+  return settingsPath
+}
+
+const INDY_READER = new URL('./codex-indy-reader.mjs', import.meta.url)
+const INDY_READER_PREFIX = 'chroxy-codex-indy-'
+const QUOTED_WORD = /'(?:[^']|'\\'')*'/
+const INDY_COMMAND = new RegExp(`^${QUOTED_WORD.source} (${QUOTED_WORD.source}) ${QUOTED_WORD.source}$`)
+
+function isIndyHook(entry, directories) {
+  if (entry?.type !== 'command' || typeof entry.command !== 'string') return false
+  const script = INDY_COMMAND.exec(entry.command)?.[1]
+  return directories.some((directory) => {
+    const prefix = shellQuote(join(directory, INDY_READER_PREFIX)).slice(0, -1)
+    return script?.startsWith(prefix) && /^[a-f0-9]{64}\.mjs'$/.test(script.slice(prefix.length))
+  })
+}
+
+function removeIndyGroup(groups, directories) {
+  return groups.flatMap((group) => {
+    if (!Array.isArray(group?.hooks)) return [group]
+    const hooks = group.hooks.filter((entry) => !isIndyHook(entry, directories))
+    if (hooks.length === group.hooks.length) return [group]
+    return hooks.length ? [{ ...group, hooks }] : []
+  })
+}
+
+/** Publish a private file atomically, without clobbering a pre-existing path. */
+function publishIndyAsset(path, bytes) {
+  const tmp = `${path}.${randomUUID()}.tmp`
+  const fd = openSync(tmp, 'wx', 0o600)
+  try {
+    try {
+      for (let offset = 0; offset < bytes.length;) {
+        offset += writeSync(fd, bytes, offset, bytes.length - offset)
+      }
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
+    linkSync(tmp, path)
+    const dir = openSync(dirname(path), 'r')
+    try {
+      fsyncSync(dir)
+    } finally {
+      closeSync(dir)
+    }
+  } finally {
+    unlinkSync(tmp)
+  }
+}
+
+/** Install the mailbox reader independently of the ordinary event emitters. */
+export function installIndyHook({
+  settingsPath = defaultCodexHooksPath(),
+  nodePath = defaultNodePath(),
+  mailbox = process.env.CHROXY_INDY_MAILBOX_DIR || join(configDir(), 'session-signals', 'codex-indy'),
+} = {}) {
+  if (!process.getuid) throw new Error('The Indy startup hook requires macOS or Linux')
+  if (!isAbsolute(mailbox) || !isAbsolute(nodePath) || mailbox.includes('\0') || nodePath.includes('\0')) {
+    throw new Error('The Indy mailbox and Node must use absolute paths')
+  }
+  const hookFile = resolve(settingsPath)
+  const configDirectory = dirname(hookFile)
+  const directory = trustedIndyPath(configDirectory, { allowMissing: true, allowLeafLink: true })
+  const validatePath = () => {
+    if (trustedIndyPath(configDirectory, { allowMissing: true, allowLeafLink: true }) !== directory) {
+      throw new Error('The Indy Codex configuration directory changed during installation')
+    }
+    trustedIndyPath(hookFile, { file: true, allowMissing: true, allowLeafLink: true })
+  }
+  // Run only in the installed standalone script. Importing its source here
+  // for path validation must never consume mailbox notices.
+  const reader = Buffer.concat([
+    readFileSync(INDY_READER),
+    Buffer.from('\nrunIndyStartup(process.argv[2])\n'),
+  ])
+  // Changing the installed script changes its command and Codex can require
+  // trust for the new definition. An already trusted entry stays pinned.
+  const script = join(directory, `${INDY_READER_PREFIX}${sha256(reader)}.mjs`)
+  const command = `${shellQuote(nodePath)} ${shellQuote(script)} ${shellQuote(resolve(mailbox))}`
+  const group = { matcher: '^startup$', hooks: [{ type: 'command', command, timeout: 2, async: true }] }
+  let backupPath
+  updateSettings(hookFile, (settings, raw) => {
+    assertHooksShape(settings.hooks)
+    const groups = settings.hooks?.SessionStart ?? []
+    if (!Array.isArray(groups) || settings.hooks?.SessionStart === null) {
+      throw new Error('hooks.SessionStart has an unexpected shape (expected an array)')
+    }
+    const kept = removeIndyGroup(groups, [configDirectory, directory])
+    const otherGroups = groups.filter((existing) => JSON.stringify(existing) !== JSON.stringify(group))
+    const unchanged = groups.length === otherGroups.length + 1 &&
+      kept.length === otherGroups.length && kept.every((existing, i) => existing === otherGroups[i])
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    validatePath()
+    try {
+      publishIndyAsset(script, reader)
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err
+    }
+    trustedIndyPath(script, { file: true })
+    if (lstatSync(script).size !== reader.length || !readFileSync(script).equals(reader)) {
+      throw new Error('Existing Indy reader differs from the packaged copy')
+    }
+    if (unchanged) return null
+    if (raw !== null) {
+      backupPath = join(directory, `hooks.json.pre-indy-${randomUUID()}.bak`)
+      publishIndyAsset(backupPath, raw)
+    }
+    return { ...settings, hooks: { ...settings.hooks, SessionStart: [...kept, group] } }
+  }, { validatePath })
+  return { settingsPath, backupPath }
+}
+
+/** Remove only the registered Indy command. Keep the backup and copied reader. */
+export function uninstallIndyHook({ settingsPath = defaultCodexHooksPath() } = {}) {
+  if (!process.getuid) throw new Error('The Indy startup hook requires macOS or Linux')
+  const hookFile = resolve(settingsPath)
+  const configDirectory = dirname(hookFile)
+  const directory = trustedIndyPath(configDirectory, { allowMissing: true, allowLeafLink: true })
+  updateSettings(hookFile, (settings) => {
+    const groups = settings.hooks?.SessionStart
+    if (!Array.isArray(groups)) return null
+    const kept = removeIndyGroup(groups, [configDirectory, directory])
+    if (groups.every((group, i) => group === kept[i]) && kept.length === groups.length) return null
+    const hooks = { ...settings.hooks }
+    if (kept.length) hooks.SessionStart = kept
+    else delete hooks.SessionStart
+    const next = { ...settings, hooks }
+    if (!Object.keys(hooks).length) delete next.hooks
+    return Object.keys(next).length ? next : DELETE_FILE
+  }, {
+    validatePath: () => trustedIndyPath(hookFile, { file: true, allowMissing: true, allowLeafLink: true }),
+  })
   return settingsPath
 }

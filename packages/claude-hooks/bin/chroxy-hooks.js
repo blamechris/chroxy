@@ -19,7 +19,7 @@
  */
 
 import { runEmit } from '../src/emit.js'
-import { installHooks, uninstallHooks, defaultSettingsPath, defaultCodexHooksPath, CODEX_TARGET, HOOK_EVENTS } from '../src/installer.js'
+import { installHooks, uninstallHooks, installIndyHook, uninstallIndyHook, defaultSettingsPath, defaultCodexHooksPath, CODEX_TARGET, HOOK_EVENTS } from '../src/installer.js'
 
 const MAX_STDIN_BYTES = 1024 * 1024
 const STDIN_TIMEOUT_MS = 1000
@@ -49,9 +49,10 @@ function readStdin() {
 
 function usage() {
   process.stderr.write(
-    'Usage: chroxy-hooks <install|uninstall> [--codex] | emit <type> [--source <src>]\n' +
+    'Usage: chroxy-hooks <install|uninstall> [--codex|--codex-indy] | emit <type> [--source <src>]\n' +
     '  install     register Claude Code hooks (idempotent); --codex targets Codex hooks.json\n' +
     '  uninstall   remove chroxy-hooks entries only; --codex targets Codex hooks.json\n' +
+    '  --codex-indy manages the Codex Indy startup reader only\n' +
     '  emit <t>    hook mode (reads stdin, POSTs to chroxy, always exits 0)\n'
   )
 }
@@ -90,18 +91,37 @@ async function main() {
     process.exit(0)
   }
 
-  // install/uninstall are interactive CLI commands (unlike emit): refuse
-  // anything but --codex so a typo like --codx cannot silently target Claude.
+  const codex = rest.includes('--codex')
+  const indy = rest.includes('--codex-indy')
+
   if (command === 'install' || command === 'uninstall') {
-    const unknown = rest.filter((a) => a !== '--codex')
+    const unknown = rest.filter((a) => a !== '--codex' && a !== '--codex-indy')
     if (unknown.length > 0) {
       process.stderr.write(`chroxy-hooks: unknown argument(s): ${unknown.join(' ')}\n`)
       usage()
       process.exit(1)
     }
+    if (codex && indy) {
+      usage()
+      process.exit(1)
+    }
+    if (indy) {
+      try {
+        if (command === 'install') {
+          const { settingsPath, backupPath } = installIndyHook()
+          process.stdout.write(`chroxy-hooks: Indy startup reader registered in ${settingsPath}\n`)
+          if (backupPath) process.stdout.write(`Original hooks backed up to ${backupPath}\n`)
+          process.stdout.write('Review the startup reader in Codex Settings > Hooks or /hooks.\n')
+        } else {
+          process.stdout.write(`chroxy-hooks: Indy startup reader removed from ${uninstallIndyHook()}\n`)
+        }
+        process.exit(0)
+      } catch (err) {
+        process.stderr.write(`chroxy-hooks: ${command} failed: ${err.message}\n`)
+        process.exit(1)
+      }
+    }
   }
-
-  const codex = rest.includes('--codex')
 
   if (command === 'install') {
     try {
