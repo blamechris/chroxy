@@ -87,9 +87,8 @@ function readJob(path) {
     gmail: gmail === true,
     gmailRoute: typeof gmailRoute === 'string' && ROUTE_ID.test(gmailRoute) ? gmailRoute : null,
     gmailRetryAt: Number.isFinite(gmailRetryAt) ? gmailRetryAt : 0,
-    // Legacy jobs have no provenance for their stored session title.
-    emailLabels: gmail ? gmailLabels(emailLabels?.project ?? (payload.folder === 'Folder withheld' ? null : payload.folder),
-      emailLabels?.sessionName, payload.sessionId) : undefined,
+    // Legacy jobs have no provenance for their stored folder or session title.
+    emailLabels: gmail ? gmailLabels(emailLabels?.project, emailLabels?.sessionName, payload.sessionId) : undefined,
     agents: Object.fromEntries(Object.entries(agents ?? {}).slice(0, 32).filter(([id]) => ROUTE_ID.test(id))
       .map(([id, delivered]) => [id, delivered === true])),
   }
@@ -166,7 +165,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   let gmailDraining = false
   let stopped = false
   let nextGmailWarningAt = 0
-  const enqueue = (sessionId, entry, state, source, { time = now(), push = false, startFailure = false } = {}) => {
+  const enqueue = (sessionId, entry, state, source, { time = now(), push = false, terminalFailure = false } = {}) => {
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || !entry || !Number.isFinite(time)) return
     try {
       const key = createHash('sha256').update(JSON.stringify([sessionId, state, source])).digest('hex') + '.json'
@@ -183,16 +182,16 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       }
       const chosenName = entry.nameOrigin === 'explicit' || entry.nameOrigin === 'project' ? entry.name : null
       const emailLabels = gmailRouteId && gmailEnabled
-        ? gmailLabels(canonicalProjectForCwd(cwd)?.label ?? folder, chosenName, sessionId)
+        ? gmailLabels(canonicalProjectForCwd(cwd)?.label, chosenName, sessionId)
         : undefined
       const published = publishSignalFile(join(pending, key), {
         payload, push, indyRoute, gmail: gmailEnabled, gmailRoute: gmailEnabled ? gmailRouteId : null,
         emailLabels,
         agents: Object.fromEntries([...agentMailboxes.keys()].map(id => [id, false])), attempts: 0, retryAt: 0,
       })
-      if (state === 'blocked' && (published || (startFailure && liveBlocks.has(key)))) {
+      if (state === 'blocked' && (published || (terminalFailure && liveBlocks.has(key)))) {
         liveBlocks.set(key, {
-          sessionId, kind: startFailure ? 'start-failure' : source[0], incident: source[1], entry: new WeakRef(entry),
+          sessionId, kind: terminalFailure ? 'terminal-failure' : source[0], incident: source[1], entry: new WeakRef(entry),
         })
       }
       if (!immediate) immediate = setImmediate(() => { immediate = null; drain() }).unref()
@@ -253,11 +252,14 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       const entry = sessionManager.getSession(sessionId)
       // Startup failures have dedicated events. A provider can emit an error
       // for queued input before the manager settles and announces the failure.
-      if (event === 'respawn_exhausted' || !entry?._starting) onProviderStopped(sessionId, entry)
+      if (event === 'respawn_exhausted' || !entry?._starting) {
+        onProviderStopped(sessionId, entry, { terminalFailure: event === 'respawn_exhausted' })
+      }
     } else if (event === 'ready') {
       const entry = sessionManager.getSession(sessionId)
-      providerIncidents.delete(entry)
-      clearBlocks(sessionId)
+      // The SDK reports ready on routine query startup too. Only a ready
+      // following a provider outage invalidates the outstanding blockers.
+      if (providerIncidents.delete(entry)) clearBlocks(sessionId)
     }
   }
 
@@ -267,15 +269,16 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     enqueue(entry.sessionId, { ...entry, ...details }, 'blocked', ['restore-failed', failureId])
   }
   const onStartFailed = (entry) =>
-    onProviderStopped(entry.sessionId, sessionManager.getSession(entry.sessionId) ?? entry, { startFailure: true })
+    onProviderStopped(entry.sessionId, sessionManager.getSession(entry.sessionId) ?? entry, { terminalFailure: true })
   const onSessionCreated = ({ sessionId }) => {
     const entry = sessionManager.getSession(sessionId)
     clearBlocks(sessionId, block => block.entry.deref() !== entry)
   }
   // Restart from the dashboard creates a new ID and then destroys the old one.
-  // A failed start also destroys its entry, but that failure is itself the notice.
+  // A failed start or exhausted respawn also destroys its entry, but that
+  // failure is itself the notice.
   const onSessionDestroyed = ({ sessionId }) =>
-    clearBlocks(sessionId, block => block.kind !== 'start-failure')
+    clearBlocks(sessionId, block => block.kind !== 'terminal-failure')
 
   function drain() {
     if (stopped) return

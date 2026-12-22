@@ -1117,7 +1117,8 @@ accepts the test, set `enabled` to `true` and `claudeDelivery` to `"gmail"`.
   configured sender. A Gmail filter can match the fixed `[chroxy-relay]` prefix
   and apply the label that Claude checks.
   The body contains the event ID, time, event type, and sanitized labels up to
-  80 characters. The project comes from the repo folder basename. The session
+  80 characters. The project comes from the canonical project folder, with
+  `Project` as the fallback when the daemon cannot identify one. The session
   label uses a deliberately named session or an allocated project name. A
   prompt-generated or unverified title uses the project and a short session ID.
   Rename a legacy session to record an intentional name. The old

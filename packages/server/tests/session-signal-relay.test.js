@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
 import { startSessionSignalRelay } from '../src/notifications/session-signal-relay.js'
@@ -15,6 +15,8 @@ function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'chroxy-signal-relay-'))
   const source = new EventEmitter()
   const entry = { name: 'COPY OF PRIVATE PROMPT', cwd: join(root, 'private-root', 'sample-project') }
+  mkdirSync(join(entry.cwd, '.git'), { recursive: true })
+  writeFileSync(join(entry.cwd, '.git', 'HEAD'), 'ref: refs/heads/main\n')
   source.getSession = (id) => id === SESSION_ID ? entry : null
   const directory = join(root, 'signals')
   const pushes = []
@@ -329,8 +331,6 @@ test('Gmail shares only safe project labels and names with deliberate provenance
 test('Gmail identifies the repository when a session starts in a subdirectory', async (t) => {
   const f = fixture(t)
   const repo = f.entry.cwd
-  mkdirSync(join(repo, '.git'), { recursive: true })
-  writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n')
   f.entry.cwd = join(repo, 'internal-folder')
   mkdirSync(f.entry.cwd)
   const deliveries = []
@@ -345,7 +345,22 @@ test('Gmail identifies the repository when a session starts in a subdirectory', 
   assert.equal(f.records('codex-indy')[0].folder, 'internal-folder')
 })
 
-test('a legacy Gmail job falls back without relaying its old display title', async (t) => {
+test('Gmail uses a neutral project when the working directory is only scratch space', async (t) => {
+  const f = fixture(t)
+  f.entry.cwd = dirname(f.entry.cwd)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done')
+  await setImmediate()
+  assert.equal(deliveries[0].project, 'Project')
+  assert.equal(deliveries[0].sessionName, 'Project aaaaaaaa')
+  assert.equal(f.records('codex-indy')[0].folder, 'private-root')
+})
+
+test('a legacy Gmail job falls back without relaying an unverified title or folder', async (t) => {
   const f = fixture(t)
   const before = f.start({ enabled: true, ...GMAIL })
   f.declared('done')
@@ -361,7 +376,8 @@ test('a legacy Gmail job falls back without relaying its old display title', asy
   })
   await setImmediate()
   assert.equal(deliveries.length, 1)
-  assert.equal(deliveries[0].sessionName, 'sample-project aaaaaaaa')
+  assert.equal(deliveries[0].project, 'Project')
+  assert.equal(deliveries[0].sessionName, 'Project aaaaaaaa')
 })
 
 test('a previous boot and a replayed status cannot send old blockers', async (t) => {
@@ -394,6 +410,7 @@ test('provider restart or recovery invalidates a blocked declaration still in th
   const f = fixture(t)
   f.start({ enabled: true, ...GMAIL }, () => async () => assert.fail('stale blocked status reached Gmail'))
   f.declared('blocked')
+  f.event('error', { recoverable: false })
   f.event('ready')
   await setImmediate()
   f.advance(1)
@@ -402,7 +419,20 @@ test('provider restart or recovery invalidates a blocked declaration still in th
   await setImmediate()
   assert.deepEqual(f.files('codex-indy'), [])
   assert.deepEqual(f.files('outbox'), [])
-  assert.equal(f.files('completed').length, 2)
+  assert.equal(f.files('completed').length, 3)
+})
+
+test('routine provider ready leaves a live blocked declaration eligible for delivery', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.declared('blocked')
+  f.event('ready')
+  await setImmediate()
+  assert.deepEqual(deliveries, ['blocked'])
 })
 
 test('a recovered provider and a replacement after restore failure invalidate queued blockers', async (t) => {
@@ -458,8 +488,21 @@ test('a failed start remains actionable after teardown of its session', async (t
     deliveries.push(signal.state)
     return { outcome: 'accepted' }
   })
-  f.event('respawn_exhausted')
+  f.event('error', { recoverable: false })
   f.source.emit('session_create_failed', { sessionId: SESSION_ID })
+  f.source.emit('session_destroyed', { sessionId: SESSION_ID })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['blocked'])
+})
+
+test('an exhausted provider restart remains actionable after automatic teardown', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.event('respawn_exhausted')
   f.source.emit('session_destroyed', { sessionId: SESSION_ID })
   await setImmediate()
   assert.deepEqual(deliveries, ['blocked'])
