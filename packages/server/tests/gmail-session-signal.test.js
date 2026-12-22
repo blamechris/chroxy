@@ -239,3 +239,32 @@ test('authorization stores only a send-only refresh grant after consent', async 
   }), 'grant-incomplete')
   assert.equal(stored.length, 1)
 })
+
+test('replacing a grant during prior acceptance refresh requires a new verification', async (t) => {
+  const f = fixture(t)
+  assert.equal((await sendGmailSignalTest(f.options)).outcome, 'accepted')
+  const result = await sendGmailSignalTest({
+    ...f.options,
+    fetchImpl: async (url, request) => {
+      const response = await f.options.fetchImpl(url, request)
+      f.setCredential({ ...CREDENTIAL, grantId: 'b6fa259d-a909-447b-b22d-41439214a126' })
+      return response
+    },
+  })
+  assert.equal(result.outcome, 'grant-changed')
+  assert.equal(f.sends().length, 1)
+})
+
+test('removing a grant during the first test POST prevents reporting current acceptance', async (t) => {
+  const f = fixture(t)
+  const result = await sendGmailSignalTest({
+    ...f.options,
+    fetchImpl: async (url, request) => {
+      const response = await f.options.fetchImpl(url, request)
+      if (url.startsWith('https://gmail.googleapis.com/')) f.setCredential(null)
+      return response
+    },
+  })
+  assert.equal(result.outcome, 'grant-changed')
+  assert.equal(f.sends().length, 1)
+})

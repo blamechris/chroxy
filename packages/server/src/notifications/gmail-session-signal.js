@@ -158,5 +158,9 @@ export async function sendGmailSignalTest({
   if (result.outcome === 'previously-accepted' && !await refreshGmailToken(credential, fetchImpl)) {
     return { outcome: 'credential-unavailable', eventId }
   }
+  if (['accepted', 'previously-accepted'].includes(result.outcome)) {
+    const current = await keychain.read()
+    if (current?.grantId !== credential.grantId) return { outcome: 'grant-changed', eventId }
+  }
   return { ...result, eventId }
 }
