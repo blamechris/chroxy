@@ -33,6 +33,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { trustedIndyPath } from './codex-indy-reader.mjs'
+import { configDir } from './config.js'
 
 /** Substring identifying our own hook commands (install/uninstall/dedupe key). */
 export const COMMAND_MARKER = 'chroxy-hooks'
@@ -659,7 +660,7 @@ function publishIndyAsset(path, bytes) {
 export function installIndyHook({
   settingsPath = defaultCodexHooksPath(),
   nodePath = defaultNodePath(),
-  mailbox = process.env.CHROXY_INDY_MAILBOX_DIR || join(process.env.CHROXY_CONFIG_DIR || join(homedir(), '.chroxy'), 'session-signals', 'codex-indy'),
+  mailbox = process.env.CHROXY_INDY_MAILBOX_DIR || join(configDir(), 'session-signals', 'codex-indy'),
 } = {}) {
   if (!process.getuid) throw new Error('The Indy startup hook requires macOS or Linux')
   if (!isAbsolute(mailbox) || !isAbsolute(nodePath) || mailbox.includes('\0') || nodePath.includes('\0')) {

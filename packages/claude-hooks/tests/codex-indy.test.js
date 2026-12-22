@@ -283,3 +283,16 @@ test('CLI installs and uninstalls Indy independently in a fixture CODEX_HOME', p
   execFileSync(process.execPath, [BIN, 'uninstall', '--codex-indy'], { env })
   assert.equal(existsSync(settingsPath), false)
 })
+
+test('the default Indy mailbox follows the relocated Chroxy config directory', posix, (t) => {
+  const { root, settingsPath, now, notice } = fixture(t)
+  const configRoot = join(root, 'daemon')
+  const mailbox = join(configRoot, 'session-signals', 'codex-indy')
+  mkdirSync(mailbox, { recursive: true, mode: 0o700 })
+  writeFileSync(join(mailbox, key(1)), JSON.stringify(notice), { mode: 0o600 })
+  const env = { ...process.env, CODEX_HOME: root, CHROXY_HOOKS_CODEX_PATH: settingsPath, CHROXY_CONFIG_DIR: configRoot }
+  delete env.CHROXY_INDY_MAILBOX_DIR
+  execFileSync(process.execPath, [BIN, 'install', '--codex-indy'], { env })
+  const command = JSON.parse(readFileSync(settingsPath, 'utf8')).hooks.SessionStart[0].hooks[0].command
+  assert.deepEqual(JSON.parse(execSync(command, { cwd: root, timeout: 2000 })), message(now))
+})
