@@ -3,6 +3,7 @@ import {
   closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync,
   openSync, readdirSync, readlinkSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
@@ -25,6 +26,20 @@ function trusted(stat, uid) {
   return stat.uid === uid && (stat.mode & 0o022) === 0
 }
 
+function requireDenyOnlyAcl(paths) {
+  if (process.platform !== 'darwin' || !paths.length) return
+  // Darwin can grant access independently of POSIX mode bits. Print the ACL
+  // for each entry itself (-d), escaping filenames so they cannot produce
+  // fake ACL lines (-b). A deny-only ACL cannot grant any additional access.
+  const lines = execFileSync('/bin/ls', ['-dlebn', ...paths], {
+    encoding: 'utf8', env: { LC_ALL: 'C' }, timeout: 250, maxBuffer: 256 * 1024,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+  if (/^[ \t]*\d+:[^\r\n]*[ \t]allow[ \t]/m.test(lines)) {
+    throw new Error('Indy requires directories and files protected from other local writers (macOS ACL grants access)')
+  }
+}
+
 /**
  * Walk original and symlink target paths from trusted parents. Root-owned
  * sticky ancestors such as /private/tmp cannot let another user replace a
@@ -32,6 +47,7 @@ function trusted(stat, uid) {
  */
 export function trustedIndyPath(path, { file = false, allowMissing = false, allowLeafLink = false } = {}) {
   const uid = process.getuid()
+  const inspected = new Set()
   function inspect(candidate, leaf, links) {
     const parent = dirname(candidate)
     const effective = parent === candidate ? candidate : join(inspect(parent, false, links), basename(candidate))
@@ -39,6 +55,7 @@ export function trustedIndyPath(path, { file = false, allowMissing = false, allo
     if (!stat && allowMissing) return effective
     const unsafe = () => new Error('Indy requires directories and files protected from other local writers')
     if (!stat || (stat.uid !== uid && stat.uid !== 0)) throw unsafe()
+    inspected.add(effective)
     if (stat.isSymbolicLink()) {
       if ((leaf && !allowLeafLink) || links >= 40) throw unsafe()
       const target = inspect(resolve(dirname(effective), readlinkSync(effective)), leaf, links + 1)
@@ -55,7 +72,9 @@ export function trustedIndyPath(path, { file = false, allowMissing = false, allo
     }
     return effective
   }
-  return inspect(resolve(path), true, 0)
+  const effective = inspect(resolve(path), true, 0)
+  requireDenyOnlyAcl([...inspected])
+  return effective
 }
 
 function safeLabel(value) {
@@ -86,6 +105,7 @@ function readNotice(path, uid, now) {
     const timestamp = Date.parse(time)
     if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString() !== time ||
         timestamp < now - MAX_AGE_MS || timestamp > now + MAX_CLOCK_SKEW_MS) return null
+    requireDenyOnlyAcl([path])
     return `${folder} / ${sessionName} | ${state} | ${time}`
   } finally {
     closeSync(fd)
@@ -113,6 +133,7 @@ function readCursor(path, uid) {
   try {
     const stat = lstatSync(path)
     if (!stat.isFile() || !trusted(stat, uid) || stat.size !== 69) return ''
+    requireDenyOnlyAcl([path])
     const fd = openSync(path, constants.O_RDONLY | SAFE_OPEN)
     try {
       const opened = fstatSync(fd)
@@ -152,6 +173,7 @@ function collectNotices(mailbox) {
   }
   const claimsStat = lstatSync(claimDirectory)
   if (!claimsStat.isDirectory() || claimsStat.uid !== uid || (claimsStat.mode & 0o077) !== 0) return []
+  requireDenyOnlyAcl([claimDirectory])
 
   const notices = []
   const deadline = performance.now() + SCAN_BUDGET_MS

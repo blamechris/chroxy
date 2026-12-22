@@ -697,11 +697,10 @@ export function installIndyHook({
       publishIndyAsset(script, reader)
     } catch (err) {
       if (err.code !== 'EEXIST') throw err
-      const stat = lstatSync(script)
-      if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0 ||
-          stat.size !== reader.length || !readFileSync(script).equals(reader)) {
-        throw new Error('Existing Indy reader differs from the packaged copy')
-      }
+    }
+    trustedIndyPath(script, { file: true })
+    if (lstatSync(script).size !== reader.length || !readFileSync(script).equals(reader)) {
+      throw new Error('Existing Indy reader differs from the packaged copy')
     }
     if (unchanged) return null
     if (raw !== null) {

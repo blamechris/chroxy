@@ -35,6 +35,11 @@ function message(now) {
 }
 
 const posix = { skip: !process.getuid }
+const darwin = { skip: process.platform !== 'darwin' }
+
+function setAcl(path, rule) {
+  execFileSync('/bin/chmod', ['+a', rule, path])
+}
 
 test('concurrent startup readers claim a filename once, including after the producer replays it', posix, async (t) => {
   const { mailbox, now, put } = fixture(t)
@@ -150,6 +155,37 @@ test('reader rejects writable mailbox ancestors including the target of a parent
   assert.equal(existsSync(join(child, '.indy-claims')), false)
 })
 
+test('reader rejects macOS ACL grants on ancestors, claims and notice files', darwin, async (t) => {
+  const { root, mailbox, put } = fixture(t)
+  put(1)
+  const claims = join(mailbox, '.indy-claims')
+  mkdirSync(claims, { mode: 0o700 })
+  for (const path of [root, claims, join(mailbox, key(1))]) {
+    setAcl(path, 'everyone allow write,delete')
+    try {
+      assert.equal(statSync(path).mode & 0o022, 0)
+      assert.deepEqual(await run(mailbox), { stdout: '', stderr: '' })
+      assert.equal(existsSync(join(claims, key(1))), false)
+    } finally {
+      execFileSync('/bin/chmod', ['-N', path])
+    }
+  }
+})
+
+test('reader and installer accept a macOS deny-only ACL', darwin, async (t) => {
+  const { root, mailbox, settingsPath, now, put } = fixture(t)
+  put(1)
+  setAcl(root, 'everyone deny delete')
+  try {
+    installIndyHook({ settingsPath, mailbox })
+    const { stdout, stderr } = await run(mailbox)
+    assert.equal(stderr, '')
+    assert.deepEqual(JSON.parse(stdout), message(now))
+  } finally {
+    execFileSync('/bin/chmod', ['-N', root])
+  }
+})
+
 test('Indy install backs up exact bytes, preserves all existing hooks and runs the durable copy', posix, (t) => {
   const { root, mailbox, settingsPath, now, put } = fixture(t)
   installHooks({ settingsPath, target: CODEX_TARGET })
@@ -213,6 +249,28 @@ test('Indy install refuses writable config ancestors and an unsafe settings link
   }
   assert.deepEqual(readdirSync(privateConfig), ['hooks.json'])
   assert.deepEqual(readdirSync(root).sort(), ['codex-alias', 'hooks.json', 'mailbox', 'writable'])
+})
+
+test('Indy install refuses macOS ACL grants on config paths and an existing copied reader', darwin, (t) => {
+  const { root, mailbox, settingsPath } = fixture(t)
+  writeFileSync(settingsPath, '{}', { mode: 0o600 })
+  for (const path of [root, settingsPath]) {
+    setAcl(path, 'everyone allow write')
+    try {
+      assert.equal(statSync(path).mode & 0o022, 0)
+      assert.throws(() => installIndyHook({ settingsPath, mailbox }), /macOS ACL grants access/)
+      assert.equal(readFileSync(settingsPath, 'utf8'), '{}')
+    } finally {
+      execFileSync('/bin/chmod', ['-N', path])
+    }
+  }
+  installIndyHook({ settingsPath, mailbox })
+  const installed = readFileSync(settingsPath, 'utf8')
+  const reader = readdirSync(root).find((name) => /^chroxy-codex-indy-.*\.mjs$/.test(name))
+  const readerPath = join(root, reader)
+  setAcl(readerPath, 'everyone allow write')
+  assert.throws(() => installIndyHook({ settingsPath, mailbox }), /macOS ACL grants access/)
+  assert.equal(readFileSync(settingsPath, 'utf8'), installed)
 })
 
 test('CLI installs and uninstalls Indy independently in a fixture CODEX_HOME', posix, (t) => {
