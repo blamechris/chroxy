@@ -772,3 +772,29 @@ test('a newer email supersedes a matching session while the older Gmail attempt 
   assert.deepEqual(deliveries, ['needs-chris'])
   assert.equal(f.files('outbox').length, 0)
 })
+
+test('an urgent notice queued during routine authentication gets the available send slot', async (t) => {
+  const f = fixture(t)
+  const urgentId = 'b'.repeat(32)
+  f.entries.set(urgentId, { ...f.entry })
+  const preparing = Promise.withResolvers()
+  const sent = []
+  const preparingStates = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal, { isCurrent }) => {
+    preparingStates.push(signal.state)
+    if (signal.state === 'finished') await preparing.promise
+    if (!isCurrent()) return { outcome: 'superseded' }
+    if (sent.length) return { outcome: 'rate-limited', retryAt: Date.now() + 600_000 }
+    sent.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done')
+  await setImmediate()
+  assert.deepEqual(preparingStates, ['finished'])
+  f.declared('blocked', { decision: 'A fixture decision' }, undefined, urgentId)
+  preparing.resolve()
+  await setImmediate()
+  await setImmediate()
+  assert.deepEqual(sent, ['needs-chris'])
+  assert.equal(f.records('outbox')[0].payload.state, 'finished')
+})

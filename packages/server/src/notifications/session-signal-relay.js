@@ -172,8 +172,13 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   let lastQueuedAt = relayStartedAt
   let immediate
   let gmailDraining = false
+  let gmailQueueChanged = false
   let stopped = false
   let nextGmailWarningAt = 0
+  function requestDrain() {
+    if (!stopped && !immediate) immediate = setImmediate(() => { immediate = null; drain() }).unref()
+  }
+
   const enqueue = (sessionId, entry, state, source, { time = now(), push = false, terminalFailure = false } = {}) => {
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || !entry || !Number.isFinite(time)) return
     try {
@@ -200,14 +205,20 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
         agents: Object.fromEntries([...agentMailboxes.keys()].map(id => [id, false])), attempts: 0, retryAt: 0,
       }
       const published = publishSignalFile(join(pending, key), job)
-      const active = activeMail.get(sessionId)
-      if (published && active && compareMailAge({ key, job }, active) > 0) active.superseded = true
       if (state === 'blocked' && (published || (terminalFailure && liveBlocks.has(key)))) {
         liveBlocks.set(key, {
           sessionId, kind: terminalFailure ? 'terminal-failure' : source[0], incident: source[1], entry: new WeakRef(entry),
         })
       }
-      if (!immediate) immediate = setImmediate(() => { immediate = null; drain() }).unref()
+      if (published && sendGmail && gmailDraining) {
+        gmailQueueChanged = true
+        const active = activeMail.get(sessionId)
+        if (active && compareMailAge({ key, job }, active) > 0) active.superseded = true
+        for (const candidate of activeMail.values()) {
+          if (GMAIL_PRIORITY[candidate.job.payload.state] > GMAIL_PRIORITY[state]) candidate.deferred = true
+        }
+      }
+      requestDrain()
     } catch {
       logger.warn('Session signal could not be saved to the outbox')
     }
@@ -456,6 +467,10 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     } finally {
       activeMail.clear()
       gmailDraining = false
+      if (gmailQueueChanged) {
+        gmailQueueChanged = false
+        requestDrain()
+      }
     }
   }
 
@@ -470,13 +485,13 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       job.claude = true
       return saveProgress(key, job)
     }
-    if (job.gmailRetryAt > now()) return
+    if (candidate.deferred || job.gmailRetryAt > now()) return
     const { payload } = job
     const result = await sendGmail(key.slice(0, -'.json'.length), {
       ...job.emailLabels,
       state: payload.state,
       time: payload.time,
-    }, { isCurrent: () => !candidate.superseded && isCurrent(key, job) })
+    }, { isCurrent: () => !candidate.superseded && !candidate.deferred && isCurrent(key, job) })
     if (stopped || existsSync(receipt)) return
     // Local delivery may have advanced while Gmail was waiting on the network.
     const current = readJob(path)
@@ -501,7 +516,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   sessionManager.on('session_destroyed', onSessionDestroyed)
   sessionManager.on('session_provider_restarting', onProviderRestarting)
   const timer = setInterval(drain, DELIVERY_INTERVAL_MS).unref()
-  immediate = setImmediate(() => { immediate = null; drain() }).unref()
+  requestDrain()
 
   return {
     stop() {
