@@ -323,6 +323,15 @@ test('a mailbox under a filesystem alias cannot overlap relay state that has yet
   assert.equal(existsSync(join(f.directory, 'completed')), false)
 })
 
+test('a new mailbox cannot alias reserved state by case on a case-insensitive volume', (t) => {
+  const f = fixture(t)
+  mkdirSync(join(f.directory, 'CaseProbe'), { recursive: true })
+  if (!existsSync(join(f.directory, 'caseprobe'))) return t.skip('this volume is case-sensitive')
+  assert.equal(f.start({ enabled: true, agentMailboxDirs: [join(f.directory, 'Completed')] }), null)
+  assert.equal(f.source.listenerCount('session_event'), 0)
+  assert.deepEqual(f.files('completed'), [])
+})
+
 test('a direct mailbox alias that moves during a run cannot redirect a pending notice', async (t) => {
   const f = fixture(t)
   const original = join(f.directory, '..', 'original')
@@ -407,4 +416,37 @@ test('a Gmail cooldown does not delay a direct retry or replay direct delivery',
   assert.equal(f.files('agent-a').length, 1)
   assert.deepEqual(f.files('codex-indy'), [], 'the consumed Indy file was not published twice')
   assert.equal(calls, 1, 'Gmail stayed in its cooldown')
+})
+
+test('a pending Gmail request allows later notices and local retries to finish', async (t) => {
+  const f = fixture(t)
+  const agentPath = join(f.directory, 'agent-a')
+  let finishGmail
+  const pendingGmail = new Promise(resolve => { finishGmail = resolve })
+  const gmailEvents = []
+  f.start({ enabled: true, ...GMAIL, agentMailboxDirs: [agentPath] }, () => (id) => {
+    gmailEvents.push(id)
+    return pendingGmail
+  })
+  t.after(() => finishGmail({ outcome: 'accepted' }))
+  writeFileSync(agentPath, 'temporarily blocked')
+  f.declared('done')
+  await setImmediate()
+  assert.equal(gmailEvents.length, 1)
+  const first = `${gmailEvents[0]}.json`
+  assert.deepEqual(f.files('codex-indy'), [first])
+
+  rmSync(agentPath)
+  f.advance(5_001)
+  f.declared('blocked', { decision: 'private decision' })
+  await setImmediate()
+  assert.equal(f.files('codex-indy').length, 2)
+  assert.deepEqual(f.files('agent-a'), f.files('codex-indy'))
+  assert.equal(f.pushes.length, 1)
+  assert.equal(gmailEvents.length, 1)
+
+  finishGmail({ outcome: 'accepted' })
+  await setImmediate()
+  assert.deepEqual(f.files('completed'), [first], 'mail completion retained the local progress saved during the request')
+  assert.equal(f.files('outbox').length, 1)
 })

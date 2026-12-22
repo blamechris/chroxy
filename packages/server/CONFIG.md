@@ -1047,6 +1047,7 @@ The outbox is under `session-signals/outbox` in the Chroxy config root. It saves
 each notice before delivery and retries a failed destination with
 backoff. Delivered notices use stable filenames. Keep the files until their
 outbox entry clears and keep the completed receipts for replay deduplication.
+Direct delivery and intervention pushes continue while Gmail is waiting for a response.
 Ordinary Chroxy push delivery follows your configured sinks and preferences.
 Supplemental pushes use one recorded attempt per event because these sinks
 cannot confirm or deduplicate an ambiguous send.
