@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline/promises'
@@ -7,7 +7,7 @@ import { Writable } from 'node:stream'
 import { promisify } from 'node:util'
 import { configPath } from '../config-dir.js'
 import { createGmailSignalKeychain, GMAIL_SEND_SCOPE, gmailAccount, gmailKeychainAvailable } from '../notifications/gmail-signal-keychain.js'
-import { createGmailSignalSender, exchangeGmailToken, GMAIL_TEST_EVENT } from '../notifications/gmail-session-signal.js'
+import { exchangeGmailToken, sendGmailSignalTest } from '../notifications/gmail-session-signal.js'
 
 const CONSENT_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 const CALLBACK = '/oauth2/callback'
@@ -109,7 +109,8 @@ export async function authorizeRelayGmail(account, {
   })
   if (token?.scope !== GMAIL_SEND_SCOPE || !token.refresh_token) return 'grant-incomplete'
   return await keychain.store({
-    account: selected, clientId, clientSecret, refreshToken: token.refresh_token, scope: GMAIL_SEND_SCOPE,
+    account: selected, clientId, clientSecret, grantId: randomUUID(),
+    refreshToken: token.refresh_token, scope: GMAIL_SEND_SCOPE,
   }) ? 'stored' : 'keychain-failed'
 }
 
@@ -141,12 +142,11 @@ export function registerRelayGmailCommand(program) {
     .action(async () => {
       try {
         if (!gmailKeychainAvailable()) throw new Error('Keychain unavailable')
-        const send = createGmailSignalSender({ directory: configPath('session-signals') })
-        const result = await send(GMAIL_TEST_EVENT, {
-          sessionName: 'Chroxy relay test', project: 'Chroxy', state: 'finished', time: new Date().toISOString(),
-        })
+        const result = await sendGmailSignalTest({ directory: configPath('session-signals') })
         if (result.outcome === 'accepted' || result.outcome === 'previously-accepted') {
-          console.log(result.outcome === 'accepted' ? 'Gmail accepted the test message.' : 'Gmail previously accepted the test message.')
+          console.log(result.outcome === 'accepted'
+            ? `Gmail accepted the test message (event ${result.eventId}).`
+            : `Gmail previously accepted a test for the current grant (event ${result.eventId}).`)
           return
         }
         console.error(`Gmail test outcome: ${result.outcome}.`)

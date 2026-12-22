@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { readBoundedJson, writeFileAtomic } from '../utils/small-file.js'
@@ -9,7 +10,6 @@ const GMAIL_API_ROOT = 'https://gmail.googleapis.com/gmail/v1/users/'
 const REQUEST_TIMEOUT_MS = 12_000
 export const GMAIL_SEND_INTERVAL_MS = 10 * 60_000
 export const GMAIL_SUBJECT_PREFIX = '[chroxy-relay]'
-export const GMAIL_TEST_EVENT = '0'.repeat(64)
 const EVENT_ID = /^[a-f0-9]{64}$/
 const STATES = new Set(['finished', 'blocked', 'needs-chris'])
 
@@ -32,7 +32,14 @@ export async function exchangeGmailToken(fields, fetchImpl = fetch) {
   return null
 }
 
-export function gmailSignalMessage(account, eventId, signal) {
+function refreshGmailToken(credential, fetchImpl) {
+  return exchangeGmailToken({
+    grant_type: 'refresh_token', client_id: credential.clientId,
+    client_secret: credential.clientSecret, refresh_token: credential.refreshToken,
+  }, fetchImpl)
+}
+
+function gmailSignalMessage(account, eventId, signal, test) {
   const address = gmailAccount(account)
   if (!address || !EVENT_ID.test(eventId) || !STATES.has(signal?.state) ||
       typeof signal.time !== 'string' || !Number.isFinite(Date.parse(signal.time))) return null
@@ -45,7 +52,7 @@ export function gmailSignalMessage(account, eventId, signal) {
     eventId,
   }
   const body = Buffer.from(JSON.stringify(metadata, null, 2) + '\n').toString('base64').match(/.{1,76}/g).join('\r\n')
-  const subject = eventId === GMAIL_TEST_EVENT ? 'Test' : signal.state
+  const subject = test ? 'Test' : signal.state
   const message = [
     `From: ${address}`,
     `To: ${address}`,
@@ -70,7 +77,7 @@ export function createGmailSignalSender({
   const receipts = join(stateDir, 'receipts')
   let authRetryAt = 0
 
-  return async function send(eventId, signal) {
+  return async function send(eventId, signal, { test = false } = {}) {
     if (typeof eventId !== 'string' || !EVENT_ID.test(eventId)) throw new Error('Invalid signal event ID')
     for (const path of [directory, stateDir, slots, receipts]) privateSignalDirectory(path)
     const receipt = join(receipts, `${eventId}.json`)
@@ -87,11 +94,8 @@ export function createGmailSignalSender({
     if (startedAt < authRetryAt) return { outcome: 'credential-unavailable', retryAt: authRetryAt }
 
     const credential = await keychain.read()
-    const raw = gmailSignalMessage(credential?.account, eventId, signal)
-    const token = credential && raw && await exchangeGmailToken({
-      grant_type: 'refresh_token', client_id: credential.clientId,
-      client_secret: credential.clientSecret, refresh_token: credential.refreshToken,
-    }, fetchImpl)
+    const raw = gmailSignalMessage(credential?.account, eventId, signal, test)
+    const token = credential && raw && await refreshGmailToken(credential, fetchImpl)
     if (!token) {
       authRetryAt = now() + GMAIL_SEND_INTERVAL_MS
       return { outcome: 'credential-unavailable', retryAt: authRetryAt }
@@ -136,4 +140,23 @@ export function createGmailSignalSender({
     }
     return { outcome: 'unconfirmed' }
   }
+}
+
+/** One accepted test per Keychain grant. A receipt for a replaced grant cannot
+ * confirm the newly installed sender, and a revoked grant fails on refresh.
+ */
+export async function sendGmailSignalTest({
+  directory, keychain = createGmailSignalKeychain(), fetchImpl = fetch, now = Date.now,
+}) {
+  const credential = await keychain.read()
+  if (!credential) return { outcome: 'credential-unavailable' }
+  const eventId = createHash('sha256').update(`chroxy-gmail-test:${credential.grantId}`).digest('hex')
+  const send = createGmailSignalSender({ directory, keychain: { read: () => credential }, fetchImpl, now })
+  const result = await send(eventId, {
+    sessionName: 'Chroxy relay test', project: 'Chroxy', state: 'finished', time: new Date(now()).toISOString(),
+  }, { test: true })
+  if (result.outcome === 'previously-accepted' && !await refreshGmailToken(credential, fetchImpl)) {
+    return { outcome: 'credential-unavailable', eventId }
+  }
+  return { ...result, eventId }
 }

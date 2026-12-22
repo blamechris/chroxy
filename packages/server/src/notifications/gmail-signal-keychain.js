@@ -15,10 +15,14 @@ export function gmailAccount(value) {
 function credentialShape(value) {
   const account = gmailAccount(value?.account)
   if (!account || value.scope !== GMAIL_SEND_SCOPE ||
+      typeof value.grantId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value.grantId) ||
       !/^[a-zA-Z0-9._-]{1,250}\.apps\.googleusercontent\.com$/.test(value.clientId ?? '') ||
       typeof value.clientSecret !== 'string' || !/^[\x21-\x7e]{1,512}$/.test(value.clientSecret) ||
       typeof value.refreshToken !== 'string' || !/^[\x21-\x7e]{1,2048}$/.test(value.refreshToken)) return null
-  return { account, scope: GMAIL_SEND_SCOPE, clientId: value.clientId, clientSecret: value.clientSecret, refreshToken: value.refreshToken }
+  return {
+    account, scope: GMAIL_SEND_SCOPE, grantId: value.grantId,
+    clientId: value.clientId, clientSecret: value.clientSecret, refreshToken: value.refreshToken,
+  }
 }
 
 export function gmailKeychainAvailable() {

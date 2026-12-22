@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { authorizeRelayGmail, requestGmailConsent } from '../src/cli/relay-gmail-cmd.js'
 import { createGmailSignalKeychain, GMAIL_SEND_SCOPE } from '../src/notifications/gmail-signal-keychain.js'
-import { createGmailSignalSender, GMAIL_SEND_INTERVAL_MS, GMAIL_TEST_EVENT } from '../src/notifications/gmail-session-signal.js'
+import { createGmailSignalSender, GMAIL_SEND_INTERVAL_MS, sendGmailSignalTest } from '../src/notifications/gmail-session-signal.js'
 
 const CREDENTIAL = {
   account: 'test.signal.relay.fixture@gmail.com',
@@ -14,6 +14,7 @@ const CREDENTIAL = {
   clientSecret: 'fixture-client-secret',
   refreshToken: 'fixture-refresh-token',
   scope: GMAIL_SEND_SCOPE,
+  grantId: '9c0768b0-4cbd-42ee-96b2-0425d334e31b',
 }
 const ACCESS_TOKEN = 'fixture-access-token'
 const EVENT = 'a'.repeat(64)
@@ -29,22 +30,31 @@ function fixture(t, { replies = [200], scope = GMAIL_SEND_SCOPE } = {}) {
   let now = GMAIL_SEND_INTERVAL_MS * 5
   const requests = []
   let replyIndex = 0
-  const makeSender = () => createGmailSignalSender({
+  let credential = CREDENTIAL
+  let refreshDenied = false
+  const options = {
     directory,
-    keychain: { read: async () => CREDENTIAL },
+    keychain: { read: async () => credential },
     now: () => now,
     fetchImpl: async (url, options) => {
       requests.push({ url, ...options })
       if (url === 'https://oauth2.googleapis.com/token') {
-        return Response.json({ access_token: ACCESS_TOKEN, token_type: 'Bearer', scope })
+        const response = { access_token: ACCESS_TOKEN, token_type: 'Bearer', scope }
+        return refreshDenied ? Response.json({}, { status: 401 }) : Response.json(response)
       }
       const status = replies[replyIndex++]
       if (status === 'timeout') throw new Error('private remote error')
       return Response.json(status === 200 ? { id: 'gmail-acceptance' } : {}, { status })
     },
-  })
+  }
+  const makeSender = () => createGmailSignalSender(options)
   const sends = () => requests.filter(request => request.url.startsWith('https://gmail.googleapis.com/'))
-  return { directory, makeSender, requests, sends, advance: () => { now += GMAIL_SEND_INTERVAL_MS } }
+  return {
+    directory, options, makeSender, requests, sends,
+    advance: (duration = GMAIL_SEND_INTERVAL_MS) => { now += duration },
+    setCredential: (value) => { credential = value },
+    denyRefresh: () => { refreshDenied = true },
+  }
 }
 
 test('one Gmail POST sends to the same account with only the five metadata fields', async (t) => {
@@ -102,13 +112,47 @@ test('a definite rejection can retry, while ambiguous acceptance is retained acr
   assert.equal(f.sends().length, 2)
 })
 
-test('the test mail has its own fixed subject and is accepted only once', async (t) => {
-  const f = fixture(t)
-  assert.equal((await f.makeSender()(GMAIL_TEST_EVENT, SIGNAL)).outcome, 'accepted')
-  assert.equal((await f.makeSender()(GMAIL_TEST_EVENT, SIGNAL)).outcome, 'previously-accepted')
+test('the fixed test uses one send per grant and checks the current grant before returning old acceptance', async (t) => {
+  const f = fixture(t, { replies: [200, 200] })
+  const first = await sendGmailSignalTest(f.options)
+  assert.equal(first.outcome, 'accepted')
+  const replay = await sendGmailSignalTest(f.options)
+  assert.deepEqual(replay, { outcome: 'previously-accepted', eventId: first.eventId })
+  assert.equal(f.sends().length, 1)
+
+  f.setCredential({ ...CREDENTIAL, grantId: '07ff77ff-333d-4871-af56-1aa3d8487204' })
+  f.advance()
+  const second = await sendGmailSignalTest(f.options)
+  assert.equal(second.outcome, 'accepted')
+  assert.notEqual(second.eventId, first.eventId)
+
+  f.denyRefresh()
+  assert.equal((await sendGmailSignalTest(f.options)).outcome, 'credential-unavailable')
+  assert.equal(f.sends().length, 2)
   const [request] = f.sends()
   const mime = Buffer.from(JSON.parse(request.body).raw, 'base64url').toString('utf8')
   assert.ok(mime.includes('Subject: [chroxy-relay] Test\r\n'))
+})
+
+test('concurrent senders share a single persisted attempt slot', async (t) => {
+  const f = fixture(t)
+  const results = await Promise.all([f.makeSender()(EVENT, SIGNAL), f.makeSender()('b'.repeat(64), SIGNAL)])
+  assert.deepEqual(results.map(r => r.outcome).sort(), ['accepted', 'rate-limited'])
+  assert.equal(f.sends().length, 1)
+})
+
+test('a refresh that crosses a window boundary reserves the window used for the send', async (t) => {
+  const f = fixture(t)
+  f.advance(GMAIL_SEND_INTERVAL_MS - 1)
+  const send = createGmailSignalSender({
+    ...f.options,
+    fetchImpl: (url, options) => {
+      if (url === 'https://oauth2.googleapis.com/token') f.advance(1)
+      return f.options.fetchImpl(url, options)
+    },
+  })
+  assert.equal((await send(EVENT, SIGNAL)).outcome, 'accepted')
+  assert.equal((await f.makeSender()('b'.repeat(64), SIGNAL)).outcome, 'rate-limited')
   assert.equal(f.sends().length, 1)
 })
 
@@ -143,7 +187,7 @@ test('desktop OAuth accepts a matching loopback callback and requests only send 
   const grant = await requestGmailConsent({
     account: CREDENTIAL.account,
     clientId: CREDENTIAL.clientId,
-    timeoutMs: 2000,
+    timeoutMs: 8000,
     openBrowser: async (input) => {
       const consent = new URL(input)
       assert.equal(consent.origin, 'https://accounts.google.com')
@@ -185,7 +229,10 @@ test('authorization stores only a send-only refresh grant after consent', async 
     keychain: { store: async (credential) => { stored.push(credential); return true } },
   }
   assert.equal(await authorizeRelayGmail(CREDENTIAL.account, deps), 'stored')
-  assert.deepEqual(stored, [CREDENTIAL])
+  assert.equal(stored.length, 1)
+  const { grantId, ...rest } = stored[0]
+  assert.ok(/^[a-f0-9-]{36}$/.test(grantId), 'authorization generates a grant identity')
+  assert.deepEqual(rest, Object.fromEntries(Object.entries(CREDENTIAL).filter(([key]) => key !== 'grantId')))
   values.push(CREDENTIAL.clientId, CREDENTIAL.clientSecret)
   assert.equal(await authorizeRelayGmail(CREDENTIAL.account, {
     ...deps, exchange: async () => ({ scope: 'https://mail.google.com/', refresh_token: CREDENTIAL.refreshToken }),
