@@ -1042,11 +1042,12 @@ describe('useConnectionStore', () => {
     const send = vi.fn();
     const openSocket = { readyState: WebSocket.OPEN, send } as unknown as WebSocket;
     useConnectionStore.setState({ socket: openSocket });
-    const sentId = useConnectionStore.getState().createSession({ name: 'demo' });
+    const sentId = useConnectionStore.getState().createSession({ name: 'demo', nameExplicit: true });
     expect(typeof sentId).toBe('string');
     expect(send).toHaveBeenCalledTimes(1);
     expect(JSON.parse(send.mock.calls[0]![0] as string).type).toBe('create_session');
     expect(JSON.parse(send.mock.calls[0]![0] as string).requestId).toBe(sentId);
+    expect(JSON.parse(send.mock.calls[0]![0] as string).nameExplicit).toBe(true);
 
     // Closed socket: silent no-op, returns false so the caller skips its spinner.
     send.mockClear();

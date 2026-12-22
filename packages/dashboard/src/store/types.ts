@@ -2396,7 +2396,7 @@ export interface ConnectionState {
    * `null` means the socket was closed and nothing was sent, so the caller
    * must skip latching its "Creating…" spinner (no reply will arrive to clear it).
    */
-  createSession: (opts: { name?: string; cwd?: string; provider?: string; connectionId?: string; model?: string; permissionMode?: string; worktree?: boolean; environmentId?: string; skipPermissions?: boolean; codexSandbox?: CodexSandboxMode }) => string | null;
+  createSession: (opts: { name?: string; nameExplicit?: boolean; cwd?: string; provider?: string; connectionId?: string; model?: string; permissionMode?: string; worktree?: boolean; environmentId?: string; skipPermissions?: boolean; codexSandbox?: CodexSandboxMode }) => string | null;
   destroySession: (sessionId: string, force?: boolean) => void;
   /** #6006 — operator panic button: request an immediate token revoke (primary-token only). */
   revokeToken: () => void;

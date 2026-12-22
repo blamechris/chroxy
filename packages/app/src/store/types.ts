@@ -573,6 +573,7 @@ export interface ConnectionActions {
 export interface CreateSessionOptions {
   /** Omit to let the daemon name the session. */
   name?: string;
+  nameExplicit?: boolean;
   cwd?: string;
   provider?: string;
   connectionId?: string;

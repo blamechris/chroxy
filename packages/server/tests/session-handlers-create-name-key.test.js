@@ -44,4 +44,12 @@ describe('create_session -> nameIdempotencyKey', () => {
     assert.equal(created.length, 1)
     assert.equal('nameIdempotencyKey' in created[0], false)
   })
+
+  it('records provenance for a named form submission but not a copied title', () => {
+    const [chosen] = run({ name: 'Release helper', nameExplicit: true })
+    const [copied] = run({ name: 'Previous prompt title' })
+    assert.equal(chosen.nameOrigin, 'explicit')
+    assert.equal(copied.nameOrigin, undefined)
+    assert.equal(copied.name, 'Previous prompt title')
+  })
 })

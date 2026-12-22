@@ -6386,7 +6386,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // the socket is closed the create is a silent no-op, so the caller must NOT
   // latch its "Creating…" spinner (it would wedge forever — nothing arrives to
   // clear it). Mirrors revokeToken's not-open guard: false = nothing sent.
-  createSession: ({ name, cwd, provider, connectionId, model, permissionMode, worktree, environmentId, skipPermissions, codexSandbox }): string | null => {
+  createSession: ({ name, nameExplicit, cwd, provider, connectionId, model, permissionMode, worktree, environmentId, skipPermissions, codexSandbox }): string | null => {
     const { socket } = get();
     if (socket && socket.readyState === WebSocket.OPEN) {
       // #9740: tag the create with a correlation id (#7977 — the server echoes it
@@ -6395,6 +6395,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       const requestId = `create-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
       const msg: Record<string, unknown> = { type: 'create_session', requestId };
       if (name) msg.name = name;
+      if (name && nameExplicit === true) msg.nameExplicit = true;
       if (cwd) msg.cwd = cwd;
       if (provider) msg.provider = provider;
       if (connectionId) msg.connectionId = connectionId;

@@ -1527,6 +1527,7 @@ describe('createSession store action', () => {
     useConnectionStore.setState({ socket });
     useConnectionStore.getState().createSession({
       name: 'S',
+      nameExplicit: true,
       cwd: '/work',
       worktree: true,
       provider: 'sdk',
@@ -1536,6 +1537,7 @@ describe('createSession store action', () => {
     expect(JSON.parse(sent[0])).toEqual({
       type: 'create_session',
       name: 'S',
+      nameExplicit: true,
       cwd: '/work',
       worktree: true,
       provider: 'sdk',

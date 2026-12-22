@@ -2682,7 +2682,7 @@ export function App() {
     // we latched unconditionally the spinner would wedge forever (no
     // session_switched / session_error reply ever arrives to clear it). On a
     // closed socket, surface a retryable error instead.
-    const sent = createSession({ ...data, cwd: data.cwd || undefined })
+    const sent = createSession({ ...data, ...(data.name ? { nameExplicit: true } : {}), cwd: data.cwd || undefined })
     if (sent) {
       // #9740: remember THIS create's id; other callers (palette, Shell, restart)
       // create too, and the store keeps one entry per create.
