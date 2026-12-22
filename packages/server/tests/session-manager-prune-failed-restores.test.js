@@ -158,7 +158,7 @@ describe('#7627 a failed restore is governed by its OWN TTL, not the 24h session
   it('a failure 25h after the last turn STILL registers — the 24h session filter must not eat it', () => {
     const { events, statePath, replayed } = bootWith({ ageMs: 25 * HOUR })
     assert.equal(events.length, 1, 'a day-old session that CANNOT be restored is still reported, not silently dropped')
-    assert.deepEqual(replayed, [false], 'this is the first observed failure')
+    assert.deepEqual(replayed, [true], 'startup restore never reports a new relay incident')
     assert.equal(sm.getFailedRestores().length, 1, 'it reaches the needs-attention list')
     sm._flushPersist()
     const disk = JSON.parse(readFileSync(statePath, 'utf-8'))

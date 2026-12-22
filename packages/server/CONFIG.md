@@ -1032,9 +1032,9 @@ transcript.
   insufficient evidence of completion.
 - **Blocked** comes from a declared blocked or stalled state, a failed restore,
   a failed provider start, or a nonrecoverable provider stop. The relay skips
-  reannounced restore failures. Queued blocked notices are retried while the
-  incident is current and expire on recovery, provider restart, or daemon
-  restart. A manual stop is ignored.
+  failures and replayed events from daemon startup. Queued blocked notices
+  are retried while the incident is current and expire on recovery, provider
+  restart, or daemon restart. A manual stop is ignored.
 - **Needs Chris** comes from a pending declared decision, routed permission,
   or actionable question. Existing permission and question pushes continue to
   use the ordinary Chroxy path. The relay uses that same push manager for
@@ -1124,6 +1124,9 @@ accepts the test, set `enabled` to `true` and `claudeDelivery` to `"gmail"`.
   Rename a legacy session to record an intentional name. The old
   `shareProjectNames` setting is accepted for config compatibility.
 - At most one Gmail send attempt can start per fixed ten-minute clock window.
+  Eligible email goes out in priority order: needs Chris, blocked, then
+  finished. A newer queued notice replaces the older email for the same session.
+  Local mailbox delivery and push keep their own progress.
   Credentials unavailable before a send and explicit Gmail rejections stay
   retryable.
   An interrupted or ambiguous attempt retains a receipt under

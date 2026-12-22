@@ -14,6 +14,7 @@ const EVENT_FILE = /^[a-f0-9]{64}\.json$/
 const ROUTE_ID = /^[a-f0-9]{64}$/
 const SESSION_ID = /^[a-f0-9]{32}$/
 const STATES = new Set(['finished', 'blocked', 'needs-chris'])
+const GMAIL_PRIORITY = { 'needs-chris': 0, blocked: 1, finished: 2 }
 const MAIL_SUBJECT = '[Chroxy Session Signal]'
 const OPAQUE_LABEL_TOKEN = /(?:^|[ .()])(?:[a-f0-9]{24,}|[a-z0-9_-]{32,})(?=$|[ .()])/i
 
@@ -57,12 +58,17 @@ function routeId(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
+function compareMailAge(a, b) {
+  return a.job.payload.time.localeCompare(b.job.payload.time) ||
+    a.job.queuedAt - b.job.queuedAt || a.key.localeCompare(b.key)
+}
+
 function readJob(path) {
   const record = readBoundedJson(path)
   if (record.state === 'none') return null
   if (record.state !== 'ok') throw new Error('Outbox entry could not be read')
   const { payload, push, attempts, retryAt, indy, indyRoute, claude, gmail, gmailRoute, gmailRetryAt, agents,
-    emailLabels } = record.value
+    emailLabels, queuedAt } = record.value
   if (!payload || typeof payload.sessionId !== 'string' || !SESSION_ID.test(payload.sessionId) || !STATES.has(payload.state) ||
       typeof payload.time !== 'string' || !Number.isFinite(Date.parse(payload.time)) ||
       !Number.isSafeInteger(attempts) || attempts < 0 || !Number.isFinite(retryAt)) {
@@ -87,6 +93,7 @@ function readJob(path) {
     gmail: gmail === true,
     gmailRoute: typeof gmailRoute === 'string' && ROUTE_ID.test(gmailRoute) ? gmailRoute : null,
     gmailRetryAt: Number.isFinite(gmailRetryAt) ? gmailRetryAt : 0,
+    queuedAt: Number.isSafeInteger(queuedAt) ? queuedAt : Date.parse(payload.time),
     // Legacy jobs have no provenance for their stored folder or session title.
     emailLabels: gmail ? gmailLabels(emailLabels?.project, emailLabels?.sessionName, payload.sessionId) : undefined,
     agents: Object.fromEntries(Object.entries(agents ?? {}).slice(0, 32).filter(([id]) => ROUTE_ID.test(id))
@@ -161,6 +168,8 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   // retries them while the incident is live.
   const liveBlocks = new Map()
   const relayStartedAt = now()
+  const activeMail = new Map()
+  let lastQueuedAt = relayStartedAt
   let immediate
   let gmailDraining = false
   let stopped = false
@@ -184,11 +193,15 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       const emailLabels = gmailRouteId && gmailEnabled
         ? gmailLabels(canonicalProjectForCwd(cwd)?.label, chosenName, sessionId)
         : undefined
-      const published = publishSignalFile(join(pending, key), {
+      const queuedAt = lastQueuedAt = Math.max(lastQueuedAt + 1, now())
+      const job = {
         payload, push, indyRoute, gmail: gmailEnabled, gmailRoute: gmailEnabled ? gmailRouteId : null,
-        emailLabels,
+        emailLabels, queuedAt,
         agents: Object.fromEntries([...agentMailboxes.keys()].map(id => [id, false])), attempts: 0, retryAt: 0,
-      })
+      }
+      const published = publishSignalFile(join(pending, key), job)
+      const active = activeMail.get(sessionId)
+      if (published && active && compareMailAge({ key, job }, active) > 0) active.superseded = true
       if (state === 'blocked' && (published || (terminalFailure && liveBlocks.has(key)))) {
         liveBlocks.set(key, {
           sessionId, kind: terminalFailure ? 'terminal-failure' : source[0], incident: source[1], entry: new WeakRef(entry),
@@ -202,8 +215,9 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
 
   const onPermission = ({ sessionId, requestId, toolUseId }, push = false) => {
     const id = toolUseId || requestId
-    if (typeof id !== 'string' || !id) return
-    enqueue(sessionId, sessionManager.getSession(sessionId), 'needs-chris', ['intervention', id], { push })
+    const entry = sessionManager.getSession(sessionId)
+    if (typeof id !== 'string' || !id || entry?._bootRestoring) return
+    enqueue(sessionId, entry, 'needs-chris', ['intervention', id], { push })
   }
 
   const onProviderStopped = (sessionId, entry, options) => {
@@ -225,10 +239,11 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   }
 
   const onSessionEvent = ({ sessionId, event, data, previousDeclaredStatus: previous, liveDeclaration }) => {
+    const entry = sessionManager.getSession(sessionId)
+    if (entry?._bootRestoring) return
     if (event === 'session_status') {
       const status = data?.declaredStatus
       const time = status?.updatedAt
-      const entry = sessionManager.getSession(sessionId)
       if (!entry || liveDeclaration !== true || !Number.isFinite(time) || time < relayStartedAt) return
       if (status.decision || !isBlocked(status)) clearBlocks(sessionId, block => block.kind === 'declaration')
       const source = ['declaration', time, previous?.updatedAt]
@@ -249,14 +264,12 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       // and have no top-level permission push.
       onPermission({ sessionId, requestId: data.payload?.requestId }, true)
     } else if (event === 'respawn_exhausted' || (event === 'error' && data?.recoverable === false)) {
-      const entry = sessionManager.getSession(sessionId)
       // Startup failures have dedicated events. A provider can emit an error
       // for queued input before the manager settles and announces the failure.
       if (event === 'respawn_exhausted' || !entry?._starting) {
         onProviderStopped(sessionId, entry, { terminalFailure: event === 'respawn_exhausted' })
       }
     } else if (event === 'ready') {
-      const entry = sessionManager.getSession(sessionId)
       // The SDK reports ready on routine query startup too. Only a ready
       // following a provider outage invalidates the outstanding blockers.
       if (providerIncidents.delete(entry)) clearBlocks(sessionId)
@@ -401,38 +414,76 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   async function drainGmail(keys) {
     gmailDraining = true
     try {
+      const queued = []
       for (const key of keys) {
-        if (stopped) break
         try {
-          await deliverGmail(key)
+          const job = readJob(join(pending, key))
+          if (job?.gmail && !job.claude && job.gmailRoute === gmailRouteId && isCurrent(key, job)) queued.push({ key, job })
+        } catch {
+          logger.warn('Gmail signal outbox entry could not be processed')
+        }
+      }
+      // Resolve coalescing before sending. Persist the earlier jobs as
+      // Gmail-settled while preserving any pending local deliveries and push.
+      const retryCoalescing = new Set()
+      for (const candidate of queued.sort((a, b) => compareMailAge(b, a))) {
+        const { key, job } = candidate
+        const { sessionId } = job.payload
+        if (!activeMail.has(sessionId)) {
+          activeMail.set(sessionId, candidate)
+          continue
+        }
+        try {
+          job.claude = true
+          saveProgress(key, job)
+        } catch {
+          // Keep the newer job in the outbox until older jobs are settled.
+          retryCoalescing.add(sessionId)
+          logger.warn('Gmail signal outbox entry could not be processed')
+        }
+      }
+      const candidates = [...activeMail.values()].sort((a, b) =>
+        GMAIL_PRIORITY[a.job.payload.state] - GMAIL_PRIORITY[b.job.payload.state] || compareMailAge(a, b))
+      for (const candidate of candidates) {
+        if (stopped) break
+        if (retryCoalescing.has(candidate.job.payload.sessionId)) continue
+        try {
+          await deliverGmail(candidate)
         } catch {
           logger.warn('Gmail signal outbox entry could not be processed')
         }
       }
     } finally {
+      activeMail.clear()
       gmailDraining = false
     }
   }
 
-  async function deliverGmail(key) {
+  async function deliverGmail(candidate) {
+    const { key } = candidate
     const path = join(pending, key)
     const receipt = join(completed, key)
     if (existsSync(receipt)) return
     const job = readJob(path)
-    if (!job?.gmail || job.claude || job.gmailRoute !== gmailRouteId || job.gmailRetryAt > now() || !isCurrent(key, job)) return
+    if (!job?.gmail || job.claude || job.gmailRoute !== gmailRouteId || !isCurrent(key, job)) return
+    if (candidate.superseded) {
+      job.claude = true
+      return saveProgress(key, job)
+    }
+    if (job.gmailRetryAt > now()) return
     const { payload } = job
     const result = await sendGmail(key.slice(0, -'.json'.length), {
       ...job.emailLabels,
       state: payload.state,
       time: payload.time,
-    }, { isCurrent: () => isCurrent(key, job) })
+    }, { isCurrent: () => !candidate.superseded && isCurrent(key, job) })
     if (stopped || existsSync(receipt)) return
     // Local delivery may have advanced while Gmail was waiting on the network.
     const current = readJob(path)
     if (!current || current.claude || current.gmailRoute !== job.gmailRoute) return
     if (!isCurrent(key, current)) return finishJob(key)
     current.gmailRetryAt = result.retryAt ?? 0
-    current.claude = ['accepted', 'previously-accepted', 'unconfirmed'].includes(result.outcome)
+    current.claude = candidate.superseded || ['accepted', 'previously-accepted', 'unconfirmed'].includes(result.outcome)
     saveProgress(key, current)
     if (result.outcome === 'unconfirmed') {
       logger.warn('Gmail signal acceptance could not be confirmed; check its delivery receipt before resending')

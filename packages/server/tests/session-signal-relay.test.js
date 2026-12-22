@@ -17,7 +17,8 @@ function fixture(t) {
   const entry = { name: 'COPY OF PRIVATE PROMPT', cwd: join(root, 'private-root', 'sample-project') }
   mkdirSync(join(entry.cwd, '.git'), { recursive: true })
   writeFileSync(join(entry.cwd, '.git', 'HEAD'), 'ref: refs/heads/main\n')
-  source.getSession = (id) => id === SESSION_ID ? entry : null
+  const entries = new Map([[SESSION_ID, entry]])
+  source.getSession = (id) => entries.get(id) ?? null
   const directory = join(root, 'signals')
   const pushes = []
   const warnings = []
@@ -42,18 +43,18 @@ function fixture(t) {
     if (relay) t.after(() => relay.stop())
     return relay
   }
-  const event = (event, data = {}, previousDeclaredStatus, liveDeclaration) =>
-    source.emit('session_event', { sessionId: SESSION_ID, event, data, previousDeclaredStatus, liveDeclaration })
-  const declared = (state, details = {}, previous) => {
+  const event = (event, data = {}, previousDeclaredStatus, liveDeclaration, sessionId = SESSION_ID) =>
+    source.emit('session_event', { sessionId, event, data, previousDeclaredStatus, liveDeclaration })
+  const declared = (state, details = {}, previous, sessionId) => {
     const declaredStatus = { state, updatedAt: now, ...details }
-    event('session_status', { declaredStatus }, previous, true)
+    event('session_status', { declaredStatus }, previous, true, sessionId)
     return declaredStatus
   }
   const files = (dir) => existsSync(join(directory, dir)) ? readdirSync(join(directory, dir)) : []
   const records = (dir) => files(dir).map(file => JSON.parse(readFileSync(join(directory, dir, file), 'utf8')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   return {
-    start, entry, source, event, declared, directory, pushes, warnings, files, records, getPushManager, logger,
+    start, entry, entries, source, event, declared, directory, pushes, warnings, files, records, getPushManager, logger,
     advance: ms => { now += ms },
     configurePush: value => { pushConfigured = value },
     setPushResult: value => { nextPushResult = value },
@@ -450,21 +451,23 @@ test('a persistent provider restart invalidates a blocker without a terminal err
 
 test('a recovered provider and a replacement after restore failure invalidate queued blockers', async (t) => {
   const f = fixture(t)
+  const restoredId = 'b'.repeat(32)
   const attempts = []
   f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
     attempts.push(signal.state)
     return { outcome: 'rate-limited', retryAt: Date.now() + 60000 }
   })
   f.event('error', { recoverable: false })
-  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '1'.repeat(32))
+  f.source.emit('session_restore_failed', { sessionId: restoredId, cwd: '/sample-project' }, '1'.repeat(32))
   await setImmediate()
   assert.deepEqual(attempts, ['blocked', 'blocked'])
   assert.equal(f.files('outbox').length, 2)
 
   f.event('ready')
   // A replacement can still be warming up when session_created arrives.
-  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '2'.repeat(32))
-  f.source.emit('session_created', { sessionId: SESSION_ID })
+  f.source.emit('session_restore_failed', { sessionId: restoredId, cwd: '/sample-project' }, '2'.repeat(32))
+  f.entries.set(restoredId, { ...f.entry })
+  f.source.emit('session_created', { sessionId: restoredId })
   f.declared('done') // Schedule a drain without waiting for the normal interval.
   await setImmediate()
   assert.deepEqual(attempts, ['blocked', 'blocked', 'finished'])
@@ -696,4 +699,76 @@ test('a pending Gmail request allows later notices and local retries to finish',
   await setImmediate()
   assert.deepEqual(f.files('completed'), [first], 'mail completion retained the local progress saved during the request')
   assert.equal(f.files('outbox').length, 1)
+})
+
+test('Gmail uses the existing single slot for the most urgent eligible session', async (t) => {
+  const f = fixture(t)
+  const blockedId = 'b'.repeat(32)
+  const urgentId = 'c'.repeat(32)
+  for (const id of [blockedId, urgentId]) f.entries.set(id, { ...f.entry })
+  const deliveries = []
+  let slotUsed = false
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    if (slotUsed) return { outcome: 'rate-limited', retryAt: 0 }
+    slotUsed = true
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  const done = f.declared('done')
+  const blocked = f.declared('blocked', {}, undefined, blockedId)
+  f.declared('blocked', { decision: 'A fixture decision' }, undefined, urgentId)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris'])
+
+  slotUsed = false
+  f.declared('blocked', blocked, undefined, blockedId)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris', 'blocked'])
+  slotUsed = false
+  f.declared('done', done)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris', 'blocked', 'finished'])
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('the newest queued email for a session wins after restart, including tied event times', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, ...GMAIL })
+  f.declared('blocked', { decision: 'Prior decision' })
+  f.declared('done')
+  before.stop()
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['finished'])
+  assert.deepEqual(f.records('codex-indy').map(notice => notice.state).sort(), ['finished', 'needs-chris'])
+  assert.equal(f.pushes.length, 1)
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('a newer email supersedes a matching session while the older Gmail attempt prepares', async (t) => {
+  const f = fixture(t)
+  const preparing = Promise.withResolvers()
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal, { isCurrent }) => {
+    if (signal.state === 'finished') await preparing.promise
+    if (!isCurrent()) return { outcome: 'superseded' }
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done')
+  await setImmediate()
+  f.advance(1)
+  const newer = f.declared('blocked', { decision: 'Fixture decision' })
+  await setImmediate()
+  preparing.resolve()
+  await setImmediate()
+  assert.deepEqual(deliveries, [])
+  f.declared('blocked', newer)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris'])
+  assert.equal(f.files('outbox').length, 0)
 })
