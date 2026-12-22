@@ -9,7 +9,7 @@ import { authorizedFor } from '../connection-authority.js'
 import { isBoundClient } from '../environments/authority.js'
 import { isPrincipalClient, refusePrincipalHandler } from '../principal-policy.js'
 import { auditShellCreate } from '../shell-audit.js'
-import { validateCwdAllowed, broadcastFocusChanged, autoSubscribeOtherClients, buildSessionTokenMismatchPayload, sendError, sendSessionError, isSessionViewer, isUserShellSession, ALLOWED_PERMISSION_MODE_IDS } from '../handler-utils.js'
+import { allowsAutoAtAdmission, validateCwdAllowed, broadcastFocusChanged, autoSubscribeOtherClients, buildSessionTokenMismatchPayload, sendError, sendSessionError, isSessionViewer, isUserShellSession, ALLOWED_PERMISSION_MODE_IDS } from '../handler-utils.js'
 import { getRegistryForProvider, resolveRosterProvider } from '../models.js'
 import { resolveDaemonDefaultProvider } from '../providers.js'
 import { CODEX_SANDBOX_MODES } from '../codex-session.js'
@@ -285,7 +285,7 @@ function handleCreateSession(ws, client, msg, ctx) {
   // with the same reserved project number instead of burning another one.
   const createOptions = {
     name, cwd, provider, connectionId, model, permissionMode, worktree, sandbox, codexSandbox, skipPermissions, agentCommId,
-    ...(client.isPrimaryToken === false ? { allowAuto: false } : {}),
+    ...(!allowsAutoAtAdmission(client, ctx.services.config) ? { allowAuto: false } : {}),
     ...(name && msg.nameExplicit === true ? { nameOrigin: 'explicit' } : {}),
     ...(requestId !== undefined ? { nameIdempotencyKey: requestId } : {}),
     ...envOpts,
@@ -849,7 +849,10 @@ async function handleRetryFailedRestore(ws, client, msg, ctx) {
     return
   }
 
-  const result = await ctx.sessions.sessionManager.retryFailedRestore(sessionId, { isAuthorized: authorizedFor(ctx, client) })
+  const result = await ctx.sessions.sessionManager.retryFailedRestore(sessionId, {
+    isAuthorized: authorizedFor(ctx, client),
+    allowAuto: allowsAutoAtAdmission(client, ctx.services.config),
+  })
 
   if (result.ok) {
     // The retried session is live again, so it now belongs in session_list.
@@ -1135,7 +1138,7 @@ async function handleRestoreArchivedSession(ws, client, msg, ctx) {
   const result = typeof sm.restoreArchivedSession === 'function'
     ? await sm.restoreArchivedSession(archiveId, mode, {
       isAuthorized: authorizedFor(ctx, client),
-      allowAuto: client.isPrimaryToken !== false,
+      allowAuto: allowsAutoAtAdmission(client, ctx.services.config),
     })
     : { ok: false, mode, code: 'ARCHIVED_SESSION_NOT_FOUND', message: 'No archived session with that id' }
   if (result.ok || result.sessionId) {

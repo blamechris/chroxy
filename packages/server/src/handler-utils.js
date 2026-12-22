@@ -131,6 +131,13 @@ export function getPermissionModes(provider, ProviderClass) {
 
 export const ALLOWED_PERMISSION_MODE_IDS = new Set(PERMISSION_MODES.map((m) => m.id))
 
+/** Pairing-issued clients cannot start or reopen a session in Auto. */
+export function allowsAutoAtAdmission(client, config) {
+  if (isBoundClient(client)) return false
+  return client.isPrimaryToken === true ||
+    (config?.noAuth === true && client.loopbackAtUpgrade === true && client.pairingCredential == null)
+}
+
 // -- Attachment validation constants --
 export const MAX_ATTACHMENT_COUNT = 5
 export const MAX_IMAGE_SIZE = 2 * 1024 * 1024       // 2MB decoded

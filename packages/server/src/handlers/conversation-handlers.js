@@ -11,7 +11,7 @@ import { searchConversations as defaultSearchConversations } from '../conversati
 import { readConversationTranscriptStrictAsync as defaultReadConversationTranscript, transcriptReadLimiter } from '../jsonl-reader.js'
 import { resolveTranscriptSource } from '../transcript-sources.js'
 import { projectSlug } from '../jsonl-reader.js'
-import { validateCwdAllowed, broadcastFocusChanged, resolveSession, autoSubscribeOtherClients, buildSessionTokenMismatchPayload, sendSessionError } from '../handler-utils.js'
+import { allowsAutoAtAdmission, validateCwdAllowed, broadcastFocusChanged, resolveSession, autoSubscribeOtherClients, buildSessionTokenMismatchPayload, sendSessionError } from '../handler-utils.js'
 import { scopeConversationsToClient, boundConversationId } from '../conversation-scope.js'
 import { isBoundClient, markConversationFrame } from '../environments/authority.js'
 import { ReadLimitError, ReadCancelledError, admissionFor } from '../utils/read-limiter.js'
@@ -363,7 +363,7 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       }
     }
     if (!closing.signal.aborted) {
-      permissionMode = await ctx.sessions.sessionManager.archivedConversationPermissionMode?.(conversationId, target.provider)
+      permissionMode = await ctx.sessions.sessionManager.conversationPermissionMode?.(conversationId, target.provider)
     }
   } finally {
     closing.dispose()
@@ -399,7 +399,7 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       name,
       provider: target.provider,
       ...(permissionMode != null ? { permissionMode, restorePermissionMode: true } : {}),
-      ...(client.isPrimaryToken === false ? { allowAuto: false } : {}),
+      ...(!allowsAutoAtAdmission(client, ctx.services.config) ? { allowAuto: false } : {}),
       ...(recorded ? { connectionId: recorded.connectionId } : {}),
       ...(takeoverAccounting ? { takeoverAccounting } : {}),
     })

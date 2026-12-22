@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
@@ -9,6 +9,7 @@ import { registerProvider } from '../src/providers.js'
 import { SessionManager } from '../src/session-manager.js'
 import { readDefaultPermissionMode } from '../src/session-permission-default.js'
 import { sessionHandlers } from '../src/handlers/session-handlers.js'
+import { checkpointHandlers } from '../src/handlers/checkpoint-handlers.js'
 import { settingsHandlers } from '../src/handlers/settings-handlers.js'
 import { makeSessionIndexCtx, nsCtx } from './test-helpers.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
@@ -27,7 +28,7 @@ class TestSession extends BaseSession {
 declareUnknownCustomization(TestSession)
 registerProvider(TEST_PROVIDER, TestSession)
 
-function fixture(t, { autoPermissionModeAllowed = true } = {}) {
+function fixture(t, { autoPermissionModeAllowed = true, sessionArchive } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'chroxy-default-permission-'))
   const path = join(directory, 'session-defaults.json')
   const stateFilePath = join(directory, 'state.json')
@@ -36,6 +37,7 @@ function fixture(t, { autoPermissionModeAllowed = true } = {}) {
     const manager = new SessionManager({
       stateFilePath, defaultCwd: directory, providerType: TEST_PROVIDER, skipPreflight: true,
       autoPermissionModeAllowed, defaultPermissionMode: () => readDefaultPermissionMode(directory),
+      sessionArchive,
     })
     instances.push(manager)
     return manager
@@ -135,9 +137,9 @@ describe('host default permissions', () => {
     session.resumeSessionId = thread
     session.setPermissionMode('acceptEdits')
     assert.equal(manager.destroySession(id), true)
-    assert.equal(await manager.archivedConversationPermissionMode(thread.toUpperCase(), TEST_PROVIDER), 'acceptEdits')
-    assert.equal(await manager.archivedConversationPermissionMode(thread, 'codex'), undefined)
-    assert.equal(await manager.archivedConversationPermissionMode('unseen', TEST_PROVIDER), undefined)
+    assert.equal(await manager.conversationPermissionMode(thread.toUpperCase(), TEST_PROVIDER), 'acceptEdits')
+    assert.equal(await manager.conversationPermissionMode(thread, 'codex'), undefined)
+    assert.equal(await manager.conversationPermissionMode('unseen', TEST_PROVIDER), undefined)
   })
 
   it('keeps a saved mode across adapters using the same Claude transcript store', async (t) => {
@@ -148,8 +150,77 @@ describe('host default permissions', () => {
       id: 'c'.repeat(32), cwd: directory, sdkSessionId: thread, provider: 'claude-cli',
       permissionMode: 'acceptEdits', history: [{ type: 'message', messageType: 'user_input', content: 'Fixture' }],
     }, 'closed')
-    assert.equal(await manager.archivedConversationPermissionMode(thread, 'claude-sdk'), 'acceptEdits')
-    assert.equal(await manager.archivedConversationPermissionMode(thread, 'codex'), undefined)
+    assert.equal(await manager.conversationPermissionMode(thread, 'claude-sdk'), 'acceptEdits')
+    assert.equal(await manager.conversationPermissionMode(thread, 'codex'), undefined)
+  })
+
+  it('keeps the closed conversation mode across daemon restart with transcript archiving disabled', async (t) => {
+    const { save, createManager } = fixture(t, { sessionArchive: { enabled: false } })
+    const manager = createManager()
+    const thread = 'a0000000-0000-0000-0000-000000000004'
+    const id = manager.createSession({ permissionMode: 'approve' })
+    manager.getSession(id).session.resumeSessionId = thread
+    assert.equal(manager.destroySession(id), true)
+    assert.equal(manager.listArchivedSessions().sessions.length, 0)
+    manager.destroyAll()
+    save('auto')
+    const restarted = createManager()
+    const permissionMode = await restarted.conversationPermissionMode(thread, TEST_PROVIDER)
+    assert.equal(permissionMode, 'approve')
+    const newId = restarted.createSession({ resumeSessionId: thread, permissionMode, restorePermissionMode: true })
+    assert.equal(restarted.getSession(newId).session.permissionMode, 'approve')
+  })
+
+  it('lets the local no-auth development client inherit Auto while withholding it from paired clients', (t) => {
+    const { save, createManager } = fixture(t)
+    const manager = createManager()
+    const { client, ws, ctx } = transport(manager)
+    ctx.services.config = { noAuth: true }
+    client.isPrimaryToken = false
+    client.loopbackAtUpgrade = true
+    save('auto')
+    sessionHandlers.create_session(ws, client, {}, ctx)
+    assert.equal(manager.getSession(client.activeSessionId).session.permissionMode, 'auto')
+    client.pairingCredential = 'fixture-pairing'
+    sessionHandlers.create_session(ws, client, {}, ctx)
+    assert.equal(manager.getSession(client.activeSessionId).session.permissionMode, 'approve')
+  })
+
+  it('limits a legacy failed-restore retry through the real paired-client handler', async (t) => {
+    const { save, createManager, directory, stateFilePath } = fixture(t)
+    const sessionId = 'a'.repeat(32)
+    const cwd = join(directory, 'unavailable-at-boot')
+    writeFileSync(stateFilePath, JSON.stringify({ version: 1, timestamp: Date.now(), sessions: [{
+      id: sessionId, name: 'Legacy', cwd, provider: TEST_PROVIDER,
+    }] }))
+    save('auto')
+    const manager = createManager()
+    manager.restoreState()
+    assert.equal(manager.getFailedRestores()[0].sessionId, sessionId)
+    mkdirSync(cwd)
+    const { client, ws, ctx, frames } = transport(manager)
+    client.isPrimaryToken = false
+    await sessionHandlers.retry_failed_restore(ws, client, { sessionId }, ctx)
+    assert.equal(frames.find(frame => frame.type === 'retry_failed_restore_result')?.ok, true)
+    assert.equal(manager.getSession(sessionId).session.permissionMode, 'approve')
+  })
+
+  it('keeps the source mode when a checkpoint rewind creates the next session', async (t) => {
+    const { save, createManager, directory } = fixture(t)
+    const manager = createManager()
+    const id = manager.createSession({ permissionMode: 'approve' })
+    save('auto')
+    const { client, ws, ctx, frames } = transport(manager)
+    client.activeSessionId = id
+    const checkpoint = { id: 'fixture-checkpoint', cwd: directory, name: 'Fixture', resumeSessionId: 'fixture-thread' }
+    ctx.services.checkpointManager = {
+      getCheckpoint: () => checkpoint,
+      restoreCheckpoint: async () => checkpoint,
+    }
+    await checkpointHandlers.restore_checkpoint(ws, client, { checkpointId: checkpoint.id }, ctx)
+    const rewound = frames.find(frame => frame.type === 'checkpoint_restored')
+    assert.ok(rewound?.newSessionId)
+    assert.equal(manager.getSession(rewound.newSessionId).session.permissionMode, 'approve')
   })
 
   it('ignores damaged, oversized and unknown preferences', (t) => {

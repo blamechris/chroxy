@@ -76,6 +76,7 @@ function makeCtx(sessions = new Map(), overrides = {}) {
 function makeClient(overrides = {}) {
   return {
     id: 'client-1',
+    isPrimaryToken: true,
     activeSessionId: null,
     subscribedSessionIds: new Set(),
     ...overrides,
@@ -312,12 +313,12 @@ describe('conversation-handlers', () => {
       const sessions = new Map([['new-id', { session: createMockSession(), name: 'Resumed', cwd: '/tmp' }]])
       const ctx = makeCtx(sessions)
       const manager = ctx.sessions.sessionManager
-      manager.archivedConversationPermissionMode = createSpy(async () => 'acceptEdits')
+      manager.conversationPermissionMode = createSpy(async () => 'acceptEdits')
       await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId, provider: 'claude-sdk' }, ctx)
-      assert.deepEqual(manager.archivedConversationPermissionMode.lastCall, [conversationId, 'claude-sdk'])
+      assert.deepEqual(manager.conversationPermissionMode.lastCall, [conversationId, 'claude-sdk'])
       assert.equal(manager.createSession.lastCall[0].permissionMode, 'acceptEdits')
       assert.equal(manager.createSession.lastCall[0].restorePermissionMode, true)
-      manager.archivedConversationPermissionMode = async () => undefined
+      manager.conversationPermissionMode = async () => undefined
       await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId, provider: 'claude-sdk' }, ctx)
       assert.equal('permissionMode' in manager.createSession.lastCall[0], false)
     })

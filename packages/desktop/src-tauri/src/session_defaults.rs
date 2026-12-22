@@ -76,6 +76,17 @@ pub(crate) fn save_after_confirmation(
     let directory = path.parent().ok_or("Could not find settings directory")?;
     fs::create_dir_all(directory)
         .map_err(|err| format!("Could not create settings directory: {err}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = fs::metadata(directory)
+            .map_err(|err| format!("Could not inspect settings directory: {err}"))?;
+        // SAFETY: geteuid is a read-only syscall with no arguments.
+        let uid = unsafe { libc::geteuid() };
+        if metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
+            return Err("The settings directory must be owned by you and protected from other writers".into());
+        }
+    }
     let mut temp = tempfile::NamedTempFile::new_in(directory)
         .map_err(|err| format!("Could not create default permissions file: {err}"))?;
     serde_json::to_writer(
@@ -134,6 +145,17 @@ mod tests {
         fs::write(&path, original).unwrap();
         assert!(!save_after_confirmation(&path, PermissionMode::Auto, false).unwrap());
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_to_write_in_a_directory_other_local_users_can_modify() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o770)).unwrap();
+        let path = directory.path().join("session-defaults.json");
+        assert!(save_after_confirmation(&path, PermissionMode::Auto, true).is_err());
+        assert!(!path.exists());
     }
 
     #[test]

@@ -58,6 +58,7 @@ import { assertProviderPermissionModeSupported, UnsupportedPermissionModeError }
 import { toWireCount } from './utils/wire-counters.js'
 import { assertSafeArgvValue } from './utils/argv-safety.js'
 import { configPath } from './config-dir.js'
+import { ConversationPermissionModes } from './session-permission-default.js'
 import { createSessionNameAllocator, isAllocatorNameForCwd } from './session-name-allocator.js'
 import { canonicalProjectForCwd } from '@chroxy/protocol/project'
 import {
@@ -1092,6 +1093,7 @@ export class SessionManager extends EventEmitter {
     // #6276: orphan-shell reaper sidecar, colocated with the state file so a
     // test's temp stateFilePath keeps it out of the real ~/.chroxy.
     this._userShellSidecarPath = join(dirname(this._stateFilePath), 'user-shells.json')
+    this._conversationPermissionModes = new ConversationPermissionModes(dirname(this._stateFilePath))
     this._stateTtlMs = this._persistence._stateTtlMs
     this._persistDebounceMs = this._persistence._persistDebounceMs
 
@@ -3917,6 +3919,7 @@ export class SessionManager extends EventEmitter {
       return false
     }
     if (archive !== false && entry.session?.constructor?.isUserShell !== true) {
+      this._rememberConversationMode(entry)
       this._queueLiveEntryForArchive(sessionId, entry, archiveReason)
     }
     // Mark as destroying immediately — getSession() will return null from here on
@@ -4161,6 +4164,7 @@ export class SessionManager extends EventEmitter {
       // if it was since turned off (swarm-audit C3 / Skeptic finding 4) — and a
       // shell has no resumable conversation state worth keeping anyway.
       if (entry.session?.constructor?.isUserShell === true) continue
+      this._rememberConversationMode(entry)
       state.sessions.push(this._serializeSessionEntry(id, entry))
     }
 
@@ -5277,6 +5281,11 @@ export class SessionManager extends EventEmitter {
    */
   _archiveSaved(saved, reason) {
     try {
+      this._conversationPermissionModes.save(transcriptProviderOf(saved?.provider), saved?.sdkSessionId, saved?.permissionMode, { ifMissing: true })
+    } catch (err) {
+      log.warn(`Could not retain the saved conversation permission mode (${err?.code || 'error'})`)
+    }
+    try {
       const status = this._sessionArchive.archiveOutcome(saved, reason)?.status
       return status === 'archived' || status === 'duplicate' || status === 'skipped' ? status : 'failed'
     } catch (err) {
@@ -5343,9 +5352,26 @@ export class SessionManager extends EventEmitter {
     return row?.connectionId && row.provider ? { connectionId: row.connectionId, provider: row.provider } : null
   }
 
-  /** Restore the latest mode from the same provider transcript store. */
-  async archivedConversationPermissionMode(conversationId, provider) {
+  _rememberConversationMode(entry) {
+    const { session } = entry
+    if (entry._isRestore && session.constructor.nativeResumeDriver === NATIVE_RESUME_DRIVER &&
+        session.providerRuntimeCapabilities?.nativeResume !== true) return
+    const { permissionMode, resumeSessionId } = session
+    if (!resumeSessionId || (entry.rememberedMode?.conversationId === resumeSessionId && entry.rememberedMode.mode === permissionMode)) return
+    try {
+      if (this._conversationPermissionModes.save(transcriptProviderOf(entry.provider), resumeSessionId, permissionMode)) {
+        entry.rememberedMode = { conversationId: resumeSessionId, mode: permissionMode }
+      }
+    } catch (err) {
+      log.warn(`Could not retain the session's conversation permission mode (${err?.code || 'error'})`)
+    }
+  }
+
+  /** Restore the last mode, consulting old archive records from before the dedicated store. */
+  async conversationPermissionMode(conversationId, provider) {
     const source = transcriptProviderOf(provider)
+    const mode = this._conversationPermissionModes.read(source, conversationId)
+    if (mode !== undefined) return mode
     const matchesProvider = candidate => transcriptProviderOf(candidate) === source
     const row = this._sessionArchive.findConversation?.(conversationId, { matchesProvider })
     if (!row) return undefined
@@ -5925,7 +5951,7 @@ export class SessionManager extends EventEmitter {
    *   `sessionId` on an `ok: false` reply is set only when a start() rejection
    *   re-parked the session, and names the id it was re-parked under.
    */
-  async retryFailedRestore(sessionId, { settleTimeoutMs = RETRY_RESTORE_SETTLE_TIMEOUT_MS, isAuthorized } = {}) {
+  async retryFailedRestore(sessionId, { settleTimeoutMs = RETRY_RESTORE_SETTLE_TIMEOUT_MS, isAuthorized, allowAuto = true } = {}) {
     let release = await this._locks.acquire(sessionId)
     // Idempotent: the lock is released early on the success path (before the
     // settle wait) and by the `finally` on every other path.
@@ -5989,7 +6015,7 @@ export class SessionManager extends EventEmitter {
       this._failedRestores.delete(sessionId)
 
       try {
-        const restoredId = this._attemptRestoreOne(saved, true)
+        const restoredId = this._attemptRestoreOne(saved, true, { allowAuto })
         if (saved.sessionBudget) this._costBudget.restoreSessionBalance(restoredId, saved.sessionBudget.cost)
         this._flushPersistOrWarn(restoredId)
         // Grab the settle promise NOW, synchronously, while the entry is still

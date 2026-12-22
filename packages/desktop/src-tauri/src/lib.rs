@@ -892,7 +892,7 @@ async fn set_default_permission_mode(
         }
         let mut message = format!("Set default permissions for new sessions on this computer to {}?", mode.label());
         if mode == session_defaults::PermissionMode::Auto {
-            message.push_str(" Auto approves eligible tool requests automatically. Protected requests still ask for approval.");
+            message.push_str(" Auto approves eligible tool requests automatically. Protected requests sent to Chroxy still ask for approval.");
         }
         let confirmed = app.dialog().message(message)
             .title("Default permissions")

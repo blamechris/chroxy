@@ -5,7 +5,7 @@
  */
 import { realpathSync } from 'fs'
 import { authorizedFor, stillAuthorized } from '../connection-authority.js'
-import { sendSessionError, broadcastFocusChanged, buildSessionTokenMismatchPayload } from '../handler-utils.js'
+import { allowsAutoAtAdmission, sendSessionError, broadcastFocusChanged, buildSessionTokenMismatchPayload } from '../handler-utils.js'
 import { createLogger } from '../logger.js'
 import { isBoundClient } from '../environments/authority.js'
 import { NATIVE_RESUME_DRIVER } from '../codex-native-resume.js'
@@ -279,6 +279,9 @@ async function handleRestoreCheckpoint(ws, client, msg, ctx) {
       resumeSessionId,
       cwd: checkpoint.cwd,
       name: `Rewind: ${checkpoint.name}`,
+      permissionMode: origSession?.permissionMode || 'approve',
+      restorePermissionMode: true,
+      allowAuto: allowsAutoAtAdmission(client, ctx.services.config),
       ...(origConnection?.provenance?.source === 'configured' ? { connectionId: origConnection.id } : {}),
     })
     // The new session exists; do not re-home or announce for a connection that has ended.
