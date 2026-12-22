@@ -275,11 +275,15 @@ async function handleRestoreCheckpoint(ws, client, msg, ctx) {
     // came from. Without it the same conversation would go on under another
     // account than the one chosen for it.
     const origConnection = origSession?.agentConnection
+    const originalMode = origSession?.permissionMode || 'approve'
+    const fallback = currentEntry?.permissionModeFallback
+    const continuesOriginal = filesOnly && typeof resumeSessionId === 'string' && resumeSessionId === origSession?.resumeSessionId
     const newSessionId = await ctx.sessions.sessionManager.createSession({
       resumeSessionId,
       cwd: checkpoint.cwd,
       name: `Rewind: ${checkpoint.name}`,
-      permissionMode: origSession?.permissionMode || 'approve',
+      permissionMode: originalMode,
+      ...(continuesOriginal && fallback?.effective === originalMode ? { preferredPermissionMode: fallback.saved } : {}),
       restorePermissionMode: true,
       allowAuto: allowsAutoAtAdmission(client, ctx.services.config),
       ...(origConnection?.provenance?.source === 'configured' ? { connectionId: origConnection.id } : {}),

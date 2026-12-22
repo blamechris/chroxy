@@ -2344,7 +2344,7 @@ export class SessionManager extends EventEmitter {
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
    * @returns {string} sessionId
    */
-  createSession({ name, nameOrigin, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, nameOrigin, cwd, model, permissionMode, preferredPermissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2631,7 +2631,8 @@ export class SessionManager extends EventEmitter {
     else if (resolvedSandbox) resolvedIsolation = 'sandbox'
 
     const previousMode = isRestore || restorePermissionMode
-      ? permissionMode || (isRestore ? nativeResume?.permissionMode : undefined)
+      ? [preferredPermissionMode, permissionMode, isRestore ? nativeResume?.permissionMode : undefined]
+        .find(mode => ALLOWED_PERMISSION_MODE_IDS.has(mode))
       : undefined
     const permissionModeFallback = ALLOWED_PERMISSION_MODE_IDS.has(previousMode) && previousMode !== resolvedPermissionMode
       ? { saved: previousMode, effective: resolvedPermissionMode }
@@ -4230,6 +4231,8 @@ export class SessionManager extends EventEmitter {
   _serializeSessionEntry(id, entry) {
     const history = this._history.getHistory(id).map(e => this._history.truncateEntry(e))
     const decisionActivity = entry.session.getDecisionActivityState?.()
+    const permissionMode = entry.session.permissionMode
+    const preferredPermissionMode = permissionModeToSave(entry)
     return {
         id,
         ...(entry.declaredStatus ? { declaredStatus: { ...entry.declaredStatus } } : {}),
@@ -4280,7 +4283,10 @@ export class SessionManager extends EventEmitter {
         // empty (#3700). Falsy/missing on older state files round-trips
         // as 0 which is the original constructor default.
         messageCounter: entry.session._messageCounter || 0,
-        permissionMode: permissionModeToSave(entry),
+        // Restore the mode that actually ran. A temporary fallback must not
+        // grant more authority to that same session after a daemon restart.
+        permissionMode,
+        ...(preferredPermissionMode !== permissionMode ? { preferredPermissionMode } : {}),
         provider: entry.provider || null,
         // Persist the route that actually created the session. Restore compares
         // descriptor version, stable id, runtime id, and requested auth route
@@ -4600,6 +4606,7 @@ export class SessionManager extends EventEmitter {
       cwd: saved.cwd,
       model: saved.model,
       permissionMode: saved.permissionMode,
+      preferredPermissionMode: saved.preferredPermissionMode,
       allowAuto,
       resumeSessionId: saved.sdkSessionId,
       nativeResume: saved.nativeResume || null,
@@ -5298,7 +5305,8 @@ export class SessionManager extends EventEmitter {
    */
   _archiveSaved(saved, reason) {
     try {
-      this._conversationPermissionModes.save(permissionTranscriptSource(saved?.provider), saved?.sdkSessionId, saved?.permissionMode, { ifMissing: true })
+      const mode = ALLOWED_PERMISSION_MODE_IDS.has(saved?.preferredPermissionMode) ? saved.preferredPermissionMode : saved?.permissionMode
+      this._conversationPermissionModes.save(permissionTranscriptSource(saved?.provider), saved?.sdkSessionId, mode, { ifMissing: true })
     } catch (err) {
       log.warn(`Could not retain the saved conversation permission mode (${err?.code || 'error'})`)
     }
@@ -5399,7 +5407,7 @@ export class SessionManager extends EventEmitter {
     const { saved } = result
     if (!matchesProvider(saved.provider) || typeof saved.sdkSessionId !== 'string' ||
         saved.sdkSessionId.toLowerCase() !== conversationId.toLowerCase()) return 'approve'
-    return saved.permissionMode
+    return ALLOWED_PERMISSION_MODE_IDS.has(saved.preferredPermissionMode) ? saved.preferredPermissionMode : saved.permissionMode
   }
 
   /** Read only the provider accounting needed by a new session taking over a conversation. */

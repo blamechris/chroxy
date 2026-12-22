@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, it } from 'node:test'
-import { BaseSession } from '../src/base-session.js'
+import { BaseSession, buildBaseSessionOpts } from '../src/base-session.js'
 import { registerProvider } from '../src/providers.js'
 import { SessionManager } from '../src/session-manager.js'
 import { readDefaultPermissionMode } from '../src/session-permission-default.js'
@@ -17,6 +17,10 @@ import { declareUnknownCustomization } from './helpers/provider-customization.js
 const TEST_PROVIDER = 'test-session-permission-default'
 class TestSession extends BaseSession {
   static get capabilities() { return { permissionModeSwitch: true, autoPermissionMode: true, planMode: true, resume: true } }
+  constructor(opts = {}) {
+    super(buildBaseSessionOpts(opts))
+    this.resumeSessionId = opts.resumeSessionId || null
+  }
   start() {}
   destroy() {
     this._destroyPendingBackgroundShells()
@@ -214,6 +218,24 @@ describe('host default permissions', () => {
     assert.equal(await manager.conversationPermissionMode(thread, TEST_PROVIDER), 'approve')
   })
 
+  it('preserves a paired session’s effective Approve at boot alongside its conversation’s originally saved Auto', async (t) => {
+    const { createManager, stateFilePath } = fixture(t, { sessionArchive: { enabled: false } })
+    const manager = createManager()
+    const thread = 'a0000000-0000-0000-0000-000000000009'
+    const id = manager.createSession({ resumeSessionId: thread, permissionMode: 'auto', restorePermissionMode: true, allowAuto: false })
+    assert.equal(manager.getSession(id).session.permissionMode, 'approve')
+    manager.destroyAll()
+    const stored = JSON.parse(readFileSync(stateFilePath)).sessions[0]
+    assert.equal(stored.permissionMode, 'approve')
+    assert.equal(stored.preferredPermissionMode, 'auto')
+
+    const restarted = createManager()
+    assert.equal(restarted.restoreState(), id)
+    assert.equal(restarted.getSession(id).session.permissionMode, 'approve')
+    restarted.destroySession(id)
+    assert.equal(await restarted.conversationPermissionMode(thread, TEST_PROVIDER), 'auto')
+  })
+
   it('shares one conversation mode between Codex and its app-server alias', async (t) => {
     const { createManager } = fixture(t, { sessionArchive: { enabled: false } })
     const manager = createManager()
@@ -279,6 +301,26 @@ describe('host default permissions', () => {
     assert.equal(manager.getSession(rewound.newSessionId).session.permissionMode, 'approve')
   })
 
+  it('preserves effective and saved permissions on a files-only checkpoint rewind of the same conversation', async (t) => {
+    const { createManager, directory } = fixture(t, { sessionArchive: { enabled: false } })
+    const manager = createManager()
+    const thread = 'a0000000-0000-0000-0000-00000000000a'
+    const id = manager.createSession({ resumeSessionId: thread, permissionMode: 'auto', restorePermissionMode: true, allowAuto: false })
+    const { client, ws, ctx, frames } = transport(manager)
+    client.activeSessionId = id
+    const checkpoint = { id: 'fixture-checkpoint', cwd: directory, name: 'Fixture', resumeSessionId: thread }
+    ctx.services.checkpointManager = {
+      getCheckpoint: () => checkpoint,
+      restoreCheckpoint: async () => checkpoint,
+    }
+    await checkpointHandlers.restore_checkpoint(ws, client, { checkpointId: checkpoint.id, mode: 'both' }, ctx)
+    const rewound = frames.find(frame => frame.type === 'checkpoint_restored')
+    assert.ok(rewound?.filesOnly)
+    assert.equal(manager.getSession(rewound.newSessionId).session.permissionMode, 'approve')
+    manager.destroySession(rewound.newSessionId)
+    assert.equal(await manager.conversationPermissionMode(thread, TEST_PROVIDER), 'auto')
+  })
+
   it('ignores damaged, oversized and unknown preferences', (t) => {
     const { directory, path, save } = fixture(t)
     for (const value of [null, {}, 'never', ['auto']]) {
@@ -301,5 +343,15 @@ describe('host default permissions', () => {
     writeFileSync(other, '{"defaultPermissionMode":"auto"}', { mode: 0o600 })
     symlinkSync(other, path)
     assert.equal(readDefaultPermissionMode(directory), 'approve')
+  })
+
+  it('uses Approve for an apparent absence in an untrusted conversation directory', { skip: !process.getuid }, async (t) => {
+    const { directory, save, createManager } = fixture(t)
+    const records = join(directory, 'conversation-permissions')
+    mkdirSync(records)
+    chmodSync(records, 0o777)
+    save('auto')
+    const manager = createManager()
+    assert.equal(await manager.conversationPermissionMode('a0000000-0000-0000-0000-00000000000b', TEST_PROVIDER), 'approve')
   })
 })

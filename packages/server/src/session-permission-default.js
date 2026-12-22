@@ -54,10 +54,11 @@ export class ConversationPermissionModes {
     if (!name) return undefined
     try {
       const root = realpathSync(this.configRoot)
+      if (!trustedDirectory(root)) return 'approve'
       const directory = join(root, 'conversation-permissions')
       const folder = lstatSync(directory, { throwIfNoEntry: false })
       if (!folder) return undefined
-      if (!folder.isDirectory()) return 'approve'
+      if (!folder.isDirectory() || !trustedDirectory(directory)) return 'approve'
       if (!lstatSync(join(directory, name), { throwIfNoEntry: false })) return undefined
       const mode = readPermissionFile(directory, name, 16)?.toString('utf8')
       return ALLOWED_PERMISSION_MODE_IDS.has(mode) ? mode : 'approve'
