@@ -8,7 +8,7 @@ import { stat as statAsync } from 'fs/promises'
 import { join, resolve, dirname, basename, isAbsolute } from 'path'
 import { execFileSync } from 'child_process'
 import { USER_SHELL_PROVIDER, permissionOutcomeForReason } from '@chroxy/protocol'
-import { getProvider, getProviderAuthInfo, DEFAULT_PROVIDER } from './providers.js'
+import { getProvider, getProviderAuthInfo, DEFAULT_PROVIDER, transcriptProviderOf } from './providers.js'
 import { isClaudeProvider, CLAUDE_NEW_SESSION_DEFAULT_MODEL } from './models.js'
 import { classifyClaudeModelRequest } from './claude-model-request.js'
 import { billingClassForProvider, BILLING_CLASSES } from './billing-class.js'
@@ -53,7 +53,7 @@ import { metrics } from './metrics.js'
 import { auditShellDestroy } from './shell-audit.js'
 import { recordShell, forgetShell, reapOrphanShells } from './user-shell-registry.js'
 import { getErrorMessage } from './utils/error-message.js'
-import { claudeConfigDirCwdDenial } from './handler-utils.js'
+import { ALLOWED_PERMISSION_MODE_IDS, claudeConfigDirCwdDenial, isPlanModeUnsupported } from './handler-utils.js'
 import { assertProviderPermissionModeSupported, UnsupportedPermissionModeError } from './permission-mode-support.js'
 import { toWireCount } from './utils/wire-counters.js'
 import { assertSafeArgvValue } from './utils/argv-safety.js'
@@ -378,7 +378,8 @@ export { UnsupportedPermissionModeError }
  * @property {number}  [maxSessions=5]           - Maximum concurrent sessions
  * @property {string}  [defaultCwd]              - Default working directory (falls back to process.cwd())
  * @property {string}  [defaultModel]            - Default Claude model identifier
- * @property {string}  [defaultPermissionMode='approve'] - Default permission mode
+ * @property {string|function} [defaultPermissionMode='approve'] - Mode or host preference reader
+ * @property {boolean} [autoPermissionModeAllowed=true] - Daemon's Auto opt-in, supplied at startup
  * @property {boolean} [defaultSkipPermissions=false] - Default for `skipPermissions` on
  *                                                       createSession() — used to seed the
  *                                                       auto-created Default session at boot
@@ -640,6 +641,7 @@ export class SessionManager extends EventEmitter {
     defaultCwd,
     defaultModel,
     defaultPermissionMode,
+    autoPermissionModeAllowed = true,
     // #4209: opt-in default for skipPermissions on the auto-created Default
     // session and for any createSession() call that omits the field. Plumbed
     // through from `chroxy start --dangerously-skip-permissions` so the
@@ -941,6 +943,7 @@ export class SessionManager extends EventEmitter {
     this._defaultCwd = defaultCwd || process.cwd()
     this._defaultModel = defaultModel || null
     this._defaultPermissionMode = defaultPermissionMode || 'approve'
+    this._autoPermissionModeAllowed = autoPermissionModeAllowed
     // #4209: coerced to a strict boolean so a non-boolean from config can't
     // partially enable the flag. Forwarded to providerOpts.skipPermissions
     // for every createSession() call that omits the field.
@@ -1823,6 +1826,23 @@ export class SessionManager extends EventEmitter {
     return result.binaryPath
   }
 
+  _resolveSessionPermissionMode(ProviderClass, { permissionMode, nativeResume, isRestore, restorePermissionMode, allowAuto }) {
+    const nativeRestore = isRestore && ProviderClass.nativeResumeDriver === NATIVE_RESUME_DRIVER
+    const savedMode = permissionMode || (nativeRestore ? nativeResume?.permissionMode : undefined)
+    const inherited = savedMode == null || savedMode === ''
+    const mode = inherited
+      ? (typeof this._defaultPermissionMode === 'function' ? this._defaultPermissionMode() : this._defaultPermissionMode)
+      : savedMode
+    if (!ALLOWED_PERMISSION_MODE_IDS.has(mode)) return 'approve'
+    if (mode === 'auto' && (!allowAuto || !this._autoPermissionModeAllowed || nativeRestore)) return 'approve'
+    if (inherited || isRestore || restorePermissionMode) {
+      if (mode === 'auto' && ProviderClass.capabilities?.autoPermissionMode !== true) return 'approve'
+      if (ProviderClass.capabilities?.permissionModeSwitch === false) return 'approve'
+      if (isPlanModeUnsupported(ProviderClass, mode)) return 'approve'
+    }
+    return mode
+  }
+
   /**
    * Resolve the validated "create plan" for a session (#6036 — the front-half
    * SRP extraction out of {@link SessionManager#createSession}). Owns exactly
@@ -1859,7 +1879,7 @@ export class SessionManager extends EventEmitter {
    *   effectiveSessionPreamble: (string|undefined),
    * }} the validated create plan.
    */
-  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sessionPreamble, preserveId, resumeSessionId, isRestore = false, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
+  _resolveCreateSessionPlan({ name, cwd, model, permissionMode, nativeResume, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sessionPreamble, preserveId, resumeSessionId, isRestore = false, restorePermissionMode = false, allowAuto = true, modelSource = 'explicit', nameIdempotencyKey, successorOf } = {}) {
     if (this._sessions.size >= this.maxSessions) {
       log.error(`Cannot create session: limit reached (${this._sessions.size}/${this.maxSessions})`)
       throw new SessionLimitError(this.maxSessions)
@@ -1879,7 +1899,6 @@ export class SessionManager extends EventEmitter {
     // (The prior `??` coalesced null too, contradicting this and the comment that
     // claimed null survived; #6064.)
     let resolvedModel = model === undefined ? this._defaultModel : model
-    const resolvedPermissionMode = permissionMode || this._defaultPermissionMode
 
     // Validate cwd exists. #8856: a restored worktree session's cwd IS its
     // worktree, which the agent inside it can delete (`git worktree remove`).
@@ -1966,6 +1985,9 @@ export class SessionManager extends EventEmitter {
       : null
     const resolvedProviderType = connectionResolution?.definition.runtime || provider || this._providerType
     const PreflightProviderClass = getProvider(resolvedProviderType)
+    const resolvedPermissionMode = this._resolveSessionPermissionMode(PreflightProviderClass, {
+      permissionMode, nativeResume, isRestore, restorePermissionMode, allowAuto,
+    })
     // Pin only an ordinary NEW Claude session with no configured/user choice.
     // Do this after connection resolution so another runtime never gets a
     // Claude model. Internal null, restored identity and resumed history retain
@@ -2310,7 +2332,7 @@ export class SessionManager extends EventEmitter {
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
    * @returns {string} sessionId
    */
-  createSession({ name, nameOrigin, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, nameOrigin, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, restorePermissionMode = false, allowAuto = true, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2324,6 +2346,9 @@ export class SessionManager extends EventEmitter {
       cwd,
       model,
       permissionMode,
+      nativeResume,
+      restorePermissionMode,
+      allowAuto,
       provider,
       connectionId,
       restoredAgentConnection,
@@ -2375,6 +2400,8 @@ export class SessionManager extends EventEmitter {
       resumeSessionId: resumeSessionId || null,
       ...(ProviderClass.nativeResumeDriver === NATIVE_RESUME_DRIVER ? {
         nativeResume: isRestore ? nativeResume || null : null,
+        nativePermissionFallback: isRestore && resolvedPermissionMode === 'approve' &&
+          (permissionMode == null || permissionMode === nativeResume?.permissionMode),
         isRestore,
         takeoverThreadId: takeoverThreadId || null,
         nativeResumePersist: () => this._flushPersistOrWarn(sessionId),
@@ -4526,7 +4553,7 @@ export class SessionManager extends EventEmitter {
    *   False only for a legacy v0 state file, which carries no history.
    * @returns {string} The new session id.
    */
-  _attemptRestoreOne(saved, seedHistory, { bootRestore = false } = {}) {
+  _attemptRestoreOne(saved, seedHistory, { bootRestore = false, allowAuto = true } = {}) {
     // #7561: resolve (and re-validate) the container binding FIRST, so a
     // session whose environment is gone / stopped / disabled throws into the
     // failed-restore catch below instead of being created host-side or into
@@ -4552,6 +4579,7 @@ export class SessionManager extends EventEmitter {
       cwd: saved.cwd,
       model: saved.model,
       permissionMode: saved.permissionMode,
+      allowAuto,
       resumeSessionId: saved.sdkSessionId,
       nativeResume: saved.nativeResume || null,
       codexSandbox: saved.codexSandbox || undefined,
@@ -5315,6 +5343,21 @@ export class SessionManager extends EventEmitter {
     return row?.connectionId && row.provider ? { connectionId: row.connectionId, provider: row.provider } : null
   }
 
+  /** Restore the latest mode from the same provider transcript store. */
+  async archivedConversationPermissionMode(conversationId, provider) {
+    const source = transcriptProviderOf(provider)
+    const matchesProvider = candidate => transcriptProviderOf(candidate) === source
+    const row = this._sessionArchive.findConversation?.(conversationId, { matchesProvider })
+    if (!row) return undefined
+    await this.whenArchiveIdle()
+    const result = await this._sessionArchive.getSaved(row.archiveId)
+    if (!result.ok) return 'approve'
+    const { saved } = result
+    if (!matchesProvider(saved.provider) || typeof saved.sdkSessionId !== 'string' ||
+        saved.sdkSessionId.toLowerCase() !== conversationId.toLowerCase()) return 'approve'
+    return saved.permissionMode
+  }
+
   /** Read only the provider accounting needed by a new session taking over a conversation. */
   async readTakeoverAccounting(conversationId) {
     const accounting = { conversationId, cost: null, billing: null }
@@ -5484,7 +5527,7 @@ export class SessionManager extends EventEmitter {
    * `mode: 'new_thread'` starts a NEW session (new id, `isRestore` false) in the
    * archived directory with the archived provider and model, and keeps the
    * container binding or refuses (never a silent move to the host). It carries
-   * NO authority from the old session: not permissionMode (the provider default
+   * NO authority from the old session: not permissionMode (the host default
    * applies), not codexSandbox, not the native locator, not a worktree. The
    * record STAYS in the archive, because the old thread is not live again. The
    * model gets the archived transcript with the first message the user sends
@@ -5496,7 +5539,7 @@ export class SessionManager extends EventEmitter {
    * @param {{ settleTimeoutMs?: number }} [opts]
    * @returns {Promise<{ok: true, mode: string, sessionId: string, seed?: {messagesIncluded: number, messagesTotal: number, bytes: number}} | {ok: false, mode: string, code: string, message: string, sessionId?: string}>}
    */
-  async restoreArchivedSession(archiveId, mode, { settleTimeoutMs = RETRY_RESTORE_SETTLE_TIMEOUT_MS, isAuthorized } = {}) {
+  async restoreArchivedSession(archiveId, mode, { settleTimeoutMs = RETRY_RESTORE_SETTLE_TIMEOUT_MS, isAuthorized, allowAuto = true } = {}) {
     const fail = (code, message, extra = {}) => ({ ok: false, mode, code, message, ...extra })
     if (mode !== 'native' && mode !== 'new_thread') {
       return fail('ARCHIVE_RESTORE_INVALID', 'mode must be "native" or "new_thread"')
@@ -5549,7 +5592,7 @@ export class SessionManager extends EventEmitter {
           return fail('ARCHIVE_RESTORE_LOCATOR_MISSING', 'The provider transcript for this session is no longer on disk; continue it as a new thread instead.')
         }
         try {
-          const restoredId = this._attemptRestoreOne(saved, true)
+          const restoredId = this._attemptRestoreOne(saved, true, { allowAuto })
           // Older archives have only cumulative usage. Ignore any previously
           // saved latches and evaluate the balance against today's limit.
           const balance = Number.isFinite(saved.sessionBudget?.cost) ? saved.sessionBudget.cost : saved.cumulativeUsage?.costUsd
@@ -5593,6 +5636,7 @@ export class SessionManager extends EventEmitter {
             // someone just made; a since-retired id degrades to the default (#3403).
             modelSource: 'replay',
             provider: saved.provider || undefined,
+            allowAuto,
             connectionId: typeof saved.agentConnection?.id === 'string' && saved.agentConnection.provenance?.source === 'configured'
               ? saved.agentConnection.id
               : undefined,

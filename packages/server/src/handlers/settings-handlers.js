@@ -464,6 +464,11 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
             newMode: msg.mode,
           })
         }
+        try {
+          ctx.sessions.sessionManager?.serializeState?.()
+        } catch (err) {
+          _pmLog.warn(`Failed to persist permission mode for ${permModeSessionId}: ${err?.message || err}`)
+        }
         ctx.transport.broadcastToSession(permModeSessionId, { type: 'permission_mode_changed', mode: msg.mode })
         if (msg.requestAck && msg.requestId && permModeSessionId) {
           ctx.transport.send(ws, { type: 'session_action_ack', requestId: msg.requestId, sessionId: permModeSessionId })

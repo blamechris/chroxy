@@ -120,13 +120,17 @@ export function assertNativeVersionPair(savedVersion, servingVersion) {
   if (isNativeResumeVersionVerified(savedVersion) && savedVersion === servingVersion) return
   fail('VERSION_UNVERIFIED', nativeVersionRefusal(savedVersion, servingVersion))
 }
-export function validateLocator(saved, permissionMode, servingVersion) {
+export function validateLocator(saved, permissionMode, servingVersion, { allowSaferPermissionMode = false } = {}) {
   if (!object(saved)) fail('LOCATOR_MISSING', 'this saved session has no native locator; create a new session explicitly')
   if (JSON.stringify(saved).length > 32 * 1024 || saved.schemaVersion !== 1 || saved.provider !== 'codex' || saved.driver !== NATIVE_RESUME_DRIVER) fail('INCOMPATIBLE', 'saved provider or driver contract is incompatible')
   if (servingVersion !== undefined) assertNativeVersionPair(saved.binaryVersion, servingVersion)
   else if (!isNativeResumeVersionVerified(saved.binaryVersion)) fail('VERSION_UNVERIFIED', nativeVersionRefusal(saved.binaryVersion))
   if (!text(saved.threadId) || !text(saved.cwd) || !text(saved.codexHome) || ![saved.hostBinding, saved.storeBinding, saved.cwdBinding].every(text)) fail('LOCATOR_INVALID', 'saved native identity is incomplete')
-  if (saved.permissionMode !== permissionMode || !NATIVE_RESUME_PERMISSION_MODES.includes(permissionMode) || saved.approvalPolicy !== 'on-request' || saved.approvalsReviewer !== 'user') fail('PERMISSION_MISMATCH', 'saved approval authority cannot be retained')
+  // Approve can resume a thread whose saved Chroxy-side mode was Auto, or
+  // the legacy Plan label (Codex's adapter has no separate Plan behavior).
+  // Native approvals must still use the same policy and reviewer.
+  const safeFallback = allowSaferPermissionMode && permissionMode === 'approve' && ['auto', 'plan'].includes(saved.permissionMode)
+  if ((!safeFallback && saved.permissionMode !== permissionMode) || !NATIVE_RESUME_PERMISSION_MODES.includes(permissionMode) || saved.approvalPolicy !== 'on-request' || saved.approvalsReviewer !== 'user') fail('PERMISSION_MISMATCH', 'saved approval authority cannot be retained')
   if (!validNativePolicy(saved.sandboxPolicy) || sandboxMode(saved.sandboxPolicy) !== saved.sandboxMode) fail('POLICY_UNKNOWN', 'saved sandbox policy is unknown')
   if (!object(saved.model) || !text(saved.model.observed) || !text(saved.model.provider) || !(saved.model.requested === null || text(saved.model.requested)) || !object(saved.effort) || !(saved.effort.observed === null || text(saved.effort.observed)) || !(saved.effort.requested === null || text(saved.effort.requested))) fail('SETTINGS_UNKNOWN', 'saved model or reasoning effort is unknown')
   if (saved.settingsVerified !== true) fail('SETTINGS_UNKNOWN', 'a model or effort change was not observed by the native runtime before shutdown')

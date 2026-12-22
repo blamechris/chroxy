@@ -307,6 +307,21 @@ describe('conversation-handlers', () => {
       assert.ok(switched, 'session_switched not sent')
     })
 
+    it('passes a saved mode from the matching sidebar conversation through to creation', async () => {
+      const conversationId = '00000000-0000-0000-0000-000000000001'
+      const sessions = new Map([['new-id', { session: createMockSession(), name: 'Resumed', cwd: '/tmp' }]])
+      const ctx = makeCtx(sessions)
+      const manager = ctx.sessions.sessionManager
+      manager.archivedConversationPermissionMode = createSpy(async () => 'acceptEdits')
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId, provider: 'claude-sdk' }, ctx)
+      assert.deepEqual(manager.archivedConversationPermissionMode.lastCall, [conversationId, 'claude-sdk'])
+      assert.equal(manager.createSession.lastCall[0].permissionMode, 'acceptEdits')
+      assert.equal(manager.createSession.lastCall[0].restorePermissionMode, true)
+      manager.archivedConversationPermissionMode = async () => undefined
+      await conversationHandlers.resume_conversation(makeWs(), makeClient(), { conversationId, provider: 'claude-sdk' }, ctx)
+      assert.equal('permissionMode' in manager.createSession.lastCall[0], false)
+    })
+
     it('names a taken-over session after its first prompt instead of "Resumed"', async () => {
       const sessions = new Map()
       const session = createMockSession()

@@ -71,7 +71,7 @@ describe('permission-mode adapter support (#7825)', () => {
       assert.equal(plan.resolvedPermissionMode, 'auto')
     })
 
-    it('restores a persisted Auto session up to provider construction', () => {
+    it('restores a persisted Auto session in Approve on the native restore path', () => {
       const mgr = manager('codex')
       // Exercise _attemptRestoreOne's production option forwarding while
       // stopping after the shared create-plan validation. The sentinel
@@ -89,7 +89,7 @@ describe('permission-mode adapter support (#7825)', () => {
           permissionMode: 'auto',
           history: [],
         }, true),
-        /provider construction reached with auto/,
+        /provider construction reached with approve/,
       )
     })
 

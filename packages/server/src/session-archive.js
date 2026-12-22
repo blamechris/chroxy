@@ -522,14 +522,15 @@ export class SessionArchive {
   /**
    * The newest record of a provider conversation, one still being written included.
    * @param {string} conversationId
-   * @param {{accounting?: boolean}} [options] Include retained IDs for accounting lookups only.
+   * @param {{accounting?: boolean, matchesProvider?: (provider: string) => boolean}} [options]
    * @returns {object|null}
    */
-  findConversation(conversationId, { accounting = false } = {}) {
+  findConversation(conversationId, { accounting = false, matchesProvider } = {}) {
     if (typeof conversationId !== 'string' || !conversationId) return null
     const id = conversationId.toLowerCase()
     return [...this._pending.map((job) => job.meta), ...this.list()]
-      .filter((row) => row.conversationId?.toLowerCase() === id || (accounting && row.accountingIds?.includes(id)))
+      .filter((row) => (!matchesProvider || matchesProvider(row.provider)) &&
+        (row.conversationId?.toLowerCase() === id || (accounting && row.accountingIds?.includes(id))))
       .sort((a, b) => (b.archivedAt ?? 0) - (a.archivedAt ?? 0))[0] ?? null
   }
 

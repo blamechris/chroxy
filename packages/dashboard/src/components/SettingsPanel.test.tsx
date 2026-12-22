@@ -55,6 +55,7 @@ function setMockState(extra: Record<string, unknown> = {}): void {
   mockState = {
     // #8419: the credentials refresh effects are gated on a completed handshake.
     connectionPhase: 'connected',
+    activeServerId: null,
     activeTheme: 'default',
     setTheme: mockSetTheme,
     defaultProvider: 'claude-sdk',
@@ -211,6 +212,85 @@ describe('SettingsPanel', () => {
   it('shows default provider selector', () => {
     render(<SettingsPanel isOpen={true} onClose={vi.fn()} />)
     expect(screen.getByLabelText('Default provider')).toBeInTheDocument()
+  })
+
+  describe('Default permissions', () => {
+    const invoke = vi.fn()
+
+    function useDesktop(allowAuto: boolean, saved = 'approve') {
+      vi.stubGlobal('__TAURI_INTERNALS__', { invoke })
+      invoke.mockImplementation(async (command: string) => {
+        switch (command) {
+          case 'get_default_permission_mode': return saved
+          case 'get_allow_auto_permission_mode': return allowAuto
+          case 'set_default_permission_mode': return true
+          default: return undefined
+        }
+      })
+    }
+
+    afterEach(() => {
+      vi.unstubAllGlobals()
+      invoke.mockReset()
+    })
+
+    it('offers the four standard modes in local Desktop Settings, with Approve initially selected', async () => {
+      useDesktop(false)
+      render(<SettingsPanel isOpen onClose={vi.fn()} />)
+      const select = screen.getByLabelText('Default permissions') as HTMLSelectElement
+      await waitFor(() => expect(select).toBeEnabled())
+      expect(select).toHaveValue('approve')
+      expect(Array.from(select.options, option => [option.value, option.text])).toEqual([
+        ['approve', 'Approve'], ['acceptEdits', 'Accept Edits'], ['auto', 'Auto'], ['plan', 'Plan'],
+      ])
+      expect(screen.getByRole('option', { name: 'Auto' })).toBeDisabled()
+      fireEvent.change(select, { target: { value: 'auto' } })
+      expect(invoke).not.toHaveBeenCalledWith('set_default_permission_mode', expect.anything())
+    })
+
+    it('waits for the running daemon to have Auto enabled', async () => {
+      setMockState({ serverCapabilities: { autoPermissionMode: false } })
+      useDesktop(true)
+      render(<SettingsPanel isOpen onClose={vi.fn()} />)
+      const select = screen.getByLabelText('Default permissions')
+      await waitFor(() => expect(select).toBeEnabled())
+      expect(screen.getByRole('option', { name: 'Auto' })).toBeDisabled()
+      expect(screen.getByText(/running daemon needs to restart before Auto/)).toBeInTheDocument()
+    })
+
+    it('keeps the saved mode when native confirmation closes and applies it only after confirmation', async () => {
+      setMockState({ serverCapabilities: { autoPermissionMode: true } })
+      useDesktop(true, 'plan')
+      const defaultInvoke = invoke.getMockImplementation()!
+      invoke.mockImplementation((command: string, args: unknown) => command === 'set_default_permission_mode'
+        ? Promise.resolve(false)
+        : defaultInvoke(command, args))
+      render(<SettingsPanel isOpen onClose={vi.fn()} />)
+      const select = screen.getByLabelText('Default permissions')
+      await waitFor(() => expect(select).toHaveValue('plan'))
+      await waitFor(() => expect(screen.getByRole('option', { name: 'Auto' })).toBeEnabled())
+      fireEvent.change(select, { target: { value: 'auto' } })
+      await waitFor(() => expect(select).toBeEnabled())
+      expect(invoke).toHaveBeenCalledWith('set_default_permission_mode', { mode: 'auto' })
+      expect(select).toHaveValue('plan')
+
+      invoke.mockImplementation(defaultInvoke)
+      fireEvent.change(select, { target: { value: 'auto' } })
+      await waitFor(() => expect(select).toHaveValue('auto'))
+    })
+
+    it('does not offer a global write from browser Settings', () => {
+      render(<SettingsPanel isOpen onClose={vi.fn()} />)
+      expect(screen.queryByLabelText('Default permissions')).not.toBeInTheDocument()
+    })
+
+    it('does not offer a local preference when the desktop is connected to another daemon', () => {
+      useDesktop(true)
+      setMockState({ activeServerId: 'remote' })
+      render(<SettingsPanel isOpen onClose={vi.fn()} />)
+      expect(screen.queryByLabelText('Default permissions')).not.toBeInTheDocument()
+      expect(invoke).not.toHaveBeenCalledWith('get_default_permission_mode', undefined)
+    })
   })
 
   // #7728 / PR #7758 review — the Default-model <select> was the ONE migrated

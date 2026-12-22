@@ -285,6 +285,7 @@ function handleCreateSession(ws, client, msg, ctx) {
   // with the same reserved project number instead of burning another one.
   const createOptions = {
     name, cwd, provider, connectionId, model, permissionMode, worktree, sandbox, codexSandbox, skipPermissions, agentCommId,
+    ...(client.isPrimaryToken === false ? { allowAuto: false } : {}),
     ...(name && msg.nameExplicit === true ? { nameOrigin: 'explicit' } : {}),
     ...(requestId !== undefined ? { nameIdempotencyKey: requestId } : {}),
     ...envOpts,
@@ -1132,7 +1133,10 @@ async function handleRestoreArchivedSession(ws, client, msg, ctx) {
   }
   const sm = ctx.sessions.sessionManager
   const result = typeof sm.restoreArchivedSession === 'function'
-    ? await sm.restoreArchivedSession(archiveId, mode, { isAuthorized: authorizedFor(ctx, client) })
+    ? await sm.restoreArchivedSession(archiveId, mode, {
+      isAuthorized: authorizedFor(ctx, client),
+      allowAuto: client.isPrimaryToken !== false,
+    })
     : { ok: false, mode, code: 'ARCHIVED_SESSION_NOT_FOUND', message: 'No archived session with that id' }
   if (result.ok || result.sessionId) {
     // A live session (or a re-parked one) now exists that no client has been

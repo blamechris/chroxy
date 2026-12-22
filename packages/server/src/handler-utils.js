@@ -93,7 +93,7 @@ export const PERMISSION_MODES = buildModes(MODE_DESCRIPTIONS.default).map((mode)
 // really just an advertising correction (nothing has ever gated `plan` at
 // create/restore time). So a persisted or restored plan-mode session is
 // never broken by this fix, on claude-tui or any other provider.
-function isPlanModeUnsupported(ProviderClass, modeId) {
+export function isPlanModeUnsupported(ProviderClass, modeId) {
   return modeId === 'plan' && ProviderClass?.capabilities?.planMode === false
 }
 
