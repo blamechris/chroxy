@@ -749,6 +749,40 @@ test('the newest queued email for a session wins after restart, including tied e
   assert.equal(f.files('outbox').length, 0)
 })
 
+test('a done declaration with a new decision retains the urgent email', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done', { decision: 'A pending fixture decision' })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris'])
+  assert.deepEqual(f.records('codex-indy').map(notice => notice.state).sort(), ['finished', 'needs-chris'])
+  assert.equal(f.pushes.length, 1)
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('an expired blocker still supersedes older queued email at boot', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, ...GMAIL })
+  const first = f.declared('done')
+  f.advance(1)
+  f.declared('blocked', {}, first)
+  before.stop()
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  await setImmediate()
+  assert.deepEqual(deliveries, [])
+  assert.deepEqual(f.records('codex-indy').map(notice => notice.state), ['finished'])
+  assert.equal(f.files('completed').length, 2)
+  assert.equal(f.files('outbox').length, 0)
+})
+
 test('a newer email supersedes a matching session while the older Gmail attempt prepares', async (t) => {
   const f = fixture(t)
   const preparing = Promise.withResolvers()

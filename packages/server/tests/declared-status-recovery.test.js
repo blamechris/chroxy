@@ -31,6 +31,13 @@ class RejectingRestoreProvider extends ReviewProvider {
 }
 declareUnknownCustomization(RejectingRestoreProvider)
 registerProvider('test-relay-rejecting-restore', RejectingRestoreProvider)
+class DeferredRestoreProvider extends ReviewProvider {
+  static get customEvents() { return ['respawn_exhausted'] }
+  get defersStartupReady() { return true }
+  async start() {}
+}
+declareUnknownCustomization(DeferredRestoreProvider)
+registerProvider('test-relay-deferred-restore', DeferredRestoreProvider)
 
 test('daemon boot removes old blockers and emits zero notices for restored blocked sessions', async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'relay-boot-replay-'))
@@ -63,17 +70,17 @@ test('daemon boot removes old blockers and emits zero notices for restored block
   })
 
   const first = startDaemon()
-  const ids = Array.from({ length: 4 }, () => first.manager.createSession({
+  const ids = Array.from({ length: 5 }, () => first.manager.createSession({
     cwd: root, provider: 'test-review-8854-persistence',
   }))
   for (const id of ids) first.manager.setDeclaredStatus(id, { state: 'blocked', summary: 'Waiting' })
   first.relay.stop()
   first.manager.destroyAll()
-  assert.equal(readdirSync(join(directory, 'outbox')).length, 4)
+  assert.equal(readdirSync(join(directory, 'outbox')).length, 5)
 
   const saved = JSON.parse(readFileSync(stateFilePath, 'utf8'))
   for (const entry of saved.sessions) {
-    if (entry.id !== ids[3]) entry.provider = 'test-relay-rejecting-restore'
+    entry.provider = ids.slice(0, 3).includes(entry.id) ? 'test-relay-rejecting-restore' : 'test-relay-deferred-restore'
   }
   writeFileSync(stateFilePath, JSON.stringify(saved))
   const { manager } = startDaemon()
@@ -81,10 +88,15 @@ test('daemon boot removes old blockers and emits zero notices for restored block
   await setImmediate()
   assert.equal(manager.getFailedRestores().length, 3, 'boot errors stay visible for recovery')
   assert.equal(manager.getSession(ids[3]).declaredStatus.state, 'blocked')
+  const deferred = manager.getSession(ids[4])
+  assert.equal(deferred._starting, false, 'the deferred provider already resolved start()')
+  deferred.session.emit('respawn_exhausted', { reason: 'Fixture failure before ready' })
+  await setImmediate()
   assert.deepEqual(deliveries, [])
   assert.deepEqual(readdirSync(join(directory, 'outbox')), [])
   assert.equal(existsSync(join(directory, 'codex-indy')), false)
 
+  manager.getSession(ids[3]).session.emit('ready', {})
   manager.setDeclaredStatus(ids[3], { state: 'running', summary: 'Retrying' })
   manager.setDeclaredStatus(ids[3], { state: 'blocked', summary: 'A new blocker' })
   await setImmediate()

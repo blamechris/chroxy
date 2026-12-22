@@ -2728,7 +2728,7 @@ export class SessionManager extends EventEmitter {
         const deadlineMs = providerStartDeadlineMs(session)
         const onOk = () => {
           entry._starting = false
-          entry._bootRestoring = false
+          if (!session.defersStartupReady) entry._bootRestoring = false
           // Only for the entry that is still live: a session destroyed (or
           // re-created under the same id) before its start resolved has
           // nothing to announce.
@@ -2779,7 +2779,7 @@ export class SessionManager extends EventEmitter {
           result.then(finish(onOk), finish(onErr))
         })
       } else {
-        entry._bootRestoring = false
+        if (!session.defersStartupReady) entry._bootRestoring = false
       }
     } catch (err) {
       // Clean up phantom session on start() failure (Guardian FM-03)
@@ -7163,6 +7163,7 @@ export class SessionManager extends EventEmitter {
         // Normalize once, before history, forwarding, budgets and usage consume
         // this turn. The provider-owned payload remains untouched.
         const owner = this._sessions.get(sessionId)
+        if (event === 'ready' && owner?.session === session) owner._bootRestoring = false
         // The SDK tags the result with the original query ID even after an
         // await. Once a newer query starts, neither its baseline nor its
         // credential can be used to price the previous query.

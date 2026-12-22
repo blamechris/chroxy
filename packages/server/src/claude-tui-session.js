@@ -2573,6 +2573,9 @@ export class ClaudeTuiSession extends BaseSession {
     return this._sessionId
   }
 
+  // A fresh fallback or silent PTY can outlive the start() promise.
+  get defersStartupReady() { return true }
+
   /**
    * #8418 — whether claude has ever saved a conversation for `resumeSessionId`.
    * SessionManager persists it beside the id, so a restart can tell a session

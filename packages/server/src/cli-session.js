@@ -596,6 +596,9 @@ export class CliSession extends BaseSession {
     return this._sessionId || null
   }
 
+  // Verification and the child spawn handshake may finish after start().
+  get defersStartupReady() { return true }
+
   /**
    * Start the persistent Claude process. Call once after construction.
    */

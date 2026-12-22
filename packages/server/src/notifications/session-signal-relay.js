@@ -179,7 +179,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     if (!stopped && !immediate) immediate = setImmediate(() => { immediate = null; drain() }).unref()
   }
 
-  const enqueue = (sessionId, entry, state, source, { time = now(), push = false, terminalFailure = false } = {}) => {
+  const enqueue = (sessionId, entry, state, source, { time = now(), push = false, terminalFailure = false, skipGmail = false } = {}) => {
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || !entry || !Number.isFinite(time)) return
     try {
       const key = createHash('sha256').update(JSON.stringify([sessionId, state, source])).digest('hex') + '.json'
@@ -201,6 +201,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       const queuedAt = lastQueuedAt = Math.max(lastQueuedAt + 1, now())
       const job = {
         payload, push, indyRoute, gmail: gmailEnabled, gmailRoute: gmailEnabled ? gmailRouteId : null,
+        claude: skipGmail && gmailEnabled,
         emailLabels, queuedAt,
         agents: Object.fromEntries([...agentMailboxes.keys()].map(id => [id, false])), attempts: 0, retryAt: 0,
       }
@@ -210,7 +211,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
           sessionId, kind: terminalFailure ? 'terminal-failure' : source[0], incident: source[1], entry: new WeakRef(entry),
         })
       }
-      if (published && sendGmail && gmailDraining) {
+      if (published && sendGmail && gmailDraining && !skipGmail) {
         gmailQueueChanged = true
         const active = activeMail.get(sessionId)
         if (active && compareMailAge({ key, job }, active) > 0) active.superseded = true
@@ -258,11 +259,14 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       if (!entry || liveDeclaration !== true || !Number.isFinite(time) || time < relayStartedAt) return
       if (status.decision || !isBlocked(status)) clearBlocks(sessionId, block => block.kind === 'declaration')
       const source = ['declaration', time, previous?.updatedAt]
-      if (status.decision && status.decision !== previous?.decision) {
+      const newDecision = Boolean(status.decision && status.decision !== previous?.decision)
+      if (newDecision) {
         enqueue(sessionId, entry, 'needs-chris', source, { time, push: true })
       }
       if (status.state === 'done' && previous?.state !== 'done') {
-        enqueue(sessionId, entry, 'finished', source, { time })
+        // One declaration can introduce a decision and mark the work done.
+        // Its urgent notice wins the single Gmail copy of that declaration.
+        enqueue(sessionId, entry, 'finished', source, { time, skipGmail: newDecision })
       } else if (!status.decision && isBlocked(status) && (!isBlocked(previous) || previous.decision)) {
         enqueue(sessionId, entry, 'blocked', source, { time })
       }
@@ -360,7 +364,12 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     }
     const job = readJob(path)
     if (!job) return
-    if (!isCurrent(key, job)) return finishJob(key)
+    if (!isCurrent(key, job)) {
+      // Keep a queued Gmail blocker long enough to supersede older email for
+      // the same session, while withholding the expired blocker itself.
+      if (sendGmail && job.gmail && !job.claude && job.gmailRoute === gmailRouteId) return
+      return finishJob(key)
+    }
     if (job.retryAt > now()) return
     const payload = job.payload
     let directProgress = false
@@ -429,7 +438,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       for (const key of keys) {
         try {
           const job = readJob(join(pending, key))
-          if (job?.gmail && !job.claude && job.gmailRoute === gmailRouteId && isCurrent(key, job)) queued.push({ key, job })
+          if (job?.gmail && !job.claude && job.gmailRoute === gmailRouteId) queued.push({ key, job })
         } catch {
           logger.warn('Gmail signal outbox entry could not be processed')
         }
@@ -445,11 +454,26 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
           continue
         }
         try {
-          job.claude = true
-          saveProgress(key, job)
+          if (isCurrent(key, job)) {
+            job.claude = true
+            saveProgress(key, job)
+          } else {
+            finishJob(key)
+          }
         } catch {
           // Keep the newer job in the outbox until older jobs are settled.
           retryCoalescing.add(sessionId)
+          logger.warn('Gmail signal outbox entry could not be processed')
+        }
+      }
+      // Retire stale blockers before awaiting any network operation. If an
+      // older email could not be settled, preserve its newer tombstone.
+      for (const [sessionId, candidate] of activeMail) {
+        if (isCurrent(candidate.key, candidate.job) || retryCoalescing.has(sessionId)) continue
+        activeMail.delete(sessionId)
+        try {
+          finishJob(candidate.key)
+        } catch {
           logger.warn('Gmail signal outbox entry could not be processed')
         }
       }
@@ -480,7 +504,8 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     const receipt = join(completed, key)
     if (existsSync(receipt)) return
     const job = readJob(path)
-    if (!job?.gmail || job.claude || job.gmailRoute !== gmailRouteId || !isCurrent(key, job)) return
+    if (!job?.gmail || job.claude || job.gmailRoute !== gmailRouteId) return
+    if (!isCurrent(key, job)) return finishJob(key)
     if (candidate.superseded) {
       job.claude = true
       return saveProgress(key, job)
