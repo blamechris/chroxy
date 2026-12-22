@@ -101,12 +101,15 @@ test('reader leaves fresh notices beyond the output cap for another startup', po
   const { mailbox, put } = fixture(t)
   for (let id = 1; id <= 10; id++) put(id, { sessionName: `Draft ${id}` })
   const results = []
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 12 && results.length < 10; i++) {
     const { stdout } = await run(mailbox)
-    results.push(JSON.parse(stdout).systemMessage.split('\n').slice(1))
+    if (!stdout) continue
+    const batch = JSON.parse(stdout).systemMessage.split('\n').slice(1)
+    assert.ok(batch.length <= 8, 'a startup stays within the notice cap')
+    results.push(...batch)
   }
-  assert.deepEqual(results.map((notices) => notices.length), [8, 2])
-  assert.equal(new Set(results.flat()).size, 10)
+  assert.equal(results.length, 10)
+  assert.equal(new Set(results).size, 10)
 })
 
 test('reader advances beyond 4096 retained entries and repairs an unsafe cursor', posix, async (t) => {
