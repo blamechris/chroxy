@@ -1,13 +1,15 @@
 import { test } from 'node:test'
 import { spawn } from 'node:child_process'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, readdirSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
+import { setImmediate } from 'node:timers/promises'
 import { SessionManager } from '../src/session-manager.js'
 import { BaseSession } from '../src/base-session.js'
 import { registerProvider } from '../src/providers.js'
+import { startSessionSignalRelay } from '../src/notifications/session-signal-relay.js'
 import { declareUnknownCustomization } from './helpers/provider-customization.js'
 class ReviewProvider extends BaseSession {
   static get capabilities() { return { resume: true } }
@@ -20,6 +22,97 @@ class ReviewProvider extends BaseSession {
 }
 declareUnknownCustomization(ReviewProvider)
 registerProvider('test-review-8854-persistence', ReviewProvider)
+class RejectingRestoreProvider extends ReviewProvider {
+  async start() {
+    await Promise.resolve()
+    this.emit('error', { recoverable: false, message: 'Fixture restore failed' })
+    throw new Error('Fixture restore failed')
+  }
+}
+declareUnknownCustomization(RejectingRestoreProvider)
+registerProvider('test-relay-rejecting-restore', RejectingRestoreProvider)
+class DeferredRestoreProvider extends ReviewProvider {
+  static get customEvents() { return ['respawn_exhausted'] }
+  get defersStartupReady() { return true }
+  async start() {}
+}
+declareUnknownCustomization(DeferredRestoreProvider)
+registerProvider('test-relay-deferred-restore', DeferredRestoreProvider)
+
+test('daemon boot removes old blockers and emits zero notices for restored blocked sessions', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'relay-boot-replay-'))
+  const stateFilePath = join(root, 'state.json')
+  const directory = join(root, 'relay')
+  const managers = []
+  const deliveries = []
+  const startDaemon = () => {
+    const manager = new SessionManager({ skipPreflight: true, stateFilePath })
+    const relay = startSessionSignalRelay({
+      config: { enabled: true, claudeDelivery: 'gmail', gmailSender: 'relay.fixture@gmail.com', gmailRecipient: 'relay.fixture@gmail.com' },
+      directory,
+      sessionManager: manager,
+      getPushManager: () => null,
+      logger: { warn() {} },
+      makeGmailSender: () => async (_id, notice) => {
+        deliveries.push(notice.state)
+        return { outcome: 'accepted' }
+      },
+    })
+    managers.push({ manager, relay })
+    return { manager, relay }
+  }
+  t.after(() => {
+    for (const { manager, relay } of managers.reverse()) {
+      relay.stop()
+      manager.destroyAll()
+    }
+    rmSync(root, { recursive: true, force: true })
+  })
+
+  const first = startDaemon()
+  const ids = Array.from({ length: 5 }, () => first.manager.createSession({
+    cwd: root, provider: 'test-review-8854-persistence',
+  }))
+  for (const id of ids) first.manager.setDeclaredStatus(id, { state: 'blocked', summary: 'Waiting' })
+  first.relay.stop()
+  first.manager.destroyAll()
+  assert.equal(readdirSync(join(directory, 'outbox')).length, 5)
+
+  const saved = JSON.parse(readFileSync(stateFilePath, 'utf8'))
+  for (const entry of saved.sessions) {
+    entry.provider = ids.slice(0, 3).includes(entry.id) ? 'test-relay-rejecting-restore' : 'test-relay-deferred-restore'
+  }
+  writeFileSync(stateFilePath, JSON.stringify(saved))
+  const { manager } = startDaemon()
+  manager.restoreState()
+  await setImmediate()
+  assert.equal(manager.getFailedRestores().length, 3, 'boot errors stay visible for recovery')
+  assert.equal(manager.getSession(ids[3]).declaredStatus.state, 'blocked')
+  const deferred = manager.getSession(ids[4])
+  assert.equal(deferred._starting, false, 'the deferred provider already resolved start()')
+  deferred.session.emit('ready', {}, { startupConfirmed: false })
+  deferred.session.emit('respawn_exhausted', { reason: 'Fixture failure before ready' })
+  await setImmediate()
+  assert.deepEqual(deliveries, [])
+  assert.deepEqual(readdirSync(join(directory, 'outbox')), [])
+  assert.equal(existsSync(join(directory, 'codex-indy')), false)
+
+  manager.setDeclaredStatus(ids[3], { state: 'done', summary: 'Replayed marker' }, 'marker')
+  await setImmediate()
+  assert.deepEqual(deliveries, [], 'provider status during boot is not live')
+  manager.setDeclaredStatus(ids[3], { state: 'blocked', summary: 'Operator decision', decision: 'Pick a route' }, 'api')
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris'], 'an explicit API change can notify before provider readiness')
+  manager.getSession(ids[3]).session.emit('ready', {})
+  manager.setDeclaredStatus(ids[3], { state: 'running', summary: 'Retrying', decision: 'none' })
+  manager.setDeclaredStatus(ids[3], { state: 'blocked', summary: 'A new blocker' })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris', 'blocked'], 'a fresh live change still sends')
+  assert.equal((await manager.retryFailedRestore(ids[0])).ok, false)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris', 'blocked', 'blocked'], 'an explicit failed retry is a live incident')
+})
+
 function harness() {
   const dir = mkdtempSync(join(tmpdir(), 'declared-status-state-'))
   const managers = []

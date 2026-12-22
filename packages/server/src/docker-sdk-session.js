@@ -162,6 +162,8 @@ export class DockerSdkSession extends SdkSession {
     // off, defeating the persistence introduced in PR #3564.
   }
 
+  get defersStartupReady() { return true }
+
   /**
    * Start the session: launch the container, set up the non-root user,
    * install Claude Code, then call super.start() to mark ready.

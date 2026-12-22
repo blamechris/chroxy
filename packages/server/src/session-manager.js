@@ -2310,7 +2310,7 @@ export class SessionManager extends EventEmitter {
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
    * @returns {string} sessionId
    */
-  createSession({ name, nameOrigin, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, nameOrigin, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, bootRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2613,6 +2613,9 @@ export class SessionManager extends EventEmitter {
       // + worktree binding instead of destroying them. Fresh sessions (false)
       // have nothing to preserve and take the full-destroy path.
       _isRestore: isRestore === true,
+      // Boot recovery can reject after restoreState() returns. Keep the
+      // provenance on the attempt until the provider has actually started.
+      _bootRestoring: bootRestore,
       // #4072: cumulative usage accumulator (tokens + cost) populated by
       // _trackUsage on every priced `result` event. Subscription-only
       // providers (e.g. claude-tui) emit `result` without `cost`, so the
@@ -2725,6 +2728,7 @@ export class SessionManager extends EventEmitter {
         const deadlineMs = providerStartDeadlineMs(session)
         const onOk = () => {
           entry._starting = false
+          if (!session.defersStartupReady) entry._bootRestoring = false
           // Only for the entry that is still live: a session destroyed (or
           // re-created under the same id) before its start resolved has
           // nothing to announce.
@@ -2774,6 +2778,8 @@ export class SessionManager extends EventEmitter {
           }
           result.then(finish(onOk), finish(onErr))
         })
+      } else {
+        if (!session.defersStartupReady) entry._bootRestoring = false
       }
     } catch (err) {
       // Clean up phantom session on start() failure (Guardian FM-03)
@@ -2908,7 +2914,7 @@ export class SessionManager extends EventEmitter {
     // failure would surface as START_FAILED to clients present at failure time
     // and RESTORE_FAILED to clients that reconnect afterwards.
     if (err && !err.code) err.code = 'START_FAILED'
-    this._registerFailedRestore(saved, err)
+    this._registerFailedRestore(saved, err, { replay: entry._bootRestoring })
     this._emitFailedRestore(sessionId, 'START_FAILED', message)
     // Persist now so the preserved history survives an abrupt shutdown before
     // the next debounced write.
@@ -4520,7 +4526,7 @@ export class SessionManager extends EventEmitter {
    *   False only for a legacy v0 state file, which carries no history.
    * @returns {string} The new session id.
    */
-  _attemptRestoreOne(saved, seedHistory) {
+  _attemptRestoreOne(saved, seedHistory, { bootRestore = false } = {}) {
     // #7561: resolve (and re-validate) the container binding FIRST, so a
     // session whose environment is gone / stopped / disabled throws into the
     // failed-restore catch below instead of being created host-side or into
@@ -4630,6 +4636,7 @@ export class SessionManager extends EventEmitter {
       // start() rejection (claude-tui PTY warmup death) preserves the
       // restored history + worktree instead of destroying them.
       isRestore: true,
+      bootRestore,
     })
     // #8571: a persisted scheduled-task link comes back as an inert HINT on the
     // entry, NOT as `metadata`: ownership (and the `automation_owned` handoff
@@ -4809,7 +4816,7 @@ export class SessionManager extends EventEmitter {
     try {
     for (const saved of state.sessions) {
       try {
-        const sessionId = this._attemptRestoreOne(saved, hasVersion)
+        const sessionId = this._attemptRestoreOne(saved, hasVersion, { bootRestore: true })
         if (saved.id) oldToNew.set(saved.id, sessionId)
         if (!firstId) firstId = sessionId
         log.info(`Restored session "${saved.name}" (SDK resume: ${saved.sdkSessionId || 'none'})`)
@@ -5053,12 +5060,12 @@ export class SessionManager extends EventEmitter {
     // stable across restart attempts; fall back to a random id otherwise.
     const sessionId = saved.id || randomBytes(16).toString('hex')
     const savedFailureId = saved.failedRestore?.failureId
-    // A boot that reannounces the parked failure keeps its identity. An
-    // explicit retry or new asynchronous provider failure is a new attempt.
+    // A boot that reannounces a parked failure keeps its identity. All boot
+    // failures are replay for the relay, even on their first observation.
     const failureId = replay && typeof savedFailureId === 'string' && /^[a-f0-9]{32}$/.test(savedFailureId)
       ? savedFailureId
       : randomBytes(16).toString('hex')
-    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay && this._parkedMarker(saved) !== null })
+    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay })
     return sessionId
   }
 
@@ -6715,7 +6722,9 @@ export class SessionManager extends EventEmitter {
       event: 'session_status',
       data: { declaredStatus: { ...status } },
       previousDeclaredStatus: previous,
-      liveDeclaration: true,
+      // An explicit API or hook declaration is live even while a restored
+      // provider is warming up. Provider output can replay during that time.
+      liveDeclaration: source !== 'marker' || !entry._bootRestoring,
     })
     return { ...status }
   }
@@ -7124,7 +7133,12 @@ export class SessionManager extends EventEmitter {
     session.on('turn_state', ({ active } = {}) => {
       if (active === true) {
         const entry = this._sessions.get(sessionId)
-        if (entry) delete entry._pendingDeclaredStatus
+        if (entry?.session === session) {
+          delete entry._pendingDeclaredStatus
+          // A real turn can start before CLI system.init confirms the resumed
+          // process. Failures from this point belong to live work.
+          entry._bootRestoring = false
+        }
       }
       this._setTurnInFlight(sessionId, session, active === true)
       // #8857: both edges of a turn (start and end) check the worktree is still there.
@@ -7144,7 +7158,7 @@ export class SessionManager extends EventEmitter {
     })
 
     for (const event of PROXIED_EVENTS) {
-      session.on(event, (emitted) => {
+      session.on(event, (emitted, info) => {
         // #6630: an `error` carries no time of its own, and its wire frame and its
         // history entry each used to stamp one. A client that held the live bubble
         // and then took a cursor replay compares them to dedup (an error has no
@@ -7156,6 +7170,9 @@ export class SessionManager extends EventEmitter {
         // Normalize once, before history, forwarding, budgets and usage consume
         // this turn. The provider-owned payload remains untouched.
         const owner = this._sessions.get(sessionId)
+        if (event === 'ready' && info?.startupConfirmed !== false && owner?.session === session) {
+          owner._bootRestoring = false
+        }
         // The SDK tags the result with the original query ID even after an
         // await. Once a newer query starts, neither its baseline nor its
         // credential can be used to price the previous query.

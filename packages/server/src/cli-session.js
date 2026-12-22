@@ -596,6 +596,9 @@ export class CliSession extends BaseSession {
     return this._sessionId || null
   }
 
+  // Verification and the child spawn handshake may finish after start().
+  get defersStartupReady() { return true }
+
   /**
    * Start the persistent Claude process. Call once after construction.
    */
@@ -817,7 +820,7 @@ export class CliSession extends BaseSession {
       if (this._destroying || this._child !== child) return
       this._processReady = true
       log.info('Process started, ready for messages')
-      this.emit('ready', { sessionId: null, model: this.model, tools: [] })
+      this.emit('ready', { sessionId: null, model: this.model, tools: [] }, { startupConfirmed: false })
       this._drainPendingQueue()
     })
 

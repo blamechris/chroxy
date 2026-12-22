@@ -17,7 +17,8 @@ function fixture(t) {
   const entry = { name: 'COPY OF PRIVATE PROMPT', cwd: join(root, 'private-root', 'sample-project') }
   mkdirSync(join(entry.cwd, '.git'), { recursive: true })
   writeFileSync(join(entry.cwd, '.git', 'HEAD'), 'ref: refs/heads/main\n')
-  source.getSession = (id) => id === SESSION_ID ? entry : null
+  const entries = new Map([[SESSION_ID, entry]])
+  source.getSession = (id) => entries.get(id) ?? null
   const directory = join(root, 'signals')
   const pushes = []
   const warnings = []
@@ -42,18 +43,19 @@ function fixture(t) {
     if (relay) t.after(() => relay.stop())
     return relay
   }
-  const event = (event, data = {}, previousDeclaredStatus, liveDeclaration) =>
-    source.emit('session_event', { sessionId: SESSION_ID, event, data, previousDeclaredStatus, liveDeclaration })
-  const declared = (state, details = {}, previous) => {
+  const event = (event, data = {}, previousDeclaredStatus, liveDeclaration, sessionId = SESSION_ID) =>
+    source.emit('session_event', { sessionId, event, data, previousDeclaredStatus, liveDeclaration })
+  const declared = (state, details = {}, previous, sessionId) => {
     const declaredStatus = { state, updatedAt: now, ...details }
-    event('session_status', { declaredStatus }, previous, true)
+    event('session_status', { declaredStatus }, previous, true, sessionId)
     return declaredStatus
   }
   const files = (dir) => existsSync(join(directory, dir)) ? readdirSync(join(directory, dir)) : []
   const records = (dir) => files(dir).map(file => JSON.parse(readFileSync(join(directory, dir, file), 'utf8')))
   t.after(() => rmSync(root, { recursive: true, force: true }))
   return {
-    start, entry, source, event, declared, directory, pushes, warnings, files, records, getPushManager, logger,
+    start, entry, entries, source, event, declared, directory, pushes, warnings, files, records, getPushManager, logger,
+    now: () => now,
     advance: ms => { now += ms },
     configurePush: value => { pushConfigured = value },
     setPushResult: value => { nextPushResult = value },
@@ -450,21 +452,23 @@ test('a persistent provider restart invalidates a blocker without a terminal err
 
 test('a recovered provider and a replacement after restore failure invalidate queued blockers', async (t) => {
   const f = fixture(t)
+  const restoredId = 'b'.repeat(32)
   const attempts = []
   f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
     attempts.push(signal.state)
     return { outcome: 'rate-limited', retryAt: Date.now() + 60000 }
   })
   f.event('error', { recoverable: false })
-  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '1'.repeat(32))
+  f.source.emit('session_restore_failed', { sessionId: restoredId, cwd: '/sample-project' }, '1'.repeat(32))
   await setImmediate()
   assert.deepEqual(attempts, ['blocked', 'blocked'])
   assert.equal(f.files('outbox').length, 2)
 
   f.event('ready')
   // A replacement can still be warming up when session_created arrives.
-  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '2'.repeat(32))
-  f.source.emit('session_created', { sessionId: SESSION_ID })
+  f.source.emit('session_restore_failed', { sessionId: restoredId, cwd: '/sample-project' }, '2'.repeat(32))
+  f.entries.set(restoredId, { ...f.entry })
+  f.source.emit('session_created', { sessionId: restoredId })
   f.declared('done') // Schedule a drain without waiting for the normal interval.
   await setImmediate()
   assert.deepEqual(attempts, ['blocked', 'blocked', 'finished'])
@@ -696,4 +700,188 @@ test('a pending Gmail request allows later notices and local retries to finish',
   await setImmediate()
   assert.deepEqual(f.files('completed'), [first], 'mail completion retained the local progress saved during the request')
   assert.equal(f.files('outbox').length, 1)
+})
+
+test('Gmail uses the existing single slot for the most urgent eligible session', async (t) => {
+  const f = fixture(t)
+  const blockedId = 'b'.repeat(32)
+  const urgentId = 'c'.repeat(32)
+  for (const id of [blockedId, urgentId]) f.entries.set(id, { ...f.entry })
+  const deliveries = []
+  let slotUsed = false
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    if (slotUsed) return { outcome: 'rate-limited', retryAt: 0 }
+    slotUsed = true
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  const done = f.declared('done')
+  const blocked = f.declared('blocked', {}, undefined, blockedId)
+  f.declared('blocked', { decision: 'A fixture decision' }, undefined, urgentId)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris'])
+
+  slotUsed = false
+  f.declared('blocked', blocked, undefined, blockedId)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris', 'blocked'])
+  slotUsed = false
+  f.declared('done', done)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris', 'blocked', 'finished'])
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('the newest queued email for a session wins after restart, including tied event times', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, ...GMAIL })
+  f.declared('blocked', { decision: 'Prior decision' })
+  f.declared('done')
+  before.stop()
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['finished'])
+  assert.deepEqual(f.records('codex-indy').map(notice => notice.state).sort(), ['finished', 'needs-chris'])
+  assert.equal(f.pushes.length, 1)
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('a done declaration with a new decision retains the urgent email', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done', { decision: 'A pending fixture decision' })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris'])
+  assert.deepEqual(f.records('codex-indy').map(notice => notice.state).sort(), ['finished', 'needs-chris'])
+  assert.equal(f.pushes.length, 1)
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('an expired blocker still supersedes older queued email at boot', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, ...GMAIL })
+  const first = f.declared('done')
+  f.advance(1)
+  f.declared('blocked', {}, first)
+  before.stop()
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  await setImmediate()
+  assert.deepEqual(deliveries, [])
+  assert.deepEqual(f.records('codex-indy').map(notice => notice.state), ['finished'])
+  assert.equal(f.files('completed').length, 2)
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('a newer email supersedes a matching session while the older Gmail attempt prepares', async (t) => {
+  const f = fixture(t)
+  const preparing = Promise.withResolvers()
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal, { isCurrent }) => {
+    if (signal.state === 'finished') await preparing.promise
+    if (!isCurrent()) return { outcome: 'superseded' }
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done')
+  await setImmediate()
+  f.advance(1)
+  const newer = f.declared('blocked', { decision: 'Fixture decision' })
+  await setImmediate()
+  preparing.resolve()
+  await setImmediate()
+  assert.deepEqual(deliveries, [])
+  f.declared('blocked', newer)
+  await setImmediate()
+  assert.deepEqual(deliveries, ['needs-chris'])
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('an urgent notice queued during routine authentication gets the available send slot', async (t) => {
+  const f = fixture(t)
+  const urgentId = 'b'.repeat(32)
+  f.entries.set(urgentId, { ...f.entry })
+  const preparing = Promise.withResolvers()
+  const sent = []
+  const preparingStates = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal, { isCurrent }) => {
+    preparingStates.push(signal.state)
+    if (signal.state === 'finished') await preparing.promise
+    if (!isCurrent()) return { outcome: 'superseded' }
+    if (sent.length) return { outcome: 'rate-limited', retryAt: Date.now() + 600_000 }
+    sent.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done')
+  await setImmediate()
+  assert.deepEqual(preparingStates, ['finished'])
+  f.declared('blocked', { decision: 'A fixture decision' }, undefined, urgentId)
+  preparing.resolve()
+  await setImmediate()
+  await setImmediate()
+  assert.deepEqual(sent, ['needs-chris'])
+  assert.equal(f.records('outbox')[0].payload.state, 'finished')
+})
+
+test('a retry becoming eligible during authentication gets the next window before routine mail', async (t) => {
+  const f = fixture(t)
+  const urgentId = 'b'.repeat(32)
+  f.entries.set(urgentId, { ...f.entry })
+  const nextWindow = f.now() + 100
+  const preparing = Promise.withResolvers()
+  const wentToGmail = []
+  const attempts = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal, { isCurrent }) => {
+    attempts.push(signal.state)
+    if (signal.state === 'finished') await preparing.promise
+    if (!isCurrent(f.now())) return { outcome: 'superseded' }
+    if (f.now() < nextWindow || wentToGmail.length) return { outcome: 'rate-limited', retryAt: nextWindow + (wentToGmail.length ? 600_000 : 0) }
+    wentToGmail.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  const urgent = f.declared('blocked', { decision: 'A fixture decision' }, undefined, urgentId)
+  await setImmediate()
+  assert.deepEqual(attempts, ['needs-chris'])
+  f.declared('done')
+  f.declared('blocked', urgent, undefined, urgentId)
+  await setImmediate()
+  assert.deepEqual(attempts, ['needs-chris', 'finished'])
+  f.advance(100)
+  preparing.resolve()
+  await setImmediate()
+  await setImmediate()
+  assert.deepEqual(wentToGmail, ['needs-chris'])
+  assert.equal(f.records('outbox')[0].payload.state, 'finished')
+})
+
+test('an overdue urgent send failure does not spin an immediate retry loop', async (t) => {
+  const f = fixture(t)
+  const urgentId = 'b'.repeat(32)
+  f.entries.set(urgentId, { ...f.entry })
+  const retryAt = f.now() + 100
+  const attempts = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    attempts.push(signal.state)
+    if (signal.state === 'finished') return { outcome: 'accepted' }
+    if (f.now() < retryAt) return { outcome: 'rate-limited', retryAt }
+    throw new Error('Simulated send-slot file failure')
+  })
+  f.declared('blocked', { decision: 'A fixture decision' }, undefined, urgentId)
+  await setImmediate()
+  f.advance(100)
+  f.declared('done')
+  for (let pass = 0; pass < 3; pass++) await setImmediate()
+  assert.deepEqual(attempts, ['needs-chris', 'needs-chris', 'finished'])
+  assert.deepEqual(f.records('outbox').map(job => job.payload.state), ['needs-chris'])
 })

@@ -95,7 +95,9 @@ if (typeof mock.module !== 'function') {
       resolvedBinary = process.execPath
       const session = createSession()
       const admissions = []
+      const confirmations = []
       session.on('error', () => {})
+      session.on('ready', (_data, info) => confirmations.push(info?.startupConfirmed !== false))
       session._pendingQueue.push({
         prompt: 'queued while starting',
         attachments: [],
@@ -111,6 +113,9 @@ if (typeof mock.module !== 'function') {
 
       assert.equal(session._pendingQueue.length, 0)
       assert.deepEqual(admissions, [{ status: 'accepted', delivery: 'dispatch_started' }])
+      assert.deepEqual(confirmations, [false], 'OS spawn is client readiness, not proof of resume')
+      session._handleEvent({ type: 'system', subtype: 'init', session_id: 'fixture-cli-conversation' })
+      assert.deepEqual(confirmations, [false, true], 'Claude init confirms provider readiness')
       assert.equal(
         await destroyAndWaitForChildClose(session),
         true,
