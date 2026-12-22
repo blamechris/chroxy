@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
+import { canonicalProjectForCwd } from '@chroxy/protocol/project'
 import { canonicalPath, sameDir } from '../config-dir.js'
 import { readBoundedJson, writeFileAtomic } from '../utils/small-file.js'
 import { resolveGmailSignalRoute, validateSessionSignalRelayConfig } from './session-signals-config.js'
@@ -165,29 +166,34 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   let gmailDraining = false
   let stopped = false
   let nextGmailWarningAt = 0
-  const enqueue = (sessionId, entry, state, source, { time = now(), push = false } = {}) => {
+  const enqueue = (sessionId, entry, state, source, { time = now(), push = false, startFailure = false } = {}) => {
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || !entry || !Number.isFinite(time)) return
     try {
       const key = createHash('sha256').update(JSON.stringify([sessionId, state, source])).digest('hex') + '.json'
       if (existsSync(join(completed, key))) return
       const cwd = entry.worktreeRepoDir || entry.cwd
-      const project = typeof cwd === 'string' ? basename(cwd) : null
+      const folder = typeof cwd === 'string' ? basename(cwd) : null
       const fallbackName = `Session ${sessionId.slice(0, 8)}`
       const payload = {
         sessionName: signalLabel(shareNames.has(entry.name) ? entry.name : null, fallbackName),
-        folder: signalLabel(project, 'Folder withheld'),
+        folder: signalLabel(folder, 'Folder withheld'),
         state,
         time: new Date(time).toISOString(),
         sessionId,
       }
       const chosenName = entry.nameOrigin === 'explicit' || entry.nameOrigin === 'project' ? entry.name : null
+      const emailLabels = gmailRouteId && gmailEnabled
+        ? gmailLabels(canonicalProjectForCwd(cwd)?.label ?? folder, chosenName, sessionId)
+        : undefined
       const published = publishSignalFile(join(pending, key), {
         payload, push, indyRoute, gmail: gmailEnabled, gmailRoute: gmailEnabled ? gmailRouteId : null,
-        ...(gmailRouteId && gmailEnabled ? { emailLabels: gmailLabels(project, chosenName, sessionId) } : {}),
+        emailLabels,
         agents: Object.fromEntries([...agentMailboxes.keys()].map(id => [id, false])), attempts: 0, retryAt: 0,
       })
-      if (published && state === 'blocked') {
-        liveBlocks.set(key, { sessionId, declaration: source[0] === 'declaration', entry: new WeakRef(entry) })
+      if (state === 'blocked' && (published || (startFailure && liveBlocks.has(key)))) {
+        liveBlocks.set(key, {
+          sessionId, kind: startFailure ? 'start-failure' : source[0], incident: source[1], entry: new WeakRef(entry),
+        })
       }
       if (!immediate) immediate = setImmediate(() => { immediate = null; drain() }).unref()
     } catch {
@@ -201,20 +207,19 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     enqueue(sessionId, sessionManager.getSession(sessionId), 'needs-chris', ['intervention', id], { push })
   }
 
-  const onProviderStopped = (sessionId, entry) => {
+  const onProviderStopped = (sessionId, entry, options) => {
     if (!entry) return
     let incident = providerIncidents.get(entry)
     if (!incident) {
       incident = randomUUID()
       providerIncidents.set(entry, incident)
     }
-    enqueue(sessionId, entry, 'blocked', ['provider-stopped', incident])
+    enqueue(sessionId, entry, 'blocked', ['provider-stopped', incident], options)
   }
 
-  function clearBlocks(sessionId, { declarationsOnly = false, keepEntry } = {}) {
+  function clearBlocks(sessionId, matches) {
     for (const [key, block] of liveBlocks) {
-      if (block.sessionId === sessionId && (!keepEntry || block.entry.deref() !== keepEntry) &&
-          (!declarationsOnly || block.declaration)) {
+      if (block.sessionId === sessionId && (!matches || matches(block))) {
         liveBlocks.delete(key)
       }
     }
@@ -226,7 +231,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       const time = status?.updatedAt
       const entry = sessionManager.getSession(sessionId)
       if (!entry || liveDeclaration !== true || !Number.isFinite(time) || time < relayStartedAt) return
-      if (status.decision || !isBlocked(status)) clearBlocks(sessionId, { declarationsOnly: true })
+      if (status.decision || !isBlocked(status)) clearBlocks(sessionId, block => block.kind === 'declaration')
       const source = ['declaration', time, previous?.updatedAt]
       if (status.decision && status.decision !== previous?.decision) {
         enqueue(sessionId, entry, 'needs-chris', source, { time, push: true })
@@ -257,12 +262,20 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   }
 
   const onRestoreFailed = (entry, failureId, details) => {
-    if (!details?.replayed) enqueue(entry.sessionId, { ...entry, ...details }, 'blocked', ['restore-failed', failureId])
+    if (details?.replayed) return
+    clearBlocks(entry.sessionId, block => block.kind === 'restore-failed' && block.incident !== failureId)
+    enqueue(entry.sessionId, { ...entry, ...details }, 'blocked', ['restore-failed', failureId])
   }
   const onStartFailed = (entry) =>
-    onProviderStopped(entry.sessionId, sessionManager.getSession(entry.sessionId) ?? entry)
-  const onSessionCreated = ({ sessionId }) =>
-    clearBlocks(sessionId, { keepEntry: sessionManager.getSession(sessionId) })
+    onProviderStopped(entry.sessionId, sessionManager.getSession(entry.sessionId) ?? entry, { startFailure: true })
+  const onSessionCreated = ({ sessionId }) => {
+    const entry = sessionManager.getSession(sessionId)
+    clearBlocks(sessionId, block => block.entry.deref() !== entry)
+  }
+  // Restart from the dashboard creates a new ID and then destroys the old one.
+  // A failed start also destroys its entry, but that failure is itself the notice.
+  const onSessionDestroyed = ({ sessionId }) =>
+    clearBlocks(sessionId, block => block.kind !== 'start-failure')
 
   function drain() {
     if (stopped) return
@@ -427,6 +440,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   sessionManager.on('session_restore_failed', onRestoreFailed)
   sessionManager.on('session_create_failed', onStartFailed)
   sessionManager.on('session_created', onSessionCreated)
+  sessionManager.on('session_destroyed', onSessionDestroyed)
   const timer = setInterval(drain, DELIVERY_INTERVAL_MS).unref()
   immediate = setImmediate(() => { immediate = null; drain() }).unref()
 
@@ -440,6 +454,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       sessionManager.off('session_restore_failed', onRestoreFailed)
       sessionManager.off('session_create_failed', onStartFailed)
       sessionManager.off('session_created', onSessionCreated)
+      sessionManager.off('session_destroyed', onSessionDestroyed)
       liveBlocks.clear()
     },
   }

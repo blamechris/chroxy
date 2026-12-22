@@ -326,6 +326,25 @@ test('Gmail shares only safe project labels and names with deliberate provenance
   assert.ok(deliveries.every(signal => Object.keys(signal).sort().join(',') === 'project,sessionName,state,time'))
 })
 
+test('Gmail identifies the repository when a session starts in a subdirectory', async (t) => {
+  const f = fixture(t)
+  const repo = f.entry.cwd
+  mkdirSync(join(repo, '.git'), { recursive: true })
+  writeFileSync(join(repo, '.git', 'HEAD'), 'ref: refs/heads/main\n')
+  f.entry.cwd = join(repo, 'internal-folder')
+  mkdirSync(f.entry.cwd)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done')
+  await setImmediate()
+  assert.equal(deliveries[0].project, 'sample-project')
+  assert.equal(deliveries[0].sessionName, 'sample-project aaaaaaaa')
+  assert.equal(f.records('codex-indy')[0].folder, 'internal-folder')
+})
+
 test('a legacy Gmail job falls back without relaying its old display title', async (t) => {
   const f = fixture(t)
   const before = f.start({ enabled: true, ...GMAIL })
@@ -424,11 +443,40 @@ test('a blocker can be invalidated while the Gmail sender is preparing to send',
   f.event('error', { recoverable: false })
   await setImmediate()
   assert.deepEqual(checks, [true])
-  f.event('ready')
+  f.source.emit('session_created', { sessionId: 'b'.repeat(32) })
+  f.source.emit('session_destroyed', { sessionId: SESSION_ID })
   resolve()
   await setImmediate()
   assert.deepEqual(checks, [true, false])
   assert.equal(f.files('outbox').length, 0)
+})
+
+test('a failed start remains actionable after teardown of its session', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.event('respawn_exhausted')
+  f.source.emit('session_create_failed', { sessionId: SESSION_ID })
+  f.source.emit('session_destroyed', { sessionId: SESSION_ID })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['blocked'])
+})
+
+test('a new failed retry supersedes an earlier restore failure still waiting for delivery', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.sessionName)
+    return { outcome: 'accepted' }
+  })
+  const failure = { sessionId: SESSION_ID, cwd: '/sample-project' }
+  f.source.emit('session_restore_failed', { ...failure, name: 'First failure' }, '1'.repeat(32), { nameOrigin: 'explicit' })
+  f.source.emit('session_restore_failed', { ...failure, name: 'Latest failure' }, '2'.repeat(32), { nameOrigin: 'explicit' })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['Latest failure'])
 })
 
 test('a pre-opt-in outbox entry stays in the local Claude stub', async (t) => {
