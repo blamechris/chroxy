@@ -506,8 +506,8 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     if (candidate.superseded || candidate.deferred || !isCurrent(candidate.key, candidate.job)) return false
     const rank = GMAIL_PRIORITY[candidate.job.payload.state]
     for (const other of activeMail.values()) {
-      if (!other.job.claude && !other.superseded && !other.deferred &&
-          other.job.gmailRetryAt > 0 && other.job.gmailRetryAt <= at &&
+      if (other.waitingForRetry && !other.job.claude && !other.superseded && !other.deferred &&
+          other.job.gmailRetryAt <= at &&
           GMAIL_PRIORITY[other.job.payload.state] < rank && isCurrent(other.key, other.job)) {
         // An urgent retry became eligible during the scan or credential
         // refresh. Re-select at the same window boundary as the sender.
@@ -532,7 +532,11 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       return saveProgress(key, job)
     }
     const at = now()
-    if (job.gmailRetryAt > at || !canSendMail(candidate, at)) return
+    if (job.gmailRetryAt > at) {
+      candidate.waitingForRetry = true
+      return
+    }
+    if (!canSendMail(candidate, at)) return
     const { payload } = job
     const result = await sendGmail(key.slice(0, -'.json'.length), {
       ...job.emailLabels,
@@ -546,6 +550,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     if (!isCurrent(key, current)) return finishJob(key)
     current.gmailRetryAt = result.retryAt ?? 0
     current.claude = candidate.superseded || ['accepted', 'previously-accepted', 'unconfirmed'].includes(result.outcome)
+    candidate.waitingForRetry = result.outcome === 'rate-limited' && Number.isFinite(result.retryAt) && result.retryAt > 0
     candidate.job = current
     saveProgress(key, current)
     if (result.outcome === 'unconfirmed') {

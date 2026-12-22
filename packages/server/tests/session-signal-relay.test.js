@@ -864,3 +864,24 @@ test('a retry becoming eligible during authentication gets the next window befor
   assert.deepEqual(wentToGmail, ['needs-chris'])
   assert.equal(f.records('outbox')[0].payload.state, 'finished')
 })
+
+test('an overdue urgent send failure does not spin an immediate retry loop', async (t) => {
+  const f = fixture(t)
+  const urgentId = 'b'.repeat(32)
+  f.entries.set(urgentId, { ...f.entry })
+  const retryAt = f.now() + 100
+  const attempts = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    attempts.push(signal.state)
+    if (signal.state === 'finished') return { outcome: 'accepted' }
+    if (f.now() < retryAt) return { outcome: 'rate-limited', retryAt }
+    throw new Error('Simulated send-slot file failure')
+  })
+  f.declared('blocked', { decision: 'A fixture decision' }, undefined, urgentId)
+  await setImmediate()
+  f.advance(100)
+  f.declared('done')
+  for (let pass = 0; pass < 3; pass++) await setImmediate()
+  assert.deepEqual(attempts, ['needs-chris', 'needs-chris', 'finished'])
+  assert.deepEqual(f.records('outbox').map(job => job.payload.state), ['needs-chris'])
+})
