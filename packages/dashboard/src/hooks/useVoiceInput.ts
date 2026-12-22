@@ -32,7 +32,6 @@ import type { VoiceInputMode } from '@chroxy/store-core'
 
 interface TranscriptionPayload {
   text: string
-  is_final: boolean
 }
 
 interface ErrorPayload {
@@ -259,9 +258,6 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
       await subscribe<TranscriptionPayload>('voice_transcription', (e) => {
         if (discardNativeTranscriptRef.current) return
         setTranscript(e.payload.text)
-        if (e.payload.is_final) {
-          setIsRecording(false)
-        }
       })
 
       await subscribe<ErrorPayload>('voice_error', (e) => {
@@ -273,15 +269,13 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
         // likewise dropped. Genuine failures (permission denied, mic gone,
         // helper crash) still surface: they arrive without a preceding user
         // stop and carry a non-benign message.
-        if (userStoppedRef.current || isBenignVoiceError(e.payload.message)) {
-          setIsRecording(false)
-          return
-        }
+        if (userStoppedRef.current || isBenignVoiceError(e.payload.message)) return
         setError(e.payload.message)
-        setIsRecording(false)
       })
 
       await subscribe<void>('voice_stopped', () => {
+        // The mic is ready again only after the helper exits. Final text and
+        // errors can arrive before the stop event, while that slot is busy.
         nativeStartRef.current = null
         setIsRecording(false)
       })

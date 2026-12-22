@@ -165,16 +165,19 @@ describe('useVoiceInput', () => {
       expect(result.current.isRecording).toBe(true)
     })
 
-    it('updates transcript from voice_transcription event payload', async () => {
+    it('keeps the final transcript and waits for the native helper to exit before becoming ready', async () => {
       const { result } = renderHook(() => useVoiceInput())
-
       await waitFor(() => expect(result.current.isAvailable).toBe(true))
+      act(() => result.current.start())
 
-      act(() => {
-        emit('voice_transcription', { text: 'hello world', is_final: false })
-      })
-
+      act(() => emit('voice_transcription', { text: 'hello world', is_final: true }))
       expect(result.current.transcript).toBe('hello world')
+      expect(result.current.isRecording).toBe(true)
+      act(() => emit('voice_stopped'))
+      expect(result.current.isRecording).toBe(false)
+      expect(result.current.transcript).toBe('hello world')
+      act(() => result.current.start())
+      expect(mockInvoke.mock.calls.filter(([command]) => command === 'start_voice_input')).toHaveLength(2)
     })
 
     it('clears the native transcript and stops even when the start command is pending', async () => {
@@ -228,6 +231,8 @@ describe('useVoiceInput', () => {
       act(() => { result.current.start() })
       act(() => { emit('voice_error', { message: 'Speech recognizer not available' }) })
       expect(result.current.error).toBe('Speech recognizer not available')
+      expect(result.current.isRecording).toBe(true)
+      act(() => emit('voice_stopped'))
       expect(result.current.isRecording).toBe(false)
     })
 
@@ -239,6 +244,7 @@ describe('useVoiceInput', () => {
       act(() => { result.current.stop() })
       act(() => { emit('voice_error', { message: 'Recognition request was canceled' }) })
       expect(result.current.error).toBeNull()
+      act(() => emit('voice_stopped'))
       expect(result.current.isRecording).toBe(false)
     })
 
@@ -249,6 +255,7 @@ describe('useVoiceInput', () => {
       // no stop() yet — the message itself is benign
       act(() => { emit('voice_error', { message: 'No speech detected' }) })
       expect(result.current.error).toBeNull()
+      act(() => emit('voice_stopped'))
       expect(result.current.isRecording).toBe(false)
     })
   })
