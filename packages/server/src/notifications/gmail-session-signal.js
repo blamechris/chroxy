@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto'
 import { readdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { readBoundedJson, writeFileAtomic } from '../utils/small-file.js'
-import { createGmailSignalKeychain, GMAIL_SEND_SCOPE, gmailAccount } from './gmail-signal-keychain.js'
+import { createGmailSignalKeychain, GMAIL_SEND_SCOPE } from './gmail-signal-keychain.js'
 import { privateSignalDirectory, publishSignalFile, signalLabel } from './session-signal-files.js'
+import { resolveGmailSignalRoute } from './session-signals-config.js'
 
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token'
 const GMAIL_API_ROOT = 'https://gmail.googleapis.com/gmail/v1/users/'
@@ -39,9 +40,8 @@ function refreshGmailToken(credential, fetchImpl) {
   }, fetchImpl)
 }
 
-function gmailSignalMessage(account, eventId, signal, test) {
-  const address = gmailAccount(account)
-  if (!address || !EVENT_ID.test(eventId) || !STATES.has(signal?.state) ||
+function gmailSignalMessage({ sender, recipient }, eventId, signal, test) {
+  if (!EVENT_ID.test(eventId) || !STATES.has(signal?.state) ||
       typeof signal.time !== 'string' || !Number.isFinite(Date.parse(signal.time))) return null
   const time = new Date(signal.time)
   const metadata = {
@@ -54,8 +54,8 @@ function gmailSignalMessage(account, eventId, signal, test) {
   const body = Buffer.from(JSON.stringify(metadata, null, 2) + '\n').toString('base64').match(/.{1,76}/g).join('\r\n')
   const subject = test ? 'Test' : signal.state
   const message = [
-    `From: ${address}`,
-    `To: ${address}`,
+    `From: ${sender}`,
+    `To: ${recipient}`,
     `Subject: ${GMAIL_SUBJECT_PREFIX} ${subject}`,
     `Date: ${time.toUTCString()}`,
     `Message-ID: <${eventId}@chroxy.local>`,
@@ -70,8 +70,9 @@ function gmailSignalMessage(account, eventId, signal, test) {
 }
 
 export function createGmailSignalSender({
-  directory, keychain = createGmailSignalKeychain(), fetchImpl = fetch, now = Date.now,
+  directory, gmailSender, gmailRecipient, keychain = createGmailSignalKeychain(), fetchImpl = fetch, now = Date.now,
 }) {
+  const route = resolveGmailSignalRoute({ gmailSender, gmailRecipient })
   const stateDir = join(directory, 'gmail')
   const slots = join(stateDir, 'slots')
   const receipts = join(stateDir, 'receipts')
@@ -79,6 +80,7 @@ export function createGmailSignalSender({
 
   return async function sendSignal(eventId, signal, { test = false } = {}) {
     if (typeof eventId !== 'string' || !EVENT_ID.test(eventId)) throw new Error('Invalid signal event ID')
+    if (!route) return { outcome: 'route-unavailable' }
     for (const path of [directory, stateDir, slots, receipts]) privateSignalDirectory(path)
     const receipt = join(receipts, `${eventId}.json`)
     const prior = readBoundedJson(receipt)
@@ -94,8 +96,8 @@ export function createGmailSignalSender({
     if (startedAt < authRetryAt) return { outcome: 'credential-unavailable', retryAt: authRetryAt }
 
     const credential = await keychain.read()
-    const raw = gmailSignalMessage(credential?.account, eventId, signal, test)
-    const token = credential && raw && await refreshGmailToken(credential, fetchImpl)
+    const raw = gmailSignalMessage(route, eventId, signal, test)
+    const token = credential?.account === route.sender && raw && await refreshGmailToken(credential, fetchImpl)
     if (!token) {
       authRetryAt = now() + GMAIL_SEND_INTERVAL_MS
       return { outcome: 'credential-unavailable', retryAt: authRetryAt }
@@ -116,7 +118,7 @@ export function createGmailSignalSender({
     // Gmail offers no send idempotency key. A timeout, 5xx or crash can land
     // after acceptance, so retain that claim for the operator to reconcile.
     try {
-      const response = await fetchImpl(`${GMAIL_API_ROOT}${encodeURIComponent(credential.account)}/messages/send`, {
+      const response = await fetchImpl(`${GMAIL_API_ROOT}${encodeURIComponent(route.sender)}/messages/send`, {
         method: 'POST', redirect: 'error',
         headers: { Authorization: `Bearer ${token.access_token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ raw }),
@@ -142,16 +144,19 @@ export function createGmailSignalSender({
   }
 }
 
-/** One accepted test per Keychain grant. A receipt for a replaced grant cannot
- * confirm the newly installed sender, and a revoked grant fails on refresh.
+/** One accepted test per Keychain grant and configured route. A receipt for
+ * another grant or recipient cannot confirm the current sender and recipient.
  */
 export async function sendGmailSignalTest({
-  directory, keychain = createGmailSignalKeychain(), fetchImpl = fetch, now = Date.now,
+  directory, gmailSender, gmailRecipient, keychain = createGmailSignalKeychain(), fetchImpl = fetch, now = Date.now,
 }) {
+  const route = resolveGmailSignalRoute({ gmailSender, gmailRecipient })
+  if (!route) return { outcome: 'route-unavailable' }
   const credential = await keychain.read()
-  if (!credential) return { outcome: 'credential-unavailable' }
-  const eventId = createHash('sha256').update(`chroxy-gmail-test:${credential.grantId}`).digest('hex')
-  const sendSignal = createGmailSignalSender({ directory, keychain: { read: () => credential }, fetchImpl, now })
+  if (credential?.account !== route.sender) return { outcome: 'credential-unavailable' }
+  const eventId = createHash('sha256').update(JSON.stringify(['chroxy-gmail-test', credential.grantId, route])).digest('hex')
+  const sendSignal = createGmailSignalSender({ directory, gmailSender, gmailRecipient,
+    keychain: { read: () => credential }, fetchImpl, now })
   const result = await sendSignal(eventId, {
     sessionName: 'Chroxy relay test', project: 'Chroxy', state: 'finished', time: new Date(now()).toISOString(),
   }, { test: true })

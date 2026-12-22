@@ -113,12 +113,12 @@ export function configPath(...segments) {
  * a path that does not exist yet still compares equal to its other spellings
  * (`/var` vs `/private/var`, a symlinked home). Never throws.
  */
-function canonicalPath(p) {
+export function canonicalPath(p, realpath = realpathSync) {
   let current = resolve(p)
   const tail = []
   for (;;) {
     try {
-      const real = realpathSync(current)
+      const real = realpath(current)
       return tail.length ? join(real, ...tail.reverse()) : real
     } catch {
       const parent = dirname(current)

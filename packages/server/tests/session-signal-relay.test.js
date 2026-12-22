@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -9,6 +9,7 @@ import { startSessionSignalRelay } from '../src/notifications/session-signal-rel
 import { PushNotificationHandler } from '../src/server-cli/push-notification-handler.js'
 
 const SESSION_ID = 'a'.repeat(32)
+const GMAIL = { claudeDelivery: 'gmail', gmailSender: 'relay.fixture@gmail.com', gmailRecipient: 'claude@example.invalid' }
 
 function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'chroxy-signal-relay-'))
@@ -253,18 +254,24 @@ test('a nonrecoverable provider error reports one blocker per incident outside s
   assert.ok(notices.every(notice => !JSON.stringify(notice).includes('private')))
 })
 
-test('Claude-only Gmail delivery starts from the durable job and keeps Indy and supplemental push quiet', async (t) => {
+test('Gmail is only for Claude and direct agent delivery and push stay active', async (t) => {
   const f = fixture(t)
   const deliveries = []
   f.start({
     enabled: true,
-    claudeDelivery: 'gmail',
+    ...GMAIL,
     claudeOnly: true,
+    agentMailboxDirs: [join(f.directory, 'agent-a'), join(f.directory, 'agent-b')],
     shareProjectNames: ['sample-project'],
-  }, () => async (id, signal) => {
-    assert.ok(f.files('outbox').includes(`${id}.json`))
-    deliveries.push({ id, signal })
-    return { outcome: 'accepted' }
+  }, (options) => {
+    assert.equal(options.gmailSender, GMAIL.gmailSender)
+    assert.equal(options.gmailRecipient, GMAIL.gmailRecipient)
+    return async (id, signal) => {
+      assert.ok(f.files('outbox').includes(`${id}.json`))
+      for (const mailbox of ['codex-indy', 'agent-a', 'agent-b']) assert.deepEqual(f.files(mailbox), [`${id}.json`])
+      deliveries.push({ id, signal })
+      return { outcome: 'accepted' }
+    }
   })
   const declaration = f.declared('blocked', { decision: 'private command' })
   assert.equal(deliveries.length, 0)
@@ -275,8 +282,9 @@ test('Claude-only Gmail delivery starts from the durable job and keeps Indy and 
     state: 'needs-chris', time: new Date(declaration.updatedAt).toISOString(),
   })
   assert.equal(f.files('claude-mail').length, 0)
-  assert.equal(f.files('codex-indy').length, 0)
-  assert.equal(f.pushes.length, 0)
+  assert.deepEqual(f.records('agent-a'), f.records('codex-indy'))
+  assert.deepEqual(f.records('agent-b'), f.records('codex-indy'))
+  assert.equal(f.pushes.length, 1)
   assert.equal(f.files('outbox').length, 0)
 })
 
@@ -285,10 +293,160 @@ test('a pre-opt-in outbox entry stays in the local Claude stub', async (t) => {
   const before = f.start()
   f.declared('done')
   before.stop()
-  f.start({ enabled: true, claudeDelivery: 'gmail', claudeOnly: true }, () => async () => {
+  f.start({ enabled: true, ...GMAIL, claudeOnly: true }, () => async () => {
     assert.fail('a stub job must not be sent as real email')
   })
   await setImmediate()
   assert.equal(f.files('claude-mail').length, 1)
-  assert.equal(f.files('codex-indy').length, 0)
+  assert.equal(f.files('codex-indy').length, 1)
+})
+
+test('missing Gmail settings leave local direct delivery active', async (t) => {
+  const f = fixture(t)
+  f.start({ enabled: true, claudeDelivery: 'gmail', agentMailboxDirs: [join(f.directory, 'agent-a')] },
+    () => assert.fail('unconfigured Gmail transport was created'))
+  f.declared('done')
+  await setImmediate()
+  assert.equal(f.files('codex-indy').length, 1)
+  assert.equal(f.files('agent-a').length, 1)
+  assert.deepEqual(f.files('claude-mail'), [])
+  assert.match(f.warnings[0], /requires an explicit sender and recipient/)
+})
+
+test('a mailbox under a filesystem alias cannot overlap relay state that has yet to be created', (t) => {
+  const f = fixture(t)
+  mkdirSync(f.directory)
+  const alias = join(f.directory, '..', 'alias')
+  symlinkSync(f.directory, alias, 'junction')
+  assert.equal(f.start({ enabled: true, agentMailboxDirs: [join(alias, 'completed')] }), null)
+  assert.equal(f.source.listenerCount('session_event'), 0)
+  assert.equal(existsSync(join(f.directory, 'completed')), false)
+})
+
+test('a new mailbox cannot alias reserved state by case on a case-insensitive volume', (t) => {
+  const f = fixture(t)
+  mkdirSync(join(f.directory, 'CaseProbe'), { recursive: true })
+  if (!existsSync(join(f.directory, 'caseprobe'))) return t.skip('this volume is case-sensitive')
+  assert.equal(f.start({ enabled: true, agentMailboxDirs: [join(f.directory, 'Completed')] }), null)
+  assert.equal(f.source.listenerCount('session_event'), 0)
+  assert.deepEqual(f.files('completed'), [])
+})
+
+test('a direct mailbox alias that moves during a run cannot redirect a pending notice', async (t) => {
+  const f = fixture(t)
+  const original = join(f.directory, '..', 'original')
+  const replacement = join(f.directory, '..', 'replacement')
+  const alias = join(f.directory, '..', 'alias')
+  mkdirSync(original)
+  mkdirSync(replacement)
+  symlinkSync(original, alias, 'junction')
+  f.start({ enabled: true, agentMailboxDirs: [join(alias, 'notices')] })
+  f.declared('done')
+  rmSync(alias)
+  symlinkSync(replacement, alias, 'junction')
+  await setImmediate()
+  assert.equal(existsSync(join(replacement, 'notices')), false)
+  assert.equal(f.files('codex-indy').length, 1)
+  assert.equal(f.files('outbox').length, 1)
+})
+
+test('changing Claude or agent destinations never redirects a pending notice', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, ...GMAIL, agentMailboxDirs: [join(f.directory, 'agent-a')] })
+  f.declared('done')
+  before.stop()
+  f.start({ enabled: true, ...GMAIL, gmailRecipient: 'new-claude@example.invalid', agentMailboxDirs: [join(f.directory, 'agent-b')] },
+    () => async () => assert.fail('a pending Gmail notice was redirected'))
+  await setImmediate()
+  assert.equal(f.files('codex-indy').length, 1)
+  assert.deepEqual(f.files('agent-a'), [])
+  assert.deepEqual(f.files('agent-b'), [])
+  assert.deepEqual(f.files('outbox'), [])
+})
+
+test('a changed Indy mailbox is used only by new notices', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, indyMailboxDir: join(f.directory, 'old-indy') })
+  f.declared('done')
+  before.stop()
+  f.start({ enabled: true, indyMailboxDir: join(f.directory, 'new-indy') })
+  await setImmediate()
+  assert.deepEqual(f.files('old-indy'), [])
+  assert.deepEqual(f.files('new-indy'), [])
+  assert.equal(f.files('claude-mail').length, 1)
+  f.advance(1)
+  f.declared('done')
+  await setImmediate()
+  assert.equal(f.files('new-indy').length, 1)
+})
+
+test('old unbound deliveries are never sent when new destinations are configured', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, ...GMAIL })
+  f.declared('done')
+  before.stop()
+  const [job] = f.records('outbox')
+  delete job.gmailRoute
+  delete job.indyRoute
+  writeFileSync(join(f.directory, 'outbox', f.files('outbox')[0]), JSON.stringify(job))
+  f.start({ enabled: true, ...GMAIL }, () => async () => assert.fail('unbound mail must not be sent'))
+  await setImmediate()
+  assert.deepEqual(f.files('codex-indy'), [])
+  assert.deepEqual(f.files('outbox'), [])
+})
+
+test('a Gmail cooldown does not delay a direct retry or replay direct delivery', async (t) => {
+  const f = fixture(t)
+  const agentPath = join(f.directory, 'agent-a')
+  const config = { enabled: true, ...GMAIL, agentMailboxDirs: [agentPath] }
+  let calls = 0
+  const makeSender = () => async () => { calls++; return { outcome: 'rate-limited', retryAt: Date.now() + 600_000 } }
+  const first = f.start(config, makeSender)
+  writeFileSync(agentPath, 'temporarily blocked')
+  f.declared('done')
+  await setImmediate()
+  first.stop()
+  assert.equal(calls, 1)
+  assert.equal(f.files('codex-indy').length, 1)
+  rmSync(join(f.directory, 'codex-indy', f.files('codex-indy')[0]))
+  rmSync(agentPath)
+  f.advance(5_001)
+  f.start(config, makeSender)
+  await setImmediate()
+  assert.equal(f.files('agent-a').length, 1)
+  assert.deepEqual(f.files('codex-indy'), [], 'the consumed Indy file was not published twice')
+  assert.equal(calls, 1, 'Gmail stayed in its cooldown')
+})
+
+test('a pending Gmail request allows later notices and local retries to finish', async (t) => {
+  const f = fixture(t)
+  const agentPath = join(f.directory, 'agent-a')
+  let finishGmail
+  const pendingGmail = new Promise(resolve => { finishGmail = resolve })
+  const gmailEvents = []
+  f.start({ enabled: true, ...GMAIL, agentMailboxDirs: [agentPath] }, () => (id) => {
+    gmailEvents.push(id)
+    return pendingGmail
+  })
+  t.after(() => finishGmail({ outcome: 'accepted' }))
+  writeFileSync(agentPath, 'temporarily blocked')
+  f.declared('done')
+  await setImmediate()
+  assert.equal(gmailEvents.length, 1)
+  const first = `${gmailEvents[0]}.json`
+  assert.deepEqual(f.files('codex-indy'), [first])
+
+  rmSync(agentPath)
+  f.advance(5_001)
+  f.declared('blocked', { decision: 'private decision' })
+  await setImmediate()
+  assert.equal(f.files('codex-indy').length, 2)
+  assert.deepEqual(f.files('agent-a'), f.files('codex-indy'))
+  assert.equal(f.pushes.length, 1)
+  assert.equal(gmailEvents.length, 1)
+
+  finishGmail({ outcome: 'accepted' })
+  await setImmediate()
+  assert.deepEqual(f.files('completed'), [first], 'mail completion retained the local progress saved during the request')
+  assert.equal(f.files('outbox').length, 1)
 })

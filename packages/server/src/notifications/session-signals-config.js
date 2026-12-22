@@ -1,17 +1,42 @@
 import { isAbsolute } from 'node:path'
 
 export const SIGNAL_LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._()-]{0,79}$/u
+const LOCAL_MAILBOX = /^[a-z0-9_+-]+(?:\.[a-z0-9_+-]+)*$/i
+const MAIL_DOMAIN = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/i
 
-export function validateSessionSignalsConfig(value) {
+export function gmailAccount(value) {
+  if (typeof value !== 'string' || /[^\x21-\x7e]/.test(value) || !/^[a-z0-9][a-z0-9.]{0,62}@gmail\.com$/i.test(value)) return null
+  return value.toLowerCase()
+}
+
+export function resolveGmailSignalRoute(value) {
+  const sender = gmailAccount(value?.gmailSender)
+  const recipient = value?.gmailRecipient
+  if (!sender || typeof recipient !== 'string' || recipient.length > 254 || /[^\x21-\x7e]/.test(recipient)) return null
+  const [local, domain, extra] = recipient.split('@')
+  if (extra !== undefined || !domain || local.length > 64 || !LOCAL_MAILBOX.test(local) || !MAIL_DOMAIN.test(domain)) return null
+  return { sender, recipient: `${local}@${domain.toLowerCase()}` }
+}
+
+function isMailboxDirectory(path) {
+  return typeof path === 'string' && isAbsolute(path) && !path.includes('\0')
+}
+
+export function validateSessionSignalRelayConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return 'expected an object'
-  if (Object.keys(value).some(key => !['enabled', 'indyMailboxDir', 'shareSessionNames', 'shareProjectNames', 'claudeDelivery', 'claudeOnly'].includes(key))) {
-    return 'supported keys are enabled, indyMailboxDir, shareSessionNames, shareProjectNames, claudeDelivery and claudeOnly'
+  if (Object.keys(value).some(key => !['enabled', 'indyMailboxDir', 'agentMailboxDirs', 'shareSessionNames',
+    'shareProjectNames', 'claudeDelivery', 'claudeOnly', 'gmailSender', 'gmailRecipient'].includes(key))) {
+    return 'unsupported session signal setting'
   }
   if (value.enabled !== undefined && typeof value.enabled !== 'boolean') return 'enabled must be a boolean'
-  if (value.indyMailboxDir !== undefined &&
-      (typeof value.indyMailboxDir !== 'string' || !isAbsolute(value.indyMailboxDir) || value.indyMailboxDir.includes('\0'))) {
+  if (value.indyMailboxDir !== undefined && !isMailboxDirectory(value.indyMailboxDir)) {
     return 'indyMailboxDir must be an absolute local directory'
   }
+  if (value.agentMailboxDirs !== undefined && (!Array.isArray(value.agentMailboxDirs) ||
+      value.agentMailboxDirs.length > 32 || !value.agentMailboxDirs.every(isMailboxDirectory))) {
+    return 'agentMailboxDirs must contain up to 32 absolute local directories'
+  }
+  // Accept existing config files, but delivery is now selected per recipient.
   if (value.claudeOnly !== undefined && typeof value.claudeOnly !== 'boolean') return 'claudeOnly must be a boolean'
   if (value.claudeDelivery !== undefined && !['stub', 'gmail'].includes(value.claudeDelivery)) {
     return 'claudeDelivery must be stub or gmail'
@@ -23,5 +48,13 @@ export function validateSessionSignalsConfig(value) {
       return `${key} must contain up to 100 short labels`
     }
   }
+  return null
+}
+
+export function validateSessionSignalsConfig(value) {
+  const invalid = validateSessionSignalRelayConfig(value)
+  if (invalid) return invalid
+  if ((value.claudeDelivery === 'gmail' || value.gmailSender !== undefined || value.gmailRecipient !== undefined) &&
+      !resolveGmailSignalRoute(value)) return 'Gmail requires an explicit gmailSender account and one valid gmailRecipient address'
   return null
 }

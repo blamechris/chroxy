@@ -1,16 +1,12 @@
 import { execFile, spawnSync } from 'node:child_process'
 import { promisify } from 'node:util'
+import { gmailAccount } from './session-signals-config.js'
 
 export const GMAIL_SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send'
 const SERVICE = 'com.chroxy.session-signal-gmail'
 const ACCOUNT = 'sender'
 const SECURITY = '/usr/bin/security'
 const KEYCHAIN_TIMEOUT_MS = 7_000
-
-export function gmailAccount(value) {
-  if (typeof value !== 'string' || !/^[a-z0-9][a-z0-9.]{0,62}@gmail\.com$/i.test(value)) return null
-  return value.toLowerCase()
-}
 
 function credentialShape(value) {
   const account = gmailAccount(value?.account)

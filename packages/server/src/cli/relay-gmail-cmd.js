@@ -1,13 +1,15 @@
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { once } from 'node:events'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createInterface } from 'node:readline/promises'
 import { Writable } from 'node:stream'
 import { promisify } from 'node:util'
 import { configPath } from '../config-dir.js'
-import { createGmailSignalKeychain, GMAIL_SEND_SCOPE, gmailAccount, gmailKeychainAvailable } from '../notifications/gmail-signal-keychain.js'
+import { createGmailSignalKeychain, GMAIL_SEND_SCOPE, gmailKeychainAvailable } from '../notifications/gmail-signal-keychain.js'
 import { exchangeGmailToken, sendGmailSignalTest } from '../notifications/gmail-session-signal.js'
+import { gmailAccount, resolveGmailSignalRoute } from '../notifications/session-signals-config.js'
 
 const CONSENT_URL = 'https://accounts.google.com/o/oauth2/v2/auth'
 const CALLBACK = '/oauth2/callback'
@@ -123,14 +125,28 @@ const authorizationMessages = {
   stored: 'Verified the send-only Gmail grant in macOS Keychain.',
 }
 
-export function registerRelayGmailCommand(program) {
+export function registerRelayGmailCommand(program, {
+  authorize = authorizeRelayGmail, testSignal = sendGmailSignalTest, keychainAvailable = gmailKeychainAvailable,
+} = {}) {
   const gmail = program.command('relay').description('Manage session signal delivery')
     .command('gmail').description('Manage the send-only Gmail relay transport')
-  gmail.command('authorize <gmail-address>')
+    .option('-c, --config <path>', 'Daemon config file (default: config.json in the config directory)')
+  function configuredRoute() {
+    const path = gmail.opts().config ?? configPath('config.json')
+    const config = JSON.parse(readFileSync(path, 'utf8'))
+    return resolveGmailSignalRoute(config?.notifications?.sessionSignals)
+  }
+  function reportMissingRoute() {
+    console.error('Set both gmailSender and gmailRecipient in notifications.sessionSignals in the daemon config.')
+    process.exitCode = 1
+  }
+  gmail.command('authorize')
     .description('Open Google consent and store the send-only grant in macOS Keychain')
-    .action(async (address) => {
+    .action(async () => {
       try {
-        const result = await authorizeRelayGmail(address)
+        const route = configuredRoute()
+        if (!route) return reportMissingRoute()
+        const result = await authorize(route.sender)
         console.log(authorizationMessages[result])
         if (result !== 'stored') process.exitCode = 1
       } catch {
@@ -141,12 +157,22 @@ export function registerRelayGmailCommand(program) {
   gmail.command('test').description('Request acceptance of one fixed test message')
     .action(async () => {
       try {
-        if (!gmailKeychainAvailable()) throw new Error('Keychain unavailable')
-        const result = await sendGmailSignalTest({ directory: configPath('session-signals') })
+        const route = configuredRoute()
+        if (!route) return reportMissingRoute()
+        if (!keychainAvailable()) throw new Error('Keychain unavailable')
+        const result = await testSignal({
+          directory: configPath('session-signals'), gmailSender: route.sender, gmailRecipient: route.recipient,
+        })
         if (result.outcome === 'accepted' || result.outcome === 'previously-accepted') {
+          const current = configuredRoute()
+          if (current?.sender !== route.sender || current.recipient !== route.recipient) {
+            console.error('The Gmail sender or Claude recipient changed during the test.')
+            process.exitCode = 1
+            return
+          }
           console.log(result.outcome === 'accepted'
             ? `Gmail accepted the test message (event ${result.eventId}).`
-            : `Gmail previously accepted a test for the current grant (event ${result.eventId}).`)
+            : `Gmail previously accepted a test for the current grant and recipient (event ${result.eventId}).`)
           return
         }
         console.error(`Gmail test outcome: ${result.outcome}.`)
