@@ -6722,7 +6722,9 @@ export class SessionManager extends EventEmitter {
       event: 'session_status',
       data: { declaredStatus: { ...status } },
       previousDeclaredStatus: previous,
-      liveDeclaration: true,
+      // An explicit API or hook declaration is live even while a restored
+      // provider is warming up. Provider output can replay during that time.
+      liveDeclaration: source !== 'marker' || !entry._bootRestoring,
     })
     return { ...status }
   }
@@ -7131,7 +7133,12 @@ export class SessionManager extends EventEmitter {
     session.on('turn_state', ({ active } = {}) => {
       if (active === true) {
         const entry = this._sessions.get(sessionId)
-        if (entry) delete entry._pendingDeclaredStatus
+        if (entry?.session === session) {
+          delete entry._pendingDeclaredStatus
+          // A real turn can start before CLI system.init confirms the resumed
+          // process. Failures from this point belong to live work.
+          entry._bootRestoring = false
+        }
       }
       this._setTurnInFlight(sessionId, session, active === true)
       // #8857: both edges of a turn (start and end) check the worktree is still there.
@@ -7151,7 +7158,7 @@ export class SessionManager extends EventEmitter {
     })
 
     for (const event of PROXIED_EVENTS) {
-      session.on(event, (emitted) => {
+      session.on(event, (emitted, info) => {
         // #6630: an `error` carries no time of its own, and its wire frame and its
         // history entry each used to stamp one. A client that held the live bubble
         // and then took a cursor replay compares them to dedup (an error has no
@@ -7163,7 +7170,9 @@ export class SessionManager extends EventEmitter {
         // Normalize once, before history, forwarding, budgets and usage consume
         // this turn. The provider-owned payload remains untouched.
         const owner = this._sessions.get(sessionId)
-        if (event === 'ready' && owner?.session === session) owner._bootRestoring = false
+        if (event === 'ready' && info?.startupConfirmed !== false && owner?.session === session) {
+          owner._bootRestoring = false
+        }
         // The SDK tags the result with the original query ID even after an
         // await. Once a newer query starts, neither its baseline nor its
         // credential can be used to price the previous query.

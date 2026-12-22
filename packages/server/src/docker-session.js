@@ -567,7 +567,7 @@ export class DockerSession extends CliSession {
 
     this._processReady = true
     log.info('Container exec started, ready for messages')
-    this.emit('ready', { sessionId: null, model: this.model, tools: [] })
+    this.emit('ready', { sessionId: null, model: this.model, tools: [] }, { startupConfirmed: false })
 
     // Dequeue the next pending message if not already busy.
     // sendMessage() sets _isBusy, so the loop sends at most one message.

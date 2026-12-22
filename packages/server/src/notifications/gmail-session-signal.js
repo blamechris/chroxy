@@ -100,7 +100,8 @@ export function createGmailSignalSender({
     const token = credential?.account === route.sender && raw && await refreshGmailToken(credential, fetchImpl)
     // A session can recover while the refresh is in flight. Check before
     // claiming the send slot or making any Gmail request.
-    if (isCurrent && !isCurrent()) return { outcome: 'superseded' }
+    const sendStartedAt = now()
+    if (isCurrent && !isCurrent(sendStartedAt)) return { outcome: 'superseded' }
     if (!token) {
       authRetryAt = now() + GMAIL_SEND_INTERVAL_MS
       return { outcome: 'credential-unavailable', retryAt: authRetryAt }
@@ -108,7 +109,7 @@ export function createGmailSignalSender({
 
     // Reserve immediately before the request, even if refreshing crossed a
     // window boundary. Persist claims so overlap and restart share the cap.
-    const sendWindow = Math.floor(now() / GMAIL_SEND_INTERVAL_MS)
+    const sendWindow = Math.floor(sendStartedAt / GMAIL_SEND_INTERVAL_MS)
     const retryAt = (sendWindow + 1) * GMAIL_SEND_INTERVAL_MS
     if (!publishSignalFile(join(slots, `${sendWindow}.json`), {})) return { outcome: 'rate-limited', retryAt }
     for (const file of readdirSync(slots)) {

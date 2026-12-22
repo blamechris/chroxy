@@ -252,7 +252,6 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
 
   const onSessionEvent = ({ sessionId, event, data, previousDeclaredStatus: previous, liveDeclaration }) => {
     const entry = sessionManager.getSession(sessionId)
-    if (entry?._bootRestoring) return
     if (event === 'session_status') {
       const status = data?.declaredStatus
       const time = status?.updatedAt
@@ -270,6 +269,8 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       } else if (!status.decision && isBlocked(status) && (!isBlocked(previous) || previous.decision)) {
         enqueue(sessionId, entry, 'blocked', source, { time })
       }
+    } else if (entry?._bootRestoring) {
+      return
     } else if (event === 'user_question' || event === 'multi_question_intervention') {
       // Claude TUI follows a multi-question intervention with the ordinary
       // question event and its existing push, using the same tool-use ID.
@@ -469,7 +470,11 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       // Retire stale blockers before awaiting any network operation. If an
       // older email could not be settled, preserve its newer tombstone.
       for (const [sessionId, candidate] of activeMail) {
-        if (isCurrent(candidate.key, candidate.job) || retryCoalescing.has(sessionId)) continue
+        if (retryCoalescing.has(sessionId)) {
+          activeMail.delete(sessionId)
+          continue
+        }
+        if (isCurrent(candidate.key, candidate.job)) continue
         activeMail.delete(sessionId)
         try {
           finishJob(candidate.key)
@@ -481,7 +486,6 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
         GMAIL_PRIORITY[a.job.payload.state] - GMAIL_PRIORITY[b.job.payload.state] || compareMailAge(a, b))
       for (const candidate of candidates) {
         if (stopped) break
-        if (retryCoalescing.has(candidate.job.payload.sessionId)) continue
         try {
           await deliverGmail(candidate)
         } catch {
@@ -498,6 +502,22 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     }
   }
 
+  function canSendMail(candidate, at = now()) {
+    if (candidate.superseded || candidate.deferred || !isCurrent(candidate.key, candidate.job)) return false
+    const rank = GMAIL_PRIORITY[candidate.job.payload.state]
+    for (const other of activeMail.values()) {
+      if (!other.job.claude && !other.superseded && !other.deferred &&
+          other.job.gmailRetryAt > 0 && other.job.gmailRetryAt <= at &&
+          GMAIL_PRIORITY[other.job.payload.state] < rank && isCurrent(other.key, other.job)) {
+        // An urgent retry became eligible during the scan or credential
+        // refresh. Re-select at the same window boundary as the sender.
+        gmailQueueChanged = true
+        return false
+      }
+    }
+    return true
+  }
+
   async function deliverGmail(candidate) {
     const { key } = candidate
     const path = join(pending, key)
@@ -505,18 +525,20 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     if (existsSync(receipt)) return
     const job = readJob(path)
     if (!job?.gmail || job.claude || job.gmailRoute !== gmailRouteId) return
+    candidate.job = job
     if (!isCurrent(key, job)) return finishJob(key)
     if (candidate.superseded) {
       job.claude = true
       return saveProgress(key, job)
     }
-    if (candidate.deferred || job.gmailRetryAt > now()) return
+    const at = now()
+    if (job.gmailRetryAt > at || !canSendMail(candidate, at)) return
     const { payload } = job
     const result = await sendGmail(key.slice(0, -'.json'.length), {
       ...job.emailLabels,
       state: payload.state,
       time: payload.time,
-    }, { isCurrent: () => !candidate.superseded && !candidate.deferred && isCurrent(key, job) })
+    }, { isCurrent: (at) => canSendMail(candidate, at) })
     if (stopped || existsSync(receipt)) return
     // Local delivery may have advanced while Gmail was waiting on the network.
     const current = readJob(path)
@@ -524,6 +546,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     if (!isCurrent(key, current)) return finishJob(key)
     current.gmailRetryAt = result.retryAt ?? 0
     current.claude = candidate.superseded || ['accepted', 'previously-accepted', 'unconfirmed'].includes(result.outcome)
+    candidate.job = current
     saveProgress(key, current)
     if (result.outcome === 'unconfirmed') {
       logger.warn('Gmail signal acceptance could not be confirmed; check its delivery receipt before resending')

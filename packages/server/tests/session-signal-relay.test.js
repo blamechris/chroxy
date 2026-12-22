@@ -55,6 +55,7 @@ function fixture(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }))
   return {
     start, entry, entries, source, event, declared, directory, pushes, warnings, files, records, getPushManager, logger,
+    now: () => now,
     advance: ms => { now += ms },
     configurePush: value => { pushConfigured = value },
     setPushResult: value => { nextPushResult = value },
@@ -830,5 +831,36 @@ test('an urgent notice queued during routine authentication gets the available s
   await setImmediate()
   await setImmediate()
   assert.deepEqual(sent, ['needs-chris'])
+  assert.equal(f.records('outbox')[0].payload.state, 'finished')
+})
+
+test('a retry becoming eligible during authentication gets the next window before routine mail', async (t) => {
+  const f = fixture(t)
+  const urgentId = 'b'.repeat(32)
+  f.entries.set(urgentId, { ...f.entry })
+  const nextWindow = f.now() + 100
+  const preparing = Promise.withResolvers()
+  const wentToGmail = []
+  const attempts = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal, { isCurrent }) => {
+    attempts.push(signal.state)
+    if (signal.state === 'finished') await preparing.promise
+    if (!isCurrent(f.now())) return { outcome: 'superseded' }
+    if (f.now() < nextWindow || wentToGmail.length) return { outcome: 'rate-limited', retryAt: nextWindow + (wentToGmail.length ? 600_000 : 0) }
+    wentToGmail.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  const urgent = f.declared('blocked', { decision: 'A fixture decision' }, undefined, urgentId)
+  await setImmediate()
+  assert.deepEqual(attempts, ['needs-chris'])
+  f.declared('done')
+  f.declared('blocked', urgent, undefined, urgentId)
+  await setImmediate()
+  assert.deepEqual(attempts, ['needs-chris', 'finished'])
+  f.advance(100)
+  preparing.resolve()
+  await setImmediate()
+  await setImmediate()
+  assert.deepEqual(wentToGmail, ['needs-chris'])
   assert.equal(f.records('outbox')[0].payload.state, 'finished')
 })
