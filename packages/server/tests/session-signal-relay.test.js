@@ -26,13 +26,14 @@ function fixture(t) {
     send(...args) { pushes.push(args); return Promise.resolve(nextPushResult) },
   })
   const logger = { warn(message) { warnings.push(message) }, debug() {}, info() {}, error() {} }
-  const start = (config = { enabled: true }) => {
+  const start = (config = { enabled: true }, makeGmailSender) => {
     const relay = startSessionSignalRelay({
       config,
       directory,
       sessionManager: source,
       now: () => now,
       getPushManager,
+      makeGmailSender,
       logger,
     })
     if (relay) t.after(() => relay.stop())
@@ -250,4 +251,44 @@ test('a nonrecoverable provider error reports one blocker per incident outside s
   const notices = f.records('codex-indy')
   assert.deepEqual(notices.map(x => x.state), ['blocked', 'blocked'])
   assert.ok(notices.every(notice => !JSON.stringify(notice).includes('private')))
+})
+
+test('Claude-only Gmail delivery starts from the durable job and keeps Indy and supplemental push quiet', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({
+    enabled: true,
+    claudeDelivery: 'gmail',
+    claudeOnly: true,
+    shareProjectNames: ['sample-project'],
+  }, () => async (id, signal) => {
+    assert.ok(f.files('outbox').includes(`${id}.json`))
+    deliveries.push({ id, signal })
+    return { outcome: 'accepted' }
+  })
+  const declaration = f.declared('blocked', { decision: 'private command' })
+  assert.equal(deliveries.length, 0)
+  await setImmediate()
+  assert.equal(deliveries.length, 1)
+  assert.deepEqual(deliveries[0].signal, {
+    sessionName: 'Session aaaaaaaa', project: 'sample-project',
+    state: 'needs-chris', time: new Date(declaration.updatedAt).toISOString(),
+  })
+  assert.equal(f.files('claude-mail').length, 0)
+  assert.equal(f.files('codex-indy').length, 0)
+  assert.equal(f.pushes.length, 0)
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('a pre-opt-in outbox entry stays in the local Claude stub', async (t) => {
+  const f = fixture(t)
+  const before = f.start()
+  f.declared('done')
+  before.stop()
+  f.start({ enabled: true, claudeDelivery: 'gmail', claudeOnly: true }, () => async () => {
+    assert.fail('a stub job must not be sent as real email')
+  })
+  await setImmediate()
+  assert.equal(f.files('claude-mail').length, 1)
+  assert.equal(f.files('codex-indy').length, 0)
 })

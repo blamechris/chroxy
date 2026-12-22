@@ -171,7 +171,7 @@ describe('the HTTP route roster, checked in both directions against the source (
     assert.deepEqual(rosterProblems(real), [])
   })
 
-  it('other servers that route on req.method are pinned (the shell-approval listener, the supervisor health probe, the channel server)', () => {
+  it('other servers that route on req.method are pinned', () => {
     const found = {}
     for (const f of srcFiles(SRC)) {
       if (f.rel === 'http-routes.js') continue
@@ -180,6 +180,8 @@ describe('the HTTP route roster, checked in both directions against the source (
     }
     assert.deepEqual(found, {
       'channels/chroxy-channel-server.js': { routes: 0, unplaced: 1 },
+      // The Gmail CLI's short-lived loopback callback validates OAuth state.
+      'cli/relay-gmail-cmd.js': { routes: 1, unplaced: 0 },
       'supervisor.js': { routes: 1, unplaced: 0 },
       'ws-server.js': { routes: 2, unplaced: 0 },
     })

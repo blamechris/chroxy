@@ -1057,10 +1057,53 @@ cannot confirm or deduplicate an ambiguous send.
   subfolder's files directly. The relay does not write the mailbox tool's shared
   index or wake a Codex thread.
 - **Claude mail stub** writes a subject and JSON body to
-  `session-signals/claude-mail`. The subject is `[Chroxy Session Signal]` so a
-  future Gmail subject filter can apply a dedicated label. Real delivery
-  requires a separately configured sender, Gmail filter, and Claude Duet's
-  hourly check. The stub never sends mail.
+  `session-signals/claude-mail` with the subject `[Chroxy Session Signal]`.
+
+For real Gmail delivery on macOS, authorize a dedicated Desktop OAuth client
+with `chroxy relay gmail authorize <gmail-address>` in Terminal. Use only
+`https://www.googleapis.com/auth/gmail.send` in the Google Auth Platform app.
+Enter the client ID and client secret at the command's hidden prompts. Select
+the same Gmail address in Google's consent window. The command receives the
+grant through a loopback callback and saves it in macOS Keychain. Keychain
+is the only credential source. Google documents the
+[desktop consent flow](https://developers.google.com/identity/protocols/oauth2/native-app)
+and [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes).
+
+Use `chroxy relay gmail test` with the daemon's config root to request one
+test message and confirm Gmail API acceptance for the current Keychain grant.
+If the send rejects the selected account, rerun authorization and choose the
+address passed to the command. A test receipt prevents repeat sends for that
+grant after acceptance or an uncertain result. After Gmail accepts the test,
+use this config to enable the relay:
+
+```json
+{
+  "notifications": {
+    "sessionSignals": {
+      "enabled": true,
+      "claudeDelivery": "gmail",
+      "claudeOnly": true,
+      "shareProjectNames": ["example-project"]
+    }
+  }
+}
+```
+
+- `claudeDelivery` defaults to `"stub"`. Only notices queued while Gmail is
+  selected can become email.
+- `claudeOnly` skips Indy file delivery and supplemental relay pushes.
+  Ordinary Chroxy permission and question pushes keep their existing routing.
+- Gmail sends from the authorized address to that same address using the
+  fixed `[chroxy-relay]` subject prefix. A Gmail filter can match that prefix.
+  The body contains the event ID, time, event type, and safe labels.
+  `shareProjectNames` allowlists folder basenames for the project label.
+  Use `shareSessionNames` for intentional session labels.
+- At most one Gmail send attempt can start per fixed ten-minute clock window.
+  Credentials unavailable before a send and explicit Gmail rejections stay
+  retryable.
+  An interrupted or ambiguous attempt retains a receipt under
+  `session-signals/gmail/receipts` with its event ID. Check Gmail for that ID
+  before taking any action. Gmail does not provide a send idempotency key.
 
 ### Ingested-event forwarding (`notifications.ingest`)
 
