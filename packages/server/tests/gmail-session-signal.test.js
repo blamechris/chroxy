@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { authorizeRelayGmail, requestGmailConsent } from '../src/cli/relay-gmail-cmd.js'
+import { Command } from 'commander'
+import { authorizeRelayGmail, registerRelayGmailCommand, requestGmailConsent } from '../src/cli/relay-gmail-cmd.js'
 import { createGmailSignalKeychain, GMAIL_SEND_SCOPE } from '../src/notifications/gmail-signal-keychain.js'
 import { createGmailSignalSender, GMAIL_SEND_INTERVAL_MS, sendGmailSignalTest } from '../src/notifications/gmail-session-signal.js'
 
@@ -17,6 +18,7 @@ const CREDENTIAL = {
   grantId: '9c0768b0-4cbd-42ee-96b2-0425d334e31b',
 }
 const ACCESS_TOKEN = 'fixture-access-token'
+const RECIPIENT = 'claude+signals@example.invalid'
 const EVENT = 'a'.repeat(64)
 const SIGNAL = {
   sessionName: 'Test session', project: 'Sample project', state: 'needs-chris',
@@ -34,6 +36,8 @@ function fixture(t, { replies = [200], scope = GMAIL_SEND_SCOPE } = {}) {
   let refreshDenied = false
   const options = {
     directory,
+    gmailSender: CREDENTIAL.account,
+    gmailRecipient: RECIPIENT,
     keychain: { read: async () => credential },
     now: () => now,
     fetchImpl: async (url, options) => {
@@ -57,7 +61,7 @@ function fixture(t, { replies = [200], scope = GMAIL_SEND_SCOPE } = {}) {
   }
 }
 
-test('one Gmail POST sends to the same account with only the five metadata fields', async (t) => {
+test('one Gmail POST uses the configured sender and Claude recipient with only the five metadata fields', async (t) => {
   const f = fixture(t)
   const send = f.makeSender()
   assert.deepEqual(await send(EVENT, SIGNAL), { outcome: 'accepted' })
@@ -73,7 +77,7 @@ test('one Gmail POST sends to the same account with only the five metadata field
   const mime = Buffer.from(JSON.parse(request.body).raw, 'base64url').toString('utf8')
   const [headers, body] = mime.split('\r\n\r\n')
   assert.equal(headers.split('\r\n').slice(0, 3).join('\n'),
-    'From: test.signal.relay.fixture@gmail.com\nTo: test.signal.relay.fixture@gmail.com\nSubject: [chroxy-relay] needs-chris')
+    'From: test.signal.relay.fixture@gmail.com\nTo: claude+signals@example.invalid\nSubject: [chroxy-relay] needs-chris')
   assert.ok(headers.includes(`Message-ID: <${EVENT}@chroxy.local>`))
   assert.deepEqual(JSON.parse(Buffer.from(body, 'base64').toString('utf8')), {
     sessionName: 'Test session', project: 'Sample project', eventType: 'needs-chris',
@@ -82,6 +86,85 @@ test('one Gmail POST sends to the same account with only the five metadata field
   assert.deepEqual(await f.makeSender()(EVENT, SIGNAL), { outcome: 'previously-accepted' })
   assert.equal(f.sends().length, 1)
   assert.equal(readFileSync(join(f.directory, 'gmail', 'receipts', `${EVENT}.json`), 'utf8'), '{"outcome":"accepted"}\n')
+})
+
+test('both addresses are required and an invalid recipient cannot reach the Keychain or Google', async (t) => {
+  const f = fixture(t)
+  for (const override of [
+    { gmailSender: undefined }, { gmailRecipient: undefined }, { gmailSender: CREDENTIAL.account + '\n' },
+    { gmailRecipient: 'claude@example.invalid\r\nBcc: other@example.invalid' },
+    { gmailRecipient: RECIPIENT + '\n' }, { gmailRecipient: `${RECIPIENT},other@example.invalid` },
+  ]) {
+    const options = { ...f.options, ...override, keychain: { read: () => assert.fail('invalid route read the grant') } }
+    assert.equal((await createGmailSignalSender(options)(EVENT, SIGNAL)).outcome, 'route-unavailable')
+    assert.equal((await sendGmailSignalTest(options)).outcome, 'route-unavailable')
+  }
+  assert.equal(f.requests.length, 0)
+})
+
+test('a grant for a different mailbox cannot refresh or send for the configured sender', async (t) => {
+  const f = fixture(t)
+  f.setCredential({ ...CREDENTIAL, account: 'another.fixture@gmail.com' })
+  assert.equal((await f.makeSender()(EVENT, SIGNAL)).outcome, 'credential-unavailable')
+  assert.equal((await sendGmailSignalTest(f.options)).outcome, 'credential-unavailable')
+  assert.equal(f.requests.length, 0)
+})
+
+test('the CLI reads both addresses from the selected config for consent and live test', async (t) => {
+  const f = fixture(t)
+  const configPath = join(f.directory, 'config.json')
+  const route = { gmailSender: CREDENTIAL.account, gmailRecipient: RECIPIENT }
+  writeFileSync(configPath, JSON.stringify({ notifications: { sessionSignals: route } }))
+  const authorized = []
+  const tested = []
+  t.mock.method(console, 'log', () => {})
+  const makeCli = () => {
+    const program = new Command()
+    registerRelayGmailCommand(program, {
+      authorize: (sender) => {
+        authorized.push(sender)
+        return 'stored'
+      },
+      testSignal: (config) => {
+        tested.push(config)
+        return { outcome: 'accepted', eventId: EVENT }
+      },
+      keychainAvailable: () => true,
+    })
+    return program
+  }
+  const args = ['relay', 'gmail', '--config', configPath]
+  await makeCli().parseAsync([...args, 'authorize'], { from: 'user' })
+  await makeCli().parseAsync([...args, 'test'], { from: 'user' })
+  assert.deepEqual(authorized, [CREDENTIAL.account])
+  assert.equal(tested.length, 1)
+  assert.equal(tested[0].gmailSender, route.gmailSender)
+  assert.equal(tested[0].gmailRecipient, route.gmailRecipient)
+})
+
+test('the CLI does not report current acceptance after the configured recipient changes', async (t) => {
+  const f = fixture(t)
+  const configPath = join(f.directory, 'config.json')
+  const setRecipient = (gmailRecipient) => writeFileSync(configPath, JSON.stringify({
+    notifications: { sessionSignals: { gmailSender: CREDENTIAL.account, gmailRecipient } },
+  }))
+  setRecipient(RECIPIENT)
+  const errors = []
+  t.mock.method(console, 'log', () => assert.fail('reported acceptance for the old route'))
+  t.mock.method(console, 'error', (message) => errors.push(message))
+  const previousExitCode = process.exitCode
+  t.after(() => { process.exitCode = previousExitCode })
+  const program = new Command()
+  registerRelayGmailCommand(program, {
+    testSignal: () => {
+      setRecipient('replacement@example.invalid')
+      return { outcome: 'accepted', eventId: EVENT }
+    },
+    keychainAvailable: () => true,
+  })
+  await program.parseAsync(['relay', 'gmail', '--config', configPath, 'test'], { from: 'user' })
+  assert.equal(process.exitCode, 1)
+  assert.match(errors[0], /changed during the test/)
 })
 
 test('a broader OAuth grant fails closed before sending', async (t) => {
@@ -132,6 +215,20 @@ test('the fixed test uses one send per grant and checks the current grant before
   const [request] = f.sends()
   const mime = Buffer.from(JSON.parse(request.body).raw, 'base64url').toString('utf8')
   assert.ok(mime.includes('Subject: [chroxy-relay] Test\r\n'))
+})
+
+test('a previous test receipt cannot confirm a changed Claude recipient', async (t) => {
+  const f = fixture(t, { replies: [200, 200] })
+  const first = await sendGmailSignalTest(f.options)
+  f.advance()
+  const newRoute = { ...f.options, gmailRecipient: CREDENTIAL.account }
+  const second = await sendGmailSignalTest(newRoute)
+  assert.equal(second.outcome, 'accepted')
+  assert.notEqual(second.eventId, first.eventId)
+  assert.equal((await sendGmailSignalTest(newRoute)).outcome, 'previously-accepted')
+  assert.equal(f.sends().length, 2)
+  const mime = Buffer.from(JSON.parse(f.sends()[1].body).raw, 'base64url').toString('utf8')
+  assert.ok(mime.includes(`\r\nTo: ${CREDENTIAL.account}\r\n`), 'a sender can also be the explicitly configured recipient')
 })
 
 test('concurrent senders share a single persisted attempt slot', async (t) => {

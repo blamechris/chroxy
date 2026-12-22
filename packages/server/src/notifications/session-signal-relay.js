@@ -2,13 +2,14 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, unlinkSync } from 'node:fs'
 import { basename, join, resolve, sep } from 'node:path'
 import { readBoundedJson, writeFileAtomic } from '../utils/small-file.js'
-import { validateSessionSignalsConfig } from './session-signals-config.js'
+import { resolveGmailSignalRoute, validateSessionSignalRelayConfig } from './session-signals-config.js'
 import { privateSignalDirectory, publishSignalFile, signalLabel } from './session-signal-files.js'
 import { createGmailSignalSender, GMAIL_SEND_INTERVAL_MS } from './gmail-session-signal.js'
 
 const DELIVERY_INTERVAL_MS = 5_000
 const MAX_RETRY_MS = 300_000
 const EVENT_FILE = /^[a-f0-9]{64}\.json$/
+const ROUTE_ID = /^[a-f0-9]{64}$/
 const SESSION_ID = /^[a-f0-9]{32}$/
 const STATES = new Set(['finished', 'blocked', 'needs-chris'])
 const MAIL_SUBJECT = '[Chroxy Session Signal]'
@@ -17,11 +18,24 @@ function isBlocked(status) {
   return status?.state === 'blocked' || status?.state === 'stalled'
 }
 
+function mailboxIdentity(path) {
+  const absolute = resolve(path)
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
+}
+
+function pathOverlaps(a, b) {
+  return a === b || a.startsWith(b.endsWith(sep) ? b : b + sep) || b.startsWith(a.endsWith(sep) ? a : a + sep)
+}
+
+function routeId(value) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex')
+}
+
 function readJob(path) {
   const record = readBoundedJson(path)
   if (record.state === 'none') return null
   if (record.state !== 'ok') throw new Error('Outbox entry could not be read')
-  const { payload, push, attempts, retryAt, indy, claude, gmail } = record.value
+  const { payload, push, attempts, retryAt, indy, claude, gmail, gmailRoute, gmailRetryAt, agents } = record.value
   if (!payload || typeof payload.sessionId !== 'string' || !SESSION_ID.test(payload.sessionId) || !STATES.has(payload.state) ||
       typeof payload.time !== 'string' || !Number.isFinite(Date.parse(payload.time)) ||
       !Number.isSafeInteger(attempts) || attempts < 0 || !Number.isFinite(retryAt)) {
@@ -43,6 +57,10 @@ function readJob(path) {
     indy: indy === true,
     claude: claude === true,
     gmail: gmail === true,
+    gmailRoute: typeof gmailRoute === 'string' && ROUTE_ID.test(gmailRoute) ? gmailRoute : null,
+    gmailRetryAt: Number.isFinite(gmailRetryAt) ? gmailRetryAt : 0,
+    agents: Object.fromEntries(Object.entries(agents ?? {}).slice(0, 32).filter(([id]) => ROUTE_ID.test(id))
+      .map(([id, delivered]) => [id, delivered === true])),
   }
 }
 
@@ -51,19 +69,21 @@ function readJob(path) {
  * can restart and retry a destination independently using that same event ID.
  */
 export function startSessionSignalRelay({ config, directory, sessionManager, getPushManager, logger, now = Date.now, makeGmailSender = createGmailSignalSender }) {
-  if (config?.enabled !== true || validateSessionSignalsConfig(config)) return null
+  if (config?.enabled !== true || validateSessionSignalRelayConfig(config)) return null
 
   const pending = join(directory, 'outbox')
   const completed = join(directory, 'completed')
   const pushClaims = join(directory, 'push-attempts')
   const indyMailbox = resolve(config.indyMailboxDir ?? join(directory, 'codex-indy'))
   const claudeSpool = join(directory, 'claude-mail')
-  const gmailState = resolve(directory, 'gmail')
-  const claudeOnly = config.claudeOnly === true
+  const gmailState = join(directory, 'gmail')
+  const directPaths = [indyMailbox, ...(config.agentMailboxDirs ?? [])].map(mailboxIdentity)
+  const statePaths = [pending, completed, pushClaims, claudeSpool, gmailState].map(mailboxIdentity)
+  const root = mailboxIdentity(directory)
   const gmailEnabled = config.claudeDelivery === 'gmail'
-  if (!claudeOnly && ([directory, pending, completed, pushClaims, claudeSpool].some(path => resolve(path) === indyMailbox) ||
-      indyMailbox === gmailState || indyMailbox.startsWith(gmailState + sep))) {
-    logger.warn('Session signal relay disabled because the Indy directory overlaps its state')
+  if (directPaths.some((path, index) => path === root || statePaths.some(statePath => pathOverlaps(statePath, path)) ||
+      directPaths.slice(0, index).some(other => pathOverlaps(path, other)))) {
+    logger.warn('Session signal relay disabled because direct mailbox directories overlap each other or relay state')
     return null
   }
   try {
@@ -75,7 +95,13 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
 
   const shareNames = new Set(config.shareSessionNames)
   const shareProjects = new Set(config.shareProjectNames)
-  const sendGmail = gmailEnabled ? makeGmailSender({ directory, now }) : null
+  const agentMailboxes = new Map((config.agentMailboxDirs ?? []).map(path => [routeId(mailboxIdentity(path)), resolve(path)]))
+  const gmailRoute = resolveGmailSignalRoute(config)
+  const gmailRouteId = gmailRoute && routeId(gmailRoute)
+  const sendGmail = gmailEnabled && gmailRoute ? makeGmailSender({
+    directory, now, gmailSender: gmailRoute.sender, gmailRecipient: gmailRoute.recipient,
+  }) : null
+  if (gmailEnabled && !gmailRoute) logger.warn('Claude Gmail delivery requires an explicit sender and recipient')
   const providerIncidents = new WeakMap()
   let immediate
   let draining = false
@@ -96,7 +122,8 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
         sessionId,
       }
       publishSignalFile(join(pending, key), {
-        payload, push: push && !claudeOnly, indy: claudeOnly, gmail: gmailEnabled, attempts: 0, retryAt: 0,
+        payload, push, gmail: gmailEnabled, gmailRoute: gmailEnabled ? gmailRouteId : null,
+        agents: Object.fromEntries([...agentMailboxes.keys()].map(id => [id, false])), attempts: 0, retryAt: 0,
       })
       if (!immediate) immediate = setImmediate(() => { immediate = null; drain() }).unref()
     } catch {
@@ -188,11 +215,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     const job = readJob(path)
     if (!job || job.retryAt > now()) return
     const payload = job.payload
-    if (claudeOnly) {
-      job.indy = true
-      job.push = false
-    }
-    let gmailRetryAt = 0
+    let directProgress = false
 
     // Existing permission/question pushes send their own actionable alert.
     // Supplemental pushes have no provider idempotency key. Claim before
@@ -218,8 +241,23 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
         privateSignalDirectory(indyMailbox)
         publishSignalFile(join(indyMailbox, key), payload)
         job.indy = true
+        directProgress = true
       } catch {
         logger.warn('Indy session signal pending retry')
+      }
+    }
+    for (const [id, delivered] of Object.entries(job.agents)) {
+      if (delivered) continue
+      try {
+        const mailbox = agentMailboxes.get(id)
+        if (mailbox) {
+          privateSignalDirectory(mailbox)
+          publishSignalFile(join(mailbox, key), payload)
+        }
+        job.agents[id] = true
+        directProgress = true
+      } catch {
+        logger.warn('Agent session signal pending retry')
       }
     }
     if (!job.claude && !job.gmail) {
@@ -230,14 +268,19 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       } catch {
         logger.warn('Claude mail stub pending retry')
       }
-    } else if (!job.claude && sendGmail) {
+    } else if (!job.claude && (!job.gmailRoute || (gmailRouteId && job.gmailRoute !== gmailRouteId))) {
+      // A queued email is valid only for the route selected at enqueue time.
+      // Legacy Gmail jobs did not record their destination.
+      job.claude = true
+    } else if (!job.claude && sendGmail && job.gmailRetryAt <= now()) {
+      if (directProgress) writeFileAtomic(path, JSON.stringify(job) + '\n', { flush: true })
       const result = await sendGmail(key.slice(0, -'.json'.length), {
         sessionName: payload.sessionName,
         project: shareProjects.has(payload.folder) ? payload.folder : 'Project withheld',
         state: payload.state,
         time: payload.time,
       })
-      gmailRetryAt = result.retryAt ?? 0
+      job.gmailRetryAt = result.retryAt ?? 0
       job.claude = ['accepted', 'previously-accepted', 'unconfirmed'].includes(result.outcome)
       if (result.outcome === 'unconfirmed') {
         logger.warn('Gmail signal acceptance could not be confirmed; check its delivery receipt before resending')
@@ -246,7 +289,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
         logger.warn('Gmail signal delivery is pending a usable send-only grant or Gmail acceptance')
       }
     }
-    if (job.indy && job.claude && pushReady) {
+    if (job.indy && Object.values(job.agents).every(Boolean) && job.claude && pushReady) {
       // Keep an empty receipt for deduplication after restart without keeping
       // a second copy of delivered session metadata.
       publishSignalFile(receipt, {})
@@ -254,8 +297,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       return
     }
     job.attempts += 1
-    const retryAt = now() + Math.min(MAX_RETRY_MS, DELIVERY_INTERVAL_MS * 2 ** (job.attempts - 1))
-    job.retryAt = Math.max(retryAt, gmailRetryAt)
+    job.retryAt = now() + Math.min(MAX_RETRY_MS, DELIVERY_INTERVAL_MS * 2 ** (job.attempts - 1))
     writeFileAtomic(path, JSON.stringify(job) + '\n', { flush: true })
   }
 
