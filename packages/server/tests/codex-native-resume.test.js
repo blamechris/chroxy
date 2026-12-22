@@ -210,6 +210,30 @@ async function createManaged(f, mgr) {
 }
 
 describe('SessionManager native locator round trip', () => {
+  it('restores the original Auto thread in Approve from persisted daemon state', async () => {
+    const f = fixture(); let first, restarted
+    try {
+      first = manager(f)
+      const id = await createManaged(f, first)
+      const original = first.getSession(id).session
+      assert.equal(original.setPermissionMode('auto'), true)
+      first.serializeState()
+      first.destroyAll()
+      f.calls.length = 0
+
+      restarted = manager(f)
+      assert.equal(restarted.restoreState(), id)
+      await ManagedNativeFixture.last.startPromise
+      const restored = restarted.getSession(id).session
+      assert.equal(restored.permissionMode, 'approve')
+      assert.equal(restored.resumeSessionId, 'native-original')
+      const [[method, params]] = rpc(f)
+      assert.equal(method, 'thread/resume')
+      assert.equal(params.approvalPolicy, 'on-request')
+      assert.equal(params.approvalsReviewer, 'user')
+    } finally { first?.destroyAll(); restarted?.destroyAll(); f.cleanup() }
+  })
+
   it('serializes native settings and restores identity/history/counter, with one new input', async () => {
     const f = fixture(); let a, b
     try {
@@ -721,7 +745,7 @@ describe('SessionManager takeoverThreadId guard (#9527)', () => {
 // restore, and a plain note at session start when a session cannot be restored.
 const bd = (o) => ({ totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, outputTokens: 0, reasoningOutputTokens: 0, ...o })
 const ua = (f, v) => ({ ...f.init, userAgent: `Codex Desktop/${v} (Mac OS 27.0.1; arm64) chroxy` })
-const noteOf = (messages) => messages.filter(m => m.type === 'system' && /cannot be restored/.test(m.content))
+const noteOf = (messages) => messages.filter(m => m.type === 'system' && /cannot be restored|reopen it in Approve mode/.test(m.content))
 // Starts a fresh session on 0.163.0 after `setup(f)` and returns the notes it posted.
 async function startNotes(setup, extra = {}) {
   const f = fixture(); let s
@@ -869,7 +893,7 @@ describe('verified Codex versions for native restore (#8744)', () => {
       await a.start()
       assert.ok(a.nativeResumeState, 'the locator is captured in any mode')
       assert.equal(noteOf(notes).length, 1)
-      assert.equal(noteOf(notes)[0].content, 'While this session is in Auto mode, it cannot be restored if the Chroxy server restarts. Switching it to Approve, Plan or Accept Edits before a restart makes it restorable. Its history stays readable afterwards, and you can start a new session to continue.')
+      assert.equal(noteOf(notes)[0].content, 'If Chroxy can restore this Auto session after a server restart, it will reopen it in Approve mode.')
       assert.equal(a.setPermissionMode('approve'), true)
       assert.equal(noteOf(notes).length, 1, 'switching to a supported mode posts nothing')
       const state = a.nativeResumeState
@@ -892,6 +916,26 @@ describe('verified Codex versions for native restore (#8744)', () => {
       assert.equal(rpc(f).length, 0)
     } finally { await a?.destroy(); await b?.destroy(); f.cleanup() }
   })
+  it('reopens an Auto or legacy Plan locator with the stricter Approve mode and the same native approval routing', async () => {
+    for (const permissionMode of ['auto', 'plan']) {
+      const f = fixture(); let a, b
+      try {
+        f.initialize(ua(f, '0.163.0'))
+        a = f.session({ permissionMode }); await a.start()
+        const state = a.nativeResumeState; await a.destroy(); f.calls.length = 0
+        b = f.session({ nativeResume: state, isRestore: true, permissionMode: 'approve', nativePermissionFallback: true })
+        await b.start()
+        assert.equal(b.permissionMode, 'approve')
+        assert.equal(b.nativeResumeState.permissionMode, 'approve')
+        assert.equal(b.nativeResumeState.threadId, state.threadId)
+        const [[method, params]] = rpc(f)
+        assert.equal(method, 'thread/resume')
+        assert.equal(params.approvalPolicy, 'on-request')
+        assert.equal(params.approvalsReviewer, 'user')
+        assert.throws(() => validateLocator(state, 'acceptEdits'), { code: 'CODEX_NATIVE_PERMISSION_MISMATCH' })
+      } finally { await a?.destroy(); await b?.destroy(); f.cleanup() }
+    }
+  })
   it('switching a restorable session into an auto-style mode says so once', async () => {
     const f = fixture(); let s
     try {
@@ -901,7 +945,7 @@ describe('verified Codex versions for native restore (#8744)', () => {
       assert.equal(noteOf(notes).length, 0)
       assert.equal(s.setPermissionMode('auto'), true)
       assert.equal(noteOf(notes).length, 1)
-      assert.ok(/While this session is in Auto mode/.test(noteOf(notes)[0].content))
+      assert.ok(/restore this Auto session/.test(noteOf(notes)[0].content))
       s.setPermissionMode('approve'); s.setPermissionMode('auto')
       assert.equal(noteOf(notes).length, 1, 'once per session')
     } finally { await s?.destroy(); f.cleanup() }

@@ -14,6 +14,7 @@ import { ProviderCredentialsPane } from './ProviderCredentialsPane'
 import { OpenRouterConnectSection } from './OpenRouterConnectSection'
 import { SessionArchiveSettingsSection } from './SessionArchiveSettingsSection'
 import { DiagnosticsSettingsSection } from './DiagnosticsSettingsSection'
+import { DefaultPermissionsSetting } from './DefaultPermissionsSetting'
 import { getAvailableThemes, applyTheme } from '../theme/theme-engine'
 import { getThemeById } from '../theme/themes'
 import type { ThemeDefinition } from '../theme/themes'
@@ -751,6 +752,8 @@ export function SettingsContent({ active, showConsoleTab, onToggleConsoleTab, in
   // server, or pre-connect) reads as "feature not supported" so the user
   // sees an explicit "needs a newer server" message instead of dead UI.
   const notificationPrefsSupported = useConnectionStore(s => !!s.serverCapabilities?.notificationPrefs)
+  const runningAutoAllowed = useConnectionStore(s => s.serverCapabilities?.autoPermissionMode)
+  const usingLocalDaemon = useConnectionStore(s => s.activeServerId === null)
   const activeSessionPromptEvaluator = sessions.find(s => s.sessionId === activeSessionId)?.promptEvaluator
   // #3805: same capability gate pattern as promptEvaluator — only
   // render the toggle when the active session reports the boolean
@@ -1333,6 +1336,9 @@ export function SettingsContent({ active, showConsoleTab, onToggleConsoleTab, in
                   ))}
                 </select>
               </div>
+            )}
+            {inTauri && usingLocalDaemon && (
+              <DefaultPermissionsSetting allowAuto={allowAutoPerm} runningAutoAllowed={runningAutoAllowed} />
             )}
             {/* #5184: header cost-badge display mode. The badge in the
                 top bar (provider/model by default) can show cost, tokens,

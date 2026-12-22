@@ -36,6 +36,8 @@ const APP_COMMANDS: &[&str] = &[
     "set_summon_hotkey",
     "get_allow_auto_permission_mode",
     "set_allow_auto_permission_mode",
+    "get_default_permission_mode",
+    "set_default_permission_mode",
     "update_tray_badge",
     "send_session_notification",
     "voice_available",

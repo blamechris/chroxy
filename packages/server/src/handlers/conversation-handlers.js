@@ -11,7 +11,7 @@ import { searchConversations as defaultSearchConversations } from '../conversati
 import { readConversationTranscriptStrictAsync as defaultReadConversationTranscript, transcriptReadLimiter } from '../jsonl-reader.js'
 import { resolveTranscriptSource } from '../transcript-sources.js'
 import { projectSlug } from '../jsonl-reader.js'
-import { validateCwdAllowed, broadcastFocusChanged, resolveSession, autoSubscribeOtherClients, buildSessionTokenMismatchPayload, sendSessionError } from '../handler-utils.js'
+import { allowsAutoAtAdmission, validateCwdAllowed, broadcastFocusChanged, resolveSession, autoSubscribeOtherClients, buildSessionTokenMismatchPayload, sendSessionError } from '../handler-utils.js'
 import { scopeConversationsToClient, boundConversationId } from '../conversation-scope.js'
 import { isBoundClient, markConversationFrame } from '../environments/authority.js'
 import { ReadLimitError, ReadCancelledError, admissionFor } from '../utils/read-limiter.js'
@@ -346,9 +346,10 @@ async function handleResumeConversation(ws, client, msg, ctx) {
   // Codex keeps today's behaviour: its thread is not in a transcript we can read.
   let earlier = null
   let takeoverAccounting = null
-  if (target.provider !== 'codex') {
-    const closing = signalOnClose(ws)
-    try {
+  let permissionMode
+  const closing = signalOnClose(ws)
+  try {
+    if (target.provider !== 'codex') {
       earlier = await ctx.sessions.sessionManager.readEarlierTurns?.({
         conversationId,
         cwd: resumeCwd,
@@ -360,12 +361,15 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       if (!closing.signal.aborted) {
         takeoverAccounting = await ctx.sessions.sessionManager.readTakeoverAccounting?.(conversationId)
       }
-    } finally {
-      closing.dispose()
     }
-    // The connection went away while the read ran: nobody to answer, nothing created.
-    if (closing.signal.aborted) return
+    if (!closing.signal.aborted) {
+      permissionMode = await ctx.sessions.sessionManager.conversationPermissionMode?.(conversationId, target.provider)
+    }
+  } finally {
+    closing.dispose()
   }
+  // The connection went away while the read ran: nobody to answer, nothing created.
+  if (closing.signal.aborted) return
   // The Codex checks above await (lsof, the store scan), so a second takeover
   // of the same thread may have started meanwhile: ask this daemon again, with
   // nothing awaited between the answer and createSession.
@@ -394,6 +398,8 @@ async function handleResumeConversation(ws, client, msg, ctx) {
       cwd: resumeCwd || undefined,
       name,
       provider: target.provider,
+      ...(permissionMode != null ? { permissionMode, restorePermissionMode: true } : {}),
+      ...(!allowsAutoAtAdmission(client, ctx.services.config) ? { allowAuto: false } : {}),
       ...(recorded ? { connectionId: recorded.connectionId } : {}),
       ...(takeoverAccounting ? { takeoverAccounting } : {}),
     })

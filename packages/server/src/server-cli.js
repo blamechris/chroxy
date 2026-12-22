@@ -39,6 +39,7 @@ import { fileURLToPath } from 'url'
 import { dirname, join, relative, sep } from 'path'
 import { createLogger, setJsonMode, initFileLogging, setConsoleQuiet } from './logger.js'
 import { configDir, configPath } from './config-dir.js'
+import { readDefaultPermissionMode } from './session-permission-default.js'
 import { defaultCwdAdvisory } from './handler-utils.js'
 import { detectStrandedState, missingTokenAdvice, startupStrandedWarning } from './config-dir-migration.js'
 
@@ -1201,7 +1202,8 @@ export async function startCliServer(config) {
     apiToken: API_TOKEN,
     defaultCwd: config.cwd || (isWithinHome(process.cwd()) ? process.cwd() : homedir()),
     defaultModel: config.model || null,
-    defaultPermissionMode: 'approve',
+    defaultPermissionMode: readDefaultPermissionMode,
+    autoPermissionModeAllowed: config.allowAutoPermissionMode === true,
     // #7552: so a session created with an `environmentId` is TAGGED onto that
     // environment for its lifetime (and untagged on teardown). Null when
     // container environments are off — the block above only constructs one when

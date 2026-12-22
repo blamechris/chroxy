@@ -5,7 +5,7 @@
 //!   1. `src/lib.rs` — `tauri::generate_handler![...]` (runtime registration)
 //!   2. `build.rs` — `APP_COMMANDS` slice (drives `tauri-build`'s autogen
 //!      of `allow-<cmd>` / `deny-<cmd>` permission TOMLs)
-//!   3. `capabilities/default.json` — `allow-<cmd>` entries in `permissions`
+//!   3. `capabilities/*.json` — `allow-<cmd>` entries in `permissions`
 //!      (grants the webview the right to invoke the command)
 //!
 //! Missing an entry in (1) makes the command undefined; missing (2) skips
@@ -138,23 +138,21 @@ fn strip_cfg_attrs(input: &str) -> String {
     out
 }
 
-/// Pull the `allow-<cmd>` entries from `capabilities/default.json`'s
+/// Pull the `allow-<cmd>` entries from a capability's
 /// `permissions` array, dropping the `allow-` prefix and converting kebab
 /// to snake case so they line up with command identifiers. Plugin
 /// permissions (anything with a `:` like `shell:allow-open` or `core:default`)
 /// are filtered out — only bare `allow-*` strings reference our custom
 /// commands.
-fn parse_capabilities_allow(json: &str) -> BTreeSet<String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(json).expect("capabilities/default.json is not valid JSON");
+fn parse_capabilities_allow(parsed: &serde_json::Value) -> BTreeSet<String> {
     let perms = parsed
         .get("permissions")
         .and_then(|v| v.as_array())
-        .expect("`permissions` array missing from capabilities/default.json");
+        .expect("`permissions` array missing from capability");
 
     perms
         .iter()
-        .filter_map(|v| v.as_str())
+        .filter_map(|v| v.as_str().or_else(|| v.get("identifier").and_then(|i| i.as_str())))
         .filter(|s| !s.contains(':')) // skip plugin perms (e.g. `shell:allow-open`)
         .filter_map(|s| s.strip_prefix("allow-"))
         .map(|kebab| kebab.replace('-', "_"))
@@ -255,11 +253,10 @@ fn diff(label_a: &str, a: &BTreeSet<String>, label_b: &str, b: &BTreeSet<String>
 fn command_lists_are_in_sync() {
     let build_rs = read("build.rs");
     let lib_rs = read("src/lib.rs");
-    let caps = read("capabilities/default.json");
-
     let app_commands = parse_app_commands(&build_rs);
     let handler = parse_generate_handler(&lib_rs);
-    let allow = parse_capabilities_allow(&caps);
+    let mut allow = BTreeSet::new();
+    for_each_capability(|_, capability| allow.extend(parse_capabilities_allow(capability)));
 
     // Sanity: we should find a non-trivial number of commands. If any of
     // the parsers silently returned an empty set (because the source format
@@ -290,13 +287,13 @@ fn command_lists_are_in_sync() {
     errors.push_str(&diff(
         "build.rs APP_COMMANDS",
         &app_commands,
-        "capabilities/default.json allow-*",
+        "capabilities/*.json allow-*",
         &allow,
     ));
     errors.push_str(&diff(
         "lib.rs generate_handler!",
         &handler,
-        "capabilities/default.json allow-*",
+        "capabilities/*.json allow-*",
         &allow,
     ));
 
@@ -306,7 +303,7 @@ fn command_lists_are_in_sync() {
              When adding or removing a `#[tauri::command]`, update all three:\n\
                - src/lib.rs       (generate_handler! list)\n\
                - build.rs         (APP_COMMANDS slice)\n\
-               - capabilities/default.json (`allow-<cmd>` permission entry)\n\
+               - capabilities/*.json (`allow-<cmd>` permission entry)\n\
              Differences detected:{errors}\n"
         );
     }
@@ -365,7 +362,7 @@ fn parsers_self_check() {
             "allow-gamma"
         ]
     }"#;
-    let allow = parse_capabilities_allow(sample_caps);
+    let allow = parse_capabilities_allow(&serde_json::from_str(sample_caps).unwrap());
     let expected: BTreeSet<String> = ["alpha", "beta_thing", "gamma"]
         .iter()
         .map(|s| s.to_string())
@@ -551,14 +548,10 @@ fn check_capability_no_autostart(cap: &serde_json::Value, path: &std::path::Path
     1
 }
 
-/// The login item is toggled only from Rust (`app.autolaunch()`), so no page
-/// should ever be able to reach the autostart plugin over IPC.
-#[test]
-fn remote_capabilities_do_not_grant_autostart() {
+fn for_each_capability(mut visit: impl FnMut(&std::path::Path, &serde_json::Value)) {
     let dir = manifest_dir().join("capabilities");
     let mut files = Vec::new();
     collect_files(&dir, &mut files);
-    let mut remote_caps = 0;
     for path in files {
         // A format this test cannot read must fail, never be skipped.
         assert!(
@@ -579,9 +572,17 @@ fn remote_capabilities_do_not_grant_autostart() {
             vec![&parsed]
         };
         for cap in caps {
-            remote_caps += check_capability_no_autostart(cap, &path);
+            visit(&path, cap);
         }
     }
+}
+
+/// The login item is toggled only from Rust (`app.autolaunch()`), so no page
+/// should ever be able to reach the autostart plugin over IPC.
+#[test]
+fn remote_capabilities_do_not_grant_autostart() {
+    let mut remote_caps = 0;
+    for_each_capability(|path, capability| remote_caps += check_capability_no_autostart(capability, path));
     assert!(
         remote_caps > 0,
         "found no remote-admitting capability; the scan is likely broken"

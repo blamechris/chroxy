@@ -72,6 +72,12 @@ worktrees root) and [`scripts/docker-entrypoint.sh`](../../scripts/docker-entryp
 `packages/claude-hooks` is zero-runtime-dependency and cannot import the server's
 accessor, so it carries one reviewed copy of the same `||` fallback.
 
+### Default session permissions
+
+Set **Default permissions** in the local Chroxy desktop app under **Settings → Session Defaults**. Chroxy starts with Approve. The choice applies to new sessions when they do not specify a mode. It takes effect for the next session without restarting the daemon. It uses `defaultPermissionMode` in the local `session-defaults.json` preference file under the config root. A session or a Chroxy API request cannot change this preference.
+
+Auto requires the daemon's `allowAutoPermissionMode` opt-in and a provider that supports it. Scoped automation keeps its own explicit permission limits. A reopened or restored session uses its recorded mode when supported, even if session history archiving is disabled. Codex native restart restores can reopen a saved Auto session in Approve under the existing verified native resume checks.
+
 ## Configuration Keys
 
 Every key below is a real entry in `CONFIG_SCHEMA`

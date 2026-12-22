@@ -344,6 +344,7 @@ export class CodexAppServerSession extends BaseSession {
       model: opts.model || null,
     }))
     this._nativeResumeSaved = opts.nativeResume || null
+    this._nativePermissionFallback = opts.nativePermissionFallback === true
     this._nativeRestore = opts.isRestore === true || this._nativeResumeSaved !== null
     // #9527: a Codex thread started outside Chroxy that this NEW session takes
     // over. Never combined with a restore of Chroxy's own saved thread.
@@ -625,7 +626,9 @@ export class CodexAppServerSession extends BaseSession {
   }
 
   async _startAppServer() {
-    if (this._nativeRestore) validateLocator(this._nativeResumeSaved, this.permissionMode)
+    if (this._nativeRestore) {
+      validateLocator(this._nativeResumeSaved, this.permissionMode, undefined, { allowSaferPermissionMode: this._nativePermissionFallback })
+    }
     // #6929 review — resolve AND STORE here, the actual `thread/start` apply
     // site, so getCodexSandbox() can report what this thread really got instead
     // of re-resolving the env (and potentially drifting from it) on every call.
@@ -901,8 +904,7 @@ export class CodexAppServerSession extends BaseSession {
         effort: { requested: this._reasoningEffortOverride, observed: echo.reasoningEffort },
         skillsPrepended: false, threadTotals: null, settingsVerified: true,
       }
-      // The locator is kept (restore re-checks the mode), so a session switched to a supported
-      // mode before a restart is restorable; say what the current mode means meanwhile.
+      // The locator is kept so the daemon can restore with a supported mode.
       this._noteUnsupportedMode()
     } catch (err) {
       this._nativeResumeCapability = 'unknown'
@@ -929,12 +931,12 @@ export class CodexAppServerSession extends BaseSession {
     this._emitRestoreNote(`This session cannot be restored if the Chroxy server restarts: ${reason}. Its history stays readable afterwards, and you can start a new session to continue.`)
   }
 
-  // An auto-style mode is not restorable while it is the current mode; the locator is still
-  // kept, so switching to a supported mode before a restart makes the session restorable.
+  // Native restore keeps approval requests on the verified policy. The manager
+  // routes a saved Auto session through that path in Approve mode.
   _noteUnsupportedMode() {
     if (NATIVE_RESUME_PERMISSION_MODES.includes(this.permissionMode)) return
     const label = { approve: 'Approve', acceptEdits: 'Accept Edits', auto: 'Auto', plan: 'Plan' }[this.permissionMode] || this.permissionMode
-    this._emitRestoreNote(`While this session is in ${label} mode, it cannot be restored if the Chroxy server restarts. Switching it to Approve, Plan or Accept Edits before a restart makes it restorable. Its history stays readable afterwards, and you can start a new session to continue.`)
+    this._emitRestoreNote(`If Chroxy can restore this ${label} session after a server restart, it will reopen it in Approve mode.`)
   }
 
   _emitRestoreNote(content) {

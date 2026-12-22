@@ -456,6 +456,9 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
             undefined, ctx)
           return
         }
+        // A confirmed choice replaces any saved mode that this session had
+        // to downgrade at admission.
+        if (entry.permissionModeFallback) entry.permissionModeFallback = null
         if (ctx.permissions.permissionAudit) {
           ctx.permissions.permissionAudit.logModeChange({
             clientId: client.id,
@@ -463,6 +466,11 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
             previousMode,
             newMode: msg.mode,
           })
+        }
+        try {
+          ctx.sessions.sessionManager?.serializeState?.()
+        } catch (err) {
+          _pmLog.warn(`Failed to persist permission mode for ${permModeSessionId}: ${err?.message || err}`)
         }
         ctx.transport.broadcastToSession(permModeSessionId, { type: 'permission_mode_changed', mode: msg.mode })
         if (msg.requestAck && msg.requestId && permModeSessionId) {

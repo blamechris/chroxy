@@ -171,6 +171,19 @@ export async function setAllowAutoPermissionMode(value: boolean): Promise<void> 
   await invoke('set_allow_auto_permission_mode', { value })
 }
 
+export async function getDefaultPermissionMode(): Promise<string> {
+  const invoke = getTauriInvoke()
+  if (!invoke) throw new Error('Default permissions are managed in the Chroxy desktop app.')
+  return await invoke('get_default_permission_mode', undefined) as string
+}
+
+/** The native command shows the owner confirmation and only writes on approval. */
+export async function setDefaultPermissionMode(mode: string): Promise<boolean> {
+  const invoke = getTauriInvoke()
+  if (!invoke) throw new Error('Default permissions are managed in the Chroxy desktop app.')
+  return await invoke('set_default_permission_mode', { mode }) === true
+}
+
 /**
  * Reveal a path in the OS file manager (Finder / Explorer / xdg-open) via
  * the `reveal_in_finder` Tauri command (#4045). Used by the sidebar

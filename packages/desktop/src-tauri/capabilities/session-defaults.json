@@ -1,0 +1,9 @@
+{
+  "identifier": "session-defaults",
+  "description": "The local dashboard can read the host permission default and request native owner confirmation to change it.",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://127.0.0.1:*"]
+  },
+  "permissions": ["allow-get-default-permission-mode", "allow-set-default-permission-mode"]
+}

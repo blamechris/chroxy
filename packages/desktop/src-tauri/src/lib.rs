@@ -15,6 +15,7 @@ pub mod owned_server;
 pub mod platform;
 pub mod qrcode;
 pub mod server;
+mod session_defaults;
 pub mod settings;
 pub mod setup;
 pub mod tray_state;
@@ -848,6 +849,68 @@ fn set_allow_auto_permission_mode(value: bool) -> Result<(), String> {
     set_allow_auto_permission_mode_at(&path, value)
 }
 
+/// This setting belongs to the daemon on this desktop. A dashboard opened
+/// elsewhere or a non-dashboard page in the main window cannot write it.
+fn local_session_defaults_path(
+    app: &tauri::AppHandle,
+    window: &tauri::WebviewWindow,
+) -> Result<(std::path::PathBuf, u16), String> {
+    let port = app_port(app);
+    if window.label() != window::MAIN_LABEL
+        || !window.url().is_ok_and(|url| session_defaults::is_local_dashboard(&url, port))
+    {
+        return Err("Default permissions can only be changed in the local Chroxy dashboard".into());
+    }
+    let dir = config::config_dir().ok_or("Could not determine Chroxy settings directory")?;
+    Ok((dir.join("session-defaults.json"), port))
+}
+
+#[tauri::command]
+fn get_default_permission_mode(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+) -> Result<session_defaults::PermissionMode, String> {
+    let (path, _) = local_session_defaults_path(&app, &window)?;
+    session_defaults::read(&path)
+}
+
+#[tauri::command]
+async fn set_default_permission_mode(
+    app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
+    mode: session_defaults::PermissionMode,
+) -> Result<bool, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    let (path, port) = local_session_defaults_path(&app, &window)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        if tray_state::prove_daemon(port, std::time::Duration::from_secs(2)).is_none() {
+            return Err("Could not verify the local Chroxy daemon".into());
+        }
+        if mode == session_defaults::PermissionMode::Auto && !get_allow_auto_permission_mode()? {
+            return Err("Enable Auto in Settings → Security before selecting it as the default".into());
+        }
+        let mut message = format!("Set default permissions for new sessions on this computer to {}?", mode.label());
+        if mode == session_defaults::PermissionMode::Auto {
+            message.push_str(" Auto approves eligible tool requests automatically. Protected requests sent to Chroxy still ask for approval.");
+        }
+        let confirmed = app.dialog().message(message)
+            .title("Default permissions")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom("Save Default".into(), "Cancel".into()))
+            .parent(&window)
+            .blocking_show();
+        // If the host configuration changed during the prompt, do not save a
+        // dormant Auto choice that might take effect at a later restart.
+        if confirmed && mode == session_defaults::PermissionMode::Auto && !get_allow_auto_permission_mode()? {
+            return Err("Auto is no longer enabled in Settings → Security".into());
+        }
+        session_defaults::save_after_confirmation(&path, mode, confirmed)
+    })
+    .await
+    .map_err(|err| format!("Default permissions task failed: {err}"))?
+}
+
 /// Helper that does the actual file read/merge/write, parameterised on path
 /// so unit tests can target a temp file instead of `~/.chroxy/config.json`.
 /// `pub` so the integration test suite can drive it directly without a
@@ -1246,6 +1309,8 @@ pub fn run() {
             set_summon_hotkey,
             get_allow_auto_permission_mode,
             set_allow_auto_permission_mode,
+            get_default_permission_mode,
+            set_default_permission_mode,
             update_tray_badge,
             send_session_notification,
             #[cfg(target_os = "macos")]

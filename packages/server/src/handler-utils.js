@@ -93,7 +93,7 @@ export const PERMISSION_MODES = buildModes(MODE_DESCRIPTIONS.default).map((mode)
 // really just an advertising correction (nothing has ever gated `plan` at
 // create/restore time). So a persisted or restored plan-mode session is
 // never broken by this fix, on claude-tui or any other provider.
-function isPlanModeUnsupported(ProviderClass, modeId) {
+export function isPlanModeUnsupported(ProviderClass, modeId) {
   return modeId === 'plan' && ProviderClass?.capabilities?.planMode === false
 }
 
@@ -130,6 +130,13 @@ export function getPermissionModes(provider, ProviderClass) {
 }
 
 export const ALLOWED_PERMISSION_MODE_IDS = new Set(PERMISSION_MODES.map((m) => m.id))
+
+/** Pairing-issued clients cannot start or reopen a session in Auto. */
+export function allowsAutoAtAdmission(client, config) {
+  if (isBoundClient(client)) return false
+  return client.isPrimaryToken === true ||
+    (config?.noAuth === true && client.loopbackAtUpgrade === true && client.pairingCredential == null)
+}
 
 // -- Attachment validation constants --
 export const MAX_ATTACHMENT_COUNT = 5
