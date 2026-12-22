@@ -5644,7 +5644,13 @@ export class SessionManager extends EventEmitter {
           return fail('ARCHIVE_RESTORE_LOCATOR_MISSING', 'The provider transcript for this session is no longer on disk; continue it as a new thread instead.')
         }
         try {
-          const restoredId = this._attemptRestoreOne(saved, true, { allowAuto })
+          // Explicit owner reopen can reapply the preference. Boot restores
+          // and native Codex locators keep the effective permission mode.
+          const reopen = allowAuto && ProviderClass.nativeResumeDriver !== NATIVE_RESUME_DRIVER &&
+            ALLOWED_PERMISSION_MODE_IDS.has(saved.preferredPermissionMode)
+            ? { ...saved, permissionMode: saved.preferredPermissionMode }
+            : saved
+          const restoredId = this._attemptRestoreOne(reopen, true, { allowAuto })
           // Older archives have only cumulative usage. Ignore any previously
           // saved latches and evaluate the balance against today's limit.
           const balance = Number.isFinite(saved.sessionBudget?.cost) ? saved.sessionBudget.cost : saved.cumulativeUsage?.costUsd

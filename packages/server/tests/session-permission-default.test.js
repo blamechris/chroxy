@@ -236,6 +236,25 @@ describe('host default permissions', () => {
     assert.equal(await restarted.conversationPermissionMode(thread, TEST_PROVIDER), 'auto')
   })
 
+  it('recovers the saved Auto preference on explicit owner archive reopen and keeps Approve on paired reopen', async (t) => {
+    const { createManager } = fixture(t)
+    const manager = createManager()
+    manager._claudeTranscriptExists = () => true
+    for (const [allowAuto, suffix, expected] of [[true, 'c', 'auto'], [false, 'd', 'approve']]) {
+      const thread = `a0000000-0000-0000-0000-00000000000${suffix}`
+      const id = manager.createSession({ resumeSessionId: thread, permissionMode: 'auto', restorePermissionMode: true, allowAuto: false })
+      manager.seedEarlierHistory(id, { entries: [{ type: 'user_input', content: 'Fixture conversation' }] })
+      assert.equal(manager.getSession(id).session.permissionMode, 'approve')
+      manager.destroySession(id)
+      await manager.whenArchiveIdle()
+      const row = manager.listArchivedSessions().sessions.find(item => item.sessionId === id)
+      assert.ok(row)
+      const result = await manager.restoreArchivedSession(row.archiveId, 'native', { allowAuto })
+      assert.equal(result.ok, true, result.message)
+      assert.equal(manager.getSession(result.sessionId).session.permissionMode, expected)
+    }
+  })
+
   it('shares one conversation mode between Codex and its app-server alias', async (t) => {
     const { createManager } = fixture(t, { sessionArchive: { enabled: false } })
     const manager = createManager()
