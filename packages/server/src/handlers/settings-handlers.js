@@ -456,6 +456,9 @@ function handleSetPermissionMode(ws, client, msg, ctx) {
             undefined, ctx)
           return
         }
+        // A confirmed choice replaces any saved mode that this session had
+        // to downgrade at admission.
+        if (entry.permissionModeFallback) entry.permissionModeFallback = null
         if (ctx.permissions.permissionAudit) {
           ctx.permissions.permissionAudit.logModeChange({
             clientId: client.id,

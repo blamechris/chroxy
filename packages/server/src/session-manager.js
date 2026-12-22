@@ -80,6 +80,16 @@ import { wakeSession } from './session-wake.js'
 // bigger is not one of those frames and is left out of the ring buffer.
 const MAX_TOOL_INPUT_DELTA_CHARS = 16 * 1024
 
+function permissionTranscriptSource(provider) {
+  return provider === 'codex-appserver' ? 'codex' : transcriptProviderOf(provider)
+}
+
+function permissionModeToSave(entry) {
+  const { permissionMode } = entry.session
+  const fallback = entry.permissionModeFallback
+  return fallback && fallback.effective === permissionMode ? fallback.saved : permissionMode
+}
+
 /**
  * Parse a `tool_input_delta`'s `partialJson` when it is one whole JSON object.
  * Returns `undefined` for anything else (a partial chunk, a non-object, an
@@ -2620,6 +2630,12 @@ export class SessionManager extends EventEmitter {
     else if (ProviderClass.capabilities?.containerized) resolvedIsolation = 'container'
     else if (resolvedSandbox) resolvedIsolation = 'sandbox'
 
+    const previousMode = isRestore || restorePermissionMode
+      ? permissionMode || (isRestore ? nativeResume?.permissionMode : undefined)
+      : undefined
+    const permissionModeFallback = ALLOWED_PERMISSION_MODE_IDS.has(previousMode) && previousMode !== resolvedPermissionMode
+      ? { saved: previousMode, effective: resolvedPermissionMode }
+      : null
     const entry = {
       session,
       name: sessionName,
@@ -2627,6 +2643,7 @@ export class SessionManager extends EventEmitter {
       nameOrigin: nameAllocation ? 'project' : (['explicit', 'project', 'prompt'].includes(nameOrigin) ? nameOrigin : null),
       cwd: resolvedCwd,
       provider: resolvedProvider,
+      permissionModeFallback,
       agentConnection,
       createdAt: Date.now(),
       worktreePath,
@@ -4263,7 +4280,7 @@ export class SessionManager extends EventEmitter {
         // empty (#3700). Falsy/missing on older state files round-trips
         // as 0 which is the original constructor default.
         messageCounter: entry.session._messageCounter || 0,
-        permissionMode: entry.session.permissionMode,
+        permissionMode: permissionModeToSave(entry),
         provider: entry.provider || null,
         // Persist the route that actually created the session. Restore compares
         // descriptor version, stable id, runtime id, and requested auth route
@@ -5281,7 +5298,7 @@ export class SessionManager extends EventEmitter {
    */
   _archiveSaved(saved, reason) {
     try {
-      this._conversationPermissionModes.save(transcriptProviderOf(saved?.provider), saved?.sdkSessionId, saved?.permissionMode, { ifMissing: true })
+      this._conversationPermissionModes.save(permissionTranscriptSource(saved?.provider), saved?.sdkSessionId, saved?.permissionMode, { ifMissing: true })
     } catch (err) {
       log.warn(`Could not retain the saved conversation permission mode (${err?.code || 'error'})`)
     }
@@ -5356,10 +5373,11 @@ export class SessionManager extends EventEmitter {
     const { session } = entry
     if (entry._isRestore && session.constructor.nativeResumeDriver === NATIVE_RESUME_DRIVER &&
         session.providerRuntimeCapabilities?.nativeResume !== true) return
-    const { permissionMode, resumeSessionId } = session
+    const { resumeSessionId } = session
+    const permissionMode = permissionModeToSave(entry)
     if (!resumeSessionId || (entry.rememberedMode?.conversationId === resumeSessionId && entry.rememberedMode.mode === permissionMode)) return
     try {
-      if (this._conversationPermissionModes.save(transcriptProviderOf(entry.provider), resumeSessionId, permissionMode)) {
+      if (this._conversationPermissionModes.save(permissionTranscriptSource(entry.provider), resumeSessionId, permissionMode)) {
         entry.rememberedMode = { conversationId: resumeSessionId, mode: permissionMode }
       }
     } catch (err) {
@@ -5369,10 +5387,10 @@ export class SessionManager extends EventEmitter {
 
   /** Restore the last mode, consulting old archive records from before the dedicated store. */
   async conversationPermissionMode(conversationId, provider) {
-    const source = transcriptProviderOf(provider)
+    const source = permissionTranscriptSource(provider)
     const mode = this._conversationPermissionModes.read(source, conversationId)
     if (mode !== undefined) return mode
-    const matchesProvider = candidate => transcriptProviderOf(candidate) === source
+    const matchesProvider = candidate => permissionTranscriptSource(candidate) === source
     const row = this._sessionArchive.findConversation?.(conversationId, { matchesProvider })
     if (!row) return undefined
     await this.whenArchiveIdle()

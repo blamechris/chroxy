@@ -54,10 +54,16 @@ export class ConversationPermissionModes {
     if (!name) return undefined
     try {
       const root = realpathSync(this.configRoot)
-      const mode = readPermissionFile(join(root, 'conversation-permissions'), name, 16)?.toString('utf8')
-      return ALLOWED_PERMISSION_MODE_IDS.has(mode) ? mode : undefined
+      const directory = join(root, 'conversation-permissions')
+      const folder = lstatSync(directory, { throwIfNoEntry: false })
+      if (!folder) return undefined
+      if (!folder.isDirectory()) return 'approve'
+      if (!lstatSync(join(directory, name), { throwIfNoEntry: false })) return undefined
+      const mode = readPermissionFile(directory, name, 16)?.toString('utf8')
+      return ALLOWED_PERMISSION_MODE_IDS.has(mode) ? mode : 'approve'
     } catch {
-      return undefined
+      // Only a confirmed absence inherits the global default or archive value.
+      return 'approve'
     }
   }
 

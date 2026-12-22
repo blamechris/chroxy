@@ -171,6 +171,62 @@ describe('host default permissions', () => {
     assert.equal(restarted.getSession(newId).session.permissionMode, 'approve')
   })
 
+  it('uses Approve for a damaged record and inherits the default only when the record is absent', async (t) => {
+    const { save, createManager, directory } = fixture(t, { sessionArchive: { enabled: false } })
+    const manager = createManager()
+    const thread = 'a0000000-0000-0000-0000-000000000005'
+    const absent = 'a0000000-0000-0000-0000-000000000006'
+    const id = manager.createSession({ permissionMode: 'approve' })
+    manager.getSession(id).session.resumeSessionId = thread
+    manager.destroySession(id)
+    writeFileSync(join(directory, 'conversation-permissions', `${TEST_PROVIDER}-${thread}.mode`), 'too long and invalid'.repeat(64))
+    save('auto')
+    const damagedMode = await manager.conversationPermissionMode(thread, TEST_PROVIDER)
+    const missingMode = await manager.conversationPermissionMode(absent, TEST_PROVIDER)
+    assert.equal(damagedMode, 'approve')
+    assert.equal(missingMode, undefined)
+    assert.equal(manager.getSession(manager.createSession({ permissionMode: damagedMode })).session.permissionMode, 'approve')
+    assert.equal(manager.getSession(manager.createSession({ permissionMode: missingMode })).session.permissionMode, 'auto')
+  })
+
+  it('keeps the chosen Auto after a paired reopen falls back, until an explicit session choice replaces it', async (t) => {
+    const { createManager } = fixture(t, { sessionArchive: { enabled: false } })
+    const manager = createManager()
+    const thread = 'a0000000-0000-0000-0000-000000000007'
+    const start = (options) => {
+      const id = manager.createSession(options)
+      manager.getSession(id).session.resumeSessionId = thread
+      return id
+    }
+    manager.destroySession(start({ permissionMode: 'auto' }))
+    const reopen = () => start({
+      permissionMode: 'auto', resumeSessionId: thread, restorePermissionMode: true, allowAuto: false,
+    })
+    const pairedId = reopen()
+    assert.equal(manager.getSession(pairedId).session.permissionMode, 'approve')
+    manager.destroySession(pairedId)
+    assert.equal(await manager.conversationPermissionMode(thread, TEST_PROVIDER), 'auto')
+
+    const { client, ws, ctx } = transport(manager)
+    client.activeSessionId = reopen()
+    settingsHandlers.set_permission_mode(ws, client, { mode: 'approve' }, ctx)
+    manager.destroySession(client.activeSessionId)
+    assert.equal(await manager.conversationPermissionMode(thread, TEST_PROVIDER), 'approve')
+  })
+
+  it('shares one conversation mode between Codex and its app-server alias', async (t) => {
+    const { createManager } = fixture(t, { sessionArchive: { enabled: false } })
+    const manager = createManager()
+    const thread = 'a0000000-0000-0000-0000-000000000008'
+    const id = manager.createSession({ permissionMode: 'acceptEdits' })
+    const entry = manager.getSession(id)
+    entry.session.resumeSessionId = thread
+    entry.provider = 'codex-appserver'
+    manager.destroySession(id)
+    assert.equal(await manager.conversationPermissionMode(thread, 'codex'), 'acceptEdits')
+    assert.equal(await manager.conversationPermissionMode(thread, 'codex-appserver'), 'acceptEdits')
+  })
+
   it('lets the local no-auth development client inherit Auto while withholding it from paired clients', (t) => {
     const { save, createManager } = fixture(t)
     const manager = createManager()
