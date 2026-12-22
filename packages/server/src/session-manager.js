@@ -7028,6 +7028,10 @@ export class SessionManager extends EventEmitter {
    * Handles both CliSession and PtySession events.
    */
   _wireSessionEvents(sessionId, session) {
+    session.on('provider_restarting', () => {
+      const entry = this._sessions.get(sessionId)
+      if (entry?.session === session && !entry._destroying) this.emit('session_provider_restarting', { sessionId })
+    })
     session.on('sdk_billing_identity', data => {
       const entry = this._sessions.get(sessionId)
       if (!entry || entry.session !== session || entry._destroying || typeof data.sessionId !== 'string' || !data.sessionId) return

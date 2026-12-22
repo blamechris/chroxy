@@ -435,6 +435,19 @@ test('routine provider ready leaves a live blocked declaration eligible for deli
   assert.deepEqual(deliveries, ['blocked'])
 })
 
+test('a persistent provider restart invalidates a blocker without a terminal error', async (t) => {
+  const f = fixture(t)
+  f.start({ enabled: true, ...GMAIL }, () => async () => assert.fail('stale blocker reached Gmail'))
+  f.declared('blocked')
+  f.event('error', { message: 'Provider exited unexpectedly' })
+  f.source.emit('session_provider_restarting', { sessionId: SESSION_ID })
+  f.event('ready')
+  await setImmediate()
+  assert.equal(f.files('outbox').length, 0)
+  assert.equal(f.files('completed').length, 1)
+  assert.equal(f.files('codex-indy').length, 0)
+})
+
 test('a recovered provider and a replacement after restore failure invalidate queued blockers', async (t) => {
   const f = fixture(t)
   const attempts = []

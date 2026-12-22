@@ -107,6 +107,23 @@ function sentPrompts(child) {
 }
 
 describe('#7438 — Stop then a follow-up restarts the session', () => {
+  it('announces a persistent child replacement without labeling initial start a restart', async () => {
+    const session = createSession()
+    const restartSignals = []
+    session.on('provider_restarting', () => restartSignals.push(session.spawns.length))
+    session.start()
+    await tick()
+    assert.deepEqual(restartSignals, [])
+    assert.equal(session.spawns.length, 1)
+
+    session.interrupt()
+    session._handleChildClose(0)
+    session.sendMessage('follow-up after stop')
+    await tick()
+    assert.deepEqual(restartSignals, [1])
+    assert.equal(session.spawns.length, 2)
+  })
+
   it('respawns on the next input after a user Stop and resumes the same conversation', async () => {
     const session = createRunningSession()
 

@@ -75,6 +75,20 @@ test('a prompt label stays classified across disk restore', () => {
     assert.equal(h.restore().getSession(h.id).nameOrigin, 'prompt')
   } finally { h.close() }
 })
+
+test('the manager forwards live provider restart signals without treating ready as restart', () => {
+  const h = harness()
+  try {
+    const events = []
+    const { session } = h.sm.getSession(h.id)
+    h.sm.on('session_provider_restarting', event => events.push(event))
+    session.emit('ready', {})
+    assert.deepEqual(events, [])
+    session.emit('provider_restarting')
+    assert.deepEqual(events, [{ sessionId: h.id }])
+  } finally { h.close() }
+})
+
 test('retained decision keeps original lifetime start through real disk restore', () => {
   const h = harness(); const now = Date.now; let clock = 1800000000000; Date.now = () => clock
   try {

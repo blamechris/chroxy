@@ -279,6 +279,10 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   // failure is itself the notice.
   const onSessionDestroyed = ({ sessionId }) =>
     clearBlocks(sessionId, block => block.kind !== 'terminal-failure')
+  const onProviderRestarting = ({ sessionId }) => {
+    providerIncidents.delete(sessionManager.getSession(sessionId))
+    clearBlocks(sessionId)
+  }
 
   function drain() {
     if (stopped) return
@@ -444,6 +448,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   sessionManager.on('session_create_failed', onStartFailed)
   sessionManager.on('session_created', onSessionCreated)
   sessionManager.on('session_destroyed', onSessionDestroyed)
+  sessionManager.on('session_provider_restarting', onProviderRestarting)
   const timer = setInterval(drain, DELIVERY_INTERVAL_MS).unref()
   immediate = setImmediate(() => { immediate = null; drain() }).unref()
 
@@ -458,6 +463,7 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       sessionManager.off('session_create_failed', onStartFailed)
       sessionManager.off('session_created', onSessionCreated)
       sessionManager.off('session_destroyed', onSessionDestroyed)
+      sessionManager.off('session_provider_restarting', onProviderRestarting)
       liveBlocks.clear()
     },
   }

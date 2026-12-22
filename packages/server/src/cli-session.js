@@ -695,6 +695,7 @@ export class CliSession extends BaseSession {
 
     const resumeNote = this._sessionId ? ` (resume ${this._sessionId})` : ''
     log.info(`Starting persistent process (model: ${this.model || 'default'}, permission: ${this.permissionMode})${resumeNote}`)
+    if (this._startGen > 1) this.emit('provider_restarting')
     this._spawnPersistentProcess(args)
   }
 
