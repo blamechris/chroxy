@@ -1031,13 +1031,16 @@ transcript.
   the equivalent declared-status API write. Turn results and idle events are
   insufficient evidence of completion.
 - **Blocked** comes from a declared blocked or stalled state, a failed restore,
-  a failed provider start, or a nonrecoverable provider stop. A manual stop is ignored.
+  a failed provider start, or a nonrecoverable provider stop. The relay skips
+  reannounced restore failures. Queued blocked notices are retried while the
+  incident is current and expire on recovery, provider restart, or daemon
+  restart. A manual stop is ignored.
 - **Needs Chris** comes from a pending declared decision, routed permission,
   or actionable question. Existing permission and question pushes continue to
   use the ordinary Chroxy path. The relay uses that same push manager for
   declared decisions and nested permissions.
 
-Each notice contains the state, timestamp, Chroxy session ID, a folder label
+Each direct local notice contains the state, timestamp, Chroxy session ID, a folder label
 (the last path component), and a session label. To share specific display names,
 list safe, intentional names in `shareSessionNames`. Other names use a stable
 session label derived from its ID because automatic titles can contain user
@@ -1084,8 +1087,7 @@ The strings below are placeholders that must be replaced with the chosen address
     "sessionSignals": {
       "enabled": false,
       "gmailSender": "<dedicated Gmail address>",
-      "gmailRecipient": "<Claude inbox address>",
-      "shareProjectNames": ["example-project"]
+      "gmailRecipient": "<Claude inbox address>"
     }
   }
 }
@@ -1114,9 +1116,13 @@ accepts the test, set `enabled` to `true` and `claudeDelivery` to `"gmail"`.
 - `gmailSender` and `gmailRecipient` have no defaults. The grant must match the
   configured sender. A Gmail filter can match the fixed `[chroxy-relay]` prefix
   and apply the label that Claude checks.
-  The body contains the event ID, time, event type, and safe labels.
-  `shareProjectNames` allowlists folder basenames for the project label.
-  Use `shareSessionNames` for intentional session labels.
+  The body contains the event ID, time, event type, and sanitized labels up to
+  80 characters. The project comes from the canonical project folder, with
+  `Project` as the fallback when the daemon cannot identify one. The session
+  label uses a deliberately named session or an allocated project name. A
+  prompt-generated or unverified title uses the project and a short session ID.
+  Rename a legacy session to record an intentional name. The old
+  `shareProjectNames` setting is accepted for config compatibility.
 - At most one Gmail send attempt can start per fixed ten-minute clock window.
   Credentials unavailable before a send and explicit Gmail rejections stay
   retryable.

@@ -28,6 +28,7 @@ import { isImeComposing } from '../utils/ime'
 
 export interface CreateSessionData {
   name?: string
+  nameExplicit?: boolean
   cwd: string
   provider?: string
   connectionId?: string
@@ -774,8 +775,13 @@ export function CreateSessionModal({ open, onClose, onCreate, initialCwd, knownC
     // Backstop behind the reset effect above: a click cannot normally reach this.
     if (pickedPermissionUnselectable) return
     const model = resolveCreateSessionModel(provider, defaultModel, modelsByProvider)
-    onCreate({ name: trimmed || undefined, cwd: cwdValRef.current.trim(), provider, connectionId: connectionId || undefined, model, ...advancedChoices })
-  }, [onCreate, provider, connectionId, defaultModel, modelsByProvider, advancedChoices, selectedProviderUnready, connectionMissing, selectedProviderAutoBlocked, pickedPermissionUnselectable, projectNaming])
+    onCreate({
+      name: trimmed || undefined,
+      ...(trimmed && nameManuallyEdited ? { nameExplicit: true } : {}),
+      cwd: cwdValRef.current.trim(),
+      provider, connectionId: connectionId || undefined, model, ...advancedChoices,
+    })
+  }, [onCreate, provider, connectionId, defaultModel, modelsByProvider, advancedChoices, selectedProviderUnready, connectionMissing, selectedProviderAutoBlocked, pickedPermissionUnselectable, projectNaming, nameManuallyEdited])
 
   const selectSuggestion = useCallback((path: string) => {
     setCwd(path)

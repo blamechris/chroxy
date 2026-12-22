@@ -401,7 +401,7 @@ describe('auto-label', () => {
 })
 
 describe('persistence and neighbours are untouched', () => {
-  it('session-state.json keeps its shape: an allocated name is just a string', () => {
+  it('session-state.json keeps display names as strings and records allocated provenance', () => {
     const cwd = repo('naming-proj')
     const state = tmp('pn-state-')
     const sm = makeSm(state)
@@ -414,7 +414,9 @@ describe('persistence and neighbours are untouched', () => {
     assert.equal(typeof a.name, 'string')
     assert.equal(a.name, 'naming-proj 1')
     assert.equal(b.name, 'Session 1')
-    assert.deepEqual(Object.keys(a).sort(), Object.keys(b).sort(), 'identical set of persisted fields')
+    assert.equal(a.nameOrigin, 'project')
+    assert.equal(b.nameOrigin, undefined)
+    assert.deepEqual(Object.keys(a).filter(key => key !== 'nameOrigin').sort(), Object.keys(b).sort(), 'other persisted fields are identical')
     assert.deepEqual(Object.keys(sm.serializeState()).sort(), Object.keys(legacy.serializeState()).sort())
   })
 

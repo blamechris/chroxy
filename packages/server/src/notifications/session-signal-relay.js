@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync, unlinkSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
+import { canonicalProjectForCwd } from '@chroxy/protocol/project'
 import { canonicalPath, sameDir } from '../config-dir.js'
 import { readBoundedJson, writeFileAtomic } from '../utils/small-file.js'
 import { resolveGmailSignalRoute, validateSessionSignalRelayConfig } from './session-signals-config.js'
@@ -14,9 +15,22 @@ const ROUTE_ID = /^[a-f0-9]{64}$/
 const SESSION_ID = /^[a-f0-9]{32}$/
 const STATES = new Set(['finished', 'blocked', 'needs-chris'])
 const MAIL_SUBJECT = '[Chroxy Session Signal]'
+const OPAQUE_LABEL_TOKEN = /(?:^|[ .()])(?:[a-f0-9]{24,}|[a-z0-9_-]{32,})(?=$|[ .()])/i
 
 function isBlocked(status) {
   return status?.state === 'blocked' || status?.state === 'stalled'
+}
+
+function gmailLabel(value, fallback) {
+  const safe = signalLabel(value, null)
+  return safe && !OPAQUE_LABEL_TOKEN.test(safe) ? safe.trimEnd() : fallback
+}
+
+function gmailLabels(projectName, sessionName, sessionId) {
+  const project = gmailLabel(projectName, 'Project')
+  const suffix = ` ${sessionId.slice(0, 8)}`
+  const fallback = Array.from(project).slice(0, 80 - suffix.length).join('').trimEnd() + suffix
+  return { project, sessionName: gmailLabel(sessionName, fallback) }
 }
 
 function mailboxIdentity(path) {
@@ -47,7 +61,8 @@ function readJob(path) {
   const record = readBoundedJson(path)
   if (record.state === 'none') return null
   if (record.state !== 'ok') throw new Error('Outbox entry could not be read')
-  const { payload, push, attempts, retryAt, indy, indyRoute, claude, gmail, gmailRoute, gmailRetryAt, agents } = record.value
+  const { payload, push, attempts, retryAt, indy, indyRoute, claude, gmail, gmailRoute, gmailRetryAt, agents,
+    emailLabels } = record.value
   if (!payload || typeof payload.sessionId !== 'string' || !SESSION_ID.test(payload.sessionId) || !STATES.has(payload.state) ||
       typeof payload.time !== 'string' || !Number.isFinite(Date.parse(payload.time)) ||
       !Number.isSafeInteger(attempts) || attempts < 0 || !Number.isFinite(retryAt)) {
@@ -72,6 +87,8 @@ function readJob(path) {
     gmail: gmail === true,
     gmailRoute: typeof gmailRoute === 'string' && ROUTE_ID.test(gmailRoute) ? gmailRoute : null,
     gmailRetryAt: Number.isFinite(gmailRetryAt) ? gmailRetryAt : 0,
+    // Legacy jobs have no provenance for their stored folder or session title.
+    emailLabels: gmail ? gmailLabels(emailLabels?.project, emailLabels?.sessionName, payload.sessionId) : undefined,
     agents: Object.fromEntries(Object.entries(agents ?? {}).slice(0, 32).filter(([id]) => ROUTE_ID.test(id))
       .map(([id, delivered]) => [id, delivered === true])),
   }
@@ -131,7 +148,6 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   }
 
   const shareNames = new Set(config.shareSessionNames)
-  const shareProjects = new Set(config.shareProjectNames)
   const indyRoute = routeId(mailboxIdentity(indyMailbox))
   const agentMailboxes = new Map(mailboxes.slice(1).map((path, index) => [routeId(mailboxIdentity(path)), index + 1]))
   const gmailRoute = resolveGmailSignalRoute(config)
@@ -141,28 +157,43 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   }) : null
   if (gmailEnabled && !gmailRoute) logger.warn('Claude Gmail delivery requires an explicit sender and recipient')
   const providerIncidents = new WeakMap()
+  // Only blockers observed by this relay can be current. The outbox still
+  // retries them while the incident is live.
+  const liveBlocks = new Map()
+  const relayStartedAt = now()
   let immediate
   let gmailDraining = false
   let stopped = false
   let nextGmailWarningAt = 0
-  const enqueue = (sessionId, entry, state, source, { time = now(), push = false } = {}) => {
+  const enqueue = (sessionId, entry, state, source, { time = now(), push = false, terminalFailure = false } = {}) => {
     if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId) || !entry || !Number.isFinite(time)) return
     try {
       const key = createHash('sha256').update(JSON.stringify([sessionId, state, source])).digest('hex') + '.json'
       if (existsSync(join(completed, key))) return
       const cwd = entry.worktreeRepoDir || entry.cwd
+      const folder = typeof cwd === 'string' ? basename(cwd) : null
       const fallbackName = `Session ${sessionId.slice(0, 8)}`
       const payload = {
         sessionName: signalLabel(shareNames.has(entry.name) ? entry.name : null, fallbackName),
-        folder: signalLabel(typeof cwd === 'string' ? basename(cwd) : null, 'Folder withheld'),
+        folder: signalLabel(folder, 'Folder withheld'),
         state,
         time: new Date(time).toISOString(),
         sessionId,
       }
-      publishSignalFile(join(pending, key), {
+      const chosenName = entry.nameOrigin === 'explicit' || entry.nameOrigin === 'project' ? entry.name : null
+      const emailLabels = gmailRouteId && gmailEnabled
+        ? gmailLabels(canonicalProjectForCwd(cwd)?.label, chosenName, sessionId)
+        : undefined
+      const published = publishSignalFile(join(pending, key), {
         payload, push, indyRoute, gmail: gmailEnabled, gmailRoute: gmailEnabled ? gmailRouteId : null,
+        emailLabels,
         agents: Object.fromEntries([...agentMailboxes.keys()].map(id => [id, false])), attempts: 0, retryAt: 0,
       })
+      if (state === 'blocked' && (published || (terminalFailure && liveBlocks.has(key)))) {
+        liveBlocks.set(key, {
+          sessionId, kind: terminalFailure ? 'terminal-failure' : source[0], incident: source[1], entry: new WeakRef(entry),
+        })
+      }
       if (!immediate) immediate = setImmediate(() => { immediate = null; drain() }).unref()
     } catch {
       logger.warn('Session signal could not be saved to the outbox')
@@ -175,22 +206,31 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     enqueue(sessionId, sessionManager.getSession(sessionId), 'needs-chris', ['intervention', id], { push })
   }
 
-  const onProviderStopped = (sessionId, entry) => {
+  const onProviderStopped = (sessionId, entry, options) => {
     if (!entry) return
     let incident = providerIncidents.get(entry)
     if (!incident) {
       incident = randomUUID()
       providerIncidents.set(entry, incident)
     }
-    enqueue(sessionId, entry, 'blocked', ['provider-stopped', incident])
+    enqueue(sessionId, entry, 'blocked', ['provider-stopped', incident], options)
   }
 
-  const onSessionEvent = ({ sessionId, event, data, previousDeclaredStatus: previous }) => {
+  function clearBlocks(sessionId, matches) {
+    for (const [key, block] of liveBlocks) {
+      if (block.sessionId === sessionId && (!matches || matches(block))) {
+        liveBlocks.delete(key)
+      }
+    }
+  }
+
+  const onSessionEvent = ({ sessionId, event, data, previousDeclaredStatus: previous, liveDeclaration }) => {
     if (event === 'session_status') {
       const status = data?.declaredStatus
       const time = status?.updatedAt
-      if (!Number.isFinite(time)) return
       const entry = sessionManager.getSession(sessionId)
+      if (!entry || liveDeclaration !== true || !Number.isFinite(time) || time < relayStartedAt) return
+      if (status.decision || !isBlocked(status)) clearBlocks(sessionId, block => block.kind === 'declaration')
       const source = ['declaration', time, previous?.updatedAt]
       if (status.decision && status.decision !== previous?.decision) {
         enqueue(sessionId, entry, 'needs-chris', source, { time, push: true })
@@ -212,16 +252,37 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       const entry = sessionManager.getSession(sessionId)
       // Startup failures have dedicated events. A provider can emit an error
       // for queued input before the manager settles and announces the failure.
-      if (event === 'respawn_exhausted' || !entry?._starting) onProviderStopped(sessionId, entry)
+      if (event === 'respawn_exhausted' || !entry?._starting) {
+        onProviderStopped(sessionId, entry, { terminalFailure: event === 'respawn_exhausted' })
+      }
     } else if (event === 'ready') {
-      providerIncidents.delete(sessionManager.getSession(sessionId))
+      const entry = sessionManager.getSession(sessionId)
+      // The SDK reports ready on routine query startup too. Only a ready
+      // following a provider outage invalidates the outstanding blockers.
+      if (providerIncidents.delete(entry)) clearBlocks(sessionId)
     }
   }
 
-  const onRestoreFailed = (entry, failureId) =>
-    enqueue(entry.sessionId, entry, 'blocked', ['restore-failed', failureId])
+  const onRestoreFailed = (entry, failureId, details) => {
+    if (details?.replayed) return
+    clearBlocks(entry.sessionId, block => block.kind === 'restore-failed' && block.incident !== failureId)
+    enqueue(entry.sessionId, { ...entry, ...details }, 'blocked', ['restore-failed', failureId])
+  }
   const onStartFailed = (entry) =>
-    onProviderStopped(entry.sessionId, sessionManager.getSession(entry.sessionId) ?? entry)
+    onProviderStopped(entry.sessionId, sessionManager.getSession(entry.sessionId) ?? entry, { terminalFailure: true })
+  const onSessionCreated = ({ sessionId }) => {
+    const entry = sessionManager.getSession(sessionId)
+    clearBlocks(sessionId, block => block.entry.deref() !== entry)
+  }
+  // Restart from the dashboard creates a new ID and then destroys the old one.
+  // A failed start or exhausted respawn also destroys its entry, but that
+  // failure is itself the notice.
+  const onSessionDestroyed = ({ sessionId }) =>
+    clearBlocks(sessionId, block => block.kind !== 'terminal-failure')
+  const onProviderRestarting = ({ sessionId }) => {
+    providerIncidents.delete(sessionManager.getSession(sessionId))
+    clearBlocks(sessionId)
+  }
 
   function drain() {
     if (stopped) return
@@ -246,12 +307,21 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       (!job.push || existsSync(join(pushClaims, key)))
   }
 
+  function isCurrent(key, job) {
+    return !stopped && (job.payload.state !== 'blocked' || liveBlocks.has(key))
+  }
+
+  function finishJob(key) {
+    // Keep only an empty receipt for deduplication after restart.
+    publishSignalFile(join(completed, key), {})
+    unlinkSync(join(pending, key))
+    liveBlocks.delete(key)
+  }
+
   function saveProgress(key, job) {
     const path = join(pending, key)
     if (job.claude && localDelivered(key, job)) {
-      // Keep only an empty receipt for deduplication after restart.
-      publishSignalFile(join(completed, key), {})
-      unlinkSync(path)
+      finishJob(key)
       return
     }
     writeFileAtomic(path, JSON.stringify(job) + '\n', { flush: true })
@@ -265,7 +335,9 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       return
     }
     const job = readJob(path)
-    if (!job || job.retryAt > now()) return
+    if (!job) return
+    if (!isCurrent(key, job)) return finishJob(key)
+    if (job.retryAt > now()) return
     const payload = job.payload
     let directProgress = false
 
@@ -347,18 +419,18 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
     const receipt = join(completed, key)
     if (existsSync(receipt)) return
     const job = readJob(path)
-    if (!job?.gmail || job.claude || job.gmailRoute !== gmailRouteId || job.gmailRetryAt > now()) return
+    if (!job?.gmail || job.claude || job.gmailRoute !== gmailRouteId || job.gmailRetryAt > now() || !isCurrent(key, job)) return
     const { payload } = job
     const result = await sendGmail(key.slice(0, -'.json'.length), {
-      sessionName: payload.sessionName,
-      project: shareProjects.has(payload.folder) ? payload.folder : 'Project withheld',
+      ...job.emailLabels,
       state: payload.state,
       time: payload.time,
-    })
+    }, { isCurrent: () => isCurrent(key, job) })
     if (stopped || existsSync(receipt)) return
     // Local delivery may have advanced while Gmail was waiting on the network.
     const current = readJob(path)
     if (!current || current.claude || current.gmailRoute !== job.gmailRoute) return
+    if (!isCurrent(key, current)) return finishJob(key)
     current.gmailRetryAt = result.retryAt ?? 0
     current.claude = ['accepted', 'previously-accepted', 'unconfirmed'].includes(result.outcome)
     saveProgress(key, current)
@@ -374,6 +446,9 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
   sessionManager.on('session_permission_raised', onPermission)
   sessionManager.on('session_restore_failed', onRestoreFailed)
   sessionManager.on('session_create_failed', onStartFailed)
+  sessionManager.on('session_created', onSessionCreated)
+  sessionManager.on('session_destroyed', onSessionDestroyed)
+  sessionManager.on('session_provider_restarting', onProviderRestarting)
   const timer = setInterval(drain, DELIVERY_INTERVAL_MS).unref()
   immediate = setImmediate(() => { immediate = null; drain() }).unref()
 
@@ -386,6 +461,10 @@ export function startSessionSignalRelay({ config, directory, sessionManager, get
       sessionManager.off('session_permission_raised', onPermission)
       sessionManager.off('session_restore_failed', onRestoreFailed)
       sessionManager.off('session_create_failed', onStartFailed)
+      sessionManager.off('session_created', onSessionCreated)
+      sessionManager.off('session_destroyed', onSessionDestroyed)
+      sessionManager.off('session_provider_restarting', onProviderRestarting)
+      liveBlocks.clear()
     },
   }
 }

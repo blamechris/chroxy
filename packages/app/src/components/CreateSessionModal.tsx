@@ -224,6 +224,7 @@ export function CreateSessionModal({ visible, onClose }: CreateSessionModalProps
     const sessionCwd = cwd.trim() || undefined;
     createSession({
       name: sessionName,
+      ...(sessionName ? { nameExplicit: true } : {}),
       cwd: sessionCwd,
       worktree: worktreeSwitch.effectiveWorktree || undefined,
       provider: provider || undefined,

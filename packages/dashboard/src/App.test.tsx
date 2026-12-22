@@ -4152,6 +4152,7 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
   it('forwards the selected session creation options exactly once', () => {
     createSessionModalData.current = {
       name: 'Selected session',
+      nameExplicit: true,
       cwd: '/tmp/selected',
       provider: 'codex',
       connectionId: 'selected-connection',
@@ -4172,6 +4173,7 @@ describe('#6301 create-session spinner reset (#6285 App-layer branches)', () => 
     expect(createSession).toHaveBeenCalledTimes(1)
     expect(createSession).toHaveBeenCalledWith({
       name: 'Selected session',
+      nameExplicit: true,
       cwd: '/tmp/selected',
       provider: 'codex',
       connectionId: 'selected-connection',

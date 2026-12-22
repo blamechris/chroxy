@@ -1419,6 +1419,7 @@ export class SessionMessageHistory extends EventEmitter {
 
     const label = truncateTitle(trimmed)
     sessionEntry.name = label
+    sessionEntry.nameOrigin = 'prompt'
     log.info(`Auto-labeled session ${sessionId} to "${label}"`)
     // `text` is the untruncated first message — the semantic-title upgrade path
     // needs the full source, not the already-truncated label.

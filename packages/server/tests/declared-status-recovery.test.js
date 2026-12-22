@@ -43,6 +43,52 @@ function harness() {
   }
   return { sm, id, set, restore, close() { for (const m of managers) m.destroyAll(); rmSync(dir, { recursive: true, force: true }) } }
 }
+
+test('real boot restore keeps name provenance and seeds status without a new declaration', () => {
+  const h = harness()
+  try {
+    h.sm.renameSession(h.id, 'Release helper')
+    const created = []
+    h.sm.on('session_event', event => { if (event.event === 'session_status') created.push(event) })
+    h.set(h.sm, 'Choose target')
+    assert.equal(created.length, 1)
+    assert.equal(created[0].liveDeclaration, true)
+    const restored = h.restore()
+    assert.equal(restored.getSession(h.id).nameOrigin, 'explicit')
+    assert.equal(restored.getSession(h.id).name, 'Release helper')
+    assert.equal(restored.getSession(h.id).declaredStatus.updatedAt, created[0].data.declaredStatus.updatedAt)
+    const declarations = []
+    restored.on('session_event', event => { if (event.event === 'session_status') declarations.push(event) })
+    h.set(restored, 'Choose target')
+    assert.deepEqual(declarations, [])
+  } finally { h.close() }
+})
+
+test('a prompt label stays classified across disk restore', () => {
+  const h = harness()
+  try {
+    const original = h.sm.getSession(h.id)
+    original.name = 'New Session'
+    h.sm.recordUserInput(h.id, 'First synthetic prompt')
+    assert.equal(original.name, 'First synthetic prompt')
+    assert.equal(original.nameOrigin, 'prompt')
+    assert.equal(h.restore().getSession(h.id).nameOrigin, 'prompt')
+  } finally { h.close() }
+})
+
+test('the manager forwards live provider restart signals without treating ready as restart', () => {
+  const h = harness()
+  try {
+    const events = []
+    const { session } = h.sm.getSession(h.id)
+    h.sm.on('session_provider_restarting', event => events.push(event))
+    session.emit('ready', {})
+    assert.deepEqual(events, [])
+    session.emit('provider_restarting')
+    assert.deepEqual(events, [{ sessionId: h.id }])
+  } finally { h.close() }
+})
+
 test('retained decision keeps original lifetime start through real disk restore', () => {
   const h = harness(); const now = Date.now; let clock = 1800000000000; Date.now = () => clock
   try {

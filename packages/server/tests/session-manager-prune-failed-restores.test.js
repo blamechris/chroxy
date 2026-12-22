@@ -136,9 +136,13 @@ describe('#7627 a failed restore is governed by its OWN TTL, not the 24h session
     }))
     sm = new SessionManager({ stateFilePath: statePath, environmentManager: rebuiltEnv() })
     const events = []
-    sm.on('session_restore_failed', (e) => events.push(e))
+    const replayed = []
+    sm.on('session_restore_failed', (event, _failureId, details) => {
+      events.push(event)
+      replayed.push(details?.replayed)
+    })
     sm.restoreState()
-    return { events, statePath }
+    return { events, statePath, replayed }
   }
 
   it('POSITIVE CONTROL: a failure 1h after the last turn registers and preserves its history', () => {
@@ -152,8 +156,9 @@ describe('#7627 a failed restore is governed by its OWN TTL, not the 24h session
   })
 
   it('a failure 25h after the last turn STILL registers — the 24h session filter must not eat it', () => {
-    const { events, statePath } = bootWith({ ageMs: 25 * HOUR })
+    const { events, statePath, replayed } = bootWith({ ageMs: 25 * HOUR })
     assert.equal(events.length, 1, 'a day-old session that CANNOT be restored is still reported, not silently dropped')
+    assert.deepEqual(replayed, [false], 'this is the first observed failure')
     assert.equal(sm.getFailedRestores().length, 1, 'it reaches the needs-attention list')
     sm._flushPersist()
     const disk = JSON.parse(readFileSync(statePath, 'utf-8'))
@@ -302,10 +307,15 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
     sm = new SessionManager({ stateFilePath: statePath, environmentManager: envReporting('ctr-created') })
     const events = []
     const failureIds = []
-    sm.on('session_restore_failed', (e, failureId) => { events.push(e); failureIds.push(failureId) })
+    const replayed = []
+    sm.on('session_restore_failed', (event, failureId, details) => {
+      events.push(event)
+      failureIds.push(failureId)
+      replayed.push(details?.replayed)
+    })
     sm.restoreState()
     sm._flushPersist()
-    return { events, failureIds, disk: JSON.parse(readFileSync(statePath, 'utf-8')) }
+    return { events, failureIds, replayed, disk: JSON.parse(readFileSync(statePath, 'utf-8')) }
   }
 
   it('stays parked with its history 25h after last activity, even though its binding now resolves', () => {
@@ -343,12 +353,14 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
     const statePath = parkThenAge({ ageMs: 25 * HOUR, extra: { provider: 'test-noop-7627' } })
     const originalId = JSON.parse(readFileSync(statePath, 'utf8')).sessions[0].failedRestore.failureId
     assert.equal(typeof originalId, 'string')
-    const { failureIds } = reboot(statePath)
+    const { failureIds, replayed } = reboot(statePath)
     assert.deepEqual(failureIds, [originalId])
+    assert.deepEqual(replayed, [true])
     sm._attemptRestoreOne = () => { throw new Error('still unavailable') }
     const retry = await sm.retryFailedRestore(ID)
     assert.equal(retry.ok, false)
     assert.equal(failureIds.length, 2)
+    assert.deepEqual(replayed, [true, false])
     assert.equal(typeof failureIds[1], 'string')
     assert.notEqual(failureIds[1], originalId)
     assert.equal(JSON.parse(readFileSync(statePath, 'utf8')).sessions[0].failedRestore.failureId, failureIds[1])

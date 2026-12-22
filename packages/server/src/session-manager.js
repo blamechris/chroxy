@@ -2310,7 +2310,7 @@ export class SessionManager extends EventEmitter {
    *   (`adoptScheduledTask`). Every other key is dropped across a restart.
    * @returns {string} sessionId
    */
-  createSession({ name, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
+  createSession({ name, nameOrigin, cwd, model, permissionMode, resumeSessionId, takeoverAccounting, nativeResume, takeoverThreadId, conversationPersisted, provider, connectionId, restoredAgentConnection, worktree, restoreWorktreePath, restoreWorktreeRepoDir, sandbox, codexSandbox, environmentId, containerId, containerUser, containerCliPath, promptEvaluator, promptEvaluatorSkipPattern, chroxyContextHint, sessionPreamble, stdinForwardingDisabled, disabledMcpServers, bootedModel, messageCounter, skipPermissions, agentCommId, metadata = null, skipPersist = false, preserveId, isRestore = false, modelSource, nameIdempotencyKey, successorOf } = {}) {
     // #6036 — front-half SRP extraction: preflight + isolation + provider/preset
     // resolution (incl. the limit guard, cwd check, id/name, #2962 preflight,
     // #5985 user-shell gate, #3403 model fallback, worktree create/restore, and
@@ -2594,6 +2594,8 @@ export class SessionManager extends EventEmitter {
     const entry = {
       session,
       name: sessionName,
+      // A display title alone cannot distinguish a chosen name from a prompt preview.
+      nameOrigin: nameAllocation ? 'project' : (['explicit', 'project', 'prompt'].includes(nameOrigin) ? nameOrigin : null),
       cwd: resolvedCwd,
       provider: resolvedProvider,
       agentConnection,
@@ -3725,6 +3727,7 @@ export class SessionManager extends EventEmitter {
       return false
     }
     entry.name = name
+    entry.nameOrigin = 'explicit'
     entry._autoLabeled = true // prevent auto-label from overwriting manual rename
     log.info(`Renamed session ${sessionId} to "${name}"`)
     this.emit('session_updated', { sessionId, name })
@@ -3835,7 +3838,7 @@ export class SessionManager extends EventEmitter {
       current._semanticTitleDone = true
       // Respect a manual rename (or any other label change) that landed mid-flight:
       // only upgrade when the name is still exactly the truncation we applied.
-      if (current.name !== fallbackLabel) return
+      if (current.nameOrigin !== 'prompt' || current.name !== fallbackLabel) return
       if (current.name === title) return // identical — nothing to broadcast
 
       current.name = title
@@ -4230,6 +4233,7 @@ export class SessionManager extends EventEmitter {
         // with current host config and fails closed when that identity changes.
         agentConnection: entry.agentConnection || null,
         name: entry.name,
+        ...(entry.nameOrigin ? { nameOrigin: entry.nameOrigin } : {}),
         // #5310 (WP-0.4) — persist the worktree binding so a restored session
         // rebinds to its existing worktree (rather than losing it). worktreePath
         // is also the session's cwd, but worktreeRepoDir (the ORIGINAL repo,
@@ -4538,6 +4542,7 @@ export class SessionManager extends EventEmitter {
       // cases that this preservation can't help with.
       preserveId: saved.id,
       name: saved.name,
+      nameOrigin: saved.nameOrigin,
       cwd: saved.cwd,
       model: saved.model,
       permissionMode: saved.permissionMode,
@@ -5053,12 +5058,12 @@ export class SessionManager extends EventEmitter {
     const failureId = replay && typeof savedFailureId === 'string' && /^[a-f0-9]{32}$/.test(savedFailureId)
       ? savedFailureId
       : randomBytes(16).toString('hex')
-    this._failedRestores.set(sessionId, { saved, error: err, failureId })
+    this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay && this._parkedMarker(saved) !== null })
     return sessionId
   }
 
   _emitFailedRestore(sessionId, fallbackCode = 'RESTORE_FAILED', fallbackMessage) {
-    const { saved, error, failureId } = this._failedRestores.get(sessionId)
+    const { saved, error, failureId, replayed } = this._failedRestores.get(sessionId)
     this.emit('session_restore_failed', {
       sessionId,
       name: saved.name,
@@ -5070,7 +5075,7 @@ export class SessionManager extends EventEmitter {
       errorMessage: error?.message || fallbackMessage || String(error),
       originalHistoryPreserved: true,
       historyLength: Array.isArray(saved.history) ? saved.history.length : 0,
-    }, failureId)
+    }, failureId, { replayed, nameOrigin: saved.nameOrigin, worktreeRepoDir: saved.worktreeRepoDir })
   }
 
   /** 'project' or 'legacy': how this manager names a session created without a name. */
@@ -6710,6 +6715,7 @@ export class SessionManager extends EventEmitter {
       event: 'session_status',
       data: { declaredStatus: { ...status } },
       previousDeclaredStatus: previous,
+      liveDeclaration: true,
     })
     return { ...status }
   }
@@ -7022,6 +7028,10 @@ export class SessionManager extends EventEmitter {
    * Handles both CliSession and PtySession events.
    */
   _wireSessionEvents(sessionId, session) {
+    session.on('provider_restarting', () => {
+      const entry = this._sessions.get(sessionId)
+      if (entry?.session === session && !entry._destroying) this.emit('session_provider_restarting', { sessionId })
+    })
     session.on('sdk_billing_identity', data => {
       const entry = this._sessions.get(sessionId)
       if (!entry || entry.session !== session || entry._destroying || typeof data.sessionId !== 'string' || !data.sessionId) return

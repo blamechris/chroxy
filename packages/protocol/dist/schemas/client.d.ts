@@ -791,6 +791,7 @@ export declare const CreateSessionSchema: z.ZodObject<{
     requestId: z.ZodOptional<z.ZodString>;
     connectionId: z.ZodOptional<z.ZodString>;
     name: z.ZodOptional<z.ZodString>;
+    nameExplicit: z.ZodOptional<z.ZodBoolean>;
     cwd: z.ZodOptional<z.ZodString>;
     provider: z.ZodOptional<z.ZodString>;
     model: z.ZodOptional<z.ZodString>;
@@ -1938,6 +1939,7 @@ export declare const ClientMessageSchema: z.ZodDiscriminatedUnion<[z.ZodObject<{
     requestId: z.ZodOptional<z.ZodString>;
     connectionId: z.ZodOptional<z.ZodString>;
     name: z.ZodOptional<z.ZodString>;
+    nameExplicit: z.ZodOptional<z.ZodBoolean>;
     cwd: z.ZodOptional<z.ZodString>;
     provider: z.ZodOptional<z.ZodString>;
     model: z.ZodOptional<z.ZodString>;

@@ -175,6 +175,7 @@ describe('CreateSessionModal fresh-open guard (#2679)', () => {
 
     expect(onCreate).toHaveBeenCalledWith({
       name: 'Codex Test',
+      nameExplicit: true,
       cwd: '',
       provider: 'codex',
       model: undefined,
@@ -220,6 +221,7 @@ describe('CreateSessionModal fresh-open guard (#2679)', () => {
 
     expect(onCreate).toHaveBeenCalledWith({
       name: 'Claude Test',
+      nameExplicit: true,
       cwd: '',
       provider: 'claude-sdk',
       model: undefined,
@@ -261,6 +263,7 @@ describe('CreateSessionModal fresh-open guard (#2679)', () => {
 
     expect(onCreate).toHaveBeenCalledWith({
       name: 'Claude Test',
+      nameExplicit: true,
       cwd: '',
       provider: 'claude-sdk',
       model: 'opus',

@@ -102,6 +102,20 @@ const EARLY_RETURNS = [
 ]
 
 describe('ClaudeTuiSession — a respawn that yields no live PTY after a real death (#8043)', () => {
+  it('announces a PTY restart before the replacement reaches ready', async () => {
+    const { session, control, cleanup } = makeSession()
+    try {
+      await liveThenDead(session, control)
+      const events = []
+      session.on('provider_restarting', () => events.push('restart'))
+      session.on('ready', () => events.push('ready'))
+      await session._respawnPty()
+      assert.deepEqual(events, ['restart', 'ready'])
+    } finally {
+      await cleanup()
+    }
+  })
+
   for (const [label, breakSpawn, expectedError, expectedSpawns] of EARLY_RETURNS) {
     it(`${label}: no ready on the dead PTY, the backoff continues, and destroy() never signals it`, async () => {
       const { session, control, readies, cleanup } = makeSession()

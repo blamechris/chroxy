@@ -253,6 +253,24 @@ test('a refresh that crosses a window boundary reserves the window used for the 
   assert.equal(f.sends().length, 1)
 })
 
+test('a blocker superseded during OAuth refresh does not use the Gmail send slot', async (t) => {
+  const f = fixture(t)
+  let current = true
+  const send = createGmailSignalSender({
+    ...f.options,
+    fetchImpl: async (url, options) => {
+      const response = await f.options.fetchImpl(url, options)
+      if (url === 'https://oauth2.googleapis.com/token') current = false
+      return response
+    },
+  })
+  const blocked = { ...SIGNAL, state: 'blocked' }
+  assert.deepEqual(await send(EVENT, blocked, { isCurrent: () => current }), { outcome: 'superseded' })
+  assert.equal(f.sends().length, 0)
+  assert.deepEqual(await f.makeSender()(EVENT, SIGNAL), { outcome: 'accepted' })
+  assert.equal(f.sends().length, 1)
+})
+
 test('Keychain uses fixed arguments, secret stdin, and read-back verification', async () => {
   let encoded
   const keychain = createGmailSignalKeychain({

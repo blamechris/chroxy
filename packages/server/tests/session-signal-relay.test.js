@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { setImmediate } from 'node:timers/promises'
 import { test } from 'node:test'
 import { startSessionSignalRelay } from '../src/notifications/session-signal-relay.js'
@@ -15,6 +15,8 @@ function fixture(t) {
   const root = mkdtempSync(join(tmpdir(), 'chroxy-signal-relay-'))
   const source = new EventEmitter()
   const entry = { name: 'COPY OF PRIVATE PROMPT', cwd: join(root, 'private-root', 'sample-project') }
+  mkdirSync(join(entry.cwd, '.git'), { recursive: true })
+  writeFileSync(join(entry.cwd, '.git', 'HEAD'), 'ref: refs/heads/main\n')
   source.getSession = (id) => id === SESSION_ID ? entry : null
   const directory = join(root, 'signals')
   const pushes = []
@@ -40,11 +42,11 @@ function fixture(t) {
     if (relay) t.after(() => relay.stop())
     return relay
   }
-  const event = (event, data = {}, previousDeclaredStatus) =>
-    source.emit('session_event', { sessionId: SESSION_ID, event, data, previousDeclaredStatus })
+  const event = (event, data = {}, previousDeclaredStatus, liveDeclaration) =>
+    source.emit('session_event', { sessionId: SESSION_ID, event, data, previousDeclaredStatus, liveDeclaration })
   const declared = (state, details = {}, previous) => {
     const declaredStatus = { state, updatedAt: now, ...details }
-    event('session_status', { declaredStatus }, previous)
+    event('session_status', { declaredStatus }, previous, true)
     return declaredStatus
   }
   const files = (dir) => existsSync(join(directory, dir)) ? readdirSync(join(directory, dir)) : []
@@ -95,6 +97,7 @@ test('explicit transitions reach both local destinations only after a metadata-o
   assert.deepEqual(f.records('completed'), [{}])
 
   const blocked = f.declared('blocked', { blockedOn: 'private file contents' }, done)
+  await setImmediate()
   f.advance(1)
   f.declared('running', {}, blocked)
   f.advance(1)
@@ -167,21 +170,33 @@ test('a failed destination retries after restart without replaying successful or
 test('a crash before the worker runs does not lose the queued signal', async (t) => {
   const f = fixture(t)
   const first = f.start()
-  const restore = { sessionId: SESSION_ID, name: 'private', cwd: '/sample-project', errorMessage: 'private' }
-  f.source.emit('session_restore_failed', restore, '1'.repeat(32))
+  f.declared('done')
   assert.equal(f.files('outbox').length, 1)
   first.stop()
   await setImmediate()
   assert.deepEqual(f.files('codex-indy'), [])
 
   f.start()
+  await setImmediate()
+  assert.deepEqual(f.records('codex-indy').map(x => x.state), ['finished'])
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('a new restore failure reaches the outbox, and a reannounced one does not', async (t) => {
+  const f = fixture(t)
+  f.start()
+  const restore = { sessionId: SESSION_ID, name: 'private', cwd: '/sample-project', errorMessage: 'private' }
   f.source.emit('session_restore_failed', restore, '1'.repeat(32))
   await setImmediate()
   assert.deepEqual(f.records('codex-indy').map(x => x.state), ['blocked'])
-  assert.equal(f.files('outbox').length, 0)
+  f.source.emit('session_restore_failed', restore, '1'.repeat(32))
+  assert.equal(f.files('outbox').length, 0, 'the same incident is already delivered')
   f.source.emit('session_restore_failed', restore, '2'.repeat(32))
   await setImmediate()
   assert.deepEqual(f.records('codex-indy').map(x => x.state), ['blocked', 'blocked'])
+  f.source.emit('session_restore_failed', restore, '3'.repeat(32), { replayed: true })
+  await setImmediate()
+  assert.equal(f.files('codex-indy').length, 2)
 })
 
 test('a decision waits durably for configured push while both local deliveries settle', async (t) => {
@@ -262,7 +277,6 @@ test('Gmail is only for Claude and direct agent delivery and push stay active', 
     ...GMAIL,
     claudeOnly: true,
     agentMailboxDirs: [join(f.directory, 'agent-a'), join(f.directory, 'agent-b')],
-    shareProjectNames: ['sample-project'],
   }, (options) => {
     assert.equal(options.gmailSender, GMAIL.gmailSender)
     assert.equal(options.gmailRecipient, GMAIL.gmailRecipient)
@@ -278,7 +292,7 @@ test('Gmail is only for Claude and direct agent delivery and push stay active', 
   await setImmediate()
   assert.equal(deliveries.length, 1)
   assert.deepEqual(deliveries[0].signal, {
-    sessionName: 'Session aaaaaaaa', project: 'sample-project',
+    sessionName: 'sample-project aaaaaaaa', project: 'sample-project',
     state: 'needs-chris', time: new Date(declaration.updatedAt).toISOString(),
   })
   assert.equal(f.files('claude-mail').length, 0)
@@ -286,6 +300,239 @@ test('Gmail is only for Claude and direct agent delivery and push stay active', 
   assert.deepEqual(f.records('agent-b'), f.records('codex-indy'))
   assert.equal(f.pushes.length, 1)
   assert.equal(f.files('outbox').length, 0)
+})
+
+test('Gmail shares only safe project labels and names with deliberate provenance', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  const privateTitle = f.entry.name
+  f.start({ enabled: true, ...GMAIL, shareSessionNames: [privateTitle] }, () => async (_id, signal) => {
+    deliveries.push(signal)
+    return { outcome: 'accepted' }
+  })
+  f.entry.nameOrigin = 'prompt'
+  f.declared('done')
+  await setImmediate()
+  assert.equal(deliveries[0].sessionName, 'sample-project aaaaaaaa')
+  assert.equal(deliveries[0].project, 'sample-project')
+  f.entry.nameOrigin = 'explicit'
+  for (const name of ['Release prep', '/private/path', 'Bearer fixture-secret-value', 'a'.repeat(32), 'word '.repeat(25)]) {
+    f.entry.name = name
+    f.advance(1)
+    f.declared('done')
+    await setImmediate()
+  }
+  assert.deepEqual(deliveries.slice(1).map(signal => signal.sessionName), [
+    'Release prep', 'sample-project aaaaaaaa', 'sample-project aaaaaaaa', 'sample-project aaaaaaaa', 'sample-project aaaaaaaa',
+  ])
+  assert.ok(deliveries.every(signal => Object.keys(signal).sort().join(',') === 'project,sessionName,state,time'))
+})
+
+test('Gmail identifies the repository when a session starts in a subdirectory', async (t) => {
+  const f = fixture(t)
+  const repo = f.entry.cwd
+  f.entry.cwd = join(repo, 'internal-folder')
+  mkdirSync(f.entry.cwd)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done')
+  await setImmediate()
+  assert.equal(deliveries[0].project, 'sample-project')
+  assert.equal(deliveries[0].sessionName, 'sample-project aaaaaaaa')
+  assert.equal(f.records('codex-indy')[0].folder, 'internal-folder')
+})
+
+test('Gmail uses a neutral project when the working directory is only scratch space', async (t) => {
+  const f = fixture(t)
+  f.entry.cwd = dirname(f.entry.cwd)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal)
+    return { outcome: 'accepted' }
+  })
+  f.declared('done')
+  await setImmediate()
+  assert.equal(deliveries[0].project, 'Project')
+  assert.equal(deliveries[0].sessionName, 'Project aaaaaaaa')
+  assert.equal(f.records('codex-indy')[0].folder, 'private-root')
+})
+
+test('a legacy Gmail job falls back without relaying an unverified title or folder', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, ...GMAIL })
+  f.declared('done')
+  before.stop()
+  const [queued] = f.records('outbox')
+  delete queued.emailLabels
+  queued.payload.sessionName = 'Old prompt preview'
+  writeFileSync(join(f.directory, 'outbox', f.files('outbox')[0]), JSON.stringify(queued))
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal)
+    return { outcome: 'accepted' }
+  })
+  await setImmediate()
+  assert.equal(deliveries.length, 1)
+  assert.equal(deliveries[0].project, 'Project')
+  assert.equal(deliveries[0].sessionName, 'Project aaaaaaaa')
+})
+
+test('a previous boot and a replayed status cannot send old blockers', async (t) => {
+  const f = fixture(t)
+  const before = f.start({ enabled: true, ...GMAIL })
+  const stale = f.declared('blocked')
+  f.event('error', { recoverable: false })
+  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '1'.repeat(32))
+  assert.equal(f.files('outbox').length, 3)
+  before.stop()
+  f.advance(1)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal)
+    return { outcome: 'accepted' }
+  })
+  f.event('session_status', { declaredStatus: { ...stale, updatedAt: stale.updatedAt + 1 } })
+  f.event('session_status', { declaredStatus: { ...stale, updatedAt: stale.updatedAt - 1 } }, undefined, true)
+  await setImmediate()
+  assert.equal(deliveries.length, 0)
+  assert.equal(f.files('codex-indy').length, 0)
+  assert.equal(f.files('outbox').length, 0)
+  f.advance(1)
+  f.declared('blocked', {}, { state: 'running' })
+  await setImmediate()
+  assert.deepEqual(deliveries.map(signal => signal.state), ['blocked'])
+})
+
+test('provider restart or recovery invalidates a blocked declaration still in the outbox', async (t) => {
+  const f = fixture(t)
+  f.start({ enabled: true, ...GMAIL }, () => async () => assert.fail('stale blocked status reached Gmail'))
+  f.declared('blocked')
+  f.event('error', { recoverable: false })
+  f.event('ready')
+  await setImmediate()
+  f.advance(1)
+  const blocked = f.declared('blocked', {}, { state: 'running' })
+  f.declared('running', {}, blocked)
+  await setImmediate()
+  assert.deepEqual(f.files('codex-indy'), [])
+  assert.deepEqual(f.files('outbox'), [])
+  assert.equal(f.files('completed').length, 3)
+})
+
+test('routine provider ready leaves a live blocked declaration eligible for delivery', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.declared('blocked')
+  f.event('ready')
+  await setImmediate()
+  assert.deepEqual(deliveries, ['blocked'])
+})
+
+test('a persistent provider restart invalidates a blocker without a terminal error', async (t) => {
+  const f = fixture(t)
+  f.start({ enabled: true, ...GMAIL }, () => async () => assert.fail('stale blocker reached Gmail'))
+  f.declared('blocked')
+  f.event('error', { message: 'Provider exited unexpectedly' })
+  f.source.emit('session_provider_restarting', { sessionId: SESSION_ID })
+  f.event('ready')
+  await setImmediate()
+  assert.equal(f.files('outbox').length, 0)
+  assert.equal(f.files('completed').length, 1)
+  assert.equal(f.files('codex-indy').length, 0)
+})
+
+test('a recovered provider and a replacement after restore failure invalidate queued blockers', async (t) => {
+  const f = fixture(t)
+  const attempts = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    attempts.push(signal.state)
+    return { outcome: 'rate-limited', retryAt: Date.now() + 60000 }
+  })
+  f.event('error', { recoverable: false })
+  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '1'.repeat(32))
+  await setImmediate()
+  assert.deepEqual(attempts, ['blocked', 'blocked'])
+  assert.equal(f.files('outbox').length, 2)
+
+  f.event('ready')
+  // A replacement can still be warming up when session_created arrives.
+  f.source.emit('session_restore_failed', { sessionId: SESSION_ID, cwd: '/sample-project' }, '2'.repeat(32))
+  f.source.emit('session_created', { sessionId: SESSION_ID })
+  f.declared('done') // Schedule a drain without waiting for the normal interval.
+  await setImmediate()
+  assert.deepEqual(attempts, ['blocked', 'blocked', 'finished'])
+  assert.equal(f.files('outbox').length, 1)
+  assert.equal(f.records('outbox')[0].payload.state, 'finished')
+  assert.equal(f.files('completed').length, 3)
+})
+
+test('a blocker can be invalidated while the Gmail sender is preparing to send', async (t) => {
+  const f = fixture(t)
+  const { promise, resolve } = Promise.withResolvers()
+  const checks = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, _signal, { isCurrent }) => {
+    checks.push(isCurrent())
+    await promise
+    checks.push(isCurrent())
+    return { outcome: 'superseded' }
+  })
+  f.event('error', { recoverable: false })
+  await setImmediate()
+  assert.deepEqual(checks, [true])
+  f.source.emit('session_created', { sessionId: 'b'.repeat(32) })
+  f.source.emit('session_destroyed', { sessionId: SESSION_ID })
+  resolve()
+  await setImmediate()
+  assert.deepEqual(checks, [true, false])
+  assert.equal(f.files('outbox').length, 0)
+})
+
+test('a failed start remains actionable after teardown of its session', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.event('error', { recoverable: false })
+  f.source.emit('session_create_failed', { sessionId: SESSION_ID })
+  f.source.emit('session_destroyed', { sessionId: SESSION_ID })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['blocked'])
+})
+
+test('an exhausted provider restart remains actionable after automatic teardown', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.state)
+    return { outcome: 'accepted' }
+  })
+  f.event('respawn_exhausted')
+  f.source.emit('session_destroyed', { sessionId: SESSION_ID })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['blocked'])
+})
+
+test('a new failed retry supersedes an earlier restore failure still waiting for delivery', async (t) => {
+  const f = fixture(t)
+  const deliveries = []
+  f.start({ enabled: true, ...GMAIL }, () => async (_id, signal) => {
+    deliveries.push(signal.sessionName)
+    return { outcome: 'accepted' }
+  })
+  const failure = { sessionId: SESSION_ID, cwd: '/sample-project' }
+  f.source.emit('session_restore_failed', { ...failure, name: 'First failure' }, '1'.repeat(32), { nameOrigin: 'explicit' })
+  f.source.emit('session_restore_failed', { ...failure, name: 'Latest failure' }, '2'.repeat(32), { nameOrigin: 'explicit' })
+  await setImmediate()
+  assert.deepEqual(deliveries, ['Latest failure'])
 })
 
 test('a pre-opt-in outbox entry stays in the local Claude stub', async (t) => {

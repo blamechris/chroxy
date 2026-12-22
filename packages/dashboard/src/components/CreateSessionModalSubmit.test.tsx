@@ -76,6 +76,21 @@ describe('CreateSessionModal submit behavior (#1456)', () => {
     expect(screen.getByTestId('agent-connection-route')).toHaveTextContent('claude-sdk · remote inference · Ready')
   })
 
+  it('marks only a name the user edited as deliberate', () => {
+    const onCreate = vi.fn()
+    render(<CreateSessionModal {...baseProps} onCreate={onCreate} />)
+    const name = screen.getByRole<HTMLInputElement>('textbox', { name: 'Session name' })
+    const create = screen.getByRole('button', { name: /^create$/i })
+    expect(name.value).not.toBe('')
+    fireEvent.click(create)
+    expect(onCreate).toHaveBeenNthCalledWith(1, expect.objectContaining({ name: name.value }))
+    expect(onCreate.mock.calls[0]?.[0]).not.toHaveProperty('nameExplicit')
+
+    fireEvent.change(name, { target: { value: 'Agent release prep' } })
+    fireEvent.click(create)
+    expect(onCreate).toHaveBeenNthCalledWith(2, expect.objectContaining({ name: 'Agent release prep', nameExplicit: true }))
+  })
+
   it('keeps the connection select at least 44px tall', () => {
     const css = readFileSync(resolve(__dirname, '../theme/components.css'), 'utf8')
     const rule = css.match(/#connection-select\s*\{[^}]*\}/)?.[0] || ''

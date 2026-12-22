@@ -3229,6 +3229,7 @@ export class ClaudeTuiSession extends BaseSession {
   async _respawnPty() {
     if (this._destroying) return
     this._respawning = true
+    this.emit('provider_restarting')
     // #8043: drop the dead PTY's handle before anything below awaits. Every
     // caller reaches here only after the old PTY was declared gone — the
     // backoff timer, the post-spawn and non-refusal-catch reschedules, and

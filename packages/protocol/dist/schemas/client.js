@@ -795,6 +795,8 @@ export const CreateSessionSchema = z.object({
     requestId: CreateSessionRequestIdSchema.optional(),
     connectionId: z.string().min(1).max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/).optional(),
     name: z.string().max(200).optional(),
+    // Sent by the naming form for a deliberately entered label, never for a copied title.
+    nameExplicit: z.boolean().optional(),
     cwd: z.string().max(4096).optional(),
     provider: z.string().max(256).optional(),
     model: z.string().max(256).optional(),

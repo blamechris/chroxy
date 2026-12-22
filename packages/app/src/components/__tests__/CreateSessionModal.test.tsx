@@ -313,6 +313,7 @@ describe('CreateSessionModal agent connections', () => {
     });
     expect(mockCreateSession).toHaveBeenCalledTimes(1);
     expect(mockCreateSession.mock.calls[0][0].name).toBeUndefined();
+    expect(mockCreateSession.mock.calls[0][0].nameExplicit).toBeUndefined();
   });
 
   it('whitespace-only is the same as nothing typed; a typed name is sent trimmed', () => {
@@ -336,6 +337,7 @@ describe('CreateSessionModal agent connections', () => {
       component!.root.findByProps({ accessibilityLabel: 'Create session' }).props.onPress();
     });
     expect(mockCreateSession.mock.calls[0][0].name).toBe('My notes');
+    expect(mockCreateSession.mock.calls[0][0].nameExplicit).toBe(true);
   });
 
   it('Default submits neither provider nor connection when the daemon default is unknown', () => {
