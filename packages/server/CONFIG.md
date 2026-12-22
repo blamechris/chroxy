@@ -1062,6 +1062,49 @@ cannot confirm or deduplicate an ambiguous send.
   requires a separately configured sender, Gmail filter, and Claude Duet's
   hourly check. The stub never sends mail.
 
+For real Gmail delivery on macOS, authorize a dedicated Desktop OAuth client
+with `chroxy relay gmail authorize <gmail-address>` in Terminal. Use only
+`https://www.googleapis.com/auth/gmail.send` in the Google Auth Platform app.
+Enter the client ID and client secret at the command's hidden prompts. The
+command opens Google consent through a loopback callback and saves the refresh
+grant in macOS Keychain. The grant is never read from a config file or an
+environment variable. Google documents the
+[desktop consent flow](https://developers.google.com/identity/protocols/oauth2/native-app)
+and [Gmail scopes](https://developers.google.com/workspace/gmail/api/auth/scopes).
+
+Use `chroxy relay gmail test` with the daemon's config root to request one
+test message and confirm Gmail API acceptance. Repeating a test that was
+accepted or whose acceptance is uncertain cannot send it again. Then enable
+the relay with the following settings:
+
+\`\`\`json
+{
+  "notifications": {
+    "sessionSignals": {
+      "enabled": true,
+      "claudeDelivery": "gmail",
+      "claudeOnly": true,
+      "shareProjectNames": ["example-project"]
+    }
+  }
+}
+\`\`\`
+
+- `claudeDelivery` defaults to `"stub"`. Only notices queued while Gmail is
+  selected can become email.
+- `claudeOnly` skips Indy file delivery and supplemental relay pushes.
+  Ordinary Chroxy permission and question pushes keep their existing routing.
+- Gmail sends from the authorized address to that same address using the
+  fixed `[chroxy-relay]` subject prefix. A Gmail filter can match that prefix.
+  The body contains the event ID, time, event type, and safe labels.
+  `shareProjectNames` allowlists folder basenames for the project label.
+  Use `shareSessionNames` for intentional session labels.
+- At most one Gmail send attempt can start per ten-minute window. Credentials
+  unavailable before a send and explicit Gmail rejections stay retryable.
+  An interrupted or ambiguous attempt retains a receipt under
+  `session-signals/gmail/receipts` with its event ID. Check Gmail for that ID
+  before taking any action. Gmail does not provide a send idempotency key.
+
 ### Ingested-event forwarding (`notifications.ingest`)
 
 Events posted to `POST /api/events` by external sessions (Claude Code / Codex

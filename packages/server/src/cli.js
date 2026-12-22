@@ -24,6 +24,7 @@ import { registerPairCodeCommand } from './cli/pair-code-cmd.js'
 import { registerPairDiscordCommand } from './cli/pair-discord-cmd.js'
 import { registerWorktreeCommand } from './cli/worktree-gc-cmd.js'
 import { registerCredentialsCommand } from './cli/credentials-cmd.js'
+import { registerRelayGmailCommand } from './cli/relay-gmail-cmd.js'
 import { registerProvidersCommand } from './cli/providers-cmd.js'
 import { registerPagesCommands } from './cli/pages-cmd.js'
 import { registerShellApprovalCommand } from './cli/shell-cmd.js'
@@ -59,6 +60,7 @@ registerPairCodeCommand(program)
 registerPairDiscordCommand(program)
 registerWorktreeCommand(program)
 registerCredentialsCommand(program)
+registerRelayGmailCommand(program)
 registerProvidersCommand(program)
 registerPagesCommands(program)
 registerShellApprovalCommand(program)
