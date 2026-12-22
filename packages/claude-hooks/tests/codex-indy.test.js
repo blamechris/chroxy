@@ -1,0 +1,160 @@
+import assert from 'node:assert/strict'
+import { execFile, execFileSync, execSync } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
+import { CODEX_TARGET, installHooks, installIndyHook, uninstallHooks, uninstallIndyHook } from '../src/installer.js'
+
+const exec = promisify(execFile)
+const READER = fileURLToPath(new URL('../src/codex-indy-reader.mjs', import.meta.url))
+const BIN = fileURLToPath(new URL('../bin/chroxy-hooks.js', import.meta.url))
+const DAY = 24 * 60 * 60 * 1000
+const key = (id) => id.toString(16).padStart(64, '0') + '.json'
+
+function fixture(t) {
+  const root = mkdtempSync(join(tmpdir(), "chroxy-indy's-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const mailbox = join(root, 'mailbox')
+  const settingsPath = join(root, 'hooks.json')
+  mkdirSync(mailbox, { mode: 0o700 })
+  const now = new Date().toISOString()
+  const notice = { folder: 'Sample project', sessionName: 'Draft 7', state: 'needs-chris', time: now }
+  const put = (id, extra = {}) => writeFileSync(join(mailbox, key(id)), JSON.stringify({ ...notice, ...extra }), { mode: 0o600 })
+  return { root, mailbox, settingsPath, now, notice, put }
+}
+
+function run(mailbox) {
+  return exec(process.execPath, [READER, mailbox], { timeout: 2000 })
+}
+
+function message(now) {
+  return { systemMessage: `Chroxy session notices\nSample project / Draft 7 | needs-chris | ${now}` }
+}
+
+const posix = { skip: !process.getuid }
+
+test('concurrent startup readers claim a filename once, including after the producer replays it', posix, async (t) => {
+  const { mailbox, now, put } = fixture(t)
+  put(1, { sessionId: 'internal-id', command: 'never print this', transcript: 'never print this' })
+  const results = await Promise.all([run(mailbox), run(mailbox)])
+  assert.ok(results.every(({ stderr }) => stderr === ''))
+  const printed = results.filter(({ stdout }) => stdout)
+  assert.equal(printed.length, 1)
+  assert.deepEqual(JSON.parse(printed[0].stdout), message(now))
+  assert.deepEqual(readdirSync(join(mailbox, '.indy-claims')), [key(1)])
+  put(1, { state: 'finished' })
+  assert.equal((await run(mailbox)).stdout, '')
+})
+
+test('reader skips old, malformed, oversized, insecure and linked notices', posix, async (t) => {
+  const { root, mailbox, now, put } = fixture(t)
+  put(1, { time: new Date(Date.now() - DAY - 1000).toISOString() })
+  put(2, { time: new Date(Date.now() + DAY).toISOString() })
+  put(3, { time: '2026-02-30T00:00:00.000Z' })
+  put(4, { folder: '/private/path' })
+  put(5, { sessionName: 'valid\nunsafe' })
+  put(6, { state: 'retry' })
+  put(7, { extra: 'x'.repeat(3000) })
+  put(8)
+  chmodSync(join(mailbox, key(8)), 0o666)
+  writeFileSync(join(mailbox, key(9)), '{')
+  const outside = join(root, 'outside.json')
+  writeFileSync(outside, JSON.stringify({ folder: 'Outside', sessionName: 'Valid', state: 'finished', time: now }))
+  symlinkSync(outside, join(mailbox, key(10)))
+  put(11)
+  put(12, { folder: 'a'.repeat(32) })
+  put(13, { sessionName: 'Connection ' + 'f'.repeat(32) })
+  const { stdout, stderr } = await run(mailbox)
+  assert.equal(stderr, '')
+  assert.deepEqual(JSON.parse(stdout), message(now))
+  assert.deepEqual(readdirSync(join(mailbox, '.indy-claims')), [key(11)])
+})
+
+test('reader fails silently for missing, unsafe or linked mailboxes and linked claim directories', posix, async (t) => {
+  const { root, mailbox, put } = fixture(t)
+  put(1)
+  const link = join(root, 'linked-mailbox')
+  symlinkSync(mailbox, link)
+  for (const path of [join(root, 'missing'), link]) {
+    assert.deepEqual(await run(path), { stdout: '', stderr: '' })
+  }
+  chmodSync(mailbox, 0o777)
+  assert.deepEqual(await run(mailbox), { stdout: '', stderr: '' })
+  assert.equal(existsSync(join(mailbox, '.indy-claims')), false)
+  chmodSync(mailbox, 0o700)
+  const outside = join(root, 'other-claims')
+  mkdirSync(outside, { mode: 0o700 })
+  symlinkSync(outside, join(mailbox, '.indy-claims'))
+  assert.deepEqual(await run(mailbox), { stdout: '', stderr: '' })
+  assert.deepEqual(readdirSync(outside), [])
+})
+
+test('reader leaves fresh notices beyond the output cap for another startup', posix, async (t) => {
+  const { mailbox, put } = fixture(t)
+  for (let id = 1; id <= 10; id++) put(id, { sessionName: `Draft ${id}` })
+  const results = []
+  for (let i = 0; i < 2; i++) {
+    const { stdout } = await run(mailbox)
+    results.push(JSON.parse(stdout).systemMessage.split('\n').slice(1))
+  }
+  assert.deepEqual(results.map((notices) => notices.length), [8, 2])
+  assert.equal(new Set(results.flat()).size, 10)
+})
+
+test('Indy install backs up exact bytes, preserves all existing hooks and runs the durable copy', posix, (t) => {
+  const { root, mailbox, settingsPath, now, put } = fixture(t)
+  installHooks({ settingsPath, target: CODEX_TARGET })
+  const ordinary = JSON.parse(readFileSync(settingsPath, 'utf8'))
+  const foreign = { matcher: 'startup|resume', hooks: [{ type: 'command', command: 'echo existing' }] }
+  ordinary.hooks.SessionStart.unshift(foreign)
+  const original = { description: 'Keep', ...ordinary, opaqueMetadata: { keep: 'exactly' } }
+  const raw = Buffer.from('\n' + JSON.stringify(original) + '\r\n\n')
+  writeFileSync(settingsPath, raw)
+  const { backupPath } = installIndyHook({ settingsPath, mailbox })
+  assert.deepEqual(readFileSync(backupPath), raw)
+  assert.equal(statSync(backupPath).mode & 0o777, 0o600)
+  const installed = readFileSync(settingsPath, 'utf8')
+  assert.equal(installIndyHook({ settingsPath, mailbox }).backupPath, undefined)
+  assert.equal(readFileSync(settingsPath, 'utf8'), installed)
+  assert.equal(readdirSync(root).filter((entry) => entry.endsWith('.bak')).length, 1)
+
+  const settings = JSON.parse(installed)
+  const indy = settings.hooks.SessionStart.pop()
+  assert.equal(indy.matcher, '^startup$')
+  assert.equal(indy.hooks[0].timeout, 2)
+  assert.equal(indy.hooks[0].async, true)
+  assert.deepEqual(settings, original)
+  put(1)
+  assert.deepEqual(JSON.parse(execSync(indy.hooks[0].command, { cwd: root, timeout: 2000 })), message(now))
+
+  // Existing registration workflows manage the event emitters independently.
+  uninstallHooks({ settingsPath })
+  assert.deepEqual(JSON.parse(readFileSync(settingsPath)).hooks.SessionStart, [foreign, indy])
+  uninstallIndyHook({ settingsPath })
+  assert.deepEqual(JSON.parse(readFileSync(settingsPath)).hooks.SessionStart, [foreign])
+  assert.deepEqual(readFileSync(backupPath), raw)
+})
+
+test('Indy install refuses malformed settings and never writes Codex trust', posix, (t) => {
+  const { root, mailbox, settingsPath } = fixture(t)
+  for (const malformed of ['{', '{"hooks":{"SessionStart":null}}']) {
+    writeFileSync(settingsPath, malformed)
+    assert.throws(() => installIndyHook({ settingsPath, mailbox }))
+    assert.equal(readFileSync(settingsPath, 'utf8'), malformed)
+  }
+  assert.deepEqual(readdirSync(root).sort(), ['hooks.json', 'mailbox'])
+})
+
+test('CLI installs and uninstalls Indy independently in a fixture CODEX_HOME', posix, (t) => {
+  const { root, mailbox, settingsPath } = fixture(t)
+  const env = { ...process.env, CODEX_HOME: root, CHROXY_HOOKS_CODEX_PATH: settingsPath, CHROXY_INDY_MAILBOX_DIR: mailbox }
+  const install = execFileSync(process.execPath, [BIN, 'install', '--codex-indy'], { env, encoding: 'utf8' })
+  assert.ok(install.includes('Indy startup reader registered'))
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(settingsPath)).hooks), ['SessionStart'])
+  assert.equal(existsSync(join(root, 'config.toml')), false)
+  execFileSync(process.execPath, [BIN, 'uninstall', '--codex-indy'], { env })
+  assert.equal(existsSync(settingsPath), false)
+})
