@@ -262,6 +262,21 @@ const MODEL_METADATA = Object.freeze([
       },
     },
   }),
+  // Opus 5.6 (#9912): same rates as Opus 5.5 (cache reads at 0.05x base), 1M
+  // context billed flat. A separate row, so `opus-5-5` sessions stay on 5.5.
+  // Source: https://platform.claude.com/docs/en/about-claude/pricing (2026-12-23)
+  Object.freeze({
+    shortId: 'opus-5-6', label: 'Opus 5.6', fullId: 'claude-opus-5-6',
+    contextWindow: 1_000_000,
+    pricing: { input: 4.00, output: 20.00, cacheRead: 0.20, cacheWrite: 5.00 },
+    oneM: {
+      input: 4.00, output: 20.00, cacheRead: 0.20, cacheWrite: 5.00,
+      longContext: {
+        thresholdInputTokens: 200_000,
+        input: 4.00, output: 20.00, cacheRead: 0.20, cacheWrite: 5.00,
+      },
+    },
+  }),
   Object.freeze({
     shortId: 'fable-5-1', label: 'Fable 5.1', fullId: 'claude-fable-5-1',
     contextWindow: 1_000_000,

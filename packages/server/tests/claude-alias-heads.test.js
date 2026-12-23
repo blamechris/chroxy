@@ -55,7 +55,10 @@ const ALIAS_HEAD_EXCEPTIONS = Object.freeze({
   // test below. So the row stays pinned for the reason here, and the lookups
   // cannot go stale.
   sonnet: { pinnedTo: 'claude-sonnet-4-6', newest: 'claude-sonnet-5-5', reason: '#8585 pinned for saved sessions; lookups on the name `sonnet` follow resolveClaudeAliasTarget (#8701)' },
-  opus: { pinnedTo: 'claude-opus-4-8', newest: 'claude-opus-5-5', reason: '#8585 pinned for saved sessions and BYOK requests; lookups on the name `opus` follow resolveClaudeAliasTarget (#8701)' },
+  // #9912 re-judged at Opus 5.6: still pinned until #9677 records the owner's
+  // choice. Moving it changes what an API-key or pre-discovery `opus` session
+  // runs; Opus 5.6 is offered as its own explicit row instead.
+  opus: { pinnedTo: 'claude-opus-4-8', newest: 'claude-opus-5-6', reason: '#8585 pinned for saved sessions and BYOK requests; lookups on the name `opus` follow resolveClaudeAliasTarget (#8701); re-judged for Opus 5.6 in #9912, alias move left to #9677' },
   fable: { pinnedTo: 'claude-fable-5', newest: 'claude-fable-5-1', reason: '#8585 pinned for saved sessions; lookups on the name `fable` follow resolveClaudeAliasTarget (#8701)' },
   haiku: { pinnedTo: 'claude-haiku-4-5', newest: 'claude-haiku-5-5', reason: '#8585 pinned for saved sessions; lookups on the name `haiku` follow resolveClaudeAliasTarget (#8701)' },
 })
@@ -147,13 +150,13 @@ describe('#8701 alias rows follow the newest catalog generation', () => {
   })
 
   it('a newer generation landing invalidates the exception that was judged without it', () => {
-    const rows = [...CLAUDE_FALLBACK_MODELS, { id: 'opus-5-6', label: 'Opus 5.6', fullId: 'claude-opus-5-6', contextWindow: 1_000_000 }]
+    const rows = [...CLAUDE_FALLBACK_MODELS, { id: 'opus-5-7', label: 'Opus 5.7', fullId: 'claude-opus-5-7', contextWindow: 1_000_000 }]
     const problems = aliasHeadProblems({ rows, pricing: CLAUDE_PRICING_USD_PER_MTOK, exceptions: ALIAS_HEAD_EXCEPTIONS })
     assert.ok(problems.some(p => p.startsWith('opus: exception is out of date')), problems.join('\n'))
   })
 
   it('an alias that caught up must drop its exception', () => {
-    const rows = CLAUDE_FALLBACK_MODELS.map(m => (m.id === 'opus' ? { ...m, fullId: 'claude-opus-5-5' } : m))
+    const rows = CLAUDE_FALLBACK_MODELS.map(m => (m.id === 'opus' ? { ...m, fullId: 'claude-opus-5-6' } : m))
     const problems = aliasHeadProblems({ rows, pricing: CLAUDE_PRICING_USD_PER_MTOK, exceptions: ALIAS_HEAD_EXCEPTIONS })
     assert.ok(problems.some(p => p.startsWith('opus: stale exception')), problems.join('\n'))
   })
@@ -168,7 +171,7 @@ describe('#8701 alias rows follow the newest catalog generation', () => {
     // Hand-written from the roster, not derived from resolveClaudeAliasTarget.
     const expected = {
       sonnet: 'claude-sonnet-5-5',
-      opus: 'claude-opus-5-5',
+      opus: 'claude-opus-5-6',
       fable: 'claude-fable-5-1',
       haiku: 'claude-haiku-5-5',
     }

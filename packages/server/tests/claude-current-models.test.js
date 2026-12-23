@@ -19,6 +19,8 @@ import { SessionManager } from '../src/session-manager.js'
 const CURRENT = [
   { id: 'sonnet-5-5', label: 'Sonnet 5.5', fullId: 'claude-sonnet-5-5', rates: { input: 2, output: 10, cacheRead: 0.10, cacheWrite: 2.50 } },
   { id: 'opus-5-5', label: 'Opus 5.5', fullId: 'claude-opus-5-5', rates: { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 5 } },
+  // #9912: pricing page read 2026-12-23.
+  { id: 'opus-5-6', label: 'Opus 5.6', fullId: 'claude-opus-5-6', rates: { input: 4, output: 20, cacheRead: 0.20, cacheWrite: 5 } },
   { id: 'fable-5-1', label: 'Fable 5.1', fullId: 'claude-fable-5-1', rates: { input: 10, output: 50, cacheRead: 0.25, cacheWrite: 12.50 } },
   { id: 'haiku-5-5', label: 'Haiku 5.5', fullId: 'claude-haiku-5-5', rates: { input: 0.10, output: 0.50, cacheRead: 0.01, cacheWrite: 0.125 } },
 ]

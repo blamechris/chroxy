@@ -24,17 +24,17 @@ import { ClaudeByokSession } from '../src/byok-session.js'
  * `main` produced before this change.
  *
  * Expected values are hand-written from the published rates the catalog rows
- * carry (Opus 5.5: $4 in / $20 out; Opus 4.8: $5 in / $25 out), never computed
+ * carry (Opus 5.6 and 5.5: $4 in / $20 out; Opus 4.8: $5 in / $25 out), never computed
  * by the code under test.
  */
 
 describe('#8701 alias names resolve to the newest generation', () => {
   it('prices the alias name as the newest generation, not the pinned row head', () => {
-    assert.equal(resolvePricingKey('opus'), 'claude-opus-5-5')
+    assert.equal(resolvePricingKey('opus'), 'claude-opus-5-6')
     assert.equal(resolvePricingKey('sonnet'), 'claude-sonnet-5-5')
     assert.equal(resolvePricingKey('fable'), 'claude-fable-5-1')
     assert.equal(resolvePricingKey('haiku'), 'claude-haiku-5-5')
-    assert.equal(resolvePricingKey('opus[1m]'), 'claude-opus-5-5[1m]')
+    assert.equal(resolvePricingKey('opus[1m]'), 'claude-opus-5-6[1m]')
     const opus = getModelPricing('opus')
     assert.equal(opus.input, 4)
     assert.equal(opus.output, 20)
@@ -76,12 +76,14 @@ describe('#8701 alias names resolve to the newest generation', () => {
       ['haiku-4-5', 'claude-haiku-4-5', 200_000],
       ['sonnet-5-5', 'claude-sonnet-5-5', 1_000_000],
       ['opus-5-5', 'claude-opus-5-5', 1_000_000],
+      ['opus-5-6', 'claude-opus-5-6', 1_000_000],
       ['fable-5-1', 'claude-fable-5-1', 1_000_000],
       ['haiku-5-5', 'claude-haiku-5-5', 1_000_000],
       ['opus-4-8[1m]', 'claude-opus-4-8[1m]', 1_000_000],
       ['fable-5[1m]', 'claude-fable-5[1m]', 1_000_000],
       ['sonnet-5-5[1m]', 'claude-sonnet-5-5[1m]', 1_000_000],
       ['opus-5-5[1m]', 'claude-opus-5-5[1m]', 1_000_000],
+      ['opus-5-6[1m]', 'claude-opus-5-6[1m]', 1_000_000],
       ['fable-5-1[1m]', 'claude-fable-5-1[1m]', 1_000_000],
       ['haiku-5-5[1m]', 'claude-haiku-5-5[1m]', 1_000_000],
     ])
@@ -94,14 +96,14 @@ describe('#8701 alias names resolve to the newest generation', () => {
     const src = readFileSync(join(here, '../src/claude-model-catalog.js'), 'utf8')
     const marker = "  Object.freeze({\n    shortId: 'sonnet-5-5',"
     assert.equal(src.split(marker).length, 2, 'fixture marker must occur exactly once')
-    const mutated = src.replace(marker, "  Object.freeze({ shortId: 'opus-5-6', label: 'Opus 5.6', fullId: 'claude-opus-5-6', contextWindow: 1_000_000 }),\n" + marker)
+    const mutated = src.replace(marker, "  Object.freeze({ shortId: 'opus-5-7', label: 'Opus 5.7', fullId: 'claude-opus-5-7', contextWindow: 1_000_000 }),\n" + marker)
     const dir = mkdtempSync(join(tmpdir(), 'alias-unpriced-'))
     try {
       const file = join(dir, 'catalog.mjs')
       writeFileSync(file, mutated)
       const cat = await import(pathToFileURL(file).href)
-      assert.equal(cat.resolveClaudeAliasTarget('opus'), 'claude-opus-5-6', 'fixture: the target moved to the unpriced row')
-      assert.equal(cat.CLAUDE_PRICING_USD_PER_MTOK['claude-opus-5-6'], undefined, 'fixture: no pricing for it')
+      assert.equal(cat.resolveClaudeAliasTarget('opus'), 'claude-opus-5-7', 'fixture: the target moved to the unpriced row')
+      assert.equal(cat.CLAUDE_PRICING_USD_PER_MTOK['claude-opus-5-7'], undefined, 'fixture: no pricing for it')
       assert.equal(cat.resolvePricingKey('opus'), 'claude-opus-4-8')
       assert.equal(cat.resolvePricingKey('opus[1m]'), 'claude-opus-4-8[1m]')
       assert.equal(cat.resolvePricingKey('sonnet'), 'claude-sonnet-5-5', 'other families unaffected')
