@@ -27,9 +27,15 @@ describe('chromeMaxHeight (#8236)', () => {
 import { composerPlaceholder, isNarrowWidth, scrollEdges } from '../sessionChromeLayout';
 
 describe('narrow chrome helpers (#9594)', () => {
-  it('treats a 360dp phone as narrow and a tablet as not', () => {
-    expect(isNarrowWidth(360)).toBe(true);
-    expect(isNarrowWidth(820)).toBe(false);
+  it.each([360, 393, 400, 411, 430])('uses compact chrome at %i dp', (width) => {
+    expect(isNarrowWidth(width)).toBe(true);
+  });
+
+  it.each([431, 820])('uses wide chrome at %i dp', (width) => {
+    expect(isNarrowWidth(width)).toBe(false);
+  });
+
+  it('uses wide chrome before the window is measured', () => {
     expect(isNarrowWidth(0)).toBe(false);
   });
 
