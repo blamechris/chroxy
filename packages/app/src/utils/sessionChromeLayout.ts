@@ -3,12 +3,16 @@
  *
  * Everything between the mode toggle and the chat (tools row, search, settings
  * bar, banners) lives in a ScrollView that shrinks when space runs out. While
- * the keyboard is up we additionally cap it to a fraction of the space above the
- * keyboard so the chat keeps some room. Returns undefined (no cap) when the
- * keyboard is hidden or the container is not measured yet; the cap is only an
- * upper bound and never a minimum, so the composer always wins.
+ * the keyboard is up it is capped to a fraction of the space above the keyboard
+ * so the chat keeps some room. #9906: with the keyboard hidden it is capped to a
+ * smaller fraction of the whole container, so banners scroll instead of pushing
+ * the chat off-screen. Returns undefined (no cap) only while the container is not
+ * measured yet; the cap is an upper bound and never a minimum, so the composer
+ * always wins.
  */
 export const CHROME_KEYBOARD_FRACTION = 0.4
+/** #9906: share of the container the chrome may take with the keyboard hidden. */
+export const CHROME_IDLE_FRACTION = 0.3
 
 export function chromeMaxHeight({
   containerHeight,
@@ -19,7 +23,8 @@ export function chromeMaxHeight({
   keyboardHeight: number
   bottomPadding: number
 }): number | undefined {
-  if (!(keyboardHeight > 0) || !(containerHeight > 0)) return undefined
+  if (!(containerHeight > 0)) return undefined
+  if (!(keyboardHeight > 0)) return Math.floor(containerHeight * CHROME_IDLE_FRACTION)
   // bottomPadding includes keyboardHeight (+ Android suggestion buffer); the
   // room above the keyboard is what remains of the container.
   const pad = Math.max(bottomPadding, keyboardHeight)

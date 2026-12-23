@@ -1,12 +1,9 @@
 import { chromeMaxHeight } from '../sessionChromeLayout'
 
 describe('chromeMaxHeight (#8236)', () => {
-  it('returns undefined when the keyboard is hidden', () => {
-    expect(chromeMaxHeight({ containerHeight: 800, keyboardHeight: 0, bottomPadding: 34 })).toBeUndefined()
-  })
-
   it('returns undefined when the container is not measured yet', () => {
     expect(chromeMaxHeight({ containerHeight: 0, keyboardHeight: 300, bottomPadding: 300 })).toBeUndefined()
+    expect(chromeMaxHeight({ containerHeight: 0, keyboardHeight: 0, bottomPadding: 34 })).toBeUndefined()
   })
 
   it('caps to 40% of the space above the keyboard', () => {
@@ -21,6 +18,39 @@ describe('chromeMaxHeight (#8236)', () => {
 
   it('never goes negative when the keyboard exceeds the container', () => {
     expect(chromeMaxHeight({ containerHeight: 200, keyboardHeight: 500, bottomPadding: 500 })).toBe(0)
+  })
+})
+
+describe('chromeMaxHeight with the keyboard hidden (#9906)', () => {
+  it('caps the chrome to 30% of the container', () => {
+    // A 411dp phone in portrait: about 780dp of container below the status bar.
+    expect(chromeMaxHeight({ containerHeight: 780, keyboardHeight: 0, bottomPadding: 34 })).toBe(234)
+    // 640 * 0.3 = 192
+    expect(chromeMaxHeight({ containerHeight: 640, keyboardHeight: 0, bottomPadding: 12 })).toBe(192)
+  })
+
+  it('ignores the bottom safe-area padding (it is not a keyboard)', () => {
+    const a = chromeMaxHeight({ containerHeight: 800, keyboardHeight: 0, bottomPadding: 12 })
+    const b = chromeMaxHeight({ containerHeight: 800, keyboardHeight: 0, bottomPadding: 48 })
+    expect(a).toBe(240)
+    expect(b).toBe(240)
+  })
+
+  it('rounds down to whole dp', () => {
+    // 811 * 0.3 = 243.3 -> 243
+    expect(chromeMaxHeight({ containerHeight: 811, keyboardHeight: 0, bottomPadding: 34 })).toBe(243)
+  })
+
+  it('never lets the chrome take more than 30% of the container at phone heights', () => {
+    for (const h of [560, 640, 731, 780, 915]) {
+      const cap = chromeMaxHeight({ containerHeight: h, keyboardHeight: 0, bottomPadding: 34 })!
+      expect(cap).toBeGreaterThan(0)
+      expect(cap / h).toBeLessThanOrEqual(0.3)
+    }
+  })
+
+  it('treats a non-finite keyboard height as hidden', () => {
+    expect(chromeMaxHeight({ containerHeight: 800, keyboardHeight: Number.NaN, bottomPadding: 34 })).toBe(240)
   })
 })
 

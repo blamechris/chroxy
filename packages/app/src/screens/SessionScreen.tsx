@@ -1395,7 +1395,7 @@ export function SessionScreen() {
     ? keyboardHeight + suggestionBarBuffer
     : Math.max(insets.bottom, 12);
 
-  // #8236 — cap the scrollable chrome region while the keyboard is up
+  // #8236 / #9906 — cap the scrollable chrome region, keyboard up or hidden
   const chromeCap = chromeMaxHeight({ containerHeight, keyboardHeight, bottomPadding });
 
   return (
