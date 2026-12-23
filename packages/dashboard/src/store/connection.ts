@@ -1238,7 +1238,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   // requests fanned out to this host surface. Empty until a pair_pending lands.
   pendingPairRequests: [],
   // #8331: daily-daemon update banner state. Null/empty until `daemon_update_status` lands.
-  ...EMPTY_DAEMON_UPDATE,
+  daemonUpdate: null,
+  startupRestoreReport: null,
+  daemonUpdateAction: null,
+  daemonUpdateConfirm: null,
+  daemonUpdateError: null,
   // #5513 (epic #5509): set when a redeemed ?pair= link is approval-gated so the
   // UI can transparently open the request-pair flow. Null otherwise.
   pendingApprovalPairHost: null,
@@ -3990,7 +3994,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       serverExposure: null,
       exposureBannerDismissed: false,
       // #8331: a disconnected dashboard cannot restart anything; the status is re-sent on auth.
-      ...EMPTY_DAEMON_UPDATE,
+      daemonUpdate: null,
+      startupRestoreReport: null,
+      daemonUpdateAction: null,
+      daemonUpdateConfirm: null,
+      daemonUpdateError: null,
       // #5821: clear billing canary on disconnect so a reconnect against a
       // different server can't show a stale billing banner.
       billingCanary: null,
@@ -4213,7 +4221,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       sessionArchivePolicyError: null,
       transcriptViewer: resetTranscriptViewer(),
       // #8331: the queued update describes ONE daemon; never carry it to the next.
-      ...EMPTY_DAEMON_UPDATE,
+      daemonUpdate: null,
+      startupRestoreReport: null,
+      daemonUpdateAction: null,
+      daemonUpdateConfirm: null,
+      daemonUpdateError: null,
       wsUrl: null,
       apiToken: null,
       serverMode: null,
@@ -4408,7 +4420,11 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       // `createEmptyDaemonSnapshots()` for the per-field decisions.
       ...createEmptyDaemonSnapshots(),
       // #8331: the queued update describes ONE daemon; never carry it to the next.
-      ...EMPTY_DAEMON_UPDATE,
+      daemonUpdate: null,
+      startupRestoreReport: null,
+      daemonUpdateAction: null,
+      daemonUpdateConfirm: null,
+      daemonUpdateError: null,
       // #7559 — the connection-scoped roster, the SAME one `disconnect()` spreads.
       // `switchServer` / `connectLocal` call `disconnect()` only
       // `if (connectionPhase !== 'disconnected')`, and a FAILED CONNECT lands at
