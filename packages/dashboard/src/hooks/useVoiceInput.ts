@@ -32,7 +32,6 @@ import type { VoiceInputMode } from '@chroxy/store-core'
 
 interface TranscriptionPayload {
   text: string
-  is_final: boolean
 }
 
 interface ErrorPayload {
@@ -79,6 +78,19 @@ interface WebSpeechRecognition {
 }
 
 type WebSpeechRecognitionCtor = new () => WebSpeechRecognition
+
+function abortRecognition(recognition: WebSpeechRecognition) {
+  // Aborting can fire onend, which would otherwise restart continuous capture.
+  recognition.onresult = null
+  recognition.onerror = null
+  recognition.onend = null
+  recognition.onstart = null
+  try {
+    recognition.abort()
+  } catch {
+    // Recognition may already be inactive.
+  }
+}
 
 function getWebSpeechCtor(): WebSpeechRecognitionCtor | null {
   if (typeof window === 'undefined') return null
@@ -138,7 +150,7 @@ export interface UseVoiceInputReturn {
   isAvailable: boolean
   engine: VoiceEngine
   start: () => void
-  stop: () => void
+  stop: (options?: { discardTranscript?: boolean }) => void
 }
 
 /**
@@ -167,11 +179,16 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
   const [isAvailable, setIsAvailable] = useState(false)
   const [engine, setEngine] = useState<VoiceEngine>('none')
 
+  // A native helper emits its last result before voice_stopped, even when we
+  // ask it to stop. Hold its slot until that event so untagged replies cannot
+  // be applied to a new recording, and serialize stop behind an in-flight start.
+  const nativeStartRef = useRef<Promise<unknown> | null>(null)
+  const discardNativeTranscriptRef = useRef(false)
+
   // Web Speech: keep the active recognition object + finalised text segment
   // across renders so accumulation doesn't reset on each `onresult` call.
   const recognitionRef = useRef<WebSpeechRecognition | null>(null)
   const finalTranscriptRef = useRef<string>('')
-  const unlistenRefs = useRef<UnlistenFn[]>([])
 
   // Continuous-mode restart bookkeeping. `userStoppedRef` flips true when
   // `stop()` is called so the `onend` handler can distinguish a user-initiated
@@ -193,9 +210,8 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
         try {
           const available = (await invoke('voice_available')) as boolean
           if (cancelled) return
-          if (available) {
+          if (available && getTauriListen()) {
             setEngine('native')
-            setIsAvailable(true)
             return
           }
         } catch {
@@ -230,16 +246,22 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
 
     const listen = getTauriListen()
     if (!listen) return
+    let cancelled = false
+    const unlisteners: UnlistenFn[] = []
+    const subscribe = async <T,>(event: string, handler: (e: { payload: T }) => void) => {
+      const unlisten = await listen(event, handler)
+      if (cancelled) unlisten()
+      else unlisteners.push(unlisten)
+    }
 
     const setup = async (): Promise<void> => {
-      const u1 = await listen<TranscriptionPayload>('voice_transcription', (e) => {
+      await subscribe<TranscriptionPayload>('voice_transcription', (e) => {
+        if (discardNativeTranscriptRef.current) return
         setTranscript(e.payload.text)
-        if (e.payload.is_final) {
-          setIsRecording(false)
-        }
       })
 
-      const u2 = await listen<ErrorPayload>('voice_error', (e) => {
+      await subscribe<ErrorPayload>('voice_error', (e) => {
+        if (discardNativeTranscriptRef.current) return
         // #6634: an intentional stop (Control-release, mic toggle, or a
         // modifier like Command mid-flow) races the native recognizer's
         // cancellation error. Suppress it — the transcript already landed and
@@ -247,28 +269,27 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
         // likewise dropped. Genuine failures (permission denied, mic gone,
         // helper crash) still surface: they arrive without a preceding user
         // stop and carry a non-benign message.
-        if (userStoppedRef.current || isBenignVoiceError(e.payload.message)) {
-          setIsRecording(false)
-          return
-        }
+        if (userStoppedRef.current || isBenignVoiceError(e.payload.message)) return
         setError(e.payload.message)
+      })
+
+      await subscribe<void>('voice_stopped', () => {
+        // The mic is ready again only after the helper exits. Final text and
+        // errors can arrive before the stop event, while that slot is busy.
+        nativeStartRef.current = null
         setIsRecording(false)
       })
 
-      const u3 = await listen<void>('voice_stopped', () => {
-        setIsRecording(false)
-      })
-
-      unlistenRefs.current = [u1, u2, u3]
+      if (!cancelled) setIsAvailable(true)
     }
 
-    void setup()
+    void setup().catch(() => {
+      for (const unlisten of unlisteners.splice(0)) unlisten()
+    })
 
     return () => {
-      for (const unlisten of unlistenRefs.current) {
-        unlisten()
-      }
-      unlistenRefs.current = []
+      cancelled = true
+      for (const unlisten of unlisteners) unlisten()
     }
   }, [engine])
 
@@ -277,50 +298,31 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
     return () => {
       const rec = recognitionRef.current
       if (rec) {
-        // #4789: per the Web Speech spec, abort() fires `onend`. The
-        // continuous-mode restart branch in onend would otherwise call
-        // recognition.start() on a recogniser whose React owner has already
-        // unmounted — either throwing InvalidStateError or leaving runaway
-        // recognition holding the mic with no UI to stop it. Two defences:
-        //   1. Set userStoppedRef so any fire-before-detach onend exits early.
-        //   2. Null the handlers so the abort()-triggered onend is a no-op.
         userStoppedRef.current = true
-        rec.onresult = null
-        rec.onerror = null
-        rec.onend = null
-        rec.onstart = null
-        try {
-          rec.abort()
-        } catch {
-          // Recognition may already be inactive; ignore.
-        }
         recognitionRef.current = null
+        abortRecognition(rec)
       }
     }
   }, [])
 
   const start = useCallback(() => {
+    if (engine === 'native' && nativeStartRef.current) return
     setError(null)
-    // Fresh user-initiated start: clear the continuous-mode bookkeeping so
-    // a prior session's user-stop or restart-counter doesn't carry over.
-    // NOTE: any in-flight web recognition is torn down inside the `web` branch
-    // below — and that teardown nulls the OLD recogniser's event handlers
-    // BEFORE calling abort(), so the spec-mandated `abort()`-triggered onend
-    // becomes a no-op and cannot re-arm against the NEW recogniser even
-    // though both refs (userStoppedRef, restartCountRef) have just been
-    // reset to their "fresh session" values here. Handler nulling is the
-    // sole defence on this path; the unmount path adds a second defence
-    // (userStoppedRef = true) for symmetry with onerror's hard-stop branch.
     userStoppedRef.current = false
     restartCountRef.current = 0
 
     if (engine === 'native') {
       const invoke = getTauriInvoke()
       if (!invoke) return
+      discardNativeTranscriptRef.current = false
       setTranscript('')
       setIsRecording(true)
-      invoke('start_voice_input').catch((err) => {
-        setError(String(err))
+      const started = invoke('start_voice_input')
+      nativeStartRef.current = started
+      void started.catch((err) => {
+        if (nativeStartRef.current !== started) return
+        nativeStartRef.current = null
+        if (!discardNativeTranscriptRef.current) setError(String(err))
         setIsRecording(false)
       })
       return
@@ -330,25 +332,10 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
       const Ctor = getWebSpeechCtor()
       if (!Ctor) return
 
-      // Tear down any prior recognition before starting a fresh one.
-      // #4789: detach the OLD recogniser's handlers BEFORE calling abort().
-      // abort() fires onend, and the continuous-mode branch in onend reads
-      // the shared userStoppedRef/restartCountRef — by the time the old
-      // onend fires the new start() will have already reset both refs to
-      // their "fresh session" values, so the old onend would re-arm itself
-      // and race the new recogniser (dual-mic window). Nulling the handlers
-      // is the only way to guarantee the old session can't re-arm.
-      if (recognitionRef.current) {
-        const prior = recognitionRef.current
-        prior.onresult = null
-        prior.onerror = null
-        prior.onend = null
-        prior.onstart = null
-        try {
-          prior.abort()
-        } catch {
-          // ignore
-        }
+      const prior = recognitionRef.current
+      if (prior) {
+        recognitionRef.current = null
+        abortRecognition(prior)
       }
 
       finalTranscriptRef.current = ''
@@ -360,6 +347,7 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
       recognition.lang = defaultLanguage()
 
       recognition.onresult = (event) => {
+        if (recognitionRef.current !== recognition) return
         // Walk the results from `resultIndex` forward. Anything `isFinal`
         // gets locked into `finalTranscriptRef`; the tail of in-flight
         // interim results is appended live so the UI sees mid-utterance
@@ -408,6 +396,7 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
       }
 
       recognition.onerror = (event) => {
+        if (recognitionRef.current !== recognition) return
         // Hard errors (permission denied, mic gone, user aborted) always
         // surface to the user and stop the session in both modes.
         if (HARD_STOP_ERRORS.has(event.error)) {
@@ -432,6 +421,7 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
       }
 
       recognition.onend = () => {
+        if (recognitionRef.current !== recognition) return
         // Continuous mode: if the user hasn't pressed stop, the silence-stop
         // is what we're correcting for. Re-issue start() on the same recogniser
         // — bounded by MAX_CONTINUOUS_RESTARTS so a wedged backend can't spin.
@@ -477,16 +467,25 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
     // engine === 'none' — start() is a no-op
   }, [engine])
 
-  const stop = useCallback(() => {
+  const stop = useCallback(({ discardTranscript = false } = {}) => {
     // Mark the stop as user-initiated BEFORE invoking the engine stop, so
     // the silence-restart path in `onend` (web) sees the flag and exits
     // cleanly rather than re-arming a session the user just cancelled.
     userStoppedRef.current = true
 
+    if (discardTranscript) {
+      finalTranscriptRef.current = ''
+      setTranscript('')
+    }
+
     if (engine === 'native') {
+      if (discardTranscript) discardNativeTranscriptRef.current = true
       const invoke = getTauriInvoke()
-      if (!invoke) return
-      invoke('stop_voice_input').catch(() => {
+      const started = nativeStartRef.current
+      if (!invoke || !started) return
+      void started.then(() => {
+        if (nativeStartRef.current === started) return invoke('stop_voice_input')
+      }).catch(() => {
         // Ignore stop errors — `voice_stopped` will fire from the helper
       })
       // Don't clear isRecording here — wait for the voice_stopped event
@@ -495,6 +494,12 @@ export function useVoiceInput(options: UseVoiceInputOptions = {}): UseVoiceInput
 
     if (engine === 'web') {
       const rec = recognitionRef.current
+      if (discardTranscript) {
+        recognitionRef.current = null
+        if (rec) abortRecognition(rec)
+        setIsRecording(false)
+        return
+      }
       if (rec) {
         try {
           rec.stop()

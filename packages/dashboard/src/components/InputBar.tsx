@@ -153,7 +153,7 @@ export interface InputBarProps {
      * Cleared on the next `start()`. */
     error: string | null
     start: () => void
-    stop: () => void
+    stop: (options?: { discardTranscript?: boolean }) => void
   }
   /** #3068 — When provided, renders an Evaluate button that runs the draft
    * through the prompt evaluator before sending. The result is shown inline;
@@ -302,7 +302,8 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
   const controlPttStateRef = useRef<ControlPttState>('idle')
   const controlPttTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const voiceStopRef = useRef<(() => void) | undefined>(undefined)
-  voiceStopRef.current = voiceInput?.stop
+  const stopVoice = voiceInput?.stop
+  voiceStopRef.current = stopVoice
   // #6752 review — current armability, read at arm-timer fire so a `disabled` /
   // `isAvailable` / `isRecording` change DURING the 250ms arming window can't
   // still tip the mic on. A ref (not effect teardown) so a benign re-render
@@ -646,20 +647,6 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
     resetDraftState()
   }, [value, resetDraftState])
 
-  const send = useCallback(() => {
-    const trimmed = value.trim()
-    const hasAtts = dedupedAttachments && dedupedAttachments.length > 0
-    if (!canSubmit || sendInhibited) return
-    let accepted: void | boolean
-    if (hasAtts) {
-      accepted = onSend(trimmed, dedupedAttachments)
-    } else {
-      accepted = onSend(trimmed)
-    }
-    if (accepted === false) return
-    resetComposer()
-  }, [value, onSend, dedupedAttachments, canSubmit, sendInhibited, resetComposer])
-
   const selectCommand = useCallback((name: string) => {
     setValue(`/${name} `)
     setPickerOpen(false)
@@ -796,6 +783,23 @@ export function InputBar({ onSend, onInterrupt, disabled, sendInhibited, sendSta
       voiceStopRef.current?.()
     }
   }, [])
+
+  const send = useCallback(() => {
+    const trimmed = value.trim()
+    const hasAtts = dedupedAttachments && dedupedAttachments.length > 0
+    if (!canSubmit || sendInhibited) return
+    let accepted: void | boolean
+    if (hasAtts) {
+      accepted = onSend(trimmed, dedupedAttachments)
+    } else {
+      accepted = onSend(trimmed)
+    }
+    if (accepted === false) return
+    clearControlPttTimer()
+    controlPttStateRef.current = 'idle'
+    stopVoice?.({ discardTranscript: true })
+    resetComposer()
+  }, [value, onSend, dedupedAttachments, canSubmit, sendInhibited, clearControlPttTimer, stopVoice, resetComposer])
 
   // Shared arming primitive for both the composer-scoped handler and the
   // window-scoped one (#6637). `focusComposerFirst` moves focus into the
