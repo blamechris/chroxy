@@ -44,6 +44,7 @@ import { isFreeformAnswer, providerSupportsMultiQuestion, providerSupportsSingle
 import { USER_SHELL_PROVIDER } from '@chroxy/protocol';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { SessionPicker } from '../components/SessionPicker';
+import { SessionTabActions, SessionMenuActions } from '../components/SessionTabActions';
 import { CreateSessionModal } from '../components/CreateSessionModal';
 import { ChatView } from '../components/ChatView';
 import type { SelectOptionValue } from '../components/chat/MessageBubble';
@@ -540,6 +541,9 @@ export function SessionScreen() {
   // the user-shell capability; when absent, render nothing (mirrors the
   // notificationPrefs capability gate in SettingsScreen).
   const userShellSupported = useConnectionLifecycleStore((s) => !!s.serverCapabilities?.userShell);
+  const handleNewShell = userShellSupported
+    ? () => createSession({ name: 'Shell', provider: USER_SHELL_PROVIDER })
+    : undefined;
   const switchSession = useConnectionStore((s) => s.switchSession);
   const latencyMs = useConnectionLifecycleStore((s) => s.latencyMs);
   const connectionQuality = useConnectionLifecycleStore((s) => s.connectionQuality);
@@ -1410,42 +1414,25 @@ export function SessionScreen() {
     >
       {/* Session picker (CLI mode with multi-session support) */}
       {isCliMode && sessions.length > 0 && (
-        <View style={styles.sessionPickerRow}>
-          <View style={styles.sessionPickerWrapper}>
-            <SessionPicker onCreatePress={() => setShowCreateModal(true)} />
-          </View>
-          {/* #5987 — "New Shell" spins up a user-shell ($SHELL PTY) session.
-              Gated on the server's userShell capability; renders nothing when
-              the server doesn't advertise it. */}
-          {userShellSupported && (
-            <HintPressable
-              testID="new-shell-button"
-              style={styles.overviewButton}
-              onPress={() => createSession({ name: 'Shell', provider: USER_SHELL_PROVIDER })}
-              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-              accessibilityRole="button"
-              accessibilityLabel="New shell session"
-            >
-              <Text style={styles.overviewButtonText}>{'>_'}</Text>
-            </HintPressable>
+        <SessionPicker
+          onCreatePress={() => setShowCreateModal(true)}
+          trailing={(
+            <SessionTabActions
+              narrow={narrow}
+              showOverview={showSessionOverview}
+              onToggleOverview={() => setShowSessionOverview(!showSessionOverview)}
+              onNewShell={handleNewShell}
+            />
           )}
-          <HintPressable
-            style={styles.overviewButton}
-            onPress={() => setShowSessionOverview(!showSessionOverview)}
-            hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-            accessibilityRole="button"
-            accessibilityLabel={showSessionOverview ? 'Hide session overview' : 'Show session overview'}
-          >
-            <Text style={[styles.overviewButtonText, showSessionOverview && styles.overviewButtonTextActive]}>
-              {'☰'}
-            </Text>
-          </HintPressable>
-        </View>
+        />
       )}
 
-      {/* Session overview panel */}
+      {/* Session overview panel; on a phone it also holds follow mode and New shell (#9908). */}
       {showSessionOverview && (
-        <SessionOverview onClose={() => setShowSessionOverview(false)} />
+        <SessionOverview
+          onClose={() => setShowSessionOverview(false)}
+          actions={narrow ? <SessionMenuActions onNewShell={handleNewShell} /> : undefined}
+        />
       )}
 
       {/* Selection bar or view mode toggle */}
@@ -2613,26 +2600,6 @@ const styles = StyleSheet.create({
   },
   sheetCancelText: {
     color: COLORS.accentRed,
-  },
-  sessionPickerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  sessionPickerWrapper: {
-    flex: 1,
-  },
-  overviewButton: {
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-    justifyContent: 'center',
-    alignItems: 'center',
-  },
-  overviewButtonText: {
-    color: COLORS.textMuted,
-    fontSize: 18,
-  },
-  overviewButtonTextActive: {
-    color: COLORS.accentBlue,
   },
   splitContainer: {
     flex: 1,

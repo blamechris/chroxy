@@ -8,14 +8,9 @@ describe('SessionPicker touch targets', () => {
   );
 
   it('addButton TouchableOpacity has hitSlop for 44pt touch target', () => {
-    // Match addButton style ref up to hitSlop, but stop before followButton to avoid false match
-    const addButtonSection = source.split('followButton')[0];
-    expect(addButtonSection).toMatch(/addButton[\s\S]*?hitSlop/);
+    expect(source).toMatch(/style=\{styles\.addButton\}[\s\S]*?hitSlop/);
   });
 
-  it('followButton HintPressable has hitSlop for 44pt touch target', () => {
-    // Match followButton style ref through to hitSlop
-    const followButtonSection = source.slice(source.indexOf('followButton'));
-    expect(followButtonSection).toMatch(/followButton[\s\S]*?hitSlop/);
-  });
+  // #9908 — the follow button moved to SessionTabActions; its 44pt target is
+  // asserted on the rendered element in components/__tests__/SessionTabRow.test.tsx.
 });
