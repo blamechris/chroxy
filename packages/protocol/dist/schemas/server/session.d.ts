@@ -373,6 +373,14 @@ export declare const ServerSessionListEntrySchema: z.ZodObject<{
         }, z.core.$strip>;
     }, z.core.$strict>>;
 }, z.core.$loose>;
+/** Startup-only summary for the unbound primary client. Recovery views own the records and actions. */
+export declare const StartupRestoreReportSchema: z.ZodObject<{
+    id: z.ZodString;
+    archivedInactive: z.ZodNumber;
+    failedRestore: z.ZodNumber;
+    unavailableDirectory: z.ZodNumber;
+}, z.core.$strict>;
+export type StartupRestoreReport = z.infer<typeof StartupRestoreReportSchema>;
 export declare const ServerSessionListSchema: z.ZodObject<{
     type: z.ZodLiteral<"session_list">;
     sessions: z.ZodArray<z.ZodObject<{
@@ -533,6 +541,12 @@ export declare const ServerSessionListSchema: z.ZodObject<{
         }, z.core.$strict>>;
     }, z.core.$loose>>;
     requestId: z.ZodOptional<z.ZodString>;
+    startupRestoreReport: z.ZodOptional<z.ZodObject<{
+        id: z.ZodString;
+        archivedInactive: z.ZodNumber;
+        failedRestore: z.ZodNumber;
+        unavailableDirectory: z.ZodNumber;
+    }, z.core.$strict>>;
 }, z.core.$strip>;
 /**
  * #7745 / #7835: provider runtime identity and instruction-customization seam.

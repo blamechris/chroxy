@@ -1276,6 +1276,8 @@ export class SessionManager extends EventEmitter {
     // back to disk unchanged — the user's history must not be dropped just
     // because the provider happened to be misconfigured at boot.
     this._failedRestores = new Map() // sessionId -> { saved, error }
+    this._startupRestoreReportId = randomBytes(16).toString('hex')
+    this._archivedInactiveAtStartup = 0
     // Stale snapshots (the 24h filter's drops that would have restored fine)
     // whose ARCHIVE write failed. They are not failed restores and are never
     // restored: they are written back verbatim by serializeState() so every later
@@ -4919,7 +4921,7 @@ export class SessionManager extends EventEmitter {
         // Dropped for good past the failed-restore TTL: keep what chroxy held. If
         // the archive write FAILED the entry is dropped anyway (bounded, as
         // before the archive existed), loudly.
-        if (this._archiveSaved(saved, 'stale') === 'failed') {
+        if (this._archiveInactiveAtStartup(saved) === 'failed') {
           log.warn(`Stale session ${JSON.stringify(String(saved?.name))} is past the failed-restore TTL and could not be archived; dropping it`)
         }
         droppedStale++
@@ -4947,7 +4949,7 @@ export class SessionManager extends EventEmitter {
         // is archived first, so it stays readable (archive-before-flush).
         // If the archive write FAILED, the snapshot is retained (see
         // `_unarchivedStale`) so no later state write can drop the only copy.
-        if (this._archiveSaved(saved, 'stale') === 'failed') {
+        if (this._archiveInactiveAtStartup(saved) === 'failed') {
           this._unarchivedStale.set(this._unarchivedStaleKey(saved), saved)
           log.warn(`Stale session ${JSON.stringify(String(saved?.name))} could not be archived; keeping it in the state file and retrying`)
         }
@@ -5121,6 +5123,11 @@ export class SessionManager extends EventEmitter {
     const failureId = replay && typeof savedFailureId === 'string' && /^[a-f0-9]{32}$/.test(savedFailureId)
       ? savedFailureId
       : randomBytes(16).toString('hex')
+    if (replay && !this._failedRestores.has(sessionId)) {
+      // A boot start can fail after the first dashboard already dismissed
+      // the report. That failure must be shown as new evidence.
+      this._startupRestoreReportId = randomBytes(16).toString('hex')
+    }
     this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay })
     return sessionId
   }
@@ -5317,6 +5324,34 @@ export class SessionManager extends EventEmitter {
       log.warn(`Session archive failed (${reason}): ${getErrorMessage(err, 'unknown error')}`)
       return 'failed'
     }
+  }
+
+  _archiveInactiveAtStartup(saved) {
+    const result = this._archiveSaved(saved, 'stale')
+    if (result === 'archived') this._archivedInactiveAtStartup++
+    return result
+  }
+
+  /** Reflect successful archives and failures still parked from this startup. */
+  getStartupRestoreReport() {
+    let failedRestore = 0
+    let unavailableDirectory = 0
+    for (const entry of this._failedRestores.values()) {
+      if (!entry.replayed) continue
+      failedRestore++
+      if (entry.error?.code === 'INVALID_DIRECTORY') unavailableDirectory++
+    }
+    if (!this._archivedInactiveAtStartup && !failedRestore) return undefined
+    return {
+      id: this._startupRestoreReportId,
+      archivedInactive: this._archivedInactiveAtStartup,
+      failedRestore,
+      unavailableDirectory,
+    }
+  }
+
+  isStartupRestoreFailure(sessionId) {
+    return this._failedRestores.get(sessionId)?.replayed === true
   }
 
   _unarchivedStaleKey(saved) {

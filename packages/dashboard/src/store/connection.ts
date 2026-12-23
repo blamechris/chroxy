@@ -729,7 +729,7 @@ const ENVIRONMENT_DESTROY_PENDING_TIMEOUT_MS = 30_000;
 // of every new handshake (connect), because a reconnect can land on a DIFFERENT
 // build (a manual rollback, a switched checkout) that will never send a replacement
 // status frame to overwrite a stale "Restarting…" or "Updated to".
-const EMPTY_DAEMON_UPDATE = { daemonUpdate: null, daemonUpdateAction: null, daemonUpdateConfirm: null, daemonUpdateError: null } as const;
+const EMPTY_DAEMON_UPDATE = { daemonUpdate: null, daemonUpdateAction: null, daemonUpdateConfirm: null, daemonUpdateError: null, startupRestoreReport: null } as const;
 
 // Stable device ID persisted across sessions
 const STORAGE_KEY_DEVICE_ID = 'chroxy_device_id';
@@ -1239,6 +1239,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
   pendingPairRequests: [],
   // #8331: daily-daemon update banner state. Null/empty until `daemon_update_status` lands.
   daemonUpdate: null,
+  startupRestoreReport: null,
   daemonUpdateAction: null,
   daemonUpdateConfirm: null,
   daemonUpdateError: null,
@@ -3994,6 +3995,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       exposureBannerDismissed: false,
       // #8331: a disconnected dashboard cannot restart anything; the status is re-sent on auth.
       daemonUpdate: null,
+      startupRestoreReport: null,
       daemonUpdateAction: null,
       daemonUpdateConfirm: null,
       daemonUpdateError: null,
@@ -4220,6 +4222,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       transcriptViewer: resetTranscriptViewer(),
       // #8331: the queued update describes ONE daemon; never carry it to the next.
       daemonUpdate: null,
+      startupRestoreReport: null,
       daemonUpdateAction: null,
       daemonUpdateConfirm: null,
       daemonUpdateError: null,
@@ -4418,6 +4421,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       ...createEmptyDaemonSnapshots(),
       // #8331: the queued update describes ONE daemon; never carry it to the next.
       daemonUpdate: null,
+      startupRestoreReport: null,
       daemonUpdateAction: null,
       daemonUpdateConfirm: null,
       daemonUpdateError: null,

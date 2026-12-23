@@ -24,7 +24,7 @@ import { PrincipalSubscriptions } from './principal-subscriptions.js'
 import { principalAuditor } from './principal-audit.js'
 import { handleAuthMessage, isLoopbackConnection, handlePairMessage, handlePairRequestMessage, handleKeyExchange, BENIGN_PAIR_WINDOW_MS } from './ws-auth.js'
 import { postPairLinkToDiscord } from './discord-pair-delivery.js'
-import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot } from './ws-history.js'
+import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot, canReceiveStartupRestoreReport } from './ws-history.js'
 import { createDevicePreferences } from './device-preferences.js'
 import { isUserShellEnabled, isIdeFeatureEnabled, isOrchestrationEnabled, DEFAULT_MAX_PAYLOAD_BYTES } from './config.js'
 import { createHttpHandler } from './http-routes.js'
@@ -432,7 +432,7 @@ function _isSecureRequest(req) {
  *   { type: 'confirm_permission_mode', mode, warning } — server challenges auto mode (client must re-send with confirmed: true)
  *   { type: 'permission_mode_changed', mode: '...' } — permission mode updated
  *   { type: 'available_permission_modes', modes: [...], provider? } — permission modes for ONE provider (#8224: `provider` names it; clients file the roster under it and derive the active session's picker, so a session of a provider that has no roster yet never inherits another provider's "Plan (unavailable)"). Sent with the connect burst and by `sendSessionInfo` for every session surfaced to a client
- *   { type: 'session_list', sessions: [...], requestId? } — visible session roster, with a request ID on a correlated direct reply
+ *   { type: 'session_list', sessions: [...], requestId?, startupRestoreReport? } — visible session roster, with a request ID on a correlated direct reply and startup archive/failure counts for capable unbound owner clients
  *   { type: 'session_switched', sessionId, name, cwd, conversationId?, agentConnection?, sessionPreset?, requestId? } — switched active session. #7977: the create-confirm echoes the `create_session` `requestId` when one was sent; a re-home/switch never carries one. On a fresh create-confirm `sessionPreset` (#5553) discloses the resolved per-repo preset (length-only preamble — the text is already folded into the prompt server-side — plus the seed staged editable into the composer + trust metadata); omitted when the session has no preset.
  *   { type: 'session_destroyed', sessionId }          — session removed
  *   { type: 'session_action_ack', requestId, sessionId } — direct confirmation for a requested permission-mode change or session close
@@ -952,14 +952,16 @@ export class WsServer {
         send: sendFn,
         broadcast: broadcastFn,
         broadcastToSession: (sid, msg, filter) => self._broadcastToSession(sid, msg, filter),
-        broadcastSessionList: () => {
+        broadcastSessionList: ({ refreshStartupRestoreReport = false } = {}) => {
           const allSessions = self.sessionManager.listSessions()
+          const report = refreshStartupRestoreReport ? self.sessionManager.getStartupRestoreReport?.() : undefined
           for (const [ws, c] of self.clients) {
             if (c.authenticated && ws.readyState === 1) {
               const sessions = c.boundSessionId
                 ? allSessions.filter(s => s.sessionId === c.boundSessionId)
                 : allSessions
-              sendFn(ws, { type: 'session_list', sessions })
+              const startupRestoreReport = report && canReceiveStartupRestoreReport(c) ? report : undefined
+              sendFn(ws, { type: 'session_list', sessions, ...(startupRestoreReport ? { startupRestoreReport } : {}) })
             }
           }
         },
@@ -2766,7 +2768,7 @@ export class WsServer {
       releasePermission: (requestId, sessionId) => this._permissions?.releaseAbandonedPermission?.(requestId, sessionId),
       broadcast: (msg, filter) => this._broadcast(msg, filter),
       broadcastToSession: (sid, msg, filter) => this._broadcastToSession(sid, msg, filter),
-      broadcastSessionList: () => this._handlerCtx.transport.broadcastSessionList(),
+      broadcastSessionList: (options) => this._handlerCtx.transport.broadcastSessionList(options),
     })
 
     // #5555.6 — sweep authenticated clients every KEEPALIVE_SWEEP_MS. See

@@ -95,6 +95,7 @@ import { PlanApproval } from './components/PlanApproval'
 import { ReconnectBanner } from './components/ReconnectBanner'
 import { ExposureWarningBanner } from './components/ExposureWarningBanner'
 import { DaemonUpdateBanner } from './components/DaemonUpdateBanner'
+import { StartupRestoreNotice } from './components/StartupRestoreNotice'
 import { StaleBundleBanner } from './components/StaleBundleBanner'
 import { BillingWarningBanner } from './components/BillingWarningBanner'
 import { ConnectionAnnouncer } from './components/ConnectionAnnouncer'
@@ -336,6 +337,7 @@ export function App() {
   // #8331 — the daily daemon's queued update. Null for every client but a
   // strict-primary one (the server only sends it to those).
   const daemonUpdate = useConnectionStore(s => s.daemonUpdate)
+  const startupRestoreReport = useConnectionStore(s => s.startupRestoreReport)
   const daemonUpdateAction = useConnectionStore(s => s.daemonUpdateAction)
   const daemonUpdateConfirm = useConnectionStore(s => s.daemonUpdateConfirm)
   const daemonUpdateError = useConnectionStore(s => s.daemonUpdateError)
@@ -1018,7 +1020,7 @@ export function App() {
     controlRoomOpen,
     controlRoomActive,
     setControlRoomActive,
-    settingsRedirectNonce,
+    controlRoomRedirect,
     controlRoomInitialTab,
     settingsOpen,
     setSettingsOpen,
@@ -1027,6 +1029,7 @@ export function App() {
     splitMode,
     setSplitMode,
     openControlRoom,
+    openControlRoomAt,
     openSettings,
     closeControlRoom,
   } = useControlRoomState()
@@ -3210,6 +3213,7 @@ export function App() {
         onCancelConfirm={cancelDaemonUpdateConfirm}
         onDismissError={clearDaemonUpdateError}
       />
+      <StartupRestoreNotice report={startupRestoreReport} onOpen={openControlRoomAt} />
 
       {/* #5821 — billing-canary warnings (silent metered default; claude-tui
           reclassification tripwire) during the 2026-06-15 credit window. */}
@@ -3462,14 +3466,9 @@ export function App() {
               // through the SAME handler the tabs and notifications use, so a
               // successful jump leaves the Control Room.
               onSwitchSession={handleSwitchSession}
-              // #5544 — the Settings tab embeds the converged preference body.
-              // Closed→open via a Settings entry point mounts straight onto the
-              // Settings tab (`initialTab`); an entry-point click while the CR
-              // is already open bumps `settingsRedirectNonce` so the view jumps
-              // to Settings even from another tab.
               initialTab={controlRoomInitialTab}
-              forceTab="settings"
-              forceTabNonce={settingsRedirectNonce}
+              forceTab={controlRoomRedirect?.tab}
+              forceTabNonce={controlRoomRedirect?.nonce}
               showConsoleTab={showConsoleTab}
               onToggleConsoleTab={(show) => {
                 setShowConsoleTab(show)

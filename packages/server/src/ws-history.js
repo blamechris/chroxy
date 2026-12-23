@@ -15,9 +15,15 @@ import { sendRawTransport, isPrincipalClient } from './principal-policy.js'
 import { streamKindOf, permissionOutcomeDecision } from './session-message-history.js'
 import { createKeyPair, deriveSharedKey, deriveConnectionKey, signExchangeKey } from '@chroxy/store-core/crypto'
 import { DEFAULT_RESULT_TIMEOUT_MS, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_STREAM_STALL_TIMEOUT_MS } from './base-session.js'
-import { MAX_SANE_DURATION_MS, REPLAY_BACKPRESSURE_MAX_WAIT_MS } from '@chroxy/protocol'
+import { MAX_SANE_DURATION_MS, REPLAY_BACKPRESSURE_MAX_WAIT_MS, STARTUP_RESTORE_REPORT_CAPABILITY } from '@chroxy/protocol'
 
 const log = createLogger('ws')
+
+/** Owner-only host summary, available to clients that render its recovery links. */
+export function canReceiveStartupRestoreReport(client) {
+  return client?.isPrimaryToken === true && !isBoundClient(client) &&
+    client.clientCapabilities?.has(STARTUP_RESTORE_REPORT_CAPABILITY) === true
+}
 
 function permissionModesForProvider(provider) {
   let ProviderClass
@@ -1085,7 +1091,10 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     if (isBoundClient(client)) {
       sessions = sessions.filter(s => s.sessionId === client.boundSessionId)
     }
-    send(ws, { type: 'session_list', sessions })
+    const startupRestoreReport = canReceiveStartupRestoreReport(client)
+      ? sessionManager.getStartupRestoreReport?.()
+      : undefined
+    send(ws, { type: 'session_list', sessions, ...(startupRestoreReport ? { startupRestoreReport } : {}) })
 
     // #5665: send the current monthly programmatic-credit meter snapshot so a
     // freshly-connected dashboard shows it immediately, not only after the next
@@ -1101,6 +1110,7 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     if (typeof sessionManager.getFailedRestores === 'function') {
       for (const failed of sessionManager.getFailedRestores()) {
         if (isBoundClient(client) && failed.sessionId !== client.boundSessionId) continue
+        if (startupRestoreReport && sessionManager.isStartupRestoreFailure?.(failed.sessionId)) continue
         send(ws, {
           type: 'session_restore_failed',
           sessionId: failed.sessionId,

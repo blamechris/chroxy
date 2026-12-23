@@ -22,6 +22,7 @@ import type { PermissionMode } from '@chroxy/store-core'
 // the fleet table; the type is the protocol contract pinned in @chroxy/protocol.
 import type { ServerHostStatusSnapshotMessage, ServerRunnerStatusSnapshotMessage, ServerContainersStatusSnapshotMessage, ServerRepoRuntimeConfigSnapshotMessage, ServerByokPoolStatusSnapshotMessage, ServerFailedRestoresListMessage, ServerFailedRestoreHistoryEntry, ServerArchivedSessionsListMessage, ServerRestoreArchivedSessionResultMessage, ServerHostPruneStatusSnapshotMessage, ServerSimulatorStatusSnapshotMessage, ServerEmulatorStatusSnapshotMessage, ServerWslStatusSnapshotMessage, ServerIntegrationStatusSnapshotMessage, ServerSkillsInventorySnapshotMessage, ServerMailboxStatusSnapshotMessage, ServerExternalSessionsSnapshotMessage, ServerRepoEventsSnapshotMessage, ServerGithubWebhookConfigMessage, ServerSessionPrStatusMessage, ServerSessionPrThreadsMessage, ServerPermissionInputMessage, ServerSymbolsSnapshotMessage, ServerSearchResultsMessage, ServerReferencesResultMessage, IntegrationActionCounts, ServerPairPendingMessage, ServerSessionPresetFull, Attachment, InputContextEnvelope, ServerOrchestrationRunsSnapshot, ServerScheduledTasksMessage, ScheduledTaskInput, CodexSandboxMode, ServerDaemonUpdateStatusMessage, ServerDaemonUpdateConfirmRequiredMessage } from '@chroxy/protocol'
 import type { FolderTrustEntry } from '@chroxy/store-core'
+import type { StartupRestoreReport } from '@chroxy/protocol'
 import type { HeldRunDetail } from '@chroxy/store-core'
 // #5184: header cost-badge display mode. Defined in a plain lib module
 // (which owns the union + runtime guard) — the store only needs the type
@@ -1173,6 +1174,7 @@ export interface ConnectionState {
    * reset on a server switch / disconnect: it describes ONE daemon.
    */
   daemonUpdate: ServerDaemonUpdateStatusMessage | null;
+  startupRestoreReport: StartupRestoreReport | null;
   /** #8331 — the Restart now / Postpone request in flight (disables the banner's buttons). */
   daemonUpdateAction: { requestId: string; action: 'restart-now' | 'postpone'; target: string } | null;
   /**

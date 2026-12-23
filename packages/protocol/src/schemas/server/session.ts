@@ -353,10 +353,21 @@ export const ServerSessionListEntrySchema = z.object({
   agentConnection: AgentConnectionSchema.optional(),
 }).passthrough()
 
+/** Startup-only summary for the unbound primary client. Recovery views own the records and actions. */
+export const StartupRestoreReportSchema = z.object({
+  id: z.string().regex(/^[0-9a-f]{32}$/),
+  archivedInactive: z.number().int().nonnegative().safe(),
+  failedRestore: z.number().int().nonnegative().safe(),
+  unavailableDirectory: z.number().int().nonnegative().safe(),
+}).strict().refine(report => (report.archivedInactive > 0 || report.failedRestore > 0) &&
+  report.unavailableDirectory <= report.failedRestore)
+export type StartupRestoreReport = z.infer<typeof StartupRestoreReportSchema>
+
 export const ServerSessionListSchema = z.object({
   type: z.literal('session_list'),
   sessions: z.array(ServerSessionListEntrySchema),
   requestId: z.string().min(1).max(128).optional(),
+  startupRestoreReport: StartupRestoreReportSchema.optional(),
 })
 
 /**

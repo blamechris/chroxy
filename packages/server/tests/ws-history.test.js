@@ -159,6 +159,29 @@ describe('sendPostAuthInfo — base auth_ok payload', () => {
     assert.equal(authOk.capabilities.directoryListingRequestIdV1, true) // #8303
   })
 
+  it('includes startup recovery only in the unbound primary post-auth roster (#9863)', () => {
+    const report = { id: 'b'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 }
+    const { manager } = createMockSessionManager([])
+    manager.getStartupRestoreReport = () => report
+    manager.getFailedRestores = () => [{ sessionId: 'boot-failure' }, { sessionId: 'retry-failure' }]
+    manager.isStartupRestoreFailure = sessionId => sessionId === 'boot-failure'
+    for (const [isPrimaryToken, boundSessionId, capable] of [
+      [true, null, true], [false, null, true], [true, 'other', true], [true, null, false],
+    ]) {
+      const socket = makeFakeWs()
+      const fixture = makeCtx({ sessionManager: manager })
+      const clientCapabilities = new Set(capable ? ['startup_restore_report_v1'] : [])
+      registerClient(fixture, socket, { isPrimaryToken, boundSessionId, clientCapabilities })
+      sendPostAuthInfo(fixture, socket)
+      const roster = fixture._sends.find(message => message.type === 'session_list')
+      assert.ok(roster)
+      const receivesReport = isPrimaryToken && !boundSessionId && capable
+      assert.deepEqual(roster.startupRestoreReport, receivesReport ? report : undefined)
+      const toastIds = fixture._sends.filter(message => message.type === 'session_restore_failed').map(message => message.sessionId)
+      assert.deepEqual(toastIds, boundSessionId ? [] : receivesReport ? ['retry-failure'] : ['boot-failure', 'retry-failure'])
+    }
+  })
+
   // #8268 — a dashboard page that outlives a daemon update compares its own build id
   // with this one. The id comes off the ctx per auth_ok, never frozen at startup.
   it('carries the served dashboard build id in auth_ok when the daemon has one', () => {
