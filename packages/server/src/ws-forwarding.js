@@ -8,6 +8,7 @@ import { broadcastRosterPerRecipient } from './roster-broadcast.js'
 import { getProviderRuntimeInfo } from './providers.js'
 import { buildFolderTrustStateMessageForDisplay, noteFolderTrustFrame } from './folder-trust-wire.js'
 import { MODEL_UNSUPPORTED_CODE } from './codex-model-rejections.js'
+import { canReceiveStartupRestoreReport } from './ws-history.js'
 
 const log = createLogger('ws-forwarding')
 
@@ -211,13 +212,17 @@ function setupSessionForwarding(normalizer, ctx) {
   // once per event-loop turn, after every callback of that turn. The list is
   // built when it fires, so it reflects every outcome in the burst.
   let startOutcomeListQueued = false
-  const queueStartOutcomeSessionList = () => {
+  let refreshStartupRestoreReport = false
+  const queueStartOutcomeSessionList = (bootFailure = false) => {
+    refreshStartupRestoreReport ||= bootFailure
     if (!ctx.broadcastSessionList || startOutcomeListQueued) return
     startOutcomeListQueued = true
     setImmediate(() => {
       startOutcomeListQueued = false
+      const refresh = refreshStartupRestoreReport
+      refreshStartupRestoreReport = false
       try {
-        ctx.broadcastSessionList()
+        ctx.broadcastSessionList({ refreshStartupRestoreReport: refresh })
       } catch (err) {
         log.error(`deferred session_list after a provider start outcome threw: ${err?.message || err}`)
       }
@@ -502,15 +507,16 @@ function setupSessionForwarding(normalizer, ctx) {
   // Restore failures — surface to clients so the UI can show a "needs
   // attention" card for sessions whose env vars / provider setup is broken
   // (#2954). History stays on disk; client shows a retry affordance.
-  sessionManager.on('session_restore_failed', safeForward('session_restore_failed', (payload) => {
-    broadcast({ type: 'session_restore_failed', ...payload })
+  sessionManager.on('session_restore_failed', safeForward('session_restore_failed', (payload, _failureId, meta) => {
+    const bootFailure = meta?.replayed === true
+    broadcast({ type: 'session_restore_failed', ...payload }, bootFailure ? (client) => !canReceiveStartupRestoreReport(client) : undefined)
     // #8861 / #8092: a session re-parked after an ASYNC start failure was already
     // in the last `session_list` (it was live when that went out), and the
     // restore-branch teardown in `_handleAsyncStartFailure` never emits
     // `session_destroyed`, so without a refresh every client's sidebar keeps a
     // clickable entry for a session that no longer exists ("Session not found").
     // Re-sending the list is what removes it.
-    queueStartOutcomeSessionList()
+    queueStartOutcomeSessionList(bootFailure)
   }))
 
   // #8872: a session whose async start() was still settling went out in

@@ -24,7 +24,7 @@ import { PrincipalSubscriptions } from './principal-subscriptions.js'
 import { principalAuditor } from './principal-audit.js'
 import { handleAuthMessage, isLoopbackConnection, handlePairMessage, handlePairRequestMessage, handleKeyExchange, BENIGN_PAIR_WINDOW_MS } from './ws-auth.js'
 import { postPairLinkToDiscord } from './discord-pair-delivery.js'
-import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot } from './ws-history.js'
+import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot, canReceiveStartupRestoreReport } from './ws-history.js'
 import { createDevicePreferences } from './device-preferences.js'
 import { isUserShellEnabled, isIdeFeatureEnabled, isOrchestrationEnabled, DEFAULT_MAX_PAYLOAD_BYTES } from './config.js'
 import { createHttpHandler } from './http-routes.js'
@@ -952,14 +952,16 @@ export class WsServer {
         send: sendFn,
         broadcast: broadcastFn,
         broadcastToSession: (sid, msg, filter) => self._broadcastToSession(sid, msg, filter),
-        broadcastSessionList: () => {
+        broadcastSessionList: ({ refreshStartupRestoreReport = false } = {}) => {
           const allSessions = self.sessionManager.listSessions()
+          const report = refreshStartupRestoreReport ? self.sessionManager.getStartupRestoreReport?.() : undefined
           for (const [ws, c] of self.clients) {
             if (c.authenticated && ws.readyState === 1) {
               const sessions = c.boundSessionId
                 ? allSessions.filter(s => s.sessionId === c.boundSessionId)
                 : allSessions
-              sendFn(ws, { type: 'session_list', sessions })
+              const startupRestoreReport = report && canReceiveStartupRestoreReport(c) ? report : undefined
+              sendFn(ws, { type: 'session_list', sessions, ...(startupRestoreReport ? { startupRestoreReport } : {}) })
             }
           }
         },
@@ -2766,7 +2768,7 @@ export class WsServer {
       releasePermission: (requestId, sessionId) => this._permissions?.releaseAbandonedPermission?.(requestId, sessionId),
       broadcast: (msg, filter) => this._broadcast(msg, filter),
       broadcastToSession: (sid, msg, filter) => this._broadcastToSession(sid, msg, filter),
-      broadcastSessionList: () => this._handlerCtx.transport.broadcastSessionList(),
+      broadcastSessionList: (options) => this._handlerCtx.transport.broadcastSessionList(options),
     })
 
     // #5555.6 — sweep authenticated clients every KEEPALIVE_SWEEP_MS. See

@@ -5123,6 +5123,11 @@ export class SessionManager extends EventEmitter {
     const failureId = replay && typeof savedFailureId === 'string' && /^[a-f0-9]{32}$/.test(savedFailureId)
       ? savedFailureId
       : randomBytes(16).toString('hex')
+    if (replay && !this._failedRestores.has(sessionId)) {
+      // A boot start can fail after the first dashboard already dismissed
+      // the report. That failure must be shown as new evidence.
+      this._startupRestoreReportId = randomBytes(16).toString('hex')
+    }
     this._failedRestores.set(sessionId, { saved, error: err, failureId, replayed: replay })
     return sessionId
   }
@@ -5343,6 +5348,10 @@ export class SessionManager extends EventEmitter {
       failedRestore,
       unavailableDirectory,
     }
+  }
+
+  isStartupRestoreFailure(sessionId) {
+    return this._failedRestores.get(sessionId)?.replayed === true
   }
 
   _unarchivedStaleKey(saved) {

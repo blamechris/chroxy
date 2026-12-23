@@ -163,14 +163,22 @@ describe('sendPostAuthInfo — base auth_ok payload', () => {
     const report = { id: 'b'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 }
     const { manager } = createMockSessionManager([])
     manager.getStartupRestoreReport = () => report
-    for (const [isPrimaryToken, boundSessionId] of [[true, null], [false, null], [true, 'other']]) {
+    manager.getFailedRestores = () => [{ sessionId: 'boot-failure' }, { sessionId: 'retry-failure' }]
+    manager.isStartupRestoreFailure = sessionId => sessionId === 'boot-failure'
+    for (const [isPrimaryToken, boundSessionId, capable] of [
+      [true, null, true], [false, null, true], [true, 'other', true], [true, null, false],
+    ]) {
       const socket = makeFakeWs()
       const fixture = makeCtx({ sessionManager: manager })
-      registerClient(fixture, socket, { isPrimaryToken, boundSessionId })
+      const clientCapabilities = new Set(capable ? ['startup_restore_report_v1'] : [])
+      registerClient(fixture, socket, { isPrimaryToken, boundSessionId, clientCapabilities })
       sendPostAuthInfo(fixture, socket)
       const roster = fixture._sends.find(message => message.type === 'session_list')
       assert.ok(roster)
-      assert.deepEqual(roster.startupRestoreReport, isPrimaryToken && !boundSessionId ? report : undefined)
+      const receivesReport = isPrimaryToken && !boundSessionId && capable
+      assert.deepEqual(roster.startupRestoreReport, receivesReport ? report : undefined)
+      const toastIds = fixture._sends.filter(message => message.type === 'session_restore_failed').map(message => message.sessionId)
+      assert.deepEqual(toastIds, boundSessionId ? [] : receivesReport ? ['retry-failure'] : ['boot-failure', 'retry-failure'])
     }
   })
 

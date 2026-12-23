@@ -838,6 +838,24 @@ describe('setupForwarding', () => {
       assert.equal(broadcastSessionList.mock.callCount(), 1, 'a single failure still refreshes within one loop turn')
     })
 
+    it('coalesces late boot failures into the owner recovery report and keeps legacy alerts (#9863)', async () => {
+      const broadcastSessionList = mock.fn()
+      const ctx = makeCtx({ broadcastSessionList })
+      setupForwarding(ctx)
+      ctx.sessionManager.emit('session_start_settled', { sessionId: 'control' })
+      ctx.sessionManager.emit('session_restore_failed', restoreFailure('late'), 'failure-id', { replayed: true })
+      const toast = ctx.broadcast.mock.calls.find(call => call.arguments[0].type === 'session_restore_failed')
+      assert.ok(toast)
+      const filter = toast.arguments[1]
+      const clientCapabilities = new Set(['startup_restore_report_v1'])
+      assert.equal(filter({ isPrimaryToken: true, clientCapabilities }), false)
+      assert.equal(filter({ isPrimaryToken: false, clientCapabilities }), true)
+      assert.equal(filter({ isPrimaryToken: true }), true)
+      await nextLoopTurn()
+      assert.equal(broadcastSessionList.mock.callCount(), 1)
+      assert.deepEqual(broadcastSessionList.mock.calls[0].arguments, [{ refreshStartupRestoreReport: true }])
+    })
+
     // #8873: restored sessions start together at boot, so their failures arrive
     // together; each one used to cost a full list build and a send per client.
     it('coalesces a burst of failures in one call stack into one session_list (#8873)', async () => {

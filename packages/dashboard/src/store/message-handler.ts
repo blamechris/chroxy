@@ -5791,8 +5791,8 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         }
         set(patch);
       }
-      // Only the initial owner roster carries the report. Ordinary roster
-      // broadcasts must not clear an unread startup notice.
+      // The owner roster carries the report on connect or a late startup
+      // failure. Ordinary broadcasts must not clear an unread notice.
       const startupRestore = StartupRestoreReportSchema.safeParse(msg.startupRestoreReport);
       set({ sessions: sessionList, ...(startupRestore.success ? { startupRestoreReport: startupRestore.data } : {}) });
       // #8981: hand any parked create-failure to the session we ended up on.

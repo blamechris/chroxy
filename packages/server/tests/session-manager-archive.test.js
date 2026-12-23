@@ -242,7 +242,7 @@ describe('SessionManager + SessionArchive', () => {
   })
 
   describe('restoreState: stale sessions the 24h filter drops', () => {
-    it('reports startup archive and missing-directory outcomes while restoring the recent control session (#9863)', () => {
+    it('reports archived, missing-directory, and late provider outcomes while restoring the recent tab (#9863)', async () => {
       dir = mkdtempSync(join(tmpdir(), 'chroxy-sm-archive-recovery-'))
       const statePath = join(dir, 'state.json')
       const now = Date.now()
@@ -256,17 +256,25 @@ describe('SessionManager + SessionArchive', () => {
           saved('a', 'Recent control', dir, now),
           saved('b', 'Inactive tab', dir, now - 25 * HOUR),
           saved('c', 'Missing directory', join(dir, 'absent'), now),
+          { ...saved('d', 'Starting tab', dir, now), provider: 'test-archive-dead-start' },
         ],
       }))
       sm = new SessionManager({ stateFilePath: statePath, skipPreflight: true })
       sm.restoreState()
 
-      assert.deepEqual(sm.listSessions().map(session => session.name), ['Recent control'])
+      assert.deepEqual(sm.listSessions().map(session => session.name), ['Recent control', 'Starting tab'])
       assert.deepEqual(sm.listArchivedSessions().sessions.map(session => session.name), ['Inactive tab'])
       assert.deepEqual(sm.getFailedRestores().map(session => session.name), ['Missing directory'])
       const report = sm.getStartupRestoreReport()
       assert.deepEqual(report, { id: report.id, archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 })
       assert.equal(sm.getStartupRestoreReport().id, report.id)
+
+      sm.getSession('d'.repeat(32)).session._failStart(new Error('provider start failed'))
+      await tick()
+      assert.deepEqual(sm.listSessions().map(session => session.name), ['Recent control'])
+      const updated = sm.getStartupRestoreReport()
+      assert.notEqual(updated.id, report.id)
+      assert.deepEqual(updated, { id: updated.id, archivedInactive: 1, failedRestore: 2, unavailableDirectory: 1 })
     })
 
     function boot({ ageMs, extra = {}, history }) {
