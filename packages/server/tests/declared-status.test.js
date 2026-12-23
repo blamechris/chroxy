@@ -7,6 +7,7 @@ import { extractDeclaredStatus, MAX_DECLARATION_MESSAGE_CHARS } from '../src/dec
 import { SessionManager } from '../src/session-manager.js'
 import { startSessionSignalRelay } from '../src/notifications/session-signal-relay.js'
 import { BaseSession } from '../src/base-session.js'
+import { ActivityRegistry } from '../src/activity-registry.js'
 import { GeminiSession } from '../src/gemini-session.js'
 import { EventNormalizer } from '../src/event-normalizer.js'
 import { SdkSession } from '../src/sdk-session.js'
@@ -156,6 +157,31 @@ it('current Gemini JSONL messages share the canonical assistant completion seam'
     assert.equal(h.statuses.length, 1)
     assert.equal(h.statuses[0].state, 'done')
   } finally { h.close() }
+})
+
+it('clears a decision when a completed status says none pending with an informational note', () => {
+  const h = harness()
+  try {
+    h.manager.setDeclaredStatus('s1', { state: 'blocked', summary: 'Review', decision: 'Choose the target' })
+    complete(h.session, footer('None pending. Optional cleanup can wait.', '⚪ IDLE'))
+    assert.equal(h.manager.getSession('s1').declaredStatus.decision, undefined)
+    assert.equal(h.session.getDecisionActivityState()?.startedAt, undefined)
+
+    complete(h.session, footer('None of the targets fit. Pick a different one.'))
+    assert.equal(h.manager.getSession('s1').declaredStatus.decision, 'None of the targets fit. Pick a different one.')
+  } finally {
+    h.close()
+  }
+})
+
+it('retires the old blocked lifetime when restoring a saved no-decision note', () => {
+  const registry = new ActivityRegistry({ sessionId: 'fixture', emit: () => {} })
+  registry.restoreDecisionState(
+    { state: 'idle', decision: 'NONE pending. Informational note.', updatedAt: 200 },
+    { startedAt: 100, endedAt: 0 },
+  )
+  assert.equal(registry.getEntry('decision:session'), null)
+  assert.deepEqual(registry.getDecisionState(), { endedAt: 100 })
 })
 
 it('decision lifetimes advance after clear even within one clock tick', () => {

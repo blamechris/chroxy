@@ -73,7 +73,7 @@ import { useReplayInProgress } from './hooks/useReplayInProgress'
 import { useHeldConversationRecheck } from './hooks/useHeldConversationRecheck'
 import { toWireAttachments } from './utils/attachment-utils'
 import { toMessageAttachments } from './utils/attachment-preview'
-import { totalPendingPermissions, selectNextPendingSession } from './utils/pendingPermissions'
+import { firstLivePermissionPrompt, pendingSessionDecision, totalPendingPermissions, selectNextPendingSession } from './utils/pendingPermissions'
 import { usePendingPermissionCounts } from './hooks/usePendingPermissionCounts'
 import { processImageFiles, filterImageFiles } from './utils/image-utils'
 import { getLocalConnectionToken } from './utils/local-auth'
@@ -1190,6 +1190,7 @@ export function App() {
     setIsSwitchingSession(false)
   }, [activeSessionId])
 
+  const [pendingJump, setPendingJump] = useState<{ sessionId: string; permission?: { id: string } } | null>(null)
   const handleSwitchSession = useCallback((sessionId: string) => {
     // #7535 — ASK FIRST, ACT AFTER. Every side effect below hangs off
     // `switchSession`'s boolean, so a refused jump applies NO PART of a
@@ -1242,7 +1243,8 @@ export function App() {
     // ONE membership implementation, and it stays the store's (#7475/#7511).
     // The handler does not re-ask `isSessionListed`: a second reading here is
     // the copy that drifts from the door it mirrors.
-    if (!switchSession(sessionId)) return
+    if (!switchSession(sessionId)) return false
+    setPendingJump(null)
     // #5204 — clicking any session tab returns from the Control Room view, and
     // that must hold when the clicked session is ALREADY the active one (the CR
     // is overlaid on top of it, so its own tab is the way back). It survives the
@@ -1256,6 +1258,7 @@ export function App() {
     // never changes — would wedge the dashboard on a "switching" placeholder
     // forever. Same contract as createSession's (#6285).
     if (sessionId !== activeSessionId) setIsSwitchingSession(true)
+    return true
   }, [switchSession, activeSessionId])
 
   // #7516 — the RENDER-time reading of `switchSession`'s own membership check,
@@ -1884,8 +1887,18 @@ export function App() {
     // #8875: skip starting tabs — the door would refuse them, leaving the button inert.
     const orderedIds = sessionTabs.filter(t => !t.starting).map(t => t.sessionId)
     const next = selectNextPendingSession(orderedIds, pendingPermissionCounts, activeSessionId)
-    if (next) handleSwitchSession(next)
-  }, [sessionTabs, pendingPermissionCounts, activeSessionId, handleSwitchSession])
+    if (!next) return
+    const state = useConnectionStore.getState()
+    const prompt = firstLivePermissionPrompt(state.sessionStates[next]?.messages ?? [], Date.now())
+    const decision = pendingSessionDecision(state.activity?.bySession[next])
+    if ((!prompt && !decision) || !handleSwitchSession(next)) return
+    setPendingJump({ sessionId: next, ...(prompt ? { permission: { id: prompt.id } } : {}) })
+    setViewMode('chat')
+  }, [sessionTabs, pendingPermissionCounts, activeSessionId, handleSwitchSession, setViewMode])
+  const activePendingJump = pendingJump?.sessionId === activeSessionId ? pendingJump : null
+  const revealedDecision = useConnectionStore(s =>
+    activePendingJump && !activePendingJump.permission ? pendingSessionDecision(s.activity?.bySession[activePendingJump.sessionId]) : undefined,
+  )
 
   // Derive sidebar repo tree from sessions
   // #4120/#7801: shared shallow-equal live-usage selector (store/live-usage.ts),
@@ -3199,6 +3212,13 @@ export function App() {
           could not reload itself without losing work: persistent Reload prompt. */}
       <StaleBundleBanner stale={staleBundle} onReload={reloadPage} />
 
+      {revealedDecision && !controlRoomActive && (
+        <div className="notification-banner notification-banner--permission" role="status">
+          <strong>Decision needed</strong>
+          <span>{revealedDecision.label}</span>
+        </div>
+      )}
+
       {/* #8331 — "update ready" for the daily daemon (Restart now / Postpone 1h),
           the confirm dialog for busy sessions, and the one-time "Updated to
           <sha>" notice. Renders nothing for a client the server did not tell. */}
@@ -3618,6 +3638,7 @@ export function App() {
                         chatActivityState={chatActivity.state}
                         renderMessage={renderMessage}
                         scrollToBottomSignal={scrollToBottomSignal}
+                        revealMessage={activePendingJump?.permission}
                         queuedIds={queuedIds}
                         onCancelQueued={onCancelQueued}
                         onEditQueued={onEditQueued}
@@ -3679,6 +3700,7 @@ export function App() {
                         renderMessage={renderMessage}
                         hidden={viewMode !== 'chat'}
                         scrollToBottomSignal={scrollToBottomSignal}
+                        revealMessage={activePendingJump?.permission}
                         queuedIds={queuedIds}
                         onCancelQueued={onCancelQueued}
                         onEditQueued={onEditQueued}

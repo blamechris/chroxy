@@ -587,6 +587,45 @@ describe('App', () => {
     expect(screen.getByText('Keyboard Shortcuts')).toBeInTheDocument()
   })
 
+  it('reveals the counted decision when the pending badge is clicked (#9901)', () => {
+    const decision = { id: 'decision:session', kind: 'decision', status: 'blocked', label: 'Choose a target', startedAt: 1 }
+    const activity = { bySession: { s1: { byId: { [decision.id]: decision }, order: [decision.id] } } }
+    const switchSession = vi.fn(() => true)
+    stateOverrides = { connectionPhase: 'connected', sessions: [{ sessionId: 's1', name: 'Review', cwd: '/tmp', isBusy: false }], activeSessionId: 's1', activity, switchSession }
+    const { rerender } = render(<App />)
+    expect(screen.queryByText('Choose a target')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('pending-permission-total'))
+    expect(switchSession).toHaveBeenCalledWith('s1')
+    expect(screen.getByText('Choose a target')).toBeVisible()
+
+    stateOverrides = { ...stateOverrides, activity: { bySession: {} } }
+    rerender(<App />)
+    expect(screen.queryByTestId('pending-permission-total')).not.toBeInTheDocument()
+    expect(screen.queryByText('Choose a target')).not.toBeInTheDocument()
+  })
+
+  it('switches to the chat with a pending permission in a background tab (#9901)', () => {
+    const switchSession = vi.fn(() => true)
+    const setViewMode = vi.fn()
+    stateOverrides = {
+      connectionPhase: 'connected',
+      sessions: [
+        { sessionId: 's1', name: 'Current', cwd: '/tmp', isBusy: false },
+        { sessionId: 's2', name: 'Waiting', cwd: '/tmp', isBusy: false },
+      ],
+      activeSessionId: 's1',
+      sessionStates: { s2: { activeAgents: [], messages: [{
+        id: 'permission-1', type: 'prompt', content: 'Allow the operation?', requestId: 'req-1', expiresAt: Date.now() + 60_000,
+      }] } },
+      switchSession,
+      setViewMode,
+    }
+    render(<App />)
+    fireEvent.click(screen.getByTestId('pending-permission-total'))
+    expect(switchSession).toHaveBeenCalledExactlyOnceWith('s2')
+    expect(setViewMode).toHaveBeenCalledWith('chat')
+  })
+
   it('lists the permission shortcuts in the help modal with platform-aware modifier (#2872, #2883)', () => {
     // jsdom's default userAgent does not match Mac — the modal should render
     // Ctrl+Y / Ctrl+Shift+Y instead of Cmd+...

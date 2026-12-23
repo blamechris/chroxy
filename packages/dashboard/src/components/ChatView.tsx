@@ -237,6 +237,8 @@ export interface ChatViewProps {
    * the bottom); only changes trigger a scroll.
    */
   scrollToBottomSignal?: number
+  /** An explicit jump to a pending permission, including one outside the rendered window. */
+  revealMessage?: { id: string }
   /**
    * #5939 (epic #5935 ④): ids of `user_input` messages currently held in the
    * server's outgoing queue (send-while-busy). A row whose id is in this set
@@ -685,7 +687,7 @@ const DefaultMessageRow = memo(function DefaultMessageRow({
 /** #8231 — how long after a session/phase change an empty list is believed. */
 export const EMPTY_HINT_SETTLE_MS = 500
 
-function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, queuedIds, onCancelQueued, onEditQueued, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
+function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, loading, replaying, showEmptyHint, settleKey, chatActivityState, inFlightToolColor, renderMessage, scrollToBottomSignal, revealMessage, queuedIds, onCancelQueued, onEditQueued, workingLabel, openSearchSignal, getSearchText }: ChatViewProps) {
   const containerRef = useRef<HTMLDivElement>(null)
 
   // #8231 — settle window for the first-run hint: restarts whenever the
@@ -1503,15 +1505,13 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
   // off the match), jump to the match's estimated offset (mounting it if it was
   // windowed out), then re-run on the next frame once the row + its neighbours
   // have measured so the landing is corrected from estimates to real heights.
-  useEffect(() => {
-    if (!searchMatchId) return
-    if (!containerRef.current) return
-    setScrolledUp(true)
-    const index = dedupRef.current.findIndex((m) => m.id === searchMatchId)
+  const jumpToRow = useCallback((id: string) => {
+    const index = dedupRef.current.findIndex((m) => m.id === id)
     if (index < 0) return
+    setScrolledUp(true)
     scrollToRowIndex(index)
     const raf = requestAnimationFrame(() => {
-      const idx2 = dedupRef.current.findIndex((m) => m.id === searchMatchId)
+      const idx2 = dedupRef.current.findIndex((m) => m.id === id)
       if (idx2 >= 0) scrollToRowIndex(idx2)
     })
     return () => {
@@ -1524,7 +1524,15 @@ function ChatViewImpl({ messages, isStreaming, openPathInFiles = true, isBusy, l
         programmaticScrollRef.current = false
       }
     }
-  }, [searchMatchId, scrollToRowIndex, setScrolledUp])
+  }, [scrollToRowIndex, setScrolledUp])
+
+  useEffect(() => {
+    if (searchMatchId) return jumpToRow(searchMatchId)
+  }, [searchMatchId, jumpToRow])
+  const canRevealMessage = !!revealMessage && dedupedMessages.some(m => m.id === revealMessage.id)
+  useEffect(() => {
+    if (canRevealMessage && revealMessage) return jumpToRow(revealMessage.id)
+  }, [canRevealMessage, revealMessage, jumpToRow])
 
   // #5561 — the windowed slice. Only rows in [startIndex, endIndex) mount; the
   // top/bottom spacers reserve the height of the skipped rows so the scrollbar

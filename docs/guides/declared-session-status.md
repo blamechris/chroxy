@@ -72,13 +72,15 @@ examples, malformed footers and declarations followed by narrative are ignored.
 Extraction is deterministic, limited to 128 Ki characters, and never asks a model
 to repair output. Within a message only the final declaration is current.
 
-A nonempty decision other than case-insensitive `none` creates or updates one
-stable `decision:session` activity entry, with kind `decision` and status
+A nonempty decision creates or updates one stable `decision:session` activity
+entry, with kind `decision` and status
 `blocked`. Control Room, the header attention count and the desktop badge use
 this existing activity pipeline. A normal turn ending, a reconnect, a later
 message without a valid footer, or a status update without a decision cannot
-silently clear it. An explicit `DECISION: none` ends only this session decision;
-permission requests and questions remain independent.
+silently clear it. An explicit `DECISION: none` or `DECISION: none pending`
+ends only this session decision, even with a separate informational note such
+as `None pending. Optional cleanup can wait.` Permission requests and questions
+remain independent.
 
 ## HTTP and hook updates
 

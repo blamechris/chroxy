@@ -42,7 +42,7 @@
  * durable decision; OS-level work remains owned by the provider.
  */
 
-import { ACTIVITY_SCHEMA_VERSION, wasStoppedByUser, wasTurnTerminated } from '@chroxy/protocol'
+import { ACTIVITY_SCHEMA_VERSION, isExplicitNoDecision, wasStoppedByUser, wasTurnTerminated } from '@chroxy/protocol'
 
 // Prefix for shell entry ids so a shell token (e.g. `brk57kt6pm`) can never
 // collide with a tool_use id in the flat entry map.
@@ -416,13 +416,15 @@ export class ActivityRegistry {
     const timestamp = (value) => Number.isSafeInteger(value) && value >= 0
     this._decisionEndedAt = timestamp(state?.endedAt) ? state.endedAt : 0
     const startedAt = timestamp(state?.startedAt) && state.startedAt > this._decisionEndedAt ? state.startedAt : undefined
+    // Fence off the old false lifetime for clients that saw it before restart.
+    if (startedAt !== undefined && isExplicitNoDecision(status?.decision)) this._decisionEndedAt = startedAt
     this.onDeclaredStatus(status, startedAt)
   }
 
   /** One durable, session-level decision; permission/question ids stay separate. */
   onDeclaredStatus(status, restoredStartedAt) {
     const id = 'decision:session'
-    if (!status?.decision || /^none$/i.test(status.decision)) {
+    if (!status?.decision || isExplicitNoDecision(status.decision)) {
       this._end(id, 'done')
       return
     }
