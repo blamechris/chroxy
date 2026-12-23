@@ -242,6 +242,33 @@ describe('SessionManager + SessionArchive', () => {
   })
 
   describe('restoreState: stale sessions the 24h filter drops', () => {
+    it('reports startup archive and missing-directory outcomes while restoring the recent control session (#9863)', () => {
+      dir = mkdtempSync(join(tmpdir(), 'chroxy-sm-archive-recovery-'))
+      const statePath = join(dir, 'state.json')
+      const now = Date.now()
+      const saved = (id, name, cwd, lastActivityAt) => ({
+        id: id.repeat(32), name, cwd, lastActivityAt, provider: 'test-archive-sm',
+        history: [{ type: 'message', messageType: 'user_input', content: 'fixture' }],
+      })
+      writeFileSync(statePath, JSON.stringify({
+        version: 1,
+        sessions: [
+          saved('a', 'Recent control', dir, now),
+          saved('b', 'Inactive tab', dir, now - 25 * HOUR),
+          saved('c', 'Missing directory', join(dir, 'absent'), now),
+        ],
+      }))
+      sm = new SessionManager({ stateFilePath: statePath, skipPreflight: true })
+      sm.restoreState()
+
+      assert.deepEqual(sm.listSessions().map(session => session.name), ['Recent control'])
+      assert.deepEqual(sm.listArchivedSessions().sessions.map(session => session.name), ['Inactive tab'])
+      assert.deepEqual(sm.getFailedRestores().map(session => session.name), ['Missing directory'])
+      const report = sm.getStartupRestoreReport()
+      assert.deepEqual(report, { id: report.id, archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 })
+      assert.equal(sm.getStartupRestoreReport().id, report.id)
+    })
+
     function boot({ ageMs, extra = {}, history }) {
       dir = mkdtempSync(join(tmpdir(), 'chroxy-sm-archive-stale-'))
       const statePath = join(dir, 'state.json')

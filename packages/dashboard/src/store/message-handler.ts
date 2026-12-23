@@ -235,7 +235,7 @@ import {
   findFolderTrustErrorSession,
   FOLDER_TRUST_FALLBACK_ERROR,
 } from '@chroxy/store-core'
-import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS } from '@chroxy/protocol'
+import { PROTOCOL_VERSION, TRANSCRIPT_INACTIVITY_MS, StartupRestoreReportSchema } from '@chroxy/protocol'
 import { findConversation } from '../utils/findConversation';
 import { transcriptUnsupportedMessage } from '../lib/conversation-provider'
 import { clearTakeoverTimer } from './takeover-timer';
@@ -5241,6 +5241,7 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         serverPhase: null,
         tunnelProgress: null,
         serverExposure,
+        startupRestoreReport: null,
         billingCanary: billingCanarySeed,
         shutdownReason: null,
         restartEtaMs: null,
@@ -5790,7 +5791,10 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
         }
         set(patch);
       }
-      set({ sessions: sessionList });
+      // Only the initial owner roster carries the report. Ordinary roster
+      // broadcasts must not clear an unread startup notice.
+      const startupRestore = StartupRestoreReportSchema.safeParse(msg.startupRestoreReport);
+      set({ sessions: sessionList, ...(startupRestore.success ? { startupRestoreReport: startupRestore.data } : {}) });
       // #8981: hand any parked create-failure to the session we ended up on.
       for (const d of settleCreateFailures(
         sessionList.map((x) => x.sessionId),

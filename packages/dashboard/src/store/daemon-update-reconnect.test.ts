@@ -80,6 +80,22 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers() })
 
 describe('update banner state vs automatic reconnects (#8331)', () => {
+  it('keeps a startup recovery report through normal roster refreshes and clears it when the connection drops (#9863)', async () => {
+    const ws = await openConnected()
+    const report = { id: 'c'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 }
+    const roster = { type: 'session_list', sessions: [{ sessionId: 'recent', name: 'Recent control', cwd: '/tmp' }] }
+    ws.onmessage?.({ data: JSON.stringify({ ...roster, startupRestoreReport: report }) })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useConnectionStore.getState().startupRestoreReport).toEqual(report)
+    expect(useConnectionStore.getState().sessions.map(s => s.sessionId)).toEqual(['recent'])
+
+    ws.onmessage?.({ data: JSON.stringify(roster) })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(useConnectionStore.getState().startupRestoreReport).toEqual(report)
+    ws.onclose?.({ code: 1006 })
+    expect(useConnectionStore.getState().startupRestoreReport).toBeNull()
+  })
+
   it('a transport drop (socket.onclose) clears the status, the in-flight action, the confirm dialog and the error', async () => {
     const ws = await openConnected()
     dirty()

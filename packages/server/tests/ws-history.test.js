@@ -159,6 +159,21 @@ describe('sendPostAuthInfo — base auth_ok payload', () => {
     assert.equal(authOk.capabilities.directoryListingRequestIdV1, true) // #8303
   })
 
+  it('includes startup recovery only in the unbound primary post-auth roster (#9863)', () => {
+    const report = { id: 'b'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 }
+    const { manager } = createMockSessionManager([])
+    manager.getStartupRestoreReport = () => report
+    for (const [isPrimaryToken, boundSessionId] of [[true, null], [false, null], [true, 'other']]) {
+      const socket = makeFakeWs()
+      const fixture = makeCtx({ sessionManager: manager })
+      registerClient(fixture, socket, { isPrimaryToken, boundSessionId })
+      sendPostAuthInfo(fixture, socket)
+      const roster = fixture._sends.find(message => message.type === 'session_list')
+      assert.ok(roster)
+      assert.deepEqual(roster.startupRestoreReport, isPrimaryToken && !boundSessionId ? report : undefined)
+    }
+  })
+
   // #8268 — a dashboard page that outlives a daemon update compares its own build id
   // with this one. The id comes off the ctx per auth_ok, never frozen at startup.
   it('carries the served dashboard build id in auth_ok when the daemon has one', () => {

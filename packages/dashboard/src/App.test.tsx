@@ -3905,6 +3905,33 @@ describe('App', () => {
     })
   })
 
+  it('opens the existing recovery views from a startup report and keeps the restored tab (#9863)', () => {
+    const requestArchivedSessions = vi.fn()
+    const requestFailedRestores = vi.fn()
+    stateOverrides = {
+      connectionPhase: 'connected',
+      sessions: [{ sessionId: 's1', name: 'Recent control', cwd: '/tmp/a', isBusy: false }],
+      activeSessionId: 's1',
+      startupRestoreReport: { id: 'b'.repeat(32), archivedInactive: 1, failedRestore: 1, unavailableDirectory: 1 },
+      requestArchivedSessions,
+      requestFailedRestores,
+    }
+    try {
+      render(<App />)
+      const notice = within(screen.getByTestId('startup-restore-notice'))
+      expect(notice.getByText(/archived due to inactivity.*working directory was unavailable/i)).toBeVisible()
+      fireEvent.click(notice.getByRole('button', { name: 'Archived sessions' }))
+      expect(screen.getByTestId('archived-sessions-section')).toBeInTheDocument()
+      expect(requestArchivedSessions).toHaveBeenCalled()
+      fireEvent.click(notice.getByRole('button', { name: 'Failed restores' }))
+      expect(screen.getByTestId('failed-restores-section')).toBeInTheDocument()
+      expect(requestFailedRestores).toHaveBeenCalled()
+      expect(screen.getByRole('tab', { name: /Recent control/ })).toBeInTheDocument()
+    } finally {
+      localStorage.removeItem('chroxy_cr_tab')
+    }
+  })
+
   describe('#5211 Control Room view vs disconnected/startup screens', () => {
     const sessionWithCwd = [
       { sessionId: 's1', name: 'One', cwd: '/tmp/a', type: 'cli', hasTerminal: true, model: null, permissionMode: null, isBusy: false, createdAt: Date.now(), conversationId: null },

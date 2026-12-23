@@ -1085,7 +1085,10 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
     if (isBoundClient(client)) {
       sessions = sessions.filter(s => s.sessionId === client.boundSessionId)
     }
-    send(ws, { type: 'session_list', sessions })
+    const startupRestoreReport = client?.isPrimaryToken === true && !isBoundClient(client)
+      ? sessionManager.getStartupRestoreReport?.()
+      : undefined
+    send(ws, { type: 'session_list', sessions, ...(startupRestoreReport ? { startupRestoreReport } : {}) })
 
     // #5665: send the current monthly programmatic-credit meter snapshot so a
     // freshly-connected dashboard shows it immediately, not only after the next

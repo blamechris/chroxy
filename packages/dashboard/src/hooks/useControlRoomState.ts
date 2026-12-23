@@ -9,8 +9,8 @@ export interface ControlRoomState {
   /** Whether the Control Room is the focused view. */
   controlRoomActive: boolean
   setControlRoomActive: (active: boolean) => void
-  /** Bumped to redirect an already-open Control Room to its Settings tab. */
-  settingsRedirectNonce: number
+  /** Redirect target and version for an already-visible Control Room. */
+  controlRoomRedirect: { tab: ControlRoomTab; nonce: number } | null
   /** One-shot initial tab seed for a fresh Control Room mount. */
   controlRoomInitialTab: ControlRoomTab | undefined
   /** Legacy slide-out settings modal open flag (?settings=1 deep-link). */
@@ -23,6 +23,7 @@ export interface ControlRoomState {
   splitMode: SplitDirection | null
   setSplitMode: React.Dispatch<React.SetStateAction<SplitDirection | null>>
   openControlRoom: () => void
+  openControlRoomAt: (tab: ControlRoomTab) => void
   openSettings: () => void
   closeControlRoom: () => void
 }
@@ -31,11 +32,6 @@ export interface ControlRoomState {
  * Owns the Control Room top-level tab (#5204), the converged Settings redirect
  * (#5544), the legacy settings modal + shortcut-help flags, and the split-view
  * mode (#5560). Split-view lives here because `openControlRoom` clears it.
- *
- * Pure move out of App.tsx — the open/close/settings callbacks, the one-shot
- * initial-tab clear effect (#5544), and every deps array are byte-identical to
- * the inline versions. `persistSplitMode`/`loadPersistedSplitMode` are imported
- * directly so App no longer wires them for this state.
  */
 export function useControlRoomState(): ControlRoomState {
   const [settingsOpen, setSettingsOpen] = useState(() => {
@@ -58,33 +54,22 @@ export function useControlRoomState(): ControlRoomState {
     setSplitMode(null)
     persistSplitMode(null)
   }, [])
-  // #5544 — the Control Room Settings tab is now the single home for the
-  // preference surfaces that used to live in the slide-out SettingsPanel
-  // modal. Two redirect paths converge on the Settings tab:
-  //   - Control Room already open: bump `settingsRedirectNonce`, which
-  //     ControlRoomView watches to switch tabs (even from another tab).
-  //   - Control Room closed: mount ControlRoomView with `initialTab='settings'`
-  //     so it opens straight onto Settings without a flash of another tab.
-  // `controlRoomInitialTab` is a one-shot: cleared back to undefined right
-  // after the open so a later sidebar "Control Room" click lands on the
-  // operator's persisted tab, not Settings.
-  const [settingsRedirectNonce, setSettingsRedirectNonce] = useState(0)
+  // A visible view follows the redirect nonce. A view being mounted uses
+  // initialTab so it can render the requested tab immediately.
+  const [controlRoomRedirect, setControlRoomRedirect] = useState<{ tab: ControlRoomTab; nonce: number } | null>(null)
   const [controlRoomInitialTab, setControlRoomInitialTab] = useState<ControlRoomTab | undefined>(undefined)
-  const openSettings = useCallback(() => {
-    // The redirect must also dismiss the legacy modal (the `?settings=1`
-    // deep-link can leave it open) — otherwise the tab switch happens behind
-    // the overlay and the shortcut appears dead.
-    setSettingsOpen(false)
+  const openControlRoomAt = useCallback((tab: ControlRoomTab) => {
     if (controlRoomActive) {
-      // CR already visible — drive the redirect via the nonce instead.
-      setSettingsRedirectNonce((n) => n + 1)
+      setControlRoomRedirect(current => ({ tab, nonce: (current?.nonce ?? 0) + 1 }))
     } else {
-      // CR is opening fresh — seed the initial tab so the mount lands on
-      // Settings without a flash of another tab.
-      setControlRoomInitialTab('settings')
+      setControlRoomInitialTab(tab)
     }
     openControlRoom()
   }, [controlRoomActive, openControlRoom])
+  const openSettings = useCallback(() => {
+    setSettingsOpen(false)
+    openControlRoomAt('settings')
+  }, [openControlRoomAt])
   // #5544 — clear the one-shot initial-tab seed after the Control Room has
   // mounted with it. ControlRoomView only reads `initialTab` in its mount
   // initializer, so clearing it now is invisible to the live view but ensures
@@ -106,7 +91,7 @@ export function useControlRoomState(): ControlRoomState {
     controlRoomOpen,
     controlRoomActive,
     setControlRoomActive,
-    settingsRedirectNonce,
+    controlRoomRedirect,
     controlRoomInitialTab,
     settingsOpen,
     setSettingsOpen,
@@ -115,6 +100,7 @@ export function useControlRoomState(): ControlRoomState {
     splitMode,
     setSplitMode,
     openControlRoom,
+    openControlRoomAt,
     openSettings,
     closeControlRoom,
   }
