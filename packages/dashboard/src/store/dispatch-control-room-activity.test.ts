@@ -333,4 +333,31 @@ describe('Control Room activity dispatch (#5163)', () => {
     expect(store.getState().activeSessionId).toBe(SESSION_ID);
   });
 
+  it('keeps restored no-decision prose out of the pending badge and tab count (#9901)', () => {
+    const decision = 'None pending. Optional cleanup can wait.';
+    handleMessage({
+      type: 'session_list',
+      sessions: [
+        { sessionId: SESSION_ID, name: 'Active', cwd: '/tmp' },
+        {
+          sessionId: OTHER_SESSION_ID, name: 'Idle', cwd: '/tmp', isBusy: false,
+          declaredStatus: { state: 'idle', summary: 'Ready', decision, source: 'marker', updatedAt: 200 },
+          decisionActivity: { startedAt: 100, endedAt: 0 },
+        },
+      ],
+    }, { ...ctx(), isReconnect: true } as never);
+    handleMessage(snapshot([runningEntry('decision:session', { kind: 'decision', label: decision, status: 'blocked', startedAt: 100 })], OTHER_SESSION_ID), ctx() as never);
+
+    const counts = withDecisionCounts({}, store.getState().activity);
+    expect(counts).toEqual({});
+    expect(selectNextPendingSession([SESSION_ID, OTHER_SESSION_ID], counts, SESSION_ID)).toBeNull();
+
+    handleMessage(delta('updated', runningEntry('decision:session', {
+      kind: 'decision', label: 'None of the targets fit. Pick a different one.', status: 'blocked', startedAt: 201,
+    }), OTHER_SESSION_ID), ctx() as never);
+    const pending = withDecisionCounts({}, store.getState().activity);
+    expect(pending).toEqual({ [OTHER_SESSION_ID]: 1 });
+    expect(selectNextPendingSession([SESSION_ID, OTHER_SESSION_ID], pending, SESSION_ID)).toBe(OTHER_SESSION_ID);
+  });
+
 })

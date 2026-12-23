@@ -1,6 +1,6 @@
 import { EventEmitter } from 'events'
 import { assertAuthorized } from './connection-authority.js'
-import { DeclaredStatusInputSchema, DeclaredStatusSchema } from '@chroxy/protocol'
+import { DeclaredStatusInputSchema, DeclaredStatusSchema, isExplicitNoDecision } from '@chroxy/protocol'
 import { extractDeclaredStatus } from './declared-status.js'
 import { randomBytes } from 'crypto'
 import { statSync, mkdirSync, rmSync, realpathSync } from 'fs'
@@ -4735,10 +4735,11 @@ export class SessionManager extends EventEmitter {
           }
         }
         const status = DeclaredStatusSchema.safeParse(saved.declaredStatus)
+        restoredEntry.session.restoreDeclaredStatusActivity?.(status.success ? status.data : null, saved.decisionActivity)
         if (status.success) {
+          if (isExplicitNoDecision(status.data.decision)) delete status.data.decision
           restoredEntry.declaredStatus = status.data
         }
-        restoredEntry.session.restoreDeclaredStatusActivity?.(status.success ? status.data : null, saved.decisionActivity)
         if (saved.cumulativeUsage && typeof saved.cumulativeUsage === 'object') {
           const u = saved.cumulativeUsage
           restoredEntry.cumulativeUsage = {
@@ -6807,12 +6808,10 @@ export class SessionManager extends EventEmitter {
     const parsed = DeclaredStatusInputSchema.safeParse(input)
     if (!parsed.success || !['marker', 'api', 'hook'].includes(source)) return null
     const declaration = parsed.data
-    const decision = declaration.decision === undefined
-      ? entry.declaredStatus?.decision
-      : (/^none$/i.test(declaration.decision) ? undefined : declaration.decision)
+    const decision = declaration.decision ?? entry.declaredStatus?.decision
     const status = { ...declaration, source, updatedAt: Date.now() }
     delete status.decision
-    if (decision) status.decision = decision
+    if (decision && !isExplicitNoDecision(decision)) status.decision = decision
     // Repeat complete messages/replays do not produce duplicate declarations.
     const previous = entry.declaredStatus
     if (previous && ['state', 'summary', 'next', 'blockedOn', 'etaMinutes', 'decision', 'source'].every((field) => previous[field] === status[field])) return { ...previous }

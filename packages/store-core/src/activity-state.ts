@@ -21,6 +21,7 @@
  * protocol explicitly says consumers MUST NOT rely on).
  */
 
+import { isExplicitNoDecision } from '@chroxy/protocol'
 import type {
   ActivityEntry,
   DeclaredStatus,
@@ -265,7 +266,8 @@ export function reconcileSessionDecision(
   status?: DeclaredStatus,
 ): ActivityState {
   const current = state.bySession[sessionId] ?? EMPTY_SESSION
-  const fence = Math.max(current.decisionEndedAt ?? 0, lifetime.endedAt)
+  const cleared = isExplicitNoDecision(status?.decision)
+  const fence = Math.max(current.decisionEndedAt ?? 0, lifetime.endedAt, cleared ? lifetime.startedAt ?? 0 : 0)
   let next = current.decisionEndedAt === fence ? current : { ...current, decisionEndedAt: fence }
   const existing = next.byId['decision:session']
   if (existing?.kind === 'decision' && existing.startedAt <= fence) {
@@ -274,7 +276,7 @@ export function reconcileSessionDecision(
     delete byId['decision:session']
     next = { ...next, byId, order: next.order.filter((id) => id !== 'decision:session') }
   }
-  if (lifetime.startedAt !== undefined && lifetime.startedAt > fence && status?.decision && !/^none$/i.test(status.decision)) {
+  if (!cleared && lifetime.startedAt !== undefined && lifetime.startedAt > fence && status?.decision) {
     next = upsertEntry(next, { id: 'decision:session', kind: 'decision', label: status.decision, status: 'blocked', startedAt: lifetime.startedAt }, MAX_TERMINAL_ENTRIES_PER_SESSION)
   }
   if (next === current) return state

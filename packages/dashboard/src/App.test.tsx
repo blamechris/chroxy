@@ -587,6 +587,23 @@ describe('App', () => {
     expect(screen.getByText('Keyboard Shortcuts')).toBeInTheDocument()
   })
 
+  it('reveals the counted decision when the pending badge is clicked (#9901)', () => {
+    const decision = { id: 'decision:session', kind: 'decision', status: 'blocked', label: 'Choose a target', startedAt: 1 }
+    const activity = { bySession: { s1: { byId: { [decision.id]: decision }, order: [decision.id] } } }
+    const switchSession = vi.fn(() => true)
+    stateOverrides = { connectionPhase: 'connected', sessions: [{ sessionId: 's1', name: 'Review', cwd: '/tmp', isBusy: false }], activeSessionId: 's1', activity, switchSession }
+    const { rerender } = render(<App />)
+    expect(screen.queryByText('Choose a target')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('pending-permission-total'))
+    expect(switchSession).toHaveBeenCalledWith('s1')
+    expect(screen.getByText('Choose a target')).toBeVisible()
+
+    stateOverrides = { ...stateOverrides, activity: { bySession: {} } }
+    rerender(<App />)
+    expect(screen.queryByTestId('pending-permission-total')).not.toBeInTheDocument()
+    expect(screen.queryByText('Choose a target')).not.toBeInTheDocument()
+  })
+
   it('lists the permission shortcuts in the help modal with platform-aware modifier (#2872, #2883)', () => {
     // jsdom's default userAgent does not match Mac — the modal should render
     // Ctrl+Y / Ctrl+Shift+Y instead of Cmd+...

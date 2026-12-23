@@ -191,6 +191,26 @@ describe('ChatView in-session find (#6788)', () => {
     expect(screen.getByTestId('transcript-search-count').textContent).toBe('1/1')
   })
 
+  it('reveals a pending chat item outside the rendered window', async () => {
+    const offsetHeight = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(80)
+    const clientHeight = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400)
+    const scrollHeight = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(16_000)
+    try {
+      const messages = makeMessages(200)
+      const { rerender } = render(<ChatView messages={messages} isStreaming={false} />)
+      expect(screen.queryByTestId('msg-msg-150')).not.toBeInTheDocument()
+      rerender(<ChatView messages={messages} isStreaming={false} revealMessage={{ id: 'msg-150' }} />)
+      await act(async () => {
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+      })
+      expect(screen.getByTestId('msg-msg-150')).toBeVisible()
+    } finally {
+      offsetHeight.mockRestore()
+      clientHeight.mockRestore()
+      scrollHeight.mockRestore()
+    }
+  })
+
   it('jumps the virtualized list to an off-screen match and mounts it', async () => {
     const ROW_HEIGHT = 80
     const VIEWPORT = 400

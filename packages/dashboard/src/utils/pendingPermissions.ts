@@ -22,14 +22,20 @@ export {
 
 
 import type { ActivityState } from '@chroxy/store-core'
+import { isExplicitNoDecision } from '@chroxy/protocol'
 
+export function pendingSessionDecision(session?: ActivityState['bySession'][string]) {
+  const decision = session?.byId['decision:session']
+  return decision?.kind === 'decision' && decision.status === 'blocked' && !isExplicitNoDecision(decision.label)
+    ? decision
+    : undefined
+}
 /** Add session decisions to the existing attention count without counting
  * permission/question activity a second time. */
 export function withDecisionCounts(counts: Record<string, number>, activity?: ActivityState): Record<string, number> {
   const result = { ...counts }
   for (const [sessionId, session] of Object.entries(activity?.bySession ?? {})) {
-    const decision = session.byId['decision:session']
-    if (decision?.kind === 'decision' && decision.status === 'blocked') result[sessionId] = (result[sessionId] ?? 0) + 1
+    if (pendingSessionDecision(session)) result[sessionId] = (result[sessionId] ?? 0) + 1
   }
   return result
 }

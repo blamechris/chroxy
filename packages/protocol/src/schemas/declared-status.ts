@@ -1,5 +1,11 @@
 import { z } from 'zod'
 
+/** Recognize an explicit clear, including a separated informational note.
+ * Keep decisions such as "None of the options fit" as ordinary decision text. */
+export function isExplicitNoDecision(decision: string | undefined): boolean {
+  return /^none(?:\s+pending)?(?:$|[.:;](?:\s|$)|\s+[–—-]\s)/i.test(decision?.trim() ?? '')
+}
+
 // Agent-declared intent is independent of observed provider busy/liveness.
 export const DeclaredStatusInputSchema = z.object({
   state: z.enum(['running', 'idle', 'blocked', 'stalled', 'done', 'unknown']),
@@ -7,7 +13,7 @@ export const DeclaredStatusInputSchema = z.object({
   next: z.string().trim().min(1).max(280).optional(),
   blockedOn: z.string().trim().min(1).max(280).optional(),
   etaMinutes: z.number().finite().nonnegative().max(525600).optional(),
-  // Absence preserves a pending decision; explicit "none" clears it.
+  // Absence preserves a pending decision; an explicit no-decision value clears it.
   decision: z.string().trim().min(1).max(280).optional(),
 }).strict()
 

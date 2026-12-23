@@ -1,4 +1,7 @@
 import { z } from 'zod';
+/** Recognize an explicit clear, including a separated informational note.
+ * Keep decisions such as "None of the options fit" as ordinary decision text. */
+export declare function isExplicitNoDecision(decision: string | undefined): boolean;
 export declare const DeclaredStatusInputSchema: z.ZodObject<{
     state: z.ZodEnum<{
         unknown: "unknown";
