@@ -27,11 +27,11 @@ export function chromeMaxHeight({
   return Math.floor(available * CHROME_KEYBOARD_FRACTION)
 }
 
-/** Screens narrower than this (dp) get the compact session chrome (#9594). */
-export const NARROW_WIDTH_DP = 400
+/** Maximum width for compact session chrome, including large portrait phones (#9904). */
+export const NARROW_WIDTH_DP = 430
 
 export function isNarrowWidth(width: number): boolean {
-  return width > 0 && width < NARROW_WIDTH_DP
+  return width > 0 && width <= NARROW_WIDTH_DP
 }
 
 /** Which edges of a horizontal strip hide more content (a 2dp slop absorbs rounding). */
