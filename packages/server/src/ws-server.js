@@ -432,7 +432,7 @@ function _isSecureRequest(req) {
  *   { type: 'confirm_permission_mode', mode, warning } — server challenges auto mode (client must re-send with confirmed: true)
  *   { type: 'permission_mode_changed', mode: '...' } — permission mode updated
  *   { type: 'available_permission_modes', modes: [...], provider? } — permission modes for ONE provider (#8224: `provider` names it; clients file the roster under it and derive the active session's picker, so a session of a provider that has no roster yet never inherits another provider's "Plan (unavailable)"). Sent with the connect burst and by `sendSessionInfo` for every session surfaced to a client
- *   { type: 'session_list', sessions: [...], requestId? } — visible session roster, with a request ID on a correlated direct reply
+ *   { type: 'session_list', sessions: [...], requestId?, startupRestoreReport? } — visible session roster, with a request ID on a correlated direct reply and startup archive/failure counts for capable unbound owner clients
  *   { type: 'session_switched', sessionId, name, cwd, conversationId?, agentConnection?, sessionPreset?, requestId? } — switched active session. #7977: the create-confirm echoes the `create_session` `requestId` when one was sent; a re-home/switch never carries one. On a fresh create-confirm `sessionPreset` (#5553) discloses the resolved per-repo preset (length-only preamble — the text is already folded into the prompt server-side — plus the seed staged editable into the composer + trust metadata); omitted when the session has no preset.
  *   { type: 'session_destroyed', sessionId }          — session removed
  *   { type: 'session_action_ack', requestId, sessionId } — direct confirmation for a requested permission-mode change or session close
