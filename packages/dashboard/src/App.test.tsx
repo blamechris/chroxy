@@ -604,6 +604,28 @@ describe('App', () => {
     expect(screen.queryByText('Choose a target')).not.toBeInTheDocument()
   })
 
+  it('switches to the chat with a pending permission in a background tab (#9901)', () => {
+    const switchSession = vi.fn(() => true)
+    const setViewMode = vi.fn()
+    stateOverrides = {
+      connectionPhase: 'connected',
+      sessions: [
+        { sessionId: 's1', name: 'Current', cwd: '/tmp', isBusy: false },
+        { sessionId: 's2', name: 'Waiting', cwd: '/tmp', isBusy: false },
+      ],
+      activeSessionId: 's1',
+      sessionStates: { s2: { activeAgents: [], messages: [{
+        id: 'permission-1', type: 'prompt', content: 'Allow the operation?', requestId: 'req-1', expiresAt: Date.now() + 60_000,
+      }] } },
+      switchSession,
+      setViewMode,
+    }
+    render(<App />)
+    fireEvent.click(screen.getByTestId('pending-permission-total'))
+    expect(switchSession).toHaveBeenCalledExactlyOnceWith('s2')
+    expect(setViewMode).toHaveBeenCalledWith('chat')
+  })
+
   it('lists the permission shortcuts in the help modal with platform-aware modifier (#2872, #2883)', () => {
     // jsdom's default userAgent does not match Mac — the modal should render
     // Ctrl+Y / Ctrl+Shift+Y instead of Cmd+...

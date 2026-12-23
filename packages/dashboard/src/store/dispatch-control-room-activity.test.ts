@@ -353,7 +353,8 @@ describe('Control Room activity dispatch (#5163)', () => {
     expect(selectNextPendingSession([SESSION_ID, OTHER_SESSION_ID], counts, SESSION_ID)).toBeNull();
 
     handleMessage(delta('updated', runningEntry('decision:session', {
-      kind: 'decision', label: 'None of the targets fit. Pick a different one.', status: 'blocked', startedAt: 201,
+      // Older daemons reuse this timestamp when updating a decision label.
+      kind: 'decision', label: 'None of the targets fit. Pick a different one.', status: 'blocked', startedAt: 100,
     }), OTHER_SESSION_ID), ctx() as never);
     const pending = withDecisionCounts({}, store.getState().activity);
     expect(pending).toEqual({ [OTHER_SESSION_ID]: 1 });

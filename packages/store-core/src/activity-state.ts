@@ -119,11 +119,21 @@ function shouldReplace(existing: ActivityEntry | undefined, incoming: ActivityEn
   return true
 }
 
+function removeSessionDecision(session: SessionActivityState): SessionActivityState {
+  const byId = emptyRecord<ActivityEntry>()
+  Object.assign(byId, session.byId)
+  delete byId['decision:session']
+  return { ...session, byId, order: session.order.filter((id) => id !== 'decision:session') }
+}
+
+function isNoDecisionEntry(entry: ActivityEntry) {
+  return entry.id === 'decision:session' && entry.kind === 'decision' &&
+    !isTerminal(entry) && isExplicitNoDecision(entry.label)
+}
+
 /**
  * Upsert `entry` into a session state, applying the {@link shouldReplace} guard
- * and the terminal-retention prune. Returns a NEW `SessionActivityState`
- * (immutable update) — or the SAME reference if nothing changed (so callers can
- * cheaply skip re-renders).
+ * and the terminal-retention prune. Returns the same reference on a no-op.
  */
 function upsertEntry(
   session: SessionActivityState,
@@ -133,6 +143,11 @@ function upsertEntry(
   const decision = entry.id === 'decision:session' && entry.kind === 'decision'
   if (decision && !isTerminal(entry) && entry.startedAt <= (session.decisionEndedAt ?? -1)) return session
   const existing = session.byId[entry.id]
+  if (isNoDecisionEntry(entry)) {
+    return existing && !isTerminal(existing) && existing.startedAt <= entry.startedAt
+      ? removeSessionDecision(session)
+      : session
+  }
   if (!shouldReplace(existing, entry)) return session
 
   const byId = emptyRecord<ActivityEntry>()
@@ -211,7 +226,8 @@ export function applyActivitySnapshot(
   const decisionEndedAt = decision?.kind === 'decision' && isTerminal(decision)
     ? Math.max(previousFence ?? 0, decision.endedAt ?? 0)
     : previousFence
-  const staleDecision = decision?.kind === 'decision' && !isTerminal(decision) && decision.startedAt <= (decisionEndedAt ?? -1)
+  const staleDecision = decision?.kind === 'decision' && !isTerminal(decision) &&
+    (isNoDecisionEntry(decision) || decision.startedAt <= (decisionEndedAt ?? -1))
   if (staleDecision) delete byId['decision:session']
   const session = pruneTerminal({
     byId,
@@ -267,14 +283,14 @@ export function reconcileSessionDecision(
 ): ActivityState {
   const current = state.bySession[sessionId] ?? EMPTY_SESSION
   const cleared = isExplicitNoDecision(status?.decision)
-  const fence = Math.max(current.decisionEndedAt ?? 0, lifetime.endedAt, cleared ? lifetime.startedAt ?? 0 : 0)
+  const fence = Math.max(current.decisionEndedAt ?? 0, lifetime.endedAt)
   let next = current.decisionEndedAt === fence ? current : { ...current, decisionEndedAt: fence }
   const existing = next.byId['decision:session']
-  if (existing?.kind === 'decision' && existing.startedAt <= fence) {
-    const byId = emptyRecord<ActivityEntry>()
-    Object.assign(byId, next.byId)
-    delete byId['decision:session']
-    next = { ...next, byId, order: next.order.filter((id) => id !== 'decision:session') }
+  // An older daemon can change the decision text without advancing startedAt.
+  // Hide its no-decision note without inventing an ended lifetime for that id.
+  if (existing?.kind === 'decision' && (existing.startedAt <= fence ||
+      (cleared && lifetime.startedAt === existing.startedAt && !isTerminal(existing)))) {
+    next = removeSessionDecision(next)
   }
   if (!cleared && lifetime.startedAt !== undefined && lifetime.startedAt > fence && status?.decision) {
     next = upsertEntry(next, { id: 'decision:session', kind: 'decision', label: status.decision, status: 'blocked', startedAt: lifetime.startedAt }, MAX_TERMINAL_ENTRIES_PER_SESSION)
