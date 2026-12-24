@@ -380,7 +380,7 @@ export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId
   if (isPrincipalClient(client)) {
     return refuse('model_command_refused', `"/model ${shown}" was not applied: this connection cannot change the session's model.`)
   }
-  if (!parsed.wellFormed) return refuse('model_command_invalid', malformedModelCommandMessage(parsed.arg))
+  if (!parsed.wellFormed) return refuse('model_command_invalid', malformedModelCommandMessage(parsed.arg, parsed))
   // Nothing is sent to the provider, so files or selected context sent with the
   // command would be dropped. Refuse rather than drop them silently.
   if (attachmentCount > 0 || contextCount > 0) {

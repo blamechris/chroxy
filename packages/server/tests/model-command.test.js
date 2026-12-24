@@ -6,6 +6,7 @@ import {
   handlesNativeModelCommand,
   MODEL_COMMAND_MAX_ID_LENGTH,
   MODEL_COMMAND_USE_PICKER,
+  malformedModelCommandMessage,
 } from '../src/model-command.js'
 import { SdkSession } from '../src/sdk-session.js'
 import { CliSession } from '../src/cli-session.js'
@@ -58,6 +59,57 @@ describe('#9912 parseModelCommand', () => {
       assert.ok(parsed, `still the /model command: ${JSON.stringify(arg)}`)
       assert.equal(parsed.wellFormed, false, JSON.stringify(arg))
     }
+  })
+
+  // Only the FIRST line can be the command: `\s` used to cross the newline, so a
+  // prompt that merely starts with a bare `/model` line was captured whole.
+  describe('lines', () => {
+    for (const [label, eol] of [['\\n', '\n'], ['\\r\\n', '\r\n']]) {
+      it(`(a) a single-line /model <id> is the command, with a trailing ${label} or NBSP`, () => {
+        assert.deepEqual(parseModelCommand(`/model claude-opus-5-6${eol}`), { arg: 'claude-opus-5-6', wellFormed: true })
+        assert.deepEqual(parseModelCommand(`/model opus-5-6 ${eol}${eol}`), { arg: 'opus-5-6', wellFormed: true })
+      })
+
+      it(`(b) a single-line /model <anything else> is invalid (${label})`, () => {
+        assert.deepEqual(parseModelCommand(`/model opus extra${eol}`), { arg: 'opus extra', wellFormed: false })
+        assert.deepEqual(parseModelCommand(`/model opus extra`), { arg: 'opus extra', wellFormed: false })
+      })
+
+      it(`(c) a bare /model line, alone or followed by more lines, is the bare command (${label})`, () => {
+        for (const text of [
+          `/model${eol}`,
+          `/model${eol}${eol}Explain what this command does`,
+          `/model   ${eol}Explain${eol}more`,
+          `/model ${eol}Explain what this command does`,
+        ]) {
+          assert.deepEqual(parseModelCommand(text), { arg: null, wellFormed: true }, JSON.stringify(text))
+        }
+      })
+
+      it(`(d) a first line /model <something> with more lines after it is invalid, flagged as such (${label})`, () => {
+        for (const [text, arg] of [
+          [`/model claude-opus-5-6${eol}Explain what this command does`, 'claude-opus-5-6'],
+          [`/model opus${eol}${eol}second paragraph`, 'opus'],
+          [`/model opus extra${eol}more`, 'opus extra'],
+        ]) {
+          assert.deepEqual(parseModelCommand(text), { arg, wellFormed: false, extraLines: true }, JSON.stringify(text))
+        }
+      })
+    }
+
+    it('(d) the refusal for the multi-line form says to send the command on its own', () => {
+      const msg = malformedModelCommandMessage('claude-opus-5-6', { extraLines: true })
+      assert.match(msg, /on its own/)
+      assert.ok(!/give exactly one model id/.test(msg), msg)
+      assert.match(malformedModelCommandMessage('opus extra'), /give exactly one model id/)
+    })
+
+    it('the provider backstop classifies the same way: (c) passes, (d) is refused even naming the session model', () => {
+      const resolve = (id) => id
+      assert.equal(modelCommandMismatch('/model\r\n\r\nExplain what this command does', 'claude-opus-5-6', resolve), null)
+      assert.equal(modelCommandMismatch('/model claude-opus-5-6\nExplain', 'claude-opus-5-6', resolve), MODEL_COMMAND_USE_PICKER)
+      assert.equal(modelCommandMismatch('/model claude-opus-5-6\r\n', 'claude-opus-5-6', resolve), null)
+    })
   })
 
   it('accepts an id at the length limit and refuses one past it', () => {

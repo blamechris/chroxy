@@ -910,6 +910,9 @@ export class CliSession extends BaseSession {
    * is still authorized; otherwise it is dropped and reported as not dispatched.
    */
   _admitPendingItem(pending) {
+    // #9912: a parked `/model` naming a model the session no longer runs is
+    // refused here, so both startup-queue drains go on to the next item.
+    if (this._refuseMismatchedModelCommand(pending?.prompt, pending?.options)) return false
     if (stillAuthorized(pending?.options?.isAuthorized)) return true
     reportInputAdmission(pending?.options, {
       status: 'rejected', delivery: 'not_dispatched', retrySafe: false,

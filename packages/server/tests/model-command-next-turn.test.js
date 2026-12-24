@@ -496,6 +496,109 @@ describe('#9912 /model refusals and pass-through in the input handler', () => {
     assert.equal(session.setModel.callCount, 0)
     assert.equal(session.sendMessage.lastCall[0], '/model')
   })
+
+  it('a prompt whose first line is a bare /model is sent as typed, not refused as a malformed command', async () => {
+    for (const text of ['/model\n\nExplain what this command does', '/model\r\nExplain what this command does']) {
+      const session = createMockSession()
+      const { ctx, sent } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+      await inputHandlers.input({}, client(), input(text), ctx)
+      assert.equal(session.setModel.callCount, 0)
+      assert.equal(session.sendMessage.callCount, 1, JSON.stringify(text))
+      assert.equal(session.sendMessage.lastCall[0], text)
+      assert.equal(acks(sent).filter((a) => a.reason === 'model_command_invalid').length, 0)
+    }
+  })
+
+  it('a first line /model <id> with more text after it is refused as invalid, telling the person to send it on its own', async () => {
+    const session = createMockSession()
+    const { ctx, sent } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+    await inputHandlers.input({}, client(), input('/model claude-opus-5-6\r\nand explain the difference'), ctx)
+    assert.equal(session.setModel.callCount, 0)
+    assert.equal(session.sendMessage.callCount, 0, 'never reaches Claude Code')
+    const [ack] = acks(sent)
+    assert.equal(ack.reason, 'model_command_invalid')
+    assert.match(ack.message, /on its own/)
+  })
+})
+
+/**
+ * #9912 review: the provider backstop refusing a DEQUEUED item. A `/model` naming
+ * the session's model may wait in a queue behind a turn; the picker can then move
+ * the session's model, so at flush it names another model and is refused. The
+ * refusal held the drain slot: the ordinary prompt queued behind it must still be
+ * delivered, and the refused item must be reported as not sent, never as flushed.
+ */
+describe('#9912 a queued /model refused at flush does not strand the queue behind it', () => {
+  beforeEach(() => resetModels())
+  afterEach(() => resetModels())
+
+  const dequeuedEvents = (session) => {
+    const out = []
+    session.on('message_dequeued', (e) => out.push(e))
+    return out
+  }
+
+  it('SDK: the next queued prompt runs on the new model; the /model item is cancelled/refused, not flushed', async () => {
+    const { session, queries, errors } = sdkSession('claude-sonnet-5-5')
+    const dequeued = dequeuedEvents(session)
+    session._isBusy = true // a turn is running
+    await session.sendMessage('/model claude-sonnet-5-5', [], { clientMessageId: 'q-model' })
+    await session.sendMessage('hello', [], { clientMessageId: 'q-hello' })
+    assert.equal(session.outgoingQueueLength, 2, 'precondition: both queued')
+    session.model = 'claude-opus-5-6' // the picker moved the model while they waited
+    session._isBusy = false
+    session.dequeueNextOutgoing() // the turn's end drains one item
+    await until(() => queries.length === 1 && !session.isRunning)
+    assert.equal(queries[0].options.model, 'claude-opus-5-6')
+    assert.deepEqual(
+      dequeued.map(({ clientMessageId, reason, notSentReason }) => ({ clientMessageId, reason, notSentReason })),
+      [
+        { clientMessageId: 'q-model', reason: 'cancelled', notSentReason: 'refused' },
+        { clientMessageId: 'q-hello', reason: 'flush', notSentReason: undefined },
+      ],
+    )
+    assert.equal(errors.filter((e) => e.code === 'model_command_refused').length, 1)
+    assert.equal(session.outgoingQueueLength, 0)
+    session.destroy()
+  })
+
+  it('CLI: the next queued prompt is written; the /model item is cancelled/refused, not flushed', async () => {
+    const { session, writes, errors } = cliSession('claude-sonnet-5-5')
+    const dequeued = dequeuedEvents(session)
+    session._isBusy = true
+    await session.sendMessage('/model claude-sonnet-5-5', [], { clientMessageId: 'q-model' })
+    await session.sendMessage('hello', [], { clientMessageId: 'q-hello' })
+    assert.equal(session.outgoingQueueLength, 2, 'precondition: both queued')
+    session.model = 'claude-opus-5-6'
+    session._isBusy = false
+    session.dequeueNextOutgoing()
+    await until(() => writes.length === 1)
+    assert.match(writes[0], /hello/)
+    assert.ok(!/\/model/.test(writes[0]), 'the /model item was never written')
+    assert.deepEqual(
+      dequeued.map(({ clientMessageId, reason, notSentReason }) => ({ clientMessageId, reason, notSentReason })),
+      [
+        { clientMessageId: 'q-model', reason: 'cancelled', notSentReason: 'refused' },
+        { clientMessageId: 'q-hello', reason: 'flush', notSentReason: undefined },
+      ],
+    )
+    assert.equal(errors.filter((e) => e.code === 'model_command_refused').length, 1)
+    session._isBusy = false
+  })
+
+  it('CLI startup queue: a parked /model refused after a model change does not strand the prompt behind it', async () => {
+    const { session, writes, errors } = cliSession('claude-opus-5-6')
+    session._pendingQueue.push(
+      { prompt: '/model claude-sonnet-5-5', attachments: undefined, options: {} },
+      { prompt: 'hello', attachments: undefined, options: {} },
+    )
+    session._drainNextPendingAfterResult()
+    await until(() => writes.length === 1)
+    assert.match(writes[0], /hello/)
+    assert.equal(session._pendingQueue.length, 0)
+    assert.equal(errors.filter((e) => e.code === 'model_command_refused').length, 1)
+    session._isBusy = false
+  })
 })
 
 describe('#9912 SessionManager surfaces the typed /model path reads', () => {

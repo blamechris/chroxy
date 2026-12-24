@@ -1248,6 +1248,11 @@ export class BaseSession extends EventEmitter {
    * nothing; a `/model <id>` that still reaches `sendMessage` (any other route)
    * and names a model other than the session's is refused here, before any
    * queueing or dispatch. Returns true when it refused (the caller returns).
+   *
+   * A queued item is checked again when it leaves a queue (`dequeueNextOutgoing`,
+   * CliSession's startup-queue drains): the session's model can change while it
+   * waits, and a refusal inside `sendMessage` would end that drain with the
+   * prompts behind it never sent.
    * @param {unknown} prompt
    * @param {object} [sendOptions]
    * @returns {boolean}
@@ -1258,6 +1263,7 @@ export class BaseSession extends EventEmitter {
     if (!refusal) return false
     ;(this._log || log).warn('Refusing a /model prompt that names a model other than the session\'s')
     this.emit('error', { code: 'model_command_refused', message: refusal, recoverable: true })
+    // A queued item's admission was already reported (`queued`); the first report is final.
     reportInputAdmission(sendOptions, {
       status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
       reason: 'model_command_refused', message: refusal,
@@ -1556,7 +1562,10 @@ export class BaseSession extends EventEmitter {
       // not persisted. Typed input does not set it, so its behaviour is unchanged.
       // A refusal — or a throwing predicate, which fails safe — cancels just this
       // item and goes on to consider the next, so the queue keeps draining.
-      if (!this._admitQueuedItem(item)) {
+      // #9912: so is a `/model` naming a model the session no longer runs (the
+      // model changed while it waited); refused here, not in `sendMessage`, so it
+      // is reported as not sent and the drain goes on.
+      if (this._refuseMismatchedModelCommand(item.prompt, item.sendOptions) || !this._admitQueuedItem(item)) {
         this._emitMessageDequeued({ clientMessageId, queueLength: remaining, reason: 'cancelled', notSentReason: 'refused' })
         ;(this._log || log).warn(`Dropped queued follow-up at flush: admission refused (${remaining} remaining)`)
         this._continueDrainAfterRefusal()

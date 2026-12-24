@@ -24,8 +24,11 @@
  * runs Claude Code, where the prompt would otherwise be a local switch.
  */
 
-// `/model`, then whitespace, then the rest; `/modelx` is not the command.
-const MODEL_COMMAND_RE = /^\/model(?:\s+([\s\S]*))?$/
+// Only the FIRST line can be the command: `/model`, then whitespace, then the
+// rest of that line; `/modelx` is not the command. Lines are split first so the
+// whitespace can never cross a line break into the rest of a prompt.
+const MODEL_COMMAND_RE = /^\/model(?:\s+(.*))?$/
+const LINE_BREAK_RE = /\r\n|[\r\n\u2028\u2029]/
 
 // One model id: starts with a letter or digit (so it can never read as an
 // option flag once it reaches `--model`), then the characters Claude model ids
@@ -35,20 +38,32 @@ const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]*(?:\[1m\])?$/
 export const MODEL_COMMAND_MAX_ID_LENGTH = 128
 
 /**
- * Parse a prompt as a `/model` command.
+ * Parse a prompt as a `/model` command. The one classification both the input
+ * handler and the provider backstop use:
+ *
+ * - `/model <id>` alone (one line): the command.
+ * - `/model <anything else>` alone: the command, malformed.
+ * - a bare `/model` line, alone or followed by more lines: the bare command
+ *   (`arg` null), left to Claude Code as a bare `/model` always was.
+ * - a first line `/model <something>` with more lines after it: malformed and
+ *   flagged `extraLines`. Claude Code would still read that first line as a
+ *   switch of its own model for one reply, so it is never let through.
  *
  * @param {unknown} text
- * @returns {null | { arg: string | null, wellFormed: boolean }} null when the
- *   prompt is not a `/model` command; `arg` null for a bare `/model` (which
- *   only reports the current model and is left to Claude Code); `wellFormed`
- *   false when the argument is not exactly one acceptable model id.
+ * @returns {null | { arg: string | null, wellFormed: boolean, extraLines?: true }}
+ *   null when the prompt is not a `/model` command; `arg` null for a bare
+ *   `/model` (which only reports the current model and is left to Claude Code);
+ *   `wellFormed` false when the argument is not exactly one acceptable model id
+ *   or more lines follow it (`extraLines`).
  */
 export function parseModelCommand(text) {
   if (typeof text !== 'string') return null
-  const m = MODEL_COMMAND_RE.exec(text.trim())
+  const [firstLine, ...rest] = text.trim().split(LINE_BREAK_RE)
+  const m = MODEL_COMMAND_RE.exec(firstLine.trim())
   if (!m) return null
   const arg = (m[1] ?? '').trim()
   if (arg.length === 0) return { arg: null, wellFormed: true }
+  if (rest.length > 0) return { arg, wellFormed: false, extraLines: true }
   const wellFormed = arg.length <= MODEL_COMMAND_MAX_ID_LENGTH && MODEL_ID_RE.test(arg)
   return { arg, wellFormed }
 }
@@ -83,10 +98,15 @@ export const MODEL_COMMAND_USE_PICKER =
   'The /model command was not sent to Claude Code: it would switch the model for one reply only, not for this session. Change the model from the model list.'
 
 /**
- * The reply for a `/model` argument that is not one model id.
+ * The reply for a `/model` argument that is not one model id, or that has more
+ * lines after it (`extraLines`, from `parseModelCommand`).
  * @param {string} arg
+ * @param {{ extraLines?: boolean }} [parsed]
  */
-export function malformedModelCommandMessage(arg) {
+export function malformedModelCommandMessage(arg, { extraLines = false } = {}) {
   const shown = arg.length > 40 ? `${arg.slice(0, 40)}...` : arg
+  if (extraLines) {
+    return `"/model ${shown}" was not applied: send /model and the model id on its own, as the whole message, with nothing on the lines after it.`
+  }
   return `"/model ${shown}" was not applied: give exactly one model id (letters, digits, '.', '_', ':' or '-'). Pick one from the model list.`
 }
