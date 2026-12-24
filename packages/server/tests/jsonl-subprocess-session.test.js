@@ -718,6 +718,70 @@ describe('JsonlSubprocessSession (base)', () => {
     })
   })
 
+  // #9848: any subclass that streams reasoning through BaseSession's shared helper gets
+  // the close-time end from the middle layer: once, reasoning before the reply, and
+  // never for a block that did not start.
+  describe('reasoning streams through the shared helper (#9848)', () => {
+    // Waits on a real child's exit: generous, so a loaded machine cannot leave a live
+    // child emitting into the next test.
+    const SPAWN_WAIT_MS = 10_000
+
+    function makeThinkingProviderClass() {
+      const Base = makeTestProviderClass()
+      return class ThinkingProvider extends Base {
+        _processJsonlLine(event, ctx) {
+          if (event.type === 'thought') this._streamThinkingDelta(ctx, event.text)
+          else if (event.type === 'tool') {
+            this._endThinkingBlock(ctx)
+            this.emit('tool_start', { messageId: ctx.messageId, toolUseId: event.id, tool: 'x', input: {} })
+          } else super._processJsonlLine(event, ctx)
+        }
+      }
+    }
+
+    async function run(lines) {
+      writeShim(lines)
+      const P = makeThinkingProviderClass()
+      const s = new P({ cwd: '/tmp' })
+      s._processReady = true
+      const seen = []
+      for (const e of ['stream_start', 'stream_end', 'tool_start', 'result']) {
+        s.on(e, (d) => seen.push(`${e}:${(d.messageId || '').replace(s._currentMessageId, 'M')}`))
+      }
+      await s.sendMessage('hi')
+      await waitFor(() => !s.isRunning && seen.some((x) => x.startsWith('result')), { label: 'turn settled', timeoutMs: SPAWN_WAIT_MS })
+      return seen
+    }
+
+    it('a child that exits mid-thought gets one reasoning stream_end, before the reply end and the fallback result', async () => {
+      const seen = await run([{ type: 'thought', text: 'a' }, { type: 'text', delta: 'b' }, { type: 'thought', text: 'c' }])
+      assert.deepEqual(seen, [
+        'stream_start:M-thinking',
+        'stream_start:M',
+        'stream_end:M-thinking',
+        'stream_end:M',
+        'result:',
+      ])
+    })
+
+    it('reasoning after a tool row opens a second block under its own id', async () => {
+      const seen = await run([{ type: 'thought', text: 'a' }, { type: 'tool', id: 't1' }, { type: 'thought', text: 'b' }])
+      assert.deepEqual(seen, [
+        'stream_start:M-thinking',
+        'stream_end:M-thinking',
+        'tool_start:M',
+        'stream_start:M-thinking-1',
+        'stream_end:M-thinking-1',
+        'result:',
+      ])
+    })
+
+    it('a turn with no reasoning ends no reasoning stream', async () => {
+      const seen = await run([{ type: 'text', delta: 'only text' }])
+      assert.deepEqual(seen, ['stream_start:M', 'stream_end:M', 'result:'])
+    })
+  })
+
   describe('unknown JSONL events are delegated', () => {
     it('unknown event types are silently ignored by default mapper', async () => {
       writeShim([

@@ -3117,6 +3117,281 @@ export const REPLAY_PARITY_DATA = /* json:start */ {
           "sessionId": "s1"
         }
       ]
+    },
+    {
+      "name": "gemini-thinking-tool-thinking-reply",
+      "description": "A Gemini (stream-json) turn thinks, calls a tool, thinks again, then replies (#9848): each reasoning block ends before the next row begins and the second one has its own id, so a rebuild lists Thought, tool, Thought, reply, as live.",
+      "providers": [
+        "gemini"
+      ],
+      "events": [
+        [
+          "stream_start",
+          {
+            "messageId": "m1-thinking",
+            "thinking": true
+          }
+        ],
+        [
+          "stream_delta",
+          {
+            "messageId": "m1-thinking",
+            "delta": "Read the file first.",
+            "thinking": true
+          }
+        ],
+        [
+          "stream_end",
+          {
+            "messageId": "m1-thinking",
+            "thinking": true
+          }
+        ],
+        [
+          "tool_start",
+          {
+            "messageId": "m1",
+            "toolUseId": "rf-1",
+            "tool": "read_file",
+            "input": {
+              "path": "a.js"
+            }
+          }
+        ],
+        [
+          "tool_result",
+          {
+            "toolUseId": "rf-1",
+            "result": "export const x = 1",
+            "isError": false
+          }
+        ],
+        [
+          "stream_start",
+          {
+            "messageId": "m1-thinking-1",
+            "thinking": true
+          }
+        ],
+        [
+          "stream_delta",
+          {
+            "messageId": "m1-thinking-1",
+            "delta": "Now summarise.",
+            "thinking": true
+          }
+        ],
+        [
+          "stream_end",
+          {
+            "messageId": "m1-thinking-1",
+            "thinking": true
+          }
+        ],
+        [
+          "stream_start",
+          {
+            "messageId": "m1"
+          }
+        ],
+        [
+          "stream_delta",
+          {
+            "messageId": "m1",
+            "delta": "It exports "
+          }
+        ],
+        [
+          "stream_delta",
+          {
+            "messageId": "m1",
+            "delta": "one constant."
+          }
+        ],
+        [
+          "stream_end",
+          {
+            "messageId": "m1"
+          }
+        ],
+        [
+          "result",
+          {
+            "cost": null,
+            "duration": null,
+            "usage": {
+              "input_tokens": 9,
+              "output_tokens": 4
+            },
+            "sessionId": "s1"
+          }
+        ]
+      ],
+      "live": [
+        {
+          "type": "stream_start",
+          "messageId": "m1-thinking",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_delta",
+          "messageId": "m1-thinking",
+          "delta": "Read the file first.",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_end",
+          "messageId": "m1-thinking",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "tool_start",
+          "messageId": "m1",
+          "toolUseId": "rf-1",
+          "tool": "read_file",
+          "input": {
+            "path": "a.js"
+          },
+          "sessionId": "s1"
+        },
+        {
+          "type": "tool_result",
+          "toolUseId": "rf-1",
+          "result": "export const x = 1",
+          "isError": false,
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_start",
+          "messageId": "m1-thinking-1",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_delta",
+          "messageId": "m1-thinking-1",
+          "delta": "Now summarise.",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_end",
+          "messageId": "m1-thinking-1",
+          "thinking": true,
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_start",
+          "messageId": "m1",
+          "sessionId": "s1"
+        },
+        {
+          "type": "agent_busy",
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_delta",
+          "messageId": "m1",
+          "delta": "It exports ",
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_delta",
+          "messageId": "m1",
+          "delta": "one constant.",
+          "sessionId": "s1"
+        },
+        {
+          "type": "stream_end",
+          "messageId": "m1",
+          "sessionId": "s1"
+        },
+        {
+          "type": "result",
+          "cost": null,
+          "duration": null,
+          "usage": {
+            "input_tokens": 9,
+            "output_tokens": 4
+          },
+          "sessionId": "s1"
+        },
+        {
+          "type": "agent_idle",
+          "sessionId": "s1"
+        }
+      ],
+      "replay": [
+        {
+          "type": "message",
+          "messageType": "response",
+          "content": "Read the file first.",
+          "messageId": "m1-thinking",
+          "timestamp": 1700000000000,
+          "kind": "thinking",
+          "sessionId": "s1",
+          "historySeq": 1
+        },
+        {
+          "type": "tool_start",
+          "messageId": "m1",
+          "toolUseId": "rf-1",
+          "tool": "read_file",
+          "input": {
+            "path": "a.js"
+          },
+          "timestamp": 1700000000000,
+          "sessionId": "s1",
+          "historySeq": 2
+        },
+        {
+          "type": "tool_result",
+          "toolUseId": "rf-1",
+          "result": "export const x = 1",
+          "timestamp": 1700000000000,
+          "sessionId": "s1",
+          "historySeq": 3
+        },
+        {
+          "type": "message",
+          "messageType": "response",
+          "content": "Now summarise.",
+          "messageId": "m1-thinking-1",
+          "timestamp": 1700000000000,
+          "kind": "thinking",
+          "sessionId": "s1",
+          "historySeq": 4
+        },
+        {
+          "type": "message",
+          "messageType": "response",
+          "content": "It exports one constant.",
+          "messageId": "m1",
+          "timestamp": 1700000000000,
+          "sessionId": "s1",
+          "historySeq": 5
+        },
+        {
+          "type": "result",
+          "cost": null,
+          "duration": null,
+          "usage": {
+            "input_tokens": 9,
+            "output_tokens": 4
+          },
+          "timestamp": 1700000000000,
+          "sessionId": "s1",
+          "historySeq": 6,
+          "replayed": true
+        },
+        {
+          "type": "agent_idle",
+          "sessionId": "s1"
+        }
+      ]
     }
   ]
 } /* json:end */

@@ -1,8 +1,9 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, unlinkSync, existsSync } from 'fs'
+import { mkdtempSync, rmSync, writeFileSync, unlinkSync, existsSync, readFileSync } from 'fs'
 import { tmpdir } from 'os'
-import { join } from 'path'
+import { join, dirname } from 'path'
+import { fileURLToPath } from 'url'
 import {
   GeminiSession,
   GEMINI_CONTEXT_WINDOW_HEADROOM,
@@ -11,6 +12,7 @@ import {
 } from '../src/gemini-session.js'
 import { getRegistryForProvider } from '../src/models.js'
 import { SkillsTrustStore } from '../src/skills-trust.js'
+import { SessionMessageHistory } from '../src/session-message-history.js'
 import { waitFor } from './test-helpers.js'
 // Importing providers.js triggers built-in provider registration so
 // getRegistryForProvider('gemini') can wire to GeminiSession's static hooks
@@ -18,6 +20,8 @@ import { waitFor } from './test-helpers.js'
 // to the default Claude registry and the #4414 learn-loop tests below
 // would silently no-op.
 import '../src/providers.js'
+
+const TESTS_DIR = dirname(fileURLToPath(import.meta.url))
 
 describe('GeminiSession', () => {
   let savedApiKey
@@ -811,6 +815,194 @@ describe('GeminiSession', () => {
       assert.equal(toolResults.length, 1)
       assert.equal(toolResults[0].toolUseId, 'g-tool-7')
       assert.equal(toolResults[0].result, 'matched 1 doc')
+    })
+
+    // #9848: history records a stream when it ends, so a reasoning stream left open
+    // until `result` was recorded AFTER the tool row, and a rebuild listed the tool
+    // above its Thought row. Synthetic stream-json only; no real transcript.
+    describe('reasoning ends before its tool row and its reply (#9848)', () => {
+      const CAPTURED = ['stream_start', 'stream_delta', 'stream_end', 'tool_start', 'tool_result', 'stopped', 'result']
+      // Waits on a real child's exit: generous, so a loaded machine cannot leave a live
+      // child emitting into the next test.
+      const SPAWN_WAIT_MS = 10_000
+
+      function capture(session) {
+        const seen = []
+        for (const e of CAPTURED) session.on(e, (d) => seen.push([e, d]))
+        return seen
+      }
+
+      /** One line per event, with the turn's id shortened to `M` so the order reads plainly. */
+      function trace(seen, turnId) {
+        return seen.map(([e, d]) => {
+          if (e === 'tool_start' || e === 'tool_result') return `${e}:${d.toolUseId}`
+          if (!e.startsWith('stream_')) return e
+          const id = d.messageId.replace(turnId, 'M')
+          return e === 'stream_delta' ? `${e}:${id}:${d.delta}` : `${e}:${id}`
+        })
+      }
+
+      function label(row) {
+        if (row.type === 'tool_start') return 'tool'
+        return row.kind === 'thinking' ? 'thinking' : 'reply'
+      }
+
+      /** The rows a rebuild lists, in history order: what the real recorder kept. */
+      function rebuiltRows(seen) {
+        const history = new SessionMessageHistory()
+        for (const [e, d] of seen) history.recordHistory('s1', e, d)
+        return history.getHistory('s1')
+          .filter((row) => row.type === 'message' || row.type === 'tool_start')
+          .map((row) => ({ label: label(row), id: row.toolUseId || row.messageId }))
+      }
+
+      /** The rows the live client shows, in the order it created them (a bubble on its stream_start, a card on tool_start). */
+      function liveRows(seen) {
+        const rows = []
+        for (const [e, d] of seen) {
+          if (e === 'tool_start') rows.push({ label: 'tool', id: d.toolUseId })
+          else if (e === 'stream_start') rows.push({ label: d.thinking === true ? 'thinking' : 'reply', id: d.messageId })
+        }
+        return rows
+      }
+
+      const THINK_TOOL_THINK_REPLY = [
+        { type: 'init', session_id: 'gem-9848' },
+        { type: 'thought', content: 'Read the file first.' },
+        { type: 'tool_use', tool_name: 'read_file', tool_id: 'rf-1', parameters: { path: 'a.js' } },
+        { type: 'tool_result', tool_id: 'rf-1', status: 'success', output: 'export const x = 1' },
+        { type: 'thought', content: 'Now summarise.' },
+        { type: 'message', role: 'assistant', content: 'It exports ', delta: true },
+        { type: 'message', role: 'assistant', content: 'one constant.', delta: true },
+        { type: 'result', status: 'success', stats: { input_tokens: 9, output_tokens: 4 } },
+      ]
+
+      it('thinking -> tool -> thinking -> text -> result emits each reasoning block whole, under its own id, before the next row', async () => {
+        writeBaseShimJsonl(THINK_TOOL_THINK_REPLY)
+        const session = makeSession()
+        session._processReady = true
+        const seen = capture(session)
+
+        await session.sendMessage('what does a.js export?')
+        await waitFor(() => !session.isRunning, { label: 'turn settled', timeoutMs: SPAWN_WAIT_MS })
+
+        const turnId = seen.find(([e, d]) => e === 'stream_start' && d.thinking !== true)[1].messageId
+        assert.deepEqual(trace(seen, turnId), [
+          'stream_start:M-thinking',
+          'stream_delta:M-thinking:Read the file first.',
+          'stream_end:M-thinking',
+          'tool_start:rf-1',
+          'tool_result:rf-1',
+          'stream_start:M-thinking-1',
+          'stream_delta:M-thinking-1:Now summarise.',
+          'stream_end:M-thinking-1',
+          'stream_start:M',
+          'stream_delta:M:It exports ',
+          'stream_delta:M:one constant.',
+          'stream_end:M',
+          'result',
+        ])
+        for (const [e, d] of seen) {
+          if (e === 'stream_end' && d.messageId.includes('-thinking')) assert.equal(d.thinking, true, `${d.messageId} ends as reasoning`)
+        }
+      })
+
+      it('a rebuild from the real history recorder lists the rows in the live order: Thought, tool, Thought, reply', async () => {
+        writeBaseShimJsonl(THINK_TOOL_THINK_REPLY)
+        const session = makeSession()
+        session._processReady = true
+        const seen = capture(session)
+
+        await session.sendMessage('what does a.js export?')
+        await waitFor(() => !session.isRunning, { label: 'turn settled', timeoutMs: SPAWN_WAIT_MS })
+
+        const live = liveRows(seen)
+        const rebuilt = rebuiltRows(seen)
+        assert.deepEqual(live.map((r) => r.label), ['thinking', 'tool', 'thinking', 'reply'])
+        assert.deepEqual(rebuilt, live, 'the rebuilt transcript lists the same rows in the same order as live')
+      })
+
+      it('the clients\' replay-parity scenario for this shape is the sequence GeminiSession really emits', async () => {
+        const source = readFileSync(join(TESTS_DIR, '../../store-core/src/contract-fixtures/replay-parity-data.ts'), 'utf8')
+        const json = source.slice(source.indexOf('/* json:start */') + '/* json:start */'.length, source.lastIndexOf('/* json:end */'))
+        const scenario = JSON.parse(json).scenarios.find((s) => s.name === 'gemini-thinking-tool-thinking-reply')
+        assert.ok(scenario, 'the scenario exists')
+
+        writeBaseShimJsonl(THINK_TOOL_THINK_REPLY)
+        const session = makeSession()
+        session._processReady = true
+        const seen = capture(session)
+        await session.sendMessage('what does a.js export?')
+        await waitFor(() => !session.isRunning, { label: 'turn settled', timeoutMs: SPAWN_WAIT_MS })
+
+        const turnId = seen.find(([e, d]) => e === 'stream_start' && d.thinking !== true)[1].messageId
+        assert.deepEqual(trace(scenario.events, 'm1'), trace(seen, turnId))
+      })
+
+      it('the legacy `assistant` shape ends reasoning before a tool_use block and before a text block', () => {
+        const session = makeSession()
+        const seen = capture(session)
+        const ctx = { messageId: 'M', didStreamStart: false, didEmitResult: false }
+        session._processJsonlLine({ type: 'thought', content: 'plan' }, ctx)
+        session._processJsonlLine({ type: 'assistant', content: [{ type: 'tool_use', id: 'lg-1', name: 'search', input: {} }] }, ctx)
+        session._processJsonlLine({ type: 'thought', content: 'answer' }, ctx)
+        session._processJsonlLine({ type: 'assistant', content: [{ type: 'text', text: 'Found it.' }] }, ctx)
+        session._processJsonlLine({ type: 'result', usage: {} }, ctx)
+        assert.deepEqual(trace(seen, 'M'), [
+          'stream_start:M-thinking',
+          'stream_delta:M-thinking:plan',
+          'stream_end:M-thinking',
+          'tool_start:lg-1',
+          'stream_start:M-thinking-1',
+          'stream_delta:M-thinking-1:answer',
+          'stream_end:M-thinking-1',
+          'stream_start:M',
+          'stream_delta:M:Found it.',
+          'stream_end:M',
+          'result',
+        ])
+      })
+
+      it('a Stop mid-thinking ends the reasoning block exactly once, before the stop and the fallback result, and history keeps it', async () => {
+        writeBaseShim([
+          '#!/usr/bin/env node',
+          `process.stdout.write(JSON.stringify({ type: 'thought', content: 'Still weighing it' }) + '\\n')`,
+          'setInterval(() => {}, 1000)',
+        ].join('\n'))
+        const session = makeSession()
+        session._processReady = true
+        const seen = capture(session)
+
+        await session.sendMessage('think hard')
+        await waitFor(() => seen.some(([e]) => e === 'stream_delta'), { label: 'first thought', timeoutMs: SPAWN_WAIT_MS })
+        session.interrupt()
+        await waitFor(() => !session.isRunning && seen.some(([e]) => e === 'result'), { label: 'stopped turn settled', timeoutMs: SPAWN_WAIT_MS })
+
+        const ends = seen.filter(([e]) => e === 'stream_end')
+        assert.equal(ends.length, 1, 'one stream_end: the reasoning block, and no reply stream that never started')
+        assert.equal(ends[0][1].thinking, true)
+        const types = seen.map(([e]) => e)
+        assert.ok(types.indexOf('stream_end') < types.indexOf('stopped'), 'the block ends before the stop')
+        assert.ok(types.indexOf('stream_end') < types.indexOf('result'), 'the block ends before the result')
+        assert.deepEqual(rebuiltRows(seen).map((r) => r.label), ['thinking'])
+      })
+
+      it('a Stop before any thought ends no stream', async () => {
+        writeBaseShim(['#!/usr/bin/env node', 'setInterval(() => {}, 1000)'].join('\n'))
+        const session = makeSession()
+        session._processReady = true
+        const seen = capture(session)
+        const spawned = new Promise((resolve) => {
+          const check = () => (session._process?.pid ? resolve() : setTimeout(check, 10))
+          check()
+        })
+
+        await session.sendMessage('stop me')
+        await spawned
+        session.interrupt()
+        await waitFor(() => !session.isRunning && seen.some(([e]) => e === 'result'), { label: 'stopped turn settled', timeoutMs: SPAWN_WAIT_MS })
+        assert.deepEqual(seen.filter(([e]) => e.startsWith('stream_')), [], 'nothing started, so nothing ends')
+      })
     })
   })
 

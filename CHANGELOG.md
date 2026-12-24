@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- In a Gemini session, a tool call no longer shows above the "Thought" row that came before it after you switch to another session and back or reload. Each reasoning block now ends before the tool call or reply that follows it, and reasoning that resumes after a tool gets its own "Thought" row, so the rebuilt conversation lists the rows in the order they appeared live. Conversations recorded before this fix keep their old order (#9848).
+
 ## [0.11.14] - 2026-12-19
 
 v0.11.13 was tagged but its release run failed before publishing, so it has no GitHub release; this release also carries everything in v0.11.13.

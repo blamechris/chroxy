@@ -653,28 +653,12 @@ export function createAcpSessionClass(rawEntry) {
       this.emit('stream_delta', { messageId: t.messageId, delta: text })
     }
 
-    /**
-     * End the open reasoning block, if any. A later thought chunk opens a new block
-     * under a fresh id. Known limit: a thought that resumes after the reply has started
-     * is listed before the reply after a rebuild, because history records the reply
-     * as one entry when its stream ends, which is last.
-     */
-    _endThinkingBlock(t) {
-      if (!t?.thinkingMessageId) return
-      this.emit('stream_end', { messageId: t.thinkingMessageId, thinking: true })
-      t.thinkingMessageId = null
-      t.thinkingBlocks = (t.thinkingBlocks || 0) + 1
-    }
-
+    // _endThinkingBlock / _streamThinkingDelta live on BaseSession (#9848), shared
+    // with the JSONL-subprocess family, so the reasoning boundary is written once.
     _onAgentThoughtChunk(update) {
       const text = update?.content?.type === 'text' ? update.content.text : ''
       if (!text) return
-      const t = this._activeTurn
-      if (!t.thinkingMessageId) {
-        t.thinkingMessageId = t.thinkingBlocks ? `${t.messageId}-thinking-${t.thinkingBlocks}` : `${t.messageId}-thinking`
-        this.emit('stream_start', { messageId: t.thinkingMessageId, thinking: true })
-      }
-      this.emit('stream_delta', { messageId: t.thinkingMessageId, delta: text, thinking: true })
+      this._streamThinkingDelta(this._activeTurn, text)
     }
 
     // #7319 review — `ToolCall.status` is OPTIONAL and schema-legal to
