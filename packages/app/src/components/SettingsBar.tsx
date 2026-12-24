@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Platform, Animated, AccessibilityInfo, Alert, Modal, Pressable, ScrollView, Switch, TextInput, Linking } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Platform, Animated, AccessibilityInfo, Alert, Modal, Pressable, ScrollView, Switch, TextInput, Linking, useWindowDimensions } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { findModelEntry, resolveCurrentModel, modelDisplayTarget, presentModelChoices, describeActiveModel, describeModelPin, isPinnedModel, showsPinBadge, isRetainedModel, resolveContextWindow, contextOccupancyTokens, contextFillPercent } from '@chroxy/store-core';
 import type { BillingClass, CumulativeUsage, PendingPermissionConfirm, SessionIntervention } from '@chroxy/store-core';
@@ -8,6 +8,7 @@ import { describeCostFigure, formatSessionCostBadge, stripAnsi } from '@chroxy/s
 // active-sandbox badge (same list the create-time selector uses).
 import { CODEX_SANDBOX_MODE_META, type CodexSandboxMode, LEGACY_DEFAULT_THINKING_LEVEL, formatThinkingLevelLabel, isThinkingLevelMismatch } from '@chroxy/protocol';
 import type { ModelInfo, ContextOccupancy, AgentInfo, ConnectedClient, CustomAgent, SessionContext, McpServer, PermissionMode } from '../store/connection';
+import { useConnectionStore } from '../store/connection';
 import { Icon } from './Icon';
 import { deriveSummaryLocation } from '../utils/sessionTitle';
 import { getProviderInfo } from '../constants/providers';
@@ -50,6 +51,22 @@ export const MCP_AUTH_HIT_SLOP = {
   left: 12,
   right: 12,
 } as const;
+
+// #9919 — the expanded content scrolls inside this cap so it can never fill the
+// chat area (25 model chips did on a phone). A fifth of the window plus the 44dp
+// summary row stays under about 30% of a phone screen, so the toggle and most of
+// the chat stay visible even with other chrome above the bar; a larger share
+// would show more chips at once but crowd the chat. The floor keeps a few chip
+// rows in landscape and the ceiling stops a tablet giving the bar half the screen.
+export const SETTINGS_BAR_EXPANDED_FRACTION = 0.2;
+export const SETTINGS_BAR_EXPANDED_MIN = 96;
+export const SETTINGS_BAR_EXPANDED_MAX = 360;
+
+export function settingsBarExpandedMaxHeight(windowHeight: number): number {
+  if (!(windowHeight > 0)) return SETTINGS_BAR_EXPANDED_MIN;
+  const share = Math.floor(windowHeight * SETTINGS_BAR_EXPANDED_FRACTION);
+  return Math.min(SETTINGS_BAR_EXPANDED_MAX, Math.max(SETTINGS_BAR_EXPANDED_MIN, share));
+}
 
 // -- Props --
 
@@ -346,6 +363,31 @@ export function SettingsBar({
     return () => clearInterval(timer);
   }, [showAgentTimers]);
 
+  // #9919 — `expanded` is owned by SessionScreen and shared by every session
+  // tab, so an expanded bar followed the user into the next tab and could hide
+  // its chat. Collapse it when the active session changes, and when the bar
+  // mounts already expanded (the state outlived an earlier bar, e.g. across a
+  // terminal-only session where the bar is not rendered). `collapseSent`
+  // stops a second toggle before the parent re-renders (StrictMode re-runs
+  // effects), which would flip the bar back open. The session id is read from the
+  // store; a session-key prop passed by SessionScreen would be a cleaner seam.
+  const { height: windowHeight } = useWindowDimensions();
+  const activeSessionId = useConnectionStore((s) => s.activeSessionId);
+  const latestToggle = useRef({ expanded, onToggle });
+  useEffect(() => {
+    latestToggle.current = { expanded, onToggle };
+  });
+  const collapseSent = useRef(false);
+  useEffect(() => {
+    if (!expanded) collapseSent.current = false;
+  }, [expanded]);
+  useEffect(() => {
+    if (latestToggle.current.expanded && !collapseSent.current) {
+      collapseSent.current = true;
+      latestToggle.current.onToggle();
+    }
+  }, [activeSessionId]);
+
   // Reduce-motion preference for pulsing dots
   const [reduceMotion, setReduceMotion] = useState(false);
   useEffect(() => {
@@ -487,104 +529,123 @@ export function SettingsBar({
     <View style={styles.container}>
       <TouchableOpacity testID="settings-bar-toggle" onPress={onToggle} style={styles.summaryRow} activeOpacity={0.7}
         accessibilityHint={displayTarget ? `Model target: ${displayTarget}` : undefined}>
-        <View
-          style={[styles.statusDot, { backgroundColor: isIdle ? COLORS.accentGreen : COLORS.accentOrange }]}
-          accessibilityLabel={isIdle ? 'Agent idle' : 'Agent busy'}
-          accessibilityRole="image"
-        />
-        {activeAgents.length > 0 && (
+        {/* #9919 — the badges take the row's free width in this group and the
+            arrow keeps its own place after it, so a crowded narrow row can
+            never push the arrow off screen. No overflow clipping: it would cut
+            the badges' hitSlop (#4876). */}
+        <View testID="settings-bar-summary-content" style={styles.summaryContent}>
           <View
-            style={styles.agentBadge}
-            accessibilityLabel={`${activeAgents.length} background agent${activeAgents.length !== 1 ? 's' : ''} running`}
-            accessibilityRole="text"
-          >
-            <Text style={styles.agentBadgeText}>
-              {activeAgents.length} agent{activeAgents.length !== 1 ? 's' : ''}
-            </Text>
-          </View>
-        )}
-        {/* #4764: chroxy-side intervention counter. Renders only when at
-            least one intervention has fired for the active session. Tap
-            opens a sheet listing the recent interventions newest-first.
-            Mirrors the dashboard's FooterBar counter chip from #4758. */}
-        {interventionCount > 0 && (
-          <Pressable
-            onPress={() => setInterventionsOpen(true)}
-            style={({ pressed }) => [styles.interventionBadge, pressed && styles.interventionBadgePressed]}
-            // #4876 — widen the effective touch target to ≥ 44pt without
-            // resizing the visible badge.
-            hitSlop={HEADER_BADGE_HIT_SLOP}
-            accessibilityRole="button"
-            accessibilityLabel={`${interventionCount} chroxy ${interventionCount === 1 ? 'intervention' : 'interventions'}. Tap for details.`}
-            testID="session-interventions-badge"
-          >
-            <Text style={styles.interventionBadgeText}>
-              {interventionCount} {interventionCount === 1 ? 'intervention' : 'interventions'}
-            </Text>
-          </Pressable>
-        )}
-        {connectionQuality && (() => {
-          const qc = QUALITY_COLORS[connectionQuality];
-          const pathLabel = activePath === 'lan' ? 'LAN' : activePath === 'tunnel' ? 'Tunnel' : null;
-          return (
+            style={[styles.statusDot, { backgroundColor: isIdle ? COLORS.accentGreen : COLORS.accentOrange }]}
+            accessibilityLabel={isIdle ? 'Agent idle' : 'Agent busy'}
+            accessibilityRole="image"
+          />
+          {activeAgents.length > 0 && (
             <View
-              testID="connection-quality-badge"
-              style={[styles.qualityBadge, { backgroundColor: qc.bg }]}
-              accessibilityLabel={
-                `Connection quality: ${connectionQuality}` +
-                (latencyMs != null ? `, ${latencyMs}ms latency` : '') +
-                (pathLabel ? `, ${pathLabel === 'LAN' ? 'direct LAN' : 'tunnel'} path` : '')
-              }
+              style={styles.agentBadge}
+              accessibilityLabel={`${activeAgents.length} background agent${activeAgents.length !== 1 ? 's' : ''} running`}
               accessibilityRole="text"
             >
-              <View style={[styles.qualityDot, { backgroundColor: qc.fg }]} />
-              <Text style={[styles.qualityText, { color: qc.fg }]}>
-                {latencyMs != null ? `${latencyMs}ms` : connectionQuality}
+              <Text style={styles.agentBadgeText}>
+                {activeAgents.length} agent{activeAgents.length !== 1 ? 's' : ''}
               </Text>
-              {pathLabel && (
-                <Text testID="connection-path-label" style={[styles.qualityPath, { color: qc.fg }]}>
-                  {pathLabel}
-                </Text>
-              )}
             </View>
-          );
-        })()}
-        {connectedClients.length > 1 && (
-          <View
-            style={styles.deviceBadge}
-            accessibilityLabel={`${connectedClients.length} devices connected`}
-            accessibilityRole="text"
-          >
-            <Text style={styles.deviceBadgeText}>
-              {connectedClients.length} devices
-            </Text>
-          </View>
-        )}
-        <Text style={styles.summaryText} numberOfLines={1}>
-          {summaryParts.join(' \u00B7 ') || 'Settings'}
-        </Text>
-        {hasCumulativeCost && cumulativeUsage && (
-          // #4074: tappable cost badge in the session header. The badge
-          // intercepts the press inside its own bounds \u2014 the outer
-          // TouchableOpacity (which toggles the SettingsBar expansion)
-          // only fires when the user taps OUTSIDE this Pressable.
-          <Pressable
-            onPress={() => setCostBreakdownOpen(true)}
-            style={({ pressed }) => [styles.costBadge, pressed && styles.costBadgePressed]}
-            // #4876 — widen the effective touch target to ≥ 44pt without
-            // resizing the visible badge.
-            hitSlop={HEADER_BADGE_HIT_SLOP}
-            accessibilityRole="button"
-            accessibilityLabel={`Session cost ${formatSessionCostBadge(cumulativeUsage.costUsd, costCtx)}${costFigure.notional ? ' (API-rate equivalent, not billed)' : ''}. Tap for breakdown.`}
-            testID="session-cost-badge"
-          >
-            <Text style={styles.costBadgeText}>{formatSessionCostBadge(cumulativeUsage.costUsd, costCtx)}</Text>
-          </Pressable>
-        )}
-        {expanded ? <Icon name="chevronDown" size={12} color={COLORS.textMuted} /> : <Icon name="chevronRight" size={12} color={COLORS.textMuted} />}
+          )}
+          {/* #4764: chroxy-side intervention counter. Renders only when at
+              least one intervention has fired for the active session. Tap
+              opens a sheet listing the recent interventions newest-first.
+              Mirrors the dashboard's FooterBar counter chip from #4758. */}
+          {interventionCount > 0 && (
+            <Pressable
+              onPress={() => setInterventionsOpen(true)}
+              style={({ pressed }) => [styles.interventionBadge, pressed && styles.interventionBadgePressed]}
+              // #4876 — widen the effective touch target to ≥ 44pt without
+              // resizing the visible badge.
+              hitSlop={HEADER_BADGE_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityLabel={`${interventionCount} chroxy ${interventionCount === 1 ? 'intervention' : 'interventions'}. Tap for details.`}
+              testID="session-interventions-badge"
+            >
+              <Text style={styles.interventionBadgeText}>
+                {interventionCount} {interventionCount === 1 ? 'intervention' : 'interventions'}
+              </Text>
+            </Pressable>
+          )}
+          {connectionQuality && (() => {
+            const qc = QUALITY_COLORS[connectionQuality];
+            const pathLabel = activePath === 'lan' ? 'LAN' : activePath === 'tunnel' ? 'Tunnel' : null;
+            return (
+              <View
+                testID="connection-quality-badge"
+                style={[styles.qualityBadge, { backgroundColor: qc.bg }]}
+                accessibilityLabel={
+                  `Connection quality: ${connectionQuality}` +
+                  (latencyMs != null ? `, ${latencyMs}ms latency` : '') +
+                  (pathLabel ? `, ${pathLabel === 'LAN' ? 'direct LAN' : 'tunnel'} path` : '')
+                }
+                accessibilityRole="text"
+              >
+                <View style={[styles.qualityDot, { backgroundColor: qc.fg }]} />
+                <Text style={[styles.qualityText, { color: qc.fg }]}>
+                  {latencyMs != null ? `${latencyMs}ms` : connectionQuality}
+                </Text>
+                {pathLabel && (
+                  <Text testID="connection-path-label" style={[styles.qualityPath, { color: qc.fg }]}>
+                    {pathLabel}
+                  </Text>
+                )}
+              </View>
+            );
+          })()}
+          {connectedClients.length > 1 && (
+            <View
+              style={styles.deviceBadge}
+              accessibilityLabel={`${connectedClients.length} devices connected`}
+              accessibilityRole="text"
+            >
+              <Text style={styles.deviceBadgeText}>
+                {connectedClients.length} devices
+              </Text>
+            </View>
+          )}
+          <Text style={styles.summaryText} numberOfLines={1}>
+            {summaryParts.join(' \u00B7 ') || 'Settings'}
+          </Text>
+          {hasCumulativeCost && cumulativeUsage && (
+            // #4074: tappable cost badge in the session header. The badge
+            // intercepts the press inside its own bounds \u2014 the outer
+            // TouchableOpacity (which toggles the SettingsBar expansion)
+            // only fires when the user taps OUTSIDE this Pressable.
+            <Pressable
+              onPress={() => setCostBreakdownOpen(true)}
+              style={({ pressed }) => [styles.costBadge, pressed && styles.costBadgePressed]}
+              // #4876 — widen the effective touch target to ≥ 44pt without
+              // resizing the visible badge.
+              hitSlop={HEADER_BADGE_HIT_SLOP}
+              accessibilityRole="button"
+              accessibilityLabel={`Session cost ${formatSessionCostBadge(cumulativeUsage.costUsd, costCtx)}${costFigure.notional ? ' (API-rate equivalent, not billed)' : ''}. Tap for breakdown.`}
+              testID="session-cost-badge"
+            >
+              <Text style={styles.costBadgeText}>{formatSessionCostBadge(cumulativeUsage.costUsd, costCtx)}</Text>
+            </Pressable>
+          )}
+        </View>
+        {/* #9919 — the arrow is its own touch area at the end of the row: a later
+            sibling of the badges, so the cost badge's hitSlop cannot take its
+            taps, and it never shrinks. */}
+        <View testID="settings-bar-chevron" style={styles.chevronTarget}>
+          {expanded ? <Icon name="chevronDown" size={12} color={COLORS.textMuted} /> : <Icon name="chevronRight" size={12} color={COLORS.textMuted} />}
+        </View>
       </TouchableOpacity>
       {expanded && (
-        <View style={styles.expandedContent}>
+        // #9919 — capped and scrolled so the expanded settings can never fill
+        // the chat area; the toggle above stays outside the scroll.
+        <ScrollView
+          testID="settings-bar-expanded-scroll"
+          style={{ maxHeight: settingsBarExpandedMaxHeight(windowHeight) }}
+          contentContainerStyle={styles.expandedContent}
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
+        >
           {sessionContext?.gitBranch && (
             <View style={styles.contextRow}>
               <Text style={styles.contextText}>
@@ -948,7 +1009,7 @@ export function SettingsBar({
               ))}
             </View>
           )}
-        </View>
+        </ScrollView>
       )}
       {/* #4074: cumulative-cost breakdown sheet. Visible only when a tap
           on the cost badge has set costBreakdownOpen. Mirrors the
@@ -1193,6 +1254,22 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 6,
     minHeight: 44,
+  },
+  // #9919 — shrinkable badge group; the arrow sits after it.
+  summaryContent: {
+    flex: 1,
+    minWidth: 0,
+    alignSelf: 'stretch',
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  chevronTarget: {
+    flexShrink: 0,
+    minWidth: 32,
+    alignSelf: 'stretch',
+    alignItems: 'flex-end',
+    justifyContent: 'center',
+    paddingLeft: 8,
   },
   statusDot: {
     width: 6,
