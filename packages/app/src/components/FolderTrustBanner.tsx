@@ -67,6 +67,28 @@ export interface FolderTrustBannerProps {
    * shows its strip only then, or right after the owner trusts it here.
    */
   trustChanged?: boolean;
+  /** #9906: called with the strip that shows (or null) whenever that changes. */
+  onStripChange?: (strip: FolderTrustStrip) => void;
+}
+
+/** #9906: the strip a FolderTrustBanner shows; the dialogs are not strips. */
+export type FolderTrustStrip = 'untrusted' | 'trusted' | null;
+
+export function folderTrustStrip({
+  entry,
+  acknowledged,
+  trustChanged,
+  justTrusted,
+}: {
+  entry: FolderTrustEntry | null | undefined;
+  acknowledged: boolean;
+  trustChanged: boolean;
+  justTrusted: boolean;
+}): FolderTrustStrip {
+  if (!entry || entry.appliesFrom === 'n/a') return null;
+  if (entry.status === 'trusted') return justTrusted || (trustChanged && !acknowledged) ? 'trusted' : null;
+  if (entry.status === 'untrusted') return acknowledged ? null : 'untrusted';
+  return null;
 }
 
 const MONO = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
@@ -177,7 +199,7 @@ function TrustDialog({ visible, onClose, children }: { visible: boolean; onClose
   );
 }
 
-export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, acknowledged = false, onAcknowledge, openRequest = 0, trustChanged = false }: FolderTrustBannerProps) {
+export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, acknowledged = false, onAcknowledge, openRequest = 0, trustChanged = false, onStripChange }: FolderTrustBannerProps) {
   // What the owner is looking at: the state when Review was pressed. The dialog renders
   // from it, and Trust sends ITS digest, whatever newer state has arrived since.
   const [snapshot, setSnapshot] = useState<FolderTrustEntry | null>(null);
@@ -219,10 +241,19 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
     }
   }, [openRequest, entry]);
 
+  // #9906: which strip shows, reported to the screen so its notices bar counts exactly
+  // what renders here (the dialogs are not strips and are not counted).
+  const strip = folderTrustStrip({ entry, acknowledged, trustChanged, justTrusted });
+  const onStripChangeRef = useRef(onStripChange);
+  onStripChangeRef.current = onStripChange;
+  useEffect(() => {
+    onStripChangeRef.current?.(strip);
+  }, [strip]);
+
   if (!entry || entry.appliesFrom === 'n/a') return null;
 
   if (status === 'trusted') {
-    const showStrip = justTrusted || (trustChanged && !acknowledged);
+    const showStrip = strip === 'trusted';
     return (
       <>
         {showStrip && (
@@ -299,7 +330,7 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
 
   return (
     <>
-      {!acknowledged && (
+      {strip === 'untrusted' && (
       <View style={[styles.strip, styles.stripUntrusted]} accessibilityRole="summary" testID="folder-trust-banner">
         <View style={styles.stripRow}>
           <Text style={styles.stripText}>This folder's project settings are not loaded.</Text>

@@ -24,9 +24,17 @@ export interface ServerErrorBannersProps {
   onDismissError: (id: string) => void;
 }
 
-export function ServerErrorBanners({ errors, onDismissError }: ServerErrorBannersProps) {
+/**
+ * The banner groups for `errors`, minus restore failures dismissed on this device. The
+ * screen's notices bar (#9906) calls this too, so it counts the groups rendered here.
+ */
+export function useServerErrorGroups(errors: readonly ServerError[]): ErrorBannerGroup[] {
   const acks = useBannerAcks();
-  const groups = useMemo(() => groupServerErrors(errors, acks.dismissed), [errors, acks.dismissed]);
+  return useMemo(() => groupServerErrors(errors, acks.dismissed), [errors, acks.dismissed]);
+}
+
+export function ServerErrorBanners({ errors, onDismissError }: ServerErrorBannersProps) {
+  const groups = useServerErrorGroups(errors);
   const [showAll, setShowAll] = useState(false);
   const { visible, hidden } = visibleErrorGroups(groups, showAll);
   if (groups.length === 0) return null;
@@ -147,7 +155,10 @@ function RestoreSummaryBanner({ group, onDismiss }: { group: ErrorBannerGroup; o
         <View testID="restore-failure-list" style={styles.list}>
           {group.restoreFailures.map((item) => (
             <View key={item.key} testID="restore-failure-item" style={styles.item}>
-              <Text style={[styles.itemName, { color: tone }]}>{item.name}</Text>
+              <Text style={[styles.itemName, { color: tone }]}>
+                {item.name}
+                {item.disambiguator ? <Text testID="restore-failure-disambiguator" style={styles.itemId}>{` · ${item.disambiguator}`}</Text> : null}
+              </Text>
               {!!item.reason && <Text testID="restore-failure-reason" style={styles.itemReason}>{item.reason}</Text>}
             </View>
           ))}
@@ -185,6 +196,7 @@ const styles = StyleSheet.create({
   list: { paddingBottom: 8, gap: 6 },
   item: { gap: 2 },
   itemName: { fontSize: 12, fontWeight: '700' },
+  itemId: { fontSize: 12, fontWeight: '400', color: COLORS.textSecondary },
   itemReason: { fontSize: 12, color: COLORS.textSecondary },
   moreButton: { minHeight: 48, minWidth: 48, paddingHorizontal: 12, justifyContent: 'center', alignSelf: 'flex-start' },
   moreText: { fontSize: 13, fontWeight: '600', color: COLORS.textSecondary },

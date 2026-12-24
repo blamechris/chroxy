@@ -98,8 +98,10 @@ describe('ServerErrorBanners (#9905)', () => {
     const items = m.all('restore-failure-item');
     expect(items).toHaveLength(7);
     expect(items.map((i) => m.text(i))).toEqual([
-      `Codex${LOCATOR}`, `Codex${LOCATOR}`, `Codex${LOCATOR}`, 'Alphamissing API key', `Beta${LOCATOR}`, `Gamma${LOCATOR}`, `Delta${LOCATOR}`,
+      `Codex · s1${LOCATOR}`, `Codex · s2${LOCATOR}`, `Codex · s3${LOCATOR}`, 'Alphamissing API key', `Beta${LOCATOR}`, `Gamma${LOCATOR}`, `Delta${LOCATOR}`,
     ]);
+    // #9906: only the colliding names carry the short session id.
+    expect(m.all('restore-failure-disambiguator')).toHaveLength(3);
     // The full reason is never clipped.
     for (const r of m.tree.root.findAll((x) => x.props.testID === 'restore-failure-reason' && x.type === Text)) {
       expect(r.props.numberOfLines).toBeUndefined();

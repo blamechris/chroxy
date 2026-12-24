@@ -33,6 +33,16 @@ name: Folder trust banner, review and trust round trip
 - tapOn:
     id: "chat-send-button"
 
+# #9906: on a phone this strip and the plain-ws:// LAN warning are two notices, so
+# they fold into the notices bar. Wait for the bar (skipped where there is none) and
+# expand it; it stays expanded for this session while the strip changes below.
+- extendedWaitUntil:
+    visible:
+      id: "session-notices-expand"
+    timeout: 10000
+    optional: true
+- runFlow: setup/expand-session-notices.yaml
+
 # Untrusted: the strip appears with Review.
 - extendedWaitUntil:
     visible:

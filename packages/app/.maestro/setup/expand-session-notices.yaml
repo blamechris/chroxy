@@ -1,0 +1,18 @@
+appId: com.blamechris.chroxy
+name: Expand the session notices bar if it is folded (#9906)
+---
+# #9906: on a phone, more than one notice above the chat folds into a one-line bar
+# (`session-notices-bar`); the items stay mounted but zero-height until it is tapped.
+# A flow that asserts an item inside the chrome runs this first. The tap is
+# conditional: with a single notice there is no bar and the item renders inline.
+#
+# Note for callers: the mock connection is plain ws://, so the unencrypted-LAN
+# warning is one notice already, and any second notice (the folder-trust strip, a
+# server error) folds both.
+- runFlow:
+    when:
+      visible:
+        id: "session-notices-expand"
+    commands:
+      - tapOn:
+          id: "session-notices-expand"

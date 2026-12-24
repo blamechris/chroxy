@@ -137,3 +137,87 @@ describe('providerPlaceholderName rejects non-registry ids (#9909)', () => {
     expect(providerPlaceholderName('claude-sdk')!.length).toBeLessThanOrEqual(24);
   });
 });
+
+import { chatShare, MODE_ROW_PADDING, NOTICES_BAR_HEIGHT, NOTICES_BAR_HIT_SLOP_TOP } from '../sessionChromeLayout';
+
+/**
+ * #9906 / #9911 — the chat's share of the screen with the chrome folded into the notices
+ * bar. Fixed regions, top to bottom: status bar + header, session tab row, view-mode row,
+ * composer, bottom inset.
+ *
+ *  - 402x874 (iPhone 16 Pro): measured by the simulator smoke of #9915 + #9916.
+ *  - 411x914 and 360x800 (Android, edge-to-edge): derived, with assumptions: status bar 24,
+ *    native-stack header 64 (Material 3), tab row 46 and view-mode row 62 and composer 64
+ *    as measured on iOS (same styles), gesture-navigation inset 24 (bottomPadding is
+ *    max(inset, 12)).
+ *  - 375x667 (iPhone SE): status bar 20, header 44, no home indicator (bottomPadding 12).
+ */
+const MEASURED_402 = [100, 46, 62, 64, 34];
+const ANDROID_GESTURE = [24 + 64, 46, 62, 64, 24];
+const ANDROID_3_BUTTON = [24 + 64, 46, 62, 64, 48];
+const IPHONE_SE = [20 + 44, 46, 62, 64, 12];
+
+describe('chat budget with the notices bar (#9906)', () => {
+  it('reproduces the measured smoke before the bar: a 232pt chrome left 336pt (38.4%)', () => {
+    const { chat, share } = chatShare({ screenHeight: 874, fixedHeights: MEASURED_402, chromeHeight: 232 });
+    expect(chat).toBe(336);
+    expect(share).toBeCloseTo(0.384, 3);
+  });
+
+  it.each([
+    ['402x874 measured', 874, MEASURED_402, 532],
+    ['411x914 Android, gesture navigation', 914, ANDROID_GESTURE, 594],
+    ['360x800 Android, gesture navigation', 800, ANDROID_GESTURE, 480],
+  ])('%s: the chat gets at least 60%% of the screen', (_name, screenHeight, fixedHeights, expectedChat) => {
+    const { chat, share } = chatShare({ screenHeight, fixedHeights, chromeHeight: NOTICES_BAR_HEIGHT });
+    expect(chat).toBe(expectedChat);
+    expect(share).toBeGreaterThanOrEqual(0.6);
+  });
+
+  // Flagged, not met: these need height from outside the chrome (see the PR notes).
+  it.each([
+    ['360x800 Android, 3-button navigation', 800, ANDROID_3_BUTTON, 456, 24],
+    ['375x667 iPhone SE', 667, IPHONE_SE, 383, 17.2],
+  ])('%s: short of 60%% by the stated amount', (_name, screenHeight, fixedHeights, expectedChat, shortBy) => {
+    const { chat, share } = chatShare({ screenHeight, fixedHeights, chromeHeight: NOTICES_BAR_HEIGHT });
+    expect(chat).toBe(expectedChat);
+    expect(share).toBeLessThan(0.6);
+    expect(screenHeight * 0.6 - chat).toBeCloseTo(shortBy, 1);
+  });
+
+  it('a 44pt bar instead (no hit slop) would miss 60% on the measured phone', () => {
+    // Why the bar is 36pt and borrows 8pt of hit area from the padding above it.
+    expect(chatShare({ screenHeight: 874, fixedHeights: MEASURED_402, chromeHeight: 44 }).share).toBeLessThan(0.6);
+  });
+
+  it('reaches a 44pt tap target through the view-mode row padding only', () => {
+    expect(NOTICES_BAR_HEIGHT + NOTICES_BAR_HIT_SLOP_TOP).toBeGreaterThanOrEqual(44);
+    expect(NOTICES_BAR_HIT_SLOP_TOP).toBeLessThanOrEqual(MODE_ROW_PADDING);
+  });
+
+  it('gives no chat to a screen that is not measured, and never a negative height', () => {
+    expect(chatShare({ screenHeight: 0, fixedHeights: MEASURED_402, chromeHeight: 36 })).toEqual({ chat: 0, share: 0 });
+    expect(chatShare({ screenHeight: 200, fixedHeights: MEASURED_402, chromeHeight: 36 }).chat).toBe(0);
+  });
+});
+
+import { chromeRegionMaxHeight } from '../sessionChromeLayout';
+
+describe('chromeRegionMaxHeight (#9906)', () => {
+  it('keeps bar + region within the keyboard-open cap (#8236 / #8902)', () => {
+    const cap = chromeMaxHeight({ containerHeight: 800, keyboardHeight: 300, bottomPadding: 300 })!; // 200
+    expect(chromeRegionMaxHeight(cap, NOTICES_BAR_HEIGHT)).toBe(164);
+    expect(chromeRegionMaxHeight(cap, NOTICES_BAR_HEIGHT)! + NOTICES_BAR_HEIGHT).toBeLessThanOrEqual(cap);
+  });
+
+  it('keeps bar + region within the keyboard-hidden cap, and leaves it alone without a bar', () => {
+    const cap = chromeMaxHeight({ containerHeight: 774, keyboardHeight: 0, bottomPadding: 34 })!; // 232
+    expect(chromeRegionMaxHeight(cap, NOTICES_BAR_HEIGHT)).toBe(196);
+    expect(chromeRegionMaxHeight(cap, 0)).toBe(cap);
+  });
+
+  it('never goes negative, and stays uncapped while the container is unmeasured', () => {
+    expect(chromeRegionMaxHeight(20, NOTICES_BAR_HEIGHT)).toBe(0);
+    expect(chromeRegionMaxHeight(undefined, NOTICES_BAR_HEIGHT)).toBeUndefined();
+  });
+});
