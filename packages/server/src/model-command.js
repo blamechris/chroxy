@@ -4,15 +4,21 @@
  * Claude Code treats a `/model <id>` prompt as a local command: it switches the
  * model of THAT process only and answers "Set model to ... for this session
  * only". Chroxy starts every turn with `--model <the session's model>` (the SDK
- * provider spawns a fresh query per turn; the CLI provider respawns on a model
- * change), so the switch was reported while the next turn ran on the old model
- * and the header never moved.
+ * provider passes `options.model` to each query; the CLI provider respawns its
+ * process with the new model on `setModel`), so the switch was reported while
+ * the next turn ran on the old model and the header never moved.
  *
  * The input handler therefore applies a typed `/model <id>` to the session the
- * way the model picker does (same validation, `setModel`, `model_changed`), and
- * forwards `/model <the applied id>` so the turn's reply names the model the
- * session now runs. The SDK provider refuses any other `/model <id>` that would
- * reach Claude Code (see `modelCommandMismatch`).
+ * way the model picker does (same validation, `setModel`, `model_changed`) and
+ * sends NOTHING to the provider: neither provider needs Claude Code to hear the
+ * command for the next turn to use the new model, and a prompt that is not
+ * exactly the bare command (a skills prefix on the first message, selected
+ * context, a continuation transcript, attachments) would be a billed model turn
+ * about the text "/model ...". The person is told through `model_changed` (the
+ * header and session chip) and a system notice in the session's history.
+ *
+ * The providers refuse any `/model <id>` that still reaches them naming a model
+ * other than the session's (`BaseSession._refuseMismatchedModelCommand`).
  *
  * Only a provider with `static nativeModelCommand = true` is handled: one that
  * runs Claude Code, where the prompt would otherwise be a local switch.
@@ -71,8 +77,10 @@ export function modelCommandMismatch(prompt, sessionModel, resolveModelId) {
   return MODEL_COMMAND_USE_PICKER
 }
 
+// Reached only by a `/model` the input handler did not apply (another route), so
+// it never tells the person to type the command they may just have typed.
 export const MODEL_COMMAND_USE_PICKER =
-  'The /model command was not sent: it would switch the model for one reply only. Pick the model from the model list, or type /model <id> in this session\'s chat.'
+  'The /model command was not sent to Claude Code: it would switch the model for one reply only, not for this session. Change the model from the model list.'
 
 /**
  * The reply for a `/model` argument that is not one model id.

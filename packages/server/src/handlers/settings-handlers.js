@@ -132,6 +132,7 @@ function getProviderAllowedModels(providerName, config) {
  * overlay short id (#9139), the trimmed id on an unrestricted provider (#5418),
  * the request unchanged otherwise. `entry` null is the legacy single-session
  * case: a globally allowed id succeeds and there is nothing to apply it to.
+ * `config` is read only when `entry` is set; a caller with no entry passes none.
  *
  * @param {{ entry: object|null, model: string, config?: object, clientId: string, sessionId: string|null }} req
  * @returns {{ ok: true, model: string } | { ok: false, code: string, message: string }}
@@ -265,11 +266,16 @@ function handleSetModel(ws, client, msg, ctx) {
   }
 
   const modelSessionId = msg.sessionId || client.activeSessionId
+  // The session resolution is this handler's gate: it returns null for a bound
+  // client (an agent principal included) naming another session. With no entry,
+  // nothing past it may read the host's services (the principal never table
+  // checks that), so the config is read only for a resolved session, where the
+  // decision below is the only reader of it.
   const entry = resolveSession(ctx, msg, client)
   const decision = resolveModelChangeRequest({
     entry,
     model: msg.model,
-    config: ctx.services?.config,
+    config: entry ? ctx.services?.config : undefined,
     clientId: client.id,
     sessionId: modelSessionId,
   })

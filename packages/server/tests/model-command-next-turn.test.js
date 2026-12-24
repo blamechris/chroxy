@@ -3,23 +3,30 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { EventEmitter } from 'node:events'
+import { Writable, Readable } from 'node:stream'
 import { SdkSession } from '../src/sdk-session.js'
-import { inputHandlers } from '../src/handlers/input-handlers.js'
+import { CliSession } from '../src/cli-session.js'
+import { SessionManager } from '../src/session-manager.js'
+import { inputHandlers, handleTypedModelCommand } from '../src/handlers/input-handlers.js'
 import { resetModels } from '../src/models.js'
+import { MODEL_COMMAND_USE_PICKER } from '../src/model-command.js'
 import { createSpy, createMockSession, nsCtx } from './test-helpers.js'
+import { principalClient } from './principal-test-helpers.js'
 
 /**
- * #9912: `/model <id>` typed into a Claude Code (SDK) session.
+ * #9912: `/model <id>` typed into a Claude Code (SDK / CLI) session.
  *
  * Before: the prompt went to Claude Code, which switched the model of that one
  * query's process and answered "Set model to ... for this session only"; the
  * next turn's query() was started with `options.model` = the session's pinned
  * model again, and the header never moved.
  *
- * The contract pinned here: after a `/model <id>` turn, the NEXT query's
- * `options.model` is the new id (and the header was told), or the command was
- * refused and nothing reached Claude Code. A REAL SdkSession behind the REAL
- * input handler; only `query()` is replaced.
+ * The contract pinned here: a typed `/model <id>` is applied to the session
+ * (stored model, `model_changed`, an accepted ack) and NOTHING reaches the
+ * provider, so it is never a model turn; the NEXT query's `options.model` is the
+ * new id. Or it is refused before anything changes. A REAL SdkSession behind the
+ * REAL input handler; only `query()` is replaced.
  */
 
 const tmp = mkdtempSync(join(tmpdir(), 'model-command-next-turn-'))
@@ -55,71 +62,123 @@ function sdkSession(model) {
     prompts.push(prompt)
     return send(prompt, attachments, options)
   }
+  const setModel = session.setModel.bind(session)
+  const setModelCalls = []
+  session.setModel = (m) => { setModelCalls.push(m); return setModel(m) }
   const errors = []
   session.on('error', (e) => errors.push(e))
-  return { session, queries, prompts, errors }
+  return { session, queries, prompts, errors, setModelCalls }
 }
 
-function makeCtx(entry) {
+function makeCtx(entry, smOver = {}) {
   const sessions = new Map([['s1', entry]])
   const sent = []
   const toSession = []
+  const peers = []
+  const recorded = []
+  const notices = []
+  const checkpoints = []
   const ctx = nsCtx({
     send: createSpy((_ws, msg) => { sent.push(msg) }),
-    broadcast: createSpy(),
+    broadcast: createSpy((msg) => { peers.push(msg) }),
     broadcastToSession: createSpy((sid, msg) => { toSession.push({ sid, msg }) }),
     updatePrimary: createSpy(),
     getPrimary: () => undefined,
     sessionManager: {
       getSession: (id) => sessions.get(id),
       isBudgetPaused: () => false,
-      recordUserInput: createSpy(),
+      recordUserInput: createSpy((sid, text, messageId) => { recorded.push({ sid, text, messageId }) }),
       touchActivity: createSpy(),
       getHistoryCount: () => 0,
+      recordSessionNotice: createSpy((sid, content) => { notices.push(content); return true }),
+      ...smOver,
     },
-    checkpointManager: { createCheckpoint: createSpy(async () => {}) },
+    checkpointManager: { createCheckpoint: createSpy(async (cp) => { checkpoints.push(cp) }) },
   })
-  return { ctx, sent, toSession }
+  return { ctx, sent, toSession, peers, recorded, notices, checkpoints }
 }
 
 const client = () => ({ id: 'client-1', activeSessionId: 's1', clientCapabilities: new Set(['input_context_v1']) })
 let idSeq = 0
-const input = (data) => ({ data, sessionId: 's1', clientMessageId: `cmid-${++idSeq}` })
+const input = (data, over = {}) => ({ data, sessionId: 's1', clientMessageId: `cmid-${++idSeq}`, ...over })
 const acks = (sent) => sent.filter((m) => m.type === 'input_ack')
 const modelChanged = (toSession) => toSession.filter(({ msg }) => msg.type === 'model_changed').map(({ msg }) => msg.model)
 
-describe('#9912 /model in a Claude Code (SDK) session: the next turn runs the model the header shows', () => {
+describe('#9912 /model in a Claude Code (SDK) session: applied to the session, never a model turn', () => {
   beforeEach(() => resetModels())
   afterEach(() => resetModels())
 
   for (const typed of ['claude-opus-5-6', 'opus-5-6']) {
-    it(`/model ${typed}: applied to the session; the /model turn and the next turn both query claude-opus-5-6`, async () => {
+    it(`/model ${typed}: stored and announced, nothing sent; the next turn queries claude-opus-5-6`, async () => {
       const { session, queries, prompts } = sdkSession('claude-sonnet-5-5')
-      const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+      // A session with a resume id would get a pre-turn checkpoint for a real turn.
+      session._sdkSessionId = 'resume-1'
+      const { ctx, sent, toSession, peers, recorded, notices, checkpoints } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
 
-      await inputHandlers.input({}, client(), input(`/model ${typed}`), ctx)
-      await until(() => queries.length === 1 && !session.isRunning)
+      const msg = input(`/model ${typed}`)
+      await inputHandlers.input({}, client(), msg, ctx)
       assert.equal(session.model, 'claude-opus-5-6', 'the session stores the model')
       assert.deepEqual(modelChanged(toSession), ['opus-5-6'], 'the header was told, once')
-      assert.equal(prompts[0], '/model claude-opus-5-6', 'Claude Code is told the id the session now runs')
-      assert.equal(queries[0].options.model, 'claude-opus-5-6')
+      assert.deepEqual(prompts, [], 'nothing reached the provider')
+      assert.equal(queries.length, 0, 'no query ran: not a model turn')
+      assert.equal(checkpoints.length, 0, 'no pre-turn checkpoint for a command that runs no turn')
+      const [ack] = acks(sent)
+      assert.deepEqual(
+        { status: ack.status, delivery: ack.delivery, retrySafe: ack.retrySafe, reason: ack.reason },
+        { status: 'accepted', delivery: 'not_dispatched', retrySafe: false, reason: 'model_command_applied' },
+      )
+      assert.ok(/claude-opus-5-6/.test(ack.message), ack.message)
+      // History and every other client get what was typed, under one id.
+      assert.deepEqual(recorded.map((r) => r.text), [`/model ${typed}`])
+      const echo = peers.find((m) => m.type === 'user_input')
+      assert.equal(echo?.text, `/model ${typed}`)
+      assert.equal(echo?.messageId, recorded[0].messageId)
+      assert.equal(recorded[0].messageId, msg.clientMessageId)
+      assert.equal(notices.length, 1)
+      assert.ok(/Model set to claude-opus-5-6/.test(notices[0]), notices[0])
+      assert.equal(sent.filter((m) => m.type === 'session_error').length, 0)
 
       await inputHandlers.input({}, client(), input('hello'), ctx)
-      await until(() => queries.length === 2 && !session.isRunning)
-      assert.equal(queries[1].options.model, 'claude-opus-5-6', 'the NEXT query runs the new model')
-      assert.ok(acks(sent).every((a) => a.status === 'accepted'), JSON.stringify(acks(sent)))
+      await until(() => queries.length === 1 && !session.isRunning)
+      assert.equal(checkpoints.length, 1, 'control: a real turn on the same session does get its checkpoint')
+      assert.equal(queries[0].options.model, 'claude-opus-5-6', 'the NEXT query runs the new model')
+      assert.equal(prompts.at(-1), 'hello')
       session.destroy()
     })
   }
 
-  it('an id the session cannot use is refused with a reason; nothing is sent and the next turn keeps the model the header shows', async () => {
-    const { session, queries, prompts } = sdkSession('claude-sonnet-5-5')
+  it('the session\'s own model: accepted, nothing changes and nothing is announced as a change', async () => {
+    const { session, prompts } = sdkSession('claude-opus-5-6')
+    const { ctx, sent, toSession, notices } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+    await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
+    assert.deepEqual(prompts, [])
+    assert.deepEqual(modelChanged(toSession), [])
+    assert.equal(acks(sent)[0].status, 'accepted')
+    assert.ok(/already uses claude-opus-5-6/.test(notices[0]), notices[0])
+    session.destroy()
+  })
+
+  it('a retransmit of an applied /model is a duplicate, not uncertain, and applies nothing twice', async () => {
+    const { session, setModelCalls } = sdkSession('claude-sonnet-5-5')
     const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+    const msg = input('/model claude-opus-5-6')
+    await inputHandlers.input({}, client(), msg, ctx)
+    await inputHandlers.input({}, client(), { ...msg }, ctx)
+    assert.deepEqual(acks(sent).map((a) => a.status), ['accepted', 'duplicate'])
+    assert.equal(setModelCalls.length, 1)
+    assert.deepEqual(modelChanged(toSession), ['opus-5-6'])
+    session.destroy()
+  })
+
+  it('an id the session cannot use is refused with a reason; nothing changes and the next turn keeps the model', async () => {
+    const { session, queries, prompts } = sdkSession('claude-sonnet-5-5')
+    const { ctx, sent, toSession, recorded } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
 
     await inputHandlers.input({}, client(), input('/model claude-opus-9-9'), ctx)
     assert.equal(prompts.length, 0, 'nothing reached the provider')
     assert.equal(session.model, 'claude-sonnet-5-5')
     assert.deepEqual(modelChanged(toSession), [])
+    assert.deepEqual(recorded, [], 'a refused command is not history')
     const error = sent.find((m) => m.type === 'session_error')
     assert.ok(error && /claude-opus-9-9/.test(error.message) && /model list/.test(error.message), JSON.stringify(error))
     const [ack] = acks(sent)
@@ -135,10 +194,7 @@ describe('#9912 /model in a Claude Code (SDK) session: the next turn runs the mo
   })
 
   it('an argument that is not one model id is refused before any lookup or setModel', async () => {
-    const { session, prompts } = sdkSession('claude-sonnet-5-5')
-    const setModel = session.setModel.bind(session)
-    const setModelCalls = []
-    session.setModel = (m) => { setModelCalls.push(m); return setModel(m) }
+    const { session, prompts, setModelCalls } = sdkSession('claude-sonnet-5-5')
     const { ctx, sent } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
 
     await inputHandlers.input({}, client(), input('/model --dangerously-skip-permissions'), ctx)
@@ -149,6 +205,83 @@ describe('#9912 /model in a Claude Code (SDK) session: the next turn runs the mo
     session.destroy()
   })
 
+  it('with an attachment or selected context: refused, nothing changed and nothing dropped silently', async () => {
+    for (const extra of [
+      { attachments: [{ type: 'image', mediaType: 'image/png', data: 'iVBORw0KGgo=', name: 'a.png' }] },
+      { context: { version: 1, items: [{
+        id: 'c1', kind: 'text', lifetime: 'one_turn', mediaType: 'text/plain', sizeBytes: 18,
+        provenance: { source: 'clipboard' }, content: { type: 'text', text: 'some selected text' },
+      }] } },
+    ]) {
+      const { session, prompts, setModelCalls } = sdkSession('claude-sonnet-5-5')
+      const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+      await inputHandlers.input({}, client(), input('/model claude-opus-5-6', extra), ctx)
+      const [ack] = acks(sent)
+      assert.equal(ack?.reason, 'model_command_with_attachments', JSON.stringify(sent))
+      assert.equal(ack.status, 'rejected')
+      assert.equal(ack.retrySafe, true)
+      assert.deepEqual(setModelCalls, [])
+      assert.equal(session.model, 'claude-sonnet-5-5')
+      assert.deepEqual(modelChanged(toSession), [])
+      assert.deepEqual(prompts, [])
+      assert.ok(sent.some((m) => m.type === 'session_error' && /on its own/.test(m.message)))
+      session.destroy()
+    }
+  })
+
+  it('while another input\'s continuation-seed claim is open: refused, and nothing changes', async () => {
+    const { session, prompts, setModelCalls } = sdkSession('claude-sonnet-5-5')
+    const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp }, {
+      continuationSeedClaimPending: () => true,
+    })
+    await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
+    assert.equal(acks(sent)[0].reason, 'continuation_seed_pending')
+    assert.equal(acks(sent)[0].retrySafe, true)
+    assert.deepEqual(setModelCalls, [])
+    assert.equal(session.model, 'claude-sonnet-5-5')
+    assert.deepEqual(modelChanged(toSession), [])
+    assert.deepEqual(prompts, [])
+    session.destroy()
+  })
+
+  // Each state in which a turn is running or already lined up: a model change now
+  // would apply to messages queued under the model the header showed.
+  const pendingStates = [
+    ['a turn is running', (s) => { s._isBusy = true }, (s) => { s._isBusy = false }],
+    ['a finished turn is still draining', (s) => { s._drainingTurn = { busyClearedAt: 1 } }, (s) => { s._drainingTurn = null }],
+    ['a follow-up waits in the outgoing queue', (s) => { s._outgoingQueue.push({ prompt: 'queued', sendOptions: {} }) }, (s) => { s._outgoingQueue.length = 0 }],
+    ['a dequeued follow-up has not started yet', (s) => { s._dequeuesInFlight = 1 }, (s) => { s._dequeuesInFlight = 0 }],
+  ]
+  for (const [label, enter, leave] of pendingStates) {
+    it(`${label}: refused model_command_busy, nothing changes`, async () => {
+      const { session, prompts, setModelCalls } = sdkSession('claude-sonnet-5-5')
+      const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+      enter(session)
+      assert.equal(session.hasTurnWorkPending(), true, 'the session reports the pending work')
+      await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
+      leave(session)
+      assert.equal(acks(sent)[0]?.reason, 'model_command_busy', JSON.stringify(sent))
+      assert.deepEqual(setModelCalls, [], 'setModel never ran')
+      assert.equal(session.model, 'claude-sonnet-5-5')
+      assert.deepEqual(modelChanged(toSession), [])
+      assert.deepEqual(prompts, [])
+      assert.equal(session.hasTurnWorkPending(), false, 'control: idle again')
+      session.destroy()
+    })
+  }
+
+  for (const provider of [undefined, 'no-such-provider']) {
+    it(`entry provider ${provider === undefined ? 'missing' : 'unresolvable'}: the session class decides, so it is applied, not sent`, async () => {
+      const { session, prompts } = sdkSession('claude-sonnet-5-5')
+      const { ctx, sent } = makeCtx({ session, provider, name: 'S', cwd: tmp })
+      await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
+      assert.deepEqual(prompts, [])
+      assert.equal(session.model, 'claude-opus-5-6')
+      assert.equal(acks(sent)[0].status, 'accepted')
+      session.destroy()
+    })
+  }
+
   it('a /model that reaches the SDK session by another route is refused there, and the next turn keeps the session model', async () => {
     const { session, queries, errors } = sdkSession('claude-sonnet-5-5')
     const admissions = []
@@ -156,6 +289,7 @@ describe('#9912 /model in a Claude Code (SDK) session: the next turn runs the mo
     assert.equal(queries.length, 0, 'Claude Code never saw it')
     assert.equal(session.model, 'claude-sonnet-5-5')
     assert.equal(errors.at(-1)?.code, 'model_command_refused')
+    assert.equal(errors.at(-1)?.message, MODEL_COMMAND_USE_PICKER)
     assert.deepEqual(
       { status: admissions.at(-1)?.status, delivery: admissions.at(-1)?.delivery, retrySafe: admissions.at(-1)?.retrySafe },
       { status: 'rejected', delivery: 'not_dispatched', retrySafe: true },
@@ -169,11 +303,140 @@ describe('#9912 /model in a Claude Code (SDK) session: the next turn runs the mo
   })
 })
 
+describe('#9912 an agent principal cannot change a model with a typed /model', () => {
+  beforeEach(() => resetModels())
+  afterEach(() => resetModels())
+
+  it('the real input handler refuses a principal before the /model step: model unchanged, no model_changed', async () => {
+    const { session, prompts, setModelCalls } = sdkSession('claude-sonnet-5-5')
+    const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+    const principal = principalClient({ activeSessionId: 's1', subscribedSessionIds: new Set(['s1']) })
+    await inputHandlers.input({}, principal, input('/model claude-opus-5-6'), ctx)
+    assert.deepEqual(setModelCalls, [])
+    assert.equal(session.model, 'claude-sonnet-5-5')
+    assert.deepEqual(modelChanged(toSession), [])
+    assert.deepEqual(prompts, [])
+    assert.ok(sent.some((m) => m.code === 'scope_denied'), JSON.stringify(sent))
+    session.destroy()
+  })
+
+  it('the /model step refuses a principal on its own, before setModel', () => {
+    const { session, setModelCalls } = sdkSession('claude-sonnet-5-5')
+    const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+    const principal = principalClient({ activeSessionId: 's1', subscribedSessionIds: new Set(['s1']) })
+    const handled = handleTypedModelCommand({}, principal, { clientMessageId: 'c1' }, ctx, {
+      entry: { session, provider: 'claude-sdk' }, sessionId: 's1', text: '/model claude-opus-5-6',
+      inputRecord: null, attachmentCount: 0, contextCount: 0,
+    })
+    assert.equal(handled, true)
+    assert.deepEqual(setModelCalls, [])
+    assert.equal(session.model, 'claude-sonnet-5-5')
+    assert.deepEqual(modelChanged(toSession), [])
+    assert.ok(sent.some((m) => m.type === 'session_error' && /cannot change the session's model/.test(m.message)))
+    // Positive control: the same call for a host client applies it.
+    assert.equal(handleTypedModelCommand({}, client(), { clientMessageId: 'c2' }, ctx, {
+      entry: { session, provider: 'claude-sdk' }, sessionId: 's1', text: '/model claude-opus-5-6',
+      inputRecord: null, attachmentCount: 0, contextCount: 0,
+    }), true)
+    assert.equal(session.model, 'claude-opus-5-6')
+    session.destroy()
+  })
+})
+
+// The CLI provider keeps one process; setModel respawns it with the new model
+// (`_onModelChanged` -> `_killAndRespawn('model_switch')`), so it needs no
+// forwarded `/model` either.
+const cliSessions = []
+afterEach(() => {
+  for (const s of cliSessions) {
+    s._child = null
+    try { const r = s.destroy(); if (r && typeof r.catch === 'function') r.catch(() => {}) } catch {}
+  }
+  cliSessions.length = 0
+})
+
+function cliSession(model) {
+  const session = new CliSession({ cwd: tmp, model })
+  cliSessions.push(session)
+  const respawns = []
+  session._killAndRespawn = (reason) => { respawns.push({ reason, model: session.model }) }
+  const writes = []
+  const child = new EventEmitter()
+  child.stdin = new Writable({ write(chunk, _enc, cb) { writes.push(String(chunk)); cb() } })
+  child.stdout = new Readable({ read() {} })
+  child.stderr = new Readable({ read() {} })
+  child.pid = 1
+  child.kill = () => true
+  session._child = child
+  session._processReady = true
+  const errors = []
+  session.on('error', (e) => errors.push(e))
+  return { session, respawns, writes, errors }
+}
+
+describe('#9912 /model in a Claude Code (CLI) session', () => {
+  beforeEach(() => resetModels())
+  afterEach(() => resetModels())
+
+  it('applied by respawning the process on the new model; nothing is written to it', async () => {
+    const { session, respawns, writes } = cliSession('claude-sonnet-5-5')
+    const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-cli', name: 'S', cwd: tmp })
+    await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
+    assert.equal(session.model, 'claude-opus-5-6')
+    assert.deepEqual(respawns, [{ reason: 'model_switch', model: 'claude-opus-5-6' }])
+    assert.deepEqual(writes, [], 'no stdin write: not a model turn')
+    assert.equal(session._pendingQueue.length, 0)
+    assert.deepEqual(modelChanged(toSession), ['opus-5-6'])
+    assert.equal(acks(sent)[0].status, 'accepted')
+  })
+
+  it('a prompt parked in the startup queue counts as pending: refused, nothing changes', async () => {
+    const { session, respawns } = cliSession('claude-sonnet-5-5')
+    session._pendingQueue.push({ prompt: 'parked', attachments: undefined, options: {} })
+    const { ctx, sent } = makeCtx({ session, provider: 'claude-cli', name: 'S', cwd: tmp })
+    await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
+    assert.equal(acks(sent)[0].reason, 'model_command_busy')
+    assert.equal(session.model, 'claude-sonnet-5-5')
+    assert.deepEqual(respawns, [])
+    session._pendingQueue.length = 0
+  })
+
+  for (const busy of [false, true]) {
+    it(`a /model naming another model that reaches sendMessage by another route is refused${busy ? ' (even mid-turn, before queueing)' : ''}`, async () => {
+      const { session, writes, errors } = cliSession('claude-sonnet-5-5')
+      session._isBusy = busy
+      const admissions = []
+      await session.sendMessage('/model claude-opus-5-6', [], { onInputAdmission: (a) => admissions.push(a) })
+      session._isBusy = false
+      assert.deepEqual(writes, [])
+      assert.equal(session.outgoingQueueLength, 0, 'not queued')
+      assert.equal(session._pendingQueue.length, 0)
+      assert.equal(session.model, 'claude-sonnet-5-5')
+      assert.equal(errors.at(-1)?.code, 'model_command_refused')
+      assert.ok(!/type \/model/.test(errors.at(-1)?.message), 'never tells the person to type the command again')
+      assert.deepEqual(
+        { status: admissions.at(-1)?.status, delivery: admissions.at(-1)?.delivery, retrySafe: admissions.at(-1)?.retrySafe, reason: admissions.at(-1)?.reason },
+        { status: 'rejected', delivery: 'not_dispatched', retrySafe: true, reason: 'model_command_refused' },
+      )
+    })
+  }
+
+  it('control: an ordinary prompt and a /model naming the session\'s own model are written', async () => {
+    const { session, writes } = cliSession('claude-sonnet-5-5')
+    await session.sendMessage('hello', [], {})
+    assert.equal(writes.length, 1)
+    session._isBusy = false
+    await session.sendMessage('/model claude-sonnet-5-5', [], {})
+    assert.equal(writes.length, 2)
+    session._isBusy = false
+  })
+})
+
 describe('#9912 /model refusals and pass-through in the input handler', () => {
   beforeEach(() => resetModels())
   afterEach(() => resetModels())
 
-  it('mid-turn: refused (not queued), so later queued messages cannot run on a model the header never showed', async () => {
+  it('a session without hasTurnWorkPending still refuses when setModel reports busy', async () => {
     const session = createMockSession()
     session._isBusy = true
     const { ctx, sent, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
@@ -199,5 +462,43 @@ describe('#9912 /model refusals and pass-through in the input handler', () => {
     await inputHandlers.input({}, client(), input('/model'), ctx)
     assert.equal(session.setModel.callCount, 0)
     assert.equal(session.sendMessage.lastCall[0], '/model')
+  })
+})
+
+describe('#9912 SessionManager surfaces the typed /model path reads', () => {
+  const managers = []
+  afterEach(() => {
+    for (const m of managers) { try { m.destroyAll() } catch { /* ignore */ } }
+    managers.length = 0
+  })
+  const newMgr = () => {
+    const m = new SessionManager({ skipPreflight: true, maxSessions: 4, defaultCwd: tmp, stateFilePath: stateFile(), persistDebounceMs: 10 })
+    managers.push(m)
+    return m
+  }
+
+  it('continuationSeedClaimPending: true only while a claim is open and fresh; it never claims', () => {
+    const sm = newMgr()
+    assert.equal(sm.continuationSeedClaimPending('s1'), false, 'no seed')
+    sm._continuationSeeds.set('s1', { seed: {}, claimed: false, claimedAt: 0, token: null })
+    assert.equal(sm.continuationSeedClaimPending('s1'), false, 'owed but unclaimed')
+    assert.equal(sm._continuationSeeds.get('s1').claimed, false, 'asking did not claim it')
+    Object.assign(sm._continuationSeeds.get('s1'), { claimed: true, claimedAt: Date.now(), token: 't' })
+    assert.equal(sm.continuationSeedClaimPending('s1'), true, 'claimed and unsettled')
+    sm._continuationSeeds.get('s1').claimedAt = Date.now() - 24 * 60 * 60 * 1000
+    assert.equal(sm.continuationSeedClaimPending('s1'), false, 'a stale claim counts as consumed elsewhere')
+  })
+
+  it('recordSessionNotice: a system message in history and live; false for an unknown session', () => {
+    const sm = newMgr()
+    const id = sm.createSession({ cwd: tmp, provider: 'claude-sdk', model: 'claude-sonnet-5-5' })
+    const live = []
+    sm.on('session_event', (e) => { if (e.sessionId === id && e.event === 'message') live.push(e.data) })
+    assert.equal(sm.recordSessionNotice(id, 'Model set to claude-opus-5-6 for this session. The next turn uses it.'), true)
+    const notes = sm.getHistory(id).filter((m) => m.messageType === 'system' && /Model set to claude-opus-5-6/.test(m.content))
+    assert.equal(notes.length, 1)
+    assert.equal(live.length, 1)
+    assert.equal(live[0].type, 'system')
+    assert.equal(sm.recordSessionNotice('0'.repeat(32), 'x'), false)
   })
 })

@@ -326,26 +326,37 @@ function buildInputConflictError(sessionId, clientMessageId, message = INPUT_CON
   return err
 }
 
+// #8866: the refusal while another input's continuation-seed claim is open. A
+// typed `/model` (#9912) is refused with the same words for the same state.
+const SEED_PENDING_MESSAGE = 'The first message of this continued session is still being delivered. Wait for it to be accepted, then send again.'
+
 /**
- * #9912: handle a typed `/model <id>` for a session whose provider runs Claude
- * Code (`nativeModelCommand`). See model-command.js for why.
+ * #9912: a typed `/model <id>` in a session whose provider runs Claude Code
+ * (`nativeModelCommand`; see model-command.js for why). It is a SETTING, not a
+ * prompt: it is applied to the session the way the model picker applies one
+ * (`resolveModelChangeRequest`, `setModel`, `model_changed`) and NOTHING is sent
+ * to the provider, so it can never become a model turn. Every refusal runs
+ * before `setModel`, so either the model changed and the ack says accepted, or
+ * nothing changed and the ack is a retry-safe rejection.
  *
- * @returns {string|null|false} the text to forward instead of the typed one
- *   (`/model <applied id>`); null when the input is not such a command (send it
- *   as typed); false when the command was refused and the caller must stop.
+ * @returns {boolean} true when the input was such a command and has been
+ *   answered (applied or refused); false when it is not one (send it as typed).
  */
-function applyTypedModelCommand(ws, client, ctx, { entry, sessionId, text, inputRecord }) {
+export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId, text, inputRecord, attachmentCount, contextCount }) {
   const parsed = parseModelCommand(text)
   // A bare `/model` only reports the current model; Claude Code answers it.
-  if (!parsed || parsed.arg === null) return null
+  if (!parsed || parsed.arg === null) return false
   let ProviderClass = null
   try {
     ProviderClass = entry.provider ? getProvider(entry.provider) : null
   } catch {
     ProviderClass = null
   }
-  if (!handlesNativeModelCommand(ProviderClass)) return null
+  // No provider name, or one that does not resolve: the session's own class says.
+  if (!ProviderClass) ProviderClass = entry.session?.constructor ?? null
+  if (!handlesNativeModelCommand(ProviderClass)) return false
 
+  const shown = parsed.wellFormed ? parsed.arg : '...'
   const refuse = (reason, message) => {
     // The dashboard restores the draft from a retry-safe rejection but does not
     // render the ack's message, so the reason is also a session error.
@@ -360,10 +371,26 @@ function applyTypedModelCommand(ws, client, ctx, { entry, sessionId, text, input
       })
       releaseInputRequest(ctx, inputRecord)
     }
-    return false
+    return true
   }
 
+  // Changing a model is never an agent principal's (the never table's set-model
+  // rows). handleInput refuses a principal before this runs; this refusal is
+  // its own, so a later principal input path cannot reach setModel through here.
+  if (isPrincipalClient(client)) {
+    return refuse('model_command_refused', `"/model ${shown}" was not applied: this connection cannot change the session's model.`)
+  }
   if (!parsed.wellFormed) return refuse('model_command_invalid', malformedModelCommandMessage(parsed.arg))
+  // Nothing is sent to the provider, so files or selected context sent with the
+  // command would be dropped. Refuse rather than drop them silently.
+  if (attachmentCount > 0 || contextCount > 0) {
+    return refuse('model_command_with_attachments', `"/model ${shown}" was not applied: send /model on its own, without attachments or selected context.`)
+  }
+  // Another input holds this continued session's seed claim and its admission is
+  // still open: change nothing under it.
+  if (ctx.sessions.sessionManager?.continuationSeedClaimPending?.(sessionId) === true) {
+    return refuse('continuation_seed_pending', SEED_PENDING_MESSAGE)
+  }
   const decision = resolveModelChangeRequest({
     entry,
     model: parsed.arg,
@@ -374,15 +401,41 @@ function applyTypedModelCommand(ws, client, ctx, { entry, sessionId, text, input
   if (!decision.ok) {
     return refuse('model_command_refused', `"/model ${parsed.arg}" was not applied: ${decision.message} Pick a model from the model list.`)
   }
-  if (entry.session.setModel(decision.model)) {
-    ;sessionLogger(sessionId).info(`Model change from ${client.id} on session ${sessionId} via /model: ${entry.session.model}`)
-    ctx.transport.broadcastToSession(sessionId, { type: 'model_changed', model: toShortModelId(entry.session.model) })
-  } else if (entry.session.model !== resolveModelId(decision.model)) {
-    // setModel refuses while a turn runs. Not queued: the queued messages
-    // behind it would otherwise run on a model the header has not shown yet.
-    return refuse('model_command_busy', `"/model ${parsed.arg}" was not applied: a turn is running. Send it again when the turn ends, or pick the model from the model list.`)
+  // A running turn, one still draining, or prompts already queued behind it
+  // would run on a model the person did not have when they queued them.
+  const busyMessage = `"/model ${parsed.arg}" was not applied: a turn is running or messages are queued. Send it again when the session is idle, or pick the model from the model list.`
+  if (entry.session.hasTurnWorkPending?.() === true) return refuse('model_command_busy', busyMessage)
+  const changed = entry.session.setModel(decision.model)
+  // setModel also refuses while busy; any other `false` is "already on it".
+  if (!changed && entry.session.model !== resolveModelId(decision.model)) return refuse('model_command_busy', busyMessage)
+
+  // Applied. What the person typed is what history and every other client show.
+  const messageId = resolveUserInputId(msg.clientMessageId)
+  const sm = ctx.sessions.sessionManager
+  sm.recordUserInput(sessionId, text, messageId)
+  sm.touchActivity(sessionId)
+  ctx.transport.updatePrimary(sessionId, client.id)
+  ctx.transport.broadcast(
+    { type: 'user_input', sessionId, clientId: client.id, text, messageId, timestamp: Date.now() },
+    (c) => c.id !== client.id,
+  )
+  const model = entry.session.model
+  if (changed) {
+    ;sessionLogger(sessionId).info(`Model change from ${client.id} on session ${sessionId} via /model: ${model}`)
+    ctx.transport.broadcastToSession(sessionId, { type: 'model_changed', model: toShortModelId(model) })
   }
-  return `/model ${entry.session.model}`
+  const notice = changed
+    ? `Model set to ${model} for this session. The next turn uses it.`
+    : `This session already uses ${model}. Nothing changed.`
+  sm.recordSessionNotice?.(sessionId, notice)
+  if (inputRecord) {
+    // Accepted, and deliberately not dispatched: no turn runs for it.
+    inputRecord.status = 'accepted'
+    inputRecord.delivery = 'not_dispatched'
+    inputRecord.acceptedAt = typeof ctx.now === 'function' ? ctx.now() : Date.now()
+    sendInputAck(ws, ctx, inputRecord, { reason: 'model_command_applied', message: notice })
+  }
+  return true
 }
 
 async function handleInput(ws, client, msg, ctx) {
@@ -633,7 +686,9 @@ async function handleInput(ws, client, msg, ctx) {
   if (reservation.duplicate) {
     const accepted = reservation.record.delivery === 'dispatch_started' ||
       reservation.record.delivery === 'queued' ||
-      reservation.record.delivery === 'evaluation_held'
+      reservation.record.delivery === 'evaluation_held' ||
+      // #9912: an applied typed `/model` (accepted, and nothing to dispatch).
+      (reservation.record.status === 'accepted' && reservation.record.delivery === 'not_dispatched')
     if (accepted) {
       sendInputAck(ws, ctx, { ...reservation.record, status: 'duplicate' })
     } else {
@@ -702,14 +757,13 @@ async function handleInput(ws, client, msg, ctx) {
   // #9912: `/model <id>` in a session that runs Claude Code. Left alone, Claude
   // Code switches the model for that one reply ("Set model to ... for this
   // session only") and the next turn starts on the session's model again, with
-  // the header never moving. Apply it to the SESSION instead, through the same
-  // decision `set_model` takes (validation, setModel, model_changed), then
-  // forward `/model <the applied id>` so the reply names what the session runs.
-  // A refusal says why and is retry-safe: nothing was sent.
-  const modelCommandText = applyTypedModelCommand(ws, client, ctx, {
+  // the header never moving. It is applied to the SESSION here, through the same
+  // decision `set_model` takes, and nothing is sent: no evaluator, no
+  // checkpoint, no turn. A refusal says why and is retry-safe.
+  if (handleTypedModelCommand(ws, client, msg, ctx, {
     entry, sessionId: targetSessionId, text: trimmed, inputRecord,
-  })
-  if (modelCommandText === false) return
+    attachmentCount: attCount, contextCount,
+  })) return
 
   if (entry.session.resumeSessionId) {
     ctx.services.checkpointManager.createCheckpoint({
@@ -780,7 +834,7 @@ async function handleInput(ws, client, msg, ctx) {
   // global default (#3187) when null. Mirrors how `entry.session.promptEvaluator`
   // (the toggle) is also per-session — the skip pattern shouldn't be the
   // odd one out forced through global config.
-  let textToSend = modelCommandText ?? trimmed
+  let textToSend = trimmed
   // The skip decision is awaited (a configured pattern is matched off the event
   // loop), so the per-session lock is taken BEFORE that await: otherwise a second
   // input arriving in the gap passes the entry check above and either overtakes
@@ -791,8 +845,7 @@ async function handleInput(ws, client, msg, ctx) {
   // The default (synchronous) rules decide first: a trivial ack never waits and
   // never takes the lock. Only a draft that a configured pattern must still judge,
   // or that the evaluator will run on, holds it.
-  // A `/model` command applied above is a setting, not a draft to evaluate.
-  if (modelCommandText === null && entry.session.promptEvaluator === true && trimmed.length > 0 && !shouldSkipEvaluator(trimmed)) {
+  if (entry.session.promptEvaluator === true && trimmed.length > 0 && !shouldSkipEvaluator(trimmed)) {
     skipLock = Promise.resolve()
     _pendingAwaits.set(targetSessionId, skipLock)
     try {
@@ -998,7 +1051,7 @@ async function handleInput(ws, client, msg, ctx) {
   const seedClaim = sm.claimContinuationSeed?.(targetSessionId) ?? null
   if (seedClaim?.busy || seedClaim?.unpersisted) {
     const [reason, message] = seedClaim.busy
-      ? ['continuation_seed_pending', 'The first message of this continued session is still being delivered. Wait for it to be accepted, then send again.']
+      ? ['continuation_seed_pending', SEED_PENDING_MESSAGE]
       : ['continuation_seed_unpersisted', 'Could not safely record the start of this continued session (the state file was not written), so nothing was sent. Check disk space and try again.']
     // The dashboard restores the draft from a retry-safe rejection but does not
     // render the ack's message, so the refusal is ALSO a session error (the same

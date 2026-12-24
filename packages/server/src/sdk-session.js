@@ -7,8 +7,7 @@ import { CLAUDE_BINARY_CANDIDATES, resolveClaudeBinary } from './utils/claude-bi
 import { labelBinarySpawnFailure } from './utils/verify-binary.js'
 import { sdkClaudeCodeVersion, CLAUDE_SDK_MIN_CLI_VERSION } from './utils/agent-sdk-version.js'
 import { CLAUDE_SDK_CUSTOMIZATION } from './provider-customization.js'
-import { updateModels, saveModelsCache, updateContextWindow, getModels, getRosterModelRow, ALLOWED_MODEL_IDS, resolveModelId } from './models.js'
-import { modelCommandMismatch } from './model-command.js'
+import { updateModels, saveModelsCache, updateContextWindow, getModels, getRosterModelRow, ALLOWED_MODEL_IDS } from './models.js'
 import { isWellFormedThinkingLevel, resolveThinkingLevels, LEGACY_DEFAULT_THINKING_LEVEL } from '@chroxy/protocol'
 import { effortRoster, annotateSupportedModels } from './claude-model-refresh.js'
 import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata } from './claude-model-catalog.js'
@@ -1168,6 +1167,15 @@ export class SdkSession extends BaseSession {
   }
 
   /**
+   * #9912: a turn whose result cleared busy can still be draining (#8321); the
+   * next send queues behind it, so it counts as pending turn work too.
+   * @returns {boolean}
+   */
+  hasTurnWorkPending() {
+    return !!this._drainingTurn || super.hasTurnWorkPending()
+  }
+
+  /**
    * Send a message to Claude via the Agent SDK.
    * Each call creates a new query() with resume to maintain conversation.
    */
@@ -1230,20 +1238,9 @@ export class SdkSession extends BaseSession {
 
     // #9912: Claude Code runs a `/model <id>` prompt as a local switch for this
     // query's process only, and the next turn starts with `--model` = the
-    // session's model again. The input handler applies a typed `/model` to the
-    // session first and forwards `/model <that model>`; any other `/model <id>`
-    // (a different model, or one that is not a model id) is refused here, from
-    // every route, before it can report a switch that does not hold.
-    const modelCommandRefusal = modelCommandMismatch(prompt, this.model, resolveModelId)
-    if (modelCommandRefusal) {
-      ;(this._log || log).warn('Refusing a /model prompt that names a model other than the session\'s')
-      this.emit('error', { code: 'model_command_refused', message: modelCommandRefusal, recoverable: true })
-      reportInputAdmission(sendOptions, {
-        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
-        reason: 'model_command_refused', message: modelCommandRefusal,
-      })
-      return
-    }
+    // session's model again. One that names another model is refused here, from
+    // every route (BaseSession._refuseMismatchedModelCommand).
+    if (this._refuseMismatchedModelCommand(prompt, sendOptions)) return
 
     // #8321: a previous turn's query may still be draining after its result
     // cleared busy. A follow-up then waits in the same outgoing queue and is

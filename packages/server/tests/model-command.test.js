@@ -81,6 +81,11 @@ describe('#9912 modelCommandMismatch (the SDK provider backstop)', () => {
     assert.equal(modelCommandMismatch('/model --help', 'claude-sonnet-5-5', resolve), MODEL_COMMAND_USE_PICKER)
   })
 
+  it('the refusal points at the model list and never asks the person to type /model again', () => {
+    assert.ok(/model list/.test(MODEL_COMMAND_USE_PICKER))
+    assert.ok(!/type \/model/i.test(MODEL_COMMAND_USE_PICKER))
+  })
+
   it('leaves every other prompt alone, including a bare /model', () => {
     for (const prompt of ['hello', '/model', '/compact', '/models opus', undefined, [{ type: 'text' }]]) {
       assert.equal(modelCommandMismatch(prompt, 'claude-sonnet-5-5', resolve), null, String(prompt))

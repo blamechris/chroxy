@@ -3526,6 +3526,29 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #9912: a short daemon notice in a session's own history (a `system` message,
+   * replayed on reconnect) and broadcast live, for a change the daemon made
+   * without a turn (a typed `/model`). Never throws: the change it reports has
+   * already happened, and a failed notice must not read as a failed change.
+   * @param {string} sessionId
+   * @param {string} content
+   * @returns {boolean} whether the notice was recorded
+   */
+  recordSessionNotice(sessionId, content) {
+    try {
+      const entry = this._sessions.get(sessionId)
+      if (!entry || entry._destroying) return false
+      const data = { type: 'system', content, timestamp: Date.now() }
+      this._recordHistory(sessionId, 'message', data)
+      this.emit('session_event', { sessionId, event: 'message', data })
+      return true
+    } catch (err) {
+      log.warn(`Could not record a notice for session ${sessionId}: ${err?.message || err}`)
+      return false
+    }
+  }
+
+  /**
    * List all sessions with summary info.
    * @returns {Array<{ sessionId, name, cwd, model, permissionMode, isBusy, busyReason, backgroundShellCount, createdAt, lastActivityAt, stdinForwardingDisabled, stdinDroppedBytes, stdinDroppedCount }>}
    */
@@ -5840,6 +5863,20 @@ export class SessionManager extends EventEmitter {
       return { unpersisted: true }
     }
     return { token: held.token, item: continuationSeedItem(held.seed) }
+  }
+
+  /**
+   * #9912: is another input's claim on this session's continuation seed still
+   * unsettled? Read-only: it neither claims nor consumes the seed. An input that
+   * sends nothing to the provider (a typed `/model`) asks this instead of
+   * claiming, and is refused while it holds, so nothing changes under an input
+   * whose admission is still open.
+   * @param {string} sessionId
+   * @returns {boolean}
+   */
+  continuationSeedClaimPending(sessionId) {
+    const held = this._continuationSeeds.get(sessionId)
+    return !!held?.claimed && Date.now() - held.claimedAt < CONTINUATION_CLAIM_TTL_MS
   }
 
   /**

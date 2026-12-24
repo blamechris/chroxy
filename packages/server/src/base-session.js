@@ -10,6 +10,7 @@ import { EventEmitter } from 'events'
 import { stillAuthorized } from './connection-authority.js'
 import { randomBytes } from 'crypto'
 import { resolveModelId } from './models.js'
+import { modelCommandMismatch } from './model-command.js'
 import {
   formatSkillsForPrompt,
   SKILLS_PROMPT_HEADER,
@@ -1221,6 +1222,47 @@ export class BaseSession extends EventEmitter {
    */
   get hasDequeueInFlight() {
     return this._dequeuesInFlight > 0
+  }
+
+  /**
+   * #9912: a turn is running, or one is already lined up to run: a prompt waits
+   * in the outgoing queue or a provider's own queue (`_extraQueuedPromptCount`),
+   * or has left the queue with its send not yet begun (`hasDequeueInFlight`).
+   * A model change made now would apply to work the person queued under the
+   * model the header showed, so a typed `/model` is refused while this holds.
+   * A provider whose turn outlives `_isBusy` adds that state in an override.
+   * @returns {boolean}
+   */
+  hasTurnWorkPending() {
+    return this._hasTurnInFlight() ||
+      this._outgoingQueue.length > 0 ||
+      this.hasDequeueInFlight ||
+      this._extraQueuedPromptCount() > 0
+  }
+
+  /**
+   * #9912: the provider-side backstop for a provider that runs Claude Code
+   * (`static nativeModelCommand`). Claude Code runs a `/model <id>` prompt as a
+   * switch of its own process only, so the reply would name a model the session
+   * does not run. The input handler applies a typed `/model` itself and sends
+   * nothing; a `/model <id>` that still reaches `sendMessage` (any other route)
+   * and names a model other than the session's is refused here, before any
+   * queueing or dispatch. Returns true when it refused (the caller returns).
+   * @param {unknown} prompt
+   * @param {object} [sendOptions]
+   * @returns {boolean}
+   */
+  _refuseMismatchedModelCommand(prompt, sendOptions) {
+    if (this.constructor.nativeModelCommand !== true) return false
+    const refusal = modelCommandMismatch(prompt, this.model, resolveModelId)
+    if (!refusal) return false
+    ;(this._log || log).warn('Refusing a /model prompt that names a model other than the session\'s')
+    this.emit('error', { code: 'model_command_refused', message: refusal, recoverable: true })
+    reportInputAdmission(sendOptions, {
+      status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+      reason: 'model_command_refused', message: refusal,
+    })
+    return true
   }
 
   /**

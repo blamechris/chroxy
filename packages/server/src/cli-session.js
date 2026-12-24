@@ -1070,6 +1070,11 @@ export class CliSession extends BaseSession {
    * Send a message to Claude via stdin NDJSON.
    */
   async sendMessage(prompt, attachments, options = {}) {
+    // #9912: a `/model <id>` naming another model would switch only this
+    // process's model and reply as if the session had switched. Refused from
+    // every route before it can queue (BaseSession._refuseMismatchedModelCommand).
+    if (this._refuseMismatchedModelCommand(prompt, options)) return
+
     if (this._isBusy) {
       // #5936 (epic #5935): a send-while-busy follow-up now QUEUES into the
       // shared outgoing queue (BaseSession) instead of rejecting with "Already
