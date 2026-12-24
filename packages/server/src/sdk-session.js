@@ -7,7 +7,8 @@ import { CLAUDE_BINARY_CANDIDATES, resolveClaudeBinary } from './utils/claude-bi
 import { labelBinarySpawnFailure } from './utils/verify-binary.js'
 import { sdkClaudeCodeVersion, CLAUDE_SDK_MIN_CLI_VERSION } from './utils/agent-sdk-version.js'
 import { CLAUDE_SDK_CUSTOMIZATION } from './provider-customization.js'
-import { updateModels, saveModelsCache, updateContextWindow, getModels, getRosterModelRow, ALLOWED_MODEL_IDS } from './models.js'
+import { updateModels, saveModelsCache, updateContextWindow, getModels, getRosterModelRow, ALLOWED_MODEL_IDS, resolveModelId } from './models.js'
+import { modelCommandMismatch } from './model-command.js'
 import { isWellFormedThinkingLevel, resolveThinkingLevels, LEGACY_DEFAULT_THINKING_LEVEL } from '@chroxy/protocol'
 import { effortRoster, annotateSupportedModels } from './claude-model-refresh.js'
 import { CLAUDE_FALLBACK_MODELS, claudeModelMetadata } from './claude-model-catalog.js'
@@ -277,6 +278,11 @@ export class SdkSession extends BaseSession {
   // for `isClaudeProvider()` (drives the createSession soft-fallback for stale
   // model ids + the shared models registry). Docker subclasses inherit it.
   static claudeFamily = true
+
+  // #9912: runs Claude Code, which treats a `/model <id>` prompt as a local
+  // switch for one process. The input handler applies it to the session instead
+  // (model-command.js). Docker subclasses inherit it.
+  static nativeModelCommand = true
 
   static get customizationDescriptor() {
     return CLAUDE_SDK_CUSTOMIZATION
@@ -1218,6 +1224,23 @@ export class SdkSession extends BaseSession {
       reportInputAdmission(sendOptions, {
         status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
         reason: 'stdin_disabled', message: 'The provider input channel is disabled; restart the session before retrying.',
+      })
+      return
+    }
+
+    // #9912: Claude Code runs a `/model <id>` prompt as a local switch for this
+    // query's process only, and the next turn starts with `--model` = the
+    // session's model again. The input handler applies a typed `/model` to the
+    // session first and forwards `/model <that model>`; any other `/model <id>`
+    // (a different model, or one that is not a model id) is refused here, from
+    // every route, before it can report a switch that does not hold.
+    const modelCommandRefusal = modelCommandMismatch(prompt, this.model, resolveModelId)
+    if (modelCommandRefusal) {
+      ;(this._log || log).warn('Refusing a /model prompt that names a model other than the session\'s')
+      this.emit('error', { code: 'model_command_refused', message: modelCommandRefusal, recoverable: true })
+      reportInputAdmission(sendOptions, {
+        status: 'rejected', delivery: 'not_dispatched', retrySafe: true,
+        reason: 'model_command_refused', message: modelCommandRefusal,
       })
       return
     }

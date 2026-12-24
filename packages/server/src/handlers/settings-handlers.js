@@ -122,16 +122,21 @@ function getProviderAllowedModels(providerName, config) {
   }
 }
 
-function handleSetModel(ws, client, msg, ctx) {
-  if (typeof msg.model !== 'string') {
-    log.warn(`Rejected invalid model from ${client.id}: ${JSON.stringify(msg.model)}`)
-    sendError(ws, msg?.requestId, 'INVALID_MODEL', `Invalid or unsupported model: ${msg.model}`, undefined, ctx)
-    return
-  }
-
-  const modelSessionId = msg.sessionId || client.activeSessionId
-  const entry = resolveSession(ctx, msg, client)
-
+/**
+ * The `set_model` decision, apart from its reply (#9912), so a `/model <id>`
+ * typed into a session's chat takes exactly the path the picker does. Logs the
+ * same lines `handleSetModel` always has.
+ *
+ * `model` is the requested id as sent (a string). On success, `model` in the
+ * result is the id to hand `setModel()`: the provider roster's target for an
+ * overlay short id (#9139), the trimmed id on an unrestricted provider (#5418),
+ * the request unchanged otherwise. `entry` null is the legacy single-session
+ * case: a globally allowed id succeeds and there is nothing to apply it to.
+ *
+ * @param {{ entry: object|null, model: string, config?: object, clientId: string, sessionId: string|null }} req
+ * @returns {{ ok: true, model: string } | { ok: false, code: string, message: string }}
+ */
+export function resolveModelChangeRequest({ entry, model, config, clientId, sessionId }) {
   // #5731 (T1): reject set_model on a provider that can't switch models, mirroring
   // the permissionModeSwitch guard in handleSetPermissionMode below. Without this,
   // a provider whose setModel is a no-op (e.g. claude-tui, modelSwitch:false) still
@@ -146,16 +151,12 @@ function handleSetModel(ws, client, msg, ctx) {
       // Unknown provider — allow through (fail open for forward-compat).
     }
     if (ModelProviderClass && ModelProviderClass.capabilities?.modelSwitch === false) {
-      ;sessionLogger(modelSessionId).warn(`Rejected set_model on ${entry.provider} session ${modelSessionId} from ${client.id}: provider does not support modelSwitch`)
-      sendError(
-        ws,
-        msg?.requestId,
-        'CAPABILITY_NOT_SUPPORTED',
-        `The active provider '${entry.provider}' does not support model switching.`,
-        undefined,
-        ctx,
-      )
-      return
+      ;sessionLogger(sessionId).warn(`Rejected set_model on ${entry.provider} session ${sessionId} from ${clientId}: provider does not support modelSwitch`)
+      return {
+        ok: false,
+        code: 'CAPABILITY_NOT_SUPPORTED',
+        message: `The active provider '${entry.provider}' does not support model switching.`,
+      }
     }
   }
 
@@ -164,7 +165,7 @@ function handleSetModel(ws, client, msg, ctx) {
   // it to setModel() would respawn the CLI with an unknown `-m` arg and
   // crash opaquely (see issue #2946). Consult the session's provider first.
   if (entry) {
-    const providerAllowed = getProviderAllowedModels(entry.provider, ctx.services?.config)
+    const providerAllowed = getProviderAllowedModels(entry.provider, config)
     if (providerAllowed === PROVIDER_MODELS_UNRESTRICTED) {
       // #5418: the provider validates nothing statically (ollama — any
       // locally pulled model id is valid; an unknown id surfaces as the
@@ -173,24 +174,12 @@ function handleSetModel(ws, client, msg, ctx) {
       // null fell through to the global Claude allowlist, which rejected
       // every Ollama model and accepted Claude ids that 404 at the local
       // daemon.
-      const model = msg.model.trim()
-      if (model.length === 0) {
-        log.warn(`Rejected empty model id on ${entry.provider} session ${modelSessionId} from ${client.id}`)
-        sendError(ws, msg?.requestId, 'INVALID_MODEL', `Invalid or unsupported model: ${msg.model}`, undefined, ctx)
-        return
+      const trimmed = model.trim()
+      if (trimmed.length === 0) {
+        log.warn(`Rejected empty model id on ${entry.provider} session ${sessionId} from ${clientId}`)
+        return { ok: false, code: 'INVALID_MODEL', message: `Invalid or unsupported model: ${model}` }
       }
-      ;sessionLogger(modelSessionId).info(`Model change from ${client.id} on session ${modelSessionId}: ${model}`)
-      // #5696: setModel() returns false when the session is busy (mid-turn) or
-      // the model is unchanged (no-op). Mirror the permission-mode guard
-      // (#3729) below — only broadcast model_changed when the change actually
-      // landed, else clients show a model the session never switched to.
-      if (!entry.session.setModel(model)) {
-        ;sessionLogger(modelSessionId).warn(`set_model rejected (session busy or no-op): requested ${model}`)
-        sendError(ws, msg?.requestId, 'MODEL_NOT_APPLIED', `Model change to '${model}' was not applied (session busy or already on that model).`, undefined, ctx)
-        return
-      }
-      ctx.transport.broadcastToSession(modelSessionId, { type: 'model_changed', model: toShortModelId(model) })
-      return
+      return { ok: true, model: trimmed }
     }
     if (providerAllowed) {
       // #9139: the picker offers a models.json overlay row under its short id
@@ -199,7 +188,7 @@ function handleSetModel(ws, client, msg, ctx) {
       // row's target is on the list; everything downstream (setModel, the
       // broadcast) then speaks the target, which is also what the endpoint
       // must receive — it would 404 an alias.
-      let requested = msg.model
+      let requested = model
       if (!providerAllowed.includes(requested)) {
         let row = null
         try {
@@ -207,7 +196,7 @@ function handleSetModel(ws, client, msg, ctx) {
         } catch (err) {
           // Roster unavailable: cannot resolve an alias, so refuse below —
           // but leave a trace (#9153) so a broken lookup is not silent.
-          log.warn(`set_model roster lookup failed for provider '${entry.provider}' model ${loggableValue(msg.model)}: ${loggableValue(String(err?.message || err))}`)
+          log.warn(`set_model roster lookup failed for provider '${entry.provider}' model ${loggableValue(model)}: ${loggableValue(String(err?.message || err))}`)
         }
         // The re-check below is what refuses a target that is off the list.
         if (row && typeof row.fullId === 'string') {
@@ -215,36 +204,19 @@ function handleSetModel(ws, client, msg, ctx) {
         }
       }
       if (!providerAllowed.includes(requested)) {
-        // #4828: session-scoped — modelSessionId identifies the affected
+        // #4828: session-scoped — sessionId identifies the affected
         // session. Legacy single-session adapters may surface an empty
         // sessionId, so fall back to the module-level `log` rather than
         // throwing inside loggerForSession (matches the input-handlers
         // pattern from #4823).
-        ;sessionLogger(modelSessionId).warn(`Rejected model ${loggableValue(msg.model)} on ${entry.provider} session ${modelSessionId} from ${client.id}`)
-        sendError(
-          ws,
-          msg?.requestId,
-          'MODEL_NOT_SUPPORTED_BY_PROVIDER',
-          `Model '${msg.model}' is not supported by the active provider '${entry.provider}'. Supported models: ${providerAllowed.join(', ')}`,
-          undefined,
-          ctx,
-        )
-        return
+        ;sessionLogger(sessionId).warn(`Rejected model ${loggableValue(model)} on ${entry.provider} session ${sessionId} from ${clientId}`)
+        return {
+          ok: false,
+          code: 'MODEL_NOT_SUPPORTED_BY_PROVIDER',
+          message: `Model '${model}' is not supported by the active provider '${entry.provider}'. Supported models: ${providerAllowed.join(', ')}`,
+        }
       }
-      // #4828: session-scoped (single-session fallback as above).
-      ;sessionLogger(modelSessionId).info(`Model change from ${client.id} on session ${modelSessionId}: ${requested}`)
-      // #5696: only broadcast when setModel() reports the change landed.
-      if (!entry.session.setModel(requested)) {
-        ;sessionLogger(modelSessionId).warn(`set_model rejected (session busy or no-op): requested ${requested}`)
-        sendError(ws, msg?.requestId, 'MODEL_NOT_APPLIED', `Model change to '${requested}' was not applied (session busy or already on that model).`, undefined, ctx)
-        return
-      }
-      // Non-Claude providers use opaque model IDs (e.g. 'gemini-2.5-pro') —
-      // broadcast them verbatim. toShortModelId() is a Claude-specific
-      // alias collapse (claude-sonnet-4-6 → sonnet) and returns the input
-      // unchanged for non-Claude IDs, so applying it uniformly is safe.
-      ctx.transport.broadcastToSession(modelSessionId, { type: 'model_changed', model: toShortModelId(requested) })
-      return
+      return { ok: true, model: requested }
     }
     // Fall through to the legacy global allowlist when the provider hasn't
     // opted in (e.g. claude-sdk, claude-cli, docker-* inherit from it).
@@ -270,36 +242,59 @@ function handleSetModel(ws, client, msg, ctx) {
       // Unknown provider — can't classify; fail open to the legacy behaviour.
     }
     if (ResolvedProviderClass && !isClaudeProvider(entry.provider, ResolvedProviderClass)) {
-      ;sessionLogger(modelSessionId).warn(`Rejected set_model '${msg.model}' on ${entry.provider} session ${modelSessionId} from ${client.id}: provider declares no model allowlist and is not Claude-family`)
-      sendError(
-        ws,
-        msg?.requestId,
-        'MODEL_NOT_SUPPORTED_BY_PROVIDER',
-        `The active provider '${entry.provider}' does not declare a model allowlist; cannot validate model '${msg.model}'.`,
-        undefined,
-        ctx,
-      )
-      return
+      ;sessionLogger(sessionId).warn(`Rejected set_model '${model}' on ${entry.provider} session ${sessionId} from ${clientId}: provider declares no model allowlist and is not Claude-family`)
+      return {
+        ok: false,
+        code: 'MODEL_NOT_SUPPORTED_BY_PROVIDER',
+        message: `The active provider '${entry.provider}' does not declare a model allowlist; cannot validate model '${model}'.`,
+      }
     }
   }
 
-  if (ALLOWED_MODEL_IDS.has(msg.model)) {
-    if (entry) {
-      // #4828: session-scoped (single-session fallback).
-      ;sessionLogger(modelSessionId).info(`Model change from ${client.id} on session ${modelSessionId}: ${msg.model}`)
-      // #5696: only broadcast when setModel() reports the change landed.
-      if (!entry.session.setModel(msg.model)) {
-        ;sessionLogger(modelSessionId).warn(`set_model rejected (session busy or no-op): requested ${msg.model}`)
-        sendError(ws, msg?.requestId, 'MODEL_NOT_APPLIED', `Model change to '${msg.model}' was not applied (session busy or already on that model).`, undefined, ctx)
-        return
-      }
-      ctx.transport.broadcastToSession(modelSessionId, { type: 'model_changed', model: toShortModelId(msg.model) })
-    }
+  if (ALLOWED_MODEL_IDS.has(model)) return { ok: true, model }
+
+  log.warn(`Rejected invalid model from ${clientId}: ${JSON.stringify(model)}`)
+  return { ok: false, code: 'INVALID_MODEL', message: `Invalid or unsupported model: ${model}` }
+}
+
+function handleSetModel(ws, client, msg, ctx) {
+  if (typeof msg.model !== 'string') {
+    log.warn(`Rejected invalid model from ${client.id}: ${JSON.stringify(msg.model)}`)
+    sendError(ws, msg?.requestId, 'INVALID_MODEL', `Invalid or unsupported model: ${msg.model}`, undefined, ctx)
     return
   }
 
-  log.warn(`Rejected invalid model from ${client.id}: ${JSON.stringify(msg.model)}`)
-  sendError(ws, msg?.requestId, 'INVALID_MODEL', `Invalid or unsupported model: ${msg.model}`, undefined, ctx)
+  const modelSessionId = msg.sessionId || client.activeSessionId
+  const entry = resolveSession(ctx, msg, client)
+  const decision = resolveModelChangeRequest({
+    entry,
+    model: msg.model,
+    config: ctx.services?.config,
+    clientId: client.id,
+    sessionId: modelSessionId,
+  })
+  if (!decision.ok) {
+    sendError(ws, msg?.requestId, decision.code, decision.message, undefined, ctx)
+    return
+  }
+  if (!entry) return
+  const model = decision.model
+  // #4828: session-scoped (single-session fallback).
+  ;sessionLogger(modelSessionId).info(`Model change from ${client.id} on session ${modelSessionId}: ${model}`)
+  // #5696: setModel() returns false when the session is busy (mid-turn) or
+  // the model is unchanged (no-op). Mirror the permission-mode guard
+  // (#3729) below — only broadcast model_changed when the change actually
+  // landed, else clients show a model the session never switched to.
+  if (!entry.session.setModel(model)) {
+    ;sessionLogger(modelSessionId).warn(`set_model rejected (session busy or no-op): requested ${model}`)
+    sendError(ws, msg?.requestId, 'MODEL_NOT_APPLIED', `Model change to '${model}' was not applied (session busy or already on that model).`, undefined, ctx)
+    return
+  }
+  // Non-Claude providers use opaque model IDs (e.g. 'gemini-2.5-pro') —
+  // broadcast them verbatim. toShortModelId() is a Claude-specific
+  // alias collapse (claude-sonnet-4-6 → sonnet) and returns the input
+  // unchanged for non-Claude IDs, so applying it uniformly is safe.
+  ctx.transport.broadcastToSession(modelSessionId, { type: 'model_changed', model: toShortModelId(model) })
 }
 
 function handleSetPermissionMode(ws, client, msg, ctx) {

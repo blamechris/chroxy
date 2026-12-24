@@ -263,6 +263,11 @@ export class CliSession extends BaseSession {
   // DockerSession (docker-cli / docker) extends this and inherits it.
   static claudeFamily = true
 
+  // #9912: runs Claude Code, which treats a `/model <id>` prompt as a local
+  // switch for one process. The input handler applies it to the session instead
+  // (model-command.js). Docker subclasses inherit it.
+  static nativeModelCommand = true
+
   static get customizationDescriptor() {
     return CLAUDE_CLI_CUSTOMIZATION
   }
