@@ -5,6 +5,9 @@ name: Folder trust banner, review and trust round trip
 # Per-folder trust of project settings (mobile parity for the dashboard's
 # FolderTrustBanner). End-to-end coverage for: the "not loaded" strip, the review
 # dialog listing what would run, trusting the folder, and stopping trusting it.
+# #9907: a trusted folder keeps no Stop trusting button above the chat. Right after
+# trusting, a short strip confirms it; Stop trusting is behind the header's folder
+# icon (folder-trust-status-icon), in a dialog.
 #
 # Trigger: 'show-folder-trust' user input -> mock-server.mjs resets the mock folder
 # to untrusted and emits a `folder_trust_state` for the active session (one MCP
@@ -54,15 +57,27 @@ name: Folder trust banner, review and trust round trip
 - takeScreenshot: folder-trust-dialog
 
 # Trust: the daemon answers, the state flips to trusted and the dialog closes.
+# The confirmation strip carries no Stop trusting button.
 - tapOn:
     id: "folder-trust-confirm"
 - extendedWaitUntil:
     visible:
       id: "folder-trust-trusted"
     timeout: 10000
-- assertVisible:
+- assertNotVisible:
     id: "folder-trust-untrust"
 - takeScreenshot: folder-trust-trusted
+
+# Stop trusting lives behind the header folder icon.
+- tapOn:
+    id: "folder-trust-status-icon"
+- extendedWaitUntil:
+    visible:
+      id: "folder-trust-dialog"
+    timeout: 5000
+- assertVisible:
+    id: "folder-trust-untrust"
+- takeScreenshot: folder-trust-stop-trusting-dialog
 
 # Stop trusting: back to the untrusted strip.
 - tapOn:

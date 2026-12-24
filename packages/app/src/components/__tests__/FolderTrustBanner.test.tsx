@@ -30,7 +30,7 @@ const untrusted = (over: Partial<FolderTrustEntry> = {}): FolderTrustEntry => ({
   status: 'untrusted', appliesFrom: 'next_turn', summary: summary(), digest: D1, ...over,
 });
 
-interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number }
+interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number; trustChanged?: boolean }
 function mount(props: Props) {
   const onTrust = jest.fn();
   const onUntrust = jest.fn();
@@ -192,19 +192,63 @@ describe('FolderTrustBanner', () => {
     });
   });
 
-  describe('trusted', () => {
-    it('shows the strip with Stop trusting, the applies text and any error', () => {
-      const m = mount({ entry: { status: 'trusted', appliesFrom: 'restart' }, error: 'nope' });
-      expect(m.text('folder-trust-trusted')).toContain('Project settings for this folder are trusted.');
+  describe('trusted (#9907)', () => {
+    const trusted: FolderTrustEntry = { status: 'trusted', appliesFrom: 'restart' };
+
+    it('shows no strip and no Stop trusting for a folder that was already trusted', () => {
+      const m = mount({ entry: trusted, error: 'nope' });
+      expect(m.find('folder-trust-trusted')).toBeNull();
+      expect(m.find('folder-trust-untrust')).toBeNull();
+      expect(m.find('folder-trust-dialog')).toBeNull();
+    });
+
+    it('the status-row icon opens a dialog with Stop trusting, the applies text and any error', () => {
+      const m = mount({ entry: trusted, error: 'nope', openRequest: 0 });
+      m.rerender({ entry: trusted, error: 'nope', openRequest: 1 });
+      expect(m.find('folder-trust-dialog')).not.toBeNull();
       expect(m.text('folder-trust-applies')).toBe('Restart the session to apply');
       expect(m.text('folder-trust-error')).toBe('nope');
       m.press('folder-trust-untrust');
       expect(m.onUntrust).toHaveBeenCalledTimes(1);
+      m.press('folder-trust-cancel');
+      expect(m.find('folder-trust-dialog')).toBeNull();
+    });
+
+    it('lists what the trusted folder loads when the daemon sent a summary', () => {
+      const m = mount({ entry: { ...trusted, summary: summary(), digest: D1 }, openRequest: 0 });
+      m.rerender({ entry: { ...trusted, summary: summary(), digest: D1 }, openRequest: 1 });
+      expect(m.find('folder-trust-mcp-server')).not.toBeNull();
     });
 
     it('disables Stop trusting while a change is in flight', () => {
-      const m = mount({ entry: { status: 'trusted', appliesFrom: 'next_turn' }, pending: true });
+      const m = mount({ entry: trusted, pending: true, openRequest: 0 });
+      m.rerender({ entry: trusted, pending: true, openRequest: 1 });
       expect(m.find('folder-trust-untrust')!.props.disabled).toBe(true);
+    });
+
+    it('closes the Stop trusting dialog once the folder is untrusted, and shows the untrusted strip', () => {
+      const m = mount({ entry: trusted, openRequest: 0 });
+      m.rerender({ entry: trusted, openRequest: 1 });
+      m.rerender({ entry: untrusted(), openRequest: 1 });
+      expect(m.find('folder-trust-dialog')).toBeNull();
+      expect(m.find('folder-trust-banner')).not.toBeNull();
+    });
+
+    it('right after the owner trusts, a strip confirms it (without Stop trusting) until dismissed', () => {
+      const onAcknowledge = jest.fn();
+      const m = mount({ entry: untrusted(), onAcknowledge });
+      m.rerender({ entry: trusted, onAcknowledge });
+      expect(m.text('folder-trust-trusted')).toContain('Project settings for this folder are trusted.');
+      expect(m.text('folder-trust-applies')).toBe('Restart the session to apply');
+      expect(m.find('folder-trust-untrust')).toBeNull();
+      m.press('folder-trust-dismiss');
+      expect(onAcknowledge).toHaveBeenCalledTimes(1);
+      expect(m.find('folder-trust-trusted')).toBeNull();
+    });
+
+    it('shows the strip when the trust state changed since this device acknowledged it', () => {
+      expect(mount({ entry: trusted, trustChanged: true }).find('folder-trust-trusted')).not.toBeNull();
+      expect(mount({ entry: trusted, trustChanged: true, acknowledged: true }).find('folder-trust-trusted')).toBeNull();
     });
   });
 
@@ -230,7 +274,9 @@ describe('FolderTrustBanner', () => {
       u.press('folder-trust-review');
       u.rerender({ entry: untrusted({ digest: D2 }) });
       check(u);
-      check(mount({ entry: { status: 'trusted', appliesFrom: 'next_turn' } }));
+      const t = mount({ entry: { status: 'trusted', appliesFrom: 'next_turn' }, openRequest: 0 });
+      t.rerender({ entry: { status: 'trusted', appliesFrom: 'next_turn' }, openRequest: 1 });
+      check(t);
       const r = mount({ entry: untrusted({ summary: summary({ untrustable: true }) }) });
       check(r);
       r.press('folder-trust-see-why');
@@ -435,5 +481,10 @@ describe('FolderTrustBanner acknowledgement (#9594)', () => {
   it('hides the trusted strip when acknowledged', () => {
     const m = mount({ entry: { status: 'trusted', appliesFrom: 'next_turn' }, acknowledged: true });
     expect(m.find('folder-trust-trusted')).toBeNull();
+  });
+
+  it('the untrusted strip stays until acknowledged, whether or not the trust state changed (#9907)', () => {
+    expect(mount({ entry: untrusted() }).find('folder-trust-banner')).not.toBeNull();
+    expect(mount({ entry: untrusted(), trustChanged: true }).find('folder-trust-banner')).not.toBeNull();
   });
 });

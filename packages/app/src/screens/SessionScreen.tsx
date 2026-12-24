@@ -21,12 +21,10 @@ import * as Clipboard from 'expo-clipboard';
 import { chromeMaxHeight, isNarrowWidth } from '../utils/sessionChromeLayout';
 import {
   useBannerAcks,
-  dismissBanner,
   acknowledgeFolderTrust,
-  clearFolderTrustAck,
   folderTrustFingerprint,
   isFolderTrustAcknowledged,
-  restoreFailureAckKey,
+  isFolderTrustChanged,
 } from '../utils/bannerAcks';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useConnectionStore, selectMessages, selectClaudeReady, selectStreamingMessageId, selectActiveModel, selectActiveProviderModels, selectActivePermissionModes, selectPermissionMode, selectContextOccupancy, selectLastResultCost, selectLastResultDuration, selectIsIdle, selectQueuedMessages, stripAnsi, nextMessageId } from '../store/connection';
@@ -60,13 +58,14 @@ import { SessionPanels } from '../components/SessionPanels';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { SessionNotificationBanner } from '../components/SessionNotificationBanner';
 import { BackgroundSessionProgress } from '../components/BackgroundSessionProgress';
-import { SessionCiChip } from '../components/SessionCiChip';
+import { SessionCiChip, hasSessionCiState } from '../components/SessionCiChip';
 import { DevPreviewBanner } from '../components/DevPreviewBanner';
 import { SessionTimeoutBanner } from '../components/SessionTimeoutBanner';
 import { StdinDisabledBanner } from '../components/StdinDisabledBanner';
 import { CostThresholdBanner } from '../components/CostThresholdBanner';
 import { ObserverBanner } from '../components/ObserverBanner';
 import { FolderTrustBanner } from '../components/FolderTrustBanner';
+import { ServerErrorBanners } from '../components/ServerErrorBanners';
 import { SessionOverview } from '../components/SessionOverview';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -679,6 +678,12 @@ export function SessionScreen() {
     && (folderTrust.status === 'trusted' || folderTrust.status === 'untrusted');
   const folderTrustAcknowledged = folderTrustVisible
     && isFolderTrustAcknowledged(bannerAcks, folderTrustKey, folderTrustPrint);
+  // #9907: a trusted folder is shown by the status-row icon alone; its strip returns only when
+  // the trust state changed since this device acknowledged it (or right after trusting).
+  const folderTrustChanged = folderTrustVisible
+    && isFolderTrustChanged(bannerAcks, folderTrustKey, folderTrustPrint);
+  const folderTrustIconVisible = folderTrustVisible
+    && (folderTrust?.status === 'trusted' || folderTrustAcknowledged);
   // #5987 — a user-shell ($SHELL PTY) session is terminal-only and drives the
   // #5835 mirror channel (terminal_subscribe / terminal_output / terminal_resize)
   // instead of claude-tui's legacy 'raw' + `resize` path. isPtyMirror gates the
@@ -1395,7 +1400,7 @@ export function SessionScreen() {
     ? keyboardHeight + suggestionBarBuffer
     : Math.max(insets.bottom, 12);
 
-  // #8236 — cap the scrollable chrome region while the keyboard is up
+  // #8236 / #9906 — cap the scrollable chrome region, keyboard up or hidden
   const chromeCap = chromeMaxHeight({ containerHeight, keyboardHeight, bottomPadding });
 
   return (
@@ -1519,16 +1524,13 @@ export function SessionScreen() {
             </Text>
           </TouchableOpacity>
           <View style={{ flex: 1 }} />
-          {folderTrustAcknowledged && folderTrust && (
+          {folderTrustIconVisible && folderTrust && (
             <HintPressable
               style={styles.diffButton}
               testID="folder-trust-status-icon"
-              onPress={() => {
-                if (folderTrust.status === 'untrusted') setFolderTrustOpenRequest((n) => n + 1);
-                else if (folderTrustKey) clearFolderTrustAck(folderTrustKey);
-              }}
+              onPress={() => setFolderTrustOpenRequest((n) => n + 1)}
               accessibilityRole="button"
-              accessibilityLabel={folderTrust.status === 'untrusted' ? "Project settings are not loaded. See why" : 'Project settings are trusted. Show details'}
+              accessibilityLabel={folderTrust.status === 'untrusted' ? "Project settings are not loaded. See why" : 'Project settings are trusted. Show details or stop trusting'}
             >
               <Icon name="folder" size={16} color={folderTrust.status === 'untrusted' ? COLORS.accentOrange : COLORS.textMuted} />
             </HintPressable>
@@ -1679,6 +1681,28 @@ export function SessionScreen() {
             thinkingLevelEffectiveSupported={providerCaps.thinkingLevelEffectiveSupported}
             thinkingLevel={activeThinkingLevel}
             effectiveThinkingLevel={activeEffectiveThinkingLevel}
+          />
+        )}
+
+        {/* #9906 — rendered FIRST among the banners so an actionable untrusted-folder strip
+            is never pushed out of view of the capped chrome by error or reconnect banners.
+            Per-folder trust: whether the active session folder's project settings
+            are loaded, with Review / Trust / Stop trusting for the owner. */}
+        {activeSessionId && (
+          // key: one instance per session, so the dialog's snapshot never outlives a session switch.
+          // Prefixed because DevPreviewBanner below is a sibling keyed by the bare session id,
+          // and two siblings with the same key break reconciliation.
+          <FolderTrustBanner
+            key={`folder-trust-${activeSessionId}`}
+            entry={folderTrust}
+            pending={folderTrustPending}
+            error={folderTrustError}
+            onTrust={(digest) => trustFolder(activeSessionId, digest)}
+            onUntrust={() => untrustFolder(activeSessionId)}
+            acknowledged={folderTrustAcknowledged}
+            onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
+            openRequest={folderTrustOpenRequest}
+            trustChanged={folderTrustChanged}
           />
         )}
 
@@ -1882,41 +1906,8 @@ export function SessionScreen() {
           </View>
         )}
 
-        {/* Server error banners */}
-        {serverErrors.filter((err) => { const k = restoreFailureAckKey(err); return !(k && bannerAcks.dismissed[k]); }).map((err) => (
-          <View
-            key={err.id}
-            style={[
-              styles.reconnectingBanner,
-              err.recoverable ? styles.warningBanner : styles.errorBanner,
-            ]}
-          >
-            <View style={styles.errorBannerContent}>
-              <Text
-                style={[
-                  styles.reconnectingText,
-                  err.recoverable ? styles.warningBannerText : styles.errorBannerText,
-                ]}
-                numberOfLines={2}
-              >
-                {err.message}
-              </Text>
-              <HintPressable
-                onPress={() => {
-                  // #9594: a restore failure stays dismissed on this device across reconnects.
-                  const ackKey = restoreFailureAckKey(err);
-                  if (ackKey) dismissBanner(ackKey);
-                  dismissServerError(err.id);
-                }}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss server error"
-              >
-                <Icon name="close" size={14} color={err.recoverable ? COLORS.accentOrange : COLORS.accentRed} />
-              </HintPressable>
-            </View>
-          </View>
-        ))}
+        {/* Server error banners: grouped, capped, Dismiss all (#9905) */}
+        <ServerErrorBanners errors={serverErrors} onDismissError={dismissServerError} />
 
         {/* Unencrypted LAN warning */}
         {!isEncrypted && connectionPhase === 'connected' && wsUrl?.startsWith('ws://') && (
@@ -1955,25 +1946,6 @@ export function SessionScreen() {
           }
           onTakeOver={(sid) => claimPrimary(sid, { force: true })}
         />
-
-        {/* Per-folder trust: whether the active session folder's project settings
-            are loaded, with Review / Trust / Stop trusting for the owner. */}
-        {activeSessionId && (
-          // key: one instance per session, so the dialog's snapshot never outlives a session switch.
-          // Prefixed because DevPreviewBanner below is a sibling keyed by the bare session id,
-          // and two siblings with the same key break reconciliation.
-          <FolderTrustBanner
-            key={`folder-trust-${activeSessionId}`}
-            entry={folderTrust}
-            pending={folderTrustPending}
-            error={folderTrustError}
-            onTrust={(digest) => trustFolder(activeSessionId, digest)}
-            onUntrust={() => untrustFolder(activeSessionId)}
-            acknowledged={folderTrustAcknowledged}
-            onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
-            openRequest={folderTrustOpenRequest}
-          />
-        )}
 
         {/* #4075: cost-threshold soft warning banner. Server fires once per
             session via `session_cost_threshold_crossed`; user dismissal
@@ -2026,7 +1998,7 @@ export function SessionScreen() {
             previews={devPreviews}
             onClose={closeDevPreview}
             onOpen={openDevPreview}
-            leading={prStatus ? <SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} /> : undefined}
+            leading={hasSessionCiState(prStatus) ? <SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} /> : undefined}
           />
         ) : (
           <>
