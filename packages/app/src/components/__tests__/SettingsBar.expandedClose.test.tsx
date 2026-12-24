@@ -14,7 +14,7 @@
  */
 import React, { useState } from 'react';
 import renderer, { act, ReactTestInstance } from 'react-test-renderer';
-import { ScrollView, StyleSheet } from 'react-native';
+import { ScrollView, StyleSheet, TouchableOpacity } from 'react-native';
 
 let mockDimensions = { width: 360, height: 780 };
 jest.mock('react-native/Libraries/Utilities/useWindowDimensions', () => ({
@@ -116,6 +116,8 @@ afterEach(() => {
 });
 
 describe('SettingsBar closes and stays inside its cap (#9919)', () => {
+  // The first two cases also passed before the fix: they rule out a disabled
+  // toggle or a re-render reset under slow-tunnel conditions, and keep it so.
   it('closes from the summary row with 15s tunnel latency and greyed-out models', () => {
     const tree = render(<Harness props={makeProps()} />);
     press(tree);
@@ -136,7 +138,7 @@ describe('SettingsBar closes and stays inside its cap (#9919)', () => {
     expect(isExpanded(tree)).toBe(false);
   });
 
-  it('gives the arrow its own touch area at the end of the summary row', () => {
+  it('keeps the arrow in its own non-shrinking slot after the badges', () => {
     const tree = render(<Harness props={makeProps()} />);
     press(tree);
     const row = toggle(tree);
@@ -161,8 +163,8 @@ describe('SettingsBar closes and stays inside its cap (#9919)', () => {
     // Summary row (44dp) plus the cap leaves most of a 780dp phone for chat.
     expect(cap + 44).toBeLessThanOrEqual(780 * 0.3);
     expect(scroll!.props.nestedScrollEnabled).toBe(true);
-    const chips = scroll!.findAll((n) => typeof n.props.testID === 'string'
-      && n.props.testID.startsWith('settings-model-') && typeof n.props.onPress === 'function');
+    const chips = scroll!.findAll((n) => n.type === TouchableOpacity
+      && typeof n.props.testID === 'string' && n.props.testID.startsWith('settings-model-'));
     expect(chips).toHaveLength(MODEL_COUNT);
     // The toggle is outside the scroll, so scrolling the chips never hides it.
     expect(scroll!.findAll((n) => n.props.testID === 'settings-bar-toggle')).toHaveLength(0);

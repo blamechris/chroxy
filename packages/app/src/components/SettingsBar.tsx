@@ -53,10 +53,11 @@ export const MCP_AUTH_HIT_SLOP = {
 } as const;
 
 // #9919 — the expanded content scrolls inside this cap so it can never fill the
-// chat area (25 model chips did on a phone). A fifth of the window keeps the
-// summary row plus the cap inside the session chrome's own share of the screen,
-// so the toggle above it stays on screen; the floor keeps a few chip rows in
-// landscape and the ceiling stops a tablet giving the bar half the screen.
+// chat area (25 model chips did on a phone). A fifth of the window plus the 44dp
+// summary row stays under about 30% of a phone screen, so the toggle and most of
+// the chat stay visible even with other chrome above the bar; a larger share
+// would show more chips at once but crowd the chat. The floor keeps a few chip
+// rows in landscape and the ceiling stops a tablet giving the bar half the screen.
 export const SETTINGS_BAR_EXPANDED_FRACTION = 0.2;
 export const SETTINGS_BAR_EXPANDED_MIN = 96;
 export const SETTINGS_BAR_EXPANDED_MAX = 360;
@@ -368,7 +369,8 @@ export function SettingsBar({
   // mounts already expanded (the state outlived an earlier bar, e.g. across a
   // terminal-only session where the bar is not rendered). `collapseSent`
   // stops a second toggle before the parent re-renders (StrictMode re-runs
-  // effects), which would flip the bar back open.
+  // effects), which would flip the bar back open. The session id is read from the
+  // store; a session-key prop passed by SessionScreen would be a cleaner seam.
   const { height: windowHeight } = useWindowDimensions();
   const activeSessionId = useConnectionStore((s) => s.activeSessionId);
   const latestToggle = useRef({ expanded, onToggle });
