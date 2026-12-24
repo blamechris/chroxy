@@ -23,6 +23,7 @@
  */
 import { Alert } from 'react-native';
 import { useConnectionStore } from './connection';
+import { useConnectionLifecycleStore } from './connection-lifecycle';
 
 /**
  * Call disconnect() — but when the outgoing queue is non-empty, show a
@@ -48,4 +49,30 @@ export function disconnectWithQueueGuard(): void {
     return;
   }
   disconnect();
+}
+
+/**
+ * #9910 — the header Disconnect button. Ending a live connection now asks
+ * first; the queued-message warning (#6081) still wins when there is unsent
+ * work, and a connection that is already down (reconnecting, server gone) is
+ * dropped without a question because nothing live is lost.
+ */
+export function confirmDisconnect(): void {
+  const { disconnect, queuedMessageCount } = useConnectionStore.getState();
+  if (queuedMessageCount > 0) {
+    disconnectWithQueueGuard();
+    return;
+  }
+  if (useConnectionLifecycleStore.getState().connectionPhase !== 'connected') {
+    disconnect();
+    return;
+  }
+  Alert.alert(
+    'Disconnect from this server?',
+    'You will return to the connect screen. Sessions keep running on the server.',
+    [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Disconnect', style: 'destructive', onPress: disconnect },
+    ],
+  );
 }

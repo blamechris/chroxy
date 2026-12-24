@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Platform, UIManager, TouchableOpacity, Text, Linking } from 'react-native';
+import { Platform, UIManager, Linking } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import { NavigationContainer } from '@react-navigation/native';
 import { createNativeStackNavigator, NativeStackScreenProps } from '@react-navigation/native-stack';
@@ -18,7 +18,7 @@ import { LockScreen } from './components/LockScreen';
 import { ConnectionAnnouncer } from './components/ConnectionAnnouncer';
 import { HintHost } from './components/HintPressable';
 import { useConnectionStore } from './store/connection';
-import { disconnectWithQueueGuard } from './store/disconnectWithQueueGuard';
+import { HeaderDisconnectButton } from './components/HeaderDisconnectButton';
 import { useConnectionLifecycleStore } from './store/connection-lifecycle';
 import { setupNotificationResponseListener, handleColdStartNotificationResponse } from './notifications';
 import { useBiometricLock } from './hooks/useBiometricLock';
@@ -184,16 +184,8 @@ export default function App() {
               component={SessionScreenWithBoundary}
               options={{
                 title: sessionTitle,
-                headerRight: () => (
-                  <TouchableOpacity
-                    onPress={disconnectWithQueueGuard}
-                    style={{ paddingLeft: 12 }}
-                    accessibilityRole="button"
-                    accessibilityLabel="Disconnect and go back"
-                  >
-                    <Text style={{ color: '#ff6b6b', fontSize: 15, fontWeight: '500' }}>Disconnect</Text>
-                  </TouchableOpacity>
-                ),
+                // #9910 — a neutral icon that confirms first (queue guard kept).
+                headerRight: () => <HeaderDisconnectButton />,
               }}
             />
             <Stack.Screen

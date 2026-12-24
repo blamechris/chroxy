@@ -47,12 +47,10 @@ name: Manual entry flow
 # Take screenshot of the reconnecting state
 - takeScreenshot: manual-connect-attempt
 
-# Bail out via the header's red Disconnect button and verify we return to
-# ConnectScreen (userDisconnected suppresses auto-reconnect). Match the
-# accessibilityLabel — it overrides the visible "Disconnect" text in
-# Maestro's matcher (same quirk as the manual-entry toggle).
-- tapOn:
-    text: "Disconnect and go back"
+# Bail out via the header's Disconnect icon and verify we return to
+# ConnectScreen (userDisconnected suppresses auto-reconnect). The shared helper
+# taps it by accessibilityLabel and confirms when the app asks (#9910).
+- runFlow: setup/disconnect-session.yaml
 
 - extendedWaitUntil:
     visible: "Connect to Chroxy"

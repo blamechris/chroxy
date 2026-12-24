@@ -33,20 +33,29 @@ const SessionScreenSrc = fs.readFileSync(
   'utf-8',
 );
 
-describe('App.tsx header Disconnect button (#6081)', () => {
-  it('imports disconnectWithQueueGuard', () => {
-    expect(AppSrc).toMatch(/import \{ disconnectWithQueueGuard \} from ['"]\.\/store\/disconnectWithQueueGuard['"]/);
+// #9910 — the header control moved into HeaderDisconnectButton, which routes
+// through confirmDisconnect; that helper hands any queued-message case to
+// disconnectWithQueueGuard (behaviour in store/disconnectWithQueueGuard.test.ts).
+const HeaderButtonSrc = fs.readFileSync(
+  path.resolve(__dirname, '../../components/HeaderDisconnectButton.tsx'),
+  'utf-8',
+);
+
+describe('App.tsx header Disconnect button (#6081, #9910)', () => {
+  it('renders HeaderDisconnectButton as the Session headerRight', () => {
+    expect(AppSrc).toMatch(/import \{ HeaderDisconnectButton \} from ['"]\.\/components\/HeaderDisconnectButton['"]/);
+    expect(AppSrc).toMatch(/headerRight: \(\) => <HeaderDisconnectButton \/>/);
   });
 
-  it('uses disconnectWithQueueGuard as the onPress handler (not a raw disconnect() call)', () => {
-    expect(AppSrc).toMatch(/onPress=\{disconnectWithQueueGuard\}/);
+  it('the header button uses confirmDisconnect from the shared guard module', () => {
+    expect(HeaderButtonSrc).toMatch(/import \{ confirmDisconnect \} from ['"]\.\.\/store\/disconnectWithQueueGuard['"]/);
+    expect(HeaderButtonSrc).toMatch(/onPress=\{confirmDisconnect\}/);
   });
 
   it('does NOT call useConnectionStore.getState().disconnect() for the header button', () => {
-    // The old pattern was: onPress={() => useConnectionStore.getState().disconnect()}
-    // After the fix, the ONLY getState() calls should be the ones inside the store helper,
-    // not at the call sites. Verify this file no longer has the direct getState disconnect.
-    expect(AppSrc).not.toMatch(/onPress=\{\(\) => useConnectionStore\.getState\(\)\.disconnect\(\)\}/);
+    for (const src of [AppSrc, HeaderButtonSrc]) {
+      expect(src).not.toMatch(/useConnectionStore\.getState\(\)\.disconnect\(\)/);
+    }
   });
 });
 

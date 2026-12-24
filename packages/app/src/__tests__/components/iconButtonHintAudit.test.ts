@@ -11,9 +11,11 @@ import ts from 'typescript';
 const SRC = path.resolve(__dirname, '../..');
 const BUTTONS = new Set(['TouchableOpacity', 'Pressable', 'HintPressable']);
 const MUST_BE_HINT = new Set([
+  'components/HeaderDisconnectButton.tsx',
   'components/InputBar.tsx',
   'components/SessionPicker.tsx',
   'components/SessionTabActions.tsx',
+  'components/SessionViewActions.tsx',
   'screens/SessionScreen.tsx',
 ]);
 

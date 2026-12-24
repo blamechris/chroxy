@@ -45,6 +45,7 @@ import { USER_SHELL_PROVIDER } from '@chroxy/protocol';
 import { useConnectionLifecycleStore } from '../store/connection-lifecycle';
 import { SessionPicker } from '../components/SessionPicker';
 import { SessionTabActions, SessionMenuActions } from '../components/SessionTabActions';
+import { SessionViewActions } from '../components/SessionViewActions';
 import { CreateSessionModal } from '../components/CreateSessionModal';
 import { ChatView } from '../components/ChatView';
 import type { SelectOptionValue } from '../components/chat/MessageBubble';
@@ -1522,17 +1523,11 @@ export function SessionScreen() {
               <Icon name="folder" size={16} color={folderTrust.status === 'untrusted' ? COLORS.accentOrange : COLORS.textMuted} />
             </HintPressable>
           )}
-          <HintPressable
-            style={styles.diffButton}
-            onPress={() => setShowMoreTools((prev) => !prev)}
-            accessibilityRole="button"
-            accessibilityLabel={showMoreTools ? 'Hide tools' : 'Show tools'}
-          >
-            <Icon name={showMoreTools ? 'chevronUp' : 'chevronDown'} size={16} color={COLORS.textMuted} />
-          </HintPressable>
-          <HintPressable style={styles.settingsButton} onPress={() => navigation.navigate('Settings')} accessibilityRole="button" accessibilityLabel="Open settings">
-            <Icon name="settings" size={16} color={COLORS.textMuted} />
-          </HintPressable>
+          <SessionViewActions
+            showMoreTools={showMoreTools}
+            onToggleTools={() => setShowMoreTools((prev) => !prev)}
+            onOpenSettings={() => navigation.navigate('Settings')}
+          />
         </View>
       )}
 
@@ -2394,13 +2389,6 @@ const styles = StyleSheet.create({
     color: COLORS.textMuted,
     fontSize: 16,
     fontWeight: '700',
-  },
-  settingsButton: {
-    paddingHorizontal: 12,
-    justifyContent: 'center',
-    minWidth: 44,
-    minHeight: 44,
-    alignItems: 'center',
   },
   settingsButtonText: {
     color: COLORS.textMuted,

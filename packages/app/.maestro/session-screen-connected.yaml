@@ -16,9 +16,8 @@ name: SessionScreen connected state
 - assertVisible:
     text: ".*"
 
-# Verify the disconnect affordance is present (header's red "Disconnect"
-# text button \u2014 the old "\u2715" close icon is gone). Match its accessibilityLabel
-# \u2014 it overrides the visible text in Maestro's matcher.
+# Verify the disconnect affordance is present (#9910: the header's neutral
+# Disconnect icon). Match its accessibilityLabel, which Maestro's text matcher reads.
 - assertVisible:
     text: "Disconnect and go back"
 

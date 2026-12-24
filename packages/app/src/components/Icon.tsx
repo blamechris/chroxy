@@ -23,6 +23,8 @@ export const iconMap = {
   export: 'share-outline',
   edit: 'create-outline',
   copy: 'copy-outline',
+  logOut: 'log-out-outline',
+  more: 'ellipsis-horizontal',
 
   // Content & Files
   folder: 'folder-outline',
