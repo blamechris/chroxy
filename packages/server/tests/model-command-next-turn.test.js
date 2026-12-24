@@ -87,7 +87,7 @@ function makeCtx(entry, smOver = {}) {
     sessionManager: {
       getSession: (id) => sessions.get(id),
       isBudgetPaused: () => false,
-      recordUserInput: createSpy((sid, text, messageId) => { recorded.push({ sid, text, messageId }) }),
+      recordUserInput: createSpy((sid, text, messageId, options) => { recorded.push({ sid, text, messageId, options }) }),
       touchActivity: createSpy(),
       getHistoryCount: () => 0,
       recordSessionNotice: createSpy((sid, content) => { notices.push(content); return true }),
@@ -130,6 +130,8 @@ describe('#9912 /model in a Claude Code (SDK) session: applied to the session, n
       assert.ok(/claude-opus-5-6/.test(ack.message), ack.message)
       // History and every other client get what was typed, under one id.
       assert.deepEqual(recorded.map((r) => r.text), [`/model ${typed}`])
+      // A setting, not a prompt: recorded without naming the session after it.
+      assert.deepEqual(recorded[0].options, { autoLabel: false })
       const echo = peers.find((m) => m.type === 'user_input')
       assert.equal(echo?.text, `/model ${typed}`)
       assert.equal(echo?.messageId, recorded[0].messageId)
@@ -166,6 +168,37 @@ describe('#9912 /model in a Claude Code (SDK) session: applied to the session, n
     await inputHandlers.input({}, client(), { ...msg }, ctx)
     assert.deepEqual(acks(sent).map((a) => a.status), ['accepted', 'duplicate'])
     assert.equal(setModelCalls.length, 1)
+    assert.deepEqual(modelChanged(toSession), ['opus-5-6'])
+    session.destroy()
+  })
+
+  it('model_changed goes out right after setModel, before history, activity, primary and the echo', async () => {
+    const { session } = sdkSession('claude-sonnet-5-5')
+    const order = []
+    const { ctx } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp }, {
+      recordUserInput: () => { order.push('recordUserInput') },
+      touchActivity: () => { order.push('touchActivity') },
+    })
+    const setModel = session.setModel
+    session.setModel = (m) => { order.push('setModel'); return setModel(m) }
+    ctx.transport.broadcastToSession = (_sid, msg) => { order.push(msg.type) }
+    ctx.transport.updatePrimary = () => { order.push('updatePrimary') }
+    ctx.transport.broadcast = (msg) => { order.push(`broadcast:${msg.type}`) }
+    await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
+    assert.deepEqual(order, ['setModel', 'model_changed', 'recordUserInput', 'touchActivity', 'updatePrimary', 'broadcast:user_input'])
+    session.destroy()
+  })
+
+  it('a throw while recording leaves the header told: the model changed and model_changed went out', () => {
+    const { session } = sdkSession('claude-sonnet-5-5')
+    const { ctx, toSession } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp }, {
+      recordUserInput: () => { throw new Error('history write failed') },
+    })
+    assert.throws(() => handleTypedModelCommand({}, client(), { clientMessageId: 'c-throw' }, ctx, {
+      entry: { session, provider: 'claude-sdk' }, sessionId: 's1', text: '/model claude-opus-5-6',
+      inputRecord: null, attachmentCount: 0, contextCount: 0,
+    }), /history write failed/)
+    assert.equal(session.model, 'claude-opus-5-6')
     assert.deepEqual(modelChanged(toSession), ['opus-5-6'])
     session.destroy()
   })
@@ -487,6 +520,32 @@ describe('#9912 SessionManager surfaces the typed /model path reads', () => {
     assert.equal(sm.continuationSeedClaimPending('s1'), true, 'claimed and unsettled')
     sm._continuationSeeds.get('s1').claimedAt = Date.now() - 24 * 60 * 60 * 1000
     assert.equal(sm.continuationSeedClaimPending('s1'), false, 'a stale claim counts as consumed elsewhere')
+  })
+
+  it('recordUserInput with autoLabel false: a first-message /model is recorded but never names the session; the real first prompt still does', () => {
+    const sm = newMgr()
+    const id = sm.createSession({ cwd: tmp, provider: 'claude-sdk', model: 'claude-sonnet-5-5' })
+    const defaultName = sm.getSession(id).name
+    assert.ok(/^(Session \d+|New Session)$/i.test(defaultName), `a default name to start from: ${defaultName}`)
+    const titled = []
+    sm._maybeGenerateSemanticTitle = (sid, text) => { titled.push({ sid, text }) }
+    const renamed = []
+    sm.on('session_updated', (e) => { if (e.sessionId === id && e.name) renamed.push(e.name) })
+
+    sm.recordUserInput(id, '/model claude-opus-5-6', 'cmid-label-1', { autoLabel: false })
+    const entry = sm.getSession(id)
+    assert.equal(entry.name, defaultName, 'not named after the command')
+    assert.ok(!entry._autoLabeled, 'the once-per-session label is not spent')
+    assert.deepEqual(renamed, [])
+    assert.deepEqual(titled, [], 'no semantic-title call on the command')
+    assert.ok(sm.getHistory(id).some((m) => m.messageType === 'user_input' && m.content === '/model claude-opus-5-6' && m.messageId === 'cmid-label-1'),
+      'still recorded under its id')
+
+    // Control: the real first prompt names the session, through the same call.
+    sm.recordUserInput(id, 'Refactor the tunnel retry loop', 'cmid-label-2')
+    assert.equal(sm.getSession(id).name, 'Refactor the tunnel retry loop')
+    assert.deepEqual(renamed, ['Refactor the tunnel retry loop'])
+    assert.deepEqual(titled.map((t) => t.text), ['Refactor the tunnel retry loop'])
   })
 
   it('recordSessionNotice: a system message in history and live; false for an unknown session', () => {

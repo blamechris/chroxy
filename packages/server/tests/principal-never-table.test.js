@@ -9,6 +9,9 @@ import {
   frameForPrincipal,
 } from '../src/principal-policy.js'
 import { REAL_HANDLERS, SENTINEL, principalClient, hostClient, recordingCtx } from './principal-test-helpers.js'
+import { handleTypedModelCommand } from '../src/handlers/input-handlers.js'
+import { resetModels } from '../src/models.js'
+import { createSpy, createMockSession, nsCtx } from './test-helpers.js'
 
 // Independent oracles (contract §4.3), spelled out here and not read from the
 // constant under test.
@@ -25,6 +28,18 @@ const EXPECTED_S2_ADDS = ['notification_prefs_set', 'set_permission_rules', 'ski
 const SID = 'sess-1'
 const rows = PRINCIPAL_NEVER_CAPABILITIES
 const typeRows = rows.flatMap((row) => row.types.map((type) => ({ row, type })))
+
+// A row with no WebSocket type of its own is invisible to every per-type check below
+// (roster, column (a), fixtures, the per-type loop), so each one needs a DEDICATED
+// case. Keyed by row id; the value names where that case lives. The roster test
+// fails when a type-less row has no entry here (or an entry names no such row), and
+// the last test fails when an entry's case never ran.
+const TYPELESS_ROW_CASES = {
+  'identity-rotation': 'roster: identity rotation has no WebSocket type at all (CLI only)',
+  'set-model-typed': 'set-model-typed: a typed /model through the real input handler',
+}
+const typelessRan = new Map()
+const ranTypeless = (id) => typelessRan.set(id, (typelessRan.get(id) ?? 0) + 1)
 
 // One message per type: enough that a host client gets PAST the handler's gate and
 // into its host path (the positive control proves the probe can pass).
@@ -169,7 +184,14 @@ describe('principal never table: roster', () => {
     assert.deepEqual(types, EXPECTED_S2_ADDS)
   })
 
+  it('every row with no WebSocket type has a named dedicated case (both directions)', () => {
+    const typeless = rows.filter((r) => r.types.length === 0).map((r) => r.id).sort()
+    assert.deepEqual(typeless, Object.keys(TYPELESS_ROW_CASES).sort(),
+      'a never-table row with types: [] needs a dedicated case here, listed in TYPELESS_ROW_CASES')
+  })
+
   it('identity rotation has no WebSocket type at all (CLI only)', () => {
+    ranTypeless('identity-rotation')
     const row = rows.find((r) => r.id === 'identity-rotation')
     assert.ok(row)
     assert.deepEqual([...row.types], [])
@@ -261,5 +283,100 @@ describe('principal never table: each row refuses on its own, and again at dispa
   it('ran a non-zero number of cases', () => {
     assert.ok(cases > 0, 'the never-table guard ran zero cases')
     assert.ok(cases >= typeRows.length * 3, `expected at least ${typeRows.length * 3} cases, ran ${cases}`)
+  })
+})
+
+// #9912: the set-model-typed row. Its capability (changing a session's model) is reached
+// through `input`, which a principal may send (its steer type), so there is no message
+// type to deny at dispatch. Two refusals stand in for columns (a) and (b): handleInput
+// refuses a principal before the /model step, and handleTypedModelCommand refuses one
+// again before setModel. Each is driven for real, with a host-client positive control
+// on the same input.
+describe('principal never table: set-model-typed (a typed /model through input)', () => {
+  const row = rows.find((r) => r.id === 'set-model-typed')
+  const START = 'claude-opus-4-6'
+
+  function modelCtx() {
+    resetModels()
+    const session = createMockSession()
+    session.model = START
+    const entry = { session, provider: 'claude-sdk', name: 'S', cwd: '/tmp' }
+    const sent = []
+    const modelChanged = []
+    const ctx = nsCtx({
+      send: (_ws, m) => { sent.push(m) },
+      broadcast: () => {},
+      broadcastToSession: (_sid, m) => { if (m.type === 'model_changed') modelChanged.push(m.model) },
+      updatePrimary: () => {},
+      getPrimary: () => undefined,
+      sessionManager: {
+        getSession: (id) => (id === SID ? entry : undefined),
+        isBudgetPaused: () => false,
+        recordUserInput: createSpy(),
+        touchActivity: createSpy(),
+        getHistoryCount: () => 0,
+        recordSessionNotice: createSpy(() => true),
+      },
+      checkpointManager: { createCheckpoint: createSpy(async () => {}) },
+    })
+    return { session, entry, ctx, sent, modelChanged }
+  }
+  const inputMsg = () => ({ type: 'input', data: '/model sonnet', sessionId: SID, clientMessageId: 'never-model-1' })
+  const typed = (client, { entry, ctx }) => handleTypedModelCommand({}, client, { clientMessageId: 'never-model-2' }, ctx, {
+    entry, sessionId: SID, text: '/model sonnet', inputRecord: null, attachmentCount: 0, contextCount: 0,
+  })
+
+  it('is a row with no WebSocket type', () => {
+    ranTypeless('set-model-typed')
+    assert.ok(row)
+    assert.deepEqual([...row.types], [])
+  })
+
+  it('positive control: the same input from a host client changes the model', async () => {
+    ranTypeless('set-model-typed')
+    const t = modelCtx()
+    await REAL_HANDLERS.input({}, host(), inputMsg(), t.ctx)
+    assert.equal(t.session.setModel.callCount, 1, 'the probe must reach setModel for a host client')
+    assert.notEqual(t.session.model, START)
+    assert.equal(t.modelChanged.length, 1)
+    assert.equal(t.session.sendMessage.callCount, 0, 'applied, not sent')
+  })
+
+  it('the real input handler (through dispatch) refuses a principal: model unchanged, setModel not reached', async () => {
+    ranTypeless('set-model-typed')
+    const t = modelCtx()
+    await handleSessionMessage({}, principal(), inputMsg(), t.ctx)
+    await REAL_HANDLERS.input({}, principal(), inputMsg(), t.ctx)
+    await REAL_HANDLERS.input({}, noSentinel(), inputMsg(), t.ctx)
+    assert.equal(t.session.setModel.callCount, 0)
+    assert.equal(t.session.model, START)
+    assert.deepEqual(t.modelChanged, [])
+    assert.equal(t.session.sendMessage.callCount, 0)
+    for (const frame of t.sent) {
+      assert.equal(JSON.stringify(frameForPrincipal(principal(), frame, {})).includes(SENTINEL), false, 'the sentinel must not be serialized')
+    }
+  })
+
+  it('the /model step refuses a principal on its own (handleInput bypassed): model unchanged, setModel not reached; a host client applies it', () => {
+    ranTypeless('set-model-typed')
+    const t = modelCtx()
+    assert.equal(typed(principal(), t), true)
+    assert.equal(typed(noSentinel(), t), true)
+    assert.equal(t.session.setModel.callCount, 0, 'the typed path reached setModel for a principal')
+    assert.equal(t.session.model, START)
+    assert.deepEqual(t.modelChanged, [])
+    // Positive control on the same direct call.
+    assert.equal(typed(host(), t), true)
+    assert.equal(t.session.setModel.callCount, 1)
+    assert.notEqual(t.session.model, START)
+    resetModels()
+  })
+})
+
+describe('principal never table: type-less rows', () => {
+  it('every type-less row\'s dedicated case ran', () => {
+    for (const id of Object.keys(TYPELESS_ROW_CASES)) {
+      assert.ok((typelessRan.get(id) ?? 0) > 0, `the dedicated case for ${id} (${TYPELESS_ROW_CASES[id]}) never ran`)
+    }
   })
 })

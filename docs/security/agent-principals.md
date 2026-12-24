@@ -428,7 +428,7 @@ constant, not this prose.**
 | Orchestration start | `orchestration_run_start` absent | `guardAction({ requirePrimary: true })` |
 | Checkpoint file restore | `restore_checkpoint` absent | `handleRestoreCheckpoint` refuses `isBoundClient(client)` |
 | `set_model` (v1) | absent | session-local resolution; **S2 confirms it refuses the sentinel**; a model-switch delta is required to add it |
-| Typed `/model <id>` in `input` (#9912) | none: `input` is a steer type | `handleInput`'s principal branch refuses first; `handleTypedModelCommand` refuses `isPrincipalClient(client)` itself before `setModel`; a Claude Code provider's `sendMessage` refuses a `/model <id>` naming another model from any route |
+| Typed `/model <id>` in `input` (#9912) | none: `input` is a steer type | `handleInput`'s principal branch refuses first; `handleTypedModelCommand` refuses `isPrincipalClient(client)` itself before `setModel`; the `sendMessage` of claude-sdk, claude-cli and their Docker variants (providers flagged `nativeModelCommand`) refuses a `/model <id>` naming another model from any route |
 
 `isBoundClient` gains the `client.principal != null` clause (§3.1), so every row whose
 predicate is `isBoundClient` refuses a principal without being edited.

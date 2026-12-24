@@ -6563,9 +6563,15 @@ export class SessionManager extends EventEmitter {
    * @param {string} [messageId] - Stable ID propagated to replay and the
    *   live-echo broadcast so clients can dedup their optimistic copy against
    *   rehydrated history on reconnect (issue #2902).
+   * @param {object} [options]
+   * @param {boolean} [options.autoLabel=true] - false records the input without
+   *   naming the session after it (and so without a semantic-title call on it).
+   *   #9912: a typed `/model <id>` the daemon applied is a setting, not a prompt;
+   *   as a session's first message it must not become the session's name, nor
+   *   spend the once-per-session label the real first prompt is owed.
    */
-  recordUserInput(sessionId, text, messageId) {
-    const entry = this._sessions.get(sessionId)
+  recordUserInput(sessionId, text, messageId, { autoLabel = true } = {}) {
+    const entry = autoLabel ? this._sessions.get(sessionId) : undefined
     this._history.recordUserInput(sessionId, text, entry || undefined, messageId)
   }
 

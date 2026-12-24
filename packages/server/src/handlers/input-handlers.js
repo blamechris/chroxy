@@ -409,21 +409,26 @@ export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId
   // setModel also refuses while busy; any other `false` is "already on it".
   if (!changed && entry.session.model !== resolveModelId(decision.model)) return refuse('model_command_busy', busyMessage)
 
+  // The header moves first, as on the picker path: the model has changed, and a
+  // throw in any bookkeeping below must not leave every client showing the old one.
+  const model = entry.session.model
+  if (changed) {
+    ;sessionLogger(sessionId).info(`Model change from ${client.id} on session ${sessionId} via /model: ${model}`)
+    ctx.transport.broadcastToSession(sessionId, { type: 'model_changed', model: toShortModelId(model) })
+  }
+
   // Applied. What the person typed is what history and every other client show.
+  // It is a setting, not a prompt, so it never names the session (a first-message
+  // `/model` would otherwise become the session's title and use up its label).
   const messageId = resolveUserInputId(msg.clientMessageId)
   const sm = ctx.sessions.sessionManager
-  sm.recordUserInput(sessionId, text, messageId)
+  sm.recordUserInput(sessionId, text, messageId, { autoLabel: false })
   sm.touchActivity(sessionId)
   ctx.transport.updatePrimary(sessionId, client.id)
   ctx.transport.broadcast(
     { type: 'user_input', sessionId, clientId: client.id, text, messageId, timestamp: Date.now() },
     (c) => c.id !== client.id,
   )
-  const model = entry.session.model
-  if (changed) {
-    ;sessionLogger(sessionId).info(`Model change from ${client.id} on session ${sessionId} via /model: ${model}`)
-    ctx.transport.broadcastToSession(sessionId, { type: 'model_changed', model: toShortModelId(model) })
-  }
   const notice = changed
     ? `Model set to ${model} for this session. The next turn uses it.`
     : `This session already uses ${model}. Nothing changed.`
