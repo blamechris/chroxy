@@ -53,22 +53,30 @@ export function scrollEdges({
   return { left: offset > 2, right: offset + viewport < content - 2 }
 }
 
-/** One-line composer placeholder: the long wording wraps beside four buttons at 360dp. */
+/**
+ * One-line composer placeholder: the long wording wraps beside the composer's
+ * buttons on a phone, so narrow screens get the short forms. Wide screens name
+ * the session's provider (#9909), never a hard-coded "Claude".
+ */
 export function composerPlaceholder({
   disabled,
   disabledPlaceholder,
   claudeReady,
   turnActive,
   narrow,
+  providerName,
 }: {
   disabled: boolean
   disabledPlaceholder?: string
   claudeReady: boolean
   turnActive: boolean
   narrow: boolean
+  /** The session's provider as the user knows it ("Claude", "Codex"); see providerPlaceholderName. */
+  providerName?: string | null
 }): string {
   if (disabled) return disabledPlaceholder || (narrow ? 'Reconnecting…' : 'Reconnecting...')
-  if (!claudeReady) return narrow ? 'Connecting…' : 'Connecting to Claude...'
+  const name = narrow ? null : providerName
+  if (!claudeReady) return name ? `Connecting to ${name}…` : 'Connecting…'
   if (turnActive) return narrow ? 'Follow-up…' : 'Type to send follow-up…'
-  return narrow ? 'Message…' : 'Message Claude...'
+  return name ? `Message ${name}…` : 'Message…'
 }

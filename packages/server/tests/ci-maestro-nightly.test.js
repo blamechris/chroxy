@@ -441,7 +441,7 @@ printf '%s\\n' '${output}'
     const commands = flow('permission-disconnected-noop.yaml')
     const tap = commands.findIndex(command => command.tapOn?.id === 'approval-button-approve')
     const release = commands.findIndex(command => command.runScript === 'scripts/release-reconnect-hold.js')
-    const connected = commands.findIndex(command => command.extendedWaitUntil?.visible?.text === 'Message Claude...')
+    const connected = commands.findIndex(command => command.extendedWaitUntil?.visible?.text === 'Message( [A-Za-z]+)?…')
     assert.ok(tap >= 0 && tap < release && release < connected)
     assert.equal(commands[tap + 1]?.assertVisible?.id, 'prompt-disconnected-hint',
       'the no-op assertion must immediately follow the disabled tap')

@@ -14,7 +14,8 @@ name: Reconnect after tunnel drop (#4701)
 #
 # This flow pins:
 #   (a) Recovery: the app ends up reconnected and usable (the input
-#       placeholder flips back to "Message Claude..." and the input bar
+#       placeholder flips back to "Message…" (or "Message <provider>…" on a
+#       wide screen, #9909) and the input bar
 #       is focused-able). Banner/spinner visibility is too short to
 #       hard-assert on Maestro's iOS hierarchy poll interval (~1-in-3
 #       catch rate observed on iPhone 16 Pro) — that mount is
@@ -80,12 +81,12 @@ name: Reconnect after tunnel drop (#4701)
 
 # Recovered-state signal: while dropped, the input bar's placeholder is
 # "Reconnecting..." (disabled); once phase returns to connected it flips
-# back to "Message Claude...". Waiting for the placeholder pins the
+# back to "Message…" (#9909: "Message <provider>…" when wide). Waiting for the placeholder pins the
 # actual recovery (the banner notVisible check above can be trivially
 # true if the poll never caught the banner at all).
 - extendedWaitUntil:
     visible:
-      text: "Message Claude..."
+      text: "Message( [A-Za-z]+)?…"
     timeout: 30000
 
 # #5468 — Hard-assert the reconnect marker emitted by mock-server on

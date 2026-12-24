@@ -128,11 +128,11 @@ name: Permission tap while disconnected is a no-op (#5699)
           id: "server-down-reconnect"
 
 # Wait for the connected happy-path layout (the input placeholder flips back to
-# "Message Claude...") so the flow leaves the app usable for the next flow and
+# "Message…", or "Message <provider>…" when wide, #9909) so the flow leaves the app usable for the next flow and
 # proves the disconnect was transient, not a crash.
 - extendedWaitUntil:
     visible:
-      text: "Message Claude..."
+      text: "Message( [A-Za-z]+)?…"
     timeout: 30000
 
 # Once reconnected, the disconnected hint is gone (connected → the gate clears).

@@ -17,6 +17,7 @@ export const iconMap = {
   send: 'send',
   stop: 'stop-circle-outline',
   mic: 'mic-outline',
+  micOff: 'mic-off-outline',
   paperclip: 'attach-outline',
   download: 'download-outline',
   export: 'share-outline',

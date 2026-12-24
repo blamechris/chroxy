@@ -2195,6 +2195,7 @@ export function SessionScreen() {
         pastedTextBlocks={pastedTextBlocks}
         onInspectPastedText={handleInspectPastedText}
         onRemovePastedText={handleRemovePastedText}
+        provider={activeSessionProvider}
       />
 
       {/* Pasted-text inspect modal (#3797) */}
