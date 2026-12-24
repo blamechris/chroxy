@@ -1,5 +1,5 @@
 import React, { forwardRef, useMemo, useRef, useEffect, useState, useImperativeHandle, useCallback } from 'react';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, Image, StyleSheet, Platform, Animated, Alert, useWindowDimensions, type AccessibilityActionEvent } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, Pressable, ScrollView, Image, StyleSheet, Platform, Animated, Alert, useWindowDimensions, type AccessibilityActionEvent } from 'react-native';
 import { ICON_RETURN, ICON_PARAGRAPH } from '../constants/icons';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
@@ -314,6 +314,26 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   const handleSendAccessibilityAction = useCallback((e: AccessibilityActionEvent) => {
     if (e.nativeEvent.actionName === 'toggleEnterMode') handleSendLongPress();
   }, [handleSendLongPress]);
+
+  const sendBlocked = !!(disabled || sendInhibited);
+  const sendButton = (
+    <HintPressable
+      style={[styles.sendButton, sendBlocked && styles.sendButtonDisabled]}
+      onPress={onSend}
+      onLongPress={compactComposer ? handleSendLongPress : undefined}
+      disabled={sendBlocked}
+      accessible={sendBlocked && compactComposer ? false : undefined}
+      accessibilityRole="button"
+      accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
+      accessibilityHint={compactComposer ? `Long-press to switch: ${nextEnterModeHint}` : undefined}
+      accessibilityActions={compactComposer ? [{ name: 'toggleEnterMode', label: `Switch Enter key: ${nextEnterModeHint}` }] : undefined}
+      onAccessibilityAction={compactComposer ? handleSendAccessibilityAction : undefined}
+      accessibilityState={sendBlocked ? { disabled: true } : undefined}
+      testID="chat-send-button"
+    >
+      <Icon name="arrowUp" size={20} color={COLORS.textPrimary} />
+    </HintPressable>
+  );
 
   // Filter slash commands based on current input (only when typing `/` at the start)
   const filteredCommands = useMemo(() => {
@@ -630,21 +650,24 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           </HintPressable>
         )}
         <View ref={sendAnchorRef} collapsable={false}>
-          <HintPressable
-            style={[styles.sendButton, (disabled || sendInhibited) && styles.sendButtonDisabled]}
-            onPress={onSend}
-            onLongPress={compactComposer ? handleSendLongPress : undefined}
-            disabled={disabled || sendInhibited}
-            accessibilityRole="button"
-            accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
-            accessibilityHint={compactComposer ? `Long-press to switch: ${nextEnterModeHint}` : undefined}
-            accessibilityActions={compactComposer ? [{ name: 'toggleEnterMode', label: `Switch Enter key: ${nextEnterModeHint}` }] : undefined}
-            onAccessibilityAction={compactComposer ? handleSendAccessibilityAction : undefined}
-            accessibilityState={(disabled || sendInhibited) ? { disabled: true } : undefined}
-            testID="chat-send-button"
-          >
-            <Icon name="arrowUp" size={20} color={COLORS.textPrimary} />
-          </HintPressable>
+          {sendBlocked && compactComposer ? (
+            // A disabled Pressable owns no responder, so the Enter-mode long-press and
+            // accessibility action live on this enabled wrapper (a press does nothing).
+            <Pressable
+              onLongPress={handleSendLongPress}
+              delayLongPress={500}
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
+              accessibilityHint={`Long-press to switch: ${nextEnterModeHint}`}
+              accessibilityActions={[{ name: 'toggleEnterMode', label: `Switch Enter key: ${nextEnterModeHint}` }]}
+              onAccessibilityAction={handleSendAccessibilityAction}
+              accessibilityState={{ disabled: true }}
+              testID="chat-send-enter-mode"
+            >
+              {sendButton}
+            </Pressable>
+          ) : sendButton}
         </View>
       </View>
     </View>

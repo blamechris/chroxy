@@ -137,6 +137,37 @@ describe('phone composer layout (#9909)', () => {
     expect(useHintStore.getState().text).toBe('Enter = new line');
   });
 
+  it('a hostile provider id does not throw and shows the generic placeholder', () => {
+    for (const provider of ['constructor', '__proto__', 'toString']) {
+      const t = mount(820, { provider });
+      expect(t.root.findByType(TextInput).props.placeholder).toBe('Message…');
+      act(() => { t.unmount(); });
+    }
+  });
+
+  it('long-press on a disabled Send still switches the Enter mode; a press does not send', () => {
+    const onToggleEnterMode = jest.fn();
+    const onSend = jest.fn();
+    const t = mount(360, { onToggleEnterMode, onSend, sendInhibited: true });
+    expect(t.root.findAllByProps({ testID: 'chat-send-button' })[0].props.disabled).toBe(true);
+    const wrap = one(t, 'chat-send-enter-mode');
+    expect(wrap.props.accessibilityState).toEqual({ disabled: true });
+    const tap = realTouch(wrap);
+    tap.start(); tap.end();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onToggleEnterMode).not.toHaveBeenCalled();
+    const touch = realTouch(wrap);
+    touch.start();
+    act(() => { jest.advanceTimersByTime(600); });
+    touch.end();
+    expect(onToggleEnterMode).toHaveBeenCalledTimes(1);
+    expect(onSend).not.toHaveBeenCalled();
+    act(() => {
+      wrap.props.onAccessibilityAction({ nativeEvent: { actionName: 'toggleEnterMode' } });
+    });
+    expect(onToggleEnterMode).toHaveBeenCalledTimes(2);
+  });
+
   it('a wide screen keeps the separate buttons and the Enter toggle', () => {
     const onToggleEnterMode = jest.fn();
     const t = mount(820, { onToggleEnterMode });

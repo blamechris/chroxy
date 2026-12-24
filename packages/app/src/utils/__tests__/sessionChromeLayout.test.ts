@@ -107,3 +107,21 @@ describe('narrow chrome helpers (#9594)', () => {
     expect(composerPlaceholder({ ...base, claudeReady: true, narrow: true })).toBe('Message…');
   });
 });
+
+describe('providerPlaceholderName rejects non-registry ids (#9909)', () => {
+  it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf', '', undefined, null])(
+    'returns null for %p without throwing',
+    (id) => {
+      expect(providerPlaceholderName(id as string | null | undefined)).toBeNull();
+    },
+  );
+
+  it('returns null for a 500-character id', () => {
+    expect(providerPlaceholderName('x'.repeat(500))).toBeNull();
+  });
+
+  it('still names a registered provider, within the length bound', () => {
+    expect(providerPlaceholderName('codex')).toBe('Codex');
+    expect(providerPlaceholderName('claude-sdk')!.length).toBeLessThanOrEqual(24);
+  });
+});
