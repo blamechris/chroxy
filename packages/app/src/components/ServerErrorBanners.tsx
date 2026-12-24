@@ -30,6 +30,8 @@ export function ServerErrorBanners({ errors, onDismissError }: ServerErrorBanner
   const [showAll, setShowAll] = useState(false);
   const { visible, hidden } = visibleErrorGroups(groups, showAll);
   if (groups.length === 0) return null;
+  // Ordering puts unrecoverable groups first, so this only holds when more than the cap are unrecoverable.
+  const hiddenHasError = hidden > 0 && groups.slice(visible.length).some((g) => !g.recoverable);
 
   const dismissGroup = (group: ErrorBannerGroup) => {
     for (const err of group.members) {
@@ -54,9 +56,9 @@ export function ServerErrorBanners({ errors, onDismissError }: ServerErrorBanner
           style={styles.moreButton}
           onPress={() => setShowAll(true)}
           accessibilityRole="button"
-          accessibilityLabel={`Show ${hidden} more ${hidden === 1 ? 'notice' : 'notices'}`}
+          accessibilityLabel={`Show ${hidden} more ${hidden === 1 ? 'notice' : 'notices'}${hiddenHasError ? ', including an error that needs attention' : ''}`}
         >
-          <Text style={styles.moreText}>{`+${hidden} more`}</Text>
+          <Text testID="server-error-more-text" style={[styles.moreText, hiddenHasError && styles.moreTextError]}>{`+${hidden} more`}</Text>
         </TouchableOpacity>
       )}
       {showAll && groups.length > MAX_VISIBLE_ERROR_BANNERS && (
@@ -186,4 +188,5 @@ const styles = StyleSheet.create({
   itemReason: { fontSize: 12, color: COLORS.textSecondary },
   moreButton: { minHeight: 48, minWidth: 48, paddingHorizontal: 12, justifyContent: 'center', alignSelf: 'flex-start' },
   moreText: { fontSize: 13, fontWeight: '600', color: COLORS.textSecondary },
+  moreTextError: { color: COLORS.accentRed, fontWeight: '700' },
 });

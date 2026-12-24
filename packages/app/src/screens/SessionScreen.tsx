@@ -1684,6 +1684,28 @@ export function SessionScreen() {
           />
         )}
 
+        {/* #9906 — rendered FIRST among the banners so an actionable untrusted-folder strip
+            is never pushed out of view of the capped chrome by error or reconnect banners.
+            Per-folder trust: whether the active session folder's project settings
+            are loaded, with Review / Trust / Stop trusting for the owner. */}
+        {activeSessionId && (
+          // key: one instance per session, so the dialog's snapshot never outlives a session switch.
+          // Prefixed because DevPreviewBanner below is a sibling keyed by the bare session id,
+          // and two siblings with the same key break reconciliation.
+          <FolderTrustBanner
+            key={`folder-trust-${activeSessionId}`}
+            entry={folderTrust}
+            pending={folderTrustPending}
+            error={folderTrustError}
+            onTrust={(digest) => trustFolder(activeSessionId, digest)}
+            onUntrust={() => untrustFolder(activeSessionId)}
+            acknowledged={folderTrustAcknowledged}
+            onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
+            openRequest={folderTrustOpenRequest}
+            trustChanged={folderTrustChanged}
+          />
+        )}
+
         {/* Offline cached session banner */}
         {viewingCachedSession && (
           <View style={styles.reconnectingBanner}>
@@ -1924,26 +1946,6 @@ export function SessionScreen() {
           }
           onTakeOver={(sid) => claimPrimary(sid, { force: true })}
         />
-
-        {/* Per-folder trust: whether the active session folder's project settings
-            are loaded, with Review / Trust / Stop trusting for the owner. */}
-        {activeSessionId && (
-          // key: one instance per session, so the dialog's snapshot never outlives a session switch.
-          // Prefixed because DevPreviewBanner below is a sibling keyed by the bare session id,
-          // and two siblings with the same key break reconciliation.
-          <FolderTrustBanner
-            key={`folder-trust-${activeSessionId}`}
-            entry={folderTrust}
-            pending={folderTrustPending}
-            error={folderTrustError}
-            onTrust={(digest) => trustFolder(activeSessionId, digest)}
-            onUntrust={() => untrustFolder(activeSessionId)}
-            acknowledged={folderTrustAcknowledged}
-            onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
-            openRequest={folderTrustOpenRequest}
-            trustChanged={folderTrustChanged}
-          />
-        )}
 
         {/* #4075: cost-threshold soft warning banner. Server fires once per
             session via `session_cost_threshold_crossed`; user dismissal

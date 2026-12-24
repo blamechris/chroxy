@@ -8,7 +8,7 @@
  *   - every restore failure that is still showing becomes ONE summary banner,
  *     "N sessions could not be restored", whose members are listed on demand;
  *   - any other errors with identical text collapse into one banner with a count;
- *   - groups are ordered newest first, and only MAX_VISIBLE_ERROR_BANNERS show
+ *   - groups are ordered unrecoverable first, then newest first, and only MAX_VISIBLE_ERROR_BANNERS show
  *     until the owner asks for the rest.
  *
  * Restore failures the owner dismissed on this device (#9594) are left out. Each
@@ -120,8 +120,11 @@ export function groupServerErrors(
       },
     });
   }
-  // Newest first: the group whose latest error arrived last leads.
-  return ranked.sort((a, b) => b.last - a.last).map((r) => r.group);
+  // Unrecoverable groups first (so the "+N more" cap can never hide one behind newer
+  // harmless notices), then newest first: the group whose latest error arrived last leads.
+  return ranked
+    .sort((a, b) => Number(a.group.recoverable) - Number(b.group.recoverable) || b.last - a.last)
+    .map((r) => r.group);
 }
 
 /** The groups to render, and how many sit behind "+N more". */

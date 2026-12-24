@@ -107,6 +107,14 @@ describe('groupServerErrors (#9905)', () => {
     expect(groupServerErrors(again, {}).map((g) => g.message)).toEqual(['old', 'newest', '2 sessions could not be restored']);
   });
 
+  it('orders an unrecoverable group before newer recoverable ones', () => {
+    const errors = [err('fatal', { recoverable: false }), err('minor 1'), err('minor 2')];
+    expect(groupServerErrors(errors, {}).map((g) => g.message)).toEqual(['fatal', 'minor 2', 'minor 1']);
+    const { visible, hidden } = visibleErrorGroups(groupServerErrors(errors, {}), false);
+    expect(visible.map((g) => g.message)).toContain('fatal');
+    expect(hidden).toBe(1);
+  });
+
   it('uses singular wording for one session', () => {
     expect(restoreSummaryText(1)).toBe('1 session could not be restored');
     expect(restoreSummaryText(4)).toBe('4 sessions could not be restored');

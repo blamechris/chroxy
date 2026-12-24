@@ -67,4 +67,13 @@ describe('SessionScreen chrome scroll region (#8236)', () => {
     expect(/<View\s+style=\{styles\.container\}\s+onLayout=\{\(e\) => setContainerHeight\(e\.nativeEvent\.layout\.height\)\}/.test(src)).toBe(true);
     expect(/chromeMaxHeight\(\{\s*containerHeight,\s*keyboardHeight,\s*bottomPadding\s*\}\)/.test(src)).toBe(true);
   });
+
+  // #9906 — source-shape test, by this file's convention (no RNTL for SessionScreen).
+  it('renders the folder-trust strip before the error, notification and reconnect banners', () => {
+    const at = (needle: string) => region.indexOf(needle);
+    const trust = at('<FolderTrustBanner');
+    const later = ['<ServerErrorBanners', '<SessionNotificationBanner', 'testID="reconnect-banner"'].map(at);
+    expect(trust !== -1 && later.every((i) => i !== -1)).toBe(true);
+    expect(later.every((i) => trust < i)).toBe(true);
+  });
 });

@@ -6,6 +6,7 @@
 import React from 'react';
 import renderer, { act, ReactTestInstance } from 'react-test-renderer';
 import { StyleSheet, Text } from 'react-native';
+import { COLORS } from '../../constants/colors';
 import type { ServerError } from '../../store/types';
 import { getBannerAcks, loadBannerAcks, resetBannerAcksForTests, restoreFailureAckKey } from '../../utils/bannerAcks';
 import { ServerErrorBanners } from '../ServerErrorBanners';
@@ -140,6 +141,30 @@ describe('ServerErrorBanners (#9905)', () => {
     expect(m.one('server-error-more')).toBeNull();
     m.press('server-error-fewer');
     expect(m.all('server-error-banner').length + m.all('restore-failure-summary').length).toBe(2);
+  });
+
+  it('keeps an older unrecoverable error visible behind two newer recoverable ones', () => {
+    const m = mount([err('fatal', { recoverable: false }), err('minor 1'), err('minor 2')]);
+    const texts = m.all('server-error-text').map((n) => m.text(n));
+    expect(texts).toContain('fatal');
+    expect(m.text(m.one('server-error-more'))).toBe('+1 more');
+    // Nothing hidden is unrecoverable, so the control stays quiet.
+    expect(m.one('server-error-more')!.props.accessibilityLabel).toBe('Show 1 more notice');
+  });
+
+  it('gives "+N more" an error cue when a hidden group is unrecoverable', () => {
+    const m = mount([
+      err('fatal 1', { recoverable: false }),
+      err('fatal 2', { recoverable: false }),
+      err('fatal 3', { recoverable: false }),
+      err('minor'),
+    ]);
+    const more = m.one('server-error-more')!;
+    expect(more.props.accessibilityLabel).toBe('Show 2 more notices, including an error that needs attention');
+    const flat = StyleSheet.flatten(m.one('server-error-more-text')!.props.style);
+    expect(flat.color).toBe(COLORS.accentRed);
+    const quiet = mount([err('a'), err('b'), err('c')]);
+    expect(StyleSheet.flatten(quiet.one('server-error-more-text')!.props.style).color).not.toBe(COLORS.accentRed);
   });
 
   it('clips a long message to two lines and expands it on tap', () => {
