@@ -1139,9 +1139,14 @@ function handleInterrupt(ws, client, msg, ctx) {
  *
  * The session removes the matching `_outgoingQueue` entry and emits
  * `message_dequeued { reason: 'cancelled' }`, which mirrors to every client via
- * the EventNormalizer — so there is no extra reply on success here. A
- * stale/duplicate cancel (id already flushed) is a silent no-op, like an
- * `interrupt` to an idle session. Binding/stale-id failures surface the same
+ * the EventNormalizer — so there is no extra reply on success here. A cancel for
+ * an id the session does not hold (already flushed, or the daemon restarted and
+ * lost its queue) cannot say `cancelled`: the follow-up may have been sent. It is
+ * answered with the session's `outgoing_queue_snapshot`, to the REQUESTER only
+ * (#9883): the frame the client already reconciles a stale "Queued" bubble from,
+ * which says truthfully what the daemon holds and how recent entries left. It
+ * names only the session this client just resolved, so the binding check above
+ * is the whole gate. Binding/stale-id failures surface the same
  * session_error envelopes as handleInterrupt.
  */
 function handleCancelQueued(ws, client, msg, ctx) {
@@ -1149,6 +1154,11 @@ function handleCancelQueued(ws, client, msg, ctx) {
   if (entry) {
     const cancelled = entry.session.cancelQueuedMessage(msg.clientMessageId)
     log.info(`cancel_queued ${msg.clientMessageId} from ${client.id} → ${cancelled ? 'removed' : 'no-op (not queued)'}`)
+    if (!cancelled) {
+      // #9883: the id is not queued, so no `message_dequeued` is coming; tell the
+      // requester what the queue holds so its "Queued" badge can settle.
+      ctx.transport.sendOutgoingQueueSnapshot(ws, msg.sessionId || client.activeSessionId)
+    }
     return
   }
   // Disambiguate a binding mismatch from a truly-missing session, exactly as
