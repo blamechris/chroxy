@@ -21,12 +21,10 @@ import * as Clipboard from 'expo-clipboard';
 import { chromeMaxHeight, isNarrowWidth } from '../utils/sessionChromeLayout';
 import {
   useBannerAcks,
-  dismissBanner,
   acknowledgeFolderTrust,
   clearFolderTrustAck,
   folderTrustFingerprint,
   isFolderTrustAcknowledged,
-  restoreFailureAckKey,
 } from '../utils/bannerAcks';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useConnectionStore, selectMessages, selectClaudeReady, selectStreamingMessageId, selectActiveModel, selectActiveProviderModels, selectActivePermissionModes, selectPermissionMode, selectContextOccupancy, selectLastResultCost, selectLastResultDuration, selectIsIdle, selectQueuedMessages, stripAnsi, nextMessageId } from '../store/connection';
@@ -67,6 +65,7 @@ import { StdinDisabledBanner } from '../components/StdinDisabledBanner';
 import { CostThresholdBanner } from '../components/CostThresholdBanner';
 import { ObserverBanner } from '../components/ObserverBanner';
 import { FolderTrustBanner } from '../components/FolderTrustBanner';
+import { ServerErrorBanners } from '../components/ServerErrorBanners';
 import { SessionOverview } from '../components/SessionOverview';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -1882,41 +1881,8 @@ export function SessionScreen() {
           </View>
         )}
 
-        {/* Server error banners */}
-        {serverErrors.filter((err) => { const k = restoreFailureAckKey(err); return !(k && bannerAcks.dismissed[k]); }).map((err) => (
-          <View
-            key={err.id}
-            style={[
-              styles.reconnectingBanner,
-              err.recoverable ? styles.warningBanner : styles.errorBanner,
-            ]}
-          >
-            <View style={styles.errorBannerContent}>
-              <Text
-                style={[
-                  styles.reconnectingText,
-                  err.recoverable ? styles.warningBannerText : styles.errorBannerText,
-                ]}
-                numberOfLines={2}
-              >
-                {err.message}
-              </Text>
-              <HintPressable
-                onPress={() => {
-                  // #9594: a restore failure stays dismissed on this device across reconnects.
-                  const ackKey = restoreFailureAckKey(err);
-                  if (ackKey) dismissBanner(ackKey);
-                  dismissServerError(err.id);
-                }}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss server error"
-              >
-                <Icon name="close" size={14} color={err.recoverable ? COLORS.accentOrange : COLORS.accentRed} />
-              </HintPressable>
-            </View>
-          </View>
-        ))}
+        {/* Server error banners: grouped, capped, Dismiss all (#9905) */}
+        <ServerErrorBanners errors={serverErrors} onDismissError={dismissServerError} />
 
         {/* Unencrypted LAN warning */}
         {!isEncrypted && connectionPhase === 'connected' && wsUrl?.startsWith('ws://') && (
