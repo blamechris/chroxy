@@ -512,7 +512,7 @@ When you modify app components (screens, UI elements, styling), verify with Maes
 | `chat-websearch.yaml` | WebSearch structured renderer (mock-server emits WebSearch tool_start+tool_result via `show-websearch`, entry expands, `WebSearchResultList` renders title/domain/snippet rows; asserts the fixture's `javascript:` result produced no row) |
 | `chat-webfetch.yaml` | WebFetch structured renderer (`show-webfetch` trigger → source-URL link + markdown-formatted body) |
 | `compaction-marker.yaml` | CompactionMarker render (`show-compaction` trigger → `compact_boundary` system event → "Context compacted" headline + token delta + trigger) |
-| `folder-trust.yaml` | Per-folder trust (`show-folder-trust` trigger → untrusted strip → Review dialog lists the MCP server → Trust → trusted strip → Stop trusting → untrusted strip; the mock answers `trust_folder` / `untrust_folder`) |
+| `folder-trust.yaml` | Per-folder trust (`show-folder-trust` trigger → untrusted strip → Review dialog lists the MCP server → Trust → trusted confirmation strip (no Stop trusting) → header folder icon → Stop trusting dialog → untrusted strip; the mock answers `trust_folder` / `untrust_folder`) |
 | `run-all.yaml` | Runs every flow sequentially — see its commented list for the full per-flow inventory (session, plan approval, AskUserQuestion, terminal, reconnect, disconnected-permission no-op, diff inline-comment, WebSearch/WebFetch renderers, compaction marker, …) |
 
 ### Fixture Seeding for Structured Renderers

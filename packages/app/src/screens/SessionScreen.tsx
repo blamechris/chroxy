@@ -22,9 +22,9 @@ import { chromeMaxHeight, isNarrowWidth } from '../utils/sessionChromeLayout';
 import {
   useBannerAcks,
   acknowledgeFolderTrust,
-  clearFolderTrustAck,
   folderTrustFingerprint,
   isFolderTrustAcknowledged,
+  isFolderTrustChanged,
 } from '../utils/bannerAcks';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useConnectionStore, selectMessages, selectClaudeReady, selectStreamingMessageId, selectActiveModel, selectActiveProviderModels, selectActivePermissionModes, selectPermissionMode, selectContextOccupancy, selectLastResultCost, selectLastResultDuration, selectIsIdle, selectQueuedMessages, stripAnsi, nextMessageId } from '../store/connection';
@@ -58,7 +58,7 @@ import { SessionPanels } from '../components/SessionPanels';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import { SessionNotificationBanner } from '../components/SessionNotificationBanner';
 import { BackgroundSessionProgress } from '../components/BackgroundSessionProgress';
-import { SessionCiChip } from '../components/SessionCiChip';
+import { SessionCiChip, hasSessionCiState } from '../components/SessionCiChip';
 import { DevPreviewBanner } from '../components/DevPreviewBanner';
 import { SessionTimeoutBanner } from '../components/SessionTimeoutBanner';
 import { StdinDisabledBanner } from '../components/StdinDisabledBanner';
@@ -678,6 +678,12 @@ export function SessionScreen() {
     && (folderTrust.status === 'trusted' || folderTrust.status === 'untrusted');
   const folderTrustAcknowledged = folderTrustVisible
     && isFolderTrustAcknowledged(bannerAcks, folderTrustKey, folderTrustPrint);
+  // #9907: a trusted folder is shown by the status-row icon alone; its strip returns only when
+  // the trust state changed since this device acknowledged it (or right after trusting).
+  const folderTrustChanged = folderTrustVisible
+    && isFolderTrustChanged(bannerAcks, folderTrustKey, folderTrustPrint);
+  const folderTrustIconVisible = folderTrustVisible
+    && (folderTrust?.status === 'trusted' || folderTrustAcknowledged);
   // #5987 — a user-shell ($SHELL PTY) session is terminal-only and drives the
   // #5835 mirror channel (terminal_subscribe / terminal_output / terminal_resize)
   // instead of claude-tui's legacy 'raw' + `resize` path. isPtyMirror gates the
@@ -1518,16 +1524,13 @@ export function SessionScreen() {
             </Text>
           </TouchableOpacity>
           <View style={{ flex: 1 }} />
-          {folderTrustAcknowledged && folderTrust && (
+          {folderTrustIconVisible && folderTrust && (
             <HintPressable
               style={styles.diffButton}
               testID="folder-trust-status-icon"
-              onPress={() => {
-                if (folderTrust.status === 'untrusted') setFolderTrustOpenRequest((n) => n + 1);
-                else if (folderTrustKey) clearFolderTrustAck(folderTrustKey);
-              }}
+              onPress={() => setFolderTrustOpenRequest((n) => n + 1)}
               accessibilityRole="button"
-              accessibilityLabel={folderTrust.status === 'untrusted' ? "Project settings are not loaded. See why" : 'Project settings are trusted. Show details'}
+              accessibilityLabel={folderTrust.status === 'untrusted' ? "Project settings are not loaded. See why" : 'Project settings are trusted. Show details or stop trusting'}
             >
               <Icon name="folder" size={16} color={folderTrust.status === 'untrusted' ? COLORS.accentOrange : COLORS.textMuted} />
             </HintPressable>
@@ -1938,6 +1941,7 @@ export function SessionScreen() {
             acknowledged={folderTrustAcknowledged}
             onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
             openRequest={folderTrustOpenRequest}
+            trustChanged={folderTrustChanged}
           />
         )}
 
@@ -1992,7 +1996,7 @@ export function SessionScreen() {
             previews={devPreviews}
             onClose={closeDevPreview}
             onOpen={openDevPreview}
-            leading={prStatus ? <SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} /> : undefined}
+            leading={hasSessionCiState(prStatus) ? <SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} /> : undefined}
           />
         ) : (
           <>

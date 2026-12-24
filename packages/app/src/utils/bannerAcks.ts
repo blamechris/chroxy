@@ -146,6 +146,19 @@ export function isFolderTrustAcknowledged(
   return !!folderKey && acks.folders[folderKey] === fingerprint;
 }
 
+/**
+ * #9907: this device acknowledged the folder before, in a different trust state. A trusted
+ * folder shows its strip only then (or right after the owner trusts it); a folder never
+ * acknowledged here is not "changed".
+ */
+export function isFolderTrustChanged(
+  acks: BannerAcks,
+  folderKey: string | null | undefined,
+  fingerprint: string,
+): boolean {
+  return !!folderKey && Object.prototype.hasOwnProperty.call(acks.folders, folderKey) && acks.folders[folderKey] !== fingerprint;
+}
+
 /** Restore failures are the only server errors acknowledged once per device. */
 export function restoreFailureAckKey(err: { message: string; sessionId?: string }): string | null {
   return err.message.startsWith('Failed to restore ') ? `restore-failed:${err.sessionId ?? ''}:${err.message}` : null;

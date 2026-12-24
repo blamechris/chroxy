@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Linking, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
-import type { ServerSessionPrStatusMessage } from '@chroxy/protocol';
+import { SESSION_PR_NOT_A_REPO_REASON, type ServerSessionPrStatusMessage } from '@chroxy/protocol';
 import { describeNoPrStatus, formatChecks, formatMergeState } from '@chroxy/store-core';
 import { COLORS } from '../constants/colors';
 
@@ -12,10 +12,18 @@ interface Props {
   compact?: boolean;
 }
 
+/**
+ * #9907: a folder that is not a git repository has no PR or CI state to show or refresh,
+ * so the chip is left out rather than showing "No repo" beside a refresh control.
+ */
+export function hasSessionCiState(status: ServerSessionPrStatusMessage | null | undefined): status is ServerSessionPrStatusMessage {
+  return !!status && !(status.pr == null && status.reason === SESSION_PR_NOT_A_REPO_REASON);
+}
+
 /** Session-scoped PR/CI state, with reasons readable on touch screens. */
 export function SessionCiChip({ status, onRefresh, disabled = false, compact = false }: Props) {
   const [reasonOpen, setReasonOpen] = useState(false);
-  if (!status) return null;
+  if (!hasSessionCiState(status)) return null;
   const noPr = !status.pr ? describeNoPrStatus(status) : null;
   const merge = formatMergeState(status.merge);
   const url = status.pr?.url;

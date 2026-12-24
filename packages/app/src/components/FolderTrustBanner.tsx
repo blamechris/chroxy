@@ -11,7 +11,10 @@
  *     strip offers "See why" instead, and the dialog leads with the reason (an incomplete
  *     review, or a session-bound client) and what to do, with the inventory tucked into a
  *     collapsed section.
- *   - `trusted`   -> a strip with "Stop trusting".
+ *   - `trusted`   -> nothing by default: the screen's folder icon opens a dialog with
+ *     "Stop trusting" (#9907). A short strip confirms the state only right after the
+ *     owner trusts the folder, or when the trust state changed since this device last
+ *     acknowledged it.
  *   - no state yet, or a provider that does not run claude -> nothing.
  *
  * The dialog renders from a SNAPSHOT taken when Review was pressed, and Trust
@@ -57,8 +60,13 @@ export interface FolderTrustBannerProps {
   acknowledged?: boolean;
   /** Called by the strip's dismiss button; absent means the strip cannot be dismissed. */
   onAcknowledge?: () => void;
-  /** Bump to open the review/see-why dialog from outside (the status-row icon). */
+  /** Bump to open the review/see-why dialog (untrusted) or the Stop trusting dialog (trusted) from the status-row icon. */
   openRequest?: number;
+  /**
+   * #9907: this device acknowledged the folder in a different trust state. A trusted folder
+   * shows its strip only then, or right after the owner trusts it here.
+   */
+  trustChanged?: boolean;
 }
 
 const MONO = Platform.OS === 'ios' ? 'Menlo' : 'monospace';
@@ -150,8 +158,26 @@ function SummaryList({ entry }: { entry: FolderTrustEntry }) {
   );
 }
 
-export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, acknowledged = false, onAcknowledge, openRequest = 0 }: FolderTrustBannerProps) {
+/** The dialog frame shared by the review and the Stop trusting dialogs. */
+function TrustDialog({ visible, onClose, children }: { visible: boolean; onClose: () => void; children: React.ReactNode }) {
   const insets = useSafeAreaInsets();
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <View
+        style={[
+          styles.backdrop,
+          { paddingTop: 16 + insets.top, paddingBottom: 16 + insets.bottom, paddingLeft: 16 + insets.left, paddingRight: 16 + insets.right },
+        ]}
+      >
+        <View style={styles.dialog} testID="folder-trust-dialog">
+          {children}
+        </View>
+      </View>
+    </Modal>
+  );
+}
+
+export function FolderTrustBanner({ entry, pending = false, error = null, onTrust, onUntrust, acknowledged = false, onAcknowledge, openRequest = 0, trustChanged = false }: FolderTrustBannerProps) {
   // What the owner is looking at: the state when Review was pressed. The dialog renders
   // from it, and Trust sends ITS digest, whatever newer state has arrived since.
   const [snapshot, setSnapshot] = useState<FolderTrustEntry | null>(null);
@@ -160,9 +186,24 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   const status = entry?.status;
   const applies = entry ? folderTrustAppliesFromText(entry.appliesFrom) : null;
 
+  // #9907: the Stop trusting dialog, opened from the status-row icon of a trusted folder.
+  const [trustedOpen, setTrustedOpen] = useState(false);
+  // #9907: the trust state flipped to trusted while this session was on screen (the owner just
+  // trusted it): confirm it with the strip until dismissed.
+  const [justTrusted, setJustTrusted] = useState(false);
+  const lastStatus = useRef(status);
+
   // Approving moves the state to trusted: the dialog has done its job.
   useEffect(() => {
+    const previous = lastStatus.current;
+    lastStatus.current = status;
     if (status !== 'untrusted') setSnapshot(null);
+    if (status !== 'trusted') {
+      setTrustedOpen(false);
+      setJustTrusted(false);
+    } else if (previous === 'untrusted') {
+      setJustTrusted(true);
+    }
   }, [status]);
 
   // The icon in the status row asks for the dialog by bumping `openRequest`.
@@ -173,43 +214,73 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
     if (entry && entry.status === 'untrusted' && entry.appliesFrom !== 'n/a') {
       setDetailsOpen(false);
       setSnapshot(entry);
+    } else if (entry && entry.status === 'trusted' && entry.appliesFrom !== 'n/a') {
+      setTrustedOpen(true);
     }
   }, [openRequest, entry]);
 
   if (!entry || entry.appliesFrom === 'n/a') return null;
 
   if (status === 'trusted') {
-    if (acknowledged) return null;
+    const showStrip = justTrusted || (trustChanged && !acknowledged);
     return (
-      <View style={[styles.strip, styles.stripTrusted]} accessibilityRole="summary" testID="folder-trust-trusted">
-        <View style={styles.stripRow}>
-          <Text style={styles.stripText}>Project settings for this folder are trusted.</Text>
-          <TouchableOpacity
-            style={[styles.stripButton, pending && styles.buttonDisabled]}
-            onPress={onUntrust}
-            disabled={pending}
-            accessibilityRole="button"
-            accessibilityLabel="Stop trusting this folder's project settings"
-            accessibilityState={{ disabled: pending }}
-            testID="folder-trust-untrust"
-          >
-            <Text style={styles.stripButtonText}>Stop trusting</Text>
-          </TouchableOpacity>
-          {onAcknowledge && (
-            <TouchableOpacity
-              style={styles.dismissButton}
-              onPress={onAcknowledge}
-              accessibilityRole="button"
-              accessibilityLabel="Dismiss project settings notice"
-              testID="folder-trust-dismiss"
-            >
-              <Text style={styles.stripButtonText}>{'\u2715'}</Text>
-            </TouchableOpacity>
+      <>
+        {showStrip && (
+          <View style={[styles.strip, styles.stripTrusted]} accessibilityRole="summary" testID="folder-trust-trusted">
+            <View style={styles.stripRow}>
+              <Text style={styles.stripText}>Project settings for this folder are trusted.</Text>
+              <TouchableOpacity
+                style={styles.dismissButton}
+                onPress={() => { setJustTrusted(false); onAcknowledge?.(); }}
+                accessibilityRole="button"
+                accessibilityLabel="Dismiss project settings notice"
+                testID="folder-trust-dismiss"
+              >
+                <Text style={styles.stripButtonText}>{'\u2715'}</Text>
+              </TouchableOpacity>
+            </View>
+            {applies && <Text style={styles.note} testID="folder-trust-applies">{applies}</Text>}
+            {error && !trustedOpen && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
+          </View>
+        )}
+        <TrustDialog visible={trustedOpen} onClose={() => setTrustedOpen(false)}>
+          <Text style={styles.title} accessibilityRole="header">Project settings for this folder are trusted</Text>
+          {entry.summary && (
+            <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-summary-scroll">
+              <SummaryList entry={entry} />
+            </ScrollView>
           )}
-        </View>
-        {applies && <Text style={styles.note} testID="folder-trust-applies">{applies}</Text>}
-        {error && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
-      </View>
+          <View style={styles.footer}>
+            <Text style={styles.body} testID="folder-trust-untrust-note">
+              Stop trusting to stop loading this folder's MCP servers, hooks and other project settings.
+            </Text>
+            {applies && <Text style={styles.note} testID="folder-trust-applies">{applies}</Text>}
+            {error && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
+            <View style={styles.buttons}>
+              <TouchableOpacity
+                style={styles.secondaryButton}
+                onPress={() => setTrustedOpen(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Cancel"
+                testID="folder-trust-cancel"
+              >
+                <Text style={styles.secondaryButtonText}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.destructiveButton, pending && styles.buttonDisabled]}
+                onPress={onUntrust}
+                disabled={pending}
+                accessibilityRole="button"
+                accessibilityLabel="Stop trusting this folder's project settings"
+                accessibilityState={{ disabled: pending }}
+                testID="folder-trust-untrust"
+              >
+                <Text style={styles.destructiveButtonText}>Stop trusting</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </TrustDialog>
+      </>
     );
   }
 
@@ -260,135 +331,121 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
         )}
       </View>
       )}
-      <Modal
-        visible={snapshot !== null}
-        transparent
-        animationType="fade"
-        onRequestClose={() => setSnapshot(null)}
-      >
-        <View
-          style={[
-            styles.backdrop,
-            { paddingTop: 16 + insets.top, paddingBottom: 16 + insets.bottom, paddingLeft: 16 + insets.left, paddingRight: 16 + insets.right },
-          ]}
-        >
-          <View style={styles.dialog} testID="folder-trust-dialog">
-            <Text style={styles.title} accessibilityRole="header">
-              {canTrust ? "Trust this folder's project settings?" : "Project settings can't be trusted from here"}
-            </Text>
-            {changed && (
-              <View style={styles.changed} accessibilityRole="alert" testID="folder-trust-changed">
-                <Text style={styles.body}>This folder changed since you opened it. Review again.</Text>
-                <TouchableOpacity
-                  style={styles.secondaryButton}
-                  onPress={() => { setDetailsOpen(false); setSnapshot(entry); }}
-                  accessibilityRole="button"
-                  accessibilityLabel="Reload the folder's project settings"
-                  testID="folder-trust-reload"
-                >
-                  <Text style={styles.secondaryButtonText}>Reload</Text>
-                </TouchableOpacity>
-              </View>
-            )}
-            {/* The summary can be long (absolute paths, many servers and hooks). It scrolls
-                on its own so the warning, the error and the buttons below stay on screen. */}
-            {canTrust ? (
-              <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-summary-scroll">
-                <SummaryList entry={shown} />
-              </ScrollView>
-            ) : (
-              // Read-only: the reason leads, the inventory sits in a collapsed section below it.
-              <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-readonly-scroll">
-                {readOnlyReason === 'incomplete' && (
-                  <View testID="folder-trust-incomplete">
-                    <Text style={[styles.body, styles.strong]}>
-                      This folder could not be reviewed completely, so it cannot be trusted.
-                    </Text>
-                    {blocking.map((w, i) => (
-                      <Text key={i} style={styles.body} testID="folder-trust-blocking">{`\u2022 ${w}`}</Text>
-                    ))}
-                    {folderTrustTooLargeOnly(blocking) ? (
-                      <Text style={styles.body} testID="folder-trust-too-large">
-                        This folder holds too much to review, for example a folder that contains many projects.
-                        Start a session in a single project folder instead: a smaller folder can usually be reviewed and trusted.
-                        This session keeps running without this folder's project settings.
-                      </Text>
-                    ) : (
-                      <Text style={styles.body} testID="folder-trust-fix-next">
-                        Fix what is listed, then switch to another session and back after a few seconds: the folder is checked again then.
-                        If it cannot be fixed, there is nothing to do here, and its project settings stay not loaded.
-                      </Text>
-                    )}
-                  </View>
-                )}
-                {readOnlyReason === 'owner_only' && (
-                  <Text style={styles.body} testID="folder-trust-owner-only">
-                    This connection is limited to one session, so it cannot review or trust the folder.
-                    Open this session in your own Chroxy dashboard or desktop app to review and trust it.
+      <TrustDialog visible={snapshot !== null} onClose={() => setSnapshot(null)}>
+        <Text style={styles.title} accessibilityRole="header">
+          {canTrust ? "Trust this folder's project settings?" : "Project settings can't be trusted from here"}
+        </Text>
+        {changed && (
+          <View style={styles.changed} accessibilityRole="alert" testID="folder-trust-changed">
+            <Text style={styles.body}>This folder changed since you opened it. Review again.</Text>
+            <TouchableOpacity
+              style={styles.secondaryButton}
+              onPress={() => { setDetailsOpen(false); setSnapshot(entry); }}
+              accessibilityRole="button"
+              accessibilityLabel="Reload the folder's project settings"
+              testID="folder-trust-reload"
+            >
+              <Text style={styles.secondaryButtonText}>Reload</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+        {/* The summary can be long (absolute paths, many servers and hooks). It scrolls
+            on its own so the warning, the error and the buttons below stay on screen. */}
+        {canTrust ? (
+          <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-summary-scroll">
+            <SummaryList entry={shown} />
+          </ScrollView>
+        ) : (
+          // Read-only: the reason leads, the inventory sits in a collapsed section below it.
+          <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} testID="folder-trust-readonly-scroll">
+            {readOnlyReason === 'incomplete' && (
+              <View testID="folder-trust-incomplete">
+                <Text style={[styles.body, styles.strong]}>
+                  This folder could not be reviewed completely, so it cannot be trusted.
+                </Text>
+                {blocking.map((w, i) => (
+                  <Text key={i} style={styles.body} testID="folder-trust-blocking">{`\u2022 ${w}`}</Text>
+                ))}
+                {folderTrustTooLargeOnly(blocking) ? (
+                  <Text style={styles.body} testID="folder-trust-too-large">
+                    This folder holds too much to review, for example a folder that contains many projects.
+                    Start a session in a single project folder instead: a smaller folder can usually be reviewed and trusted.
+                    This session keeps running without this folder's project settings.
+                  </Text>
+                ) : (
+                  <Text style={styles.body} testID="folder-trust-fix-next">
+                    Fix what is listed, then switch to another session and back after a few seconds: the folder is checked again then.
+                    If it cannot be fixed, there is nothing to do here, and its project settings stay not loaded.
                   </Text>
                 )}
-                {shown.summary && (
-                  <>
-                    <TouchableOpacity
-                      style={styles.detailsToggle}
-                      onPress={() => setDetailsOpen((open) => !open)}
-                      accessibilityRole="button"
-                      accessibilityLabel="What was found"
-                      accessibilityState={{ expanded: detailsOpen }}
-                      testID="folder-trust-details-toggle"
-                    >
-                      <Text style={styles.secondaryButtonText}>{detailsOpen ? '\u25BE What was found' : '\u25B8 What was found'}</Text>
-                    </TouchableOpacity>
-                    {detailsOpen && (
-                      <View testID="folder-trust-details-body">
-                        <SummaryList entry={shown} />
-                      </View>
-                    )}
-                  </>
-                )}
-              </ScrollView>
-            )}
-            <View style={styles.footer}>
-              {canTrust && !changed && (
-                <Text style={styles.warning} testID="folder-trust-warning">
-                  Trusting this folder lets these settings run, along with the code they point to.
-                </Text>
-              )}
-              {!canTrust && (
-                <Text style={styles.body} testID="folder-trust-readonly">
-                  This folder's settings cannot be trusted from here.
-                </Text>
-              )}
-              {shownApplies && <Text style={styles.note} testID="folder-trust-applies">{shownApplies}</Text>}
-              {error && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
-              <View style={styles.buttons}>
-                <TouchableOpacity
-                  style={styles.secondaryButton}
-                  onPress={() => setSnapshot(null)}
-                  accessibilityRole="button"
-                  accessibilityLabel="Cancel"
-                  testID="folder-trust-cancel"
-                >
-                  <Text style={styles.secondaryButtonText}>Cancel</Text>
-                </TouchableOpacity>
-                {canTrust && (
-                  <TouchableOpacity
-                    style={[styles.primaryButton, (pending || changed) && styles.buttonDisabled]}
-                    onPress={() => onTrust(shown.digest as string)}
-                    disabled={pending || changed}
-                    accessibilityRole="button"
-                    accessibilityLabel="Trust this folder"
-                    accessibilityState={{ disabled: pending || changed }}
-                    testID="folder-trust-confirm"
-                  >
-                    <Text style={styles.primaryButtonText}>Trust this folder</Text>
-                  </TouchableOpacity>
-                )}
               </View>
-            </View>
+            )}
+            {readOnlyReason === 'owner_only' && (
+              <Text style={styles.body} testID="folder-trust-owner-only">
+                This connection is limited to one session, so it cannot review or trust the folder.
+                Open this session in your own Chroxy dashboard or desktop app to review and trust it.
+              </Text>
+            )}
+            {shown.summary && (
+              <>
+                <TouchableOpacity
+                  style={styles.detailsToggle}
+                  onPress={() => setDetailsOpen((open) => !open)}
+                  accessibilityRole="button"
+                  accessibilityLabel="What was found"
+                  accessibilityState={{ expanded: detailsOpen }}
+                  testID="folder-trust-details-toggle"
+                >
+                  <Text style={styles.secondaryButtonText}>{detailsOpen ? '\u25BE What was found' : '\u25B8 What was found'}</Text>
+                </TouchableOpacity>
+                {detailsOpen && (
+                  <View testID="folder-trust-details-body">
+                    <SummaryList entry={shown} />
+                  </View>
+                )}
+              </>
+            )}
+          </ScrollView>
+        )}
+        <View style={styles.footer}>
+          {canTrust && !changed && (
+            <Text style={styles.warning} testID="folder-trust-warning">
+              Trusting this folder lets these settings run, along with the code they point to.
+            </Text>
+          )}
+          {!canTrust && (
+            <Text style={styles.body} testID="folder-trust-readonly">
+              This folder's settings cannot be trusted from here.
+            </Text>
+          )}
+          {shownApplies && <Text style={styles.note} testID="folder-trust-applies">{shownApplies}</Text>}
+          {error && <Text style={styles.error} accessibilityRole="alert" testID="folder-trust-error">{error}</Text>}
+          <View style={styles.buttons}>
+            <TouchableOpacity
+              style={styles.secondaryButton}
+              onPress={() => setSnapshot(null)}
+              accessibilityRole="button"
+              accessibilityLabel="Cancel"
+              testID="folder-trust-cancel"
+            >
+              <Text style={styles.secondaryButtonText}>Cancel</Text>
+            </TouchableOpacity>
+            {canTrust && (
+              <TouchableOpacity
+                style={[styles.primaryButton, (pending || changed) && styles.buttonDisabled]}
+                onPress={() => onTrust(shown.digest as string)}
+                disabled={pending || changed}
+                accessibilityRole="button"
+                accessibilityLabel="Trust this folder"
+                accessibilityState={{ disabled: pending || changed }}
+                testID="folder-trust-confirm"
+              >
+                <Text style={styles.primaryButtonText}>Trust this folder</Text>
+              </TouchableOpacity>
+            )}
           </View>
         </View>
-      </Modal>
+      </TrustDialog>
     </>
   );
 }
@@ -544,6 +601,21 @@ const styles = StyleSheet.create({
     borderColor: COLORS.borderSubtle,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  destructiveButton: {
+    minHeight: 48,
+    minWidth: 48,
+    paddingHorizontal: 16,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: COLORS.accentRed,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  destructiveButtonText: {
+    color: COLORS.accentRed,
+    fontSize: 14,
+    fontWeight: '600',
   },
   secondaryButtonText: {
     color: COLORS.textPrimary,

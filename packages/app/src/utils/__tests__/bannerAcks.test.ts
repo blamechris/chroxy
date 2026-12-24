@@ -7,6 +7,7 @@ import {
   folderTrustFingerprint,
   getBannerAcks,
   isFolderTrustAcknowledged,
+  isFolderTrustChanged,
   loadBannerAcks,
   resetBannerAcksForTests,
   restoreFailureAckKey,
@@ -90,5 +91,22 @@ describe('banner acknowledgement edge cases', () => {
     const base = { status: 'untrusted', digest: 'd', appliesFrom: 'next_turn' };
     expect(folderTrustFingerprint(base)).not.toEqual(folderTrustFingerprint({ ...base, appliesFrom: 'restart' }));
     expect(folderTrustFingerprint(base)).not.toEqual(folderTrustFingerprint({ ...base, launchedWithProject: true }));
+  });
+});
+
+describe('isFolderTrustChanged (#9907)', () => {
+  const trusted = folderTrustFingerprint({ status: 'trusted', digest: 'd1', appliesFrom: 'next_turn' });
+  const untrustedPrint = folderTrustFingerprint({ status: 'untrusted', digest: 'd1', appliesFrom: 'next_turn' });
+
+  it('is false for a folder this device never acknowledged', () => {
+    expect(isFolderTrustChanged(getBannerAcks(), '/proj', trusted)).toBe(false);
+    expect(isFolderTrustChanged(getBannerAcks(), null, trusted)).toBe(false);
+  });
+
+  it('is true once the acknowledged state differs, and false while it matches', () => {
+    acknowledgeFolderTrust('/proj', untrustedPrint);
+    expect(isFolderTrustChanged(getBannerAcks(), '/proj', trusted)).toBe(true);
+    expect(isFolderTrustChanged(getBannerAcks(), '/proj', untrustedPrint)).toBe(false);
+    expect(isFolderTrustChanged(getBannerAcks(), '/other', trusted)).toBe(false);
   });
 });
