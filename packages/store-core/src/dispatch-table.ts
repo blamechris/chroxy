@@ -2926,6 +2926,33 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
       adapter.updateSession(msg.sessionId, (session) => {
         const inputDeliveries = applyInputAcknowledgement(session.inputDeliveries ?? {}, msg)
         const delivery = inputDeliveries[msg.clientMessageId]
+        // #9912: accepted, and deliberately not dispatched (today only a typed
+        // `/model <id>` the daemon applied to the session itself). No turn runs for
+        // it, so no stream_start or agent_idle will ever retire the turn this
+        // client faked when it sent it: retire it here. The user's message stays
+        // (it was accepted). Only this client's own optimistic turn, and only while
+        // it is still the faked one ('pending'), the same owner rule as the
+        // message_queued reconcile (#6302): a live stream is never touched.
+        if (
+          delivery?.status === 'accepted' && delivery.delivery === 'not_dispatched'
+          && session.streamingMessageId === 'pending'
+          && session.pendingClientMessageId === msg.clientMessageId
+        ) {
+          return {
+            inputDeliveries,
+            messages: session.messages.filter(message => message.id !== 'thinking'),
+            streamingMessageId: null,
+            pendingClientMessageId: null,
+            // The sender wrote busyReason 'turn' for the turn it expected (dashboard,
+            // #8302). No turn started, so put back what the daemon derives for a
+            // session with no turn: 'background-shells' while it tracks a shell,
+            // otherwise not busy. Left alone once the client has heard a turn is
+            // running (isIdle false), and never invented where it was unknown.
+            ...(session.busyReason === 'turn' && session.isIdle !== false
+              ? { busyReason: (session.backgroundShellCount ?? 0) > 0 ? 'background-shells' as const : null }
+              : {}),
+          } as Partial<S>
+        }
         if (!isRetrySafeNotDispatched(delivery)) {
           // #9800: an acknowledgement that says the daemon DISPATCHED the input (the session was
           // idle, so there was nothing to queue behind) or REFUSED it names a message the daemon
