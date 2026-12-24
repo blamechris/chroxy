@@ -15,7 +15,9 @@ const regionStart = open === -1 ? -1 : src.lastIndexOf('<ScrollView', open);
 const regionEnd = regionStart === -1 ? -1 : src.indexOf('</ScrollView>', open);
 const region = regionStart === -1 || regionEnd === -1 ? '' : src.slice(regionStart, regionEnd);
 // #9906 — the chrome items are declared once, above the JSX, and the region renders them.
-const declStart = src.indexOf('const chromeItems: ChromeItemSpec[] = [');
+// The screen's parts (when / render) per id; order, severity and labels are the pure
+// sessionChromeItemFacts (utils/__tests__/sessionChromeNotices.test.ts).
+const declStart = src.indexOf('const chromeParts: Record<ChromeItemId, ChromeItemPart> = {');
 const declEnd = declStart === -1 ? -1 : src.indexOf('// End of the chrome item declarations', declStart);
 const decl = declStart === -1 || declEnd === -1 ? '' : src.slice(declStart, declEnd);
 
@@ -84,14 +86,17 @@ describe('SessionScreen chrome scroll region (#8236)', () => {
     expect(/chromeMaxHeight\(\{\s*containerHeight,\s*keyboardHeight,\s*bottomPadding\s*\}\)/.test(src)).toBe(true);
   });
 
-  // #9906 — source-shape test, by this file's convention (no RNTL for SessionScreen).
-  it('renders the folder-trust strip before the error, notification and reconnect banners', () => {
-    // #9906: the region renders the declared items in declaration order.
-    const at = (needle: string) => decl.indexOf(needle);
-    const trust = at('<FolderTrustBanner');
-    const later = ['<ServerErrorBanners', '<SessionNotificationBanner', 'testID="reconnect-banner"'].map(at);
-    expect(trust !== -1 && later.every((i) => i !== -1)).toBe(true);
-    expect(later.every((i) => trust < i)).toBe(true);
+  // #9906 — source-shape test, by this file's convention (no RNTL for SessionScreen). The
+  // order (folder trust before the error, notification and reconnect banners) and the
+  // severities are the facts' and are unit-tested there with real inputs.
+  it('builds the item list from the pure facts, in their order, with its own parts per id', () => {
+    expect(/const chromeItems: ChromeItemSpec\[\] = buildChromeItems\(\s*sessionChromeItemFacts\(\{/.test(src)).toBe(true);
+    expect(/\}\),\s*chromeParts,\s*\);\s*\/\/ End of the chrome item declarations/.test(src)).toBe(true);
+    // The parts carry no severity or label of their own: those live only in the facts.
+    expect(/^\s{6}(severity|label|kind):/m.test(decl)).toBe(false);
+    expect(/reconnectText: reconnectBannerText,/.test(src)).toBe(true);
+    expect(/queuedMessageCount,/.test(src.slice(src.indexOf('sessionChromeItemFacts({')))).toBe(true);
+    expect(/permissionModeBadge: nonDefaultPermissionModeLabel\(availablePermissionModes, permissionMode\)/.test(src)).toBe(true);
   });
 
   // #9906 — source-shape, by this file's convention; the folding itself is tested on
@@ -106,7 +111,7 @@ describe('SessionScreen chrome scroll region (#8236)', () => {
   });
 
   it('keeps the folder-trust banner mounted for its dialog and counts the strip it reports', () => {
-    const item = decl.slice(decl.indexOf("id: 'folder-trust'"), decl.indexOf("id: 'cached-session'"));
+    const item = decl.slice(decl.indexOf("'folder-trust': {"), decl.indexOf("'cached-session': {"));
     expect(item.includes('<FolderTrustBanner')).toBe(true);
     expect(/keepMounted: !!activeSessionId/.test(item)).toBe(true);
     expect(/when: !!activeSessionId && folderTrustStripShown !== null/.test(item)).toBe(true);

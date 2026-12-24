@@ -515,6 +515,21 @@ describe('FolderTrustBanner reports the strip it shows (#9906)', () => {
     expect(shown(m)).toBeNull();
   });
 
+  it('goes straight from untrusted to trusted on trusting, never through null', () => {
+    // A null report in between would drop the screen's notices bar for a render and fold
+    // a bar the owner had expanded.
+    const onStripChange = jest.fn();
+    const m = mount({ entry: untrusted(), onStripChange });
+    const before = onStripChange.mock.calls.length;
+    m.rerender({ entry: trusted(), onStripChange });
+    expect(onStripChange.mock.calls.slice(before).map((c) => c[0])).toEqual(['trusted']);
+    expect(shown(m)).toBe('trusted');
+    // Untrusting again goes straight back.
+    const mid = onStripChange.mock.calls.length;
+    m.rerender({ entry: untrusted(), onStripChange });
+    expect(onStripChange.mock.calls.slice(mid).map((c) => c[0])).toEqual(['untrusted']);
+  });
+
   it('reports null for a quiet trusted folder and for no state, though the dialog can still open', () => {
     const onStripChange = jest.fn();
     const m = mount({ entry: trusted(), onStripChange });

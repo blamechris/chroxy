@@ -11,6 +11,7 @@ import type { ModelInfo, ContextOccupancy, AgentInfo, ConnectedClient, CustomAge
 import { useConnectionStore } from '../store/connection';
 import { Icon } from './Icon';
 import { deriveSummaryLocation } from '../utils/sessionTitle';
+import { permissionModeLabel } from '../utils/permissionModeLabel';
 import { getProviderInfo } from '../constants/providers';
 import { COLORS } from '../constants/colors';
 
@@ -479,9 +480,9 @@ export function SettingsBar({
     const marked = isPinnedModel(active.pin) && (active.unpinTo || active.pin.kind === 'snapshot');
     summaryParts.push(marked && active.pin ? `${active.label} · ${describeModelPin(active.pin).badge.toLowerCase()}` : active.label);
   }
-  if (permissionMode) {
-    const permInfo = availablePermissionModes.find((m) => m.id === permissionMode);
-    summaryParts.push(permInfo?.label || permissionMode);
+  const permissionLabel = permissionModeLabel(availablePermissionModes, permissionMode);
+  if (permissionLabel) {
+    summaryParts.push(permissionLabel);
   }
   // #4074: when cumulativeUsage carries a non-zero cost, the dedicated
   // badge below the summary takes over. Otherwise fall back to the

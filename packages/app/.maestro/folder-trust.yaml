@@ -34,11 +34,12 @@ name: Folder trust banner, review and trust round trip
     id: "chat-send-button"
 
 # #9906: on a phone this strip and the plain-ws:// LAN warning are two notices, so
-# they fold into the notices bar. Wait for the bar (skipped where there is none) and
-# expand it; it stays expanded for this session while the strip changes below.
+# they fold into the notices bar. Wait for the bar (skipped where there is none: wide
+# screens) and expand it. Match the bar itself: on iOS its chevron's testID is flattened
+# into it. It stays expanded while both notices stay up.
 - extendedWaitUntil:
     visible:
-      id: "session-notices-expand"
+      id: "session-notices-bar"
     timeout: 10000
     optional: true
 - runFlow: setup/expand-session-notices.yaml
@@ -89,9 +90,17 @@ name: Folder trust banner, review and trust round trip
     id: "folder-trust-untrust"
 - takeScreenshot: folder-trust-stop-trusting-dialog
 
-# Stop trusting: back to the untrusted strip.
+# Stop trusting: back to the untrusted strip. The bar folds whenever it goes away (one
+# notice left, e.g. after the trusted strip was dismissed) and comes back folded, so wait
+# for it again and expand it if it is folded before asserting the strip.
 - tapOn:
     id: "folder-trust-untrust"
+- extendedWaitUntil:
+    visible:
+      id: "session-notices-bar"
+    timeout: 10000
+    optional: true
+- runFlow: setup/expand-session-notices.yaml
 - extendedWaitUntil:
     visible:
       id: "folder-trust-banner"

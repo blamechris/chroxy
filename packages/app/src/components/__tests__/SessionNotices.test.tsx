@@ -38,13 +38,15 @@ interface HarnessProps {
   settings?: boolean;
   busy?: number;
   extra?: ChromeItemSpec[];
+  /** The settings item's foldedBadge (the non-default permission mode). */
+  mode?: string | null;
 }
 
-function Harness({ errors: initial, sessionId = 'a', overviewOpen = false, compact = true, settings = true, busy = 2, extra = [] }: HarnessProps) {
+function Harness({ errors: initial, sessionId = 'a', overviewOpen = false, compact = true, settings = true, busy = 2, extra = [], mode = null }: HarnessProps) {
   const [errors, setErrors] = useState(initial);
   const groups = useServerErrorGroups(errors);
   const specs: ChromeItemSpec[] = [
-    { id: 'settings', kind: 'control', severity: 'status', label: 'Session settings', when: settings, render: () => <Text testID="stub-settings">settings</Text> },
+    { id: 'settings', kind: 'control', severity: 'status', label: 'Session settings', when: settings, foldedBadge: mode, render: () => <Text testID="stub-settings">settings</Text> },
     ...extra,
     {
       id: 'server-errors',
@@ -203,11 +205,46 @@ describe('SessionChromeNotices (#9906)', () => {
     expect(m.text('session-notices-bar-text')).toBe('2 notices · 2 sessions working');
   });
 
-  it('folds an expanded bar when the session overview opens', () => {
+  it('folds an expanded bar when the session overview opens, and it stays folded when it closes', () => {
     const m = mount({ errors: restoreFailures(5) });
     m.press('session-notices-bar');
     expect(m.folded()).toBe(false);
     m.update({ errors: restoreFailures(5), overviewOpen: true });
+    expect(m.folded()).toBe(true);
+    m.update({ errors: restoreFailures(5), overviewOpen: false });
+    expect(m.folded()).toBe(true);
+    expect(m.find('session-notices-bar')!.props.accessibilityLabel).toMatch(/Collapsed$/);
+  });
+
+  it('folds an expansion made with the overview open once the overview closes', () => {
+    const m = mount({ errors: restoreFailures(5), overviewOpen: true });
+    m.press('session-notices-bar');
+    expect(m.folded()).toBe(false);
+    m.update({ errors: restoreFailures(5), overviewOpen: false });
+    expect(m.folded()).toBe(true);
+  });
+
+  it('forgets the expansion when the bar goes away: a later second notice brings it back folded', () => {
+    const m = mount({ errors: restoreFailures(5), busy: 2 });
+    m.press('session-notices-bar');
+    expect(m.folded()).toBe(false);
+    // One notice left (the restore summary): no bar, the item inline.
+    m.update({ errors: restoreFailures(5), busy: 0 });
+    expect(m.find('session-notices-bar')).toBeNull();
+    // A second notice again: the bar is back, folded.
+    m.update({ errors: restoreFailures(5), busy: 1 });
+    expect(m.find('session-notices-bar')).not.toBeNull();
+    expect(m.folded()).toBe(true);
+    expect(m.find('session-notices-bar')!.props.accessibilityState).toEqual({ expanded: false });
+  });
+
+  it('forgets the expansion when every notice goes', () => {
+    const m = mount({ errors: [], busy: 2 });
+    m.press('session-notices-bar');
+    expect(m.folded()).toBe(false);
+    m.update({ errors: [], busy: 0 });
+    expect(m.find('session-notices-bar')).toBeNull();
+    m.update({ errors: [], busy: 2 });
     expect(m.folded()).toBe(true);
   });
 
@@ -232,5 +269,40 @@ describe('SessionChromeNotices (#9906)', () => {
     const m = mount({ errors: restoreFailures(5), extra: [dialogOwner] });
     expect(m.find('stub-dialog-owner')).not.toBeNull();
     expect(m.text('session-notices-bar-text')).toBe('3 notices · 5 sessions could not be restored');
+  });
+});
+
+describe('SessionChromeNotices: the permission mode while the settings bar is folded (#9906)', () => {
+  it('shows a non-default mode on the folded bar, after the summary, and reads it', () => {
+    const m = mount({ errors: restoreFailures(5), mode: 'Auto' });
+    expect(m.text('session-notices-mode-badge')).toBe('Auto');
+    expect(m.text('session-notices-bar-text')).toBe('3 notices · 5 sessions could not be restored');
+    expect(m.find('session-notices-bar')!.props.accessibilityLabel)
+      .toBe('3 notices · 5 sessions could not be restored. Permission mode: Auto. Collapsed');
+  });
+
+  it('truncates the summary, never the mode', () => {
+    const m = mount({ errors: restoreFailures(5), mode: 'Accept Edits' });
+    const summaryText = m.find('session-notices-bar-text')!;
+    expect(summaryText.props.numberOfLines).toBe(1);
+    expect(StyleSheet.flatten(summaryText.props.style).flexShrink).toBe(1);
+    expect(StyleSheet.flatten(m.find('session-notices-mode-badge')!.props.style).flexShrink).toBe(0);
+    // The badge follows the summary in the row.
+    const bar = m.find('session-notices-bar')!;
+    const ids = ['session-notices-bar-text', 'session-notices-mode-badge'];
+    const order = [...new Set(bar.findAll((n) => ids.includes(n.props.testID)).map((n) => n.props.testID))];
+    expect(order).toEqual(ids);
+  });
+
+  it('drops the badge while expanded (the settings bar shows the mode itself)', () => {
+    const m = mount({ errors: restoreFailures(5), mode: 'Auto' });
+    m.press('session-notices-bar');
+    expect(m.find('session-notices-mode-badge')).toBeNull();
+    expect(m.find('session-notices-bar')!.props.accessibilityLabel).toBe('3 notices · 5 sessions could not be restored. Expanded');
+  });
+
+  it('shows no badge for the default mode, and none when the settings bar is not there', () => {
+    expect(mount({ errors: restoreFailures(5), mode: null }).find('session-notices-mode-badge')).toBeNull();
+    expect(mount({ errors: restoreFailures(5), mode: 'Auto', settings: false }).find('session-notices-mode-badge')).toBeNull();
   });
 });

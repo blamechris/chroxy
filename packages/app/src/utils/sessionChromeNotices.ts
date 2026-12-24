@@ -11,9 +11,11 @@
  *   - error:   an unrecoverable fault (session crashed, server down, an unrecoverable
  *              server error);
  *   - action:  the owner has to act (an untrusted folder, another session asking for
- *              permission, a session about to time out, lost stdin);
- *   - warning: degraded but recovering (reconnecting, recoverable errors, cost);
- *   - info:    background state (other sessions working, a stopped session);
+ *              permission, a session about to time out, lost stdin, another device
+ *              driving this session);
+ *   - warning: degraded but recovering, or stopped (reconnecting, recoverable errors,
+ *              cost, a stopped session, an unencrypted LAN connection);
+ *   - info:    background state (other sessions working, a trusted-folder confirmation);
  *   - status:  a control row that is always there (settings summary, preview).
  * Controls are not notices: they never call up the bar on their own, and the bar's
  * count and named item come from notices only.
@@ -41,6 +43,11 @@ export interface ChromeItemSpec {
    * same state that sets `when`.
    */
   keepMounted?: boolean;
+  /**
+   * A few characters the bar keeps in view while this item is folded away (the settings
+   * bar's permission mode when it is not the default), or null.
+   */
+  foldedBadge?: string | null;
   render: () => ReactNode;
 }
 
@@ -110,8 +117,23 @@ export function noticesTone(summary: NoticesSummary): 'error' | 'action' | 'neut
   return 'neutral';
 }
 
-export function noticesAccessibilityLabel(summary: NoticesSummary, expanded: boolean): string {
-  return `${summary.text}. ${expanded ? 'Expanded' : 'Collapsed'}`;
+/**
+ * The badges the bar shows while the items are folded: each shown item's `foldedBadge`,
+ * in declared order. Empty while expanded (the items say it themselves then).
+ */
+export function foldedBadges(items: readonly ChromeItem[], folded: boolean): string[] {
+  if (!folded) return [];
+  return items.map((i) => i.foldedBadge).filter((b): b is string => !!b);
+}
+
+/**
+ * The bar's screen-reader label. It always ends in "Collapsed" or "Expanded": the
+ * Maestro setup flow (setup/expand-session-notices.yaml) matches the bar by its id and
+ * that ending, because iOS flattens the bar's children into it.
+ */
+export function noticesAccessibilityLabel(summary: NoticesSummary, expanded: boolean, badges: readonly string[] = []): string {
+  const mode = badges.length > 0 ? `. Permission mode: ${badges.join(', ')}` : '';
+  return `${summary.text}${mode}. ${expanded ? 'Expanded' : 'Collapsed'}`;
 }
 
 /**
@@ -133,4 +155,139 @@ export function shouldUseNoticesBar({
   if (!compact) return false;
   if (summary.noticeCount > 1) return true;
   return overviewOpen && summary.totalRows > 1;
+}
+
+/**
+ * #9906 — the pure part of SessionScreen's chrome item declarations: which items exist,
+ * in render order, with each one's kind, severity, bar label and row count, derived from
+ * plain inputs. SessionScreen adds `when` / `keepMounted` / `render` per id (the parts
+ * that read the store and render components), so the ranking the bar shows is tested
+ * here with real inputs rather than only by source shape.
+ */
+export type ChromeItemId =
+  | 'settings'
+  | 'folder-trust'
+  | 'cached-session'
+  | 'reconnect'
+  | 'crashed'
+  | 'container-lost'
+  | 'stopped'
+  | 'server-errors'
+  | 'lan-warning'
+  | 'session-notifications'
+  | 'background-progress'
+  | 'stdin-disabled'
+  | 'observer'
+  | 'cost-threshold'
+  | 'session-timeout'
+  | 'pr-preview'
+  | 'web-tasks';
+
+export type ChromeItemFacts = Pick<ChromeItemSpec, 'kind' | 'severity' | 'label' | 'rows' | 'foldedBadge'> & { id: ChromeItemId };
+
+/** The screen's own parts of an item: whether it shows, and how it renders. */
+export type ChromeItemPart = Pick<ChromeItemSpec, 'when' | 'keepMounted' | 'render'>;
+
+export interface ChromeFactsInput {
+  /** The non-default permission mode's label (nonDefaultPermissionModeLabel), or null. */
+  permissionModeBadge: string | null;
+  /** The strip FolderTrustBanner reports for this session. */
+  folderTrustStrip: 'untrusted' | 'trusted' | null;
+  connectionPhase: string;
+  /** The reconnect banner's own text ("Reconnecting (attempt 2)...", "Server appears to be down"). */
+  reconnectText: string;
+  /** Unsent messages held while reconnecting. */
+  queuedMessageCount: number;
+  containerReattachError: boolean;
+  serverErrorGroups: readonly { message: string; recoverable: boolean }[];
+  notificationsNotice: { severity: 'action' | 'warning' | 'info'; label: string; rows: number } | null;
+  backgroundBusySessions: readonly { name: string; label: string; state: string }[];
+  /** The session that will time out, or null. */
+  timeoutSessionName: string | null;
+  devPreviewCount: number;
+  webTaskCount: number;
+}
+
+export function reconnectNoticeLabel(reconnectText: string, queuedMessageCount: number): string {
+  return queuedMessageCount > 0 ? `${reconnectText} (${queuedMessageCount} unsent queued)` : reconnectText;
+}
+
+/** The chrome items in render order; on a severity tie the bar names the earlier one. */
+export function sessionChromeItemFacts(input: ChromeFactsInput): ChromeItemFacts[] {
+  const busy = input.backgroundBusySessions;
+  const waiting = busy.find((b) => b.state === 'waiting');
+  const errors = input.serverErrorGroups;
+  return [
+    { id: 'settings', kind: 'control', severity: 'status', label: 'Session settings', foldedBadge: input.permissionModeBadge },
+    // FIRST among the notices, so an actionable untrusted-folder strip is never pushed
+    // out of view of the capped region by error or reconnect banners.
+    {
+      id: 'folder-trust',
+      kind: 'notice',
+      severity: input.folderTrustStrip === 'untrusted' ? 'action' : 'info',
+      label: input.folderTrustStrip === 'untrusted' ? 'Project settings not loaded' : 'Project settings trusted',
+    },
+    { id: 'cached-session', kind: 'notice', severity: 'warning', label: 'Viewing cached history' },
+    {
+      id: 'reconnect',
+      kind: 'notice',
+      severity: input.connectionPhase === 'server_down' ? 'error' : 'warning',
+      label: reconnectNoticeLabel(input.reconnectText, input.queuedMessageCount),
+    },
+    { id: 'crashed', kind: 'notice', severity: 'error', label: 'Session crashed' },
+    { id: 'container-lost', kind: 'notice', severity: input.containerReattachError ? 'error' : 'warning', label: 'Container stopped' },
+    // A stopped session cannot take input until it is started again: at least a warning,
+    // and declared before the LAN warning so it is the one the bar names.
+    { id: 'stopped', kind: 'notice', severity: 'warning', label: 'Session stopped' },
+    {
+      id: 'server-errors',
+      kind: 'notice',
+      severity: errors.some((g) => !g.recoverable) ? 'error' : 'warning',
+      label: errors[0]?.message ?? '',
+      rows: errors.length,
+    },
+    { id: 'lan-warning', kind: 'notice', severity: 'warning', label: 'Unencrypted LAN connection' },
+    {
+      id: 'session-notifications',
+      kind: 'notice',
+      severity: input.notificationsNotice?.severity ?? 'info',
+      label: input.notificationsNotice?.label ?? '',
+      rows: input.notificationsNotice?.rows,
+    },
+    {
+      // A session waiting for approval needs the owner.
+      id: 'background-progress',
+      kind: 'notice',
+      severity: waiting ? 'action' : 'info',
+      label: waiting
+        ? `${waiting.name}: ${waiting.label}`
+        : busy.length === 1
+          ? `${busy[0].name}: ${busy[0].label}`
+          : `${busy.length} sessions working`,
+      rows: busy.length,
+    },
+    { id: 'stdin-disabled', kind: 'notice', severity: 'action', label: 'Input forwarding lost' },
+    // Another device drives this session: this one cannot send until the owner takes over.
+    { id: 'observer', kind: 'notice', severity: 'action', label: 'Another device is driving' },
+    { id: 'cost-threshold', kind: 'notice', severity: 'warning', label: 'Cost threshold reached' },
+    {
+      id: 'session-timeout',
+      kind: 'notice',
+      severity: 'action',
+      label: input.timeoutSessionName ? `${input.timeoutSessionName} will time out` : '',
+    },
+    // Always shown (the preview control is always offered): a control row, not a notice.
+    { id: 'pr-preview', kind: 'control', severity: 'status', label: 'Preview', rows: 1 + input.devPreviewCount },
+    {
+      id: 'web-tasks',
+      kind: 'notice',
+      severity: 'info',
+      label: `${input.webTaskCount} web ${input.webTaskCount === 1 ? 'task' : 'tasks'}`,
+    },
+  ];
+}
+
+/** SessionScreen's declared list: the facts, in their order, joined with the screen's parts. */
+export function buildChromeItems(facts: readonly ChromeItemFacts[], parts: Record<ChromeItemId, ChromeItemPart>): ChromeItemSpec[] {
+  return facts.map((f) => ({ ...f, ...parts[f.id] }));
 }

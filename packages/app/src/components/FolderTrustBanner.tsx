@@ -213,19 +213,19 @@ export function FolderTrustBanner({ entry, pending = false, error = null, onTrus
   // #9907: the trust state flipped to trusted while this session was on screen (the owner just
   // trusted it): confirm it with the strip until dismissed.
   const [justTrusted, setJustTrusted] = useState(false);
-  const lastStatus = useRef(status);
+  // #9906: set during render, not in an effect, so the flip from untrusted to trusted never
+  // commits a frame with no strip. Such a frame reported null to the screen, which dropped
+  // its notices bar for one render and so folded an expanded bar.
+  const [seenStatus, setSeenStatus] = useState(status);
+  if (seenStatus !== status) {
+    setSeenStatus(status);
+    setJustTrusted(status === 'trusted' && seenStatus === 'untrusted');
+  }
 
   // Approving moves the state to trusted: the dialog has done its job.
   useEffect(() => {
-    const previous = lastStatus.current;
-    lastStatus.current = status;
     if (status !== 'untrusted') setSnapshot(null);
-    if (status !== 'trusted') {
-      setTrustedOpen(false);
-      setJustTrusted(false);
-    } else if (previous === 'untrusted') {
-      setJustTrusted(true);
-    }
+    if (status !== 'trusted') setTrustedOpen(false);
   }, [status]);
 
   // The icon in the status row asks for the dialog by bumping `openRequest`.

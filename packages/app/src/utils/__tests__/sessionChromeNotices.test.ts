@@ -127,3 +127,123 @@ describe('shouldUseNoticesBar', () => {
     expect(shouldUseNoticesBar({ compact: false, summary: summary(5, 9), overviewOpen: true })).toBe(false);
   });
 });
+
+import {
+  buildChromeItems,
+  foldedBadges,
+  reconnectNoticeLabel,
+  sessionChromeItemFacts,
+  type ChromeFactsInput,
+  type ChromeItemId,
+  type ChromeItemPart,
+} from '../sessionChromeNotices';
+
+/**
+ * #9906 — SessionScreen's real declarations: the facts come from sessionChromeItemFacts
+ * with plain inputs, and only the listed ids show (the screen's `when`). So the ranking
+ * below is the one the bar shows, not a stand-in list's.
+ */
+const quiet: ChromeFactsInput = {
+  permissionModeBadge: null,
+  folderTrustStrip: null,
+  connectionPhase: 'connected',
+  reconnectText: 'Reconnecting...',
+  queuedMessageCount: 0,
+  containerReattachError: false,
+  serverErrorGroups: [],
+  notificationsNotice: null,
+  backgroundBusySessions: [],
+  timeoutSessionName: null,
+  devPreviewCount: 0,
+  webTaskCount: 0,
+};
+
+const part = (when: boolean): ChromeItemPart => ({ when, render: () => null });
+
+function screenSummary(input: Partial<ChromeFactsInput>, showing: ChromeItemId[]) {
+  const facts = sessionChromeItemFacts({ ...quiet, ...input });
+  const parts = Object.fromEntries(
+    facts.map((f) => [f.id, part(showing.includes(f.id))]),
+  ) as Record<ChromeItemId, ChromeItemPart>;
+  return summarizeChromeItems(shownChromeItems(buildChromeItems(facts, parts)));
+}
+
+describe('sessionChromeItemFacts: what the bar names on the real declarations', () => {
+  it('untrusted folder + LAN: names the folder as an action', () => {
+    const s = screenSummary({ folderTrustStrip: 'untrusted' }, ['folder-trust', 'lan-warning']);
+    expect(s.text).toBe('2 notices · Action needed: Project settings not loaded');
+    expect(noticesTone(s)).toBe('action');
+  });
+
+  it('stopped + LAN: names the stopped session, not the LAN warning', () => {
+    const s = screenSummary({}, ['stopped', 'lan-warning']);
+    expect(s.top?.id).toBe('stopped');
+    expect(s.text).toBe('2 notices · Session stopped');
+    // At least a warning, whichever order the two are listed in.
+    expect(['error', 'action', 'warning']).toContain(s.top?.severity);
+  });
+
+  it('observer + LAN: another device driving needs action (it has a take-over)', () => {
+    const s = screenSummary({}, ['observer', 'lan-warning']);
+    expect(s.text).toBe('2 notices · Action needed: Another device is driving');
+    expect(noticesTone(s)).toBe('action');
+  });
+
+  it('reconnecting with 3 queued: the label carries the unsent count', () => {
+    const s = screenSummary(
+      { connectionPhase: 'reconnecting', reconnectText: 'Reconnecting (attempt 2)...', queuedMessageCount: 3 },
+      ['reconnect', 'background-progress'],
+    );
+    expect(s.top?.id).toBe('reconnect');
+    expect(s.top?.label).toBe('Reconnecting (attempt 2)... (3 unsent queued)');
+    expect(reconnectNoticeLabel('Reconnecting...', 0)).toBe('Reconnecting...');
+    expect(reconnectNoticeLabel('Reconnecting...', 1)).toBe('Reconnecting... (1 unsent queued)');
+  });
+
+  it('unrecoverable error + untrusted folder: names the error and still says action is needed', () => {
+    const s = screenSummary(
+      { folderTrustStrip: 'untrusted', serverErrorGroups: [{ message: 'Daemon lost its state file', recoverable: false }] },
+      ['folder-trust', 'server-errors'],
+    );
+    expect(s.text).toBe('2 notices · Error: Daemon lost its state file · action needed');
+    expect(noticesTone(s)).toBe('error');
+  });
+
+  it('server down is an error; plain reconnecting is a warning', () => {
+    expect(screenSummary({ connectionPhase: 'server_down', reconnectText: 'Server appears to be down' }, ['reconnect', 'lan-warning']).text)
+      .toBe('2 notices · Error: Server appears to be down');
+    expect(screenSummary({ connectionPhase: 'reconnecting' }, ['reconnect', 'lan-warning']).top?.severity).toBe('warning');
+  });
+
+  it('keeps the folder-trust strip before the error, notification and reconnect banners, controls as controls', () => {
+    const ids = sessionChromeItemFacts(quiet).map((f) => f.id);
+    const at = (id: ChromeItemId) => ids.indexOf(id);
+    for (const later of ['server-errors', 'session-notifications', 'reconnect'] as const) {
+      expect(at('folder-trust')).toBeLessThan(at(later));
+    }
+    expect(new Set(ids).size).toBe(ids.length);
+    const controls = sessionChromeItemFacts(quiet).filter((f) => f.kind === 'control').map((f) => f.id);
+    expect(controls).toEqual(['settings', 'pr-preview']);
+  });
+
+  it('carries the non-default permission mode on the settings item only', () => {
+    const facts = sessionChromeItemFacts({ ...quiet, permissionModeBadge: 'Auto' });
+    expect(facts.filter((f) => f.foldedBadge).map((f) => [f.id, f.foldedBadge])).toEqual([['settings', 'Auto']]);
+  });
+});
+
+describe('foldedBadges / the label with a badge', () => {
+  it('shows badges of shown items only while folded, and reads them before the state', () => {
+    const items = shownChromeItems([
+      spec({ id: 'settings', kind: 'control', severity: 'status', foldedBadge: 'Auto' }),
+      spec({ id: 'hidden', when: false, foldedBadge: 'Plan' }),
+      spec({ id: 'a', severity: 'warning', label: 'A' }),
+      spec({ id: 'b', severity: 'warning', label: 'B' }),
+    ]);
+    expect(foldedBadges(items, true)).toEqual(['Auto']);
+    expect(foldedBadges(items, false)).toEqual([]);
+    const s = summarizeChromeItems(items);
+    expect(noticesAccessibilityLabel(s, false, ['Auto'])).toBe('2 notices · A. Permission mode: Auto. Collapsed');
+    expect(noticesAccessibilityLabel(s, false, [])).toBe('2 notices · A. Collapsed');
+  });
+});

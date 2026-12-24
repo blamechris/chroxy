@@ -13,14 +13,19 @@
  * state survives a collapse and dialogs they own still open from elsewhere (the
  * folder-trust dialog opens from the view-mode row's folder icon).
  *
- * The expanded state belongs to one session: switching sessions folds the bar again.
- * Opening the session overview folds it too, so the panel keeps the room.
+ * The expanded state belongs to one stretch of bar use: switching sessions, opening or
+ * closing the session overview, and the bar going away (one notice or none left) all
+ * fold it, so a bar that comes back always comes back folded.
+ *
+ * While folded, the bar keeps the items' `foldedBadge`s in view (the settings bar's
+ * permission mode when it is not the default): the summary truncates, the badge does not.
  */
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { COLORS } from '../constants/colors';
 import { NOTICES_BAR_HEIGHT, NOTICES_BAR_HIT_SLOP_TOP } from '../utils/sessionChromeLayout';
 import {
+  foldedBadges,
   mountedChromeItems,
   noticesAccessibilityLabel,
   noticesTone,
@@ -46,19 +51,21 @@ export interface SessionChromeNoticesProps {
 }
 
 export function SessionChromeNotices({ specs, compact, overviewOpen, sessionId, renderRegion }: SessionChromeNoticesProps) {
-  const summary = summarizeChromeItems(shownChromeItems(specs));
+  const shown = shownChromeItems(specs);
+  const summary = summarizeChromeItems(shown);
   const useBar = shouldUseNoticesBar({ compact, summary, overviewOpen });
 
-  // Expanded for one session and one overview state; a session switch clears it
-  // during render (no frame where the new session shows the old one's expansion).
-  const scope = `${sessionId ?? ''}|${overviewOpen ? 'overview' : 'chat'}`;
-  const [seenSession, setSeenSession] = useState(sessionId);
-  const [expandedScope, setExpandedScope] = useState<string | null>(null);
-  if (seenSession !== sessionId) {
-    setSeenSession(sessionId);
-    setExpandedScope(null);
+  // Expanded for one stretch of bar use: a session switch, the overview opening or
+  // closing, or the bar going away clears it during render (no frame shows a stale
+  // expansion), so the bar always (re)appears folded.
+  const stretch = `${sessionId ?? ''}|${overviewOpen ? 'overview' : 'chat'}|${useBar ? 'bar' : 'inline'}`;
+  const [seenStretch, setSeenStretch] = useState(stretch);
+  const [expandedState, setExpanded] = useState(false);
+  if (seenStretch !== stretch) {
+    setSeenStretch(stretch);
+    setExpanded(false);
   }
-  const expanded = useBar && expandedScope === scope;
+  const expanded = useBar && seenStretch === stretch && expandedState;
   const folded = useBar && !expanded;
 
   const items = (
@@ -80,7 +87,8 @@ export function SessionChromeNotices({ specs, compact, overviewOpen, sessionId, 
         <SessionNoticesBar
           summary={summary}
           expanded={expanded}
-          onToggle={() => setExpandedScope(expanded ? null : scope)}
+          badges={foldedBadges(shown, folded)}
+          onToggle={() => setExpanded(!expanded)}
         />
       )}
       {renderRegion(items, { barHeight: useBar ? NOTICES_BAR_HEIGHT : 0 })}
@@ -91,10 +99,13 @@ export function SessionChromeNotices({ specs, compact, overviewOpen, sessionId, 
 export function SessionNoticesBar({
   summary,
   expanded,
+  badges = [],
   onToggle,
 }: {
   summary: NoticesSummary;
   expanded: boolean;
+  /** Kept in view while folded; the summary truncates first (see foldedBadges). */
+  badges?: readonly string[];
   onToggle: () => void;
 }) {
   const tone = noticesTone(summary);
@@ -113,7 +124,10 @@ export function SessionNoticesBar({
       // nothing below (the chat) loses taps to it.
       hitSlop={{ top: NOTICES_BAR_HIT_SLOP_TOP }}
       accessibilityRole="button"
-      accessibilityLabel={noticesAccessibilityLabel(summary, expanded)}
+      // On iOS the bar is one accessible element and its children are flattened into
+      // it: its testID and this label (ending "Collapsed" / "Expanded") are what Maestro
+      // sees, never the chevron's testID.
+      accessibilityLabel={noticesAccessibilityLabel(summary, expanded, badges)}
       accessibilityHint={expanded ? 'Hides the notices' : 'Shows the notices'}
       accessibilityState={{ expanded }}
     >
@@ -129,6 +143,12 @@ export function SessionNoticesBar({
       >
         {summary.text}
       </Text>
+      {badges.map((badge) => (
+        <View key={badge} testID="session-notices-mode-badge" style={styles.badge}>
+          <Text style={styles.badgeText} numberOfLines={1}>{badge}</Text>
+        </View>
+      ))}
+      {/* Unit tests only: on iOS this is flattened into the bar (see the label above). */}
       <View testID={expanded ? 'session-notices-collapse' : 'session-notices-expand'}>
         <Icon name={expanded ? 'chevronUp' : 'chevronDown'} size={14} color={COLORS.textSecondary} />
       </View>
@@ -150,7 +170,19 @@ const styles = StyleSheet.create({
   barError: { backgroundColor: COLORS.accentRedSubtle },
   barAction: { backgroundColor: COLORS.accentOrangeSubtle },
   barPressed: { opacity: 0.7 },
-  text: { flex: 1, fontSize: 12, fontWeight: '600', color: COLORS.textSecondary },
+  // flexShrink lets the summary truncate first; the badge after it never shrinks.
+  text: { flex: 1, flexShrink: 1, fontSize: 12, fontWeight: '600', color: COLORS.textSecondary },
+  // The settings bar's active permission-mode chip, small and non-interactive.
+  badge: {
+    flexShrink: 0,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 8,
+    borderWidth: 1,
+    backgroundColor: COLORS.accentBlueSubtle,
+    borderColor: COLORS.accentBlueBorderStrong,
+  },
+  badgeText: { fontSize: 11, fontWeight: '600', color: COLORS.accentBlue },
   // Folded: laid out but zero height, so the items keep their state.
   folded: { height: 0, overflow: 'hidden' },
 });

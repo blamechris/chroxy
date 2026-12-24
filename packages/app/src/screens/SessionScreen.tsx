@@ -18,7 +18,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
-import { chromeMaxHeight, chromeRegionMaxHeight, isNarrowWidth, MODE_ROW_PADDING } from '../utils/sessionChromeLayout';
+import { chromeMaxHeight, chromeRegionMaxHeight, isNarrowWidth, MIN_COMPOSER_BOTTOM_PADDING, MODE_ROW_PADDING } from '../utils/sessionChromeLayout';
 import {
   useBannerAcks,
   acknowledgeFolderTrust,
@@ -69,7 +69,14 @@ import { ObserverBanner } from '../components/ObserverBanner';
 import { FolderTrustBanner, type FolderTrustStrip } from '../components/FolderTrustBanner';
 import { ServerErrorBanners, useServerErrorGroups } from '../components/ServerErrorBanners';
 import { SessionChromeNotices } from '../components/SessionNotices';
-import type { ChromeItemSpec } from '../utils/sessionChromeNotices';
+import {
+  buildChromeItems,
+  sessionChromeItemFacts,
+  type ChromeItemId,
+  type ChromeItemPart,
+  type ChromeItemSpec,
+} from '../utils/sessionChromeNotices';
+import { nonDefaultPermissionModeLabel } from '../utils/permissionModeLabel';
 import { SessionOverview } from '../components/SessionOverview';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -1416,14 +1423,15 @@ export function SessionScreen() {
   const suggestionBarBuffer = Platform.OS === 'android' ? 48 : 0;
   const bottomPadding = keyboardHeight > 0
     ? keyboardHeight + suggestionBarBuffer
-    : Math.max(insets.bottom, 12);
+    : Math.max(insets.bottom, MIN_COMPOSER_BOTTOM_PADDING);
 
   // #8236 / #9906 — cap the scrollable chrome region, keyboard up or hidden
   const chromeCap = chromeMaxHeight({ containerHeight, keyboardHeight, bottomPadding });
 
   // #9906 — the chrome items, declared once. The region renders from this list and the
-  // phone's notices bar counts and names from it, so the two cannot drift. Order is the
-  // render order; on a severity tie the bar names the earlier item.
+  // phone's notices bar counts and names from it, so the two cannot drift. The pure part
+  // (order, kind, severity, bar label) is sessionChromeItemFacts, unit-tested with real
+  // inputs; this screen adds, per id, whether the item shows and how it renders.
   const reconnectBannerText = connectionPhase === 'server_down'
     ? 'Server appears to be down'
     : connectionPhase === 'server_restarting'
@@ -1436,14 +1444,9 @@ export function SessionScreen() {
         ? `Reconnecting (attempt ${connectionRetryCount + 1})...`
         : 'Reconnecting...';
   const notificationsNotice = sessionNotificationsNotice(sessionNotifications);
-  const waitingBackground = backgroundBusySessions.find((b) => b.state === 'waiting');
-  const chromeItems: ChromeItemSpec[] = [
-    {
+  const chromeParts: Record<ChromeItemId, ChromeItemPart> = {
+    'settings': {
       // Collapsible settings bar (CLI mode or PTY mode with status data)
-      id: 'settings',
-      kind: 'control',
-      severity: 'status',
-      label: 'Session settings',
       when: !!(isCliMode && !activeSession?.hasTerminal && (availableModels.length > 0 || lastResultCost != null || contextOccupancy)),
       render: () => (
         <SettingsBar
@@ -1499,16 +1502,12 @@ export function SessionScreen() {
         />
       ),
     },
-    {
-      // #9906 — FIRST among the banners so an actionable untrusted-folder strip is never
-      // pushed out of view of the capped chrome by error or reconnect banners. Per-folder
+    'folder-trust': {
+      // #9906 — FIRST among the banners (see sessionChromeItemFacts) so an actionable
+      // untrusted-folder strip is never pushed out of view of the capped chrome. Per-folder
       // trust: whether the active session folder's project settings are loaded, with
       // Review / Trust / Stop trusting for the owner. Mounted whenever there is a session,
       // strip or not: it owns the dialog the view-mode row's folder icon opens.
-      id: 'folder-trust',
-      kind: 'notice',
-      severity: folderTrustStripShown === 'untrusted' ? 'action' : 'info',
-      label: folderTrustStripShown === 'untrusted' ? 'Project settings not loaded' : 'Project settings trusted',
       when: !!activeSessionId && folderTrustStripShown !== null,
       keepMounted: !!activeSessionId,
       // key: one instance per session, so the dialog's snapshot never outlives a session switch.
@@ -1528,12 +1527,8 @@ export function SessionScreen() {
         />
       ),
     },
-    {
+    'cached-session': {
       // Offline cached session banner
-      id: 'cached-session',
-      kind: 'notice',
-      severity: 'warning',
-      label: 'Viewing cached history',
       when: viewingCachedSession,
       render: () => (
         <View style={styles.reconnectingBanner}>
@@ -1567,12 +1562,8 @@ export function SessionScreen() {
         </View>
       ),
     },
-    {
+    'reconnect': {
       // Reconnecting / restarting banner
-      id: 'reconnect',
-      kind: 'notice',
-      severity: connectionPhase === 'server_down' ? 'error' : 'warning',
-      label: reconnectBannerText,
       when: connectionPhase === 'reconnecting' || connectionPhase === 'server_restarting' || connectionPhase === 'server_down',
       render: () => (
         <View testID="reconnect-banner" style={styles.reconnectingBanner}>
@@ -1620,12 +1611,8 @@ export function SessionScreen() {
         </View>
       ),
     },
-    {
+    'crashed': {
       // Crash banner for active session
-      id: 'crashed',
-      kind: 'notice',
-      severity: 'error',
-      label: 'Session crashed',
       when: activeSessionHealth === 'crashed',
       render: () => (
         <View style={[styles.reconnectingBanner, styles.errorBanner]}>
@@ -1662,17 +1649,13 @@ export function SessionScreen() {
         </View>
       ),
     },
-    {
+    'container-lost': {
       // #7603: container-stopped banner. Second rung of the mutual-exclusion ladder
       // (crashed > container-lost > stopped): a vanished container is neither a crash nor
       // a user-initiated Stop, and stacking two banners on one session reads as two
       // separate faults. Copy is reconnect-oriented, NOT "Session crashed. Delete this
       // session." — this state recovers on its own (#7602) and the delete affordance
       // would destroy the session that is about to come back.
-      id: 'container-lost',
-      kind: 'notice',
-      severity: activeContainerReattachError ? 'error' : 'warning',
-      label: 'Container stopped',
       when: activeSessionHealth !== 'crashed' && activeContainerLostAt !== null,
       render: () => (
         <View
@@ -1708,15 +1691,11 @@ export function SessionScreen() {
         </View>
       ),
     },
-    {
+    'stopped': {
       // #4879: quiet stopped strip, surfaced when the server confirms a user-initiated
       // Stop (session_stopped, #4868). Informational, not error-styled; auto-clears on
       // the next `claude_ready`. Yields to the crash banner, and
       // #7603: the stopped strip now also yields to the container-lost banner.
-      id: 'stopped',
-      kind: 'notice',
-      severity: 'info',
-      label: 'Session stopped',
       when: activeSessionHealth !== 'crashed' && activeContainerLostAt === null && activeSessionStoppedAt !== null,
       render: () => (
         <View
@@ -1737,22 +1716,13 @@ export function SessionScreen() {
         </View>
       ),
     },
-    {
+    'server-errors': {
       // Server error banners: grouped, capped, Dismiss all (#9905). One notice per group.
-      id: 'server-errors',
-      kind: 'notice',
-      severity: serverErrorGroups.some((g) => !g.recoverable) ? 'error' : 'warning',
-      label: serverErrorGroups[0]?.message ?? '',
-      rows: serverErrorGroups.length,
       when: serverErrorGroups.length > 0,
       render: () => <ServerErrorBanners errors={serverErrors} onDismissError={dismissServerError} />,
     },
-    {
+    'lan-warning': {
       // Unencrypted LAN warning
-      id: 'lan-warning',
-      kind: 'notice',
-      severity: 'warning',
-      label: 'Unencrypted LAN connection',
       when: !!(!isEncrypted && connectionPhase === 'connected' && wsUrl?.startsWith('ws://')),
       render: () => (
         <View style={styles.lanWarningBanner}>
@@ -1762,37 +1732,19 @@ export function SessionScreen() {
         </View>
       ),
     },
-    {
+    'session-notifications': {
       // Background session notifications
-      id: 'session-notifications',
-      kind: 'notice',
-      severity: notificationsNotice?.severity ?? 'info',
-      label: notificationsNotice?.label ?? '',
-      rows: notificationsNotice?.rows,
       when: notificationsNotice !== null,
       render: () => <SessionNotificationBanner />,
     },
-    {
+    'background-progress': {
       // Background session progress indicators; a session waiting for approval needs the owner.
-      id: 'background-progress',
-      kind: 'notice',
-      severity: waitingBackground ? 'action' : 'info',
-      label: waitingBackground
-        ? `${waitingBackground.name}: ${waitingBackground.label}`
-        : backgroundBusySessions.length === 1
-          ? `${backgroundBusySessions[0].name}: ${backgroundBusySessions[0].label}`
-          : `${backgroundBusySessions.length} sessions working`,
-      rows: backgroundBusySessions.length,
       when: backgroundBusySessions.length > 0,
       render: () => <BackgroundSessionProgress />,
     },
-    {
+    'stdin-disabled': {
       // Stdin forwarding lost banner (#3595) — the latched `stdinForwardingDisabled` flag
       // from session_list metadata; it persists across server restarts (#3540 / #3564).
-      id: 'stdin-disabled',
-      kind: 'notice',
-      severity: 'action',
-      label: 'Input forwarding lost',
       when: !!activeSession?.stdinForwardingDisabled && !!activeSessionId,
       render: () => (
         <StdinDisabledBanner
@@ -1802,13 +1754,9 @@ export function SessionScreen() {
         />
       ),
     },
-    {
+    'observer': {
       // #5589 / #5281: observer role banner. Shows only when ANOTHER device is the
       // primary (driver) for the active session; offers an explicit force take-over.
-      id: 'observer',
-      kind: 'notice',
-      severity: 'warning',
-      label: 'Another device is driving',
       when: sessionRole === 'observer' && !!activeSessionId,
       render: () => (
         <ObserverBanner
@@ -1821,13 +1769,9 @@ export function SessionScreen() {
         />
       ),
     },
-    {
+    'cost-threshold': {
       // #4075: cost-threshold soft warning banner, fired once per session; dismissal
       // flips `dismissedAt` so it stays hidden for this session's lifetime.
-      id: 'cost-threshold',
-      kind: 'notice',
-      severity: 'warning',
-      label: 'Cost threshold reached',
       when: !!costThresholdWarning && costThresholdWarning.dismissedAt == null,
       render: () => (
         <CostThresholdBanner
@@ -1852,12 +1796,8 @@ export function SessionScreen() {
         />
       ),
     },
-    {
+    'session-timeout': {
       // Session timeout warning banner
-      id: 'session-timeout',
-      kind: 'notice',
-      severity: 'action',
-      label: timeoutWarning ? `${timeoutWarning.sessionName} will time out` : '',
       when: !!timeoutWarning,
       render: () => timeoutWarning && (
         <SessionTimeoutBanner
@@ -1874,14 +1814,9 @@ export function SessionScreen() {
         />
       ),
     },
-    {
+    'pr-preview': {
       // Pull-request and CI status, and the HTTP preview control. Always shown (the
       // preview control is always offered), so it is a control row, not a notice.
-      id: 'pr-preview',
-      kind: 'control',
-      severity: 'status',
-      label: 'Preview',
-      rows: 1 + devPreviews.length,
       when: true,
       render: () => narrow ? (
         // #9594: on a phone the PR chip and the preview control share one row.
@@ -1902,16 +1837,29 @@ export function SessionScreen() {
         </>
       ),
     },
-    {
+    'web-tasks': {
       // Web tasks panel (Claude Code Web cloud delegation)
-      id: 'web-tasks',
-      kind: 'notice',
-      severity: 'info',
-      label: `${webTasks.length} web ${webTasks.length === 1 ? 'task' : 'tasks'}`,
       when: webTasks.length > 0,
       render: () => <WebTasksPanel tasks={webTasks} webFeatures={webFeatures} onTeleport={teleportWebTask} />,
     },
-  ];
+  };
+  const chromeItems: ChromeItemSpec[] = buildChromeItems(
+    sessionChromeItemFacts({
+      permissionModeBadge: nonDefaultPermissionModeLabel(availablePermissionModes, permissionMode),
+      folderTrustStrip: folderTrustStripShown,
+      connectionPhase,
+      reconnectText: reconnectBannerText,
+      queuedMessageCount,
+      containerReattachError: !!activeContainerReattachError,
+      serverErrorGroups,
+      notificationsNotice,
+      backgroundBusySessions,
+      timeoutSessionName: timeoutWarning?.sessionName ?? null,
+      devPreviewCount: devPreviews.length,
+      webTaskCount: webTasks.length,
+    }),
+    chromeParts,
+  );
   // End of the chrome item declarations (#9906).
 
   return (
