@@ -56,6 +56,7 @@ describe('chromeMaxHeight with the keyboard hidden (#9906)', () => {
 
 import { composerPlaceholder, isNarrowWidth, scrollEdges } from '../sessionChromeLayout';
 import { providerPlaceholderName } from '../providerPlaceholderName';
+import { PROVIDER_LABELS } from '../../constants/providers';
 
 describe('narrow chrome helpers (#9594)', () => {
   it.each([360, 393, 400, 411, 430])('uses compact chrome at %i dp', (width) => {
@@ -118,6 +119,17 @@ describe('providerPlaceholderName rejects non-registry ids (#9909)', () => {
 
   it('returns null for a 500-character id', () => {
     expect(providerPlaceholderName('x'.repeat(500))).toBeNull();
+  });
+
+  it('clamps an over-long first word of a registered label to the bound', () => {
+    // No shipped label is this long, so register one (own string entry) for the test.
+    const registry = PROVIDER_LABELS as Record<string, string>;
+    registry['test-long-label'] = `${'A'.repeat(40)} (CLI)`;
+    try {
+      expect(providerPlaceholderName('test-long-label')).toBe('A'.repeat(24));
+    } finally {
+      delete registry['test-long-label'];
+    }
   });
 
   it('still names a registered provider, within the length bound', () => {

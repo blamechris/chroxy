@@ -152,6 +152,12 @@ describe('phone composer layout (#9909)', () => {
     expect(t.root.findAllByProps({ testID: 'chat-send-button' })[0].props.disabled).toBe(true);
     const wrap = one(t, 'chat-send-enter-mode');
     expect(wrap.props.accessibilityState).toEqual({ disabled: true });
+    // Exactly one accessible Send: the wrapper; the inner button is hidden from the a11y tree.
+    const accessibleSends = t.root.findAll(
+      (n) => typeof n.type === 'string' && n.props.accessible === true && /^(Send|Queue) message$/.test(String(n.props.accessibilityLabel)),
+    );
+    expect(accessibleSends).toEqual([wrap]);
+    expect(hosts(t, 'chat-send-button').every((n) => n.props.accessible === false)).toBe(true);
     const tap = realTouch(wrap);
     tap.start(); tap.end();
     expect(onSend).not.toHaveBeenCalled();

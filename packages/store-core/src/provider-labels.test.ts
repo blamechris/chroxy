@@ -222,3 +222,42 @@ describe('providerSupportsSingleMultiSelect', () => {
     expect(providerSupportsSingleMultiSelect('')).toBe(false)
   })
 })
+
+describe('server-supplied ids that name Object.prototype members', () => {
+  const ids = ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf']
+
+  it.each(ids)('getProviderInfo(%s) returns the unknown-provider fallback, not a prototype member', (id) => {
+    const info = getProviderInfo(id)
+    expect(typeof info.short).toBe('string')
+    expect(typeof info.label).toBe('string')
+    expect(info.label).toBe(id.toUpperCase())
+    expect(info.short).toBe(id.toUpperCase())
+    expect(info.type).toBe('other')
+    expect(info.tooltip).toBe(`Provider: ${id} (a configured provider)`)
+  })
+
+  it.each(ids)('getProviderLabel(%s) falls back to the raw name', (id) => {
+    expect(getProviderLabel(id)).toBe(id)
+  })
+
+  it('an inherited, well-formed entry is not a registry entry', () => {
+    const proto = Object.prototype as unknown as Record<string, unknown>
+    proto['inherited-test-provider'] = { short: 'X', label: 'Inherited', tooltip: 't', type: 'sdk' }
+    try {
+      expect(getProviderLabel('inherited-test-provider')).toBe('inherited-test-provider')
+      expect(getProviderInfo('inherited-test-provider').label).not.toBe('Inherited')
+    } finally {
+      delete proto['inherited-test-provider']
+    }
+  })
+
+  it('the empty id falls back too', () => {
+    expect(getProviderLabel('')).toBe('')
+    expect(getProviderInfo('')).toMatchObject({ short: '', label: '', type: 'other' })
+  })
+
+  it('a known provider is unchanged', () => {
+    expect(getProviderInfo('codex')).toMatchObject({ short: 'Codex', label: 'Codex (CLI)', type: 'other' })
+    expect(getProviderLabel('claude-sdk')).toBe('Claude Code (SDK)')
+  })
+})

@@ -134,6 +134,9 @@ interface SessionMenuActionsProps {
 
 /** #9908 — the tab-row actions that move into the overview panel on a phone. */
 export function SessionMenuActions({ onNewShell }: SessionMenuActionsProps) {
+  const hasOtherClients = useHasOtherClients();
+  // Neither control applies: render nothing, not an empty bordered strip (a double hairline).
+  if (!hasOtherClients && !onNewShell) return null;
   return (
     <View style={styles.menu} testID="session-menu-actions">
       <FollowModeButton variant="menu" />

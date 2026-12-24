@@ -205,6 +205,16 @@ describe('follow mode state (#9908)', () => {
     act(() => tree.unmount());
   });
 
+  it('the overview actions strip renders nothing when neither follow mode nor New shell applies', () => {
+    setStore({ connectedClients: [] });
+    const empty = mount(<SessionMenuActions />);
+    expect(host(empty, 'session-menu-actions')).toHaveLength(0);
+    act(() => empty.unmount());
+    const withShell = mount(<SessionMenuActions onNewShell={() => {}} />);
+    expect(host(withShell, 'session-menu-actions')).toHaveLength(1);
+    act(() => withShell.unmount());
+  });
+
   it('on a phone the overview panel holds the follow switch and New shell', () => {
     const setFollowMode = jest.fn();
     setStore({ setFollowMode });
