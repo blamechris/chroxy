@@ -23,6 +23,28 @@ const EVENT_LABELS: Record<SessionNotification['eventType'], string> = {
   error: 'error',
 };
 
+const NEEDS_ACTION: ReadonlySet<SessionNotification['eventType']> = new Set(['permission', 'question', 'plan']);
+
+/**
+ * #9906: how the screen's notices bar describes these notifications. Another session
+ * asking for permission, an answer or a plan approval needs the owner; an error is a
+ * warning here (it is that session's fault, not this one's); a finish is information.
+ */
+export function sessionNotificationsNotice(
+  notifications: readonly SessionNotification[],
+): { severity: 'action' | 'warning' | 'info'; label: string; rows: number } | null {
+  if (notifications.length === 0) return null;
+  const pick = (pred: (n: SessionNotification) => boolean) => [...notifications].reverse().find(pred);
+  const urgent = pick((n) => NEEDS_ACTION.has(n.eventType));
+  const failed = pick((n) => n.eventType === 'error');
+  const shown = urgent ?? failed ?? notifications[notifications.length - 1];
+  return {
+    severity: urgent ? 'action' : failed ? 'warning' : 'info',
+    label: `${shown.sessionName} ${EVENT_LABELS[shown.eventType]}`,
+    rows: notifications.length,
+  };
+}
+
 function NotificationRow({ notification }: { notification: SessionNotification }) {
   const switchSession = useConnectionStore((s) => s.switchSession);
   const dismiss = useConnectionStore((s) => s.dismissSessionNotification);

@@ -30,7 +30,7 @@ const untrusted = (over: Partial<FolderTrustEntry> = {}): FolderTrustEntry => ({
   status: 'untrusted', appliesFrom: 'next_turn', summary: summary(), digest: D1, ...over,
 });
 
-interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number; trustChanged?: boolean }
+interface Props { entry: FolderTrustEntry | null | undefined; pending?: boolean; error?: string | null; acknowledged?: boolean; onAcknowledge?: () => void; openRequest?: number; trustChanged?: boolean; onStripChange?: (strip: 'untrusted' | 'trusted' | null) => void }
 function mount(props: Props) {
   const onTrust = jest.fn();
   const onUntrust = jest.fn();
@@ -486,5 +486,58 @@ describe('FolderTrustBanner acknowledgement (#9594)', () => {
   it('the untrusted strip stays until acknowledged, whether or not the trust state changed (#9907)', () => {
     expect(mount({ entry: untrusted() }).find('folder-trust-banner')).not.toBeNull();
     expect(mount({ entry: untrusted(), trustChanged: true }).find('folder-trust-banner')).not.toBeNull();
+  });
+});
+
+// #9906: the screen's notices bar counts the strip this banner reports, so the report
+// must match what renders at every step.
+describe('FolderTrustBanner reports the strip it shows (#9906)', () => {
+  const trusted = (): FolderTrustEntry => ({ status: 'trusted', appliesFrom: 'next_turn', summary: summary(), digest: D1 });
+  const shown = (m: ReturnType<typeof mount>) =>
+    m.find('folder-trust-banner') ? 'untrusted' : m.find('folder-trust-trusted') ? 'trusted' : null;
+
+  it('reports untrusted, null once acknowledged, trusted right after trusting, null once dismissed', () => {
+    const onStripChange = jest.fn();
+    const m = mount({ entry: untrusted(), onStripChange });
+    expect(onStripChange).toHaveBeenLastCalledWith('untrusted');
+    expect(shown(m)).toBe('untrusted');
+
+    m.rerender({ entry: untrusted(), acknowledged: true, onStripChange });
+    expect(onStripChange).toHaveBeenLastCalledWith(null);
+    expect(shown(m)).toBeNull();
+
+    m.rerender({ entry: trusted(), onStripChange });
+    expect(onStripChange).toHaveBeenLastCalledWith('trusted');
+    expect(shown(m)).toBe('trusted');
+
+    m.press('folder-trust-dismiss');
+    expect(onStripChange).toHaveBeenLastCalledWith(null);
+    expect(shown(m)).toBeNull();
+  });
+
+  it('goes straight from untrusted to trusted on trusting, never through null', () => {
+    // A null report in between would drop the screen's notices bar for a render and fold
+    // a bar the owner had expanded.
+    const onStripChange = jest.fn();
+    const m = mount({ entry: untrusted(), onStripChange });
+    const before = onStripChange.mock.calls.length;
+    m.rerender({ entry: trusted(), onStripChange });
+    expect(onStripChange.mock.calls.slice(before).map((c) => c[0])).toEqual(['trusted']);
+    expect(shown(m)).toBe('trusted');
+    // Untrusting again goes straight back.
+    const mid = onStripChange.mock.calls.length;
+    m.rerender({ entry: untrusted(), onStripChange });
+    expect(onStripChange.mock.calls.slice(mid).map((c) => c[0])).toEqual(['untrusted']);
+  });
+
+  it('reports null for a quiet trusted folder and for no state, though the dialog can still open', () => {
+    const onStripChange = jest.fn();
+    const m = mount({ entry: trusted(), onStripChange });
+    expect(onStripChange).toHaveBeenLastCalledWith(null);
+    m.rerender({ entry: trusted(), openRequest: 1, onStripChange });
+    expect(m.find('folder-trust-dialog')).not.toBeNull();
+    expect(onStripChange).toHaveBeenLastCalledWith(null);
+    m.rerender({ entry: null, onStripChange });
+    expect(onStripChange).toHaveBeenLastCalledWith(null);
   });
 });

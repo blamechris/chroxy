@@ -28,6 +28,25 @@ export interface RestoreFailureItem {
   sessionId?: string;
   name: string;
   reason: string;
+  /**
+   * Set only when another failed session shows the same name: a short session id, so
+   * same-named entries can be told apart.
+   */
+  disambiguator?: string;
+}
+
+/** How many characters of a session id tell same-named restore failures apart. */
+export const RESTORE_ID_CHARS = 8;
+
+/** Adds a short session id to every restore failure whose name another one shares. */
+export function disambiguateRestoreFailures(items: readonly RestoreFailureItem[]): RestoreFailureItem[] {
+  const byName = new Map<string, number>();
+  for (const item of items) byName.set(item.name, (byName.get(item.name) ?? 0) + 1);
+  return items.map((item, index) => {
+    if ((byName.get(item.name) ?? 0) < 2) return item;
+    const id = item.sessionId ? item.sessionId.slice(0, RESTORE_ID_CHARS) : `#${index + 1}`;
+    return { ...item, disambiguator: id };
+  });
 }
 
 export interface ErrorBannerGroup {
@@ -99,7 +118,7 @@ export function groupServerErrors(
         count: restoreItems.size,
         recoverable: restore.every((e) => e.recoverable),
         members: restore,
-        restoreFailures: [...restoreItems.values()],
+        restoreFailures: disambiguateRestoreFailures([...restoreItems.values()]),
       },
     });
   } else if (restore.length > 0) {

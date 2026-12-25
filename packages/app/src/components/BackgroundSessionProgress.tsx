@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { useConnectionStore } from '../store/connection';
 import { COLORS } from '../constants/colors';
@@ -59,13 +59,29 @@ function ElapsedTimer({ startedAt }: { startedAt: number }) {
   return <Text style={styles.elapsed}>{formatElapsed(elapsed)}</Text>;
 }
 
-export function BackgroundSessionProgress() {
-  const sessions = useConnectionStore((s) => s.sessions);
-  const activeSessionId = useConnectionStore((s) => s.activeSessionId);
-  const sessionStates = useConnectionStore((s) => s.sessionStates);
-  const switchSession = useConnectionStore((s) => s.switchSession);
+export interface BackgroundBusySession {
+  sessionId: string;
+  name: string;
+  label: string;
+  color: string;
+  startedAt: number;
+  starting: boolean;
+  state: ActivityState;
+}
 
-  const busySessions = sessions
+type SessionsArg = ReturnType<typeof useConnectionStore.getState>['sessions'];
+type SessionStatesArg = ReturnType<typeof useConnectionStore.getState>['sessionStates'];
+
+/**
+ * The other sessions with something to show (not idle). The screen's notices bar
+ * (#9906) counts these with the same function this component renders from.
+ */
+export function selectBackgroundBusySessions(
+  sessions: SessionsArg,
+  activeSessionId: string | null,
+  sessionStates: SessionStatesArg,
+): BackgroundBusySession[] {
+  return sessions
     .filter((s) => s.sessionId !== activeSessionId)
     .map((s) => {
       const state = sessionStates[s.sessionId];
@@ -76,9 +92,25 @@ export function BackgroundSessionProgress() {
       if (!label) return null;
       const color = getActivityColor(activity.state);
       // #8875 — a starting session is listed but `switchSession` refuses it.
-      return { sessionId: s.sessionId, name: s.name, label, color, startedAt: activity.startedAt, starting: s.starting === true };
+      return { sessionId: s.sessionId, name: s.name, label, color, startedAt: activity.startedAt, starting: s.starting === true, state: activity.state };
     })
-    .filter(Boolean) as { sessionId: string; name: string; label: string; color: string; startedAt: number; starting: boolean }[];
+    .filter(Boolean) as BackgroundBusySession[];
+}
+
+/** Store hook over selectBackgroundBusySessions. */
+export function useBackgroundBusySessions(): BackgroundBusySession[] {
+  const sessions = useConnectionStore((s) => s.sessions);
+  const activeSessionId = useConnectionStore((s) => s.activeSessionId);
+  const sessionStates = useConnectionStore((s) => s.sessionStates);
+  return useMemo(
+    () => selectBackgroundBusySessions(sessions, activeSessionId, sessionStates),
+    [sessions, activeSessionId, sessionStates],
+  );
+}
+
+export function BackgroundSessionProgress() {
+  const switchSession = useConnectionStore((s) => s.switchSession);
+  const busySessions = useBackgroundBusySessions();
 
   if (busySessions.length === 0) return null;
 

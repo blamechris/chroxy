@@ -1,0 +1,33 @@
+appId: com.blamechris.chroxy
+name: Expand the session notices bar if it is folded (#9906)
+---
+# #9906: on a phone, more than one notice above the chat folds into a one-line bar
+# (`session-notices-bar`); the items stay mounted but zero-height and hidden from the
+# accessibility tree until it is tapped. A flow that asserts an item inside the chrome
+# runs this first. The tap is conditional: with a single notice there is no bar and the
+# item renders inline; an already expanded bar is left alone. Safe to run repeatedly.
+#
+# Matching: the bar is ONE accessible element (a Pressable with accessibilityRole
+# "button"), so on iOS its children, the chevron included, are flattened into it and
+# their testIDs are not in the hierarchy. The bar's own testID and its accessibility
+# label are: the label always ends in "Collapsed" or "Expanded"
+# (noticesAccessibilityLabel), and an accessibilityLabel is what Maestro's `text`
+# matches. So the bar is matched by id AND a label regex on the same element.
+#
+# Note for callers: the mock connection is plain ws://, so the unencrypted-LAN
+# warning is one notice already, and any second notice (the folder-trust strip, a
+# server error) folds both.
+- runFlow:
+    when:
+      visible:
+        id: "session-notices-bar"
+        text: ".*Collapsed"
+    commands:
+      - tapOn:
+          id: "session-notices-bar"
+      # Proof it expanded: the same element now reads "... Expanded".
+      - extendedWaitUntil:
+          visible:
+            id: "session-notices-bar"
+            text: ".*Expanded"
+          timeout: 5000
