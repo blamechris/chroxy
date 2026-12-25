@@ -75,6 +75,14 @@ describe('#9924 evictionBackoffKey — scoped to the credential, not just the de
     assert.equal(backoff.strikes(evictionBackoffKey({ ...base, pairingCredential: 'attacker' })), 1)
   })
 
+  it('a client whose credential cannot be told apart gets no key (R11)', () => {
+    // Neither primary, pairing nor principal (auth disabled, loopback bypass): a
+    // shared class would let one such client degrade another by its device id.
+    assert.equal(evictionBackoffKey({ ...base }), null)
+    const backoff = new EvictionBackoff()
+    assert.equal(backoff.recordEviction(evictionBackoffKey({ ...base })), 0, 'nothing recorded')
+  })
+
   it('never carries the credential itself', () => {
     const key = evictionBackoffKey({ ...base, pairingCredential: 'secret-pairing-token-value' })
     assert.ok(!key.includes('secret-pairing-token-value'))

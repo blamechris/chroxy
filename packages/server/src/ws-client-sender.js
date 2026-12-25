@@ -97,8 +97,10 @@ export function createClientSender(log, opts = {}) {
         client._evicted = true
         // #9924: name the frame that crossed the limit and its size, so a log can
         // tell one oversized frame from a burst of ordinary ones.
-        client._evictionInfo = { type: message?.type || 'unknown', frameBytes: wire.length, bufferedAmount: buffered }
-        log.warn(`Backpressure: evicting client ${client.id} — bufferedAmount ${buffered} exceeds ${evictThreshold} bytes (crossed by type=${message?.type || 'unknown'} frameBytes=${wire.length})`)
+        // UTF-8 bytes, as `bufferedAmount` counts them, not UTF-16 units (R8).
+        const frameBytes = Buffer.byteLength(wire, 'utf8')
+        client._evictionInfo = { type: message?.type || 'unknown', frameBytes, bufferedAmount: buffered }
+        log.warn(`Backpressure: evicting client ${client.id} — bufferedAmount ${buffered} exceeds ${evictThreshold} bytes (crossed by type=${message?.type || 'unknown'} frameBytes=${frameBytes})`)
         // #4804: unify observability with WsBroadcaster._sendOneWithBackpressure
         // so both backpressure systems feed the same metric. Without this the
         // single-recipient eviction path silently bypasses alerting.

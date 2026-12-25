@@ -356,9 +356,12 @@ describe('createClientSender', () => {
 
       send(ws, client, { type: 'small', body: 'x'.repeat(100) })
       assert.equal(warns.filter((w) => /evicting/.test(w)).length, 0, 'under the limit: no eviction')
-      send(ws, client, { type: 'tool_result', result: 'r'.repeat(2000) })
+      // Multi-byte text: the logged size is UTF-8 bytes (what bufferedAmount
+      // counts), not the string's UTF-16 length (R8).
+      send(ws, client, { type: 'tool_result', result: '文'.repeat(1500) })
 
-      const crossing = sent[1].length
+      const crossing = Buffer.byteLength(sent[1], 'utf8')
+      assert.ok(crossing > sent[1].length, 'the fixture is one where the two measures differ')
       const eviction = warns.find((w) => /evicting client c9/.test(w))
       assert.ok(eviction, 'evicted')
       assert.ok(eviction.includes('type=tool_result'), `names the frame type: ${eviction}`)

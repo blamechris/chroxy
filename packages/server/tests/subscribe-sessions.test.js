@@ -395,6 +395,8 @@ describe('subscribe_sessions', () => {
     assert.ok(serverSide, 'server-side client record')
     // What both eviction paths leave on the client before closing with 4008.
     serverSide.deviceInfo = { deviceId: 'device-evicted' }
+    // A credential the backoff can tell apart (R11: an auth-disabled client has none).
+    serverSide.pairingCredential = 'pairing-token-evicted'
     serverSide._evicted = true
     const key = evictionBackoffKey(serverSide)
     assert.ok(key, 'an authenticated client with a device id has a backoff key')
@@ -417,7 +419,9 @@ describe('subscribe_sessions', () => {
     const { ws } = await createClient(port)
     const [serverWs, serverSide] = [...server.clients.entries()].find(([, c]) => c.authenticated)
     serverSide.deviceInfo = { deviceId: 'device-stalled' }
+    serverSide.pairingCredential = 'pairing-token-stalled'
     const key = evictionBackoffKey(serverSide)
+    assert.ok(key)
     // The drain wait's max-wait close, driven directly: a buffer that never drains.
     // Above the replay pause threshold (256 KB) but under the sender's 1 MB
     // eviction limit, so a frame the server sends meanwhile cannot close the

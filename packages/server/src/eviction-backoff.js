@@ -8,7 +8,9 @@
  * (`evictionBackoffKey`): the credential class (the primary token, one pairing
  * credential, one principal) plus the device id the client reported at auth. A
  * device id is client-chosen, so keying on it alone would let one credential
- * degrade another credential's bootstrap by reporting its device id. No new
+ * degrade another credential's bootstrap by reporting its device id; for the
+ * same reason a client whose credential cannot be told apart from others' gets
+ * no key at all. No new
  * persistent state, and nothing here can make a connection fail. A strike
  * expires `decayMs` after the key's latest eviction, so a device that stays
  * connected (or stays away) returns to the full bootstrap on its own. The map is
@@ -46,7 +48,11 @@ export function evictionBackoffKey(client) {
   } else if (client.isPrimaryToken === true) {
     identity = 'primary'
   } else {
-    identity = 'other'
+    // R11: no credential this server can tell apart (the auth-disabled or
+    // loopback-bypass paths). A shared 'other' class would let any such client
+    // degrade another's bootstrap by reporting its device id, so nothing is
+    // recorded or reduced for it.
+    return null
   }
   return `${identity}|${deviceId}`
 }
