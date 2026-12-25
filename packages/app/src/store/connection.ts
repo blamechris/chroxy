@@ -3162,7 +3162,7 @@ let _prevSessions: SessionInfo[] = [];
 // Used by connection-persistence-subscriber.test.ts to verify that entries
 // for removed sessions are pruned (#3085). Not for production use.
 export const __test_getPrevMessagesCache = (): Record<string, ChatMessage[]> => _prevMessages;
-useConnectionStore.subscribe((state) => {
+useConnectionStore.subscribe((state, prev) => {
   // Persist active session ID changes
   if (state.activeSessionId !== _prevActiveSessionId) {
     // Flush messages for the previous session before switching (avoids losing debounced writes)
@@ -3177,24 +3177,30 @@ useConnectionStore.subscribe((state) => {
     persistActiveSession(state.activeSessionId).catch(() => {});
   }
 
-  // Persist messages for ALL sessions whose message array reference changed.
-  // The persister is debounced per-session (500ms) so streaming many deltas
-  // collapses into a single write.
-  for (const [sessionId, ss] of Object.entries(state.sessionStates)) {
-    if (ss.messages !== _prevMessages[sessionId]) {
-      _prevMessages[sessionId] = ss.messages;
-      persistSessionMessages(sessionId, ss.messages);
+  // #9925 — most store writes (cost, connection fields, a busy flag elsewhere)
+  // leave `sessionStates` untouched; only walk the sessions when it changed.
+  // Every write that changes a session's messages replaces `sessionStates`
+  // (updateSession), so nothing the walk below would catch is skipped.
+  if (state.sessionStates !== prev.sessionStates) {
+    // Persist messages for ALL sessions whose message array reference changed.
+    // The persister is debounced per-session (500ms) so streaming many deltas
+    // collapses into a single write.
+    for (const [sessionId, ss] of Object.entries(state.sessionStates)) {
+      if (ss.messages !== _prevMessages[sessionId]) {
+        _prevMessages[sessionId] = ss.messages;
+        persistSessionMessages(sessionId, ss.messages);
+      }
     }
-  }
 
-  // Prune entries for sessions that no longer exist in state. Without this,
-  // _prevMessages held ChatMessage[] references alive forever after a session
-  // was removed from sessionStates — the array couldn't be GC'd. Cleanup runs
-  // once per subscriber fire (not inside the per-session loop) and only mutates
-  // the module-level cache; it does not trigger any persistence writes. (#3085)
-  for (const id of Object.keys(_prevMessages)) {
-    if (!state.sessionStates[id]) {
-      delete _prevMessages[id];
+    // Prune entries for sessions that no longer exist in state. Without this,
+    // _prevMessages held ChatMessage[] references alive forever after a session
+    // was removed from sessionStates — the array couldn't be GC'd. Cleanup runs
+    // once per subscriber fire (not inside the per-session loop) and only mutates
+    // the module-level cache; it does not trigger any persistence writes. (#3085)
+    for (const id of Object.keys(_prevMessages)) {
+      if (!state.sessionStates[id]) {
+        delete _prevMessages[id];
+      }
     }
   }
 
