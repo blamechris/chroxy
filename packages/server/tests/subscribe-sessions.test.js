@@ -382,6 +382,44 @@ describe('subscribe_sessions', () => {
     ws.close()
   })
 
+  it('#9924: a client evicted for backpressure is remembered by device when its socket closes', async () => {
+    const sm = createMockSessionManager()
+    sm.createSession({ name: 'session-1' })
+    server = new WsServer({ port: 0, apiToken: 'test-token', sessionManager: sm, authRequired: false })
+    const port = await startServerAndGetPort(server)
+    const { ws } = await createClient(port)
+    const serverSide = [...server.clients.values()].find((c) => c.authenticated)
+    assert.ok(serverSide, 'server-side client record')
+    // What both eviction paths leave on the client before closing with 4008.
+    serverSide.deviceInfo = { deviceId: 'device-evicted' }
+    serverSide._evicted = true
+    assert.equal(server._evictionBackoff.strikes('device-evicted'), 0)
+    const closed = new Promise((resolve) => ws.once('close', resolve))
+    ws.close()
+    await withTimeout(closed, 5000, 'client close timeout')
+    await withTimeout((async () => {
+      while (server._evictionBackoff.strikes('device-evicted') === 0) await new Promise(r => setTimeout(r, 10))
+    })(), 5000, 'eviction never recorded')
+    assert.equal(server._evictionBackoff.strikes('device-evicted'), 1)
+    assert.equal(server._evictionBackoff.strikes('device-other'), 0)
+  })
+
+  it('#9924: an ordinary disconnect records no eviction', async () => {
+    const sm = createMockSessionManager()
+    sm.createSession({ name: 'session-1' })
+    server = new WsServer({ port: 0, apiToken: 'test-token', sessionManager: sm, authRequired: false })
+    const port = await startServerAndGetPort(server)
+    const { ws } = await createClient(port)
+    const serverSide = [...server.clients.values()].find((c) => c.authenticated)
+    serverSide.deviceInfo = { deviceId: 'device-fine' }
+    const before = server.clients.size
+    ws.close()
+    await withTimeout((async () => {
+      while (server.clients.size >= before) await new Promise(r => setTimeout(r, 10))
+    })(), 5000, 'server never saw the close')
+    assert.equal(server._evictionBackoff.strikes('device-fine'), 0)
+  })
+
   it('subscribe_sessions does not replay history for already-subscribed sessions', async () => {
     const sm = createMockSessionManager()
     const s1 = sm.createSession({ name: 'session-1' })

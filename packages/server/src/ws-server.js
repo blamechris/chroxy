@@ -24,6 +24,7 @@ import { PrincipalSubscriptions } from './principal-subscriptions.js'
 import { principalAuditor } from './principal-audit.js'
 import { handleAuthMessage, isLoopbackConnection, handlePairMessage, handlePairRequestMessage, handleKeyExchange, BENIGN_PAIR_WINDOW_MS } from './ws-auth.js'
 import { postPairLinkToDiscord } from './discord-pair-delivery.js'
+import { EvictionBackoff } from './eviction-backoff.js'
 import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot, canReceiveStartupRestoreReport } from './ws-history.js'
 import { createDevicePreferences } from './device-preferences.js'
 import { isUserShellEnabled, isIdeFeatureEnabled, isOrchestrationEnabled, DEFAULT_MAX_PAYLOAD_BYTES } from './config.js'
@@ -718,6 +719,8 @@ export class WsServer {
     this._tunnelUrl = null
     this._backpressureThreshold = backpressureThreshold ?? 1024 * 1024 // 1MB default
     this._backpressureMaxDrops = 10 // close connection after this many consecutive drops
+    // #9924: devices recently evicted for backpressure get a reduced connect bootstrap.
+    this._evictionBackoff = new EvictionBackoff()
     // #3996: name each limiter so eviction logs and /diagnostics
     // rateLimiters[].name can identify which one is shedding entries.
     this._rateLimiter = new RateLimiter({ name: 'ws' })
@@ -1173,6 +1176,8 @@ export class WsServer {
       broadcast: broadcastFn,
       getConnectedClientList: (forClient) => self._getConnectedClientList(forClient),
       get permissions() { return self._permissions },
+      // #9924: consulted by sendPostAuthInfo to reduce a recently evicted device's bootstrap.
+      get evictionBackoff() { return self._evictionBackoff },
       // #3760: effective inactivity timeout, surfaced in auth_ok so clients
       // render their ActivityIndicator timeout warning against the real
       // configured value. Late-bound so test harnesses mutating this.config
@@ -2622,6 +2627,12 @@ export class WsServer {
         const client = this._clientManager.getClient(ws)
         if (client?._keyExchangeTimeout) clearTimeout(client._keyExchangeTimeout)
         log.info(`Client ${client?.id} disconnected`)
+        // #9924: both backpressure eviction paths set `_evicted` before closing
+        // with 4008; remember the device so its next connect is reduced.
+        if (client?._evicted) {
+          const strikes = this._evictionBackoff.recordEviction(client.deviceInfo?.deviceId)
+          if (strikes > 0) log.warn(`Client ${client.id} was evicted for backpressure (${strikes} recent eviction(s) of this device); its next connect gets a reduced bootstrap`)
+        }
         if (client?.authenticated) {
           this._handleClientDeparture(client)
         }
