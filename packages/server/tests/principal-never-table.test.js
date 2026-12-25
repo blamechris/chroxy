@@ -191,11 +191,11 @@ describe('principal never table: roster', () => {
   })
 
   it('identity rotation has no WebSocket type at all (CLI only)', () => {
-    ranTypeless('identity-rotation')
     const row = rows.find((r) => r.id === 'identity-rotation')
     assert.ok(row)
     assert.deepEqual([...row.types], [])
     assert.deepEqual(registeredMessageTypes.filter((t) => /identity|rotate/.test(t)), [])
+    ranTypeless('identity-rotation')
   })
 })
 
@@ -327,13 +327,11 @@ describe('principal never table: set-model-typed (a typed /model through input)'
   })
 
   it('is a row with no WebSocket type', () => {
-    ranTypeless('set-model-typed')
     assert.ok(row)
     assert.deepEqual([...row.types], [])
   })
 
   it('positive control: the same input from a host client changes the model', async () => {
-    ranTypeless('set-model-typed')
     const t = modelCtx()
     await REAL_HANDLERS.input({}, host(), inputMsg(), t.ctx)
     assert.equal(t.session.setModel.callCount, 1, 'the probe must reach setModel for a host client')
@@ -343,7 +341,6 @@ describe('principal never table: set-model-typed (a typed /model through input)'
   })
 
   it('the real input handler (through dispatch) refuses a principal: model unchanged, setModel not reached', async () => {
-    ranTypeless('set-model-typed')
     const t = modelCtx()
     await handleSessionMessage({}, principal(), inputMsg(), t.ctx)
     await REAL_HANDLERS.input({}, principal(), inputMsg(), t.ctx)
@@ -355,16 +352,18 @@ describe('principal never table: set-model-typed (a typed /model through input)'
     for (const frame of t.sent) {
       assert.equal(JSON.stringify(frameForPrincipal(principal(), frame, {})).includes(SENTINEL), false, 'the sentinel must not be serialized')
     }
+    // Counted only here, after the refusal's assertions: deleting this case turns the roster check red.
+    ranTypeless('set-model-typed')
   })
 
   it('the /model step refuses a principal on its own (handleInput bypassed): model unchanged, setModel not reached; a host client applies it', () => {
-    ranTypeless('set-model-typed')
     const t = modelCtx()
     assert.equal(typed(principal(), t), true)
     assert.equal(typed(noSentinel(), t), true)
     assert.equal(t.session.setModel.callCount, 0, 'the typed path reached setModel for a principal')
     assert.equal(t.session.model, START)
     assert.deepEqual(t.modelChanged, [])
+    ranTypeless('set-model-typed')
     // Positive control on the same direct call.
     assert.equal(typed(host(), t), true)
     assert.equal(t.session.setModel.callCount, 1)

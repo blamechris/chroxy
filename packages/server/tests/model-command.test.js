@@ -67,30 +67,33 @@ describe('#9912 parseModelCommand', () => {
     for (const [label, eol] of [['\\n', '\n'], ['\\r\\n', '\r\n']]) {
       it(`(a) a single-line /model <id> is the command, with a trailing ${label} or NBSP`, () => {
         assert.deepEqual(parseModelCommand(`/model claude-opus-5-6${eol}`), { arg: 'claude-opus-5-6', wellFormed: true })
-        assert.deepEqual(parseModelCommand(`/model opus-5-6 ${eol}${eol}`), { arg: 'opus-5-6', wellFormed: true })
+        assert.deepEqual(parseModelCommand(`/model\u00a0opus-5-6\u00a0${eol}${eol}`), { arg: 'opus-5-6', wellFormed: true })
       })
 
       it(`(b) a single-line /model <anything else> is invalid (${label})`, () => {
         assert.deepEqual(parseModelCommand(`/model opus extra${eol}`), { arg: 'opus extra', wellFormed: false })
-        assert.deepEqual(parseModelCommand(`/model opus extra`), { arg: 'opus extra', wellFormed: false })
+        assert.deepEqual(parseModelCommand(`/model\u00a0opus\u00a0extra`), { arg: 'opus extra', wellFormed: false })
       })
 
-      it(`(c) a bare /model line, alone or followed by more lines, is the bare command (${label})`, () => {
+      it(`(c) a bare /model line with no space after it, alone or followed by more lines, is the bare command (${label})`, () => {
         for (const text of [
           `/model${eol}`,
           `/model${eol}${eol}Explain what this command does`,
-          `/model   ${eol}Explain${eol}more`,
-          `/model ${eol}Explain what this command does`,
         ]) {
           assert.deepEqual(parseModelCommand(text), { arg: null, wellFormed: true }, JSON.stringify(text))
         }
       })
 
-      it(`(d) a first line /model <something> with more lines after it is invalid, flagged as such (${label})`, () => {
+      it(`(d) /model <something>, or /model and a space, with more lines is invalid, flagged as such (${label})`, () => {
         for (const [text, arg] of [
           [`/model claude-opus-5-6${eol}Explain what this command does`, 'claude-opus-5-6'],
           [`/model opus${eol}${eol}second paragraph`, 'opus'],
-          [`/model opus extra${eol}more`, 'opus extra'],
+          [`/model\u00a0opus extra${eol}more`, 'opus extra'],
+          // A space (or NBSP) after `/model`, then a line break: Claude Code splits on
+          // the space only, so the next line is its argument and it would switch.
+          [`/model   ${eol}Explain${eol}more`, 'Explain'],
+          [`/model\u00a0${eol}Explain what this command does`, 'Explain what this command does'],
+          [`/model ${eol}opus`, 'opus'],
         ]) {
           assert.deepEqual(parseModelCommand(text), { arg, wellFormed: false, extraLines: true }, JSON.stringify(text))
         }

@@ -24,11 +24,31 @@
  * runs Claude Code, where the prompt would otherwise be a local switch.
  */
 
-// Only the FIRST line can be the command: `/model`, then whitespace, then the
-// rest of that line; `/modelx` is not the command. Lines are split first so the
-// whitespace can never cross a line break into the rest of a prompt.
-const MODEL_COMMAND_RE = /^\/model(?:\s+(.*))?$/
 const LINE_BREAK_RE = /\r\n|[\r\n\u2028\u2029]/
+// The first token of a line and the rest of it, split on any whitespace.
+const LEAD_TOKEN_RE = /^(\S+)\s+(\S[\s\S]*)$/
+
+/**
+ * What Claude Code's own slash-command parser makes of a prompt: it trims the
+ * whole text, turns NBSP into a space, splits on the single space character only
+ * (not tabs, not line breaks), takes the first part without its `/` as the
+ * command, and joins and trims the rest as the arguments. So `"/model \nopus"`
+ * is the command `model` with the argument `opus`, while `"/model\n\nExplain"`
+ * is the (unknown) command `model\n\nExplain`.
+ * @param {string} text
+ * @returns {null | { command: string, args: string }} null when not a slash command
+ */
+export function claudeCodeSlashView(text) {
+  const t = text.trim().replace(/\u00a0/g, ' ')
+  if (!t.startsWith('/')) return null
+  const [first, ...rest] = t.split(' ')
+  return { command: first.slice(1), args: rest.join(' ').trim() }
+}
+
+/** The first non-empty line of a multi-line argument, for the refusal message. */
+function firstLineOf(args) {
+  return args.split(LINE_BREAK_RE).map((line) => line.trim()).find((line) => line.length > 0) ?? ''
+}
 
 // One model id: starts with a letter or digit (so it can never read as an
 // option flag once it reaches `--model`), then the characters Claude model ids
@@ -39,15 +59,25 @@ export const MODEL_COMMAND_MAX_ID_LENGTH = 128
 
 /**
  * Parse a prompt as a `/model` command. The one classification both the input
- * handler and the provider backstop use:
+ * handler and the provider backstop use. It mirrors what Claude Code will do with
+ * the same text (`claudeCodeSlashView`): whatever Claude Code would run as
+ * `/model` with an argument (a switch of its own model for one reply) is never
+ * classified as bare or as not a command, so it is never let through.
  *
- * - `/model <id>` alone (one line): the command.
- * - `/model <anything else>` alone: the command, malformed.
- * - a bare `/model` line, alone or followed by more lines: the bare command
- *   (`arg` null), left to Claude Code as a bare `/model` always was.
- * - a first line `/model <something>` with more lines after it: malformed and
- *   flagged `extraLines`. Claude Code would still read that first line as a
- *   switch of its own model for one reply, so it is never let through.
+ * - Claude Code's command `model` with arguments, or (conservatively, where
+ *   Claude Code's tokenizing is not certain: tabs, other Unicode spaces, case)
+ *   a first line whose first whitespace-delimited token is `/model` in any case
+ *   followed by more text on that line: the command with an argument.
+ *   - one line, `/model <id>` with one acceptable id: well-formed (applied).
+ *   - more lines anywhere in the prompt: malformed, flagged `extraLines`.
+ *   - anything else: malformed.
+ * - Claude Code's command `model` with no arguments, or a first line that is
+ *   exactly `/model` followed only by other lines (Claude Code reads that as the
+ *   unknown command `model\n...`): the bare command (`arg` null), left to Claude
+ *   Code as a bare `/model` always was.
+ * - anything else: not the command.
+ *
+ * Chroxy's id grammar stays stricter than Claude Code's for what is applied.
  *
  * @param {unknown} text
  * @returns {null | { arg: string | null, wellFormed: boolean, extraLines?: true }}
@@ -58,14 +88,24 @@ export const MODEL_COMMAND_MAX_ID_LENGTH = 128
  */
 export function parseModelCommand(text) {
   if (typeof text !== 'string') return null
-  const [firstLine, ...rest] = text.trim().split(LINE_BREAK_RE)
-  const m = MODEL_COMMAND_RE.exec(firstLine.trim())
-  if (!m) return null
-  const arg = (m[1] ?? '').trim()
-  if (arg.length === 0) return { arg: null, wellFormed: true }
-  if (rest.length > 0) return { arg, wellFormed: false, extraLines: true }
-  const wellFormed = arg.length <= MODEL_COMMAND_MAX_ID_LENGTH && MODEL_ID_RE.test(arg)
-  return { arg, wellFormed }
+  const t = text.trim().replace(/\u00a0/g, ' ')
+  const view = claudeCodeSlashView(t)
+  const firstLine = t.split(LINE_BREAK_RE)[0].trim()
+  const lead = LEAD_TOKEN_RE.exec(firstLine)
+  let args
+  if (view && view.command === 'model' && view.args.length > 0) {
+    args = view.args
+  } else if (lead && lead[1].toLowerCase() === '/model') {
+    // `t` is trimmed, so it starts with the first line's first token.
+    args = t.slice(lead[1].length).trim()
+  } else if ((view && view.command === 'model') || firstLine === '/model') {
+    return { arg: null, wellFormed: true }
+  } else {
+    return null
+  }
+  if (LINE_BREAK_RE.test(t)) return { arg: firstLineOf(args), wellFormed: false, extraLines: true }
+  const wellFormed = args.length <= MODEL_COMMAND_MAX_ID_LENGTH && MODEL_ID_RE.test(args)
+  return { arg: args, wellFormed }
 }
 
 /** True when the provider class runs Claude Code, which handles `/model` itself. */

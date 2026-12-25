@@ -9,8 +9,8 @@ import { SdkSession } from '../src/sdk-session.js'
 import { CliSession } from '../src/cli-session.js'
 import { SessionManager } from '../src/session-manager.js'
 import { inputHandlers, handleTypedModelCommand } from '../src/handlers/input-handlers.js'
-import { resetModels } from '../src/models.js'
-import { MODEL_COMMAND_USE_PICKER } from '../src/model-command.js'
+import { resetModels, resolveModelId } from '../src/models.js'
+import { MODEL_COMMAND_USE_PICKER, parseModelCommand, modelCommandMismatch } from '../src/model-command.js'
 import { createSpy, createMockSession, nsCtx } from './test-helpers.js'
 import { principalClient } from './principal-test-helpers.js'
 
@@ -663,4 +663,116 @@ describe('#9912 SessionManager surfaces the typed /model path reads', () => {
     assert.equal(live[0].type, 'system')
     assert.equal(sm.recordSessionNotice('0'.repeat(32), 'x'), false)
   })
+})
+
+/**
+ * #9912 review: the classification must mirror what Claude Code does with the
+ * same text. Its slash parser (read from the bundled CLI) trims the text, turns
+ * NBSP into a space, splits on the single space character only, takes the first
+ * part without `/` as the command and joins and trims the rest as the arguments.
+ * Whatever it would run as `model` with arguments switches its own model for one
+ * reply, so chroxy must never pass it through unless it names the session's model.
+ *
+ * `ccView` below is an independent statement of that parser (the oracle), not the
+ * source's copy. Each row asserts the parse, the handler-side outcome (the real
+ * handleTypedModelCommand) and the provider backstop, and the invariant is checked
+ * directly for every row.
+ */
+describe('#9912 /model truth table: the handler and the backstop against Claude Code\'s own parse', () => {
+  beforeEach(() => resetModels())
+  afterEach(() => resetModels())
+
+  const ccView = (text) => {
+    if (typeof text !== 'string') return null
+    const t = text.trim().replace(/\u00a0/g, ' ')
+    if (!t.startsWith('/')) return null
+    const parts = t.split(' ')
+    return { command: parts[0].slice(1), args: parts.slice(1).join(' ').trim() }
+  }
+
+  // kind: 'not' (not a /model command), 'bare', 'apply' (well-formed), 'invalid', 'lines' (invalid, multi-line).
+  const rows = [
+    // The review's inputs that used to pass through while Claude Code switched.
+    ['/model \nopus', 'lines'],
+    ['/model\u00a0\nopus', 'lines'],
+    ['/model \r\nclaude-opus-5-6', 'lines'],
+    ['/model  opus', 'apply'],
+    ['/model\u00a0 opus', 'apply'],
+    ['/model \n\nExplain this', 'lines'],
+    // Genuinely bare for Claude Code (no space after /model): may pass through.
+    ['/model', 'bare'],
+    ['/model\n\nExplain', 'bare'],
+    ['/model\r\nfoo', 'bare'],
+    // The rest of the table.
+    ['/model opus', 'apply'],
+    ['/model  opus  ', 'apply'],
+    ['/model opus\n', 'apply'],
+    ['/model opus\r\n', 'apply'],
+    ['/model\u00a0opus', 'apply'],
+    ['/model\topus', 'apply'],
+    ['/model\u3000opus', 'apply'],
+    [' /model opus', 'apply'],
+    ['/Model opus', 'apply'],
+    ['/model -x', 'invalid'],
+    ['/model opus[1m]', 'apply'],
+    ['/models', 'not'],
+    ['/model-foo bar', 'not'],
+    [`/model ${'a'.repeat(200)}`, 'invalid'],
+    [`/model${'a'.repeat(200)}`, 'not'],
+    ['', 'not'],
+    [42, 'not'],
+    // The session's own model (the mock session runs claude-sonnet-4-6).
+    ['/model claude-sonnet-4-6', 'apply'],
+    ['/model sonnet', 'apply'],
+    ['/model \nclaude-sonnet-4-6', 'lines'],
+  ]
+
+  const kindOf = (parsed) => {
+    if (!parsed) return 'not'
+    if (parsed.arg === null) return 'bare'
+    if (parsed.wellFormed) return 'apply'
+    return parsed.extraLines ? 'lines' : 'invalid'
+  }
+
+  for (const [text, kind] of rows) {
+    it(`${JSON.stringify(text)}: ${kind}`, () => {
+      const parsed = parseModelCommand(text)
+      assert.equal(kindOf(parsed), kind, 'parse')
+
+      // Handler side: the real step, on a session whose provider runs Claude Code.
+      const session = createMockSession()
+      const sessionModel = session.model
+      const { ctx, sent } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+      const handled = handleTypedModelCommand({}, client(), { clientMessageId: `tt-${++idSeq}` }, ctx, {
+        entry: { session, provider: 'claude-sdk' }, sessionId: 's1', text,
+        inputRecord: null, attachmentCount: 0, contextCount: 0,
+      })
+      const errors = sent.filter((m) => m.type === 'session_error').map((m) => m.message)
+      if (kind === 'not' || kind === 'bare') {
+        assert.equal(handled, false, 'passed through as typed')
+        assert.deepEqual(errors, [])
+      } else {
+        assert.equal(handled, true, 'answered here, never passed through')
+        if (kind === 'invalid') assert.ok(errors.some((e) => /give exactly one model id/.test(e)), JSON.stringify(errors))
+        if (kind === 'lines') assert.ok(errors.some((e) => /on its own/.test(e)), JSON.stringify(errors))
+        if (kind === 'apply') assert.ok(!errors.some((e) => /give exactly one model id|on its own/.test(e)), JSON.stringify(errors))
+        if (kind !== 'apply') assert.equal(session.setModel.callCount, 0, 'a refusal changes nothing')
+      }
+
+      // Backstop: refuses unless it is not a /model with an argument, or names the session's model.
+      const backstop = modelCommandMismatch(text, sessionModel, resolveModelId)
+      const namesSessionModel = kind === 'apply' && resolveModelId(parsed.arg) === sessionModel
+      const expectedBackstop = kind === 'not' || kind === 'bare' || namesSessionModel ? null : MODEL_COMMAND_USE_PICKER
+      assert.equal(backstop, expectedBackstop, 'backstop')
+
+      // The invariant, against the oracle: Claude Code's `model` with arguments is
+      // never passed through, by either layer, unless it names the session's model.
+      const view = ccView(text)
+      if (view && view.command === 'model' && view.args.length > 0) {
+        assert.equal(handled, true, 'the handler never passes Claude Code\'s /model <args> through')
+        assert.ok(backstop !== null || resolveModelId(view.args) === sessionModel,
+          'the backstop passes Claude Code\'s /model <args> only when it names the session\'s model')
+      }
+    })
+  }
 })
