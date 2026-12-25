@@ -12,7 +12,16 @@
  * full history, once and in order, whichever way the tail and the full replay
  * meet: one after the other, overlapping (the tail still running when the switch
  * replay starts, the order the server's per-socket replay lane produces), and
- * after a reconnect that resumed from the tail's cursor.
+ * across reconnects.
+ *
+ * #9924 R5: a tail's seqs are raised by the server's TAIL_HISTORY_SEQ_BASE
+ * (ws-history.js), so the cursor an installed client keeps for a tailed session
+ * is one the server always answers with a FULL replay. Without it the client
+ * kept the tail's newest seq, and the next connect (the session made active
+ * after another was destroyed, or a full replay of it cut short) honoured that
+ * cursor with an empty delta: the 20-entry tail presented as the whole history.
+ * `serverPlan` below is the server's cursor rule (`resolveReplayPlan`), pinned on
+ * the server side by tests/replay-producers.test.js.
  */
 import { describe, it, expect, afterEach } from 'vitest'
 import {
@@ -26,12 +35,15 @@ import {
   recordHistorySeq,
   isReplayInProgress,
   getHistoryCursor,
+  getHistoryCursors,
 } from './replay-reconcile'
 import { handleHistoryReplayStart, handleHistoryReplayEnd } from './handlers/conversation'
-import { handleMessage } from './handlers/stream'
+import { handleMessage, handleToolStart, handleToolResult } from './handlers/stream'
 import type { ChatMessage } from './types'
 
 const SID = 'sess-bg'
+// The server's TAIL_HISTORY_SEQ_BASE (packages/server/src/ws-history.js).
+const TAIL_BASE = 2 ** 52
 
 type Frame = Record<string, unknown>
 
@@ -61,6 +73,25 @@ function replay(entries: Frame[], { fullHistory, latestSeq }: { fullHistory: boo
   }
 }
 
+/** A bounded tail as the server sends it now: the newest entries, every seq raised. */
+function tailOf(history: Frame[], latest: number, count = 20) {
+  const raised = history.slice(-count).map((e) => ({ ...e, historySeq: (e.historySeq as number) + TAIL_BASE }))
+  return replay(raised, { fullHistory: true, latestSeq: latest + TAIL_BASE })
+}
+
+/**
+ * The server's replay plan for a client cursor (ws-history.js `resolveReplayPlan`):
+ * no cursor, a tail-range cursor, a cursor past the newest seq or one the ring has
+ * trimmed past all mean a FULL replay; otherwise a delta of what is newer.
+ */
+function serverPlan(history: Frame[], cursor: number | undefined): { start: Frame; entries: Frame[]; end: Frame } {
+  const latest = history.length ? (history[history.length - 1].historySeq as number) : 0
+  const oldest = history.length ? (history[0].historySeq as number) : 0
+  const full = typeof cursor !== 'number' || cursor <= 0 || cursor >= TAIL_BASE || cursor > latest || oldest > cursor + 1
+  if (full) return replay(history, { fullHistory: true, latestSeq: latest })
+  return replay(history.filter((e) => (e.historySeq as number) > cursor), { fullHistory: false, latestSeq: latest })
+}
+
 /** A minimal client: one session's messages, fed through the shared replay code. */
 function makeClient(initial: ChatMessage[] = []) {
   let messages: ChatMessage[] = initial
@@ -85,6 +116,22 @@ function makeClient(initial: ChatMessage[] = []) {
           noteReplayMessagesUpdate(SID, before, after)
           messages = after
         }
+      } else if (frame.type === 'tool_start') {
+        // As the clients do: a replayed tool_start advances the cursor and is
+        // deduped against what the rebuild keeps.
+        const replaying = isReplayInProgress(SID) && typeof frame.historySeq === 'number'
+        if (replaying) recordHistorySeq(SID, frame.historySeq)
+        const cache = replayDedupCache(SID, messages) as ChatMessage[]
+        const result = handleToolStart(frame, SID, replaying, cache)
+        if (result.shouldDispatch && result.chatMessage) {
+          const before = messages
+          const after = [...messages, result.chatMessage]
+          noteReplayMessagesUpdate(SID, before, after)
+          messages = after
+        }
+      } else if (frame.type === 'tool_result') {
+        const result = handleToolResult(frame, SID)
+        if (result) messages = result.applyTo(messages)
       }
     } finally {
       endReplayFrame()
@@ -106,15 +153,25 @@ describe('#9924 — a background tail followed by the full replay on switch', ()
   const HISTORY = historyEntries(60)
   const LATEST = 60
   const FULL_IDS = HISTORY.map((e) => e.messageId)
-  const tail = () => replay(HISTORY.slice(-20), { fullHistory: true, latestSeq: LATEST })
+  const tail = () => tailOf(HISTORY, LATEST)
   const full = () => replay(HISTORY, { fullHistory: true, latestSeq: LATEST })
 
-  it('the tail replaces stale state with the newest entries and adopts the latest cursor', () => {
+  it('the tail replaces stale state with the newest entries and leaves a tail-range cursor', () => {
     const stale: ChatMessage[] = [{ id: 'old-cached', type: 'response', content: 'stale', timestamp: 1 }]
     const client = makeClient(stale)
     client.applyAll(flat(tail()))
     expect(ids(client.messages)).toEqual(FULL_IDS.slice(-20))
-    expect(getHistoryCursor(SID)).toBe(LATEST)
+    expect(getHistoryCursor(SID)).toBe(LATEST + TAIL_BASE)
+  })
+
+  it('a tail cut off after its first entry already leaves a tail-range cursor', () => {
+    const client = makeClient()
+    // An earlier connection had replayed this session in full: a real cursor.
+    recordHistorySeq(SID, 40)
+    const t = tail()
+    client.apply(t.start)
+    client.applyAll(t.entries.slice(0, 1))
+    expect(getHistoryCursor(SID)).toBe(41 + TAIL_BASE)
   })
 
   it('tail, then the switch replay: the full history exactly once, in order', () => {
@@ -171,18 +228,95 @@ describe('#9924 — a background tail followed by the full replay on switch', ()
     expect(ids(client.messages)).toEqual([...FULL_IDS, 'm-61'])
   })
 
-  it('tail, reconnect resuming from the tail cursor (delta), then the switch replay', () => {
+  it('tail, then a reconnect with the session ACTIVE: the server replays it in full, never a delta onto the tail', () => {
+    // Connection 1: the session is a background one and gets a tail.
     const client = makeClient()
     client.applyAll(flat(tail()))
-    // Reconnect: the server honours the cursor (60) with a delta of the 3 entries
-    // recorded while the client was away.
-    const more = historyEntries(63).slice(60)
+    // The active session is destroyed elsewhere; connection 2 (same app process)
+    // falls back to this session as the connect-active one and plans from the
+    // cursor the client presents. 3 entries were recorded meanwhile.
     resetReplayReconcile()
-    client.applyAll(flat(replay(more, { fullHistory: false, latestSeq: 63 })))
-    expect(ids(client.messages)).toEqual([...FULL_IDS.slice(-20), 'u-61', 'm-62', 'm-63'])
-    expect(getHistoryCursor(SID)).toBe(63)
-    // Opening the session replays all 63 in full.
-    client.applyAll(flat(replay(historyEntries(63), { fullHistory: true, latestSeq: 63 })))
-    expect(ids(client.messages)).toEqual(historyEntries(63).map((e) => e.messageId))
+    const now = historyEntries(63)
+    const plan = serverPlan(now, getHistoryCursors()[SID])
+    expect(plan.start.fullHistory).toBe(true)
+    client.applyAll(flat(plan))
+    expect(ids(client.messages)).toEqual(now.map((e) => e.messageId))
+  })
+
+  it('tail, the user opens the session, the full replay is cut short, reconnect: the whole history', () => {
+    const client = makeClient()
+    client.applyAll(flat(tail()))
+    const f = full()
+    client.apply(f.start)
+    client.applyAll(f.entries.slice(0, 25)) // evicted mid-replay
+    resetReplayReconcile()
+    const now = historyEntries(63)
+    const plan = serverPlan(now, getHistoryCursors()[SID])
+    expect(plan.start.fullHistory).toBe(true)
+    client.applyAll(flat(plan))
+    expect(ids(client.messages)).toEqual(now.map((e) => e.messageId))
+  })
+
+  it('tail, then a re-subscribe on a new socket: a tail again (fine), never a delta onto it', () => {
+    const client = makeClient()
+    client.applyAll(flat(tail()))
+    resetReplayReconcile()
+    // The server's background planning: the cursor is not honourable, so it sends
+    // a fresh tail of the newest entries.
+    const now = historyEntries(63)
+    expect(serverPlan(now, getHistoryCursors()[SID]).start.fullHistory).toBe(true)
+    client.applyAll(flat(tailOf(now, 63)))
+    expect(ids(client.messages)).toEqual(now.map((e) => e.messageId).slice(-20))
+    expect(getHistoryCursor(SID)).toBe(63 + TAIL_BASE)
+  })
+
+  it('NEGATIVE CONTROL: with real seqs on the tail, the reconnect is an empty delta and the tail passes for the whole history', () => {
+    const client = makeClient()
+    client.applyAll(flat(replay(HISTORY.slice(-20), { fullHistory: true, latestSeq: LATEST })))
+    resetReplayReconcile()
+    const plan = serverPlan(HISTORY, getHistoryCursors()[SID])
+    expect(plan.start.fullHistory).toBe(false)
+    client.applyAll(flat(plan))
+    expect(ids(client.messages)).toEqual(FULL_IDS.slice(-20)) // 20 of 60, presented as complete
+  })
+})
+
+describe('#9924 R6 — the catch-up: a tool result recorded after the snapshot reaches the rebuilt card', () => {
+  afterEach(() => resetReplayReconcile({ clearCursors: true }))
+
+  const toolStart = (seq?: number): Frame => ({ type: 'tool_start', messageId: 'toolu_1', toolUseId: 'toolu_1', tool: 'Bash', input: { command: 'ls' }, timestamp: 10, sessionId: SID, ...(seq !== undefined ? { historySeq: seq } : {}) })
+  const toolResult = (seq?: number): Frame => ({ type: 'tool_result', toolUseId: 'toolu_1', result: 'files', truncated: false, timestamp: 11, sessionId: SID, ...(seq !== undefined ? { historySeq: seq } : {}) })
+  const cards = (messages: ChatMessage[]) => messages.filter((m) => m.type === 'tool_use' && m.toolUseId === 'toolu_1')
+
+  function rebuild({ catchUp }: { catchUp: boolean }) {
+    // The client already shows the running tool card (it got the tool_start live).
+    const client = makeClient()
+    client.apply(toolStart())
+    const before = historyEntries(3)
+    // A full rebuild whose snapshot was planned before the tool finished.
+    client.apply({ type: 'history_replay_start', sessionId: SID, truncated: false, fullHistory: true, latestSeq: 4 })
+    client.applyAll(before)
+    // The tool finishes while the replay is still running: the live result patches
+    // the newest copy of the card, which is the one in the list the swap discards.
+    client.apply(toolResult())
+    client.apply(toolStart(4)) // the snapshot's copy of the call
+    if (catchUp) client.apply(toolResult(5)) // the catch-up: recorded after the snapshot
+    client.apply({ type: 'history_replay_end', sessionId: SID, latestSeq: catchUp ? 5 : 4 })
+    return client
+  }
+
+  it('start, live tool_result, replayed tool_start, catch-up tool_result, end: one card, with its result', () => {
+    const client = rebuild({ catchUp: true })
+    const held = cards(client.messages)
+    expect(held).toHaveLength(1)
+    expect(held[0].toolResult).toBe('files')
+    expect(getHistoryCursor(SID)).toBe(5)
+  })
+
+  it('NEGATIVE CONTROL: without the catch-up the rebuilt card has no result', () => {
+    const client = rebuild({ catchUp: false })
+    const held = cards(client.messages)
+    expect(held).toHaveLength(1)
+    expect(held[0].toolResult).toBeUndefined()
   })
 })
