@@ -476,6 +476,17 @@ const frameQueue = createFrameQueue({
   timing: () => frameTiming,
   batch: (fn) => connectionNotifyBatcher.batch(fn),
 });
+/**
+ * #9925 — apply a closing socket's queued frames. Never throws: the close
+ * teardown that follows (heartbeat, replay window, reconnect) must always run.
+ */
+function drainClosingSocket(owner: FrameOwner): void {
+  try {
+    frameQueue.drain(owner);
+  } catch (err) {
+    console.error('[ws] Draining a closing socket threw:', err);
+  }
+}
 /** Test-only: the incoming-frame queue (pending count and stats). */
 export const __frameQueueForTests = frameQueue;
 // The queue owner of each socket, so retiring a socket drops its backlog.
@@ -1824,7 +1835,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       // rather than closed: replaced by a new connect (`retireSocket`), a
       // handshake timeout, user Disconnect or Forget, and the fail-closed
       // crypto paths in `processFrame`.
-      frameQueue.drain(frameOwner);
+      drainClosingSocket(frameOwner);
       stopHeartbeat();
 
       // Stale socket from a previous connection attempt — ignore. EXCEPT the one a
@@ -1931,7 +1942,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     socket.onerror = (event: Event) => {
       // #9925 — same as onclose: the errored socket's queued frames are applied
       // before its teardown (the close that pairs with this error finds none).
-      frameQueue.drain(frameOwner);
+      drainClosingSocket(frameOwner);
       // Stale socket from a previous connection attempt — ignore
       if (myAttemptId !== connectionAttemptId) return;
 

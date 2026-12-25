@@ -272,6 +272,10 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
             }
           }
         });
+      } catch (err) {
+        // The batch's end flushes the store's listeners; one that throws must
+        // not escape into the close handler and skip its teardown.
+        console.error('[ws] A store listener threw while flushing a closed socket\'s frames:', err);
       } finally {
         o.draining = false;
         drainingOwners.delete(o);

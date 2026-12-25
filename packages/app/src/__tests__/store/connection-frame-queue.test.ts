@@ -27,8 +27,12 @@ import {
 import { useConnectionLifecycleStore } from '../../store/connection-lifecycle';
 import {
   resetReconnectAttempt,
+  enqueueMessage,
+  clearMessageQueue,
+  HEARTBEAT_INTERVAL_MS,
   HANDSHAKE_TIMEOUT_MS,
   setEncryptionState,
+  getEncryptionState,
   setLastConnectedUrl,
 } from '../../store/message-handler';
 import { createKeyPair, deriveSharedKey, encrypt, DIRECTION_SERVER } from '../../utils/crypto';
@@ -85,6 +89,8 @@ async function open(url = 'wss://tunnel.example.com'): Promise<FakeSocket> {
   return s;
 }
 
+/** On a device the socket is already CLOSED when `onclose` / `onerror` run. */
+const closed = (s: FakeSocket): FakeSocket => { s.readyState = 3; return s; };
 const deliver = (s: FakeSocket, fs: Frame[]) => { for (const f of fs) s.onmessage!(frameData(f)); };
 const messageCount = () => Object.values(useConnectionStore.getState().sessionStates)
   .reduce((n, ss) => n + ss.messages.length, 0);
@@ -261,7 +267,7 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
     expect(__frameQueueForTests.pending).toBe(1);
     const dialed = ws.instances.length;
 
-    s.onclose?.({ code: 4401 });
+    closed(s).onclose?.({ code: 4401 });
     await jest.advanceTimersByTimeAsync(120_000);
     await flushPromises();
     const lifecycle = useConnectionLifecycleStore.getState();
@@ -296,7 +302,7 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
     }]);
     expect(__frameQueueForTests.pending).toBe(1);
 
-    s.onclose?.({ code: 1006 });
+    closed(s).onclose?.({ code: 1006 });
     const ss = useConnectionStore.getState().sessionStates[sid]!;
     expect(ss.inputDeliveries?.u1?.status).toBe('rejected');
     expect(isRetrySafeNotDispatched(ss.inputDeliveries?.u1)).toBe(true);
@@ -307,7 +313,7 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
     const s = await authed();
     deliver(s, [...filler(), { type: 'server_shutdown', reason: 'restart', restartEtaMs: 5_000 }]);
     expect(__frameQueueForTests.pending).toBe(1);
-    s.onclose?.({ code: 1001 });
+    closed(s).onclose?.({ code: 1001 });
     expect(useConnectionStore.getState().shutdownReason).toBe('restart');
     expect(useConnectionStore.getState().restartEtaMs).toBe(5_000);
   });
@@ -316,7 +322,7 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
     const s = await authed();
     deliver(s, [...filler(), { type: 'error', code: 'SESSION_FAILED', message: 'the session could not start' }]);
     expect(__frameQueueForTests.pending).toBe(1);
-    s.onclose?.({ code: 1006 });
+    closed(s).onclose?.({ code: 1006 });
     expect(alertSpy.mock.calls.some((c) => String(c[1] ?? '').includes('the session could not start'))).toBe(true);
   });
 
@@ -329,8 +335,8 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
     expect(__frameQueueForTests.pending).toBe(1);
     const dialed = ws.instances.length;
 
-    s.onerror?.({ message: 'closed' });
-    s.onclose?.({ code: 1008 });
+    closed(s).onerror?.({ message: 'closed' });
+    closed(s).onclose?.({ code: 1008 });
     await jest.advanceTimersByTimeAsync(120_000);
     await flushPromises();
     // Dropped, the error would arm the reconnect ladder and dial again.
@@ -349,7 +355,7 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
       { type: 'server_error', message: 'e3' },
     ]);
     expect(__frameQueueForTests.pending).toBe(3);
-    s.onclose?.({ code: 1006 });
+    closed(s).onclose?.({ code: 1006 });
     expect(useConnectionStore.getState().serverErrors.map((e) => e.message)).toEqual(['e1', 'e2', 'e3']);
   });
 
@@ -364,7 +370,7 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
     // The first queued frame's handler throws (its Alert does).
     alertSpy.mockImplementationOnce(() => { throw new Error('handler boom'); });
     const err = jest.spyOn(console, 'error').mockImplementation(() => {});
-    expect(() => s.onclose?.({ code: 1006 })).not.toThrow();
+    expect(() => closed(s).onclose?.({ code: 1006 })).not.toThrow();
     expect(alertSpy).toHaveBeenCalled();
     expect(err.mock.calls.some((c) => c.some((a) => a instanceof Error && a.message === 'handler boom'))).toBe(true);
     expect(useConnectionStore.getState().serverErrors.map((e) => e.message)).toEqual(['second']);
@@ -387,7 +393,7 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
       disconnects++;
       useConnectionStore.getState().disconnect();
     });
-    s.onclose?.({ code: 1006 });
+    closed(s).onclose?.({ code: 1006 });
     expect(disconnects).toBe(1);
     expect(useConnectionStore.getState().serverErrors).toEqual([]);
     expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('disconnected');
@@ -395,6 +401,78 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
     await jest.advanceTimersByTimeAsync(60_000);
     expect(ws.instances).toHaveLength(1);
   });
+  it('a store listener that throws on the drain\'s flush does not skip the close teardown', async () => {
+    const s = await authed();
+    deliver(s, [
+      ...filler(),
+      { type: 'history_replay_start', sessionId: sessionId(0), fullHistory: true, truncated: false, latestSeq: 2 },
+      { type: 'server_error', message: 'boom' },
+    ]);
+    expect(__frameQueueForTests.pending).toBe(2);
+    const dialed = ws.instances.length;
+    let armed = true;
+    const unsubscribe = useConnectionStore.subscribe(() => {
+      if (armed) { armed = false; throw new Error('listener boom'); }
+    });
+    const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(() => closed(s).onclose?.({ code: 1006 })).not.toThrow();
+    } finally {
+      unsubscribe();
+    }
+    expect(armed).toBe(false);
+    expect(err.mock.calls.some((c) => c.some((a) => a instanceof Error && a.message === 'listener boom'))).toBe(true);
+    // The teardown ran.
+    expect(useConnectionStore.getState().socket).toBeNull();
+    expect(getReplayWindowDepth(sessionId(0))).toBe(0);
+    expect(useConnectionLifecycleStore.getState().connectionPhase).toBe('reconnecting');
+    s.send.mockClear();
+    await jest.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 2);
+    expect(s.send.mock.calls.some((c) => String(c[0]).includes('"ping"'))).toBe(false);
+    await jest.advanceTimersByTimeAsync(120_000);
+    await flushPromises();
+    expect(ws.instances.length).toBeGreaterThan(dialed);
+  });
+
+  it('a drained claude_ready at close leaves the offline input queue intact for the next connection', async () => {
+    const s = await authed();
+    clearMessageQueue();
+    expect(enqueueMessage('input', { type: 'input', data: 'typed offline' })).toBe('queued');
+    expect(useConnectionStore.getState().queuedMessageCount).toBe(1);
+    deliver(s, [...filler(), { type: 'claude_ready' }]);
+    expect(__frameQueueForTests.pending).toBe(1);
+    s.send.mockClear();
+    closed(s).onclose?.({ code: 1006 });
+    // Nothing was sent on the closed socket, and nothing was lost.
+    expect(s.send).not.toHaveBeenCalled();
+    expect(useConnectionStore.getState().queuedMessageCount).toBe(1);
+    clearMessageQueue();
+  });
+
+  it('a stale socket\'s close applies none of its queued frames and leaves the new connection\'s state alone', async () => {
+    const s1 = await authed();
+    const staleClose = s1.onclose!;
+    const staleError = s1.onerror!;
+    deliver(s1, [...filler(), { type: 'server_error', message: 'stale' }]);
+    expect(__frameQueueForTests.pending).toBe(1);
+
+    // A new connect replaces the socket; the old one's backlog goes with it.
+    const s2 = await open('wss://other.example.com');
+    expect(s2).not.toBe(s1);
+    // The NEW connection's receive state, which the stale close must not touch.
+    setEncryptionState({ sharedKey: new Uint8Array(32), sendNonce: 3, recvNonce: 7 });
+    const before = { ...getEncryptionState()! };
+    const phase = useConnectionLifecycleStore.getState().connectionPhase;
+    s1.readyState = 3;
+    staleClose({ code: 1006 });
+    staleError({ message: 'late' });
+    expect(useConnectionStore.getState().serverErrors).toEqual([]);
+    expect(getEncryptionState()).toEqual(before);
+    expect(getEncryptionState()?.recvNonce).toBe(7);
+    expect(useConnectionLifecycleStore.getState().connectionPhase).toBe(phase);
+    expect(__frameQueueForTests.pending).toBe(0);
+  });
+
   describe('fail-closed crypto paths drop the rest of the socket\'s queue', () => {
     function encrypted(): { sealed: (f: Frame, n: number) => { data: string } } {
       const clientKp = createKeyPair();
@@ -419,6 +497,20 @@ describe('a closing socket\'s queued control frames are applied, not dropped (#9
       expect(__frameQueueForTests.pending).toBe(0);
       expect(useConnectionStore.getState().serverErrors).toEqual([]);
       expect(err).toHaveBeenCalledTimes(1);
+    });
+
+    it('a malformed encrypted envelope retires the owner and closes the socket exactly once', async () => {
+      const s = await authed();
+      encrypted();
+      const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+      // Not a string `d` / numeric `n`: rejected before any decrypt.
+      s.onmessage!({ data: JSON.stringify({ type: 'encrypted', d: 5, n: 'x' }) });
+      deliver(s, [1, 2].map((i) => ({ type: 'server_error', message: `behind${i}` })));
+      mt.runAll();
+      expect(s.close).toHaveBeenCalledTimes(1);
+      expect(__frameQueueForTests.pending).toBe(0);
+      expect(useConnectionStore.getState().serverErrors).toEqual([]);
+      expect(err).toHaveBeenCalled();
     });
 
     it('a rejected plaintext frame closes the socket once; the queued frames behind it are not tried', async () => {
