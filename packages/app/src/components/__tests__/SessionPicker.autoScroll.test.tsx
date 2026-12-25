@@ -61,11 +61,16 @@ interface Strip {
   layoutTabs: (widths?: Record<string, number>) => Record<string, { x: number; width: number }>;
 }
 
+// Every tree this file mounts; afterEach unmounts them, so a tree a failed
+// assertion left mounted cannot react to the next test's store updates.
+const mounted: ReactTestRenderer[] = [];
+
 function mountStrip(): Strip {
   let tree!: ReactTestRenderer;
   act(() => {
     tree = renderer.create(<SessionPicker onCreatePress={() => {}} />);
   });
+  mounted.push(tree);
   const scroll = () => tree.root.findByType(ScrollView);
   const scrollTo = jest.fn();
   // The ScrollView instance is what the picker's ref holds.
@@ -106,6 +111,9 @@ beforeEach(() => {
   seed();
 });
 afterEach(() => {
+  act(() => {
+    for (const t of mounted.splice(0)) t.unmount();
+  });
   jest.useRealTimers();
 });
 

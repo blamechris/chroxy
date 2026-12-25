@@ -56,11 +56,17 @@ function patchState(id: string, over: AnyState) {
   });
 }
 
+// Every tree this file mounts. A failed assertion skips a test's own unmount,
+// and a tree left subscribed to the shared store would count renders in the
+// next test, so afterEach unmounts them all.
+const mounted: ReactTestRenderer[] = [];
+
 function mount(onClose: () => void = () => {}): ReactTestRenderer {
   let tree!: ReactTestRenderer;
   act(() => {
     tree = renderer.create(<SessionOverview onClose={onClose} />);
   });
+  mounted.push(tree);
   return tree;
 }
 
@@ -78,6 +84,9 @@ beforeEach(() => {
   seed();
 });
 afterEach(() => {
+  act(() => {
+    for (const t of mounted.splice(0)) t.unmount();
+  });
   jest.useRealTimers();
 });
 
