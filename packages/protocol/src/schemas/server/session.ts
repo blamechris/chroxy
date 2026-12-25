@@ -573,6 +573,11 @@ export const ServerFailedRestoresListSchema = z.object({
     errorMessage: z.string(),
     needsAttention: z.boolean().optional(),
     historyLength: z.number().optional(),
+    /**
+     * #9927: this failure was acknowledged (`failed_restore_action`), so it is
+     * still parked but no longer announced on connect. Absent from older daemons.
+     */
+    acknowledged: z.boolean().optional(),
   })),
 })
 
@@ -600,13 +605,20 @@ export const ServerRetryFailedRestoreResultSchema = z.object({
  * `count` is how many parked failures the action changed (acknowledged, or
  * discarded with their history archived). `kept` is how many matching entries
  * were left in place: an entry with a preserved worktree is never discarded, and
- * neither is one whose history could not be archived first. `action` and
- * `sessionId` echo a valid request. `ok: false` codes: FAILED_RESTORE_NOT_FOUND
- * (no such parked entry: a stale view), FAILED_RESTORE_WORKTREE_KEPT,
- * FAILED_RESTORE_ARCHIVE_FAILED, FAILED_RESTORE_ACTION_INVALID, and, with
- * `refused: true`, FAILED_RESTORE_ACTION_FORBIDDEN_BOUND_CLIENT. A refusal is a
- * degraded reply of this type so the caller never waits on a reply that never
- * comes.
+ * an entry with history is discarded only once the session archive holds a copy
+ * of it. `remaining` (discard `all: true` only) is how many matching entries this
+ * call did not attempt: a bulk discard archives a bounded batch per call, so a
+ * client repeats while `ok` and `remaining > 0`. `action` and `sessionId` echo a
+ * valid request. `ok: false` codes: FAILED_RESTORE_NOT_FOUND (no such parked
+ * entry: a stale view), FAILED_RESTORE_WORKTREE_KEPT,
+ * FAILED_RESTORE_ARCHIVE_FAILED (the archive write failed),
+ * FAILED_RESTORE_ARCHIVE_SKIPPED (the archive wrote nothing: archiving is off,
+ * or the history is over its size cap), FAILED_RESTORE_PERSIST_FAILED (the
+ * session state file could not be written: an acknowledgement is not applied;
+ * a discard's `count` entries are archived and removed but may reappear after a
+ * restart), FAILED_RESTORE_ACTION_INVALID, and, with `refused: true`,
+ * FAILED_RESTORE_ACTION_FORBIDDEN_BOUND_CLIENT. A refusal is a degraded reply of
+ * this type so the caller never waits on a reply that never comes.
  */
 export const ServerFailedRestoreActionResultSchema = z.object({
   type: z.literal('failed_restore_action_result'),
@@ -615,6 +627,7 @@ export const ServerFailedRestoreActionResultSchema = z.object({
   ok: z.boolean(),
   count: z.number().int().nonnegative(),
   kept: z.number().int().nonnegative().optional(),
+  remaining: z.number().int().nonnegative().optional(),
   refused: z.boolean().optional(),
   code: z.string().optional(),
   message: z.string().optional(),

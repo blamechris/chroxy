@@ -1,10 +1,10 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
-import { ServerSessionRestoreFailedSchema, CLIENT_CAPABILITIES } from '@chroxy/protocol'
+import { ServerSessionRestoreFailedSchema, ServerFailedRestoresListSchema, ServerFailedRestoreActionResultSchema, CLIENT_CAPABILITIES } from '@chroxy/protocol'
 import { SessionManager as RealSessionManager } from '../src/session-manager.js'
 import { registerProvider } from '../src/providers.js'
 import { sendPostAuthInfo } from '../src/ws-history.js'
@@ -310,9 +310,11 @@ describe('#9927 acknowledging parked failures', () => {
     assert.equal('acknowledged' in marker, false)
   })
 
-  it('a parked entry retried at boot whose provider start then rejects keeps its identity and acknowledgement', async () => {
-    // Under 24h stale, so the boot RETRIES it; the start fails asynchronously.
+  it('a parked entry retried at boot whose provider start then rejects for the same reason keeps its identity and acknowledgement', async () => {
+    // Under 24h stale, so the boot RETRIES it; the start fails asynchronously,
+    // as START_FAILED, which is what it was parked with.
     const { sm, statePath } = bootDaemon([parkedEntry(0, {
+      code: 'START_FAILED', message: 'start failed',
       ageMs: 1 * HOUR, extra: { provider: 'test-dead-start-9927', cwd: tmpdir() }, marker: { acknowledged: true },
     })])
     const meta = []
@@ -323,6 +325,63 @@ describe('#9927 acknowledging parked failures', () => {
     assert.deepEqual(meta, [{ failureId: hex(1000), acknowledged: true }])
     assert.equal(sm.getFailedRestores().length, 1, 'parked again')
     assert.deepEqual(connect(sm, PHONE).restoreFrames, [])
+    assert.equal(readDisk(statePath).sessions[0].failedRestore.acknowledged, true)
+  })
+
+  it('a parked entry retried at boot whose provider start then rejects for a DIFFERENT reason is announced again', async () => {
+    const { sm, statePath } = bootDaemon([parkedEntry(0, {
+      ageMs: 1 * HOUR, extra: { provider: 'test-dead-start-9927', cwd: tmpdir() }, marker: { acknowledged: true },
+    })])
+    const meta = []
+    sm.on('session_restore_failed', (_payload, failureId, details) => meta.push({ failureId, acknowledged: details?.acknowledged }))
+    sm.getSession(hex(1)).session._failStart(new Error('start failed'))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(meta.length, 1)
+    assert.notEqual(meta[0].failureId, hex(1000), 'a new failure id')
+    assert.equal(meta[0].acknowledged, false)
+    assert.deepEqual(connect(sm, PHONE).restoreFrames.map((f) => f.errorCode), ['START_FAILED'])
+    const marker = readDisk(statePath).sessions[0].failedRestore
+    assert.equal(marker.code, 'START_FAILED')
+    assert.equal('acknowledged' in marker, false)
+  })
+
+  it('a boot retry that re-parks with a different code (locator missing, then directory gone) is announced again', () => {
+    // Under 24h stale, so the boot RETRIES it, and its directory is gone now.
+    const missingCwd = join(tmpdir(), 'chroxy-9927-gone', hex(77))
+    assert.equal(existsSync(missingCwd), false, 'control: the directory does not exist')
+    const { sm, statePath } = bootDaemon([parkedEntry(0, {
+      ageMs: 1 * HOUR, extra: { provider: 'test-dead-start-9927', cwd: missingCwd }, marker: { acknowledged: true },
+    })])
+    const [row] = sm.getFailedRestores()
+    assert.equal(row.errorCode, 'INVALID_DIRECTORY', 'control: it failed for the new reason')
+    assert.equal(row.acknowledged, false)
+    assert.deepEqual(connect(sm, PHONE).restoreFrames.map((f) => f.sessionId), [hex(1)])
+    const marker = readDisk(statePath).sessions[0].failedRestore
+    assert.notEqual(marker.failureId, hex(1000))
+    assert.equal('acknowledged' in marker, false)
+  })
+
+  it('failed_restores_list rows say which failures are acknowledged', () => {
+    const { sm } = bootDaemon([parkedEntry(0), parkedEntry(1)])
+    assert.deepEqual(sm.getFailedRestores().map((r) => r.acknowledged), [false, false])
+    sm.acknowledgeFailedRestores({ sessionId: hex(2) })
+    const wire = ServerFailedRestoresListSchema.parse({ type: 'failed_restores_list', generatedAt: new Date().toISOString(), restores: sm.getFailedRestores() })
+    assert.deepEqual(wire.restores.map((r) => [r.sessionId, r.acknowledged]), [[hex(1), false], [hex(2), true]])
+  })
+
+  it('a failed state write is reported, acknowledges nothing, and a repeat writes again', () => {
+    const { sm, statePath } = bootDaemon([parkedEntry(0)])
+    let writes = 0
+    sm._flushPersist = () => { writes++; return false }
+    const failed = sm.acknowledgeFailedRestores({ sessionId: hex(1) })
+    assert.deepEqual(failed, { ...failed, ok: false, count: 0, code: 'FAILED_RESTORE_PERSIST_FAILED' })
+    assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...failed }))
+    assert.equal(sm.getFailedRestores()[0].acknowledged, false, 'rolled back in memory')
+    assert.equal(connect(sm, PHONE).restoreFrames.length, 1, 'still announced')
+    assert.equal(sm.acknowledgeFailedRestores({ all: true }).code, 'FAILED_RESTORE_PERSIST_FAILED', 'a repeat tries the write again')
+    assert.equal(writes, 2)
+    delete sm._flushPersist
+    assert.deepEqual(sm.acknowledgeFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1 })
     assert.equal(readDisk(statePath).sessions[0].failedRestore.acknowledged, true)
   })
 
@@ -338,8 +397,11 @@ describe('#9927 discarding parked failures', () => {
     const recoverable = parkedEntry(30, { code: 'INVALID_DIRECTORY', message: 'Directory does not exist' })
     const withWorktree = parkedEntry(31, { extra: { worktreePath: '/tmp/fixture-9927/wt', worktreeRepoDir: '/tmp/fixture-9927/repo' } })
     const { sm, statePath } = bootDaemon([...twentySeven(), recoverable, withWorktree])
-    const result = sm.discardFailedRestores({ all: true })
-    assert.deepEqual(result, { ok: true, count: 27, kept: 1 })
+    // 27 is over the 25-entry batch: the first call says how many it left.
+    assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 25, kept: 1, remaining: 2 })
+    assert.equal(sm.getFailedRestores().length, 4)
+    assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 2, kept: 1, remaining: 0 })
+    assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 0, kept: 1, remaining: 0 }, 'nothing left to do')
     assert.deepEqual(sm.getFailedRestores().map((f) => f.sessionId).sort(), [hex(31), hex(32)])
     const archived = sm.listArchivedSessions().sessions
     assert.equal(archived.length, 27)
@@ -365,7 +427,58 @@ describe('#9927 discarding parked failures', () => {
     const { sm } = bootDaemon([parkedEntry(0)], { sessionArchive: { enabled: false } })
     const result = sm.discardFailedRestores({ sessionId: hex(1) })
     assert.equal(result.ok, false)
-    assert.equal(result.code, 'FAILED_RESTORE_ARCHIVE_FAILED')
+    assert.equal(result.code, 'FAILED_RESTORE_ARCHIVE_SKIPPED')
+    assert.equal(result.kept, 1)
     assert.equal(sm.getFailedRestores().length, 1, 'the only copy is not dropped')
+  })
+
+  it('keeps the entry when the archive writes nothing because the record is over its size cap', () => {
+    // ~100 bytes: any record of this history is over it, so the archive skips it.
+    const { sm, statePath } = bootDaemon([parkedEntry(0), parkedEntry(1)], { sessionArchive: { enabled: true, maxMegabytes: 0.0001 } })
+    const one = sm.discardFailedRestores({ sessionId: hex(1) })
+    assert.deepEqual(one, { ...one, ok: false, count: 0, kept: 1, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED' })
+    const all = sm.discardFailedRestores({ all: true })
+    assert.deepEqual(all, { ...all, ok: false, count: 0, kept: 2, remaining: 0, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED' })
+    assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...all }))
+    assert.equal(sm.listArchivedSessions().sessions.length, 0, 'control: nothing was archived')
+    assert.equal(sm.getFailedRestores().length, 2, 'both kept')
+    assert.equal(sm.getFailedRestoreHistory(hex(1)).entries[0].content, 'fixture 0', 'the transcript is still readable')
+    assert.equal(readDisk(statePath).sessions.length, 2, 'and still on disk')
+  })
+
+  it('keeps the entry when the archive write fails', () => {
+    const { sm, statePath } = bootDaemon([parkedEntry(0)])
+    const archiveDir = join(dir, 'archive')
+    rmSync(archiveDir, { recursive: true, force: true })
+    writeFileSync(archiveDir, 'a file where the archive directory should be')
+    const result = sm.discardFailedRestores({ sessionId: hex(1) })
+    assert.deepEqual(result, { ...result, ok: false, count: 0, kept: 1, code: 'FAILED_RESTORE_ARCHIVE_FAILED' })
+    assert.equal(sm.getFailedRestores().length, 1)
+    assert.equal(readDisk(statePath).sessions.length, 1)
+    rmSync(archiveDir, { force: true })
+    assert.deepEqual(sm.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 }, 'discarded once the archive works')
+  })
+
+  it('discards an entry with no history whatever the archive does', () => {
+    const { sm } = bootDaemon([parkedEntry(0, { extra: { history: [] } })], { sessionArchive: { enabled: false } })
+    assert.deepEqual(sm.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
+    assert.deepEqual(sm.getFailedRestores(), [])
+  })
+
+  it('a failed state write after the archive is reported, not claimed as persisted; discarding again after a restart is safe', () => {
+    const { sm, statePath } = bootDaemon([parkedEntry(0)])
+    sm._flushPersist = () => false
+    const result = sm.discardFailedRestores({ sessionId: hex(1) })
+    assert.deepEqual(result, { ...result, ok: false, count: 1, kept: 0, code: 'FAILED_RESTORE_PERSIST_FAILED' })
+    assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...result }))
+    assert.equal(sm.listArchivedSessions().sessions.length, 1, 'the history is in the archive')
+    assert.deepEqual(readDisk(statePath).sessions.map((s) => s.id), [hex(1)], 'the old state file still lists it')
+    // A restart before any later write succeeds parks it again; discarding again
+    // finds the archived copy and writes no second record.
+    const { sm: restarted } = reboot(statePath)
+    assert.equal(restarted.getFailedRestores().length, 1)
+    assert.deepEqual(restarted.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
+    assert.equal(restarted.listArchivedSessions().sessions.length, 1)
+    assert.deepEqual(readDisk(statePath).sessions, [])
   })
 })

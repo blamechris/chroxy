@@ -443,6 +443,12 @@ const FAILED_RESTORE_MARKER_MAX_MESSAGE = 500
  */
 const UNRECOVERABLE_RESTORE_CODES = new Set(['CODEX_NATIVE_LOCATOR_MISSING'])
 /**
+ * #9927 — how many parked entries one `discard all: true` archives. Each archive
+ * is a synchronous gzip plus an fsync'd write on the event loop, so a large
+ * backlog is worked through over repeated calls (the result's `remaining`).
+ */
+const DISCARD_ALL_BATCH = 25
+/**
  * #8861 — how long `retryFailedRestore` waits for the provider's async start()
  * to settle before it reports `ok: true` anyway. Long enough for a Codex
  * thread/resume refusal or a claude-tui PTY death (seconds), short enough that a
@@ -4459,9 +4465,8 @@ export class SessionManager extends EventEmitter {
    *      never does: the environment is already back and running, and its id
    *      will not match the persisted one again, so that session stays in the
    *      needs-attention list until `_pruneStaleFailedRestores` drops it after
-   *      the TTL. `clearFailedRestore` exists for a user-driven dismiss but has
-   *      no caller yet, so there is currently no in-product way to act on it —
-   *      see #7625.
+   *      the TTL, or until the operator discards it (`discardFailedRestores`,
+   *      #9927; Retry is #7625).
    *
    *      The one accepted-but-unverifiable case: a state file written before
    *      #7561 persisted no `containerId`, so there is nothing to compare. That
@@ -5022,8 +5027,8 @@ export class SessionManager extends EventEmitter {
     // Swarm-audit: drop failed-restore entries whose session has been inactive
     // past the TTL. A chronically-failing session (e.g. a missing env var the
     // user never fixes) otherwise re-fails + re-persists on EVERY boot, growing
-    // _failedRestores + session-state.json without bound (clearFailedRestore is
-    // only called on a user retry/dismiss, which may never come). Runs BEFORE the
+    // _failedRestores + session-state.json without bound (an entry otherwise
+    // leaves only on a user retry/discard, which may never come). Runs BEFORE the
     // flush (so the prune lands on disk) and BEFORE the worktree sweep (so a
     // pruned session's worktree is reclaimed too).
     this._pruneStaleFailedRestores()
@@ -5145,7 +5150,10 @@ export class SessionManager extends EventEmitter {
     const savedFailureId = saved.failedRestore?.failureId
     // A boot that reannounces a parked failure keeps its identity. All boot
     // failures are replay for the relay, even on their first observation.
-    const reusedFailureId = replay && typeof savedFailureId === 'string' && /^[a-f0-9]{32}$/.test(savedFailureId)
+    // #9927 — and only while it fails for the SAME reason: a boot retry that now
+    // fails with a different code is a new failure (new id, announced again).
+    const reusedFailureId = replay && typeof savedFailureId === 'string' && /^[a-f0-9]{32}$/.test(savedFailureId) &&
+      (err?.code || 'RESTORE_FAILED') === saved.failedRestore?.code
     const failureId = reusedFailureId ? savedFailureId : randomBytes(16).toString('hex')
     // #9927 — an acknowledgement belongs to ONE failure. It survives a restart only
     // with the failureId it was given for; a fresh failure (new id) is announced.
@@ -5306,11 +5314,15 @@ export class SessionManager extends EventEmitter {
   /**
    * Return the list of sessions that failed to restore at startup.
    * UI uses this to show a "needs attention" state with a retry affordance.
-   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength }>}
+   * #9927: each row also says whether that failure was `acknowledged`, so a
+   * roster can show which entries no longer announce themselves on connect.
+   * @returns {Array<{ sessionId, name, provider, errorCode, errorMessage, needsAttention, historyLength, acknowledged }>}
    */
   getFailedRestores() {
     const list = []
-    for (const [sessionId, entry] of this._failedRestores) list.push(this._failedRestoreRow(sessionId, entry))
+    for (const [sessionId, entry] of this._failedRestores) {
+      list.push({ ...this._failedRestoreRow(sessionId, entry), acknowledged: entry.acknowledged === true })
+    }
     return list
   }
 
@@ -5352,6 +5364,11 @@ export class SessionManager extends EventEmitter {
    * readable) but are no longer announced on connect or counted in the startup
    * restore report. Persisted in the entry's marker with its failureId, so it
    * survives a restart and does not cover a later failure of the same session.
+   *
+   * The acknowledgement is only reported once the state file holds it. When that
+   * write fails the flags set by this call are rolled back and the result is
+   * `ok: false, code: 'FAILED_RESTORE_PERSIST_FAILED'`, so a repeat attempts the
+   * write again instead of answering "nothing to do".
    * @param {{ sessionId?: string, all?: boolean }} target - one entry, or every one
    * @returns {{ ok: boolean, count: number, code?: string, message?: string }}
    */
@@ -5360,26 +5377,44 @@ export class SessionManager extends EventEmitter {
       ? [...this._failedRestores.values()]
       : [this._failedRestores.get(sessionId)]
     if (targets[0] === undefined && all !== true) return this._failedRestoreNotFound(sessionId)
-    let count = 0
+    const changed = []
     for (const entry of targets) {
       if (entry.acknowledged) continue
       entry.acknowledged = true
-      count++
+      changed.push(entry)
     }
-    if (count > 0) this._flushPersist()
-    return { ok: true, count }
+    if (changed.length > 0 && !this._flushPersist()) {
+      for (const entry of changed) entry.acknowledged = false
+      return { ok: false, count: 0, code: 'FAILED_RESTORE_PERSIST_FAILED', message: `Could not save the acknowledgement of ${changed.length} failed restore(s) (the session state file could not be written); nothing was acknowledged, try again` }
+    }
+    return { ok: true, count: changed.length }
   }
 
   /**
    * #9927 — discard parked failures: archive the preserved history first (it
    * stays readable in the session archive), then drop the entry. `all: true`
-   * covers only failures no Retry can fix (UNRECOVERABLE_RESTORE_CODES). An entry
-   * is KEPT (counted in `kept`, never dropped) when it has a preserved worktree
-   * (dropping its id would expose the worktree to the orphan sweep, the reason
-   * `_pruneStaleFailedRestores` never prunes one), when archiving is turned off
-   * and it has history, or when the archive write fails.
+   * covers only failures no Retry can fix (UNRECOVERABLE_RESTORE_CODES), at most
+   * DISCARD_ALL_BATCH archives per call; `remaining` says how many matching
+   * entries were not attempted, so a client repeats while `ok` and `remaining > 0`.
+   *
+   * An entry is KEPT (counted in `kept`, never dropped) when:
+   *   - it has a preserved worktree (dropping its id would expose the worktree to
+   *     the orphan sweep, the reason `_pruneStaleFailedRestores` never prunes
+   *     one): FAILED_RESTORE_WORKTREE_KEPT for a single entry;
+   *   - it has history and the archive confirmed no copy of it (see
+   *     `_discardParked`): FAILED_RESTORE_ARCHIVE_FAILED when the write failed,
+   *     FAILED_RESTORE_ARCHIVE_SKIPPED when nothing was written (archiving is
+   *     turned off, or the record alone is over the archive's size cap).
+   *
+   * PERSISTENCE: a dropped entry's history is already in the archive, so the
+   * drop stands in memory even when the state write fails. That failure is
+   * reported (`ok: false`, FAILED_RESTORE_PERSIST_FAILED, `count` = entries
+   * archived and dropped) and a debounced write is scheduled to retry. Until a
+   * write succeeds the old state file still lists those entries, so a restart
+   * may park them again; discarding again then finds the archived copy
+   * (`duplicate`) and drops them without a second record.
    * @param {{ sessionId?: string, all?: boolean }} target - one entry, or every unrecoverable one
-   * @returns {{ ok: boolean, count: number, kept: number, code?: string, message?: string }}
+   * @returns {{ ok: boolean, count: number, kept: number, remaining?: number, code?: string, message?: string }}
    */
   discardFailedRestores({ sessionId, all = false } = {}) {
     let targets
@@ -5391,39 +5426,65 @@ export class SessionManager extends EventEmitter {
     }
     let count = 0
     let worktreeKept = 0
-    let archiveKept = 0
+    let archiveFailed = 0
+    let archiveSkipped = 0
+    let attempted = 0
+    let remaining = 0
     for (const [id, entry] of targets) {
+      // Worktree entries cost nothing to keep, so they do not use the batch.
       if (entry.saved?.worktreePath) {
         worktreeKept++
         continue
       }
-      if (this._discardParked(id) !== 'discarded') archiveKept++
-      else count++
+      if (all === true && attempted >= DISCARD_ALL_BATCH) {
+        remaining++
+        continue
+      }
+      attempted++
+      const outcome = this._discardParked(id)
+      if (outcome === 'discarded') count++
+      else if (outcome === 'skipped') archiveSkipped++
+      else archiveFailed++
     }
-    if (count > 0) this._flushPersist()
-    const kept = worktreeKept + archiveKept
-    if (archiveKept > 0) {
-      return { ok: false, count, kept, code: 'FAILED_RESTORE_ARCHIVE_FAILED', message: `${archiveKept} failed restore(s) were kept: their history could not be archived first (archiving is turned off, or the archive write failed)` }
+    const kept = worktreeKept + archiveFailed + archiveSkipped
+    const base = { count, kept, ...(all === true ? { remaining } : {}) }
+    if (count > 0 && !this._flushPersist()) {
+      this._schedulePersist()
+      return { ok: false, ...base, code: 'FAILED_RESTORE_PERSIST_FAILED', message: `${count} failed restore(s) were archived and removed, but the session state file could not be written: they may reappear after a restart (their history is in the session archive, so discarding them again is safe)` }
+    }
+    if (archiveFailed > 0) {
+      return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_FAILED', message: `${archiveFailed + archiveSkipped} failed restore(s) were kept: their history could not be archived first (the archive write failed${archiveSkipped > 0 ? ', or nothing could be written' : ''})` }
+    }
+    if (archiveSkipped > 0) {
+      return { ok: false, ...base, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED', message: `${archiveSkipped} failed restore(s) were kept: the session archive did not keep a copy of their history (archiving is turned off, or the history is larger than the archive's size cap)` }
     }
     if (all !== true && worktreeKept > 0) {
-      return { ok: false, count, kept, code: 'FAILED_RESTORE_WORKTREE_KEPT', message: 'This failed restore has a preserved worktree, so it is kept; acknowledge it to stop the notice' }
+      return { ok: false, ...base, code: 'FAILED_RESTORE_WORKTREE_KEPT', message: 'This failed restore has a preserved worktree, so it is kept; acknowledge it to stop the notice' }
     }
-    return { ok: true, count, kept }
+    return { ok: true, ...base }
   }
 
   /**
-   * Archive one parked entry's history and drop it from `_failedRestores`. Does
-   * NOT persist; the caller flushes once. Keeps the entry when archiving is off
-   * and it has history, or when the archive write failed: dropping it would
-   * destroy the only copy.
+   * Archive one parked entry's history and drop it from `_failedRestores`: the
+   * ONE implementation of dropping a parked entry on request. Does NOT persist;
+   * the caller flushes once.
+   *
+   * An entry WITH history is dropped only on a confirmed preserved copy: the
+   * archive wrote it (`archived`) or already holds it (`duplicate`). `skipped`
+   * (archiving off, or the record over the size cap: nothing written) and
+   * `failed` keep it, because dropping it would destroy the only copy. An entry
+   * without history has nothing to lose and is dropped whatever the archive says.
    * @private
-   * @returns {'discarded'|'kept'}
+   * @returns {'discarded'|'skipped'|'failed'}
    */
   _discardParked(sessionId) {
     const saved = this._failedRestores.get(sessionId)?.saved
     const hasHistory = Array.isArray(saved?.history) && saved.history.length > 0
-    if (hasHistory && !this._sessionArchive.retentionPolicy().enabled) return 'kept'
-    if (this._archiveSaved(saved, 'failed_restore_dismissed') === 'failed') return 'kept'
+    const outcome = this._archiveSaved(saved, 'failed_restore_dismissed')
+    if (hasHistory && outcome !== 'archived' && outcome !== 'duplicate') {
+      log.warn(`Failed restore ${sessionId} was NOT discarded: its history could not be archived first (${outcome})`)
+      return outcome === 'skipped' ? 'skipped' : 'failed'
+    }
     this._failedRestores.delete(sessionId)
     return 'discarded'
   }
@@ -5436,8 +5497,10 @@ export class SessionManager extends EventEmitter {
   /**
    * Archive a saved session entry SYNCHRONOUSLY and report the outcome. NEVER
    * throws. The callers that are about to DROP the only copy of a session (the
-   * failed-restore TTL prune, a dismissed failed restore, a stale boot entry)
+   * failed-restore TTL prune, a discarded failed restore, a stale boot entry)
    * use the status: on 'failed' they keep the source where they have a choice.
+   * A discard (`_discardParked`) is stricter: it keeps an entry with history on
+   * anything but 'archived' or 'duplicate'.
    * @param {object} saved - a serialized session entry
    * @param {string} reason
    * @returns {'archived'|'duplicate'|'skipped'|'failed'}
@@ -6064,31 +6127,10 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
-   * Clear a failed-restore entry when the user dismisses the failed session so
-   * it stops reappearing. Its preserved history is archived first
-   * ('failed_restore_dismissed'), so dismissing no longer destroys the only
-   * copy of a session that can never be resumed.
-   * @param {string} sessionId
-   * @returns {boolean} true if an entry was cleared
-   */
-  clearFailedRestore(sessionId) {
-    if (!this._failedRestores.has(sessionId)) return false
-    // Dismissing a failed restore drops its preserved history; archive it first,
-    // and keep the entry if that failed — dismissing must not destroy the only copy.
-    if (this._archiveSaved(this._failedRestores.get(sessionId)?.saved, 'failed_restore_dismissed') === 'failed') {
-      log.warn(`Failed restore ${sessionId} was NOT dismissed: its history could not be archived first`)
-      return false
-    }
-    this._failedRestores.delete(sessionId)
-    this._flushPersist()
-    return true
-  }
-
-  /**
    * Retry a parked failed restore (#7625) — the operator-triggered second
    * attempt at a session the boot restore could not bring back.
    *
-   * This is the caller `clearFailedRestore` never had. The dominant real case
+   * Until #7625 nothing could act on a parked entry. The dominant real case
    * is an environment that was down at boot and is back now (a host reboot,
    * since the `docker run` args carry no `--restart` policy), so the retry is
    * non-destructive by design: nothing is discarded on failure, the entry is

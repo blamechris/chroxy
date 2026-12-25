@@ -100,6 +100,18 @@ describe('#9927 failed_restore_action authority', () => {
       assert.equal(ServerFailedRestoreActionResultSchema.parse(sent[0]).code, 'FAILED_RESTORE_ACTION_INVALID')
     }
   })
+
+  it('an over-long sessionId is rejected, not truncated into a different id, and not echoed', () => {
+    const { ctx, sent, calls } = stubCtx()
+    handle({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', sessionId: 'a'.repeat(257) }, ctx)
+    assert.deepEqual(calls, [])
+    const reply = ServerFailedRestoreActionResultSchema.parse(sent[0])
+    assert.equal(reply.code, 'FAILED_RESTORE_ACTION_INVALID')
+    assert.equal('sessionId' in reply, false)
+    // Control: the longest accepted id reaches the manager unchanged.
+    handle({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', sessionId: 'a'.repeat(256) }, ctx)
+    assert.deepEqual(calls, [['discard', { sessionId: 'a'.repeat(256) }]])
+  })
 })
 
 describe('#9927 failed_restore_action schema', () => {
@@ -137,7 +149,8 @@ describe('#9927 failed_restore_action end to end', () => {
     const sent = []
     const ctx = { transport: { send: (_ws, m) => sent.push(m) }, sessions: { sessionManager: sm } }
     await handleSessionMessage({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
-    assert.deepEqual(sent, [{ type: 'failed_restore_action_result', action: 'discard', ok: true, count: 1, kept: 0 }])
+    assert.deepEqual(sent, [{ type: 'failed_restore_action_result', action: 'discard', ok: true, count: 1, kept: 0, remaining: 0 }])
+    assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse(sent[0]))
     assert.deepEqual(sm.getFailedRestores(), [])
     const [row] = sm.listArchivedSessions().sessions
     assert.equal(row.sessionId, id)

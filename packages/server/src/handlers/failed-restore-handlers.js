@@ -1,8 +1,8 @@
 /**
  * #9927 — act on parked failed restores so they stop being announced on every
  * connect: acknowledge them (they stay parked, listed and retryable, but are no
- * longer announced) or discard them (their history is archived first, so the
- * transcript stays readable in the session archive).
+ * longer announced) or discard them (dropped only once the session archive holds
+ * their history, so the transcript stays readable there).
  *
  * Handles: failed_restore_action
  *
@@ -25,7 +25,7 @@ const SESSION_ID_MAX_CHARS = 256
  * agent principal (which the dispatch allowlist refuses before this handler).
  * The bar is unbound rather than strict primary because the caller chooses
  * nothing the daemon spawns or reads: it names parked entries the daemon wrote
- * itself, and a discard archives the history before it drops the entry.
+ * itself, and a discard drops an entry only once the archive holds its history.
  *
  * Exactly one of `sessionId` / `all: true` (the protocol schema enforces it; this
  * re-checks because the handler is the enforcement point for a message that
@@ -35,7 +35,11 @@ const SESSION_ID_MAX_CHARS = 256
  */
 function handleFailedRestoreAction(ws, client, msg, ctx) {
   const action = ACTIONS.has(msg?.action) ? msg.action : undefined
-  const sessionId = typeof msg?.sessionId === 'string' ? msg.sessionId.slice(0, SESSION_ID_MAX_CHARS) : ''
+  const rawSessionId = typeof msg?.sessionId === 'string' ? msg.sessionId : ''
+  // An over-long id is rejected below, never truncated into a different id; it
+  // is not echoed either.
+  const sessionIdTooLong = rawSessionId.length > SESSION_ID_MAX_CHARS
+  const sessionId = sessionIdTooLong ? '' : rawSessionId
   const reply = (body) => ctx.transport.send(ws, {
     type: 'failed_restore_action_result',
     ...(action ? { action } : {}),
@@ -53,12 +57,12 @@ function handleFailedRestoreAction(ws, client, msg, ctx) {
     return
   }
   const all = msg?.all === true
-  if (!action || (sessionId !== '') === all) {
+  if (!action || sessionIdTooLong || (sessionId !== '') === all) {
     reply({
       ok: false,
       count: 0,
       code: 'FAILED_RESTORE_ACTION_INVALID',
-      message: 'failed_restore_action requires an action of "acknowledge" or "discard" and exactly one of sessionId or all: true',
+      message: `failed_restore_action requires an action of "acknowledge" or "discard" and exactly one of sessionId (at most ${SESSION_ID_MAX_CHARS} characters) or all: true`,
     })
     return
   }
@@ -67,7 +71,7 @@ function handleFailedRestoreAction(ws, client, msg, ctx) {
   const result = action === 'acknowledge'
     ? (typeof sm.acknowledgeFailedRestores === 'function' ? sm.acknowledgeFailedRestores(target) : { ok: false, count: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
     : (typeof sm.discardFailedRestores === 'function' ? sm.discardFailedRestores(target) : { ok: false, count: 0, kept: 0, code: 'FAILED_RESTORE_NOT_FOUND', message: 'No failed restores' })
-  log.info(`Failed restore ${action} (${all ? 'all' : 'one'}): ${result.count} changed${result.kept ? `, ${result.kept} kept` : ''}${result.ok ? '' : ` (${result.code})`}`)
+  log.info(`Failed restore ${action} (${all ? 'all' : 'one'}): ${result.count} changed${result.kept ? `, ${result.kept} kept` : ''}${result.remaining ? `, ${result.remaining} remaining` : ''}${result.ok ? '' : ` (${result.code})`}`)
   reply(result)
 }
 

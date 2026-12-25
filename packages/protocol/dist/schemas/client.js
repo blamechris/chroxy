@@ -1680,8 +1680,11 @@ export const GetFailedRestoreHistorySchema = z.object({
 //     same session (a Retry that fails again) is announced again. `all: true`
 //     acknowledges every parked failure.
 //   - `discard`: archive the preserved history (it stays readable in the session
-//     archive) and drop the parked entry. `all: true` discards only failures that
-//     can never succeed (no native resume locator). An entry with a preserved
+//     archive) and drop the parked entry. An entry with history is dropped only
+//     once the archive holds a copy of it (kept when the write fails, archiving is
+//     off, or the history is over the archive's size cap). `all: true` discards
+//     only failures that can never succeed (no native resume locator), a bounded
+//     batch per call (`remaining` in the result). An entry with a preserved
 //     worktree is kept, never discarded.
 // AUTHORITY: the UNBOUND bar, the same as `retry_failed_restore` and
 // `delete_archived_session`. Pairing-bound clients are refused (a degraded
