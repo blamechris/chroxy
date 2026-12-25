@@ -18,10 +18,12 @@
  * that is the control proving the reset between runs leaves nothing behind
  * that could make two runs agree, or disagree, by accident.
  *
- * Frames the batched run DROPPED (queued on a socket that then closed) are left
- * out of the reference, and a positive control proves those cases really
+ * Frames the batched run DROPPED (queued on a socket the user disconnected) are
+ * left out of the reference, and a positive control proves that case really
  * dropped some: the property is "the batched state equals the per-message state
- * of exactly the frames that were applied, in order".
+ * of exactly the frames that were applied, in order". A socket that CLOSES has
+ * its queued frames applied before the close teardown, so that case must drop
+ * none.
  */
 jest.mock('expo-secure-store', () => ({
   getItemAsync: jest.fn(() => Promise.resolve('dev-id-123')),
@@ -206,13 +208,17 @@ async function runBatched(steps: Step[], seed: number): Promise<BatchedResult> {
       continue;
     }
     sync();
+    if (step.kind === 'reconnect') socketDead = false;
+    socket = await perform(step, socket);
+    // A close drains the socket's queued frames inside `onclose`, ahead of its
+    // teardown: they are logged here, before the close step, in that order.
+    sync();
+    if (step.kind === 'close') expect(pending).toEqual([]);
     if (step.kind === 'disconnect' || step.kind === 'close') {
+      // Disconnect dropped whatever was still queued.
       pending = [];
       socketDead = true;
     }
-    if (step.kind === 'reconnect') socketDead = false;
-    socket = await perform(step, socket);
-    sync();
     log.push(step);
   }
   continuations += mt.runAll();
@@ -250,7 +256,7 @@ function firstDifference(a: unknown, b: unknown, path = '$'): string | null {
 const frames = (fs: Frame[]): Step[] => fs.map((f) => ({ kind: 'frame', f }));
 const SEEDS = [1, 2, 3];
 
-async function expectEquivalent(steps: Step[], opts: { expectDrops?: boolean } = {}): Promise<void> {
+async function expectEquivalent(steps: Step[], opts: { expectDrops?: boolean; expectNoDrops?: boolean } = {}): Promise<void> {
   let drops = 0;
   for (const seed of SEEDS) {
     const b = await runBatched(steps, seed);
@@ -264,6 +270,7 @@ async function expectEquivalent(steps: Step[], opts: { expectDrops?: boolean } =
     expect(firstDifference(b.snap, ref)).toBeNull();
   }
   if (opts.expectDrops) expect(drops).toBeGreaterThan(0);
+  if (opts.expectNoDrops) expect(drops).toBe(0);
 }
 
 /** Splice `extra` frames into `base` at evenly spread positions after index `from`. */
@@ -332,12 +339,14 @@ describe('replay batching is state-equivalent to the per-message path (#9925)', 
     await expectEquivalent(steps, { expectDrops: true });
   });
 
-  it('the transport drops mid-burst, then reconnects and replays again: no old frame reaches the new connection', async () => {
+  it('the transport drops mid-burst, then reconnects and replays again: the queued frames apply before the close, none reach the new connection', async () => {
     const burst = frames([AUTH, ...connectBurst({ ...small, pendingPermissionSessions: [2] })]);
     const at = Math.floor(burst.length * 0.6);
     const again = frames([AUTH, ...connectBurst({ ...small, pendingPermissionSessions: [2] }).slice(1)]);
     const steps: Step[] = [...burst.slice(0, at), { kind: 'close' }, { kind: 'reconnect' }, ...again];
-    await expectEquivalent(steps, { expectDrops: true });
+    // Every frame the dropped socket delivered was applied (drained at the
+    // close, ahead of its teardown), exactly as the per-message path applies it.
+    await expectEquivalent(steps, { expectNoDrops: true });
   });
 
   it('the user sends a message while the burst is queued', async () => {

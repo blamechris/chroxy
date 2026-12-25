@@ -20,14 +20,23 @@
  *   an earlier one, across slices and across the scheduled continuation; a
  *   frame that arrives while a slice is running (or while frames are waiting)
  *   is appended behind them, never run ahead.
- * - No latency when idle: a frame that arrives while nothing is waiting and the
- *   current slice still has budget is processed synchronously, inside the
- *   `onmessage` call, exactly as before. Only a burst that has used its slice
- *   waits for the continuation.
+ * - No latency when idle: a frame that arrives while nothing is waiting is
+ *   processed synchronously, inside the `onmessage` call, unless the current
+ *   slice has already used `budgetMs`. A slice stays open until its scheduled
+ *   continuation runs, so a frame that arrives on the SAME macrotask as a slice
+ *   that spent its budget (or a few ms later, before the continuation got its
+ *   turn) waits for that continuation even with nothing else queued. Frames
+ *   behind waiting ones always wait (see Order).
  * - Generations: every frame belongs to the `FrameOwner` (one per socket) that
  *   enqueued it. `retire()` drops that owner's waiting frames and any that were
- *   still to come, so a closed, timed-out or replaced socket's backlog is never
- *   applied, in particular not to the connection that replaced it.
+ *   still to come, so a timed-out, replaced or user-disconnected socket's
+ *   backlog is never applied, in particular not to the connection that
+ *   replaced it.
+ * - Drain: `drain()` is the other way an owner ends. It processes that owner's
+ *   waiting frames at once, in order, in one batch and with no time budget, and
+ *   then ignores any it enqueues later. The socket's close/error handlers use it
+ *   so a frame the socket delivered before it closed is applied before the
+ *   close teardown, as it was when frames were processed inline.
  * - Progress: a slice always processes at least one frame, so a frame slower
  *   than the budget cannot stall the queue.
  */
@@ -50,23 +59,38 @@ export interface FrameOwner {
 interface OwnerImpl extends FrameOwner {
   live: boolean;
   process(data: unknown): void;
+  /** True while `drain()` is processing this owner's frames. */
+  draining: boolean;
+  /** Set to stop an in-progress drain: the owner was retired, reset, or drained again. */
+  drainAborted: boolean;
 }
 
 interface QueuedFrame {
   owner: OwnerImpl;
   data: unknown;
+  /** Taken out by `drain()` while a slice was iterating; the slice skips it. */
+  taken?: boolean;
 }
 
 export interface FrameQueue {
   /** One owner per socket. `process` handles one frame of that socket. */
   createOwner(process: (data: unknown) => void): FrameOwner;
   enqueue(owner: FrameOwner, data: unknown): void;
+  /**
+   * Process every frame `owner` has waiting, synchronously, in arrival order,
+   * in one batch and with no time budget; then treat the owner as retired (its
+   * later frames are ignored). A frame that throws is logged and the drain goes
+   * on with the next one. Retiring the owner or `reset()` from inside a drained
+   * frame stops the drain (the rest are dropped), and so does a nested
+   * `drain()` of the same owner, which itself processes nothing.
+   */
+  drain(owner: FrameOwner): void;
   /** Drop every waiting frame and cancel the continuation (user disconnect). */
   reset(): void;
   /** Frames waiting (including retired ones not yet compacted). */
   readonly pending: number;
   /** Diagnostics for the #9925 benchmark. */
-  readonly stats: { slices: number; framesProcessed: number; framesDropped: number; yields: number };
+  readonly stats: { slices: number; framesProcessed: number; framesDropped: number; yields: number; compactions: number };
 }
 
 export interface FrameQueueOptions {
@@ -83,18 +107,26 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
   // a frame is processed with none open, and closes when its continuation runs.
   let sliceStart: number | null = null;
   let cancelContinuation: (() => void) | null = null;
-  const stats = { slices: 0, framesProcessed: 0, framesDropped: 0, yields: 0 };
+  const stats = { slices: 0, framesProcessed: 0, framesDropped: 0, yields: 0, compactions: 0 };
+  const drainingOwners = new Set<OwnerImpl>();
 
   const waiting = (): number => items.length - head;
 
+  // Release processed slots. Copying the backlog after every slice would cost
+  // the square of a long burst, so the copy only happens once the processed
+  // prefix is more than half the array (amortised O(1) per frame); an emptied
+  // queue is released at once.
   function compact(): void {
     if (head === 0) return;
     if (head >= items.length) {
       items = [];
-    } else {
-      items = items.slice(head);
+      head = 0;
+      return;
     }
+    if (head * 2 <= items.length) return;
+    items = items.slice(head);
     head = 0;
+    stats.compactions++;
   }
 
   function sliceExhausted(t: FrameQueueTiming): boolean {
@@ -134,6 +166,8 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
           // Advance BEFORE processing: a frame that throws is not retried.
           items[head] = undefined as unknown as QueuedFrame;
           head++;
+          // Already processed (or dropped) by a drain of its owner.
+          if (frame.taken) continue;
           if (!frame.owner.live) {
             stats.framesDropped++;
             continue;
@@ -158,7 +192,11 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
       const owner: OwnerImpl = {
         live: true,
         process,
+        draining: false,
+        drainAborted: false,
         retire() {
+          // Retired from inside its own drain: drop the frames not yet run.
+          if (owner.draining) owner.drainAborted = true;
           if (!owner.live) return;
           owner.live = false;
           // Free the backlog now unless a slice is iterating the array (it
@@ -188,7 +226,60 @@ export function createFrameQueue(opts: FrameQueueOptions): FrameQueue {
       if (sliceExhausted(t)) return;
       run();
     },
+    drain(owner) {
+      const o = owner as OwnerImpl;
+      // A drained frame closed the socket again and its close handler drained
+      // re-entrantly: that handler's teardown runs next, so the outer drain must
+      // not apply anything after it. Stop the outer drain; process nothing here.
+      if (o.draining) {
+        o.drainAborted = true;
+        return;
+      }
+      if (!o.live) return;
+      o.live = false;
+      // Take this owner's waiting frames out of the queue, in arrival order.
+      const taken: unknown[] = [];
+      for (let i = head; i < items.length; i++) {
+        const f = items[i];
+        if (f && f.owner === o && !f.taken) {
+          taken.push(f.data);
+          f.taken = true;
+        }
+      }
+      if (!running && taken.length > 0) {
+        // No slice is iterating the array: remove them now.
+        items = items.slice(head).filter((f) => !f.taken);
+        head = 0;
+      }
+      if (taken.length === 0) return;
+      o.draining = true;
+      o.drainAborted = false;
+      drainingOwners.add(o);
+      try {
+        opts.batch(() => {
+          for (let i = 0; i < taken.length; i++) {
+            if (o.drainAborted) {
+              stats.framesDropped += taken.length - i;
+              break;
+            }
+            stats.framesProcessed++;
+            try {
+              o.process(taken[i]);
+            } catch (err) {
+              // A throwing frame must not cost the frames behind it, nor the
+              // teardown the caller runs after the drain.
+              console.error('[ws] Frame handler threw while draining a closed socket:', err);
+            }
+          }
+        });
+      } finally {
+        o.draining = false;
+        drainingOwners.delete(o);
+      }
+    },
     reset() {
+      // A drain in progress (a drained frame disconnected) stops too.
+      drainingOwners.forEach((o) => { o.drainAborted = true; });
       const dropped = waiting();
       stats.framesDropped += dropped;
       items = [];

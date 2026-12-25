@@ -183,4 +183,161 @@ describe('frame queue (#9925)', () => {
     h.runAll();
     expect(seen).toEqual([1, 3, 4]);
   });
+
+  it('compacts the processed prefix only once it is more than half the array, keeping order and content', () => {
+    const h = harness(3);
+    const owner = h.queue.createOwner(h.processor('a'));
+    const n = 300;
+    for (let i = 1; i <= n; i++) h.queue.enqueue(owner, i);
+    const slices = h.runAll();
+    expect(slices).toBeGreaterThan(90);
+    expect(h.seen.map((s) => Number(s.slice(2)))).toEqual(Array.from({ length: n }, (_, i) => i + 1));
+    expect(h.queue.pending).toBe(0);
+    // A copy per slice would be ~100 copies of the backlog; halving keeps it logarithmic.
+    expect(h.queue.stats.compactions).toBeGreaterThan(0);
+    expect(h.queue.stats.compactions).toBeLessThanOrEqual(Math.ceil(Math.log2(n)) + 1);
+  });
+
+  it('frames enqueued between compactions keep their place behind the uncompacted backlog', () => {
+    const h = harness(3);
+    const owner = h.queue.createOwner(h.processor('a'));
+    for (let i = 1; i <= 20; i++) h.queue.enqueue(owner, i);
+    let next = 21;
+    // Interleave new arrivals with continuations so the array is compacted (or not) mid-stream.
+    while (h.runNext()) {
+      if (next <= 60) { h.queue.enqueue(owner, next++); h.queue.enqueue(owner, next++); }
+    }
+    expect(h.seen.map((s) => Number(s.slice(2)))).toEqual(Array.from({ length: 60 }, (_, i) => i + 1));
+    expect(h.queue.pending).toBe(0);
+  });
+});
+
+describe('frame queue drain (#9925: a closed socket\'s frames are applied before its teardown)', () => {
+  it('processes the owner\'s waiting frames at once, in order, in one batch, with no time budget', () => {
+    const h = harness(2);
+    const owner = h.queue.createOwner(h.processor('a'));
+    for (let i = 1; i <= 8; i++) h.queue.enqueue(owner, i);
+    expect(h.queue.pending).toBe(6);
+    h.batches.length = 0;
+    h.queue.drain(owner);
+    expect(h.seen.map((s) => Number(s.slice(2)))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(h.batches).toEqual([['3', '4', '5', '6', '7', '8']]);
+    expect(h.queue.pending).toBe(0);
+    // The continuation that was armed finds nothing to do.
+    h.runAll();
+    expect(h.seen).toHaveLength(8);
+  });
+
+  it('leaves other owners\' frames queued in order, and ignores the drained owner\'s later frames', () => {
+    const h = harness(2);
+    const a = h.queue.createOwner(h.processor('a'));
+    const b = h.queue.createOwner(h.processor('b'));
+    h.queue.enqueue(a, 1);
+    h.queue.enqueue(a, 2);
+    h.queue.enqueue(b, 1);
+    h.queue.enqueue(a, 3);
+    h.queue.enqueue(b, 2);
+    expect(h.seen).toEqual(['a:1', 'a:2']);
+    h.queue.drain(a);
+    expect(h.seen).toEqual(['a:1', 'a:2', 'a:3']);
+    expect(a.live).toBe(false);
+    h.queue.enqueue(a, 4);
+    h.queue.drain(a); // a second drain of an ended owner is a no-op
+    h.runAll();
+    expect(h.seen).toEqual(['a:1', 'a:2', 'a:3', 'b:1', 'b:2']);
+  });
+
+  it('a throwing frame is logged and the drain goes on with the frames behind it', () => {
+    const h = harness(1);
+    const seen: number[] = [];
+    const owner = h.queue.createOwner((d) => {
+      h.advance(1);
+      if (d === 3) throw new Error('boom');
+      seen.push(Number(d));
+    });
+    const err = jest.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      for (let i = 1; i <= 5; i++) h.queue.enqueue(owner, i);
+      expect(seen).toEqual([1]);
+      expect(() => h.queue.drain(owner)).not.toThrow();
+      expect(seen).toEqual([1, 2, 4, 5]);
+      expect(err).toHaveBeenCalledTimes(1);
+    } finally {
+      err.mockRestore();
+    }
+  });
+
+  it('retiring the owner from inside a drained frame drops the rest', () => {
+    const h = harness(1);
+    const seen: number[] = [];
+    let owner: ReturnType<typeof h.queue.createOwner> | null = null;
+    owner = h.queue.createOwner((d) => {
+      h.advance(1);
+      seen.push(Number(d));
+      if (d === 3) owner!.retire();
+    });
+    for (let i = 1; i <= 6; i++) h.queue.enqueue(owner, i);
+    const dropped = h.queue.stats.framesDropped;
+    h.queue.drain(owner);
+    expect(seen).toEqual([1, 2, 3]);
+    expect(h.queue.stats.framesDropped - dropped).toBe(3);
+    expect(h.queue.pending).toBe(0);
+  });
+
+  it('reset() from inside a drained frame drops the rest', () => {
+    const h = harness(1);
+    const seen: number[] = [];
+    const owner = h.queue.createOwner((d) => {
+      h.advance(1);
+      seen.push(Number(d));
+      if (d === 2) h.queue.reset();
+    });
+    for (let i = 1; i <= 5; i++) h.queue.enqueue(owner, i);
+    h.queue.drain(owner);
+    expect(seen).toEqual([1, 2]);
+    expect(h.queue.pending).toBe(0);
+  });
+
+  it('a nested drain of the same owner processes nothing and stops the outer drain (no double processing)', () => {
+    const h = harness(1);
+    const seen: number[] = [];
+    let owner: ReturnType<typeof h.queue.createOwner> | null = null;
+    owner = h.queue.createOwner((d) => {
+      h.advance(1);
+      seen.push(Number(d));
+      // A drained frame closes the socket and its close handler drains again.
+      if (d === 2) h.queue.drain(owner!);
+    });
+    for (let i = 1; i <= 5; i++) h.queue.enqueue(owner, i);
+    h.queue.drain(owner);
+    expect(seen).toEqual([1, 2]);
+    expect(h.queue.pending).toBe(0);
+    h.runAll();
+    expect(seen).toEqual([1, 2]);
+  });
+
+  it('a drain started inside a running slice takes the owner\'s frames once; the slice skips them', () => {
+    const h = harness(100);
+    const seen: string[] = [];
+    let victim: ReturnType<typeof h.queue.createOwner> | null = null;
+    victim = h.queue.createOwner((d) => { seen.push(`v:${String(d)}`); });
+    const other = h.queue.createOwner((d) => {
+      seen.push(`o:${String(d)}`);
+      if (d === 'close') h.queue.drain(victim!);
+    });
+    const feeder = h.queue.createOwner(() => {
+      h.queue.enqueue(other, 'close');
+      h.queue.enqueue(victim!, 1);
+      h.queue.enqueue(other, 'after');
+      h.queue.enqueue(victim!, 2);
+    });
+    h.queue.enqueue(feeder, 'go');
+    h.runAll();
+    expect(seen).toEqual(['o:close', 'v:1', 'v:2', 'o:after']);
+    expect(h.queue.pending).toBe(0);
+    // Each frame is accounted for once: the drained ones as processed, not
+    // also as dropped when the slice reaches their old slots.
+    expect(h.queue.stats.framesProcessed).toBe(5);
+    expect(h.queue.stats.framesDropped).toBe(0);
+  });
 });

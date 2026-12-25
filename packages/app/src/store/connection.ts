@@ -1763,6 +1763,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
       if (msg.type === 'encrypted' && encState) {
         if (typeof msg.d !== 'string' || typeof msg.n !== 'number') {
           console.error('[crypto] Invalid encrypted envelope structure:', msg);
+          // #9925 — fail closed for the frames queued behind this one too: they
+          // would each fail the same way and close the socket again.
+          frameOwner.retire();
           socket.close();
           return;
         }
@@ -1772,6 +1775,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
           encryptedFrame = true;
         } catch (err) {
           console.error('[crypto] Decryption failed:', err);
+          frameOwner.retire(); // #9925 — as above
           socket.close();
           return;
         }
@@ -1789,6 +1793,7 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
         // downgrade/injection attempt and fail closed on the same path a decrypt
         // failure takes (log + close, no dispatch).
         console.error('[crypto] Rejected plaintext frame after encryption established:', msg.type);
+        frameOwner.retire(); // #9925 — as above
         socket.close();
         return;
       }
@@ -1804,12 +1809,22 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     };
 
     socket.onclose = (event: CloseEvent) => {
-      // #9925 — a closed socket's queued frames are dropped, never applied after
-      // the teardown below: a queued `history_replay_start` run after
-      // `resetReplayReconcile()` would strand an open replay window (#7456).
-      // Nothing is lost for good: the reconnect replays from the history
-      // cursors, which only advance at an applied `history_replay_end`.
-      frameOwner.retire();
+      // #9925 — every frame this socket delivered before it closed is applied
+      // NOW, in order, before anything below runs: the order frames had when
+      // `onmessage` processed them inline. One-off control frames are never
+      // replayed by the reconnect, so dropping them would lose them for good: a
+      // `credential_invalidated` ahead of a 4401 (its forget, and the
+      // `credentialNoticeReceived` the guard below reads), a rejected
+      // `input_ack` (the composer offers the text back), `server_shutdown`,
+      // `auth_fail`, `session_error` / `error` notices. Draining first also keeps
+      // #7456: a drained `history_replay_start` with no end is released by
+      // `resetReplayReconcile()` below, and a frame enqueued after this point is
+      // ignored, so nothing is applied after the teardown.
+      // Frames are DROPPED, not drained, only where the socket is abandoned
+      // rather than closed: replaced by a new connect (`retireSocket`), a
+      // handshake timeout, user Disconnect or Forget, and the fail-closed
+      // crypto paths in `processFrame`.
+      frameQueue.drain(frameOwner);
       stopHeartbeat();
 
       // Stale socket from a previous connection attempt — ignore. EXCEPT the one a
@@ -1914,8 +1929,9 @@ export const useConnectionStore = create<ConnectionState>(withNotifyBatching<Con
     };
 
     socket.onerror = (event: Event) => {
-      // #9925 — same as onclose: the errored socket's queued frames are dropped.
-      frameOwner.retire();
+      // #9925 — same as onclose: the errored socket's queued frames are applied
+      // before its teardown (the close that pairs with this error finds none).
+      frameQueue.drain(frameOwner);
       // Stale socket from a previous connection attempt — ignore
       if (myAttemptId !== connectionAttemptId) return;
 
