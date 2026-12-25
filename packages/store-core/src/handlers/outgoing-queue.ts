@@ -207,7 +207,7 @@ export function reconcileQueueLength(
  */
 export function enqueueOptimisticQueuedMessage(
   current: QueuedSessionMessage[],
-  entry: { clientMessageId?: string; text: string; queuedAt: number },
+  entry: { clientMessageId?: string; text: string; queuedAt: number; busyReasonSetToTurn?: boolean },
 ): QueuedSessionMessage[] {
   if (entry.clientMessageId && current.some((m) => m.clientMessageId === entry.clientMessageId)) {
     return current
@@ -219,6 +219,7 @@ export function enqueueOptimisticQueuedMessage(
       text: entry.text,
       queuedAt: entry.queuedAt,
       status: 'pending',
+      ...(entry.busyReasonSetToTurn === true ? { busyReasonSetToTurn: true as const } : {}),
     },
   ]
 }

@@ -4549,6 +4549,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
             clientMessageId: messageId,
             text,
             queuedAt: Date.now(),
+            // #9912: remember that THIS send wrote 'turn', so an acknowledgement that
+            // no turn started for it (a typed /model the daemon applied) puts it back.
+            busyReasonSetToTurn: ss.busyReason === 'background-shells',
           }),
         }));
       }
@@ -4572,7 +4575,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     }
 
     const activeId = get().activeSessionId;
-    if (activeId && get().sessionStates[activeId]) {
+    // #9912: the session this optimistic turn belongs to, captured when it is armed.
+    const armedSessionId = activeId && get().sessionStates[activeId] ? activeId : null;
+    if (armedSessionId) {
       updateActiveSession((ss) => ({
         messages: [...filterThinking(ss.messages), userMsg, thinkingMsg],
         streamingMessageId: 'pending',
@@ -4597,15 +4602,19 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
 
     // Safety net: if no stream_start arrives, clear pending state after 5 seconds.
     setTimeout(() => {
-      if (get().streamingMessageId !== 'pending') return;
-      const sid = get().activeSessionId;
-      if (sid && get().sessionStates[sid]) {
-        updateActiveSession((ss) => ({
-          messages: filterThinking(ss.messages),
+      if (armedSessionId) {
+        // #9912: only THIS send's faked turn. A turn acknowledged and retired early
+        // (an applied /model) can be followed within the window by another send whose
+        // own 'pending' turn this timer must not clear, nor one in another session.
+        const ss = get().sessionStates[armedSessionId];
+        if (!ss || ss.streamingMessageId !== 'pending' || ss.pendingClientMessageId !== messageId) return;
+        updateSession(armedSessionId, (s) => ({
+          messages: filterThinking(s.messages),
           streamingMessageId: null,
           pendingClientMessageId: null,
         }));
       } else {
+        if (get().streamingMessageId !== 'pending') return;
         set((s) => ({
           messages: filterThinking(s.messages),
           streamingMessageId: null,

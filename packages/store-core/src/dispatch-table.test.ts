@@ -2785,6 +2785,100 @@ describe('shared dispatch table', () => {
       })
     })
 
+    describe('#9912 review: duplicate acks and the queued path restore what the sender changed', () => {
+      const ack = (id: string, status: string, delivery: string, extra: Record<string, unknown> = {}) => ({
+        type: 'input_ack', sessionId: 's1', clientMessageId: id, status, delivery,
+        retrySafe: false, dedupScope: 'process', ...extra,
+      })
+
+      it('duplicate + not_dispatched (a retransmitted applied /model) retires the owned faked turn like accepted', () => {
+        const seedTurn = (extra: Record<string, unknown> = {}) => makeAdapter({
+          sessions: {
+            s1: {
+              sessionId: 's1',
+              messages: [
+                { id: 'user-1', type: 'user_input', content: '/model claude-opus-4-1', timestamp: 2 },
+                { id: 'thinking', type: 'thinking', content: '', timestamp: 2 },
+              ],
+              streamingMessageId: 'pending', pendingClientMessageId: 'user-1', isIdle: true,
+              busyReason: 'turn', backgroundShellCount: 1, inputDeliveries: {},
+              ...extra,
+            },
+          },
+        })
+        const env = seedTurn()
+        dispatch(env, ack('user-1', 'duplicate', 'not_dispatched', { acceptedAt: 3 }))
+        expect(env.sessions.s1.messages.map(m => m.id)).toEqual(['user-1'])
+        expect(env.sessions.s1).toMatchObject({
+          streamingMessageId: null, pendingClientMessageId: null, busyReason: 'background-shells',
+        })
+        // Same ownership rule: another send's pending turn is left alone.
+        const other = seedTurn({ pendingClientMessageId: 'user-2' })
+        dispatch(other, ack('user-1', 'duplicate', 'not_dispatched', { acceptedAt: 3 }))
+        expect(other.sessions.s1).toMatchObject({ streamingMessageId: 'pending', pendingClientMessageId: 'user-2', busyReason: 'turn' })
+      })
+
+      // The dashboard's queued path: a background shell holds an idle model busy, the send
+      // writes busyReason 'turn' and an optimistic Queued entry, and never a 'pending' stream.
+      const seedQueued = (entry: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => makeAdapter({
+        sessions: {
+          s1: {
+            sessionId: 's1',
+            messages: [{ id: 'q1', type: 'user_input', content: '/model claude-opus-4-1', timestamp: 2 }],
+            streamingMessageId: null, pendingClientMessageId: null, isIdle: false,
+            busyReason: 'turn', backgroundShellCount: 1,
+            queuedMessages: [{ clientMessageId: 'q1', text: '/model claude-opus-4-1', queuedAt: 2, status: 'pending' as const, busyReasonSetToTurn: true as const, ...entry }],
+            inputDeliveries: {},
+            ...extra,
+          },
+        },
+      })
+
+      for (const status of ['accepted', 'duplicate'] as const) {
+        it(`${status} + not_dispatched: the Queued entry goes and busyReason reads background-shells again`, () => {
+          const env = seedQueued()
+          dispatch(env, ack('q1', status, 'not_dispatched', { acceptedAt: 3, reason: 'model_command_applied' }))
+          expect(env.sessions.s1.queuedMessages).toEqual([])
+          expect(env.sessions.s1.busyReason).toBe('background-shells')
+          expect(env.sessions.s1.messages.map(m => m.id)).toEqual(['q1'])
+        })
+      }
+
+      it('a retry-safe refusal (a refused /model) also puts busyReason back', () => {
+        const env = seedQueued()
+        dispatch(env, ack('q1', 'rejected', 'not_dispatched', { retrySafe: true, reason: 'model_command_invalid' }))
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(env.sessions.s1.busyReason).toBe('background-shells')
+      })
+
+      it('no shell tracked any more: not busy', () => {
+        const env = seedQueued({}, { backgroundShellCount: 0 })
+        dispatch(env, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(env.sessions.s1.busyReason).toBe(null)
+      })
+
+      it('only when this send wrote \'turn\': an entry without the mark, a dispatched send, or a reason no longer \'turn\' is left alone', () => {
+        const unmarked = seedQueued({ busyReasonSetToTurn: undefined })
+        dispatch(unmarked, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(unmarked.sessions.s1.queuedMessages).toEqual([])
+        expect(unmarked.sessions.s1.busyReason).toBe('turn')
+
+        const dispatched = seedQueued()
+        dispatch(dispatched, ack('q1', 'accepted', 'dispatch_started', { acceptedAt: 3 }))
+        expect(dispatched.sessions.s1.queuedMessages).toEqual([])
+        expect(dispatched.sessions.s1.busyReason).toBe('turn')
+
+        const moved = seedQueued({}, { busyReason: 'background-shells' })
+        dispatch(moved, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(moved.sessions.s1.busyReason).toBe('background-shells')
+
+        const confirmed = seedQueued({ status: 'confirmed' })
+        dispatch(confirmed, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(confirmed.sessions.s1.busyReason).toBe('turn')
+        expect(confirmed.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['q1'])
+      })
+    })
+
     describe('#9800: an acknowledgement that the input left no queue behind clears its Queued entry', () => {
       const pendingEntry = (id: string, text: string) => ({ clientMessageId: id, text, queuedAt: 2, status: 'pending' as const })
       const seed = () => makeAdapter({

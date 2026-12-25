@@ -2926,6 +2926,19 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
       adapter.updateSession(msg.sessionId, (session) => {
         const inputDeliveries = applyInputAcknowledgement(session.inputDeliveries ?? {}, msg)
         const delivery = inputDeliveries[msg.clientMessageId]
+        // The busyReason the daemon reports for this session with no turn running.
+        const busyReasonWithoutTurn = (session.backgroundShellCount ?? 0) > 0 ? 'background-shells' as const : null
+        // #9912: the dashboard's queued path (taken while a background shell holds an
+        // idle model busy) writes busyReason 'turn' for the turn it expects and sets no
+        // 'pending' stream. An acknowledgement that the input was not dispatched means
+        // no turn started for it: put back what the daemon reports with no turn
+        // running, only when THIS send's entry is the one that wrote 'turn' and the
+        // reason still reads 'turn'.
+        const restoreBusyReasonForUnstartedSend = (entry: QueuedSessionMessage | undefined): Partial<S> => {
+          if (entry?.busyReasonSetToTurn !== true || delivery?.delivery !== 'not_dispatched') return {}
+          if (session.busyReason !== 'turn') return {}
+          return { busyReason: busyReasonWithoutTurn } as Partial<S>
+        }
         // #9912: accepted, and deliberately not dispatched (today only a typed
         // `/model <id>` the daemon applied to the session itself). No turn runs for
         // it, so no stream_start or agent_idle will ever retire the turn this
@@ -2933,8 +2946,12 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
         // (it was accepted). Only this client's own optimistic turn, and only while
         // it is still the faked one ('pending'), the same owner rule as the
         // message_queued reconcile (#6302): a live stream is never touched.
+        // A retransmit of an applied `/model` is acknowledged `duplicate` with the same
+        // delivery, and means the same thing.
+        const acceptedNotDispatched = (delivery?.status === 'accepted' || delivery?.status === 'duplicate')
+          && delivery.delivery === 'not_dispatched'
         if (
-          delivery?.status === 'accepted' && delivery.delivery === 'not_dispatched'
+          acceptedNotDispatched
           && session.streamingMessageId === 'pending'
           && session.pendingClientMessageId === msg.clientMessageId
         ) {
@@ -2949,7 +2966,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
             // otherwise not busy. Left alone once the client has heard a turn is
             // running (isIdle false), and never invented where it was unknown.
             ...(session.busyReason === 'turn' && session.isIdle !== false
-              ? { busyReason: (session.backgroundShellCount ?? 0) > 0 ? 'background-shells' as const : null }
+              ? { busyReason: busyReasonWithoutTurn }
               : {}),
           } as Partial<S>
         }
@@ -2966,15 +2983,18 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // Only a `pending` entry (the client's own guess) goes: a `confirmed` one is announced by the
           // daemon's `message_queued`, so only its `message_dequeued` or the snapshot may remove it (a
           // re-used id must not take the badge off a message the daemon really holds).
-          const heldHere = notQueued && session.queuedMessages?.some(
-            item => item.clientMessageId === msg.clientMessageId && item.status === 'pending')
-          if (!heldHere) return { inputDeliveries } as Partial<S>
+          const held = notQueued ? session.queuedMessages?.find(
+            item => item.clientMessageId === msg.clientMessageId && item.status === 'pending') : undefined
+          if (!held) return { inputDeliveries } as Partial<S>
           return {
             inputDeliveries,
             queuedMessages: session.queuedMessages?.filter(item => item.clientMessageId !== msg.clientMessageId),
+            ...restoreBusyReasonForUnstartedSend(held),
           } as Partial<S>
         }
         const ownedPendingTurn = session.pendingClientMessageId === msg.clientMessageId
+        const heldEntry = session.queuedMessages?.find(
+          item => item.clientMessageId === msg.clientMessageId && item.status === 'pending')
         return {
           inputDeliveries,
           messages: session.messages.filter(message =>
@@ -2983,6 +3003,7 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           ...(ownedPendingTurn
             ? { streamingMessageId: null, pendingClientMessageId: null, isIdle: true }
             : {}),
+          ...restoreBusyReasonForUnstartedSend(heldEntry),
         } as Partial<S>
       })
     },

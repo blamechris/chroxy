@@ -362,6 +362,13 @@ export interface QueuedSessionMessage {
   text: string;
   queuedAt: number;
   status: 'pending' | 'confirmed';
+  /**
+   * #9912: set on a client's own optimistic (`'pending'`) entry when that send
+   * changed the session's `busyReason` from `'background-shells'` to `'turn'`
+   * (the dashboard does, #8302). An acknowledgement that no turn started for it
+   * puts the reason back only when this send was the one that changed it.
+   */
+  busyReasonSetToTurn?: true;
 }
 
 export interface Checkpoint {

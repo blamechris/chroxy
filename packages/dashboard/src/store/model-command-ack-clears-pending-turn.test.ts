@@ -85,3 +85,49 @@ describe('an applied /model retires the turn the page faked for it (#9912)', () 
     expect(session().messages.some((m) => m.id === 'thinking')).toBe(true)
   })
 })
+
+describe('#9912 review: the queued path and the safety net', () => {
+  it('queued send while a background shell holds the session busy: the applied ack restores background-shells', () => {
+    // The daemon reports an idle model held busy by a tracked shell: the composer queues.
+    const socket = seedIdle({ isIdle: false, busyReason: 'background-shells', backgroundShellCount: 1 })
+    expect(useConnectionStore.getState().sendInput('/model claude-opus-4-1', undefined, { clientMessageId: 'm1' })).toBe('sent')
+    expect(socket.send).toHaveBeenCalledTimes(1)
+    // What the queued path wrote: busyReason 'turn' and a pending Queued entry, no faked stream.
+    expect(session()).toMatchObject({ busyReason: 'turn', streamingMessageId: null })
+    expect(session().queuedMessages.map((q) => [q.clientMessageId, q.status])).toEqual([['m1', 'pending']])
+
+    handleMessage(ack('m1', 'accepted', 'not_dispatched', { reason: 'model_command_applied' }), ctx)
+    expect(session().queuedMessages).toEqual([])
+    expect(session().busyReason).toBe('background-shells')
+    expect(session().messages.map((m) => m.id)).toEqual(['m1'])
+  })
+
+  it('a queued send behind a real turn leaves busyReason alone (this send did not write it)', () => {
+    seedIdle({ isIdle: false, busyReason: 'turn', backgroundShellCount: 1 })
+    useConnectionStore.getState().sendInput('/model claude-opus-4-1', undefined, { clientMessageId: 'm1' })
+    handleMessage(ack('m1', 'accepted', 'not_dispatched', { reason: 'model_command_applied' }), ctx)
+    expect(session().queuedMessages).toEqual([])
+    expect(session().busyReason).toBe('turn')
+  })
+
+  it('send A\'s safety net does not clear send B\'s pending turn', () => {
+    seedIdle()
+    useConnectionStore.getState().sendInput('/model claude-opus-4-1', undefined, { clientMessageId: 'mA' })
+    handleMessage(ack('mA', 'accepted', 'not_dispatched', { reason: 'model_command_applied' }), ctx)
+    expect(session()).toMatchObject({ streamingMessageId: null, pendingClientMessageId: null })
+
+    vi.advanceTimersByTime(1000)
+    useConnectionStore.getState().sendInput('hello', undefined, { clientMessageId: 'mB' })
+    expect(session()).toMatchObject({ streamingMessageId: 'pending', pendingClientMessageId: 'mB' })
+
+    // A's timer (armed at t=0) fires at t=5000: B's turn is intact.
+    vi.advanceTimersByTime(4000)
+    expect(session()).toMatchObject({ streamingMessageId: 'pending', pendingClientMessageId: 'mB' })
+    expect(session().messages.some((m) => m.id === 'thinking')).toBe(true)
+
+    // Control: B's own timer (t=6000) still clears B.
+    vi.advanceTimersByTime(1000)
+    expect(session()).toMatchObject({ streamingMessageId: null, pendingClientMessageId: null })
+    expect(session().messages.some((m) => m.id === 'thinking')).toBe(false)
+  })
+})
