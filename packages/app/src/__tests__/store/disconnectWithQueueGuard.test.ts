@@ -26,8 +26,15 @@ jest.mock('../../store/connection', () => ({
   },
 }));
 
+let mockConnectionPhase = 'connected';
+jest.mock('../../store/connection-lifecycle', () => ({
+  useConnectionLifecycleStore: {
+    getState: () => ({ connectionPhase: mockConnectionPhase }),
+  },
+}));
+
 // Import AFTER mocks are set up.
-import { disconnectWithQueueGuard } from '../../store/disconnectWithQueueGuard';
+import { disconnectWithQueueGuard, confirmDisconnect } from '../../store/disconnectWithQueueGuard';
 
 // Spy on the jest-expo-provided Alert.alert rather than re-mocking all of
 // react-native (a full requireActual triggers the DevMenu TurboModule error).
@@ -109,5 +116,42 @@ describe('disconnectWithQueueGuard (#6081)', () => {
       keep?.onPress?.();
       expect(mockDisconnect).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('confirmDisconnect — header Disconnect (#9910)', () => {
+  beforeEach(() => {
+    mockQueuedMessageCount = 0;
+    mockConnectionPhase = 'connected';
+    mockDisconnect.mockClear();
+    mockAlertAlert.mockClear();
+  });
+
+  it('asks before ending a live connection, and only the destructive choice disconnects', () => {
+    confirmDisconnect();
+    expect(mockDisconnect).not.toHaveBeenCalled();
+    expect(mockAlertAlert).toHaveBeenCalledTimes(1);
+    expect(mockAlertAlert.mock.calls[0][0]).toBe('Disconnect from this server?');
+    const buttons = mockAlertAlert.mock.calls[0][2] as Array<{ text: string; style: string; onPress?: () => void }>;
+    expect(buttons.map((b) => `${b.text}:${b.style}`)).toEqual(['Cancel:cancel', 'Disconnect:destructive']);
+    buttons[0].onPress?.();
+    expect(mockDisconnect).not.toHaveBeenCalled();
+    buttons[1].onPress?.();
+    expect(mockDisconnect).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the #6081 queued-message warning when messages are unsent', () => {
+    mockQueuedMessageCount = 2;
+    confirmDisconnect();
+    expect(mockAlertAlert).toHaveBeenCalledTimes(1);
+    expect(mockAlertAlert.mock.calls[0][0]).toBe('Discard unsent messages?');
+    expect(mockDisconnect).not.toHaveBeenCalled();
+  });
+
+  it.each(['reconnecting', 'server_restarting', 'disconnected'])('drops an already-down (%s) connection without asking', (phase) => {
+    mockConnectionPhase = phase;
+    confirmDisconnect();
+    expect(mockAlertAlert).not.toHaveBeenCalled();
+    expect(mockDisconnect).toHaveBeenCalledTimes(1);
   });
 });

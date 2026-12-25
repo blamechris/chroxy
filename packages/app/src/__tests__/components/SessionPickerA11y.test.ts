@@ -1,9 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
-describe('SessionPicker follow button accessibility', () => {
+// #9908 moved the follow button out of SessionPicker into SessionTabActions.
+describe('Session tab follow button accessibility', () => {
   const source = fs.readFileSync(
-    path.resolve(__dirname, '../../components/SessionPicker.tsx'),
+    path.resolve(__dirname, '../../components/SessionTabActions.tsx'),
     'utf-8',
   );
 
@@ -12,7 +13,7 @@ describe('SessionPicker follow button accessibility', () => {
   const followButtonEndIdx = source.indexOf('</HintPressable>', followButtonIdx);
   if (followButtonIdx < 0 || followButtonEndIdx < 0 || followButtonEndIdx <= followButtonIdx) {
     throw new Error(
-      'Unable to locate a valid follow button <HintPressable> section in SessionPicker.tsx',
+      'Unable to locate a valid follow button <HintPressable> section in SessionTabActions.tsx',
     );
   }
   const followButtonSection = source.slice(followButtonIdx, followButtonEndIdx);

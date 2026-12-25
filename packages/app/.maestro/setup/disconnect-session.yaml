@@ -1,0 +1,17 @@
+appId: com.blamechris.chroxy
+name: Disconnect from the session screen
+---
+
+# #9910 — the session header's Disconnect is a neutral icon whose
+# accessibilityLabel is "Disconnect and go back" (Maestro's text matcher reads
+# the label). A live connection asks "Disconnect from this server?" first; one
+# that is already down (reconnect banner, server gone) disconnects at once, so
+# the confirm tap is optional and scoped to that alert, never to the reconnect
+# banner's own Disconnect button.
+- tapOn:
+    text: "Disconnect and go back"
+- tapOn:
+    text: "^Disconnect$"
+    below:
+      text: "^Disconnect from this server\\?$"
+    optional: true

@@ -90,11 +90,9 @@ name: E2E key exchange eager handshake (#6019)
     when:
       visible: "Chat"
     commands:
-      # The header Disconnect button renders the text "Disconnect" but carries
-      # accessibilityLabel="Disconnect and go back", which overrides the visible
-      # text in Maestro's matcher — so match the label, not "Disconnect".
-      - tapOn:
-          text: "Disconnect and go back"
+      # The header Disconnect icon is matched by its accessibilityLabel and a
+      # live connection asks for confirmation; the shared helper does both (#9910).
+      - runFlow: setup/disconnect-session.yaml
       - extendedWaitUntil:
           visible: "Connect to Chroxy"
           timeout: 10000

@@ -10,7 +10,14 @@ import ts from 'typescript';
 
 const SRC = path.resolve(__dirname, '../..');
 const BUTTONS = new Set(['TouchableOpacity', 'Pressable', 'HintPressable']);
-const MUST_BE_HINT = new Set(['components/InputBar.tsx', 'components/SessionPicker.tsx', 'screens/SessionScreen.tsx']);
+const MUST_BE_HINT = new Set([
+  'components/HeaderDisconnectButton.tsx',
+  'components/InputBar.tsx',
+  'components/SessionPicker.tsx',
+  'components/SessionTabActions.tsx',
+  'components/SessionViewActions.tsx',
+  'screens/SessionScreen.tsx',
+]);
 
 interface Finding { file: string; line: number; tag: string; why: string }
 
@@ -229,7 +236,8 @@ describe('icon-only button hint audit (#9596)', () => {
   });
 
   it('mutation proof: reverting a HintPressable conversion is caught (#9603)', () => {
-    const file = 'screens/SessionScreen.tsx';
+    // #9908 moved the tab-strip New shell button out of SessionScreen.
+    const file = 'components/SessionTabActions.tsx';
     const original = fs.readFileSync(path.join(SRC, file), 'utf8');
     expect(auditSource(file, original)).toEqual([]);
     const open = /<HintPressable(\s+testID="new-shell-button")/;

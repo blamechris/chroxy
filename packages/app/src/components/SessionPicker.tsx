@@ -159,9 +159,14 @@ function SessionPill({ session, isActive, health, notificationCount, pendingShel
 
 interface SessionPickerProps {
   onCreatePress: () => void;
+  /**
+   * #9908 — fixed-width controls after the scrolling tabs (overview, follow,
+   * new shell). Rendered inside this container so they share its background.
+   */
+  trailing?: React.ReactNode;
 }
 
-export function SessionPicker({ onCreatePress }: SessionPickerProps) {
+export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
   const sessions = useConnectionStore((s) => s.sessions);
   const activeSessionId = useConnectionStore((s) => s.activeSessionId);
   const sessionStates = useConnectionStore((s) => s.sessionStates);
@@ -169,9 +174,6 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
   const destroySession = useConnectionStore((s) => s.destroySession);
   const renameSession = useConnectionStore((s) => s.renameSession);
   const sessionNotifications = useConnectionStore((s) => s.sessionNotifications);
-  const followMode = useConnectionStore((s) => s.followMode);
-  const setFollowMode = useConnectionStore((s) => s.setFollowMode);
-  const connectedClients = useConnectionStore((s) => s.connectedClients);
 
   const [renameTarget, setRenameTarget] = useState<{ sessionId: string; name: string } | null>(null);
   const [renameText, setRenameText] = useState('');
@@ -389,19 +391,7 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
         </View>
       )}
       </View>
-      {connectedClients.some((c) => !c.isSelf) && (
-        <HintPressable
-          style={[styles.followButton, followMode && styles.followButtonActive]}
-          onPress={() => setFollowMode(!followMode)}
-          activeOpacity={0.7}
-          accessibilityRole="switch"
-          accessibilityLabel="Toggle follow mode"
-          accessibilityState={{ checked: followMode }}
-          hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
-        >
-          <Text style={styles.followButtonText}>{'\u{1F517}'}</Text>
-        </HintPressable>
-      )}
+      {trailing}
       <Modal
         visible={renameTarget !== null}
         transparent
@@ -450,6 +440,13 @@ export function SessionPicker({ onCreatePress }: SessionPickerProps) {
     </View>
   );
 }
+
+/**
+ * #9908 — two full pills fit on a 360dp phone beside the ☰ button and the
+ * strip's "more tabs" edge hint (asserted in SessionTabRow.test.tsx).
+ */
+export const PILL_MAX_WIDTH = 136;
+export const PROVIDER_BADGE_MAX_WIDTH = 60;
 
 const styles = StyleSheet.create({
   container: {
@@ -501,7 +498,9 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.backgroundCard,
     borderWidth: 1,
     borderColor: COLORS.borderTransparent,
-    maxWidth: 140,
+    maxWidth: PILL_MAX_WIDTH,
+    // #9908 — last resort: nothing a pill holds can paint past its edge.
+    overflow: 'hidden',
   },
   // #8875 — a starting session is listed but not openable yet.
   pillStarting: {
@@ -511,10 +510,14 @@ const styles = StyleSheet.create({
     backgroundColor: COLORS.accentBlueLight,
     borderColor: COLORS.accentBlueBorderStrong,
   },
+  // #9908 — the title is the only child that yields width, so a long name
+  // truncates and the badges after it keep their size inside the pill.
   pillText: {
     color: COLORS.textMuted,
     fontSize: 13,
     fontWeight: '500',
+    flexShrink: 1,
+    minWidth: 0,
   },
   pillTextActive: {
     color: COLORS.accentBlue,
@@ -529,6 +532,7 @@ const styles = StyleSheet.create({
     color: COLORS.accentRed,
   },
   indicators: {
+    flexShrink: 0,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
@@ -583,6 +587,7 @@ const styles = StyleSheet.create({
     lineHeight: 14,
   },
   worktreeBadge: {
+    flexShrink: 0,
     marginLeft: 4,
     backgroundColor: COLORS.accentGreenLight,
     borderRadius: 4,
@@ -596,12 +601,13 @@ const styles = StyleSheet.create({
     lineHeight: 13,
   },
   providerBadge: {
+    flexShrink: 0,
     marginLeft: 4,
     backgroundColor: COLORS.backgroundSecondary,
     borderRadius: 4,
     paddingHorizontal: 4,
     paddingVertical: 1,
-    maxWidth: 60,
+    maxWidth: PROVIDER_BADGE_MAX_WIDTH,
   },
   providerBadgeText: {
     // Render the canonical short label exactly as `getProviderInfo(...).short`
@@ -629,27 +635,6 @@ const styles = StyleSheet.create({
     fontSize: 18,
     fontWeight: '400',
     lineHeight: 20,
-  },
-  followButton: {
-    flexShrink: 0,
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    backgroundColor: COLORS.backgroundCard,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderColor: COLORS.borderSecondary,
-    marginRight: 8,
-    opacity: 0.5,
-  },
-  followButtonActive: {
-    backgroundColor: COLORS.accentBlueLight,
-    borderColor: COLORS.accentBlueBorderStrong,
-    opacity: 1,
-  },
-  followButtonText: {
-    fontSize: 14,
   },
   renameOverlay: {
     flex: 1,

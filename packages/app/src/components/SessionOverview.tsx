@@ -236,9 +236,11 @@ function SessionCard({ session, sessionState, isActive, hasNotification, notific
 
 interface SessionOverviewProps {
   onClose: () => void;
+  /** #9908 — tab-row actions that move here on a phone (follow mode, new shell). */
+  actions?: React.ReactNode;
 }
 
-export function SessionOverview({ onClose }: SessionOverviewProps) {
+export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
   const sessions = useConnectionStore((s) => s.sessions);
   const activeSessionId = useConnectionStore((s) => s.activeSessionId);
   const sessionStates = useConnectionStore((s) => s.sessionStates);
@@ -331,6 +333,7 @@ export function SessionOverview({ onClose }: SessionOverviewProps) {
           </TouchableOpacity>
         </View>
       </View>
+      {actions}
 
       {/* Session cards */}
       <ScrollView

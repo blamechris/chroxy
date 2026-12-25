@@ -17,11 +17,14 @@ export const iconMap = {
   send: 'send',
   stop: 'stop-circle-outline',
   mic: 'mic-outline',
+  micOff: 'mic-off-outline',
   paperclip: 'attach-outline',
   download: 'download-outline',
   export: 'share-outline',
   edit: 'create-outline',
   copy: 'copy-outline',
+  logOut: 'log-out-outline',
+  more: 'ellipsis-horizontal',
 
   // Content & Files
   folder: 'folder-outline',

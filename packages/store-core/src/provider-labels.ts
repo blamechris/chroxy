@@ -104,14 +104,29 @@ export const PROVIDER_LABELS: Record<string, string> = Object.fromEntries(
   Object.entries(KNOWN_PROVIDERS).map(([key, info]) => [key, info.label])
 )
 
+/**
+ * The registry entry for a server-supplied provider id, or undefined. Own keys
+ * only, shape-checked: ids such as `constructor`, `toString` or `__proto__`
+ * resolve to Object.prototype members, which are not display info.
+ */
+function knownProvider(name: unknown): ProviderDisplayInfo | undefined {
+  if (typeof name !== 'string' || !Object.prototype.hasOwnProperty.call(KNOWN_PROVIDERS, name)) return undefined
+  const info = KNOWN_PROVIDERS[name] as unknown
+  if (typeof info !== 'object' || info === null) return undefined
+  const i = info as Record<string, unknown>
+  if (typeof i.short !== 'string' || typeof i.label !== 'string' || typeof i.tooltip !== 'string' || typeof i.type !== 'string') return undefined
+  return info as ProviderDisplayInfo
+}
+
 /** Get a human-readable label for a provider, falling back to the raw name. */
 export function getProviderLabel(name: string): string {
-  return KNOWN_PROVIDERS[name]?.label ?? name
+  return knownProvider(name)?.label ?? name
 }
 
 /** Get display info for a provider string. Handles unknown providers gracefully. */
 export function getProviderInfo(provider: string): ProviderDisplayInfo {
-  if (KNOWN_PROVIDERS[provider]) return KNOWN_PROVIDERS[provider]
+  const known = knownProvider(provider)
+  if (known) return known
   // Heuristic fallback for unregistered providers containing 'sdk'
   if (provider.includes('sdk')) {
     const label = provider.replace(/^claude-/, '')

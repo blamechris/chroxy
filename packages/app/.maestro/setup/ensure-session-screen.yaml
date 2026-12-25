@@ -24,16 +24,15 @@ name: Ensure SessionScreen (connected to mock server)
 
 # If we auto-connected to a stale saved server (SessionScreen with the
 # reconnect banner showing "Could not reach server"), bail out via the
-# header's Disconnect button — matched by its accessibilityLabel, which
-# overrides the visible "Disconnect" text — and fall through to the
+# header's Disconnect icon — matched by its accessibilityLabel through the
+# shared disconnect-session.yaml helper (#9910) — and fall through to the
 # ConnectScreen branch below.
 - runFlow:
     when:
       visible:
         id: "reconnect-banner"
     commands:
-      - tapOn:
-          text: "Disconnect and go back"
+      - runFlow: disconnect-session.yaml
       - extendedWaitUntil:
           visible: "Connect to Chroxy"
           timeout: 8000

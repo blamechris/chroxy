@@ -66,9 +66,10 @@ name: TerminalView render + raw data forwarding (#4701)
 # terminal viewMode the input is in newline mode (multiline TextInput
 # → UITextView), and XCUITest does not expose the testID on the empty
 # multiline field — the placeholder accessibilityText is the reliable
-# anchor (verified via `maestro hierarchy` on-device 2026-06-10).
+# anchor (verified via `maestro hierarchy` on-device 2026-06-10). #9909: the
+# placeholder is "Message…" on a phone and "Message <provider>…" when wide.
 - tapOn:
-    text: "Message Claude..."
+    text: "Message( [A-Za-z]+)?…"
 - inputText: "show-terminal"
 
 - tapOn:

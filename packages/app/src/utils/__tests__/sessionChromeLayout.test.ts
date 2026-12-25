@@ -55,6 +55,8 @@ describe('chromeMaxHeight with the keyboard hidden (#9906)', () => {
 })
 
 import { composerPlaceholder, isNarrowWidth, scrollEdges } from '../sessionChromeLayout';
+import { providerPlaceholderName } from '../providerPlaceholderName';
+import { PROVIDER_LABELS } from '../../constants/providers';
 
 describe('narrow chrome helpers (#9594)', () => {
   it.each([360, 393, 400, 411, 430])('uses compact chrome at %i dp', (width) => {
@@ -77,14 +79,61 @@ describe('narrow chrome helpers (#9594)', () => {
   });
 
   it('uses a short single-line placeholder on narrow screens only', () => {
-    const base = { disabled: false, claudeReady: true, turnActive: false };
+    const base = { disabled: false, claudeReady: true, turnActive: false, providerName: 'Claude' };
     expect(composerPlaceholder({ ...base, narrow: true })).toBe('Message…');
-    expect(composerPlaceholder({ ...base, narrow: false })).toBe('Message Claude...');
+    expect(composerPlaceholder({ ...base, narrow: false })).toBe('Message Claude…');
     for (const p of [
       composerPlaceholder({ ...base, narrow: true }),
       composerPlaceholder({ ...base, narrow: true, turnActive: true }),
       composerPlaceholder({ ...base, narrow: true, claudeReady: false }),
       composerPlaceholder({ ...base, narrow: true, disabled: true }),
     ]) expect(p.length).toBeLessThanOrEqual(14);
+  });
+
+  // #9909 — the placeholder names the session's provider, never a fixed "Claude".
+  it.each([
+    ['claude-sdk', 'Message Claude…', 'Connecting to Claude…'],
+    ['claude-tui', 'Message Claude…', 'Connecting to Claude…'],
+    ['docker-byok', 'Message Claude…', 'Connecting to Claude…'],
+    ['codex', 'Message Codex…', 'Connecting to Codex…'],
+    ['gemini-byok', 'Message Gemini…', 'Connecting to Gemini…'],
+    ['openrouter', 'Message OpenRouter…', 'Connecting to OpenRouter…'],
+    ['smoke-stub', 'Message…', 'Connecting…'],
+    [null, 'Message…', 'Connecting…'],
+  ])('names %s in the wide placeholder', (provider, ready, connecting) => {
+    const base = { disabled: false, turnActive: false, narrow: false, providerName: providerPlaceholderName(provider) };
+    expect(composerPlaceholder({ ...base, claudeReady: true })).toBe(ready);
+    expect(composerPlaceholder({ ...base, claudeReady: false })).toBe(connecting);
+    // A phone keeps the short form whatever the provider.
+    expect(composerPlaceholder({ ...base, claudeReady: true, narrow: true })).toBe('Message…');
+  });
+});
+
+describe('providerPlaceholderName rejects non-registry ids (#9909)', () => {
+  it.each(['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf', '', undefined, null])(
+    'returns null for %p without throwing',
+    (id) => {
+      expect(providerPlaceholderName(id as string | null | undefined)).toBeNull();
+    },
+  );
+
+  it('returns null for a 500-character id', () => {
+    expect(providerPlaceholderName('x'.repeat(500))).toBeNull();
+  });
+
+  it('clamps an over-long first word of a registered label to the bound', () => {
+    // No shipped label is this long, so register one (own string entry) for the test.
+    const registry = PROVIDER_LABELS as Record<string, string>;
+    registry['test-long-label'] = `${'A'.repeat(40)} (CLI)`;
+    try {
+      expect(providerPlaceholderName('test-long-label')).toBe('A'.repeat(24));
+    } finally {
+      delete registry['test-long-label'];
+    }
+  });
+
+  it('still names a registered provider, within the length bound', () => {
+    expect(providerPlaceholderName('codex')).toBe('Codex');
+    expect(providerPlaceholderName('claude-sdk')!.length).toBeLessThanOrEqual(24);
   });
 });

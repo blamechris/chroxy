@@ -1,9 +1,11 @@
 import React, { forwardRef, useMemo, useRef, useEffect, useState, useImperativeHandle, useCallback } from 'react';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, Image, StyleSheet, Platform, Animated, Alert, useWindowDimensions } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, Pressable, ScrollView, Image, StyleSheet, Platform, Animated, Alert, useWindowDimensions, type AccessibilityActionEvent } from 'react-native';
 import { ICON_RETURN, ICON_PARAGRAPH } from '../constants/icons';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
-import { HintPressable } from './HintPressable';
+import { HintPressable, showHint, HINT_TOAST_MS } from './HintPressable';
+import { hapticLight } from '../utils/haptics';
+import { providerPlaceholderName } from '../utils/providerPlaceholderName';
 import type { SlashCommand } from '../store/connection';
 import type { Attachment } from '../utils/attachments';
 import { formatFileSize } from '../utils/attachments';
@@ -14,6 +16,26 @@ import { composerPlaceholder, isNarrowWidth } from '../utils/sessionChromeLayout
 
 /** Minimum interactive target (Apple HIG), taken from real box size, not hitSlop (#9606). */
 export const MIN_TAP_TARGET = 44;
+
+/**
+ * #9909 — the composer's round icon buttons (attach, camera, mic). The visible
+ * circle stays small so the text field keeps most of a phone's width; hitSlop
+ * inside the row's gap brings the target to MIN_TAP_TARGET.
+ */
+export const COMPOSER_ICON_SIZE = 36;
+const COMPOSER_ICON_SLOP = (MIN_TAP_TARGET - COMPOSER_ICON_SIZE) / 2;
+const ICON_HIT_SLOP = { top: COMPOSER_ICON_SLOP, bottom: COMPOSER_ICON_SLOP, left: COMPOSER_ICON_SLOP, right: COMPOSER_ICON_SLOP };
+
+/**
+ * #9909 — mic button colours per state. The idle mic is a neutral fill (not a
+ * green that competes with Send) and every icon/fill pair keeps at least 3:1
+ * contrast (WCAG 1.4.11), asserted in InputBarCompactComposer.test.tsx.
+ */
+const MIC_COLORS = {
+  idle: { background: COLORS.backgroundCard, icon: COLORS.textPrimary },
+  recording: { background: COLORS.accentRed, icon: COLORS.textPrimary },
+  unavailable: { background: COLORS.backgroundCard, icon: COLORS.textMuted },
+} as const;
 
 // -- Props --
 
@@ -123,6 +145,8 @@ export interface InputBarProps {
   onInspectPastedText?: (id: number) => void;
   /** #3797 — tap × on a chip to remove the chip and its inline marker. */
   onRemovePastedText?: (id: number) => void;
+  /** #9909 — the active session's provider id, so the placeholder names the right agent. */
+  provider?: string | null;
 }
 
 // Chat redesign #6391 (mobile): composer activity hairline — the top edge tints
@@ -188,6 +212,7 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   pastedTextBlocks = [],
   onInspectPastedText,
   onRemovePastedText,
+  provider,
 }, ref) {
   const a11yDisabled = disabled ? { disabled: true as const } : undefined;
   // #6116 — a turn is "active" while streaming OR while the server is busy
@@ -196,6 +221,11 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   const turnActive = isStreaming || isBusy;
   // #9594: a long placeholder wraps beside the four buttons at 360dp.
   const { width: windowWidth } = useWindowDimensions();
+  const narrow = isNarrowWidth(windowWidth);
+  // #9909 — on a phone the chat composer keeps the text field wide: camera and
+  // paperclip merge into one "+" button, and the Enter-mode toggle moves to a
+  // long-press on Send (and stays in Settings > Input).
+  const compactComposer = narrow && viewMode === 'chat';
 
   // #5556 — InputBar owns the composer draft internally so that streaming
   // re-renders in SessionScreen don't re-render the TextInput on every delta.
@@ -263,6 +293,47 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
   const showMicButton = viewMode === 'chat' && !disabled && (onMicPress || speechUnavailable);
   const showAttachButton = viewMode === 'chat' && !hasTerminal && !disabled && onAttach;
   const showCameraButton = viewMode === 'chat' && !hasTerminal && !disabled && onCamera;
+  // The attach sheet already offers Take Photo, so one "+" covers both.
+  const attachMenuAction = onAttach ?? onCamera;
+  const showAttachMenu = compactComposer && (showAttachButton || showCameraButton) && attachMenuAction;
+  const micState = !onMicPress ? 'unavailable' : isRecognizing ? 'recording' : 'idle';
+
+  // #9909 — long-press Send flips the Enter-key mode on a phone, where the
+  // toggle button no longer fits; the toast names the new mode.
+  const sendAnchorRef = useRef<View>(null);
+  const nextEnterModeHint = enterToSend ? 'Enter = new line' : 'Enter sends';
+  const handleSendLongPress = useCallback(() => {
+    onToggleEnterMode();
+    hapticLight();
+    const node = sendAnchorRef.current;
+    if (!node || typeof node.measureInWindow !== 'function') return;
+    node.measureInWindow((x, y, width, height) => {
+      showHint(nextEnterModeHint, { x, y, width, height }, HINT_TOAST_MS);
+    });
+  }, [onToggleEnterMode, nextEnterModeHint]);
+  const handleSendAccessibilityAction = useCallback((e: AccessibilityActionEvent) => {
+    if (e.nativeEvent.actionName === 'toggleEnterMode') handleSendLongPress();
+  }, [handleSendLongPress]);
+
+  const sendBlocked = !!(disabled || sendInhibited);
+  const sendButton = (
+    <HintPressable
+      style={[styles.sendButton, sendBlocked && styles.sendButtonDisabled]}
+      onPress={onSend}
+      onLongPress={compactComposer ? handleSendLongPress : undefined}
+      disabled={sendBlocked}
+      accessible={sendBlocked && compactComposer ? false : undefined}
+      accessibilityRole="button"
+      accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
+      accessibilityHint={compactComposer ? `Long-press to switch: ${nextEnterModeHint}` : undefined}
+      accessibilityActions={compactComposer ? [{ name: 'toggleEnterMode', label: `Switch Enter key: ${nextEnterModeHint}` }] : undefined}
+      onAccessibilityAction={compactComposer ? handleSendAccessibilityAction : undefined}
+      accessibilityState={sendBlocked ? { disabled: true } : undefined}
+      testID="chat-send-button"
+    >
+      <Icon name="arrowUp" size={20} color={COLORS.textPrimary} />
+    </HintPressable>
+  );
 
   // Filter slash commands based on current input (only when typing `/` at the start)
   const filteredCommands = useMemo(() => {
@@ -463,24 +534,26 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           {interruptStatus}
         </Text>
       ) : null}
-      <View style={styles.inputRow}>
-        <HintPressable
-          style={styles.enterModeToggle}
-          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          accessibilityRole="button"
-          accessibilityLabel={enterToSend ? 'Enter key sends message. Tap to switch to newline mode.' : 'Enter key inserts newline. Tap to switch to send mode.'}
-          onPress={onToggleEnterMode}
-          hint={enterToSend ? 'Enter sends' : 'Enter adds a new line'}
-          // The tap flips the mode, so name the OPPOSITE of the current one.
-          tapHint={() => (enterToSend ? 'Enter = new line' : 'Enter sends')}
-          testID="enter-mode-toggle"
-        >
-          <Text style={styles.enterModeText}>{enterToSend ? ICON_RETURN : ICON_PARAGRAPH}</Text>
-        </HintPressable>
+      <View style={[styles.inputRow, compactComposer && styles.inputRowCompact]} testID="composer-input-row">
+        {!compactComposer && (
+          <HintPressable
+            style={styles.enterModeToggle}
+            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityRole="button"
+            accessibilityLabel={enterToSend ? 'Enter key sends message. Tap to switch to newline mode.' : 'Enter key inserts newline. Tap to switch to send mode.'}
+            onPress={onToggleEnterMode}
+            hint={enterToSend ? 'Enter sends' : 'Enter adds a new line'}
+            // The tap flips the mode, so name the OPPOSITE of the current one.
+            tapHint={() => (enterToSend ? 'Enter = new line' : 'Enter sends')}
+            testID="enter-mode-toggle"
+          >
+            <Text style={styles.enterModeText}>{enterToSend ? ICON_RETURN : ICON_PARAGRAPH}</Text>
+          </HintPressable>
+        )}
         <TextInput
           ref={textInputRef}
-          style={[styles.input, !enterToSend && styles.inputMultiline, disabled && styles.inputDisabled]}
-          placeholder={composerPlaceholder({ disabled: !!disabled, disabledPlaceholder, claudeReady: !!claudeReady, turnActive: !!turnActive, narrow: isNarrowWidth(windowWidth) })}
+          style={[styles.input, compactComposer && styles.inputCompact, !enterToSend && styles.inputMultiline, disabled && styles.inputDisabled]}
+          placeholder={composerPlaceholder({ disabled: !!disabled, disabledPlaceholder, claudeReady: !!claudeReady, turnActive: !!turnActive, narrow, providerName: providerPlaceholderName(provider) })}
           placeholderTextColor={COLORS.textDim}
           value={value}
           onChangeText={handleChangeText}
@@ -497,32 +570,49 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
           accessibilityState={a11yDisabled}
           testID="chat-message-input"
         />
-        {showCameraButton && (
+        {showAttachMenu ? (
           <HintPressable
-            onPress={onCamera}
+            style={styles.iconButton}
+            onPress={attachMenuAction}
             accessibilityRole="button"
-            accessibilityLabel="Take photo"
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            accessibilityLabel="Add attachment"
+            hint="Attach a photo or file"
+            hitSlop={ICON_HIT_SLOP}
+            testID="composer-attach-menu"
           >
-            <View style={styles.cameraButton}>
-              <Icon name="camera" size={20} color={COLORS.textMuted} />
-            </View>
+            <Icon name="plus" size={22} color={COLORS.textSecondary} />
           </HintPressable>
-        )}
-        {showAttachButton && (
-          <HintPressable
-            onPress={onAttach}
-            accessibilityRole="button"
-            accessibilityLabel="Attach file"
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          >
-            <View style={styles.attachButton}>
-              <Icon name="paperclip" size={20} color={COLORS.textMuted} />
-            </View>
-          </HintPressable>
+        ) : (
+          <>
+            {showCameraButton && (
+              <HintPressable
+                style={styles.iconButton}
+                onPress={onCamera}
+                accessibilityRole="button"
+                accessibilityLabel="Take photo"
+                hitSlop={ICON_HIT_SLOP}
+                testID="composer-camera-button"
+              >
+                <Icon name="camera" size={20} color={COLORS.textSecondary} />
+              </HintPressable>
+            )}
+            {showAttachButton && (
+              <HintPressable
+                style={styles.iconButton}
+                onPress={onAttach}
+                accessibilityRole="button"
+                accessibilityLabel="Attach file"
+                hitSlop={ICON_HIT_SLOP}
+                testID="composer-attach-button"
+              >
+                <Icon name="paperclip" size={20} color={COLORS.textSecondary} />
+              </HintPressable>
+            )}
+          </>
         )}
         {showMicButton && (
           <HintPressable
+            style={[styles.iconButton, { backgroundColor: MIC_COLORS[micState].background }]}
             onPress={onMicPress ?? (() => {
               Alert.alert(
                 'Voice Input Unavailable',
@@ -531,18 +621,15 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
             })}
             accessibilityRole="button"
             accessibilityLabel={!onMicPress ? 'Voice input unavailable' : isRecognizing ? 'Stop voice input' : 'Start voice input'}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            hitSlop={ICON_HIT_SLOP}
+            testID="composer-mic-button"
           >
-            <Animated.View
-              style={[
-                styles.micButton,
-                { backgroundColor: !onMicPress ? COLORS.backgroundCard : isRecognizing ? COLORS.accentRed : COLORS.accentGreen },
-                isRecognizing ? { opacity: pulseAnim } : undefined,
-                !onMicPress ? { opacity: 0.3 } : undefined,
-              ]}
-            >
-              <Icon name="mic" size={18} color={COLORS.textMuted} />
-            </Animated.View>
+            {/* The recording pulse is a ring around the button, so the icon
+                and its fill never fade below their contrast (#9909). */}
+            {isRecognizing && (
+              <Animated.View pointerEvents="none" style={[styles.micPulseRing, { opacity: pulseAnim }]} testID="composer-mic-pulse" />
+            )}
+            <Icon name={micState === 'unavailable' ? 'micOff' : 'mic'} size={18} color={MIC_COLORS[micState].icon} />
           </HintPressable>
         )}
         {/* #5938/#6116 — during an active turn (streaming OR busy pre-stream),
@@ -562,17 +649,26 @@ export const InputBar = React.memo(forwardRef<InputBarHandle, InputBarProps>(fun
             <Icon name="stop" size={16} color={COLORS.textPrimary} />
           </HintPressable>
         )}
-        <HintPressable
-          style={[styles.sendButton, (disabled || sendInhibited) && styles.sendButtonDisabled]}
-          onPress={onSend}
-          disabled={disabled || sendInhibited}
-          accessibilityRole="button"
-          accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
-          accessibilityState={(disabled || sendInhibited) ? { disabled: true } : undefined}
-          testID="chat-send-button"
-        >
-          <Icon name="arrowUp" size={20} color={COLORS.textPrimary} />
-        </HintPressable>
+        <View ref={sendAnchorRef} collapsable={false}>
+          {sendBlocked && compactComposer ? (
+            // A disabled Pressable owns no responder, so the Enter-mode long-press and
+            // accessibility action live on this enabled wrapper (a press does nothing).
+            <Pressable
+              onLongPress={handleSendLongPress}
+              delayLongPress={500}
+              accessible
+              accessibilityRole="button"
+              accessibilityLabel={turnActive ? 'Queue message' : 'Send message'}
+              accessibilityHint={`Long-press to switch: ${nextEnterModeHint}`}
+              accessibilityActions={[{ name: 'toggleEnterMode', label: `Switch Enter key: ${nextEnterModeHint}` }]}
+              onAccessibilityAction={handleSendAccessibilityAction}
+              accessibilityState={{ disabled: true }}
+              testID="chat-send-enter-mode"
+            >
+              {sendButton}
+            </Pressable>
+          ) : sendButton}
+        </View>
       </View>
     </View>
   );
@@ -799,6 +895,11 @@ const styles = StyleSheet.create({
     gap: 8,
     alignItems: 'center',
   },
+  // #9909 — phone chat composer: a narrower edge inset gives the text field
+  // its width back; the gap stays 8 so neighbouring hitSlops never overlap.
+  inputRowCompact: {
+    paddingHorizontal: 8,
+  },
   sendStatus: {
     color: COLORS.textMuted,
     fontSize: 12,
@@ -826,25 +927,31 @@ const styles = StyleSheet.create({
     color: COLORS.textPrimary,
     fontSize: 16,
   },
+  inputCompact: {
+    paddingHorizontal: 12,
+  },
   inputMultiline: {
     maxHeight: 100,
   },
   inputDisabled: {
     opacity: 0.5,
   },
-  cameraButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
+  iconButton: {
+    width: COMPOSER_ICON_SIZE,
+    height: COMPOSER_ICON_SIZE,
+    borderRadius: COMPOSER_ICON_SIZE / 2,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  attachButton: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
+  micPulseRing: {
+    position: 'absolute',
+    top: -3,
+    left: -3,
+    right: -3,
+    bottom: -3,
+    borderRadius: COMPOSER_ICON_SIZE / 2 + 3,
+    borderWidth: 2,
+    borderColor: COLORS.accentRed,
   },
   sendButtonDisabled: {
     opacity: 0.4,
@@ -867,12 +974,5 @@ const styles = StyleSheet.create({
   },
   interruptButtonDisabled: {
     opacity: 0.4,
-  },
-  micButton: {
-    width: 40,
-    height: 40,
-    borderRadius: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
 });
