@@ -561,6 +561,31 @@ export const ServerRetryFailedRestoreResultSchema = z.object({
     message: z.string().optional(),
 });
 /**
+ * #9927: the reply to `failed_restore_action`.
+ *
+ * `count` is how many parked failures the action changed (acknowledged, or
+ * discarded with their history archived). `kept` is how many matching entries
+ * were left in place: an entry with a preserved worktree is never discarded, and
+ * neither is one whose history could not be archived first. `action` and
+ * `sessionId` echo a valid request. `ok: false` codes: FAILED_RESTORE_NOT_FOUND
+ * (no such parked entry: a stale view), FAILED_RESTORE_WORKTREE_KEPT,
+ * FAILED_RESTORE_ARCHIVE_FAILED, FAILED_RESTORE_ACTION_INVALID, and, with
+ * `refused: true`, FAILED_RESTORE_ACTION_FORBIDDEN_BOUND_CLIENT. A refusal is a
+ * degraded reply of this type so the caller never waits on a reply that never
+ * comes.
+ */
+export const ServerFailedRestoreActionResultSchema = z.object({
+    type: z.literal('failed_restore_action_result'),
+    action: z.enum(['acknowledge', 'discard']).optional(),
+    sessionId: z.string().optional(),
+    ok: z.boolean(),
+    count: z.number().int().nonnegative(),
+    kept: z.number().int().nonnegative().optional(),
+    refused: z.boolean().optional(),
+    code: z.string().optional(),
+    message: z.string().optional(),
+}).strict();
+/**
  * #8860: one page of a parked failed restore's preserved history, in reply to
  * `get_failed_restore_history`.
  *
