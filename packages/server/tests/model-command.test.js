@@ -108,10 +108,9 @@ describe('#9912 parseModelCommand', () => {
     })
 
     it('the provider backstop classifies the same way: (c) passes, (d) is refused even naming the session model', () => {
-      const resolve = (id) => id
-      assert.equal(modelCommandMismatch('/model\r\n\r\nExplain what this command does', 'claude-opus-5-6', resolve), null)
-      assert.equal(modelCommandMismatch('/model claude-opus-5-6\nExplain', 'claude-opus-5-6', resolve), MODEL_COMMAND_USE_PICKER)
-      assert.equal(modelCommandMismatch('/model claude-opus-5-6\r\n', 'claude-opus-5-6', resolve), null)
+      assert.equal(modelCommandMismatch('/model\r\n\r\nExplain what this command does', 'claude-opus-5-6'), null)
+      assert.equal(modelCommandMismatch('/model claude-opus-5-6\nExplain', 'claude-opus-5-6'), MODEL_COMMAND_USE_PICKER)
+      assert.equal(modelCommandMismatch('/model claude-opus-5-6\r\n', 'claude-opus-5-6'), null)
     })
   })
 
@@ -123,17 +122,19 @@ describe('#9912 parseModelCommand', () => {
 })
 
 describe('#9912 modelCommandMismatch (the SDK provider backstop)', () => {
-  const resolve = (id) => ({ 'opus-5-6': 'claude-opus-5-6', opus: 'claude-opus-4-8' })[id] || id
+  it('lets through only a /model that names the session\'s full model id exactly', () => {
+    assert.equal(modelCommandMismatch('/model claude-opus-5-6', 'claude-opus-5-6'), null)
+  })
 
-  it('lets through a /model that names the session\'s own model, in either spelling', () => {
-    assert.equal(modelCommandMismatch('/model claude-opus-5-6', 'claude-opus-5-6', resolve), null)
-    assert.equal(modelCommandMismatch('/model opus-5-6', 'claude-opus-5-6', resolve), null)
+  it('refuses an alias even when chroxy resolves it to the session\'s model: Claude Code resolves aliases itself', () => {
+    assert.equal(modelCommandMismatch('/model opus-5-6', 'claude-opus-5-6'), MODEL_COMMAND_USE_PICKER)
+    assert.equal(modelCommandMismatch('/model opus', 'claude-opus-4-8'), MODEL_COMMAND_USE_PICKER)
   })
 
   it('refuses a /model that names another model, or none the session runs', () => {
-    assert.equal(modelCommandMismatch('/model claude-opus-5-6', 'claude-sonnet-5-5', resolve), MODEL_COMMAND_USE_PICKER)
-    assert.equal(modelCommandMismatch('/model claude-opus-5-6', null, resolve), MODEL_COMMAND_USE_PICKER)
-    assert.equal(modelCommandMismatch('/model --help', 'claude-sonnet-5-5', resolve), MODEL_COMMAND_USE_PICKER)
+    assert.equal(modelCommandMismatch('/model claude-opus-5-6', 'claude-sonnet-5-5'), MODEL_COMMAND_USE_PICKER)
+    assert.equal(modelCommandMismatch('/model claude-opus-5-6', null), MODEL_COMMAND_USE_PICKER)
+    assert.equal(modelCommandMismatch('/model --help', 'claude-sonnet-5-5'), MODEL_COMMAND_USE_PICKER)
   })
 
   it('the refusal points at the model list and never asks the person to type /model again', () => {
@@ -143,7 +144,7 @@ describe('#9912 modelCommandMismatch (the SDK provider backstop)', () => {
 
   it('leaves every other prompt alone, including a bare /model', () => {
     for (const prompt of ['hello', '/model', '/compact', '/models opus', undefined, [{ type: 'text' }]]) {
-      assert.equal(modelCommandMismatch(prompt, 'claude-sonnet-5-5', resolve), null, String(prompt))
+      assert.equal(modelCommandMismatch(prompt, 'claude-sonnet-5-5'), null, String(prompt))
     }
   })
 })

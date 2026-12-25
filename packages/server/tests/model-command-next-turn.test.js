@@ -11,6 +11,7 @@ import { SessionManager } from '../src/session-manager.js'
 import { inputHandlers, handleTypedModelCommand } from '../src/handlers/input-handlers.js'
 import { resetModels, resolveModelId } from '../src/models.js'
 import { MODEL_COMMAND_USE_PICKER, parseModelCommand, modelCommandMismatch } from '../src/model-command.js'
+import { QuestionRouteMap } from '../src/question-route-map.js'
 import { createSpy, createMockSession, nsCtx } from './test-helpers.js'
 import { principalClient } from './principal-test-helpers.js'
 
@@ -154,6 +155,21 @@ describe('#9912 /model in a Claude Code (SDK) session: applied to the session, n
     const { ctx, sent, toSession, notices } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
     await inputHandlers.input({}, client(), input('/model claude-opus-5-6'), ctx)
     assert.deepEqual(prompts, [])
+    assert.deepEqual(modelChanged(toSession), [])
+    assert.equal(acks(sent)[0].status, 'accepted')
+    assert.ok(/already uses claude-opus-5-6/.test(notices[0]), notices[0])
+    session.destroy()
+  })
+
+  it('an alias of the session\'s own model: the handler says "already uses", and it is never forwarded to the backstop', async () => {
+    const alias = 'opus-5-6'
+    assert.equal(resolveModelId(alias), 'claude-opus-5-6', 'precondition: chroxy maps the alias to the session model')
+    const { session, prompts, queries, errors } = sdkSession('claude-opus-5-6')
+    const { ctx, sent, toSession, notices } = makeCtx({ session, provider: 'claude-sdk', name: 'S', cwd: tmp })
+    await inputHandlers.input({}, client(), input(`/model ${alias}`), ctx)
+    assert.deepEqual(prompts, [], 'not forwarded: the backstop would refuse an alias')
+    assert.equal(queries.length, 0)
+    assert.equal(errors.length, 0)
     assert.deepEqual(modelChanged(toSession), [])
     assert.equal(acks(sent)[0].status, 'accepted')
     assert.ok(/already uses claude-opus-5-6/.test(notices[0]), notices[0])
@@ -465,6 +481,149 @@ describe('#9912 /model in a Claude Code (CLI) session', () => {
   })
 })
 
+// A stub transform that strips a leading filler word, the way voice cleanup does.
+const stripFiller = { hasTransforms: true, apply: (m) => m.replace(/^um\s+/, '') }
+
+describe('#9912 the backstop checks the text Claude Code will receive, after transforms', () => {
+  beforeEach(() => resetModels())
+  afterEach(() => resetModels())
+
+  it('SDK: "um /model <other>" becomes "/model <other>" after transforms and is refused; no query', async () => {
+    const { session, queries, errors } = sdkSession('claude-sonnet-5-5')
+    session._transformPipeline = stripFiller
+    const admissions = []
+    await session.sendMessage('um /model claude-opus-5-6', [], { onInputAdmission: (a) => admissions.push(a) })
+    assert.equal(queries.length, 0, 'Claude Code never saw it')
+    assert.equal(errors.at(-1)?.code, 'model_command_refused')
+    assert.equal(admissions.at(-1)?.reason, 'model_command_refused')
+    assert.equal(session.isRunning, false)
+    // Control: an ordinary prompt still runs, transformed.
+    await session.sendMessage('um hello', [], {})
+    await until(() => queries.length === 1 && !session.isRunning)
+    session.destroy()
+  })
+
+  for (const busy of [false, true]) {
+    it(`CLI: "um /model <other>" is refused after transforms${busy ? ' (mid-turn, before queueing)' : ''}; nothing written`, async () => {
+      const { session, writes, errors } = cliSession('claude-sonnet-5-5')
+      session._transformPipeline = stripFiller
+      session._isBusy = busy
+      await session.sendMessage('um /model claude-opus-5-6', [], {})
+      session._isBusy = false
+      assert.deepEqual(writes, [])
+      assert.equal(session.outgoingQueueLength, 0, 'not queued')
+      assert.equal(errors.at(-1)?.code, 'model_command_refused')
+    })
+  }
+
+  it('CLI: the real voice cleanup turns "um /model opus" into "/model opus." and it is refused', async () => {
+    const { MessageTransformPipeline } = await import('../src/message-transform.js')
+    const { session, writes, errors } = cliSession('claude-sonnet-5-5')
+    session._transformPipeline = new MessageTransformPipeline(['voiceCleanup'])
+    await session.sendMessage('um /model opus', [], { isVoice: true })
+    assert.deepEqual(writes, [])
+    assert.equal(errors.at(-1)?.code, 'model_command_refused')
+  })
+
+  it('CLI control: "um hello" is written as the transformed "hello"', async () => {
+    const { session, writes } = cliSession('claude-sonnet-5-5')
+    session._transformPipeline = stripFiller
+    await session.sendMessage('um hello', [], {})
+    assert.equal(writes.length, 1)
+    assert.equal(JSON.parse(writes[0]).message.content[0].text, 'hello')
+    session._isBusy = false
+  })
+
+  it('CLI: a queued "um /model <other>" is refused when it leaves the queue, and the prompt behind it is written', async () => {
+    const { session, writes, errors } = cliSession('claude-sonnet-5-5')
+    session._isBusy = true
+    // Queued while no transform applied, so only the check at dequeue can see it.
+    session._transformPipeline = { hasTransforms: false, apply: (m) => m }
+    await session.sendMessage('um /model claude-opus-5-6', [], {})
+    await session.sendMessage('next', [], {})
+    assert.equal(session.outgoingQueueLength, 2)
+    session._transformPipeline = stripFiller
+    session._isBusy = false
+    session.dequeueNextOutgoing()
+    await until(() => writes.length === 1)
+    assert.equal(JSON.parse(writes[0]).message.content[0].text, 'next')
+    assert.equal(errors.at(-1)?.code, 'model_command_refused')
+  })
+})
+
+describe('#9912 the claude-cli question answer route gets the same backstop', () => {
+  beforeEach(() => resetModels())
+  afterEach(() => resetModels())
+
+  function asking(model = 'claude-sonnet-5-5') {
+    const out = cliSession(model)
+    out.session._waitingForAnswer = true
+    out.session._pendingQuestion = { toolUseId: 'q1', questions: [{ question: 'Which?', options: [] }] }
+    return out
+  }
+
+  it('an Other answer "/model <other>" is refused: nothing written, the question stays pending, false is returned', () => {
+    const { session, writes, errors } = asking()
+    const delivered = session.respondToQuestion('Other', undefined, 'q1', { freeformText: '/model claude-haiku-4-5' })
+    assert.equal(delivered, false)
+    assert.deepEqual(writes, [])
+    assert.equal(session._waitingForAnswer, true)
+    assert.deepEqual(session.getPendingQuestions().map((q) => q.toolUseId), ['q1'])
+    assert.equal(errors.at(-1)?.code, 'model_command_refused')
+  })
+
+  it('a plain answer "/model <other>" is refused the same way', () => {
+    const { session, writes } = asking()
+    assert.equal(session.respondToQuestion('/model claude-haiku-4-5', undefined, 'q1'), false)
+    assert.deepEqual(writes, [])
+    assert.equal(session.getPendingQuestions().length, 1)
+  })
+
+  it('a normal answer is still written and ends the question', () => {
+    const { session, writes, errors } = asking()
+    assert.notEqual(session.respondToQuestion('Yes', undefined, 'q1'), false)
+    assert.equal(writes.length, 1)
+    assert.equal(JSON.parse(writes[0]).message.content[0].text, 'Yes')
+    assert.equal(session._waitingForAnswer, false)
+    assert.deepEqual(session.getPendingQuestions(), [])
+    assert.equal(errors.length, 0)
+  })
+
+  it('"/model <the session\'s exact id>" is written; an alias of it is refused (Claude Code resolves aliases itself)', () => {
+    const { session, writes } = asking('claude-sonnet-5-5')
+    assert.equal(session.respondToQuestion('/model sonnet-5-5', undefined, 'q1'), false)
+    assert.deepEqual(writes, [])
+    assert.notEqual(session.respondToQuestion('/model claude-sonnet-5-5', undefined, 'q1'), false)
+    assert.equal(writes.length, 1)
+  })
+
+  it('through the handler: the refused answer is reported not delivered, its route is kept, and a corrected answer lands', () => {
+    const { session, writes } = asking()
+    const questionSessionMap = new QuestionRouteMap()
+    questionSessionMap.set('q1', 's1')
+    const sent = []
+    const marked = []
+    const ctx = {
+      permissions: { questionSessionMap },
+      sessions: { sessionManager: { getSession: () => ({ session }), recordQuestionAnswered: (_s, id) => marked.push(id) } },
+      transport: { send: (_ws, frame) => sent.push(frame), broadcastToSession: () => {} },
+    }
+    const c = { id: 'c1', boundSessionId: 's1', activeSessionId: 's1' }
+    const ws = { readyState: 1 }
+    inputHandlers.user_question_response(ws, c, { type: 'user_question_response', toolUseId: 'q1', answer: 'Other', freeformText: '/model claude-haiku-4-5' }, ctx)
+    assert.deepEqual(writes, [])
+    assert.equal(sent.at(-1)?.code, 'QUESTION_NOT_DELIVERED')
+    assert.match(sent.at(-1)?.message, /still waiting/)
+    assert.deepEqual(marked, [], 'not recorded as answered')
+    assert.equal(questionSessionMap.get('q1'), 's1', 'route kept for the question that is still waiting')
+
+    inputHandlers.user_question_response(ws, c, { type: 'user_question_response', toolUseId: 'q1', answer: 'Yes' }, ctx)
+    assert.equal(writes.length, 1)
+    assert.equal(JSON.parse(writes[0]).message.content[0].text, 'Yes')
+    assert.deepEqual(marked, ['q1'])
+  })
+})
+
 describe('#9912 /model refusals and pass-through in the input handler', () => {
   beforeEach(() => resetModels())
   afterEach(() => resetModels())
@@ -759,9 +918,10 @@ describe('#9912 /model truth table: the handler and the backstop against Claude 
         if (kind !== 'apply') assert.equal(session.setModel.callCount, 0, 'a refusal changes nothing')
       }
 
-      // Backstop: refuses unless it is not a /model with an argument, or names the session's model.
-      const backstop = modelCommandMismatch(text, sessionModel, resolveModelId)
-      const namesSessionModel = kind === 'apply' && resolveModelId(parsed.arg) === sessionModel
+      // Backstop: refuses unless it is not a /model with an argument, or names the
+      // session's full model id exactly (never an alias: Claude Code resolves those).
+      const backstop = modelCommandMismatch(text, sessionModel)
+      const namesSessionModel = kind === 'apply' && parsed.arg === sessionModel
       const expectedBackstop = kind === 'not' || kind === 'bare' || namesSessionModel ? null : MODEL_COMMAND_USE_PICKER
       assert.equal(backstop, expectedBackstop, 'backstop')
 
@@ -770,8 +930,8 @@ describe('#9912 /model truth table: the handler and the backstop against Claude 
       const view = ccView(text)
       if (view && view.command === 'model' && view.args.length > 0) {
         assert.equal(handled, true, 'the handler never passes Claude Code\'s /model <args> through')
-        assert.ok(backstop !== null || resolveModelId(view.args) === sessionModel,
-          'the backstop passes Claude Code\'s /model <args> only when it names the session\'s model')
+        assert.ok(backstop !== null || view.args === sessionModel,
+          'the backstop passes Claude Code\'s /model <args> only when it names the session\'s model id exactly')
       }
     })
   }

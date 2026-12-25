@@ -1606,12 +1606,12 @@ const QUESTION_NOT_DELIVERED_CODE = 'QUESTION_NOT_DELIVERED'
  * `toolUseId`. The wording covers every cause without claiming one: the question
  * was already answered, timed out, or replaced by a newer one.
  */
-function sendQuestionNotDelivered(ws, msg, sessionId, ctx) {
+function sendQuestionNotDelivered(ws, msg, sessionId, ctx, message = 'Your answer was not delivered: that question is no longer waiting (it was already answered, timed out, or replaced by a newer question).') {
   sendError(
     ws,
     null,
     QUESTION_NOT_DELIVERED_CODE,
-    'Your answer was not delivered: that question is no longer waiting (it was already answered, timed out, or replaced by a newer question).',
+    message,
     // `fatal: false`: the session is fine, one answer was lost (a warning, not an error toast).
     { toolUseId: msg.toolUseId, fatal: false, ...(sessionId ? { sessionId } : {}) },
     ctx,
@@ -1764,8 +1764,17 @@ function handleUserQuestionResponse(ws, client, msg, ctx) {
     // question's -- returns `false`. That answer was for a question that is no
     // longer the one being asked, so it must not mark anything answered.
     if (delivered === false) {
+      // #9912: a provider can also refuse an answer while its question is still
+      // waiting (claude-cli refuses a `/model <id>` answer, which Claude Code
+      // would run as a command). The route is restored so a corrected answer
+      // still reaches it; the provider has already said why.
+      const stillWaiting = typeof msg.toolUseId === 'string' &&
+        (entry.session.getPendingQuestions?.() ?? []).some((q) => q?.toolUseId === msg.toolUseId)
+      if (stillWaiting) ctx.permissions.questionSessionMap.set(msg.toolUseId, questionSessionId)
       // #8470: and the sender must be told, or its card keeps reading answered.
-      sendQuestionNotDelivered(ws, msg, questionSessionId || undefined, ctx)
+      sendQuestionNotDelivered(ws, msg, questionSessionId || undefined, ctx, stillWaiting
+        ? 'Your answer was not delivered: it was refused, and the question is still waiting for an answer.'
+        : undefined)
     } else if (msg.answer.length > 0 || hasAnswers) {
       ctx.sessions.sessionManager.recordQuestionAnswered?.(questionSessionId, msg.toolUseId)
       // #8470: remember WHAT landed, so a duplicate of it is not called lost.

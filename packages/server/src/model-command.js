@@ -118,17 +118,22 @@ export function handlesNativeModelCommand(ProviderClass) {
  * while the session runs a DIFFERENT model would switch only that process, so
  * the reply would claim a model the next turn does not use. Returns the
  * refusal message for that case, null when the prompt may go through (not a
- * `/model <id>` prompt, or it names the session's own model).
+ * `/model <id>` prompt, or it names EXACTLY the full id the session runs).
  *
- * @param {unknown} prompt
+ * The exemption is an exact match only. Claude Code resolves an alias such as
+ * `opus` with its own table, which need not agree with chroxy's pinned ids, so
+ * an alias that chroxy maps to the session's model may still be a switch there.
+ * A typed `/model <alias>` never gets here: the input handler answers it
+ * (`handleTypedModelCommand`, "already uses ...").
+ *
+ * @param {unknown} prompt - the exact text Claude Code would receive
  * @param {string|null} sessionModel - the session's stored (resolved) model
- * @param {(id: string) => string} resolveModelId - short id / alias to full id
  * @returns {string|null}
  */
-export function modelCommandMismatch(prompt, sessionModel, resolveModelId) {
+export function modelCommandMismatch(prompt, sessionModel) {
   const parsed = parseModelCommand(prompt)
   if (!parsed || parsed.arg === null) return null
-  if (parsed.wellFormed && sessionModel && resolveModelId(parsed.arg) === sessionModel) return null
+  if (parsed.wellFormed && sessionModel && parsed.arg === sessionModel) return null
   return MODEL_COMMAND_USE_PICKER
 }
 

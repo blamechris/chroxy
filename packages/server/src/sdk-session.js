@@ -1240,7 +1240,10 @@ export class SdkSession extends BaseSession {
     // query's process only, and the next turn starts with `--model` = the
     // session's model again. One that names another model is refused here, from
     // every route (BaseSession._refuseMismatchedModelCommand).
-    if (this._refuseMismatchedModelCommand(prompt, sendOptions)) return
+    // Checked on the prompt as given AND as the transforms rewrite it (computed
+    // once here and reused below), so "um /model x" cannot become "/model x.".
+    const transformedForSend = this._transformPrompt(prompt, sendOptions)
+    if (this._refuseMismatchedModelCommand(prompt, sendOptions, { transformed: transformedForSend })) return
 
     // #8321: a previous turn's query may still be draining after its result
     // cleared busy. A follow-up then waits in the same outgoing queue and is
@@ -1261,16 +1264,9 @@ export class SdkSession extends BaseSession {
       return
     }
 
-    // Apply message transforms if configured
-    let transformedPrompt = prompt
-    if (this._transformPipeline.hasTransforms && typeof prompt === 'string') {
-      transformedPrompt = this._transformPipeline.apply(prompt, {
-        cwd: this.cwd,
-        model: this.model,
-        isVoiceInput: !!sendOptions.isVoice,
-        platform: process.platform,
-      })
-    }
+    // Message transforms, computed once at the top: the text the #9912
+    // backstop checked is the text written.
+    let transformedPrompt = transformedForSend
 
     this._isBusy = true
     // The project-settings decision for this turn, taken before any query state is

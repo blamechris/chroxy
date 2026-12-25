@@ -1245,21 +1245,36 @@ export class BaseSession extends EventEmitter {
    * (`static nativeModelCommand`). Claude Code runs a `/model <id>` prompt as a
    * switch of its own process only, so the reply would name a model the session
    * does not run. The input handler applies a typed `/model` itself and sends
-   * nothing; a `/model <id>` that still reaches `sendMessage` (any other route)
-   * and names a model other than the session's is refused here, before any
-   * queueing or dispatch. Returns true when it refused (the caller returns).
+   * nothing; a `/model <id>` that still reaches `sendMessage` (another route) or
+   * CliSession's question answer and is not exactly the session's model id is
+   * refused here, before any queueing or dispatch. Returns true when it refused
+   * (the caller returns). claude-tui is not flagged and is not covered.
    *
    * A queued item is checked again when it leaves a queue (`dequeueNextOutgoing`,
    * CliSession's startup-queue drains): the session's model can change while it
    * waits, and a refusal inside `sendMessage` would end that drain with the
    * prompts behind it never sent.
+   *
+   * Both the prompt as given and the text `sendMessage` will actually write
+   * (after the message transforms, `_transformPrompt`) are checked: a transform
+   * can turn `"um /model opus"` into `"/model opus."`. Every check site runs the
+   * same transform, so a queued item refused after transforms is refused when it
+   * leaves its queue, not inside `sendMessage` where it would end the drain.
+   * `exactText` is for a route that writes the text untransformed (an answer to
+   * a question): only that text is checked. `transformed` passes the transformed
+   * text a caller already computed (`sendMessage`), so it is not computed twice.
    * @param {unknown} prompt
    * @param {object} [sendOptions]
+   * @param {{ exactText?: boolean, transformed?: unknown }} [opts]
    * @returns {boolean}
    */
-  _refuseMismatchedModelCommand(prompt, sendOptions) {
+  _refuseMismatchedModelCommand(prompt, sendOptions, opts = {}) {
     if (this.constructor.nativeModelCommand !== true) return false
-    const refusal = modelCommandMismatch(prompt, this.model, resolveModelId)
+    let refusal = modelCommandMismatch(prompt, this.model)
+    if (!refusal && opts.exactText !== true) {
+      const finalText = Object.hasOwn(opts, 'transformed') ? opts.transformed : this._transformPrompt(prompt, sendOptions)
+      refusal = modelCommandMismatch(finalText, this.model)
+    }
     if (!refusal) return false
     ;(this._log || log).warn('Refusing a /model prompt that names a model other than the session\'s')
     this.emit('error', { code: 'model_command_refused', message: refusal, recoverable: true })
@@ -1269,6 +1284,25 @@ export class BaseSession extends EventEmitter {
       reason: 'model_command_refused', message: refusal,
     })
     return true
+  }
+
+  /**
+   * The prompt as a provider with a message-transform pipeline
+   * (`this._transformPipeline`, set by SdkSession and CliSession) will write it,
+   * before any once-per-session skills prefix. The transforms are pure, so the
+   * backstop (`_refuseMismatchedModelCommand`) and `sendMessage` get the same text.
+   * @param {unknown} prompt
+   * @param {object} [sendOptions]
+   * @returns {unknown}
+   */
+  _transformPrompt(prompt, sendOptions) {
+    if (!this._transformPipeline?.hasTransforms || typeof prompt !== 'string') return prompt
+    return this._transformPipeline.apply(prompt, {
+      cwd: this.cwd,
+      model: this.model,
+      isVoiceInput: !!sendOptions?.isVoice,
+      platform: process.platform,
+    })
   }
 
   /**
