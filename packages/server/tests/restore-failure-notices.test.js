@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'no
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
+import { randomBytes } from 'node:crypto'
 import { ServerSessionRestoreFailedSchema, ServerFailedRestoresListSchema, ServerFailedRestoreActionResultSchema, CLIENT_CAPABILITIES } from '@chroxy/protocol'
 import { SessionManager as RealSessionManager } from '../src/session-manager.js'
 import { registerProvider } from '../src/providers.js'
@@ -397,6 +398,7 @@ describe('#9927 discarding parked failures', () => {
     const recoverable = parkedEntry(30, { code: 'INVALID_DIRECTORY', message: 'Directory does not exist' })
     const withWorktree = parkedEntry(31, { extra: { worktreePath: '/tmp/fixture-9927/wt', worktreeRepoDir: '/tmp/fixture-9927/repo' } })
     const { sm, statePath } = bootDaemon([...twentySeven(), recoverable, withWorktree])
+    sm._discardClock = () => 0 // the count cap is under test, not the time budget
     // 27 is over the 25-entry batch: the first call says how many it left.
     assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 25, kept: 1, remaining: 2 })
     assert.equal(sm.getFailedRestores().length, 4)
@@ -480,5 +482,81 @@ describe('#9927 discarding parked failures', () => {
     assert.deepEqual(restarted.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
     assert.equal(restarted.listArchivedSessions().sessions.length, 1)
     assert.deepEqual(readDisk(statePath).sessions, [])
+  })
+  it('a failed state write after a discard schedules a retry write', () => {
+    const { sm } = bootDaemon([parkedEntry(0)])
+    sm._flushPersist = () => false
+    let scheduled = 0
+    sm._schedulePersist = () => { scheduled++ }
+    assert.equal(sm.discardFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_PERSIST_FAILED')
+    assert.equal(scheduled, 1, 'a debounced retry write is scheduled')
+  })
+
+  it('a repeat acknowledge after a failed state write attempts the write again', () => {
+    const { sm } = bootDaemon([parkedEntry(0)])
+    let writes = 0
+    sm._flushPersist = () => { writes++; return false }
+    assert.equal(sm.acknowledgeFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_PERSIST_FAILED')
+    assert.equal(sm.acknowledgeFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_PERSIST_FAILED')
+    assert.equal(writes, 2)
+  })
+
+  describe('bulk discard and entries the archive keeps', () => {
+    // Incompressible history: the gzipped record is well over the 10 KB cap below.
+    const bigEntry = (i) => parkedEntry(i, { extra: { history: Array.from({ length: 8 }, () => ({ type: 'message', messageType: 'user_input', content: randomBytes(4096).toString('hex') })) } })
+    const mixed = () => [...Array.from({ length: 25 }, (_, i) => bigEntry(i)), ...Array.from({ length: 5 }, (_, i) => parkedEntry(25 + i))]
+    const boot = () => {
+      const booted = bootDaemon(mixed(), { sessionArchive: { enabled: true, maxMegabytes: 0.01 } })
+      booted.sm._discardClock = () => 0 // the count cap is under test, not the time budget
+      return booted
+    }
+
+    it('does not spend the batch re-archiving entries it always keeps, so later entries are reached', () => {
+      const { sm } = boot()
+      const first = sm.discardFailedRestores({ all: true })
+      assert.deepEqual(first, { ...first, ok: false, count: 0, kept: 25, remaining: 5, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED' })
+      let asked = []
+      const real = sm._sessionArchive.archiveOutcome.bind(sm._sessionArchive)
+      sm._sessionArchive.archiveOutcome = (saved, reason) => { asked.push(saved.id); return real(saved, reason) }
+      const second = sm.discardFailedRestores({ all: true })
+      assert.deepEqual(second, { ...second, ok: false, count: 5, kept: 25, remaining: 0, code: 'FAILED_RESTORE_ARCHIVE_SKIPPED' })
+      assert.equal(asked.length, 5, 'only the five not yet tried were archived')
+      assert.ok(asked.every((id) => parseInt(id, 16) > 25), 'none of the kept entries was re-compressed')
+      assert.equal(sm.getFailedRestores().length, 25)
+      assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse({ type: 'failed_restore_action_result', ...second }))
+      const third = sm.discardFailedRestores({ all: true })
+      assert.deepEqual(third, { ...third, count: 0, kept: 25, remaining: 0 })
+      assert.equal(asked.length, 5, 'nothing archived on the third call')
+    })
+
+    it('a single-session discard always retries the archive', () => {
+      const { sm } = boot()
+      sm.discardFailedRestores({ all: true })
+      let asked = 0
+      const real = sm._sessionArchive.archiveOutcome.bind(sm._sessionArchive)
+      sm._sessionArchive.archiveOutcome = (saved, reason) => { asked++; return real(saved, reason) }
+      assert.equal(sm.discardFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_ARCHIVE_SKIPPED')
+      assert.equal(asked, 1)
+    })
+
+    it('stops starting archive work once the time budget is spent, always attempting at least one', () => {
+      const { sm } = bootDaemon(Array.from({ length: 6 }, (_, i) => parkedEntry(i)))
+      let t = 0
+      sm._discardClock = () => { t += 100; return t }
+      const result = sm.discardFailedRestores({ all: true })
+      // Clock reads: start=100; each later check advances 100 ms, so entries are
+      // started while elapsed < 250: the first (forced) plus two more.
+      assert.ok(result.count >= 1 && result.count < 6, `partial batch, got ${result.count}`)
+      assert.equal(result.count + result.remaining, 6)
+      sm._discardClock = () => 0
+      assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: result.remaining, kept: 0, remaining: 0 })
+    })
+
+    it('attempts one entry even when the budget is already spent', () => {
+      const { sm } = bootDaemon(Array.from({ length: 3 }, (_, i) => parkedEntry(i)))
+      let t = 0
+      sm._discardClock = () => { t += 10_000; return t }
+      assert.deepEqual(sm.discardFailedRestores({ all: true }), { ok: true, count: 1, kept: 0, remaining: 2 })
+    })
   })
 })

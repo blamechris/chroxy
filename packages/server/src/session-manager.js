@@ -71,6 +71,7 @@ import { forgetSurveyKey } from './handlers/survey-throttle.js'
 import { busyStateOf } from './session-busy-state.js'
 import { pageHistory } from './history-page.js'
 import { SessionArchive } from './session-archive.js'
+import { savedHasHistory } from './session-archive-limits.js'
 import { usesStoredClaudeApiKey } from './utils/claude-api-key-route.js'
 import { stopClaudeModelRefresh, resumeClaudeModelRefresh } from './claude-model-refresh.js'
 import { wakeSession } from './session-wake.js'
@@ -448,6 +449,11 @@ const UNRECOVERABLE_RESTORE_CODES = new Set(['CODEX_NATIVE_LOCATOR_MISSING'])
  * backlog is worked through over repeated calls (the result's `remaining`).
  */
 const DISCARD_ALL_BATCH = 25
+// Besides the count cap, a bulk discard stops STARTING archive work once this
+// long has passed in the call (each archive is a synchronous gzip + write), so
+// one call cannot stall the event loop for the whole batch. At least one entry
+// is always attempted; the rest are reported in `remaining`.
+const DISCARD_ALL_BUDGET_MS = 250
 /**
  * #8861 — how long `retryFailedRestore` waits for the provider's async start()
  * to settle before it reports `ok: true` anyway. Long enough for a Codex
@@ -5394,8 +5400,16 @@ export class SessionManager extends EventEmitter {
    * #9927 — discard parked failures: archive the preserved history first (it
    * stays readable in the session archive), then drop the entry. `all: true`
    * covers only failures no Retry can fix (UNRECOVERABLE_RESTORE_CODES), at most
-   * DISCARD_ALL_BATCH archives per call; `remaining` says how many matching
-   * entries were not attempted, so a client repeats while `ok` and `remaining > 0`.
+   * DISCARD_ALL_BATCH archives per call and stopping new archive work after
+   * DISCARD_ALL_BUDGET_MS; `remaining` says how many matching entries were not
+   * attempted, so a client repeats while `ok` and `remaining > 0`.
+   *
+   * A bulk call does not retry an entry that an earlier discard attempt kept for
+   * an archive reason (`skipped`/`failed`): it would only re-compress the same
+   * history, use up the batch and starve the entries behind it. Such an entry is
+   * counted in `kept` with its code and is not in `remaining`. The memory is
+   * in-process only and per failure (`archiveAttempt.failureId`); a discard of
+   * that single `sessionId` always retries the archive.
    *
    * An entry is KEPT (counted in `kept`, never dropped) when:
    *   - it has a preserved worktree (dropping its id would expose the worktree to
@@ -5430,13 +5444,20 @@ export class SessionManager extends EventEmitter {
     let archiveSkipped = 0
     let attempted = 0
     let remaining = 0
+    const startedAt = this._discardClock()
     for (const [id, entry] of targets) {
       // Worktree entries cost nothing to keep, so they do not use the batch.
       if (entry.saved?.worktreePath) {
         worktreeKept++
         continue
       }
-      if (all === true && attempted >= DISCARD_ALL_BATCH) {
+      if (all === true && entry.archiveAttempt?.failureId === entry.failureId) {
+        // Already tried and kept for an archive reason: not worth another gzip.
+        if (entry.archiveAttempt.outcome === 'skipped') archiveSkipped++
+        else archiveFailed++
+        continue
+      }
+      if (all === true && (attempted >= DISCARD_ALL_BATCH || (attempted >= 1 && this._discardClock() - startedAt >= DISCARD_ALL_BUDGET_MS))) {
         remaining++
         continue
       }
@@ -5470,7 +5491,8 @@ export class SessionManager extends EventEmitter {
    * the caller flushes once.
    *
    * An entry WITH history is dropped only on a confirmed preserved copy: the
-   * archive wrote it (`archived`) or already holds it (`duplicate`). `skipped`
+   * archive wrote it (`archived`) or reported `duplicate` (archived, or already
+   * covered by a newer snapshot or the archive's own retention decision). `skipped`
    * (archiving off, or the record over the size cap: nothing written) and
    * `failed` keep it, because dropping it would destroy the only copy. An entry
    * without history has nothing to lose and is dropped whatever the archive says.
@@ -5479,14 +5501,21 @@ export class SessionManager extends EventEmitter {
    */
   _discardParked(sessionId) {
     const saved = this._failedRestores.get(sessionId)?.saved
-    const hasHistory = Array.isArray(saved?.history) && saved.history.length > 0
+    const hasHistory = savedHasHistory(saved)
     const outcome = this._archiveSaved(saved, 'failed_restore_dismissed')
     if (hasHistory && outcome !== 'archived' && outcome !== 'duplicate') {
+      const entry = this._failedRestores.get(sessionId)
+      if (entry) entry.archiveAttempt = { failureId: entry.failureId, outcome: outcome === 'skipped' ? 'skipped' : 'failed' }
       log.warn(`Failed restore ${sessionId} was NOT discarded: its history could not be archived first (${outcome})`)
       return outcome === 'skipped' ? 'skipped' : 'failed'
     }
     this._failedRestores.delete(sessionId)
     return 'discarded'
+  }
+
+  /** Clock for the bulk-discard time budget; a test overrides it. @private */
+  _discardClock() {
+    return Date.now()
   }
 
   /** @private */

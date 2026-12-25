@@ -353,6 +353,11 @@ so there is no in-product action for it today. Tracked as #7625; it is a pre-exi
 that #7619 is the first thing to make reachable in a state the operator cannot resolve by
 fixing the environment.
 
+> Update 2026-12 (#9927): `clearFailedRestore` was removed in favour of
+> `SessionManager.discardFailedRestores` (archives the history first, then drops the entry),
+> reachable through the `failed_restore_action` message. The paragraph above records the
+> state when this was written.
+
 **#7602 is silent to clients on success.** A successful re-attach emits nothing on the
 session and broadcasts nothing — only a log line, and the fast path's return count is
 discarded by its caller. The only client-visible artefacts of this slice are #7599's
@@ -386,6 +391,8 @@ in the mechanism sections above.
   caller, so the operator has no action before the TTL deletes the preserved history.
   Being re-scoped: the arm it was written about has no production trigger (see below), and
   its premise depended on #7627.
+  (2026-12 note, #9927: `clearFailedRestore` was removed in favour of
+  `discardFailedRestores`, reachable through `failed_restore_action`.)
 - **#7627 (fixed)** — the preservation this whole section relies on was, until now,
   bounded at **24 hours, not 30 days**. `SessionStatePersistence.restoreState()` applies a
   per-entry staleness filter (24h, never overridden in production) and `SessionManager`
