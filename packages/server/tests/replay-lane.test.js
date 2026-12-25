@@ -123,9 +123,19 @@ describe('#9924 estimateFrameBytes', () => {
     assert.ok(est < JSON.stringify(entry).length * 2, `estimate ${est} is not wildly high`)
   })
 
-  it('stops counting past the cap', () => {
-    const entry = { a: 'x'.repeat(10_000), b: 'y'.repeat(10_000) }
-    assert.ok(estimateFrameBytes(entry, 100) > 100)
+  it('counts UTF-8 bytes and JSON escapes, not UTF-16 units', () => {
+    // Same .length, very different wire size: 3 UTF-8 bytes per CJK character,
+    // 6 per escaped control character.
+    const ascii = estimateFrameBytes({ content: 'a'.repeat(30_000) })
+    const cjk = estimateFrameBytes({ content: '漢'.repeat(30_000) })
+    const control = estimateFrameBytes({ content: '\u0001'.repeat(30_000) })
+    assert.ok(cjk >= 30_000 * 3 * 4 / 3, `CJK estimate ${cjk}`)
+    assert.ok(control >= 30_000 * 6 * 4 / 3, `control-character estimate ${control}`)
+    assert.ok(cjk > ascii * 2.5 && control > ascii * 5, `ascii ${ascii} cjk ${cjk} control ${control}`)
+  })
+
+  it('throws on an entry JSON cannot serialize (callers treat it as the sender\'s to fail on)', () => {
+    assert.throws(() => estimateFrameBytes({ n: 10n }))
   })
 })
 
@@ -222,5 +232,229 @@ describe('#9924 scheduleAfterDrain — threshold and onCancel', () => {
     clock.advance(20)
     assert.equal(ran, false)
     assert.equal(cancelled, 1)
+  })
+})
+
+describe('#9924 replay lane — a preempting job (the session just opened)', () => {
+  let clock
+  beforeEach(() => { clock = installVirtualClock() })
+  afterEach(() => clock.uninstall())
+
+  // One paced job on `ws`: `n` small entries tagged `tag`, recording what it wrote
+  // and how it ended into the shared `log`.
+  function start(ws, log, tag, n, opts = {}) {
+    const rec = { tag, done: 0, aborts: 0, errors: 0 }
+    const entries = Array.from({ length: n }, (_, i) => ({ tag, i, body: 'p'.repeat(opts.bytes ?? 512) }))
+    sendChunkedWithBackpressure(ws, entries, {
+      priority: opts.priority,
+      laneKey: opts.sessionId ?? tag,
+      preempt: opts.preempt === true,
+      emit: (e) => {
+        if (opts.throwAt === e.i) throw new Error(`emit ${tag} ${e.i}`)
+        log.push(`${e.tag}:${e.i}`)
+        ws.send(JSON.stringify(e))
+      },
+      onDone: () => { rec.done++; log.push(`${tag}:end`) },
+      onAbort: () => { rec.aborts++ },
+      ...(opts.onError ? { onError: (err, e, i) => { rec.errors++; log.push(`${tag}:incomplete@${i}`) } } : {}),
+    })
+    return rec
+  }
+  // With 20 KB entries a chunk passes the pause threshold, so each job parks on a
+  // drain poll after every chunk and `step` advances exactly one chunk.
+  const BIG = 20 * 1024
+  const step = (ws) => {
+    ws.bufferedAmount = 0
+    clock.advance(20)
+  }
+  // Drain fast enough that the only pauses are the between-chunk yields.
+  const runAll = (ws, steps = 500) => {
+    for (let i = 0; i < steps; i++) {
+      ws.bufferedAmount = 0
+      clock.advance(20)
+    }
+  }
+  const entriesOf = (log, tag) => log.filter((l) => l.startsWith(`${tag}:`) && !l.endsWith(':end') && !l.includes('incomplete'))
+  const assertWhole = (log, tag, n) => {
+    assert.deepEqual(entriesOf(log, tag), Array.from({ length: n }, (_, i) => `${tag}:${i}`), `${tag}: every entry once, in order`)
+    assert.equal(log.filter((l) => l === `${tag}:end`).length, 1, `${tag}: ends exactly once`)
+    assert.ok(log.indexOf(`${tag}:end`) > log.lastIndexOf(`${tag}:${n - 1}`), `${tag}: the end follows its last entry`)
+  }
+
+  it('steps the running job aside at its next chunk boundary; it resumes where it stopped', () => {
+    const ws = makeSocket()
+    const log = []
+    const a = start(ws, log, 'A', 100)
+    assert.equal(entriesOf(log, 'A').length, 20, 'A wrote its first chunk synchronously')
+    const b = start(ws, log, 'B', 50, { preempt: true })
+    assert.equal(entriesOf(log, 'B').length, 0, 'B never writes in the middle of a chunk of A')
+    runAll(ws)
+    assertWhole(log, 'A', 100)
+    assertWhole(log, 'B', 50)
+    // A: one chunk, then all of B, then the rest of A.
+    assert.equal(log.indexOf('B:0'), 20)
+    assert.ok(log.indexOf('B:end') < log.indexOf('A:20'), 'B ran to its end before A resumed')
+    assert.equal(a.done + b.done, 2)
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+
+  it('keeps one drain loop per socket while a job is parked (never two pending polls)', () => {
+    const ws = makeSocket()
+    const log = []
+    start(ws, log, 'A', 200, { bytes: 40 * 1024 })
+    start(ws, log, 'B', 40, { preempt: true, bytes: 40 * 1024 })
+    let maxPending = 0
+    for (let i = 0; i < 5000 && replayLaneDepth(ws) > 0; i++) {
+      maxPending = Math.max(maxPending, clock.pending())
+      ws.bufferedAmount = Math.max(0, ws.bufferedAmount - 64 * 1024)
+      clock.advance(20)
+    }
+    assert.equal(replayLaneDepth(ws), 0)
+    assert.equal(maxPending, 1, `at most one scheduled continuation at a time (saw ${maxPending})`)
+    assertWhole(log, 'A', 200)
+    assertWhole(log, 'B', 40)
+  })
+
+  it('a socket that closes while a job is parked runs nothing more of it', () => {
+    const ws = makeSocket()
+    const log = []
+    const a = start(ws, log, 'A', 100, { bytes: BIG })
+    start(ws, log, 'B', 100, { preempt: true, bytes: BIG })
+    step(ws) // A yields at its boundary; B writes its first chunk
+    assert.ok(entriesOf(log, 'B').length > 0 && replayLaneDepth(ws) === 2, 'A is parked behind B')
+    const written = ws.sent.length
+    ws.close()
+    runAll(ws, 50)
+    assert.equal(ws.sent.length, written, 'nothing written after close')
+    assert.equal(a.done, 0)
+    assert.equal(a.aborts, 0, 'a parked job is discarded like a queued one: no hooks for a socket that is gone')
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+
+  it('a parked job whose socket left OPEN without a close event is discarded when its turn comes', () => {
+    const ws = makeSocket()
+    ws.once = undefined // a test double with no event interface
+    const log = []
+    const a = start(ws, log, 'A', 100, { bytes: BIG })
+    start(ws, log, 'B', 30, { preempt: true, bytes: BIG })
+    step(ws)
+    assert.equal(replayLaneDepth(ws), 2, 'A is parked behind B')
+    ws.readyState = 2
+    runAll(ws, 50)
+    assert.equal(a.done, 0)
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+
+  it('a parked job that fails when it resumes ends incomplete once, and the lane moves on', () => {
+    const ws = makeSocket()
+    const log = []
+    const a = start(ws, log, 'A', 100, { throwAt: 30, onError: true })
+    const b = start(ws, log, 'B', 30, { preempt: true })
+    const c = start(ws, log, 'C', 10, { priority: REPLAY_LANE_PRIORITY.background })
+    runAll(ws)
+    assert.equal(a.errors, 1)
+    assert.equal(a.done, 0)
+    assert.deepEqual(log.filter((l) => l.startsWith('A:incomplete')), ['A:incomplete@30'])
+    assert.equal(b.done, 1)
+    assert.equal(c.done, 1, 'the job behind the failed one still runs')
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+
+  it('the same session opened again while its replay is parked: the parked replay finishes first', () => {
+    const ws = makeSocket()
+    const log = []
+    start(ws, log, 'A1', 100, { sessionId: 'a', bytes: BIG })          // connect replay of session a
+    start(ws, log, 'B', 100, { sessionId: 'b', preempt: true, bytes: BIG }) // switch to b
+    step(ws)
+    assert.equal(replayLaneDepth(ws), 2, 'A1 parked, B running')
+    start(ws, log, 'A2', 40, { sessionId: 'a', preempt: true, bytes: BIG }) // switch back to a
+    runAll(ws)
+    for (const [tag, n] of [['A1', 100], ['B', 100], ['A2', 40]]) assertWhole(log, tag, n)
+    // Two replays of one session run in the order their start frames were sent.
+    assert.ok(log.indexOf('A1:end') < log.indexOf('A2:0'), 'A1 completes before A2 writes')
+    assert.ok(log.indexOf('A2:end') < log.lastIndexOf('B:99'), 'both replays of a go ahead of the rest of B')
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+
+  it('three switches in a row: the newest goes first, every replay still completes once', () => {
+    const ws = makeSocket()
+    const log = []
+    start(ws, log, 'A', 100, { bytes: BIG })
+    start(ws, log, 'B', 60, { preempt: true, bytes: BIG })
+    step(ws) // B running, A parked
+    assert.ok(entriesOf(log, 'B').length > 0 && replayLaneDepth(ws) === 2)
+    start(ws, log, 'C', 60, { preempt: true, bytes: BIG })
+    step(ws) // C running, B parked
+    assert.ok(entriesOf(log, 'C').length > 0 && replayLaneDepth(ws) === 3)
+    start(ws, log, 'D', 60, { preempt: true, bytes: BIG })
+    const bg = start(ws, log, 'bg', 10, { priority: REPLAY_LANE_PRIORITY.background })
+    runAll(ws)
+    for (const [tag, n] of [['A', 100], ['B', 60], ['C', 60], ['D', 60], ['bg', 10]]) assertWhole(log, tag, n)
+    const firstEndAfterD = ['A', 'B', 'C', 'D'].map((t) => [t, log.indexOf(`${t}:end`)]).sort((x, y) => x[1] - y[1])[0][0]
+    assert.equal(firstEndAfterD, 'D', 'the session opened last finishes first')
+    assert.ok(log.indexOf('bg:0') > log.indexOf('A:end'), 'a background replay waits behind every parked foreground one')
+    assert.equal(bg.done, 1)
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+
+  it('never steps a flush aside', () => {
+    const ws = makeSocket()
+    const log = []
+    start(ws, log, 'F', 100, { priority: REPLAY_LANE_PRIORITY.flush })
+    start(ws, log, 'B', 20, { preempt: true })
+    runAll(ws)
+    assert.ok(log.indexOf('F:end') < log.indexOf('B:0'), 'the post-auth backlog goes out first, whole')
+  })
+
+  it('a preempting job of the session that is running waits for it instead of parking it', () => {
+    const ws = makeSocket()
+    const log = []
+    start(ws, log, 'A1', 100, { sessionId: 'a' })
+    start(ws, log, 'A2', 20, { sessionId: 'a', preempt: true })
+    runAll(ws)
+    assert.ok(log.indexOf('A1:end') < log.indexOf('A2:0'))
+    assertWhole(log, 'A1', 100)
+  })
+
+  it('a parked job is never put behind a later job of its own session', () => {
+    const ws = makeSocket()
+    const log = []
+    start(ws, log, 'bgA', 100, { sessionId: 'a', priority: REPLAY_LANE_PRIORITY.background })
+    start(ws, log, 'fgA', 20, { sessionId: 'a' }) // a later, higher-priority replay of a
+    start(ws, log, 'B', 20, { sessionId: 'b', preempt: true })
+    runAll(ws)
+    assert.ok(log.indexOf('bgA:end') < log.indexOf('fgA:0'), `order: ${log.filter((l) => l.endsWith(':end')).join(',')}`)
+  })
+})
+
+describe('#9924 replay lane — a job started from another job\'s release', () => {
+  it('a job that throws when it starts is logged and released; the lane goes on and nothing is raised', () => {
+    const ws = makeSocket()
+    const ran = []
+    let releaseFirst
+    runInReplayLane(ws, {}, (r) => { releaseFirst = r })
+    runInReplayLane(ws, {}, () => { throw new Error('boom at start') })
+    runInReplayLane(ws, {}, (r) => { ran.push('third'); r() })
+    // releaseFirst runs inside the first job's finish / drain timer in production:
+    // a throw escaping it would be an uncaught exception from a timer.
+    assert.doesNotThrow(() => releaseFirst())
+    assert.deepEqual(ran, ['third'])
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+
+  it('a parked job that throws when it resumes is released too', () => {
+    const ws = makeSocket()
+    let releaseB
+    let ctlA
+    runInReplayLane(ws, { sessionId: 'a' }, (_r, ctl) => { ctlA = ctl })
+    runInReplayLane(ws, { sessionId: 'b', preempt: true }, (r) => { releaseB = r })
+    assert.equal(ctlA.shouldYield(), true)
+    // A parks with a continuation that throws when it runs.
+    assert.equal(ctlA.yield(() => { throw new Error('boom on resume') }), true)
+    const ran = []
+    runInReplayLane(ws, { sessionId: 'c', priority: REPLAY_LANE_PRIORITY.background }, (r) => { ran.push('c'); r() })
+    assert.doesNotThrow(() => releaseB())
+    assert.deepEqual(ran, ['c'])
+    assert.equal(replayLaneDepth(ws), 0)
   })
 })

@@ -15,7 +15,7 @@ import { allowsAutoAtAdmission, validateCwdAllowed, broadcastFocusChanged, resol
 import { scopeConversationsToClient, boundConversationId } from '../conversation-scope.js'
 import { isBoundClient, markConversationFrame } from '../environments/authority.js'
 import { ReadLimitError, ReadCancelledError, admissionFor } from '../utils/read-limiter.js'
-import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields } from '../ws-history.js'
+import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields, oversizedReplayPlaceholder } from '../ws-history.js'
 import { createLogger, loggerForSession } from '../logger.js'
 import { getProvider, resolveDaemonDefaultProvider, transcriptProviderOf } from '../providers.js'
 import { findLiveClaudeHolder as defaultFindLiveClaudeHolder, readLiveClaudeHolders as defaultReadLiveClaudeHolders, describeHolderHost } from '../conversation-owners.js'
@@ -674,6 +674,8 @@ async function handleRequestConversationTranscript(ws, client, msg, ctx) {
   // the client. Measured on the pre-fix code, a 30-entry fat transcript peaked
   // at 6,148,308 bytes buffered: 5.9x the eviction line.
   sendChunkedWithBackpressure(ws, messages, {
+    // #9924: an entry too large to ever write safely is replayed as a placeholder.
+    onOversize: (entry, bytes) => oversizedReplayPlaceholder(entry, bytes, conversationId),
     emit: (entry) => {
       send(ws, {
         type: 'message',
@@ -803,6 +805,8 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
     ? sessionManager.isSessionBusy(targetId)
     : false
   sendChunkedWithBackpressure(ws, fullHistory, {
+    // #9924: an entry too large to ever write safely is replayed as a placeholder.
+    onOversize: (entry, bytes) => oversizedReplayPlaceholder(entry, bytes, targetId),
     emit: (entry) => {
       if (entry.type === 'user_input' || entry.type === 'response' || entry.type === 'tool_use') {
         send(ws, {

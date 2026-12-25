@@ -20,7 +20,12 @@
  *  - background sessions get a bounded replay, and the session the client opens
  *    afterwards gets its full history (`switch_session`);
  *  - live frames still reach the socket while replays are queued;
- *  - a socket that closes mid-bootstrap gets no further writes.
+ *  - a socket that closes mid-bootstrap gets no further writes;
+ *  - the session list naming the ACTIVE session too (the app's first
+ *    `session_list` after a connect arrives before `session_switched`) never
+ *    replaces its full history with a tail;
+ *  - a session opened mid-bootstrap is replayed ahead of the rest of the
+ *    session it left (simulated time to its first entry and to its end).
  */
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
@@ -101,9 +106,15 @@ function jsonBytes(entries) {
   return entries.reduce((n, e) => n + JSON.stringify(e).length, 0)
 }
 
-/** A socket whose send buffer fills on `send` and empties only on `drain`. */
+/**
+ * A socket whose send buffer fills on `send` and empties only on `drain`. Each
+ * frame records the simulated time it was WRITTEN (`at`) and the time its last
+ * byte left the buffer (`deliveredAt`): what the phone sees, on a FIFO link.
+ */
 function makeSlowSocket() {
   const frames = []
+  let drained = 0
+  let nextUndelivered = 0
   const ws = {
     readyState: 1,
     bufferedAmount: 0,
@@ -117,14 +128,19 @@ function makeSlowSocket() {
       ws.bufferedAmount += data.length
       ws.totalBytes += data.length
       if (ws.bufferedAmount > ws.peakBuffered) ws.peakBuffered = ws.bufferedAmount
-      frames.push({ msg: JSON.parse(data), bufferedAfter: ws.bufferedAmount, bytes: data.length })
+      frames.push({ msg: JSON.parse(data), bufferedAfter: ws.bufferedAmount, bytes: data.length, at: Date.now(), endOffset: ws.totalBytes, deliveredAt: null })
     },
     close(code, reason) {
       ws.closes.push({ code, reason })
       ws.readyState = 3
     },
     drain(bytes) {
-      ws.bufferedAmount = Math.max(0, ws.bufferedAmount - bytes)
+      const n = Math.min(ws.bufferedAmount, bytes)
+      ws.bufferedAmount -= n
+      drained += n
+      while (nextUndelivered < frames.length && frames[nextUndelivered].endOffset <= drained) {
+        frames[nextUndelivered++].deliveredAt = Date.now() + STEP_MS
+      }
     },
   }
   return ws
@@ -225,11 +241,14 @@ function runUntil(ws, done, maxSteps = 200_000) {
   return steps
 }
 
-function connectAndSubscribe(h) {
+function connectAndSubscribe(h, { includeActive = false } = {}) {
   sendPostAuthInfo(h.historyCtx, h.ws)
-  // Both clients subscribe to every session but the active one on `session_list`.
-  const others = h.ids.filter((id) => id !== h.client.activeSessionId)
-  sessionHandlers.subscribe_sessions(h.ws, h.client, { type: 'subscribe_sessions', sessionIds: others }, h.handlerCtx)
+  // The mobile app subscribes to every session it is not showing on `session_list`
+  // (the dashboard sends no subscribe_sessions). On a cold connect its first
+  // `session_list` arrives before `session_switched`, so that list names the
+  // active session too (`includeActive`).
+  const ids = includeActive ? h.ids : h.ids.filter((id) => id !== h.client.activeSessionId)
+  sessionHandlers.subscribe_sessions(h.ws, h.client, { type: 'subscribe_sessions', sessionIds: ids }, h.handlerCtx)
 }
 
 describe('#9924 — connect bootstrap: 12 sessions x 1,000 entries over a 1 Mbit/s link', () => {
@@ -309,26 +328,93 @@ describe('#9924 — connect bootstrap: 12 sessions x 1,000 entries over a 1 Mbit
     assert.deepEqual(h.ws.closes, [])
   })
 
-  it('a switch made while background tails are still queued is replayed before them', () => {
+  it('a session opened mid-bootstrap is replayed ahead of the rest of the session it left', (t) => {
     const h = makeHarness()
     connectAndSubscribe(h)
     // Still inside the active session's full replay: every background tail is queued.
     runUntil(h.ws, () => h.ws.frames.filter((f) => f.msg.sessionId === h.ids[0] && typeof f.msg.historySeq === 'number').length >= 100)
     assert.ok(replayLaneDepth(h.ws) > 1, 'background replays are queued behind the active one')
     const target = h.ids[9]
+    const switchedAt = clock.now()
+    const before = h.ws.frames.length
     sessionHandlers.switch_session(h.ws, h.client, { type: 'switch_session', sessionId: target }, h.handlerCtx)
     runUntil(h.ws, () => replayLaneDepth(h.ws) === 0)
+    // Let every written byte reach the phone, so delivery times are known.
+    for (let i = 0; i < 2000 && h.ws.bufferedAmount > 0; i++) { h.ws.drain(DRAIN_BYTES_PER_STEP); clock.advance(STEP_MS) }
 
+    const after = h.ws.frames.slice(before)
+    const targetEntries = after.filter((f) => f.msg.sessionId === target && typeof f.msg.historySeq === 'number')
+    const switchEnd = after.filter((f) => f.msg.type === 'history_replay_end' && f.msg.sessionId === target).at(-1)
+    const activeEnd = h.ws.frames.find((f) => f.msg.type === 'history_replay_end' && f.msg.sessionId === h.ids[0])
+    const firstWrittenMs = targetEntries[0].at - switchedAt
+    const firstDeliveredMs = targetEntries[0].deliveredAt - switchedAt
+    const endWrittenMs = switchEnd.at - switchedAt
+    const endDeliveredMs = switchEnd.deliveredAt - switchedAt
+    const activeLeft = h.histories.get(h.ids[0]).length - h.ws.frames.slice(0, before).filter((f) => f.msg.sessionId === h.ids[0] && typeof f.msg.historySeq === 'number').length
+    t.diagnostic(`switch mid-bootstrap: first entry written +${firstWrittenMs} ms, delivered +${firstDeliveredMs} ms; end written +${endWrittenMs} ms, delivered +${endDeliveredMs} ms; target ${targetEntries.length} entries; the active session had ${activeLeft} entries left and ended at +${activeEnd.at - switchedAt} ms`)
+
+    // The opened session does not wait for the rest of the one it left: it is
+    // written at the active replay's next chunk boundary, and ends before that
+    // replay resumes.
+    assert.ok(firstWrittenMs <= 1000, `first entry of the opened session written ${firstWrittenMs} ms after the switch`)
+    // Delivery also waits for what was already in the buffer (at most the pause
+    // threshold plus one chunk, about 2.5 s at 1 Mbit/s).
+    assert.ok(firstDeliveredMs <= 3000, `first entry of the opened session delivered ${firstDeliveredMs} ms after the switch`)
+    assert.ok(switchEnd.at < activeEnd.at, 'the opened session ends before the session it left resumes')
     const entrySessions = h.ws.frames.filter((f) => typeof f.msg.historySeq === 'number').map((f) => f.msg.sessionId)
     const runs = entrySessions.filter((sid, i) => i === 0 || entrySessions[i - 1] !== sid)
-    // Active first, then the opened session (its queued tail promoted ahead of its
-    // full replay, so the two run in the order their start frames were sent), then the rest.
-    assert.deepEqual(runs.slice(0, 2), [h.ids[0], target], `order: ${runs.join(',')}`)
+    // Active (part), then the opened session (its queued tail promoted ahead of its
+    // full replay, so the two run in the order their start frames were sent), then
+    // the rest of the active session, then the other background tails.
+    assert.deepEqual(runs.slice(0, 3), [h.ids[0], target, h.ids[0]], `order: ${runs.join(',')}`)
     const targetStarts = h.ws.frames.filter((f) => f.msg.type === 'history_replay_start' && f.msg.sessionId === target).map((f) => f.msg.fullHistory)
     const targetEnds = h.ws.frames.filter((f) => f.msg.type === 'history_replay_end' && f.msg.sessionId === target)
     assert.equal(targetStarts.length, 2, 'tail start, then the switch replay start')
     assert.equal(targetEnds.length, 2, 'each start is ended')
+    // The active session's replay was parked, not restarted or cut: every entry once, in order.
+    const activeSeqs = h.ws.frames.filter((f) => f.msg.sessionId === h.ids[0] && typeof f.msg.historySeq === 'number').map((f) => f.msg.historySeq)
+    assert.deepEqual(activeSeqs, h.histories.get(h.ids[0]).map((e) => e._seq))
+    assert.equal(h.ws.frames.filter((f) => f.msg.type === 'history_replay_end' && f.msg.sessionId === h.ids[0]).length, 1)
     assert.deepEqual(h.ws.closes, [])
+  })
+
+  it('a session list naming the active session never replaces its full history with a tail', () => {
+    // After the active replay has ended, and while it is still running.
+    for (const settleFirst of [true, false]) {
+      const h = makeHarness()
+      sendPostAuthInfo(h.historyCtx, h.ws)
+      if (settleFirst) runUntil(h.ws, () => endsFor(h.ws).has(h.ids[0]) && replayLaneDepth(h.ws) === 0)
+      else assert.ok(replayLaneDepth(h.ws) >= 1, 'the active replay is still running')
+      sessionHandlers.subscribe_sessions(h.ws, h.client, { type: 'subscribe_sessions', sessionIds: h.ids }, h.handlerCtx)
+      runUntil(h.ws, () => endsFor(h.ws).size === SESSIONS && replayLaneDepth(h.ws) === 0)
+      const active = h.ids[0]
+      const starts = h.ws.frames.filter((f) => f.msg.type === 'history_replay_start' && f.msg.sessionId === active)
+      assert.equal(starts.length, 1, `settleFirst=${settleFirst}: the active session is replayed once, on connect`)
+      assert.equal(starts[0].msg.fullHistory, true)
+      const seqs = h.ws.frames.filter((f) => f.msg.sessionId === active && typeof f.msg.historySeq === 'number').map((f) => f.msg.historySeq)
+      assert.deepEqual(seqs, h.histories.get(active).map((e) => e._seq), `settleFirst=${settleFirst}: every entry once`)
+      assert.ok(h.client.subscribedSessionIds.has(active), 'still subscribed')
+      assert.deepEqual(h.ws.closes, [])
+    }
+  })
+
+  it('a session opened earlier on this connection and subscribed again later gets a full rebuild, never a tail', () => {
+    const h = makeHarness()
+    connectAndSubscribe(h)
+    runUntil(h.ws, () => endsFor(h.ws).size === SESSIONS && replayLaneDepth(h.ws) === 0)
+    const opened = h.ids[3]
+    sessionHandlers.switch_session(h.ws, h.client, { type: 'switch_session', sessionId: opened }, h.handlerCtx)
+    sessionHandlers.switch_session(h.ws, h.client, { type: 'switch_session', sessionId: h.ids[0] }, h.handlerCtx)
+    runUntil(h.ws, () => replayLaneDepth(h.ws) === 0)
+    h.client.subscribedSessionIds.delete(opened) // unsubscribed meanwhile
+    const before = h.ws.frames.length
+    sessionHandlers.subscribe_sessions(h.ws, h.client, { type: 'subscribe_sessions', sessionIds: [opened] }, h.handlerCtx)
+    runUntil(h.ws, () => replayLaneDepth(h.ws) === 0)
+    const after = h.ws.frames.slice(before)
+    const start = after.find((f) => f.msg.type === 'history_replay_start' && f.msg.sessionId === opened)
+    assert.equal(start.msg.fullHistory, true)
+    const seqs = after.filter((f) => f.msg.sessionId === opened && typeof f.msg.historySeq === 'number').map((f) => f.msg.historySeq)
+    assert.deepEqual(seqs, h.histories.get(opened).map((e) => e._seq), 'the whole retained history, not the newest entries')
   })
 
   it('live frames reach the socket while replays are queued', () => {
@@ -367,9 +453,18 @@ describe('#9924 — connect bootstrap: 12 sessions x 1,000 entries over a 1 Mbit
     t.diagnostic(`reduced bootstrap bytes=${reduced.ws.totalBytes} (normal ${full.ws.totalBytes})`)
 
     assert.equal(reduced.client._reducedBootstrap, true)
-    const activeEntries = reduced.ws.frames.filter((f) => f.msg.sessionId === reduced.ids[0] && typeof f.msg.historySeq === 'number')
-    assert.ok(activeEntries.length <= BOUNDED_REPLAY_LIMITS.reducedForeground.entries, `active session sent ${activeEntries.length} entries`)
-    assert.ok(reduced.ws.totalBytes < full.ws.totalBytes / 4, `reduced ${reduced.ws.totalBytes} vs normal ${full.ws.totalBytes}`)
+    assert.equal(full.client._reducedBootstrap, undefined)
+    // The active session is NOT cut: the person is looking at it.
+    const activeSeqs = reduced.ws.frames.filter((f) => f.msg.sessionId === reduced.ids[0] && typeof f.msg.historySeq === 'number').map((f) => f.msg.historySeq)
+    assert.deepEqual(activeSeqs, reduced.histories.get(reduced.ids[0]).map((e) => e._seq), 'the active session is replayed in full')
+    // Background tails are smaller.
+    const bgBytes = (h) => h.ws.frames.filter((f) => f.msg.sessionId !== h.ids[0] && typeof f.msg.historySeq === 'number').reduce((n, f) => n + f.bytes, 0)
+    for (const id of reduced.ids.slice(1)) {
+      const n = reduced.ws.frames.filter((f) => f.msg.sessionId === id && typeof f.msg.historySeq === 'number').length
+      assert.ok(n >= 1 && n <= BOUNDED_REPLAY_LIMITS.reducedBackground.entries, `${id}: ${n} entries in a reduced tail`)
+    }
+    assert.ok(bgBytes(reduced) < bgBytes(full) / 2, `reduced background bytes ${bgBytes(reduced)} vs normal ${bgBytes(full)}`)
+    assert.ok(reduced.ws.totalBytes < full.ws.totalBytes, `reduced ${reduced.ws.totalBytes} vs normal ${full.ws.totalBytes}`)
     assert.deepEqual(reduced.ws.closes, [])
   })
 
@@ -394,7 +489,10 @@ describe('#9924 — connect bootstrap: 12 sessions x 1,000 entries over a 1 Mbit
     sessionHandlers.subscribe_sessions(h.ws, h.client, { type: 'subscribe_sessions', sessionIds: [sid] }, h.handlerCtx)
     runUntil(h.ws, () => replayLaneDepth(h.ws) === 0)
     const again = h.ws.frames.slice(before).find((f) => f.msg.type === 'history_replay_start' && f.msg.sessionId === sid)
-    assert.equal(again.msg.fullHistory, true, 'a second replay of the session on this connection is a full rebuild (tail)')
+    assert.equal(again.msg.fullHistory, true, 'a second replay of the session on this connection is a full rebuild')
+    // Not a tail: the cursor delta made the client's copy whole, and a tail would replace it.
+    const againSeqs = h.ws.frames.slice(before).filter((f) => f.msg.sessionId === sid && typeof f.msg.historySeq === 'number').map((f) => f.msg.historySeq)
+    assert.deepEqual(againSeqs, h.histories.get(sid).map((e) => e._seq))
   })
 })
 

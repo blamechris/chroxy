@@ -588,15 +588,19 @@ function handleSubscribeSessions(ws, client, msg, ctx) {
   })
   for (const sid of newlySubscribed) {
     ctx.transport.sendSessionInfo(ws, sid)
-    // #9924 — a BACKGROUND replay, bounded: the client subscribes to every
+    // #9924 — a BACKGROUND replay, bounded: the mobile app subscribes to every
     // session it is not showing on each `session_list`, and a full replay of
     // each one is what evicted a phone on a slow tunnel in a loop. It gets the
     // auth-time cursor delta (only on the session's first replay this
     // connection, so no live frame can have outrun the cursor) or a full rebuild
     // of the newest entries, which replaces whatever stale state it held, the
     // same authoritative replace the old forced full replay gave. Opening the
-    // session (`switch_session` above) replays it in full. Same gates as before:
-    // only sessions that passed the bound-session check above reach here.
+    // session (`switch_session` above) replays it in full. Never a tail for a
+    // session this socket already holds in full: the app's first `session_list`
+    // after a connect arrives before `session_switched`, so this list can name
+    // the ACTIVE session, and `replayHistory` sends that one nothing (or its
+    // ordinary foreground replay) instead. Same gates as before: only sessions
+    // that passed the bound-session check above reach here.
     ctx.transport.replayHistory(ws, sid, { background: true })
   }
 }

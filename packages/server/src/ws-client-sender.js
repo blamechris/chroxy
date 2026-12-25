@@ -4,6 +4,8 @@ import { metrics } from './metrics.js'
 /** Backpressure thresholds (bytes) */
 const WARN_THRESHOLD = 64 * 1024    // 64KB — log warning
 const EVICT_THRESHOLD = 1024 * 1024 // 1MB — close stale client
+// #9924: the replay loop (ws-history.js) sizes its largest single frame against it.
+export const CLIENT_EVICT_THRESHOLD = EVICT_THRESHOLD
 
 /** Minimum interval between backpressure warnings per client (ms) */
 const WARN_THROTTLE_MS = 30_000
