@@ -136,6 +136,17 @@ describe('conversation-search', () => {
       assert.equal(hits[0].preview, 'first real prompt')
     })
 
+    it('previews what the person typed for a pasted turn and a skills listing, and still finds the paste text (#9923)', async () => {
+      const str = (content) => JSON.stringify({ type: 'user', cwd: '/test', message: { content } })
+      await writeFile(join(projectDir, 'paste.jsonl'), [
+        str('# User skills\nThe following skills are available:\n- a: does a'),
+        str('<pasted_content id="2ab6">Why is the narwhal slow?</pasted_content>'),
+      ].join('\n'))
+      const hits = await searchConversations('narwhal', { projectsDir: tmpDir })
+      assert.equal(hits.length, 1)
+      assert.equal(hits[0].preview, 'Why is the narwhal slow?')
+    })
+
     it('still finds a prompt that only mentions a tag mid-text', async () => {
       await writeFile(join(projectDir, 'mention.jsonl'), JSON.stringify({ type: 'user', cwd: '/test', message: { content: 'why does <system-reminder> keep appearing wombat' } }))
       const hits = await searchConversations('wombat', { projectsDir: tmpDir })

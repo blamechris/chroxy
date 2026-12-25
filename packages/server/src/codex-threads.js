@@ -28,7 +28,7 @@ import { codexHomeDir } from './codex-model-catalog.js'
 import { readContainedBytes } from './utils/regular-file.js'
 import { runWithConcurrency } from './utils/concurrency.js'
 import { assertSafeArgvValue } from './utils/argv-safety.js'
-import { stripInjectedBlocks } from './jsonl-reader.js'
+import { isInjectedHeading, stripInjectedBlocks, unwrapPastedContent } from './jsonl-reader.js'
 
 const THREAD_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const ROLLOUT_RE = /^rollout-.*\.jsonl$/
@@ -97,10 +97,14 @@ function userTextOf(rec) {
   for (const c of p.content) {
     if (c?.type !== 'input_text' || typeof c.text !== 'string') continue
     // #9546: injected `<system-reminder>`-style blocks are removed first, so a
-    // reminder in front of the typed text does not hide it.
-    const text = stripInjectedBlocks(c.text)
+    // reminder in front of the typed text does not hide it. #9923: a
+    // `<pasted_content>` wrapper is unwrapped, through the same helper the
+    // Claude previews use.
+    const stripped = stripInjectedBlocks(c.text)
     // Codex injects AGENTS.md and environment context as user-role messages.
-    if (!text || text.startsWith('<') || text.startsWith('# AGENTS.md instructions')) continue
+    if (!stripped || (stripped.startsWith('<') && !stripped.startsWith('<pasted_content')) || isInjectedHeading(stripped)) continue
+    const text = unwrapPastedContent(stripped)
+    if (!text) continue
     return text.replace(/\s+/g, ' ').slice(0, PREVIEW_MAX_CHARS)
   }
   return null

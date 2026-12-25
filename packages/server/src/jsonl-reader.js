@@ -267,14 +267,68 @@ export function stripInjectedBlocks(text) {
   return text.slice(0, INJECTED_SCAN_CHARS).replace(INJECTED_BLOCK_RE, '').trim()
 }
 
+// Harness sections injected as a user turn with no wrapper tag (#9923). Only a
+// heading line with an unambiguous machine-written shape is matched, anchored at
+// the start of the turn; a user's own `# My plan` is never touched.
+const INJECTED_HEADING_RES = [
+  // Skills listing: `# User skills`, then the harness's "The following ..." intro.
+  /^# User skills[ \t]*\r?\n\s*The following\b/,
+  // Codex's injected AGENTS.md section.
+  /^# AGENTS\.md instructions\b/,
+]
+
+/** True when `text` starts with a harness-injected section that no person typed. */
+export function isInjectedHeading(text) {
+  return INJECTED_HEADING_RES.some((re) => re.test(text))
+}
+
+// `<pasted_content …>` / `</pasted_content>`, attributes in any order. `[^<>]*`
+// cannot run past the next `<`, so a failed match costs only the distance to it
+// and a scan of the whole text stays linear.
+const PASTE_TAG_RE = /<(\/?)pasted_content(?:\s[^<>]*)?>/g
+
+/**
+ * The person's words from a turn that may contain `<pasted_content>` wrappers
+ * (#9923). Unlike injected blocks a paste is the person's own text, so the
+ * wrapper tags are dropped and the content kept. Text outside any paste wins
+ * when there is some; a turn that is only paste yields the pasted text. Nested
+ * and multiple pastes are handled; an unclosed one runs to the end of the text.
+ * A stray closing tag is dropped. Single linear pass.
+ * @param {string} text
+ * @returns {string} the unwrapped text, trimmed
+ */
+export function unwrapPastedContent(text) {
+  if (!text.includes('pasted_content')) return text.trim()
+  const outside = []
+  const inside = []
+  let depth = 0
+  let last = 0
+  const emit = (to) => {
+    const seg = text.slice(last, to).trim()
+    if (seg) (depth > 0 ? inside : outside).push(seg)
+  }
+  PASTE_TAG_RE.lastIndex = 0
+  let m
+  while ((m = PASTE_TAG_RE.exec(text)) !== null) {
+    emit(m.index)
+    if (m[1]) depth = Math.max(0, depth - 1)
+    else depth++
+    last = m.index + m[0].length
+  }
+  emit(text.length)
+  const kept = outside.length > 0 ? outside : inside
+  return kept.join(' ').trim()
+}
+
 /**
  * The text a person typed in `raw`, or null when nothing is left once injected
- * blocks are removed (or an unclosed injected block starts what remains).
+ * blocks are removed (or an unclosed injected block, or an injected heading
+ * section, starts what remains). Pasted-content wrappers are unwrapped.
  */
-function typedTextOf(raw) {
-  const text = stripInjectedBlocks(raw)
-  if (!text || MACHINE_PROSE_PREFIXES.some((p) => text.startsWith(p))) return null
-  return text
+export function typedTextOf(raw) {
+  const text = stripInjectedBlocks(raw).replace(/\r\n/g, '\n')
+  if (!text || MACHINE_PROSE_PREFIXES.some((p) => text.startsWith(p)) || isInjectedHeading(text)) return null
+  return unwrapPastedContent(text) || null
 }
 
 /**

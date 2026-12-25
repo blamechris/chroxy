@@ -69,6 +69,16 @@ describe('codex-threads (#9527)', () => {
       assert.deepEqual([byId.get(T1), byId.get(T2)], ['Port the parser', 'Second block is the typed one'])
     })
 
+    it('unwraps a <pasted_content> message and skips an injected AGENTS.md section (#9923)', async () => {
+      const msg = (text) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } })
+      rollout(['2026', '12', '04'], 'rollout-p1.jsonl', { id: T1, cwd: '/work/p1' }, { extraLines: [
+        msg('# AGENTS.md instructions for /work/p1\n\nbe nice'),
+        msg('<pasted_content id="2ab6">Port the parser</pasted_content>'),
+      ] })
+      const rows = await scanCodexThreads({ codexHome: home })
+      assert.deepEqual(rows.map(r => r.preview), ['Port the parser'])
+    })
+
     it('lists a thread id lowercased', async () => {
       rollout(['2026', '12', '04'], 'rollout-up.jsonl', { id: T1.toUpperCase(), cwd: '/work/up' })
       assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.conversationId), [T1])

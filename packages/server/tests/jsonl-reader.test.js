@@ -964,5 +964,68 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
       assert.equal(promptPreview({ type: 'user' }), null)
       assert.equal(promptPreview(null), null)
     })
+
+    describe('what the person typed, not wrappers or injected sections (#9923)', () => {
+      const SKILLS = '# User skills\nThe following skills are available for use:\n- a: does a\n- b: does b'
+      const cases = [
+        // [name, content, expected]
+        ['paste only: tags dropped, pasted text kept', '<pasted_content id="2ab6"> Review this diff</pasted_content>', 'Review this diff'],
+        ['paste only, second issue example', '<pasted_content id="0e1a">Q: why?\nA: because</pasted_content>', 'Q: why?\nA: because'],
+        ['typed text before the paste wins', 'Fix this: <pasted_content id="1">stack trace here</pasted_content>', 'Fix this:'],
+        ['typed text around the paste wins', 'Look <pasted_content id="1">TRACE</pasted_content> please', 'Look please'],
+        ['attributes in any order', '<pasted_content kind="text" id="9" >body</pasted_content>', 'body'],
+        ['no attributes', '<pasted_content>body</pasted_content>', 'body'],
+        ['multiple pastes only', '<pasted_content id="1">one</pasted_content>\n<pasted_content id="2">two</pasted_content>', 'one two'],
+        ['nested pastes', '<pasted_content id="1">outer <pasted_content id="2">inner</pasted_content> tail</pasted_content>', 'outer inner tail'],
+        ['unclosed paste runs to the end', '<pasted_content id="1">never closed', 'never closed'],
+        ['unclosed paste after typed text', 'Hi <pasted_content id="1">never closed', 'Hi'],
+        ['stray closing tag dropped', 'Hello</pasted_content> there', 'Hello there'],
+        ['empty paste is nothing', '<pasted_content id="1"></pasted_content>', null],
+        ['CRLF normalised', '<pasted_content id="1">a\r\nb</pasted_content>', 'a\nb'],
+        ['paste inside an injected block is removed with it', '<system-reminder><pasted_content>x</pasted_content></system-reminder>', null],
+        ['HTML-like text that is not the wrapper is left alone', 'use <pasted_contents> and <div id="x">hi</div>', 'use <pasted_contents> and <div id="x">hi</div>'],
+        ['near-miss tag name is left alone', '<pasted_content_x id="1">hi</pasted_content_x>', '<pasted_content_x id="1">hi</pasted_content_x>'],
+        ['tag-like text with no closing > is left alone', 'a <pasted_content id="1" b', 'a <pasted_content id="1" b'],
+        ['skills listing is skipped', SKILLS, null],
+        ['skills listing with CRLF is skipped', SKILLS.replace(/\n/g, '\r\n'), null],
+        ['AGENTS.md section is skipped', '# AGENTS.md instructions for /x\n\nbe nice', null],
+        ['a user heading that merely starts similarly is kept', '# User skills matrix for my team', '# User skills matrix for my team'],
+        ['an ordinary user heading is kept', '# My plan\nstep one', '# My plan\nstep one'],
+        ['a skills heading mid-text is kept', 'see\n# User skills\nThe following', 'see\n# User skills\nThe following'],
+      ]
+      for (const [name, content, expected] of cases) {
+        it(name, () => assert.equal(promptPreview(user(content)), expected))
+      }
+
+      it('also unwraps text-block arrays', () => {
+        assert.equal(promptPreview(user([{ type: 'text', text: '<pasted_content id="1">from a block</pasted_content>' }])), 'from a block')
+      })
+
+      it('cuts to 200 characters AFTER cleaning, so a tag at the cut cannot leak half-open', () => {
+        const typed = 'w'.repeat(195)
+        const out = promptPreview(user(`${typed} <pasted_content id="2ab6">${'p'.repeat(300)}</pasted_content>`))
+        assert.equal(out, typed)
+        const only = promptPreview(user(`<pasted_content id="2ab6">${'p'.repeat(300)}</pasted_content>`))
+        assert.equal(only, 'p'.repeat(200))
+        assert.ok(!only.includes('<'))
+      })
+
+      it('is linear on adversarial 1 MB input', () => {
+        const attack = [
+          '<pasted_content '.repeat(65536),
+          '<pasted_content>'.repeat(65536),
+          '</pasted_content>'.repeat(65536),
+          '<pasted_content id="' + 'a'.repeat(1024 * 1024),
+          '<system-reminder>'.repeat(65536),
+          '<pasted_content a="<'.repeat(65536),
+        ]
+        for (const input of attack) {
+          assert.ok(input.length >= 1024 * 1024)
+          const t0 = performance.now()
+          promptPreview(user(input))
+          assert.ok(performance.now() - t0 < 2000, `took ${performance.now() - t0}ms`)
+        }
+      })
+    })
   })
 })
