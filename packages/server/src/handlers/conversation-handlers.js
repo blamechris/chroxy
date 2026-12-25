@@ -15,7 +15,7 @@ import { allowsAutoAtAdmission, validateCwdAllowed, broadcastFocusChanged, resol
 import { scopeConversationsToClient, boundConversationId } from '../conversation-scope.js'
 import { isBoundClient, markConversationFrame } from '../environments/authority.js'
 import { ReadLimitError, ReadCancelledError, admissionFor } from '../utils/read-limiter.js'
-import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields, oversizedReplayPlaceholder } from '../ws-history.js'
+import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields, oversizedReplayPlaceholder, noteSessionReplayed } from '../ws-history.js'
 import { createLogger, loggerForSession } from '../logger.js'
 import { getProvider, resolveDaemonDefaultProvider, transcriptProviderOf } from '../providers.js'
 import { findLiveClaudeHolder as defaultFindLiveClaudeHolder, readLiveClaudeHolders as defaultReadLiveClaudeHolders, describeHolderHost } from '../conversation-owners.js'
@@ -674,7 +674,10 @@ async function handleRequestConversationTranscript(ws, client, msg, ctx) {
   // the client. Measured on the pre-fix code, a 30-entry fat transcript peaked
   // at 6,148,308 bytes buffered: 5.9x the eviction line.
   sendChunkedWithBackpressure(ws, messages, {
-    // #9924: an entry too large to ever write safely is replayed as a placeholder.
+    // #9924 R2: keyed by the id its frames carry in `sessionId`, so two transcript
+    // replays of one conversation end in the order they started.
+    laneKey: conversationId,
+    // #9924: an entry too large to ever write safely is replayed in reduced form.
     onOversize: (entry, bytes) => oversizedReplayPlaceholder(entry, bytes, conversationId),
     emit: (entry) => {
       send(ws, {
@@ -792,6 +795,9 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
   // `latestSeq: 0` is a real seq the client would happily record.
   const seqFrame = latestSeq === undefined ? {} : { latestSeq }
 
+  // #9924 R4: a full rebuild of a live session, so a later `subscribe_sessions` on
+  // this connection must not send a bounded tail that would replace it.
+  noteSessionReplayed(client, targetId, { full: true })
   send(ws, { type: 'history_replay_start', sessionId: targetId, truncated, fullHistory: true, ...seqFrame })
 
   // #7460 — the SAME chunk + bufferedAmount loop replayHistory uses, from the
@@ -805,7 +811,11 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
     ? sessionManager.isSessionBusy(targetId)
     : false
   sendChunkedWithBackpressure(ws, fullHistory, {
-    // #9924: an entry too large to ever write safely is replayed as a placeholder.
+    // #9924 R2: this replay's session, so it keeps its place among the other
+    // replays of the same session on this socket (a later switch replay of it
+    // waits for this one to end, as their start frames say).
+    laneKey: targetId,
+    // #9924: an entry too large to ever write safely is replayed in reduced form.
     onOversize: (entry, bytes) => oversizedReplayPlaceholder(entry, bytes, targetId),
     emit: (entry) => {
       if (entry.type === 'user_input' || entry.type === 'response' || entry.type === 'tool_use') {

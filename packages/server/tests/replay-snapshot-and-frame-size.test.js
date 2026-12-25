@@ -7,12 +7,13 @@
  *    is at capacity, so an offset into the live ring would skip entries the
  *    client is missing, re-send ones it has, and the end frame's `latestSeq`
  *    would move the client's cursor past the gap for good. Entries recorded
- *    after planning reach a subscribed client as live frames instead.
+ *    after planning are sent by the catch-up before the end frame (R6), selected
+ *    by seq, and the end frame's `latestSeq` covers them.
  *  - FRAME SIZE: `estimateFrameBytes` must be an upper bound on what the REAL
  *    encrypted sender writes (multi-byte text, emoji and JSON escapes included),
  *    and an entry too large to write under the limit even onto a drained buffer
- *    is replayed as a small placeholder of the same type and seq, so it cannot
- *    evict the client on every reconnect.
+ *    is replayed REDUCED (same type, ids, seq and structure, long text cut), so
+ *    it cannot evict the client on every reconnect.
  *
  * Time is virtual; synthetic fixtures only.
  */
@@ -120,9 +121,9 @@ describe('#9924 — a queued replay delivers exactly what it planned', () => {
     for (let i = 0; i < 8; i++) h.record('B')
     drain(h)
     assert.equal(replayLaneDepth(h.ws), 0)
-    assert.deepEqual(seqsOf(h.frames, 'B'), range(196, 200), 'the client gets exactly what it was missing at planning: no gap, no duplicate')
+    assert.deepEqual(seqsOf(h.frames, 'B'), range(196, 208), 'what it was missing at planning, then the catch-up of what was recorded while it waited: no gap, no duplicate')
     const end = h.frames.find((f) => f.type === 'history_replay_end' && f.sessionId === 'B')
-    assert.equal(end.latestSeq, 200, 'the cursor it adopts matches what was sent; 201-208 reach it live')
+    assert.equal(end.latestSeq, 208, 'the cursor it adopts matches what was sent')
   })
 
   it('a full replay whose ring shifts while it is still being paced sends its planned entries once each', () => {
@@ -131,8 +132,8 @@ describe('#9924 — a queued replay delivers exactly what it planned', () => {
     assert.ok(replayLaneDepth(h.ws) === 1, 'A is mid-replay, parked on the slow link')
     for (let i = 0; i < 30; i++) h.record('A')
     drain(h)
-    assert.deepEqual(seqsOf(h.frames, 'A'), range(1, 200), 'every planned entry once, in order')
-    assert.equal(h.frames.find((f) => f.type === 'history_replay_end' && f.sessionId === 'A').latestSeq, 200)
+    assert.deepEqual(seqsOf(h.frames, 'A'), range(1, 230), 'every planned entry once, in order, then the 30 recorded meanwhile')
+    assert.equal(h.frames.find((f) => f.type === 'history_replay_end' && f.sessionId === 'A').latestSeq, 230)
   })
 
   it('sendChunkedWithBackpressure snapshots the slice it is handed (a later change to the array is not sent)', () => {
@@ -192,7 +193,7 @@ describe('#9924 — estimateFrameBytes is an upper bound on the real encrypted f
   }
 })
 
-describe('#9924 — an entry too large to ever send is replayed as a placeholder', () => {
+describe('#9924 — an entry too large to ever send is replayed reduced', () => {
   let clock
   let warnings
   const listener = (e) => { if (e.level === 'warn') warnings.push(e.message) }
@@ -213,8 +214,8 @@ describe('#9924 — an entry too large to ever send is replayed as a placeholder
       { type: 'message', messageType: 'response', content: '巨'.repeat(400_000), messageId: 'm-huge', _seq: 2, timestamp: 2 },
       { type: 'tool_start', messageId: 'toolu_9', toolUseId: 'toolu_9', tool: 'Write', input: { content: 'é'.repeat(600_000) }, _seq: 3, timestamp: 3 },
       { type: 'tool_result', toolUseId: 'toolu_9', result: '\u0001'.repeat(200_000), truncated: false, isError: true, _seq: 4, timestamp: 4 },
-      // Large but sendable: written whole.
-      { type: 'message', messageType: 'response', content: 'a'.repeat(600_000), messageId: 'm-big-ok', _seq: 5, timestamp: 5 },
+      // Large but sendable (about 400 KB estimated, under half the eviction limit): written whole.
+      { type: 'message', messageType: 'response', content: 'a'.repeat(300_000), messageId: 'm-big-ok', _seq: 5, timestamp: 5 },
       { type: 'message', messageType: 'response', content: 'done', messageId: 'm-6', _seq: 6, timestamp: 6 },
     ]
   }
@@ -245,24 +246,27 @@ describe('#9924 — an entry too large to ever send is replayed as a placeholder
       assert.equal(tool.type, 'tool_start')
       assert.equal(tool.toolUseId, 'toolu_9')
       assert.equal(tool.tool, 'Write')
-      assert.equal(tool.input, null)
+      assert.equal(typeof tool.input?.content, 'string', 'the input keeps its shape')
+      assert.ok(tool.input.content.length < 10_000, 'with its long text cut')
       const result = bySeq.get(4)
       assert.equal(result.type, 'tool_result')
       assert.equal(result.toolUseId, 'toolu_9')
       assert.equal(result.isError, true)
       assert.equal(result.truncated, true)
       assert.match(result.result, /^\[Not replayed/)
-      assert.equal(bySeq.get(5).content.length, 600_000, 'a large entry that fits is sent whole')
+      assert.equal(bySeq.get(5).content.length, 300_000, 'a large entry that fits is sent whole')
       const end = h.frames.find((f) => f.type === 'history_replay_end' && f.sessionId === 'S')
       assert.equal(end.latestSeq, 6)
       assert.equal(end.incomplete, undefined)
     }
-    assert.equal(warnings.filter((w) => /replayed a placeholder instead/.test(w)).length, 6, '3 per replay, each logged')
+    assert.equal(warnings.filter((w) => /replayed it reduced/.test(w)).length, 6, '3 per replay, each logged')
   })
 
-  it('the limit leaves room for the resume threshold under the 1 MB eviction limit', () => {
-    assert.ok(REPLAY_MAX_ENTRY_WIRE_BYTES < 1024 * 1024 - 32 * 1024)
-    const fits = { type: 'message', messageType: 'response', content: 'a'.repeat(600_000), _seq: 1 }
+  it('the limit is half the 1 MB eviction limit, leaving the other half for unpaced frames (R7)', () => {
+    assert.equal(REPLAY_MAX_ENTRY_WIRE_BYTES, 512 * 1024)
+    const fits = { type: 'message', messageType: 'response', content: 'a'.repeat(300_000), _seq: 1 }
     assert.ok(estimateFrameBytes(fits) <= REPLAY_MAX_ENTRY_WIRE_BYTES)
+    const over = { type: 'message', messageType: 'response', content: 'a'.repeat(400_000), _seq: 1 }
+    assert.ok(estimateFrameBytes(over) > REPLAY_MAX_ENTRY_WIRE_BYTES, 'a 400 KB reply is replayed reduced')
   })
 })

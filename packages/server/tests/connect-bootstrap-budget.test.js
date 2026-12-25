@@ -30,7 +30,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { createClientSender } from '../src/ws-client-sender.js'
-import { sendPostAuthInfo, sendSessionInfo, replayHistory, planBoundedReplay, BOUNDED_REPLAY_LIMITS } from '../src/ws-history.js'
+import { sendPostAuthInfo, sendSessionInfo, replayHistory, planBoundedReplay, BOUNDED_REPLAY_LIMITS, TAIL_HISTORY_SEQ_BASE } from '../src/ws-history.js'
 import { replayLaneDepth } from '../src/replay-lane.js'
 import { evictionBackoffKey } from '../src/eviction-backoff.js'
 import { sessionHandlers } from '../src/handlers/session-handlers.js'
@@ -176,6 +176,8 @@ function makeHarness({ reducedStrikes = 0, cursors } = {}) {
     id: 'phone-1',
     authenticated: true,
     isPrimaryToken: false,
+    // A paired phone: a credential the eviction backoff can key on (R11).
+    pairingCredential: 'pairing-token-phone',
     activeSessionId: null,
     subscribedSessionIds: new Set(),
     encryptionPending: false,
@@ -294,10 +296,12 @@ describe('#9924 — connect bootstrap: 12 sessions x 1,000 entries over a 1 Mbit
       assert.equal(start.msg.fullHistory, true, `${id}: a background tail is a full rebuild, so the client replaces its stale state`)
       assert.equal(start.msg.truncated, true, `${id}: a tail says older entries were left out`)
       assert.ok(entries.length >= 1 && entries.length <= BOUNDED_REPLAY_LIMITS.background.entries, `${id}: ${entries.length} entries replayed`)
-      assert.equal(seqs.at(-1), latest, `${id}: the tail ends at the newest entry`)
+      // R5: a tail's seqs are raised into the tail range, so the cursor the client
+      // keeps afterwards always gets a full replay from the server.
+      assert.equal(seqs.at(-1), latest + TAIL_HISTORY_SEQ_BASE, `${id}: the tail ends at the newest entry`)
       assert.deepEqual(seqs, [...seqs].sort((a, b) => a - b), `${id}: in order`)
       const end = h.ws.frames.find((f) => f.msg.type === 'history_replay_end' && f.msg.sessionId === id)
-      assert.equal(end.msg.latestSeq, latest, `${id}: the end frame carries the cursor to adopt`)
+      assert.equal(end.msg.latestSeq, latest + TAIL_HISTORY_SEQ_BASE, `${id}: the end frame's cursor is in the tail range`)
     }
   })
 

@@ -10,7 +10,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { runInReplayLane, replayLaneDepth, estimateFrameBytes, REPLAY_LANE_PRIORITY } from '../src/replay-lane.js'
+import { runInReplayLane, replayLaneDepth, estimateFrameBytes, REPLAY_LANE_PRIORITY, REPLAY_LANE_MAX_YIELDS, REPLAY_LANE_MAX_PARKED_MS } from '../src/replay-lane.js'
 import { installVirtualClock } from './virtual-clock.js'
 import { sendChunkedWithBackpressure, scheduleAfterDrain, REPLAY_ADMIT_CEILING, REPLAY_OVERSIZE_RESUME_THRESHOLD } from '../src/ws-history.js'
 
@@ -456,5 +456,268 @@ describe('#9924 replay lane — a job started from another job\'s release', () =
     assert.doesNotThrow(() => releaseB())
     assert.deepEqual(ran, ['c'])
     assert.equal(replayLaneDepth(ws), 0)
+  })
+})
+
+describe('#9924 R1 — a promoted parked job never yields to itself', () => {
+  let clock
+  beforeEach(() => { clock = installVirtualClock() })
+  afterEach(() => clock.uninstall())
+
+  const BIG = 20 * 1024
+  function start(ws, log, tag, n, opts = {}) {
+    const rec = { done: 0, errors: 0 }
+    const entries = Array.from({ length: n }, (_, i) => ({ tag, i, body: 'p'.repeat(BIG) }))
+    sendChunkedWithBackpressure(ws, entries, {
+      priority: opts.priority,
+      laneKey: opts.sessionId ?? tag,
+      preempt: opts.preempt === true,
+      emit: (e) => { log.push(`${e.tag}:${e.i}`); ws.send(JSON.stringify(e)) },
+      onDone: () => { rec.done++; log.push(`${tag}:end`) },
+    })
+    return rec
+  }
+  const runAll = (ws, steps = 2000) => {
+    for (let i = 0; i < steps && replayLaneDepth(ws) > 0; i++) {
+      ws.bufferedAmount = 0
+      clock.advance(20)
+    }
+  }
+
+  it('A1 parked by B, C and A2 queued: A1 resumes, finishes, and every replay ends once', () => {
+    const ws = makeSocket()
+    const log = []
+    const a1 = start(ws, log, 'A1', 100, { sessionId: 'a' })
+    const b = start(ws, log, 'B', 100, { sessionId: 'b', preempt: true })
+    ws.bufferedAmount = 0
+    clock.advance(20) // A1 steps aside at its boundary; B writes
+    assert.equal(replayLaneDepth(ws), 2)
+    const c = start(ws, log, 'C', 40, { sessionId: 'c', preempt: true })
+    const a2 = start(ws, log, 'A2', 40, { sessionId: 'a', preempt: true })
+    assert.doesNotThrow(() => runAll(ws))
+    for (const [rec, tag] of [[a1, 'A1'], [b, 'B'], [c, 'C'], [a2, 'A2']]) assert.equal(rec.done, 1, `${tag} ended once`)
+    assert.ok(log.indexOf('A1:end') < log.indexOf('A2:0'), 'the two replays of a stay in order')
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+})
+
+// A small deterministic PRNG, so every seed is a reproducible case.
+function mulberry32(seed) {
+  let a = seed >>> 0
+  return () => {
+    a = (a + 0x6D2B79F5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+describe('#9924 R1 — property: random enqueue / preempt / promote / close sequences', () => {
+  let clock
+  beforeEach(() => { clock = installVirtualClock() })
+  afterEach(() => clock.uninstall())
+
+  const SESSIONS = ['a', 'b', 'c', 'd']
+
+  function runSeed(seed) {
+    const rnd = mulberry32(seed)
+    const pick = (xs) => xs[Math.floor(rnd() * xs.length)]
+    const ws = makeSocket()
+    const jobs = []
+    const events = [] // [kind, jobId] in order
+    let writer = null // the job that holds the lane right now, by the jobs' own account
+    let depth = 0
+    let maxDepth = 0
+    let violation = null
+    let closed = false
+
+    const enqueue = (kind) => {
+      const id = jobs.length
+      const sessionId = kind === 'flush' ? null : pick(SESSIONS)
+      const job = { id, kind, sessionId, chunks: Math.floor(rnd() * 5), ends: 0 }
+      jobs.push(job)
+      const opts = kind === 'flush'
+        ? { priority: REPLAY_LANE_PRIORITY.flush }
+        : { priority: kind === 'bg' ? REPLAY_LANE_PRIORITY.background : REPLAY_LANE_PRIORITY.foreground, sessionId, preempt: kind === 'switch' }
+      runInReplayLane(ws, opts, (release, ctl) => {
+        const step = () => {
+          depth++
+          maxDepth = Math.max(maxDepth, depth)
+          try {
+            // A socket that has closed runs a new job's start at once with a no-op
+            // lane (nothing it writes can be delivered); it is no writer.
+            if (ws.readyState !== 1) { if (writer === job) writer = null; release(); return }
+            if (writer !== null && writer !== job) violation ??= `seed ${seed}: job ${id} writes while job ${writer.id} holds the lane`
+            writer = job
+            if (ctl.shouldYield()) {
+              writer = null
+              // Logged before the call: the next job starts inside it.
+              events.push(['yield', id])
+              if (ctl.yield(step)) return
+              events.pop()
+              writer = job
+            }
+            if (job.chunks > 0) {
+              job.chunks--
+              events.push(['write', id])
+              ctl.wrote?.() // optional: lets this property run against an older lane too
+              // Wait for a "drain" on the virtual clock, holding the lane.
+              setTimeout(step, 1 + Math.floor(rnd() * 40))
+              return
+            }
+            job.ends++
+            events.push(['end', id])
+            writer = null
+            release()
+          } finally {
+            depth--
+          }
+        }
+        step()
+      })
+    }
+
+    const ops = 10 + Math.floor(rnd() * 30)
+    for (let i = 0; i < ops; i++) {
+      const r = rnd()
+      if (r < 0.2) enqueue('bg')
+      else if (r < 0.35) enqueue('fg')
+      else if (r < 0.65) enqueue('switch')
+      else if (r < 0.7) enqueue('flush')
+      else if (r < 0.71 && !closed) { closed = true; ws.close() }
+      else clock.advance(1 + Math.floor(rnd() * 60))
+    }
+    for (let i = 0; i < 100_000 && replayLaneDepth(ws) > 0; i++) clock.advance(20)
+
+    assert.equal(violation, null, violation)
+    assert.ok(maxDepth <= 2, `seed ${seed}: synchronous nesting ${maxDepth}`)
+    assert.equal(replayLaneDepth(ws), 0, `seed ${seed}: the lane emptied`)
+    for (const job of jobs) {
+      if (closed) assert.ok(job.ends <= 1, `seed ${seed}: job ${job.id} ended at most once`)
+      else assert.equal(job.ends, 1, `seed ${seed}: job ${job.id} (${job.kind} ${job.sessionId}) ended exactly once`)
+    }
+    // Per-session order: a session's later job writes nothing before its earlier one ended.
+    for (const s of SESSIONS) {
+      const ofSession = jobs.filter((j) => j.sessionId === s)
+      for (let x = 0; x < ofSession.length; x++) {
+        const endAt = events.findIndex(([k, id]) => k === 'end' && id === ofSession[x].id)
+        if (endAt === -1) continue
+        for (let y = x + 1; y < ofSession.length; y++) {
+          const firstLater = events.findIndex(([k, id]) => (k === 'write' || k === 'end') && id === ofSession[y].id)
+          if (firstLater !== -1) assert.ok(firstLater > endAt, `seed ${seed}: session ${s} job ${ofSession[y].id} ran before job ${ofSession[x].id} ended`)
+        }
+      }
+    }
+    // A job that stepped aside is never the next to act.
+    for (let i = 0; i + 1 < events.length; i++) {
+      if (events[i][0] === 'yield') assert.notEqual(events[i + 1][1], events[i][1], `seed ${seed}: job ${events[i][1]} was re-selected straight after yielding`)
+    }
+  }
+
+  for (let seed = 1; seed <= 300; seed++) {
+    it(`seed ${seed}`, () => runSeed(seed))
+  }
+})
+
+describe('#9924 R9 — a job parked too often or too long finishes a quantum before it can be parked again', () => {
+  let clock
+  beforeEach(() => { clock = installVirtualClock() })
+  afterEach(() => clock.uninstall())
+
+  it(`after ${REPLAY_LANE_MAX_YIELDS} yields the resumed job ignores the next switch until it has written`, () => {
+    const ws = makeSocket()
+    let ctlA
+    let resumes = 0
+    runInReplayLane(ws, { sessionId: 'a' }, (_r, ctl) => { ctlA = ctl })
+    for (let i = 0; i < REPLAY_LANE_MAX_YIELDS; i++) {
+      let releaseX
+      runInReplayLane(ws, { sessionId: `x${i}`, preempt: true }, (r) => { releaseX = r })
+      assert.equal(ctlA.shouldYield(), true, `switch ${i} steps A aside`)
+      assert.equal(ctlA.yield(() => { resumes++ }), true)
+      releaseX() // the switch replay finishes; A resumes
+    }
+    assert.equal(resumes, REPLAY_LANE_MAX_YIELDS)
+    runInReplayLane(ws, { sessionId: 'y', preempt: true }, () => {})
+    assert.equal(ctlA.shouldYield(), false, 'immune right after the resume that hit the limit')
+    ctlA.wrote()
+    assert.equal(ctlA.shouldYield(), true, 'preemptable again once it has written')
+  })
+
+  it(`a job parked for ${REPLAY_LANE_MAX_PARKED_MS} ms or more is immune for one quantum after it resumes`, () => {
+    const ws = makeSocket()
+    let ctlA
+    runInReplayLane(ws, { sessionId: 'a' }, (_r, ctl) => { ctlA = ctl })
+    let releaseB
+    runInReplayLane(ws, { sessionId: 'b', preempt: true }, (r) => { releaseB = r })
+    assert.equal(ctlA.yield(() => {}), true)
+    clock.advance(REPLAY_LANE_MAX_PARKED_MS)
+    releaseB()
+    runInReplayLane(ws, { sessionId: 'c', preempt: true }, () => {})
+    assert.equal(ctlA.shouldYield(), false)
+    ctlA.wrote()
+    assert.equal(ctlA.shouldYield(), true)
+  })
+
+  it('repeated switches through the chunked loop: the first replay keeps writing, and completes', () => {
+    const ws = makeSocket()
+    let writtenA = 0
+    let doneA = 0
+    const body = 'p'.repeat(20 * 1024)
+    sendChunkedWithBackpressure(ws, Array.from({ length: 200 }, (_, i) => ({ i, body })), {
+      laneKey: 'a', emit: (e) => { writtenA++; ws.send(JSON.stringify(e)) }, onDone: () => { doneA++ },
+    })
+    const initial = writtenA
+    // Each switch replay fills the buffer past the pause threshold and ends, so A
+    // resumes onto a full buffer and waits for a drain; the next switch arrives
+    // during that wait. Without the bound A would step aside every time and never
+    // write again until the switching stopped.
+    for (let k = 0; k < 40; k++) {
+      sendChunkedWithBackpressure(ws, Array.from({ length: 13 }, (_, i) => ({ i, body })), {
+        laneKey: `s${k}`, preempt: true, emit: (e) => ws.send(JSON.stringify(e)), onDone: () => {},
+      })
+      clock.advance(20) // A, waiting for a drain, steps aside (unless it is immune)
+      // Drain until the switch replay has ended and A waits on a full buffer again.
+      for (let i = 0; i < 50 && replayLaneDepth(ws) > 1; i++) {
+        ws.bufferedAmount = 0
+        clock.advance(20)
+      }
+    }
+    const duringStorm = writtenA - initial
+    // One chunk (13 of these entries) for every REPLAY_LANE_MAX_YIELDS + 1 switches.
+    assert.ok(duringStorm >= 13 * Math.floor(40 / (REPLAY_LANE_MAX_YIELDS + 1)), `A kept writing while the sessions switched (${duringStorm} entries)`)
+    for (let i = 0; i < 5000 && replayLaneDepth(ws) > 0; i++) { ws.bufferedAmount = 0; clock.advance(20) }
+    assert.equal(doneA, 1)
+    assert.equal(writtenA, 200)
+    assert.equal(replayLaneDepth(ws), 0)
+  })
+})
+
+describe('#9924 R10 — a loop waiting for a drain steps aside for the session just opened', () => {
+  let clock
+  beforeEach(() => { clock = installVirtualClock() })
+  afterEach(() => clock.uninstall())
+
+  it('an oversized entry waiting for room does not hold the lane against a switch', () => {
+    const ws = makeSocket()
+    const log = []
+    // A: one entry over the admit room, behind a buffer that drains slowly.
+    ws.bufferedAmount = 200 * 1024
+    sendChunkedWithBackpressure(ws, [{ tag: 'A', body: 'x'.repeat(400 * 1024) }], {
+      laneKey: 'a',
+      emit: (e) => { log.push(e.tag); ws.send(JSON.stringify(e)) },
+      onDone: () => log.push('A:end'),
+    })
+    assert.deepEqual(log, [], 'A waits for room')
+    sendChunkedWithBackpressure(ws, [{ tag: 'B', body: 'small' }], {
+      laneKey: 'b',
+      preempt: true,
+      emit: (e) => { log.push(e.tag); ws.send(JSON.stringify(e)) },
+      onDone: () => log.push('B:end'),
+    })
+    clock.advance(20) // one poll: still above A's threshold, B takes the lane
+    assert.deepEqual(log.slice(0, 2), ['B', 'B:end'], `B went first: ${log.join(',')}`)
+    for (let i = 0; i < 200 && replayLaneDepth(ws) > 0; i++) { ws.bufferedAmount = 0; clock.advance(20) }
+    assert.deepEqual(log, ['B', 'B:end', 'A', 'A:end'])
   })
 })

@@ -84,14 +84,44 @@ export const REPLAY_ADMIT_CEILING = 512 * 1024
 // never read exactly empty, and the drain wait would then hit its max-wait cap
 // and close a healthy socket. Peak after it: this plus the entry.
 export const REPLAY_OVERSIZE_RESUME_THRESHOLD = 32 * 1024
-// #9924 — the largest estimated frame a replay will write at all. An entry above
-// it cannot be sent without crossing the eviction limit even onto a drained
-// buffer (it would land on up to REPLAY_OVERSIZE_RESUME_THRESHOLD, with live
-// frames still arriving beside it), so writing it would close the client, and
-// its reconnect would replay it again: an eviction loop. Such an entry is
-// replayed as a small placeholder of the same type and seq instead
+// #9924 — the largest estimated frame a replay will write at all: half the
+// eviction limit, by the same rule as REPLAY_ADMIT_CEILING (R7). Written onto a
+// buffer drained to REPLAY_OVERSIZE_RESUME_THRESHOLD it leaves the other half,
+// less that threshold, for the frames that are never paced (live broadcasts,
+// replies) arriving beside it. A bigger entry would leave them almost nothing,
+// close the client, and its reconnect would replay it again: an eviction loop.
+// Such an entry is replayed in a reduced form instead
 // (`oversizedReplayPlaceholder`); the stored entry is untouched.
-export const REPLAY_MAX_ENTRY_WIRE_BYTES = CLIENT_EVICT_THRESHOLD - REPLAY_OVERSIZE_RESUME_THRESHOLD - 32 * 1024
+export const REPLAY_MAX_ENTRY_WIRE_BYTES = CLIENT_EVICT_THRESHOLD / 2
+// #9924 R6 — how many times a replay asks for what was recorded while it ran
+// before it ends anyway (an entry recorded after the last pass still reaches a
+// subscribed client live). Each pass is bounded by what was recorded during the
+// previous one, so on a busy session this stops a replay from chasing the live
+// stream for ever.
+export const REPLAY_MAX_CATCHUP_PASSES = 8
+// #9924 R5 — added to every seq a bounded background TAIL puts on the wire.
+//
+// A tail is a full rebuild of the newest entries only, and every installed client
+// keeps a per-session cursor that only ever moves FORWARD (store-core
+// replay-reconcile.ts `recordHistorySeq`), advanced by each replayed entry's
+// `historySeq` and by the end frame's `latestSeq`. With real seqs, a tailed
+// session's cursor is its newest seq, and the next connect (the session made
+// active after another was destroyed, or a full replay of it cut short by an
+// eviction) honours that cursor with an empty delta: the client then shows the
+// 20-entry tail as the session's whole history. A client cannot be told to drop
+// a cursor, and the phone app in people's hands cannot be changed by this server.
+//
+// So a tail's seqs are raised past any real seq (2^52, still exact in a double
+// and accepted by the `historyCursors` schema). The client orders the tail's
+// entries by them as before (they are uniformly shifted, and a tail holds the
+// newest entries, so they also sort after any real-seq entry of an overlapping
+// full replay), and the cursor it keeps for the session is in this range from the
+// first tail entry on, which `resolveReplayPlan` always answers with a FULL
+// replay: the same as a client that presented no cursor. The cost: that client
+// never regains a delta-capable cursor for the session until it drops its cursors
+// (a new app process, an explicit disconnect, or the session leaving the list),
+// so its later connects with that session active replay it in full.
+export const TAIL_HISTORY_SEQ_BASE = 2 ** 52
 const BACKPRESSURE_POLL_INTERVAL_MS = 20
 const BACKPRESSURE_MAX_WAIT_MS = REPLAY_BACKPRESSURE_MAX_WAIT_MS
 
@@ -197,8 +227,12 @@ export function wasClosedForReplayDrainTimeout(ws) {
  *  - `onCancel()`: runs instead of `fn` when the wait gives up (the socket left
  *    OPEN, or the max-wait cap closed it), so the caller can hand the socket's
  *    replay lane to the next job rather than leaving it held by a dead wait.
+ *  - `interrupt()`: asked on every poll while the buffer is still above the
+ *    threshold; when it returns true it has taken the wait over (the shared loop
+ *    steps aside for the session the client just opened, R10) and the wait ends
+ *    without calling `fn` or `onCancel`.
  */
-export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRESHOLD, onCancel } = {}) {
+export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRESHOLD, onCancel, interrupt } = {}) {
   const cancel = () => { if (onCancel) onCancel() }
   if (ws.readyState !== 1) {
     cancel()
@@ -219,6 +253,7 @@ export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRE
       setImmediate(fn)
       return
     }
+    if (interrupt && interrupt()) return
     if (Date.now() - start >= BACKPRESSURE_MAX_WAIT_MS) {
       log.warn(`replay/flush drain stalled >${BACKPRESSURE_MAX_WAIT_MS}ms (bufferedAmount=${ws.bufferedAmount}) — closing socket so the client reconnects`)
       // #9924: a backpressure close like 4008, so the device's next connect is
@@ -315,21 +350,33 @@ const REPLAY_CHUNK_SIZE = 20
  *    called. A loop may wait in the lane, or be parked, for a long time, and a
  *    caller's array can change meanwhile: the history ring shifts at capacity,
  *    so an offset into it would skip entries the client is missing and re-send
- *    ones it has, while the end frame advertised the cursor planned now. An entry
- *    recorded after this call reaches a subscribed client as a live frame. The
- *    copy holds references only.
+ *    ones it has. The copy holds references only. An entry recorded after this
+ *    call is NOT in the snapshot; a caller whose client needs it inside the
+ *    replay (a full rebuild discards whatever a live frame patched in the list
+ *    it replaces) supplies `onExhausted`.
+ *  - `onExhausted()`: asked when the snapshot has been sent, before `onDone`. A
+ *    non-empty array it returns is sent next, through the same loop, and it is
+ *    asked again afterwards (at most REPLAY_MAX_CATCHUP_PASSES times); anything
+ *    else finishes the loop. `replayHistory` uses it to send what was recorded
+ *    while the replay waited (the catch-up, R6).
  *  - `onOversize(entry, estimatedBytes)`: when given, an entry whose estimated
  *    frame is above REPLAY_MAX_ENTRY_WIRE_BYTES (it could never be written without
- *    crossing the eviction limit) is replaced by what this returns. Without it
- *    such an entry is written onto a nearly drained buffer, as before.
+ *    crossing the eviction limit) is replaced by what this returns, or skipped
+ *    when it returns null or undefined. Without it such an entry is written onto
+ *    a nearly drained buffer, as before; so is a replacement that is still too
+ *    big (`oversizedReplayPlaceholder` keeps a question or a permission record
+ *    whole rather than invent a shape for it).
+ *  - `measure(entry)`: the object whose size is estimated for `entry`, when the
+ *    frame `emit` sends is not the entry itself (a wrapped backfill frame).
  *
  * @param {WebSocket} ws - The client socket.
  * @param {Array} entries - The full slice to deliver.
- * @param {{startOffset?: number, emit: (entry: any, index: number) => void, onDone: () => void, onPause?: () => void, onResume?: () => void, onAbort?: () => void, onError?: (err: unknown, entry: any, index: number) => void, priority?: number, laneKey?: string|null, preempt?: boolean, onOversize?: (entry: any, estimatedBytes: number) => any}} opts
+ * @param {{startOffset?: number, emit: (entry: any, index: number) => void, onDone: () => void, onPause?: () => void, onResume?: () => void, onAbort?: () => void, onError?: (err: unknown, entry: any, index: number) => void, priority?: number, laneKey?: string|null, preempt?: boolean, onOversize?: (entry: any, estimatedBytes: number) => any, onExhausted?: () => any[]|null|undefined, measure?: (entry: any) => any}} opts
  */
-export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit, onDone, onPause, onResume, onAbort, onError, priority, laneKey = null, preempt = false, onOversize }) {
+export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit, onDone, onPause, onResume, onAbort, onError, priority, laneKey = null, preempt = false, onOversize, onExhausted, measure }) {
   // #9924: what this call delivers is fixed NOW (see above). Indexes handed to
-  // `emit` / `onError` stay positions in the caller's `entries`.
+  // `emit` / `onError` stay positions in the caller's `entries` (a catch-up entry
+  // continues the numbering past the end).
   const slice = entries.slice(startOffset)
   const base = Math.min(startOffset, entries.length)
   // #9924: the whole loop runs as this socket's ONE paced writer (replay-lane.js),
@@ -337,11 +384,16 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
   // blind. With the lane idle (the common case) this runs synchronously, exactly
   // as before. `release` is called on every way out of the loop, below.
   runInReplayLane(ws, { priority, sessionId: laneKey, preempt }, (release, lane) => {
+    let catchUpPasses = 0
+    // R10: while a loop waits for the buffer to drain, the session the client has
+    // just opened may take the lane over; this loop resumes at `offset` later.
+    const stepAside = (offset) => lane.shouldYield() && lane.yield(() => sendChunk(offset))
     const park = (offset, threshold) => {
       if (onPause) onPause()
       scheduleAfterDrain(ws, () => sendChunk(offset), {
         ...(threshold === undefined ? {} : { threshold }),
         onCancel: release,
+        interrupt: () => stepAside(offset),
       })
     }
     const abort = () => {
@@ -364,15 +416,22 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
     // "one more entry after the check" overshoot is bounded by the ceiling, not by
     // the size of the biggest tool result in the history. `undefined` = it fits.
     // Estimated once per entry: a held-back entry is asked again on every resume.
+    // `SKIP` = the oversize hook dropped it.
+    const SKIP = -1
     const estimates = new Map()
     const estimate = (j) => {
       if (estimates.has(j)) return estimates.get(j)
       let bytes
       try {
-        bytes = estimateFrameBytes(slice[j])
+        bytes = estimateFrameBytes(measure ? measure(slice[j]) : slice[j])
         if (bytes > REPLAY_MAX_ENTRY_WIRE_BYTES && onOversize) {
-          slice[j] = onOversize(slice[j], bytes)
-          bytes = estimateFrameBytes(slice[j])
+          const replacement = onOversize(slice[j], bytes)
+          if (replacement === null || replacement === undefined) {
+            bytes = SKIP
+          } else {
+            slice[j] = replacement
+            bytes = estimateFrameBytes(measure ? measure(slice[j]) : slice[j])
+          }
         }
       } catch {
         // An entry that cannot even be read is the sender's to fail on, inside
@@ -384,8 +443,17 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
     }
     const admitThreshold = (j) => {
       const bytes = estimate(j)
-      if (bytes === undefined || bytes <= REPLAY_ADMIT_CEILING - BACKPRESSURE_PAUSE_THRESHOLD) return undefined
+      if (bytes === undefined || bytes === SKIP || bytes <= REPLAY_ADMIT_CEILING - BACKPRESSURE_PAUSE_THRESHOLD) return undefined
       return Math.max(REPLAY_ADMIT_CEILING - bytes, REPLAY_OVERSIZE_RESUME_THRESHOLD)
+    }
+    // R6: the snapshot is out; take what the caller says was recorded since.
+    const refill = () => {
+      if (!onExhausted || catchUpPasses >= REPLAY_MAX_CATCHUP_PASSES) return false
+      catchUpPasses++
+      const more = onExhausted()
+      if (!Array.isArray(more) || more.length === 0) return false
+      for (const entry of more) slice.push(entry)
+      return true
     }
     const sendChunk = (offset) => {
       if (ws.readyState !== 1) {
@@ -396,8 +464,7 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       // this loop resumes from `offset` once it is the lane's writer again.
       if (lane.shouldYield()) {
         if (onPause) onPause()
-        lane.yield(() => sendChunk(offset))
-        return
+        if (lane.yield(() => sendChunk(offset))) return
       }
       if ((ws.bufferedAmount || 0) > BACKPRESSURE_PAUSE_THRESHOLD) {
         park(offset)
@@ -407,6 +474,7 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       const end = Math.min(offset + REPLAY_CHUNK_SIZE, slice.length)
       let nextOffset = end
       let roomFor
+      let wrote = false
       for (let j = offset; j < end; j++) {
         const threshold = admitThreshold(j)
         if (threshold !== undefined && (ws.bufferedAmount || 0) > threshold) {
@@ -414,8 +482,10 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
           roomFor = threshold
           break
         }
+        if (estimates.get(j) === SKIP) continue
         try {
           emit(slice[j], base + j)
+          wrote = true
         } catch (err) {
           if (!onError) {
             // Propagates, as it always did, but the lane is not left held by a
@@ -431,7 +501,10 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
           break
         }
       }
-      if (nextOffset < slice.length) {
+      // R9: a job made immune after being parked too often is preemptable again
+      // once it has written.
+      if (wrote) lane.wrote()
+      if (nextOffset < slice.length || (nextOffset === slice.length && refill())) {
         park(nextOffset, roomFor)
       } else {
         finish(onDone)
@@ -451,8 +524,9 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
       return
     }
     // An already-current client (startOffset === entries.length) still gets
-    // `onDone` — the empty-slice path, and the most common replay of all.
-    if (slice.length === 0) {
+    // `onDone` — the empty-slice path, and the most common replay of all — unless
+    // something was recorded while it waited in the lane.
+    if (slice.length === 0 && !refill()) {
       if (onResume) onResume()
       finish(onDone)
     } else {
@@ -588,8 +662,11 @@ const TOOL_INPUT_BACKFILL_FRAME = Symbol('toolInputBackfillFrame')
  *   downgrade every client to the older shape without a sound (#8431). `null` is
  *   the explicit, deliberate "no record, no capabilities" and is the only way to
  *   ask for that.
+ * @param {() => boolean} [isSessionBusy]
+ * @param {number} [seqOffset] - #9924 R5: added to the entry's `_seq` on the wire
+ *   (`historySeq`). Zero except in a bounded tail (TAIL_HISTORY_SEQ_BASE).
  */
-export function sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy = () => false) {
+export function sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy = () => false, seqOffset = 0) {
   if (client === undefined) {
     throw new TypeError('sendHistoryEntry: `client` is required (pass clients.get(ws), or null for a deliberately capability-less replay)')
   }
@@ -676,7 +753,7 @@ export function sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBu
   send(ws, {
     ...wireEntry,
     sessionId,
-    ...(typeof _seq === 'number' ? { historySeq: _seq } : {}),
+    ...(typeof _seq === 'number' ? { historySeq: _seq + seqOffset } : {}),
     ...(entry && entry.type === 'result' ? { replayed: true } : {}),
   })
   // The synthesized `agent_idle` mirrors the live fan-out so a client clears the
@@ -1875,6 +1952,11 @@ export function resolveReplayPlan(sessionManager, history, sessionId, lastSeq, l
   if (typeof lastSeq !== 'number' || !Number.isFinite(lastSeq) || lastSeq <= 0) {
     return { fullHistory: true, startOffset: 0 }
   }
+  // #9924 R5: a cursor a bounded tail left behind (TAIL_HISTORY_SEQ_BASE) says the
+  // client holds only the newest entries of this session: never a delta onto it.
+  if (lastSeq >= TAIL_HISTORY_SEQ_BASE) {
+    return { fullHistory: true, startOffset: 0 }
+  }
   // Cursor ahead of the newest retained entry (server-restart seq reassignment,
   // or any seq regression): a delta replay would yield an empty slice and leave
   // the client wedged on stale messages with a cursor that never recovers. Force
@@ -1936,45 +2018,102 @@ export function resolveReplayPlan(sessionManager, history, sessionId, lastSeq, l
  * connection: a tail is a full rebuild, so it would REPLACE that history with its
  * newest entries (`replayHistory`).
  */
-// #9924 — a stored field longer than this is dropped from a placeholder.
-const PLACEHOLDER_MAX_FIELD_CHARS = 256
+// #9924 R3 — how long a string inside a reduced entry may stay, tried in turn
+// until the entry fits under REPLAY_MAX_ENTRY_WIRE_BYTES.
+const REDUCED_ENTRY_TEXT_LIMITS = Object.freeze([4096, 512, 64])
+// Top-level fields of a stored entry that are never shortened: they identify the
+// entry or select how a client handles it, and none is long.
+const REDUCED_ENTRY_KEPT_FIELDS = new Set([
+  'type', 'messageType', 'messageId', 'toolUseId', 'requestId', 'kind', 'subtype',
+  'code', 'outcome', 'decision', 'notSentReason', 'serverName', 'tool',
+])
+// The stored entry types whose main free text is `content` (the ring's `message`
+// and the JSONL rows Sync Full History and the transcript viewer replay).
+const CONTENT_ENTRY_TYPES = new Set(['message', 'user_input', 'response', 'tool_use'])
+
+/** A deep copy of `value` with every string longer than `limit` cut to it. */
+function shortenStrings(value, limit, depth = 0) {
+  if (typeof value === 'string') return value.length > limit ? `${value.slice(0, limit)}…` : value
+  if (value === null || typeof value !== 'object' || depth > 32) return value
+  if (Array.isArray(value)) return value.map((v) => shortenStrings(v, limit, depth + 1))
+  const out = {}
+  for (const [key, v] of Object.entries(value)) out[key] = shortenStrings(v, limit, depth + 1)
+  return out
+}
+
+/**
+ * One reduction of `entry` at `limit`: the same type, the same fields and the
+ * same structure (arrays and objects are kept, with their strings shortened), so
+ * the frame stays valid for its type (R3). Per type:
+ *  - a message (or a JSONL row): `content` too long is replaced by `notice`; its
+ *    `splits` (positions in the old text) go with it.
+ *  - `tool_result`: `result` replaced by `notice`, `truncated: true` (the flag the
+ *    clients already render).
+ *  - `tool_start`: `input` shortened; dropped to null (rendered "no input") only
+ *    by the last reduction (`last`).
+ *  - everything else (`user_question`, `permission_outcome`, `result`, a type this
+ *    build does not know): shortened strings only, NEVER replaced. A question's
+ *    `questions` and a permission record's fields are what its client handler
+ *    requires, and there is no safe stand-in for either.
+ */
+function reduceEntry(entry, notice, limit, last) {
+  const out = {}
+  for (const [key, value] of Object.entries(entry)) {
+    out[key] = REDUCED_ENTRY_KEPT_FIELDS.has(key) ? value : shortenStrings(value, limit)
+  }
+  if (CONTENT_ENTRY_TYPES.has(entry.type) && typeof entry.content === 'string' && entry.content.length > limit) {
+    out.content = notice
+    delete out.splits
+  } else if (entry.type === 'tool_result') {
+    out.result = notice
+    out.truncated = true
+  } else if (entry.type === 'tool_start' && last) {
+    out.input = null
+  }
+  return out
+}
 
 /**
  * #9924 — what a replay sends in place of an entry whose frame alone is larger
  * than REPLAY_MAX_ENTRY_WIRE_BYTES (writing it would close the client, and the
- * reconnect would replay it again). Same `type`, ids, `_seq` (so the client's
- * cursor still advances past it) and timestamp; every large field dropped; and a
- * short notice where the client shows the entry's text: a message's `content`, a
- * tool result's `result` (marked `truncated`, the flag clients already render),
- * a tool call's `input` cleared (rendered as "no input"). The stored entry is not
- * touched; Sync Full History and the transcript read the same stored entry.
+ * reconnect would replay it again). The entry REDUCED, not replaced: the same
+ * type, ids, `_seq` (so the client's cursor still advances past it), timestamp
+ * and structure, with long text shortened and a short notice where the client
+ * shows the entry's text (see `reduceEntry`). Reductions are tried with
+ * progressively shorter strings until one fits; a type that is only ever
+ * shortened (a question, a permission record) and still does not fit is sent
+ * as the last reduction, which the loop then writes onto a nearly drained buffer.
+ * The stored entry is not touched; Sync Full History and the transcript read it.
+ *
+ * Returns null for a wrapped tool-input backfill frame (the loop then skips it):
+ * a backfill only adds a tool card's input, and the card is complete without it.
  *
  * @param {object} entry
  * @param {number} estimatedBytes
  * @param {string} [sessionId] - for the log line only
+ * @param {{ measure?: (entry: object) => object }} [opts]
  */
-export function oversizedReplayPlaceholder(entry, estimatedBytes, sessionId = null) {
+export function oversizedReplayPlaceholder(entry, estimatedBytes, sessionId = null, { measure } = {}) {
+  const where = `replay${sessionId ? ` of session ${sessionId}` : ''}`
+  if (entry && typeof entry === 'object' && entry[TOOL_INPUT_BACKFILL_FRAME]) {
+    log.warn(`${where}: a tool input backfill frame is about ${estimatedBytes} bytes on the wire, over the ${REPLAY_MAX_ENTRY_WIRE_BYTES}-byte limit for one frame; skipped it`)
+    return null
+  }
+  if (!entry || typeof entry !== 'object') return entry
   const kb = Math.round(estimatedBytes / 1024)
   const notice = `[Not replayed: this entry is about ${kb} KB, too large to send over this connection. It is still in the session's saved history.]`
-  const placeholder = {}
-  if (entry && typeof entry === 'object') {
-    for (const [key, value] of Object.entries(entry)) {
-      if (value === null || typeof value === 'number' || typeof value === 'boolean'
-        || (typeof value === 'string' && value.length <= PLACEHOLDER_MAX_FIELD_CHARS)) {
-        placeholder[key] = value
-      }
+  let reduced = entry
+  let fits = false
+  for (let i = 0; i < REDUCED_ENTRY_TEXT_LIMITS.length && !fits; i++) {
+    reduced = reduceEntry(entry, notice, REDUCED_ENTRY_TEXT_LIMITS[i], i === REDUCED_ENTRY_TEXT_LIMITS.length - 1)
+    try {
+      fits = estimateFrameBytes(measure ? measure(reduced) : reduced) <= REPLAY_MAX_ENTRY_WIRE_BYTES
+    } catch {
+      fits = true // the sender reports it
     }
   }
-  if (placeholder.type === 'tool_result') {
-    placeholder.result = notice
-    placeholder.truncated = true
-  } else if (placeholder.type === 'tool_start') {
-    placeholder.input = null
-  } else {
-    placeholder.content = notice
-  }
-  log.warn(`replay${sessionId ? ` of session ${sessionId}` : ''}: entry seq=${entry?._seq ?? 'none'} type=${entry?.type ?? 'unknown'} is about ${estimatedBytes} bytes on the wire, over the ${REPLAY_MAX_ENTRY_WIRE_BYTES}-byte limit for one frame; replayed a placeholder instead`)
-  return placeholder
+  log.warn(`${where}: entry seq=${entry._seq ?? 'none'} type=${entry.type ?? 'unknown'} is about ${estimatedBytes} bytes on the wire, over the ${REPLAY_MAX_ENTRY_WIRE_BYTES}-byte limit for one frame; replayed it reduced${fits ? '' : ' (still over the limit: sent alone onto a drained buffer)'}`)
+  return reduced
 }
 
 export const BOUNDED_REPLAY_LIMITS = Object.freeze({
@@ -2386,6 +2525,34 @@ export function resendPendingPermissionsForSession(ctx, ws, sessionId) {
  * failure is duplicated assistant turns and scrambled order (#3743; discovered
  * during the v0.7.16 dogfood smoke-test in #3741).
  */
+/**
+ * #9924 — record, on this connection's client, that a replay of `sessionId` has
+ * been planned (and its start frame is being sent now). The ONE place both sets
+ * are written, called by every producer of a session replay: `replayHistory`
+ * and "Sync Full History" (`handleRequestFullHistory`, R4).
+ *
+ *  - `_replayedSessionIds`: the auth-time cursor describes what the client held
+ *    when it connected, so only the FIRST replay of a session on a connection may
+ *    use it (see `replayHistory`).
+ *  - `_fullReplaySessionIds` (`full: true`): the client holds (or is being sent)
+ *    the session's history as a full rebuild or a delta onto its own copy. A
+ *    bounded tail sent after that would REPLACE it with the newest entries, so a
+ *    session in this set is never tailed again on this connection.
+ *
+ * @param {object|null} client
+ * @param {string} sessionId
+ * @param {{ full?: boolean }} [opts]
+ */
+export function noteSessionReplayed(client, sessionId, { full = false } = {}) {
+  if (!client || typeof sessionId !== 'string') return
+  if (!client._replayedSessionIds) client._replayedSessionIds = new Set()
+  client._replayedSessionIds.add(sessionId)
+  if (full) {
+    if (!client._fullReplaySessionIds) client._fullReplaySessionIds = new Set()
+    client._fullReplaySessionIds.add(sessionId)
+  }
+}
+
 export function replayHistory(ctx, ws, sessionId, opts = {}) {
   const { sessionManager, send, clients } = ctx
   if (!sessionManager) return
@@ -2397,10 +2564,7 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // may use it. Recorded before the empty-history return, which is a "first
   // replay" too (the client is subscribed from here on).
   const firstReplayThisConnection = !client?._replayedSessionIds?.has(sessionId)
-  if (client) {
-    if (!client._replayedSessionIds) client._replayedSessionIds = new Set()
-    client._replayedSessionIds.add(sessionId)
-  }
+  noteSessionReplayed(client, sessionId)
   // #9924: sessions this socket has been sent a non-tail replay of (full, or a
   // cursor delta onto the client's own copy), planned or still running. A tail is
   // a full rebuild of the newest entries only, so one sent after any of those
@@ -2418,11 +2582,7 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     if (holdsFullHistory) return
     background = false
   }
-  const markFullHistory = () => {
-    if (!client) return
-    if (!client._fullReplaySessionIds) client._fullReplaySessionIds = new Set()
-    client._fullReplaySessionIds.add(sessionId)
-  }
+  const markFullHistory = () => noteSessionReplayed(client, sessionId, { full: true })
   const history = sessionManager.getHistory(sessionId)
   if (history.length === 0) {
     // Nothing retained: the client holds all of it (none), so a later tail could
@@ -2493,8 +2653,19 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // trimmed ring; the clients read nothing more into it.
   const truncated = historyTruncated || tail
   if (!tail) markFullHistory()
+  // #9924 R5: every seq a TAIL puts on the wire (each entry's `historySeq`, the
+  // end frame's `latestSeq`) is raised by TAIL_HISTORY_SEQ_BASE, so the cursor an
+  // installed client keeps for the session afterwards, however far the tail got,
+  // is one the server can never delta from (resolveReplayPlan). See the constant.
+  const seqOffset = tail ? TAIL_HISTORY_SEQ_BASE : 0
+  const wireSeq = (seq) => (tail && typeof seq === 'number' ? seq + TAIL_HISTORY_SEQ_BASE : seq)
+  // #9924 R6: the newest seq the replay has covered: the snapshot's (the history
+  // as it is now), then each catch-up's. `endSeq` is what the end frame says.
+  let coveredSeq = -Infinity
+  for (const entry of history) if (entry && typeof entry._seq === 'number' && entry._seq > coveredSeq) coveredSeq = entry._seq
+  let endSeq = latestSeq
 
-  send(ws, { type: 'history_replay_start', sessionId, truncated, fullHistory, latestSeq })
+  send(ws, { type: 'history_replay_start', sessionId, truncated, fullHistory, latestSeq: wireSeq(latestSeq) })
 
   // #7340: ONE exit from the replay, because there are two ways out of it (an
   // empty slice and a drained final chunk) and the re-seed must follow BOTH.
@@ -2523,7 +2694,7 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
         // `latestSeq` an older client advances nothing either. Pairs with
         // `handleHistoryReplayEnd` in store-core.
         // ONE producer site: `pending-question-resend.test.js` pins the count.
-        send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? incompleteInfo : { latestSeq }) })
+        send(ws, { type: 'history_replay_end', sessionId, ...(incompleteInfo ? incompleteInfo : { latestSeq: wireSeq(endSeq) }) })
         reseedActiveAgents(ctx, ws, sessionId)
       } finally {
         try {
@@ -2585,8 +2756,8 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // #9924: `sendChunkedWithBackpressure` snapshots the slice it is handed, here,
   // in the same turn as `latestSeq` above was read. The replay may wait in the
   // socket's lane behind other replays, and the live ring shifts at capacity, so
-  // an offset into it would drift; an entry recorded meanwhile reaches this
-  // (subscribed) client live, inside the open replay window.
+  // an offset into it would drift. What is recorded meanwhile is sent by the
+  // catch-up (`onExhausted`, below) before the end frame.
   const sliced = pending.length > 0 || backfills.length > 0
   const replayEntries = sliced
     ? [...backfills, ...(pending.length > 0
@@ -2603,15 +2774,35 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     // left, which steps aside at its next chunk boundary and resumes afterwards.
     // The connect replay is the first one there is, and a background one never is.
     preempt: !background && !opts.connect && client?.activeSessionId === sessionId,
-    // #9924: an entry too large to ever write safely is replayed as a placeholder.
+    // #9924: an entry too large to ever write safely is replayed reduced (R3).
     onOversize: (entry, bytes) => oversizedReplayPlaceholder(entry, bytes, sessionId),
     // #9021: a throwing entry STOPS the replay (no later entry is sent, so the
     // client's per-entry cursor cannot move past the gap) and ends it with an
     // explicit `incomplete: true` end frame instead of never ending. #9015's
     // permission re-send still runs, via `finishReplay`'s own `finally`, once.
+    // #9924 R8: a backfill frame is wrapped; size the frame `emit` actually sends.
+    measure: (entry) => entry[TOOL_INPUT_BACKFILL_FRAME] ?? entry,
+    // #9924 R6: what was recorded while this replay waited or ran. Not in the
+    // snapshot, and a live frame does not make up for it inside a full rebuild: a
+    // live `tool_result` patches the newest copy of its tool card, which is in the
+    // list the end-of-replay swap discards (or not there yet), so the rebuilt card
+    // would have no result. Selected by seq, so a ring that shifted meanwhile
+    // neither skips nor repeats an entry; a client that also holds the live copy
+    // dedups the replayed one exactly as it does a racing entry.
+    onExhausted: () => {
+      const more = []
+      for (const entry of sessionManager.getHistory(sessionId)) {
+        if (entry && typeof entry._seq === 'number' && entry._seq > coveredSeq) more.push(entry)
+      }
+      for (const entry of more) {
+        if (entry._seq > coveredSeq) coveredSeq = entry._seq
+        if (typeof endSeq !== 'number' || entry._seq > endSeq) endSeq = entry._seq
+      }
+      return more
+    },
     emit: (entry) => {
       if (entry[TOOL_INPUT_BACKFILL_FRAME]) send(ws, entry[TOOL_INPUT_BACKFILL_FRAME])
-      else sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy)
+      else sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy, seqOffset)
     },
     onError: (err, entry) => finishReplay(incompleteReplayEndFields(sessionId, err, entry)),
     onDone: finishReplay,
