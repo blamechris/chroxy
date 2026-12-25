@@ -41,13 +41,13 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync, exec, execSync, execFile, execFileSync, fork } from 'node:child_process'
 import { promisify } from 'node:util'
-import { homedir } from 'node:os'
 import { isAbsolute, sep } from 'node:path'
 
 import { prepareSpawn } from '../src/utils/win-spawn.js'
 import {
   REAL_BINARY_TRIPWIRE_INSTALLED,
   REAL_BINARY_TRIPWIRE_SKIPPED,
+  SPAWN_HOME_REAL,
 } from './_setup.mjs'
 import {
   isGuardedRealBinary,
@@ -713,11 +713,13 @@ describe('real-binary tripwire: explicit shells, env/npx/assignment wrappers, ne
   })
 
   describe('a home-prefixed program word in a SHELL line is expanded before the name check', () => {
-    // The real homedir() on purpose: REAL_INSTALL_PREFIXES is built from it, so
+    // The REAL home on purpose: REAL_INSTALL_PREFIXES is built from it, so
     // the expanded path is a real-install path exactly as `~/.local/bin/claude`
     // is on a developer machine (doctor-binary-provenance.test.js names it as
     // the dev install location). Nothing is run — the stub sits underneath.
-    const home = homedir()
+    // (#9922: os.homedir() is the isolated test home now; the tripwire module
+    // captured the real one when _setup.mjs imported it, before the override.)
+    const home = SPAWN_HOME_REAL
     const claudePath = `${home}/.local/bin/claude`
 
     const blockedCases = [

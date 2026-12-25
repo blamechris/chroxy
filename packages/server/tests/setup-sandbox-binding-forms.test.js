@@ -75,7 +75,7 @@ import * as fspNamespace from 'node:fs/promises'
 import fspDefault from 'node:fs/promises'
 import { writeFile as namedWriteFile } from 'node:fs/promises'
 
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 // The repo's single comment stripper (#7248). Importing it from `scripts/lib`
@@ -83,6 +83,9 @@ import { fileURLToPath } from 'node:url'
 // hand-rolled strippers into this one after two of them were measured wrong in
 // opposite directions on real files in this repo.
 import { stripComments } from '../scripts/lib/strip-comments.mjs'
+// #9922: os.homedir() is this process's isolated test home; the guard protects
+// the REAL home _setup.mjs recorded before the override.
+import { SPAWN_HOME_REAL } from './_setup.mjs'
 
 const require = createRequire(import.meta.url)
 const fsCjs = require('node:fs')
@@ -91,7 +94,7 @@ const fspCjs = require('node:fs/promises')
 // A path under the REAL protected root whose parent does not exist. Never
 // created by any assertion below — see the header.
 const MISSING_DIR = `__chroxy-sandbox-binding-probe-${process.pid}`
-const protectedTarget = join(homedir(), '.chroxy', MISSING_DIR, 'probe.tmp')
+const protectedTarget = join(SPAWN_HOME_REAL, '.chroxy', MISSING_DIR, 'probe.tmp')
 // The control: identically shaped (missing parent) but NOT protected.
 const unprotectedTarget = join(tmpdir(), MISSING_DIR, 'probe.tmp')
 
