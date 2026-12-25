@@ -15,7 +15,7 @@ import { describe, it, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { homedir, tmpdir, userInfo } from 'node:os'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -94,6 +94,10 @@ describe('server test processes run against an isolated home (#9922)', () => {
     const home = canonical(TEST_HOME)
     const resolved = {
       claudeHomeDir: claudeHomeDir(),
+      // an env with no usable HOME falls back to the account (passwd) home
+      'claudeHomeDir({})': claudeHomeDir({}),
+      'claudeGlobalConfigPath({})': claudeGlobalConfigPath({}),
+      'os.userInfo().homedir': userInfo().homedir,
       claudeConfigDir: claudeConfigDir(),
       claudeProjectsDir: claudeProjectsDir(),
       claudeGlobalConfigPath: claudeGlobalConfigPath(),
@@ -149,8 +153,11 @@ describe('a user-scope MCP server in the host ~/.claude.json never reaches a BYO
 
   it('loads no host server and raises no trust prompt', () => {
     const env = { ...process.env, HOME: hostHome, USERPROFILE: hostHome }
-    // Let the child create its own config dir and home, as a fresh test process does.
+    // Start the probe as a fresh top-level test process would: no config dir
+    // and no recorded real home from this process, so the synthetic home IS its
+    // real home.
     delete env.CHROXY_CONFIG_DIR
+    delete env.CHROXY_TEST_REAL_HOME
     delete env.NODE_TEST_CONTEXT
     const r = spawnSync(process.execPath, ['--import', SETUP_URL, PROBE, cwd], {
       env,

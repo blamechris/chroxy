@@ -92,7 +92,7 @@
  * did not start with this file loaded.
  */
 
-import { createRequire } from 'node:module'
+import { createRequire, syncBuiltinESMExports } from 'node:module'
 import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -188,7 +188,13 @@ const fs = require('node:fs')
 // read here, at process startup, and the guard locks onto THAT — tests that
 // mutate `process.env.HOME` for their own purposes (`claude-tui-session.test.js`,
 // `byok-credentials.test.js`) neither widen nor narrow it.
-const REAL_HOME = homedir()
+//
+// #9922: a process started by a test (a fixture child run with `--import` of
+// this file, or a fork() reusing execArgv) does not start with the real home
+// as HOME, so it takes the real home its parent recorded instead (exported as
+// CHROXY_TEST_REAL_HOME further down), and its guards keep protecting it.
+const INHERITED_REAL_HOME = process.env.CHROXY_TEST_REAL_HOME || undefined
+const REAL_HOME = INHERITED_REAL_HOME ?? homedir()
 
 export const {
   installed: SANDBOX_INSTALLED,
@@ -329,10 +335,35 @@ process.on('exit', () => {
 //
 // The launcher-sandbox tests put these ambient values back for their own file,
 // so they keep exercising the redirect rather than an already-isolated env.
+//
+// A process started BY a test keeps the home its parent handed it, unless that
+// is the real home: the parent either chose a fake home on purpose
+// (node-pty-production-import.test.js) or passed on its own isolated one.
 export const AMBIENT_HOME_ENV = Object.freeze({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE })
-process.env.HOME = ownedSpawnHomeTmpDir
-process.env.USERPROFILE = ownedSpawnHomeTmpDir
-export const TEST_HOME = ownedSpawnHomeTmpDir
+const handedHome = homedir()
+export const TEST_HOME = INHERITED_REAL_HOME !== undefined && handedHome !== INHERITED_REAL_HOME
+  ? handedHome
+  : ownedSpawnHomeTmpDir
+process.env.HOME = TEST_HOME
+process.env.USERPROFILE = TEST_HOME
+process.env.CHROXY_TEST_REAL_HOME = REAL_HOME
+
+// The account (passwd) home is the other way to the real tree: claudeHomeDir()
+// falls back to `os.userInfo().homedir` for an env that carries no usable HOME
+// (#8974), so `claudeGlobalConfigPath({})` would still name the developer's real
+// `~/.claude.json`. Report the isolated dir as the account home too; every other
+// userInfo field is the real one. `syncBuiltinESMExports()` carries the patched
+// export to `import { userInfo } from 'node:os'` bindings, which this file's own
+// `node:os` import has already linked. (Re-syncing `node:fs` is harmless: its
+// ESM facade does not exist yet, and would only pick up the patched exports.)
+const os = require('node:os')
+const realUserInfo = os.userInfo
+os.userInfo = function userInfo(options) {
+  const info = realUserInfo.call(this, options)
+  const home = options?.encoding === 'buffer' ? Buffer.from(TEST_HOME) : TEST_HOME
+  return { ...info, homedir: home }
+}
+syncBuiltinESMExports()
 
 export const SPAWN_HOME_REAL = REAL_HOME
 export const SPAWN_HOME_ISOLATED = ownedSpawnHomeTmpDir

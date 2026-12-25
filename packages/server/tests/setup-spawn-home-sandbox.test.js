@@ -41,7 +41,7 @@ import { spawn as spawnBareSpecifier } from 'child_process'
 import { promisify } from 'node:util'
 import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { join } from 'node:path'
 
 import {
   SPAWN_HOME_INSTALLED,
@@ -168,14 +168,7 @@ describe('spawn-home sandbox: a spawned child does not see the real home (#7269)
       })
       child.kill()
       assert.notEqual(message.home, SPAWN_HOME_REAL)
-      // fork() reuses this process's execArgv, so the child loads _setup.mjs
-      // too and (#9922) moves itself onto its OWN fresh isolated home after the
-      // redirect handed it this one. Either is isolated; the real home is not.
-      assert.notEqual(message.envHome, SPAWN_HOME_REAL)
-      assert.ok(
-        /^chroxy-test-home-/.test(basename(message.envHome)),
-        `forked child's HOME is not an isolated test home: ${message.envHome}`,
-      )
+      assert.equal(message.envHome, SPAWN_HOME_ISOLATED)
     })
   })
 
