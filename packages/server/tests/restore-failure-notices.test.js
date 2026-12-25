@@ -1,0 +1,371 @@
+import { describe, it, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { EventEmitter } from 'node:events'
+import { ServerSessionRestoreFailedSchema, CLIENT_CAPABILITIES } from '@chroxy/protocol'
+import { SessionManager as RealSessionManager } from '../src/session-manager.js'
+import { registerProvider } from '../src/providers.js'
+import { sendPostAuthInfo } from '../src/ws-history.js'
+import {
+  restoreFailureNoticeFrames,
+  restoreFailureSummaryFrame,
+  RESTORE_SUMMARY_ERROR_CODE,
+  RESTORE_SUMMARY_ID_PREFIX,
+} from '../src/restore-failure-notices.js'
+import { createSpy } from './test-helpers.js'
+import { declareUnknownCustomization } from './helpers/provider-customization.js'
+
+/**
+ * #9927 — every connect re-sent one `session_restore_failed` per parked failed
+ * restore (27 on one daemon), and nothing could make them stop. A connecting
+ * client now gets at most one restore frame, acknowledged failures are not
+ * announced (and the acknowledgement survives a restart, per failure), and a
+ * failure that can never succeed can be discarded with its history archived.
+ *
+ * The daemon here is a REAL SessionManager booted from a synthetic state file
+ * (temp `stateFilePath`, so the archive is a temp directory too). The parked
+ * entries are 25h stale and carry the #8858 marker, so the boot re-parks them
+ * from the marker without constructing any provider.
+ */
+
+const HOUR = 60 * 60 * 1000
+const LOCATOR_MESSAGE = 'Codex native restore: this saved session has no native locator; create a new session explicitly'
+const hex = (n, width = 32) => n.toString(16).padStart(width, '0')
+
+/** start() rejects only when the test says so. */
+class DeadStart9927 extends EventEmitter {
+  constructor(opts) { super(); this.cwd = opts.cwd; this.isRunning = false; this.resumeSessionId = null; this.permissionMode = 'approve' }
+  static get capabilities() { return {} }
+  start() { return new Promise((_resolve, reject) => { this._reject = reject }) }
+  _failStart(err) { this._reject(err) }
+  destroy() {} interrupt() {} sendMessage() {} setModel() {} setPermissionMode() {}
+}
+declareUnknownCustomization(DeadStart9927)
+registerProvider('test-dead-start-9927', DeadStart9927)
+
+const instances = []
+class SessionManager extends RealSessionManager {
+  constructor(opts) {
+    super(opts)
+    instances.push(this)
+  }
+}
+
+let dir = null
+afterEach(() => {
+  for (const instance of instances.splice(0)) {
+    try { instance.destroyAll() } catch { /* ignore */ }
+  }
+  if (dir) { rmSync(dir, { recursive: true, force: true }); dir = null }
+})
+
+function parkedEntry(i, { code = 'CODEX_NATIVE_LOCATOR_MISSING', message = LOCATOR_MESSAGE, ageMs = 25 * HOUR, extra = {}, marker = {} } = {}) {
+  return {
+    id: hex(i + 1),
+    name: `Codex ${i % 6}`,
+    provider: 'codex',
+    cwd: `/tmp/fixture-9927/project-${i}`,
+    lastActivityAt: Date.now() - ageMs,
+    history: [{ type: 'message', messageType: 'user_input', content: `fixture ${i}` }],
+    failedRestore: { code, message, failureId: hex(1000 + i), ...marker },
+    ...extra,
+  }
+}
+
+function writeState(statePath, sessions) {
+  writeFileSync(statePath, JSON.stringify({ version: 1, timestamp: Date.now(), sessions }))
+}
+
+function bootDaemon(sessions, opts = {}) {
+  if (!dir) dir = mkdtempSync(join(tmpdir(), 'chroxy-9927-'))
+  const statePath = join(dir, 'state.json')
+  if (sessions) writeState(statePath, sessions)
+  return reboot(statePath, opts)
+}
+
+function reboot(statePath, opts = {}) {
+  const sm = new SessionManager({ stateFilePath: statePath, skipPreflight: true, ...opts })
+  sm.restoreState()
+  return { sm, statePath }
+}
+
+const readDisk = (statePath) => JSON.parse(readFileSync(statePath, 'utf8'))
+
+// -- the post-auth path, as ws-history.test.js drives it --
+
+function connect(sessionManager, client) {
+  const sends = []
+  const ws = { readyState: 1, send() {}, close: createSpy() }
+  const ctx = {
+    clients: new Map([[ws, {
+      id: 'client-9927', socketIp: '10.0.0.1', activeSessionId: null, encryptionPending: false,
+      postAuthQueue: null, _flushing: false, _flushOverflow: null, ...client,
+    }]]),
+    sessionManager,
+    cliSession: null,
+    defaultSessionId: null,
+    serverMode: 'multi',
+    serverVersion: '0.2.0',
+    latestVersion: '0.2.0',
+    gitInfo: { commit: 'abc1234' },
+    encryptionEnabled: false,
+    localhostBypass: false,
+    keyExchangeTimeoutMs: 5000,
+    protocolVersion: 3,
+    minProtocolVersion: 1,
+    webTaskManager: { getFeatureStatus: () => ({ available: false, remote: false, teleport: false }) },
+    send: (_ws, msg) => sends.push(msg),
+    broadcast: createSpy(),
+    getConnectedClientList: () => [],
+    permissions: { resendPendingPermissions: createSpy() },
+  }
+  sendPostAuthInfo(ctx, ws)
+  return {
+    sends,
+    restoreFrames: sends.filter((m) => m.type === 'session_restore_failed'),
+    roster: sends.find((m) => m.type === 'session_list'),
+  }
+}
+
+// The client classes of docs/security/bearer-token-authority.md §2. The phone app
+// installed today advertises CLIENT_CAPABILITIES.mobile, which has no report capability.
+const PHONE = { isPrimaryToken: false, boundSessionId: null, clientCapabilities: new Set(CLIENT_CAPABILITIES.mobile) }
+const DASHBOARD = { isPrimaryToken: true, boundSessionId: null, clientCapabilities: new Set(CLIENT_CAPABILITIES.desktop) }
+const OLD_PRIMARY = { isPrimaryToken: true, boundSessionId: null, clientCapabilities: new Set() }
+const NO_CAPABILITIES = { isPrimaryToken: false, boundSessionId: null }
+const FUTURE_PHONE = { ...PHONE, clientCapabilities: new Set([...CLIENT_CAPABILITIES.mobile, 'startup_restore_report_v1']) }
+const bound = (sessionId) => ({ isPrimaryToken: false, boundSessionId: sessionId, clientCapabilities: new Set(CLIENT_CAPABILITIES.mobile) })
+const PRINCIPAL = { isPrimaryToken: false, boundSessionId: 'principal-sentinel-9927', principal: { principalId: 'pr-1', tier: 'observe' }, clientCapabilities: new Set() }
+
+const twentySeven = () => Array.from({ length: 27 }, (_, i) => parkedEntry(i))
+
+describe('#9927 connect-time restore notices', () => {
+  it('a non-primary client connecting with 27 parked failures receives at most one restore-summary frame', () => {
+    const { sm } = bootDaemon(twentySeven())
+    assert.equal(sm.getFailedRestores().length, 27, 'control: 27 failures are parked')
+    const { restoreFrames } = connect(sm, PHONE)
+    assert.equal(restoreFrames.length, 1)
+    const [summary] = restoreFrames
+    assert.equal(summary.name, '27 sessions')
+    assert.equal(summary.errorCode, RESTORE_SUMMARY_ERROR_CODE)
+    assert.ok(summary.sessionId.startsWith(RESTORE_SUMMARY_ID_PREFIX), summary.sessionId)
+    assert.equal('cwd' in summary, false, 'no host path in the summary')
+    assert.ok(summary.errorMessage.startsWith(LOCATOR_MESSAGE), 'the shared reason is kept')
+    assert.doesNotThrow(() => ServerSessionRestoreFailedSchema.parse(summary))
+  })
+
+  it('the summary is the same frame on every connect, so a dismissal on the phone holds', () => {
+    const { sm } = bootDaemon(twentySeven())
+    const first = connect(sm, PHONE).restoreFrames
+    const second = connect(sm, PHONE).restoreFrames
+    assert.deepEqual(second, first)
+  })
+
+  it('a client advertising no capabilities (an older build) gets one schema-valid frame it already understands', () => {
+    const { sm } = bootDaemon(twentySeven())
+    for (const client of [NO_CAPABILITIES, OLD_PRIMARY]) {
+      const { restoreFrames, roster } = connect(sm, client)
+      assert.equal(restoreFrames.length, 1)
+      assert.equal(roster.startupRestoreReport, undefined)
+      const frame = ServerSessionRestoreFailedSchema.parse(restoreFrames[0])
+      // store-core renders "Failed to restore <name>: <errorMessage>".
+      assert.equal(`Failed to restore ${frame.name}: ${frame.errorMessage}`.startsWith('Failed to restore 27 sessions: Codex native restore'), true)
+    }
+  })
+
+  it('one parked failure is sent as itself, not as a summary', () => {
+    const { sm } = bootDaemon([parkedEntry(0)])
+    const { restoreFrames } = connect(sm, PHONE)
+    assert.equal(restoreFrames.length, 1)
+    assert.equal(restoreFrames[0].sessionId, hex(1))
+    assert.equal(restoreFrames[0].name, 'Codex 0')
+    assert.equal(restoreFrames[0].cwd, '/tmp/fixture-9927/project-0')
+  })
+
+  it('a capable unbound client gets the startup report and no restore frame: the dashboard and a future phone', () => {
+    const { sm } = bootDaemon(twentySeven())
+    for (const client of [DASHBOARD, FUTURE_PHONE]) {
+      const { restoreFrames, roster } = connect(sm, client)
+      assert.deepEqual(restoreFrames, [])
+      assert.equal(roster.startupRestoreReport?.failedRestore, 27)
+    }
+  })
+
+  it('a client bound to one parked session learns only about that session', () => {
+    const { sm } = bootDaemon(twentySeven())
+    const { restoreFrames, roster, sends } = connect(sm, bound(hex(5)))
+    assert.equal(restoreFrames.length, 1)
+    assert.equal(restoreFrames[0].sessionId, hex(5))
+    assert.equal(roster.startupRestoreReport, undefined)
+    const wire = JSON.stringify(sends)
+    for (let i = 0; i < 27; i++) {
+      if (i === 4) continue
+      assert.equal(wire.includes(`project-${i}"`), false, `nothing about parked session ${i}`)
+      assert.equal(wire.includes(hex(i + 1)), false, `no id of parked session ${i}`)
+    }
+    assert.equal(wire.includes('27 sessions'), false, 'no count of sessions it may not see')
+  })
+
+  it('a client bound to a session that is not parked gets no restore frame', () => {
+    const { sm } = bootDaemon(twentySeven())
+    const { restoreFrames, roster } = connect(sm, bound('f'.repeat(32)))
+    assert.deepEqual(restoreFrames, [])
+    assert.equal(roster.startupRestoreReport, undefined)
+  })
+
+  it('an agent principal gets no roster and no restore frame', () => {
+    const { sm } = bootDaemon(twentySeven())
+    const { restoreFrames, roster } = connect(sm, PRINCIPAL)
+    assert.deepEqual(restoreFrames, [])
+    assert.equal(roster, undefined)
+  })
+})
+
+describe('#9927 restore-failure-notices builders', () => {
+  const failure = (i, over = {}) => ({
+    sessionId: hex(i), failureId: hex(500 + i), name: `S${i}`, provider: 'codex', cwd: `/p/${i}`,
+    errorCode: 'X', errorMessage: 'gone.', historyLength: 2, ...over,
+  })
+
+  it('sends nothing, the failure, or one summary', () => {
+    assert.deepEqual(restoreFailureNoticeFrames([]), [])
+    assert.equal(restoreFailureNoticeFrames([failure(1)])[0].sessionId, hex(1))
+    const many = restoreFailureNoticeFrames([failure(1), failure(2), failure(3)])
+    assert.equal(many.length, 1)
+    assert.equal(many[0].name, '3 sessions')
+  })
+
+  it('the summary id does not depend on order but changes when the set of failures changes', () => {
+    const a = restoreFailureSummaryFrame([failure(1), failure(2)])
+    const b = restoreFailureSummaryFrame([failure(2), failure(1)])
+    const c = restoreFailureSummaryFrame([failure(1), failure(3)])
+    const d = restoreFailureSummaryFrame([failure(1), failure(2, { failureId: hex(999) })])
+    assert.equal(a.sessionId, b.sessionId)
+    assert.notEqual(a.sessionId, c.sessionId)
+    assert.notEqual(a.sessionId, d.sessionId, 'a new failure of the same session is a new summary')
+  })
+
+  it('names a shared reason once, and no reason when they differ', () => {
+    assert.ok(restoreFailureSummaryFrame([failure(1), failure(2)]).errorMessage.startsWith('gone. Their history'))
+    const mixed = restoreFailureSummaryFrame([failure(1), failure(2, { errorMessage: 'other', provider: 'claude-sdk' })])
+    assert.ok(mixed.errorMessage.startsWith('Their history'))
+    assert.equal(mixed.provider, 'multiple')
+  })
+})
+
+describe('#9927 acknowledging parked failures', () => {
+  it('an acknowledged failure is not announced on connect nor counted in the startup report', () => {
+    const { sm } = bootDaemon(twentySeven())
+    assert.deepEqual(sm.acknowledgeFailedRestores({ all: true }), { ok: true, count: 27 })
+    assert.deepEqual(connect(sm, PHONE).restoreFrames, [])
+    assert.equal(connect(sm, DASHBOARD).roster.startupRestoreReport, undefined)
+    assert.equal(sm.getFailedRestores().length, 27, 'still parked: listed, retryable, readable')
+  })
+
+  it('the acknowledgement survives a daemon restart', () => {
+    const { sm, statePath } = bootDaemon(twentySeven())
+    sm.acknowledgeFailedRestores({ all: true })
+    const marker = readDisk(statePath).sessions.find((s) => s.id === hex(1)).failedRestore
+    assert.equal(marker.acknowledged, true)
+    assert.equal(marker.failureId, hex(1000), 'keyed to the same failure')
+    sm.destroyAll()
+    const { sm: restarted } = reboot(statePath)
+    assert.equal(restarted.getFailedRestores().length, 27)
+    assert.deepEqual(connect(restarted, PHONE).restoreFrames, [])
+    assert.equal(readDisk(statePath).sessions.find((s) => s.id === hex(1)).failedRestore.acknowledged, true, 'and is written again')
+  })
+
+  it('one acknowledged failure leaves the others announced', () => {
+    const { sm } = bootDaemon([parkedEntry(0), parkedEntry(1)])
+    assert.deepEqual(sm.acknowledgeFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1 })
+    assert.deepEqual(sm.acknowledgeFailedRestores({ sessionId: hex(1) }), { ok: true, count: 0 }, 'idempotent')
+    assert.deepEqual(connect(sm, PHONE).restoreFrames.map((f) => f.sessionId), [hex(2)])
+    assert.equal(sm.acknowledgeFailedRestores({ sessionId: 'f'.repeat(32) }).code, 'FAILED_RESTORE_NOT_FOUND')
+  })
+
+  it('a NEW failure after the acknowledgement is announced: a new parked entry', () => {
+    const { sm, statePath } = bootDaemon(twentySeven())
+    sm.acknowledgeFailedRestores({ all: true })
+    sm.destroyAll()
+    const disk = readDisk(statePath)
+    disk.sessions.push(parkedEntry(40))
+    writeState(statePath, disk.sessions)
+    const { sm: restarted } = reboot(statePath)
+    const { restoreFrames } = connect(restarted, PHONE)
+    assert.deepEqual(restoreFrames.map((f) => f.sessionId), [hex(41)])
+  })
+
+  it('a NEW failure of an acknowledged session (a Retry that fails again) is announced', async () => {
+    const { sm, statePath } = bootDaemon([parkedEntry(0)])
+    sm.acknowledgeFailedRestores({ all: true })
+    assert.deepEqual(connect(sm, PHONE).restoreFrames, [])
+    sm._attemptRestoreOne = () => { throw Object.assign(new Error('still no locator'), { code: 'CODEX_NATIVE_LOCATOR_MISSING' }) }
+    const retry = await sm.retryFailedRestore(hex(1))
+    assert.equal(retry.ok, false)
+    assert.deepEqual(connect(sm, PHONE).restoreFrames.map((f) => f.sessionId), [hex(1)])
+    const marker = readDisk(statePath).sessions[0].failedRestore
+    assert.notEqual(marker.failureId, hex(1000))
+    assert.equal('acknowledged' in marker, false)
+  })
+
+  it('a parked entry retried at boot whose provider start then rejects keeps its identity and acknowledgement', async () => {
+    // Under 24h stale, so the boot RETRIES it; the start fails asynchronously.
+    const { sm, statePath } = bootDaemon([parkedEntry(0, {
+      ageMs: 1 * HOUR, extra: { provider: 'test-dead-start-9927', cwd: tmpdir() }, marker: { acknowledged: true },
+    })])
+    const meta = []
+    sm.on('session_restore_failed', (_payload, failureId, details) => meta.push({ failureId, acknowledged: details?.acknowledged }))
+    assert.equal(sm.getFailedRestores().length, 0, 'control: the boot started it again')
+    sm.getSession(hex(1)).session._failStart(new Error('start failed'))
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(meta, [{ failureId: hex(1000), acknowledged: true }])
+    assert.equal(sm.getFailedRestores().length, 1, 'parked again')
+    assert.deepEqual(connect(sm, PHONE).restoreFrames, [])
+    assert.equal(readDisk(statePath).sessions[0].failedRestore.acknowledged, true)
+  })
+
+  it('an acknowledgement is not honoured without a valid failureId it was written for', () => {
+    // The marker's acknowledgement is only trusted together with its failureId.
+    const { sm } = bootDaemon([parkedEntry(0, { marker: { acknowledged: true, failureId: 'not-a-failure-id' } })])
+    assert.equal(connect(sm, PHONE).restoreFrames.length, 1)
+  })
+})
+
+describe('#9927 discarding parked failures', () => {
+  it('discards every failure that can never succeed, keeping its transcript in the archive', async () => {
+    const recoverable = parkedEntry(30, { code: 'INVALID_DIRECTORY', message: 'Directory does not exist' })
+    const withWorktree = parkedEntry(31, { extra: { worktreePath: '/tmp/fixture-9927/wt', worktreeRepoDir: '/tmp/fixture-9927/repo' } })
+    const { sm, statePath } = bootDaemon([...twentySeven(), recoverable, withWorktree])
+    const result = sm.discardFailedRestores({ all: true })
+    assert.deepEqual(result, { ok: true, count: 27, kept: 1 })
+    assert.deepEqual(sm.getFailedRestores().map((f) => f.sessionId).sort(), [hex(31), hex(32)])
+    const archived = sm.listArchivedSessions().sessions
+    assert.equal(archived.length, 27)
+    assert.ok(archived.every((row) => row.reason === 'failed_restore_dismissed'))
+    const page = await sm.getArchivedSessionHistory(archived.find((row) => row.sessionId === hex(3)).archiveId)
+    assert.equal(page.ok, true)
+    assert.equal(page.entries[0].content, 'fixture 2', 'the transcript stays readable')
+    assert.equal(readDisk(statePath).sessions.length, 2, 'dropped from the state file')
+  })
+
+  it('discards one failure by id, refuses a worktree-backed one and reports a stale id', () => {
+    const withWorktree = parkedEntry(1, { extra: { worktreePath: '/tmp/fixture-9927/wt' } })
+    const { sm } = bootDaemon([parkedEntry(0), withWorktree])
+    assert.deepEqual(sm.discardFailedRestores({ sessionId: hex(1) }), { ok: true, count: 1, kept: 0 })
+    const refused = sm.discardFailedRestores({ sessionId: hex(2) })
+    assert.equal(refused.ok, false)
+    assert.equal(refused.code, 'FAILED_RESTORE_WORKTREE_KEPT')
+    assert.equal(sm.getFailedRestores().length, 1)
+    assert.equal(sm.discardFailedRestores({ sessionId: hex(1) }).code, 'FAILED_RESTORE_NOT_FOUND')
+  })
+
+  it('keeps the entry when its history cannot be archived (archiving turned off)', () => {
+    const { sm } = bootDaemon([parkedEntry(0)], { sessionArchive: { enabled: false } })
+    const result = sm.discardFailedRestores({ sessionId: hex(1) })
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'FAILED_RESTORE_ARCHIVE_FAILED')
+    assert.equal(sm.getFailedRestores().length, 1, 'the only copy is not dropped')
+  })
+})

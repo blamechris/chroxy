@@ -849,11 +849,27 @@ describe('setupForwarding', () => {
       const filter = toast.arguments[1]
       const clientCapabilities = new Set(['startup_restore_report_v1'])
       assert.equal(filter({ isPrimaryToken: true, clientCapabilities }), false)
-      assert.equal(filter({ isPrimaryToken: false, clientCapabilities }), true)
+      // #9927: any unbound client that renders the report gets it instead of the toast.
+      assert.equal(filter({ isPrimaryToken: false, clientCapabilities }), false)
+      assert.equal(filter({ isPrimaryToken: false, boundSessionId: 'late', clientCapabilities }), true)
       assert.equal(filter({ isPrimaryToken: true }), true)
       await nextLoopTurn()
       assert.equal(broadcastSessionList.mock.callCount(), 1)
       assert.deepEqual(broadcastSessionList.mock.calls[0].arguments, [{ refreshStartupRestoreReport: true }])
+    })
+
+    // #9927: a boot retry of an ACKNOWLEDGED parked failure keeps its identity and its
+    // acknowledgement, so no client is told about it again; the list still refreshes.
+    it('does not announce an acknowledged failure again, but still refreshes the list (#9927)', async () => {
+      const broadcastSessionList = mock.fn()
+      const ctx = makeCtx({ broadcastSessionList })
+      setupForwarding(ctx)
+      ctx.sessionManager.emit('session_restore_failed', restoreFailure('acked'), 'failure-id', { replayed: true, acknowledged: true })
+      ctx.sessionManager.emit('session_restore_failed', restoreFailure('fresh'), 'failure-id-2', { replayed: true, acknowledged: false })
+      const toasts = ctx.broadcast.mock.calls.filter(call => call.arguments[0].type === 'session_restore_failed')
+      assert.deepEqual(toasts.map(call => call.arguments[0].sessionId), ['fresh'])
+      await nextLoopTurn()
+      assert.equal(broadcastSessionList.mock.callCount(), 1)
     })
 
     // #8873: restored sessions start together at boot, so their failures arrive
