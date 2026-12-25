@@ -235,7 +235,6 @@ const MACHINE_PROSE_PREFIXES = [
 
 // Opening tag names from MACHINE_PROSE_PREFIXES, for block stripping (#9546).
 const INJECTED_TAGS = MACHINE_PROSE_PREFIXES.map((p) => p.slice(1).replace(/>$/, ''))
-const INJECTED_BLOCK_RE = new RegExp(`<(${INJECTED_TAGS.join('|')})(?:\\s[^>]*)?>[\\s\\S]*?</\\1>`, 'g')
 const INJECTED_SCAN_CHARS = 64 * 1024
 
 /**
@@ -258,47 +257,122 @@ export function isTypedPromptString(entry, content) {
  * (`<system-reminder>…</system-reminder>` and the other MACHINE_PROSE tags), at
  * the start, the end or the middle of the text. What a person typed alongside
  * them survives. Only a CLOSED block is removed; an unclosed one is left for the
- * caller's prefix check. Input is cut first, so a long run of unclosed openers
- * cannot make the lazy match quadratic. (#9546)
+ * caller's prefix check. An opener is `<tag>` or `<tag` + whitespace + anything
+ * up to the next `>`; its block ends at the first `</tag>` after it. Input is cut
+ * first, and the scan is linear: each failed search (no `>` ahead, no closing tag
+ * ahead) is remembered, because it can only fail again from any later start, so a
+ * run of unterminated openers costs one search, not one per opener. (#9546)
  * @param {string} text
  * @returns {string} the remaining text, trimmed
  */
 export function stripInjectedBlocks(text) {
-  return text.slice(0, INJECTED_SCAN_CHARS).replace(INJECTED_BLOCK_RE, '').trim()
+  const src = text.slice(0, INJECTED_SCAN_CHARS)
+  let out = ''
+  let copied = 0 // src[0, copied) is already in `out` or dropped
+  let from = 0
+  let gt = -2 // cached position of the next '>' at or after `from`; -1 = none left
+  const noClose = new Set()
+  for (;;) {
+    const lt = src.indexOf('<', from)
+    if (lt < 0) break
+    from = lt + 1
+    const tag = INJECTED_TAGS.find((t) => src.startsWith(t, lt + 1))
+    if (!tag) continue
+    const after = lt + 1 + tag.length
+    const c = src[after]
+    let openEnd // index of the opener's '>'
+    if (c === '>') {
+      openEnd = after
+    } else if (c !== undefined && /\s/.test(c)) {
+      if (gt === -2 || (gt >= 0 && gt < after)) gt = src.indexOf('>', after)
+      if (gt < 0) continue
+      openEnd = gt
+    } else {
+      continue
+    }
+    if (noClose.has(tag)) continue
+    const close = `</${tag}>`
+    const at = src.indexOf(close, openEnd + 1)
+    if (at < 0) {
+      noClose.add(tag)
+      continue
+    }
+    out += src.slice(copied, lt)
+    copied = from = at + close.length
+  }
+  return (out + src.slice(copied)).trim()
 }
 
 // Harness sections injected as a user turn with no wrapper tag (#9923). Only a
 // heading line with an unambiguous machine-written shape is matched, anchored at
 // the start of the turn; a user's own `# My plan` is never touched.
-const INJECTED_HEADING_RES = [
-  // Skills listing: `# User skills`, then the harness's "The following ..." intro.
-  /^# User skills[ \t]*\r?\n\s*The following\b/,
-  // Codex's injected AGENTS.md section.
-  /^# AGENTS\.md instructions\b/,
-]
+const SKILLS_HEADING_RE = /^# User skills[ \t]*\r?\n\s*The following\b/
+// Codex's injected AGENTS.md section.
+const AGENTS_HEADING_RE = /^# AGENTS\.md instructions\b/
 
 /** True when `text` starts with a harness-injected section that no person typed. */
 export function isInjectedHeading(text) {
-  return INJECTED_HEADING_RES.some((re) => re.test(text))
+  return SKILLS_HEADING_RE.test(text) || AGENTS_HEADING_RE.test(text)
+}
+
+/**
+ * What follows a leading harness-injected section, for a turn that may carry the
+ * person's own words after it; '' when nothing does. Conservative end rules:
+ * the skills listing ends at its first blank line, so what comes after that is
+ * kept; an AGENTS.md block can contain blank lines and has no end marker this
+ * code can anchor on (Codex delivers it as a message of its own, and the Codex
+ * preview skips it whole), so the whole turn is treated as injected. Text that
+ * does not start with an injected heading is returned unchanged.
+ */
+export function dropInjectedSection(text) {
+  if (AGENTS_HEADING_RE.test(text)) return ''
+  if (!SKILLS_HEADING_RE.test(text)) return text
+  const blank = text.search(/\r?\n[ \t]*\r?\n/)
+  return blank < 0 ? '' : text.slice(blank).trim()
 }
 
 // `<pasted_content …>` / `</pasted_content>`, attributes in any order. `[^<>]*`
 // cannot run past the next `<`, so a failed match costs only the distance to it
-// and a scan of the whole text stays linear.
+// and a scan of the whole text stays linear. Limitation: an attribute value that
+// itself contains `>` ends the opener early (the rest of the value stays in the
+// text); the harness writes short ids, so this is not handled.
 const PASTE_TAG_RE = /<(\/?)pasted_content(?:\s[^<>]*)?>/g
+// Outside text shorter than this (or with no letter or digit) does not describe
+// the turn on its own, so the paste is appended to it.
+const MIN_OUTSIDE_CHARS = 12
 
 /**
  * The person's words from a turn that may contain `<pasted_content>` wrappers
  * (#9923). Unlike injected blocks a paste is the person's own text, so the
- * wrapper tags are dropped and the content kept. Text outside any paste wins
- * when there is some; a turn that is only paste yields the pasted text. Nested
- * and multiple pastes are handled; an unclosed one runs to the end of the text.
- * A stray closing tag is dropped. Single linear pass.
+ * wrapper tags are dropped and the content kept. Only a properly closed
+ * `<pasted_content …>…</pasted_content>` pair is a wrapper: an opener with no
+ * close (a prose mention of the tag) and a stray closing tag are plain text and
+ * stay. Pairs nest and repeat. Text outside the pastes wins when it is
+ * informative (12+ characters with a letter or digit); otherwise it is joined,
+ * outside first, with the pasted text. A turn that is only paste yields the
+ * pasted text. Linear: one regex pass over the tags and a stack to pair them.
  * @param {string} text
  * @returns {string} the unwrapped text, trimmed
  */
 export function unwrapPastedContent(text) {
   if (!text.includes('pasted_content')) return text.trim()
+  const tags = []
+  const stack = []
+  PASTE_TAG_RE.lastIndex = 0
+  let m
+  while ((m = PASTE_TAG_RE.exec(text)) !== null) {
+    const tag = { index: m.index, end: m.index + m[0].length, close: m[1] === '/', paired: false }
+    if (tag.close) {
+      if (stack.length > 0) {
+        stack.pop().paired = true
+        tag.paired = true
+      }
+    } else {
+      stack.push(tag)
+    }
+    tags.push(tag)
+  }
+  if (!tags.some((t) => t.paired)) return text.trim()
   const outside = []
   const inside = []
   let depth = 0
@@ -307,17 +381,16 @@ export function unwrapPastedContent(text) {
     const seg = text.slice(last, to).trim()
     if (seg) (depth > 0 ? inside : outside).push(seg)
   }
-  PASTE_TAG_RE.lastIndex = 0
-  let m
-  while ((m = PASTE_TAG_RE.exec(text)) !== null) {
-    emit(m.index)
-    if (m[1]) depth = Math.max(0, depth - 1)
-    else depth++
-    last = m.index + m[0].length
+  for (const t of tags) {
+    if (!t.paired) continue
+    emit(t.index)
+    depth += t.close ? -1 : 1
+    last = t.end
   }
   emit(text.length)
-  const kept = outside.length > 0 ? outside : inside
-  return kept.join(' ').trim()
+  const lead = outside.join(' ')
+  if (lead.length >= MIN_OUTSIDE_CHARS && /[\p{L}\p{N}]/u.test(lead)) return lead
+  return [...outside, ...inside].join(' ').trim()
 }
 
 /**
@@ -327,8 +400,10 @@ export function unwrapPastedContent(text) {
  */
 export function typedTextOf(raw) {
   const text = stripInjectedBlocks(raw).replace(/\r\n/g, '\n')
-  if (!text || MACHINE_PROSE_PREFIXES.some((p) => text.startsWith(p)) || isInjectedHeading(text)) return null
-  return unwrapPastedContent(text) || null
+  if (!text || MACHINE_PROSE_PREFIXES.some((p) => text.startsWith(p))) return null
+  const own = dropInjectedSection(text)
+  if (!own || MACHINE_PROSE_PREFIXES.some((p) => own.startsWith(p))) return null
+  return unwrapPastedContent(own) || null
 }
 
 /**

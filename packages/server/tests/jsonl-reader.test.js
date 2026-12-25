@@ -971,15 +971,25 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
         // [name, content, expected]
         ['paste only: tags dropped, pasted text kept', '<pasted_content id="2ab6"> Review this diff</pasted_content>', 'Review this diff'],
         ['paste only, second issue example', '<pasted_content id="0e1a">Q: why?\nA: because</pasted_content>', 'Q: why?\nA: because'],
-        ['typed text before the paste wins', 'Fix this: <pasted_content id="1">stack trace here</pasted_content>', 'Fix this:'],
-        ['typed text around the paste wins', 'Look <pasted_content id="1">TRACE</pasted_content> please', 'Look please'],
+        ['typed text before a short lead is joined with the paste', 'Fix this: <pasted_content id="1">stack trace here</pasted_content>', 'Fix this: stack trace here'],
+        ['short outside text is joined with the paste (review example)', 'fix <pasted_content id=1>Traceback: TypeError in parser.js line 4</pasted_content>', 'fix Traceback: TypeError in parser.js line 4'],
+        ['outside of exactly 12 characters wins alone', '123456789012 <pasted_content id="1">PASTE</pasted_content>', '123456789012'],
+        ['outside of 11 characters is joined', '12345678901 <pasted_content id="1">PASTE</pasted_content>', '12345678901 PASTE'],
+        ['punctuation-only outside text is joined however long', '................ <pasted_content id="1">PASTE</pasted_content>', '................ PASTE'],
+        ['long typed text around the paste wins', 'Please look <pasted_content id="1">TRACE</pasted_content> at this', 'Please look at this'],
         ['attributes in any order', '<pasted_content kind="text" id="9" >body</pasted_content>', 'body'],
         ['no attributes', '<pasted_content>body</pasted_content>', 'body'],
         ['multiple pastes only', '<pasted_content id="1">one</pasted_content>\n<pasted_content id="2">two</pasted_content>', 'one two'],
         ['nested pastes', '<pasted_content id="1">outer <pasted_content id="2">inner</pasted_content> tail</pasted_content>', 'outer inner tail'],
-        ['unclosed paste runs to the end', '<pasted_content id="1">never closed', 'never closed'],
-        ['unclosed paste after typed text', 'Hi <pasted_content id="1">never closed', 'Hi'],
-        ['stray closing tag dropped', 'Hello</pasted_content> there', 'Hello there'],
+        ['an opener with no close is plain text', '<pasted_content id="1">never closed', '<pasted_content id="1">never closed'],
+        ['prose mention in backticks keeps the title (review example)', 'why does `<pasted_content>` appear in my title?', 'why does `<pasted_content>` appear in my title?'],
+        ['prose mention keeps the words after it (review example)', 'explain <pasted_content> tag', 'explain <pasted_content> tag'],
+        ['a stray closing tag is left alone', 'Hello</pasted_content> there', 'Hello</pasted_content> there'],
+        ['an unclosed opener beside a closed pair: the unmatched opener stays as text, the pair unwraps', '<pasted_content id="1">a <pasted_content id="2">inner</pasted_content>', '<pasted_content id="1">a'],
+        ['a close tag inside pasted text ends that paste', '<pasted_content id="1">one</pasted_content> then </pasted_content> more', 'then </pasted_content> more'],
+        ['mixed-case tag is left untouched', '<Pasted_Content id="1">hi</Pasted_Content>', '<Pasted_Content id="1">hi</Pasted_Content>'],
+        // Known limitation: an attribute value containing `>` ends the opener early.
+        ['attribute value containing > ends the opener early (documented limitation)', '<pasted_content t="a>b">body</pasted_content>', 'b">body'],
         ['empty paste is nothing', '<pasted_content id="1"></pasted_content>', null],
         ['CRLF normalised', '<pasted_content id="1">a\r\nb</pasted_content>', 'a\nb'],
         ['paste inside an injected block is removed with it', '<system-reminder><pasted_content>x</pasted_content></system-reminder>', null],
@@ -989,6 +999,11 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
         ['skills listing is skipped', SKILLS, null],
         ['skills listing with CRLF is skipped', SKILLS.replace(/\n/g, '\r\n'), null],
         ['AGENTS.md section is skipped', '# AGENTS.md instructions for /x\n\nbe nice', null],
+        ['skills section then the person\'s words in one turn', SKILLS + '\n\nPlease fix my login bug', 'Please fix my login bug'],
+        ['skills section then words, CRLF', (SKILLS + '\n\nPlease fix my login bug').replace(/\n/g, '\r\n'), 'Please fix my login bug'],
+        ['skills section then a paste', SKILLS + '\n\n<pasted_content id="1">Traceback: boom in parser.js</pasted_content>', 'Traceback: boom in parser.js'],
+        ['AGENTS.md section with words after a blank line is still skipped whole', '# AGENTS.md instructions for /x\n\nbe nice\n\nand then me', null],
+        ['an injected block after the skills section is stripped first', SKILLS + '\n\n<system-reminder>x</system-reminder>', null],
         ['a user heading that merely starts similarly is kept', '# User skills matrix for my team', '# User skills matrix for my team'],
         ['an ordinary user heading is kept', '# My plan\nstep one', '# My plan\nstep one'],
         ['a skills heading mid-text is kept', 'see\n# User skills\nThe following', 'see\n# User skills\nThe following'],
@@ -1010,20 +1025,36 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
         assert.ok(!only.includes('<'))
       })
 
-      it('is linear on adversarial 1 MB input', () => {
-        const attack = [
-          '<pasted_content '.repeat(65536),
-          '<pasted_content>'.repeat(65536),
-          '</pasted_content>'.repeat(65536),
-          '<pasted_content id="' + 'a'.repeat(1024 * 1024),
-          '<system-reminder>'.repeat(65536),
-          '<pasted_content a="<'.repeat(65536),
+      it('is linear on adversarial input: 4x the size costs about 4x, not 16x', () => {
+        const shapes = [
+          (n) => '<pasted_content '.repeat(n),
+          (n) => '<pasted_content>'.repeat(n),
+          (n) => '</pasted_content>'.repeat(n),
+          (n) => '<pasted_content id="' + 'a'.repeat(n * 16),
+          (n) => '<system-reminder '.repeat(n),
+          (n) => '<system-reminder>'.repeat(n),
+          (n) => '<system-reminder '.repeat(n) + '>',
+          (n) => '<pasted_content a="<'.repeat(n),
         ]
-        for (const input of attack) {
-          assert.ok(input.length >= 1024 * 1024)
-          const t0 = performance.now()
-          promptPreview(user(input))
-          assert.ok(performance.now() - t0 < 2000, `took ${performance.now() - t0}ms`)
+        const best = (input) => {
+          let min = Infinity
+          for (let r = 0; r < 9; r++) {
+            const t0 = performance.now()
+            promptPreview(user(input))
+            min = Math.min(min, performance.now() - t0)
+          }
+          return min
+        }
+        // 16 KB vs 64 KB (the scan cap for injected blocks): linear is 4x, quadratic 16x.
+        for (const shape of shapes) {
+          const small = best(shape(1024))
+          const large = best(shape(4096))
+          const big = best(shape(65536))
+          assert.ok(big < 10000, `1 MB input took ${big}ms`)
+          // Best of 9 and a 2 ms floor keep scheduler noise on a sub-millisecond run
+          // from dominating the ratio on a loaded runner; a quadratic scan of the
+          // 64 KB cap costs tens to hundreds of ms, far over 12x of the floor.
+          assert.ok(large / Math.max(small, 2) < 12, `${shape(1).slice(0, 20)}: 16KB ${small}ms vs 64KB ${large}ms`)
         }
       })
     })
