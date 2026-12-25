@@ -167,7 +167,7 @@ describe('session tab strip auto-scroll (#9926)', () => {
     act(() => strip.tree.unmount());
   });
 
-  it('a drag, and the quiet period after it, hold off the scroll', () => {
+  it('a drag, and the quiet period after it, hold off the scroll; it then happens once, to the latest tab', () => {
     const strip = mountStrip();
     firstLayout(strip);
     strip.scrollTo.mockClear();
@@ -181,14 +181,68 @@ describe('session tab strip auto-scroll (#9926)', () => {
     act(() => { store.setState({ activeSessionId: 's1' }); });
     expect(strip.scrollTo).not.toHaveBeenCalled();
 
-    // A suppressed request is dropped, not replayed when the tab re-lays out.
+    // Re-layouts and content changes during the wait never scroll.
     strip.layoutTabs({ s1: 120 });
     expect(strip.scrollTo).not.toHaveBeenCalled();
 
     act(() => { jest.advanceTimersByTime(200); });
-    act(() => { store.setState({ activeSessionId: 's3' }); });
     expect(strip.scrollTo).toHaveBeenCalledTimes(1);
+    expect(strip.scrollTo).toHaveBeenCalledWith({ x: centred({ x: PAD, width: 120 }), animated: true });
+    act(() => { jest.advanceTimersByTime(USER_SCROLL_QUIET_MS * 3); });
+    expect(strip.scrollTo).toHaveBeenCalledTimes(1);
+  });
+
+  it('a drag restarting inside the wait postpones the scroll again', () => {
+    const strip = mountStrip();
+    firstLayout(strip);
+    strip.scrollTo.mockClear();
+    const props = () => strip.scroll().props;
+    act(() => { props().onScrollBeginDrag({ nativeEvent: {} }); });
+    act(() => { props().onScrollEndDrag({ nativeEvent: {} }); });
+    act(() => { store.setState({ activeSessionId: 's5' }); });
+    act(() => { jest.advanceTimersByTime(USER_SCROLL_QUIET_MS - 100); });
+    act(() => { props().onScrollBeginDrag({ nativeEvent: {} }); });
+    act(() => { props().onScrollEndDrag({ nativeEvent: {} }); });
+    act(() => { jest.advanceTimersByTime(USER_SCROLL_QUIET_MS - 100); });
+    expect(strip.scrollTo).not.toHaveBeenCalled();
+    act(() => { jest.advanceTimersByTime(200); });
+    expect(strip.scrollTo).toHaveBeenCalledTimes(1);
+  });
+
+  it('unmounting before the quiet period ends cancels the scroll', () => {
+    const spy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const strip = mountStrip();
+    firstLayout(strip);
+    strip.scrollTo.mockClear();
+    act(() => { strip.scroll().props.onScrollBeginDrag({ nativeEvent: {} }); });
+    act(() => { strip.scroll().props.onScrollEndDrag({ nativeEvent: {} }); });
+    const timeouts = jest.spyOn(global, 'setTimeout');
+    const clears = jest.spyOn(global, 'clearTimeout');
+    act(() => { store.setState({ activeSessionId: 's5' }); });
+    const handle = timeouts.mock.results[timeouts.mock.results.length - 1]!.value;
     act(() => strip.tree.unmount());
+    // The quiet-period timer is cleared, not left to fire on an unmounted picker.
+    expect(clears).toHaveBeenCalledWith(handle);
+    timeouts.mockRestore();
+    clears.mockRestore();
+    act(() => { jest.advanceTimersByTime(USER_SCROLL_QUIET_MS * 2); });
+    expect(strip.scrollTo).not.toHaveBeenCalled();
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
+  });
+
+  it('a fling whose momentum end never arrives cannot block the strip for good', () => {
+    const strip = mountStrip();
+    firstLayout(strip);
+    strip.scrollTo.mockClear();
+    const props = () => strip.scroll().props;
+    act(() => { props().onScrollBeginDrag({ nativeEvent: {} }); });
+    act(() => { props().onScrollEndDrag({ nativeEvent: {} }); });
+    act(() => { props().onMomentumScrollBegin({ nativeEvent: {} }); });
+    // No onMomentumScrollEnd (interrupted by a programmatic scroll).
+    act(() => { jest.advanceTimersByTime(USER_SCROLL_QUIET_MS + 500); });
+    act(() => { store.setState({ activeSessionId: 's4' }); });
+    expect(strip.scrollTo).toHaveBeenCalledTimes(1);
   });
 
   it('a fling after the drag holds off the scroll until it settles, plus the quiet period', () => {
@@ -200,19 +254,19 @@ describe('session tab strip auto-scroll (#9926)', () => {
     act(() => { props().onScrollBeginDrag({ nativeEvent: {} }); });
     act(() => { props().onScrollEndDrag({ nativeEvent: {} }); });
     act(() => { props().onMomentumScrollBegin({ nativeEvent: {} }); });
-    act(() => { jest.advanceTimersByTime(USER_SCROLL_QUIET_MS + 500); });
+    // The fling keeps reporting scroll events for longer than the quiet period.
+    for (let i = 0; i < 4; i++) {
+      act(() => { jest.advanceTimersByTime(USER_SCROLL_QUIET_MS - 200); });
+      act(() => { props().onScroll({ nativeEvent: { contentOffset: { x: 10 * i } } }); });
+    }
     act(() => { store.setState({ activeSessionId: 's5' }); });
     expect(strip.scrollTo).not.toHaveBeenCalled();
 
     act(() => { props().onMomentumScrollEnd({ nativeEvent: {} }); });
     act(() => { jest.advanceTimersByTime(USER_SCROLL_QUIET_MS - 100); });
-    act(() => { store.setState({ activeSessionId: 's1' }); });
     expect(strip.scrollTo).not.toHaveBeenCalled();
-
     act(() => { jest.advanceTimersByTime(200); });
-    act(() => { store.setState({ activeSessionId: 's3' }); });
     expect(strip.scrollTo).toHaveBeenCalledTimes(1);
-    act(() => strip.tree.unmount());
   });
 
   it('momentum from the strip\'s own animated scroll does not count as the user', () => {

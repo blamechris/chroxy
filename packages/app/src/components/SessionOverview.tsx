@@ -9,6 +9,7 @@ import {
   StyleSheet,
   Alert,
   Platform,
+  AccessibilityInfo,
   Animated,
   type AlertButton,
 } from 'react-native';
@@ -180,12 +181,28 @@ function formatTimeAgo(timestamp: number): string {
 }
 
 /** #9926 — the 5 s tick re-renders this label only, not the list or the card. */
+// One timer for every card: labels subscribe, the timer runs while any is mounted.
+const timeAgoListeners = new Set<() => void>();
+let timeAgoTimer: ReturnType<typeof setInterval> | null = null;
+function subscribeTimeAgo(listener: () => void): () => void {
+  timeAgoListeners.add(listener);
+  if (timeAgoTimer === null) {
+    timeAgoTimer = setInterval(() => {
+      for (const l of [...timeAgoListeners]) l();
+    }, 5000);
+  }
+  return () => {
+    timeAgoListeners.delete(listener);
+    if (timeAgoListeners.size === 0 && timeAgoTimer !== null) {
+      clearInterval(timeAgoTimer);
+      timeAgoTimer = null;
+    }
+  };
+}
+
 function TimeAgo({ timestamp }: { timestamp: number }) {
   const [, setTick] = useState(0);
-  useEffect(() => {
-    const interval = setInterval(() => setTick((t) => t + 1), 5000);
-    return () => clearInterval(interval);
-  }, []);
+  useEffect(() => subscribeTimeAgo(() => setTick((t) => t + 1)), []);
   return <Text style={styles.timeText}>{formatTimeAgo(timestamp)}</Text>;
 }
 
@@ -406,8 +423,19 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
   orderRef.current = order;
 
   // The order no longer moves a session that starts needing the user to the
-  // top, so the header says how many do; their cards carry the badge.
-  const needsYou = keys.filter((k) => k.rank <= STATUS_PRIORITY.attention).length;
+  // top, so the header says how many do; their cards carry the badge. A crashed
+  // session needs the user too (its card shows the crashed badge from the same rank).
+  const needsYou = keys.filter((k) => k.rank <= STATUS_PRIORITY.crashed).length;
+
+  // Tell VoiceOver when the count grows (not on mount, not when it falls).
+  const prevNeedsYouRef = useRef(needsYou);
+  useEffect(() => {
+    const prev = prevNeedsYouRef.current;
+    prevNeedsYouRef.current = needsYou;
+    if (Platform.OS === 'ios' && needsYou > prev) {
+      AccessibilityInfo.announceForAccessibility(`${needsYou} ${needsYou === 1 ? 'session needs' : 'sessions need'} you`);
+    }
+  }, [needsYou]);
 
   // The latest onClose, so the card callbacks stay stable (the cards are memoized).
   const onCloseRef = useRef(onClose);
@@ -452,6 +480,8 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
               style={styles.needsYouChip}
               testID="session-overview-needs-you"
               accessible
+              accessibilityRole="text"
+              accessibilityLiveRegion="polite"
               accessibilityLabel={`${needsYou} ${needsYou === 1 ? 'session needs' : 'sessions need'} you`}
             >
               <Text style={styles.needsYouText}>{needsYou} need{needsYou === 1 ? 's' : ''} you</Text>

@@ -195,23 +195,46 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
   const pendingScrollRef = useRef<string | null>(null);
   // #9926 — the user's own scrolling: a drag, the fling after it, and a short
   // quiet period after that. The strip does not move itself during any of them.
-  const draggingRef = useRef(false);
-  const flingingRef = useRef(false);
+  // Time-bound by design: "the user is scrolling" is only ever "a user scroll
+  // event happened within USER_SCROLL_QUIET_MS". No flag that a skipped
+  // onMomentumScrollEnd could leave set, so the strip can never stay blocked.
   const lastUserScrollAtRef = useRef(0);
+  const quietTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const stampUserScroll = useCallback(() => {
+    lastUserScrollAtRef.current = Date.now();
+  }, []);
 
-  const flushPendingScroll = useCallback(() => {
+  const flushPendingScroll = useCallback((): void => {
     const sessionId = pendingScrollRef.current;
     if (!sessionId) return;
     const layout = pillLayouts.current.get(sessionId);
     const viewport = viewportWidthRef.current;
     // Layout not ready yet: keep the request until it is.
     if (!layout || !scrollViewRef.current || viewport === 0) return;
+    if (quietTimerRef.current !== null) {
+      clearTimeout(quietTimerRef.current);
+      quietTimerRef.current = null;
+    }
+    // The user is moving the strip: keep the request and retry when the quiet
+    // period ends (one timer; a newer user scroll postpones it again).
+    const remaining = USER_SCROLL_QUIET_MS - (Date.now() - lastUserScrollAtRef.current);
+    if (remaining > 0) {
+      quietTimerRef.current = setTimeout(() => {
+        quietTimerRef.current = null;
+        flushPendingScroll();
+      }, remaining);
+      return;
+    }
     pendingScrollRef.current = null;
-    // The user is moving the strip: leave it where they put it.
-    if (draggingRef.current || flingingRef.current || Date.now() - lastUserScrollAtRef.current < USER_SCROLL_QUIET_MS) return;
     // Center the pill within the viewport, clamped to 0
     const offset = Math.max(0, layout.x - (viewport - layout.width) / 2);
     scrollViewRef.current.scrollTo({ x: offset, animated: true });
+  }, []);
+
+  useEffect(() => () => {
+    if (quietTimerRef.current !== null) clearTimeout(quietTimerRef.current);
+    quietTimerRef.current = null;
+    pendingScrollRef.current = null;
   }, []);
 
   const handlePillLayout = useCallback((sessionId: string, e: LayoutChangeEvent) => {
@@ -335,23 +358,27 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
   }, [flushPendingScroll]);
 
   const handleScrollBeginDrag = useCallback(() => {
-    draggingRef.current = true;
-    flingingRef.current = false;
-  }, []);
+    stampUserScroll();
+  }, [stampUserScroll]);
   const handleScrollEndDrag = useCallback(() => {
-    draggingRef.current = false;
-    lastUserScrollAtRef.current = Date.now();
-  }, []);
+    stampUserScroll();
+  }, [stampUserScroll]);
   // A fling starts right as the finger lifts. A programmatic scrollTo also
   // reports momentum on iOS, so only momentum that follows a drag counts.
   const handleMomentumScrollBegin = useCallback(() => {
-    if (Date.now() - lastUserScrollAtRef.current < FLING_START_MS) flingingRef.current = true;
-  }, []);
+    if (Date.now() - lastUserScrollAtRef.current < FLING_START_MS) stampUserScroll();
+  }, [stampUserScroll]);
   const handleMomentumScrollEnd = useCallback(() => {
-    if (!flingingRef.current) return;
-    flingingRef.current = false;
-    lastUserScrollAtRef.current = Date.now();
-  }, []);
+    // Only a fling still inside the quiet window is the user's; the end of the
+    // strip's own animated scroll (iOS reports it too) is not.
+    if (Date.now() - lastUserScrollAtRef.current < USER_SCROLL_QUIET_MS) stampUserScroll();
+  }, [stampUserScroll]);
+  // Scroll events during a drag, or a fling still being tracked, extend the
+  // quiet period; the strip's own scrollTo events (after the quiet period) don't.
+  const handleScroll = useCallback((x: number) => {
+    setScrollOffset(x);
+    if (Date.now() - lastUserScrollAtRef.current < USER_SCROLL_QUIET_MS) stampUserScroll();
+  }, [stampUserScroll]);
 
   const notificationCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -390,7 +417,7 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
         contentContainerStyle={styles.scrollContent}
         onLayout={handleViewportLayout}
         onContentSizeChange={(w) => handleContentSizeChange(w)}
-        onScroll={(e) => setScrollOffset(e.nativeEvent.contentOffset.x)}
+        onScroll={(e) => handleScroll(e.nativeEvent.contentOffset.x)}
         onScrollBeginDrag={handleScrollBeginDrag}
         onScrollEndDrag={handleScrollEndDrag}
         onMomentumScrollBegin={handleMomentumScrollBegin}

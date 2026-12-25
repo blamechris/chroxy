@@ -8,7 +8,7 @@
  */
 import React from 'react';
 import renderer, { act, type ReactTestRenderer } from 'react-test-renderer';
-import { TouchableOpacity } from 'react-native';
+import { TouchableOpacity, Platform, AccessibilityInfo } from 'react-native';
 import { getRenderCount, resetRenderCounts } from '@chroxy/store-core';
 
 jest.mock('../../store/connection', () => {
@@ -127,6 +127,71 @@ describe('SessionOverview order is stable while open (#9926)', () => {
     expect(labelOf(tree, 'Gamma')).toContain('Needs Approval');
     expect(needsYou(tree)[0]?.props.accessibilityLabel).toBe('2 sessions need you');
     act(() => tree.unmount());
+  });
+
+  it('the needs-you chip is a polite live region with a text role', () => {
+    const tree = mount();
+    patchState('b', { isPlanPending: true });
+    const [chip] = needsYou(tree);
+    expect(chip?.props.accessibilityLiveRegion).toBe('polite');
+    expect(chip?.props.accessibilityRole).toBe('text');
+    act(() => tree.unmount());
+  });
+
+  describe('iOS announcement of the needs-you count', () => {
+    const realOS = Platform.OS;
+    let announce: jest.SpyInstance;
+    beforeEach(() => {
+      (Platform as { OS: string }).OS = 'ios';
+      announce = jest.spyOn(AccessibilityInfo, 'announceForAccessibility').mockImplementation(() => {});
+      announce.mockClear();
+    });
+    afterEach(() => {
+      (Platform as { OS: string }).OS = realOS;
+      announce.mockRestore();
+    });
+
+    it('announces when the count increases, not on mount and not when it falls', () => {
+      patchState('a', { isPlanPending: true });
+      const tree = mount();
+      expect(announce).not.toHaveBeenCalled();
+      patchState('b', { isPlanPending: true });
+      expect(announce).toHaveBeenCalledTimes(1);
+      expect(announce).toHaveBeenLastCalledWith('2 sessions need you');
+      patchState('b', { isPlanPending: false });
+      expect(announce).toHaveBeenCalledTimes(1);
+      act(() => tree.unmount());
+    });
+
+    it('does not announce on Android', () => {
+      (Platform as { OS: string }).OS = 'android';
+      const tree = mount();
+      patchState('b', { isPlanPending: true });
+      expect(announce).not.toHaveBeenCalled();
+      act(() => tree.unmount());
+    });
+  });
+
+  it('a crashed session needs the user and is counted', () => {
+    const tree = mount();
+    patchState('c', { health: 'crashed' });
+    expect(labelOf(tree, 'Gamma')).toContain('Crashed');
+    expect(needsYou(tree)[0]?.props.accessibilityLabel).toBe('1 session needs you');
+    patchState('b', { isPlanPending: true });
+    expect(needsYou(tree)[0]?.props.accessibilityLabel).toBe('2 sessions need you');
+    act(() => tree.unmount());
+  });
+
+  it('all the cards share one timer', () => {
+    const spy = jest.spyOn(global, 'setInterval');
+    const clear = jest.spyOn(global, 'clearInterval');
+    const tree = mount();
+    expect(cards(tree).length).toBeGreaterThan(1);
+    expect(spy).toHaveBeenCalledTimes(1);
+    act(() => tree.unmount());
+    expect(clear).toHaveBeenCalledTimes(1);
+    spy.mockRestore();
+    clear.mockRestore();
   });
 
   it('a session added while open goes after the ones shown; a removed one drops out', () => {
