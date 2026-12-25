@@ -135,7 +135,10 @@ export function foldedBadges(items: readonly ChromeItem[], folded: boolean): str
 export const MAX_MODE_LABEL_CHARS = 40;
 
 function boundedModeText(text: string): string {
-  return text.length > MAX_MODE_LABEL_CHARS ? `${text.slice(0, MAX_MODE_LABEL_CHARS - 1)}…` : text;
+  // Collapse whitespace (incl. newlines) so the label stays one line, and cut on code
+  // points so an emoji straddling the cut is never split into a lone surrogate.
+  const chars = Array.from(text.replace(/\s+/g, ' ').trim());
+  return chars.length > MAX_MODE_LABEL_CHARS ? `${chars.slice(0, MAX_MODE_LABEL_CHARS - 1).join('')}…` : chars.join('');
 }
 
 export function noticesAccessibilityLabel(summary: NoticesSummary, expanded: boolean, badges: readonly string[] = []): string {
@@ -221,9 +224,9 @@ export function reconnectNoticeLabel(reconnectText: string, queuedMessageCount: 
 }
 
 /**
- * The server-error group the bar names: an unrecoverable one first, then the one that
- * stands for the most errors/sessions (the restore summary over a repeated push
- * warning), then the newest (groups arrive newest first).
+ * The server-error group the bar names. Order: unrecoverable first, then the highest
+ * count (the restore summary over a repeated push warning), then the newest (groups
+ * arrive newest first). This intentionally differs from the expanded banners' order.
  */
 export function namedServerErrorGroup<G extends { recoverable: boolean; count?: number }>(groups: readonly G[]): G | undefined {
   let best: G | undefined;

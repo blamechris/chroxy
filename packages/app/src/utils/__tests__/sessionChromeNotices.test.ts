@@ -95,6 +95,20 @@ describe('summarizeChromeItems', () => {
     expect(noticesAccessibilityLabel(s, false, ['Auto'])).toContain('Permission mode: Auto. Collapsed');
   });
 
+  it('cuts the mode text on code points and keeps the label on one line', () => {
+    const s = summarizeChromeItems(shownChromeItems(fixture()));
+    // The emoji straddles the cut (UTF-16 units 38-39).
+    const label = noticesAccessibilityLabel(s, false, [`${'x'.repeat(38)}😀${'y'.repeat(20)}`]);
+    expect(label).toBe(`3 notices · 5 sessions could not be restored. Permission mode: ${'x'.repeat(38)}😀…. Collapsed`);
+    expect(label).toBe(Array.from(label).join(''));
+    expect(label).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/);
+    expect(label).not.toMatch(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/);
+    expect(label.endsWith('. Collapsed')).toBe(true);
+    const multi = noticesAccessibilityLabel(s, true, ['Auto\n  accept\r\nedits']);
+    expect(multi).not.toMatch(/[\r\n]/);
+    expect(multi).toContain('Permission mode: Auto accept edits. Expanded');
+  });
+
   it('names the controls when there are no notices', () => {
     const s = summarizeChromeItems(shownChromeItems(fixture().filter((i) => i.kind === 'control')));
     expect(s.top).toBeNull();
