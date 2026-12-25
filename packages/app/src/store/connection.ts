@@ -223,6 +223,8 @@ import { useNotificationStore } from './notifications';
 import { useConversationStore } from './conversations';
 import { useConnectionLifecycleStore } from './connection-lifecycle';
 import { decrypt, DIRECTION_SERVER, type EncryptionState } from '../utils/crypto';
+import { createNotifyBatcher, withNotifyBatching } from './notify-batch';
+import { createFrameQueue, type FrameOwner, type FrameQueueTiming } from './frame-queue';
 import {
   loadPersistedState,
   loadSessionMessages,
@@ -449,6 +451,46 @@ export const selectQueuedMessages = (s: ConnectionState): QueuedSessionMessage[]
 // NEXT connection's state. `onmessage` drops any frame whose socket is not this
 // one, and `retireSocket` detaches the rest. Dashboard parity (connection.ts).
 let liveSocket: WebSocket | null = null;
+
+// #9925 — incoming frames go through one ordered queue that works in slices of
+// FRAME_SLICE_BUDGET_MS and yields between them (frame-queue.ts), and each slice
+// is one notification batch on this store (notify-batch.ts). 10 ms leaves room
+// inside a 16 ms display frame for the frame that overshoots the budget and for
+// the one subscriber round at the end of the slice.
+const FRAME_SLICE_BUDGET_MS = 10;
+export const connectionNotifyBatcher = createNotifyBatcher();
+const defaultFrameTiming: FrameQueueTiming = {
+  now: () => (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()),
+  schedule: (cb) => {
+    const id = setTimeout(cb, 0);
+    return () => clearTimeout(id);
+  },
+  budgetMs: FRAME_SLICE_BUDGET_MS,
+};
+let frameTiming: FrameQueueTiming = defaultFrameTiming;
+/** Test-only: inject the queue's clock and scheduler; `null` restores the real ones. */
+export function __setFrameQueueTimingForTests(timing: FrameQueueTiming | null): void {
+  frameTiming = timing ?? defaultFrameTiming;
+}
+const frameQueue = createFrameQueue({
+  timing: () => frameTiming,
+  batch: (fn) => connectionNotifyBatcher.batch(fn),
+});
+/**
+ * #9925 — apply a closing socket's queued frames. Never throws: the close
+ * teardown that follows (heartbeat, replay window, reconnect) must always run.
+ */
+function drainClosingSocket(owner: FrameOwner): void {
+  try {
+    frameQueue.drain(owner);
+  } catch (err) {
+    console.error('[ws] Draining a closing socket threw:', err);
+  }
+}
+/** Test-only: the incoming-frame queue (pending count and stats). */
+export const __frameQueueForTests = frameQueue;
+// The queue owner of each socket, so retiring a socket drops its backlog.
+const socketFrameOwners = new WeakMap<WebSocket, FrameOwner>();
 // #9595 — token of the saved record Forget is wiping; auto-dial paths refuse it meanwhile.
 let forgettingToken: string | null = null;
 
@@ -458,6 +500,8 @@ let forgettingToken: string | null = null;
  */
 function retireSocket(sock: WebSocket | null): void {
   if (!sock) return;
+  // #9925 — its frames still waiting in the queue go with it.
+  socketFrameOwners.get(sock)?.retire();
   sock.onopen = null;
   sock.onclose = null;
   sock.onerror = null;
@@ -762,7 +806,7 @@ function redialFromGiveUpAlert(
   }
 }
 
-export const useConnectionStore = create<ConnectionState>((set, get) => ({
+export const useConnectionStore = create<ConnectionState>(withNotifyBatching<ConnectionState>(connectionNotifyBatcher, (set, get) => ({
   socket: null,
   queuedMessageCount: 0,
   sessions: [],
@@ -1690,6 +1734,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
             socket.onclose = null;
             socket.onerror = null;
             socket.onmessage = null;
+            // #9925 — and the frames it delivered that are still queued.
+            frameOwner.retire();
             try { socket.close(); } catch { /* already closing */ }
             // Clear the server default like every other teardown (#9159).
             set({ socket: null, serverDefaultProvider: null, externalSessionsSnapshot: null }); // #9542 per-connection survey
@@ -1707,15 +1753,18 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     };
 
     setConnectionContext(socketCtx);
-    socket.onmessage = (event) => {
+    // #9925 — one frame of this socket, run by the frame queue in arrival order.
+    const processFrame = (data: unknown): void => {
       // #8485 — a frame from a superseded socket (a switch, or a same-daemon
       // reconnect whose old socket delivers late) must neither dispatch nor touch
       // the NEW connection's encryption state (decrypting it would advance
       // `recvNonce`, and the failure path would close the wrong socket).
+      // Checked again here, not only on arrival: the frame may have waited in
+      // the queue while the socket was replaced.
       if (socket !== liveSocket) return;
       let msg;
       try {
-        msg = JSON.parse(event.data);
+        msg = JSON.parse(data as string);
       } catch {
         return;
       }
@@ -1725,6 +1774,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       if (msg.type === 'encrypted' && encState) {
         if (typeof msg.d !== 'string' || typeof msg.n !== 'number') {
           console.error('[crypto] Invalid encrypted envelope structure:', msg);
+          // #9925 — fail closed for the frames queued behind this one too: they
+          // would each fail the same way and close the socket again.
+          frameOwner.retire();
           socket.close();
           return;
         }
@@ -1734,6 +1786,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
           encryptedFrame = true;
         } catch (err) {
           console.error('[crypto] Decryption failed:', err);
+          frameOwner.retire(); // #9925 — as above
           socket.close();
           return;
         }
@@ -1751,13 +1804,38 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
         // downgrade/injection attempt and fail closed on the same path a decrypt
         // failure takes (log + close, no dispatch).
         console.error('[crypto] Rejected plaintext frame after encryption established:', msg.type);
+        frameOwner.retire(); // #9925 — as above
         socket.close();
         return;
       }
       handleMessage(msg, socketCtx, encryptedFrame);
     };
+    const frameOwner = frameQueue.createOwner(processFrame);
+    socketFrameOwners.set(socket, frameOwner);
+    socket.onmessage = (event) => {
+      if (socket !== liveSocket) return;
+      // #9925 — queue, don't process inline: an idle queue still runs the frame
+      // synchronously; a burst is worked through in slices that yield to input.
+      frameQueue.enqueue(frameOwner, event.data);
+    };
 
     socket.onclose = (event: CloseEvent) => {
+      // #9925 — every frame this socket delivered before it closed is applied
+      // NOW, in order, before anything below runs: the order frames had when
+      // `onmessage` processed them inline. One-off control frames are never
+      // replayed by the reconnect, so dropping them would lose them for good: a
+      // `credential_invalidated` ahead of a 4401 (its forget, and the
+      // `credentialNoticeReceived` the guard below reads), a rejected
+      // `input_ack` (the composer offers the text back), `server_shutdown`,
+      // `auth_fail`, `session_error` / `error` notices. Draining first also keeps
+      // #7456: a drained `history_replay_start` with no end is released by
+      // `resetReplayReconcile()` below, and a frame enqueued after this point is
+      // ignored, so nothing is applied after the teardown.
+      // Frames are DROPPED, not drained, only where the socket is abandoned
+      // rather than closed: replaced by a new connect (`retireSocket`), a
+      // handshake timeout, user Disconnect or Forget, and the fail-closed
+      // crypto paths in `processFrame`.
+      drainClosingSocket(frameOwner);
       stopHeartbeat();
 
       // Stale socket from a previous connection attempt — ignore. EXCEPT the one a
@@ -1862,6 +1940,9 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     };
 
     socket.onerror = (event: Event) => {
+      // #9925 — same as onclose: the errored socket's queued frames are applied
+      // before its teardown (the close that pairs with this error finds none).
+      drainClosingSocket(frameOwner);
       // Stale socket from a previous connection attempt — ignore
       if (myAttemptId !== connectionAttemptId) return;
 
@@ -1932,6 +2013,8 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
     retireSocket(socket);
     if (liveSocket !== socket) retireSocket(liveSocket);
     liveSocket = null;
+    // #9925 — nothing queued survives a disconnect, and no continuation stays armed.
+    frameQueue.reset();
     // #3899: same warning-sweep as onclose — user-initiated disconnect
     // nulls socket.onclose above, so the onclose cleanup never runs
     // and any outstanding check-in chip would survive into the next
@@ -3076,7 +3159,7 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       sessionNotifications: state.sessionNotifications.filter((n) => n.id !== id),
     }));
   },
-}));
+})));
 
 // Type for the store API used by message-handler
 type StoreApi = {
@@ -3108,7 +3191,7 @@ let _prevSessions: SessionInfo[] = [];
 // Used by connection-persistence-subscriber.test.ts to verify that entries
 // for removed sessions are pruned (#3085). Not for production use.
 export const __test_getPrevMessagesCache = (): Record<string, ChatMessage[]> => _prevMessages;
-useConnectionStore.subscribe((state) => {
+useConnectionStore.subscribe((state, prev) => {
   // Persist active session ID changes
   if (state.activeSessionId !== _prevActiveSessionId) {
     // Flush messages for the previous session before switching (avoids losing debounced writes)
@@ -3123,24 +3206,30 @@ useConnectionStore.subscribe((state) => {
     persistActiveSession(state.activeSessionId).catch(() => {});
   }
 
-  // Persist messages for ALL sessions whose message array reference changed.
-  // The persister is debounced per-session (500ms) so streaming many deltas
-  // collapses into a single write.
-  for (const [sessionId, ss] of Object.entries(state.sessionStates)) {
-    if (ss.messages !== _prevMessages[sessionId]) {
-      _prevMessages[sessionId] = ss.messages;
-      persistSessionMessages(sessionId, ss.messages);
+  // #9925 — most store writes (cost, connection fields, a busy flag elsewhere)
+  // leave `sessionStates` untouched; only walk the sessions when it changed.
+  // Every write that changes a session's messages replaces `sessionStates`
+  // (updateSession), so nothing the walk below would catch is skipped.
+  if (state.sessionStates !== prev.sessionStates) {
+    // Persist messages for ALL sessions whose message array reference changed.
+    // The persister is debounced per-session (500ms) so streaming many deltas
+    // collapses into a single write.
+    for (const [sessionId, ss] of Object.entries(state.sessionStates)) {
+      if (ss.messages !== _prevMessages[sessionId]) {
+        _prevMessages[sessionId] = ss.messages;
+        persistSessionMessages(sessionId, ss.messages);
+      }
     }
-  }
 
-  // Prune entries for sessions that no longer exist in state. Without this,
-  // _prevMessages held ChatMessage[] references alive forever after a session
-  // was removed from sessionStates — the array couldn't be GC'd. Cleanup runs
-  // once per subscriber fire (not inside the per-session loop) and only mutates
-  // the module-level cache; it does not trigger any persistence writes. (#3085)
-  for (const id of Object.keys(_prevMessages)) {
-    if (!state.sessionStates[id]) {
-      delete _prevMessages[id];
+    // Prune entries for sessions that no longer exist in state. Without this,
+    // _prevMessages held ChatMessage[] references alive forever after a session
+    // was removed from sessionStates — the array couldn't be GC'd. Cleanup runs
+    // once per subscriber fire (not inside the per-session loop) and only mutates
+    // the module-level cache; it does not trigger any persistence writes. (#3085)
+    for (const id of Object.keys(_prevMessages)) {
+      if (!state.sessionStates[id]) {
+        delete _prevMessages[id];
+      }
     }
   }
 

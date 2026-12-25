@@ -208,3 +208,41 @@ describe('persistence subscriber — issue #3076', () => {
     expect(lastCall[1][0].content).toBe('Hello world!');
   });
 });
+
+describe('persistence subscriber — #9925 does not walk the sessions on unrelated writes', () => {
+  // Count every enumeration of sessionStates (Object.entries / Object.keys / for-in
+  // all go through ownKeys) without changing what the subscriber reads.
+  function countingSessionStates(): { states: Record<string, unknown>; walks: () => number } {
+    let walks = 0;
+    const target = { [SESSION_ID]: { ...createEmptySessionState(), messages: [] } };
+    const states = new Proxy(target, {
+      ownKeys(t) {
+        walks++;
+        return Reflect.ownKeys(t);
+      },
+    });
+    return { states, walks: () => walks };
+  }
+
+  it('a write that leaves sessionStates untouched does not enumerate the sessions', () => {
+    const { states, walks } = countingSessionStates();
+    useConnectionStore.setState({ activeSessionId: SESSION_ID, sessionStates: states as never });
+    const afterSeed = walks();
+    expect(afterSeed).toBeGreaterThan(0); // positive control: the seeding write did walk
+    useConnectionStore.setState({ totalCost: 1.23 });
+    useConnectionStore.setState({ queuedMessageCount: 2 });
+    expect(walks()).toBe(afterSeed);
+  });
+
+  it('a write that replaces sessionStates still persists the changed session', () => {
+    setupStoreWithSession([]);
+    mockedPersist.mockClear();
+    const msg: ChatMessage = { id: 'm-1', type: 'response', content: 'x', timestamp: 1 };
+    useConnectionStore.setState({
+      sessionStates: {
+        [SESSION_ID]: { ...useConnectionStore.getState().sessionStates[SESSION_ID], messages: [msg] },
+      },
+    });
+    expect(mockedPersist).toHaveBeenCalledWith(SESSION_ID, [msg]);
+  });
+});
