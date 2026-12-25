@@ -533,6 +533,10 @@ describe('WsBroadcaster', () => {
 
       assert.equal(ws1.closed, true)
       assert.equal(ws1.closeCode, 4008)
+      // #9924: the close names what it dropped last and the buffer it found, and
+      // marks the client so the server can remember the device on disconnect.
+      assert.equal(client1._evicted, true)
+      assert.deepEqual(client1._evictionInfo, { type: 'test', frameBytes: 0, bufferedAmount: 200 })
     })
 
     it('handles backpressure in _broadcastToSession', () => {

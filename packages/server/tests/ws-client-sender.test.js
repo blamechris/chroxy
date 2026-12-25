@@ -346,6 +346,26 @@ describe('createClientSender', () => {
       assert.equal(evictionWarns.length, 1, 'eviction warn logged exactly once')
     })
 
+    it('#9924: the eviction log names the frame type and byte count that crossed the limit', () => {
+      const warns = []
+      log.warn = (msg) => warns.push(msg)
+      send = createClientSender(log, { warnThreshold: 100, evictThreshold: 1000 })
+      const sent = []
+      const ws = { bufferedAmount: 0, send(data) { sent.push(data); ws.bufferedAmount += data.length }, close: () => {} }
+      const client = { id: 'c9', _seq: 0 }
+
+      send(ws, client, { type: 'small', body: 'x'.repeat(100) })
+      assert.equal(warns.filter((w) => /evicting/.test(w)).length, 0, 'under the limit: no eviction')
+      send(ws, client, { type: 'tool_result', result: 'r'.repeat(2000) })
+
+      const crossing = sent[1].length
+      const eviction = warns.find((w) => /evicting client c9/.test(w))
+      assert.ok(eviction, 'evicted')
+      assert.ok(eviction.includes('type=tool_result'), `names the frame type: ${eviction}`)
+      assert.ok(eviction.includes(`frameBytes=${crossing}`), `names the crossing frame's size ${crossing}: ${eviction}`)
+      assert.deepEqual(client._evictionInfo, { type: 'tool_result', frameBytes: crossing, bufferedAmount: ws.bufferedAmount })
+    })
+
     it('increments backpressure.disconnects EXACTLY ONCE across N synchronous sends past the evict threshold', () => {
       log.warn = () => {}
       send = createClientSender(log, { warnThreshold: 100, evictThreshold: 1000 })
