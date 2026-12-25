@@ -3526,6 +3526,29 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #9912: a short daemon notice in a session's own history (a `system` message,
+   * replayed on reconnect) and broadcast live, for a change the daemon made
+   * without a turn (a typed `/model`). Never throws: the change it reports has
+   * already happened, and a failed notice must not read as a failed change.
+   * @param {string} sessionId
+   * @param {string} content
+   * @returns {boolean} whether the notice was recorded
+   */
+  recordSessionNotice(sessionId, content) {
+    try {
+      const entry = this._sessions.get(sessionId)
+      if (!entry || entry._destroying) return false
+      const data = { type: 'system', content, timestamp: Date.now() }
+      this._recordHistory(sessionId, 'message', data)
+      this.emit('session_event', { sessionId, event: 'message', data })
+      return true
+    } catch (err) {
+      log.warn(`Could not record a notice for session ${sessionId}: ${err?.message || err}`)
+      return false
+    }
+  }
+
+  /**
    * List all sessions with summary info.
    * @returns {Array<{ sessionId, name, cwd, model, permissionMode, isBusy, busyReason, backgroundShellCount, createdAt, lastActivityAt, stdinForwardingDisabled, stdinDroppedBytes, stdinDroppedCount }>}
    */
@@ -5843,6 +5866,20 @@ export class SessionManager extends EventEmitter {
   }
 
   /**
+   * #9912: is another input's claim on this session's continuation seed still
+   * unsettled? Read-only: it neither claims nor consumes the seed. An input that
+   * sends nothing to the provider (a typed `/model`) asks this instead of
+   * claiming, and is refused while it holds, so nothing changes under an input
+   * whose admission is still open.
+   * @param {string} sessionId
+   * @returns {boolean}
+   */
+  continuationSeedClaimPending(sessionId) {
+    const held = this._continuationSeeds.get(sessionId)
+    return !!held?.claimed && Date.now() - held.claimedAt < CONTINUATION_CLAIM_TTL_MS
+  }
+
+  /**
    * @param {string} sessionId
    * @param {string} token - the claim's token; a stale or foreign one is ignored
    * @param {boolean} consumed - true once the provider ADMITTED the input (or its
@@ -6526,9 +6563,15 @@ export class SessionManager extends EventEmitter {
    * @param {string} [messageId] - Stable ID propagated to replay and the
    *   live-echo broadcast so clients can dedup their optimistic copy against
    *   rehydrated history on reconnect (issue #2902).
+   * @param {object} [options]
+   * @param {boolean} [options.autoLabel=true] - false records the input without
+   *   naming the session after it (and so without a semantic-title call on it).
+   *   #9912: a typed `/model <id>` the daemon applied is a setting, not a prompt;
+   *   as a session's first message it must not become the session's name, nor
+   *   spend the once-per-session label the real first prompt is owed.
    */
-  recordUserInput(sessionId, text, messageId) {
-    const entry = this._sessions.get(sessionId)
+  recordUserInput(sessionId, text, messageId, { autoLabel = true } = {}) {
+    const entry = autoLabel ? this._sessions.get(sessionId) : undefined
     this._history.recordUserInput(sessionId, text, entry || undefined, messageId)
   }
 

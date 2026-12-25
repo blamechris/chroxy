@@ -799,6 +799,7 @@ export {
   handleMessageQueued,
   handleMessageDequeued,
   enqueueOptimisticQueuedMessage,
+  clearBusyReasonTurnMarks,
   removeQueuedMessage,
   // #9069 — remember what a local Stop cleared so the interrupted dequeue can name it
   stashClearedQueue,

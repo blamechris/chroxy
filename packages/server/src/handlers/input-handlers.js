@@ -19,6 +19,10 @@ import { answerDigest } from '../question-route-map.js'
 import { RESOLVED_BY } from '../permission-resolved-by.js'
 import { pushTokenOwner } from '../utils/push-token-owner.js'
 import { INPUT_CONTEXT_CAPABILITIES, InputContextError, prepareInputContext } from '../input-context.js'
+import { getProvider } from '../providers.js'
+import { resolveModelId, toShortModelId } from '../models.js'
+import { parseModelCommand, handlesNativeModelCommand, malformedModelCommandMessage } from '../model-command.js'
+import { resolveModelChangeRequest } from './settings-handlers.js'
 
 const log = createLogger('ws')
 
@@ -322,6 +326,123 @@ function buildInputConflictError(sessionId, clientMessageId, message = INPUT_CON
   return err
 }
 
+// #8866: the refusal while another input's continuation-seed claim is open. A
+// typed `/model` (#9912) is refused with the same words for the same state.
+const SEED_PENDING_MESSAGE = 'The first message of this continued session is still being delivered. Wait for it to be accepted, then send again.'
+
+/**
+ * #9912: a typed `/model <id>` in a session whose provider runs Claude Code
+ * (`nativeModelCommand`; see model-command.js for why). It is a SETTING, not a
+ * prompt: it is applied to the session the way the model picker applies one
+ * (`resolveModelChangeRequest`, `setModel`, `model_changed`) and NOTHING is sent
+ * to the provider, so it can never become a model turn. Every refusal runs
+ * before `setModel`, so either the model changed and the ack says accepted, or
+ * nothing changed and the ack is a retry-safe rejection.
+ *
+ * @returns {boolean} true when the input was such a command and has been
+ *   answered (applied or refused); false when it is not one (send it as typed).
+ */
+export function handleTypedModelCommand(ws, client, msg, ctx, { entry, sessionId, text, inputRecord, attachmentCount, contextCount }) {
+  const parsed = parseModelCommand(text)
+  // A bare `/model` only reports the current model; Claude Code answers it.
+  if (!parsed || parsed.arg === null) return false
+  let ProviderClass = null
+  try {
+    ProviderClass = entry.provider ? getProvider(entry.provider) : null
+  } catch {
+    ProviderClass = null
+  }
+  // No provider name, or one that does not resolve: the session's own class says.
+  if (!ProviderClass) ProviderClass = entry.session?.constructor ?? null
+  if (!handlesNativeModelCommand(ProviderClass)) return false
+
+  const shown = parsed.wellFormed ? parsed.arg : '...'
+  const refuse = (reason, message) => {
+    // The dashboard restores the draft from a retry-safe rejection but does not
+    // render the ack's message, so the reason is also a session error.
+    sendSessionError(ws, ctx, message)
+    if (inputRecord) {
+      sendInputAck(ws, ctx, inputRecord, {
+        status: 'rejected',
+        delivery: 'not_dispatched',
+        retrySafe: true,
+        reason,
+        message: message.length > 1024 ? `${message.slice(0, 1021)}...` : message,
+      })
+      releaseInputRequest(ctx, inputRecord)
+    }
+    return true
+  }
+
+  // Changing a model is never an agent principal's (the never table's set-model
+  // rows). handleInput refuses a principal before this runs; this refusal is
+  // its own, so a later principal input path cannot reach setModel through here.
+  if (isPrincipalClient(client)) {
+    return refuse('model_command_refused', `"/model ${shown}" was not applied: this connection cannot change the session's model.`)
+  }
+  if (!parsed.wellFormed) return refuse('model_command_invalid', malformedModelCommandMessage(parsed.arg, parsed))
+  // Nothing is sent to the provider, so files or selected context sent with the
+  // command would be dropped. Refuse rather than drop them silently.
+  if (attachmentCount > 0 || contextCount > 0) {
+    return refuse('model_command_with_attachments', `"/model ${shown}" was not applied: send /model on its own, without attachments or selected context.`)
+  }
+  // Another input holds this continued session's seed claim and its admission is
+  // still open: change nothing under it.
+  if (ctx.sessions.sessionManager?.continuationSeedClaimPending?.(sessionId) === true) {
+    return refuse('continuation_seed_pending', SEED_PENDING_MESSAGE)
+  }
+  const decision = resolveModelChangeRequest({
+    entry,
+    model: parsed.arg,
+    config: ctx.services?.config,
+    clientId: client.id,
+    sessionId,
+  })
+  if (!decision.ok) {
+    return refuse('model_command_refused', `"/model ${parsed.arg}" was not applied: ${decision.message} Pick a model from the model list.`)
+  }
+  // A running turn, one still draining, or prompts already queued behind it
+  // would run on a model the person did not have when they queued them.
+  const busyMessage = `"/model ${parsed.arg}" was not applied: a turn is running or messages are queued. Send it again when the session is idle, or pick the model from the model list.`
+  if (entry.session.hasTurnWorkPending?.() === true) return refuse('model_command_busy', busyMessage)
+  const changed = entry.session.setModel(decision.model)
+  // setModel also refuses while busy; any other `false` is "already on it".
+  if (!changed && entry.session.model !== resolveModelId(decision.model)) return refuse('model_command_busy', busyMessage)
+
+  // The header moves first, as on the picker path: the model has changed, and a
+  // throw in any bookkeeping below must not leave every client showing the old one.
+  const model = entry.session.model
+  if (changed) {
+    ;sessionLogger(sessionId).info(`Model change from ${client.id} on session ${sessionId} via /model: ${model}`)
+    ctx.transport.broadcastToSession(sessionId, { type: 'model_changed', model: toShortModelId(model) })
+  }
+
+  // Applied. What the person typed is what history and every other client show.
+  // It is a setting, not a prompt, so it never names the session (a first-message
+  // `/model` would otherwise become the session's title and use up its label).
+  const messageId = resolveUserInputId(msg.clientMessageId)
+  const sm = ctx.sessions.sessionManager
+  sm.recordUserInput(sessionId, text, messageId, { autoLabel: false })
+  sm.touchActivity(sessionId)
+  ctx.transport.updatePrimary(sessionId, client.id)
+  ctx.transport.broadcast(
+    { type: 'user_input', sessionId, clientId: client.id, text, messageId, timestamp: Date.now() },
+    (c) => c.id !== client.id,
+  )
+  const notice = changed
+    ? `Model set to ${model} for this session. The next turn uses it.`
+    : `This session already uses ${model}. Nothing changed.`
+  sm.recordSessionNotice?.(sessionId, notice)
+  if (inputRecord) {
+    // Accepted, and deliberately not dispatched: no turn runs for it.
+    inputRecord.status = 'accepted'
+    inputRecord.delivery = 'not_dispatched'
+    inputRecord.acceptedAt = typeof ctx.now === 'function' ? ctx.now() : Date.now()
+    sendInputAck(ws, ctx, inputRecord, { reason: 'model_command_applied', message: notice })
+  }
+  return true
+}
+
 async function handleInput(ws, client, msg, ctx) {
   // An agent principal never falls into the host path below: its target is
   // resolved from an EXPLICIT sessionId through principalMaySee (no activeSessionId
@@ -570,7 +691,9 @@ async function handleInput(ws, client, msg, ctx) {
   if (reservation.duplicate) {
     const accepted = reservation.record.delivery === 'dispatch_started' ||
       reservation.record.delivery === 'queued' ||
-      reservation.record.delivery === 'evaluation_held'
+      reservation.record.delivery === 'evaluation_held' ||
+      // #9912: an applied typed `/model` (accepted, and nothing to dispatch).
+      (reservation.record.status === 'accepted' && reservation.record.delivery === 'not_dispatched')
     if (accepted) {
       sendInputAck(ws, ctx, { ...reservation.record, status: 'duplicate' })
     } else {
@@ -635,6 +758,17 @@ async function handleInput(ws, client, msg, ctx) {
     releaseInputRequest(ctx, inputRecord)
     return
   }
+
+  // #9912: `/model <id>` in a session that runs Claude Code. Left alone, Claude
+  // Code switches the model for that one reply ("Set model to ... for this
+  // session only") and the next turn starts on the session's model again, with
+  // the header never moving. It is applied to the SESSION here, through the same
+  // decision `set_model` takes, and nothing is sent: no evaluator, no
+  // checkpoint, no turn. A refusal says why and is retry-safe.
+  if (handleTypedModelCommand(ws, client, msg, ctx, {
+    entry, sessionId: targetSessionId, text: trimmed, inputRecord,
+    attachmentCount: attCount, contextCount,
+  })) return
 
   if (entry.session.resumeSessionId) {
     ctx.services.checkpointManager.createCheckpoint({
@@ -922,7 +1056,7 @@ async function handleInput(ws, client, msg, ctx) {
   const seedClaim = sm.claimContinuationSeed?.(targetSessionId) ?? null
   if (seedClaim?.busy || seedClaim?.unpersisted) {
     const [reason, message] = seedClaim.busy
-      ? ['continuation_seed_pending', 'The first message of this continued session is still being delivered. Wait for it to be accepted, then send again.']
+      ? ['continuation_seed_pending', SEED_PENDING_MESSAGE]
       : ['continuation_seed_unpersisted', 'Could not safely record the start of this continued session (the state file was not written), so nothing was sent. Check disk space and try again.']
     // The dashboard restores the draft from a retry-safe rejection but does not
     // render the ack's message, so the refusal is ALSO a session error (the same
@@ -1482,12 +1616,12 @@ const QUESTION_NOT_DELIVERED_CODE = 'QUESTION_NOT_DELIVERED'
  * `toolUseId`. The wording covers every cause without claiming one: the question
  * was already answered, timed out, or replaced by a newer one.
  */
-function sendQuestionNotDelivered(ws, msg, sessionId, ctx) {
+function sendQuestionNotDelivered(ws, msg, sessionId, ctx, message = 'Your answer was not delivered: that question is no longer waiting (it was already answered, timed out, or replaced by a newer question).') {
   sendError(
     ws,
     null,
     QUESTION_NOT_DELIVERED_CODE,
-    'Your answer was not delivered: that question is no longer waiting (it was already answered, timed out, or replaced by a newer question).',
+    message,
     // `fatal: false`: the session is fine, one answer was lost (a warning, not an error toast).
     { toolUseId: msg.toolUseId, fatal: false, ...(sessionId ? { sessionId } : {}) },
     ctx,
@@ -1640,8 +1774,24 @@ function handleUserQuestionResponse(ws, client, msg, ctx) {
     // question's -- returns `false`. That answer was for a question that is no
     // longer the one being asked, so it must not mark anything answered.
     if (delivered === false) {
+      // #9912: a provider can also refuse an answer while its question is still
+      // waiting (claude-cli refuses a `/model <id>` answer, which Claude Code
+      // would run as a command). The route is restored so a corrected answer
+      // still reaches it; the provider has already said why, in an error message
+      // every viewer of the session sees (`model_command_refused`).
+      const stillWaiting = typeof msg.toolUseId === 'string' &&
+        (entry.session.getPendingQuestions?.() ?? []).some((q) => q?.toolUseId === msg.toolUseId)
+      if (stillWaiting) ctx.permissions.questionSessionMap.set(msg.toolUseId, questionSessionId)
       // #8470: and the sender must be told, or its card keeps reading answered.
-      sendQuestionNotDelivered(ws, msg, questionSessionId || undefined, ctx)
+      sendQuestionNotDelivered(ws, msg, questionSessionId || undefined, ctx, stillWaiting
+        ? 'Your answer was not delivered: the session refused it (a /model command cannot be sent as an answer). The question is still waiting for an answer.'
+        : undefined)
+      // #9912: the notice ends the sender's card ("not delivered", no answer
+      // controls), but the question is still waiting. Re-send it to the sender
+      // only: a live `user_question` revives a card holding a no-answer token, so
+      // the restored route can be answered from that card. No other client
+      // marked its card, so none needs it.
+      if (stillWaiting) ctx.transport.resendPendingQuestions?.(ws, questionSessionId)
     } else if (msg.answer.length > 0 || hasAnswers) {
       ctx.sessions.sessionManager.recordQuestionAnswered?.(questionSessionId, msg.toolUseId)
       // #8470: remember WHAT landed, so a duplicate of it is not called lost.

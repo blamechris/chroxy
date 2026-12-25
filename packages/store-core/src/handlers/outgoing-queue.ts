@@ -207,7 +207,7 @@ export function reconcileQueueLength(
  */
 export function enqueueOptimisticQueuedMessage(
   current: QueuedSessionMessage[],
-  entry: { clientMessageId?: string; text: string; queuedAt: number },
+  entry: { clientMessageId?: string; text: string; queuedAt: number; busyReasonSetToTurn?: boolean },
 ): QueuedSessionMessage[] {
   if (entry.clientMessageId && current.some((m) => m.clientMessageId === entry.clientMessageId)) {
     return current
@@ -219,8 +219,28 @@ export function enqueueOptimisticQueuedMessage(
       text: entry.text,
       queuedAt: entry.queuedAt,
       status: 'pending',
+      ...(entry.busyReasonSetToTurn === true ? { busyReasonSetToTurn: true as const } : {}),
     },
   ]
+}
+
+/**
+ * #9912: the daemon reported a turn running on the session (`agent_busy`, or a
+ * snapshot whose `busyReason` is `'turn'`). A `'turn'` this client wrote for a
+ * queued send is no longer only its own guess, so no later "not dispatched"
+ * acknowledgement may put the reason back: drop every entry's
+ * `busyReasonSetToTurn` mark. Returns `current` unchanged (referential
+ * equality) when no entry carries the mark.
+ */
+export function clearBusyReasonTurnMarks(
+  current: QueuedSessionMessage[] | undefined,
+): QueuedSessionMessage[] | undefined {
+  if (!current || !current.some((m) => m.busyReasonSetToTurn === true)) return current
+  return current.map((m) => {
+    if (m.busyReasonSetToTurn !== true) return m
+    const { busyReasonSetToTurn: _cleared, ...rest } = m
+    return rest
+  })
 }
 
 /** Id prefix of the "Not sent" system notice (#9069). */

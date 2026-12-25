@@ -2158,8 +2158,10 @@ export const useConnectionStore = create<ConnectionState>((set, get) => ({
       const ss = get().sessionStates[armedSessionId];
       // Only clear if this exact session is still waiting on the same pending
       // turn — never touch a session that has since started streaming, or a
-      // different session the user switched to.
-      if (!ss || ss.streamingMessageId !== 'pending') return;
+      // different session the user switched to. #9912: and only THIS send's turn:
+      // one acknowledged and retired early (an applied /model) can be followed
+      // within the window by another send whose own 'pending' turn must survive.
+      if (!ss || ss.streamingMessageId !== 'pending' || ss.pendingClientMessageId !== userMsg.id) return;
       updateSession(armedSessionId, (s) => ({
         messages: filterThinking(s.messages),
         streamingMessageId: null,

@@ -146,6 +146,7 @@ import {
   reconcileSessionDecision,
   cumulativeUsageEquals as sharedCumulativeUsageEquals,
   busyStateDiffers as sharedBusyStateDiffers,
+  clearBusyReasonTurnMarks,
   handleSessionTimeout as sharedSessionTimeout,
   handleSessionWarning as sharedSessionWarning,
   handleSessionSwitched as sharedSessionSwitched,
@@ -5954,7 +5955,16 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
       // not re-render.
       for (const [sid, patch] of busyStatePatches) {
         if (!get().sessionStates[sid]) continue;
-        updateSession(sid, (ss) => (sharedBusyStateDiffers(ss, patch) ? { ...patch } : {}));
+        updateSession(sid, (ss) => {
+          const next: Partial<SessionState> = sharedBusyStateDiffers(ss, patch) ? { ...patch } : {};
+          // #9912: the daemon says a turn is running, so a 'turn' this client wrote
+          // for a queued send is no longer its own to put back.
+          if (patch.busyReason === 'turn') {
+            const unmarked = clearBusyReasonTurnMarks(ss.queuedMessages);
+            if (unmarked !== ss.queuedMessages) next.queuedMessages = unmarked;
+          }
+          return next;
+        });
       }
       break;
     }
