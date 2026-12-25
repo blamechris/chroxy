@@ -24,8 +24,8 @@ import { PrincipalSubscriptions } from './principal-subscriptions.js'
 import { principalAuditor } from './principal-audit.js'
 import { handleAuthMessage, isLoopbackConnection, handlePairMessage, handlePairRequestMessage, handleKeyExchange, BENIGN_PAIR_WINDOW_MS } from './ws-auth.js'
 import { postPairLinkToDiscord } from './discord-pair-delivery.js'
-import { EvictionBackoff } from './eviction-backoff.js'
-import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot, canReceiveStartupRestoreReport } from './ws-history.js'
+import { EvictionBackoff, evictionBackoffKey } from './eviction-backoff.js'
+import { sendPostAuthInfo, replayHistory, flushPostAuthQueue, sendSessionInfo, reseedActiveAgents, resendPendingQuestions, resendPendingPermissionsForSession, sendOutgoingQueueSnapshot, canReceiveStartupRestoreReport, wasClosedForReplayDrainTimeout } from './ws-history.js'
 import { createDevicePreferences } from './device-preferences.js'
 import { isUserShellEnabled, isIdeFeatureEnabled, isOrchestrationEnabled, DEFAULT_MAX_PAYLOAD_BYTES } from './config.js'
 import { createHttpHandler } from './http-routes.js'
@@ -2628,10 +2628,17 @@ export class WsServer {
         if (client?._keyExchangeTimeout) clearTimeout(client._keyExchangeTimeout)
         log.info(`Client ${client?.id} disconnected`)
         // #9924: both backpressure eviction paths set `_evicted` before closing
-        // with 4008; remember the device so its next connect is reduced.
-        if (client?._evicted) {
-          const strikes = this._evictionBackoff.recordEviction(client.deviceInfo?.deviceId)
-          if (strikes > 0) log.warn(`Client ${client.id} was evicted for backpressure (${strikes} recent eviction(s) of this device); its next connect gets a reduced bootstrap`)
+        // with 4008, and the replay drain wait closes with 1013 when the buffer
+        // never drains; remember the credential + device so its next connect is
+        // reduced. `_evictionInfo` names the frame that crossed the limit.
+        const drainTimedOut = wasClosedForReplayDrainTimeout(ws)
+        if (client?._evicted || (client && drainTimedOut)) {
+          const strikes = this._evictionBackoff.recordEviction(evictionBackoffKey(client))
+          const info = client._evictionInfo
+          const cause = drainTimedOut && !client._evicted
+            ? 'replay drain timeout (1013)'
+            : `4008${info ? `, crossed by type=${info.type} frameBytes=${info.frameBytes} bufferedAmount=${info.bufferedAmount}` : ''}`
+          if (strikes > 0) log.warn(`Client ${client.id} was closed for backpressure (${cause}; ${strikes} recent eviction(s) of this device); its next connect gets a reduced bootstrap`)
         }
         if (client?.authenticated) {
           this._handleClientDeparture(client)

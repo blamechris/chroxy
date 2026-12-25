@@ -27,6 +27,7 @@ import assert from 'node:assert/strict'
 import { createClientSender } from '../src/ws-client-sender.js'
 import { sendPostAuthInfo, sendSessionInfo, replayHistory, planBoundedReplay, BOUNDED_REPLAY_LIMITS } from '../src/ws-history.js'
 import { replayLaneDepth } from '../src/replay-lane.js'
+import { evictionBackoffKey } from '../src/eviction-backoff.js'
 import { sessionHandlers } from '../src/handlers/session-handlers.js'
 import { createMockSessionManager } from './test-helpers.js'
 import { installVirtualClock } from './virtual-clock.js'
@@ -191,7 +192,7 @@ function makeHarness({ reducedStrikes = 0, cursors } = {}) {
     getConnectedClientList: () => [],
     permissions: { resendPendingPermissions: () => {} },
     setActiveSession: (c, sid) => { c.activeSessionId = sid },
-    evictionBackoff: { strikes: (deviceId) => (deviceId === 'device-phone' ? reducedStrikes : 0) },
+    evictionBackoff: { strikes: (key) => (key !== null && key === evictionBackoffKey(client) ? reducedStrikes : 0) },
   }
   const handlerCtx = {
     sessions: { sessionManager: daemon.manager },

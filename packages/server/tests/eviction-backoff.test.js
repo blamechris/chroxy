@@ -3,7 +3,7 @@
  */
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { EvictionBackoff } from '../src/eviction-backoff.js'
+import { EvictionBackoff, evictionBackoffKey } from '../src/eviction-backoff.js'
 
 function clock(start = 1_000_000) {
   let t = start
@@ -34,12 +34,12 @@ describe('#9924 EvictionBackoff', () => {
     assert.equal(b.strikes('phone'), 0)
   })
 
-  it('records nothing for a missing or unusable device id', () => {
+  it('records nothing for a missing or unusable key', () => {
     const b = new EvictionBackoff()
     assert.equal(b.recordEviction(undefined), 0)
     assert.equal(b.recordEviction(null), 0)
     assert.equal(b.recordEviction(''), 0)
-    assert.equal(b.recordEviction('x'.repeat(257)), 0)
+    assert.equal(b.recordEviction('x'.repeat(321)), 0)
     assert.equal(b.strikes(undefined), 0)
   })
 
@@ -52,5 +52,39 @@ describe('#9924 EvictionBackoff', () => {
     assert.equal(b.strikes('a'), 2)
     assert.equal(b.strikes('c'), 1)
     assert.equal(b.strikes('d'), 1)
+  })
+})
+
+describe('#9924 evictionBackoffKey — scoped to the credential, not just the device id', () => {
+  const base = { authenticated: true, deviceInfo: { deviceId: 'phone-1' } }
+
+  it('two credentials reporting the same device id get different keys', () => {
+    const a = evictionBackoffKey({ ...base, pairingCredential: 'pairing-token-a' })
+    const b = evictionBackoffKey({ ...base, pairingCredential: 'pairing-token-b' })
+    const primary = evictionBackoffKey({ ...base, isPrimaryToken: true })
+    const principal = evictionBackoffKey({ ...base, principal: { principalId: 'agent-7' } })
+    assert.ok(a && b && primary && principal)
+    assert.equal(new Set([a, b, primary, principal]).size, 4)
+    assert.equal(a, evictionBackoffKey({ ...base, pairingCredential: 'pairing-token-a' }), 'stable for one credential')
+  })
+
+  it('one credential cannot degrade another\'s bootstrap by reporting its device id', () => {
+    const backoff = new EvictionBackoff()
+    backoff.recordEviction(evictionBackoffKey({ ...base, pairingCredential: 'attacker' }))
+    assert.equal(backoff.strikes(evictionBackoffKey({ ...base, isPrimaryToken: true })), 0)
+    assert.equal(backoff.strikes(evictionBackoffKey({ ...base, pairingCredential: 'attacker' })), 1)
+  })
+
+  it('never carries the credential itself', () => {
+    const key = evictionBackoffKey({ ...base, pairingCredential: 'secret-pairing-token-value' })
+    assert.ok(!key.includes('secret-pairing-token-value'))
+  })
+
+  it('is null (nothing recorded or reduced) without authentication or a usable device id', () => {
+    assert.equal(evictionBackoffKey({ ...base, authenticated: false, isPrimaryToken: true }), null)
+    assert.equal(evictionBackoffKey({ authenticated: true, isPrimaryToken: true, deviceInfo: null }), null)
+    assert.equal(evictionBackoffKey({ authenticated: true, isPrimaryToken: true, deviceInfo: { deviceId: '' } }), null)
+    assert.equal(evictionBackoffKey({ authenticated: true, isPrimaryToken: true, deviceInfo: { deviceId: 'x'.repeat(257) } }), null)
+    assert.equal(evictionBackoffKey(null), null)
   })
 })

@@ -14,6 +14,7 @@ import { isBoundClient } from './environments/authority.js'
 import { sendRawTransport, isPrincipalClient } from './principal-policy.js'
 import { streamKindOf, permissionOutcomeDecision } from './session-message-history.js'
 import { runInReplayLane, estimateFrameBytes, REPLAY_LANE_PRIORITY } from './replay-lane.js'
+import { evictionBackoffKey } from './eviction-backoff.js'
 import { createKeyPair, deriveSharedKey, deriveConnectionKey, signExchangeKey } from '@chroxy/store-core/crypto'
 import { DEFAULT_RESULT_TIMEOUT_MS, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_STREAM_STALL_TIMEOUT_MS } from './base-session.js'
 import { MAX_SANE_DURATION_MS, REPLAY_BACKPRESSURE_MAX_WAIT_MS, STARTUP_RESTORE_REPORT_CAPABILITY } from '@chroxy/protocol'
@@ -158,6 +159,15 @@ export function _resetEagerDerivationBudgetForTests() {
   _eagerResetScheduled = false
 }
 
+// #9924 — sockets the drain wait below closed with 1013 because their buffer
+// never drained: backpressure evictions in all but code.
+const replayDrainTimedOut = new WeakSet()
+
+/** #9924: did the replay drain wait close this socket (1013) for backpressure? */
+export function wasClosedForReplayDrainTimeout(ws) {
+  return replayDrainTimedOut.has(ws)
+}
+
 /**
  * Schedule `fn` once ws.bufferedAmount falls below BACKPRESSURE_PAUSE_THRESHOLD,
  * or immediately (via setImmediate) if the buffer is already drained. Polls
@@ -202,6 +212,9 @@ export function scheduleAfterDrain(ws, fn, { threshold = BACKPRESSURE_PAUSE_THRE
     }
     if (Date.now() - start >= BACKPRESSURE_MAX_WAIT_MS) {
       log.warn(`replay/flush drain stalled >${BACKPRESSURE_MAX_WAIT_MS}ms (bufferedAmount=${ws.bufferedAmount}) — closing socket so the client reconnects`)
+      // #9924: a backpressure close like 4008, so the device's next connect is
+      // reduced too (ws-server.js reads this on close).
+      replayDrainTimedOut.add(ws)
       try { ws.close(1013, 'Replay backpressure timeout') } catch (_) { /* already closing */ }
       cancel()
       return
@@ -1280,9 +1293,10 @@ export function sendPostAuthInfo(ctx, ws, extra = {}) {
 
     // #9924: a device whose recent connections were closed for backpressure gets a
     // reduced bootstrap (smaller background tails, a bounded replay of the active
-    // session) instead of the same burst that evicted it. Keyed by the device id
-    // the client reported at auth; a client that reported none is never reduced.
-    const evictionStrikes = ctx.evictionBackoff?.strikes(client.deviceInfo?.deviceId) ?? 0
+    // session) instead of the same burst that evicted it. Keyed by the credential
+    // plus the device id the client reported at auth (evictionBackoffKey); a
+    // client that reported none is never reduced.
+    const evictionStrikes = ctx.evictionBackoff?.strikes(evictionBackoffKey(client)) ?? 0
     if (evictionStrikes > 0) {
       client._reducedBootstrap = true
       log.info(`Client ${client.id}: reduced connect bootstrap after ${evictionStrikes} recent backpressure eviction(s) of this device`)
