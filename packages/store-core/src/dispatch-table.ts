@@ -136,6 +136,7 @@ import {
   applyWebTaskUpsert,
   // --- outgoing-message queue mirror (#5937, epic #5935 part ②) ---
   handleMessageQueued,
+  clearBusyReasonTurnMarks,
   handleMessageDequeued,
   handleOutgoingQueueSnapshot,
   type QueuedMessagesBuilder,
@@ -1271,6 +1272,10 @@ function dispatchAgentBusy<S extends DispatchSessionBase>(
       // "Waiting on N background shells". `undefined` means the server never
       // sent a reason: that stays unknown, we do not invent one.
       if (ss.busyReason !== undefined && ss.busyReason !== 'turn') patch.busyReason = 'turn'
+      // #9912: a real turn is running, so a 'turn' this client wrote for a queued
+      // send is no longer its own to put back (`clearBusyReasonTurnMarks`).
+      const unmarked = clearBusyReasonTurnMarks(ss.queuedMessages)
+      if (unmarked !== ss.queuedMessages) patch.queuedMessages = unmarked
       // #8558: a turn beginning ends the "Session stopped." state. `claude_ready`
       // used to be the only thing that cleared it, but a provider that keeps its
       // process across a Stop (claude-tui) sends `claude_ready` only on start,
@@ -1722,6 +1727,11 @@ function dispatchBackgroundWorkChanged<S extends DispatchSessionBase>(
       const next = builder.applyTo(ss.pendingBackgroundShells ?? [])
       if (next !== ss.pendingBackgroundShells) patch.pendingBackgroundShells = next
       if (busy && busyStateDiffers(ss, busy)) Object.assign(patch, busy)
+      // #9912: the daemon says a turn is running (see `clearBusyReasonTurnMarks`).
+      if (busy?.busyReason === 'turn') {
+        const unmarked = clearBusyReasonTurnMarks(ss.queuedMessages)
+        if (unmarked !== ss.queuedMessages) patch.queuedMessages = unmarked
+      }
       return patch as Partial<S>
     })
   }

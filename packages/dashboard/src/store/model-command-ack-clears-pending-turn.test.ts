@@ -102,6 +102,25 @@ describe('#9912 review: the queued path and the safety net', () => {
     expect(session().messages.map((m) => m.id)).toEqual(['m1'])
   })
 
+  for (const [label, report] of [
+    ['agent_busy', { type: 'agent_busy', sessionId: 's1' }],
+    ['a session_list reporting busyReason turn', {
+      type: 'session_list',
+      sessions: [{ sessionId: 's1', name: 's1', provider: 'claude-sdk', cwd: '/tmp', isBusy: true, busyReason: 'turn', backgroundShellCount: 1 }],
+    }],
+  ] as const) {
+    it(`a real turn reported in between (${label}): the stale not-dispatched ack keeps busyReason 'turn'`, () => {
+      seedIdle({ isIdle: false, busyReason: 'background-shells', backgroundShellCount: 1 })
+      useConnectionStore.getState().sendInput('/model claude-opus-4-1', undefined, { clientMessageId: 'm1' })
+      expect(session().busyReason).toBe('turn')
+      // Another client starts a real turn before this send is acknowledged.
+      handleMessage(report, ctx)
+      handleMessage(ack('m1', 'rejected', 'not_dispatched', { retrySafe: true, reason: 'model_command_busy' }), ctx)
+      expect(session().queuedMessages).toEqual([])
+      expect(session().busyReason).toBe('turn')
+    })
+  }
+
   it('a queued send behind a real turn leaves busyReason alone (this send did not write it)', () => {
     seedIdle({ isIdle: false, busyReason: 'turn', backgroundShellCount: 1 })
     useConnectionStore.getState().sendInput('/model claude-opus-4-1', undefined, { clientMessageId: 'm1' })

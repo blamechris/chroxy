@@ -2877,6 +2877,27 @@ describe('shared dispatch table', () => {
         expect(confirmed.sessions.s1.busyReason).toBe('turn')
         expect(confirmed.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['q1'])
       })
+
+      it('a real turn the daemon reports in between (agent_busy) keeps busyReason \'turn\' when the stale ack arrives', () => {
+        const env = seedQueued()
+        // Another client starts a real turn while this send is still unacknowledged.
+        dispatch(env, { type: 'agent_busy', sessionId: 's1' })
+        expect(env.sessions.s1.queuedMessages![0].busyReasonSetToTurn).toBeUndefined()
+        dispatch(env, ack('q1', 'rejected', 'not_dispatched', { retrySafe: true, reason: 'model_command_busy' }))
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(env.sessions.s1.busyReason).toBe('turn')
+      })
+
+      it('a background_work_changed reporting busyReason \'turn\' clears the mark too; one reporting shells does not', () => {
+        const env = seedQueued()
+        dispatch(env, { type: 'background_work_changed', sessionId: 's1', pending: [], busyReason: 'turn', backgroundShellCount: 1 })
+        dispatch(env, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(env.sessions.s1.busyReason).toBe('turn')
+
+        const shells = seedQueued()
+        dispatch(shells, { type: 'background_work_changed', sessionId: 's1', pending: [], busyReason: 'background-shells', backgroundShellCount: 1 })
+        expect(shells.sessions.s1.queuedMessages![0].busyReasonSetToTurn).toBe(true)
+      })
     })
 
     describe('#9800: an acknowledgement that the input left no queue behind clears its Queued entry', () => {
