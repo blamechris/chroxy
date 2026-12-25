@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -12,9 +12,10 @@ import {
   Animated,
   type AlertButton,
 } from 'react-native';
-import { formatCostOverview, isEarlierHistoryNote, isTurnOutcomeMarker } from '@chroxy/store-core';
+import { useShallow } from 'zustand/react/shallow';
+import { bumpRenderCount, formatCostOverview, isEarlierHistoryNote, isTurnOutcomeMarker } from '@chroxy/store-core';
 import { useConnectionStore } from '../store/connection';
-import type { SessionInfo, SessionHealth, SessionState, SessionNotification } from '../store/types';
+import type { ConnectionState, SessionHealth, SessionState, SessionNotification } from '../store/types';
 import { Icon, type IconName } from './Icon';
 import { COLORS } from '../constants/colors';
 import { isSessionBusy } from '../utils/sessionBusy';
@@ -83,6 +84,91 @@ const STATUS_PRIORITY: Record<SessionStatus, number> = {
   permission: 0, attention: 1, crashed: 2, agents: 3, busy: 4, idle: 5,
 };
 
+/** Live status of one session. The sort and the card both read it from here. */
+function liveStatus(
+  session: { isBusy: boolean },
+  state: SessionState | undefined,
+  hasNotification: boolean,
+): SessionStatus {
+  return getSessionStatus({
+    health: state?.health ?? 'healthy',
+    isBusy: isSessionBusy(session, state),
+    isIdle: state?.isIdle ?? true,
+    activeAgentCount: state?.activeAgents?.length ?? 0,
+    isPlanPending: state?.isPlanPending ?? false,
+    hasNotification,
+  });
+}
+
+// -- Stable order (#9926) --
+
+export interface OverviewSortKey {
+  sessionId: string;
+  /** STATUS_PRIORITY of the session's live status. */
+  rank: number;
+  createdAt: number;
+}
+
+/**
+ * The overview's sort rule: sessions that need the user first (by status
+ * priority), then the active session, then newest first. Exported for tests.
+ */
+export function sortOverviewKeys(keys: readonly OverviewSortKey[], activeSessionId: string | null): string[] {
+  return [...keys]
+    .sort((a, b) => {
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      if (a.sessionId === activeSessionId) return -1;
+      if (b.sessionId === activeSessionId) return 1;
+      return b.createdAt - a.createdAt;
+    })
+    .map((k) => k.sessionId);
+}
+
+/**
+ * #9926 — the order shown while the overview is open. Sorting on every render
+ * moved cards under the user's finger each time a background session went busy
+ * or idle. The order is now taken once, when the overview opens (it mounts on
+ * open), and a status change only updates the card in place. A removed session
+ * drops out. Sessions that appear while it is open are sorted among themselves
+ * and go after the ones already shown, so no card the user is looking at moves.
+ * Returns `previous` itself when nothing was added or removed. Exported for tests.
+ */
+export function mergeStableOrder(
+  previous: readonly string[],
+  keys: readonly OverviewSortKey[],
+  activeSessionId: string | null,
+): readonly string[] {
+  const present = new Set(keys.map((k) => k.sessionId));
+  const kept = previous.filter((id) => present.has(id));
+  const keptSet = new Set(kept);
+  const added = keys.filter((k) => !keptSet.has(k.sessionId));
+  if (added.length === 0) return kept.length === previous.length ? previous : kept;
+  return [...kept, ...sortOverviewKeys(added, activeSessionId)];
+}
+
+/**
+ * #9926 — per session `[id, rank, createdAt]`, flattened to primitives so the
+ * list's shallow compare ignores everything else in the store (stream deltas,
+ * previews, costs). The list re-renders only when a session is added or
+ * removed or a status rank changes.
+ */
+function selectSortTuples(s: ConnectionState): Array<string | number> {
+  const notified = new Set(s.sessionNotifications.map((n) => n.sessionId));
+  const out: Array<string | number> = [];
+  for (const x of s.sessions) {
+    out.push(x.sessionId, STATUS_PRIORITY[liveStatus(x, s.sessionStates[x.sessionId], notified.has(x.sessionId))], x.createdAt);
+  }
+  return out;
+}
+
+function toSortKeys(tuples: ReadonlyArray<string | number>): OverviewSortKey[] {
+  const keys: OverviewSortKey[] = [];
+  for (let i = 0; i + 2 < tuples.length; i += 3) {
+    keys.push({ sessionId: tuples[i] as string, rank: tuples[i + 1] as number, createdAt: tuples[i + 2] as number });
+  }
+  return keys;
+}
+
 // -- Elapsed time formatter --
 
 function formatTimeAgo(timestamp: number): string {
@@ -93,17 +179,17 @@ function formatTimeAgo(timestamp: number): string {
   return `${Math.floor(seconds / 86400)}d ago`;
 }
 
-// -- Session Card --
-
-interface SessionCardProps {
-  session: SessionInfo;
-  sessionState: SessionState | undefined;
-  isActive: boolean;
-  hasNotification: boolean;
-  notification: SessionNotification | undefined;
-  onPress: () => void;
-  onLongPress: () => void;
+/** #9926 — the 5 s tick re-renders this label only, not the list or the card. */
+function TimeAgo({ timestamp }: { timestamp: number }) {
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const interval = setInterval(() => setTick((t) => t + 1), 5000);
+    return () => clearInterval(interval);
+  }, []);
+  return <Text style={styles.timeText}>{formatTimeAgo(timestamp)}</Text>;
 }
+
+// -- Session Card --
 
 /**
  * The message the card previews: the last one that is not a turn-outcome chip
@@ -124,18 +210,78 @@ export function lastPreviewMessage<T extends Parameters<typeof isTurnOutcomeMark
   return null;
 }
 
-function SessionCard({ session, sessionState, isActive, hasNotification, notification, onPress, onLongPress }: SessionCardProps) {
-  const status = getSessionStatus({
-    health: sessionState?.health ?? 'healthy',
-    isBusy: isSessionBusy(session, sessionState),
-    isIdle: sessionState?.isIdle ?? true,
-    activeAgentCount: sessionState?.activeAgents?.length ?? 0,
-    isPlanPending: sessionState?.isPlanPending ?? false,
-    hasNotification,
-  });
+/** The newest notification for a session (what the card shows). */
+function lastNotificationFor(notifications: readonly SessionNotification[], sessionId: string): SessionNotification | undefined {
+  for (let i = notifications.length - 1; i >= 0; i--) {
+    if (notifications[i]!.sessionId === sessionId) return notifications[i];
+  }
+  return undefined;
+}
 
+/** Everything one card shows, as primitives so a shallow compare can skip it. */
+interface CardView {
+  exists: boolean;
+  name: string;
+  model: string | null;
+  createdAt: number;
+  starting: boolean;
+  isActive: boolean;
+  status: SessionStatus;
+  agentCount: number;
+  agentSummary: string;
+  notificationMessage: string | null;
+  preview: string | null;
+  sessionCost: number | null;
+  gitBranch: string | null;
+}
+
+const MISSING_CARD: CardView = {
+  exists: false, name: '', model: null, createdAt: 0, starting: false, isActive: false, status: 'idle',
+  agentCount: 0, agentSummary: '', notificationMessage: null, preview: null, sessionCost: null, gitBranch: null,
+};
+
+/**
+ * #9926 — one card's view of the store. A stream delta changes the streamed
+ * message, so it re-renders this card only while the first 120 characters of
+ * its preview are still growing, and never another session's card.
+ */
+function selectCardView(s: ConnectionState, sessionId: string): CardView {
+  const session = s.sessions.find((x) => x.sessionId === sessionId);
+  if (!session) return MISSING_CARD;
+  const state = s.sessionStates[sessionId];
+  const notification = lastNotificationFor(s.sessionNotifications, sessionId);
+  const agents = state?.activeAgents ?? [];
+  const lastMessage = lastPreviewMessage(state?.messages);
+  return {
+    exists: true,
+    name: session.name,
+    model: session.model ?? null,
+    createdAt: session.createdAt,
+    starting: session.starting === true,
+    isActive: s.activeSessionId === sessionId,
+    status: liveStatus(session, state, notification !== undefined),
+    agentCount: agents.length,
+    agentSummary: agents.map((a) => a.description).join(', '),
+    notificationMessage: notification ? notification.message : null,
+    preview: lastMessage
+      ? `${lastMessage.type === 'user_input' ? (lastMessage.notSent !== undefined ? 'You (not sent): ' : 'You: ') : ''}${lastMessage.content?.slice(0, 120) || ''}`
+      : null,
+    sessionCost: state?.sessionCost ?? null,
+    gitBranch: state?.sessionContext?.gitBranch || null,
+  };
+}
+
+interface SessionCardProps {
+  sessionId: string;
+  onSelect: (sessionId: string) => void;
+  onLongPressSession: (sessionId: string, name: string) => void;
+}
+
+const SessionCard = React.memo(function SessionCard({ sessionId, onSelect, onLongPressSession }: SessionCardProps) {
+  if (__DEV__) bumpRenderCount(`SessionCard:${sessionId}`);
+  const view = useConnectionStore(useShallow((s: ConnectionState) => selectCardView(s, sessionId)));
+  const { status, isActive } = view;
   const colors = getStatusColor(status);
-  const lastMessage = lastPreviewMessage(sessionState?.messages);
 
   // Pulsing animation for attention/permission states
   const pulseAnim = useRef(new Animated.Value(1)).current;
@@ -153,23 +299,25 @@ function SessionCard({ session, sessionState, isActive, hasNotification, notific
     pulseAnim.setValue(1);
   }, [status, pulseAnim]);
 
+  if (!view.exists) return null;
+
   return (
     <TouchableOpacity
-      style={[styles.card, isActive && styles.cardActive, session.starting && styles.cardStarting]}
+      style={[styles.card, isActive && styles.cardActive, view.starting && styles.cardStarting]}
       // #8875 — a starting session is listed but not openable yet, so the press
       // is dropped (and the overview stays open). Not `disabled`: that would
       // also drop the long-press, which is how a stuck session is closed.
-      onPress={session.starting ? undefined : onPress}
-      onLongPress={onLongPress}
+      onPress={view.starting ? undefined : () => onSelect(sessionId)}
+      onLongPress={() => onLongPressSession(sessionId, view.name)}
       activeOpacity={0.7}
       accessibilityRole="button"
-      accessibilityLabel={`Session ${session.name}, ${STATUS_LABELS[status]}${isActive ? ', active' : ''}${session.starting ? ', starting' : ''}`}
-      accessibilityState={{ disabled: session.starting === true }}
+      accessibilityLabel={`Session ${view.name}, ${STATUS_LABELS[status]}${isActive ? ', active' : ''}${view.starting ? ', starting' : ''}`}
+      accessibilityState={{ disabled: view.starting }}
     >
       {/* Header: name + status badge */}
       <View style={styles.cardHeader}>
         <Text style={[styles.cardName, isActive && styles.cardNameActive]} numberOfLines={1}>
-          {session.name}
+          {view.name}
         </Text>
         <Animated.View
           style={[
@@ -184,53 +332,51 @@ function SessionCard({ session, sessionState, isActive, hasNotification, notific
       </View>
 
       {/* Active agents */}
-      {sessionState?.activeAgents && sessionState.activeAgents.length > 0 && (
+      {view.agentCount > 0 && (
         <View style={styles.agentRow}>
           <Icon name="bullet" size={8} color={COLORS.accentPurple} />
           <Text style={styles.agentText} numberOfLines={1}>
-            {sessionState.activeAgents.length} agent{sessionState.activeAgents.length > 1 ? 's' : ''}: {sessionState.activeAgents.map((a) => a.description).join(', ')}
+            {view.agentCount} agent{view.agentCount > 1 ? 's' : ''}: {view.agentSummary}
           </Text>
         </View>
       )}
 
       {/* Notification message */}
-      {notification && (
+      {view.notificationMessage !== null && (
         <Text style={styles.notificationText} numberOfLines={1}>
-          {notification.message}
+          {view.notificationMessage}
         </Text>
       )}
 
       {/* Last message preview */}
-      {lastMessage && !notification && (
+      {view.preview !== null && view.notificationMessage === null && (
         <Text style={styles.previewText} numberOfLines={2}>
-          {lastMessage.type === 'user_input' ? (lastMessage.notSent !== undefined ? 'You (not sent): ' : 'You: ') : ''}{lastMessage.content?.slice(0, 120) || ''}
+          {view.preview}
         </Text>
       )}
 
       {/* Footer: model, cost, git, time */}
       <View style={styles.cardFooter}>
-        {session.model && (
+        {view.model && (
           <Text style={styles.metaText} numberOfLines={1}>
-            {session.model}
+            {view.model}
           </Text>
         )}
-        {sessionState?.sessionCost != null && sessionState.sessionCost > 0 && (
+        {view.sessionCost != null && view.sessionCost > 0 && (
           <Text style={styles.costText}>
-            {formatCostOverview(sessionState.sessionCost)}
+            {formatCostOverview(view.sessionCost)}
           </Text>
         )}
-        {sessionState?.sessionContext?.gitBranch && (
+        {view.gitBranch && (
           <Text style={styles.gitText} numberOfLines={1}>
-            {sessionState.sessionContext.gitBranch}
+            {view.gitBranch}
           </Text>
         )}
-        <Text style={styles.timeText}>
-          {formatTimeAgo(session.createdAt)}
-        </Text>
+        <TimeAgo timestamp={view.createdAt} />
       </View>
     </TouchableOpacity>
   );
-}
+});
 
 // -- Session Overview Panel --
 
@@ -241,10 +387,10 @@ interface SessionOverviewProps {
 }
 
 export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
-  const sessions = useConnectionStore((s) => s.sessions);
+  if (__DEV__) bumpRenderCount('SessionOverview');
+  // #9926 — the list reads only the sort inputs; each card reads its own session.
+  const sortTuples = useConnectionStore(useShallow(selectSortTuples));
   const activeSessionId = useConnectionStore((s) => s.activeSessionId);
-  const sessionStates = useConnectionStore((s) => s.sessionStates);
-  const notifications = useConnectionStore((s) => s.sessionNotifications);
   const switchSession = useConnectionStore((s) => s.switchSession);
   const destroySession = useConnectionStore((s) => s.destroySession);
   const renameSession = useConnectionStore((s) => s.renameSession);
@@ -254,62 +400,46 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
   const [renameTarget, setRenameTarget] = useState<{ sessionId: string; name: string } | null>(null);
   const [renameText, setRenameText] = useState('');
 
-  // Tick for elapsed time updates
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const interval = setInterval(() => setTick((t) => t + 1), 5000);
-    return () => clearInterval(interval);
-  }, []);
+  const keys = useMemo(() => toSortKeys(sortTuples), [sortTuples]);
+  const orderRef = useRef<readonly string[]>([]);
+  const order = useMemo(() => mergeStableOrder(orderRef.current, keys, activeSessionId), [keys, activeSessionId]);
+  orderRef.current = order;
 
-  const notificationSet = new Set(notifications.map((n) => n.sessionId));
-  const notificationMap = new Map(notifications.map((n) => [n.sessionId, n]));
+  // The order no longer moves a session that starts needing the user to the
+  // top, so the header says how many do; their cards carry the badge.
+  const needsYou = keys.filter((k) => k.rank <= STATUS_PRIORITY.attention).length;
 
-  // Sort: attention-needing first, then active, then by creation time
-  const sorted = [...sessions].sort((a, b) => {
-    const aStatus = getSessionStatus({
-      health: sessionStates[a.sessionId]?.health ?? 'healthy',
-      isBusy: isSessionBusy(a, sessionStates[a.sessionId]),
-      isIdle: sessionStates[a.sessionId]?.isIdle ?? true,
-      activeAgentCount: sessionStates[a.sessionId]?.activeAgents?.length ?? 0,
-      isPlanPending: sessionStates[a.sessionId]?.isPlanPending ?? false,
-      hasNotification: notificationSet.has(a.sessionId),
-    });
-    const bStatus = getSessionStatus({
-      health: sessionStates[b.sessionId]?.health ?? 'healthy',
-      isBusy: isSessionBusy(b, sessionStates[b.sessionId]),
-      isIdle: sessionStates[b.sessionId]?.isIdle ?? true,
-      activeAgentCount: sessionStates[b.sessionId]?.activeAgents?.length ?? 0,
-      isPlanPending: sessionStates[b.sessionId]?.isPlanPending ?? false,
-      hasNotification: notificationSet.has(b.sessionId),
-    });
-    if (STATUS_PRIORITY[aStatus] !== STATUS_PRIORITY[bStatus]) return STATUS_PRIORITY[aStatus] - STATUS_PRIORITY[bStatus];
-    if (a.sessionId === activeSessionId) return -1;
-    if (b.sessionId === activeSessionId) return 1;
-    return b.createdAt - a.createdAt;
-  });
+  // The latest onClose, so the card callbacks stay stable (the cards are memoized).
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  const handleLongPress = (session: SessionInfo) => {
+  const handleSelect = useCallback((sessionId: string) => {
+    switchSession(sessionId);
+    onCloseRef.current();
+  }, [switchSession]);
+
+  const handleLongPress = useCallback((sessionId: string, name: string) => {
     const buttons: AlertButton[] = [];
     buttons.push({
       text: 'Rename',
       onPress: () => {
-        setRenameText(session.name);
-        setRenameTarget({ sessionId: session.sessionId, name: session.name });
+        setRenameText(name);
+        setRenameTarget({ sessionId, name });
       },
     });
     buttons.push({
       text: 'Delete',
       style: 'destructive',
       onPress: () => {
-        Alert.alert('Delete Session', `Delete "${session.name}"?`, [
+        Alert.alert('Delete Session', `Delete "${name}"?`, [
           { text: 'Cancel', style: 'cancel' },
-          { text: 'Delete', style: 'destructive', onPress: () => destroySession(session.sessionId) },
+          { text: 'Delete', style: 'destructive', onPress: () => destroySession(sessionId) },
         ]);
       },
     });
     buttons.push({ text: 'Cancel', style: 'cancel' });
-    Alert.alert(session.name, undefined, buttons);
-  };
+    Alert.alert(name, undefined, buttons);
+  }, [destroySession]);
 
   return (
     <View style={styles.container}>
@@ -317,6 +447,16 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
       <View style={styles.header}>
         <Text style={styles.headerTitle}>Sessions</Text>
         <View style={styles.headerMeta}>
+          {needsYou > 0 && (
+            <View
+              style={styles.needsYouChip}
+              testID="session-overview-needs-you"
+              accessible
+              accessibilityLabel={`${needsYou} ${needsYou === 1 ? 'session needs' : 'sessions need'} you`}
+            >
+              <Text style={styles.needsYouText}>{needsYou} need{needsYou === 1 ? 's' : ''} you</Text>
+            </View>
+          )}
           {totalCost != null && totalCost > 0 && (
             <Text style={styles.headerCost}>
               Total: {formatCostOverview(totalCost)}
@@ -342,22 +482,15 @@ export function SessionOverview({ onClose, actions }: SessionOverviewProps) {
         showsVerticalScrollIndicator={false}
         keyboardShouldPersistTaps="handled"
       >
-        {sorted.map((session) => (
+        {order.map((sessionId) => (
           <SessionCard
-            key={session.sessionId}
-            session={session}
-            sessionState={sessionStates[session.sessionId]}
-            isActive={session.sessionId === activeSessionId}
-            hasNotification={notificationSet.has(session.sessionId)}
-            notification={notificationMap.get(session.sessionId)}
-            onPress={() => {
-              switchSession(session.sessionId);
-              onClose();
-            }}
-            onLongPress={() => handleLongPress(session)}
+            key={sessionId}
+            sessionId={sessionId}
+            onSelect={handleSelect}
+            onLongPressSession={handleLongPress}
           />
         ))}
-        {sessions.length === 0 && (
+        {order.length === 0 && (
           <Text style={styles.emptyText}>No sessions yet</Text>
         )}
       </ScrollView>
@@ -441,6 +574,18 @@ const styles = StyleSheet.create({
   headerCost: {
     color: COLORS.textMuted,
     fontSize: 13,
+  },
+  // #9926 — how many sessions wait on the user, now that the open list keeps its order.
+  needsYouChip: {
+    backgroundColor: COLORS.accentOrangeSubtle,
+    borderRadius: 10,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  needsYouText: {
+    color: COLORS.accentOrange,
+    fontSize: 12,
+    fontWeight: '600',
   },
   scrollArea: {
     flex: 1,
