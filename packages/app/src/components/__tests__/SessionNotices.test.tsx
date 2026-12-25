@@ -294,6 +294,16 @@ describe('SessionChromeNotices: the permission mode while the settings bar is fo
     expect(order).toEqual(ids);
   });
 
+  it('caps a long server-supplied mode label so it cannot squeeze the summary or push the chevron out', () => {
+    const m = mount({ errors: restoreFailures(5), mode: 'A very long permission mode label supplied by the server' });
+    const badgeStyle = StyleSheet.flatten(m.find('session-notices-mode-badge')!.props.style);
+    expect(badgeStyle.maxWidth).toBe('45%');
+    const label = m.find('session-notices-mode-badge')!.findAll((n) => n.props.numberOfLines === 1)[0];
+    expect(label.props.numberOfLines).toBe(1);
+    expect(label.props.ellipsizeMode).toBe('tail');
+    expect(m.find('session-notices-expand')).not.toBeNull();
+  });
+
   it('drops the badge while expanded (the settings bar shows the mode itself)', () => {
     const m = mount({ errors: restoreFailures(5), mode: 'Auto' });
     m.press('session-notices-bar');

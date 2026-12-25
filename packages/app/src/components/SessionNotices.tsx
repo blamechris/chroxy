@@ -145,7 +145,7 @@ export function SessionNoticesBar({
       </Text>
       {badges.map((badge) => (
         <View key={badge} testID="session-notices-mode-badge" style={styles.badge}>
-          <Text style={styles.badgeText} numberOfLines={1}>{badge}</Text>
+          <Text style={styles.badgeText} numberOfLines={1} ellipsizeMode="tail">{badge}</Text>
         </View>
       ))}
       {/* Unit tests only: on iOS this is flattened into the bar (see the label above). */}
@@ -155,6 +155,8 @@ export function SessionNoticesBar({
     </Pressable>
   );
 }
+
+const BADGE_MAX_WIDTH = '45%';
 
 const styles = StyleSheet.create({
   bar: {
@@ -175,6 +177,8 @@ const styles = StyleSheet.create({
   // The settings bar's active permission-mode chip, small and non-interactive.
   badge: {
     flexShrink: 0,
+    // The label is server-supplied: cap it so it cannot squeeze the summary or push the chevron out.
+    maxWidth: BADGE_MAX_WIDTH,
     paddingHorizontal: 6,
     paddingVertical: 2,
     borderRadius: 8,

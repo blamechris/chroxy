@@ -131,8 +131,15 @@ export function foldedBadges(items: readonly ChromeItem[], folded: boolean): str
  * Maestro setup flow (setup/expand-session-notices.yaml) matches the bar by its id and
  * that ending, because iOS flattens the bar's children into it.
  */
+/** The mode text is server-supplied: bound it so the spoken label stays short. */
+export const MAX_MODE_LABEL_CHARS = 40;
+
+function boundedModeText(text: string): string {
+  return text.length > MAX_MODE_LABEL_CHARS ? `${text.slice(0, MAX_MODE_LABEL_CHARS - 1)}…` : text;
+}
+
 export function noticesAccessibilityLabel(summary: NoticesSummary, expanded: boolean, badges: readonly string[] = []): string {
-  const mode = badges.length > 0 ? `. Permission mode: ${badges.join(', ')}` : '';
+  const mode = badges.length > 0 ? `. Permission mode: ${boundedModeText(badges.join(', '))}` : '';
   return `${summary.text}${mode}. ${expanded ? 'Expanded' : 'Collapsed'}`;
 }
 
@@ -199,7 +206,8 @@ export interface ChromeFactsInput {
   /** Unsent messages held while reconnecting. */
   queuedMessageCount: number;
   containerReattachError: boolean;
-  serverErrorGroups: readonly { message: string; recoverable: boolean }[];
+  /** `count` is how many errors/sessions the group stands for (default 1). */
+  serverErrorGroups: readonly { message: string; recoverable: boolean; count?: number }[];
   notificationsNotice: { severity: 'action' | 'warning' | 'info'; label: string; rows: number } | null;
   backgroundBusySessions: readonly { name: string; label: string; state: string }[];
   /** The session that will time out, or null. */
@@ -210,6 +218,23 @@ export interface ChromeFactsInput {
 
 export function reconnectNoticeLabel(reconnectText: string, queuedMessageCount: number): string {
   return queuedMessageCount > 0 ? `${reconnectText} (${queuedMessageCount} unsent queued)` : reconnectText;
+}
+
+/**
+ * The server-error group the bar names: an unrecoverable one first, then the one that
+ * stands for the most errors/sessions (the restore summary over a repeated push
+ * warning), then the newest (groups arrive newest first).
+ */
+export function namedServerErrorGroup<G extends { recoverable: boolean; count?: number }>(groups: readonly G[]): G | undefined {
+  let best: G | undefined;
+  for (const g of groups) {
+    if (
+      !best ||
+      (best.recoverable && !g.recoverable) ||
+      (best.recoverable === g.recoverable && (g.count ?? 1) > (best.count ?? 1))
+    ) best = g;
+  }
+  return best;
 }
 
 /** The chrome items in render order; on a severity tie the bar names the earlier one. */
@@ -243,7 +268,7 @@ export function sessionChromeItemFacts(input: ChromeFactsInput): ChromeItemFacts
       id: 'server-errors',
       kind: 'notice',
       severity: errors.some((g) => !g.recoverable) ? 'error' : 'warning',
-      label: errors[0]?.message ?? '',
+      label: namedServerErrorGroup(errors)?.message ?? '',
       rows: errors.length,
     },
     { id: 'lan-warning', kind: 'notice', severity: 'warning', label: 'Unencrypted LAN connection' },

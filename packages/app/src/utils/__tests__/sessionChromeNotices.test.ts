@@ -88,6 +88,13 @@ describe('summarizeChromeItems', () => {
     expect(summarizeChromeItems(shownChromeItems([spec({ id: 'only', label: 'Session stopped' })])).text).toBe('1 notice · Session stopped');
   });
 
+  it('bounds a long server-supplied mode text in the screen-reader label', () => {
+    const s = summarizeChromeItems(shownChromeItems(fixture()));
+    const label = noticesAccessibilityLabel(s, false, ['x'.repeat(200)]);
+    expect(label).toBe(`3 notices · 5 sessions could not be restored. Permission mode: ${'x'.repeat(39)}…. Collapsed`);
+    expect(noticesAccessibilityLabel(s, false, ['Auto'])).toContain('Permission mode: Auto. Collapsed');
+  });
+
   it('names the controls when there are no notices', () => {
     const s = summarizeChromeItems(shownChromeItems(fixture().filter((i) => i.kind === 'control')));
     expect(s.top).toBeNull();
@@ -224,6 +231,38 @@ describe('sessionChromeItemFacts: what the bar names on the real declarations', 
     expect(new Set(ids).size).toBe(ids.length);
     const controls = sessionChromeItemFacts(quiet).filter((f) => f.kind === 'control').map((f) => f.id);
     expect(controls).toEqual(['settings', 'pr-preview']);
+  });
+
+  it('declares every ChromeItemId, in render order', () => {
+    expect(sessionChromeItemFacts(quiet).map((f) => f.id)).toEqual([
+      'settings',
+      'folder-trust',
+      'cached-session',
+      'reconnect',
+      'crashed',
+      'container-lost',
+      'stopped',
+      'server-errors',
+      'lan-warning',
+      'session-notifications',
+      'background-progress',
+      'stdin-disabled',
+      'observer',
+      'cost-threshold',
+      'session-timeout',
+      'pr-preview',
+      'web-tasks',
+    ] satisfies ChromeItemId[]);
+  });
+
+  it('names the restore summary (most sessions) over a newer repeated warning, and an unrecoverable group over both', () => {
+    const push = { message: 'Push token rejected by the relay', recoverable: true, count: 2 };
+    const restore = { message: '5 sessions could not be restored', recoverable: true, count: 5 };
+    expect(screenSummary({ serverErrorGroups: [push, restore] }, ['server-errors']).text).toBe('2 notices · 5 sessions could not be restored');
+    // Equal weight: the newest (first) group.
+    expect(screenSummary({ serverErrorGroups: [push, { ...restore, count: 2 }] }, ['server-errors']).top?.label).toBe(push.message);
+    const fatal = { message: 'Daemon lost its state file', recoverable: false, count: 1 };
+    expect(screenSummary({ serverErrorGroups: [push, restore, fatal] }, ['server-errors']).text).toBe('3 notices · Error: Daemon lost its state file');
   });
 
   it('carries the non-default permission mode on the settings item only', () => {
