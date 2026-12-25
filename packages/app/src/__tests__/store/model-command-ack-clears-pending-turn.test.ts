@@ -86,3 +86,27 @@ describe('an applied /model retires the turn the app faked for it (#9912)', () =
     expect(state().messages.some((m) => m.id === 'thinking')).toBe(true);
   });
 });
+
+describe('#9912 review: the safety net acts only on its own send', () => {
+  it('send A\'s timer does not clear send B\'s pending turn', () => {
+    useConnectionLifecycleStore.setState({ streamStallTimeoutMs: 5000 } as never);
+    send('/model claude-opus-4-1', 'mA');
+    ack('mA', 'accepted', 'not_dispatched', { reason: 'model_command_applied' });
+    expect(state()).toMatchObject({ streamingMessageId: null, pendingClientMessageId: null });
+
+    jest.advanceTimersByTime(1000);
+    send('hello', 'mB');
+    expect(state()).toMatchObject({ streamingMessageId: 'pending', pendingClientMessageId: 'mB' });
+
+    // A's timer (armed at t=0) fires at t=5000: B's turn is intact.
+    jest.advanceTimersByTime(4000);
+    expect(state()).toMatchObject({ streamingMessageId: 'pending', pendingClientMessageId: 'mB' });
+    expect(state().messages.some((m) => m.id === 'thinking')).toBe(true);
+
+    // Control: B's own timer (t=6000) still clears B.
+    jest.advanceTimersByTime(1000);
+    expect(state()).toMatchObject({ streamingMessageId: null, pendingClientMessageId: null });
+    expect(state().messages.some((m) => m.id === 'thinking')).toBe(false);
+  });
+});
+
