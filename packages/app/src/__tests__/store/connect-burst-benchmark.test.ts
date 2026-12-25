@@ -19,8 +19,9 @@
  * What it asserts is STRUCTURE, not speed: with a virtual clock that charges
  * 1 ms per processed frame, every slice stops at the budget, there is one
  * subscriber round per slice, and the store-write count is bounded by the slice
- * count. The one wall-clock bound (`GENEROUS_STEP_MS`) is two orders of
- * magnitude above what a slice costs; see the comment on it.
+ * count. Nothing asserts on the wall clock: a loaded CI runner can stall the
+ * process for seconds (one run took 6.8 s to deliver the burst while no frame
+ * cost more than 2.4 ms), so the wall-clock run only reports its numbers.
  */
 jest.mock('expo-secure-store', () => ({
   getItemAsync: jest.fn(() => Promise.resolve('dev-id-123')),
@@ -60,13 +61,6 @@ const SESSIONS = 12;
 const ENTRIES = 1_000;
 const BUDGET_MS = 10;
 const PENDING = [1, 5, 9];
-// The wall-clock bound on any one synchronous step (an `onmessage` call or a
-// queue continuation). A slice is ~10 ms of work plus the one frame that
-// crossed the budget plus one subscriber round: tens of ms even on a loaded CI
-// runner. 2 s cannot be reached by a working queue unless the runner stalls the
-// process for seconds; what it catches is the regression that matters, the
-// burst being processed in one synchronous run again (many seconds).
-const GENEROUS_STEP_MS = 2_000;
 
 // A clock fake timers cannot replace: captured at load, before any test
 // installs them (modern fake timers fake `process.hrtime` and `performance`).
@@ -243,12 +237,13 @@ describe('#9925 connect burst: 12 sessions x 1,000 entries through the real sock
     expect(m.stateChanges).toBeGreaterThan(m.notifications * 5);
   });
 
-  it('keeps every synchronous step bounded on the wall clock', async () => {
+  it('yields between slices on the wall clock too (timings are logged, report-only)', async () => {
     const { m } = await runBurst('wall');
     expectFullyApplied();
+    // Structure only. The timings (deliveryMs, slowestOnMessageMs,
+    // slowestContinuationMs, totalMs) are in the log line runBurst prints; they
+    // are not asserted because they measure the runner as much as the queue.
     expect(m.continuations).toBeGreaterThan(10);
-    expect(m.deliveryMs).toBeLessThan(GENEROUS_STEP_MS);
-    expect(m.slowestOnMessageMs).toBeLessThan(GENEROUS_STEP_MS);
-    expect(m.slowestContinuationMs).toBeLessThan(GENEROUS_STEP_MS);
+    expect(m.maxFramesPerContinuation).toBeLessThan(m.frames);
   });
 });
