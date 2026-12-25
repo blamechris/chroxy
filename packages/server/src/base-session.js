@@ -2697,6 +2697,47 @@ export class BaseSession extends EventEmitter {
   }
 
   /**
+   * #9821 / #9848: stream one chunk of reasoning text on a turn whose thoughts
+   * arrive as live chunks (ACP, Gemini stream-json). `turn` is the provider's
+   * per-turn state; this reads and writes `turn.messageId`, `turn.thinkingMessageId`
+   * and `turn.thinkingBlocks`. The first chunk of a block opens it with
+   * `stream_start`; the turn's first block is `<messageId>-thinking`, each later
+   * block `<messageId>-thinking-<n>`, so a block that resumes after a tool or reply
+   * never reuses an id that history already recorded.
+   *
+   * @param {{ messageId: string, thinkingMessageId?: string|null, thinkingBlocks?: number }} turn
+   * @param {string} text
+   */
+  _streamThinkingDelta(turn, text) {
+    if (!turn || typeof text !== 'string' || !text) return
+    if (!turn.thinkingMessageId) {
+      turn.thinkingMessageId = turn.thinkingBlocks
+        ? `${turn.messageId}-thinking-${turn.thinkingBlocks}`
+        : `${turn.messageId}-thinking`
+      this.emit('stream_start', { messageId: turn.thinkingMessageId, thinking: true })
+    }
+    this.emit('stream_delta', { messageId: turn.thinkingMessageId, delta: text, thinking: true })
+  }
+
+  /**
+   * #9821 / #9848: end the turn's open reasoning block, if any (no-op otherwise,
+   * so it is safe at every boundary and never ends a block twice). History records
+   * a stream when it ends, so a provider calls this before the first tool row and
+   * before reply text, and again at result / close: a rebuild then lists the
+   * Thought row where the live client showed it. Known limit: a thought that
+   * resumes after the reply has started is listed before the reply after a
+   * rebuild, because the reply is one entry recorded when its stream ends, last.
+   *
+   * @param {{ thinkingMessageId?: string|null, thinkingBlocks?: number }} turn
+   */
+  _endThinkingBlock(turn) {
+    if (!turn?.thinkingMessageId) return
+    this.emit('stream_end', { messageId: turn.thinkingMessageId, thinking: true })
+    turn.thinkingMessageId = null
+    turn.thinkingBlocks = (turn.thinkingBlocks || 0) + 1
+  }
+
+  /**
    * #4628: emit `result` after sweeping any in-flight tool_starts. Provider
    * sessions should route through this WHEN they need the orphan sweep, so
    * orphan tool_starts get paired with a synthetic tool_result BEFORE the
