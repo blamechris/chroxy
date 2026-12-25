@@ -241,16 +241,30 @@
 // `node:path` are safe — none of them import `child_process`.
 
 import { createRequire } from 'node:module'
-import { homedir } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { basename, join, sep } from 'node:path'
 import { promisify } from 'node:util'
-import { SPAWN_LAUNCHERS, findOptionsIndex } from './test-spawn-home-sandbox.mjs'
+import { SPAWN_LAUNCHERS, accountHomePath, findOptionsIndex, usableHomePath } from './test-spawn-home-sandbox.mjs'
 
 const require = createRequire(import.meta.url)
 
 // Captured ONCE, so the install prefixes below and the `~`/`$HOME` expansion in
 // shellCommandTokens() can never disagree about where "home" is.
-const HOME_DIR = homedir()
+//
+// #9922: the REAL home, not this process's HOME. packages/server/tests/_setup.mjs
+// (which imports this module, so this line runs before its body) records the
+// real home in CHROXY_TEST_REAL_HOME, and a test-started child inherits it with
+// an isolated or fake HOME; homedir() there would point the prefixes at that
+// HOME and leave the real `~/.local/bin/claude` unguarded. The value is used
+// only when absolute (usableHomePath), else homedir() (and, for `HOME=''`, the
+// account home). The account (passwd) home's prefixes are guarded as well, so
+// a stale inherited value cannot displace the developer's real install location.
+const ACCOUNT_HOME_DIR = accountHomePath(userInfo)
+const HOME_DIR = usableHomePath(process.env.CHROXY_TEST_REAL_HOME) ??
+  usableHomePath(homedir()) ?? ACCOUNT_HOME_DIR ?? homedir()
+const HOME_PREFIX_ROOTS = ACCOUNT_HOME_DIR === undefined || ACCOUNT_HOME_DIR === HOME_DIR
+  ? [HOME_DIR]
+  : [HOME_DIR, ACCOUNT_HOME_DIR]
 
 /** Marks a patched function so a test can enumerate what was ACTUALLY installed. */
 export const REAL_BINARY_MARKER = Symbol.for('chroxy.testRealBinaryTripwire')
@@ -276,11 +290,13 @@ export const GUARDED_BASENAMES = new Set(['cloudflared', 'claude', 'codex', 'gem
 export const REAL_INSTALL_PREFIXES = Object.freeze([
   '/opt/homebrew/',
   '/usr/local/',
-  join(HOME_DIR, '.local') + sep,
-  join(HOME_DIR, '.npm-global') + sep,
-  join(HOME_DIR, '.bun') + sep,
-  join(HOME_DIR, '.volta') + sep,
-  join(HOME_DIR, 'Library', 'pnpm') + sep,
+  ...HOME_PREFIX_ROOTS.flatMap((home) => [
+    join(home, '.local') + sep,
+    join(home, '.npm-global') + sep,
+    join(home, '.bun') + sep,
+    join(home, '.volta') + sep,
+    join(home, 'Library', 'pnpm') + sep,
+  ]),
 ])
 
 // win32 resolves paths case-insensitively and accepts EITHER separator in a

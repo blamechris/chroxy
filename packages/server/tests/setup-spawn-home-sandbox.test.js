@@ -53,6 +53,7 @@ import {
   SPAWN_LAUNCHERS,
   SPAWN_EXEMPTIONS,
   SPAWN_HOME_MARKER,
+  computeOverrideEnv,
 } from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
 import { useAmbientHome } from './helpers/ambient-home.js'
 
@@ -465,5 +466,86 @@ describe('spawn-home sandbox: category coverage (#7269)', () => {
         `${name} was skipped for an unexpected reason: ${reason}`,
       )
     }
+  })
+})
+
+describe('computeOverrideEnv with win32 inputs (#9922)', () => {
+  // Since #9922 the ambient USERPROFILE of a test process is its isolated test
+  // home, not the real profile. Pure-function cases, spelled as a Windows
+  // runner sees them; nothing here reads the platform.
+  const REAL = 'C:\\Users\\runneradmin'
+  const ISOLATED = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\chroxy-test-home-a1'
+  const FAKE = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\fixture-home-b2'
+  const base = { realHome: [REAL], isolatedHome: ISOLATED, processHome: ISOLATED }
+
+  it('{ ...process.env, HOME: fake } with USERPROFILE still the test home: USERPROFILE follows the fake HOME', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { PATH: 'C:\\bin', HOME: FAKE, USERPROFILE: ISOLATED } })
+    assert.ok(env, 'returned null: the child would see os.homedir() === the parent test home, not the fake one')
+    assert.equal(env.HOME, FAKE)
+    assert.equal(env.USERPROFILE, FAKE)
+  })
+
+  it('a caller HOME with USERPROFILE unset gets USERPROFILE too', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { PATH: 'C:\\bin', HOME: FAKE } })
+    assert.equal(env.USERPROFILE, FAKE)
+  })
+
+  it('a caller HOME with USERPROFILE still the real profile still mirrors (the #7946 case)', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { HOME: FAKE, USERPROFILE: REAL } })
+    assert.equal(env.USERPROFILE, FAKE)
+  })
+
+  it('a USERPROFILE the caller chose is left alone', () => {
+    const chosen = 'C:\\fixtures\\profile'
+    assert.equal(computeOverrideEnv({ ...base, existingEnv: { HOME: FAKE, USERPROFILE: chosen } }), null)
+    assert.equal(computeOverrideEnv({ ...base, existingEnv: { HOME: FAKE, USERPROFILE: FAKE } }), null)
+  })
+
+  it('a real HOME (any member of the real-home list) is redirected, USERPROFILE with it', () => {
+    const second = 'C:\\Users\\dev'
+    for (const home of [REAL, second]) {
+      const env = computeOverrideEnv({ ...base, realHome: [REAL, second], existingEnv: { HOME: home, USERPROFILE: home } })
+      assert.equal(env.HOME, ISOLATED)
+      assert.equal(env.USERPROFILE, ISOLATED)
+    }
+  })
+
+  it("an empty HOME is redirected, not treated as the caller's isolation", () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { HOME: '', USERPROFILE: REAL } })
+    assert.equal(env.HOME, ISOLATED)
+    assert.equal(env.USERPROFILE, ISOLATED)
+  })
+})
+
+describe('computeOverrideEnv hands a redirected child the real home (#9922)', () => {
+  const REAL = '/home/dev'
+  const ISOLATED = '/tmp/chroxy-test-home-a1'
+  const base = { realHome: [REAL, '/home/account'], isolatedHome: ISOLATED, processHome: ISOLATED }
+
+  it('an explicit { PATH, HOME: real } env gets CHROXY_TEST_REAL_HOME with the redirect', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { PATH: '/bin', HOME: REAL } })
+    assert.equal(env.HOME, ISOLATED)
+    assert.equal(env.CHROXY_TEST_REAL_HOME, REAL)
+  })
+
+  it('an explicit { PATH, HOME: fake } env gets it with the USERPROFILE alignment', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { PATH: '/bin', HOME: '/tmp/fake' } })
+    assert.equal(env.HOME, '/tmp/fake')
+    assert.equal(env.CHROXY_TEST_REAL_HOME, REAL)
+  })
+
+  it('a value the env already carries is kept', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { HOME: REAL, CHROXY_TEST_REAL_HOME: '/home/other' } })
+    assert.equal(env.CHROXY_TEST_REAL_HOME, '/home/other')
+  })
+
+  it('a live child spawned with an explicit { PATH, HOME } env receives the recorded real home', () => {
+    const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.env.CHROXY_TEST_REAL_HOME))'], {
+      // SystemRoot only so node.exe starts on win32; it carries no home.
+      env: { PATH: process.env.PATH, HOME: SPAWN_HOME_REAL, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) },
+      encoding: 'utf8',
+    })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, SPAWN_HOME_REAL)
   })
 })

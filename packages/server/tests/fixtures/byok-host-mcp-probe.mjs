@@ -12,6 +12,9 @@
 import { homedir } from 'node:os'
 import { ClaudeByokSession } from '../../src/byok-session.js'
 
+// setup-isolated-home.test.js reads the line that starts with this prefix.
+const REPORT_PREFIX = 'BYOK_HOST_MCP_PROBE_REPORT '
+
 const cwd = process.argv[2]
 const trustRequests = []
 
@@ -30,4 +33,6 @@ await session.start()
 const mcpServers = session.mcpServers.map((s) => s.name)
 await session.destroy()
 
-process.stdout.write(`${JSON.stringify({ home: homedir(), mcpServers, trustRequests })}\n`)
+// One line behind a sentinel prefix, so a stray log line on stdout cannot be
+// mistaken for (or break the parsing of) the report.
+process.stdout.write(`${REPORT_PREFIX}${JSON.stringify({ home: homedir(), mcpServers, trustRequests })}\n`)

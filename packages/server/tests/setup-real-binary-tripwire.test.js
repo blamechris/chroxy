@@ -41,7 +41,8 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn, spawnSync, exec, execSync, execFile, execFileSync, fork } from 'node:child_process'
 import { promisify } from 'node:util'
-import { isAbsolute, sep } from 'node:path'
+import { homedir, tmpdir } from 'node:os'
+import { isAbsolute, join, resolve, sep } from 'node:path'
 
 import { prepareSpawn } from '../src/utils/win-spawn.js'
 import {
@@ -194,6 +195,45 @@ describe('real-binary tripwire: pure isGuardedRealBinary() rule (#8096)', () => 
         `expected a separator-terminated prefix so it can't match a sibling dir by accident, got ${prefix}`,
       )
     }
+  })
+
+  it('REAL_INSTALL_PREFIXES covers the recorded REAL home, not this process HOME (#9922)', () => {
+    // os.homedir() is the isolated test home here; the module captured the real
+    // home when _setup.mjs imported it.
+    assert.ok(REAL_INSTALL_PREFIXES.includes(join(SPAWN_HOME_REAL, '.local') + sep), REAL_INSTALL_PREFIXES.join(', '))
+    assert.ok(!REAL_INSTALL_PREFIXES.includes(join(homedir(), '.local') + sep), 'prefixes follow the isolated test home')
+  })
+
+  describe('a fresh load takes the real home from CHROXY_TEST_REAL_HOME only when it is absolute (#9922)', () => {
+    // What a test-started child does: it starts with an isolated or fake HOME
+    // and the parent's recorded real home in CHROXY_TEST_REAL_HOME.
+    const MODULE_URL = new URL('../../../scripts/lib/test-real-binary-tripwire.mjs', import.meta.url).href
+    let n = 0
+    async function prefixesWith(value) {
+      const prev = process.env.CHROXY_TEST_REAL_HOME
+      if (value === undefined) delete process.env.CHROXY_TEST_REAL_HOME
+      else process.env.CHROXY_TEST_REAL_HOME = value
+      try {
+        // A query string makes a new module instance, evaluated under this env.
+        return (await import(`${MODULE_URL}?case=${++n}`)).REAL_INSTALL_PREFIXES
+      } finally {
+        if (prev === undefined) delete process.env.CHROXY_TEST_REAL_HOME
+        else process.env.CHROXY_TEST_REAL_HOME = prev
+      }
+    }
+    const recorded = resolve(tmpdir(), 'chroxy-9922-recorded-real-home')
+
+    it('an absolute recorded value is used', async () => {
+      assert.ok((await prefixesWith(recorded)).includes(join(recorded, '.local') + sep))
+    })
+
+    it('a relative or empty value falls back to homedir()', async () => {
+      for (const value of ['relative/home', '']) {
+        const prefixes = await prefixesWith(value)
+        assert.ok(prefixes.includes(join(homedir(), '.local') + sep), `${JSON.stringify(value)}: ${prefixes.join(', ')}`)
+        assert.ok(prefixes.every((p) => isAbsolute(p)), `${JSON.stringify(value)}: ${prefixes.join(', ')}`)
+      }
+    })
   })
 })
 

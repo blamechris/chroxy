@@ -80,8 +80,13 @@
  * actual `~/.claude`/`~/.gemini`/`~/.codex` the instant it starts. See
  * `scripts/lib/test-spawn-home-sandbox.mjs`, installed further down, which
  * closes that gap at the `child_process` launcher boundary. Since #9922 a
- * child inherits the isolated HOME anyway; the launcher sandbox still catches
- * a call that hands a child the REAL home explicitly.
+ * child that INHERITS `process.env` gets the isolated HOME (and
+ * CHROXY_TEST_REAL_HOME) anyway. A call with an explicit env still goes
+ * through the launcher sandbox: it redirects a real or empty HOME, points
+ * USERPROFILE at a caller-chosen HOME, and adds CHROXY_TEST_REAL_HOME when it
+ * does either. An explicit env whose HOME and USERPROFILE are both the
+ * caller's own non-real choice is passed through as is; a child given one
+ * that loads this file still guards the account (passwd) home.
  *
  * ── Bare `node --test` bypasses all of this ─────────────────────────────────
  *
@@ -93,11 +98,16 @@
  */
 
 import { createRequire, syncBuiltinESMExports } from 'node:module'
-import { homedir, tmpdir } from 'node:os'
+import { homedir, tmpdir, userInfo } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { installFsWriteSandbox, tmpDaemonBaseRoots } from '../../../scripts/lib/test-fs-sandbox.mjs'
-import { installSpawnHomeSandbox, PROVIDER_CONFIG_DIR_VARS } from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
+import {
+  accountHomePath,
+  installSpawnHomeSandbox,
+  PROVIDER_CONFIG_DIR_VARS,
+  resolveTestHomes,
+} from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
 import { installPtyHomeSandbox } from '../../../scripts/lib/test-pty-home-sandbox.mjs'
 import { installRealBinaryTripwire } from '../../../scripts/lib/test-real-binary-tripwire.mjs'
 import { installForeignSignalGuard } from '../../../scripts/lib/test-foreign-signal-guard.mjs'
@@ -191,10 +201,41 @@ const fs = require('node:fs')
 //
 // #9922: a process started by a test (a fixture child run with `--import` of
 // this file, or a fork() reusing execArgv) does not start with the real home
-// as HOME, so it takes the real home its parent recorded instead (exported as
-// CHROXY_TEST_REAL_HOME further down), and its guards keep protecting it.
-const INHERITED_REAL_HOME = process.env.CHROXY_TEST_REAL_HOME || undefined
-const REAL_HOME = INHERITED_REAL_HOME ?? homedir()
+// as HOME, so it also takes the real home its parent recorded (exported as
+// CHROXY_TEST_REAL_HOME further down), and its guards keep protecting it. That
+// inherited value is not trusted on its own: it must be absolute, and the guards
+// protect the UNION of it, the startup homedir() (unless a parent handed this
+// process that HOME as its test home) and the unpatched account (passwd) home.
+// A stale or hand-set value therefore only ever adds a protected home. See
+// resolveTestHomes() for the rule; `HOME=''` and relative values are ignored
+// rather than resolved against the cwd.
+//
+// The per-process temp home is created here, before the guard, because the
+// decision needs it; `mkdtempSync` under the OS temp dir cannot reach a
+// protected tree, and the guard below is installed before any test code runs.
+//
+// Canonical (realpath) on purpose: the real home it replaces has no symlink in
+// it on a developer machine, and tests compare `realpathSync(homedir())` with
+// `homedir()`-rooted paths. macOS `tmpdir()` sits behind the /var -> /private/var
+// link, and the Windows runner's is an 8.3 short path; both would make the two
+// spellings differ.
+const ownedSpawnHomeTmpDir = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), 'chroxy-test-home-')))
+process.on('exit', () => {
+  try {
+    fs.rmSync(ownedSpawnHomeTmpDir, { recursive: true, force: true })
+  } catch {
+    // Best-effort, same reasoning as the CHROXY_CONFIG_DIR cleanup below.
+  }
+})
+const ACCOUNT_HOME = accountHomePath(userInfo)
+const HOMES = resolveTestHomes({
+  inheritedRealHome: process.env.CHROXY_TEST_REAL_HOME,
+  startupHome: homedir(),
+  accountHome: ACCOUNT_HOME,
+  freshHome: ownedSpawnHomeTmpDir,
+})
+const REAL_HOME = HOMES.realHome
+const REAL_HOMES = HOMES.realHomes
 
 export const {
   installed: SANDBOX_INSTALLED,
@@ -202,8 +243,7 @@ export const {
   isProtected: SANDBOX_IS_PROTECTED,
 } = installFsWriteSandbox({
   protectedRoots: [
-    resolve(REAL_HOME, '.chroxy'),
-    resolve(REAL_HOME, '.claude'),
+    ...REAL_HOMES.flatMap((home) => [resolve(home, '.chroxy'), resolve(home, '.claude')]),
     // #8352: the live daemon's own tmpdir bases (hook sink, sidecar, attach,
     // env-file). A test that mutates one of these deletes state a RUNNING
     // daemon validates by dev/ino. Pin a per-test base instead — see
@@ -212,7 +252,7 @@ export const {
   ],
   // Bare files that live NEXT TO the protected dirs (`~/.claude.json` from
   // byok-mcp-config) rather than inside them.
-  protectedFiles: [resolve(REAL_HOME, '.claude.json')],
+  protectedFiles: REAL_HOMES.map((home) => resolve(home, '.claude.json')),
   allowEnv: 'CHROXY_TEST_ALLOW_REAL_HOME_WRITES',
   message: (method, target) =>
     `[chroxy-test-sandbox] BLOCKED ${method} to real user-state path: ${target}\n` +
@@ -292,28 +332,15 @@ if (!process.env.CHROXY_CONFIG_DIR) {
 // `scripts/lib/test-spawn-home-sandbox.mjs` for the full design note. Since
 // #9922 the same dir is also THIS process's home (next block), so a child that
 // inherits `process.env` already gets it; the launcher patch remains for a call
-// that passes the real home explicitly.
+// that passes an explicit env (see this file's header).
 //
 // Same ownership shape as the CHROXY_CONFIG_DIR block above (#7271): the
 // removal handler is registered INSIDE the branch that creates the dir, so
 // there is no separately-tracked "do we own this" flag to fall out of sync.
 // Unlike CHROXY_CONFIG_DIR there is no developer-supplied override to respect
 // here — every test process gets its own isolated home — so the dir is always
-// created.
-//
-// Canonical (realpath) on purpose: the real home it replaces has no symlink in
-// it on a developer machine, and tests compare `realpathSync(homedir())` with
-// `homedir()`-rooted paths. macOS `tmpdir()` sits behind the /var -> /private/var
-// link, and the Windows runner's is an 8.3 short path; both would make the two
-// spellings differ.
-const ownedSpawnHomeTmpDir = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), 'chroxy-test-home-')))
-process.on('exit', () => {
-  try {
-    fs.rmSync(ownedSpawnHomeTmpDir, { recursive: true, force: true })
-  } catch {
-    // Best-effort, same reasoning as the CHROXY_CONFIG_DIR cleanup above.
-  }
-})
+// created (`ownedSpawnHomeTmpDir`, at the top of this file, with its removal
+// handler beside it).
 
 // --- Make the isolated dir THIS process's home (#9922) -----------------------
 // `os.homedir()` reads HOME on POSIX and USERPROFILE on Windows at CALL time,
@@ -325,9 +352,17 @@ process.on('exit', () => {
 // `~/.gemini`, `~/.fleet/AGENTS.md`, credential files) can reach the
 // developer's real tree, and spawned children inherit the same home.
 //
-// REAL_HOME above was captured first, so the fs write sandbox and the spawn
-// sandbox still lock onto the developer's real home. Tests that set their own
+// REAL_HOMES above were captured first, so the fs write sandbox and the spawn
+// sandbox still lock onto the developer's real home(s). Tests that set their own
 // HOME keep working: they replace this value and restore it.
+//
+// The home sits under the OS temp dir, which IS `/tmp` on Linux and is inside
+// the profile on Windows. A session whose cwd is that temp ROOT ('/tmp',
+// tmpdir()) is therefore an ancestor of `~/.claude`, and the permission floor
+// prompts for a recursive Grep from it (it would read ~/.claude/sessions). A
+// test that expects such a call to be auto-approved gives its session a
+// mkdtemp workspace of its own (sdk-session.test.js, "auto-approves all
+// ACCEPT_EDITS_TOOLS").
 //
 // USERPROFILE is set on every platform, not only win32: the spawn sandbox has
 // always handed children both (computeOverrideEnv), and a child that inherits
@@ -337,16 +372,15 @@ process.on('exit', () => {
 // so they keep exercising the redirect rather than an already-isolated env.
 //
 // A process started BY a test keeps the home its parent handed it, unless that
-// is the real home: the parent either chose a fake home on purpose
-// (node-pty-production-import.test.js) or passed on its own isolated one.
+// is a real home (resolveTestHomes above): the parent either chose a fake home
+// on purpose (node-pty-production-import.test.js) or passed on its own isolated
+// one.
 export const AMBIENT_HOME_ENV = Object.freeze({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE })
-const handedHome = homedir()
-export const TEST_HOME = INHERITED_REAL_HOME !== undefined && handedHome !== INHERITED_REAL_HOME
-  ? handedHome
-  : ownedSpawnHomeTmpDir
+export const TEST_HOME = HOMES.testHome
 process.env.HOME = TEST_HOME
 process.env.USERPROFILE = TEST_HOME
-process.env.CHROXY_TEST_REAL_HOME = REAL_HOME
+if (REAL_HOME === undefined) delete process.env.CHROXY_TEST_REAL_HOME
+else process.env.CHROXY_TEST_REAL_HOME = REAL_HOME
 
 // The account (passwd) home is the other way to the real tree: claudeHomeDir()
 // falls back to `os.userInfo().homedir` for an env that carries no usable HOME
@@ -366,14 +400,19 @@ os.userInfo = function userInfo(options) {
 syncBuiltinESMExports()
 
 export const SPAWN_HOME_REAL = REAL_HOME
+// Every home the guards protect (#9922); SPAWN_HOME_REAL is the first.
+export const SPAWN_HOME_REALS = Object.freeze([...REAL_HOMES])
+// The account (passwd) home as read before the patch above.
+export const SPAWN_HOME_ACCOUNT = ACCOUNT_HOME
 export const SPAWN_HOME_ISOLATED = ownedSpawnHomeTmpDir
 
 export const {
   installed: SPAWN_HOME_INSTALLED,
   skipped: SPAWN_HOME_SKIPPED,
 } = installSpawnHomeSandbox({
-  realHome: REAL_HOME,
+  realHome: REAL_HOMES,
   isolatedHome: ownedSpawnHomeTmpDir,
+  processHome: TEST_HOME,
   allowEnv: 'CHROXY_TEST_ALLOW_REAL_HOME_WRITES',
 })
 
@@ -382,8 +421,9 @@ export const {
 // cannot see it. Installed as a `Module._load` hook (lazy: node-pty is only
 // touched if a test imports it). See scripts/lib/test-pty-home-sandbox.mjs.
 export const PTY_HOME_SANDBOX = installPtyHomeSandbox({
-  realHome: REAL_HOME,
+  realHome: REAL_HOMES,
   isolatedHome: ownedSpawnHomeTmpDir,
+  processHome: TEST_HOME,
   allowEnv: 'CHROXY_TEST_ALLOW_REAL_HOME_WRITES',
 })
 
@@ -522,5 +562,6 @@ process.env.CHROXY_DISCORD_WEBHOOK_URL = 'invalid://chroxy-test-scrub-not-a-webh
 // Quiet by default; set CHROXY_TEST_SANDBOX_DEBUG=1 to see the protected
 // paths once per process.
 if (process.env.CHROXY_TEST_SANDBOX_DEBUG === '1') {
-  console.error(`[chroxy-test-sandbox] guarded write paths under: ${REAL_HOME}/.chroxy, ${REAL_HOME}/.claude, ${tmpDaemonBaseRoots(tmpdir()).join(', ')}`)
+  const homeRoots = REAL_HOMES.flatMap((home) => [`${home}/.chroxy`, `${home}/.claude`])
+  console.error(`[chroxy-test-sandbox] guarded write paths under: ${[...homeRoots, ...tmpDaemonBaseRoots(tmpdir())].join(', ')}`)
 }

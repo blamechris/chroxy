@@ -16,11 +16,21 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir, userInfo } from 'node:os'
-import { dirname, isAbsolute, join, relative } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-import { SPAWN_HOME_REAL, TEST_HOME } from './_setup.mjs'
-import { PROVIDER_CONFIG_DIR_VARS } from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
+import {
+  SANDBOX_IS_PROTECTED,
+  SPAWN_HOME_ACCOUNT,
+  SPAWN_HOME_REAL,
+  SPAWN_HOME_REALS,
+  TEST_HOME,
+} from './_setup.mjs'
+import {
+  PROVIDER_CONFIG_DIR_VARS,
+  resolveTestHomes,
+  usableHomePath,
+} from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
 import {
   claudeConfigDir,
   claudeGlobalConfigPath,
@@ -38,6 +48,15 @@ const testsDir = dirname(fileURLToPath(import.meta.url))
 // --import takes a URL: a bare `C:\...` path reads as a `c:` scheme on Windows.
 const SETUP_URL = pathToFileURL(join(testsDir, '_setup.mjs')).href
 const PROBE = join(testsDir, 'fixtures', 'byok-host-mcp-probe.mjs')
+const HOME_PROBE = join(testsDir, 'fixtures', 'setup-home-probe.mjs')
+
+// A probe reports on one stdout line behind a sentinel prefix; anything else
+// on stdout (a stray log line) is ignored rather than parsed.
+function probeReport(stdout, prefix) {
+  const line = stdout.split(/\r?\n/).find((l) => l.startsWith(prefix))
+  assert.ok(line, `no ${prefix.trim()} line in the probe's stdout:\n${stdout}`)
+  return JSON.parse(line.slice(prefix.length))
+}
 
 function isWithin(root, p) {
   const rel = relative(root, p)
@@ -165,9 +184,159 @@ describe('a user-scope MCP server in the host ~/.claude.json never reaches a BYO
       timeout: 60_000,
     })
     assert.equal(r.status, 0, `probe exited ${r.status} (signal ${r.signal}): ${r.stderr}`)
-    const report = JSON.parse(r.stdout.trim().split('\n').pop())
+    const report = probeReport(r.stdout, 'BYOK_HOST_MCP_PROBE_REPORT ')
     assert.deepEqual(report.mcpServers, [], 'the BYOK session loaded an MCP server from the host ~/.claude.json')
     assert.deepEqual(report.trustRequests, [], 'the BYOK session raised a trust prompt for a host-registered MCP server')
     assert.notEqual(report.home, hostHome, 'the probe process ran with the host home as its home')
+  })
+})
+
+describe('the real homes the guards protect are not taken on trust (#9922)', () => {
+  // resolveTestHomes() is the whole decision _setup.mjs makes; the child-process
+  // cases further down prove _setup.mjs wires it to the guards. P() gives each
+  // literal this platform's absolute spelling (a drive letter on win32), which
+  // is what the resolver normalises to.
+  const P = (p) => resolve(p)
+  const fresh = P('/tmp/chroxy-test-home-fresh')
+  const account = P('/home/dev')
+
+  it('a top-level process (no inherited value) gets a fresh home and protects its startup and account homes', () => {
+    const r = resolveTestHomes({ startupHome: P('/home/dev'), accountHome: account, freshHome: fresh })
+    assert.equal(r.testHome, fresh)
+    assert.equal(r.adopted, false)
+    assert.equal(r.realHome, P('/home/dev'))
+    assert.deepEqual(r.realHomes, [P('/home/dev')])
+  })
+
+  it('a test-started child keeps the HOME its parent handed it and protects the inherited and account homes', () => {
+    const r = resolveTestHomes({
+      inheritedRealHome: P('/home/dev'), startupHome: P('/tmp/chroxy-test-home-parent'), accountHome: account, freshHome: fresh,
+    })
+    assert.equal(r.testHome, P('/tmp/chroxy-test-home-parent'))
+    assert.equal(r.adopted, true)
+    assert.equal(r.realHome, P('/home/dev'))
+    assert.deepEqual(r.realHomes, [P('/home/dev')])
+  })
+
+  it('a handed HOME equal to the inherited real home is never adopted: a fresh temp home instead', () => {
+    const r = resolveTestHomes({ inheritedRealHome: P('/srv/real'), startupHome: `${P('/srv/real')}/`, accountHome: account, freshHome: fresh })
+    assert.equal(r.testHome, fresh)
+    assert.equal(r.adopted, false)
+    assert.deepEqual(r.realHomes, [P('/srv/real'), account])
+  })
+
+  it('a handed HOME equal to the account home is never adopted, whatever the inherited value says', () => {
+    const r = resolveTestHomes({ inheritedRealHome: P('/stale/old-home'), startupHome: account, accountHome: account, freshHome: fresh })
+    assert.equal(r.testHome, fresh)
+    assert.equal(r.adopted, false)
+    assert.deepEqual(r.realHomes, [P('/stale/old-home'), account], 'a stale value adds a protected home; it never displaces the real one')
+  })
+
+  it('a relative inherited value is ignored: the startup home is the real home', () => {
+    const r = resolveTestHomes({ inheritedRealHome: 'relative/home', startupHome: P('/home/other'), accountHome: account, freshHome: fresh })
+    assert.equal(r.testHome, fresh)
+    assert.equal(r.adopted, false)
+    assert.deepEqual(r.realHomes, [P('/home/other'), account])
+  })
+
+  it('an empty inherited value is ignored', () => {
+    const r = resolveTestHomes({ inheritedRealHome: '', startupHome: P('/home/other'), accountHome: account, freshHome: fresh })
+    assert.equal(r.testHome, fresh)
+    assert.deepEqual(r.realHomes, [P('/home/other'), account])
+  })
+
+  it("HOME='' is not a home: never adopted, never resolved against the cwd, and the account home is protected", () => {
+    for (const inheritedRealHome of [undefined, P('/home/dev')]) {
+      const r = resolveTestHomes({ inheritedRealHome, startupHome: '', accountHome: account, freshHome: fresh })
+      assert.equal(r.testHome, fresh)
+      assert.equal(r.adopted, false)
+      assert.ok(r.realHomes.every((h) => isAbsolute(h)), r.realHomes.join(', '))
+      assert.ok(r.realHomes.includes(account))
+    }
+    assert.equal(usableHomePath(''), undefined)
+    assert.equal(usableHomePath('relative'), undefined)
+    assert.equal(usableHomePath(undefined), undefined)
+  })
+
+  it('this process protects every recorded real home, the account home included', () => {
+    assert.ok(SPAWN_HOME_REALS.length > 0)
+    assert.equal(SPAWN_HOME_REALS[0], SPAWN_HOME_REAL)
+    if (SPAWN_HOME_ACCOUNT !== undefined) assert.ok(SPAWN_HOME_REALS.includes(SPAWN_HOME_ACCOUNT))
+    for (const home of SPAWN_HOME_REALS) {
+      assert.equal(SANDBOX_IS_PROTECTED(join(home, '.claude', 'probe')), true, `${home}/.claude is not guarded`)
+      assert.equal(SANDBOX_IS_PROTECTED(join(home, '.claude.json')), true, `${home}/.claude.json is not guarded`)
+    }
+    assert.equal(SANDBOX_IS_PROTECTED(join(TEST_HOME, '.claude', 'probe')), false, 'the isolated test home must stay writable')
+  })
+})
+
+describe('_setup.mjs in a child applies those rules to its guards (#9922)', () => {
+  let synthetic
+  let other
+
+  before(() => {
+    synthetic = canonical(mkdtempSync(join(tmpdir(), 'chroxy-9922-synthetic-home-')))
+    other = canonical(mkdtempSync(join(tmpdir(), 'chroxy-9922-other-home-')))
+  })
+
+  after(() => {
+    rmSync(synthetic, { recursive: true, force: true })
+    rmSync(other, { recursive: true, force: true })
+  })
+
+  function runHomeProbe(envPatch, { command = process.execPath, prefixArgs = [] } = {}) {
+    const env = { ...process.env, ...envPatch }
+    for (const [key, value] of Object.entries(envPatch)) if (value === undefined) delete env[key]
+    delete env.CHROXY_CONFIG_DIR
+    delete env.NODE_TEST_CONTEXT
+    const candidates = [synthetic, other, ...(SPAWN_HOME_ACCOUNT ? [SPAWN_HOME_ACCOUNT] : [])]
+    const r = spawnSync(command, [...prefixArgs, '--import', SETUP_URL, HOME_PROBE, ...candidates], {
+      env, encoding: 'utf8', timeout: 60_000,
+    })
+    assert.equal(r.status, 0, `probe exited ${r.status} (signal ${r.signal}): ${r.stderr}`)
+    return probeReport(r.stdout, 'SETUP_HOME_PROBE_REPORT ')
+  }
+
+  it('a handed HOME equal to the inherited real home gets a fresh temp home, and that home stays guarded', () => {
+    const report = runHomeProbe({ CHROXY_TEST_REAL_HOME: synthetic, HOME: synthetic, USERPROFILE: synthetic })
+    assert.notEqual(report.testHome, synthetic)
+    assert.ok(isWithin(canonical(tmpdir()), report.testHome), report.testHome)
+    assert.equal(report.guarded[synthetic], true)
+    assert.equal(report.envRealHome, synthetic)
+  })
+
+  it('a relative inherited value is ignored: the startup HOME is treated as real and guarded', () => {
+    const report = runHomeProbe({ CHROXY_TEST_REAL_HOME: 'relative/home', HOME: synthetic, USERPROFILE: synthetic })
+    assert.notEqual(report.testHome, synthetic)
+    assert.equal(report.realHome, synthetic)
+    assert.equal(report.guarded[synthetic], true)
+    assert.equal(report.envRealHome, synthetic, 'the relative value must not be passed on to grandchildren')
+  })
+
+  it('a stale inherited value only adds a protected home: the account home stays guarded', () => {
+    const report = runHomeProbe({ CHROXY_TEST_REAL_HOME: other, HOME: synthetic, USERPROFILE: synthetic })
+    assert.equal(report.guarded[other], true)
+    if (SPAWN_HOME_ACCOUNT) assert.equal(report.guarded[SPAWN_HOME_ACCOUNT], true, 'the account home lost its guard')
+  })
+
+  it('a legitimately handed home (the parent chose it) is kept as the test home and is writable', () => {
+    const report = runHomeProbe({ CHROXY_TEST_REAL_HOME: SPAWN_HOME_REAL, HOME: synthetic, USERPROFILE: synthetic })
+    assert.equal(report.testHome, synthetic)
+    assert.equal(report.guarded[synthetic], false)
+    if (SPAWN_HOME_ACCOUNT) assert.equal(report.guarded[SPAWN_HOME_ACCOUNT], true)
+  })
+
+  it("HOME='' guards the account home and never a cwd-relative tree", { skip: process.platform === 'win32' && 'os.homedir() reads USERPROFILE on win32' }, () => {
+    // `env HOME= node ...`: this process's spawn sandbox redirects an EMPTY HOME
+    // it is handed, so the empty value is set by `env` inside the child.
+    const report = runHomeProbe({ CHROXY_TEST_REAL_HOME: undefined }, {
+      command: '/usr/bin/env', prefixArgs: ['HOME=', process.execPath],
+    })
+    assert.ok(report.realHomes.every((h) => isAbsolute(h)), report.realHomes.join(', '))
+    assert.ok(isWithin(canonical(tmpdir()), report.testHome), report.testHome)
+    if (SPAWN_HOME_ACCOUNT) {
+      assert.ok(report.realHomes.includes(SPAWN_HOME_ACCOUNT), report.realHomes.join(', '))
+      assert.equal(report.guarded[SPAWN_HOME_ACCOUNT], true)
+    }
   })
 })

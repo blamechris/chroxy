@@ -58,12 +58,13 @@ function isNodePtyEntry(request, parent) {
 
 /**
  * @param {object} opts
- * @param {string} opts.realHome
+ * @param {string | string[]} opts.realHome  one real home, or every one the fs sandbox protects (#9922)
  * @param {string} opts.isolatedHome
+ * @param {string} [opts.processHome]  the home this process runs under (#9922)
  * @param {string} [opts.allowEnv]
  * @returns {{patched: () => string[]}} names patched so far (empty until node-pty is first loaded)
  */
-export function installPtyHomeSandbox({ realHome, isolatedHome, allowEnv }) {
+export function installPtyHomeSandbox({ realHome, isolatedHome, processHome, allowEnv }) {
   // Loud, not silent: if node-pty's entry layout ever stops matching
   // NODE_PTY_ENTRY, the hook below would patch nothing and every pty spawn
   // would pass through unguarded. resolve() does not load the native addon; a
@@ -90,6 +91,7 @@ export function installPtyHomeSandbox({ realHome, isolatedHome, allowEnv }) {
         const overrideEnv = computeOverrideEnv({
           realHome,
           isolatedHome,
+          processHome,
           allowEnv,
           existingEnv: opt ? opt.env : undefined,
         })
