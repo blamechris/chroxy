@@ -17,7 +17,15 @@ import type {
   McpServer,
 } from './types'
 import type { PermissionRule } from './handlers'
-import { clearPendingRestoreNotices, settlePendingRestoreNotice } from './handlers'
+import {
+  clearPendingRestoreNotices,
+  settlePendingRestoreNotice,
+  QUESTION_NOT_DELIVERED_CODE,
+  handleQuestionNotDelivered,
+  markQuestionEnded,
+  questionEndedNotice,
+  OTHER_OPTION_VALUE,
+} from './handlers'
 import { selectPermissionModesForProvider, type PermissionModesByProvider } from './permission-modes-by-provider'
 // #7420 — the replay window / live-arrival ledger the `user_question` case writes.
 import {
@@ -797,6 +805,41 @@ describe('shared dispatch table', () => {
           expect(env.sessions.s1.messages).toHaveLength(1)
           expect(env.sessions.s1.messages[0].answered).toBe(expected)
         }
+      })
+
+      // #9912: the server refuses an answer whose question is still waiting (a
+      // `/model` command on claude-cli), sends QUESTION_NOT_DELIVERED, then re-sends
+      // the question to the same client. The whole client path: answered on send,
+      // ended by the notice, answerable again (options back, no ended notice) after
+      // the live re-send.
+      it('a card ended by QUESTION_NOT_DELIVERED is answerable again after a live re-send of its question (#9912)', () => {
+        const opts = [{ label: 'Round', value: 'Round' }, { label: 'Square', value: 'Square' }]
+        const questions = [{ question: 'Which approach?', options: opts }]
+        const env = makeAdapter({
+          activeSessionId: 's1',
+          sessions: {
+            s1: {
+              sessionId: 's1',
+              messages: [held({ options: opts, questions, answered: '/model claude-haiku-4-5', answeredAt: 5 })],
+            },
+          },
+        })
+        const notice = handleQuestionNotDelivered({ type: 'error', code: QUESTION_NOT_DELIVERED_CODE, toolUseId: 'ask-1', fatal: false })
+        expect(notice).toEqual({ toolUseId: 'ask-1' })
+        const ended = markQuestionEnded(env.sessions.s1.messages, notice!.toolUseId, 'notDelivered')!
+        env.sessions.s1.messages = ended
+        expect(questionEndedNotice(ended[0].answered)?.kind).toBe('notDelivered')
+
+        dispatch(env, { type: 'user_question', sessionId: 's1', toolUseId: 'ask-1', questions })
+        expect(env.sessions.s1.messages).toHaveLength(1)
+        const card = env.sessions.s1.messages[0]
+        expect(card.id).toBe('question-old')
+        expect(card.answered).toBeUndefined()
+        expect(card.answeredAt).toBeUndefined()
+        expect(questionEndedNotice(card.answered)).toBeNull()
+        // The options, and the Other box (the free-text entry a `/model` answer used).
+        expect(card.options?.map((o) => o.value)).toEqual(['Round', 'Square', OTHER_OPTION_VALUE])
+        expect(env.notifications).toEqual([])
       })
 
       it('keeps the held id and timestamp so the prompt does not jump position or age', () => {

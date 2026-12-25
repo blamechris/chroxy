@@ -12,6 +12,7 @@ import { inputHandlers, handleTypedModelCommand } from '../src/handlers/input-ha
 import { resetModels, resolveModelId } from '../src/models.js'
 import { MODEL_COMMAND_USE_PICKER, parseModelCommand, modelCommandMismatch } from '../src/model-command.js'
 import { QuestionRouteMap } from '../src/question-route-map.js'
+import { resendPendingQuestions } from '../src/ws-history.js'
 import { createSpy, createMockSession, nsCtx } from './test-helpers.js'
 import { principalClient } from './principal-test-helpers.js'
 
@@ -597,30 +598,73 @@ describe('#9912 the claude-cli question answer route gets the same backstop', ()
     assert.equal(writes.length, 1)
   })
 
-  it('through the handler: the refused answer is reported not delivered, its route is kept, and a corrected answer lands', () => {
-    const { session, writes } = asking()
+  // The handler's ctx, with `resendPendingQuestions` wired to the real ws-history
+  // implementation (as ws-server does), recording every frame sent to whom.
+  function handlerCtx(session, routes) {
     const questionSessionMap = new QuestionRouteMap()
-    questionSessionMap.set('q1', 's1')
+    for (const id of routes) questionSessionMap.set(id, 's1')
     const sent = []
+    const broadcasts = []
     const marked = []
+    const sessionManager = { getSession: () => ({ session }), recordQuestionAnswered: (_s, id) => marked.push(id) }
+    const send = (ws, frame) => sent.push({ ws, frame })
     const ctx = {
       permissions: { questionSessionMap },
-      sessions: { sessionManager: { getSession: () => ({ session }), recordQuestionAnswered: (_s, id) => marked.push(id) } },
-      transport: { send: (_ws, frame) => sent.push(frame), broadcastToSession: () => {} },
+      sessions: { sessionManager },
+      transport: {
+        send,
+        broadcastToSession: (sid, frame) => broadcasts.push({ sid, frame }),
+        resendPendingQuestions: (ws, sid) => resendPendingQuestions({ sessionManager, send }, ws, sid),
+      },
     }
-    const c = { id: 'c1', boundSessionId: 's1', activeSessionId: 's1' }
+    return { ctx, questionSessionMap, sent, broadcasts, marked }
+  }
+  const c = { id: 'c1', boundSessionId: 's1', activeSessionId: 's1' }
+
+  it('through the handler: the refused answer is reported not delivered, its route is kept, and a corrected answer lands', () => {
+    const { session, writes } = asking()
+    const { ctx, questionSessionMap, sent, broadcasts, marked } = handlerCtx(session, ['q1'])
     const ws = { readyState: 1 }
     inputHandlers.user_question_response(ws, c, { type: 'user_question_response', toolUseId: 'q1', answer: 'Other', freeformText: '/model claude-haiku-4-5' }, ctx)
     assert.deepEqual(writes, [])
-    assert.equal(sent.at(-1)?.code, 'QUESTION_NOT_DELIVERED')
-    assert.match(sent.at(-1)?.message, /still waiting/)
+    // The sender is told, then its card (which the notice ends) is revived by a
+    // live re-send of the question it can still answer.
+    assert.deepEqual(sent.map(({ frame }) => frame.type), ['error', 'user_question'])
+    assert.ok(sent.every((s) => s.ws === ws), 'both go to the answering client only')
+    const [notice, resent] = sent.map((s) => s.frame)
+    assert.equal(notice.code, 'QUESTION_NOT_DELIVERED')
+    assert.equal(notice.toolUseId, 'q1')
+    assert.match(notice.message, /\/model command cannot be sent as an answer/)
+    assert.match(notice.message, /still waiting/)
+    assert.deepEqual(resent, { type: 'user_question', sessionId: 's1', toolUseId: 'q1', questions: [{ question: 'Which?', options: [] }] })
+    assert.deepEqual(broadcasts, [], 'no other client is told anything: the question never stopped waiting for them')
     assert.deepEqual(marked, [], 'not recorded as answered')
     assert.equal(questionSessionMap.get('q1'), 's1', 'route kept for the question that is still waiting')
 
+    sent.length = 0
     inputHandlers.user_question_response(ws, c, { type: 'user_question_response', toolUseId: 'q1', answer: 'Yes' }, ctx)
     assert.equal(writes.length, 1)
     assert.equal(JSON.parse(writes[0]).message.content[0].text, 'Yes')
     assert.deepEqual(marked, ['q1'])
+    assert.deepEqual(sent.filter(({ frame }) => frame.type === 'user_question'), [], 'a delivered answer re-sends nothing')
+  })
+
+  it('through the handler: a refused answer for a question no longer waiting (another is) drops its route and is not re-sent', () => {
+    const { session, writes } = asking()
+    // q1 is still routed, but the child now waits on q2.
+    session._pendingQuestion = { toolUseId: 'q2', questions: [{ question: 'Then?', options: [] }] }
+    const { ctx, questionSessionMap, sent, broadcasts, marked } = handlerCtx(session, ['q1', 'q2'])
+    const ws = { readyState: 1 }
+    inputHandlers.user_question_response(ws, c, { type: 'user_question_response', toolUseId: 'q1', answer: '/model claude-haiku-4-5' }, ctx)
+    assert.deepEqual(writes, [])
+    assert.equal(questionSessionMap.has('q1'), false, 'the route of a question that is not waiting is not restored')
+    assert.equal(questionSessionMap.get('q2'), 's1', 'the waiting question keeps its route')
+    assert.deepEqual(sent.map(({ frame }) => frame.type), ['error'], 'no question is re-sent')
+    assert.equal(sent[0].frame.code, 'QUESTION_NOT_DELIVERED')
+    assert.equal(sent[0].frame.toolUseId, 'q1')
+    assert.match(sent[0].frame.message, /no longer waiting/)
+    assert.deepEqual(broadcasts, [])
+    assert.deepEqual(marked, [])
   })
 })
 

@@ -1767,14 +1767,21 @@ function handleUserQuestionResponse(ws, client, msg, ctx) {
       // #9912: a provider can also refuse an answer while its question is still
       // waiting (claude-cli refuses a `/model <id>` answer, which Claude Code
       // would run as a command). The route is restored so a corrected answer
-      // still reaches it; the provider has already said why.
+      // still reaches it; the provider has already said why, in an error message
+      // every viewer of the session sees (`model_command_refused`).
       const stillWaiting = typeof msg.toolUseId === 'string' &&
         (entry.session.getPendingQuestions?.() ?? []).some((q) => q?.toolUseId === msg.toolUseId)
       if (stillWaiting) ctx.permissions.questionSessionMap.set(msg.toolUseId, questionSessionId)
       // #8470: and the sender must be told, or its card keeps reading answered.
       sendQuestionNotDelivered(ws, msg, questionSessionId || undefined, ctx, stillWaiting
-        ? 'Your answer was not delivered: it was refused, and the question is still waiting for an answer.'
+        ? 'Your answer was not delivered: the session refused it (a /model command cannot be sent as an answer). The question is still waiting for an answer.'
         : undefined)
+      // #9912: the notice ends the sender's card ("not delivered", no answer
+      // controls), but the question is still waiting. Re-send it to the sender
+      // only: a live `user_question` revives a card holding a no-answer token, so
+      // the restored route can be answered from that card. No other client
+      // marked its card, so none needs it.
+      if (stillWaiting) ctx.transport.resendPendingQuestions?.(ws, questionSessionId)
     } else if (msg.answer.length > 0 || hasAnswers) {
       ctx.sessions.sessionManager.recordQuestionAnswered?.(questionSessionId, msg.toolUseId)
       // #8470: remember WHAT landed, so a duplicate of it is not called lost.
