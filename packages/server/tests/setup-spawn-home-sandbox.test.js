@@ -13,9 +13,9 @@
  * This is the same #4633 harm arriving by a route the fs sandbox cannot cover
  * (issue #7269 provenance: adversarial review of #7266).
  *
- * `_setup.mjs` deliberately does NOT override `process.env.HOME` for the test
- * PROCESS itself (see its header, and the #7269 issue body's own "Suggested
- * fix" section) — several existing tests pass real `homedir()`/`process.env.HOME`
+ * `_setup.mjs` did NOT override `process.env.HOME` for the test PROCESS itself
+ * when this was written (#9922 later made it; this file puts the ambient value
+ * back so it still tests the launcher layer on its own) — several existing tests pass real `homedir()`/`process.env.HOME`
  * to validation helpers that compare against the live `os.homedir()`
  * (`spawn-env.test.js`, `codex-session-env.test.js`, `gemini-session-env.test.js`
  * all assert `env.HOME` against a value THEY set via `withEnv`/`process.env.HOME`
@@ -41,7 +41,7 @@ import { spawn as spawnBareSpecifier } from 'child_process'
 import { promisify } from 'node:util'
 import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 import {
   SPAWN_HOME_INSTALLED,
@@ -54,6 +54,12 @@ import {
   SPAWN_EXEMPTIONS,
   SPAWN_HOME_MARKER,
 } from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
+import { useAmbientHome } from './helpers/ambient-home.js'
+
+// #9922: _setup.mjs now makes the isolated dir this process's home too. Put the
+// developer's ambient HOME/USERPROFILE back so an inherited env carries the real
+// home and every case below exercises the launcher redirect, as before.
+useAmbientHome()
 
 const execFileAsync = promisify(execFile)
 const execAsync = promisify(exec)
@@ -162,7 +168,14 @@ describe('spawn-home sandbox: a spawned child does not see the real home (#7269)
       })
       child.kill()
       assert.notEqual(message.home, SPAWN_HOME_REAL)
-      assert.equal(message.envHome, SPAWN_HOME_ISOLATED)
+      // fork() reuses this process's execArgv, so the child loads _setup.mjs
+      // too and (#9922) moves itself onto its OWN fresh isolated home after the
+      // redirect handed it this one. Either is isolated; the real home is not.
+      assert.notEqual(message.envHome, SPAWN_HOME_REAL)
+      assert.ok(
+        /^chroxy-test-home-/.test(basename(message.envHome)),
+        `forked child's HOME is not an isolated test home: ${message.envHome}`,
+      )
     })
   })
 
@@ -363,12 +376,11 @@ describe('spawn-home sandbox: a spawned child does not see the real home (#7269)
   })
 
   it('never touches process.env.HOME in THIS process (the in-process guard still targets the real home)', () => {
-    // The #7269 issue's own "Suggested fix" section warns that a process-wide
-    // HOME override breaks tests that compare against the live os.homedir() —
-    // and _setup.mjs's header says the same. This sandbox works at the
-    // child_process boundary instead, so the variable THIS platform's
-    // os.homedir() actually reads (HOME on POSIX, USERPROFILE on win32) must
-    // be exactly what it always was.
+    // This sandbox works at the child_process boundary: after every spawn
+    // above, the variable THIS platform's os.homedir() reads (HOME on POSIX,
+    // USERPROFILE on win32) must still be the ambient value this file put back
+    // (useAmbientHome). _setup.mjs's own process-wide override (#9922) is a
+    // separate layer, pinned by setup-isolated-home.test.js.
     const homeVar = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
     assert.equal(process.env[homeVar], SPAWN_HOME_REAL)
     assert.equal(homedir(), SPAWN_HOME_REAL)

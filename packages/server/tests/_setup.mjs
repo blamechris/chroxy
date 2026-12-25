@@ -36,16 +36,19 @@
  * the live `fs` surface. A Node upgrade that adds a path-taking
  * mutator turns the suite red instead of quietly widening the hole.
  *
- * Read-side fs calls are untouched by design, so tests that legitimately
- * *read* the developer's real config (e.g. provider detection in
- * `providers.test.js`) keep working.
+ * Read-side fs calls are untouched by this guard. Reads are kept away from the
+ * developer's real config by the isolated home below instead (#9922).
  *
- * We deliberately do NOT override `process.env.HOME` globally. Several
- * existing tests pass real `homedir()` / `process.cwd()` paths to
- * validation helpers (`validateCwdAllowed`, `listFiles` home-fallback,
- * environment manager workspaceRoots) that compare against the live
- * `os.homedir()`. Rerouting HOME up-front breaks those tests in a way
- * that's unrelated to the bug class we're fixing.
+ * #9922: `process.env.HOME` and `USERPROFILE` ARE overridden for
+ * every test process, further down, to a fresh per-process temp dir. This file
+ * used to refuse that, on the grounds that tests pass `homedir()` /
+ * `process.cwd()` to home-containment helpers; those tests read the live
+ * `os.homedir()` at call time, so they see the same isolated home as the code
+ * under test, and the `process.cwd()` cases already hold in CI containers whose
+ * checkout is outside HOME (#6075). Without the override, every BYOK session a
+ * test built read the developer's real `~/.claude.json` and raised an MCP
+ * trust prompt for each user-scope server registered there, each waiting out
+ * the 5-minute trust timeout and stalling the suite.
  *
  * NOTE (#7052): this block used to add "a bare `new SessionManager()` is still
  * caught — its first `writeFileSync` for the default
@@ -76,9 +79,17 @@
  * below, inherits the developer's REAL `HOME` — free to write into their
  * actual `~/.claude`/`~/.gemini`/`~/.codex` the instant it starts. See
  * `scripts/lib/test-spawn-home-sandbox.mjs`, installed further down, which
- * closes that gap at the `child_process` launcher boundary instead — WITHOUT
- * reassigning `process.env.HOME` here (that would break the very tests this
- * paragraph describes; see that module's header for why).
+ * closes that gap at the `child_process` launcher boundary. Since #9922 a
+ * child inherits the isolated HOME anyway; the launcher sandbox still catches
+ * a call that hands a child the REAL home explicitly.
+ *
+ * ── Bare `node --test` bypasses all of this ─────────────────────────────────
+ *
+ * Every layer here, the isolated home included, exists only when this file is
+ * loaded with `--import` (the package scripts, `run-windows-tests.mjs`, and the
+ * targeted-run command in AGENTS.md all do). A bare `node --test <file>` gets
+ * none of them. `tests/setup-isolated-home.test.js` fails when its own process
+ * did not start with this file loaded.
  */
 
 import { createRequire } from 'node:module'
@@ -86,7 +97,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 import { installFsWriteSandbox, tmpDaemonBaseRoots } from '../../../scripts/lib/test-fs-sandbox.mjs'
-import { installSpawnHomeSandbox } from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
+import { installSpawnHomeSandbox, PROVIDER_CONFIG_DIR_VARS } from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
 import { installPtyHomeSandbox } from '../../../scripts/lib/test-pty-home-sandbox.mjs'
 import { installRealBinaryTripwire } from '../../../scripts/lib/test-real-binary-tripwire.mjs'
 import { installForeignSignalGuard } from '../../../scripts/lib/test-foreign-signal-guard.mjs'
@@ -212,7 +223,29 @@ export const {
 // lookup away from the fake HOME most tests set up. Each test process is its
 // own child (`node --test` runs one per file), so dropping it here gives every
 // file a clean start; a test that needs it sets it explicitly and restores it.
-delete process.env.CLAUDE_CONFIG_DIR
+//
+// #9922: the same goes for every other variable that moves a provider's (or
+// chroxy's own provider probe's) config lookup off HOME, and for the XDG base
+// dirs a spawned CLI (git, gemini) resolves its config through. A developer's
+// exported `CODEX_HOME=~/.codex` would otherwise point straight past the
+// isolated home installed below.
+for (const key of [
+  ...PROVIDER_CONFIG_DIR_VARS,
+  'CHROXY_CLAUDE_CONFIG',
+  'CHROXY_CLAUDE_HOME',
+  'CHROXY_CODEX_HOME',
+  'CHROXY_GEMINI_HOME',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'XDG_CACHE_HOME',
+]) {
+  delete process.env[key]
+}
+// auth-probes.js asks the macOS keychain whether a Claude Code credential item
+// exists unless this says otherwise. Answer "absent", which is what every CI
+// host (no keychain) already observes; a test of the probe sets it itself.
+process.env.CHROXY_CLAUDE_KEYCHAIN = '0'
 
 // --- Redirect CHROXY_CONFIG_DIR to a per-process tmp dir ----------------------
 // Production helpers (models.js, connection-info.js, checkpoint-manager.js)
@@ -250,11 +283,10 @@ if (!process.env.CHROXY_CONFIG_DIR) {
 // resolved in place of `claude`) spawned via `child_process` inherits the
 // developer's REAL `HOME` by default, free to write into the developer's
 // actual `~/.claude`/`~/.gemini`/`~/.codex` the moment it starts. See
-// `scripts/lib/test-spawn-home-sandbox.mjs` for the full design note —
-// notably why this redirects the env handed to each `child_process` launcher
-// call rather than reassigning `process.env.HOME` here (the latter is exactly
-// what this file's fs-sandbox comment above says NOT to do, and #7269's own
-// issue body says the same).
+// `scripts/lib/test-spawn-home-sandbox.mjs` for the full design note. Since
+// #9922 the same dir is also THIS process's home (next block), so a child that
+// inherits `process.env` already gets it; the launcher patch remains for a call
+// that passes the real home explicitly.
 //
 // Same ownership shape as the CHROXY_CONFIG_DIR block above (#7271): the
 // removal handler is registered INSIDE the branch that creates the dir, so
@@ -262,7 +294,13 @@ if (!process.env.CHROXY_CONFIG_DIR) {
 // Unlike CHROXY_CONFIG_DIR there is no developer-supplied override to respect
 // here — every test process gets its own isolated home — so the dir is always
 // created.
-const ownedSpawnHomeTmpDir = fs.mkdtempSync(join(tmpdir(), 'chroxy-test-home-'))
+//
+// Canonical (realpath) on purpose: the real home it replaces has no symlink in
+// it on a developer machine, and tests compare `realpathSync(homedir())` with
+// `homedir()`-rooted paths. macOS `tmpdir()` sits behind the /var -> /private/var
+// link, and the Windows runner's is an 8.3 short path; both would make the two
+// spellings differ.
+const ownedSpawnHomeTmpDir = fs.realpathSync.native(fs.mkdtempSync(join(tmpdir(), 'chroxy-test-home-')))
 process.on('exit', () => {
   try {
     fs.rmSync(ownedSpawnHomeTmpDir, { recursive: true, force: true })
@@ -270,6 +308,31 @@ process.on('exit', () => {
     // Best-effort, same reasoning as the CHROXY_CONFIG_DIR cleanup above.
   }
 })
+
+// --- Make the isolated dir THIS process's home (#9922) -----------------------
+// `os.homedir()` reads HOME on POSIX and USERPROFILE on Windows at CALL time,
+// and every src module that caches a home-rooted path at import time
+// (claude-binary.js, codex-session.js, control-room/repo-set.js, ...) is first
+// imported by the test file, which `--import` runs after this body. So from
+// here on no lookup in this process (`claudeGlobalConfigPath()` ->
+// `~/.claude.json` MCP servers, `~/.claude/settings.json`, `~/.codex`,
+// `~/.gemini`, `~/.fleet/AGENTS.md`, credential files) can reach the
+// developer's real tree, and spawned children inherit the same home.
+//
+// REAL_HOME above was captured first, so the fs write sandbox and the spawn
+// sandbox still lock onto the developer's real home. Tests that set their own
+// HOME keep working: they replace this value and restore it.
+//
+// USERPROFILE is set on every platform, not only win32: the spawn sandbox has
+// always handed children both (computeOverrideEnv), and a child that inherits
+// this env must keep seeing the same pair.
+//
+// The launcher-sandbox tests put these ambient values back for their own file,
+// so they keep exercising the redirect rather than an already-isolated env.
+export const AMBIENT_HOME_ENV = Object.freeze({ HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE })
+process.env.HOME = ownedSpawnHomeTmpDir
+process.env.USERPROFILE = ownedSpawnHomeTmpDir
+export const TEST_HOME = ownedSpawnHomeTmpDir
 
 export const SPAWN_HOME_REAL = REAL_HOME
 export const SPAWN_HOME_ISOLATED = ownedSpawnHomeTmpDir

@@ -24,7 +24,12 @@
 // unrelated to the bug class being fixed here. "This needs to be per-spawn,
 // not process-wide" is the issue's own words.
 //
-// So this sandbox never touches `process.env.HOME`. It patches the live
+// #9922 later made `_setup.mjs` reassign `process.env.HOME` after all (the
+// test process itself was READING the developer's `~/.claude.json`), so an
+// inherited env now carries the isolated home already. This sandbox stays as
+// the backstop for a call that hands a child the real home explicitly.
+//
+// This sandbox itself never touches `process.env.HOME`. It patches the live
 // `node:child_process` CJS exports (spawn/spawnSync/exec/execSync/execFile/
 // execFileSync/fork) so that, for each individual call, IF the env that call
 // is about to hand a real child would carry the developer's REAL home, the
@@ -96,7 +101,7 @@ export const SPAWN_EXEMPTIONS = {
 // whenever HOME is being redirected, so a developer's real
 // `CLAUDE_CONFIG_DIR`/`CODEX_HOME` export can't bypass the HOME-based
 // isolation.
-const PROVIDER_CONFIG_DIR_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GEMINI_CONFIG_DIR']
+export const PROVIDER_CONFIG_DIR_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GEMINI_CONFIG_DIR']
 
 /**
  * Which argument in a `child_process` launcher call is the `options` object,
