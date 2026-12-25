@@ -328,7 +328,8 @@ describe('#9924 — connect bootstrap: 12 sessions x 1,000 entries over a 1 Mbit
     const start = after.find((f) => f.msg.type === 'history_replay_start' && f.msg.sessionId === target)
     assert.equal(start.msg.fullHistory, true)
     const seqs = after.filter((f) => f.msg.sessionId === target && typeof f.msg.historySeq === 'number').map((f) => f.msg.historySeq)
-    assert.deepEqual(seqs, h.histories.get(target).map((e) => e._seq), 'the opened session gets every retained entry, once, in order')
+    // R7: it was tailed on this socket, so its full replay is in the tail band too.
+    assert.deepEqual(seqs, h.histories.get(target).map((e) => e._seq + TAIL_HISTORY_SEQ_BASE), 'the opened session gets every retained entry, once, in order')
     assert.deepEqual(h.ws.closes, [])
   })
 
@@ -418,7 +419,8 @@ describe('#9924 — connect bootstrap: 12 sessions x 1,000 entries over a 1 Mbit
     const start = after.find((f) => f.msg.type === 'history_replay_start' && f.msg.sessionId === opened)
     assert.equal(start.msg.fullHistory, true)
     const seqs = after.filter((f) => f.msg.sessionId === opened && typeof f.msg.historySeq === 'number').map((f) => f.msg.historySeq)
-    assert.deepEqual(seqs, h.histories.get(opened).map((e) => e._seq), 'the whole retained history, not the newest entries')
+    // R7: tailed on this socket at connect, so in the tail band.
+    assert.deepEqual(seqs, h.histories.get(opened).map((e) => e._seq + TAIL_HISTORY_SEQ_BASE), 'the whole retained history, not the newest entries')
   })
 
   it('live frames reach the socket while replays are queued', () => {

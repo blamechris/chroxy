@@ -281,6 +281,52 @@ describe('#9924 — a background tail followed by the full replay on switch', ()
   })
 })
 
+describe('#9924 R7 — every later replay of a tailed session on that socket uses the tail band', () => {
+  afterEach(() => resetReplayReconcile({ clearCursors: true }))
+
+  // The server (ws-history.js `replayHistory`) raises EVERY seq of a session it
+  // has tailed on this socket, not only the tail's. Here the switch replay
+  // overlaps the tail and catches up an entry (seq 61) recorded while it ran.
+  const HISTORY = historyEntries(60)
+  const CAUGHT_UP = historyEntries(61)[60]
+  const SERVER_ORDER = [...HISTORY, CAUGHT_UP].map((e) => e.messageId)
+  const raise = (e: Frame): Frame => ({ ...e, historySeq: (e.historySeq as number) + TAIL_BASE })
+
+  function overlapped({ band }: { band: boolean }) {
+    const t = tailOf(HISTORY, 60)
+    const offset = band ? TAIL_BASE : 0
+    const fullEntries = [...HISTORY, CAUGHT_UP].map((e) => (band ? raise(e) : e))
+    const f = {
+      start: { type: 'history_replay_start', sessionId: SID, truncated: false, fullHistory: true, latestSeq: 60 + offset },
+      entries: fullEntries,
+      end: { type: 'history_replay_end', sessionId: SID, latestSeq: 61 + offset },
+    }
+    const client = makeClient()
+    client.apply(t.start)
+    client.applyAll(t.entries.slice(0, 7))
+    client.apply(f.start)
+    client.applyAll(t.entries.slice(7))
+    client.apply(t.end)
+    client.applyAll(f.entries)
+    client.apply(f.end)
+    return client
+  }
+
+  it('tail, then an overlapping full replay with a catch-up entry: the client order is the server order', () => {
+    const client = overlapped({ band: true })
+    expect(ids(client.messages)).toEqual(SERVER_ORDER)
+    expect(isReplayInProgress(SID)).toBe(false)
+    expect(getHistoryCursor(SID)).toBe(61 + TAIL_BASE)
+  })
+
+  it('NEGATIVE CONTROL: with real seqs on the full replay, the catch-up entry sorts before the tail\'s copies', () => {
+    const client = overlapped({ band: false })
+    const got = ids(client.messages)
+    expect(got).not.toEqual(SERVER_ORDER)
+    expect(got.indexOf(CAUGHT_UP.messageId as string)).toBeLessThan(got.indexOf('m-60'))
+  })
+})
+
 describe('#9924 R6 — the catch-up: a tool result recorded after the snapshot reaches the rebuilt card', () => {
   afterEach(() => resetReplayReconcile({ clearCursors: true }))
 

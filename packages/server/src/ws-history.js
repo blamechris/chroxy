@@ -112,15 +112,24 @@ export const REPLAY_MAX_CATCHUP_PASSES = 8
 // a cursor, and the phone app in people's hands cannot be changed by this server.
 //
 // So a tail's seqs are raised past any real seq (2^52, still exact in a double
-// and accepted by the `historyCursors` schema). The client orders the tail's
-// entries by them as before (they are uniformly shifted, and a tail holds the
-// newest entries, so they also sort after any real-seq entry of an overlapping
-// full replay), and the cursor it keeps for the session is in this range from the
-// first tail entry on, which `resolveReplayPlan` always answers with a FULL
-// replay: the same as a client that presented no cursor. The cost: that client
-// never regains a delta-capable cursor for the session until it drops its cursors
-// (a new app process, an explicit disconnect, or the session leaving the list),
-// so its later connects with that session active replay it in full.
+// and accepted by the `historyCursors` schema), and the cursor the client keeps
+// for the session is in this range from the first tail entry on, which
+// `resolveReplayPlan` always answers with a FULL replay: the same as a client
+// that presented no cursor.
+//
+// R7: the client sorts a replay's entries by seq, and two replays of one session
+// can overlap on a socket (a tail still running when the switch replay starts).
+// A full replay with real seqs would then sort its catch-up entries BEFORE the
+// tail's shifted copies. So once a session has been tailed on a socket, or the
+// client's auth cursor for it is in this range, EVERY later replay of it on that
+// socket is shifted too (`replaySeqOffset`): entries, catch-up entries, the
+// start and end frames' `latestSeq` and an incomplete end's `failedSeq`. All the
+// seqs the client sees for the session then live in one band.
+//
+// The cost, plainly: a session that was tailed on a connection uses FULL replays
+// (no deltas) for that client until the app restarts (or otherwise drops its
+// cursors: an explicit disconnect, or the session leaving the list). Its later
+// connects with that session active replay the whole retained history.
 export const TAIL_HISTORY_SEQ_BASE = 2 ** 52
 const BACKPRESSURE_POLL_INTERVAL_MS = 20
 const BACKPRESSURE_MAX_WAIT_MS = REPLAY_BACKPRESSURE_MAX_WAIT_MS
@@ -545,11 +554,12 @@ export function sendChunkedWithBackpressure(ws, entries, { startOffset = 0, emit
  * @param {string} sessionId
  * @param {unknown} err
  * @param {any} entry - the entry whose emit threw
+ * @param {number} [seqOffset] - #9924 R7: the replay's wire seq offset (`replaySeqOffset`)
  * @returns {{incomplete: true, failedSeq?: number}}
  */
-export function incompleteReplayEndFields(sessionId, err, entry) {
+export function incompleteReplayEndFields(sessionId, err, entry, seqOffset = 0) {
   log.warn(`Replay of ${sessionId} stopped at a history entry that failed to send: ${err?.message ?? err}`)
-  return typeof entry?._seq === 'number' ? { incomplete: true, failedSeq: entry._seq } : { incomplete: true }
+  return typeof entry?._seq === 'number' ? { incomplete: true, failedSeq: entry._seq + seqOffset } : { incomplete: true }
 }
 
 /**
@@ -611,6 +621,18 @@ export const CAPABILITY_HISTORY_INFLIGHT_REPLY = 'history_inflight_reply_v1'
  * not know the frame and is sent nothing.
  */
 export const CAPABILITY_HISTORY_TOOL_INPUT_BACKFILL = 'history_tool_input_backfill_v1'
+
+/**
+ * #9924 R7: the client capability that says "replay every session I subscribe to in
+ * full; never send me a bounded background tail". The agent-control client
+ * (agent-control/client.js `PROTOCOL_CAPABILITY_FULL_SUBSCRIBE_REPLAY`) fills its
+ * event log from the `subscribe_sessions` replay and never sends `switch_session`,
+ * so a tail would leave it the newest 20 entries of a session with no gap marked. Its
+ * subscribe replay stays what it was before #9924 (a full rebuild), still paced
+ * through the replay lane as a background job. Authorization is unchanged: only a
+ * session that passed `handleSubscribeSessions`' gates is replayed at all.
+ */
+export const CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY = 'history_subscribe_full_replay_v1'
 
 // #8415: private tag on a replay-slice item that is a `tool_input_backfill` frame, not
 // a history entry. It lets the frames ride the same chunked, backpressure-aware,
@@ -2553,6 +2575,29 @@ export function noteSessionReplayed(client, sessionId, { full = false } = {}) {
   }
 }
 
+/**
+ * #9924 R7 — the offset every seq of a replay of `sessionId` to this client carries
+ * on the wire: TAIL_HISTORY_SEQ_BASE once the session has been tailed on this
+ * connection (`tail: true` records that) or when the client's auth cursor for it
+ * is already in the tail range; otherwise 0. Called by every producer of a session
+ * replay that puts seqs on the wire (`replayHistory`, Sync Full History). See the
+ * constant for why a tailed session keeps one band for the rest of the connection.
+ *
+ * @param {object|null} client
+ * @param {string} sessionId
+ * @param {{ tail?: boolean }} [opts]
+ * @returns {number}
+ */
+export function replaySeqOffset(client, sessionId, { tail = false } = {}) {
+  if (!client || typeof sessionId !== 'string') return tail ? TAIL_HISTORY_SEQ_BASE : 0
+  const cursor = client.historyCursors?.[sessionId]
+  if (tail || (typeof cursor === 'number' && cursor >= TAIL_HISTORY_SEQ_BASE)) {
+    if (!client._tailSeqSessionIds) client._tailSeqSessionIds = new Set()
+    client._tailSeqSessionIds.add(sessionId)
+  }
+  return client._tailSeqSessionIds?.has(sessionId) ? TAIL_HISTORY_SEQ_BASE : 0
+}
+
 export function replayHistory(ctx, ws, sessionId, opts = {}) {
   const { sessionManager, send, clients } = ctx
   if (!sessionManager) return
@@ -2630,11 +2675,17 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // subscribed (that is the only way it is newly subscribed again), so the
   // client may have missed live frames and no cursor describes what it holds. It
   // gets the full rebuild the old forced replay gave, never a tail.
+  //
+  // R7: a client that advertises CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY (the
+  // agent-control client) is never bounded: its subscribe replay is the full
+  // rebuild it was before #9924, still a background job in the lane.
   const reduced = client?._reducedBootstrap === true
-  const limits = background && !holdsFullHistory
+  const fullSubscribeReplay = opts.background === true
+    && client?.clientCapabilities?.has?.(CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY) === true
+  const limits = background && !holdsFullHistory && !fullSubscribeReplay
     ? (reduced ? BOUNDED_REPLAY_LIMITS.reducedBackground : BOUNDED_REPLAY_LIMITS.background)
     : null
-  const lastSeq = opts.forceFull || (opts.background && !firstReplayThisConnection)
+  const lastSeq = opts.forceFull || fullSubscribeReplay || (opts.background && !firstReplayThisConnection)
     ? undefined
     : client?.historyCursors?.[sessionId]
 
@@ -2656,9 +2707,11 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // #9924 R5: every seq a TAIL puts on the wire (each entry's `historySeq`, the
   // end frame's `latestSeq`) is raised by TAIL_HISTORY_SEQ_BASE, so the cursor an
   // installed client keeps for the session afterwards, however far the tail got,
-  // is one the server can never delta from (resolveReplayPlan). See the constant.
-  const seqOffset = tail ? TAIL_HISTORY_SEQ_BASE : 0
-  const wireSeq = (seq) => (tail && typeof seq === 'number' ? seq + TAIL_HISTORY_SEQ_BASE : seq)
+  // is one the server can never delta from (resolveReplayPlan). R7: so is every
+  // later replay of a session tailed on this socket (or presented with a
+  // tail-range cursor), so all its seqs sort in one band. See the constant.
+  const seqOffset = replaySeqOffset(client, sessionId, { tail })
+  const wireSeq = (seq) => (typeof seq === 'number' ? seq + seqOffset : seq)
   // #9924 R6: the newest seq the replay has covered: the snapshot's (the history
   // as it is now), then each catch-up's. `endSeq` is what the end frame says.
   let coveredSeq = -Infinity
@@ -2804,7 +2857,7 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
       if (entry[TOOL_INPUT_BACKFILL_FRAME]) send(ws, entry[TOOL_INPUT_BACKFILL_FRAME])
       else sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy, seqOffset)
     },
-    onError: (err, entry) => finishReplay(incompleteReplayEndFields(sessionId, err, entry)),
+    onError: (err, entry) => finishReplay(incompleteReplayEndFields(sessionId, err, entry, seqOffset)),
     onDone: finishReplay,
   })
 }

@@ -15,12 +15,17 @@
  *    the tail.
  *  - R6: what is recorded while a replay waits or runs is sent before its end
  *    frame (selected by seq), and the end frame's `latestSeq` covers it.
+ *  - R7: once a session is tailed on a socket (or presented with a tail-range
+ *    cursor), every later replay of it there is shifted into the same band; and
+ *    the agent-control client (CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY) is never
+ *    sent a tail.
  *
  * Time is virtual; synthetic fixtures only.
  */
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { replayHistory, resolveReplayPlan, TAIL_HISTORY_SEQ_BASE } from '../src/ws-history.js'
+import { replayHistory, resolveReplayPlan, TAIL_HISTORY_SEQ_BASE, CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY } from '../src/ws-history.js'
+import { PROTOCOL_CAPABILITY_FULL_SUBSCRIBE_REPLAY } from '../src/agent-control/client.js'
 import { replayLaneDepth } from '../src/replay-lane.js'
 import { conversationHandlers } from '../src/handlers/conversation-handlers.js'
 import { createMockSessionManager, nsCtx } from './test-helpers.js'
@@ -108,14 +113,16 @@ describe('#9924 R5 — a tail never leaves a cursor the server will delta from',
     assert.equal(endOf(h.frames, 'A').latestSeq, 100)
   })
 
-  it('the next connect with that cursor and the session ACTIVE replays it in full', () => {
+  it('the next connect with that cursor and the session ACTIVE replays it in full, in the tail band (R7)', () => {
     // What the installed client presents after the tail: the end frame's latestSeq.
     const h = harness({ ids: ['B'], cursors: { B: 100 + TAIL_HISTORY_SEQ_BASE } })
     h.client.activeSessionId = 'B'
     replayHistory(h.hctx, h.ws, 'B', { connect: true })
     settle(h, clock)
     assert.equal(startOf(h.frames, 'B').fullHistory, true)
-    assert.deepEqual(seqsOf(h.frames, 'B'), Array.from({ length: 100 }, (_, i) => i + 1))
+    assert.equal(startOf(h.frames, 'B').truncated, false, 'every entry, not a tail')
+    assert.deepEqual(seqsOf(h.frames, 'B'), Array.from({ length: 100 }, (_, i) => i + 1 + TAIL_HISTORY_SEQ_BASE))
+    assert.equal(endOf(h.frames, 'B').latestSeq, 100 + TAIL_HISTORY_SEQ_BASE)
   })
 
   it('a cursor a tail cut short left behind (its first entry) gets a full replay too', () => {
@@ -135,6 +142,140 @@ describe('#9924 R5 — a tail never leaves a cursor the server will delta from',
   it('the tail-range cursor is an integer the auth schema accepts and a double holds exactly', () => {
     assert.ok(Number.isSafeInteger(TAIL_HISTORY_SEQ_BASE + 10_000_000))
     assert.equal(TAIL_HISTORY_SEQ_BASE + 1 - TAIL_HISTORY_SEQ_BASE, 1)
+  })
+})
+
+describe('#9924 R7 — a session tailed on a socket keeps every later replay in the tail band', () => {
+  let clock
+  beforeEach(() => { clock = installVirtualClock() })
+  afterEach(() => clock.uninstall())
+
+  const drain = (h) => {
+    for (let i = 0; i < 20_000 && replayLaneDepth(h.ws) > 0; i++) {
+      h.ws.bufferedAmount = Math.max(0, h.ws.bufferedAmount - 50_000)
+      clock.advance(20)
+    }
+  }
+  const band = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i + TAIL_HISTORY_SEQ_BASE)
+
+  it('a tail that catches up: catch-up entries and the end frame are shifted with it', () => {
+    const h = harness({ ids: ['A', 'B'], count: 300, slow: true })
+    replayHistory(h.hctx, h.ws, 'A', { connect: true })
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    assert.equal(startOf(h.frames, 'B').truncated, true, 'B is tailed')
+    assert.ok(replayLaneDepth(h.ws) === 2, 'B waits behind A')
+    h.record('B')
+    h.record('B')
+    drain(h)
+    const seqs = seqsOf(h.frames, 'B')
+    assert.deepEqual(seqs.slice(-2), [301 + TAIL_HISTORY_SEQ_BASE, 302 + TAIL_HISTORY_SEQ_BASE], 'the catch-up entries, shifted')
+    for (const s of seqs) assert.ok(s >= TAIL_HISTORY_SEQ_BASE, `seq ${s} is in the tail band`)
+    assert.equal(endOf(h.frames, 'B').latestSeq, 302 + TAIL_HISTORY_SEQ_BASE)
+  })
+
+  it('tail, then an overlapping switch replay that catches up: the switch replay is shifted too', () => {
+    const h = harness({ ids: ['A', 'B'], count: 100, slow: true })
+    replayHistory(h.hctx, h.ws, 'A', { connect: true })
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    // The person opens B while its tail is still queued: switch_session.
+    h.client.activeSessionId = 'B'
+    replayHistory(h.hctx, h.ws, 'B', { forceFull: true })
+    h.record('B')
+    drain(h)
+    const second = startOf(h.frames, 'B', 1)
+    assert.equal(second.fullHistory, true)
+    assert.equal(second.truncated, false)
+    assert.equal(second.latestSeq, 100 + TAIL_HISTORY_SEQ_BASE)
+    const endAt = h.frames.indexOf(endOf(h.frames, 'B', 0))
+    const switchSeqs = h.frames.slice(endAt + 1).filter((f) => f.sessionId === 'B' && typeof f.historySeq === 'number').map((f) => f.historySeq)
+    assert.deepEqual(switchSeqs, band(1, 101), 'every entry and the catch-up entry, in the tail band')
+    assert.equal(endOf(h.frames, 'B', 1).latestSeq, 101 + TAIL_HISTORY_SEQ_BASE)
+  })
+
+  it('a later replay that stops at an unsendable entry names it in the tail band', () => {
+    const h = harness({ ids: ['A', 'B'], count: 100 })
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    settle(h, clock)
+    h.histories.get('B')[49].bad = 10n // JSON.stringify throws on a BigInt
+    h.client.activeSessionId = 'B'
+    replayHistory(h.hctx, h.ws, 'B', { forceFull: true })
+    settle(h, clock)
+    const end = endOf(h.frames, 'B', 1)
+    assert.equal(end.incomplete, true)
+    assert.equal(end.failedSeq, 50 + TAIL_HISTORY_SEQ_BASE)
+  })
+
+  it('Sync Full History of a tailed session is in the tail band too', async () => {
+    const h = harness()
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    settle(h, clock)
+    h.frames.length = 0
+    // Read from the ring (a JSONL read carries no seqs at all).
+    h.manager.getFullHistoryAsync = async () => ({ entries: h.histories.get('B'), source: 'ring', truncated: false })
+    await conversationHandlers.request_full_history(h.ws, h.client, { type: 'request_full_history', sessionId: 'B' }, h.tctx)
+    settle(h, clock)
+    assert.equal(startOf(h.frames, 'B').latestSeq, 100 + TAIL_HISTORY_SEQ_BASE)
+    assert.deepEqual(seqsOf(h.frames, 'B'), band(1, 100))
+    assert.equal(endOf(h.frames, 'B').latestSeq, 100 + TAIL_HISTORY_SEQ_BASE)
+  })
+
+  it('a session never tailed on the socket keeps real seqs, beside one that was', () => {
+    const h = harness({ ids: ['A', 'B'], count: 100 })
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    settle(h, clock)
+    h.client.activeSessionId = 'A'
+    replayHistory(h.hctx, h.ws, 'A', { forceFull: true })
+    settle(h, clock)
+    assert.deepEqual(seqsOf(h.frames, 'A'), Array.from({ length: 100 }, (_, i) => i + 1))
+    assert.equal(endOf(h.frames, 'A').latestSeq, 100)
+  })
+})
+
+describe('#9924 R7 — the agent-control client is never sent a bounded tail', () => {
+  let clock
+  beforeEach(() => { clock = installVirtualClock() })
+  afterEach(() => clock.uninstall())
+
+  it('a client advertising the full-subscribe-replay capability gets every entry with real seqs', () => {
+    const h = harness({ ids: ['A', 'B'], count: 200 })
+    h.client.clientCapabilities = new Set([CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY])
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    settle(h, clock)
+    const start = startOf(h.frames, 'B')
+    assert.equal(start.fullHistory, true)
+    assert.equal(start.truncated, false, 'not a tail')
+    assert.deepEqual(seqsOf(h.frames, 'B'), Array.from({ length: 200 }, (_, i) => i + 1))
+    assert.equal(endOf(h.frames, 'B').latestSeq, 200)
+  })
+
+  it('it is a full replay even with a cursor, as before #9924, and still a BACKGROUND job (behind a later foreground one)', () => {
+    const h = harness({ ids: ['A', 'B', 'C'], count: 200, cursors: { B: 150 }, slow: true })
+    h.client.clientCapabilities = new Set([CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY])
+    replayHistory(h.hctx, h.ws, 'A', { connect: true })
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    replayHistory(h.hctx, h.ws, 'C') // a foreground replay queued after B
+    for (let i = 0; i < 20_000 && replayLaneDepth(h.ws) > 0; i++) {
+      h.ws.bufferedAmount = Math.max(0, h.ws.bufferedAmount - 50_000)
+      clock.advance(20)
+    }
+    assert.equal(startOf(h.frames, 'B').fullHistory, true)
+    assert.equal(startOf(h.frames, 'B').truncated, false)
+    assert.deepEqual(seqsOf(h.frames, 'B'), Array.from({ length: 200 }, (_, i) => i + 1))
+    const cEnd = h.frames.indexOf(endOf(h.frames, 'C'))
+    const firstB = h.frames.findIndex((f) => f.sessionId === 'B' && typeof f.historySeq === 'number')
+    assert.ok(cEnd !== -1 && cEnd < firstB, 'the later foreground replay ran before the background one')
+  })
+
+  it('the same client WITHOUT the capability still gets the tail', () => {
+    const h = harness({ ids: ['A', 'B'], count: 200 })
+    replayHistory(h.hctx, h.ws, 'B', { background: true })
+    settle(h, clock)
+    assert.equal(startOf(h.frames, 'B').truncated, true)
+    assert.ok(seqsOf(h.frames, 'B').length <= 20)
+  })
+
+  it('the agent-control client advertises the capability the server checks', () => {
+    assert.equal(PROTOCOL_CAPABILITY_FULL_SUBSCRIBE_REPLAY, CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY)
   })
 })
 

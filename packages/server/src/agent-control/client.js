@@ -78,6 +78,11 @@ import { NOT_DELEGABLE_TOOLS, COMMAND_TOOLS, FLOOR_ALLOWLISTED_TOOLS } from '../
 export { NOT_DELEGABLE_TOOLS, COMMAND_TOOLS, FLOOR_ALLOWLISTED_TOOLS }
 
 export const PROTOCOL_CAPABILITY_INPUT_CONTEXT = 'input_context_v1'
+// #9924 R7: this client fills its event log from the `subscribe_sessions` replay
+// and never opens a session with `switch_session`, so it asks the daemon for that
+// replay in full instead of a bounded background tail (ws-history.js
+// CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY, pinned equal by replay-producers.test.js).
+export const PROTOCOL_CAPABILITY_FULL_SUBSCRIBE_REPLAY = 'history_subscribe_full_replay_v1'
 export const DEFAULT_CONNECT_TIMEOUT_MS = 10_000
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 export const DEFAULT_INTERRUPT_GRACE_MS = 2_000
@@ -445,7 +450,7 @@ export class AgentControlClient extends EventEmitter {
           deviceType: 'desktop',
           platform: process.platform,
         },
-        capabilities: [PROTOCOL_CAPABILITY_INPUT_CONTEXT],
+        capabilities: [PROTOCOL_CAPABILITY_INPUT_CONTEXT, PROTOCOL_CAPABILITY_FULL_SUBSCRIBE_REPLAY],
         // Eager key exchange (#5555) — fold our half of the handshake into
         // `auth` so an encrypting daemon can reply in the SAME auth_ok frame
         // instead of a second round trip. A daemon that doesn't support this

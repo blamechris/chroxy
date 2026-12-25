@@ -15,7 +15,7 @@ import { allowsAutoAtAdmission, validateCwdAllowed, broadcastFocusChanged, resol
 import { scopeConversationsToClient, boundConversationId } from '../conversation-scope.js'
 import { isBoundClient, markConversationFrame } from '../environments/authority.js'
 import { ReadLimitError, ReadCancelledError, admissionFor } from '../utils/read-limiter.js'
-import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields, oversizedReplayPlaceholder, noteSessionReplayed } from '../ws-history.js'
+import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields, oversizedReplayPlaceholder, noteSessionReplayed, replaySeqOffset } from '../ws-history.js'
 import { createLogger, loggerForSession } from '../logger.js'
 import { getProvider, resolveDaemonDefaultProvider, transcriptProviderOf } from '../providers.js'
 import { findLiveClaudeHolder as defaultFindLiveClaudeHolder, readLiveClaudeHolders as defaultReadLiveClaudeHolders, describeHolderHost } from '../conversation-owners.js'
@@ -791,9 +791,12 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
       latestSeq = entry._seq
     }
   }
+  // #9924 R7: a session tailed on this socket keeps all its seqs in the tail band
+  // (ws-history.js TAIL_HISTORY_SEQ_BASE), this replay's included.
+  const seqOffset = replaySeqOffset(client, targetId)
   // Omitted, never zeroed: absence means "this replay carried no cursor", while
   // `latestSeq: 0` is a real seq the client would happily record.
-  const seqFrame = latestSeq === undefined ? {} : { latestSeq }
+  const seqFrame = latestSeq === undefined ? {} : { latestSeq: latestSeq + seqOffset }
 
   // #9924 R4: a full rebuild of a live session, so a later `subscribe_sessions` on
   // this connection must not send a bounded tail that would replace it.
@@ -832,12 +835,12 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
         // `_seq` → `historySeq` map (#7454) and the `result` → `agent_idle`
         // synthesis (#7459 / #4628) — come from ws-history.js's shared emitter
         // rather than a copy that can drift away from it again.
-        sendHistoryEntry(send, ws, targetId, entry, client, replayBusy)
+        sendHistoryEntry(send, ws, targetId, entry, client, replayBusy, seqOffset)
       }
     },
     // #9021: a throwing entry stops the replay and ends it with an incomplete end
     // (no latestSeq); the same closing steps follow, minus the JSONL idle heal.
-    onError: (err, entry) => finishFullHistory(incompleteReplayEndFields(targetId, err, entry)),
+    onError: (err, entry) => finishFullHistory(incompleteReplayEndFields(targetId, err, entry, seqOffset)),
     onDone: () => finishFullHistory(),
   })
   function finishFullHistory(endFields = null) {

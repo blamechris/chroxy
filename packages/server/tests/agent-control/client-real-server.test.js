@@ -373,4 +373,39 @@ describe('AgentControlClient against a real encrypted WsServer', () => {
     assert.equal((await client.listSessions()).sessions[0].sessionId, 'legacy-session')
     assert.equal(typeof (await client.getEvents('legacy-session')).cursor, 'string')
   })
+
+  it('#9924: reading an existing session replays all of it to the event log, never a bounded tail', async () => {
+    const { manager } = createMockSessionManager([
+      { id: 'active-session', name: 'Active', cwd: '/tmp' },
+      { id: 'read-session', name: 'Read', cwd: '/tmp' },
+    ])
+    const history = Array.from({ length: 200 }, (_, i) => ({
+      type: 'message', messageType: i % 4 === 0 ? 'user_input' : 'response', content: `fixture ${i + 1}`, messageId: `read-${i + 1}`, _seq: i + 1, timestamp: i + 1,
+    }))
+    manager.getHistory = (id) => (id === 'read-session' ? history : [])
+    manager.getLatestHistorySeq = (id) => (id === 'read-session' ? 200 : 0)
+    manager.getOldestHistorySeq = (id) => (id === 'read-session' ? 1 : null)
+    manager.isHistoryTruncated = () => false
+    server = new EncryptedWsServer({ port: 0, apiToken: 'fixture-token-only', sessionManager: manager, authRequired: true })
+    const port = await startServerAndGetPort(server)
+    client = new AgentControlClient({ url: `ws://127.0.0.1:${port}`, token: 'fixture-token-only', requestTimeoutMs: 1000, silent: true })
+    await client.connect()
+    const frames = []
+    const ended = new Promise((resolve) => {
+      client.on('message', (msg) => {
+        if (msg.sessionId !== 'read-session') return
+        frames.push(msg)
+        if (msg.type === 'history_replay_end') resolve()
+      })
+    })
+    await client.getEvents('read-session')
+    await ended
+    const start = frames.find((f) => f.type === 'history_replay_start')
+    assert.equal(start.truncated, false, 'not a tail')
+    assert.deepEqual(frames.filter((f) => typeof f.historySeq === 'number').map((f) => f.historySeq), history.map((e) => e._seq))
+    const first = await client.getEvents('read-session', { limit: 200 })
+    const rest = await client.getEvents('read-session', { cursor: first.cursor, limit: 200 })
+    const replayed = [...first.events, ...rest.events].filter((e) => e.type === 'message' && e.data?.replay === true)
+    assert.deepEqual(replayed.map((e) => e.data.messageId), history.map((e) => e.messageId), 'every entry reached the event log')
+  })
 })

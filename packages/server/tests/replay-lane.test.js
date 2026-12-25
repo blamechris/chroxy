@@ -531,6 +531,14 @@ describe('#9924 R1 — property: random enqueue / preempt / promote / close sequ
     let maxDepth = 0
     let violation = null
     let closed = false
+    // R7: what the lane may still run once the socket has closed: the job that
+    // held the lane then (its pending drain wakes it to see the close), and a job
+    // started after the close (run at once with a no-op lane). Nothing queued or
+    // parked at the close may run, and nothing at all may write or end after it.
+    let closeAt = -1
+    let runningAtClose = null
+    let jobsAtClose = 0
+    const postCloseSteps = []
 
     const enqueue = (kind) => {
       const id = jobs.length
@@ -547,7 +555,7 @@ describe('#9924 R1 — property: random enqueue / preempt / promote / close sequ
           try {
             // A socket that has closed runs a new job's start at once with a no-op
             // lane (nothing it writes can be delivered); it is no writer.
-            if (ws.readyState !== 1) { if (writer === job) writer = null; release(); return }
+            if (ws.readyState !== 1) { postCloseSteps.push(job.id); if (writer === job) writer = null; release(); return }
             if (writer !== null && writer !== job) violation ??= `seed ${seed}: job ${id} writes while job ${writer.id} holds the lane`
             writer = job
             if (ctl.shouldYield()) {
@@ -585,7 +593,13 @@ describe('#9924 R1 — property: random enqueue / preempt / promote / close sequ
       else if (r < 0.35) enqueue('fg')
       else if (r < 0.65) enqueue('switch')
       else if (r < 0.7) enqueue('flush')
-      else if (r < 0.71 && !closed) { closed = true; ws.close() }
+      else if (r < 0.71 && !closed) {
+        closed = true
+        closeAt = events.length
+        runningAtClose = writer
+        jobsAtClose = jobs.length
+        ws.close()
+      }
       else clock.advance(1 + Math.floor(rnd() * 60))
     }
     for (let i = 0; i < 100_000 && replayLaneDepth(ws) > 0; i++) clock.advance(20)
@@ -593,6 +607,13 @@ describe('#9924 R1 — property: random enqueue / preempt / promote / close sequ
     assert.equal(violation, null, violation)
     assert.ok(maxDepth <= 2, `seed ${seed}: synchronous nesting ${maxDepth}`)
     assert.equal(replayLaneDepth(ws), 0, `seed ${seed}: the lane emptied`)
+    if (closed) {
+      assert.deepEqual(events.slice(closeAt), [], `seed ${seed}: nothing wrote, yielded or ended after the close`)
+      for (const id of postCloseSteps) {
+        assert.ok(id === runningAtClose?.id || id >= jobsAtClose, `seed ${seed}: job ${id}, queued or parked at the close, ran after it`)
+      }
+      assert.equal(new Set(postCloseSteps).size, postCloseSteps.length, `seed ${seed}: no job ran twice after the close`)
+    }
     for (const job of jobs) {
       if (closed) assert.ok(job.ends <= 1, `seed ${seed}: job ${job.id} ended at most once`)
       else assert.equal(job.ends, 1, `seed ${seed}: job ${job.id} (${job.kind} ${job.sessionId}) ended exactly once`)
