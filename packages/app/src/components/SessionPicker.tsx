@@ -166,6 +166,14 @@ interface SessionPickerProps {
   trailing?: React.ReactNode;
 }
 
+/**
+ * #9926 — after the user drags or flings the tab strip it stays where they left
+ * it for this long, even if the active session changes.
+ */
+export const USER_SCROLL_QUIET_MS = 1500;
+/** #9926 — momentum this soon after a drag ends is the user's fling. */
+const FLING_START_MS = 250;
+
 export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
   const sessions = useConnectionStore((s) => s.sessions);
   const activeSessionId = useConnectionStore((s) => s.activeSessionId);
@@ -181,29 +189,38 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
   const scrollViewRef = useRef<ScrollView>(null);
   const pillLayouts = useRef<Map<string, { x: number; width: number }>>(new Map());
   const [viewportWidth, setViewportWidth] = useState(0);
+  const viewportWidthRef = useRef(0);
+  // #9926 — the tab to bring into view once its layout and the viewport are
+  // known. Set only when the active session changes (or on first layout).
   const pendingScrollRef = useRef<string | null>(null);
+  // #9926 — the user's own scrolling: a drag, the fling after it, and a short
+  // quiet period after that. The strip does not move itself during any of them.
+  const draggingRef = useRef(false);
+  const flingingRef = useRef(false);
+  const lastUserScrollAtRef = useRef(0);
 
-  const scrollToSession = useCallback((sessionId: string) => {
+  const flushPendingScroll = useCallback(() => {
+    const sessionId = pendingScrollRef.current;
+    if (!sessionId) return;
     const layout = pillLayouts.current.get(sessionId);
-    if (!layout || !scrollViewRef.current || viewportWidth === 0) {
-      // Layout not ready yet, mark for scroll when it is
-      pendingScrollRef.current = sessionId;
-      return;
-    }
-    // Center the pill within the viewport, clamped to 0
-    const offset = Math.max(0, layout.x - (viewportWidth - layout.width) / 2);
-    scrollViewRef.current.scrollTo({ x: offset, animated: true });
+    const viewport = viewportWidthRef.current;
+    // Layout not ready yet: keep the request until it is.
+    if (!layout || !scrollViewRef.current || viewport === 0) return;
     pendingScrollRef.current = null;
-  }, [viewportWidth]);
+    // The user is moving the strip: leave it where they put it.
+    if (draggingRef.current || flingingRef.current || Date.now() - lastUserScrollAtRef.current < USER_SCROLL_QUIET_MS) return;
+    // Center the pill within the viewport, clamped to 0
+    const offset = Math.max(0, layout.x - (viewport - layout.width) / 2);
+    scrollViewRef.current.scrollTo({ x: offset, animated: true });
+  }, []);
 
   const handlePillLayout = useCallback((sessionId: string, e: LayoutChangeEvent) => {
     const { x, width } = e.nativeEvent.layout;
     pillLayouts.current.set(sessionId, { x, width });
-    // If this pill is the active session or has a pending scroll, scroll to it now
-    if (sessionId === activeSessionId || sessionId === pendingScrollRef.current) {
-      scrollToSession(sessionId);
-    }
-  }, [activeSessionId, scrollToSession]);
+    // #9926 — only a pending request scrolls. A tab that re-lays out because a
+    // badge, busy dot or count changed its width (or a neighbour's) does not.
+    if (sessionId === pendingScrollRef.current) flushPendingScroll();
+  }, [flushPendingScroll]);
 
   // Prune stale entries when sessions change
   useEffect(() => {
@@ -215,11 +232,13 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
     }
   }, [sessions]);
 
-  // Auto-scroll active session pill into view when it changes
+  // #9926 — bring the active tab into view when the ACTIVE SESSION changes, and
+  // on first layout. Nothing else scrolls the strip.
   useEffect(() => {
     if (!activeSessionId) return;
-    scrollToSession(activeSessionId);
-  }, [activeSessionId, scrollToSession]);
+    pendingScrollRef.current = activeSessionId;
+    flushPendingScroll();
+  }, [activeSessionId, flushPendingScroll]);
 
   const handleLongPress = (session: SessionInfo) => {
     hapticMedium();
@@ -301,13 +320,38 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
   const [contentWidth, setContentWidth] = useState(0);
   const edges = scrollEdges({ offset: scrollOffset, viewport: viewportWidth, content: contentWidth });
 
+  // #9926 — content width feeds the edge hints only. It changes whenever a
+  // badge or busy dot changes a tab's width; scrolling here re-centred the
+  // active tab again and again during a burst of updates.
   const handleContentSizeChange = useCallback((w?: number) => {
     if (typeof w === 'number') setContentWidth(w);
-    // When content size changes (e.g., new session added), scroll to show the active session
-    if (activeSessionId) {
-      scrollToSession(activeSessionId);
-    }
-  }, [activeSessionId, scrollToSession]);
+  }, []);
+
+  const handleViewportLayout = useCallback((e: LayoutChangeEvent) => {
+    const w = e.nativeEvent.layout.width;
+    viewportWidthRef.current = w;
+    setViewportWidth(w);
+    flushPendingScroll();
+  }, [flushPendingScroll]);
+
+  const handleScrollBeginDrag = useCallback(() => {
+    draggingRef.current = true;
+    flingingRef.current = false;
+  }, []);
+  const handleScrollEndDrag = useCallback(() => {
+    draggingRef.current = false;
+    lastUserScrollAtRef.current = Date.now();
+  }, []);
+  // A fling starts right as the finger lifts. A programmatic scrollTo also
+  // reports momentum on iOS, so only momentum that follows a drag counts.
+  const handleMomentumScrollBegin = useCallback(() => {
+    if (Date.now() - lastUserScrollAtRef.current < FLING_START_MS) flingingRef.current = true;
+  }, []);
+  const handleMomentumScrollEnd = useCallback(() => {
+    if (!flingingRef.current) return;
+    flingingRef.current = false;
+    lastUserScrollAtRef.current = Date.now();
+  }, []);
 
   const notificationCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -344,9 +388,13 @@ export function SessionPicker({ onCreatePress, trailing }: SessionPickerProps) {
         showsHorizontalScrollIndicator={false}
         style={styles.scrollView}
         contentContainerStyle={styles.scrollContent}
-        onLayout={(e) => setViewportWidth(e.nativeEvent.layout.width)}
+        onLayout={handleViewportLayout}
         onContentSizeChange={(w) => handleContentSizeChange(w)}
         onScroll={(e) => setScrollOffset(e.nativeEvent.contentOffset.x)}
+        onScrollBeginDrag={handleScrollBeginDrag}
+        onScrollEndDrag={handleScrollEndDrag}
+        onMomentumScrollBegin={handleMomentumScrollBegin}
+        onMomentumScrollEnd={handleMomentumScrollEnd}
         scrollEventThrottle={32}
       >
         {sessions.map((session) => (
