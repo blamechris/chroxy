@@ -367,12 +367,32 @@ describe('SdkSession', () => {
     })
 
     it('auto-approves all ACCEPT_EDITS_TOOLS', async () => {
-      session.permissionMode = 'acceptEdits'
-      const tools = ['Read', 'Write', 'Edit', 'NotebookEdit', 'Glob', 'Grep']
+      // A workspace of its own (#9922), not the suite's '/tmp': a recursive Grep
+      // from an ANCESTOR of the Claude config dir is floored (it would read
+      // ~/.claude/sessions), and tests/_setup.mjs puts the isolated test home
+      // under the OS temp dir — which IS /tmp on Linux. From '/tmp' this Grep
+      // prompted on Linux CI and waited out the 300 s prompt timeout.
+      const cwd = mkdtempSync(join(tmpdir(), 'sdk-session-accept-edits-'))
+      const s = createSession({ cwd })
+      // A prompt is a failure here: answer it at once so a regression fails in
+      // milliseconds instead of after the prompt timeout.
+      const prompted = []
+      s.on('permission_request', (data) => {
+        prompted.push(data.tool)
+        s.respondToPermission(data.requestId, 'deny')
+      })
+      try {
+        s.permissionMode = 'acceptEdits'
+        const tools = ['Read', 'Write', 'Edit', 'NotebookEdit', 'Glob', 'Grep']
 
-      for (const tool of tools) {
-        const result = await session._handlePermission(tool, {}, null)
-        assert.equal(result.behavior, 'allow', `${tool} should be auto-approved`)
+        for (const tool of tools) {
+          const result = await s._handlePermission(tool, {}, null)
+          assert.equal(result.behavior, 'allow', `${tool} should be auto-approved`)
+        }
+        assert.deepEqual(prompted, [])
+      } finally {
+        s.destroy()
+        rmSync(cwd, { recursive: true, force: true })
       }
     })
 
