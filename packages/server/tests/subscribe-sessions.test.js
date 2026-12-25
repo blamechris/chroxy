@@ -419,7 +419,10 @@ describe('subscribe_sessions', () => {
     serverSide.deviceInfo = { deviceId: 'device-stalled' }
     const key = evictionBackoffKey(serverSide)
     // The drain wait's max-wait close, driven directly: a buffer that never drains.
-    Object.defineProperty(serverWs, 'bufferedAmount', { configurable: true, get: () => 10 * 1024 * 1024 })
+    // Above the replay pause threshold (256 KB) but under the sender's 1 MB
+    // eviction limit, so a frame the server sends meanwhile cannot close the
+    // socket with 4008 first.
+    Object.defineProperty(serverWs, 'bufferedAmount', { configurable: true, get: () => 300 * 1024 })
     const realNow = Date.now
     let fakeNow = realNow()
     Date.now = () => fakeNow
@@ -435,6 +438,7 @@ describe('subscribe_sessions', () => {
     }
     assert.equal(server._evictionBackoff.strikes(key), 1)
     assert.equal(wasClosedForReplayDrainTimeout(serverWs), true)
+    assert.notEqual(serverSide._evicted, true, 'recorded for the 1013 close, not a 4008 eviction')
     ws.close()
   })
 
