@@ -129,6 +129,27 @@ describe('scanConversations', () => {
     assert.equal(result[0].preview, 'Fix the login bug')
   })
 
+  it('previews what the person typed, not a <pasted_content> wrapper or an injected skills listing (#9923)', async () => {
+    makeProject('paste-only', {
+      'a.jsonl': jsonlLines(userEntry('<pasted_content id="2ab6"> Review the diff below</pasted_content>'), assistantEntry('ok')),
+    })
+    makeProject('paste-around', {
+      'b.jsonl': jsonlLines(userEntry('Why does this fail? <pasted_content id="0e1a">Error: boom</pasted_content>'), assistantEntry('ok')),
+    })
+    makeProject('skills-first', {
+      'c.jsonl': jsonlLines(
+        userEntry('# User skills\nThe following skills are available:\n- a: does a'),
+        userEntry('Plan the migration'),
+        assistantEntry('ok'),
+      ),
+    })
+    const result = await scanConversations({ projectsDir: tempDir })
+    const byProject = Object.fromEntries(result.map((r) => [r.project, r.preview]))
+    const previews = result.map((r) => r.preview).sort()
+    assert.deepEqual(previews, ['Plan the migration', 'Review the diff below', 'Why does this fail?'])
+    assert.ok(!previews.some((p) => p.includes('pasted_content')), JSON.stringify(byProject))
+  })
+
   it('falls through to the next turn when the first is only injected blocks (#9546)', async () => {
     makeProject('test-project', {
       'conv.jsonl': jsonlLines(
