@@ -10,6 +10,7 @@ import { FolderBrowser } from '../FolderBrowser';
 import { useConnectionStore, _testMessageHandler } from '../../store/connection';
 import * as messageHandler from '../../store/message-handler';
 import { clearAllCallbacks } from '../../store/imperative-callbacks';
+import nodePath from 'path';
 import { resetDirectoryListingRequests, normalizeListingPath } from '../../store/directory-listing-requests';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 
@@ -33,10 +34,20 @@ const HOME = '/Users/me';
  * normalize(resolve)); the home probe names a path that cannot exist, which
  * gets the error reply that still echoes the expanded path.
  */
+/**
+ * Independent oracle for what a real daemon resolves a request path to: Node's
+ * own path semantics (a Windows daemon with cwd C:\\daemon, or a POSIX one),
+ * never the normaliser under test.
+ */
+function oracleResolve(raw: string, sep: string): string {
+  return sep === '\\'
+    ? nodePath.win32.normalize(nodePath.win32.resolve('C:\\daemon', raw))
+    : nodePath.posix.normalize(nodePath.posix.resolve('/daemon', raw));
+}
 function daemonReply(path: string | undefined, home = HOME, sep = '/'): Record<string, unknown> {
   const t = (path ?? '').trim();
   const raw = !t ? home : t.startsWith('~') ? home + sep + t.slice(1).replace(/^[\\/]+/, '') : t;
-  const p = normalizeListingPath(raw) as string;
+  const p = oracleResolve(raw, sep);
   if (p.includes('.chroxy-home-probe-')) {
     return { type: 'directory_listing', path: p, parentPath: null, entries: [], error: 'Directory not found' };
   }
@@ -357,6 +368,70 @@ describe('FolderBrowser legacy daemon, provable attribution (#9951)', () => {
     });
     expect(sent[before].path).toBe('c:\\Users\\me\\x\\sub');
     deliver(listing('C:\\Users\\me\\x\\sub'));
+  });
+
+  describe('forward-slash UNC working directory (`//server/share/..`)', () => {
+    const WIN_HOME = 'C:\\Users\\me';
+    const UNC = '\\\\server\\share\\project';
+
+    it('the oracle reads it as UNC on a Windows daemon and as a plain path on POSIX', () => {
+      expect(oracleResolve('//server/share/project', '\\')).toBe(UNC);
+      expect(oracleResolve('/server/share/project', '\\')).toBe('C:\\server\\share\\project');
+      expect(oracleResolve('//x/y', '/')).toBe('/x/y');
+    });
+
+    it('held until home is learned, then sent as the backslash UNC form the daemon echoes', () => {
+      legacy();
+      const onSelect = jest.fn();
+      const c = render({ visible: true, initialPath: '//server/share/project', onSelectPath: onSelect });
+      expect(sent).toHaveLength(1); // only the probe: not sent as POSIX
+      expect(probes()).toHaveLength(1);
+      expect(selectButton(c).props.disabled).toBe(true);
+      drain(WIN_HOME, '\\');
+      expect(sent.map((r) => r.path)).toContain(UNC);
+      expect(sent.map((r) => r.path)).not.toContain('/server/share/project');
+      expect(selectButton(c).props.disabled).toBe(false);
+      act(() => selectButton(c).props.onPress());
+      expect(onSelect).toHaveBeenCalledWith(UNC);
+    });
+
+    it('after home is learned it is sent as UNC at once and its reply matches', () => {
+      legacy();
+      const onSelect = jest.fn();
+      const c = render({ visible: true, initialPath: '~', onSelectPath: onSelect });
+      drain(WIN_HOME, '\\');
+      update(c, { visible: false, initialPath: '~', onSelectPath: onSelect });
+      update(c, { visible: true, initialPath: '//server/share/project', onSelectPath: onSelect });
+      expect(sent[sent.length - 1].path).toBe(UNC);
+      expect(selectButton(c).props.disabled).toBe(true);
+      deliver(daemonReply(sent[sent.length - 1].path as string, WIN_HOME, '\\'));
+      expect(selectButton(c).props.disabled).toBe(false);
+      act(() => selectButton(c).props.onPress());
+      expect(onSelect).toHaveBeenLastCalledWith(UNC);
+    });
+
+    it('mixed-slash forms share one key, so either spelling matches the daemon reply', () => {
+      for (const form of ['//server\\share\\project', '\\\\server/share/project', '//SERVER/Share/project/']) {
+        expect(normalizeListingPath(form, true)).toBe(oracleResolve(form, '\\').replace(/\\$/, ''));
+      }
+      legacy();
+      const c = render({ visible: true, initialPath: '//server\\share\\project', onSelectPath: jest.fn() });
+      drain(WIN_HOME, '\\');
+      expect(sent.map((r) => r.path)).toContain('\\\\server\\share\\project');
+      expect(selectButton(c).props.disabled).toBe(false);
+    });
+
+    it('a POSIX daemon keeps `//x/y` handling unchanged', () => {
+      expect(normalizeListingPath('//x/y')).toBe('/x/y');
+      legacy();
+      const onSelect = jest.fn();
+      const c = render({ visible: true, initialPath: '//x/y', onSelectPath: onSelect });
+      drain();
+      expect(sent.map((r) => r.path)).toContain('/x/y');
+      expect(selectButton(c).props.disabled).toBe(false);
+      act(() => selectButton(c).props.onPress());
+      expect(onSelect).toHaveBeenCalledWith('/x/y');
+    });
   });
 
   it('a daemon that echoes request ids is sent `~/x` as is, with its id, and nothing is held', () => {

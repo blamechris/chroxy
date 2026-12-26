@@ -36,7 +36,7 @@ const PROBE_TIMEOUT_MS = 8000;
 export type Sender = (path: string | undefined) => boolean;
 
 interface Entry { id: string; key: string | null }
-interface Held { id: string; rest: string; send: Sender }
+interface Held { id: string; rest: string; send: Sender; abs?: string }
 interface Probe { nonce: string; sentAt: number }
 
 type Style = 'posix' | 'win';
@@ -55,15 +55,22 @@ export function nextDirectoryListingRequestId(): string {
 
 const WIN_ABS = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/;
 
+/** `//server/share...` (either slash): UNC on a Windows daemon, POSIX elsewhere. */
+const AMBIGUOUS_UNC = /^\/\/[^\\/]+[\\/][^\\/]+/;
+
 function styleOf(p: string): Style | null {
   if (p.startsWith('/')) return 'posix';
   if (WIN_ABS.test(p)) return 'win';
   return null;
 }
 
-/** Normalise like the daemon's `normalize(resolve(..))`; null when not absolute. */
-export function normalizeListingPath(p: string): string | null {
-  const style = styleOf(p);
+/**
+ * Normalise like the daemon's `normalize(resolve(..))`; null when not absolute.
+ * `winDaemon` (the learned home is Windows-style) makes `//server/share/..` a
+ * UNC path, as the daemon reads it; otherwise it stays POSIX.
+ */
+export function normalizeListingPath(p: string, winDaemon = false): string | null {
+  const style = winDaemon && AMBIGUOUS_UNC.test(p) ? 'win' : styleOf(p);
   if (style === null) return null;
   if (style === 'posix') return '/' + resolveSegments(p.split('/'), '/');
   const s = p.replace(/\//g, '\\');
@@ -101,6 +108,11 @@ function remember(id: string, wire: string): void {
   if (entries.length > MAX_LEGACY_PENDING) entries.shift();
 }
 
+/** Absolute path normalised in the style of the learned home. */
+function absoluteForHome(p: string): string | null {
+  return normalizeListingPath(p, home !== null && styleOf(home) === 'win');
+}
+
 /** `home` joined with a relative remainder, in home's own style. */
 function underHome(rest: string): string {
   const h = home!;
@@ -135,9 +147,16 @@ export function sendUntaggedDirectoryListing(requestId: string, path: string | u
     startProbe(send);
     return;
   }
+  // `//server/share/..` means UNC on a Windows daemon and POSIX otherwise:
+  // classify it with the learned home, so hold it until home is known.
+  if (AMBIGUOUS_UNC.test(trimmed) && !home) {
+    held.push({ id: requestId, rest: '', send, abs: trimmed });
+    startProbe(send);
+    return;
+  }
   // Absolute: normalise. Anything else (`~user`, relative) can never match a
   // reply exactly, so its reply stays unattributed.
-  const abs = normalizeListingPath(trimmed);
+  const abs = absoluteForHome(trimmed);
   if (send(abs ?? trimmed)) remember(requestId, abs ?? trimmed);
 }
 
@@ -147,7 +166,7 @@ function learnHome(h: string): void {
   const release = held;
   held = [];
   for (const r of release) {
-    const abs = underHome(r.rest);
+    const abs = r.abs !== undefined ? (absoluteForHome(r.abs) ?? r.abs) : underHome(r.rest);
     if (r.send(abs)) remember(r.id, abs);
   }
 }
