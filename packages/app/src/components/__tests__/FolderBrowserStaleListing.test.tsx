@@ -16,6 +16,7 @@ import {
   normalizeListingPath,
   sendUntaggedDirectoryListing,
   attributeDirectoryListing,
+  abandonDirectoryListingRequest,
 } from '../../store/directory-listing-requests';
 import { createMockConnectionContext } from '../../test-utils/mock-connection-context';
 
@@ -439,39 +440,39 @@ describe('FolderBrowser legacy daemon, provable attribution (#9951)', () => {
     });
   });
 
-  describe('every win32 reading of a rooted or UNC working directory (round 6)', () => {
+  describe('Windows UNC and drive-less rooted working directories', () => {
     const WIN_HOME = 'C:\\Users\\me';
-    // [raw input, held until home is learned (UNC) or sent at once (drive-less rooted)]
-    const CASES: Array<[string, boolean]> = [
-      ['//server//share/project', true],
-      ['//server\\\\\\share\\x', true],
-      ['///x/y', false],
-      ['//server', false],
-      ['/foo', false],
-      ['\\foo', false],
-    ];
     const wirePaths = () => sent.map((r) => r.path as string).filter((x) => !x.startsWith('~/.chroxy-home-probe-'));
 
+    // UNC (exactly two leading separators): attributed, and held until home is known.
+    const UNC_CASES = [
+      '//server//share/project',
+      '//server\\\\\\share\\x',
+      '//server/share/a\\..\\b',
+      '/\\server/share/./x//y/',
+      '//server/share/..',
+    ];
+    // Drive-less rooted: the daemon's drive is unknown, so these are sent but never attributed.
+    const ROOTED_CASES = ['///x/y', '//server', '/foo', '\\foo', '/work\\team/../project', '///server/share/x'];
+
     describe.each(['C', 'D'])('daemon cwd on drive %s', (drive) => {
-      it.each(CASES)('%s: before home is learned', (raw, heldUntilHome) => {
+      it.each(UNC_CASES)('%s: held until home is learned, then matched', (raw) => {
         legacy();
         const onSelect = jest.fn();
         const c = render({ visible: true, initialPath: raw, onSelectPath: onSelect });
-        if (heldUntilHome) {
-          expect(wirePaths()).toHaveLength(0); // never sent as POSIX
-          expect(probes()).toHaveLength(1);
-          deliver(daemonReply(probes()[0].path as string, WIN_HOME, '\\'));
-        }
+        expect(wirePaths()).toHaveLength(0); // never sent as POSIX
+        expect(probes()).toHaveLength(1);
+        deliver(daemonReply(probes()[0].path as string, WIN_HOME, '\\'));
         const wire = wirePaths()[0];
-        expect(oracleResolve(wire, '\\', drive)).toBe(oracleResolve(raw, '\\', drive));
         const echoed = oracleResolve(raw, '\\', drive);
+        expect(oracleResolve(wire, '\\', drive)).toBe(echoed);
         deliver(listing(echoed));
         expect(selectButton(c).props.disabled).toBe(false);
         act(() => selectButton(c).props.onPress());
         expect(onSelect).toHaveBeenCalledWith(echoed);
       });
 
-      it.each(CASES)('%s: after home is learned', (raw) => {
+      it.each(UNC_CASES)('%s: after home is learned', (raw) => {
         legacy();
         const onSelect = jest.fn();
         const c = render({ visible: true, initialPath: '~', onSelectPath: onSelect });
@@ -479,14 +480,93 @@ describe('FolderBrowser legacy daemon, provable attribution (#9951)', () => {
         update(c, { visible: false, initialPath: '~', onSelectPath: onSelect });
         update(c, { visible: true, initialPath: raw, onSelectPath: onSelect });
         const wire = wirePaths()[wirePaths().length - 1];
-        expect(oracleResolve(wire, '\\', drive)).toBe(oracleResolve(raw, '\\', drive));
-        expect(selectButton(c).props.disabled).toBe(true);
         const echoed = oracleResolve(raw, '\\', drive);
+        expect(oracleResolve(wire, '\\', drive)).toBe(echoed);
+        expect(selectButton(c).props.disabled).toBe(true);
         deliver(listing(echoed));
         expect(selectButton(c).props.disabled).toBe(false);
-        act(() => selectButton(c).props.onPress());
-        expect(onSelect).toHaveBeenLastCalledWith(echoed);
       });
+
+      it.each(ROOTED_CASES)('%s: never attributed, before or after home is learned', (raw) => {
+        for (const learnHomeFirst of [false, true]) {
+          sent.length = 0;
+          resetDirectoryListingRequests();
+          legacy();
+          const onSelect = jest.fn();
+          const c = render({ visible: true, initialPath: learnHomeFirst ? '~' : raw, onSelectPath: onSelect });
+          if (learnHomeFirst) {
+            drain(WIN_HOME, '\\');
+            update(c, { visible: false, initialPath: '~', onSelectPath: onSelect });
+            update(c, { visible: true, initialPath: raw, onSelectPath: onSelect });
+          }
+          const echoed = oracleResolve(raw, '\\', drive);
+          deliver(listing(echoed)); // what the real daemon answers
+          expect(selectButton(c).props.disabled).toBe(true);
+          expect(onSelect).not.toHaveBeenCalled();
+          act(() => { c.unmount(); });
+        }
+      });
+    });
+
+    it('a stale reply for another drive is never attributed to a rooted request', () => {
+      legacy();
+      const onSelect = jest.fn();
+      const c = render({ visible: true, initialPath: 'D:\\work\\project', onSelectPath: onSelect });
+      update(c, { visible: false, initialPath: 'D:\\work\\project', onSelectPath: onSelect });
+      update(c, { visible: true, initialPath: '/work/project', onSelectPath: onSelect });
+      deliver(listing('D:\\work\\project')); // the abandoned request's late reply
+      expect(selectButton(c).props.disabled).toBe(true);
+      expect(onSelect).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['D:\\work\\project', '/work/project'],
+      ['C:\\foo', '/foo'],
+      ['C:\\', '/'],
+      ['c:\\Foo\\Bar', '\\foo\\bar'],
+    ])('module level: late `%s` reply never matches rooted `%s`', (stale, rooted) => {
+      const send = jest.fn(() => true);
+      sendUntaggedDirectoryListing('stale', stale, send);
+      sendUntaggedDirectoryListing('rooted', rooted, send);
+      // The stale request is abandoned (picker moved on) before its reply lands.
+      abandonDirectoryListingRequest('stale');
+      expect(attributeDirectoryListing(listing(stale) as never).requestId).toBeNull();
+      // And a reply on any other drive never matches the rooted request either.
+      for (const d of ['C', 'D']) {
+        expect(attributeDirectoryListing(listing(oracleResolve(rooted, '\\', d)) as never).requestId).toBeNull();
+      }
+    });
+
+    it('the exact request still matches its own reply', () => {
+      const send = jest.fn(() => true);
+      sendUntaggedDirectoryListing('exact', 'D:\\work\\project', send);
+      sendUntaggedDirectoryListing('rooted', '/work/project', send);
+      expect(attributeDirectoryListing(listing('D:\\work\\project') as never).requestId).toBe('exact');
+    });
+
+    // The normaliser must never map a path to a DIFFERENT valid folder than the
+    // daemon lists, or a reply could match the wrong request. Compare against
+    // Node's own resolution over generated paths.
+    it('never normalises a path to a different folder than win32 or posix resolve (generated)', () => {
+      const toks = ['/', '\\', '//', '\\\\', 'a', 'b', '..', '.', 'server', 'share', 'C:', 'x y'];
+      let seed = 12345;
+      const rnd = (n: number) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+      for (let i = 0; i < 4000; i++) {
+        let p = '';
+        for (let k = 1 + rnd(8); k > 0; k--) p += toks[rnd(toks.length)];
+        // Windows daemon, learned home: drive-less rooted results carry no drive.
+        const w = normalizeListingPath(p, true);
+        if (w !== null) {
+          const want = oracleResolve(p, '\\', 'C');
+          const got = w.startsWith('\\') && !w.startsWith('\\\\') ? 'C:' + w : w;
+          if (got.replace(/\\$/, '') !== want.replace(/\\$/, '')) throw new Error(`win mismatch for ${JSON.stringify(p)}: ${w} vs ${want}`);
+        }
+        // Unknown or POSIX home: a result must be what a POSIX daemon resolves.
+        const x = normalizeListingPath(p);
+        if (x !== null && x.startsWith('/')) {
+          if (x !== oracleResolve(p, '/')) throw new Error(`posix mismatch for ${JSON.stringify(p)}: ${x} vs ${oracleResolve(p, '/')}`);
+        }
+      }
     });
 
     it('three or more leading separators are not UNC for win32 (oracle) nor for the normaliser', () => {
@@ -494,31 +574,14 @@ describe('FolderBrowser legacy daemon, provable attribution (#9951)', () => {
       expect(normalizeListingPath('///server/share/x', true)).toBe('\\server\\share\\x');
     });
 
-    it('a POSIX home keeps rooted and `//x/y` paths POSIX and never matches a drive reply', () => {
+    it('a POSIX home keeps `//x/y` POSIX', () => {
       legacy();
       const sendFn = jest.fn(() => true);
-      sendUntaggedDirectoryListing('p0', '~', sendFn); // probe goes out, `~` held
+      sendUntaggedDirectoryListing('p0', '~', sendFn);
       const probe = (sendFn.mock.calls[0] as unknown as [string])[0];
-      attributeDirectoryListing({ ...listing(HOME + '/' + probe.slice(2)) } as never);
-      sendUntaggedDirectoryListing('p1', '/foo', sendFn);
-      expect(attributeDirectoryListing(listing('C:\\foo') as never).requestId).toBeNull();
-      expect(attributeDirectoryListing(listing('/foo') as never).requestId).toBe('p1');
-    });
-
-    it('an exact key beats a drive-agnostic match, whatever the order', () => {
-      const send = jest.fn(() => true);
-      sendUntaggedDirectoryListing('exact', 'D:\\foo', send);
-      sendUntaggedDirectoryListing('rooted', '/foo', send); // newer, drive-less
-      expect(attributeDirectoryListing(listing('D:\\foo') as never).requestId).toBe('exact');
-      expect(attributeDirectoryListing(listing('C:\\foo') as never).requestId).toBe('rooted');
-      expect(attributeDirectoryListing(listing('C:\\foo') as never).requestId).toBeNull();
-    });
-
-    it('a drive-agnostic reply never attributes to a different folder', () => {
-      const send = jest.fn(() => true);
-      sendUntaggedDirectoryListing('foo', '/foo', send);
-      expect(attributeDirectoryListing(listing('C:\\foo\\bar') as never).requestId).toBeNull();
-      expect(attributeDirectoryListing(listing('C:\\FOO') as never).requestId).toBe('foo');
+      attributeDirectoryListing(listing(HOME + '/' + probe.slice(2)) as never);
+      sendUntaggedDirectoryListing('p1', '//x/y', sendFn);
+      expect(attributeDirectoryListing(listing('/x/y') as never).requestId).toBe('p1');
     });
 
     it('teardown: a held `//server/share/x` is dropped by a reset and never sent after home is learned', () => {

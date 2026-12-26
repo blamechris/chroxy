@@ -22,6 +22,12 @@
  *    time out in the picker: safe degradation, never a wrong selection.
  *  - Paths follow the daemon's style, detected from the learned home (POSIX, or
  *    Windows drive/UNC with case-insensitive comparison).
+ *  - A path that depends on the learned home to be read (`//server/share/..`, UNC
+ *    on a Windows daemon and POSIX elsewhere) is held with the home requests.
+ *    A drive-less rooted path on a Windows daemon (`/foo`, `\foo`, `///x`,
+ *    `//server`) resolves on the daemon's own, unknown, drive; it is sent but its
+ *    reply never matches a key, so it times out instead of risking a match to
+ *    another drive's folder.
  *
  * A closed or replaced transport clears everything, including home.
  */
@@ -35,12 +41,8 @@ const PROBE_TIMEOUT_MS = 8000;
 /** Puts a `list_directory` on the wire; false when it could not be sent. */
 export type Sender = (path: string | undefined) => boolean;
 
-/**
- * `key` is the exact comparison key. `rooted` is set for a drive-less rooted
- * request: a Windows daemon answers it on ITS current drive, unknown here, so a
- * reply `<any drive>:\foo` may match it, but only after exact keys fail.
- */
-interface Entry { id: string; key: string | null; rooted: string | null }
+/** `key` is the exact comparison key; a reply is attributed by it and by nothing else. */
+interface Entry { id: string; key: string | null }
 interface Held { id: string; rest: string; send: Sender; abs?: string }
 interface Probe { nonce: string; sentAt: number }
 
@@ -73,14 +75,19 @@ function styleOf(p: string): Style | null {
   return null;
 }
 
-/** `/foo`, `\foo`, `///x`, `//server`: on a Windows daemon, rooted at its current (unknown) drive. */
+/**
+ * `/foo`, `\foo`, `///x`, `//server`: on a Windows daemon, rooted at its current
+ * drive, which is unknown here. Such a request is sent, but never attributed:
+ * its reply (`<drive>:\foo`) cannot be told from a stale reply for another
+ * drive's folder, so it times out in the picker rather than risk a wrong match.
+ */
 function isRooted(p: string): boolean {
   return /^[\\/]/.test(p) && !WIN_UNC.test(p);
 }
 
-/** Drive-less key: `\` + collapsed, lowercased segments (of a rooted request, or of a `<drive>:\..` reply). */
+/** A rooted path resolved with win32 rules but left drive-less: `\` + collapsed segments. */
 function driveless(p: string): string {
-  return '\\' + resolveSegments(p.split(/[\\/]/), '\\').toLowerCase();
+  return '\\' + resolveSegments(p.split(/[\\/]/), '\\');
 }
 
 /**
@@ -137,10 +144,8 @@ function dispatch(id: string, raw: string, send: Sender): void {
   const winHome = home !== null && styleOf(home) === 'win';
   const abs = normalizeListingPath(raw, winHome);
   const wire = abs ?? raw;
-  // POSIX home: no drive-agnostic matching at all.
-  const rooted = (home === null || winHome) && isRooted(raw) ? driveless(raw) : null;
   if (!send(wire)) return;
-  entries.push({ id, key: keyOf(wire), rooted });
+  entries.push({ id, key: keyOf(wire) });
   if (entries.length > MAX_LEGACY_PENDING) entries.shift();
 }
 
@@ -179,8 +184,8 @@ export function sendUntaggedDirectoryListing(requestId: string, path: string | u
   }
   // `//server/share/..` (exactly two leading slashes) is UNC on a Windows
   // daemon and POSIX otherwise: classify it with the learned home, so hold it
-  // until home is known. Other rooted paths (`/foo`) are the same wire string
-  // either way, so they are sent now and matched drive-agnostically.
+  // until home is known. Other rooted paths (`/foo`) are sent now; on a Windows
+  // daemon their reply can never equal the key, so they are never attributed.
   if (!home && trimmed.startsWith('/') && WIN_UNC.test(trimmed)) {
     held.push({ id: requestId, rest: '', send, abs: trimmed });
     startProbe(send);
@@ -233,17 +238,6 @@ export function attributeDirectoryListing(listing: DirectoryListing): DirectoryL
     if (entries[i].key === key) {
       const [entry] = entries.splice(i, 1);
       return { ...listing, requestId: entry.id };
-    }
-  }
-  // No exact match: a drive-less rooted request is answered on the daemon's
-  // own drive, so accept `<any drive>:` + its path. Exact keys always win above.
-  if (WIN_DRIVE.test(path)) {
-    const dl = driveless(path.slice(2));
-    for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i].rooted === dl) {
-        const [entry] = entries.splice(i, 1);
-        return { ...listing, requestId: entry.id };
-      }
     }
   }
   return { ...listing, requestId: null };
