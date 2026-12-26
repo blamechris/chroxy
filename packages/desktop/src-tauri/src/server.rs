@@ -532,6 +532,10 @@ impl PortOps for RealPortOps<'_> {
         owned_server::find_own_holder_pids(port, self.pid_file, self.cli_js)
     }
     fn terminate(&self, pids: &[u32]) {
+        // Test builds never signal real processes through the real ops (#9970).
+        if cfg!(test) {
+            return;
+        }
         owned_server::terminate(pids)
     }
     fn kill_tunnels(&self, port: u16) {
@@ -606,6 +610,27 @@ fn forbid_real_reap_on_production_port(port: u16) {
 #[cfg(not(test))]
 #[inline(always)]
 fn forbid_real_reap_on_production_port(_port: u16) {}
+
+/// Test builds only: the real reaper wrappers (`kill_orphan_cloudflared`,
+/// `reap_own_orphaned_cloudflared`) never enumerate or signal real processes.
+/// They log and return. A unit test cannot know which cloudflared on the machine
+/// it owns, whatever port it picked, so the only real signalling a test may do
+/// is through the injectable `*_with` cores, fed a listing of processes the test
+/// itself spawned (#9970). Release builds return `false` and run the reaper.
+#[cfg(test)]
+fn test_build_skips_real_reap(port: u16, log_buf: &Arc<Mutex<VecDeque<String>>>) -> bool {
+    ServerManager::push_log_line(
+        log_buf,
+        format!("[cloudflared-cleanup] test build: not reaping real cloudflared on port {port}"),
+    );
+    true
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn test_build_skips_real_reap(_port: u16, _log_buf: &Arc<Mutex<VecDeque<String>>>) -> bool {
+    false
+}
 
 impl ServerManager {
     /// Maximum auto-restart attempts before giving up.
@@ -872,6 +897,9 @@ impl ServerManager {
     #[cfg(unix)]
     fn kill_orphan_cloudflared(port: u16, log_buf: &Arc<Mutex<VecDeque<String>>>) {
         forbid_real_reap_on_production_port(port);
+        if test_build_skips_real_reap(port, log_buf) {
+            return;
+        }
         Self::kill_orphan_cloudflared_with(port, log_buf, &|| {
             Command::new("ps").args(["-eo", "pid=,command="]).output()
         });
@@ -922,6 +950,9 @@ impl ServerManager {
         // `Get-CimInstance` via PowerShell when wmic is absent (newer
         // Windows has it removed) or returns a non-success exit.
         forbid_real_reap_on_production_port(port);
+        if test_build_skips_real_reap(port, log_buf) {
+            return;
+        }
         let procs = Self::enumerate_windows_processes(log_buf);
 
         let pids = cloudflared_pids_to_kill(&procs, port);
@@ -962,6 +993,9 @@ impl ServerManager {
         // SAFETY: getpgrp has no preconditions and cannot fail.
         let own_pgid = unsafe { libc::getpgrp() } as u32;
         forbid_real_reap_on_production_port(port);
+        if test_build_skips_real_reap(port, log_buf) {
+            return;
+        }
         Self::reap_own_cloudflared_in_group_with(port, own_pgid, log_buf, &|| {
             Command::new("ps").args(["-eo", "pid=,pgid=,command="]).output()
         });
@@ -1028,6 +1062,9 @@ impl ServerManager {
         log_buf: &Arc<Mutex<VecDeque<String>>>,
     ) {
         forbid_real_reap_on_production_port(port);
+        if test_build_skips_real_reap(port, log_buf) {
+            return;
+        }
         let script = orphaned_children_script(server_pid);
         let output = match Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -2439,26 +2476,68 @@ mod tests {
         })
     }
 
+    /// Runs `reap` (which must hit the production-port tripwire) with a spawned
+    /// `sleep` as the only possible victim, and proves the tripwire fired before
+    /// anything was signalled: it panicked, and the helper is still running.
     #[cfg(unix)]
-    #[test]
-    #[should_panic(expected = "production port 8765")]
-    fn the_own_group_reap_refuses_the_production_port_before_signalling() {
-        let helper = Command::new("sleep").arg("30").spawn().unwrap();
-        let guard = KillOnDrop(vec![helper]);
-        let pid = guard.0[0].id();
-        let log = Arc::new(Mutex::new(VecDeque::new()));
-        ServerManager::reap_own_cloudflared_in_group_with(8765, 77, &log, &|| fake_ps(pid, Some(77), 8765));
+    fn assert_tripwire_fires_before_signalling(reap: impl FnOnce(u32)) {
+        let mut helper = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = helper.id();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reap(pid)));
+        let still_running = matches!(helper.try_wait(), Ok(None));
+        let _ = helper.kill();
+        let _ = helper.wait();
+        let err = outcome.expect_err("the tripwire did not fire");
+        let msg = err
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default();
+        assert!(msg.contains("production port 8765"), "unexpected panic: {msg}");
+        assert!(still_running, "the helper was signalled before the tripwire fired");
     }
 
     #[cfg(unix)]
     #[test]
-    #[should_panic(expected = "production port 8765")]
+    fn the_own_group_reap_refuses_the_production_port_before_signalling() {
+        assert_tripwire_fires_before_signalling(|pid| {
+            let log = Arc::new(Mutex::new(VecDeque::new()));
+            ServerManager::reap_own_cloudflared_in_group_with(8765, 77, &log, &|| fake_ps(pid, Some(77), 8765));
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn the_by_port_reap_refuses_the_production_port_before_signalling() {
-        let helper = Command::new("sleep").arg("30").spawn().unwrap();
-        let guard = KillOnDrop(vec![helper]);
-        let pid = guard.0[0].id();
+        assert_tripwire_fires_before_signalling(|pid| {
+            let log = Arc::new(Mutex::new(VecDeque::new()));
+            ServerManager::kill_orphan_cloudflared_with(8765, &log, &|| fake_ps(pid, None, 8765));
+        });
+    }
+
+    /// The real wrappers must signal nothing in a test build, whatever port. The
+    /// only possible victim is a fake cloudflared this test spawned, in the test
+    /// process's own group (so even the own-group reap would match it).
+    #[cfg(unix)]
+    #[test]
+    fn the_real_reap_wrappers_signal_nothing_in_a_test_build() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let bin = dir.path().join("cloudflared");
+        std::fs::write(&bin, "#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let port = free_port();
+        let url = format!("http://localhost:{}", port);
+        let fake = Command::new(&bin).args(["tunnel", "--url", &url]).spawn().unwrap();
+        let mut guard = KillOnDrop(vec![fake]);
+        thread::sleep(Duration::from_millis(400)); // let it exec so `ps` shows the command
         let log = Arc::new(Mutex::new(VecDeque::new()));
-        ServerManager::kill_orphan_cloudflared_with(8765, &log, &|| fake_ps(pid, None, 8765));
+        ServerManager::kill_orphan_cloudflared(port, &log);
+        ServerManager::reap_own_orphaned_cloudflared(port, 0, &log);
+        assert!(
+            !wait_exit(&mut guard.0[0], 2),
+            "a real reap wrapper signalled a process in a test build"
+        );
     }
 
     #[cfg(unix)]
@@ -2782,9 +2861,9 @@ mod tests {
         assert_eq!(owned_server::read_pid(&path), None);
     }
 
-    /// An unused ephemeral port. A manager that owns a child reaps cloudflared by
-    /// its port when it drops (`stop()`), so such a manager must never sit on the
-    /// production port 8765 (#9970).
+    /// An unused ephemeral port. Not a safety mechanism: the real reaper wrappers
+    /// do nothing in test builds, so a manager that reaps on drop signals nothing.
+    #[cfg(unix)]
     fn free_port() -> u16 {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
@@ -3785,7 +3864,16 @@ mod tests {
         *lock_or_recover(&mgr.status) = ServerStatus::Starting;
 
         let start = Instant::now();
-        while mgr.check_startup_child_exit().is_none() {
+        // The real wrapper does nothing in test builds; inject the real own-group
+        // core with a live `ps`. Its group filter matches only what this test spawned.
+        let reap = |port: u16, _server: u32, log: &Arc<Mutex<VecDeque<String>>>| {
+            // SAFETY: getpgrp has no preconditions.
+            let own_pgid = unsafe { libc::getpgrp() } as u32;
+            ServerManager::reap_own_cloudflared_in_group_with(port, own_pgid, log, &|| {
+                Command::new("ps").args(["-eo", "pid=,pgid=,command="]).output()
+            });
+        };
+        while mgr.check_startup_child_exit_with(&reap).is_none() {
             assert!(start.elapsed() < Duration::from_secs(10), "the server never exited");
             thread::sleep(Duration::from_millis(20));
         }
@@ -4197,13 +4285,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kill_orphan_cloudflared_logs_when_ps_spawn_fails() {
-        // Smoke test: the real call path on a dev machine where `ps`
-        // exists — proves the signature compiles and the happy path
-        // does not panic. Deterministic failure-path coverage lives in
-        // the `enumerate_unix_processes_*` tests below (#2887).
+        // Drives the `_with` core with a failing runner, so no real `ps` runs and
+        // nothing real can be signalled. Deterministic failure-path coverage of
+        // the enumeration itself lives in the `enumerate_unix_processes_*` tests.
         let mgr = ServerManager::new();
-        // Call with an obviously-unused port so no PIDs match.
-        ServerManager::kill_orphan_cloudflared(1, &mgr.log_buffer);
+        ServerManager::kill_orphan_cloudflared_with(1, &mgr.log_buffer, &|| {
+            Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no ps"))
+        });
+        assert!(lock_or_recover(&mgr.log_buffer).iter().any(|l| l.contains("ps")));
     }
 
     // -- enumerate_unix_processes_with_runner: deterministic unix
