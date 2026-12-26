@@ -27,7 +27,7 @@ describe('FALLBACK_MODELS (default registry)', () => {
 
   it('contains sonnet, opus, haiku, and fable aliases', () => {
     const ids = FALLBACK_MODELS.map(m => m.id).sort()
-    assert.deepEqual(ids, ['fable', 'fable-5-1', 'haiku', 'haiku-5-5', 'opus', 'opus-5-5', 'sonnet', 'sonnet-5-5'])
+    assert.deepEqual(ids, ['fable', 'fable-5-1', 'haiku', 'haiku-5-5', 'opus', 'opus-5-5', 'opus-5-6', 'sonnet', 'sonnet-5-5'])
   })
 
   it('each entry has id, label, fullId, and contextWindow', () => {

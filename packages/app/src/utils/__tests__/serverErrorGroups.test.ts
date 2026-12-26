@@ -2,6 +2,8 @@ import type { ServerError } from '../../store/types';
 import { restoreFailureAckKey } from '../bannerAcks';
 import {
   MAX_VISIBLE_ERROR_BANNERS,
+  RESTORE_ID_CHARS,
+  disambiguateRestoreFailures,
   groupServerErrors,
   parseRestoreFailure,
   restoreSummaryText,
@@ -55,6 +57,31 @@ describe('groupServerErrors (#9905)', () => {
       ['s4', 'Alpha', 'missing API key'],
       ['s5', 'Beta', 'has no native locator; create a new session explicitly'],
     ]);
+  });
+
+  // #9906: same-named entries get a short session id so they can be told apart.
+  it('adds a short session id to restore failures whose names collide, and only to those', () => {
+    const errors = [
+      restoreErr('3f9a12c4-aaaa-bbbb', 'Codex'),
+      restoreErr('77e0c1d9-cccc-dddd', 'Codex'),
+      restoreErr('s4', 'Alpha', 'missing API key'),
+    ];
+    const items = groupServerErrors(errors, {})[0].restoreFailures;
+    expect(items.map((f) => [f.name, f.disambiguator])).toEqual([
+      ['Codex', '3f9a12c4'],
+      ['Codex', '77e0c1d9'],
+      ['Alpha', undefined],
+    ]);
+    expect(RESTORE_ID_CHARS).toBe(8);
+  });
+
+  it('falls back to the position when a colliding entry has no session id', () => {
+    const items = disambiguateRestoreFailures([
+      { key: 'k1', name: 'Codex', reason: 'r' },
+      { key: 'k2', name: 'Codex', reason: 'r' },
+      { key: 'k3', name: 'Beta', reason: 'r' },
+    ]);
+    expect(items.map((f) => f.disambiguator)).toEqual(['#1', '#2', undefined]);
   });
 
   it('counts a session that failed twice with the same text once, but keeps both errors as members', () => {

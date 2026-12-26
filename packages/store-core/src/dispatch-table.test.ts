@@ -17,7 +17,15 @@ import type {
   McpServer,
 } from './types'
 import type { PermissionRule } from './handlers'
-import { clearPendingRestoreNotices, settlePendingRestoreNotice } from './handlers'
+import {
+  clearPendingRestoreNotices,
+  settlePendingRestoreNotice,
+  QUESTION_NOT_DELIVERED_CODE,
+  handleQuestionNotDelivered,
+  markQuestionEnded,
+  questionEndedNotice,
+  OTHER_OPTION_VALUE,
+} from './handlers'
 import { selectPermissionModesForProvider, type PermissionModesByProvider } from './permission-modes-by-provider'
 // #7420 — the replay window / live-arrival ledger the `user_question` case writes.
 import {
@@ -797,6 +805,41 @@ describe('shared dispatch table', () => {
           expect(env.sessions.s1.messages).toHaveLength(1)
           expect(env.sessions.s1.messages[0].answered).toBe(expected)
         }
+      })
+
+      // #9912: the server refuses an answer whose question is still waiting (a
+      // `/model` command on claude-cli), sends QUESTION_NOT_DELIVERED, then re-sends
+      // the question to the same client. The whole client path: answered on send,
+      // ended by the notice, answerable again (options back, no ended notice) after
+      // the live re-send.
+      it('a card ended by QUESTION_NOT_DELIVERED is answerable again after a live re-send of its question (#9912)', () => {
+        const opts = [{ label: 'Round', value: 'Round' }, { label: 'Square', value: 'Square' }]
+        const questions = [{ question: 'Which approach?', options: opts }]
+        const env = makeAdapter({
+          activeSessionId: 's1',
+          sessions: {
+            s1: {
+              sessionId: 's1',
+              messages: [held({ options: opts, questions, answered: '/model claude-haiku-4-5', answeredAt: 5 })],
+            },
+          },
+        })
+        const notice = handleQuestionNotDelivered({ type: 'error', code: QUESTION_NOT_DELIVERED_CODE, toolUseId: 'ask-1', fatal: false })
+        expect(notice).toEqual({ toolUseId: 'ask-1' })
+        const ended = markQuestionEnded(env.sessions.s1.messages, notice!.toolUseId, 'notDelivered')!
+        env.sessions.s1.messages = ended
+        expect(questionEndedNotice(ended[0].answered)?.kind).toBe('notDelivered')
+
+        dispatch(env, { type: 'user_question', sessionId: 's1', toolUseId: 'ask-1', questions })
+        expect(env.sessions.s1.messages).toHaveLength(1)
+        const card = env.sessions.s1.messages[0]
+        expect(card.id).toBe('question-old')
+        expect(card.answered).toBeUndefined()
+        expect(card.answeredAt).toBeUndefined()
+        expect(questionEndedNotice(card.answered)).toBeNull()
+        // The options, and the Other box (the free-text entry a `/model` answer used).
+        expect(card.options?.map((o) => o.value)).toEqual(['Round', 'Square', OTHER_OPTION_VALUE])
+        expect(env.notifications).toEqual([])
       })
 
       it('keeps the held id and timestamp so the prompt does not jump position or age', () => {
@@ -2691,6 +2734,212 @@ describe('shared dispatch table', () => {
       expect(env.sessions.s1.messages.map(message => message.id)).toEqual(['newer'])
       expect(env.sessions.s1).toMatchObject({
         streamingMessageId: null, pendingClientMessageId: null, isIdle: true,
+      })
+    })
+
+    describe('#9912: an input applied without a turn (accepted, not_dispatched) retires the sender\'s faked turn', () => {
+      const seed = (extra: Record<string, unknown> = {}) => makeAdapter({
+        sessions: {
+          s1: {
+            sessionId: 's1',
+            messages: [
+              { id: 'older', type: 'user_input', content: 'older', timestamp: 1 },
+              { id: 'user-1', type: 'user_input', content: '/model claude-opus-4-1', timestamp: 2 },
+              { id: 'thinking', type: 'thinking', content: '', timestamp: 2 },
+            ],
+            streamingMessageId: 'pending', pendingClientMessageId: 'user-1', isIdle: true,
+            busyReason: 'turn', backgroundShellCount: 0,
+            inputDeliveries: {
+              'user-1': {
+                clientMessageId: 'user-1', sessionId: 's1', status: 'uncertain', delivery: 'unknown',
+                retrySafe: false, pendingContextItemIds: [], updatedAt: 1,
+              },
+            },
+            ...extra,
+          },
+        },
+      })
+      const ack = (status: string, delivery: string, extra: Record<string, unknown> = {}) => ({
+        type: 'input_ack', sessionId: 's1', clientMessageId: 'user-1', status, delivery,
+        retrySafe: false, dedupScope: 'process', ...extra,
+      })
+      const applied = () => ack('accepted', 'not_dispatched', {
+        acceptedAt: 3, reason: 'model_command_applied', message: 'Model set to claude-opus-4-1 for this session. The next turn uses it.',
+      })
+
+      it('clears the thinking row, the pending ids and the optimistic busyReason, and keeps the user message', () => {
+        const env = seed()
+        dispatch(env, applied())
+        expect(env.sessions.s1.messages.map(m => m.id)).toEqual(['older', 'user-1'])
+        expect(env.sessions.s1).toMatchObject({
+          streamingMessageId: null, pendingClientMessageId: null, busyReason: null, isIdle: true,
+        })
+        expect((env.sessions.s1.inputDeliveries as Record<string, any>)['user-1']).toMatchObject({
+          status: 'accepted', delivery: 'not_dispatched',
+        })
+      })
+
+      it('puts back background-shells when the session still tracks a shell', () => {
+        const env = seed({ backgroundShellCount: 2 })
+        dispatch(env, applied())
+        expect(env.sessions.s1.busyReason).toBe('background-shells')
+      })
+
+      it('leaves an unknown busyReason unknown, and a running turn\'s busyReason alone', () => {
+        const unknown = seed({ busyReason: undefined })
+        dispatch(unknown, applied())
+        expect(unknown.sessions.s1.busyReason).toBeUndefined()
+        expect(unknown.sessions.s1.streamingMessageId).toBe(null)
+
+        const running = seed({ isIdle: false })
+        dispatch(running, applied())
+        expect(running.sessions.s1.busyReason).toBe('turn')
+        expect(running.sessions.s1.streamingMessageId).toBe(null)
+      })
+
+      it('does not touch another send\'s pending turn, or a live stream', () => {
+        const other = seed({ pendingClientMessageId: 'user-2' })
+        dispatch(other, applied())
+        expect(other.sessions.s1).toMatchObject({ streamingMessageId: 'pending', pendingClientMessageId: 'user-2', busyReason: 'turn' })
+        expect(other.sessions.s1.messages.some(m => m.id === 'thinking')).toBe(true)
+
+        const live = seed({ streamingMessageId: 'msg-live' })
+        dispatch(live, applied())
+        expect(live.sessions.s1).toMatchObject({ streamingMessageId: 'msg-live', pendingClientMessageId: 'user-1', busyReason: 'turn' })
+        expect(live.sessions.s1.messages.some(m => m.id === 'thinking')).toBe(true)
+      })
+
+      it('leaves the faked turn for every other acknowledgement shape', () => {
+        for (const [status, delivery, extra] of [
+          ['accepted', 'dispatch_started', {}],
+          ['accepted', 'evaluation_held', {}],
+          ['queued', 'queued', {}],
+          ['duplicate', 'dispatch_started', {}],
+          ['uncertain', 'unknown', {}],
+          ['rejected', 'not_dispatched', { retrySafe: false, reason: 'payload_mismatch' }],
+        ] as const) {
+          const env = seed()
+          dispatch(env, ack(status, delivery, extra))
+          expect(env.sessions.s1, `${status}/${delivery}`).toMatchObject({
+            streamingMessageId: 'pending', pendingClientMessageId: 'user-1', busyReason: 'turn',
+          })
+          expect(env.sessions.s1.messages.some(m => m.id === 'thinking'), `${status}/${delivery}`).toBe(true)
+        }
+      })
+    })
+
+    describe('#9912 review: duplicate acks and the queued path restore what the sender changed', () => {
+      const ack = (id: string, status: string, delivery: string, extra: Record<string, unknown> = {}) => ({
+        type: 'input_ack', sessionId: 's1', clientMessageId: id, status, delivery,
+        retrySafe: false, dedupScope: 'process', ...extra,
+      })
+
+      it('duplicate + not_dispatched (a retransmitted applied /model) retires the owned faked turn like accepted', () => {
+        const seedTurn = (extra: Record<string, unknown> = {}) => makeAdapter({
+          sessions: {
+            s1: {
+              sessionId: 's1',
+              messages: [
+                { id: 'user-1', type: 'user_input', content: '/model claude-opus-4-1', timestamp: 2 },
+                { id: 'thinking', type: 'thinking', content: '', timestamp: 2 },
+              ],
+              streamingMessageId: 'pending', pendingClientMessageId: 'user-1', isIdle: true,
+              busyReason: 'turn', backgroundShellCount: 1, inputDeliveries: {},
+              ...extra,
+            },
+          },
+        })
+        const env = seedTurn()
+        dispatch(env, ack('user-1', 'duplicate', 'not_dispatched', { acceptedAt: 3 }))
+        expect(env.sessions.s1.messages.map(m => m.id)).toEqual(['user-1'])
+        expect(env.sessions.s1).toMatchObject({
+          streamingMessageId: null, pendingClientMessageId: null, busyReason: 'background-shells',
+        })
+        // Same ownership rule: another send's pending turn is left alone.
+        const other = seedTurn({ pendingClientMessageId: 'user-2' })
+        dispatch(other, ack('user-1', 'duplicate', 'not_dispatched', { acceptedAt: 3 }))
+        expect(other.sessions.s1).toMatchObject({ streamingMessageId: 'pending', pendingClientMessageId: 'user-2', busyReason: 'turn' })
+      })
+
+      // The dashboard's queued path: a background shell holds an idle model busy, the send
+      // writes busyReason 'turn' and an optimistic Queued entry, and never a 'pending' stream.
+      const seedQueued = (entry: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => makeAdapter({
+        sessions: {
+          s1: {
+            sessionId: 's1',
+            messages: [{ id: 'q1', type: 'user_input', content: '/model claude-opus-4-1', timestamp: 2 }],
+            streamingMessageId: null, pendingClientMessageId: null, isIdle: false,
+            busyReason: 'turn', backgroundShellCount: 1,
+            queuedMessages: [{ clientMessageId: 'q1', text: '/model claude-opus-4-1', queuedAt: 2, status: 'pending' as const, busyReasonSetToTurn: true as const, ...entry }],
+            inputDeliveries: {},
+            ...extra,
+          },
+        },
+      })
+
+      for (const status of ['accepted', 'duplicate'] as const) {
+        it(`${status} + not_dispatched: the Queued entry goes and busyReason reads background-shells again`, () => {
+          const env = seedQueued()
+          dispatch(env, ack('q1', status, 'not_dispatched', { acceptedAt: 3, reason: 'model_command_applied' }))
+          expect(env.sessions.s1.queuedMessages).toEqual([])
+          expect(env.sessions.s1.busyReason).toBe('background-shells')
+          expect(env.sessions.s1.messages.map(m => m.id)).toEqual(['q1'])
+        })
+      }
+
+      it('a retry-safe refusal (a refused /model) also puts busyReason back', () => {
+        const env = seedQueued()
+        dispatch(env, ack('q1', 'rejected', 'not_dispatched', { retrySafe: true, reason: 'model_command_invalid' }))
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(env.sessions.s1.busyReason).toBe('background-shells')
+      })
+
+      it('no shell tracked any more: not busy', () => {
+        const env = seedQueued({}, { backgroundShellCount: 0 })
+        dispatch(env, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(env.sessions.s1.busyReason).toBe(null)
+      })
+
+      it('only when this send wrote \'turn\': an entry without the mark, a dispatched send, or a reason no longer \'turn\' is left alone', () => {
+        const unmarked = seedQueued({ busyReasonSetToTurn: undefined })
+        dispatch(unmarked, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(unmarked.sessions.s1.queuedMessages).toEqual([])
+        expect(unmarked.sessions.s1.busyReason).toBe('turn')
+
+        const dispatched = seedQueued()
+        dispatch(dispatched, ack('q1', 'accepted', 'dispatch_started', { acceptedAt: 3 }))
+        expect(dispatched.sessions.s1.queuedMessages).toEqual([])
+        expect(dispatched.sessions.s1.busyReason).toBe('turn')
+
+        const moved = seedQueued({}, { busyReason: 'background-shells' })
+        dispatch(moved, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(moved.sessions.s1.busyReason).toBe('background-shells')
+
+        const confirmed = seedQueued({ status: 'confirmed' })
+        dispatch(confirmed, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(confirmed.sessions.s1.busyReason).toBe('turn')
+        expect(confirmed.sessions.s1.queuedMessages!.map(q => q.clientMessageId)).toEqual(['q1'])
+      })
+
+      it('a real turn the daemon reports in between (agent_busy) keeps busyReason \'turn\' when the stale ack arrives', () => {
+        const env = seedQueued()
+        // Another client starts a real turn while this send is still unacknowledged.
+        dispatch(env, { type: 'agent_busy', sessionId: 's1' })
+        expect(env.sessions.s1.queuedMessages![0].busyReasonSetToTurn).toBeUndefined()
+        dispatch(env, ack('q1', 'rejected', 'not_dispatched', { retrySafe: true, reason: 'model_command_busy' }))
+        expect(env.sessions.s1.queuedMessages).toEqual([])
+        expect(env.sessions.s1.busyReason).toBe('turn')
+      })
+
+      it('a background_work_changed reporting busyReason \'turn\' clears the mark too; one reporting shells does not', () => {
+        const env = seedQueued()
+        dispatch(env, { type: 'background_work_changed', sessionId: 's1', pending: [], busyReason: 'turn', backgroundShellCount: 1 })
+        dispatch(env, ack('q1', 'accepted', 'not_dispatched', { acceptedAt: 3 }))
+        expect(env.sessions.s1.busyReason).toBe('turn')
+
+        const shells = seedQueued()
+        dispatch(shells, { type: 'background_work_changed', sessionId: 's1', pending: [], busyReason: 'background-shells', backgroundShellCount: 1 })
+        expect(shells.sessions.s1.queuedMessages![0].busyReasonSetToTurn).toBe(true)
       })
     })
 

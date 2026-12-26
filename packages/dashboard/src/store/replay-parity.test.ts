@@ -170,6 +170,19 @@ describe('live vs replayed transcript -- dashboard (#6630)', () => {
     expect(order(replay)).toEqual(['thinking', 'tool_use', 'response'])
   })
 
+  // #9848: the same for Gemini's stream-json shape, where reasoning resumes after the
+  // tool under a second id: Thought, tool, Thought, reply both live and rebuilt.
+  it('gemini-thinking-tool-thinking-reply: a rebuilt transcript lists Thought, tool, Thought, reply', async () => {
+    const fx = REPLAY_PARITY_FIXTURES.find((f) => f.name === 'gemini-thinking-tool-thinking-reply')!
+    expect(fx, 'the scenario must exist').toBeTruthy()
+    const order = (rows: Array<Record<string, unknown>>) => rows.map((r) => r.type)
+    const live = await runLive(fx.live)
+    vi.resetModules()
+    const replay = await runReplay(fx.replay)
+    expect(order(live)).toEqual(['thinking', 'tool_use', 'thinking', 'response'])
+    expect(order(replay)).toEqual(['thinking', 'tool_use', 'thinking', 'response'])
+  })
+
   // The permission scenarios are excluded: the live card is a pending prompt the
   // replay resolves in place (store-core's reconcileHeldPermissionCard, covered by
   // permission-outcome-replay.test.ts), which is not the dedup this checks.

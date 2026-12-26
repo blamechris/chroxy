@@ -4,6 +4,7 @@ import { BaseSession, OUTGOING_QUEUE_MAX, RECENT_DEQUEUES_MAX } from '../src/bas
 import { sendSessionInfo, sendPostAuthInfo, replayHistory, sendOutgoingQueueSnapshot as sendOutgoingQueueSnapshotFor } from '../src/ws-history.js'
 import { sessionHandlers } from '../src/handlers/session-handlers.js'
 import { conversationHandlers } from '../src/handlers/conversation-handlers.js'
+import { inputHandlers } from '../src/handlers/input-handlers.js'
 import { createMockSessionManager, nsCtx } from './test-helpers.js'
 import '../src/providers.js'
 import { frameForBoundClient } from '../src/outgoing-policy.js'
@@ -364,3 +365,57 @@ describe('outgoing_queue_snapshot goes after the replay, once per replay (#9734)
   })
 })
 
+/**
+ * #9883: a `cancel_queued` for an id the daemon does not hold is answered with
+ * the session's snapshot, to the requester only, through the real handler and the
+ * real snapshot sender.
+ */
+describe('cancel_queued for an id the daemon does not hold (#9883)', () => {
+  function cancelCtx(sessions, history = HISTORY) {
+    const sent = []
+    const sessionManager = managerFor(sessions, history)
+    const ctx = nsCtx({
+      sessionManager,
+      send: (_ws, msg) => sent.push(msg),
+      sendOutgoingQueueSnapshot: (ws, sid) => sendOutgoingQueueSnapshotFor({ sessionManager, send: (w, m) => sent.push(m) }, ws, sid),
+    })
+    return { ctx, sent }
+  }
+
+  it('replies with a schema-valid snapshot naming the session, and no error', () => {
+    const s = busyWithQueue('m1')
+    const { ctx, sent } = cancelCtx({ s1: s })
+    inputHandlers.cancel_queued(fakeWs(), { id: 'c1', activeSessionId: 's1' }, { type: 'cancel_queued', clientMessageId: 'ghost' }, ctx)
+    assert.deepEqual(typesOf(sent), ['outgoing_queue_snapshot'])
+    assert.equal(sent[0].sessionId, 's1')
+    assert.deepEqual(sent[0].queuedClientMessageIds, ['m1'], 'the entry that IS queued stays queued')
+    assert.ok(!sent[0].queuedClientMessageIds.includes('ghost'))
+    assert.ok(ServerOutgoingQueueSnapshotSchema.safeParse(sent[0]).success)
+  })
+
+  it('an id that already flushed is reported as a flush, never as cancelled', async () => {
+    const s = busyWithQueue('m1', 'm2')
+    s.completeTurn()
+    await tick()
+    const { ctx, sent } = cancelCtx({ s1: s })
+    inputHandlers.cancel_queued(fakeWs(), { id: 'c1', activeSessionId: 's1' }, { type: 'cancel_queued', clientMessageId: 'm1' }, ctx)
+    assert.deepEqual(typesOf(sent), ['outgoing_queue_snapshot'])
+    assert.deepEqual(sent[0].recentlyDequeued, [{ clientMessageId: 'm1', reason: 'flush' }])
+  })
+
+  it('a successful cancel sends the dequeue through the session, not a snapshot', () => {
+    const s = busyWithQueue('m1')
+    const live = []
+    s.on('message_dequeued', (e) => live.push(e))
+    const { ctx, sent } = cancelCtx({ s1: s })
+    inputHandlers.cancel_queued(fakeWs(), { id: 'c1', activeSessionId: 's1' }, { type: 'cancel_queued', clientMessageId: 'm1' }, ctx)
+    assert.equal(sent.length, 0)
+    assert.deepEqual(live.map((e) => [e.clientMessageId, e.reason]), [['m1', 'cancelled']])
+  })
+
+  it('a client bound to another session gets no snapshot of this one', () => {
+    const { ctx, sent } = cancelCtx({ s1: busyWithQueue('m1'), s2: busyWithQueue('n1') })
+    inputHandlers.cancel_queued(fakeWs(), { id: 'c1', boundSessionId: 's2', activeSessionId: 's2' }, { type: 'cancel_queued', clientMessageId: 'm1', sessionId: 's1' }, ctx)
+    assert.equal(snapshotsOf(sent).length, 0)
+  })
+})

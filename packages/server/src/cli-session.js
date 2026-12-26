@@ -263,6 +263,11 @@ export class CliSession extends BaseSession {
   // DockerSession (docker-cli / docker) extends this and inherits it.
   static claudeFamily = true
 
+  // #9912: runs Claude Code, which treats a `/model <id>` prompt as a local
+  // switch for one process. The input handler applies it to the session instead
+  // (model-command.js). Docker subclasses inherit it.
+  static nativeModelCommand = true
+
   static get customizationDescriptor() {
     return CLAUDE_CLI_CUSTOMIZATION
   }
@@ -905,6 +910,9 @@ export class CliSession extends BaseSession {
    * is still authorized; otherwise it is dropped and reported as not dispatched.
    */
   _admitPendingItem(pending) {
+    // #9912: a parked `/model` naming a model the session no longer runs is
+    // refused here, so both startup-queue drains go on to the next item.
+    if (this._refuseMismatchedModelCommand(pending?.prompt, pending?.options)) return false
     if (stillAuthorized(pending?.options?.isAuthorized)) return true
     reportInputAdmission(pending?.options, {
       status: 'rejected', delivery: 'not_dispatched', retrySafe: false,
@@ -1065,6 +1073,14 @@ export class CliSession extends BaseSession {
    * Send a message to Claude via stdin NDJSON.
    */
   async sendMessage(prompt, attachments, options = {}) {
+    // #9912: a `/model <id>` naming another model would switch only this
+    // process's model and reply as if the session had switched. Refused from
+    // every route before it can queue (BaseSession._refuseMismatchedModelCommand).
+    // Checked on the prompt as given AND as the transforms rewrite it (computed
+    // once here and reused below), so "um /model x" cannot become "/model x.".
+    const transformedForSend = this._transformPrompt(prompt, options)
+    if (this._refuseMismatchedModelCommand(prompt, options, { transformed: transformedForSend })) return
+
     if (this._isBusy) {
       // #5936 (epic #5935): a send-while-busy follow-up now QUEUES into the
       // shared outgoing queue (BaseSession) instead of rejecting with "Already
@@ -1125,16 +1141,9 @@ export class CliSession extends BaseSession {
       return
     }
 
-    // Apply message transforms if configured
-    let transformedPrompt = prompt
-    if (this._transformPipeline.hasTransforms && typeof prompt === 'string') {
-      transformedPrompt = this._transformPipeline.apply(prompt, {
-        cwd: this.cwd,
-        model: this.model,
-        isVoiceInput: !!options.isVoice,
-        platform: process.platform,
-      })
-    }
+    // Message transforms, computed once at the top: the text the #9912
+    // backstop checked is the text written.
+    let transformedPrompt = transformedForSend
 
     // Per-skill injection mode (#3200): skills with `injection: prepend`
     // need to ride on the first user message. The append/system bucket is
@@ -2608,17 +2617,25 @@ export class CliSession extends BaseSession {
    * Send a response to an AskUserQuestion prompt.
    * Claude is waiting for user input on stdin mid-turn, so we bypass
    * the _isBusy check and write directly.
+   *
+   * #9912: the answer is written as a `user` message, which Claude Code runs
+   * through its slash-command processor like any prompt, so it gets the same
+   * `/model` backstop as `sendMessage`, on the exact text written. A refused
+   * answer is not written, the question stays pending (`_waitingForAnswer`,
+   * `_pendingQuestion`) and `false` tells the handler it was not delivered.
    */
   respondToQuestion(text, _answersMap, _toolUseId, opts) {
     if (!this._child || !this._waitingForAnswer) return
+    // #9531: an Other answer's typed text, not the Other label.
+    const answerText = freeformAnswerText(text, opts)
+    if (this._refuseMismatchedModelCommand(answerText, undefined, { exactText: true })) return false
     this._waitingForAnswer = false
     this._pendingQuestion = null // #7457 -- co-located with the flag.
     const ndjson = JSON.stringify({
       type: 'user',
       message: {
         role: 'user',
-        // #9531: an Other answer's typed text, not the Other label.
-        content: [{ type: 'text', text: freeformAnswerText(text, opts) }],
+        content: [{ type: 'text', text: answerText }],
       },
     })
     try {

@@ -18,7 +18,7 @@ import {
   useWindowDimensions,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
-import { chromeMaxHeight, isNarrowWidth } from '../utils/sessionChromeLayout';
+import { chromeMaxHeight, chromeRegionMaxHeight, isNarrowWidth, MIN_COMPOSER_BOTTOM_PADDING, MODE_ROW_PADDING } from '../utils/sessionChromeLayout';
 import {
   useBannerAcks,
   acknowledgeFolderTrust,
@@ -58,16 +58,25 @@ import { CheckInChip } from '../components/CheckInChip';
 import { FileBrowser } from '../components/FileBrowser';
 import { SessionPanels } from '../components/SessionPanels';
 import { ErrorBoundary } from '../components/ErrorBoundary';
-import { SessionNotificationBanner } from '../components/SessionNotificationBanner';
-import { BackgroundSessionProgress } from '../components/BackgroundSessionProgress';
+import { SessionNotificationBanner, sessionNotificationsNotice } from '../components/SessionNotificationBanner';
+import { BackgroundSessionProgress, useBackgroundBusySessions } from '../components/BackgroundSessionProgress';
 import { SessionCiChip, hasSessionCiState } from '../components/SessionCiChip';
 import { DevPreviewBanner } from '../components/DevPreviewBanner';
 import { SessionTimeoutBanner } from '../components/SessionTimeoutBanner';
 import { StdinDisabledBanner } from '../components/StdinDisabledBanner';
 import { CostThresholdBanner } from '../components/CostThresholdBanner';
 import { ObserverBanner } from '../components/ObserverBanner';
-import { FolderTrustBanner } from '../components/FolderTrustBanner';
-import { ServerErrorBanners } from '../components/ServerErrorBanners';
+import { FolderTrustBanner, type FolderTrustStrip } from '../components/FolderTrustBanner';
+import { ServerErrorBanners, useServerErrorGroups } from '../components/ServerErrorBanners';
+import { SessionChromeNotices } from '../components/SessionNotices';
+import {
+  buildChromeItems,
+  sessionChromeItemFacts,
+  type ChromeItemId,
+  type ChromeItemPart,
+  type ChromeItemSpec,
+} from '../utils/sessionChromeNotices';
+import { nonDefaultPermissionModeLabel } from '../utils/permissionModeLabel';
 import { SessionOverview } from '../components/SessionOverview';
 import { useNavigation } from '@react-navigation/native';
 import { NativeStackNavigationProp } from '@react-navigation/native-stack';
@@ -565,6 +574,17 @@ export function SessionScreen() {
   const [showMoreTools, setShowMoreTools] = useState(false);
   const [showSessionOverview, setShowSessionOverview] = useState(false);
   const [settingsExpanded, setSettingsExpanded] = useState(false);
+  // #9906 — what the chrome's notices bar counts, from the same sources its items render from.
+  const serverErrorGroups = useServerErrorGroups(serverErrors);
+  const backgroundBusySessions = useBackgroundBusySessions();
+  const sessionNotifications = useConnectionStore((s) => s.sessionNotifications);
+  // The folder-trust strip FolderTrustBanner reports, for the session that reported it.
+  const [folderTrustStripState, setFolderTrustStripState] = useState<{ sessionId: string | null; strip: FolderTrustStrip }>({ sessionId: null, strip: null });
+  const folderTrustStripShown = folderTrustStripState.sessionId === activeSessionId ? folderTrustStripState.strip : null;
+  const handleFolderTrustStrip = useCallback(
+    (strip: FolderTrustStrip) => setFolderTrustStripState({ sessionId: activeSessionId, strip }),
+    [activeSessionId],
+  );
 
   // Search state
   const [searchVisible, setSearchVisible] = useState(false);
@@ -1403,10 +1423,444 @@ export function SessionScreen() {
   const suggestionBarBuffer = Platform.OS === 'android' ? 48 : 0;
   const bottomPadding = keyboardHeight > 0
     ? keyboardHeight + suggestionBarBuffer
-    : Math.max(insets.bottom, 12);
+    : Math.max(insets.bottom, MIN_COMPOSER_BOTTOM_PADDING);
 
   // #8236 / #9906 — cap the scrollable chrome region, keyboard up or hidden
   const chromeCap = chromeMaxHeight({ containerHeight, keyboardHeight, bottomPadding });
+
+  // #9906 — the chrome items, declared once. The region renders from this list and the
+  // phone's notices bar counts and names from it, so the two cannot drift. The pure part
+  // (order, kind, severity, bar label) is sessionChromeItemFacts, unit-tested with real
+  // inputs; this screen adds, per id, whether the item shows and how it renders.
+  const reconnectBannerText = connectionPhase === 'server_down'
+    ? 'Server appears to be down'
+    : connectionPhase === 'server_restarting'
+      ? shutdownReason === 'shutdown'
+        ? 'Server shut down'
+        : restartCountdown != null && restartCountdown > 0
+          ? `Server restarting... ~${Math.floor(restartCountdown / 60)}:${String(restartCountdown % 60).padStart(2, '0')}`
+          : 'Server restarting...'
+      : connectionRetryCount > 0
+        ? `Reconnecting (attempt ${connectionRetryCount + 1})...`
+        : 'Reconnecting...';
+  const notificationsNotice = sessionNotificationsNotice(sessionNotifications);
+  const chromeParts: Record<ChromeItemId, ChromeItemPart> = {
+    'settings': {
+      // Collapsible settings bar (CLI mode or PTY mode with status data)
+      when: !!(isCliMode && !activeSession?.hasTerminal && (availableModels.length > 0 || lastResultCost != null || contextOccupancy)),
+      render: () => (
+        <SettingsBar
+          expanded={settingsExpanded}
+          onToggle={() => {
+            LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+            setSettingsExpanded((prev) => !prev);
+          }}
+          activeModel={activeModel}
+          defaultModelId={defaultModelId}
+          availableModels={availableModels}
+          permissionMode={permissionMode}
+          availablePermissionModes={availablePermissionModes}
+          lastResultCost={lastResultCost}
+          lastResultDuration={lastResultDuration}
+          sessionCost={sessionCost}
+          cumulativeUsage={cumulativeUsage}
+          costBudget={costBudget}
+          contextOccupancy={contextOccupancy}
+          sessionCwd={sessionCwd}
+          activeSession={activeSession}
+          isIdle={isIdle}
+          activeAgents={activeAgents}
+          interventions={interventions}
+          connectedClients={connectedClients}
+          customAgents={customAgents}
+          mcpServers={mcpServers}
+          onInvokeAgent={handleInvokeAgent}
+          onToggleMcpServer={setMcpServerEnabled}
+          onSubmitMcpAuthCode={submitMcpAuthCode}
+          setModel={setModel}
+          setPermissionMode={setPermissionMode}
+          pendingPermissionConfirm={pendingPermissionConfirm}
+          onConfirmPermissionMode={confirmPermissionMode}
+          onCancelPermissionConfirm={cancelPermissionConfirm}
+          conversationId={conversationId}
+          sessionContext={sessionContext}
+          statusLine={statusLine}
+          latencyMs={latencyMs}
+          connectionQuality={connectionQuality}
+          activePath={activePath}
+          // #5424: provider drives context-window resolution — for providers
+          // that legitimately report no window (ollama) the usage meter shows
+          // the raw token count instead of a percentage against 200k.
+          provider={activeSessionProvider}
+          modelSwitchSupported={providerCaps.modelSwitchSupported}
+          permissionModeSwitchSupported={providerCaps.permissionModeSwitchSupported}
+          codexSandbox={activeSessionCodexSandbox}
+          rejectedModelIds={activeProviderRuntimeInfo?.rejectedModels}
+          thinkingLevelEffectiveSupported={providerCaps.thinkingLevelEffectiveSupported}
+          thinkingLevel={activeThinkingLevel}
+          effectiveThinkingLevel={activeEffectiveThinkingLevel}
+        />
+      ),
+    },
+    'folder-trust': {
+      // #9906 — FIRST among the banners (see sessionChromeItemFacts) so an actionable
+      // untrusted-folder strip is never pushed out of view of the capped chrome. Per-folder
+      // trust: whether the active session folder's project settings are loaded, with
+      // Review / Trust / Stop trusting for the owner. Mounted whenever there is a session,
+      // strip or not: it owns the dialog the view-mode row's folder icon opens.
+      when: !!activeSessionId && folderTrustStripShown !== null,
+      keepMounted: !!activeSessionId,
+      // key: one instance per session, so the dialog's snapshot never outlives a session switch.
+      render: () => (
+        <FolderTrustBanner
+          key={`folder-trust-${activeSessionId}`}
+          entry={folderTrust}
+          pending={folderTrustPending}
+          error={folderTrustError}
+          onTrust={(digest) => trustFolder(activeSessionId!, digest)}
+          onUntrust={() => untrustFolder(activeSessionId!)}
+          acknowledged={folderTrustAcknowledged}
+          onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
+          openRequest={folderTrustOpenRequest}
+          trustChanged={folderTrustChanged}
+          onStripChange={handleFolderTrustStrip}
+        />
+      ),
+    },
+    'cached-session': {
+      // Offline cached session banner
+      when: viewingCachedSession,
+      render: () => (
+        <View style={styles.reconnectingBanner}>
+          <View style={styles.cachedBannerRow}>
+            <Text style={styles.reconnectingText}>Viewing cached history</Text>
+            <View style={styles.cachedBannerActions}>
+              {savedConnection && (
+                <TouchableOpacity
+                  onPress={() => {
+                    exitCachedSession();
+                    // #5518 — re-select LAN vs tunnel for the saved record.
+                    void useConnectionStore.getState().connectAuto(savedConnection);
+                  }}
+                  style={styles.cachedReconnectButton}
+                  accessibilityRole="button"
+                  accessibilityLabel="Reconnect to server"
+                >
+                  <Text style={styles.cachedReconnectText}>Reconnect</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity
+                onPress={exitCachedSession}
+                style={styles.cachedBackButton}
+                accessibilityRole="button"
+                accessibilityLabel="Go back to connect screen"
+              >
+                <Text style={styles.cachedBackText}>Back</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      ),
+    },
+    'reconnect': {
+      // Reconnecting / restarting banner
+      when: connectionPhase === 'reconnecting' || connectionPhase === 'server_restarting' || connectionPhase === 'server_down',
+      render: () => (
+        <View testID="reconnect-banner" style={styles.reconnectingBanner}>
+          <View style={styles.reconnectingRow}>
+            {/* #5725 (#5698) — server_down is terminal: no indefinite spinner. */}
+            {connectionPhase !== 'server_down' && (
+              <RNActivityIndicator
+                testID="reconnect-spinner"
+                size="small"
+                color={COLORS.accentBlue}
+                style={styles.reconnectingSpinner}
+              />
+            )}
+            <Text style={[styles.reconnectingText, { flex: 1 }]}>
+              {reconnectBannerText}
+            </Text>
+            {/* #5725 (#5698) — server_down offers a manual Reconnect (resets the
+                ladder + re-dials); the live states keep the Disconnect affordance. */}
+            {connectionPhase === 'server_down' ? (
+              <TouchableOpacity testID="server-down-reconnect" onPress={retryConnection} style={styles.reconnectDisconnect} accessibilityRole="button" accessibilityLabel="Reconnect">
+                <Text style={styles.reconnectDisconnectText}>Reconnect</Text>
+              </TouchableOpacity>
+            ) : (
+              <TouchableOpacity onPress={handleStopReconnecting} style={styles.reconnectDisconnect} accessibilityRole="button" accessibilityLabel="Stop reconnecting">
+                <Text style={styles.reconnectDisconnectText}>Disconnect</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          {connectionPhase === 'server_restarting' && shutdownReason === 'restart' && (
+            <Text style={styles.reconnectingDetail}>Graceful restart</Text>
+          )}
+          {connectionPhase === 'server_restarting' && !shutdownReason && (
+            <Text style={styles.reconnectingDetail}>Recovering from crash</Text>
+          )}
+          {connectionPhase === 'reconnecting' && connectionError && (
+            <Text style={styles.reconnectingDetail}>{connectionError}</Text>
+          )}
+          {/* #5699 — surface unsent queued messages so the user knows they're
+              held (and at risk if they disconnect), rather than silently lost. */}
+          {queuedMessageCount > 0 && (
+            <Text testID="reconnect-queued-count" style={styles.reconnectingDetail}>
+              {queuedMessageCount} unsent message{queuedMessageCount === 1 ? '' : 's'} queued
+            </Text>
+          )}
+        </View>
+      ),
+    },
+    'crashed': {
+      // Crash banner for active session
+      when: activeSessionHealth === 'crashed',
+      render: () => (
+        <View style={[styles.reconnectingBanner, styles.errorBanner]}>
+          <View style={styles.errorBannerContent}>
+            <Text style={styles.errorBannerText} numberOfLines={2}>
+              Session crashed. Delete this session to free resources.
+            </Text>
+            <HintPressable
+              onPress={() => {
+                if (sessions.length <= 1) {
+                  Alert.alert('Cannot Delete', 'You must have at least one session.');
+                  return;
+                }
+                Alert.alert(
+                  'Delete Crashed Session',
+                  'This session has crashed. Delete it?',
+                  [
+                    { text: 'Cancel', style: 'cancel' },
+                    {
+                      text: 'Delete',
+                      style: 'destructive',
+                      onPress: () => { if (activeSessionId) destroySession(activeSessionId); },
+                    },
+                  ],
+                );
+              }}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              accessibilityRole="button"
+              accessibilityLabel="Delete crashed session"
+            >
+              <Icon name="close" size={14} color={COLORS.accentRed} />
+            </HintPressable>
+          </View>
+        </View>
+      ),
+    },
+    'container-lost': {
+      // #7603: container-stopped banner. Second rung of the mutual-exclusion ladder
+      // (crashed > container-lost > stopped): a vanished container is neither a crash nor
+      // a user-initiated Stop, and stacking two banners on one session reads as two
+      // separate faults. Copy is reconnect-oriented, NOT "Session crashed. Delete this
+      // session." — this state recovers on its own (#7602) and the delete affordance
+      // would destroy the session that is about to come back.
+      when: activeSessionHealth !== 'crashed' && activeContainerLostAt !== null,
+      render: () => (
+        <View
+          testID="container-lost-banner"
+          style={[styles.reconnectingBanner, styles.warningBanner]}
+        >
+          <View style={styles.errorBannerContent}>
+            <Text
+              testID="container-lost-banner-text"
+              style={styles.warningBannerText}
+              numberOfLines={2}
+            >
+              {activeContainerReattachError
+                ? 'Container stopped — chroxy could not re-enter it. Needs attention.'
+                : "Container stopped — this session will re-enter it automatically once it's running again."}
+            </Text>
+            <HintPressable
+              testID="container-lost-banner-dismiss"
+              onPress={() => {
+                if (activeSessionId) dismissContainerLost(activeSessionId);
+              }}
+              // 48dp: Material's floor, which the repo prefers over the 44pt
+              // iOS minimum wherever the layout allows. The banner row has the
+              // height for it, so the visible control IS the hit area rather
+              // than an undersized box widened invisibly by hitSlop.
+              style={styles.containerLostDismiss}
+              accessibilityRole="button"
+              accessibilityLabel="Dismiss container-stopped notice"
+            >
+              <Icon name="close" size={14} color={COLORS.accentOrange} />
+            </HintPressable>
+          </View>
+        </View>
+      ),
+    },
+    'stopped': {
+      // #4879: quiet stopped strip, surfaced when the server confirms a user-initiated
+      // Stop (session_stopped, #4868). Informational, not error-styled; auto-clears on
+      // the next `claude_ready`. Yields to the crash banner, and
+      // #7603: the stopped strip now also yields to the container-lost banner.
+      when: activeSessionHealth !== 'crashed' && activeContainerLostAt === null && activeSessionStoppedAt !== null,
+      render: () => (
+        <View
+          testID="session-stopped-banner"
+          style={[styles.reconnectingBanner, styles.stoppedBanner]}
+        >
+          <View style={styles.errorBannerContent}>
+            <Text
+              testID="session-stopped-banner-text"
+              style={styles.stoppedBannerText}
+              numberOfLines={1}
+            >
+              {activeSessionStoppedCode !== null && activeSessionStoppedCode !== 0
+                ? `Session stopped. (exit ${activeSessionStoppedCode})`
+                : 'Session stopped.'}
+            </Text>
+          </View>
+        </View>
+      ),
+    },
+    'server-errors': {
+      // Server error banners: grouped, capped, Dismiss all (#9905). One notice per group.
+      when: serverErrorGroups.length > 0,
+      render: () => <ServerErrorBanners errors={serverErrors} onDismissError={dismissServerError} />,
+    },
+    'lan-warning': {
+      // Unencrypted LAN warning
+      when: !!(!isEncrypted && connectionPhase === 'connected' && wsUrl?.startsWith('ws://')),
+      render: () => (
+        <View style={styles.lanWarningBanner}>
+          <Text style={styles.lanWarningText}>
+            Unencrypted LAN connection — auth token sent in plaintext. Use a tunnel for secure remote access.
+          </Text>
+        </View>
+      ),
+    },
+    'session-notifications': {
+      // Background session notifications
+      when: notificationsNotice !== null,
+      render: () => <SessionNotificationBanner />,
+    },
+    'background-progress': {
+      // Background session progress indicators; a session waiting for approval needs the owner.
+      when: backgroundBusySessions.length > 0,
+      render: () => <BackgroundSessionProgress />,
+    },
+    'stdin-disabled': {
+      // Stdin forwarding lost banner (#3595) — the latched `stdinForwardingDisabled` flag
+      // from session_list metadata; it persists across server restarts (#3540 / #3564).
+      when: !!activeSession?.stdinForwardingDisabled && !!activeSessionId,
+      render: () => (
+        <StdinDisabledBanner
+          visible={!!activeSession?.stdinForwardingDisabled}
+          sessionId={activeSessionId}
+          onRestart={handleRestartStdinSession}
+        />
+      ),
+    },
+    'observer': {
+      // #5589 / #5281: observer role banner. Shows only when ANOTHER device is the
+      // primary (driver) for the active session; offers an explicit force take-over.
+      when: sessionRole === 'observer' && !!activeSessionId,
+      render: () => (
+        <ObserverBanner
+          visible={sessionRole === 'observer'}
+          sessionId={activeSessionId}
+          driverName={
+            connectedClients.find((c) => c.clientId === activePrimaryClientId)?.deviceName ?? null
+          }
+          onTakeOver={(sid) => claimPrimary(sid, { force: true })}
+        />
+      ),
+    },
+    'cost-threshold': {
+      // #4075: cost-threshold soft warning banner, fired once per session; dismissal
+      // flips `dismissedAt` so it stays hidden for this session's lifetime.
+      when: !!costThresholdWarning && costThresholdWarning.dismissedAt == null,
+      render: () => (
+        <CostThresholdBanner
+          visible={!!costThresholdWarning && costThresholdWarning.dismissedAt == null}
+          costUsd={costThresholdWarning?.costUsd ?? 0}
+          thresholdUsd={costThresholdWarning?.thresholdUsd ?? 0}
+          onDismiss={() => {
+            if (!activeSessionId || !costThresholdWarning) return;
+            const { sessionStates } = useConnectionStore.getState();
+            const ss = sessionStates[activeSessionId];
+            if (!ss?.costThresholdWarning) return;
+            useConnectionStore.setState({
+              sessionStates: {
+                ...sessionStates,
+                [activeSessionId]: {
+                  ...ss,
+                  costThresholdWarning: { ...ss.costThresholdWarning, dismissedAt: Date.now() },
+                },
+              },
+            });
+          }}
+        />
+      ),
+    },
+    'session-timeout': {
+      // Session timeout warning banner
+      when: !!timeoutWarning,
+      render: () => timeoutWarning && (
+        <SessionTimeoutBanner
+          remainingMs={timeoutWarning.remainingMs}
+          sessionName={timeoutWarning.sessionName}
+          onKeepAlive={() => {
+            // Switch to the warned session to make it "active" (server exempts active-viewer sessions)
+            if (timeoutWarning.sessionId && timeoutWarning.sessionId !== activeSessionId) {
+              switchSession(timeoutWarning.sessionId, { serverNotify: true });
+            }
+            dismissTimeoutWarning();
+          }}
+          onDismiss={dismissTimeoutWarning}
+        />
+      ),
+    },
+    'pr-preview': {
+      // Pull-request and CI status, and the HTTP preview control. Always shown (the
+      // preview control is always offered), so it is a control row, not a notice.
+      when: true,
+      render: () => narrow ? (
+        // #9594: on a phone the PR chip and the preview control share one row.
+        <DevPreviewBanner
+          key={activeSessionId}
+          compact
+          requests={devPreviewRequests}
+          previews={devPreviews}
+          onClose={closeDevPreview}
+          onOpen={openDevPreview}
+          leading={hasSessionCiState(prStatus) ? <SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} /> : undefined}
+        />
+      ) : (
+        <>
+          <SessionCiChip status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} />
+          {/* Dev server preview banner */}
+          <DevPreviewBanner key={activeSessionId} requests={devPreviewRequests} previews={devPreviews} onClose={closeDevPreview} onOpen={openDevPreview} />
+        </>
+      ),
+    },
+    'web-tasks': {
+      // Web tasks panel (Claude Code Web cloud delegation)
+      when: webTasks.length > 0,
+      render: () => <WebTasksPanel tasks={webTasks} webFeatures={webFeatures} onTeleport={teleportWebTask} />,
+    },
+  };
+  const chromeItems: ChromeItemSpec[] = buildChromeItems(
+    sessionChromeItemFacts({
+      permissionModeBadge: nonDefaultPermissionModeLabel(availablePermissionModes, permissionMode),
+      folderTrustStrip: folderTrustStripShown,
+      connectionPhase,
+      reconnectText: reconnectBannerText,
+      queuedMessageCount,
+      containerReattachError: !!activeContainerReattachError,
+      serverErrorGroups,
+      notificationsNotice,
+      backgroundBusySessions,
+      timeoutSessionName: timeoutWarning?.sessionName ?? null,
+      devPreviewCount: devPreviews.length,
+      webTaskCount: webTasks.length,
+    }),
+    chromeParts,
+  );
+  // End of the chrome item declarations (#9906).
 
   return (
     <View
@@ -1532,469 +1986,96 @@ export function SessionScreen() {
       )}
 
       {/* #8236 — chrome scrolls instead of pushing the composer off-screen. Primary
-          navigation (picker, overview, mode toggle) stays pinned above. */}
-      <ScrollView
-        testID="session-chrome-scroll"
-        style={[styles.chromeScroll, chromeCap !== undefined && { maxHeight: chromeCap }]}
-        keyboardShouldPersistTaps="handled"
-        nestedScrollEnabled
-      >
-        {/* Secondary tools row (collapsed by default) */}
-        {showMoreTools && (
-          <View style={styles.secondaryToolsRow}>
-            <HintPressable style={styles.diffButton} onPress={() => setShowDiffViewer(true)} accessibilityRole="button" accessibilityLabel="View changes">
-              <Icon name="diff" size={16} color={COLORS.textMuted} />
-            </HintPressable>
-            <HintPressable style={styles.diffButton} onPress={() => setShowCheckpoints(true)} accessibilityRole="button" accessibilityLabel="View checkpoints">
-              <Icon name="clock" size={16} color={COLORS.textMuted} />
-            </HintPressable>
-            <HintPressable style={styles.diffButton} onPress={() => setShowGitView(true)} accessibilityRole="button" accessibilityLabel="Git operations">
-              <Icon name="gitBranch" size={16} color={COLORS.textMuted} />
-            </HintPressable>
-            {(viewMode === 'chat' || viewMode === 'system' || (layout.isSplitView && viewMode !== 'files')) && (
-              <HintPressable style={styles.diffButton} onPress={handleSearchOpen} accessibilityRole="button" accessibilityLabel="Search messages">
-                <Icon name="search" size={16} color={COLORS.textMuted} />
-              </HintPressable>
-            )}
-            {(viewMode === 'terminal' || (layout.isSplitView && hasTerminal && viewMode !== 'files')) && (
-              <HintPressable style={styles.diffButton} onPress={handleExportTerminal} accessibilityRole="button" accessibilityLabel="Export terminal output">
-                <Icon name="export" size={16} color={COLORS.textMuted} />
-              </HintPressable>
-            )}
-            <HintPressable style={styles.diffButton} onPress={() => navigation.navigate('History')} accessibilityRole="button" accessibilityLabel="Conversation history">
-              <Icon name="clock" size={16} color={COLORS.textMuted} />
-            </HintPressable>
-            <HintPressable
-              style={styles.diffButton}
-              onPress={() => setViewMode('system')}
-              accessibilityRole="button"
-              accessibilityLabel="System messages"
-            >
-              <Icon name="terminal" size={16} color={viewMode === 'system' ? COLORS.accentBlue : COLORS.textMuted} />
-              {unreadSystemCount > 0 && (
-                <View style={styles.systemBadge}>
-                  <Text style={styles.systemBadgeText}>{unreadSystemCount > 99 ? '99+' : unreadSystemCount}</Text>
-                </View>
-              )}
-            </HintPressable>
-          </View>
-        )}
-
-        {/* Search bar */}
-        {searchVisible && (
-          <View style={styles.searchBar}>
-            <TextInput
-              ref={searchInputRef}
-              style={styles.searchInput}
-              placeholder="Search messages..."
-              placeholderTextColor={COLORS.textDim}
-              value={inSessionSearchQuery}
-              onChangeText={setInSessionSearchQuery}
-              returnKeyType="search"
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
-            {searchMatchArray.length > 0 && (
-              <Text style={styles.searchCount}>
-                {currentMatchIndex + 1}/{searchMatchArray.length}
-              </Text>
-            )}
-            <HintPressable onPress={handleSearchPrev} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Previous match">
-              <Icon name="arrowUp" size={16} color={COLORS.textSecondary} />
-            </HintPressable>
-            <HintPressable onPress={handleSearchNext} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Next match">
-              <Icon name="arrowDown" size={16} color={COLORS.textSecondary} />
-            </HintPressable>
-            <HintPressable onPress={handleSearchClose} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Close search">
-              <Icon name="close" size={16} color={COLORS.textSecondary} />
-            </HintPressable>
-          </View>
-        )}
-
-        {/* Collapsible settings bar (CLI mode or PTY mode with status data) */}
-        {(isCliMode && !activeSession?.hasTerminal && (availableModels.length > 0 || lastResultCost != null || contextOccupancy)) && (
-          <SettingsBar
-            expanded={settingsExpanded}
-            onToggle={() => {
-              LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
-              setSettingsExpanded((prev) => !prev);
-            }}
-            activeModel={activeModel}
-            defaultModelId={defaultModelId}
-            availableModels={availableModels}
-            permissionMode={permissionMode}
-            availablePermissionModes={availablePermissionModes}
-            lastResultCost={lastResultCost}
-            lastResultDuration={lastResultDuration}
-            sessionCost={sessionCost}
-            cumulativeUsage={cumulativeUsage}
-            costBudget={costBudget}
-            contextOccupancy={contextOccupancy}
-            sessionCwd={sessionCwd}
-            activeSession={activeSession}
-            isIdle={isIdle}
-            activeAgents={activeAgents}
-            interventions={interventions}
-            connectedClients={connectedClients}
-            customAgents={customAgents}
-            mcpServers={mcpServers}
-            onInvokeAgent={handleInvokeAgent}
-            onToggleMcpServer={setMcpServerEnabled}
-            onSubmitMcpAuthCode={submitMcpAuthCode}
-            setModel={setModel}
-            setPermissionMode={setPermissionMode}
-            pendingPermissionConfirm={pendingPermissionConfirm}
-            onConfirmPermissionMode={confirmPermissionMode}
-            onCancelPermissionConfirm={cancelPermissionConfirm}
-            conversationId={conversationId}
-            sessionContext={sessionContext}
-            statusLine={statusLine}
-            latencyMs={latencyMs}
-            connectionQuality={connectionQuality}
-            activePath={activePath}
-            // #5424: provider drives context-window resolution — for providers
-            // that legitimately report no window (ollama) the usage meter shows
-            // the raw token count instead of a percentage against 200k.
-            provider={activeSessionProvider}
-            modelSwitchSupported={providerCaps.modelSwitchSupported}
-            permissionModeSwitchSupported={providerCaps.permissionModeSwitchSupported}
-            codexSandbox={activeSessionCodexSandbox}
-            rejectedModelIds={activeProviderRuntimeInfo?.rejectedModels}
-            thinkingLevelEffectiveSupported={providerCaps.thinkingLevelEffectiveSupported}
-            thinkingLevel={activeThinkingLevel}
-            effectiveThinkingLevel={activeEffectiveThinkingLevel}
-          />
-        )}
-
-        {/* #9906 — rendered FIRST among the banners so an actionable untrusted-folder strip
-            is never pushed out of view of the capped chrome by error or reconnect banners.
-            Per-folder trust: whether the active session folder's project settings
-            are loaded, with Review / Trust / Stop trusting for the owner. */}
-        {activeSessionId && (
-          // key: one instance per session, so the dialog's snapshot never outlives a session switch.
-          // Prefixed because DevPreviewBanner below is a sibling keyed by the bare session id,
-          // and two siblings with the same key break reconciliation.
-          <FolderTrustBanner
-            key={`folder-trust-${activeSessionId}`}
-            entry={folderTrust}
-            pending={folderTrustPending}
-            error={folderTrustError}
-            onTrust={(digest) => trustFolder(activeSessionId, digest)}
-            onUntrust={() => untrustFolder(activeSessionId)}
-            acknowledged={folderTrustAcknowledged}
-            onAcknowledge={folderTrustKey ? () => acknowledgeFolderTrust(folderTrustKey, folderTrustPrint) : undefined}
-            openRequest={folderTrustOpenRequest}
-            trustChanged={folderTrustChanged}
-          />
-        )}
-
-        {/* Offline cached session banner */}
-        {viewingCachedSession && (
-          <View style={styles.reconnectingBanner}>
-            <View style={styles.cachedBannerRow}>
-              <Text style={styles.reconnectingText}>Viewing cached history</Text>
-              <View style={styles.cachedBannerActions}>
-                {savedConnection && (
-                  <TouchableOpacity
-                    onPress={() => {
-                      exitCachedSession();
-                      // #5518 — re-select LAN vs tunnel for the saved record.
-                      void useConnectionStore.getState().connectAuto(savedConnection);
-                    }}
-                    style={styles.cachedReconnectButton}
-                    accessibilityRole="button"
-                    accessibilityLabel="Reconnect to server"
-                  >
-                    <Text style={styles.cachedReconnectText}>Reconnect</Text>
-                  </TouchableOpacity>
+          navigation (picker, overview, mode toggle) stays pinned above. #9906 — on a
+          phone its items fold into a one-line notices bar above it. */}
+      <SessionChromeNotices
+        specs={chromeItems}
+        compact={narrow}
+        overviewOpen={showSessionOverview}
+        sessionId={activeSessionId}
+        renderRegion={(chromeItemsNode, { barHeight }) => (
+          <ScrollView
+            testID="session-chrome-scroll"
+            style={[styles.chromeScroll, chromeCap !== undefined && { maxHeight: chromeRegionMaxHeight(chromeCap, barHeight) }]}
+            keyboardShouldPersistTaps="handled"
+            nestedScrollEnabled
+          >
+            {/* Secondary tools row (collapsed by default) */}
+            {showMoreTools && (
+              <View style={styles.secondaryToolsRow}>
+                <HintPressable style={styles.diffButton} onPress={() => setShowDiffViewer(true)} accessibilityRole="button" accessibilityLabel="View changes">
+                  <Icon name="diff" size={16} color={COLORS.textMuted} />
+                </HintPressable>
+                <HintPressable style={styles.diffButton} onPress={() => setShowCheckpoints(true)} accessibilityRole="button" accessibilityLabel="View checkpoints">
+                  <Icon name="clock" size={16} color={COLORS.textMuted} />
+                </HintPressable>
+                <HintPressable style={styles.diffButton} onPress={() => setShowGitView(true)} accessibilityRole="button" accessibilityLabel="Git operations">
+                  <Icon name="gitBranch" size={16} color={COLORS.textMuted} />
+                </HintPressable>
+                {(viewMode === 'chat' || viewMode === 'system' || (layout.isSplitView && viewMode !== 'files')) && (
+                  <HintPressable style={styles.diffButton} onPress={handleSearchOpen} accessibilityRole="button" accessibilityLabel="Search messages">
+                    <Icon name="search" size={16} color={COLORS.textMuted} />
+                  </HintPressable>
                 )}
-                <TouchableOpacity
-                  onPress={exitCachedSession}
-                  style={styles.cachedBackButton}
+                {(viewMode === 'terminal' || (layout.isSplitView && hasTerminal && viewMode !== 'files')) && (
+                  <HintPressable style={styles.diffButton} onPress={handleExportTerminal} accessibilityRole="button" accessibilityLabel="Export terminal output">
+                    <Icon name="export" size={16} color={COLORS.textMuted} />
+                  </HintPressable>
+                )}
+                <HintPressable style={styles.diffButton} onPress={() => navigation.navigate('History')} accessibilityRole="button" accessibilityLabel="Conversation history">
+                  <Icon name="clock" size={16} color={COLORS.textMuted} />
+                </HintPressable>
+                <HintPressable
+                  style={styles.diffButton}
+                  onPress={() => setViewMode('system')}
                   accessibilityRole="button"
-                  accessibilityLabel="Go back to connect screen"
+                  accessibilityLabel="System messages"
                 >
-                  <Text style={styles.cachedBackText}>Back</Text>
-                </TouchableOpacity>
+                  <Icon name="terminal" size={16} color={viewMode === 'system' ? COLORS.accentBlue : COLORS.textMuted} />
+                  {unreadSystemCount > 0 && (
+                    <View style={styles.systemBadge}>
+                      <Text style={styles.systemBadgeText}>{unreadSystemCount > 99 ? '99+' : unreadSystemCount}</Text>
+                    </View>
+                  )}
+                </HintPressable>
               </View>
-            </View>
-          </View>
-        )}
+            )}
 
-        {/* Reconnecting / restarting banner */}
-        {(connectionPhase === 'reconnecting' || connectionPhase === 'server_restarting' || connectionPhase === 'server_down') && (
-          <View testID="reconnect-banner" style={styles.reconnectingBanner}>
-            <View style={styles.reconnectingRow}>
-              {/* #5725 (#5698) — server_down is terminal: no indefinite spinner. */}
-              {connectionPhase !== 'server_down' && (
-                <RNActivityIndicator
-                  testID="reconnect-spinner"
-                  size="small"
-                  color={COLORS.accentBlue}
-                  style={styles.reconnectingSpinner}
+            {/* Search bar */}
+            {searchVisible && (
+              <View style={styles.searchBar}>
+                <TextInput
+                  ref={searchInputRef}
+                  style={styles.searchInput}
+                  placeholder="Search messages..."
+                  placeholderTextColor={COLORS.textDim}
+                  value={inSessionSearchQuery}
+                  onChangeText={setInSessionSearchQuery}
+                  returnKeyType="search"
+                  autoCapitalize="none"
+                  autoCorrect={false}
                 />
-              )}
-              <Text style={[styles.reconnectingText, { flex: 1 }]}>
-                {connectionPhase === 'server_down'
-                  ? 'Server appears to be down'
-                  : connectionPhase === 'server_restarting'
-                    ? shutdownReason === 'shutdown'
-                      ? 'Server shut down'
-                      : restartCountdown != null && restartCountdown > 0
-                        ? `Server restarting... ~${Math.floor(restartCountdown / 60)}:${String(restartCountdown % 60).padStart(2, '0')}`
-                        : 'Server restarting...'
-                    : connectionRetryCount > 0
-                      ? `Reconnecting (attempt ${connectionRetryCount + 1})...`
-                      : 'Reconnecting...'}
-              </Text>
-              {/* #5725 (#5698) — server_down offers a manual Reconnect (resets the
-                  ladder + re-dials); the live states keep the Disconnect affordance. */}
-              {connectionPhase === 'server_down' ? (
-                <TouchableOpacity testID="server-down-reconnect" onPress={retryConnection} style={styles.reconnectDisconnect} accessibilityRole="button" accessibilityLabel="Reconnect">
-                  <Text style={styles.reconnectDisconnectText}>Reconnect</Text>
-                </TouchableOpacity>
-              ) : (
-                <TouchableOpacity onPress={handleStopReconnecting} style={styles.reconnectDisconnect} accessibilityRole="button" accessibilityLabel="Stop reconnecting">
-                  <Text style={styles.reconnectDisconnectText}>Disconnect</Text>
-                </TouchableOpacity>
-              )}
-            </View>
-            {connectionPhase === 'server_restarting' && shutdownReason === 'restart' && (
-              <Text style={styles.reconnectingDetail}>Graceful restart</Text>
+                {searchMatchArray.length > 0 && (
+                  <Text style={styles.searchCount}>
+                    {currentMatchIndex + 1}/{searchMatchArray.length}
+                  </Text>
+                )}
+                <HintPressable onPress={handleSearchPrev} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Previous match">
+                  <Icon name="arrowUp" size={16} color={COLORS.textSecondary} />
+                </HintPressable>
+                <HintPressable onPress={handleSearchNext} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Next match">
+                  <Icon name="arrowDown" size={16} color={COLORS.textSecondary} />
+                </HintPressable>
+                <HintPressable onPress={handleSearchClose} style={styles.searchNavButton} accessibilityRole="button" accessibilityLabel="Close search">
+                  <Icon name="close" size={16} color={COLORS.textSecondary} />
+                </HintPressable>
+              </View>
             )}
-            {connectionPhase === 'server_restarting' && !shutdownReason && (
-              <Text style={styles.reconnectingDetail}>Recovering from crash</Text>
-            )}
-            {connectionPhase === 'reconnecting' && connectionError && (
-              <Text style={styles.reconnectingDetail}>{connectionError}</Text>
-            )}
-            {/* #5699 — surface unsent queued messages so the user knows they're
-                held (and at risk if they disconnect), rather than silently lost. */}
-            {queuedMessageCount > 0 && (
-              <Text testID="reconnect-queued-count" style={styles.reconnectingDetail}>
-                {queuedMessageCount} unsent message{queuedMessageCount === 1 ? '' : 's'} queued
-              </Text>
-            )}
-          </View>
+
+            {chromeItemsNode}
+          </ScrollView>
         )}
-
-        {/* Crash banner for active session */}
-        {activeSessionHealth === 'crashed' && (
-          <View style={[styles.reconnectingBanner, styles.errorBanner]}>
-            <View style={styles.errorBannerContent}>
-              <Text style={styles.errorBannerText} numberOfLines={2}>
-                Session crashed. Delete this session to free resources.
-              </Text>
-              <HintPressable
-                onPress={() => {
-                  if (sessions.length <= 1) {
-                    Alert.alert('Cannot Delete', 'You must have at least one session.');
-                    return;
-                  }
-                  Alert.alert(
-                    'Delete Crashed Session',
-                    'This session has crashed. Delete it?',
-                    [
-                      { text: 'Cancel', style: 'cancel' },
-                      {
-                        text: 'Delete',
-                        style: 'destructive',
-                        onPress: () => { if (activeSessionId) destroySession(activeSessionId); },
-                      },
-                    ],
-                  );
-                }}
-                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                accessibilityRole="button"
-                accessibilityLabel="Delete crashed session"
-              >
-                <Icon name="close" size={14} color={COLORS.accentRed} />
-              </HintPressable>
-            </View>
-          </View>
-        )}
-
-        {/* #4879: Quiet stopped status strip for active session — surfaced
-            when the server confirms a user-initiated Stop (session_stopped
-            wire message, wired in #4868). Intentionally informational
-            rather than error-styled: this is positive feedback that the
-            Stop tap landed. Suppressed when health === 'crashed' so the
-            loud red crash banner above isn't doubled up on the unlikely
-            race where both arrive (defensive — the server only emits
-            stopped for clean exits per CliSession._handleChildClose). The
-            strip auto-clears on the next `claude_ready` (typically when
-            the operator sends another message). */}
-        {/* #7603: container-stopped banner. Third rung of the mutual-exclusion
-            ladder (crashed > container-lost > stopped): a vanished container is
-            neither a crash nor a user-initiated Stop, and stacking two banners
-            on one session reads as two separate faults. Suppressed under the
-            crash banner for the same reason the stopped strip is.
-
-            Copy is reconnect-oriented, NOT "Session crashed. Delete this
-            session." — this state recovers on its own (#7602) and the delete
-            affordance would destroy the session that is about to come back. */}
-        {activeSessionHealth !== 'crashed' && activeContainerLostAt !== null && (
-          <View
-            testID="container-lost-banner"
-            style={[styles.reconnectingBanner, styles.warningBanner]}
-          >
-            <View style={styles.errorBannerContent}>
-              <Text
-                testID="container-lost-banner-text"
-                style={styles.warningBannerText}
-                numberOfLines={2}
-              >
-                {activeContainerReattachError
-                  ? 'Container stopped — chroxy could not re-enter it. Needs attention.'
-                  : "Container stopped — this session will re-enter it automatically once it's running again."}
-              </Text>
-              <HintPressable
-                testID="container-lost-banner-dismiss"
-                onPress={() => {
-                  if (activeSessionId) dismissContainerLost(activeSessionId);
-                }}
-                // 48dp: Material's floor, which the repo prefers over the 44pt
-                // iOS minimum wherever the layout allows. The banner row has the
-                // height for it, so the visible control IS the hit area rather
-                // than an undersized box widened invisibly by hitSlop.
-                style={styles.containerLostDismiss}
-                accessibilityRole="button"
-                accessibilityLabel="Dismiss container-stopped notice"
-              >
-                <Icon name="close" size={14} color={COLORS.accentOrange} />
-              </HintPressable>
-            </View>
-          </View>
-        )}
-
-        {/* #7603: the stopped strip now also yields to the container-lost banner
-            (see the ladder note above). */}
-        {activeSessionHealth !== 'crashed' && activeContainerLostAt === null && activeSessionStoppedAt !== null && (
-          <View
-            testID="session-stopped-banner"
-            style={[styles.reconnectingBanner, styles.stoppedBanner]}
-          >
-            <View style={styles.errorBannerContent}>
-              <Text
-                testID="session-stopped-banner-text"
-                style={styles.stoppedBannerText}
-                numberOfLines={1}
-              >
-                {activeSessionStoppedCode !== null && activeSessionStoppedCode !== 0
-                  ? `Session stopped. (exit ${activeSessionStoppedCode})`
-                  : 'Session stopped.'}
-              </Text>
-            </View>
-          </View>
-        )}
-
-        {/* Server error banners: grouped, capped, Dismiss all (#9905) */}
-        <ServerErrorBanners errors={serverErrors} onDismissError={dismissServerError} />
-
-        {/* Unencrypted LAN warning */}
-        {!isEncrypted && connectionPhase === 'connected' && wsUrl?.startsWith('ws://') && (
-          <View style={styles.lanWarningBanner}>
-            <Text style={styles.lanWarningText}>
-              Unencrypted LAN connection — auth token sent in plaintext. Use a tunnel for secure remote access.
-            </Text>
-          </View>
-        )}
-
-        {/* Background session notifications */}
-        <SessionNotificationBanner />
-
-        {/* Background session progress indicators */}
-        <BackgroundSessionProgress />
-
-        {/* Stdin forwarding lost banner (#3595) — render the latched
-            `stdinForwardingDisabled` flag from session_list metadata for the
-            currently-active session. The flag persists across server restarts
-            (#3540 / #3564), so this banner appears immediately after a
-            cold-restart reconnect without needing a fresh `error` event. */}
-        <StdinDisabledBanner
-          visible={!!activeSession?.stdinForwardingDisabled}
-          sessionId={activeSessionId}
-          onRestart={handleRestartStdinSession}
-        />
-
-        {/* #5589 / #5281: observer role banner. Shows only when ANOTHER device is
-            the primary (driver) for the active session; names it (when the roster
-            resolves the id) and offers an explicit force take-over. */}
-        <ObserverBanner
-          visible={sessionRole === 'observer'}
-          sessionId={activeSessionId}
-          driverName={
-            connectedClients.find((c) => c.clientId === activePrimaryClientId)?.deviceName ?? null
-          }
-          onTakeOver={(sid) => claimPrimary(sid, { force: true })}
-        />
-
-        {/* #4075: cost-threshold soft warning banner. Server fires once per
-            session via `session_cost_threshold_crossed`; user dismissal
-            flips `dismissedAt` so the banner stays hidden for this session's
-            lifetime even though the record persists. */}
-        <CostThresholdBanner
-          visible={!!costThresholdWarning && costThresholdWarning.dismissedAt == null}
-          costUsd={costThresholdWarning?.costUsd ?? 0}
-          thresholdUsd={costThresholdWarning?.thresholdUsd ?? 0}
-          onDismiss={() => {
-            if (!activeSessionId || !costThresholdWarning) return;
-            const { sessionStates } = useConnectionStore.getState();
-            const ss = sessionStates[activeSessionId];
-            if (!ss?.costThresholdWarning) return;
-            useConnectionStore.setState({
-              sessionStates: {
-                ...sessionStates,
-                [activeSessionId]: {
-                  ...ss,
-                  costThresholdWarning: { ...ss.costThresholdWarning, dismissedAt: Date.now() },
-                },
-              },
-            });
-          }}
-        />
-
-        {/* Session timeout warning banner */}
-        {timeoutWarning && (
-          <SessionTimeoutBanner
-            remainingMs={timeoutWarning.remainingMs}
-            sessionName={timeoutWarning.sessionName}
-            onKeepAlive={() => {
-              // Switch to the warned session to make it "active" (server exempts active-viewer sessions)
-              if (timeoutWarning.sessionId && timeoutWarning.sessionId !== activeSessionId) {
-                switchSession(timeoutWarning.sessionId, { serverNotify: true });
-              }
-              dismissTimeoutWarning();
-            }}
-            onDismiss={dismissTimeoutWarning}
-          />
-        )}
-
-        {/* Pull-request and CI status */}
-        {narrow ? (
-          // #9594: on a phone the PR chip and the preview control share one row.
-          <DevPreviewBanner
-            key={activeSessionId}
-            compact
-            requests={devPreviewRequests}
-            previews={devPreviews}
-            onClose={closeDevPreview}
-            onOpen={openDevPreview}
-            leading={hasSessionCiState(prStatus) ? <SessionCiChip compact status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} /> : undefined}
-          />
-        ) : (
-          <>
-            <SessionCiChip status={prStatus} onRefresh={requestSessionPrStatus} disabled={connectionPhase !== 'connected'} />
-            {/* Dev server preview banner */}
-            <DevPreviewBanner key={activeSessionId} requests={devPreviewRequests} previews={devPreviews} onClose={closeDevPreview} onOpen={openDevPreview} />
-          </>
-        )}
-
-        {/* Web tasks panel (Claude Code Web cloud delegation) */}
-        {webTasks.length > 0 && (
-          <WebTasksPanel tasks={webTasks} webFeatures={webFeatures} onTeleport={teleportWebTask} />
-        )}
-      </ScrollView>
+      />
 
       {/* Content area — split view on tablets in landscape */}
       {!showSessionOverview && (
@@ -2320,7 +2401,8 @@ const styles = StyleSheet.create({
   modeToggle: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 8,
+    // #9906: the notices bar's hit slop reaches into this padding (no controls in it).
+    padding: MODE_ROW_PADDING,
     backgroundColor: COLORS.backgroundSecondary,
     borderBottomWidth: 1,
     borderBottomColor: COLORS.backgroundCard,
@@ -2406,7 +2488,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    padding: 8,
+    padding: MODE_ROW_PADDING,
     paddingHorizontal: 16,
     backgroundColor: COLORS.backgroundSecondary,
     borderBottomWidth: 1,

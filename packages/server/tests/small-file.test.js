@@ -1,10 +1,10 @@
 import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import * as realFs from 'node:fs'
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { readBoundedFile, readBoundedJson, SMALL_FILE_CAP } from '../src/utils/small-file.js'
+import { readBoundedFile, readBoundedJson, SMALL_FILE_CAP, writeFileAtomic } from '../src/utils/small-file.js'
 import { isIso, parseRequest, parsePostpone, isRequestFresh, REQUEST_TTL_MS } from '../src/utils/deploy-control-files.js'
 
 // #8331 — the shared reader and the shared parsing rules.
@@ -165,5 +165,69 @@ describe('the one copy of the parsing rules', () => {
     assert.equal(p({ until: '9999-12-31T00:00:00.000Z' }), null)
     assert.equal(p({ requestedAt: undefined }), null)
     assert.equal(p({ requestedAt: new Date(now + 6 * 60e3).toISOString() }), null)
+  })
+})
+
+describe('a replace refused by a briefly held file on win32 is retried (#9953)', () => {
+  const lockError = (code) => Object.assign(new Error(`${code}: rename refused`), { code, syscall: 'rename' })
+  // Refuses the first `failures` renames with `code`, then renames for real.
+  const heldFs = (code, failures) => {
+    const calls = []
+    const fs = Object.assign(Object.create(realFs), {
+      renameSync(from, to) {
+        calls.push(to)
+        if (calls.length <= failures) throw lockError(code)
+        return realFs.renameSync(from, to)
+      },
+    })
+    return { fs, calls }
+  }
+  const setup = () => {
+    const dir = mkDir()
+    const file = join(dir, 'job.json')
+    writeFileSync(file, '{"old":true}\n')
+    return { dir, file }
+  }
+
+  for (const code of ['EPERM', 'EACCES', 'EBUSY', 'EEXIST']) {
+    it(`${code} while the destination is held: the write lands once the handle closes`, () => {
+      const { dir, file } = setup()
+      const { fs, calls } = heldFs(code, 2)
+      const slept = []
+      writeFileAtomic(file, '{"new":true}\n', { fs, platform: 'win32', sleep: ms => slept.push(ms) })
+      assert.equal(readFileSync(file, 'utf8'), '{"new":true}\n')
+      assert.equal(calls.length, 3)
+      assert.deepEqual(slept, [20, 40])
+      assert.deepEqual(readdirSync(dir), ['job.json'], 'no temp file is left behind')
+    })
+  }
+
+  it('a destination that stays held fails after a bounded number of attempts and leaves no temp file', () => {
+    const { dir, file } = setup()
+    const { fs, calls } = heldFs('EPERM', Infinity)
+    const slept = []
+    assert.throws(() => writeFileAtomic(file, '{"new":true}\n', { fs, platform: 'win32', sleep: ms => slept.push(ms) }),
+      { code: 'EPERM' })
+    assert.equal(calls.length, 5)
+    assert.deepEqual(slept, [20, 40, 60, 80])
+    assert.equal(readFileSync(file, 'utf8'), '{"old":true}\n')
+    assert.deepEqual(readdirSync(dir), ['job.json'])
+  })
+
+  it('any other rename error fails at once on win32', () => {
+    const { file } = setup()
+    const { fs, calls } = heldFs('ENOSPC', Infinity)
+    assert.throws(() => writeFileAtomic(file, '{}', { fs, platform: 'win32', sleep: () => assert.fail('slept') }),
+      { code: 'ENOSPC' })
+    assert.equal(calls.length, 1)
+  })
+
+  it('outside win32 a refused rename fails at once, as before', () => {
+    const { file } = setup()
+    const { fs, calls } = heldFs('EPERM', Infinity)
+    assert.throws(() => writeFileAtomic(file, '{}', { fs, platform: 'linux', sleep: () => assert.fail('slept') }),
+      { code: 'EPERM' })
+    assert.equal(calls.length, 1)
+    assert.equal(readFileSync(file, 'utf8'), '{"old":true}\n')
   })
 })

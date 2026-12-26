@@ -1,0 +1,160 @@
+import { describe, it, afterEach } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { ClientMessageSchema, FailedRestoreActionSchema, ServerFailedRestoreActionResultSchema } from '@chroxy/protocol'
+import { SessionManager } from '../src/session-manager.js'
+import { failedRestoreHandlers } from '../src/handlers/failed-restore-handlers.js'
+import { handleSessionMessage } from '../src/ws-message-handlers.js'
+import { BOUND_DENIED_MESSAGE_TYPES } from '../src/bound-client-policy.js'
+import { PRINCIPAL_DENIED_MESSAGE_TYPES, PRINCIPAL_ALLOWED_MESSAGE_TYPES } from '../src/principal-policy.js'
+import { principalClient, hostClient, recordingCtx } from './principal-test-helpers.js'
+
+/**
+ * #9927 — `failed_restore_action` (acknowledge / discard a parked failed restore).
+ *
+ * AUTHORITY: the UNBOUND bar of `retry_failed_restore` / `delete_archived_session`.
+ * The primary token and an unbound pairing client (a linked phone) may act; a
+ * session-bound client and an agent principal may not, and each is refused both
+ * by dispatch and by the handler on its own, before anything is looked up.
+ */
+
+const handle = failedRestoreHandlers.failed_restore_action
+const PAIRED_PHONE = { id: 'phone-1', authenticated: true, isPrimaryToken: false, boundSessionId: null }
+const BOUND = { id: 'bound-1', authenticated: true, isPrimaryToken: false, boundSessionId: 'a'.repeat(32) }
+
+function stubCtx() {
+  const sent = []
+  const calls = []
+  const sessionManager = {
+    acknowledgeFailedRestores: (target) => { calls.push(['acknowledge', target]); return { ok: true, count: 2 } },
+    discardFailedRestores: (target) => { calls.push(['discard', target]); return { ok: true, count: 1, kept: 0 } },
+  }
+  return { ctx: { transport: { send: (_ws, m) => sent.push(m) }, sessions: { sessionManager } }, sent, calls }
+}
+
+describe('#9927 failed_restore_action authority', () => {
+  for (const [label, client] of [['the primary token', hostClient()], ['an unbound pairing client', PAIRED_PHONE]]) {
+    it(`${label} may acknowledge and discard`, () => {
+      const { ctx, sent, calls } = stubCtx()
+      handle({}, client, { type: 'failed_restore_action', action: 'acknowledge', all: true }, ctx)
+      handle({}, client, { type: 'failed_restore_action', action: 'discard', sessionId: 'b'.repeat(32) }, ctx)
+      assert.deepEqual(calls, [['acknowledge', { all: true }], ['discard', { sessionId: 'b'.repeat(32) }]])
+      assert.deepEqual(sent.map((m) => ServerFailedRestoreActionResultSchema.parse(m)), [
+        { type: 'failed_restore_action_result', action: 'acknowledge', ok: true, count: 2 },
+        { type: 'failed_restore_action_result', action: 'discard', sessionId: 'b'.repeat(32), ok: true, count: 1, kept: 0 },
+      ])
+    })
+  }
+
+  it('a session-bound client is refused by the handler before anything is looked up', () => {
+    const { ctx, sent, touched } = recordingCtx()
+    handle({}, BOUND, { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
+    assert.deepEqual(touched, [], 'no session manager, service or runtime read')
+    assert.equal(sent.length, 1)
+    const reply = ServerFailedRestoreActionResultSchema.parse(sent[0])
+    assert.equal(reply.ok, false)
+    assert.equal(reply.refused, true)
+    assert.equal(reply.code, 'FAILED_RESTORE_ACTION_FORBIDDEN_BOUND_CLIENT')
+  })
+
+  it('an agent principal is refused by the handler on its own (dispatch bypassed)', () => {
+    const { ctx, sent, touched } = recordingCtx()
+    handle({}, principalClient(), { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
+    assert.deepEqual(touched, [])
+    assert.equal(sent[0].code, 'FAILED_RESTORE_ACTION_FORBIDDEN_BOUND_CLIENT')
+  })
+
+  it('an agent principal is refused at dispatch, before the handler', async () => {
+    assert.equal(Object.hasOwn(PRINCIPAL_ALLOWED_MESSAGE_TYPES, 'failed_restore_action'), false)
+    assert.equal(typeof PRINCIPAL_DENIED_MESSAGE_TYPES.failed_restore_action, 'string')
+    const { ctx, sent, touched } = recordingCtx()
+    await handleSessionMessage({}, principalClient(), { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0].code, 'scope_denied')
+    assert.deepEqual(touched, [])
+  })
+
+  it('a session-bound client is refused at dispatch, before the handler', async () => {
+    assert.equal(typeof BOUND_DENIED_MESSAGE_TYPES.failed_restore_action, 'string')
+    const { ctx, sent, calls } = stubCtx()
+    await handleSessionMessage({}, BOUND, { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
+    assert.equal(sent.length, 1)
+    assert.notEqual(sent[0].type, 'failed_restore_action_result', 'the dispatch refusal, not the handler')
+    assert.deepEqual(calls, [], 'nothing acknowledged or discarded')
+  })
+
+  it('an invalid request gets one schema-valid refusal and acts on nothing', () => {
+    for (const msg of [
+      { type: 'failed_restore_action', all: true },
+      { type: 'failed_restore_action', action: 'delete', all: true },
+      { type: 'failed_restore_action', action: 'discard' },
+      { type: 'failed_restore_action', action: 'discard', all: true, sessionId: 'c'.repeat(32) },
+      { type: 'failed_restore_action', action: 'acknowledge', all: false },
+    ]) {
+      const { ctx, sent, calls } = stubCtx()
+      handle({}, PAIRED_PHONE, msg, ctx)
+      assert.deepEqual(calls, [], JSON.stringify(msg))
+      assert.equal(sent.length, 1)
+      assert.equal(ServerFailedRestoreActionResultSchema.parse(sent[0]).code, 'FAILED_RESTORE_ACTION_INVALID')
+    }
+  })
+
+  it('an over-long sessionId is rejected, not truncated into a different id, and not echoed', () => {
+    const { ctx, sent, calls } = stubCtx()
+    handle({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', sessionId: 'a'.repeat(257) }, ctx)
+    assert.deepEqual(calls, [])
+    const reply = ServerFailedRestoreActionResultSchema.parse(sent[0])
+    assert.equal(reply.code, 'FAILED_RESTORE_ACTION_INVALID')
+    assert.equal('sessionId' in reply, false)
+    // Control: the longest accepted id reaches the manager unchanged.
+    handle({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', sessionId: 'a'.repeat(256) }, ctx)
+    assert.deepEqual(calls, [['discard', { sessionId: 'a'.repeat(256) }]])
+  })
+})
+
+describe('#9927 failed_restore_action schema', () => {
+  it('accepts exactly one of sessionId or all: true', () => {
+    assert.equal(FailedRestoreActionSchema.safeParse({ type: 'failed_restore_action', action: 'acknowledge', all: true }).success, true)
+    assert.equal(ClientMessageSchema.safeParse({ type: 'failed_restore_action', action: 'discard', sessionId: 'd'.repeat(32) }).success, true)
+    assert.equal(FailedRestoreActionSchema.safeParse({ type: 'failed_restore_action', action: 'discard' }).success, false)
+    assert.equal(FailedRestoreActionSchema.safeParse({ type: 'failed_restore_action', action: 'discard', sessionId: 'x', all: true }).success, false)
+    assert.equal(FailedRestoreActionSchema.safeParse({ type: 'failed_restore_action', action: 'retry', all: true }).success, false)
+  })
+})
+
+describe('#9927 failed_restore_action end to end', () => {
+  let dir = null
+  let sm = null
+  afterEach(() => {
+    try { sm?.destroyAll() } catch { /* ignore */ }
+    if (dir) { rmSync(dir, { recursive: true, force: true }); dir = null }
+  })
+
+  it('a linked phone discards an unrecoverable failure; its transcript is in the archive', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'chroxy-9927-handler-'))
+    const statePath = join(dir, 'state.json')
+    const id = 'e'.repeat(32)
+    writeFileSync(statePath, JSON.stringify({
+      version: 1,
+      sessions: [{
+        id, name: 'Codex', provider: 'codex', cwd: '/tmp/fixture-9927', lastActivityAt: Date.now() - 25 * 60 * 60 * 1000,
+        history: [{ type: 'message', messageType: 'user_input', content: 'fixture' }],
+        failedRestore: { code: 'CODEX_NATIVE_LOCATOR_MISSING', message: 'no native locator', failureId: '1'.repeat(32) },
+      }],
+    }))
+    sm = new SessionManager({ stateFilePath: statePath, skipPreflight: true })
+    sm.restoreState()
+    const sent = []
+    const ctx = { transport: { send: (_ws, m) => sent.push(m) }, sessions: { sessionManager: sm } }
+    await handleSessionMessage({}, PAIRED_PHONE, { type: 'failed_restore_action', action: 'discard', all: true }, ctx)
+    assert.deepEqual(sent, [{ type: 'failed_restore_action_result', action: 'discard', ok: true, count: 1, kept: 0, remaining: 0 }])
+    assert.doesNotThrow(() => ServerFailedRestoreActionResultSchema.parse(sent[0]))
+    assert.deepEqual(sm.getFailedRestores(), [])
+    const [row] = sm.listArchivedSessions().sessions
+    assert.equal(row.sessionId, id)
+    const page = await sm.getArchivedSessionHistory(row.archiveId)
+    assert.equal(page.entries[0].content, 'fixture')
+  })
+})

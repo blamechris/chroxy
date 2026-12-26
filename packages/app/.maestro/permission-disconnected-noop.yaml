@@ -119,6 +119,10 @@ name: Permission tap while disconnected is a no-op (#5699)
       visible: "Connection Failed"
     commands:
       - tapOn: "^Retry$"
+# #9906: the server-down banner sits in the chrome; if a second notice joined it they
+# fold into the notices bar, so expand that first. The setup matches the bar by its id
+# and a label ending in "Collapsed" (no-op when the banner is alone or already expanded).
+- runFlow: setup/expand-session-notices.yaml
 - runFlow:
     when:
       visible:

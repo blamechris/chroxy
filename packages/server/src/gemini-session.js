@@ -466,12 +466,7 @@ export class GeminiSession extends JsonlSubprocessSession {
         const thoughtText = typeof event.content === 'string'
           ? event.content
           : (typeof event.text === 'string' ? event.text : '')
-        if (!thoughtText) break
-        if (!ctx.thinkingMessageId) {
-          ctx.thinkingMessageId = `${ctx.messageId}-thinking`
-          this.emit('stream_start', { messageId: ctx.thinkingMessageId, thinking: true })
-        }
-        this.emit('stream_delta', { messageId: ctx.thinkingMessageId, delta: thoughtText, thinking: true })
+        this._streamThinkingDelta(ctx, thoughtText)
         break
       }
 
@@ -495,6 +490,9 @@ export class GeminiSession extends JsonlSubprocessSession {
           const previous = ctx.assistantResponseText ?? ''
           ctx.assistantResponseText = previous.length + event.content.length <= MAX_DECLARATION_MESSAGE_CHARS ? previous + event.content : null
         }
+        // #9848: the reasoning before this text is complete. History records a stream
+        // when it ends, so ending it here lists the Thought row above the reply, as live.
+        this._endThinkingBlock(ctx)
         if (!ctx.didStreamStart) {
           this.emit('stream_start', { messageId: ctx.messageId })
           ctx.didStreamStart = true
@@ -505,6 +503,8 @@ export class GeminiSession extends JsonlSubprocessSession {
 
       case 'tool_use': {
         this._flushAssistantResponse(ctx)
+        // #9848: end the reasoning before its tool row, so a rebuild lists the Thought row first.
+        this._endThinkingBlock(ctx)
         this.emit('tool_start', { messageId: ctx.messageId, toolUseId: event.tool_id, tool: event.tool_name || 'unknown', input: event.parameters || {} })
         break
       }
@@ -515,12 +515,14 @@ export class GeminiSession extends JsonlSubprocessSession {
         if (!event.content || !Array.isArray(event.content)) break
         for (const block of event.content) {
           if (block.type === 'text') {
+            this._endThinkingBlock(ctx) // #9848, as for `message` above
             if (!ctx.didStreamStart) {
               this.emit('stream_start', { messageId: ctx.messageId })
               ctx.didStreamStart = true
             }
             this.emit('stream_delta', { messageId: ctx.messageId, delta: block.text || '' })
           } else if (block.type === 'tool_use') {
+            this._endThinkingBlock(ctx) // #9848, as for `tool_use` above
             const toolMessageId = `gemini-tool-${++this._messageCounter}`
             this.emit('tool_start', {
               messageId: toolMessageId,
@@ -542,11 +544,8 @@ export class GeminiSession extends JsonlSubprocessSession {
       case 'result': {
         this._flushAssistantResponse(ctx)
         ctx.didEmitResult = true
-        // Close any open stream before emitting result (provider contract)
-        if (ctx.thinkingMessageId) {
-          this.emit('stream_end', { messageId: ctx.thinkingMessageId, thinking: true })
-          ctx.thinkingMessageId = null
-        }
+        // Close any open stream before emitting result (provider contract), reasoning first.
+        this._endThinkingBlock(ctx)
         if (ctx.didStreamStart) {
           this.emit('stream_end', { messageId: ctx.messageId })
           ctx.didStreamStart = false

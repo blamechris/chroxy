@@ -150,6 +150,7 @@ export const PRINCIPAL_DENIED_MESSAGE_TYPES = Object.freeze({
   list_failed_restores: HOST_WIDE,
   retry_failed_restore: HOST_ACTION,
   get_failed_restore_history: HOST_WIDE,
+  failed_restore_action: HOST_ACTION,
 
   // -- turn control other than input/interrupt --
   cancel_queued: 'edits a human queue; not in the v1 authority tiers',
@@ -809,7 +810,7 @@ export const PRINCIPAL_OUTGOING_DENIED = Object.freeze([
   'diff_result', 'directory_listing', 'emulator_action_ack', 'emulator_status_snapshot',
   'environment_created', 'environment_destroyed', 'environment_error', 'environment_info',
   'environment_list', 'evaluate_draft_result', 'evaluator_clarify', 'evaluator_rewrite',
-  'extension_message', 'external_sessions_snapshot', 'failed_restore_history', 'failed_restores_list',
+  'extension_message', 'external_sessions_snapshot', 'failed_restore_action_result', 'failed_restore_history', 'failed_restores_list',
   'file_content', 'file_list', 'file_listing', 'folder_trust_result', 'folder_trust_state', 'git_branches_result', 'git_commit_result', 'git_create_pr_result',
   'git_repo_check_result', 'git_stage_result', 'git_status_result', 'git_unstage_result',
   'github_webhook_config', 'history_replay_end', 'history_replay_start', 'host_prune_action_ack',
@@ -1097,4 +1098,7 @@ export const PRINCIPAL_NEVER_CAPABILITIES = Object.freeze([
   { id: 'orchestration-start', capability: 'orchestration start', types: ['orchestration_run_start'], handlerPredicate: 'guardAction refuses a truthy boundSessionId and, with requirePrimary, a non-primary client', sentinelDependent: false, s2AddsRefusal: false },
   { id: 'checkpoint-restore', capability: 'checkpoint file restore', types: ['restore_checkpoint'], handlerPredicate: 'handleRestoreCheckpoint refuses isBoundClient(client), true for a principal through the principal clause (S1), with or without the sentinel', sentinelDependent: false, s2AddsRefusal: false },
   { id: 'set-model', capability: 'set_model (v1)', types: ['set_model'], handlerPredicate: 'handleSetModel resolves the session through resolveSession, which refuses isBoundClient(client) bound to another id; isBoundClient is true for a principal through the principal clause (S1), with or without the sentinel', sentinelDependent: false, s2AddsRefusal: false },
+  // #9912: the same capability reached through `input`, which is a principal's steer type
+  // (allowed at dispatch), so this row has no WebSocket type of its own, like identity rotation.
+  { id: 'set-model-typed', capability: 'a typed /model <id> in input (#9912)', types: [], handlerPredicate: 'handleInput refuses isPrincipalClient(client) through refusePrincipalHandler before the /model step; handleTypedModelCommand refuses isPrincipalClient(client) again before setModel; a /model <id> that is not exactly the session\'s model id and reaches claude-sdk or claude-cli (nativeModelCommand; not claude-tui) through sendMessage or claude-cli\'s question answer is refused there (_refuseMismatchedModelCommand)', sentinelDependent: false, s2AddsRefusal: false },
 ].map((row) => Object.freeze({ ...row, types: Object.freeze([...row.types]) })))

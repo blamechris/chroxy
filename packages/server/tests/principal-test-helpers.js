@@ -9,6 +9,7 @@
 
 import { inputHandlers } from '../src/handlers/input-handlers.js'
 import { sessionHandlers } from '../src/handlers/session-handlers.js'
+import { failedRestoreHandlers } from '../src/handlers/failed-restore-handlers.js'
 import { settingsHandlers } from '../src/handlers/settings-handlers.js'
 import { fileHandlers } from '../src/handlers/file-handlers.js'
 import { ideHandlers } from '../src/handlers/ide-handlers.js'
@@ -37,7 +38,7 @@ import { principalHandlers } from '../src/handlers/principal-handlers.js'
  * asserts this table's keys equal `registeredMessageTypes`, so it cannot drift.
  */
 export const REAL_HANDLERS = Object.freeze(Object.assign({},
-  inputHandlers, sessionHandlers, settingsHandlers, fileHandlers, ideHandlers,
+  inputHandlers, sessionHandlers, failedRestoreHandlers, settingsHandlers, fileHandlers, ideHandlers,
   conversationHandlers, checkpointHandlers, repoHandlers, featureHandlers, evaluatorHandlers,
   controlRoomHandlers, githubWebhookHandlers, summarizeHandlers, pairingHandlers, tokenHandlers,
   orchestrationHandlers, schedulerHandlers, sessionPrStatusHandlers, sessionPrThreadsHandlers,

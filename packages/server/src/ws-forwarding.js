@@ -509,7 +509,12 @@ function setupSessionForwarding(normalizer, ctx) {
   // (#2954). History stays on disk; client shows a retry affordance.
   sessionManager.on('session_restore_failed', safeForward('session_restore_failed', (payload, _failureId, meta) => {
     const bootFailure = meta?.replayed === true
-    broadcast({ type: 'session_restore_failed', ...payload }, bootFailure ? (client) => !canReceiveStartupRestoreReport(client) : undefined)
+    // #9927: a boot retry of an ACKNOWLEDGED parked failure keeps its identity and
+    // its acknowledgement, so it is not announced again (the list refresh below
+    // still runs).
+    if (meta?.acknowledged !== true) {
+      broadcast({ type: 'session_restore_failed', ...payload }, bootFailure ? (client) => !canReceiveStartupRestoreReport(client) : undefined)
+    }
     // #8861 / #8092: a session re-parked after an ASYNC start failure was already
     // in the last `session_list` (it was live when that went out), and the
     // restore-branch teardown in `_handleAsyncStartFailure` never emits

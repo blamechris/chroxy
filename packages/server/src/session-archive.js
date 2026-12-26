@@ -72,9 +72,10 @@ const gunzipAsync = promisify(gunzip)
  * disk before the state flush that drops its source.
  *
  * DOCUMENTED LIMITS. The boot paths (stale entries, the failed-restore TTL
- * prune) and `clearFailedRestore` archive SYNCHRONOUSLY, because they need the
- * outcome before they may drop the source, so a very large history stalls the
- * event loop once there. A read still `JSON.parse`s a whole record
+ * prune) and a discarded failed restore (`SessionManager._discardParked`)
+ * archive SYNCHRONOUSLY, because they need the outcome before they may drop the
+ * source, so a very large history stalls the event loop once there (a bulk
+ * discard is batched for that reason). A read still `JSON.parse`s a whole record
  * synchronously after the (asynchronous) read and inflate.
  */
 

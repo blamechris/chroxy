@@ -2474,17 +2474,62 @@ describe('input-handlers', () => {
       assert.equal(ctx._sent.length, 0, 'success sends no extra reply (dequeue mirrors via the normalizer)')
     })
 
-    it('is a silent no-op (no error) when the id is not queued', () => {
+    it('sends no error and no dequeue frame when the id is not queued, but answers with the queue snapshot (#9883)', () => {
       const sessions = new Map()
       const session = sessionWithCancel(false) // nothing matched
       sessions.set('s1', { session, name: 'S', cwd: '/tmp' })
-      const ctx = makeCtx(sessions)
+      const snapshots = []
+      const ctx = makeCtx(sessions, { sendOutgoingQueueSnapshot: createSpy((ws, sid) => { snapshots.push({ ws, sid }) }) })
       const client = makeClient({ activeSessionId: 's1' })
+      const ws = makeWs()
 
-      inputHandlers.cancel_queued(makeWs(), client, { clientMessageId: 'uin-gone' }, ctx)
+      inputHandlers.cancel_queued(ws, client, { clientMessageId: 'uin-gone' }, ctx)
 
       assert.equal(session.cancelQueuedMessage.callCount, 1)
       assert.equal(ctx._sent.length, 0, 'a stale cancel must not surface an error')
+      assert.equal(snapshots.length, 1, 'the requester is told what the queue holds')
+      assert.equal(snapshots[0].ws, ws, 'the reply goes to the requesting socket only')
+      assert.equal(snapshots[0].sid, 's1')
+      assert.equal(ctx._broadcasts.length, 0, 'nothing is broadcast to other clients')
+    })
+
+    it('answers an unknown id with the snapshot of the NAMED session, not the active one (#9883)', () => {
+      const sessions = new Map()
+      sessions.set('s1', { session: sessionWithCancel(false), name: 'A', cwd: '/tmp' })
+      sessions.set('s2', { session: sessionWithCancel(false), name: 'B', cwd: '/tmp' })
+      const sids = []
+      const ctx = makeCtx(sessions, { sendOutgoingQueueSnapshot: createSpy((ws, sid) => { sids.push(sid) }) })
+      const client = makeClient({ activeSessionId: 's1' })
+
+      inputHandlers.cancel_queued(makeWs(), client, { clientMessageId: 'gone', sessionId: 's2' }, ctx)
+
+      assert.deepEqual(sids, ['s2'])
+    })
+
+    it('sends no snapshot when the cancel removed the entry (the dequeue frame is the reply) (#9883)', () => {
+      const sessions = new Map()
+      sessions.set('s1', { session: sessionWithCancel(true), name: 'S', cwd: '/tmp' })
+      const spy = createSpy()
+      const ctx = makeCtx(sessions, { sendOutgoingQueueSnapshot: spy })
+
+      inputHandlers.cancel_queued(makeWs(), makeClient({ activeSessionId: 's1' }), { clientMessageId: 'uin-2' }, ctx)
+
+      assert.equal(spy.callCount, 0)
+    })
+
+    it('sends no snapshot for a session the client is not bound to (#9883)', () => {
+      const sessions = new Map()
+      sessions.set('bound-id', { session: sessionWithCancel(false), name: 'Bound', cwd: '/tmp' })
+      sessions.set('other-id', { session: sessionWithCancel(false), name: 'Other', cwd: '/tmp' })
+      const spy = createSpy()
+      const ctx = makeCtx(sessions, { sendOutgoingQueueSnapshot: spy })
+      const client = makeClient({ boundSessionId: 'bound-id' })
+
+      inputHandlers.cancel_queued(makeWs(), client, { clientMessageId: 'x', sessionId: 'other-id' }, ctx)
+      inputHandlers.cancel_queued(makeWs(), client, { clientMessageId: 'x', sessionId: 'ghost' }, ctx)
+
+      assert.equal(spy.callCount, 0, 'neither confirms nor denies queued messages in a session the client cannot act on')
+      assert.equal(sessions.get('other-id').session.cancelQueuedMessage.callCount, 0)
     })
 
     it('sends SESSION_TOKEN_MISMATCH when bound to a different session', () => {

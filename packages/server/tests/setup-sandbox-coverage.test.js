@@ -49,7 +49,7 @@ import {
   openSync as namedOpenSync,
   constants as fsConstants,
 } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+import { tmpdir } from 'node:os'
 import { pathToFileURL } from 'node:url'
 import { join, sep } from 'node:path'
 
@@ -57,7 +57,9 @@ import { join, sep } from 'node:path'
 // harness ran, not re-derived. `--import ./tests/_setup.mjs` has already
 // evaluated it, so this import is a registry cache hit and installs nothing a
 // second time (proven below: a re-run would report `already-guarded` skips).
-import { SANDBOX_INSTALLED, SANDBOX_SKIPPED } from './_setup.mjs'
+// #9922: probes target the REAL home _setup.mjs recorded (SPAWN_HOME_REAL);
+// os.homedir() is this process's isolated test home.
+import { SANDBOX_INSTALLED, SANDBOX_SKIPPED, SPAWN_HOME_REAL } from './_setup.mjs'
 import {
   FS_PATH_MUTATORS,
   FS_STREAM_MUTATORS,
@@ -74,12 +76,12 @@ import {
 // A dedicated root under the REAL protected tree. Nothing below it is ever
 // created by a PASSING run — the guard throws before the syscall — and the last
 // suite asserts that a failing one created nothing either.
-const PROBE_ROOT = join(homedir(), '.chroxy', `__chroxy-sandbox-coverage-${process.pid}`)
+const PROBE_ROOT = join(SPAWN_HOME_REAL, '.chroxy', `__chroxy-sandbox-coverage-${process.pid}`)
 const protectedPath = join(PROBE_ROOT, 'd', 'probe.tmp')
 // The OTHER protected root. `_setup.mjs` hands the guard both, and until this
 // existed every probe aimed at `.chroxy` — so shrinking `protectedRoots` to one
 // entry was an unobserved change.
-const claudeProbe = join(homedir(), '.claude', `__chroxy-sandbox-coverage-${process.pid}`, 'probe.tmp')
+const claudeProbe = join(SPAWN_HOME_REAL, '.claude', `__chroxy-sandbox-coverage-${process.pid}`, 'probe.tmp')
 const spare = join(tmpdir(), `chroxy-sandbox-coverage-${process.pid}`, 'spare.tmp')
 const absentSource = join(tmpdir(), `chroxy-sandbox-coverage-absent-${process.pid}`)
 
@@ -92,7 +94,7 @@ function removeProbeRoot () {
   process.env.CHROXY_TEST_ALLOW_REAL_HOME_WRITES = '1'
   try {
     namedRmSync(PROBE_ROOT, { recursive: true, force: true })
-    namedRmSync(join(homedir(), '.claude', `__chroxy-sandbox-coverage-${process.pid}`), { recursive: true, force: true })
+    namedRmSync(join(SPAWN_HOME_REAL, '.claude', `__chroxy-sandbox-coverage-${process.pid}`), { recursive: true, force: true })
   } finally {
     if (prev === undefined) delete process.env.CHROXY_TEST_ALLOW_REAL_HOME_WRITES
     else process.env.CHROXY_TEST_ALLOW_REAL_HOME_WRITES = prev
@@ -533,7 +535,7 @@ describe('write sandbox: controls (#7267)', () => {
     // on the source before it touches the destination (measured), so a failing
     // run is inert.
     assert.strictEqual(
-      probeSyncLocal(() => namedRenameSync(absentSource, join(homedir(), '.claude.json'))),
+      probeSyncLocal(() => namedRenameSync(absentSource, join(SPAWN_HOME_REAL, '.claude.json'))),
       'CHROXY_TEST_SANDBOX',
       'byok-mcp-config writes ~/.claude.json; the guard must refuse it.',
     )
@@ -566,7 +568,7 @@ describe('write sandbox: controls (#7267)', () => {
     assert.strictEqual(probeSyncLocal(() => namedOpenSync(protectedPath, 'r')), 'ENOENT')
     // A read that reaches the real fs and is refused BY THE KERNEL, not by us.
     assert.strictEqual(
-      probeSyncLocal(() => fsNamespace.readFileSync(join(homedir(), '.chroxy', 'no-such-file'), 'utf8')),
+      probeSyncLocal(() => fsNamespace.readFileSync(join(SPAWN_HOME_REAL, '.chroxy', 'no-such-file'), 'utf8')),
       'ENOENT',
     )
   })
@@ -579,7 +581,7 @@ describe('write sandbox: the probes created nothing under the real home (#7267)'
   // directory there — through an armed sandbox — while every other probe in
   // this file is safe by construction. This assertion runs last on purpose.
   test('no probe root exists under ~/.chroxy or ~/.claude', () => {
-    const roots = [PROBE_ROOT, join(homedir(), '.claude', `__chroxy-sandbox-coverage-${process.pid}`)]
+    const roots = [PROBE_ROOT, join(SPAWN_HOME_REAL, '.claude', `__chroxy-sandbox-coverage-${process.pid}`)]
     const leaked = roots.some((r) => namedExistsSync(r))
     if (leaked) removeProbeRoot()
     assert.strictEqual(

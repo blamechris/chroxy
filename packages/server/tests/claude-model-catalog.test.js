@@ -60,6 +60,8 @@ describe('claude-model-catalog (#6201 OCP characterization)', () => {
       'claude-opus-4-8[1m]',
       'claude-opus-5-5',
       'claude-opus-5-5[1m]',
+      'claude-opus-5-6',
+      'claude-opus-5-6[1m]',
       'claude-sonnet-4-6',
       'claude-sonnet-5-5',
       'claude-sonnet-5-5[1m]',
@@ -96,6 +98,7 @@ describe('claude-model-catalog (#6201 OCP characterization)', () => {
       { id: 'haiku', label: 'Haiku', fullId: 'claude-haiku-4-5', contextWindow: 200_000 },
       { id: 'sonnet-5-5', label: 'Sonnet 5.5', fullId: 'claude-sonnet-5-5', contextWindow: 1_000_000 },
       { id: 'opus-5-5', label: 'Opus 5.5', fullId: 'claude-opus-5-5', contextWindow: 1_000_000 },
+      { id: 'opus-5-6', label: 'Opus 5.6', fullId: 'claude-opus-5-6', contextWindow: 1_000_000 },
       { id: 'fable-5-1', label: 'Fable 5.1', fullId: 'claude-fable-5-1', contextWindow: 1_000_000 },
       { id: 'haiku-5-5', label: 'Haiku 5.5', fullId: 'claude-haiku-5-5', contextWindow: 1_000_000 },
     ])
@@ -110,7 +113,7 @@ describe('claude-model-catalog (#6201 OCP characterization)', () => {
     })
 
     it('resolves a bare family alias to the newest generation of that family (#8701)', () => {
-      assert.equal(resolvePricingKey('opus'), 'claude-opus-5-5')
+      assert.equal(resolvePricingKey('opus'), 'claude-opus-5-6')
       assert.equal(resolvePricingKey('haiku'), 'claude-haiku-5-5')
     })
 
@@ -125,7 +128,7 @@ describe('claude-model-catalog (#6201 OCP characterization)', () => {
 
     it('re-attaches [1m] so the longContext premium entry wins (#4105/#4107)', () => {
       // short-form + [1m], dated + [1m], and verbatim + [1m] all reach the premium key.
-      assert.equal(resolvePricingKey('opus[1m]'), 'claude-opus-5-5[1m]')
+      assert.equal(resolvePricingKey('opus[1m]'), 'claude-opus-5-6[1m]')
       assert.equal(resolvePricingKey('claude-opus-4-8-20251201[1m]'), 'claude-opus-4-8[1m]')
       assert.equal(resolvePricingKey('claude-opus-4-8[1m]'), 'claude-opus-4-8[1m]')
     })

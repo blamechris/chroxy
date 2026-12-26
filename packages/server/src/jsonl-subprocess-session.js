@@ -50,6 +50,12 @@ const log = createLogger('jsonl-subprocess-session')
  *     didEmitResult: bool,   // has the stream produced a `result` event?
  *     proc: ChildProcess,    // the spawned child, exposed for rare edge cases
  *   }
+ *
+ * Reasoning (#9848): a subclass that streams thoughts uses BaseSession's
+ * `_streamThinkingDelta(ctx, text)` and calls `_endThinkingBlock(ctx)` before
+ * each tool event and before reply text (history records a stream when it
+ * ends, so this keeps a rebuild in the live order). Close ends any block left
+ * open; the helper is a no-op when none is.
  */
 
 const DEFAULT_STDERR_CAP = 1024
@@ -489,10 +495,8 @@ export class JsonlSubprocessSession extends BaseSession {
       // Mirrors CliSession._handleChildClose (#4602).
       const wasIntentionalStop = this._consumeIntentionalStop()
       if (this._destroying) return
-      if (ctx.thinkingMessageId) {
-        this.emit('stream_end', { messageId: ctx.thinkingMessageId, thinking: true })
-        ctx.thinkingMessageId = null
-      }
+      // Reasoning first: history records a stream when it ends (#9821 / #9848).
+      this._endThinkingBlock(ctx)
       if (ctx.didStreamStart) {
         this.emit('stream_end', { messageId: ctx.messageId })
         ctx.didStreamStart = false

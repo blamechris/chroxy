@@ -278,6 +278,11 @@ export class SdkSession extends BaseSession {
   // model ids + the shared models registry). Docker subclasses inherit it.
   static claudeFamily = true
 
+  // #9912: runs Claude Code, which treats a `/model <id>` prompt as a local
+  // switch for one process. The input handler applies it to the session instead
+  // (model-command.js). Docker subclasses inherit it.
+  static nativeModelCommand = true
+
   static get customizationDescriptor() {
     return CLAUDE_SDK_CUSTOMIZATION
   }
@@ -1162,6 +1167,15 @@ export class SdkSession extends BaseSession {
   }
 
   /**
+   * #9912: a turn whose result cleared busy can still be draining (#8321); the
+   * next send queues behind it, so it counts as pending turn work too.
+   * @returns {boolean}
+   */
+  hasTurnWorkPending() {
+    return !!this._drainingTurn || super.hasTurnWorkPending()
+  }
+
+  /**
    * Send a message to Claude via the Agent SDK.
    * Each call creates a new query() with resume to maintain conversation.
    */
@@ -1222,6 +1236,15 @@ export class SdkSession extends BaseSession {
       return
     }
 
+    // #9912: Claude Code runs a `/model <id>` prompt as a local switch for this
+    // query's process only, and the next turn starts with `--model` = the
+    // session's model again. One that names another model is refused here, from
+    // every route (BaseSession._refuseMismatchedModelCommand).
+    // Checked on the prompt as given AND as the transforms rewrite it (computed
+    // once here and reused below), so "um /model x" cannot become "/model x.".
+    const transformedForSend = this._transformPrompt(prompt, sendOptions)
+    if (this._refuseMismatchedModelCommand(prompt, sendOptions, { transformed: transformedForSend })) return
+
     // #8321: a previous turn's query may still be draining after its result
     // cleared busy. A follow-up then waits in the same outgoing queue and is
     // flushed by that turn's `finally`, so one query() runs at a time.
@@ -1241,16 +1264,9 @@ export class SdkSession extends BaseSession {
       return
     }
 
-    // Apply message transforms if configured
-    let transformedPrompt = prompt
-    if (this._transformPipeline.hasTransforms && typeof prompt === 'string') {
-      transformedPrompt = this._transformPipeline.apply(prompt, {
-        cwd: this.cwd,
-        model: this.model,
-        isVoiceInput: !!sendOptions.isVoice,
-        platform: process.platform,
-      })
-    }
+    // Message transforms, computed once at the top: the text the #9912
+    // backstop checked is the text written.
+    let transformedPrompt = transformedForSend
 
     this._isBusy = true
     // The project-settings decision for this turn, taken before any query state is

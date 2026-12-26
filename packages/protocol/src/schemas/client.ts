@@ -1862,6 +1862,33 @@ export const GetFailedRestoreHistorySchema = z.object({
   limit: z.number().int().min(1).max(100).optional(),
 })
 
+// #9927: act on parked failed restores so they stop being announced on every
+// connect. Exactly one of `sessionId` (that parked entry) or `all: true`.
+//   - `acknowledge`: the failure stays parked (Control Room still lists it, Retry
+//     and the history read still work) but is no longer announced on connect or
+//     counted in the startup restore report. Per failure: a later failure of the
+//     same session (a Retry that fails again) is announced again. `all: true`
+//     acknowledges every parked failure.
+//   - `discard`: archive the preserved history (it stays readable in the session
+//     archive) and drop the parked entry. An entry with history is dropped only
+//     once the archive holds a copy of it (kept when the write fails, archiving is
+//     off, or the history is over the archive's size cap). `all: true` discards
+//     only failures that can never succeed (no native resume locator), a bounded
+//     batch per call (`remaining` in the result). An entry with a preserved
+//     worktree is kept, never discarded.
+// AUTHORITY: the UNBOUND bar, the same as `retry_failed_restore` and
+// `delete_archived_session`. Pairing-bound clients are refused (a degraded
+// `failed_restore_action_result` with `refused: true`) before any lookup.
+export const FailedRestoreActionSchema = z.object({
+  type: z.literal('failed_restore_action'),
+  action: z.enum(['acknowledge', 'discard']),
+  sessionId: z.string().min(1).max(256).optional(),
+  all: z.boolean().optional(),
+}).refine(
+  (m) => (m.sessionId !== undefined) !== (m.all === true),
+  { message: 'failed_restore_action requires exactly one of sessionId or all: true' },
+)
+
 // Provider-neutral session archive (the generalisation of #8860's failed-restore
 // reader to EVERY ended session). The history chroxy holds for a session that
 // left the live set is kept as a compressed record; these three requests list,
@@ -2539,6 +2566,7 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   ListFailedRestoresSchema,
   RetryFailedRestoreSchema,
   GetFailedRestoreHistorySchema,
+  FailedRestoreActionSchema,
   ListArchivedSessionsSchema,
   GetArchivedSessionHistorySchema,
   DeleteArchivedSessionSchema,

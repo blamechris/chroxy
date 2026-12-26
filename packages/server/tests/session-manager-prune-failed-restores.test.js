@@ -24,7 +24,7 @@ registerProvider('test-noop-7627', Noop7627)
 /**
  * Swarm-audit leak fix: a session that chronically fails to restore re-fails +
  * re-persists on every boot, so _failedRestores + session-state.json grow
- * without bound (clearFailedRestore was only called on a user retry/dismiss).
+ * without bound (an entry otherwise left only on a user retry/dismiss).
  * _pruneStaleFailedRestores drops entries inactive past the TTL — conservatively
  * (recent + timestamp-less entries are kept).
  */
@@ -436,8 +436,7 @@ describe('#8858 a parked failed restore survives the 24h staleness filter', () =
   it('Dismiss removes the re-registered entry from disk for good', () => {
     const statePath = parkThenAge({ ageMs: 25 * HOUR })
     reboot(statePath)
-    assert.equal(sm.clearFailedRestore(ID), true)
-    sm._flushPersist()
+    assert.deepEqual(sm.discardFailedRestores({ sessionId: ID }), { ok: true, count: 1, kept: 0 })
     assert.equal(JSON.parse(readFileSync(statePath, 'utf-8')).sessions.length, 0)
   })
 

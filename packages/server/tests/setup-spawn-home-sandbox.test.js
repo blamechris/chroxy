@@ -13,9 +13,9 @@
  * This is the same #4633 harm arriving by a route the fs sandbox cannot cover
  * (issue #7269 provenance: adversarial review of #7266).
  *
- * `_setup.mjs` deliberately does NOT override `process.env.HOME` for the test
- * PROCESS itself (see its header, and the #7269 issue body's own "Suggested
- * fix" section) — several existing tests pass real `homedir()`/`process.env.HOME`
+ * `_setup.mjs` did NOT override `process.env.HOME` for the test PROCESS itself
+ * when this was written (#9922 later made it; this file puts the ambient value
+ * back so it still tests the launcher layer on its own) — several existing tests pass real `homedir()`/`process.env.HOME`
  * to validation helpers that compare against the live `os.homedir()`
  * (`spawn-env.test.js`, `codex-session-env.test.js`, `gemini-session-env.test.js`
  * all assert `env.HOME` against a value THEY set via `withEnv`/`process.env.HOME`
@@ -53,7 +53,14 @@ import {
   SPAWN_LAUNCHERS,
   SPAWN_EXEMPTIONS,
   SPAWN_HOME_MARKER,
+  computeOverrideEnv,
 } from '../../../scripts/lib/test-spawn-home-sandbox.mjs'
+import { useAmbientHome } from './helpers/ambient-home.js'
+
+// #9922: _setup.mjs now makes the isolated dir this process's home too. Put the
+// developer's ambient HOME/USERPROFILE back so an inherited env carries the real
+// home and every case below exercises the launcher redirect, as before.
+useAmbientHome()
 
 const execFileAsync = promisify(execFile)
 const execAsync = promisify(exec)
@@ -363,12 +370,11 @@ describe('spawn-home sandbox: a spawned child does not see the real home (#7269)
   })
 
   it('never touches process.env.HOME in THIS process (the in-process guard still targets the real home)', () => {
-    // The #7269 issue's own "Suggested fix" section warns that a process-wide
-    // HOME override breaks tests that compare against the live os.homedir() —
-    // and _setup.mjs's header says the same. This sandbox works at the
-    // child_process boundary instead, so the variable THIS platform's
-    // os.homedir() actually reads (HOME on POSIX, USERPROFILE on win32) must
-    // be exactly what it always was.
+    // This sandbox works at the child_process boundary: after every spawn
+    // above, the variable THIS platform's os.homedir() reads (HOME on POSIX,
+    // USERPROFILE on win32) must still be the ambient value this file put back
+    // (useAmbientHome). _setup.mjs's own process-wide override (#9922) is a
+    // separate layer, pinned by setup-isolated-home.test.js.
     const homeVar = process.platform === 'win32' ? 'USERPROFILE' : 'HOME'
     assert.equal(process.env[homeVar], SPAWN_HOME_REAL)
     assert.equal(homedir(), SPAWN_HOME_REAL)
@@ -460,5 +466,86 @@ describe('spawn-home sandbox: category coverage (#7269)', () => {
         `${name} was skipped for an unexpected reason: ${reason}`,
       )
     }
+  })
+})
+
+describe('computeOverrideEnv with win32 inputs (#9922)', () => {
+  // Since #9922 the ambient USERPROFILE of a test process is its isolated test
+  // home, not the real profile. Pure-function cases, spelled as a Windows
+  // runner sees them; nothing here reads the platform.
+  const REAL = 'C:\\Users\\runneradmin'
+  const ISOLATED = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\chroxy-test-home-a1'
+  const FAKE = 'C:\\Users\\RUNNER~1\\AppData\\Local\\Temp\\fixture-home-b2'
+  const base = { realHome: [REAL], isolatedHome: ISOLATED, processHome: ISOLATED }
+
+  it('{ ...process.env, HOME: fake } with USERPROFILE still the test home: USERPROFILE follows the fake HOME', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { PATH: 'C:\\bin', HOME: FAKE, USERPROFILE: ISOLATED } })
+    assert.ok(env, 'returned null: the child would see os.homedir() === the parent test home, not the fake one')
+    assert.equal(env.HOME, FAKE)
+    assert.equal(env.USERPROFILE, FAKE)
+  })
+
+  it('a caller HOME with USERPROFILE unset gets USERPROFILE too', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { PATH: 'C:\\bin', HOME: FAKE } })
+    assert.equal(env.USERPROFILE, FAKE)
+  })
+
+  it('a caller HOME with USERPROFILE still the real profile still mirrors (the #7946 case)', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { HOME: FAKE, USERPROFILE: REAL } })
+    assert.equal(env.USERPROFILE, FAKE)
+  })
+
+  it('a USERPROFILE the caller chose is left alone', () => {
+    const chosen = 'C:\\fixtures\\profile'
+    assert.equal(computeOverrideEnv({ ...base, existingEnv: { HOME: FAKE, USERPROFILE: chosen } }), null)
+    assert.equal(computeOverrideEnv({ ...base, existingEnv: { HOME: FAKE, USERPROFILE: FAKE } }), null)
+  })
+
+  it('a real HOME (any member of the real-home list) is redirected, USERPROFILE with it', () => {
+    const second = 'C:\\Users\\dev'
+    for (const home of [REAL, second]) {
+      const env = computeOverrideEnv({ ...base, realHome: [REAL, second], existingEnv: { HOME: home, USERPROFILE: home } })
+      assert.equal(env.HOME, ISOLATED)
+      assert.equal(env.USERPROFILE, ISOLATED)
+    }
+  })
+
+  it("an empty HOME is redirected, not treated as the caller's isolation", () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { HOME: '', USERPROFILE: REAL } })
+    assert.equal(env.HOME, ISOLATED)
+    assert.equal(env.USERPROFILE, ISOLATED)
+  })
+})
+
+describe('computeOverrideEnv hands a redirected child the real home (#9922)', () => {
+  const REAL = '/home/dev'
+  const ISOLATED = '/tmp/chroxy-test-home-a1'
+  const base = { realHome: [REAL, '/home/account'], isolatedHome: ISOLATED, processHome: ISOLATED }
+
+  it('an explicit { PATH, HOME: real } env gets CHROXY_TEST_REAL_HOME with the redirect', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { PATH: '/bin', HOME: REAL } })
+    assert.equal(env.HOME, ISOLATED)
+    assert.equal(env.CHROXY_TEST_REAL_HOME, REAL)
+  })
+
+  it('an explicit { PATH, HOME: fake } env gets it with the USERPROFILE alignment', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { PATH: '/bin', HOME: '/tmp/fake' } })
+    assert.equal(env.HOME, '/tmp/fake')
+    assert.equal(env.CHROXY_TEST_REAL_HOME, REAL)
+  })
+
+  it('a value the env already carries is kept', () => {
+    const env = computeOverrideEnv({ ...base, existingEnv: { HOME: REAL, CHROXY_TEST_REAL_HOME: '/home/other' } })
+    assert.equal(env.CHROXY_TEST_REAL_HOME, '/home/other')
+  })
+
+  it('a live child spawned with an explicit { PATH, HOME } env receives the recorded real home', () => {
+    const r = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.env.CHROXY_TEST_REAL_HOME))'], {
+      // SystemRoot only so node.exe starts on win32; it carries no home.
+      env: { PATH: process.env.PATH, HOME: SPAWN_HOME_REAL, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}) },
+      encoding: 'utf8',
+    })
+    assert.equal(r.status, 0, r.stderr)
+    assert.equal(r.stdout, SPAWN_HOME_REAL)
   })
 })

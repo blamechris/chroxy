@@ -241,9 +241,13 @@ describe('SessionOverview component', () => {
   })
 
   test('reads multiple slices from useConnectionStore', () => {
-    expect(sessionOverviewSrc).toMatch(/useConnectionStore\(.*sessions/)
+    // #9926: the list reads only the shallow-compared sort inputs and each card
+    // its own session; a whole-`sessionStates` subscription re-rendered the
+    // list on every stream delta (behaviour: SessionOverview.stableOrder.test.tsx).
+    expect(sessionOverviewSrc).toMatch(/useConnectionStore\(useShallow\(selectSortTuples\)\)/)
+    expect(sessionOverviewSrc).toMatch(/useConnectionStore\(useShallow\(\(s: ConnectionState\) => selectCardView\(s, sessionId\)\)\)/)
     expect(sessionOverviewSrc).toMatch(/useConnectionStore\(.*activeSessionId/)
-    expect(sessionOverviewSrc).toMatch(/useConnectionStore\(.*sessionStates/)
+    expect(sessionOverviewSrc).not.toMatch(/useConnectionStore\(\(s\) => s\.sessionStates\)/)
     expect(sessionOverviewSrc).toMatch(/useConnectionStore\(.*switchSession/)
     expect(sessionOverviewSrc).toMatch(/useConnectionStore\(.*destroySession/)
     expect(sessionOverviewSrc).toMatch(/useConnectionStore\(.*renameSession/)
@@ -266,7 +270,7 @@ describe('SessionOverview component', () => {
   test('defines SessionCard sub-component with accessibility', () => {
     expect(sessionOverviewSrc).toMatch(/function\s+SessionCard/)
     expect(sessionOverviewSrc).toMatch(/accessibilityRole="button"/)
-    expect(sessionOverviewSrc).toMatch(/accessibilityLabel=\{`Session \$\{session\.name\}/)
+    expect(sessionOverviewSrc).toMatch(/accessibilityLabel=\{`Session \$\{view\.name\}/)
   })
 
   test('exports getSessionStatus helper for status classification', () => {
@@ -290,7 +294,8 @@ describe('SessionOverview component', () => {
 
   test('sorts sessions by status priority', () => {
     expect(sessionOverviewSrc).toMatch(/STATUS_PRIORITY/)
-    expect(sessionOverviewSrc).toMatch(/sorted\.map/)
+    // #9926: sorted once on open and kept stable (mergeStableOrder), not on every render.
+    expect(sessionOverviewSrc).toMatch(/order\.map/)
   })
 
   test('shows cost and budget in header', () => {

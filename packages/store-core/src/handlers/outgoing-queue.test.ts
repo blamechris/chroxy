@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import {
   handleMessageQueued,
   handleMessageDequeued,
+  handleOutgoingQueueSnapshot,
   handleResultQueueReconcile,
   enqueueOptimisticQueuedMessage,
   removeQueuedMessage,
@@ -427,5 +428,26 @@ describe('handleResultQueueReconcile — end-to-end wire contract (#6819)', () =
     // A finite queueLength (including zero) must parse and round-trip untouched.
     const parsed = ServerResultSchema.parse({ type: 'result', sessionId: 's1', queueLength: 0 })
     expect(parsed.queueLength).toBe(0)
+  })
+})
+
+describe('handleOutgoingQueueSnapshot — the reply to a cancel the daemon cannot match (#9883)', () => {
+  it('drops a confirmed entry the daemon no longer holds, and keeps the ones it does', () => {
+    const b = handleOutgoingQueueSnapshot(
+      { sessionId: 's1', queuedClientMessageIds: ['m2'], queueLength: 1, recentlyDequeued: [] },
+      's1',
+    )
+    expect(b).not.toBeNull()
+    const next = b!.applyTo([confirmed('m1', 'gone'), confirmed('m2', 'still queued')]).queuedMessages
+    expect(next.map((m) => m.clientMessageId)).toEqual(['m2'])
+  })
+
+  it('a record of a flush removes the entry the same way (the message was sent, not cancelled)', () => {
+    const b = handleOutgoingQueueSnapshot(
+      { sessionId: 's1', queuedClientMessageIds: [], queueLength: 0, recentlyDequeued: [{ clientMessageId: 'm1', reason: 'flush' }] },
+      's1',
+    )
+    expect(b!.applyTo([confirmed('m1', 'sent')]).queuedMessages).toEqual([])
+    expect(b!.reconcileMessages).toBeUndefined() // no bubble is removed for a flush
   })
 })

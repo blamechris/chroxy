@@ -16,6 +16,7 @@ import {
   MAX_TRANSCRIPT_BYTES,
   MAX_MESSAGES,
   promptPreview,
+  stripInjectedBlocks,
 } from '../src/jsonl-reader.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
 
@@ -963,6 +964,152 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
       assert.equal(promptPreview({ type: 'assistant', message: { content: 'hi' } }), null)
       assert.equal(promptPreview({ type: 'user' }), null)
       assert.equal(promptPreview(null), null)
+    })
+
+    describe('what the person typed, not wrappers or injected sections (#9923)', () => {
+      const SKILLS = '# User skills\nThe following skills are available for use:\n- a: does a\n- b: does b'
+      const cases = [
+        // [name, content, expected]
+        ['paste only: tags dropped, pasted text kept', '<pasted_content id="2ab6"> Review this diff</pasted_content>', 'Review this diff'],
+        ['paste only, second issue example', '<pasted_content id="0e1a">Q: why?\nA: because</pasted_content>', 'Q: why?\nA: because'],
+        ['typed text before a short lead is joined with the paste', 'Fix this: <pasted_content id="1">stack trace here</pasted_content>', 'Fix this: stack trace here'],
+        ['short outside text is joined with the paste (review example)', 'fix <pasted_content id=1>Traceback: TypeError in parser.js line 4</pasted_content>', 'fix Traceback: TypeError in parser.js line 4'],
+        ['outside of exactly 12 characters wins alone', '123456789012 <pasted_content id="1">PASTE</pasted_content>', '123456789012'],
+        ['outside of 11 characters is joined', '12345678901 <pasted_content id="1">PASTE</pasted_content>', '12345678901 PASTE'],
+        ['punctuation-only outside text is joined however long', '................ <pasted_content id="1">PASTE</pasted_content>', '................ PASTE'],
+        ['long typed text around the paste wins', 'Please look <pasted_content id="1">TRACE</pasted_content> at this', 'Please look at this'],
+        ['attributes in any order', '<pasted_content kind="text" id="9" >body</pasted_content>', 'body'],
+        ['no attributes', '<pasted_content>body</pasted_content>', 'body'],
+        ['multiple pastes only', '<pasted_content id="1">one</pasted_content>\n<pasted_content id="2">two</pasted_content>', 'one two'],
+        ['nested pastes', '<pasted_content id="1">outer <pasted_content id="2">inner</pasted_content> tail</pasted_content>', 'outer inner tail'],
+        ['an opener with no close is plain text', '<pasted_content id="1">never closed', '<pasted_content id="1">never closed'],
+        ['prose mention in backticks keeps the title (review example)', 'why does `<pasted_content>` appear in my title?', 'why does `<pasted_content>` appear in my title?'],
+        ['prose mention keeps the words after it (review example)', 'explain <pasted_content> tag', 'explain <pasted_content> tag'],
+        ['a stray closing tag is left alone', 'Hello</pasted_content> there', 'Hello</pasted_content> there'],
+        ['an unclosed opener beside a closed pair: its token is cut, the pair unwraps', '<pasted_content id="1">a <pasted_content id="2">inner</pasted_content>', 'a inner'],
+        ['a close tag inside pasted text ends that paste', '<pasted_content id="1">one</pasted_content> then </pasted_content> more', 'then more one'],
+        ['mixed-case tag is left untouched', '<Pasted_Content id="1">hi</Pasted_Content>', '<Pasted_Content id="1">hi</Pasted_Content>'],
+        // Known limitation: an attribute value containing `>` ends the opener early.
+        ['attribute value containing > ends the opener early (documented limitation)', '<pasted_content t="a>b">body</pasted_content>', 'b">body'],
+        ['empty paste is nothing', '<pasted_content id="1"></pasted_content>', null],
+        ['CRLF normalised', '<pasted_content id="1">a\r\nb</pasted_content>', 'a\nb'],
+        ['paste inside an injected block is removed with it', '<system-reminder><pasted_content>x</pasted_content></system-reminder>', null],
+        ['HTML-like text that is not the wrapper is left alone', 'use <pasted_contents> and <div id="x">hi</div>', 'use <pasted_contents> and <div id="x">hi</div>'],
+        ['near-miss tag name is left alone', '<pasted_content_x id="1">hi</pasted_content_x>', '<pasted_content_x id="1">hi</pasted_content_x>'],
+        ['tag-like text with no closing > is left alone', 'a <pasted_content id="1" b', 'a <pasted_content id="1" b'],
+        ['skills listing is skipped', SKILLS, null],
+        ['skills listing with CRLF is skipped', SKILLS.replace(/\n/g, '\r\n'), null],
+        ['AGENTS.md section is skipped', '# AGENTS.md instructions for /x\n\nbe nice', null],
+        ['skills section then the person\'s words in one turn', SKILLS + '\n\nPlease fix my login bug', 'Please fix my login bug'],
+        ['skills listing with a blank line inside is skipped', '# User skills\nThe following skills are available:\n\n- a: does a\n- b: does b', null],
+        ['skills listing with an indented continuation after a blank line is skipped', '# User skills\nThe following skills are available:\n- a: does a\n\n  more of a\n- b: does b', null],
+        ['skills listing with nested headings and paragraphs is skipped', '# User skills\nThe following skills are available:\n\n## Skill: one\n\nDoes the first thing.\n\n## Skill: two\n\nDoes the second thing.\n\n1. step\n2. step', null],
+        ['skills listing with a blank line, then typed words', '# User skills\nThe following skills are available:\n\n- a: does a\n- b: does b\n\nPlease fix my login bug', 'Please fix my login bug'],
+        ['skills listing with headings, then typed words', '# User skills\nThe following skills are available:\n\n## Skill: one\n\nDoes the first thing.\n\nPlease fix my login bug', 'Please fix my login bug'],
+        ['skills section then words, CRLF', (SKILLS + '\n\nPlease fix my login bug').replace(/\n/g, '\r\n'), 'Please fix my login bug'],
+        ['skills section then a paste', SKILLS + '\n\n<pasted_content id="1">Traceback: boom in parser.js</pasted_content>', 'Traceback: boom in parser.js'],
+        ['AGENTS.md section with words after a blank line is still skipped whole', '# AGENTS.md instructions for /x\n\nbe nice\n\nand then me', null],
+        ['an injected block after the skills section is stripped first', SKILLS + '\n\n<system-reminder>x</system-reminder>', null],
+        ['a user heading that merely starts similarly is kept', '# User skills matrix for my team', '# User skills matrix for my team'],
+        ['an ordinary user heading is kept', '# My plan\nstep one', '# My plan\nstep one'],
+        ['a skills heading mid-text is kept', 'see\n# User skills\nThe following', 'see\n# User skills\nThe following'],
+      ]
+      for (const [name, content, expected] of cases) {
+        it(name, () => assert.equal(promptPreview(user(content)), expected))
+      }
+
+      it('a stray closing tag next to a real pair never reaches the title', () => {
+        const out = promptPreview(user('<pasted_content>a</pasted_content></pasted_content>b'))
+        assert.ok(!out.includes('pasted_content'), out)
+        assert.equal(out, 'b a')
+      })
+
+      it('unmatched tag tokens do not count toward the outside-text length', () => {
+        // Outside text is 'explain tag and' once the unmatched opener is cut (15 chars): wins alone.
+        assert.equal(promptPreview(user('explain <pasted_content> tag and <pasted_content>X</pasted_content>')), 'explain tag and')
+        // 'ab <pasted_content id="1">' is 2 letters once the token is cut: joined with the paste.
+        assert.equal(promptPreview(user('ab </pasted_content> <pasted_content>PASTE</pasted_content>')), 'ab PASTE')
+      })
+
+      it('counts the outside-text threshold in code points, not UTF-16 units', () => {
+        // 6 astral letters = 12 UTF-16 units but 6 code points: still short, so joined.
+        const astral = '\u{1D4D0}'.repeat(6)
+        assert.equal(astral.length, 12)
+        assert.equal(promptPreview(user(`${astral} <pasted_content>PASTE</pasted_content>`)), `${astral} PASTE`)
+        // 12 astral letters is long enough on its own.
+        const long = '\u{1D4D0}'.repeat(12)
+        assert.equal(promptPreview(user(`${long} <pasted_content>PASTE</pasted_content>`)), long)
+      })
+
+      it('also unwraps text-block arrays', () => {
+        assert.equal(promptPreview(user([{ type: 'text', text: '<pasted_content id="1">from a block</pasted_content>' }])), 'from a block')
+      })
+
+      it('cuts to 200 characters AFTER cleaning, so a tag at the cut cannot leak half-open', () => {
+        const typed = 'w'.repeat(195)
+        const out = promptPreview(user(`${typed} <pasted_content id="2ab6">${'p'.repeat(300)}</pasted_content>`))
+        assert.equal(out, typed)
+        const only = promptPreview(user(`<pasted_content id="2ab6">${'p'.repeat(300)}</pasted_content>`))
+        assert.equal(only, 'p'.repeat(200))
+        assert.ok(!only.includes('<'))
+      })
+
+      it('is linear on adversarial input: 4x the size costs about 4x, not 16x', () => {
+        const shapes = [
+          (n) => '<pasted_content '.repeat(n),
+          (n) => '<pasted_content>'.repeat(n),
+          (n) => '</pasted_content>'.repeat(n),
+          (n) => '<pasted_content id="' + 'a'.repeat(n * 16),
+          (n) => '<system-reminder '.repeat(n),
+          (n) => '<system-reminder>'.repeat(n),
+          (n) => '<system-reminder '.repeat(n) + '>',
+          (n) => '<pasted_content a="<'.repeat(n),
+        ]
+        const best = (input) => {
+          let min = Infinity
+          for (let r = 0; r < 9; r++) {
+            const t0 = performance.now()
+            promptPreview(user(input))
+            min = Math.min(min, performance.now() - t0)
+          }
+          return min
+        }
+        // 16 KB vs 64 KB (the scan cap for injected blocks): linear is 4x, quadratic 16x.
+        for (const shape of shapes) {
+          const small = best(shape(1024))
+          const large = best(shape(4096))
+          const big = best(shape(65536))
+          assert.ok(big < 10000, `1 MB input took ${big}ms`)
+          // Best of 9 and a 2 ms floor keep scheduler noise on a sub-millisecond run
+          // from dominating the ratio on a loaded runner; a quadratic scan of the
+          // 64 KB cap costs tens to hundreds of ms, far over 12x of the floor.
+          assert.ok(large / Math.max(small, 2) < 12, `${shape(1).slice(0, 20)}: 16KB ${small}ms vs 64KB ${large}ms`)
+        }
+      })
+
+      it('stripInjectedBlocks is linear: 8x the size costs about 8x, not ~57x', () => {
+        const shapes = [
+          (n) => '<system-reminder '.repeat(n),
+          (n) => '<system-reminder>'.repeat(n),
+          (n) => '<system-reminder '.repeat(n) + '>',
+        ]
+        const best = (input) => {
+          let min = Infinity
+          for (let r = 0; r < 9; r++) {
+            const t0 = performance.now()
+            stripInjectedBlocks(input)
+            min = Math.min(min, performance.now() - t0)
+          }
+          return min
+        }
+        // 8 KB vs 64 KB (the scan cap): linear is 8x, the old quadratic scan ~57x.
+        for (const shape of shapes) {
+          const small = best(shape(Math.ceil((8 * 1024) / shape(1).length)))
+          const large = best(shape(Math.ceil((64 * 1024) / shape(1).length)))
+          assert.ok(large < 10000, `64 KB input took ${large}ms`)
+          assert.ok(large / Math.max(small, 1) < 24, `${shape(1).slice(0, 20)}: 8KB ${small}ms vs 64KB ${large}ms`)
+        }
+      })
     })
   })
 })

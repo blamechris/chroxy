@@ -1017,6 +1017,7 @@ describe('the Claude-only rules in updateModels are scoped to the Claude registr
     { id: 'haiku-4-5', label: 'Haiku 4.5', fullId: 'claude-haiku-4-5', contextWindow: 200000 },
     { id: 'sonnet-5-5', label: 'Sonnet 5.5', fullId: 'claude-sonnet-5-5', contextWindow: 1000000 },
     { id: 'opus-5-5', label: 'Opus 5.5', fullId: 'claude-opus-5-5', contextWindow: 1000000 },
+    { id: 'opus-5-6', label: 'Opus 5.6', fullId: 'claude-opus-5-6', contextWindow: 1000000 },
     { id: 'fable-5-1', label: 'Fable 5.1', fullId: 'claude-fable-5-1', contextWindow: 1000000 },
     { id: 'haiku-5-5', label: 'Haiku 5.5', fullId: 'claude-haiku-5-5', contextWindow: 1000000 },
     { id: 'opus-4-8[1m]', label: 'Opus 4.8 (1M)', fullId: 'claude-opus-4-8[1m]', contextWindow: 1000000 },
@@ -1024,6 +1025,7 @@ describe('the Claude-only rules in updateModels are scoped to the Claude registr
     { id: 'fable-5[1m]', label: 'Fable 5 (1M)', fullId: 'claude-fable-5[1m]', contextWindow: 1000000 },
     { id: 'sonnet-5-5[1m]', label: 'Sonnet 5.5 (1M)', fullId: 'claude-sonnet-5-5[1m]', contextWindow: 1000000 },
     { id: 'opus-5-5[1m]', label: 'Opus 5.5 (1M)', fullId: 'claude-opus-5-5[1m]', contextWindow: 1000000 },
+    { id: 'opus-5-6[1m]', label: 'Opus 5.6 (1M)', fullId: 'claude-opus-5-6[1m]', contextWindow: 1000000 },
     { id: 'fable-5-1[1m]', label: 'Fable 5.1 (1M)', fullId: 'claude-fable-5-1[1m]', contextWindow: 1000000 },
     { id: 'haiku-5-5[1m]', label: 'Haiku 5.5 (1M)', fullId: 'claude-haiku-5-5[1m]', contextWindow: 1000000 },
   ]

@@ -28,11 +28,12 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { join, dirname, sep } from 'node:path'
 import { mkdtempSync, rmSync, writeFileSync, utimesSync, realpathSync, unlinkSync } from 'node:fs'
-import { tmpdir, homedir } from 'node:os'
+import { tmpdir } from 'node:os'
 import {
   snapshotClaudeJsonSiblings,
   assertNoNewClaudeJsonSiblings,
 } from './helpers/claude-json-siblings-guard.js'
+import { SPAWN_HOME_REAL } from './_setup.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 // #8151 round-2 review (Windows fallout, caught by CI after the review
@@ -72,8 +73,9 @@ const CHILD = join(__dirname, 'fixtures', 'production-pty-import-child.mjs')
 let fakeHome
 // The guard helper takes the directory as a parameter, so the decoy tests
 // below aim the very same assertion at a throwaway directory (#8945) instead
-// of ever writing into the developer's real home.
-const realHome = homedir()
+// of ever writing into the developer's real home. The real home as recorded by
+// _setup.mjs: os.homedir() is this process's isolated test home since #9922.
+const realHome = SPAWN_HOME_REAL
 let siblingsBefore
 
 before(() => {
