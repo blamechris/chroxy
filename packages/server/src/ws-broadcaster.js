@@ -134,7 +134,10 @@ export class WsBroadcaster {
         // #4834: sticky _evicted flag prevents log spam + metric over-counting
         // while ws.close() is in flight.
         client._evicted = true
-        log.warn(`Backpressure: closing client ${client.id} after ${client._backpressureDrops} consecutive drops — client will reconnect`)
+        // #9924: this path sends nothing (every one of these frames was dropped),
+        // so name the frame it dropped last and the buffer it found.
+        client._evictionInfo = { type: message.type || 'unknown', frameBytes: 0, bufferedAmount: ws.bufferedAmount }
+        log.warn(`Backpressure: closing client ${client.id} after ${client._backpressureDrops} consecutive drops — client will reconnect (last dropped type=${message.type || 'unknown'} bufferedAmount=${ws.bufferedAmount})`)
         metrics.inc('backpressure.disconnects')
         ws.close(4008, 'Backpressure: too many dropped messages')
       }

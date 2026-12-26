@@ -2,6 +2,9 @@ import { describe, it, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { WsServer as _WsServer } from '../src/ws-server.js'
+import { scheduleAfterDrain, wasClosedForReplayDrainTimeout } from '../src/ws-history.js'
+import { evictionBackoffKey } from '../src/eviction-backoff.js'
+import { REPLAY_BACKPRESSURE_MAX_WAIT_MS } from '@chroxy/protocol'
 import { createMockSession } from './test-helpers.js'
 import WebSocket from 'ws'
 
@@ -380,6 +383,84 @@ describe('subscribe_sessions', () => {
     assert.ok(subUpdate, 'subscriptions_updated should be sent')
 
     ws.close()
+  })
+
+  it('#9924: a client evicted for backpressure is remembered by device when its socket closes', async () => {
+    const sm = createMockSessionManager()
+    sm.createSession({ name: 'session-1' })
+    server = new WsServer({ port: 0, apiToken: 'test-token', sessionManager: sm, authRequired: false })
+    const port = await startServerAndGetPort(server)
+    const { ws } = await createClient(port)
+    const serverSide = [...server.clients.values()].find((c) => c.authenticated)
+    assert.ok(serverSide, 'server-side client record')
+    // What both eviction paths leave on the client before closing with 4008.
+    serverSide.deviceInfo = { deviceId: 'device-evicted' }
+    // A credential the backoff can tell apart (R11: an auth-disabled client has none).
+    serverSide.pairingCredential = 'pairing-token-evicted'
+    serverSide._evicted = true
+    const key = evictionBackoffKey(serverSide)
+    assert.ok(key, 'an authenticated client with a device id has a backoff key')
+    assert.equal(server._evictionBackoff.strikes(key), 0)
+    const closed = new Promise((resolve) => ws.once('close', resolve))
+    ws.close()
+    await withTimeout(closed, 5000, 'client close timeout')
+    await withTimeout((async () => {
+      while (server._evictionBackoff.strikes(key) === 0) await new Promise(r => setTimeout(r, 10))
+    })(), 5000, 'eviction never recorded')
+    assert.equal(server._evictionBackoff.strikes(key), 1)
+    assert.equal(server._evictionBackoff.strikes(evictionBackoffKey({ ...serverSide, deviceInfo: { deviceId: 'device-other' } })), 0)
+  })
+
+  it('#9924: a socket the replay drain wait closed (1013) counts as a backpressure eviction', async () => {
+    const sm = createMockSessionManager()
+    sm.createSession({ name: 'session-1' })
+    server = new WsServer({ port: 0, apiToken: 'test-token', sessionManager: sm, authRequired: false })
+    const port = await startServerAndGetPort(server)
+    const { ws } = await createClient(port)
+    const [serverWs, serverSide] = [...server.clients.entries()].find(([, c]) => c.authenticated)
+    serverSide.deviceInfo = { deviceId: 'device-stalled' }
+    serverSide.pairingCredential = 'pairing-token-stalled'
+    const key = evictionBackoffKey(serverSide)
+    assert.ok(key)
+    // The drain wait's max-wait close, driven directly: a buffer that never drains.
+    // Above the replay pause threshold (256 KB) but under the sender's 1 MB
+    // eviction limit, so a frame the server sends meanwhile cannot close the
+    // socket with 4008 first.
+    Object.defineProperty(serverWs, 'bufferedAmount', { configurable: true, get: () => 300 * 1024 })
+    const realNow = Date.now
+    let fakeNow = realNow()
+    Date.now = () => fakeNow
+    try {
+      scheduleAfterDrain(serverWs, () => {})
+      fakeNow += REPLAY_BACKPRESSURE_MAX_WAIT_MS + 1000
+      await withTimeout((async () => {
+        while (server._evictionBackoff.strikes(key) === 0) await new Promise(r => setTimeout(r, 10))
+      })(), 5000, '1013 close never recorded')
+    } finally {
+      Date.now = realNow
+      delete serverWs.bufferedAmount
+    }
+    assert.equal(server._evictionBackoff.strikes(key), 1)
+    assert.equal(wasClosedForReplayDrainTimeout(serverWs), true)
+    assert.notEqual(serverSide._evicted, true, 'recorded for the 1013 close, not a 4008 eviction')
+    ws.close()
+  })
+
+  it('#9924: an ordinary disconnect records no eviction', async () => {
+    const sm = createMockSessionManager()
+    sm.createSession({ name: 'session-1' })
+    server = new WsServer({ port: 0, apiToken: 'test-token', sessionManager: sm, authRequired: false })
+    const port = await startServerAndGetPort(server)
+    const { ws } = await createClient(port)
+    const serverSide = [...server.clients.values()].find((c) => c.authenticated)
+    serverSide.deviceInfo = { deviceId: 'device-fine' }
+    const key = evictionBackoffKey(serverSide)
+    const before = server.clients.size
+    ws.close()
+    await withTimeout((async () => {
+      while (server.clients.size >= before) await new Promise(r => setTimeout(r, 10))
+    })(), 5000, 'server never saw the close')
+    assert.equal(server._evictionBackoff.strikes(key), 0)
   })
 
   it('subscribe_sessions does not replay history for already-subscribed sessions', async () => {

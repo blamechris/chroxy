@@ -15,7 +15,7 @@ import { allowsAutoAtAdmission, validateCwdAllowed, broadcastFocusChanged, resol
 import { scopeConversationsToClient, boundConversationId } from '../conversation-scope.js'
 import { isBoundClient, markConversationFrame } from '../environments/authority.js'
 import { ReadLimitError, ReadCancelledError, admissionFor } from '../utils/read-limiter.js'
-import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields } from '../ws-history.js'
+import { sendChunkedWithBackpressure, sendHistoryEntry, incompleteReplayEndFields, oversizedReplayPlaceholder, noteSessionReplayed, replaySeqOffset } from '../ws-history.js'
 import { createLogger, loggerForSession } from '../logger.js'
 import { getProvider, resolveDaemonDefaultProvider, transcriptProviderOf } from '../providers.js'
 import { findLiveClaudeHolder as defaultFindLiveClaudeHolder, readLiveClaudeHolders as defaultReadLiveClaudeHolders, describeHolderHost } from '../conversation-owners.js'
@@ -674,6 +674,11 @@ async function handleRequestConversationTranscript(ws, client, msg, ctx) {
   // the client. Measured on the pre-fix code, a 30-entry fat transcript peaked
   // at 6,148,308 bytes buffered: 5.9x the eviction line.
   sendChunkedWithBackpressure(ws, messages, {
+    // #9924 R2: keyed by the id its frames carry in `sessionId`, so two transcript
+    // replays of one conversation end in the order they started.
+    laneKey: conversationId,
+    // #9924: an entry too large to ever write safely is replayed in reduced form.
+    onOversize: (entry, bytes) => oversizedReplayPlaceholder(entry, bytes, conversationId),
     emit: (entry) => {
       send(ws, {
         type: 'message',
@@ -786,10 +791,16 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
       latestSeq = entry._seq
     }
   }
+  // #9924 R7: a session tailed on this socket keeps all its seqs in the tail band
+  // (ws-history.js TAIL_HISTORY_SEQ_BASE), this replay's included.
+  const seqOffset = replaySeqOffset(client, targetId)
   // Omitted, never zeroed: absence means "this replay carried no cursor", while
   // `latestSeq: 0` is a real seq the client would happily record.
-  const seqFrame = latestSeq === undefined ? {} : { latestSeq }
+  const seqFrame = latestSeq === undefined ? {} : { latestSeq: latestSeq + seqOffset }
 
+  // #9924 R4: a full rebuild of a live session, so a later `subscribe_sessions` on
+  // this connection must not send a bounded tail that would replace it.
+  noteSessionReplayed(client, targetId, { full: true })
   send(ws, { type: 'history_replay_start', sessionId: targetId, truncated, fullHistory: true, ...seqFrame })
 
   // #7460 — the SAME chunk + bufferedAmount loop replayHistory uses, from the
@@ -803,6 +814,12 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
     ? sessionManager.isSessionBusy(targetId)
     : false
   sendChunkedWithBackpressure(ws, fullHistory, {
+    // #9924 R2: this replay's session, so it keeps its place among the other
+    // replays of the same session on this socket (a later switch replay of it
+    // waits for this one to end, as their start frames say).
+    laneKey: targetId,
+    // #9924: an entry too large to ever write safely is replayed in reduced form.
+    onOversize: (entry, bytes) => oversizedReplayPlaceholder(entry, bytes, targetId),
     emit: (entry) => {
       if (entry.type === 'user_input' || entry.type === 'response' || entry.type === 'tool_use') {
         send(ws, {
@@ -818,12 +835,12 @@ async function handleRequestFullHistory(ws, client, msg, ctx) {
         // `_seq` → `historySeq` map (#7454) and the `result` → `agent_idle`
         // synthesis (#7459 / #4628) — come from ws-history.js's shared emitter
         // rather than a copy that can drift away from it again.
-        sendHistoryEntry(send, ws, targetId, entry, client, replayBusy)
+        sendHistoryEntry(send, ws, targetId, entry, client, replayBusy, seqOffset)
       }
     },
     // #9021: a throwing entry stops the replay and ends it with an incomplete end
     // (no latestSeq); the same closing steps follow, minus the JSONL idle heal.
-    onError: (err, entry) => finishFullHistory(incompleteReplayEndFields(targetId, err, entry)),
+    onError: (err, entry) => finishFullHistory(incompleteReplayEndFields(targetId, err, entry, seqOffset)),
     onDone: () => finishFullHistory(),
   })
   function finishFullHistory(endFields = null) {

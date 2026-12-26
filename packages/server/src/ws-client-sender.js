@@ -4,6 +4,8 @@ import { metrics } from './metrics.js'
 /** Backpressure thresholds (bytes) */
 const WARN_THRESHOLD = 64 * 1024    // 64KB — log warning
 const EVICT_THRESHOLD = 1024 * 1024 // 1MB — close stale client
+// #9924: the replay loop (ws-history.js) sizes its largest single frame against it.
+export const CLIENT_EVICT_THRESHOLD = EVICT_THRESHOLD
 
 /** Minimum interval between backpressure warnings per client (ms) */
 const WARN_THROTTLE_MS = 30_000
@@ -76,13 +78,15 @@ export function createClientSender(log, opts = {}) {
     }
     try {
       // Encrypt if encryption is active for this client
+      let wire
       if (client?.encryptionState) {
         const envelope = encrypt(JSON.stringify(message), client.encryptionState.sharedKey, client.encryptionState.sendNonce, DIRECTION_SERVER)
         client.encryptionState.sendNonce++
-        ws.send(JSON.stringify(envelope))
+        wire = JSON.stringify(envelope)
       } else {
-        ws.send(JSON.stringify(message))
+        wire = JSON.stringify(message)
       }
+      ws.send(wire)
 
       // Post-send backpressure monitoring
       const buffered = ws.bufferedAmount
@@ -91,7 +95,12 @@ export function createClientSender(log, opts = {}) {
         // while ws.close() is in flight. Without this, 10+ sends after the
         // first eviction can each re-log and re-increment for a single close.
         client._evicted = true
-        log.warn(`Backpressure: evicting client ${client.id} — bufferedAmount ${buffered} exceeds ${evictThreshold} bytes`)
+        // #9924: name the frame that crossed the limit and its size, so a log can
+        // tell one oversized frame from a burst of ordinary ones.
+        // UTF-8 bytes, as `bufferedAmount` counts them, not UTF-16 units (R8).
+        const frameBytes = Buffer.byteLength(wire, 'utf8')
+        client._evictionInfo = { type: message?.type || 'unknown', frameBytes, bufferedAmount: buffered }
+        log.warn(`Backpressure: evicting client ${client.id} — bufferedAmount ${buffered} exceeds ${evictThreshold} bytes (crossed by type=${message?.type || 'unknown'} frameBytes=${frameBytes})`)
         // #4804: unify observability with WsBroadcaster._sendOneWithBackpressure
         // so both backpressure systems feed the same metric. Without this the
         // single-recipient eviction path silently bypasses alerting.
