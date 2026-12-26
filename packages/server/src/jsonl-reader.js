@@ -311,18 +311,20 @@ export function removeInjectedBlocks(text) {
 // Harness sections injected as a user turn with no wrapper tag (#9923). Only a
 // heading line with an unambiguous machine-written shape is matched, including
 // later in a turn; a user's own `# My plan` is never touched.
-const SKILLS_HEADING_RE = /^# User skills[ \t]*\n\s*The following\b/m
+// Find candidates with leading spaces; blockMarkerStart validates indentation.
+const SKILLS_HEADING_RE = /^ *# User skills[ \t]*\n\s*The following\b/m
 // Codex's injected AGENTS.md section.
 const AGENTS_HEADING_RE = /^# AGENTS\.md instructions\b/
 
 /** True when `text` starts with a harness-injected section that no person typed. */
 export function isInjectedHeading(text) {
-  return SKILLS_HEADING_RE.exec(text.replace(/\r\n?/g, '\n'))?.index === 0 || AGENTS_HEADING_RE.test(text.trimStart())
+  const marker = firstBlockMarkerText(text.replace(/\r\n?/g, '\n'))
+  return SKILLS_HEADING_RE.exec(marker)?.index === 0 || AGENTS_HEADING_RE.test(marker)
 }
 
-// Lines that belong to an injected markdown listing: a list item, an indented
-// line, a heading, a bold lead, or a quote, fence, table, rule, HTML, image or link.
-const LISTING_LINE_RE = /^(?:\s*(?:[-*+\u2022]|\d+[.)])\s|[ \t]|#{1,6}\s|\*\*|>|`|~{3,}|\||(?:---|_{3,}|={3,})(?:\s|$)|<!--|<\/?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t/>]|$)|!\[|\[)/
+// Markers at a validated block start: a list item, heading, bold lead, quote,
+// fence, table, rule, HTML, image or link. Indented content is handled separately.
+const LISTING_LINE_RE = /^(?:(?:[-*+\u2022]|\d+[.)])\s|#{1,6}\s|\*\*|>|`|~{3,}|\||(?:---|_{3,}|={3,})(?:\s|$)|<!--|<\/?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t/>]|$)|!\[|\[)/
 
 // CommonMark block markers allow at most three leading spaces. A leading tab
 // reaches at least column four, so it also marks indented code.
@@ -332,6 +334,15 @@ function blockMarkerStart(line) {
     if (++start > 3) return -1
   }
   return line[start] === '\t' ? -1 : start
+}
+
+// Skip blank lines without erasing indentation on the first content line.
+function firstBlockMarkerText(text) {
+  const first = text.search(/\S/)
+  if (first < 0) return ''
+  const line = text.slice(text.lastIndexOf('\n', first) + 1)
+  const start = blockMarkerStart(line)
+  return start < 0 ? '' : line.slice(start)
 }
 
 // Read a fence run without regex backtracking over long lines.
@@ -363,10 +374,13 @@ function fenceMarker(line) {
  */
 export function dropInjectedSection(text) {
   text = text.replace(/\r\n?/g, '\n')
-  if (AGENTS_HEADING_RE.test(text.trimStart())) return ''
-  if (!SKILLS_HEADING_RE.test(text)) return text
+  if (AGENTS_HEADING_RE.test(firstBlockMarkerText(text))) return ''
   // Find headings once, rather than searching the remaining suffix per line.
-  const headings = new Set(Array.from(text.matchAll(new RegExp(SKILLS_HEADING_RE, 'gm')), (m) => m.index))
+  const headings = new Set()
+  for (const m of text.matchAll(new RegExp(SKILLS_HEADING_RE, 'gm'))) {
+    if (blockMarkerStart(m[0]) >= 0) headings.add(m.index)
+  }
+  if (headings.size === 0) return text
   const lines = text.split('\n')
   const kept = []
   let inListing = false
@@ -378,6 +392,8 @@ export function dropInjectedSection(text) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     const start = offset
+    const markerStart = blockMarkerStart(line)
+    const marker = markerStart < 0 ? '' : line.slice(markerStart)
     offset += line.length + 1
     if (!fence && !inComment && headings.has(start)) {
       inListing = true
@@ -402,11 +418,13 @@ export function dropInjectedSection(text) {
         sawBlank = true
         continue
       }
-      if (sawBlank && !prevHeading && !LISTING_LINE_RE.test(line)) {
+      // Indented continuations and code belong to the listing, but code cannot
+      // act as a heading that also absorbs the following unindented paragraph.
+      if (sawBlank && !prevHeading && markerStart === 0 && !LISTING_LINE_RE.test(marker)) {
         inListing = false
       } else {
         sawBlank = false
-        prevHeading = /^#{1,6}\s/.test(line)
+        prevHeading = /^#{1,6}\s/.test(marker)
       }
     }
     const open = fenceMarker(line)
@@ -417,9 +435,8 @@ export function dropInjectedSection(text) {
     } else {
       // Only a line-start comment opens context; literal syntax in prose or
       // inline code has no effect. The first close ends it, without reopening.
-      const start = blockMarkerStart(line)
       // Search from the opener's dashes so <!--> also closes immediately.
-      if (start >= 0 && line.startsWith('<!--', start)) inComment = !line.includes('-->', start + 2)
+      if (markerStart >= 0 && line.startsWith('<!--', markerStart)) inComment = !line.includes('-->', markerStart + 2)
     }
     if (!inListing) kept.push(line)
   }

@@ -1120,12 +1120,64 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
           })
         }
 
-        it('recognizes an AGENTS.md heading after leading whitespace consistently', () => {
+        it('preserves a tab-led AGENTS.md heading after a leading blank line as code', () => {
           const text = ' \n\t# AGENTS.md instructions for /x\n\nbe nice'
-          assert.equal(isInjectedHeading(text), true)
-          assert.equal(typedTextOf(text), null)
+          assert.equal(isInjectedHeading(text), false)
+          assert.equal(typedTextOf(text), text.trim())
           assert.equal(isInjectedHeading(' \n\t# My plan'), false)
         })
+
+        it('recognizes a three-space AGENTS.md heading after a leading blank line', () => {
+          const text = ' \n   # AGENTS.md instructions for /x\n\nbe nice'
+          assert.equal(isInjectedHeading(text), true)
+          assert.equal(typedTextOf(text), null)
+        })
+
+        for (const [indentName, indent, isHeading] of [
+          ['zero spaces', '', true], ['one space', ' ', true],
+          ['two spaces', '  ', true], ['three spaces', '   ', true],
+          ['four spaces', '    ', false], ['tab', '\t', false],
+          ['space and tab', ' \t', false],
+        ]) {
+          for (const [endingName, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
+            for (const [sectionName, section, request] of [
+              ['skills', SKILLS, 'Please fix my login bug'],
+              ['AGENTS', '# AGENTS.md instructions for /x\n\nbe nice', null],
+            ]) {
+              it(`applies heading indentation to ${sectionName} with ${indentName} (${endingName})`, () => {
+                const sectionText = `${indent}${section}`
+                const text = request ? `${sectionText}\n\n${request}` : sectionText
+                const expected = isHeading ? request : text.trim()
+                for (const prefix of ['', ' \n']) {
+                  const input = `${prefix}${text}`.replace(/\n/g, ending)
+                  assert.equal(typedTextOf(input), expected)
+                  assert.equal(isInjectedHeading(input), isHeading)
+                }
+                if (sectionName === 'skills') {
+                  const input = `Please review the parser\n\n${sectionText}`.replace(/\n/g, ending)
+                  assert.equal(typedTextOf(input), isHeading ? 'Please review the parser' : input.replace(/\r\n?/g, '\n'))
+                }
+              })
+            }
+
+            it(`classifies a nested heading with ${indentName} (${endingName})`, () => {
+              const text = `${SKILLS}\n\n${indent}## Skill: one\n\nDoes the first thing.\n\nPlease fix my login bug`
+              assert.equal(typedTextOf(text.replace(/\n/g, ending)),
+                isHeading ? 'Please fix my login bug' : 'Does the first thing.\n\nPlease fix my login bug')
+            })
+          }
+        }
+
+        for (const indent of ['', ' ', '  ', '   ', '    ', '\t']) {
+          it(`keeps listing markers and indented continuations with ${JSON.stringify(indent)} indentation`, () => {
+            for (const [, body, expected = null] of leads) {
+              if (expected !== null) continue // inline comments do not open block context
+              const indented = body.split('\n').map(line => line ? `${indent}${line}` : line).join('\n')
+              const text = `${SKILLS}\n\n${indented}\n\nPlease fix my login bug`
+              assert.equal(typedTextOf(text), 'Please fix my login bug')
+            }
+          })
+        }
 
         for (const [name, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
           it(`preserves leading indented code without hiding a real listing (${name})`, () => {
