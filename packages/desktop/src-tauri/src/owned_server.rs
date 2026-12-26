@@ -203,6 +203,10 @@ pub fn process_command(pid: u32) -> Option<String> {
 /// Ask each pid to exit (SIGTERM, or `taskkill /F` where there is no signal),
 /// then give them a moment to release the port.
 pub fn terminate(pids: &[u32]) {
+    // Test builds never signal real processes (#9970).
+    if cfg!(test) {
+        return;
+    }
     for &pid in pids {
         #[cfg(unix)]
         {
