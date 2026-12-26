@@ -3245,22 +3245,35 @@ fn refresher_handoff(flag: &AtomicBool, window_exists: impl FnOnce() -> bool) ->
 
 /// Ownership of the refresher slot; frees it on drop only while owned.
 struct RefresherSlot {
+    flag: &'static AtomicBool,
     owned: bool,
 }
 impl RefresherSlot {
     fn claim() -> Option<Self> {
-        refresher_try_claim(&QR_REFRESHER_RUNNING).then_some(RefresherSlot { owned: true })
+        Self::claim_on(&QR_REFRESHER_RUNNING)
+    }
+    /// Lazy on purpose: a guard built for a failed claim would free the flag
+    /// another worker holds when it dropped.
+    fn claim_on(flag: &'static AtomicBool) -> Option<Self> {
+        if refresher_try_claim(flag) {
+            Some(RefresherSlot { flag, owned: true })
+        } else {
+            None
+        }
     }
     /// Stop, unless a popup appeared meanwhile. Returns whether to keep running.
     fn handoff(&mut self, window_exists: impl FnOnce() -> bool) -> bool {
-        self.owned = refresher_handoff(&QR_REFRESHER_RUNNING, window_exists);
+        // Not owned from the moment the slot is released, so a panic inside
+        // `window_exists` cannot make Drop clear another worker's claim.
+        self.owned = false;
+        self.owned = refresher_handoff(self.flag, window_exists);
         self.owned
     }
 }
 impl Drop for RefresherSlot {
     fn drop(&mut self) {
         if self.owned {
-            QR_REFRESHER_RUNNING.store(false, Ordering::Release);
+            self.flag.store(false, Ordering::Release);
         }
     }
 }
@@ -3881,6 +3894,39 @@ mod tests {
         // The worker now hands off: a window exists, so it keeps running.
         assert!(refresher_handoff(&flag, || true));
         assert!(flag.load(Ordering::Acquire), "a refresher owns the slot for the new popup");
+    }
+
+    #[test]
+    fn a_failed_claim_leaves_the_holders_slot_held() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let holder = RefresherSlot::claim_on(&FLAG).expect("first claim");
+        assert!(RefresherSlot::claim_on(&FLAG).is_none());
+        assert!(FLAG.load(Ordering::Acquire), "the failed claim's drop must not free it");
+        drop(holder);
+        assert!(!FLAG.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_lost_reclaim_leaves_the_winners_slot_alone() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let mut slot = RefresherSlot::claim_on(&FLAG).expect("claim");
+        // Another worker wins the slot between the release and the re-claim.
+        let kept = slot.handoff(|| {
+            assert!(refresher_try_claim(&FLAG));
+            true
+        });
+        assert!(!kept);
+        drop(slot);
+        assert!(FLAG.load(Ordering::Acquire), "the winner still holds it");
+    }
+
+    #[test]
+    fn an_owned_guard_clears_the_flag_on_drop() {
+        static FLAG: AtomicBool = AtomicBool::new(false);
+        let slot = RefresherSlot::claim_on(&FLAG).expect("claim");
+        assert!(FLAG.load(Ordering::Acquire));
+        drop(slot);
+        assert!(!FLAG.load(Ordering::Acquire));
     }
 
     #[test]
