@@ -17,6 +17,9 @@ const useConnectionStore = { getState: () => ({ appendMemory, addMessage: noop, 
 let deliveryState: any;
 let sent: any[] = [];
 const stopListeningSpy = jest.fn();
+// Default recogniser stub; a test can swap in the real hook before mounting.
+function stubSpeech() { const [isRecognizing, setIsRecognizing] = useState(false), [transcript, setTranscript] = useState(''); return { isRecognizing, transcript, setTranscript, startListening: () => setIsRecognizing(true), stopListening: (...a: any[]) => stopListeningSpy(...a) }; }
+let speechHook: () => any = stubSpeech;
 // Mirrors the store's sendInput: the destination is the store's current active session (#9950).
 const sendInput = (text: any, attachments: any, options: any) => { const sessionId = ackStore.getState().activeSessionId; sent.push({ text, attachments, options, sessionId }); const st = deliveryState.sessionStates[sessionId]; st.inputDeliveries = beginInputDelivery(st.inputDeliveries, options.clientMessageId, undefined, Date.now(), sessionId); return 'sent'; };
 const baseProps = { onSend: noop, onInterrupt: noop, onKeyPress: noop, onClearTerminal: noop, enterToSend: true, onToggleEnterMode: noop, isStreaming: false, claudeReady: true, viewMode: 'chat' as const, hasTerminal: false, bottomPadding: 0 };
@@ -24,6 +27,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import ts from 'typescript';
 import { Alert } from 'react-native';
+import { useSpeechRecognition } from '../../hooks/useSpeechRecognition';
+const SpeechModule = require('expo-speech-recognition').ExpoSpeechRecognitionModule;
 const launchWebTask = jest.fn();
 // Focused native caller render: real InputBar, dictation hook, Zustand subscriptions
 // and acknowledgement reducer. Only unrelated SessionScreen UI/network dependencies
@@ -43,8 +48,7 @@ const body = `
   useStore(ackStore,s=>s.sessionStates.s1.messages);
   const [sessions,setSessions]=useState([{sessionId:'s1'}]);
   const [activeSessionId,setActiveSessionId]=useState('s1');
-  const [isRecognizing,setIsRecognizing]=useState(false), [transcript,setTranscript]=useState('');
-  const startListening=()=>setIsRecognizing(true), stopListening=stopListeningSpy;
+  const {isRecognizing,transcript,setTranscript,startListening,stopListening}=useSpeech();
   ${section('  const [pendingAttachments,', '  const [showAttachSheet,')}
   ${section('  type PastedTextBlock =', '  const handleInspectPastedText =')}
   ${section('  const handleRemoveAttachment =', '  const handleKeyPress =')}
@@ -90,9 +94,9 @@ const ui = `  return <View>      {composerRecovery && (
 const javascript = ts.transpileModule(`function Host(){${body}${ui}}`, {
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
 }).outputText;
-const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', 'stopListeningSpy', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS, (...a: any[]) => stopListeningSpy(...a));
+const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', 'useSpeech', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS, () => speechHook());
 const switchTo = (id: string) => act(() => { ackStore.setState({ activeSessionId: id }); deliveryState.activeSessionId = id; api.setActiveSessionId(id); });
-function mount() { subscribers.clear(); sent = []; deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } }; let tree: any; act(() => { ackStore.setState(deliveryState); tree = renderer.create(<Host />); }); return tree; }
+function mount() { speechHook = stubSpeech; subscribers.clear(); sent = []; deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } }; let tree: any; act(() => { ackStore.setState(deliveryState); tree = renderer.create(<Host />); }); return tree; }
 function reject(id: string, status = 'rejected', retrySafe = true, sid = 's1') {
     const msg = { type: 'input_ack', clientMessageId: id, sessionId: sid, status, delivery: 'not_dispatched', retrySafe, dedupScope: 'process' };
     deliveryState = { ...deliveryState, sessionStates: { ...deliveryState.sessionStates, [sid]: { messages: [], inputDeliveries: applyInputAcknowledgement(deliveryState.sessionStates[sid].inputDeliveries, msg) } } };
@@ -472,6 +476,71 @@ describe('per-session composer drafts (#9950)', () => {
         act(() => api.setSessions([{ sessionId: 's1' }, { sessionId: 's2' }]));
         switchTo('s1');
         expect(shown()).toBe('');
+        act(() => t.unmount());
+    });
+    it('a speech start still awaiting permission when the session switches never opens the mic', async () => {
+        speechHook = () => useSpeechRecognition();
+        subscribers.clear(); sent = [];
+        deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } };
+        let t: any;
+        act(() => { ackStore.setState(deliveryState); t = renderer.create(<Host />); });
+        both();
+        let grant: (v: any) => void = () => { };
+        SpeechModule.requestPermissionsAsync.mockReset();
+        SpeechModule.start.mockClear();
+        SpeechModule.requestPermissionsAsync.mockReturnValue(new Promise(r => { grant = r; }));
+        await act(async () => { api.handleMicPress(); });
+        switchTo('s2');
+        await act(async () => { grant({ granted: true }); await Promise.resolve(); await Promise.resolve(); });
+        expect(SpeechModule.start).not.toHaveBeenCalled();
+        act(() => t.unmount());
+    });
+    it('a picker result for a stash already at the limit alerts instead of dropping silently', async () => {
+        const t = mount();
+        both();
+        const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => { });
+        act(() => api.setPendingAttachments(Array.from({ length: MAX_ATTACHMENTS - 1 }, (_, i) => att('f' + i))));
+        let resolvePicker: (a: Attachment) => void = () => { };
+        const pending = new Promise<Attachment>(r => { resolvePicker = r; });
+        let done: Promise<void> = Promise.resolve();
+        act(() => { done = api.addAttachment(() => pending); });
+        // A fills up while the picker is still open, then the user leaves A.
+        act(() => api.setPendingAttachments(Array.from({ length: MAX_ATTACHMENTS }, (_, i) => att('f' + i))));
+        switchTo('s2');
+        alert.mockClear();
+        await act(async () => { resolvePicker(att('over')); await done; });
+        expect(alert).toHaveBeenCalledWith('Limit reached', expect.any(String));
+        alert.mockRestore();
+        act(() => t.unmount());
+    });
+    it('a dictated draft keeps its voice flag across A -> B -> A', () => {
+        const t = mount();
+        both();
+        act(() => api.handleMicPress());
+        act(() => api.setTranscript('spoken words'));
+        expect(shown()).toBe('spoken words');
+        switchTo('s2');
+        switchTo('s1');
+        expect(shown()).toBe('spoken words');
+        act(() => { expect(api.handleSendImpl()).toBe(true); });
+        expect(sent[0].options.isVoice).toBe(true);
+        act(() => t.unmount());
+    });
+    it('a picker started in A and resolved after A -> B -> A lands once in the live composer', async () => {
+        const t = mount();
+        both();
+        let resolvePicker: (a: Attachment) => void = () => { };
+        const pending = new Promise<Attachment>(r => { resolvePicker = r; });
+        let done: Promise<void> = Promise.resolve();
+        act(() => { done = api.addAttachment(() => pending); });
+        switchTo('s2');
+        switchTo('s1');
+        await act(async () => { resolvePicker(att('late')); await done; });
+        expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['late']);
+        switchTo('s2');
+        expect(api.pendingAttachments).toHaveLength(0);
+        switchTo('s1');
+        expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['late']);
         act(() => t.unmount());
     });
 });

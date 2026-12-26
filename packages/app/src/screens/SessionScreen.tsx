@@ -1101,9 +1101,11 @@ export function SessionScreen() {
           setPendingAttachments((prev) => [...prev, att]);
         } else if (originSessionId && inRoster(originSessionId)) {
           const stash = composerStashRef.current;
-          const entry = stash.get(originSessionId) ?? { draft: '', attachments: [], pastedBlocks: [], pastedNextId: 0, owner: null };
+          const entry = stash.get(originSessionId) ?? { draft: '', attachments: [], pastedBlocks: [], pastedNextId: 0, owner: null, isVoice: false };
           if (entry.attachments.length < MAX_ATTACHMENTS) {
             stash.set(originSessionId, { ...entry, attachments: [...entry.attachments, att] });
+          } else {
+            Alert.alert('Limit reached', `Maximum ${MAX_ATTACHMENTS} attachments per message.`);
           }
         }
       }
@@ -1366,8 +1368,11 @@ export function SessionScreen() {
     pastedBlocks: PastedTextBlock[];
     pastedNextId: number;
     owner: { sessionId: string; clientMessageId: string } | null;
+    isVoice: boolean;
   }>());
   const cancelDictationRef = useRef<() => void>(() => {});
+  const consumeUsedVoiceRef = useRef<() => boolean>(() => false);
+  const restoreUsedVoiceRef = useRef<(used?: boolean) => void>(() => {});
   // The session whose material the composer currently holds. Send refuses to
   // run while this differs from the active session (switch not yet applied).
   const composerSessionIdRef = useRef<string | null>(activeSessionId);
@@ -1388,13 +1393,16 @@ export function SessionScreen() {
           draft, attachments, pastedBlocks,
           pastedNextId: pastedTextNextIdRef.current,
           owner: restoredComposerOwnerRef.current,
+          isVoice: consumeUsedVoiceRef.current(),
         });
       } else {
         stash.delete(prev);
       }
     }
-    // #9950 — speech started for the outgoing session must not merge here.
-    if (isRecognizing) stopListening();
+    // #9950 — speech for the outgoing session must not reach this one. Stop
+    // unconditionally: a start still awaiting permission or language is not
+    // `isRecognizing` yet, and stopListening is what cancels it.
+    stopListening();
     cancelDictationRef.current();
     // Detach recovery ownership first so loading the next composer cannot
     // dismiss or rewrite the outgoing session's retained snapshot.
@@ -1408,8 +1416,9 @@ export function SessionScreen() {
     setInspectedPastedTextId(null);
     inputRef.current?.setValue(next?.draft ?? '');
     restoredComposerOwnerRef.current = next?.owner ?? null;
+    restoreUsedVoiceRef.current(next?.isVoice ?? false);
     setRecoveryComposerOccupied((next?.draft ?? '').length > 0);
-  }, [activeSessionId, setPendingAttachments, setPastedTextBlocks, isRecognizing, stopListening]);
+  }, [activeSessionId, setPendingAttachments, setPastedTextBlocks, stopListening]);
   // Destroyed sessions take their stashed drafts with them.
   useEffect(() => {
     const live = new Set(sessions.map((session) => session.sessionId));
@@ -1476,6 +1485,8 @@ export function SessionScreen() {
   });
 
   cancelDictationRef.current = cancelDictation;
+  consumeUsedVoiceRef.current = consumeUsedVoice;
+  restoreUsedVoiceRef.current = restoreUsedVoice;
 
   const handleRemovePastedText = useCallback((id: number) => {
     setPastedTextBlocks(prev => prev.filter(b => b.id !== id));
