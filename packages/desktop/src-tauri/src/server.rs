@@ -2476,6 +2476,28 @@ mod tests {
         })
     }
 
+    /// A real `ps -eo pid=,pgid=,command=` whose rows are cut to the pids in
+    /// `owned`, the processes this test itself spawned. Group and port matching in
+    /// the reap core does not prove a test owns a process (a dev script can share
+    /// the group); this does, so a test that hands the core a live listing can
+    /// only ever signal its own fakes (#9970).
+    #[cfg(unix)]
+    fn ps_of_owned(owned: &[u32]) -> std::io::Result<std::process::Output> {
+        let mut out = Command::new("ps").args(["-eo", "pid=,pgid=,command="]).output()?;
+        let kept: String = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| {
+                l.split_whitespace()
+                    .next()
+                    .and_then(|t| t.parse::<u32>().ok())
+                    .is_some_and(|pid| owned.contains(&pid))
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        out.stdout = kept.into_bytes();
+        Ok(out)
+    }
+
     /// Runs `reap` (which must hit the production-port tripwire) with a spawned
     /// `sleep` as the only possible victim, and proves the tripwire fired before
     /// anything was signalled: it panicked, and the helper is still running.
@@ -2484,7 +2506,8 @@ mod tests {
         let mut helper = Command::new("sleep").arg("30").spawn().unwrap();
         let pid = helper.id();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reap(pid)));
-        let still_running = matches!(helper.try_wait(), Ok(None));
+        // Watch for a bounded interval: a SIGTERM in flight is not seen by one poll.
+        let still_running = !wait_exit(&mut helper, 1);
         let _ = helper.kill();
         let _ = helper.wait();
         let err = outcome.expect_err("the tripwire did not fire");
@@ -2544,8 +2567,8 @@ mod tests {
     fn reap_real_orphans_with_pgid(port: u16, pgid_for: impl Fn(u32) -> u32) -> (bool, bool) {
         use std::os::unix::fs::PermissionsExt;
         use std::os::unix::process::CommandExt;
-        // Callers pass distinct ports (never 8765: a real daemon's tunnel may be
-        // running) because tests run in parallel in one process group.
+        // Distinct free ports per call (never 8765): tests run in parallel in one
+        // process group. The listing is cut to the fakes spawned here.
         let dir = tempfile::TempDir::new().unwrap();
         let bin = dir.path().join("cloudflared");
         std::fs::write(&bin, "#!/bin/sh\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n").unwrap();
@@ -2564,8 +2587,9 @@ mod tests {
         // SAFETY: getpgrp has no preconditions.
         let own_pgid = unsafe { libc::getpgrp() } as u32;
         let log = Arc::new(Mutex::new(VecDeque::new()));
+        let owned: Vec<u32> = guard.0.iter().map(|c| c.id()).collect();
         ServerManager::reap_own_cloudflared_in_group_with(port, pgid_for(own_pgid), &log, &|| {
-            Command::new("ps").args(["-eo", "pid=,pgid=,command="]).output()
+            ps_of_owned(&owned)
         });
         let own_gone = wait_exit(&mut guard.0[0], 5);
         let foreign_gone = wait_exit(&mut guard.0[1], 1);
@@ -2575,7 +2599,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_real_own_orphan_is_reaped_and_a_same_port_tunnel_in_another_group_survives() {
-        let (own_gone, foreign_gone) = reap_real_orphans_with_pgid(38917, |pgid| pgid);
+        let (own_gone, foreign_gone) = reap_real_orphans_with_pgid(free_port(), |pgid| pgid);
         assert!(own_gone, "the app's own cloudflared was not reaped");
         assert!(!foreign_gone, "a tunnel the app did not start was reaped");
     }
@@ -2583,7 +2607,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_real_reap_with_the_wrong_group_touches_neither_tunnel() {
-        let (own_gone, foreign_gone) = reap_real_orphans_with_pgid(38918, |pgid| pgid + 7919);
+        let (own_gone, foreign_gone) = reap_real_orphans_with_pgid(free_port(), |pgid| pgid + 7919);
         assert!(!own_gone && !foreign_gone);
     }
 
@@ -3865,12 +3889,19 @@ mod tests {
 
         let start = Instant::now();
         // The real wrapper does nothing in test builds; inject the real own-group
-        // core with a live `ps`. Its group filter matches only what this test spawned.
-        let reap = |port: u16, _server: u32, log: &Arc<Mutex<VecDeque<String>>>| {
+        // core with a live `ps` cut to the pids this test spawned: the foreign
+        // fake, and the server's tunnel once its pid file is written.
+        let foreign_pid = foreign.0[0].id();
+        let tunnel_file = tunnel_pid_file.clone();
+        let reap = move |port: u16, _server: u32, log: &Arc<Mutex<VecDeque<String>>>| {
             // SAFETY: getpgrp has no preconditions.
             let own_pgid = unsafe { libc::getpgrp() } as u32;
             ServerManager::reap_own_cloudflared_in_group_with(port, own_pgid, log, &|| {
-                Command::new("ps").args(["-eo", "pid=,pgid=,command="]).output()
+                let mut owned = vec![foreign_pid];
+                if let Some(pid) = std::fs::read_to_string(&tunnel_file).ok().and_then(|t| t.trim().parse().ok()) {
+                    owned.push(pid);
+                }
+                ps_of_owned(&owned)
             });
         };
         while mgr.check_startup_child_exit_with(&reap).is_none() {
