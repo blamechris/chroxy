@@ -112,7 +112,7 @@ of `~/.chroxy/config.json` regardless of which group it appears in.
 
 | Key | Type | CLI Flag | Environment Variable | Description |
 |-----|------|----------|---------------------|-------------|
-| `maxSessions` | number | - | `CHROXY_MAX_SESSIONS` | Maximum concurrent sessions (default `5`). Creating one past the cap is rejected with `SESSION_LIMIT_REACHED`. Must be ≥ 1. |
+| `maxSessions` | number | - | `CHROXY_MAX_SESSIONS` | Optional cap on concurrent sessions. Unset (the default) or `0` means no limit. With a cap, creating one past it is rejected with `SESSION_LIMIT_REACHED`. Must be ≥ 1, or `0` for no limit. With no limit, every saved session is restored at startup. |
 | `sessionNaming` | string | - | *(unmapped — see [note](#environment-variable-names))* | How a session created without a name is named: `project` (default) gives `<project> <n>` (numbers kept per project in a durable store next to `session-state.json`), `legacy` keeps `Session <n>`. An explicit name always wins; a project that cannot be determined, or a store that cannot be trusted, falls back to the legacy name. Any other value warns at startup and uses `project`. |
 | `maxMessages` | number | `--max-messages <count>` | `CHROXY_MAX_MESSAGES` | Messages retained per session before FIFO eviction (default `1000`). |
 | `maxHistory` | number | - | `CHROXY_MAX_HISTORY` | Legacy alias for `maxMessages`. `maxMessages` wins when both are set; prefer the canonical key. |

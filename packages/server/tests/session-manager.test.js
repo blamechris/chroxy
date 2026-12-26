@@ -2574,9 +2574,9 @@ describe('Configurable magic numbers (#1848)', () => {
     assert.equal(mgr.maxSessions, 10)
   })
 
-  it('maxSessions defaults to 5', () => {
+  it('maxSessions defaults to no limit (null)', () => {
     const mgr = new SessionManager({ skipPreflight: true, stateFilePath: tmpStateFile() })
-    assert.equal(mgr.maxSessions, 5)
+    assert.equal(mgr.maxSessions, null)
   })
 })
 

@@ -786,6 +786,44 @@ test('#6733: session-pool starvation surfaces resource_paused instead of a silen
   }
 })
 
+test('no maxSessions configured: unrelated live sessions never starve a run (always a slot)', async () => {
+  const { sm, ledger, mgr, cleanup } = makeHarness(happyDecider, { config: { reserveSessions: 1 } })
+  const stalls = []
+  mgr.on('run_resource_paused', (p) => stalls.push(p))
+  try {
+    for (let i = 0; i < 20; i++) sm.createSession({ metadata: {} })
+    assert.equal(mgr._sessionHeadroom(), true)
+    const rec = mgr.createRun({ goal: 'Audit', cwd: '/repo', autoApprovePlan: true })
+    const done = waitFor(mgr, ['run_completed'])
+    await mgr.startRun(rec.runId)
+    await done
+    assert.equal(stalls.length, 0, 'no stall without a cap')
+    assert.ok(workerSessions(sm).length > 0, 'workers were spawned')
+    assert.equal(ledger.getRun(rec.runId).status, 'completed')
+  } finally {
+    cleanup()
+  }
+})
+
+test('maxSessions 0 / Infinity / NaN in config mean no cap, and the stall payload never carries Infinity', () => {
+  for (const maxSessions of [0, Infinity, NaN, null]) {
+    const { mgr, cleanup } = makeHarness(happyDecider, { config: { maxSessions } })
+    try {
+      assert.equal(mgr._maxSessions, null, String(maxSessions))
+      assert.equal(mgr._sessionHeadroom(), true)
+    } finally {
+      cleanup()
+    }
+  }
+  const { mgr, cleanup } = makeHarness(happyDecider, { config: { maxSessions: 3, reserveSessions: 1 } })
+  try {
+    assert.equal(mgr._maxSessions, 3)
+    assert.equal(JSON.stringify({ maxSessions: mgr._maxSessions }), '{"maxSessions":3}')
+  } finally {
+    cleanup()
+  }
+})
+
 test('#6733: freeing a session slot clears resource_paused and the run runs to completion', async () => {
   const { sm, ledger, mgr, cleanup } = makeHarness(happyDecider, { config: STARVED })
   const resumes = []

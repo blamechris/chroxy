@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Chroxy no longer limits how many sessions can be open by default (it used to stop at 5). To keep a cap, set `maxSessions` in your config or `CHROXY_MAX_SESSIONS`; leave it unset or set it to `0` for no limit. With no limit, every saved session is restored at startup.
+
 ### Fixed
 
 - A message the daemon refused and that is not safe to retry now reads "Not sent" on its bubble in the app and the dashboard, so scrolling back no longer shows it as delivered. A message dispatched normally shows no mark. The dashboard's "Stop was not sent" notice is removed when the connection comes back, as the app's already is (#9844).
