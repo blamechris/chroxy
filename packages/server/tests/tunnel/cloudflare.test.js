@@ -267,6 +267,38 @@ describe('CloudflareTunnelAdapter', () => {
       }
     })
 
+    it('does not log a continuation of an overlong line cut at the buffer limit', async () => {
+      const entries = []
+      const listener = (e) => entries.push(e)
+      addLogListener(listener)
+      try {
+        const proc = createMockProcess({ skipDefaultUrl: true })
+        const tunnel = new TestCloudflareAdapter({
+          port: 3000,
+          mockSpawn: () => proc,
+          mode: 'named',
+          config: { tunnelName: 'mytunnel', tunnelHostname: 'host.example.com' },
+        })
+        tunnel.recoveryBackoffs = [10, 20, 30]
+        const started = tunnel._startNamedTunnel()
+        setImmediate(() => proc.stderr.emit('data', Buffer.from('INF Registered tunnel connection\n')))
+        await started
+        proc.stderr.emit('data', Buffer.from('x '.repeat(2050) + '--token '))
+        proc.stderr.emit('data', Buffer.from('FAKE-SHORT-TOKEN\n'))
+        proc.stderr.emit('data', Buffer.from('INF after the long line\n'))
+        const lost = waitForEvent(tunnel, 'tunnel_lost')
+        proc.emit('close', 0, null)
+        await lost
+        await tunnel.stop()
+        const text = entries.map((e) => e.message).join('\n')
+        assert.ok(!text.includes('FAKE-SHORT-TOKEN'), 'continuation of a cut line must not be logged')
+        assert.match(text, /line truncated/)
+        assert.match(text, /after the long line/)
+      } finally {
+        removeLogListener(listener)
+      }
+    })
+
     it('redacts the URL in a quick-tunnel start failure tail too', async () => {
       const mockSpawn = () => {
         const proc = new EventEmitter()

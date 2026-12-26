@@ -75,6 +75,57 @@ describe('redactCloudflaredOutput (#9970)', () => {
     assert.ok(!out.includes('someone'))
   })
 
+  it('removes the value of a credentials-file style key whatever its shape', () => {
+    const a = redact('Settings: map[credentials-file:/run/secrets/tunnel-credentials]')
+    assert.ok(!a.includes('tunnel-credentials') && !a.includes('/run/secrets'), a)
+    const b = redact('Tunnel credentials file creds.json not found')
+    assert.ok(!b.includes('creds.json'), b)
+    const c = redact('origincert=/etc/odd/certfile and cred-file: mystery')
+    assert.ok(!c.includes('certfile') && !c.includes('mystery'), c)
+  })
+
+  it('removes the whole value of Authorization, Proxy-Authorization and Cookie headers, whatever the scheme', () => {
+    const digest = redact('Authorization: Digest username="fake-user", nonce="short-nonce", response="fake-response" end')
+    for (const v of ['fake-user', 'short-nonce', 'fake-response']) assert.ok(!digest.includes(v), digest)
+    const proxy = redact('Proxy-Authorization: Negotiate fakeblob')
+    assert.ok(!proxy.includes('fakeblob'), proxy)
+    const cookie = redact('Cookie: a=fakecookie1; b=fakecookie2')
+    assert.ok(!cookie.includes('fakecookie'), cookie)
+    const setCookie = redact('Set-Cookie: sid=fakesid; Path=/')
+    assert.ok(!setCookie.includes('fakesid'), setCookie)
+  })
+
+  it('removes Authorization values in JSON and JSON-escaped form', () => {
+    const json = redact('{"Authorization":"Digest realm=\\"fake-realm\\", cnonce=\\"zq\\", opaque=\\"fake-opaque\\"","x":1}')
+    assert.ok(!json.includes('fake-realm') && !json.includes('zq') && !json.includes('fake-opaque'), json)
+    const plain = redact('headers={"Authorization": "Basic ZmFrZQ=="}')
+    assert.ok(!plain.includes('ZmFrZQ'), plain)
+  })
+
+  it('removes hostnames other than the configured one', () => {
+    const cfg = redact('Updated to new configuration config="{\\"ingress\\":[{\\"hostname\\":\\"other.example.org\\",\\"service\\":\\"http://localhost:8765\\"}]}"')
+    assert.ok(!cfg.includes('other.example.org') && !cfg.includes('localhost:8765'), cfg)
+    assert.ok(!redact('lookup abc.example.org on 10.0.0.1:53: no such host').includes('abc.example.org'))
+    assert.ok(!redact('dial tcp: lookup db.internal.example.net: timeout').includes('db.internal.example.net'))
+    assert.ok(!redact('connecting to sub.example.co.uk now').includes('example.co.uk'))
+    assert.ok(!redact('host: svc.example.org').includes('svc.example.org'))
+  })
+
+  it('keeps Cloudflare edge names and ordinary file names', () => {
+    const out = redact('Connected to region1.v2.argotunnel.com using config.yml')
+    assert.match(out, /region1\.v2\.argotunnel\.com/)
+    assert.match(out, /config\.yml/)
+  })
+
+  it('handles a home path that contains a space', () => {
+    const out = redactCloudflaredOutput('read /Users/John Smith/.cloudflared/config.yml and C:\\Users\\Jane Doe\\x', { home: '/Users/John Smith' })
+    assert.ok(!out.includes('John') && !out.includes('Smith') && !out.includes('Jane') && !out.includes('Doe'), out)
+    const other = redactCloudflaredOutput('read /Users/Ann Lee/.cloudflared/cert.pem', { home: '/home/x' })
+    assert.ok(!other.includes('Ann') && !other.includes('Lee'), other)
+    const hs = redactCloudflaredOutput('using /home/some one/work/file', { home: '/home/x' })
+    assert.ok(!hs.includes('some one'), hs)
+  })
+
   it('keeps the diagnostic text around the redactions', () => {
     const out = redact('INF Initial protocol quic\nERR Unable to establish connection with Cloudflare edge error="timeout"')
     assert.match(out, /Initial protocol quic/)
@@ -114,6 +165,26 @@ describe('OutputTail (#9970)', () => {
     tail.push('connected to host.example.com\nstill writing https://host.exam')
     assert.ok(!JSON.stringify(tail._lines).includes('host.example.com'))
     assert.ok(!tail.text().includes('https://host'))
+  })
+
+  it('suppresses the rest of a line that overflowed, up to the next newline', () => {
+    const tail = new OutputTail({ home: FAKE_HOME })
+    tail.push('x '.repeat(2050) + '--token ')
+    tail.push('FAKE-SHORT-TOKEN')
+    tail.push(' more\nINF next line\n')
+    const text = tail.text('\n')
+    assert.ok(!text.includes('FAKE-SHORT-TOKEN') && !text.includes('more'), text)
+    assert.match(text, /line truncated/)
+    assert.match(text, /INF next line/)
+  })
+
+  it('enforces the 4 KB and per-line budgets on what it stores', () => {
+    const tail = new OutputTail({ home: FAKE_HOME })
+    for (let i = 0; i < 40; i++) tail.push(`${'ab '.repeat(1000)}\n`)
+    const stored = tail._lines.reduce((n, l) => n + l.length + 1, 0)
+    assert.ok(stored <= 4096, `stored ${stored}`)
+    assert.ok(tail._lines.every((l) => l.length <= 1100))
+    assert.ok(tail._lines.length >= 1)
   })
 
   it('handles CRLF and drops blank lines', () => {

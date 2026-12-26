@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Chroxy no longer limits how many sessions can be open by default (it used to stop at 5). To keep a cap, set `maxSessions` in your config or `CHROXY_MAX_SESSIONS`; leave it unset or set it to `0` for no limit. With no limit, every saved session is restored at startup.
-- When the tunnel's `cloudflared` process exits unexpectedly, the server log now includes the last lines of its own output (up to 20 lines or 4 KB, with URLs, hostnames, tunnel IDs, tokens and paths removed). The "Last output" in a tunnel start failure gets the same redaction, and the recovery message says how long recovery took (#9970).
+- When the tunnel's `cloudflared` process exits unexpectedly, the server log now includes the last lines of its own output (up to 20 lines or 4 KB, with URLs, hostnames other than Cloudflare edge names, tunnel IDs, tokens, credential headers and file paths removed; an overlong line is cut and the rest of it dropped). The "Last output" in a tunnel start failure gets the same redaction, and the recovery message says how long recovery took (#9970).
 
 ### Fixed
 
