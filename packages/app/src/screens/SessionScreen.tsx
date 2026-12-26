@@ -937,6 +937,8 @@ export function SessionScreen() {
     const draft = inputRef.current?.getValue() ?? '';
     if (!draft.trim() && !hasAttachments) return;
     if (!composerReadiness.canSend) return false;
+    // #9950 — never send material that belongs to a different session.
+    if (composerSessionIdRef.current !== activeSessionId) return false;
     // #5938 — capture busy state at send time. A send mid-turn no longer bails
     // out: it queues (the bubble renders with a "Queued" badge and the server
     // flushes it when the current turn completes) rather than starting a fresh
@@ -1337,6 +1339,63 @@ export function SessionScreen() {
   }, [sessions]);
   const pastedTextNextIdRef = useRef(0);
   const [inspectedPastedTextId, setInspectedPastedTextId] = useState<number | null>(null);
+
+  // #9950 — unsent composer material belongs to the session it was typed in.
+  // The composer (InputBar text, attachments, pasted-text chips) is one shared
+  // widget, so on a session switch the outgoing session's material is stashed
+  // here (memory only, mirroring the dashboard's per-session draft refs from
+  // #2639) and the incoming session's own material is loaded, or a blank
+  // composer. A recovery-restored draft travels with its stash entry, so the
+  // #8600 ownership record is never left pointing at another session's text.
+  const composerStashRef = useRef(new Map<string, {
+    draft: string;
+    attachments: Attachment[];
+    pastedBlocks: PastedTextBlock[];
+    pastedNextId: number;
+    owner: { sessionId: string; clientMessageId: string } | null;
+  }>());
+  // The session whose material the composer currently holds. Send refuses to
+  // run while this differs from the active session (switch not yet applied).
+  const composerSessionIdRef = useRef<string | null>(activeSessionId);
+  useEffect(() => {
+    const prev = composerSessionIdRef.current;
+    if (!activeSessionId || prev === activeSessionId) return;
+    const stash = composerStashRef.current;
+    if (prev) {
+      const draft = inputRef.current?.getValue() ?? '';
+      const attachments = [...pendingAttachmentsRef.current];
+      const pastedBlocks = [...pastedTextBlocksRef.current];
+      if (draft.length > 0 || attachments.length > 0 || pastedBlocks.length > 0) {
+        stash.set(prev, {
+          draft, attachments, pastedBlocks,
+          pastedNextId: pastedTextNextIdRef.current,
+          owner: restoredComposerOwnerRef.current,
+        });
+      } else {
+        stash.delete(prev);
+      }
+    }
+    // Detach recovery ownership first so loading the next composer cannot
+    // dismiss or rewrite the outgoing session's retained snapshot.
+    restoredComposerOwnerRef.current = null;
+    const next = stash.get(activeSessionId);
+    stash.delete(activeSessionId);
+    composerSessionIdRef.current = activeSessionId;
+    setPendingAttachments(next?.attachments ?? []);
+    setPastedTextBlocks(next?.pastedBlocks ?? []);
+    pastedTextNextIdRef.current = next?.pastedNextId ?? 0;
+    setInspectedPastedTextId(null);
+    inputRef.current?.setValue(next?.draft ?? '');
+    restoredComposerOwnerRef.current = next?.owner ?? null;
+    setRecoveryComposerOccupied((next?.draft ?? '').length > 0);
+  }, [activeSessionId, setPendingAttachments, setPastedTextBlocks]);
+  // Destroyed sessions take their stashed drafts with them.
+  useEffect(() => {
+    const live = new Set(sessions.map((session) => session.sessionId));
+    for (const id of composerStashRef.current.keys()) {
+      if (!live.has(id)) composerStashRef.current.delete(id);
+    }
+  }, [sessions]);
 
   // #5556 — InputBar owns the draft and has already applied the user's
   // keystroke before calling this; we only react to the diff. On a paste

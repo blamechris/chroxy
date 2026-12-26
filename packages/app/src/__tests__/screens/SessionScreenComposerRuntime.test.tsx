@@ -16,7 +16,8 @@ const appendMemory = jest.fn(() => true);
 const useConnectionStore = { getState: () => ({ appendMemory, addMessage: noop }), subscribe: (cb: any) => { subscribers.add(cb); const un = ackStore.subscribe(cb); return () => { subscribers.delete(cb); un(); }; } };
 let deliveryState: any;
 let sent: any[] = [];
-const sendInput = (text: any, attachments: any, options: any) => { sent.push({ text, attachments, options }); deliveryState.sessionStates.s1.inputDeliveries = beginInputDelivery(deliveryState.sessionStates.s1.inputDeliveries, options.clientMessageId, undefined, Date.now(), 's1'); return 'sent'; };
+// Mirrors the store's sendInput: the destination is the store's current active session (#9950).
+const sendInput = (text: any, attachments: any, options: any) => { const sessionId = ackStore.getState().activeSessionId; sent.push({ text, attachments, options, sessionId }); const st = deliveryState.sessionStates[sessionId]; st.inputDeliveries = beginInputDelivery(st.inputDeliveries, options.clientMessageId, undefined, Date.now(), sessionId); return 'sent'; };
 const baseProps = { onSend: noop, onInterrupt: noop, onKeyPress: noop, onClearTerminal: noop, enterToSend: true, onToggleEnterMode: noop, isStreaming: false, claudeReady: true, viewMode: 'chat' as const, hasTerminal: false, bottomPadding: 0 };
 import * as fs from 'fs';
 import * as path from 'path';
@@ -40,7 +41,7 @@ const body = `
   const inputRef=useRef(null);
   useStore(ackStore,s=>s.sessionStates.s1.messages);
   const [sessions,setSessions]=useState([{sessionId:'s1'}]);
-  const activeSessionId='s1';
+  const [activeSessionId,setActiveSessionId]=useState('s1');
   const isRecognizing=false, transcript='';
   const startListening=noop, stopListening=noop;
   ${section('  const [pendingAttachments,', '  const [showAttachSheet,')}
@@ -48,7 +49,7 @@ const body = `
   ${section('  const handleRemoveAttachment =', '  const handleKeyPress =')}
   ${section('  const addAttachment =', '  const handleCamera =')}
   ${section('  const handleSendImpl =', '  // Refresh the live implementation')}
-  publishApi({addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
+  publishApi({setActiveSessionId,addAttachment,handleSendImpl,setPendingAttachments,inputRef,pendingAttachments,pastedTextBlocks,pendingComposerSubmissionsRef,recoveredComposersRef,setSessions});
 `;
 const ui = `  return <View>      {composerRecovery && (
         <View style={styles.composerRecovery} testID="composer-recovery" accessibilityRole="alert">
@@ -89,11 +90,12 @@ const javascript = ts.transpileModule(`function Host(){${body}${ui}}`, {
     compilerOptions: { jsx: ts.JsxEmit.React, target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None },
 }).outputText;
 const Host = new Function('React', 'useState', 'useRef', 'useCallback', 'useEffect', 'useStore', 'ackStore', 'View', 'Text', 'TouchableOpacity', 'InputBar', 'useDictationComposer', 'ComposerRecoveryQueue', 'recoverRejectedComposer', 'formatPasteMarker', 'expandPasteMarkers', 'parseMemoryAppend', 'nextMessageId', 'toWireAttachments', 'useConnectionStore', 'sendInput', 'noop', 'styles', 'publishApi', 'launchWebTask', 'Alert', 'baseProps', 'MAX_ATTACHMENTS', javascript + '; return Host;')(React, useState, useRef, useCallback, useEffect, useStore, ackStore, View, Text, TouchableOpacity, InputBar, useDictationComposer, ComposerRecoveryQueue, recoverRejectedComposer, formatPasteMarker, expandPasteMarkers, parseMemoryAppend, nextMessageId, toWireAttachments, useConnectionStore, sendInput, noop, styles, (value: any) => { api = value; }, launchWebTask, Alert, baseProps, MAX_ATTACHMENTS);
-function mount() { subscribers.clear(); sent = []; deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] } } }; let tree: any; act(() => { ackStore.setState(deliveryState); tree = renderer.create(<Host />); }); return tree; }
-function reject(id: string, status = 'rejected', retrySafe = true) {
-    const msg = { type: 'input_ack', clientMessageId: id, sessionId: 's1', status, delivery: 'not_dispatched', retrySafe, dedupScope: 'process' };
-    deliveryState = { ...deliveryState, sessionStates: { s1: { messages: [], inputDeliveries: applyInputAcknowledgement(deliveryState.sessionStates.s1.inputDeliveries, msg) } } };
-    expect(deliveryState.sessionStates.s1.inputDeliveries[id]?.status).toBe(status);
+const switchTo = (id: string) => act(() => { ackStore.setState({ activeSessionId: id }); deliveryState.activeSessionId = id; api.setActiveSessionId(id); });
+function mount() { subscribers.clear(); sent = []; deliveryState = { activeSessionId: 's1', sessionStates: { s1: { inputDeliveries: {}, messages: [] }, s2: { inputDeliveries: {}, messages: [] } } }; let tree: any; act(() => { ackStore.setState(deliveryState); tree = renderer.create(<Host />); }); return tree; }
+function reject(id: string, status = 'rejected', retrySafe = true, sid = 's1') {
+    const msg = { type: 'input_ack', clientMessageId: id, sessionId: sid, status, delivery: 'not_dispatched', retrySafe, dedupScope: 'process' };
+    deliveryState = { ...deliveryState, sessionStates: { ...deliveryState.sessionStates, [sid]: { messages: [], inputDeliveries: applyInputAcknowledgement(deliveryState.sessionStates[sid].inputDeliveries, msg) } } };
+    expect(deliveryState.sessionStates[sid].inputDeliveries[id]?.status).toBe(status);
     ackStore.setState(deliveryState);
 }
 const att = (id: string): Attachment => ({ id, type: 'image', name: id + '.png', uri: 'file:///tmp/' + id + '.png', mediaType: 'image/png', data: 'aGVsbG8=', size: 5 });
@@ -270,4 +272,130 @@ it('removing the visible owner after origin pruning removes its empty offer', ()
     expect(api.recoveredComposersRef.current.hasWork).toBe(false);
     expect(tree.root.findAllByProps({ testID: 'composer-recovery' })).toHaveLength(0);
     act(() => tree.unmount());
+});
+
+// #9950 — unsent composer material belongs to the session it was typed in.
+describe('per-session composer drafts (#9950)', () => {
+    const both = () => act(() => api.setSessions([{ sessionId: 's1' }, { sessionId: 's2' }]));
+    const shown = () => api.inputRef.current.getValue();
+    it('switching A -> B shows a blank composer, and switching back restores A text, chips and attachments', () => {
+        const t = mount();
+        both();
+        const paste = 'PASTE\n'.repeat(30);
+        draft(t, 'draft for A');
+        draft(t, 'draft for A ' + paste);
+        act(() => api.setPendingAttachments([att('a1')]));
+        const blocksA = api.pastedTextBlocks;
+        expect(blocksA).toHaveLength(1);
+        const textA = shown();
+        switchTo('s2');
+        expect(shown()).toBe('');
+        expect(api.pendingAttachments).toHaveLength(0);
+        expect(api.pastedTextBlocks).toHaveLength(0);
+        draft(t, 'draft for B');
+        act(() => api.setPendingAttachments([att('b1')]));
+        switchTo('s1');
+        expect(shown()).toBe(textA);
+        expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['a1']);
+        expect(api.pastedTextBlocks).toEqual(blocksA);
+        switchTo('s2');
+        expect(shown()).toBe('draft for B');
+        expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['b1']);
+        expect(sent).toHaveLength(0);
+        act(() => t.unmount());
+    });
+    it('Send from B sends only B material to B, and A stays intact', () => {
+        const t = mount();
+        both();
+        draft(t, 'text for A');
+        act(() => api.setPendingAttachments([att('a1')]));
+        switchTo('s2');
+        draft(t, 'text for B');
+        act(() => { expect(api.handleSendImpl()).toBe(true); });
+        expect(sent).toHaveLength(1);
+        expect(sent[0].sessionId).toBe('s2');
+        expect(sent[0].text).toBe('text for B');
+        expect(sent[0].attachments).toBeUndefined();
+        expect(shown()).toBe('');
+        switchTo('s1');
+        expect(shown()).toBe('text for A');
+        expect(api.pendingAttachments.map((x: any) => x.id)).toEqual(['a1']);
+        expect(sent).toHaveLength(1);
+        act(() => t.unmount());
+    });
+    it('a sent draft is not resurrected when switching away and back', () => {
+        const t = mount();
+        both();
+        draft(t, 'sent from A');
+        act(() => { expect(api.handleSendImpl()).toBe(true); });
+        switchTo('s2');
+        switchTo('s1');
+        expect(shown()).toBe('');
+        act(() => t.unmount());
+    });
+    it('a first switch into a newly created session starts blank and keeps the origin draft', () => {
+        const t = mount();
+        draft(t, 'draft for A');
+        act(() => api.setSessions([{ sessionId: 's1' }, { sessionId: 's2' }]));
+        switchTo('s2');
+        expect(shown()).toBe('');
+        switchTo('s1');
+        expect(shown()).toBe('draft for A');
+        act(() => t.unmount());
+    });
+    it('drops the stashed draft of a destroyed session', () => {
+        const t = mount();
+        both();
+        draft(t, 'draft for A');
+        switchTo('s2');
+        act(() => api.setSessions([{ sessionId: 's2' }]));
+        act(() => api.setSessions([{ sessionId: 's1' }, { sessionId: 's2' }]));
+        switchTo('s1');
+        expect(shown()).toBe('');
+        act(() => t.unmount());
+    });
+    it('rejected send for A while editing B is offered, not forced into B, and restores on A', () => {
+        const t = mount();
+        both();
+        draft(t, 'original A');
+        act(() => api.handleSendImpl());
+        const id = sent[0].options.clientMessageId;
+        switchTo('s2');
+        draft(t, 'typing in B');
+        act(() => reject(id));
+        expect(shown()).toBe('typing in B');
+        expect(api.recoveredComposersRef.current.offer.clientMessageId).toBe(id);
+        expect(t.root.findByProps({ accessibilityLabel: 'Restore unsent draft' }).props.disabled).toBe(true);
+        switchTo('s1');
+        expect(shown()).toBe('');
+        expect(t.root.findByProps({ accessibilityLabel: 'Restore unsent draft' }).props.disabled).toBe(false);
+        act(() => t.root.findByProps({ accessibilityLabel: 'Restore unsent draft' }).props.onPress());
+        expect(shown()).toBe('original A');
+        switchTo('s2');
+        expect(shown()).toBe('typing in B');
+        expect(api.recoveredComposersRef.current.offer).toBeNull();
+        switchTo('s1');
+        expect(shown()).toBe('original A');
+        expect(sent).toHaveLength(1);
+        act(() => t.unmount());
+    });
+    it('a recovery-restored draft stays with its session and does not overwrite the other session draft', () => {
+        const t = mount();
+        both();
+        draft(t, 'original A');
+        act(() => api.handleSendImpl());
+        const id = sent[0].options.clientMessageId;
+        act(() => reject(id));
+        expect(shown()).toBe('original A');
+        switchTo('s2');
+        expect(shown()).toBe('');
+        draft(t, 'B own');
+        switchTo('s1');
+        expect(shown()).toBe('original A');
+        act(() => api.inputRef.current.clear());
+        expect(api.recoveredComposersRef.current.hasWork).toBe(false);
+        switchTo('s2');
+        expect(shown()).toBe('B own');
+        act(() => t.unmount());
+    });
 });
