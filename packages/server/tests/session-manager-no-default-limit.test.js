@@ -125,11 +125,11 @@ describe('no default session limit', () => {
 
   it('the limit helpers: only a positive finite number is a cap', () => {
     assert.equal(normalizeSessionLimit(5), 5)
-    for (const v of [0, -1, NaN, Infinity, null, undefined, '0', '-3', 'Infinity', 'NaN', '', '  ', 'many', {}, [], true]) {
+    for (const v of [0, -1, NaN, Infinity, null, undefined, '0', '-3', 'Infinity', 'NaN', '', '  ', 'many', '1e2', '0x10', '0b11', '2.5', '12abc', {}, [], true]) {
       assert.equal(normalizeSessionLimit(v), null, String(v))
     }
     assert.equal(normalizeSessionLimit('12'), 12)
-    assert.equal(normalizeSessionLimit(' 7 '), 7)
+    assert.equal(normalizeSessionLimit(' 12 '), 12)
     assert.equal(formatSessionCountBare(3, null), '3')
     assert.equal(formatSessionCountBare(3, 5), '3/5')
     assert.equal(formatSessionCount(3, null), '(3)')

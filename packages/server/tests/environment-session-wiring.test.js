@@ -488,7 +488,7 @@ describe('#7552 R1 — server-cli hands the EnvironmentManager to the SessionMan
       're-anchor this cell there')
     // Sibling arguments that must be in the same block, proving the slice really
     // is the daemon factory options object and is not truncated to nothing.
-    assert.ok(/^\s*maxSessions:/m.test(slice), 'slice is not the daemon factory options block (no maxSessions)')
+    assert.ok(/^\s*autoPermissionModeAllowed:/m.test(slice), 'slice is not the daemon factory options block (no autoPermissionModeAllowed)')
     assert.ok(/^\s*sweepOrphanWorktrees:/m.test(slice), 'slice looks truncated (no sweepOrphanWorktrees)')
     // …and the OVER-run control (#7552 review, F5). The two above only detect a
     // slice that stopped too EARLY. The options slicer counts braces without

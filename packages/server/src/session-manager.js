@@ -1,6 +1,5 @@
 import { EventEmitter } from 'events'
 import { normalizeSessionLimit, formatSessionCount } from './session-limit.js'
-import { RestoreStartPacer } from './restore-start-pacer.js'
 import { assertAuthorized } from './connection-authority.js'
 import { DeclaredStatusInputSchema, DeclaredStatusSchema, isExplicitNoDecision } from '@chroxy/protocol'
 import { extractDeclaredStatus } from './declared-status.js'
@@ -1299,8 +1298,6 @@ export class SessionManager extends EventEmitter {
     // back to disk unchanged — the user's history must not be dropped just
     // because the provider happened to be misconfigured at boot.
     this._failedRestores = new Map() // sessionId -> { saved, error }
-    // Boot-restored provider starts run a few at a time (see restore-start-pacer.js).
-    this._restoreStartPacer = new RestoreStartPacer()
     this._startupRestoreReportId = randomBytes(16).toString('hex')
     this._archivedInactiveAtStartup = 0
     // Stale snapshots (the 24h filter's drops that would have restored fine)
@@ -2767,14 +2764,7 @@ export class SessionManager extends EventEmitter {
     this._wireSessionEvents(sessionId, session)
 
     try {
-      // A boot restore paces its provider starts (the session is registered either
-      // way); every other create starts immediately.
-      const result = bootRestore
-        ? this._restoreStartPacer.run(session, {
-          deadlineMs: providerStartDeadlineMs(session),
-          isLive: () => this._sessions.get(sessionId) === entry && !entry._destroying,
-        })
-        : session.start()
+      const result = session.start()
       // Guard: if start() returns a thenable, catch async rejections (#1141).
       // claude-tui's start() spawns its PTY asynchronously and (as of #5316)
       // REJECTS when the PTY fails to come up, so this is the primary failure
@@ -2850,18 +2840,13 @@ export class SessionManager extends EventEmitter {
             if (timer) clearTimeout(timer)
             resolve(handler(arg))
           }
-          const armDeadline = () => {
-            if (done || deadlineMs === null) return
+          if (deadlineMs !== null) {
             timer = setTimeout(() => finish(onErr)(Object.assign(
               new Error(`Provider did not finish starting within ${Math.round(deadlineMs / 1000)}s`),
               { code: 'START_TIMEOUT' },
             )), deadlineMs)
             timer.unref?.()
           }
-          // A paced start waits for a slot; the deadline runs from when start()
-          // is actually called, not from when the session was registered.
-          if (result.begun) result.begun.then(armDeadline)
-          else armDeadline()
           result.then(finish(onOk), finish(onErr))
         })
       } else {
@@ -6443,17 +6428,6 @@ export class SessionManager extends EventEmitter {
     if (!this._sessions.has(sessionId)) return
     this.touchActivity(sessionId)
     this._flushPersistOrWarn(sessionId)
-  }
-
-  /**
-   * Start a boot-restored session's provider now if its start is still waiting
-   * for a slot (a user is trying to use it). Returns true if it was waiting.
-   * @param {string} sessionId
-   * @returns {boolean}
-   */
-  promoteQueuedStart(sessionId) {
-    const entry = this._sessions.get(sessionId)
-    return entry ? this._restoreStartPacer.promote(entry.session) : false
   }
 
   /**
