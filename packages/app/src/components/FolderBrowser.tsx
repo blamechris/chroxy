@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { useConnectionStore } from '../store/connection';
 import type { DirectoryListing } from '../store/connection';
+import { nextDirectoryListingRequestId, abandonDirectoryListingRequest } from '../store/directory-listing-requests';
 import { Icon } from './Icon';
 import { COLORS } from '../constants/colors';
 
@@ -30,9 +31,10 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
   const setDirectoryListingCallback = useConnectionStore((s) => s.setDirectoryListingCallback);
   const requestDirectoryListing = useConnectionStore((s) => s.requestDirectoryListing);
 
-  // Monotonic request counter to discard stale responses
-  const requestIdRef = useRef(0);
-  const activeRequestRef = useRef(0);
+  // Id of the one listing request whose reply may still be applied (#9951).
+  // Null when nothing is awaited: the request was superseded, cancelled, timed
+  // out or already answered. A reply is applied only if it names this id.
+  const activeRequestRef = useRef<string | null>(null);
 
   // Reset state when becoming visible
   useEffect(() => {
@@ -52,9 +54,14 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
     if (!visible) return;
 
     const handleListing = (listing: DirectoryListing) => {
-      // Ignore stale responses: only accept if no newer request has been issued
-      if (activeRequestRef.current !== requestIdRef.current) return;
-      activeRequestRef.current = -1; // consumed
+      // Nothing awaited (cancelled, superseded, timed out, answered): drop it.
+      if (activeRequestRef.current === null) return;
+      // Only the newest request's reply applies. A reply for an older one must
+      // not touch its state, and an unmatchable one (legacy daemon, cannot tell
+      // which folder it is, requestId null) is never selectable: keep waiting,
+      // the real reply or the timeout settles the picker.
+      if (listing.requestId !== activeRequestRef.current) return;
+      activeRequestRef.current = null; // consumed
       setLoading(false);
       if (listing.error) {
         setError(listing.error);
@@ -78,23 +85,29 @@ export function FolderBrowser({ visible, initialPath, onSelectPath, onClose }: F
   // Request listing whenever currentPath changes
   useEffect(() => {
     if (!visible) return;
-    const id = ++requestIdRef.current;
+    const id = nextDirectoryListingRequestId();
     activeRequestRef.current = id;
     setLoading(true);
     setError(null);
-    requestDirectoryListing(currentPath);
+    requestDirectoryListing(currentPath, id);
 
     // Timeout: if server doesn't respond within 8s, show error
     const timer = setTimeout(() => {
       if (activeRequestRef.current === id) {
-        activeRequestRef.current = -1;
+        activeRequestRef.current = null;
+        abandonDirectoryListingRequest(id);
         setLoading(false);
         setError('Request timed out');
         setEntries([]);
         setParentPath(null);
       }
     }, 8000);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      // Navigated away or closed: this request's reply is no longer wanted.
+      if (activeRequestRef.current === id) activeRequestRef.current = null;
+      abandonDirectoryListingRequest(id);
+    };
   }, [visible, currentPath, requestDirectoryListing]);
 
   const navigateTo = useCallback((path: string) => {

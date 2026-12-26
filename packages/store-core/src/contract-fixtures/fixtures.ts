@@ -1711,7 +1711,7 @@ export const DISPATCH_FIXTURES: ContractFixture[] = [
         callbacks: [
           {
             name: 'directoryListing',
-            payload: { path: '/root', parentPath: '/', entries: [{ name: 'a.ts' }], error: null },
+            payload: { path: '/root', parentPath: '/', entries: [{ name: 'a.ts' }], error: null, requestId: null },
           },
         ],
       },

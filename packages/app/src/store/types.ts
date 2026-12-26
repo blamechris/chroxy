@@ -110,6 +110,12 @@ export interface DirectoryListing {
   parentPath: string | null;
   entries: DirectoryEntry[];
   error: string | null;
+  /**
+   * Which `requestDirectoryListing` request this answers (#9951): the daemon's
+   * echo, or the request attributed in arrival order for a daemon that echoes
+   * none. Null when the reply cannot be matched to any request.
+   */
+  requestId?: string | null;
 }
 
 /** #8972 — reply to `check_git_repo`; `isGitRepo` null = the server could not tell. */
@@ -763,7 +769,10 @@ export interface CheckpointAndPlanActions {
 export interface FileGitDiffActions {
   // Directory listing
   setDirectoryListingCallback: (cb: ((listing: DirectoryListing) => void) | null) => void;
-  requestDirectoryListing: (path?: string) => void;
+  // `requestId` correlates the reply (#9951); it goes on the wire only when the
+  // daemon advertises `directoryListingRequestIdV1`, otherwise the reply is
+  // attributed in arrival order (see directory-listing-requests.ts).
+  requestDirectoryListing: (path?: string, requestId?: string) => void;
   // #8972 — is `path` a git repo? Reply arrives via the callback (echoes requestId).
   setGitRepoCheckCallback: (cb: ((result: GitRepoCheckResult) => void) | null) => void;
   requestGitRepoCheck: (path: string, requestId: string) => void;

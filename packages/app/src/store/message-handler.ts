@@ -239,12 +239,14 @@ import type {
   ConversationSummary,
   SearchResult,
   PermissionRule,
+  DirectoryListing,
 } from './types';
 import { createEmptySessionState } from './utils';
 import { deriveActivityState } from './session-activity';
 import { clearPersistedSession, persistLastConversationId, loadLastConversationId } from './persistence';
 import { liftRejectedCredential, markRejectedCredential } from './rejected-credential';
 import { getCallback } from './imperative-callbacks';
+import { attributeDirectoryListing } from './directory-listing-requests';
 import type { CallbackName } from './imperative-callbacks';
 import { useMultiClientStore } from './multi-client';
 import { useWebStore } from './web';
@@ -1570,10 +1572,25 @@ const _dispatchAdapter: ClientStoreAdapter<SessionState> = {
   // store-core handler narrows to a loose `(payload) => void`; the registered
   // callback's concrete type (e.g. `(listing: DirectoryListing) => void`) is
   // structurally compatible since the parsed payload is a superset.
-  getCallback: (name: DispatchCallbackName) =>
-    getCallback(name as CallbackName) as
+  getCallback: (name: DispatchCallbackName) => {
+    // #9951: every directory_listing reply is attributed to its request, even
+    // when no picker is listening, so an untagged reply that arrives while the
+    // picker is closed still retires its own request instead of being mistaken
+    // for the next one.
+    if (name === 'directoryListing') {
+      return ((payload: DispatchCallbackPayload) => {
+        const cb = getCallback('directoryListing');
+        if (!cb) {
+          attributeDirectoryListing(payload as unknown as DirectoryListing);
+          return;
+        }
+        cb(attributeDirectoryListing(payload as unknown as DirectoryListing));
+      }) as (payload: DispatchCallbackPayload) => void;
+    }
+    return getCallback(name as CallbackName) as
       | ((payload: DispatchCallbackPayload) => void)
-      | null,
+      | null;
+  },
   // #5618 Batch 2 — slash_commands / agent_list also mirror into the app's
   // secondary conversation store for the composer UI, exactly as the prior
   // inline `useConversationStore.getState().setSlashCommands(...)` /
