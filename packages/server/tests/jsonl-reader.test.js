@@ -18,6 +18,7 @@ import {
   promptPreview,
   typedTextOf,
   stripInjectedBlocks,
+  dropInjectedSection,
 } from '../src/jsonl-reader.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
 
@@ -1033,16 +1034,17 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
           ['HTML div block', '<div>Skill guide</div>'],
           ['image lead', '![Skill guide](./guide.png)'],
           ['HTML comment', '<!--\n\nSkill implementation notes\n\n-->'],
-          ['inline HTML comment', '- skill <!--\n\nSkill implementation notes\n\n-->'],
+          ['inline HTML comment', '- skill <!--\n\nSkill implementation notes\n\n-->', 'Skill implementation notes\n\n-->'],
           ['backtick lead', '`skill-name` describes the workflow.'],
           ['inline triple-backtick lead', '```skill-name``` describes the workflow.'],
           ['link lead', '[Skill guide](./guide.md) describes the workflow.'],
         ]
-        for (const [name, body] of leads) {
+        for (const [name, body, expected = null] of leads) {
           it(`keeps a ${name} after a blank line inside the listing`, () => {
             const listing = `${SKILLS}\n\n${body}`
-            assert.equal(promptPreview(user(listing)), null)
-            assert.equal(promptPreview(user(`${listing}\n\nPlease fix my login bug`)), 'Please fix my login bug')
+            assert.equal(promptPreview(user(listing)), expected)
+            assert.equal(promptPreview(user(`${listing}\n\nPlease fix my login bug`)),
+              expected ? `${expected}\n\nPlease fix my login bug` : 'Please fix my login bug')
           })
         }
 
@@ -1056,20 +1058,91 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
           assert.equal(typedTextOf(text), 'Please fix my login bug')
         })
 
-        for (const [name, open, close] of [
+        for (const [name, open, close, opensContext = true] of [
           ['backtick fence', '```markdown', '```'],
           ['tilde fence', '~~~markdown', '~~~'],
           ['HTML comment', '<!--', '-->'],
-          ['inline HTML comment', 'My example <!--', '-->'],
-          ['reopened HTML comment', '<!-- first --> <!--', '-->'],
+          ['inline HTML comment', 'My example <!--', '-->', false],
+          ['reopened HTML comment', '<!-- first --> <!--', '-->', false],
         ]) {
           it(`tracks a ${name} before and after a real listing`, () => {
             const example = `${open}\n${SKILLS}\n${close}\n\nPlease preserve this heading`
-            assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), example)
-            assert.equal(typedTextOf(`${SKILLS}\n\nReview this example:\n${example}`), `Review this example:\n${example}`)
+            const expected = opensContext ? example : `${open}\nPlease preserve this heading`
+            assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), expected)
+            assert.equal(typedTextOf(`${SKILLS}\n\nReview this example:\n${example}`), `Review this example:\n${expected}`)
           })
-          it(`fails closed for an unclosed ${name} inside a listing`, () => {
-            assert.equal(typedTextOf(`${SKILLS}\n${open}\n\nPlease fix my login bug`), null)
+          it(`${opensContext ? 'fails closed for' : 'does not open context for'} an unclosed ${name} inside a listing`, () => {
+            assert.equal(typedTextOf(`${SKILLS}\n${open}\n\nPlease fix my login bug`),
+              opensContext ? null : 'Please fix my login bug')
+          })
+        }
+
+        it('keeps the request after literal comment syntax in a listing code span', () => {
+          const text = `${SKILLS}\n- html: use \`<!--\` to start an HTML comment\n\nPlease fix my login bug`
+          assert.equal(typedTextOf(text), 'Please fix my login bug')
+        })
+
+        it('removes a real listing after literal comment syntax in a prose code span', () => {
+          const request = 'Please explain `<!--` in this parser'
+          assert.equal(typedTextOf(`${request}\n\n${SKILLS}`), request)
+        })
+
+        for (const [name, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
+          it(`preserves leading indented code without hiding a real listing (${name})`, () => {
+            const example = '    ```\n    sample\n    ```'
+            const text = `${example}\n\n${SKILLS}`.replace(/\n/g, ending)
+            assert.equal(typedTextOf(text), example.trim())
+          })
+        }
+
+        for (const char of ['`', '~']) {
+          it(`closes a ${char} fence only with matching, sufficiently long, unindented markers`, () => {
+            const open = `   ${char.repeat(4)}markdown`
+            const invalid = [char.repeat(3), (char === '`' ? '~' : '`').repeat(4),
+              `    ${char.repeat(4)}`, `${char.repeat(4)} trailing text`]
+            const body = invalid.map((line) => `${line}\n\nStill inside the listing`).join('\n')
+            const text = `${SKILLS}\n${open}\n\nHidden paragraph\n${body}\n   ${char.repeat(5)} \t\n\nPlease fix my login bug`
+            assert.equal(typedTextOf(text), 'Please fix my login bug')
+          })
+        }
+
+        it('allows backticks in a tilde fence info string', () => {
+          const example = `~~~example \`code\`\n${SKILLS}\n~~~`
+          assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), example)
+        })
+
+        it('ends a multiline comment at its first close without reopening on the same line', () => {
+          const prefix = '   <!--\nComment text\n--> <!--'
+          assert.equal(typedTextOf(`${prefix}\n${SKILLS}\n\nPlease fix my login bug`),
+            `${prefix.trimStart()}\nPlease fix my login bug`)
+        })
+
+        for (const [name, shape] of [
+          // A Unicode line separator defeats dot-based regex matching; the
+          // backtick in the info string also makes this an invalid opener.
+          ['fence opener', (n) => '`'.repeat(n) + ' info` \u2028trailing text'],
+          ['comment detection', (n) => '<!-'.repeat(Math.ceil(n / 3))],
+        ]) {
+          it(`keeps ${name} linear on adversarial lines up to 1 MB`, () => {
+            const best = (n) => {
+              const line = shape(n)
+              const input = `${line}\n\n${SKILLS}`
+              let min = Infinity
+              for (let r = 0; r < 9; r++) {
+                const t0 = performance.now()
+                const output = dropInjectedSection(input)
+                min = Math.min(min, performance.now() - t0)
+                assert.ok(output === line.trim(), 'the real listing must be removed')
+              }
+              return min
+            }
+            const small = best(16 * 1024)
+            const large = best(64 * 1024)
+            // Check the ratio before the 1 MB case so a quadratic regression
+            // fails promptly. The floor and best of 9 allow scheduler noise.
+            assert.ok(large / Math.max(small, 2) < 12, `16KB ${small}ms vs 64KB ${large}ms`)
+            const big = best(1024 * 1024)
+            assert.ok(big < 10000, `1 MB input took ${big}ms`)
           })
         }
 

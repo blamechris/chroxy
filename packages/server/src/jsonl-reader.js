@@ -266,6 +266,11 @@ export function isTypedPromptString(entry, content) {
  * @returns {string} the remaining text, trimmed
  */
 export function stripInjectedBlocks(text) {
+  return removeInjectedBlocks(text).trim()
+}
+
+// Keep indentation intact for the Markdown context scan in typedTextOf.
+function removeInjectedBlocks(text) {
   const src = text.slice(0, INJECTED_SCAN_CHARS)
   let out = ''
   let copied = 0 // src[0, copied) is already in `out` or dropped
@@ -300,7 +305,7 @@ export function stripInjectedBlocks(text) {
     out += src.slice(copied, lt)
     copied = from = at + close.length
   }
-  return (out + src.slice(copied)).trim()
+  return out + src.slice(copied)
 }
 
 // Harness sections injected as a user turn with no wrapper tag (#9923). Only a
@@ -319,6 +324,21 @@ export function isInjectedHeading(text) {
 // line, a heading, a bold lead, or a quote, fence, table, rule, HTML, image or link.
 const LISTING_LINE_RE = /^(?:\s*(?:[-*+\u2022]|\d+[.)])\s|[ \t]|#{1,6}\s|\*\*|>|`|~{3,}|\||(?:---|_{3,}|={3,})(?:\s|$)|<!--|<\/?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t/>]|$)|!\[|\[)/
 
+// Read a fence run without regex backtracking over long lines. Four spaces
+// mark indented code, so such a line can neither open nor close a fence.
+function fenceMarker(line) {
+  let start = 0
+  while (line[start] === ' ') {
+    if (++start > 3) return null
+  }
+  const char = line[start]
+  if (char !== '`' && char !== '~') return null
+  let end = start
+  while (line[end] === char) end++
+  const length = end - start
+  return length >= 3 ? { char, length, end } : null
+}
+
 /**
  * Remove harness-injected skills sections, keeping the person's words before
  * and after them; '' when nothing remains. A skills listing can hold
@@ -336,7 +356,7 @@ const LISTING_LINE_RE = /^(?:\s*(?:[-*+\u2022]|\d+[.)])\s|[ \t]|#{1,6}\s|\*\*|>|
  */
 export function dropInjectedSection(text) {
   text = text.replace(/\r\n?/g, '\n')
-  if (AGENTS_HEADING_RE.test(text)) return ''
+  if (AGENTS_HEADING_RE.test(text.trimStart())) return ''
   if (!SKILLS_HEADING_RE.test(text)) return text
   // Find headings once, rather than searching the remaining suffix per line.
   const headings = new Set(Array.from(text.matchAll(new RegExp(SKILLS_HEADING_RE, 'gm')), (m) => m.index))
@@ -360,33 +380,38 @@ export function dropInjectedSection(text) {
     // Track context from the start of the turn: examples in the person's own
     // fences or comments must not activate a listing.
     if (fence) {
-      const close = /^ {0,3}(`+|~+)[ \t]*$/.exec(line)
-      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) fence = null
+      const close = fenceMarker(line)
+      if (close && close.char === fence.char && close.length >= fence.length && line.slice(close.end).trim() === '') fence = null
       if (!inListing) kept.push(line)
       continue
     }
-    if (!inComment) {
-      if (inListing) {
-        if (line.trim() === '') {
-          sawBlank = true
-          continue
-        }
-        if (sawBlank && !prevHeading && !LISTING_LINE_RE.test(line)) {
-          inListing = false
-        } else {
-          sawBlank = false
-          prevHeading = /^#{1,6}\s/.test(line)
-        }
-      }
-      const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-      // CommonMark forbids backticks in a backtick fence's info string;
-      // inline triple-backtick code must not swallow the rest of the turn.
-      if (open && (open[1][0] !== '`' || !open[2].includes('`'))) fence = open[1]
+    if (inComment) {
+      inComment = !line.includes('-->')
+      if (!inListing) kept.push(line)
+      continue
     }
-    if (!fence) {
-      // Walk tokens once, including comments after listing text and a comment
-      // reopened after a close on the same line. Ignore tokens inside fences.
-      for (const token of line.matchAll(/<!--|-->/g)) inComment = token[0] === '<!--'
+    if (inListing) {
+      if (line.trim() === '') {
+        sawBlank = true
+        continue
+      }
+      if (sawBlank && !prevHeading && !LISTING_LINE_RE.test(line)) {
+        inListing = false
+      } else {
+        sawBlank = false
+        prevHeading = /^#{1,6}\s/.test(line)
+      }
+    }
+    const open = fenceMarker(line)
+    // CommonMark forbids backticks in a backtick fence's info string;
+    // inline triple-backtick code must not swallow the rest of the turn.
+    if (open && (open.char !== '`' || !line.includes('`', open.end))) {
+      fence = open
+    } else {
+      // Only a line-start comment opens context; literal syntax in prose or
+      // inline code has no effect. The first close ends it, without reopening.
+      const content = line.trimStart()
+      if (content.startsWith('<!--')) inComment = !content.includes('-->', 4)
     }
     if (!inListing) kept.push(line)
   }
@@ -473,9 +498,10 @@ function hasAtLeastCodePoints(s, n) {
  * section, starts what remains). Pasted-content wrappers are unwrapped.
  */
 export function typedTextOf(raw) {
-  const text = stripInjectedBlocks(raw)
-  if (!text || MACHINE_PROSE_PREFIXES.some((p) => text.startsWith(p))) return null
-  const own = dropInjectedSection(text)
+  const text = removeInjectedBlocks(raw)
+  const start = text.trimStart()
+  if (!start || MACHINE_PROSE_PREFIXES.some((p) => start.startsWith(p))) return null
+  const own = dropInjectedSection(text).trim()
   if (!own || MACHINE_PROSE_PREFIXES.some((p) => own.startsWith(p))) return null
   return unwrapPastedContent(own) || null
 }
