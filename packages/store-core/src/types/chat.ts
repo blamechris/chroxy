@@ -459,11 +459,23 @@ export interface ChatMessage {
   /** #9069 — when that notice was last extended; the coalescing window slides from it. */
   discardedLastAt?: number;
   /**
+   * #9793 — why that notice names its follow-ups when it is not a Stop's: `'start_failed'`
+   * (the agent exited or failed to start). Absent on a Stop's notice. Notices of different
+   * causes are never merged.
+   */
+  discardedCause?: string;
+  /**
    * #9795 — set on a `user_input` follow-up a Stop discarded before it reached the
    * provider: why it was not sent (today only `'interrupted'`). The bubble keeps the
    * whole text and shows a "Not sent" label where a queued one shows "Queued".
    */
   notSent?: string;
+  /**
+   * #9793 — set when `notSent` was written from a reconnect snapshot's dropped ids, which
+   * do not say whether the daemon refused the follow-up or its start failed. Such a bubble
+   * keeps its "Not sent" mark and is never named in a "could not send" notice.
+   */
+  notSentUnattributed?: boolean;
 }
 
 /**
