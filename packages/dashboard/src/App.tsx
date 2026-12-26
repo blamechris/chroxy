@@ -3212,13 +3212,6 @@ export function App() {
           could not reload itself without losing work: persistent Reload prompt. */}
       <StaleBundleBanner stale={staleBundle} onReload={reloadPage} />
 
-      {revealedDecision && !controlRoomActive && (
-        <div className="notification-banner notification-banner--permission" role="status">
-          <strong>Decision needed</strong>
-          <span>{revealedDecision.label}</span>
-        </div>
-      )}
-
       {/* #8331 — "update ready" for the daily daemon (Restart now / Postpone 1h),
           the confirm dialog for busy sessions, and the one-time "Updated to
           <sha>" notice. Renders nothing for a client the server did not tell. */}
@@ -3233,17 +3226,29 @@ export function App() {
         onCancelConfirm={cancelDaemonUpdateConfirm}
         onDismissError={clearDaemonUpdateError}
       />
-      <StartupRestoreNotice report={startupRestoreReport} onOpen={openControlRoomAt} />
+      {/* #9914 — the one placed grid child that holds every cross-session banner. A banner
+          rendered as a bare child of #app.with-sidebar auto-places into the sidebar's `auto`
+          column and stretches it. Put new banners in here, not directly under #app. */}
+      <div className="app-banner-region" data-testid="app-banner-region">
+        {revealedDecision && !controlRoomActive && (
+          <div className="notification-banner notification-banner--permission" role="status">
+            <strong>Decision needed</strong>
+            <span>{revealedDecision.label}</span>
+          </div>
+        )}
 
-      {/* #5821 — billing-canary warnings (silent metered default; claude-tui
-          reclassification tripwire) during the 2026-06-15 credit window. */}
-      {billingCanary && billingCanary.warnings.length > 0 && (
-        <BillingWarningBanner
-          warnings={billingCanary.warnings}
-          dismissed={billingBannerDismissed}
-          onDismiss={dismissBillingBanner}
-        />
-      )}
+        <StartupRestoreNotice report={startupRestoreReport} onOpen={openControlRoomAt} />
+
+        {/* #5821 — billing-canary warnings (silent metered default; claude-tui
+            reclassification tripwire) during the 2026-06-15 credit window. */}
+        {billingCanary && billingCanary.warnings.length > 0 && (
+          <BillingWarningBanner
+            warnings={billingCanary.warnings}
+            dismissed={billingBannerDismissed}
+            onDismiss={dismissBillingBanner}
+          />
+        )}
+      </div>
 
       {/* #5560 — the two-row header (#5200) is grouped into the presentational
           <AppHeader>. App owns the state + the shared `formatContext`. */}

@@ -3944,6 +3944,40 @@ describe('App', () => {
     })
   })
 
+  // #9914: the restore notice (and the billing and "Decision needed" banners) was a bare grid
+  // child of #app.with-sidebar with no placement, so it auto-placed into the sidebar's `auto`
+  // column and stretched it to the banner's width. jsdom computes no layout, so assert the
+  // contract instead: every in-flow direct child of the grid has an explicit placement rule.
+  it('places every banner that is a direct child of the sidebar grid (#9914)', async () => {
+    stateOverrides = {
+      connectionPhase: 'connected',
+      sessions: [{ sessionId: 's1', name: 'S1', cwd: '/tmp/repo', isBusy: false, provider: 'claude-sdk' }],
+      activeSessionId: 's1',
+      startupRestoreReport: { id: 'c'.repeat(32), archivedInactive: 0, failedRestore: 2, unavailableDirectory: 0 },
+      billingCanary: { warnings: [{ message: 'billing warning' }] },
+    }
+    const { container } = render(<App />)
+    const app = container.querySelector('#app')!
+    expect(app).toHaveClass('with-sidebar')
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const css = fs.readFileSync(path.resolve(__dirname, 'theme/components.css'), 'utf8')
+    const placed = (el: Element) => [...el.classList].some((cls) => {
+      const rule = css.match(new RegExp(`#app\\.with-sidebar\\s*>\\s*\\.${cls}\\s*\\{([^}]+)\\}`))?.[1]
+      return !!rule && /grid-column:/.test(rule) && /grid-row:/.test(rule)
+    }) || el.tagName === 'HEADER' || ['connection-announcer', 'toast-container'].includes(el.getAttribute('data-testid') ?? '') // out of flow
+    const unplaced = [...app.children].filter((el) => !placed(el)).map((el) => `${el.tagName}.${el.className}[${el.getAttribute('data-testid') ?? ''}]`)
+    expect(unplaced).toEqual([])
+    // The notice itself must sit inside a placed, full-width region.
+    for (const id of ['startup-restore-notice', 'billing-warning-banner']) {
+      let el: Element = screen.getByTestId(id)
+      while (el.parentElement !== app) el = el.parentElement!
+      const cls = [...el.classList].find((c) => new RegExp(`#app\\.with-sidebar\\s*>\\s*\\.${c}\\s*\\{`).test(css))!
+      const body = css.match(new RegExp(`#app\\.with-sidebar\\s*>\\s*\\.${cls}\\s*\\{([^}]+)\\}`))![1]
+      expect(body, id).toMatch(/grid-column:\s*1\s*\/\s*-1/)
+    }
+  })
+
   it('opens the existing recovery views from a startup report and keeps the restored tab (#9863)', () => {
     const requestArchivedSessions = vi.fn()
     const requestFailedRestores = vi.fn()

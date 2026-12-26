@@ -160,11 +160,13 @@ describe('banner states', () => {
     // #8268 added the stale-bundle row (4) above this one, so everything from here down moved by one.
     expect(row('\\.stale-bundle-banner')).toBe('4')
     expect(row('\\.daemon-update-region')).toBe('5')
-    expect(row('header')).toBe('6')
-    expect(row('\\.sidebar')).toBe('7')
-    expect(row('\\.main-wrapper')).toBe('7')
-    expect(row('\\.footer-bar')).toBe('8')
-    expect(css.match(/grid-template-rows:\s*auto auto auto auto auto auto 1fr auto;/)).toBeTruthy()
+    // #9914 added the app-banner-region row (6), so header and below moved down by one more.
+    expect(row('\\.app-banner-region')).toBe('6')
+    expect(row('header')).toBe('7')
+    expect(row('\\.sidebar')).toBe('8')
+    expect(row('\\.main-wrapper')).toBe('8')
+    expect(row('\\.footer-bar')).toBe('9')
+    expect(css.match(/grid-template-rows:\s*auto auto auto auto auto auto auto 1fr auto;/)).toBeTruthy()
   })
 })
 
