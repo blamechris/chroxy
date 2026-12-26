@@ -266,6 +266,11 @@ export function isTypedPromptString(entry, content) {
  * @returns {string} the remaining text, trimmed
  */
 export function stripInjectedBlocks(text) {
+  return removeInjectedBlocks(text).trim()
+}
+
+// Keep indentation intact until callers have scanned Markdown context.
+export function removeInjectedBlocks(text) {
   const src = text.slice(0, INJECTED_SCAN_CHARS)
   let out = ''
   let copied = 0 // src[0, copied) is already in `out` or dropped
@@ -300,62 +305,142 @@ export function stripInjectedBlocks(text) {
     out += src.slice(copied, lt)
     copied = from = at + close.length
   }
-  return (out + src.slice(copied)).trim()
+  return out + src.slice(copied)
 }
 
 // Harness sections injected as a user turn with no wrapper tag (#9923). Only a
-// heading line with an unambiguous machine-written shape is matched, anchored at
-// the start of the turn; a user's own `# My plan` is never touched.
-const SKILLS_HEADING_RE = /^# User skills[ \t]*\r?\n\s*The following\b/
+// heading line with an unambiguous machine-written shape is matched, including
+// later in a turn; a user's own `# My plan` is never touched.
+// Find candidates with leading spaces; blockMarkerStart validates indentation.
+const SKILLS_HEADING_RE = /^ *# User skills[ \t]*\n\s*The following\b/m
 // Codex's injected AGENTS.md section.
 const AGENTS_HEADING_RE = /^# AGENTS\.md instructions\b/
 
 /** True when `text` starts with a harness-injected section that no person typed. */
 export function isInjectedHeading(text) {
-  return SKILLS_HEADING_RE.test(text) || AGENTS_HEADING_RE.test(text)
+  const marker = firstBlockMarkerText(text.replace(/\r\n?/g, '\n'))
+  return SKILLS_HEADING_RE.exec(marker)?.index === 0 || AGENTS_HEADING_RE.test(marker)
 }
 
-// Lines that belong to an injected markdown listing: a list item, an indented
-// line (a wrapped item or a nested block), a heading, or a bold lead line.
-const LISTING_LINE_RE = /^(?:\s*(?:[-*\u2022]|\d+[.)])\s|[ \t]|#{1,6}\s|\*\*)/
+// Markers at a validated block start: a list item, heading, bold lead, quote,
+// fence, table, rule, HTML, image or link. Indented content is handled separately.
+const LISTING_LINE_RE = /^(?:(?:[-*+\u2022]|\d+[.)])\s|#{1,6}\s|\*\*|>|`|~{3,}|\||(?:---|_{3,}|={3,})(?:\s|$)|<!--|<\/?[a-zA-Z][a-zA-Z0-9-]*(?:[ \t/>]|$)|!\[|\[)/
+
+// CommonMark block markers allow at most three leading spaces. A leading tab
+// reaches at least column four, so it also marks indented code.
+function blockMarkerStart(line) {
+  let start = 0
+  while (line[start] === ' ') {
+    if (++start > 3) return -1
+  }
+  return line[start] === '\t' ? -1 : start
+}
+
+// Skip blank lines without erasing indentation on the first content line.
+function firstBlockMarkerText(text) {
+  const first = text.search(/\S/)
+  if (first < 0) return ''
+  const line = text.slice(text.lastIndexOf('\n', first) + 1)
+  const start = blockMarkerStart(line)
+  return start < 0 ? '' : line.slice(start)
+}
+
+// Read a fence run without regex backtracking over long lines.
+function fenceMarker(line) {
+  const start = blockMarkerStart(line)
+  if (start < 0) return null
+  const char = line[start]
+  if (char !== '`' && char !== '~') return null
+  let end = start
+  while (line[end] === char) end++
+  const length = end - start
+  return length >= 3 ? { char, length, end } : null
+}
 
 /**
- * What follows a leading harness-injected section, for a turn that may carry the
- * person's own words after it; '' when nothing does. A skills listing can hold
+ * Remove harness-injected skills sections, keeping the person's words before
+ * and after them; '' when nothing remains. A skills listing can hold
  * blank lines, nested headings, paragraphs and numbered lists, so a blank line
  * alone does not end it. One pass over the lines: at a blank line, look at the
  * next non-blank line. If it is listing content (see LISTING_LINE_RE), or it is
  * the paragraph that follows a heading, the listing goes on; otherwise it ends
- * there and the rest is the person's text. A listing that runs to the end of the
- * turn leaves nothing. When in doubt this returns '': a false "skip" costs only a
- * fallback title, a false "keep" shows machine text as the title. An AGENTS.md
- * block has no end marker this code can anchor on (Codex delivers it as a
+ * there and the following text is kept. Fenced code and HTML comments keep their
+ * internal blank lines and paragraphs inside the listing. A plain paragraph
+ * after a blank line is indistinguishable from typed words: preserving the
+ * latter can still leak the former without a boundary supplied by the producer.
+ * An AGENTS.md block has no end marker this code can anchor on (Codex delivers it as a
  * message of its own, and the Codex preview skips it whole), so the whole turn
- * is treated as injected. Text that does not start with an injected heading is
- * returned unchanged.
+ * is treated as injected. CRLF and CR line endings are normalized first.
  */
 export function dropInjectedSection(text) {
-  if (AGENTS_HEADING_RE.test(text)) return ''
-  if (!SKILLS_HEADING_RE.test(text)) return text
+  text = text.replace(/\r\n?/g, '\n')
+  if (AGENTS_HEADING_RE.test(firstBlockMarkerText(text))) return ''
+  // Find headings once, rather than searching the remaining suffix per line.
+  const headings = new Set()
+  for (const m of text.matchAll(new RegExp(SKILLS_HEADING_RE, 'gm'))) {
+    if (blockMarkerStart(m[0]) >= 0) headings.add(m.index)
+  }
+  if (headings.size === 0) return text
   const lines = text.split('\n')
+  const kept = []
+  let inListing = false
+  let fence = null
+  let inComment = false
   let prevHeading = false // the last non-blank line was a heading
   let sawBlank = false
   let offset = 0 // index in `text` of lines[i]
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
     const start = offset
+    const markerStart = blockMarkerStart(line)
+    const marker = markerStart < 0 ? '' : line.slice(markerStart)
     offset += line.length + 1
-    if (line.trim() === '') {
-      sawBlank = true
+    if (!fence && !inComment && headings.has(start)) {
+      inListing = true
+      prevHeading = false
+      sawBlank = false
+    }
+    // Track context from the start of the turn: examples in the person's own
+    // fences or comments must not activate a listing.
+    if (fence) {
+      const close = fenceMarker(line)
+      if (close && close.char === fence.char && close.length >= fence.length && /^[ \t]*$/.test(line.slice(close.end))) fence = null
+      if (!inListing) kept.push(line)
       continue
     }
-    if (sawBlank && !prevHeading && !LISTING_LINE_RE.test(line)) {
-      return text.slice(start).trim()
+    if (inComment) {
+      inComment = !line.includes('-->')
+      if (!inListing) kept.push(line)
+      continue
     }
-    sawBlank = false
-    prevHeading = /^#{1,6}\s/.test(line)
+    if (inListing) {
+      if (line.trim() === '') {
+        sawBlank = true
+        continue
+      }
+      // Indented continuations and code belong to the listing, but code cannot
+      // act as a heading that also absorbs the following unindented paragraph.
+      if (sawBlank && !prevHeading && markerStart === 0 && !LISTING_LINE_RE.test(marker)) {
+        inListing = false
+      } else {
+        sawBlank = false
+        prevHeading = /^#{1,6}\s/.test(marker)
+      }
+    }
+    const open = fenceMarker(line)
+    // CommonMark forbids backticks in a backtick fence's info string;
+    // inline triple-backtick code must not swallow the rest of the turn.
+    if (open && (open.char !== '`' || !line.includes('`', open.end))) {
+      fence = open
+    } else {
+      // Only a line-start comment opens context; literal syntax in prose or
+      // inline code has no effect. The first close ends it, without reopening.
+      // Search from the opener's dashes so <!--> also closes immediately.
+      if (markerStart >= 0 && line.startsWith('<!--', markerStart)) inComment = !line.includes('-->', markerStart + 2)
+    }
+    if (!inListing) kept.push(line)
   }
-  return ''
+  return kept.join('\n').trim()
 }
 
 // `<pasted_content …>` / `</pasted_content>`, attributes in any order. `[^<>]*`
@@ -372,9 +457,10 @@ const MIN_OUTSIDE_CHARS = 12
  * The person's words from a turn that may contain `<pasted_content>` wrappers
  * (#9923). Unlike injected blocks a paste is the person's own text, so the
  * wrapper tags are dropped and the content kept. Only a properly closed
- * `<pasted_content …>…</pasted_content>` pair is a wrapper: an opener with no
- * close (a prose mention of the tag) and a stray closing tag are plain text, and
- * stay when the turn has no pair at all; beside a real pair their tokens are cut. Pairs nest and repeat. Text outside the pastes wins when it is
+ * `<pasted_content …>…</pasted_content>` pair groups pasted text. Unmatched
+ * opener and closer tokens are also removed, keeping the surrounding words
+ * even when no closed pair exists (#9962). Pairs nest and repeat.
+ * Text outside the pastes wins when it is
  * informative (12+ characters with a letter or digit); otherwise it is joined,
  * outside first, with the pasted text. A turn that is only paste yields the
  * pasted text. Linear: one regex pass over the tags and a stack to pair them.
@@ -400,7 +486,6 @@ export function unwrapPastedContent(text) {
     }
     tags.push(tag)
   }
-  if (!tags.some((t) => t.paired)) return text.trim()
   const outside = []
   const inside = []
   let depth = 0
@@ -411,7 +496,7 @@ export function unwrapPastedContent(text) {
   }
   // Every tag token is cut out of the result, matched or not, so a stray
   // `</pasted_content>` never reaches a title. Literal prose that mentions the
-  // tag next to a real paste loses only that token, which is acceptable.
+  // tag loses only that token, which is acceptable.
   for (const t of tags) {
     emit(t.index)
     if (t.paired) depth += t.close ? -1 : 1
@@ -438,9 +523,10 @@ function hasAtLeastCodePoints(s, n) {
  * section, starts what remains). Pasted-content wrappers are unwrapped.
  */
 export function typedTextOf(raw) {
-  const text = stripInjectedBlocks(raw).replace(/\r\n/g, '\n')
-  if (!text || MACHINE_PROSE_PREFIXES.some((p) => text.startsWith(p))) return null
-  const own = dropInjectedSection(text)
+  const text = removeInjectedBlocks(raw)
+  const start = text.trimStart()
+  if (!start || MACHINE_PROSE_PREFIXES.some((p) => start.startsWith(p))) return null
+  const own = dropInjectedSection(text).trim()
   if (!own || MACHINE_PROSE_PREFIXES.some((p) => own.startsWith(p))) return null
   return unwrapPastedContent(own) || null
 }

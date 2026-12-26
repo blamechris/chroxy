@@ -84,6 +84,53 @@ describe('codex-threads (#9527)', () => {
       assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.conversationId), [T1])
     })
 
+    for (const [indentName, indent] of [['four spaces', '    '], ['tab', '\t']]) {
+      for (const [endingName, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
+        for (const wrapped of [false, true]) {
+          it(`preserves ${indentName} through the preview context scan (${endingName}, ${wrapped ? 'wrapped' : 'plain'}) (#9962)`, async () => {
+            const skills = '# User skills\nThe following skills are available:\n- a: does a'
+            const example = `${indent}\`\`\`\n${indent}sample\n${indent}\`\`\``
+            const text = `${wrapped ? '<system-reminder>context</system-reminder>' : ''}${example}\n\n${skills}`.replace(/\n/g, ending)
+            const msg = JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } })
+            rollout(['2026', '12', '04'], 'rollout-indent.jsonl', { id: T1, cwd: '/work/indent' }, { extraLines: [msg] })
+            assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.preview), ['``` sample ```'])
+          })
+        }
+      }
+    }
+
+    for (const [indentName, indent, isHeading] of [
+      ['zero spaces', '', true], ['one space', ' ', true],
+      ['two spaces', '  ', true], ['three spaces', '   ', true],
+      ['four spaces', '    ', false], ['tab', '\t', false],
+      ['space and tab', ' \t', false],
+    ]) {
+      for (const [endingName, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
+        for (const [sectionName, section] of [
+          ['skills', '# User skills\nThe following skills are available:\n- a: does a\n\nPlease fix my login bug'],
+          ['AGENTS', '# AGENTS.md instructions for /x\n\nbe nice'],
+        ]) {
+          it(`applies preview heading indentation to ${sectionName} with ${indentName} (${endingName}) (#9962)`, async () => {
+            const text = ` \n${indent}${section}`.replace(/\n/g, ending)
+            const msg = (value) => JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: value }] } })
+            rollout(['2026', '12', '04'], 'rollout-heading.jsonl', { id: T1, cwd: '/work/heading' }, { extraLines: [
+              msg(text), msg('Please fix my login bug'),
+            ] })
+            const expected = isHeading ? 'Please fix my login bug' : text.trim().replace(/\s+/g, ' ')
+            assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.preview), [expected])
+          })
+        }
+
+        it(`classifies a nested preview heading with ${indentName} (${endingName}) (#9962)`, async () => {
+          const text = `# User skills\nThe following skills are available:\n- a: does a\n\n${indent}## Skill: one\n\nDoes the first thing.\n\nPlease fix my login bug`.replace(/\n/g, ending)
+          const msg = JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } })
+          rollout(['2026', '12', '04'], 'rollout-nested-heading.jsonl', { id: T1, cwd: '/work/heading' }, { extraLines: [msg] })
+          const expected = isHeading ? 'Please fix my login bug' : 'Does the first thing. Please fix my login bug'
+          assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.preview), [expected])
+        })
+      }
+    }
+
     it('reads a session_meta line longer than the first head read', async () => {
       rollout(['2026', '12', '04'], 'rollout-long.jsonl', { id: T1, cwd: '/work/long', base_instructions: { text: 'y'.repeat(200 * 1024) } })
       assert.deepEqual((await scanCodexThreads({ codexHome: home })).map(r => r.cwd), ['/work/long'])

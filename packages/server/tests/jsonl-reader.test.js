@@ -16,7 +16,10 @@ import {
   MAX_TRANSCRIPT_BYTES,
   MAX_MESSAGES,
   promptPreview,
+  typedTextOf,
   stripInjectedBlocks,
+  dropInjectedSection,
+  isInjectedHeading,
 } from '../src/jsonl-reader.js'
 import { transcriptPathForSessionFile } from '../src/transcript-tasks.js'
 
@@ -982,10 +985,10 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
         ['no attributes', '<pasted_content>body</pasted_content>', 'body'],
         ['multiple pastes only', '<pasted_content id="1">one</pasted_content>\n<pasted_content id="2">two</pasted_content>', 'one two'],
         ['nested pastes', '<pasted_content id="1">outer <pasted_content id="2">inner</pasted_content> tail</pasted_content>', 'outer inner tail'],
-        ['an opener with no close is plain text', '<pasted_content id="1">never closed', '<pasted_content id="1">never closed'],
-        ['prose mention in backticks keeps the title (review example)', 'why does `<pasted_content>` appear in my title?', 'why does `<pasted_content>` appear in my title?'],
-        ['prose mention keeps the words after it (review example)', 'explain <pasted_content> tag', 'explain <pasted_content> tag'],
-        ['a stray closing tag is left alone', 'Hello</pasted_content> there', 'Hello</pasted_content> there'],
+        ['an opener with no close loses only its token', '<pasted_content id="1">never closed', 'never closed'],
+        ['prose mention in backticks keeps the surrounding words (review example)', 'why does `<pasted_content>` appear in my title?', 'why does ` ` appear in my title?'],
+        ['prose mention keeps the words after it (review example)', 'explain <pasted_content> tag', 'explain tag'],
+        ['a stray closing tag loses only its token', 'Hello</pasted_content> there', 'Hello there'],
         ['an unclosed opener beside a closed pair: its token is cut, the pair unwraps', '<pasted_content id="1">a <pasted_content id="2">inner</pasted_content>', 'a inner'],
         ['a close tag inside pasted text ends that paste', '<pasted_content id="1">one</pasted_content> then </pasted_content> more', 'then more one'],
         ['mixed-case tag is left untouched', '<Pasted_Content id="1">hi</Pasted_Content>', '<Pasted_Content id="1">hi</Pasted_Content>'],
@@ -1012,11 +1015,280 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
         ['an injected block after the skills section is stripped first', SKILLS + '\n\n<system-reminder>x</system-reminder>', null],
         ['a user heading that merely starts similarly is kept', '# User skills matrix for my team', '# User skills matrix for my team'],
         ['an ordinary user heading is kept', '# My plan\nstep one', '# My plan\nstep one'],
-        ['a skills heading mid-text is kept', 'see\n# User skills\nThe following', 'see\n# User skills\nThe following'],
+        ['a skills heading mid-text is removed, keeping the prefix', 'see\n# User skills\nThe following', 'see'],
       ]
       for (const [name, content, expected] of cases) {
         it(name, () => assert.equal(promptPreview(user(content)), expected))
       }
+
+      describe('remaining listing and paste shapes (#9962)', () => {
+        const leads = [
+          ['block quote', '> Apply this skill carefully.'],
+          ['code fence', '```sh\n\necho skill\n\n```'],
+          ['tilde code fence', '~~~text\n\nskill example\n\n~~~'],
+          ['table row', '| Skill | Purpose |\n| --- | --- |\n| one | example |'],
+          ['horizontal rule', '---'],
+          ['underscore rule', '___'],
+          ['equals rule', '==='],
+          ['plus bullet', '+ skill: describes the workflow'],
+          ['HTML details block', '<details>\n<summary>Skill guide</summary>\n</details>'],
+          ['HTML div block', '<div>Skill guide</div>'],
+          ['image lead', '![Skill guide](./guide.png)'],
+          ['HTML comment', '<!--\n\nSkill implementation notes\n\n-->'],
+          ['inline HTML comment', '- skill <!--\n\nSkill implementation notes\n\n-->', 'Skill implementation notes\n\n-->'],
+          ['backtick lead', '`skill-name` describes the workflow.'],
+          ['inline triple-backtick lead', '```skill-name``` describes the workflow.'],
+          ['link lead', '[Skill guide](./guide.md) describes the workflow.'],
+        ]
+        for (const [name, body, expected = null] of leads) {
+          it(`keeps a ${name} after a blank line inside the listing`, () => {
+            const listing = `${SKILLS}\n\n${body}`
+            assert.equal(promptPreview(user(listing)), expected)
+            assert.equal(promptPreview(user(`${listing}\n\nPlease fix my login bug`)),
+              expected ? `${expected}\n\nPlease fix my login bug` : 'Please fix my login bug')
+          })
+        }
+
+        it('preserves a skills heading inside the person\'s fenced example', () => {
+          const text = '```markdown\n# User skills\nThe following skills are available:\n- a: does a\n```\n\nPlease preserve this heading'
+          assert.equal(typedTextOf(text), text)
+        })
+
+        it('does not treat inline triple-backtick code as an unclosed fence', () => {
+          const text = `${SKILLS}\n\n\`\`\`skill-name\`\`\` describes the workflow.\n\nPlease fix my login bug`
+          assert.equal(typedTextOf(text), 'Please fix my login bug')
+        })
+
+        for (const [name, open, close, opensContext = true] of [
+          ['backtick fence', '```markdown', '```'],
+          ['tilde fence', '~~~markdown', '~~~'],
+          ['HTML comment', '<!--', '-->'],
+          ['inline HTML comment', 'My example <!--', '-->', false],
+          ['reopened HTML comment', '<!-- first --> <!--', '-->', false],
+        ]) {
+          it(`tracks a ${name} before and after a real listing`, () => {
+            const example = `${open}\n${SKILLS}\n${close}\n\nPlease preserve this heading`
+            const expected = opensContext ? example : `${open}\nPlease preserve this heading`
+            assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), expected)
+            assert.equal(typedTextOf(`${SKILLS}\n\nReview this example:\n${example}`), `Review this example:\n${expected}`)
+          })
+          it(`${opensContext ? 'fails closed for' : 'does not open context for'} an unclosed ${name} inside a listing`, () => {
+            assert.equal(typedTextOf(`${SKILLS}\n${open}\n\nPlease fix my login bug`),
+              opensContext ? null : 'Please fix my login bug')
+          })
+        }
+
+        it('keeps the request after literal comment syntax in a listing code span', () => {
+          const text = `${SKILLS}\n- html: use \`<!--\` to start an HTML comment\n\nPlease fix my login bug`
+          assert.equal(typedTextOf(text), 'Please fix my login bug')
+        })
+
+        it('removes a real listing after literal comment syntax in a prose code span', () => {
+          const request = 'Please explain `<!--` in this parser'
+          assert.equal(typedTextOf(`${request}\n\n${SKILLS}`), request)
+        })
+
+        for (const [name, indent] of [
+          ['four spaces', '    '],
+          ['tab', '\t'],
+          ['space and tab', ' \t'],
+          ['three spaces and tab', '   \t'],
+        ]) {
+          it(`does not open comment context before a listing with ${name}`, () => {
+            const example = `${indent}<!-- literal comment syntax`
+            assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), example.trimStart())
+          })
+          it(`keeps the request after literal comment syntax indented by ${name} in a listing`, () => {
+            assert.equal(typedTextOf(`${SKILLS}\n${indent}<!-- literal comment syntax\n\nPlease fix my login bug`),
+              'Please fix my login bug')
+          })
+        }
+
+        for (const indent of ['', ' ', '  ', '   ']) {
+          it(`opens comment context with ${indent.length} leading spaces`, () => {
+            const example = `${indent}<!--\n\n${SKILLS}\n-->`
+            assert.equal(typedTextOf(example), example.trimStart())
+            assert.equal(typedTextOf(`${SKILLS}\n${indent}<!--\n\nPlease fix my login bug`), null)
+          })
+        }
+
+        for (const indent of ['', '   ']) {
+          it(`closes <!--> immediately with ${indent.length} leading spaces`, () => {
+            assert.equal(typedTextOf(`${indent}<!-->\n\n${SKILLS}`), '<!-->')
+            assert.equal(typedTextOf(`${SKILLS}\n${indent}<!-->\n\nPlease fix my login bug`),
+              'Please fix my login bug')
+          })
+        }
+
+        it('preserves a tab-led AGENTS.md heading after a leading blank line as code', () => {
+          const text = ' \n\t# AGENTS.md instructions for /x\n\nbe nice'
+          assert.equal(isInjectedHeading(text), false)
+          assert.equal(typedTextOf(text), text.trim())
+          assert.equal(isInjectedHeading(' \n\t# My plan'), false)
+        })
+
+        it('recognizes a three-space AGENTS.md heading after a leading blank line', () => {
+          const text = ' \n   # AGENTS.md instructions for /x\n\nbe nice'
+          assert.equal(isInjectedHeading(text), true)
+          assert.equal(typedTextOf(text), null)
+        })
+
+        for (const [indentName, indent, isHeading] of [
+          ['zero spaces', '', true], ['one space', ' ', true],
+          ['two spaces', '  ', true], ['three spaces', '   ', true],
+          ['four spaces', '    ', false], ['tab', '\t', false],
+          ['space and tab', ' \t', false],
+        ]) {
+          for (const [endingName, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
+            for (const [sectionName, section, request] of [
+              ['skills', SKILLS, 'Please fix my login bug'],
+              ['AGENTS', '# AGENTS.md instructions for /x\n\nbe nice', null],
+            ]) {
+              it(`applies heading indentation to ${sectionName} with ${indentName} (${endingName})`, () => {
+                const sectionText = `${indent}${section}`
+                const text = request ? `${sectionText}\n\n${request}` : sectionText
+                const expected = isHeading ? request : text.trim()
+                for (const prefix of ['', ' \n']) {
+                  const input = `${prefix}${text}`.replace(/\n/g, ending)
+                  assert.equal(typedTextOf(input), expected)
+                  assert.equal(isInjectedHeading(input), isHeading)
+                }
+                if (sectionName === 'skills') {
+                  const input = `Please review the parser\n\n${sectionText}`.replace(/\n/g, ending)
+                  assert.equal(typedTextOf(input), isHeading ? 'Please review the parser' : input.replace(/\r\n?/g, '\n'))
+                }
+              })
+            }
+
+            it(`classifies a nested heading with ${indentName} (${endingName})`, () => {
+              const text = `${SKILLS}\n\n${indent}## Skill: one\n\nDoes the first thing.\n\nPlease fix my login bug`
+              assert.equal(typedTextOf(text.replace(/\n/g, ending)),
+                isHeading ? 'Please fix my login bug' : 'Does the first thing.\n\nPlease fix my login bug')
+            })
+          }
+        }
+
+        for (const indent of ['', ' ', '  ', '   ', '    ', '\t']) {
+          it(`keeps listing markers and indented continuations with ${JSON.stringify(indent)} indentation`, () => {
+            for (const [, body, expected = null] of leads) {
+              if (expected !== null) continue // inline comments do not open block context
+              const indented = body.split('\n').map(line => line ? `${indent}${line}` : line).join('\n')
+              const text = `${SKILLS}\n\n${indented}\n\nPlease fix my login bug`
+              assert.equal(typedTextOf(text), 'Please fix my login bug')
+            }
+          })
+        }
+
+        for (const [name, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
+          it(`preserves leading indented code without hiding a real listing (${name})`, () => {
+            const example = '    ```\n    sample\n    ```'
+            const text = `${example}\n\n${SKILLS}`.replace(/\n/g, ending)
+            assert.equal(typedTextOf(text), example.trim())
+          })
+        }
+
+        for (const char of ['`', '~']) {
+          it(`closes a ${char} fence only with matching, sufficiently long, unindented markers`, () => {
+            const open = `   ${char.repeat(4)}markdown`
+            const invalid = [char.repeat(3), (char === '`' ? '~' : '`').repeat(4),
+              `    ${char.repeat(4)}`, `${char.repeat(4)} trailing text`]
+            const body = invalid.map((line) => `${line}\n\nStill inside the listing`).join('\n')
+            const text = `${SKILLS}\n${open}\n\nHidden paragraph\n${body}\n   ${char.repeat(5)} \t\n\nPlease fix my login bug`
+            assert.equal(typedTextOf(text), 'Please fix my login bug')
+          })
+        }
+
+        it('allows backticks in a tilde fence info string', () => {
+          const example = `~~~example \`code\`\n${SKILLS}\n~~~`
+          assert.equal(typedTextOf(`${example}\n\n${SKILLS}`), example)
+        })
+
+        for (const char of ['`', '~']) {
+          for (const [name, suffix] of [['NBSP', '\u00a0'], ['em space', '\u2003'], ['line separator', '\u2028']]) {
+            it(`does not close a ${char} fence with trailing ${name}`, () => {
+              const marker = char.repeat(3)
+              const text = `${SKILLS}\n${marker}text\n${marker}${suffix}\n\nStill part of the fenced example\n${marker}\n\nPlease fix my login bug`
+              assert.equal(typedTextOf(text), 'Please fix my login bug')
+            })
+          }
+        }
+
+        it('ends a multiline comment at its first close without reopening on the same line', () => {
+          const prefix = '   <!--\nComment text\n--> <!--'
+          assert.equal(typedTextOf(`${prefix}\n${SKILLS}\n\nPlease fix my login bug`),
+            `${prefix.trimStart()}\nPlease fix my login bug`)
+        })
+
+        for (const [name, shape] of [
+          // A Unicode line separator defeats dot-based regex matching; the
+          // backtick in the info string also makes this an invalid opener.
+          ['fence opener', (n) => '`'.repeat(n) + ' info` \u2028trailing text'],
+          ['comment detection', (n) => '<!-'.repeat(Math.ceil(n / 3))],
+        ]) {
+          it(`keeps ${name} linear on adversarial lines up to 1 MB`, () => {
+            const best = (n) => {
+              const line = shape(n)
+              const input = `${line}\n\n${SKILLS}`
+              let min = Infinity
+              for (let r = 0; r < 9; r++) {
+                const t0 = performance.now()
+                const output = dropInjectedSection(input)
+                min = Math.min(min, performance.now() - t0)
+                assert.ok(output === line.trim(), 'the real listing must be removed')
+              }
+              return min
+            }
+            const small = best(16 * 1024)
+            const large = best(64 * 1024)
+            // Check the ratio before the 1 MB case so a quadratic regression
+            // fails promptly. The floor and best of 9 allow scheduler noise.
+            assert.ok(large / Math.max(small, 2) < 12, `16KB ${small}ms vs 64KB ${large}ms`)
+            const big = best(1024 * 1024)
+            assert.ok(big < 10000, `1 MB input took ${big}ms`)
+          })
+        }
+
+        for (const lead of ['`login` needs fixing', '[Login](./login.md) needs fixing']) {
+          it(`pins the fail-safe false-drop of typed text starting with ${lead[0]}`, () => {
+            assert.equal(typedTextOf(`${SKILLS}\n\n${lead}`), null)
+          })
+        }
+
+        it('pins the ambiguous plain paragraph: it has the same shape as typed words', () => {
+          // Without a boundary from the producer, skipping this paragraph would
+          // also skip the person's sentence in the existing mixed-turn cases.
+          assert.equal(promptPreview(user(`${SKILLS}\n\nApply this skill carefully.`)), 'Apply this skill carefully.')
+        })
+
+        for (const [name, ending] of [['LF', '\n'], ['CRLF', '\r\n'], ['CR', '\r']]) {
+          it(`finds a listing after typed words with ${name} line endings`, () => {
+            const text = `Please review the parser\n\n${SKILLS}`.replace(/\n/g, ending)
+            assert.equal(promptPreview(user(text)), 'Please review the parser')
+          })
+          it(`skips a leading listing with ${name} line endings`, () => {
+            assert.equal(promptPreview(user(SKILLS.replace(/\n/g, ending))), null)
+            const text = `${SKILLS}\n\nPlease fix my login bug`.replace(/\n/g, ending)
+            assert.equal(promptPreview(user(text)), 'Please fix my login bug')
+          })
+        }
+
+        it('removes a later listing while keeping typed text on both sides', () => {
+          assert.equal(promptPreview(user(`Please review the parser\n\n${SKILLS}\n\nFocus on error handling`)),
+            'Please review the parser\n\nFocus on error handling')
+        })
+
+        it('keeps a mid-turn heading without the machine-written preamble', () => {
+          const text = 'Review this:\n# User skills\nMy own proposal'
+          assert.equal(promptPreview(user(text)), text)
+        })
+
+        for (const token of ['<pasted_content>', '<pasted_content id="1">', '</pasted_content>']) {
+          it(`removes a stray ${token} without a closed pair`, () => {
+            assert.equal(promptPreview(user(token)), null)
+            assert.equal(promptPreview(user(`Please review ${token} the parser`)), 'Please review the parser')
+          })
+        }
+      })
 
       it('a stray closing tag next to a real pair never reaches the title', () => {
         const out = promptPreview(user('<pasted_content>a</pasted_content></pasted_content>b'))
@@ -1110,6 +1382,33 @@ describe('#7484 — the meta reader reports the slice\'s own truncation', () => 
           assert.ok(large / Math.max(small, 1) < 24, `${shape(1).slice(0, 20)}: 8KB ${small}ms vs 64KB ${large}ms`)
         }
       })
+
+      for (const [name, input] of [
+        ['missing >', '<system-reminder '.repeat(3800)],
+        ['missing closing tag', '<system-reminder>'.repeat(3800)],
+        // Keep the final > inside the 64 KB cap, so this exercises both caches.
+        ['shared >', '<system-reminder '.repeat(3800) + '>'],
+      ]) {
+        it(`bounds searched characters for repeated reminders with ${name} (#9962)`, () => {
+          const original = String.prototype.indexOf
+          let searched = 0
+          let output
+          try {
+            String.prototype.indexOf = function (needle, from = 0) {
+              const result = original.call(this, needle, from)
+              searched += (result < 0 ? this.length : result + needle.length) - from
+              return result
+            }
+            output = stripInjectedBlocks(input)
+          } finally {
+            String.prototype.indexOf = original
+          }
+          assert.ok(output === input.slice(0, 64 * 1024).trim(), 'unclosed input is preserved up to the scan cap')
+          // Count search spans rather than milliseconds: even the formerly thin
+          // timing case must fail if each opener rescans the remaining suffix.
+          assert.ok(searched <= input.length * 4, `searched ${searched} characters for ${input.length} input characters`)
+        })
+      }
     })
   })
 })
