@@ -41,6 +41,8 @@ export function isCredentialInvalidClose(code: unknown): boolean {
  *   1008 — ws-auth.js: key exchange failure (encryption setup failed)
  *   4008 — ws-broadcaster.js / ws-client-sender.js: backpressure eviction
  *   1006 — abnormal closure / network drop (never sent explicitly; set by browser/RN)
+ *   1013 — try again later: the server closes a replay that cannot be completed (a replay
+ *          resync, or its drain wait running out); the client reconnects and replays, no error
  *   1001 — going away: the server is shutting down or restarting (the client reconnects)
  *   1000 — normal close initiated by the server (no error to show)
  *
@@ -66,6 +68,9 @@ export function getWsCloseMessage(code: number): string | null {
     case 1001:
       // Going away — the server is shutting down or restarting; the client reconnects
       return 'Server restarting — reconnecting'
+    case 1013:
+      // The server ended this connection so the client replays on a new one: not a failure
+      return null
     case 4008:
       // Server-side backpressure eviction — client was too slow to consume messages
       return 'Connection dropped — the server was overwhelmed, reconnecting'

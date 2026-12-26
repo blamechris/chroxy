@@ -1328,6 +1328,20 @@ export class EventNormalizer {
   }
 
   /**
+   * #9892: how much response text the normalizer holds for a stream that has been
+   * recorded in history but not yet sent to any socket (0 for a reasoning stream).
+   * A replay snapshot of the open reply contains exactly this text.
+   * @param {string|null} sessionId
+   * @param {string} messageId
+   * @returns {number}
+   */
+  bufferedDeltaLength(sessionId, messageId) {
+    const key = sessionId ? `${sessionId}:${messageId}` : messageId
+    if (this._deltaThinking.get(key) === true) return 0
+    return this._deltaBuffer.get(key)?.length ?? 0
+  }
+
+  /**
    * Internal: flush all deltas via the onFlush callback.
    */
   _flushDeltas() {

@@ -2,6 +2,7 @@ import { createLogger } from './logger.js'
 import { metrics } from './metrics.js'
 import { isSessionViewer } from './handler-utils.js'
 import { isBoundToOtherSession, canSeePeer } from './environments/authority.js'
+import { trimCoveredDelta, clearStreamRecords, clearSessionRecords } from './replay-delta-skip.js'
 import { isPrincipalClient, frameForPrincipalBroadcast } from './principal-policy.js'
 
 const log = createLogger('ws')
@@ -126,6 +127,9 @@ export class WsBroadcaster {
     } else if (typeof message?.sessionId === 'string' && isBoundToOtherSession(client, message.sessionId)) {
       return false
     }
+    // #9892: text this client's replay snapshot already carried is not sent again.
+    message = trimCoveredDelta(client, message)
+    if (message === null) return false
     if (ws.bufferedAmount > this._backpressureThreshold) {
       client._backpressureDrops = (client._backpressureDrops || 0) + 1
       metrics.inc('backpressure.drops')
@@ -235,6 +239,33 @@ export class WsBroadcaster {
    * warning to surface the real bug — the broadcast itself stays alive.
    */
   _broadcastToSession(sessionId, message, filter) {
+    try {
+      this._deliverToSession(sessionId, message, filter)
+    } finally {
+      this._forgetReplayRecords(sessionId, message)
+    }
+  }
+
+  /**
+   * #9892: a stream's start or end (and a turn's end, `result` or a stop) retires what any client's replay
+   * recorded about it, whether or not that client received the frame (it may have left
+   * the session since). Runs after delivery, so the trailing flush a stream_end follows
+   * is still trimmed.
+   */
+  _forgetReplayRecords(sessionId, message) {
+    const type = message?.type
+    const byStream = (type === 'stream_start' || type === 'stream_end') && typeof message.messageId === 'string'
+    // Only what ends a turn retires the whole session's records. An `error` does not: a
+    // recoverable one (queue_full, a refused command) leaves the reply streaming.
+    if (!byStream && type !== 'result' && type !== 'session_stopped') return
+    for (const client of this._clients.values()) {
+      if (!client._replayDeltaSkip) continue
+      if (byStream) clearStreamRecords(client, sessionId, message.messageId, { started: type === 'stream_start' })
+      else clearSessionRecords(client, sessionId, { keepHolds: true })
+    }
+  }
+
+  _deliverToSession(sessionId, message, filter) {
     const tagged = { ...message, sessionId }
     this._tapJournal(tagged)
 

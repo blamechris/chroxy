@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { clearSessionRecords } from './replay-delta-skip.js'
 import { createLogger } from './logger.js'
 import { isBoundToOtherSession, canSeePeer } from './environments/authority.js'
 
@@ -210,6 +211,8 @@ export class WsClientManager extends EventEmitter {
     if (!sessionId) return
     if (client.activeSessionId === sessionId) return
     if (client.subscribedSessionIds && client.subscribedSessionIds.has(sessionId)) return
+    // #9892: no longer viewing the session: a replay's record of its live stream is void.
+    clearSessionRecords(client, sessionId)
     const set = this._sessionIndex.get(sessionId)
     if (!set) return
     set.delete(client)

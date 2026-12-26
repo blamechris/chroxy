@@ -5,7 +5,7 @@
  * handshake and history replay concerns from core server orchestration.
  */
 import { toShortModelId, getRegistryForProvider, resolveRosterProvider } from './models.js'
-import { getPermissionModes } from './handler-utils.js'
+import { getPermissionModes, isSessionViewer } from './handler-utils.js'
 import { buildThinkingLevelChanged } from './thinking-level-wire.js'
 import { buildFolderTrustStateMessageForDisplay, noteFolderTrustFrame } from './folder-trust-wire.js'
 import { listProviders, getProvider, getProviderRuntimeInfo, resolveDaemonDefaultProvider } from './providers.js'
@@ -20,6 +20,7 @@ import { createKeyPair, deriveSharedKey, deriveConnectionKey, signExchangeKey } 
 import { DEFAULT_RESULT_TIMEOUT_MS, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_STREAM_STALL_TIMEOUT_MS } from './base-session.js'
 import { MAX_SANE_DURATION_MS, REPLAY_BACKPRESSURE_MAX_WAIT_MS, STARTUP_RESTORE_REPORT_CAPABILITY } from '@chroxy/protocol'
 import { restoreFailureNoticeFrames } from './restore-failure-notices.js'
+import { holdStreamForSnapshot, settleSnapshotHold, dropSessionSkips } from './replay-delta-skip.js'
 
 const log = createLogger('ws')
 
@@ -649,6 +650,8 @@ export const CAPABILITY_HISTORY_SUBSCRIBE_FULL_REPLAY = 'history_subscribe_full_
 // abort-guarded loop as the entries without passing through `sendHistoryEntry`
 // (which would stamp `historySeq` on them).
 const TOOL_INPUT_BACKFILL_FRAME = Symbol('toolInputBackfillFrame')
+// #9892: an open-reply snapshot is built when it is WRITTEN, not when the replay is planned.
+const PENDING_STREAM_FRAME = Symbol('pendingStreamFrame')
 
 /**
  * Write ONE history entry to a client, the way BOTH replay paths must.
@@ -2630,6 +2633,9 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     background = false
   }
   const markFullHistory = () => noteSessionReplayed(client, sessionId, { full: true })
+  // #9892: from here the replay writes this session's frames (or finds nothing open), so skips an
+  // earlier replay left are void. Not before the no-op return above: that replay changes nothing.
+  dropSessionSkips(client, sessionId)
   const history = sessionManager.getHistory(sessionId)
   if (history.length === 0) {
     // Nothing retained: the client holds all of it (none), so a later tail could
@@ -2727,7 +2733,21 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // Two `history_replay_end` sends with the follow-up bolted onto only one of
   // them leaves the empty-slice path — the quick reconnect, the most common
   // replay of all — silently unfixed.
+  // #9892: the open replies this replay plans to snapshot and has not written yet (see
+  // replay-delta-skip.js). Settled by the frame's own write, or at the end of the replay.
+  const openHolds = new Set()
+  // Live text was held back for a snapshot that carries none of it: the client reconnects and
+  // replays, and the plan-time check (an open reply that is too large or truncated is not held)
+  // keeps that from looping. Returns true when it closed the socket.
+  const settleHold = (messageId, outcome, coveredLength = 0, reason = '') => {
+    if (!openHolds.delete(messageId)) return false
+    if (!settleSnapshotHold(client, sessionId, messageId, outcome, coveredLength)) return false
+    log.warn(`replay of session ${sessionId}: live text of reply ${messageId} was held back for a snapshot that cannot carry it (${reason || outcome}); closing so the client reconnects and replays`)
+    try { ws.close(1013, 'Replay resync') } catch (_) { /* already closing */ }
+    return true
+  }
   const finishReplay = (incompleteInfo = null) => {
+    for (const messageId of [...openHolds]) settleHold(messageId, 'uncovered', 0, 'the replay ended before it was written')
     // #9015: the permission re-send is the ONLY delivery of the active
     // session's pending prompt on connect (the post-auth resend excludes it), so
     // it runs in a `finally`: a throw from the end frame or the agent re-seed
@@ -2813,10 +2833,48 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // socket's lane behind other replays, and the live ring shifts at capacity, so
   // an offset into it would drift. What is recorded meanwhile is sent by the
   // catch-up (`onExhausted`, below) before the end frame.
+  // #9892: each open reply is snapshotted when its frame is WRITTEN (writeOpenReply, below), and
+  // its live deltas are held for this client until then. See replay-delta-skip.js.
+  const pendingFrames = pending.map((p) => {
+    // A reply that is already too large to send whole, or whose history lost text, carries no text
+    // the client could take from a snapshot: nothing to hold, the live frames flow as they always did.
+    let tooLarge = p.truncated
+    if (!tooLarge) { try { tooLarge = estimateFrameBytes(p.entry) > REPLAY_MAX_ENTRY_WIRE_BYTES } catch { tooLarge = true } }
+    if (tooLarge) return p
+    holdStreamForSnapshot(client, sessionId, p.entry.messageId)
+    openHolds.add(p.entry.messageId)
+    return { startSeq: p.startSeq, entry: { [PENDING_STREAM_FRAME]: { messageId: p.entry.messageId, entry: p.entry } } }
+  })
+  // The snapshot as it is NOW: history's text for the stream, the normalizer's buffered tail.
+  const writeOpenReply = ({ messageId }) => {
+    if (client && !isSessionViewer(client, sessionId)) {
+      settleHold(messageId, 'discard')
+      return
+    }
+    const now = pendingStreamEntries(sessionManager, sessionId).find((p) => p.entry.messageId === messageId)
+    if (!now) {
+      // Closed while its snapshot waited. The recorded entry is in the replay's work only if the
+      // snapshot slice already had it; catch-up reads the mutable history ring and a busy ring
+      // can evict it first. So nothing here owes the client that text: if a live frame was
+      // dropped for it, the client resyncs (rare: it takes a parked replay and a stream end).
+      settleHold(messageId, 'uncovered', 0, 'the reply ended while its snapshot was waiting')
+      return
+    }
+    let bytes = 0
+    try { bytes = estimateFrameBytes(now.entry) } catch { /* the send reports it */ }
+    if (now.truncated || bytes > REPLAY_MAX_ENTRY_WIRE_BYTES) {
+      if (settleHold(messageId, 'uncovered', 0, now.truncated ? 'its history lost text' : 'it grew too large to send')) return
+      sendHistoryEntry(send, ws, sessionId, now.truncated ? now.entry : oversizedReplayPlaceholder(now.entry, bytes, sessionId), client, isSessionBusy, seqOffset)
+      return
+    }
+    sendHistoryEntry(send, ws, sessionId, now.entry, client, isSessionBusy, seqOffset)
+    // Same synchronous step as the write: what the normalizer still buffers is in the frame above.
+    settleHold(messageId, 'written', ctx.bufferedDeltaLength?.(sessionId, messageId) ?? 0)
+  }
   const sliced = pending.length > 0 || backfills.length > 0
   const replayEntries = sliced
     ? [...backfills, ...(pending.length > 0
-      ? spliceInPendingStreams(history.slice(startOffset), pending)
+      ? spliceInPendingStreams(history.slice(startOffset), pendingFrames)
       : history.slice(startOffset))]
     : history
   sendChunkedWithBackpressure(ws, replayEntries, {
@@ -2830,13 +2888,19 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     // The connect replay is the first one there is, and a background one never is.
     preempt: !background && !opts.connect && client?.activeSessionId === sessionId,
     // #9924: an entry too large to ever write safely is replayed reduced (R3).
-    onOversize: (entry, bytes) => oversizedReplayPlaceholder(entry, bytes, sessionId),
+    onOversize: (entry, bytes) => {
+      const open = entry[PENDING_STREAM_FRAME]
+      if (!open) return oversizedReplayPlaceholder(entry, bytes, sessionId)
+      // It grew past the limit since the plan: the same as at the write.
+      if (settleHold(open.messageId, 'uncovered', 0, 'it grew too large to send')) return null
+      return oversizedReplayPlaceholder(open.entry, bytes, sessionId)
+    },
     // #9021: a throwing entry STOPS the replay (no later entry is sent, so the
     // client's per-entry cursor cannot move past the gap) and ends it with an
     // explicit `incomplete: true` end frame instead of never ending. #9015's
     // permission re-send still runs, via `finishReplay`'s own `finally`, once.
     // #9924 R8: a backfill frame is wrapped; size the frame `emit` actually sends.
-    measure: (entry) => entry[TOOL_INPUT_BACKFILL_FRAME] ?? entry,
+    measure: (entry) => entry[TOOL_INPUT_BACKFILL_FRAME] ?? entry[PENDING_STREAM_FRAME]?.entry ?? entry,
     // #9924 R6: what was recorded while this replay waited or ran. Not in the
     // snapshot, and a live frame does not make up for it inside a full rebuild: a
     // live `tool_result` patches the newest copy of its tool card, which is in the
@@ -2857,9 +2921,10 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
     },
     emit: (entry) => {
       if (entry[TOOL_INPUT_BACKFILL_FRAME]) send(ws, entry[TOOL_INPUT_BACKFILL_FRAME])
+      else if (entry[PENDING_STREAM_FRAME]) writeOpenReply(entry[PENDING_STREAM_FRAME])
       else sendHistoryEntry(send, ws, sessionId, entry, client, isSessionBusy, seqOffset)
     },
-    onError: (err, entry) => finishReplay(incompleteReplayEndFields(sessionId, err, entry, seqOffset)),
+    onError: (err, entry) => finishReplay(incompleteReplayEndFields(sessionId, err, entry?.[PENDING_STREAM_FRAME]?.entry ?? entry, seqOffset)),
     onDone: finishReplay,
   })
 }
@@ -2884,6 +2949,7 @@ function pendingStreamEntries(sessionManager, sessionId) {
   const now = Date.now()
   return streams.map((s) => ({
     startSeq: s.startSeq,
+    truncated: s.truncated === true,
     entry: {
       type: 'message',
       messageType: 'response',

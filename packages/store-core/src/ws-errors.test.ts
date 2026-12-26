@@ -139,3 +139,10 @@ describe('close code 1001 (server going away)', () => {
     expect(getWsCloseMessage(1001)).toMatch(/restarting/i)
   })
 })
+
+describe('close code 1013 (server resync / replay drain wait)', () => {
+  it('is not a credential-invalid close and shows no error: the client reconnects and replays', () => {
+    expect(isCredentialInvalidClose(1013)).toBe(false)
+    expect(getWsCloseMessage(1013)).toBeNull()
+  })
+})
