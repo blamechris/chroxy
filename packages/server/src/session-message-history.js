@@ -421,6 +421,8 @@ export class SessionMessageHistory extends EventEmitter {
         messageId: key.slice(prefix.length),
         content,
         startSeq: this._streamStartSeqs.get(key) ?? Infinity,
+        // #9892: history dropped text of this stream, so it is no longer what the wire carried.
+        truncated: this._truncatedStreams.has(key),
         splits: (this._streamSplits.get(key) ?? []).map((split) => ({
           ...split,
           ...(split.boundaries ? { boundaries: [...split.boundaries] } : {}),

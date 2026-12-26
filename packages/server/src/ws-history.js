@@ -20,6 +20,7 @@ import { createKeyPair, deriveSharedKey, deriveConnectionKey, signExchangeKey } 
 import { DEFAULT_RESULT_TIMEOUT_MS, DEFAULT_HARD_TIMEOUT_MS, DEFAULT_STREAM_STALL_TIMEOUT_MS } from './base-session.js'
 import { MAX_SANE_DURATION_MS, REPLAY_BACKPRESSURE_MAX_WAIT_MS, STARTUP_RESTORE_REPORT_CAPABILITY } from '@chroxy/protocol'
 import { restoreFailureNoticeFrames } from './restore-failure-notices.js'
+import { noteSnapshotCoveredDelta } from './replay-delta-skip.js'
 
 const log = createLogger('ws')
 
@@ -2720,16 +2721,6 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   for (const entry of history) if (entry && typeof entry._seq === 'number' && entry._seq > coveredSeq) coveredSeq = entry._seq
   let endSeq = latestSeq
 
-  // #9892: the open-reply snapshot taken below reads history, which records a stream
-  // delta when the provider emits it; the live frame for it leaves the event
-  // normalizer's micro-batch window (8-25 ms) later. A snapshot taken in that gap
-  // carries text the live frame then sends again, and the client appends it to the
-  // reply it rebuilt from the snapshot (CHUNK-06 twice in the dashboard smoke). Send
-  // the window's frames first, so they reach this socket ahead of the replay and the
-  // snapshot completes the reply the client already holds, as it does for any
-  // stream that ran ahead of the snapshot.
-  if (client?.clientCapabilities?.has?.(CAPABILITY_HISTORY_INFLIGHT_REPLY)) ctx.flushPendingDeltas?.(sessionId)
-
   send(ws, { type: 'history_replay_start', sessionId, truncated, fullHistory, latestSeq: wireSeq(latestSeq) })
 
   // #7340: ONE exit from the replay, because there are two ways out of it (an
@@ -2823,6 +2814,13 @@ export function replayHistory(ctx, ws, sessionId, opts = {}) {
   // socket's lane behind other replays, and the live ring shifts at capacity, so
   // an offset into it would drift. What is recorded meanwhile is sent by the
   // catch-up (`onExhausted`, below) before the end frame.
+  // #9892: the snapshot holds text the live stream has not sent this client yet (history
+  // records a delta when it is emitted, the wire when the normalizer's window closes).
+  // Say how much, so the live frame does not repeat it. A stream whose history lost text
+  // is not what the wire carried, so it is left alone.
+  for (const { entry, truncated } of pending) {
+    if (!truncated) noteSnapshotCoveredDelta(client, sessionId, entry.messageId, ctx.bufferedDeltaLength?.(sessionId, entry.messageId) ?? 0)
+  }
   const sliced = pending.length > 0 || backfills.length > 0
   const replayEntries = sliced
     ? [...backfills, ...(pending.length > 0
@@ -2894,6 +2892,7 @@ function pendingStreamEntries(sessionManager, sessionId) {
   const now = Date.now()
   return streams.map((s) => ({
     startSeq: s.startSeq,
+    truncated: s.truncated === true,
     entry: {
       type: 'message',
       messageType: 'response',

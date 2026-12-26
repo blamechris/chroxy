@@ -6411,6 +6411,11 @@ function dispatchFrame(raw: unknown, ctxOverride?: ConnectionContext, encryptedF
     // --- History replay ---
 
     case 'history_replay_start': {
+      // #9892: a live delta still waiting for its flush timer belongs to the reply the
+      // replay's snapshot is about to complete. Applied now it is part of the text the
+      // snapshot is compared with (a prefix, so the snapshot extends it); applied after,
+      // it would be appended a second time. Done before the replay's baseline is read.
+      deltaFlusher.flushNow();
       // Parser is shared via store-core; flag mutation stays at this call
       // site (module-level state, not store state).
       const { fullHistory, sessionId: replayTargetId, latestSeq } = sharedHistoryReplayStart(

@@ -2,6 +2,7 @@ import { createLogger } from './logger.js'
 import { metrics } from './metrics.js'
 import { isSessionViewer } from './handler-utils.js'
 import { isBoundToOtherSession, canSeePeer } from './environments/authority.js'
+import { trimCoveredDelta } from './replay-delta-skip.js'
 import { isPrincipalClient, frameForPrincipalBroadcast } from './principal-policy.js'
 
 const log = createLogger('ws')
@@ -126,6 +127,9 @@ export class WsBroadcaster {
     } else if (typeof message?.sessionId === 'string' && isBoundToOtherSession(client, message.sessionId)) {
       return false
     }
+    // #9892: text this client's replay snapshot already carried is not sent again.
+    message = trimCoveredDelta(client, message)
+    if (message === null) return false
     if (ws.bufferedAmount > this._backpressureThreshold) {
       client._backpressureDrops = (client._backpressureDrops || 0) + 1
       metrics.inc('backpressure.drops')
