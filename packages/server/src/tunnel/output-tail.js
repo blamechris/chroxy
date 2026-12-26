@@ -6,32 +6,30 @@ import { redactSensitive } from '../logger.js'
 export const TAIL_MAX_LINES = 20
 export const TAIL_MAX_BYTES = 4096
 
-const URL_PATTERN = /\b(?:https?|wss?):\/\/[^\s"'<>)\]]+/gi
-const TRYCLOUDFLARE_PATTERN = /\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.trycloudflare\.com\b/gi
-const UUID_PATTERN = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
+// Secrets, IDs, the tunnel's own hostname and the home directory are removed. Other
+// hostnames, URLs and paths are left alone: the server already logs the tunnel URL on every
+// connect, and error text such as `io.EOF`, `lookup api.cloudflare.com` or
+// `dial tcp 198.41.200.13:7844` is exactly what a diagnosis needs.
+const TRYCLOUDFLARE_PATTERN = /(?<![A-Za-z0-9-])(?:[a-z0-9-]+\.)*[a-z0-9-]+\.trycloudflare\.com\b/gi
+const URL_USERINFO_PATTERN = /(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi
+const UUID_PATTERN = /\b[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\b/gi
 const ACCOUNT_TAG_PATTERN = /(account[\s_-]?tag["']?\s*[:=]\s*["']?)[0-9a-f]{32}\b/gi
 const HEX_32_PATTERN = /\b[0-9a-f]{32}\b/gi
 const TOKEN_FLAG_PATTERN = /(--token(?:[\s=]+))\S+/gi
-const TUNNEL_TOKEN_PATTERN = /(TUNNEL_TOKEN["']?\s*[:=]\s*["']?)[^\s"']+/gi
+// TUNNEL_TOKEN in any case, followed by `=`, `:`, whitespace, or JSON-escaped quotes.
+const TUNNEL_TOKEN_PATTERN = /(TUNNEL_TOKEN\\?["']?(?:\s*[:=]\s*|\s+)\\?["']?)[^\s"'\\]+/gi
+// Secret-looking query/form parameters.
+const SECRET_PARAM_PATTERN = /(\b(?:access_token|refresh_token|id_token|auth_token|api_key|apikey|client_secret|token|secret|password|passwd)=)[^&\s"'#]+/gi
 // Credential-bearing headers: the whole rest of the line goes, whatever the scheme
 // (Bearer, Basic, Digest, Negotiate, ...) and whether plain or JSON/JSON-escaped.
 const HEADER_PATTERN = /((?:proxy-)?authorization|set-cookie|cookie)(\\?["']?\s*[:=]).*$/gim
 const JWT_LIKE_PATTERN = /\beyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)*/g
 const LONG_BASE64_PATTERN = /[A-Za-z0-9+/_-]{40,}={0,2}/g
-// The value of a credentials-file / origin-cert style key, whatever shape the file name has:
-// `credentials-file:/x`, `credentials file creds.json`, `origincert=/y`, `cred-file: z`.
-const CREDENTIALS_KEY_PATTERN = /\b(cred(?:ential)?s?[\s_-]?file|origin[\s_-]?cert(?:ificate)?|cert[\s_-]?pem)(\\?["']?(?:\s*[:=]\s*|\s+))\\?["']?[^\s"'\]\\,}]+/gi
-// A credentials file or origin certificate: any path-like word ending in .json / .pem.
+// The value of a credentials-file / origin-cert style key. A quoted value (plain or
+// JSON-escaped) goes to its closing quote; an unquoted one goes to the end of the line.
+const CREDENTIALS_KEY_PATTERN = /\b(cred(?:ential)?s?[\s_-]?file|origin[\s_-]?cert(?:ificate)?|cert[\s_-]?pem)(\\?["']?(?:\s*[:=]\s*|\s+))(?:\\"(?:(?!\\").)*\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]*)/gi
+// A bare credentials file or certificate path; it stops at whitespace so it cannot take text after it.
 const CREDENTIALS_PATH_PATTERN = /(?:[A-Za-z]:)?[\\/~][^\s"'<>:|]*\.(?:json|pem)\b/gi
-// A user's directory: everything up to the next separator, so a name with a space is covered.
-const HOME_PATH_PATTERN = /(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^/\\"'<>\r\n]+/gi
-// Hostnames named by a key, or looked up / dialled.
-const HOST_KEY_PATTERN = /(\\?["']?(?:hostname|host|service|origin(?:url)?)\\?["']?\s*[:=]\s*\\?["']?)[^\s"',}\]\\]+/gi
-const LOOKUP_PATTERN = /\b(lookup|dial tcp:?|dial udp:?|resolving)(\s+)[^\s:,"']+/gi
-// Any other dotted DNS name. Cloudflare's own edge names and file names are kept.
-const DNS_NAME_PATTERN = /\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}\b/gi
-const KEEP_DNS_SUFFIXES = ['argotunnel.com', 'cloudflare.com', 'cloudflareresearch.com', 'cloudflare-dns.com']
-const FILE_EXTENSIONS = new Set(['yml', 'yaml', 'json', 'pem', 'log', 'txt', 'conf', 'toml', 'go', 'sh', 'js', 'exe', 'pid', 'crt', 'key', 'db', 'sock'])
 
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -40,16 +38,18 @@ function escapeRegExp(s) {
 /**
  * Redact one chunk of cloudflared output so it can be logged or kept.
  *
- * Removes URLs, tunnel hostnames (`*.trycloudflare.com` and the configured
- * ones), tunnel IDs/UUIDs, account tags, tokens (`--token`, `TUNNEL_TOKEN`,
- * `Authorization` values, JWT-looking and other long base64 runs),
- * credentials-file paths and home-directory paths. The logger's generic secret
- * patterns run first.
+ * Removes: secrets (`--token`, `TUNNEL_TOKEN`, auth and cookie headers, secret query
+ * parameters, JWT-looking and long base64 values), credentials-file and origin-cert
+ * values, tunnel/account IDs (UUIDs and 32-hex), the configured tunnel hostname
+ * (with any subdomain) and `*.trycloudflare.com` hosts, and the home directory.
+ * Everything else is left readable on purpose. The logger's generic secret patterns
+ * run first.
  *
  * @param {string} text
  * @param {{ hostnames?: Array<string|null|undefined>, home?: string }} [opts]
- *   `hostnames`: extra hostnames to remove (the configured tunnel hostname).
- *   `home`: the home directory to remove (defaults to the current user's).
+ *   `hostnames`: the configured tunnel hostname(s), matched exactly (case-insensitive).
+ *   `home`: the home directory to remove, matched exactly as given (defaults to the
+ *   current user's); either path separator matches on Windows-style paths.
  * @returns {string}
  */
 export function redactCloudflaredOutput(text, { hostnames = [], home } = {}) {
@@ -58,34 +58,22 @@ export function redactCloudflaredOutput(text, { hostnames = [], home } = {}) {
   out = out.replace(HEADER_PATTERN, '$1$2 [redacted]')
   out = out.replace(TOKEN_FLAG_PATTERN, '$1[redacted]')
   out = out.replace(TUNNEL_TOKEN_PATTERN, '$1[redacted]')
+  out = out.replace(SECRET_PARAM_PATTERN, '$1[redacted]')
+  out = out.replace(URL_USERINFO_PATTERN, '$1[redacted]@')
   out = out.replace(JWT_LIKE_PATTERN, '[redacted-token]')
-
-  out = out.replace(URL_PATTERN, '[redacted-url]')
-
-  // Home directories before path rules, so a name with a space is removed whole.
-  const homeDir = home ?? safeHomedir()
-  if (homeDir && homeDir.length > 1) {
-    out = out.replace(new RegExp(escapeRegExp(homeDir), 'g'), '~')
-  }
-  out = out.replace(HOME_PATH_PATTERN, '~')
 
   out = out.replace(CREDENTIALS_KEY_PATTERN, '$1$2[redacted-path]')
   out = out.replace(CREDENTIALS_PATH_PATTERN, '[redacted-path]')
 
+  const homeRe = homePattern(home ?? safeHomedir())
+  if (homeRe) out = out.replace(homeRe, '~')
+
   for (const host of hostnames) {
     if (typeof host === 'string' && host.length > 0) {
-      out = out.replace(new RegExp(escapeRegExp(host), 'gi'), '[redacted-host]')
+      out = out.replace(new RegExp(`(?<![A-Za-z0-9-])(?:[a-z0-9-]+\\.)*${escapeRegExp(host)}`, 'gi'), '[redacted-host]')
     }
   }
   out = out.replace(TRYCLOUDFLARE_PATTERN, '[redacted-host]')
-  out = out.replace(HOST_KEY_PATTERN, '$1[redacted-host]')
-  out = out.replace(LOOKUP_PATTERN, '$1$2[redacted-host]')
-  out = out.replace(DNS_NAME_PATTERN, (name) => {
-    const lower = name.toLowerCase()
-    if (KEEP_DNS_SUFFIXES.some((d) => lower === d || lower.endsWith(`.${d}`))) return name
-    if (FILE_EXTENSIONS.has(lower.slice(lower.lastIndexOf('.') + 1))) return name
-    return '[redacted-host]'
-  })
 
   out = out.replace(UUID_PATTERN, '[redacted-id]')
   out = out.replace(ACCOUNT_TAG_PATTERN, '$1[redacted-id]')
@@ -94,13 +82,47 @@ export function redactCloudflaredOutput(text, { hostnames = [], home } = {}) {
   return out
 }
 
+/**
+ * Exact-match pattern for a home directory: spaces are literal, a Windows-style path
+ * matches with either separator (and any case), and the match must end the path
+ * segment, so `/home/someone` does not eat the start of `/home/someone else`.
+ */
+function homePattern(home) {
+  if (typeof home !== 'string' || home.length < 2) return null
+  const trimmed = home.replace(/[\\/]+$/, '')
+  if (trimmed.length < 2) return null
+  const windows = /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\')
+  const source = trimmed.split(/[\\/]/).map(escapeRegExp).join(windows ? '[\\\\/]' : '/')
+  return new RegExp(`${source}(?![\\w.-])(?! \\w)`, windows ? 'gi' : 'g')
+}
+
 function safeHomedir() {
   try { return homedir() } catch { return '' }
 }
 
 const TRUNCATED_MARKER = '[line truncated]'
-// A stored line is clamped to this many characters (after redaction).
+const OUTPUT_SEPARATOR = ' | '
+const SEPARATOR_BYTES = Buffer.byteLength(OUTPUT_SEPARATOR)
+// A stored line is clamped to this many UTF-8 bytes (after redaction).
 export const TAIL_MAX_LINE = 1000
+
+const byteLength = (str) => Buffer.byteLength(str)
+
+/** Cut `str` to at most `max` UTF-8 bytes without splitting a character. */
+function clampBytes(str, max) {
+  if (byteLength(str) <= max) return str
+  return Buffer.from(str).subarray(0, max).toString('utf8').replace(/\uFFFD+$/, '')
+}
+
+/** Bytes the lines take when joined with the output separator. */
+function joinedBytes(lines) {
+  return lines.reduce((n, l) => n + byteLength(l), 0) + SEPARATOR_BYTES * Math.max(0, lines.length - 1)
+}
+
+function clampLine(line) {
+  if (byteLength(line) <= TAIL_MAX_LINE) return line
+  return `${clampBytes(line, TAIL_MAX_LINE - byteLength(TRUNCATED_MARKER) - 1)} ${TRUNCATED_MARKER}`
+}
 
 /**
  * Rolling, bounded tail of a child process's output. Text is kept only after
@@ -112,6 +134,9 @@ export const TAIL_MAX_LINE = 1000
  * everything after the cut up to the next newline is dropped, because a
  * continuation (say, the value after a `--token` that sat in the dropped part)
  * carries no marker that identifies it.
+ *
+ * The cap is in UTF-8 bytes over the stored lines plus the unfinished line and
+ * the ` | ` separators of the joined output.
  */
 export class OutputTail {
   constructor({ maxLines = TAIL_MAX_LINES, maxBytes = TAIL_MAX_BYTES, hostnames = [], home } = {}) {
@@ -135,31 +160,34 @@ export class OutputTail {
     const parts = this._partial.split(/\r?\n/)
     this._partial = parts.pop()
     for (const line of parts) this._addLine(line)
-    if (this._partial.length > this.maxBytes) {
+    if (byteLength(this._partial) > this.maxBytes) {
       // Cut at a word boundary so a half-token at the cut is not kept.
-      const head = this._partial.slice(0, this.maxBytes)
+      const head = clampBytes(this._partial, this.maxBytes)
       const cut = head.lastIndexOf(' ')
-      this._addLine(`${cut > 0 ? head.slice(0, cut) : ''} ${TRUNCATED_MARKER}`, { alreadyCut: true })
       this._partial = ''
+      this._addLine(cut > 0 ? head.slice(0, cut) : '', { truncated: true })
       this._discarding = true
     }
+    this._trim()
   }
 
-  _addLine(raw, { alreadyCut = false } = {}) {
+  _addLine(raw, { truncated = false } = {}) {
     let line = redactCloudflaredOutput(raw, this._redactOpts).trim()
-    if (line === '') return
-    if (!alreadyCut && line.length > TAIL_MAX_LINE) line = `${line.slice(0, TAIL_MAX_LINE)} ${TRUNCATED_MARKER}`
-    else if (line.length > TAIL_MAX_LINE + TRUNCATED_MARKER.length + 1) line = `${line.slice(0, TAIL_MAX_LINE)} ${TRUNCATED_MARKER}`
+    if (line === '' && !truncated) return
+    // A cut line always ends with the marker, so the reader knows text was dropped.
+    line = truncated
+      ? `${clampBytes(line, TAIL_MAX_LINE - byteLength(TRUNCATED_MARKER) - 1)} ${TRUNCATED_MARKER}`.trim()
+      : clampLine(line)
     this._lines.push(line)
     this._trim()
   }
 
-  // Enforce both budgets on what is stored, not just on what is read.
+  // Enforce the budgets on what is stored: the stored lines AND the unfinished line
+  // (counted raw, an upper bound of its eventual size) fit in maxBytes together.
   _trim() {
     if (this._lines.length > this.maxLines) this._lines.splice(0, this._lines.length - this.maxLines)
-    let total = this._lines.reduce((n, l) => n + l.length + 1, 0)
-    while (this._lines.length > 1 && total > this.maxBytes) {
-      total -= this._lines[0].length + 1
+    const partialBytes = this._partial ? byteLength(this._partial) + SEPARATOR_BYTES : 0
+    while (this._lines.length > 0 && joinedBytes(this._lines) + partialBytes > this.maxBytes) {
       this._lines.shift()
     }
   }
@@ -167,20 +195,16 @@ export class OutputTail {
   /** The kept lines (redacted), oldest first, within the line and byte caps. */
   lines() {
     const all = [...this._lines]
-    let partial = redactCloudflaredOutput(this._partial, this._redactOpts).trim()
-    if (partial.length > TAIL_MAX_LINE) partial = `${partial.slice(0, TAIL_MAX_LINE)} ${TRUNCATED_MARKER}`
+    const partial = clampLine(redactCloudflaredOutput(this._partial, this._redactOpts).trim())
     if (partial) all.push(partial)
     let kept = all.slice(-this.maxLines)
-    let total = kept.reduce((n, l) => n + l.length + 1, 0)
-    while (kept.length > 1 && total > this.maxBytes) {
-      total -= kept[0].length + 1
-      kept = kept.slice(1)
-    }
+    while (kept.length > 1 && joinedBytes(kept) > this.maxBytes) kept = kept.slice(1)
+    if (kept.length === 1 && byteLength(kept[0]) > this.maxBytes) kept = [clampBytes(kept[0], this.maxBytes)]
     return kept
   }
 
   /** The tail as one redacted string, lines joined with `separator`. */
-  text(separator = ' | ') {
+  text(separator = OUTPUT_SEPARATOR) {
     return this.lines().join(separator)
   }
 }

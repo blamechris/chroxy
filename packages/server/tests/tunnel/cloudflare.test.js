@@ -260,7 +260,7 @@ describe('CloudflareTunnelAdapter', () => {
         await tunnel.stop()
         const text = entries.map((e) => e.message).filter((m) => !/established|publicly reachable/.test(m)).join('\n')
         assert.match(text, /Process exited unexpectedly \(signal SIGTERM\)/)
-        assert.match(text, /before exit: \[redacted-url\]/)
+        assert.match(text, /before exit: https:\/\/\[redacted-host\]/)
         assert.ok(!text.includes('test-tunnel.trycloudflare.com'))
       } finally {
         removeLogListener(listener)
@@ -306,7 +306,7 @@ describe('CloudflareTunnelAdapter', () => {
         proc.stderr = new EventEmitter()
         proc.kill = function () {}
         setImmediate(() => {
-          proc.stderr.emit('data', Buffer.from('ERR could not reach quiet-fox-1.trycloudflare.com via https://edge.example.com/ping'))
+          proc.stderr.emit('data', Buffer.from('ERR could not reach quiet-fox-1.trycloudflare.com via https://api.cloudflare.com/ping'))
           proc.emit('close', 1, null)
         })
         return proc
@@ -316,7 +316,8 @@ describe('CloudflareTunnelAdapter', () => {
         () => assert.fail('expected rejection'),
         (err) => {
           assert.match(err.message, /Last output: .*could not reach/)
-          assert.ok(!err.message.includes('trycloudflare.com') && !err.message.includes('edge.example.com'), err.message)
+          assert.ok(!err.message.includes('trycloudflare.com') && !err.message.includes('quiet-fox'), err.message)
+          assert.match(err.message, /api\.cloudflare\.com\/ping/)
         },
       )
     })
