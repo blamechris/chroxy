@@ -124,6 +124,31 @@ describe('redactCloudflaredOutput (#9970): what is removed', () => {
     assert.ok(!/private data|x\.json|more/.test(unquoted), unquoted)
   })
 
+  it('removes a quoted credentials value that holds an escaped quote, to the real closing quote', () => {
+    assert.equal(
+      redact('credentials-file="/a/b \\"SECRETQ\\" c.json" next=1'),
+      'credentials-file=[redacted-path] next=1',
+    )
+    const json = redact('{"credentials-file":"/srv/private\\"customer dir/creds","x":1}')
+    assert.ok(!/private|customer|creds/.test(json), json)
+    assert.match(json, /"x":1/)
+    const cert = redact('origincert="/a/b\\"S3 c.pem" k=v')
+    assert.ok(!/S3|c\.pem/.test(cert), cert)
+    assert.match(cert, /k=v/)
+    const pem = redact('cert-pem="/a/\\"S1\\"/b.pem" k=v')
+    assert.ok(!/S1|b\.pem/.test(pem), pem)
+    assert.match(pem, /k=v/)
+    const single = redact("origincert='/a/it\\'s S2/c' k=v")
+    assert.ok(!/S2/.test(single), single)
+    // JSON-escaped form with an escaped quote inside the value
+    const esc = redact('{\\"credentials-file\\":\\"/a/b\\\\\\"SECRETE\\\\\\" c\\",\\"x\\":1}')
+    assert.ok(!/SECRETE|\/a\/b/.test(esc), esc)
+    assert.match(esc, /x/)
+    // unterminated: to end of line
+    const open = redact('credentials-file="/a/b SECRETU more')
+    assert.ok(!/SECRETU|more/.test(open), open)
+  })
+
   it('removes a bare .json / .pem credentials path without eating the text after it', () => {
     const out = redact('open /srv/data/.cloudflared/00000000-0000-0000-0000-000000000000.json: permission denied')
     assert.ok(!out.includes('.cloudflared') && !out.includes('.json'), out)
@@ -165,11 +190,47 @@ describe('redactCloudflaredOutput (#9970): diagnostics stay readable', () => {
     })
   }
 
-  it('keeps another user home path even when the real home is a prefix of its name', () => {
+  it('removes the exact home wherever it ends a path segment, but not a longer name', () => {
+    const opts = { home: '/home/exampleuser' }
+    assert.equal(redactCloudflaredOutput('HOME=/home/exampleuser cloudflared', opts), 'HOME=~ cloudflared')
+    assert.equal(redactCloudflaredOutput('cd /home/exampleuser/x and /home/exampleuser', opts), 'cd ~/x and ~')
+    assert.equal(redactCloudflaredOutput('"/home/exampleuser" and (/home/exampleuser)', opts), '"~" and (~)')
+    assert.equal(redactCloudflaredOutput('/home/exampleuser: denied', opts), '~: denied')
+    for (const longer of ['/home/exampleuser2/x', '/home/exampleuser.bak', '/home/exampleuser-old', '/home/exampleuserü']) {
+      assert.equal(redactCloudflaredOutput(`p ${longer}`, opts), `p ${longer}`)
+    }
+  })
+
+  it('accepts that a home which is a prefix of "name else" is redacted (the user\'s own home wins)', () => {
     assert.equal(
       redactCloudflaredOutput('ERR mkdir /home/someone else: permission denied', { home: '/home/someone' }),
-      'ERR mkdir /home/someone else: permission denied',
+      'ERR mkdir ~ else: permission denied',
     )
+  })
+
+  it('does not match the configured hostname inside a longer name', () => {
+    const opts = { hostnames: ['host.example.org'] }
+    assert.equal(redact('dial tcp host.example.org.au:443', opts), 'dial tcp host.example.org.au:443')
+    assert.equal(redact('see host.example.organization now', opts), 'see host.example.organization now')
+    assert.equal(redact('x host.example.org-2 y', opts), 'x host.example.org-2 y')
+  })
+
+  it('redacts the configured hostname at a real right boundary', () => {
+    const opts = { hostnames: ['host.example.org'] }
+    assert.equal(redact('at host.example.org.', opts), 'at [redacted-host].')
+    assert.equal(redact('at host.example.org:443/x', opts), 'at [redacted-host]:443/x')
+    assert.equal(redact('at HOST.EXAMPLE.ORG', opts), 'at [redacted-host]')
+    assert.equal(redact('at "host.example.org", ok', opts), 'at "[redacted-host]", ok')
+    assert.equal(redact('at a.b.host.example.org/p', opts), 'at [redacted-host]/p')
+  })
+
+  it('redacts a URL-encoded configured hostname without eating the encoding', () => {
+    const opts = { hostnames: ['tun.example.org'] }
+    assert.equal(redact('u=https%3A%2F%2Ftun.example.org%2Fp', opts), 'u=https%3A%2F%2F[redacted-host]%2Fp')
+    assert.equal(redact('u=%2Ftun.example.org', opts), 'u=%2F[redacted-host]')
+    assert.equal(redact('u=https%3A%2F%2Fsub.tun.example.org', opts), 'u=https%3A%2F%2F[redacted-host]')
+    assert.equal(redact('u=%2Fface.tun.example.org', opts), 'u=%2F[redacted-host]')
+    assert.equal(redact('xtun.example.org', opts), 'xtun.example.org')
   })
 })
 

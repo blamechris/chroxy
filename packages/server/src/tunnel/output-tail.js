@@ -27,7 +27,17 @@ const JWT_LIKE_PATTERN = /\beyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]+)*/g
 const LONG_BASE64_PATTERN = /[A-Za-z0-9+/_-]{40,}={0,2}/g
 // The value of a credentials-file / origin-cert style key. A quoted value (plain or
 // JSON-escaped) goes to its closing quote; an unquoted one goes to the end of the line.
-const CREDENTIALS_KEY_PATTERN = /\b(cred(?:ential)?s?[\s_-]?file|origin[\s_-]?cert(?:ificate)?|cert[\s_-]?pem)(\\?["']?(?:\s*[:=]\s*|\s+))(?:\\"(?:(?!\\").)*\\"|"[^"\r\n]*"|'[^'\r\n]*'|[^\r\n]*)/gi
+const CREDENTIALS_KEY_PATTERN = new RegExp(
+  '\\b(cred(?:ential)?s?[\\s_-]?file|origin[\\s_-]?cert(?:ificate)?|cert[\\s_-]?pem)(\\\\?["\']?(?:\\s*[:=]\\s*|\\s+))(?:'
+  // JSON-escaped quotes (\"...\"): an escaped quote inside is \\\" and an escaped backslash is \\\\
+  + '\\\\"(?:\\\\{3}"|\\\\{2}|[^\\\\\\r\\n]|\\\\(?!"))*\\\\"'
+  // plain quotes, with backslash escapes
+  + '|"(?:[^"\\\\\\r\\n]|\\\\.)*"'
+  + "|'(?:[^'\\\\\\r\\n]|\\\\.)*'"
+  // unquoted, or unterminated: to the end of the line
+  + '|[^\\r\\n]*)',
+  'gi',
+)
 // A bare credentials file or certificate path; it stops at whitespace so it cannot take text after it.
 const CREDENTIALS_PATH_PATTERN = /(?:[A-Za-z]:)?[\\/~][^\s"'<>:|]*\.(?:json|pem)\b/gi
 
@@ -70,7 +80,7 @@ export function redactCloudflaredOutput(text, { hostnames = [], home } = {}) {
 
   for (const host of hostnames) {
     if (typeof host === 'string' && host.length > 0) {
-      out = out.replace(new RegExp(`(?<![A-Za-z0-9-])(?:[a-z0-9-]+\\.)*${escapeRegExp(host)}`, 'gi'), '[redacted-host]')
+      out = out.replace(hostPattern(host), '[redacted-host]')
     }
   }
   out = out.replace(TRYCLOUDFLARE_PATTERN, '[redacted-host]')
@@ -83,9 +93,23 @@ export function redactCloudflaredOutput(text, { hostnames = [], home } = {}) {
 }
 
 /**
+ * The configured hostname and any subdomain of it. Bounded on both sides: not inside a
+ * longer name (`xhost.example.org`, `host.example.org.au`, `host.example.organization`),
+ * but a match right after a percent-escape (`%2Fhost.example.org`) counts, and a
+ * trailing dot, `:port` or `/path` still match.
+ */
+function hostPattern(host) {
+  return new RegExp(
+    `(?:(?<![A-Za-z0-9%-])|(?<=%[0-9A-Fa-f]{2}))(?:[a-z0-9-]+\\.)*${escapeRegExp(host)}(?![A-Za-z0-9-])(?!\\.[A-Za-z0-9-])`,
+    'gi',
+  )
+}
+
+/**
  * Exact-match pattern for a home directory: spaces are literal, a Windows-style path
  * matches with either separator (and any case), and the match must end the path
- * segment, so `/home/someone` does not eat the start of `/home/someone else`.
+ * segment name: `/home/exampleuser2` is a different user, but whitespace, a quote or
+ * punctuation after the name ends it (so `HOME=/home/x cmd` is redacted).
  */
 function homePattern(home) {
   if (typeof home !== 'string' || home.length < 2) return null
@@ -93,7 +117,7 @@ function homePattern(home) {
   if (trimmed.length < 2) return null
   const windows = /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('\\\\')
   const source = trimmed.split(/[\\/]/).map(escapeRegExp).join(windows ? '[\\\\/]' : '/')
-  return new RegExp(`${source}(?![\\w.-])(?! \\w)`, windows ? 'gi' : 'g')
+  return new RegExp(`${source}(?![\\p{L}\\p{N}_.-])`, windows ? 'giu' : 'gu')
 }
 
 function safeHomedir() {
