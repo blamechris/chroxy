@@ -3011,6 +3011,76 @@ describe('shared dispatch table', () => {
         expect(env.sessions.s1.messages.map(m => m.id)).toEqual(['a', 'b'])
       })
 
+      describe('#9844: a refused message is marked on its bubble, a dispatched one is not', () => {
+        const marks = (env: ReturnType<typeof seed>) => env.sessions.s1.messages.map(m => [m.id, m.notSent])
+
+        it('refused and not retry-safe: the bubble keeps its text and reads not sent', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'connection_not_authorized' }))
+          expect(marks(env)).toEqual([['a', undefined], ['b', 'refused']])
+          expect(env.sessions.s1.messages.map(m => m.content)).toEqual(['first text', 'second text'])
+        })
+
+        it('refused with no Queued entry for it (the daemon was idle): still marked', () => {
+          const env = seed()
+          env.sessions.s1.queuedMessages = []
+          dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'provider_rejected' }))
+          expect(marks(env)).toEqual([['a', undefined], ['b', 'refused']])
+        })
+
+        it('dispatched normally: no mark', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'accepted', 'dispatch_started', { acceptedAt: 5 }))
+          expect(marks(env)).toEqual([['a', undefined], ['b', undefined]])
+        })
+
+        it('queued, uncertain, or applied without a turn: no mark', () => {
+          for (const [status, delivery] of [['queued', 'queued'], ['uncertain', 'unknown'], ['accepted', 'not_dispatched']] as const) {
+            const env = seed()
+            dispatch(env, ack('b', status, delivery, { acceptedAt: 5 }))
+            expect(marks(env), `${status}/${delivery}`).toEqual([['a', undefined], ['b', undefined]])
+          }
+        })
+
+        it('a retry-safe refusal still removes the bubble (the draft comes back), it is not marked', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: true, reason: 'not_runnable' }))
+          expect(env.sessions.s1.messages.map(m => m.id)).toEqual(['a'])
+        })
+
+        it('an id re-used for a different payload (payload_mismatch) does not mark the message the daemon admitted', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'accepted', 'dispatch_started', { acceptedAt: 5 }))
+          dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'payload_mismatch' }))
+          expect(marks(env)).toEqual([['a', undefined], ['b', undefined]])
+        })
+
+        it('admission outlasts any number of later refusals of the same id (dispatched, then refused twice)', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'accepted', 'dispatch_started', { acceptedAt: 5 }))
+          for (let i = 0; i < 3; i++) {
+            dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'budget_paused' }))
+            expect(marks(env), `refusal ${i + 1}`).toEqual([['a', undefined], ['b', undefined]])
+          }
+        })
+
+        it('admission outlasts later refusals when the first word was queued', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'queued', 'queued', { acceptedAt: 5 }))
+          for (let i = 0; i < 3; i++) {
+            dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'budget_paused' }))
+            expect(marks(env), `refusal ${i + 1}`).toEqual([['a', undefined], ['b', undefined]])
+          }
+        })
+
+        it('a refusal for an id the daemon had already admitted does not mark it', () => {
+          const env = seed()
+          dispatch(env, ack('b', 'queued', 'queued', { acceptedAt: 5 }))
+          dispatch(env, ack('b', 'rejected', 'not_dispatched', { retrySafe: false, reason: 'provider_rejected' }))
+          expect(marks(env)).toEqual([['a', undefined], ['b', undefined]])
+        })
+      })
+
       it('an id with no queued entry changes nothing (the sessions array is not rewritten)', () => {
         const env = seed()
         const before = env.sessions.s1.queuedMessages

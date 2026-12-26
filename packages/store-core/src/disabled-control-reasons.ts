@@ -435,3 +435,15 @@ export function resolveConnectionChoice(
   if (current && !providerChanged) return current
   return connections?.[0]?.id ?? ''
 }
+
+/**
+ * #9732 / #9844: the id prefix of a "Stop was not sent" notice. A notice describes the outage it
+ * was raised in, so each client removes the ones carrying this prefix when the connection comes
+ * back and leaves every other notice alone.
+ */
+export const STOP_NOT_SENT_ID_PREFIX = 'stop-not-sent'
+
+/** True for a "Stop was not sent" notice (found by its id prefix, never by its wording). */
+export function isStopNotSentNotice(notice: { id: string }): boolean {
+  return notice.id.startsWith(`${STOP_NOT_SENT_ID_PREFIX}-`)
+}

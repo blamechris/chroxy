@@ -230,6 +230,29 @@ describe('a Stop that was not sent says so, from every door (#9708)', () => {
     expect(errors()).toEqual([STOP_DISABLED_REASONS.reconnecting, STOP_DISABLED_REASONS.server_down])
   })
 
+  it('the notice goes when the connection comes back, and no other notice does (#9844)', () => {
+    seed('reconnecting', makeSocket(WebSocket.CLOSED))
+    useConnectionStore.getState().addServerError('Something else happened', undefined, 'warning')
+    useConnectionStore.getState().sendInterrupt()
+    expect(errors()).toEqual(['Something else happened', STOP_DISABLED_REASONS.reconnecting])
+    // Still down in another phase: the notice describes the outage, so it stays through the outage.
+    useConnectionStore.setState({ connectionPhase: 'server_down' } as never)
+    expect(errors()).toEqual(['Something else happened', STOP_DISABLED_REASONS.reconnecting])
+    useConnectionStore.setState({ connectionPhase: 'connected', socket: makeSocket(WebSocket.OPEN) } as never)
+    expect(errors()).toEqual(['Something else happened'])
+  })
+
+  it('the refused-frame notice goes on reconnect too, and a notice raised after the return stays (#9844)', () => {
+    seed('connected', refusingSocket())
+    useConnectionStore.getState().sendInterrupt()
+    expect(errors()).toEqual(['Stop was not sent. The turn may still be running.'])
+    useConnectionStore.setState({ connectionPhase: 'reconnecting' } as never)
+    useConnectionStore.setState({ connectionPhase: 'connected' } as never)
+    expect(errors()).toEqual([])
+    useConnectionStore.getState().sendInterrupt()
+    expect(errors()).toEqual(['Stop was not sent. The turn may still be running.'])
+  })
+
   it('a Stop with no turn running stays silent while not connected', () => {
     seed('reconnecting', makeSocket(WebSocket.CLOSED), { isIdle: true, streamingMessageId: null, messages: [msg('u1', 'user_input'), msg('r1', 'response', 'done')], queuedMessages: [] })
     expect(useConnectionStore.getState().sendInterrupt()).toBe(false)

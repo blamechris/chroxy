@@ -289,7 +289,9 @@ export const NOT_SENT_INTERRUPTED = 'interrupted'
  * edited by hand is REMOVED, not marked: see {@link removeFollowUpBubble}.)
  */
 export const NOT_SENT_START_FAILED = 'start_failed'
-const NOT_SENT_WITHOUT_STOP = new Set<string>([NOT_SENT_START_FAILED, 'refused'])
+/** #9844 — the mark for a message the daemon refused in its `input_ack` (not retry-safe). */
+export const NOT_SENT_REFUSED = 'refused'
+const NOT_SENT_WITHOUT_STOP = new Set<string>([NOT_SENT_START_FAILED, NOT_SENT_REFUSED])
 
 /** The mark for a `cancelled` frame: the daemon's own word when it dropped the follow-up, else null (the person's cancel). */
 function droppedReasonOf(value: unknown): string | null {

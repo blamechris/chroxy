@@ -35,6 +35,11 @@ const VIEW = params.get('view') ?? 'chat'
 const CI = params.get('ci') === '1'
 const RECOVERY = params.get('recovery') === '1'
 const CODEX = params.get('codex') === '1'
+// `?refused=1` (#9844) seeds an idle conversation with a message the daemon dispatched and one it refused
+// (its `input_ack`, through the real message handler). `?stopnotice=1` presses Stop while not connected, so the
+// "Stop was not sent" notice is up; `window.__reconnect()` brings the connection back.
+const REFUSED = params.get('refused') === '1'
+const STOP_NOTICE = params.get('stopnotice') === '1'
 
 const noop = () => {}
 let lastSentId: string | null = null
@@ -130,6 +135,33 @@ if (CODEX) {
   receive({ type: 'model_changed', sessionId: session.sessionId, model })
   receive({ type: 'permission_mode_changed', sessionId: session.sessionId, mode: session.permissionMode })
   Object.assign(window, { __codexSmoke: { sent, receive, session, defaultModel } })
+}
+
+if (REFUSED) {
+  const state = useConnectionStore.getState()
+  useConnectionStore.setState({
+    sessionStates: {
+      ...state.sessionStates,
+      s1: {
+        ...state.sessionStates.s1,
+        messages: [msg('u1', 'user_input', 'Please look into the failing build'), msg('r1', 'response', 'Looking at the build now.'), msg('u2', 'user_input', 'Rename the config key and redeploy')],
+        queuedMessages: [],
+      },
+    },
+  } as never)
+  const ctx = { socket: null, url: window.location.origin, token: '', isReconnect: false, silent: false } as never
+  const ack = (id: string, status: string, delivery: string, extra: Record<string, unknown> = {}) => handleMessage({
+    type: 'input_ack', sessionId: 's1', clientMessageId: id, status, delivery, retrySafe: false, dedupScope: 'process', acceptedAt: 5, ...extra,
+  }, ctx)
+  ack('u1', 'accepted', 'dispatch_started')
+  ack('u2', 'rejected', 'not_dispatched', { reason: 'connection_not_authorized' })
+}
+
+if (STOP_NOTICE) {
+  useConnectionStore.getState().sendInterrupt()
+  ;(window as unknown as Record<string, unknown>).__reconnect = () => {
+    useConnectionStore.setState({ connectionPhase: 'connected', socket: { readyState: WebSocket.OPEN, send: noop } as unknown as WebSocket } as never)
+  }
 }
 
 createRoot(document.getElementById('root')!).render(<App />)

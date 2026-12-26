@@ -202,6 +202,7 @@ import {
 import { applyInputAcknowledgement, cancelInputDelivery, isRetrySafeNotDispatched, type InputDeliveryMap } from './input-delivery'
 import type { ProviderRuntimeInfo } from '@chroxy/protocol'
 import { parseDevPreviewStatus } from './handlers/dev-preview'
+import { markFollowUpNotSent, NOT_SENT_REFUSED } from './handlers/outgoing-queue'
 import { findModelEntry } from './model-display'
 
 // ---------------------------------------------------------------------------
@@ -2981,13 +2982,25 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           } as Partial<S>
         }
         if (!isRetrySafeNotDispatched(delivery)) {
+          // #9844: a message the daemon REFUSED and that is not safe to retry keeps its text but must
+          // not read as a delivered one when the person scrolls back: mark its bubble "not sent". Not
+          // for an acknowledgement about a different payload (the id was re-used: `payload_mismatch`),
+          // nor for an id the daemon had already admitted (accepted, queued or a duplicate of one).
+          const previous = session.inputDeliveries?.[msg.clientMessageId]
+          const refused = delivery?.status === 'rejected' && delivery.delivery === 'not_dispatched'
+            && delivery.reason !== 'payload_mismatch'
+            && previous?.admitted !== true
+          const markedMessages = refused
+            ? markFollowUpNotSent(session.messages, msg.clientMessageId, NOT_SENT_REFUSED)
+            : session.messages
+          const refusedPatch = markedMessages === session.messages ? {} : { messages: markedMessages }
           // #9800: an acknowledgement that says the daemon DISPATCHED the input (the session was
           // idle, so there was nothing to queue behind) or REFUSED it names a message the daemon
           // does not hold in its outgoing queue. A client that showed it as Queued on a guess that
           // a turn was running has no `message_queued` / `message_dequeued` coming for it: this
           // acknowledgement is the only word it gets, so the badge leaves with it. The message
-          // itself stays an ordinary sent message (the failure that follows is the daemon's own
-          // error row). An entry the daemon DID queue is acknowledged `queued`, and the flush of
+          // itself stays in the transcript (the failure that follows is the daemon's own error row);
+          // a refusal also marks it not sent (#9844). An entry the daemon DID queue is acknowledged `queued`, and the flush of
           // it is never acknowledged a second time (the first final admission is the only one).
           const notQueued = delivery?.delivery === 'dispatch_started' || delivery?.delivery === 'not_dispatched'
           // Only a `pending` entry (the client's own guess) goes: a `confirmed` one is announced by the
@@ -2995,9 +3008,10 @@ export function createDispatchTable<S extends DispatchSessionBase>(): DispatchTa
           // re-used id must not take the badge off a message the daemon really holds).
           const held = notQueued ? session.queuedMessages?.find(
             item => item.clientMessageId === msg.clientMessageId && item.status === 'pending') : undefined
-          if (!held) return { inputDeliveries } as Partial<S>
+          if (!held) return { inputDeliveries, ...refusedPatch } as Partial<S>
           return {
             inputDeliveries,
+            ...refusedPatch,
             queuedMessages: session.queuedMessages?.filter(item => item.clientMessageId !== msg.clientMessageId),
             ...restoreBusyReasonForUnstartedSend(held),
           } as Partial<S>

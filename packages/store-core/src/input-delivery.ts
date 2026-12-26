@@ -23,6 +23,13 @@ export interface InputDeliveryRecord {
   retentionExpiresAt?: number
   reason?: string
   message?: string
+  /**
+   * #9844: set once the daemon has acknowledged the input as admitted (accepted, queued or a
+   * duplicate of one) and kept for the rest of the record's life, so a later refusal of the same
+   * id (the daemon answers a re-used id with a refusal such as a budget pause) cannot make an
+   * admitted message look refused.
+   */
+  admitted?: true
   updatedAt: number
 }
 
@@ -79,6 +86,8 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
     (ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate')
     ? new Set(ack.context?.acceptedItemIds ?? [])
     : new Set<string>()
+  const admitted = previous?.admitted === true
+    || ack.status === 'accepted' || ack.status === 'queued' || ack.status === 'duplicate'
   return bounded({
     ...records,
     [ack.clientMessageId]: {
@@ -92,6 +101,7 @@ export function applyInputAcknowledgement(current: InputDeliveryMap | undefined,
       ...(ack.retentionExpiresAt === undefined ? {} : { retentionExpiresAt: ack.retentionExpiresAt }),
       ...(ack.reason === undefined ? {} : { reason: ack.reason }),
       ...(ack.message === undefined ? {} : { message: ack.message }),
+      ...(admitted ? { admitted: true as const } : {}),
       updatedAt: Date.now(),
     },
   })
