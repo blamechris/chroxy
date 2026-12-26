@@ -24,7 +24,12 @@
 // unrelated to the bug class being fixed here. "This needs to be per-spawn,
 // not process-wide" is the issue's own words.
 //
-// So this sandbox never touches `process.env.HOME`. It patches the live
+// #9922 later made `_setup.mjs` reassign `process.env.HOME` after all (the
+// test process itself was READING the developer's `~/.claude.json`), so an
+// inherited env now carries the isolated home already. This sandbox stays as
+// the backstop for a call that hands a child the real home explicitly.
+//
+// This sandbox itself never touches `process.env.HOME`. It patches the live
 // `node:child_process` CJS exports (spawn/spawnSync/exec/execSync/execFile/
 // execFileSync/fork) so that, for each individual call, IF the env that call
 // is about to hand a real child would carry the developer's REAL home, the
@@ -50,14 +55,90 @@
 // reaches the live CJS `module.exports` directly, without linking the
 // synthetic ESM module, so patching happens before any snapshot could be
 // taken — exactly the reasoning `test-fs-sandbox.mjs` documents for `node:fs`.
-// This file's only imports are `node:module` and `node:util` (for
+// This file's only imports are `node:module`, `node:path` and `node:util` (for
 // `promisify.custom`, read as a property — `util` itself never touches
-// `child_process`); neither pulls in anything that imports `child_process`.
+// `child_process`); none pulls in anything that imports `child_process`.
 
 import { createRequire } from 'node:module'
+import { isAbsolute, resolve } from 'node:path'
 import { promisify } from 'node:util'
 
 const require = createRequire(import.meta.url)
+
+/**
+ * #9922: a home path a guard can lock onto — a non-empty ABSOLUTE path,
+ * normalised — or `undefined`. `HOME=''` makes `os.homedir()` return `''`, and
+ * `path.resolve('', '.chroxy')` is `<cwd>/.chroxy`: a guard built from it would
+ * protect the working directory instead of any home. A relative value (a
+ * hand-set `CHROXY_TEST_REAL_HOME=home`) has the same defect.
+ * @param {unknown} p
+ * @returns {string | undefined}
+ */
+export function usableHomePath(p) {
+  return typeof p === 'string' && p.length > 0 && isAbsolute(p) ? resolve(p) : undefined
+}
+
+/**
+ * The account (passwd) home from an UNPATCHED `os.userInfo`, or `undefined`
+ * when the account has none (a uid with no passwd entry makes it throw).
+ * @param {() => {homedir: unknown}} userInfoFn
+ * @returns {string | undefined}
+ */
+export function accountHomePath(userInfoFn) {
+  try {
+    return usableHomePath(userInfoFn().homedir)
+  } catch {
+    return undefined
+  }
+}
+
+// darwin and win32 compare paths case-insensitively (same fold as
+// test-real-binary-tripwire.mjs's comparablePath).
+const FOLD_HOME_CASE = process.platform === 'darwin' || process.platform === 'win32'
+function sameHome(a, b) {
+  return FOLD_HOME_CASE ? a.replace(/\\/g, '/').toLowerCase() === b.replace(/\\/g, '/').toLowerCase() : a === b
+}
+
+/**
+ * #9922: decide a test process's home and the REAL homes its guards protect.
+ *
+ * - `inheritedRealHome`: `CHROXY_TEST_REAL_HOME` as this process found it — set
+ *   by a parent test process, or a stale/foreign value from a shell. Trusted
+ *   only as an extra home to protect, never as the only one.
+ * - `startupHome`: `os.homedir()` at startup, before anything redirected it.
+ * - `accountHome`: the unpatched `os.userInfo().homedir`.
+ * - `freshHome`: a new per-process temp dir.
+ *
+ * A process started BY a test inherits the parent's real home together with a
+ * HOME the parent chose (its own isolated home, or a deliberate fake one); it
+ * keeps that HOME as its test home. Every other process gets `freshHome`, and
+ * its startup home joins the protected set. A handed HOME is never adopted when
+ * it IS one of the real homes (the inherited value or the account home), so a
+ * parent that hands over the real home gets a temp home instead. Residual: a
+ * stale exported value, together with a HOME that differs from the account
+ * home, is indistinguishable from a parent-handed fake home; that HOME is then
+ * adopted, while the inherited and account homes stay protected.
+ *
+ * @param {{inheritedRealHome?: unknown, startupHome?: unknown, accountHome?: unknown, freshHome: string}} opts
+ * @returns {{testHome: string, adopted: boolean, realHome: string | undefined, realHomes: string[]}}
+ *   `realHome` is the primary real home (exported to children); `realHomes`
+ *   is every home the guards protect.
+ */
+export function resolveTestHomes({ inheritedRealHome, startupHome, accountHome, freshHome }) {
+  const inherited = usableHomePath(inheritedRealHome)
+  const startup = usableHomePath(startupHome)
+  const account = usableHomePath(accountHome)
+  const unique = (list) => list.filter((h, i) => h !== undefined && list.findIndex((o) => o !== undefined && sameHome(o, h)) === i)
+  const knownReal = unique([inherited, account])
+  const adopted = inherited !== undefined && startup !== undefined && !knownReal.some((h) => sameHome(h, startup))
+  const realHomes = adopted ? knownReal : unique([inherited, startup, account])
+  return {
+    testHome: adopted ? startup : freshHome,
+    adopted,
+    realHome: realHomes[0],
+    realHomes,
+  }
+}
 
 /** Marks a patched function so a test can enumerate what was ACTUALLY installed. */
 export const SPAWN_HOME_MARKER = Symbol.for('chroxy.testSpawnHomeSandbox')
@@ -96,7 +177,7 @@ export const SPAWN_EXEMPTIONS = {
 // whenever HOME is being redirected, so a developer's real
 // `CLAUDE_CONFIG_DIR`/`CODEX_HOME` export can't bypass the HOME-based
 // isolation.
-const PROVIDER_CONFIG_DIR_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GEMINI_CONFIG_DIR']
+export const PROVIDER_CONFIG_DIR_VARS = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GEMINI_CONFIG_DIR']
 
 /**
  * Which argument in a `child_process` launcher call is the `options` object,
@@ -134,9 +215,29 @@ function insertionIndex(args) {
  * Compute the env a launcher call should actually use, or `null` when no
  * redirect is needed (either the escape hatch is active, or the caller
  * already isolated BOTH `HOME` and `USERPROFILE` on their own).
+ *
+ * `realHome` is one real home or a list of them (#9922: every home the fs
+ * sandbox protects; the first is the primary). `processHome` is the home this
+ * test process runs under (its isolated home, or one a parent handed it); like
+ * `isolatedHome` it is a value nobody chose for this particular call.
+ *
+ * #9922: whenever this returns an env (it redirected HOME, or aligned
+ * USERPROFILE with a caller-chosen HOME) and that env carries no
+ * `CHROXY_TEST_REAL_HOME`, the primary real home is added, so a child that
+ * loads tests/_setup.mjs keeps protecting it rather than taking the home it
+ * was handed for the real one. That matters for an explicit env such as
+ * `{ PATH, HOME }`, which does not inherit the variable from `process.env`.
  */
-export function computeOverrideEnv({ realHome, isolatedHome, allowEnv, existingEnv }) {
+export function computeOverrideEnv({ realHome, isolatedHome, processHome, allowEnv, existingEnv }) {
   if (allowEnv && process.env[allowEnv] === '1') return null
+  const realHomes = [].concat(realHome).filter((h) => typeof h === 'string' && h.length > 0)
+  const primaryRealHome = realHomes[0]
+  const withRealHomeMarker = (env) => {
+    if (env.CHROXY_TEST_REAL_HOME === undefined && primaryRealHome !== undefined) {
+      env.CHROXY_TEST_REAL_HOME = primaryRealHome
+    }
+    return env
+  }
   const source = existingEnv || process.env
   const effectiveHome = source.HOME
   // #7946 review: checking HOME alone is not enough to conclude "the caller
@@ -154,17 +255,27 @@ export function computeOverrideEnv({ realHome, isolatedHome, allowEnv, existingE
   // developer's REAL Windows profile despite this guard reporting "already
   // isolated, nothing to do".
   const effectiveUserProfile = source.USERPROFILE
-  const homeLooksIsolated = typeof effectiveHome === 'string' && effectiveHome !== realHome
-  const userProfileStillReal = effectiveUserProfile === realHome
-  if (homeLooksIsolated && userProfileStillReal) {
-    // The caller isolated HOME but USERPROFILE is still the ambient real
-    // value, which is every `{ ...process.env, HOME: x }` spawn on win32 CI.
+  // #9922: an empty HOME is not an isolation choice — os.homedir() returns ''
+  // for it, and real CLIs fall back to the account home — so it is redirected.
+  const homeLooksIsolated = typeof effectiveHome === 'string' && effectiveHome.length > 0 &&
+    !realHomes.includes(effectiveHome)
+  // A USERPROFILE nobody chose for this call: unset, a real home, or this
+  // process's own home. #9922 made the ambient USERPROFILE the isolated test
+  // home rather than the real profile, so checking for "still real" alone
+  // stopped catching `{ ...process.env, HOME: x }` on win32: the child's
+  // os.homedir() (USERPROFILE there) was the parent's test home, not x.
+  const defaultHomes = [...realHomes, isolatedHome, processHome].filter((h) => typeof h === 'string')
+  const userProfileUnchosen = effectiveUserProfile === undefined || defaultHomes.includes(effectiveUserProfile)
+  if (homeLooksIsolated && userProfileUnchosen && effectiveUserProfile !== effectiveHome) {
+    // The caller isolated HOME but left USERPROFILE at a value it did not
+    // choose, which is every `{ ...process.env, HOME: x }` spawn on win32 CI.
     // Keep the caller's HOME and point USERPROFILE at it: replacing both
     // with the sandbox dir clobbers the caller's own isolation, and leaving
-    // USERPROFILE alone leaks the real profile to os.homedir() on win32.
+    // USERPROFILE alone hands os.homedir() on win32 a different home (the real
+    // profile, or this process's test home) from the one the caller chose.
     const next = { ...source }
     next.USERPROFILE = effectiveHome
-    return next
+    return withRealHomeMarker(next)
   }
   if (homeLooksIsolated) {
     // The caller already pointed this env somewhere that is not the real
@@ -181,23 +292,26 @@ export function computeOverrideEnv({ realHome, isolatedHome, allowEnv, existingE
   // check.
   next.USERPROFILE = isolatedHome
   for (const key of PROVIDER_CONFIG_DIR_VARS) delete next[key]
-  return next
+  return withRealHomeMarker(next)
 }
 
 /**
  * Install the sandbox on the live `node:child_process` CJS exports object.
  *
  * @param {object} opts
- * @param {string} opts.realHome  The developer's actual home dir, captured
+ * @param {string | string[]} opts.realHome  The developer's actual home dir, captured
  *   BEFORE anything (this module included) could have redirected it — the
  *   same `REAL_HOME` the fs sandbox in `_setup.mjs` already captures for its
  *   own `protectedRoots`.
+ *   #9922: or the list of every real home the fs sandbox protects.
  * @param {string} opts.isolatedHome  Where a redirected child should land.
+ * @param {string} [opts.processHome]  The home this process runs under
+ *   (see computeOverrideEnv).
  * @param {string} [opts.allowEnv]  Same escape hatch as the fs sandbox: `'1'`
  *   disables the redirect for a test that genuinely needs the real home.
  * @returns {{installed: string[], skipped: Array<{name: string, reason: string}>}}
  */
-export function installSpawnHomeSandbox({ realHome, isolatedHome, allowEnv }) {
+export function installSpawnHomeSandbox({ realHome, isolatedHome, processHome, allowEnv }) {
   const cp = require('node:child_process')
 
   function wrap(original) {
@@ -207,6 +321,7 @@ export function installSpawnHomeSandbox({ realHome, isolatedHome, allowEnv }) {
       const overrideEnv = computeOverrideEnv({
         realHome,
         isolatedHome,
+        processHome,
         allowEnv,
         existingEnv: existingOptions ? existingOptions.env : undefined,
       })

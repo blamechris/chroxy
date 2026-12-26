@@ -23,6 +23,12 @@ import { fileURLToPath } from 'node:url'
 
 import { PTY_HOME_SANDBOX, SPAWN_HOME_REAL, SPAWN_HOME_ISOLATED } from './_setup.mjs'
 import { PTY_HOME_MARKER, PTY_LAUNCHERS, NODE_PTY_ENTRY } from '../../../scripts/lib/test-pty-home-sandbox.mjs'
+import { useAmbientHome } from './helpers/ambient-home.js'
+
+// #9922: _setup.mjs now makes the isolated dir this process's home too. Put the
+// ambient HOME/USERPROFILE back so the inherit-process.env cases below still
+// prove the node-pty redirect rather than an already-isolated env.
+useAmbientHome()
 
 const require = createRequire(import.meta.url)
 
