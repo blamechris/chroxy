@@ -29,7 +29,7 @@
 import { realpathSync, lstatSync, statSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
-import path, { resolve, relative, sep, isAbsolute, dirname, basename, join, parse } from 'node:path'
+import path, { resolve, relative, sep, isAbsolute, dirname, basename, join } from 'node:path'
 import { resolveTargetComponentwiseSync } from './utils/componentwise-resolver.js'
 import { claudeConfigDir, claudeHomeDir } from './utils/claude-config-dir.js'
 import { configDir as chroxyConfigDir } from './config-dir.js'
@@ -710,14 +710,35 @@ function _hitsConfigRoot(resolved, secretsOnly, call) {
  * @returns {boolean}
  */
 function _scanResolvedTarget(base, resolved, secretsOnly, carved, call) {
-  // A temp dir written with 8.3 short names is judged in its expanded spelling
-  // (see _withExpandedTmpDir). Both paths are rewritten the same way; a carve-out
-  // whose relative path that changes is dropped, so the target gets the full scan.
+  // A temp dir written with 8.3 short names (see _withExpandedTmpDir): the
+  // paths with that prefix expanded get the full scan, and the paths as given
+  // get every check except the short-name rule, which only the temp dir's own
+  // known names would trip there (the names below the prefix are the same in
+  // both, and the first scan judges them). Floored when either scan floors, so
+  // a protected root spelled either way is still matched. The expanded paths
+  // are rewritten alike; a carve-out whose relative path that changes is
+  // dropped, so the target gets the full scan.
   const expandedBase = _withExpandedTmpDir(base, call)
   const expandedResolved = _withExpandedTmpDir(resolved, call)
-  if (carved && relative(expandedBase, expandedResolved) !== relative(base, resolved)) carved = false
-  base = expandedBase
-  resolved = expandedResolved
+  if (expandedBase === base && expandedResolved === resolved) return _scanTargetForm(base, resolved, secretsOnly, carved, true, call)
+  const expandedCarved = carved && relative(expandedBase, expandedResolved) === relative(base, resolved)
+  return _scanTargetForm(expandedBase, expandedResolved, secretsOnly, expandedCarved, true, call) ||
+    _scanTargetForm(base, resolved, secretsOnly, carved, false, call)
+}
+
+/**
+ * One spelling of a target through the segment scan and the protected-root
+ * checks (see {@link _scanResolvedTarget}). `shortNames` applies the 8.3
+ * short-name rule.
+ * @param {string} base
+ * @param {string} resolved
+ * @param {boolean} secretsOnly
+ * @param {boolean} carved
+ * @param {boolean} shortNames
+ * @param {object} call
+ * @returns {boolean}
+ */
+function _scanTargetForm(base, resolved, secretsOnly, carved, shortNames, call) {
   const rel = relative(base, resolved)
   // Target is inside base's own subtree when the relative path neither is nor
   // begins with `..` (and isn't a foreign absolute — a Windows cross-drive
@@ -736,7 +757,7 @@ function _scanResolvedTarget(base, resolved, secretsOnly, carved, call) {
   // PLAIN_COMPONENT (no separator of either kind, never empty or `..`), so its
   // first three native components are also `pieces[0..2]`.
   const start = carved ? 2 : 0
-  for (let i = start; i < names.length; i++) {
+  for (let i = start; shortNames && i < names.length; i++) {
     if (SHORT_NAME_SEGMENT.test(names[i])) return true
   }
   // Each segment is checked as written (lowercased) and in canonical form; a
@@ -806,12 +827,13 @@ function _expandedTmpDir(call) {
   if (call.tmpExpansion !== undefined) return call.tmpExpansion
   call.tmpExpansion = null
   try {
+    const pathImpl = call.pathImpl ?? path
     const written = call.tmpDirFn ? call.tmpDirFn() : tmpdir()
-    const pieces = written.split(/[/\\]+/).filter((piece) => piece.length > 0)
+    const pieces = _pathPieces(written, pathImpl)
     if (!pieces.some((piece) => SHORT_NAME_SEGMENT.test(segmentName(piece)))) return null
     const expanded = (call.nativeRealpathFn ?? realpathSync.native)(written)
-    if (typeof expanded === 'string' && isAbsolute(expanded) && expanded !== written) {
-      call.tmpExpansion = { root: parse(written).root, written: pieces, expanded }
+    if (typeof expanded === 'string' && pathImpl.isAbsolute(expanded) && expanded !== written) {
+      call.tmpExpansion = { root: _pathRoot(written, pathImpl), written: pieces, expanded }
     }
   } catch { /* no expansion: the written spelling is judged as it is */ }
   return call.tmpExpansion
@@ -830,16 +852,28 @@ function _expandedTmpDir(call) {
 function _withExpandedTmpDir(p, call) {
   const tmp = _expandedTmpDir(call)
   if (tmp === null) return p
-  const pieces = p.split(/[/\\]+/).filter((piece) => piece.length > 0)
+  const pathImpl = call.pathImpl ?? path
+  const pieces = _pathPieces(p, pathImpl)
   if (pieces.length < tmp.written.length) return p
-  const same = (a, b) => a === b || (sep === '\\' && ASCII_PRINTABLE.test(a) && ASCII_PRINTABLE.test(b) && a.toLowerCase() === b.toLowerCase())
-  if (!same(parse(p).root, tmp.root)) return p
+  const same = (a, b) => a === b || (pathImpl.sep === '\\' && ASCII_PRINTABLE.test(a) && ASCII_PRINTABLE.test(b) && a.toLowerCase() === b.toLowerCase())
+  if (!same(_pathRoot(p, pathImpl), tmp.root)) return p
   for (let i = 0; i < tmp.written.length; i++) {
     if (!same(pieces[i], tmp.written[i])) return p
   }
-  return join(tmp.expanded, ...pieces.slice(tmp.written.length))
+  return pathImpl.join(tmp.expanded, ...pieces.slice(tmp.written.length))
 }
 const ASCII_PRINTABLE = /^[\x20-\x7e]*$/
+
+/** The root of `p` (`/`, `C:\\`, `\\\\server\\share\\`), with `/` written as `\\` on Windows. */
+function _pathRoot(p, pathImpl) {
+  const root = pathImpl.parse(p).root
+  return pathImpl.sep === '\\' ? root.replace(/\//g, '\\') : root
+}
+
+/** The non-empty pieces of `p`, split on the platform's separators (`/` alone on POSIX). */
+function _pathPieces(p, pathImpl) {
+  return p.split(pathImpl.sep === '\\' ? /[/\\]+/ : /\/+/).filter((piece) => piece.length > 0)
+}
 /**
  * The installed `hooks/` directory beside the module at `moduleUrl`, or null
  * when the module was not loaded from a file (a test runner or bundler that
@@ -995,6 +1029,9 @@ function _protectedRoots(call) {
   // by nothing, and a root that cannot be resolved keeps its written path. A
   // failure here can only add a prompt: a target whose names have no
   // canonical form floors, as it does everywhere in the floor.
+  // Each control root is also listed with a short-name temp-dir prefix
+  // expanded, so a target spelled either way is matched against it.
+  const bothSpellings = (roots) => [...new Set([...roots, ...roots.map((root) => _withExpandedTmpDir(root, call))])]
   let controlTmp = { paths: [], failed: false }
   let controlConfig = { paths: [], failed: false }
   let controlConfigSubtrees = { paths: [], failed: false }
@@ -1003,10 +1040,10 @@ function _protectedRoots(call) {
     // As written and, when the temp dir is written with short names, as
     // expanded (see _expandedTmpDir): a target can be spelled either way.
     const written = call.tmpDirFn ? CHROXY_CONTROL_TMP_DIRS.map((name) => join(call.tmpDirFn(), name)) : chroxyControlTmpRoots()
-    controlTmp = _rootEntry([...new Set([...written, ...written.map((root) => _withExpandedTmpDir(root, call))])], call)
+    controlTmp = _rootEntry(bothSpellings(written), call)
   } catch { /* see above */ }
   try {
-    controlConfig = _rootEntry([chroxyConfigDir()], call)
+    controlConfig = _rootEntry(bothSpellings([chroxyConfigDir()]), call)
   } catch { /* see above */ }
   // The protected subtrees of the config directory (the file-operation rules'
   // list), each as spelled under the root and as resolved, so a subtree that is
@@ -1021,7 +1058,7 @@ function _protectedRoots(call) {
   const hooksUnknown = hooksDir === null
   if (hooksUnknown) _reportUnknownHooksDir()
   try {
-    if (!hooksUnknown) controlHooks = _rootEntry([hooksDir], call)
+    if (!hooksUnknown) controlHooks = _rootEntry(bothSpellings([hooksDir]), call)
   } catch { /* see above */ }
   call.protectedRoots = {
     sessions,
@@ -2294,12 +2331,22 @@ export const floorInternalsForTest = {
   // One resolved target through the segment scan, with the temp dir, its
   // expanded spelling and root resolution injected, so a Windows host's
   // short-name temp dir can be simulated anywhere.
-  scanVerdict(base, resolved, { secretsOnly = false, tmpDir, nativeRealpath, resolveRootFn } = {}) {
+  scanVerdict(base, resolved, { secretsOnly = false, tmpDir, nativeRealpath, resolveRootFn, hooksDir } = {}) {
     const call = _newCall()
     call.tmpDirFn = tmpDir === undefined ? undefined : () => tmpDir
     call.nativeRealpathFn = nativeRealpath
     call.resolveRootFn = resolveRootFn
+    if (hooksDir !== undefined) call.hooksDir = hooksDir
     return _scanResolvedTarget(base, resolved, secretsOnly, false, call)
+  },
+  // The temp-dir prefix rewrite alone, with the path module injected, so the
+  // Windows spelling rules can be tested from any host.
+  expandTmpPrefix(p, { tmpDir, nativeRealpath, pathImpl }) {
+    const call = _newCall()
+    call.tmpDirFn = () => tmpDir
+    call.nativeRealpathFn = nativeRealpath
+    call.pathImpl = pathImpl
+    return _withExpandedTmpDir(p, call)
   },
   globAvoidsKeyFiles(glob) {
     return globAvoidsKeyFiles(glob)

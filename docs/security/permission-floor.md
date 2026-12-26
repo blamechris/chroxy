@@ -101,9 +101,11 @@ scanned as its absolute path, so an absolute path that itself holds a short name
 floors. A target under the cwd is scanned relative to it, so a cwd spelled with short
 names costs nothing. The OS temp directory is the exception: when it is reported with
 short names (`C:\Users\RUNNER~1\…`), a target that begins with that spelling (on Windows, in any ASCII case) is
-judged with the temp directory in the spelling `realpathSync.native` expands it to, and
-the per-session temp bases are matched in both spellings. Only the temp directory's
-own names are expanded; a short name below it still floors. If the expansion fails, the
+judged in the spelling `realpathSync.native` expands the temp directory to, and also as
+given, under every rule except the short-name one; it floors if either spelling does.
+The per-session temp bases, the Chroxy config directory and the installed hooks
+directory are matched in both spellings. Only the temp directory's own names are
+expanded; a short name below it still floors. If the expansion fails, the
 written spelling is judged as it is (and floors), and the temp bases are matched in
 their written and resolved spellings only.
 

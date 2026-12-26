@@ -1,7 +1,7 @@
 import { describe, it, before, after, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, rmSync, realpathSync, symlinkSync } from 'node:fs'
-import { basename, join, resolve, sep } from 'node:path'
+import path, { basename, join, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { tmpdir } from 'node:os'
 
@@ -246,6 +246,76 @@ describe('a temp dir written with 8.3 short names (simulated)', () => {
   it('when the expansion fails, the written spelling prompts as before', () => {
     const target = join(written, 'chroxy-claude-tui', 's-1', 'attachments', 'm', 'a.png')
     assert.equal(verdict(target, { secretsOnly: true, nativeRealpath: () => { throw new Error('EPERM') } }), true)
+  })
+  it('a config directory and hooks directory under the temp dir prompt in either spelling', () => {
+    // Both roots are given in the written short spelling; the root resolver
+    // keeps it, as on a Windows host.
+    const hooksDir = join(written, 'chroxy-server', 'hooks')
+    process.env.CHROXY_CONFIG_DIR = join(written, 'chroxy-cfg')
+    for (const tmp of [written, longForm]) {
+      const config = join(tmp, 'chroxy-cfg', 'config.json')
+      const hook = join(tmp, 'chroxy-server', 'hooks', 'permission-hook.sh')
+      assert.equal(verdict(config, { secretsOnly: true, hooksDir }), true, `read ${config}`)
+      assert.equal(verdict(config, { hooksDir }), true, `write ${config}`)
+      assert.equal(verdict(hook, { hooksDir }), true, `write ${hook}`)
+      // Control: an ordinary file beside them is not floored.
+      assert.equal(verdict(join(tmp, 'chroxy-server', 'notes.txt'), { hooksDir }), false, tmp)
+    }
+  })
+  it('a sibling whose name only begins with the temp dir\'s last name is not the temp dir', () => {
+    const sibling = join(root, 'Users', 'LONGNA~1', 'AppData', 'Local', 'Temp2', 'chroxy-claude-tui', 's-1', 'attachments', 'a.png')
+    assert.equal(floorInternalsForTest.expandTmpPrefix(sibling, { tmpDir: written, nativeRealpath: opts().nativeRealpath, pathImpl: path }), sibling)
+    assert.equal(verdict(sibling, { secretsOnly: true }), true)
+  })
+})
+
+describe('the temp-dir prefix rewrite follows each platform\'s path rules', () => {
+  const expand = (p, pathImpl, tmpDir, longForm) =>
+    floorInternalsForTest.expandTmpPrefix(p, { tmpDir, nativeRealpath: (q) => (q === tmpDir ? longForm : q), pathImpl })
+  describe('win32', () => {
+    const w = path.win32
+    const tmp = 'C:\\Users\\LONGNA~1\\AppData\\Local\\Temp'
+    const long = 'C:\\Users\\Long Name\\AppData\\Local\\Temp'
+    const win = (p) => expand(p, w, tmp, long)
+    it('the written spelling, and either separator, is expanded', () => {
+      assert.equal(win(tmp + '\\chroxy-claude-tui\\s-1'), long + '\\chroxy-claude-tui\\s-1')
+      assert.equal(win('C:/Users/LONGNA~1/AppData/Local/Temp/chroxy-claude-tui/s-1'), long + '\\chroxy-claude-tui\\s-1')
+      assert.equal(win(tmp), long)
+    })
+    it('a spelling differing in ASCII case alone matches', () => {
+      assert.equal(win('c:\\users\\longna~1\\appdata\\local\\TEMP\\x'), long + '\\x')
+    })
+    it('a spelling differing in non-ASCII case does not', () => {
+      const tmpU = 'C:\\Users\\LONGNA~1\\T\u00e8mp'
+      const longU = 'C:\\Users\\Long Name\\T\u00e8mp'
+      const other = 'C:\\Users\\LONGNA~1\\T\u00c8MP\\x'
+      assert.equal(expand(other, w, tmpU, longU), other)
+      assert.equal(expand(tmpU + '\\x', w, tmpU, longU), longU + '\\x')
+    })
+    it('another drive, a UNC path or a drive-relative root is not rewritten', () => {
+      for (const p of [
+        'D:\\Users\\LONGNA~1\\AppData\\Local\\Temp\\x',
+        '\\\\server\\share\\Users\\LONGNA~1\\AppData\\Local\\Temp\\x',
+        '\\Users\\LONGNA~1\\AppData\\Local\\Temp\\x',
+      ]) assert.equal(win(p), p)
+    })
+    it('a partial last name is not the temp dir', () => {
+      const p = 'C:\\Users\\LONGNA~1\\AppData\\Local\\Temp2\\x'
+      assert.equal(win(p), p)
+    })
+  })
+  describe('posix', () => {
+    const x = path.posix
+    const tmp = '/home/LONGNA~1/tmp'
+    const long = '/home/long-name/tmp'
+    const posix = (p) => expand(p, x, tmp, long)
+    it('the written spelling is expanded', () => {
+      assert.equal(posix(tmp + '/chroxy-claude-tui/s-1'), long + '/chroxy-claude-tui/s-1')
+    })
+    it('case is significant and a backslash is part of a name', () => {
+      assert.equal(posix('/HOME/LONGNA~1/tmp/x'), '/HOME/LONGNA~1/tmp/x')
+      assert.equal(posix('/home/LONGNA~1/tmp\\x'), '/home/LONGNA~1/tmp\\x')
+    })
   })
 })
 
