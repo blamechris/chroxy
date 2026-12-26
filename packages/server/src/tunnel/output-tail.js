@@ -1,5 +1,8 @@
 import { homedir } from 'os'
 import { redactSensitive } from '../logger.js'
+import {
+  replaceCredentialPaths, replaceCredentialValues, replaceHostname, replaceTryCloudflare, replaceUrlUserinfo,
+} from './linear-scan.js'
 
 // How much of cloudflared's recent output is kept: the last TAIL_MAX_LINES
 // complete lines, and never more than TAIL_MAX_BYTES of text in total.
@@ -10,8 +13,6 @@ export const TAIL_MAX_BYTES = 4096
 // hostnames, URLs and paths are left alone: the server already logs the tunnel URL on every
 // connect, and error text such as `io.EOF`, `lookup api.cloudflare.com` or
 // `dial tcp 198.41.200.13:7844` is exactly what a diagnosis needs.
-const TRYCLOUDFLARE_PATTERN = /(?<![A-Za-z0-9-])(?:[a-z0-9-]+\.)*[a-z0-9-]+\.trycloudflare\.com\b/gi
-const URL_USERINFO_PATTERN = /(\b[a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi
 const UUID_PATTERN = /\b[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}\b/gi
 const ACCOUNT_TAG_PATTERN = /(account[\s_-]?tag["']?\s*[:=]\s*["']?)[0-9a-f]{32}\b/gi
 const HEX_32_PATTERN = /\b[0-9a-f]{32}\b/gi
@@ -29,61 +30,6 @@ const LONG_BASE64_PATTERN = /[A-Za-z0-9+/_-]{40,}={0,2}/g
 // regex; the value is read by `redactCredentialValues`, a linear scanner, because a regex for
 // quoted values with backslash escapes backtracks badly on hostile input.
 const CREDENTIALS_KEY_PATTERN = /\b(?:cred(?:ential)?s?[\s_-]?file|origin[\s_-]?cert(?:ificate)?|cert[\s_-]?pem)\\?["']?(?:[ \t]*[:=][ \t]*|[ \t]+)/gi
-// A bare credentials file or certificate path; it stops at whitespace so it cannot take text after it.
-const CREDENTIALS_PATH_PATTERN = /(?:[A-Za-z]:)?[\\/~][^\s"'<>:|]*\.(?:json|pem)\b/gi
-
-/** Index just past the end of the line that `from` is on. */
-function endOfLine(text, from) {
-  for (let i = from; i < text.length; i++) {
-    const c = text.charCodeAt(i)
-    if (c === 10 || c === 13) return i
-  }
-  return text.length
-}
-
-/**
- * Index just past the value that starts at `from` (after a credentials key). In a single pass:
- *  - `\"...\"` (JSON-escaped quotes): `\\` is an escaped backslash, `\"` ends the value;
- *  - `"..."` / `'...'`: a backslash skips the next character, the first other matching quote ends it;
- *  - anything else, or a quoted value with no end: the rest of the line.
- */
-function valueEnd(text, from) {
-  const eol = endOfLine(text, from)
-  const c = text[from]
-  if (c === '\\' && text[from + 1] === '"') {
-    for (let i = from + 2; i < eol; i++) {
-      if (text[i] !== '\\') continue
-      const next = text[i + 1]
-      if (next === '\\') i++ // an escaped backslash
-      else if (next === '"') return i + 2 // the closing \"
-    }
-    return eol
-  }
-  if (c === '"' || c === "'") {
-    for (let i = from + 1; i < eol; i++) {
-      if (text[i] === '\\') i++
-      else if (text[i] === c) return i + 1
-    }
-    return eol
-  }
-  return eol
-}
-
-/** Replace the value of every credentials-file style key; linear in the text length. */
-function redactCredentialValues(text) {
-  const key = new RegExp(CREDENTIALS_KEY_PATTERN.source, CREDENTIALS_KEY_PATTERN.flags)
-  let out = ''
-  let last = 0
-  let m
-  while ((m = key.exec(text)) !== null) {
-    const valueStart = m.index + m[0].length
-    const end = valueEnd(text, valueStart)
-    out += `${text.slice(last, valueStart)}[redacted-path]`
-    last = end
-    key.lastIndex = Math.max(end, valueStart)
-  }
-  return last === 0 && out === '' ? text : out + text.slice(last)
-}
 
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -113,40 +59,28 @@ export function redactCloudflaredOutput(text, { hostnames = [], home } = {}) {
   out = out.replace(TOKEN_FLAG_PATTERN, '$1[redacted]')
   out = out.replace(TUNNEL_TOKEN_PATTERN, '$1[redacted]')
   out = out.replace(SECRET_PARAM_PATTERN, '$1[redacted]')
-  out = out.replace(URL_USERINFO_PATTERN, '$1[redacted]@')
+  out = replaceUrlUserinfo(out, '[redacted]')
   out = out.replace(JWT_LIKE_PATTERN, '[redacted-token]')
 
-  out = redactCredentialValues(out)
-  out = out.replace(CREDENTIALS_PATH_PATTERN, '[redacted-path]')
+  out = replaceCredentialValues(out, CREDENTIALS_KEY_PATTERN, '[redacted-path]')
+  // A bare credentials file path; it stops at whitespace so it cannot take text after it.
+  out = replaceCredentialPaths(out, '[redacted-path]')
 
   const homeRe = homePattern(home ?? safeHomedir())
   if (homeRe) out = out.replace(homeRe, '~')
 
   for (const host of hostnames) {
     if (typeof host === 'string' && host.length > 0) {
-      out = out.replace(hostPattern(host), '[redacted-host]')
+      out = replaceHostname(out, host, '[redacted-host]')
     }
   }
-  out = out.replace(TRYCLOUDFLARE_PATTERN, '[redacted-host]')
+  out = replaceTryCloudflare(out, '[redacted-host]')
 
   out = out.replace(UUID_PATTERN, '[redacted-id]')
   out = out.replace(ACCOUNT_TAG_PATTERN, '$1[redacted-id]')
   out = out.replace(HEX_32_PATTERN, '[redacted-id]')
   out = out.replace(LONG_BASE64_PATTERN, '[redacted-token]')
   return out
-}
-
-/**
- * The configured hostname and any subdomain of it. Bounded on both sides: not inside a
- * longer name (`xhost.example.org`, `host.example.org.au`, `host.example.organization`),
- * but a match right after a percent-escape (`%2Fhost.example.org`) counts, and a
- * trailing dot, `:port` or `/path` still match.
- */
-function hostPattern(host) {
-  return new RegExp(
-    `(?:(?<![A-Za-z0-9%-])|(?<=%[0-9A-Fa-f]{2}))(?:[a-z0-9-]+\\.)*${escapeRegExp(host)}(?![A-Za-z0-9-])(?!\\.[A-Za-z0-9-])`,
-    'gi',
-  )
 }
 
 /**

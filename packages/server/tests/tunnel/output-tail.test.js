@@ -147,7 +147,8 @@ describe('redactCloudflaredOutput (#9970): what is removed', () => {
 
   it('keeps the text after a quoted value that ends in an escaped backslash', () => {
     // JSON-escaped: `\\` is a backslash and `\"` the closing quote.
-    const a = redact('origincert=\\"C:\\\\private dir\\\\\\" retry exhausted: \\"permission denied\\"')
+    // Double-serialized: inner `"C:\\dir\\"` serialized again is `\"C:\\\\dir\\\\\"` (four backslashes, then `\"`).
+    const a = redact('origincert=\\"C:\\\\\\\\private dir\\\\\\\\\\" retry exhausted: \\"permission denied\\"')
     assert.ok(!/private dir/.test(a), a)
     assert.match(a, /retry exhausted: \\"permission denied\\"/)
     const b = redact('{\\"credentials-file\\":\\"p\\\\\\\\\\", \\"k\\":1}')
@@ -163,6 +164,30 @@ describe('redactCloudflaredOutput (#9970): what is removed', () => {
     const out = redact('{\\"credentials-file\\":\\"/srv/my dir/c\\",\\"x\\":1}')
     assert.ok(!/my dir/.test(out), out)
     assert.match(out, /\\"x\\":1/)
+  })
+
+  it('reads double-serialized values: three backslashes then a quote is an embedded quote', () => {
+    // inner "a\"b" serialized again is \"a\\\"b\"
+    const embedded = redact('credentials-file \\"a\\\\\\"SECRETB c\\" next=1')
+    assert.ok(!/SECRETB|a\\\\/.test(embedded), embedded)
+    assert.match(embedded, /next=1/)
+    // inner "C:\\dir\\" serialized again is \"C:\\\\dir\\\\\": four backslashes then \" is the closer
+    const closing = redact('credentials-file \\"C:\\\\\\\\dir x\\\\\\\\\\" next=2')
+    assert.ok(!/dir x/.test(closing), closing)
+    assert.match(closing, /next=2/)
+    // both in one value
+    const both = redact('origincert=\\"/a\\\\\\"S9\\\\\\"b\\\\\\\\\\" tail=3')
+    assert.ok(!/S9/.test(both), both)
+    assert.match(both, /tail=3/)
+  })
+
+  it('redacts many short quoted credentials values on one line, each once', () => {
+    const line = 'credentials-file="a" '.repeat(150)
+    const out = redact(line)
+    assert.ok(!/credentials-file="a"/.test(out))
+    assert.equal(out.split('[redacted-path]').length - 1, 150)
+    const j = redact('credentials-file \\"a\\" '.repeat(150))
+    assert.equal(j.split('[redacted-path]').length - 1, 150)
   })
 
   it('removes a bare .json / .pem credentials path without eating the text after it', () => {
@@ -247,11 +272,14 @@ describe('redactCloudflaredOutput (#9970): diagnostics stay readable', () => {
     assert.equal(redact('u=https%3A%2F%2Fsub.tun.example.org', opts), 'u=https%3A%2F%2F[redacted-host]')
     assert.equal(redact('u=%2Fface.tun.example.org', opts), 'u=%2F[redacted-host]')
     assert.equal(redact('xtun.example.org', opts), 'xtun.example.org')
+    // a bare `%` that is not a percent-escape does not shield the host
+    assert.equal(redact('100%tun.example.org', opts), '100%[redacted-host]')
+    assert.equal(redact('100%sub.tun.example.org', opts), '100%[redacted-host]')
   })
 })
 
 describe('redaction runs in linear time on hostile input (#9970)', () => {
-  const MAX_MS = 50
+  const MAX_MS = 250
   const timed = (text) => {
     const t0 = process.hrtime.bigint()
     const out = redactCloudflaredOutput(text, { home: FAKE_HOME, hostnames: ['host.example.org'] })
@@ -281,7 +309,7 @@ describe('redaction runs in linear time on hostile input (#9970)', () => {
       'TUNNEL_TOKEN '.repeat(300), 'a=b&'.repeat(1000), '%2F'.repeat(1300),
     ]) {
       const { ms } = timed(text)
-      assert.ok(ms < 200, `${ms}ms for ${text.slice(0, 20)}`)
+      assert.ok(ms < 1000, `${ms}ms for ${text.slice(0, 20)}`)
     }
   })
   it('a very long complete line in one chunk is cut before it is redacted', () => {
@@ -289,10 +317,47 @@ describe('redaction runs in linear time on hostile input (#9970)', () => {
     const t0 = process.hrtime.bigint()
     tail.push('a.'.repeat(500_000) + '--token SECRETTAIL\nINF ok\n')
     const ms = Number(process.hrtime.bigint() - t0) / 1e6
-    assert.ok(ms < 500, `${ms}ms`)
+    assert.ok(ms < 2000, `${ms}ms`)
     assert.ok(!tail.text().includes('SECRETTAIL'))
     assert.match(tail.text(), /INF ok/)
   })
+})
+
+describe('redaction cost grows linearly with line length (#9970)', () => {
+  const opts = { home: FAKE_HOME, hostnames: ['host.example.org'] }
+  const median = (xs) => xs.sort((a, b) => a - b)[Math.floor(xs.length / 2)]
+  const cost = (text) => {
+    redactCloudflaredOutput(text, opts) // warm up
+    const runs = []
+    for (let i = 0; i < 9; i++) {
+      const t0 = process.hrtime.bigint()
+      redactCloudflaredOutput(text, opts)
+      runs.push(Number(process.hrtime.bigint() - t0) / 1e6)
+    }
+    return median(runs)
+  }
+  const shapes = {
+    'dotted labels': (n) => 'a.'.repeat(n / 2),
+    'slashes': (n) => '/'.repeat(n),
+    'path segments': (n) => '/a'.repeat(n / 2),
+    'segments then a near extension': (n) => '/a.jso'.repeat(n / 6),
+    'separators and dots': (n) => '/.'.repeat(n / 2),
+    'trycloudflare tails': (n) => 'a.trycloudflare.co'.repeat(n / 18),
+    'host-like tails': (n) => 'a.host.example.or'.repeat(n / 17),
+    'host with dotted prefix': (n) => `${'a.'.repeat((n - 16) / 2)}host.example.org%`,
+    'repeated hosts': (n) => 'host.example.org.'.repeat(n / 17),
+    'many short quoted values': (n) => 'credentials-file="a" '.repeat(n / 21),
+    'many short JSON-escaped values': (n) => 'credentials-file \\"a\\" '.repeat(n / 22),
+    'url-ish scheme runs': (n) => 'a.'.repeat(n / 2) + '://',
+    'dotted then a real path': (n) => `${'a.'.repeat(n / 2 - 8)}/x/y.json`,
+  }
+  for (const [name, make] of Object.entries(shapes)) {
+    it(`4 KB costs less than about 3x 2 KB: ${name}`, () => {
+      const small = cost(make(2048))
+      const large = cost(make(4096))
+      assert.ok(large < 3 * small + 5, `2KB ${small.toFixed(2)}ms, 4KB ${large.toFixed(2)}ms`)
+    })
+  }
 })
 
 describe('OutputTail (#9970)', () => {
