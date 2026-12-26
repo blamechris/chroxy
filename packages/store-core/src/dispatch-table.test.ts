@@ -3563,7 +3563,7 @@ describe('shared dispatch table', () => {
         }),
       ).toBe(true)
       expect(seen).toEqual([
-        { path: '/root', parentPath: '/', entries: [{ name: 'a' }], error: null },
+        { path: '/root', parentPath: '/', entries: [{ name: 'a' }], error: null, requestId: null },
       ])
     })
 
