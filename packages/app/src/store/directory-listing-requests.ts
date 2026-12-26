@@ -4,53 +4,48 @@
  * The folder picker issues one listing per navigation and must apply only the
  * reply to its newest request. A daemon that advertises
  * `directoryListingRequestIdV1` echoes the request's `requestId` on the reply.
- * An older daemon echoes nothing, so its replies are attributed here by an
- * EXACT match on the path alone, which is provable because the app sends only
- * absolute, normalised paths:
+ * An older daemon echoes nothing, so its replies are attributed here, and only
+ * where that is provable:
  *
- *  - Paths are normalised the way the daemon does (`normalize(resolve(..))`:
- *    collapsed separators, `.`/`..` resolved, no trailing slash), for requests
- *    and replies alike.
- *  - A bare `~` (or no path) is the one shorthand sent as is. Every such request
- *    names the daemon's home, so the first reply that arrives while only bare
- *    `~` requests are outstanding IS the home directory. That teaches the
- *    ledger `home`.
- *  - A `~/x` request is HELD until home is known, then sent as the absolute
- *    `home/x`. If nothing is already waiting on home, a bare `~` is sent to
- *    learn it.
- *  - A reply gets the id of the newest request for exactly its path. Anything
- *    else gets `requestId: null`: the picker ignores it, so a stale listing can
- *    never be taken for the current one. There is no arrival-order fallback.
+ *  - Every request that depends on the daemon's home (`~`, `~/x`, no path) is
+ *    HELD until home is known; every request is then sent as an absolute,
+ *    normalised path. A reply gets the id of the newest request for EXACTLY its
+ *    normalised path, else `requestId: null`, which the picker ignores. There
+ *    is no arrival-order or heuristic fallback, and no tombstones: a stale
+ *    reply can only match a live request for the same folder, which is a
+ *    correct answer.
+ *  - Home is learned from a PROBE, `~/<nonce>`, a name that cannot exist. The
+ *    daemon's error reply echoes the expanded path, `home + sep + nonce`. Home
+ *    is learned only from a reply whose path ends in that exact nonce, which no
+ *    stale or unrelated reply can contain. If the probe is never answered, or
+ *    answered without a usable path, home stays unknown and the held requests
+ *    time out in the picker: safe degradation, never a wrong selection.
+ *  - Paths follow the daemon's style, detected from the learned home (POSIX, or
+ *    Windows drive/UNC with case-insensitive comparison).
  *
- * A request the picker abandons keeps its entry for a short window (absolute
- * ones; a bare `~` is just retired), so its late reply cannot pass for the
- * home directory. A closed or replaced transport clears everything, including
- * home.
+ * A closed or replaced transport clears everything, including home.
  */
 import type { DirectoryListing } from './types';
 
 /** Cap on remembered untagged requests; the oldest is forgotten past it. */
 const MAX_LEGACY_PENDING = 32;
+/** An unanswered probe is retired after this long (the picker's own timeout). */
+const PROBE_TIMEOUT_MS = 8000;
 
-const BARE = '~';
-
-interface Entry { id: string; path: string | undefined; deadAt?: number }
-interface Held { id: string; rest: string; send: Sender }
 /** Puts a `list_directory` on the wire; false when it could not be sent. */
 export type Sender = (path: string | undefined) => boolean;
+
+interface Entry { id: string; key: string | null }
+interface Held { id: string; rest: string; send: Sender }
+interface Probe { nonce: string; sentAt: number }
+
+type Style = 'posix' | 'win';
 
 let seq = 0;
 let home: string | null = null;
 let entries: Entry[] = [];
 let held: Held[] = [];
-/** An abandoned request's evidence was forgotten while home was unknown. */
-let learnBlocked = false;
-
-/**
- * How long an abandoned non-bare request is still presumed to have a reply on
- * its way. While one might, a reply cannot be taken for the home directory.
- */
-const ABANDONED_REPLY_WINDOW_MS = 30_000;
+let probe: Probe | null = null;
 
 /** A fresh id, unique across picker instances for this app run. */
 export function nextDirectoryListingRequestId(): string {
@@ -58,83 +53,110 @@ export function nextDirectoryListingRequestId(): string {
   return `dl-${seq}`;
 }
 
-/** The daemon's lexical normalisation: collapse `//`, resolve `.`/`..`, drop a trailing `/`. */
-export function normalizeListingPath(p: string): string {
+const WIN_ABS = /^(?:[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)/;
+
+function styleOf(p: string): Style | null {
+  if (p.startsWith('/')) return 'posix';
+  if (WIN_ABS.test(p)) return 'win';
+  return null;
+}
+
+/** Normalise like the daemon's `normalize(resolve(..))`; null when not absolute. */
+export function normalizeListingPath(p: string): string | null {
+  const style = styleOf(p);
+  if (style === null) return null;
+  if (style === 'posix') return '/' + resolveSegments(p.split('/'), '/');
+  const s = p.replace(/\//g, '\\');
+  let root: string;
+  let rest: string;
+  if (s.startsWith('\\\\')) {
+    const [server, share, ...more] = s.slice(2).split('\\').filter(Boolean);
+    root = `\\\\${server}\\${share}`;
+    rest = more.join('\\');
+  } else {
+    root = s.slice(0, 2);
+    rest = s.slice(2);
+  }
+  return root + '\\' + resolveSegments(rest.split('\\'), '\\');
+}
+
+function resolveSegments(segs: string[], sep: string): string {
   const out: string[] = [];
-  for (const seg of p.split('/')) {
+  for (const seg of segs) {
     if (seg === '' || seg === '.') continue;
     if (seg === '..') out.pop();
     else out.push(seg);
   }
-  return '/' + out.join('/');
+  return out.join(sep);
 }
 
-function remember(id: string, path: string | undefined): void {
-  entries.push({ id, path });
-  if (entries.length > MAX_LEGACY_PENDING) {
-    const [gone] = entries.splice(0, 1);
-    // Its late reply could now pass for the home directory: stop learning it.
-    if (home === null && !isBare(gone)) learnBlocked = true;
-  }
+/** Comparison key: Windows paths are case-insensitive. */
+function keyOf(p: string): string | null {
+  const n = normalizeListingPath(p);
+  return n === null ? null : styleOf(n) === 'win' ? n.toLowerCase() : n;
 }
 
-const isBare = (e: Entry): boolean => e.path === BARE;
+function remember(id: string, wire: string): void {
+  entries.push({ id, key: keyOf(wire) });
+  if (entries.length > MAX_LEGACY_PENDING) entries.shift();
+}
 
-/** Drop abandoned entries whose reply is no longer expected. */
-function expireAbandoned(): void {
-  const now = Date.now();
-  entries = entries.filter((e) => e.deadAt === undefined || now - e.deadAt < ABANDONED_REPLY_WINDOW_MS);
+/** `home` joined with a relative remainder, in home's own style. */
+function underHome(rest: string): string {
+  const h = home!;
+  const sep = styleOf(h) === 'win' ? '\\' : '/';
+  const joined = rest ? `${h.replace(/[\\/]+$/, '')}${sep}${rest}` : h;
+  return normalizeListingPath(joined) ?? joined;
+}
+
+function startProbe(send: Sender): void {
+  if (probe && Date.now() - probe.sentAt < PROBE_TIMEOUT_MS) return;
+  probe = null;
+  const nonce = `.chroxy-home-probe-${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+  if (send(`~/${nonce}`)) probe = { nonce, sentAt: Date.now() };
 }
 
 /**
- * Send an UNTAGGED request (older daemon), recording it for attribution.
- * `~/x` waits for home; see the file comment.
+ * Send an UNTAGGED request (older daemon), recording it for attribution. A
+ * request that depends on home waits for it; see the file comment.
  */
 export function sendUntaggedDirectoryListing(requestId: string, path: string | undefined, send: Sender): void {
   const trimmed = path?.trim() ?? '';
-  const bare = trimmed === '' || /^~[\\/]*$/.test(trimmed);
-  const sub = /^~[\\/]+(.+)$/.exec(trimmed);
-  if (bare) {
-    if (send(home ?? (trimmed || undefined))) remember(requestId, home ?? BARE);
-    return;
-  }
-  if (sub) {
-    const rest = sub[1];
+  const tilde = /^~[\\/]*(.*)$/.exec(trimmed);
+  const needsHome = trimmed === '' || (tilde !== null && !/^~[^\\/]/.test(trimmed));
+  if (needsHome) {
+    const rest = tilde ? tilde[1] : '';
     if (home) {
-      const abs = normalizeListingPath(`${home}/${rest}`);
+      const abs = underHome(rest);
       if (send(abs)) remember(requestId, abs);
       return;
     }
     held.push({ id: requestId, rest, send });
-    // Nothing yet on its way to reveal home: ask for it.
-    if (!entries.some(isBare)) {
-      const probe = nextDirectoryListingRequestId();
-      if (send(BARE)) remember(probe, BARE);
-    }
+    startProbe(send);
     return;
   }
   // Absolute: normalise. Anything else (`~user`, relative) can never match a
   // reply exactly, so its reply stays unattributed.
-  const wire = trimmed.startsWith('/') ? normalizeListingPath(trimmed) : trimmed;
-  if (send(wire)) remember(requestId, wire);
+  const abs = normalizeListingPath(trimmed);
+  if (send(abs ?? trimmed)) remember(requestId, abs ?? trimmed);
 }
 
-/** Learn home from `reply` and release every held `~/x` request. */
-function learnHome(reply: string): void {
-  home = reply;
-  for (const e of entries) if (isBare(e)) e.path = home;
+function learnHome(h: string): void {
+  home = h;
+  probe = null;
   const release = held;
   held = [];
-  for (const h of release) {
-    const abs = normalizeListingPath(`${home}/${h.rest}`);
-    if (h.send(abs)) remember(h.id, abs);
+  for (const r of release) {
+    const abs = underHome(r.rest);
+    if (r.send(abs)) remember(r.id, abs);
   }
 }
 
 /**
  * Resolve which request a reply answers. A tagged reply keeps its id (and
- * retires a matching untagged entry, should one exist). An untagged reply is
- * given the newest request for exactly its path, else `null`.
+ * retires a matching untagged entry, should one exist). An untagged reply gets
+ * the newest request for exactly its path, else `null`. A reply to the home
+ * probe teaches home and is attributed to nothing the picker holds.
  */
 export function attributeDirectoryListing(listing: DirectoryListing): DirectoryListing {
   if (listing.requestId) {
@@ -142,15 +164,24 @@ export function attributeDirectoryListing(listing: DirectoryListing): DirectoryL
     if (i >= 0) entries.splice(i, 1);
     return listing;
   }
-  const reply = listing.path ? normalizeListingPath(listing.path) : null;
-  if (!reply) return { ...listing, requestId: null };
-  // Only bare `~` requests are outstanding: this reply is the home directory.
-  expireAbandoned();
-  if (home === null && !learnBlocked && !listing.error && entries.length > 0 && entries.every(isBare)) {
-    learnHome(reply);
+  const path = listing.path;
+  if (!path) return { ...listing, requestId: null };
+  if (probe && home === null) {
+    const m = /^(.*)[\\/]([^\\/]+)$/.exec(path);
+    if (m && m[2] === probe.nonce) {
+      const h = m[1] === '' ? '/' : /^[A-Za-z]:$/.test(m[1]) ? m[1] + '\\' : m[1];
+      if (styleOf(h)) {
+        learnHome(h);
+      } else {
+        probe = null; // not an absolute home: the daemon did not expand `~`
+      }
+      return { ...listing, requestId: null };
+    }
   }
+  const key = keyOf(path);
+  if (key === null) return { ...listing, requestId: null };
   for (let i = entries.length - 1; i >= 0; i--) {
-    if (entries[i].path === reply) {
+    if (entries[i].key === key) {
       const [entry] = entries.splice(i, 1);
       return { ...listing, requestId: entry.id };
     }
@@ -158,18 +189,10 @@ export function attributeDirectoryListing(listing: DirectoryListing): DirectoryL
   return { ...listing, requestId: null };
 }
 
-/**
- * The picker no longer wants this request (timeout, navigation, unmount). A bare
- * `~` is simply retired. An absolute one is kept for a while, marked abandoned:
- * its late reply is then recognised as its own instead of passing for the home
- * directory.
- */
+/** The picker no longer wants this request (timeout, navigation, unmount): retire it. */
 export function abandonDirectoryListingRequest(requestId: string): void {
+  entries = entries.filter((e) => e.id !== requestId);
   held = held.filter((h) => h.id !== requestId);
-  const e = entries.find((x) => x.id === requestId);
-  if (!e) return;
-  if (isBare(e)) entries = entries.filter((x) => x !== e);
-  else e.deadAt = Date.now();
 }
 
 /** Forget everything (transport closed or replaced: no reply will arrive, home may differ). */
@@ -177,5 +200,5 @@ export function resetDirectoryListingRequests(): void {
   entries = [];
   held = [];
   home = null;
-  learnBlocked = false;
+  probe = null;
 }

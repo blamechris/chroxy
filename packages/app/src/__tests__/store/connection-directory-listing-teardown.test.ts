@@ -75,8 +75,18 @@ const TEARDOWNS: [string, (sock: FakeSocket) => Promise<void> | void][] = [
   }],
 ];
 
+const probePaths = () => wirePaths().filter((p) => String(p).startsWith('~/.chroxy-home-probe-'));
+
+/** Answer the most recent home probe the way an older daemon does. */
+function answerProbe(home: string): void {
+  const probe = probePaths().at(-1) as string;
+  attributeDirectoryListing({
+    path: `${home}/${probe.slice(2)}`, parentPath: null, entries: [], error: 'Directory not found',
+  });
+}
+
 describe('untagged directory-listing ledger is per transport (#9951)', () => {
-  it.each(TEARDOWNS)('%s: a lost request leaves nothing behind for a same-folder retry', async (name, drop) => {
+  it.each(TEARDOWNS)('%s: home and the pending probe do not outlive the transport', async (name, drop) => {
     let sock: FakeSocket;
     if (name === 'handshake timeout') {
       useConnectionStore.getState().connect('wss://tunnel.example.com', 'tok', { silent: true });
@@ -88,13 +98,42 @@ describe('untagged directory-listing ledger is per transport (#9951)', () => {
     } else {
       sock = await connected();
     }
-    request('a1', '/x'); // its reply is lost with the transport
+    request('a1', '~/a'); // held behind a probe
+    answerProbe('/Users/me'); // home learned on this transport
+    expect(wirePaths()).toContain('/Users/me/a');
+    request('a2', '~/c'); // home is known: sent directly, no second probe
+    expect(probePaths()).toHaveLength(1);
     await drop(sock);
-    // The retry, relative to the new transport's home.
-    request('b2', '~/b');
-    // Home must be learnable: the lost `/x` may not hold the gate shut.
-    expect(wirePaths()).toContain('~');
-    expect(attributeDirectoryListing(reply('/Users/me')).requestId).not.toBeNull();
-    expect(wirePaths()).toContain('/Users/me/b');
+    // On the new transport home is unknown again: the request is held and a
+    // fresh probe goes out instead of reusing the previous host's home.
+    request('b1', '~/b');
+    expect(probePaths()).toHaveLength(2);
+    expect(wirePaths()).not.toContain('/Users/me/b');
+    answerProbe('/home/other');
+    expect(wirePaths()).toContain('/home/other/b');
+  });
+
+  it('an unanswered probe is not reused past its timeout', () => {
+    request('a1', '~/a');
+    expect(probePaths()).toHaveLength(1);
+    jest.advanceTimersByTime(8001);
+    request('a2', '~/b');
+    expect(probePaths()).toHaveLength(2);
+  });
+
+  it('keeps Windows paths case-insensitive and separator-normalised', () => {
+    request('w1', '~\\x');
+    answerProbe('C:\\Users\\me');
+    const sentPath = wirePaths().at(-1);
+    expect(sentPath).toBe('C:\\Users\\me\\x');
+    expect(attributeDirectoryListing(reply('c:/users/ME/x')).requestId).toBe('w1');
+  });
+
+  it('a probe reply that is not an absolute home teaches nothing', () => {
+    request('a1', '~/a');
+    const probe = probePaths()[0] as string;
+    // A daemon that echoes the request path unexpanded.
+    attributeDirectoryListing({ path: probe, parentPath: null, entries: [], error: 'x' });
+    expect(wirePaths()).toHaveLength(1);
   });
 });
